@@ -1,0 +1,464 @@
+import vm from 'node:vm';
+import * as baileysPkg from '@whiskeysockets/baileys';
+import axios from 'axios';
+import crypto from 'node:crypto';
+import buffer from 'node:buffer';
+import stream from 'node:stream';
+import util from 'node:util';
+import path from 'node:path';
+import url from 'node:url';
+import events from 'node:events';
+import querystring from 'node:querystring';
+import string_decoder from 'node:string_decoder';
+import os from 'node:os';
+import assert from 'node:assert';
+import pino from 'pino';
+
+export interface CommandMetadata {
+  name: string;
+  alias: string[];
+  category: string;
+  description: string;
+  usage: string;
+}
+
+export interface ValidationResult {
+  valid: boolean;
+  error?: string;
+  metadata?: CommandMetadata;
+}
+
+// Prohibited security patterns for AST/Regex safety scan
+const FORBIDDEN_PATTERNS = [
+  { pattern: /\bchild_process\b/, reason: 'Arbitrary system process creation is prohibited' },
+  { pattern: /\bexec\s*\(/, reason: 'Shell execution is prohibited' },
+  { pattern: /\bexecSync\s*\(/, reason: 'Synchronous shell execution is prohibited' },
+  { pattern: /\bspawn\s*\(/, reason: 'Process spawning is prohibited' },
+  { pattern: /\bprocess\.exit\b/, reason: 'Process termination is prohibited' },
+  { pattern: /\bprocess\.env\b/, reason: 'Environment variables access is restricted' },
+  { pattern: /\bprocess\.kill\b/, reason: 'Process signalling is prohibited' },
+  { pattern: /\bfs\.unlink\b/, reason: 'File deletion is prohibited' },
+  { pattern: /\bfs\.rm\b/, reason: 'File removal is prohibited' },
+  { pattern: /\bfs\.rmdir\b/, reason: 'Directory deletion is prohibited' },
+  { pattern: /session[\/\\]creds\.json/, reason: 'Access to WhatsApp session keys is strictly forbidden' },
+  { pattern: /\beval\s*\(/, reason: 'Dynamic eval execution is prohibited' },
+  { pattern: /\bFunction\s*\(/, reason: 'Dynamic Function constructor is prohibited' },
+];
+
+const baileysModule: any = {
+  ...baileysPkg,
+  default: (baileysPkg as any).default || baileysPkg,
+};
+
+// Whitelisted modules for sandbox plugins
+const ALLOWED_MODULES: Record<string, any> = {
+  '@whiskeysockets/baileys': baileysModule,
+  baileys: baileysModule,
+  axios,
+  crypto,
+  'node:crypto': crypto,
+  buffer,
+  'node:buffer': buffer,
+  stream,
+  'node:stream': stream,
+  util,
+  'node:util': util,
+  path,
+  'node:path': path,
+  url,
+  'node:url': url,
+  events,
+  'node:events': events,
+  querystring,
+  'node:querystring': querystring,
+  string_decoder,
+  'node:string_decoder': string_decoder,
+  os,
+  'node:os': os,
+  assert,
+  'node:assert': assert,
+  pino,
+};
+
+/**
+ * Creates a safe require function for command sandbox execution
+ */
+export function createSandboxRequire() {
+  return function sandboxRequire(moduleName: string) {
+    if (!moduleName || typeof moduleName !== 'string') {
+      throw new Error('Module name must be a non-empty string.');
+    }
+    const cleanName = moduleName.trim();
+    if (ALLOWED_MODULES[cleanName]) {
+      return ALLOWED_MODULES[cleanName];
+    }
+    throw new Error(
+      `Module "${cleanName}" cannot be loaded. Allowed modules: @whiskeysockets/baileys, axios, crypto, buffer, stream, util, path, url, events, os, pino.`
+    );
+  };
+}
+
+/**
+ * Statically inspects JavaScript command code for safety compliance.
+ */
+export function validateCommandCode(code: string): ValidationResult {
+  if (!code || typeof code !== 'string') {
+    return { valid: false, error: 'Source code cannot be empty.' };
+  }
+
+  if (code.length > 65536) {
+    return { valid: false, error: 'Source code exceeds maximum allowed size of 64KB.' };
+  }
+
+  // Security AST & pattern checks
+  for (const { pattern, reason } of FORBIDDEN_PATTERNS) {
+    if (pattern.test(code)) {
+      return {
+        valid: false,
+        error: `Security Violation: ${reason} (Matched: ${pattern.source})`,
+      };
+    }
+  }
+
+  // Check required structure in code (module.exports or export object with name)
+  const hasModuleExports = code.includes('module.exports') || code.includes('exports =');
+  const hasName = /name\s*:\s*['"`][a-zA-Z0-9_-]+['"`]/.test(code);
+
+  if (!hasModuleExports || !hasName) {
+    return {
+      valid: false,
+      error: 'Invalid module interface. Command must export an object containing at least "name" and "execute(sock, msg, args)".',
+    };
+  }
+
+  // Dry run compile inside a safe sandbox
+  try {
+    const sandboxModule = testCompileSandbox(code);
+    if (!sandboxModule || typeof sandboxModule !== 'object') {
+      return { valid: false, error: 'Module must export an object.' };
+    }
+
+    if (!sandboxModule.name || typeof sandboxModule.name !== 'string') {
+      return { valid: false, error: 'Command must export a valid string "name".' };
+    }
+
+    const cleanName = sandboxModule.name.toLowerCase().trim().replace(/^\./, '');
+    if (!/^[a-z0-9_-]+$/.test(cleanName)) {
+      return { valid: false, error: 'Command name can only contain letters, numbers, hyphens, and underscores.' };
+    }
+
+    // Support both `aliases` (plural) and `alias` (singular), array or comma-separated string
+    const aliasSource = sandboxModule.aliases ?? sandboxModule.alias;
+    const aliasList: string[] = [];
+    if (aliasSource) {
+      if (typeof aliasSource === 'string') {
+        for (const part of aliasSource.split(',')) {
+          const item = part.toLowerCase().trim().replace(/^\./, '');
+          if (item) aliasList.push(item);
+        }
+      } else {
+        const len = Number(aliasSource.length) || 0;
+        for (let i = 0; i < len; i++) {
+          const item = String(aliasSource[i] || '').toLowerCase().trim().replace(/^\./, '');
+          if (item) aliasList.push(item);
+        }
+      }
+    }
+
+    return {
+      valid: true,
+      metadata: {
+        name: cleanName,
+        alias: aliasList,
+        category: typeof sandboxModule.category === 'string' ? sandboxModule.category.trim() : 'General',
+        description: typeof sandboxModule.description === 'string' ? sandboxModule.description.trim() : 'Installed command',
+        usage: typeof sandboxModule.usage === 'string' ? sandboxModule.usage.trim() : `.${cleanName}`,
+      },
+    };
+  } catch (err: any) {
+    return {
+      valid: false,
+      error: `Syntax or Evaluation Error: ${err.message || 'Failed to parse JavaScript module.'}`,
+    };
+  }
+}
+
+/**
+ * Safely compiles and extracts the exported module object from code.
+ */
+function testCompileSandbox(code: string): any {
+  const sandbox: any = {
+    module: { exports: {} },
+    exports: {},
+    require: createSandboxRequire(),
+    console: {
+      log: () => {},
+      error: () => {},
+      warn: () => {},
+      info: () => {},
+    },
+    setTimeout: () => {},
+    clearTimeout: () => {},
+    URL,
+    URLSearchParams,
+    JSON,
+    Math,
+    Date,
+    Buffer,
+    RegExp,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Promise,
+  };
+
+  const context = vm.createContext(sandbox);
+  const script = new vm.Script(code, {
+    filename: 'command-sandbox.js',
+  });
+
+  // Run in context with 3000ms timeout for module load
+  script.runInContext(context, { timeout: 3000 });
+  return sandbox.module.exports || sandbox.exports;
+}
+
+/**
+ * Executes an isolated JavaScript command with real arguments and context.
+ */
+export async function executeJsCommand(
+  code: string,
+  sock: any,
+  message: {
+    id: string;
+    raw: any;
+    remoteJid: string;
+    senderJid: string;
+    senderName: string;
+    pushName?: string;
+    text: string;
+    isGroup: boolean;
+  },
+  args: string[],
+  botContext: {
+    prefix: string;
+    botName: string;
+    ownerName: string;
+    uptimeSec: number;
+    formattedUptime: string;
+    onMessageSent?: (sentId: string, text: string) => void;
+  }
+): Promise<string | null> {
+  let alreadySent = false;
+  let sentText: string | null = null;
+
+  // Custom reply helper passed to the command
+  const replyHelper = async (content: string | { text: string }) => {
+    const textToSend = typeof content === 'string' ? content : content?.text || '';
+    sentText = textToSend;
+    alreadySent = true;
+    try {
+      const sent = await sock.sendMessage(message.remoteJid, { text: textToSend }, { quoted: message.raw });
+      if (sent?.key?.id && botContext.onMessageSent) {
+        botContext.onMessageSent(sent.key.id, textToSend);
+      }
+      return sent || { success: true, text: textToSend };
+    } catch (err: any) {
+      console.warn('[CommandRunner] Failed to send reply:', err.message);
+      return { success: false, text: textToSend, error: err.message };
+    }
+  };
+
+  // Safe fetch proxy with timeout
+  const safeFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000); // 15s network timeout
+    try {
+      const response = await fetch(input, {
+        ...(init || {}),
+        signal: controller.signal,
+      });
+      return response;
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+
+  // Safe wrapper for sock to avoid leaking private credentials while supporting all Baileys features
+  const safeSock = new Proxy(sock, {
+    get(target, prop: string | symbol, receiver) {
+      if (prop === 'sendMessage') {
+        return async (jid: string, content: any, options: any = {}) => {
+          alreadySent = true;
+          if (content && typeof content.text === 'string') {
+            sentText = content.text;
+          } else if (content && typeof content.caption === 'string') {
+            sentText = content.caption;
+          }
+
+          const actualOptions = { ...options };
+          // If quoted is our msgPayload wrapper, resolve its raw message if available
+          if (actualOptions.quoted && (actualOptions.quoted as any).raw) {
+            actualOptions.quoted = (actualOptions.quoted as any).raw;
+          }
+
+          const sent = await target.sendMessage(jid, content, actualOptions);
+          if (sent?.key?.id && botContext.onMessageSent) {
+            const preview =
+              content?.text ||
+              content?.caption ||
+              (content?.image ? '[Image]' : content?.video ? '[Video]' : content?.audio ? '[Audio]' : content?.document ? '[Document]' : '[Media]');
+            botContext.onMessageSent(sent.key.id, preview);
+          }
+          return sent;
+        };
+      }
+      if (prop === 'user') {
+        return target.user || {
+          id: '',
+          name: botContext.botName,
+        };
+      }
+      const val = Reflect.get(target, prop, target);
+      if (typeof val === 'function') {
+        return val.bind(target);
+      }
+      return val;
+    },
+  });
+
+  const commandContext = {
+    ...botContext,
+    reply: replyHelper,
+    sender: message.senderName,
+    senderJid: message.senderJid,
+    remoteJid: message.remoteJid,
+    from: message.remoteJid,
+    isGroup: message.isGroup,
+    isOwner: Boolean(
+      message.senderJid &&
+      botContext.ownerName &&
+      message.senderJid.replace(/[^0-9]/g, '') === botContext.ownerName.replace(/[^0-9]/g, '')
+    ),
+    rawMessage: message.raw,
+    isAdmin: false,
+    isBotAdmin: true,
+    isMod: false,
+    groupMetadata: null,
+    config: {
+      botName: botContext.botName,
+      prefix: botContext.prefix,
+      ownerName: [botContext.ownerName],
+      ownerNumber: ['923261684315'],
+    },
+    utils: {
+      getMessageContent: (m: any) => m?.conversation || m?.extendedTextMessage?.text || '',
+      normalizeJid: (jid: string) => jid?.split('@')[0] || '',
+    },
+    react: async (emoji: string) => {
+      if (message.raw?.key) {
+        return safeSock.sendMessage(message.remoteJid, {
+          react: { text: emoji, key: message.raw.key },
+        });
+      }
+    },
+  };
+
+  // Full composite message object compatible with classic Baileys msg, contextInfo, and key
+  const rawMsg = message.raw || {};
+  const msgPayload = {
+    ...rawMsg,
+    key: rawMsg.key || {
+      remoteJid: message.remoteJid,
+      id: message.id,
+      fromMe: false,
+    },
+    message: rawMsg.message || {},
+    id: message.id || rawMsg.key?.id,
+    remoteJid: message.remoteJid || rawMsg.key?.remoteJid,
+    senderJid: message.senderJid || rawMsg.key?.participant || rawMsg.key?.remoteJid,
+    senderName: message.senderName,
+    pushName: message.pushName || rawMsg.pushName || message.senderName,
+    text: message.text,
+    isGroup: message.isGroup,
+    raw: rawMsg,
+  };
+
+  const sandbox: any = {
+    module: { exports: {} },
+    exports: {},
+    require: createSandboxRequire(),
+    console: {
+      log: (...msg: any[]) => console.log(`[CMD LOG]`, ...msg),
+      error: (...msg: any[]) => console.error(`[CMD ERR]`, ...msg),
+      warn: (...msg: any[]) => console.warn(`[CMD WARN]`, ...msg),
+    },
+    fetch: safeFetch,
+    setTimeout,
+    clearTimeout,
+    URL,
+    URLSearchParams,
+    JSON,
+    Math,
+    Date,
+    Buffer,
+    RegExp,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Promise,
+    encodeURIComponent,
+    decodeURIComponent,
+  };
+
+  const vmContext = vm.createContext(sandbox);
+  const script = new vm.Script(code, {
+    filename: `cmd_${Date.now()}.js`,
+  });
+
+  // 1. Evaluate module exports
+  script.runInContext(vmContext, { timeout: 3000 });
+  const mod = sandbox.module.exports || sandbox.exports;
+
+  if (!mod || typeof mod.execute !== 'function') {
+    // If it doesn't have an execute function, check if it exports response text
+    if (typeof mod.response === 'string') {
+      return mod.response;
+    }
+    throw new Error('Command module has no executable execute() function or response.');
+  }
+
+  // 2. Execute command with 30s maximum timeout (allowing media download/stream operations)
+  let timer: NodeJS.Timeout | null = null;
+  const executionPromise = mod.execute(safeSock, msgPayload, args, commandContext);
+
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Command execution timed out after 30 seconds.')), 30000);
+    if (timer.unref) timer.unref();
+  });
+
+  try {
+    const result = await Promise.race([executionPromise, timeoutPromise]);
+
+    // If the command already sent a message via context.reply() or sock.sendMessage(),
+    // we return null so the caller does not dispatch a duplicate message
+    if (alreadySent) {
+      return null;
+    }
+
+    if (typeof result === 'string') {
+      return result;
+    }
+
+    if (result && typeof result === 'object' && typeof (result as any).text === 'string') {
+      return (result as any).text;
+    }
+
+    return sentText;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}

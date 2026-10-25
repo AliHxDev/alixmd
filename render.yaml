@@ -1,0 +1,30 @@
+# Render.com Blueprint Specification for Ali-MD WhatsApp Bot
+# This file automatically sets up the backend web service and persistent disk on Render.com
+
+services:
+  - type: web
+    name: ali-md-bot
+    runtime: node
+    plan: free
+    region: oregon # or frankfurt / singapore
+    buildCommand: npm install --legacy-peer-deps && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000
+      - key: ADMIN_PASSWORD
+        generateValue: true
+      - key: BOT_NAME
+        value: Ali-MD
+      - key: PREFIX
+        value: .
+      - key: SESSION_NAME
+        value: session
+    disk:
+      name: ali-md-data
+      mountPath: /app/data
+      sizeGB: 1

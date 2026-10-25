@@ -1,0 +1,874 @@
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  Settings,
+  Save,
+  RotateCcw,
+  CheckCircle2,
+  AlertCircle,
+  Loader2,
+  Bot,
+  User,
+  Hash,
+  Shield,
+  MessageSquare,
+  Sparkles,
+  Image as ImageIcon,
+  ExternalLink,
+  Upload,
+  FileImage,
+  Check,
+  Cloud,
+  Radio,
+  Zap,
+  Activity,
+  RefreshCw,
+} from 'lucide-react';
+
+interface BotSettingsProps {
+  onSaveSetting: (key: string, value: string) => Promise<void>;
+  onSaveBatchSettings?: (settings: Record<string, string>) => Promise<void>;
+  onRefresh: () => void;
+  token: string;
+}
+
+export const BotSettings: React.FC<BotSettingsProps> = ({
+  onSaveSetting,
+  onSaveBatchSettings,
+  onRefresh,
+  token,
+}) => {
+  const [settings, setSettings] = useState<Record<string, string>>({
+    bot_name: 'ALI-MD BOT',
+    prefix: '.',
+    owner_name: 'ALI-MD Owner',
+    auto_read: 'false',
+    welcome_msg_enabled: 'true',
+    response_footer: '⚡ Powered by ALI-MD BOT',
+    anti_spam_cooldown: '3',
+    menu_image_enabled: 'true',
+    menu_image_url: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80',
+    render_url: 'https://alixmd-mo4x.onrender.com',
+    keep_alive_enabled: 'true',
+    keep_alive_interval_minutes: '10',
+  });
+
+  const [isLoading, setIsLoading] = useState(true);
+  const [isSaving, setIsSaving] = useState(false);
+  const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [imageTestStatus, setImageTestStatus] = useState<{ success: boolean; message: string } | null>(null);
+  const [isTestingPing, setIsTestingPing] = useState(false);
+  const [pingTestResult, setPingTestResult] = useState<{ success: boolean; latencyMs: number; message: string } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [statusMessage, setStatusMessage] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  // Fetch current settings from backend
+  const fetchSettings = async () => {
+    setIsLoading(true);
+    try {
+      const res = await fetch('/api/admin/settings', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (json.success && json.data) {
+          setSettings((prev) => ({
+            ...prev,
+            ...json.data,
+          }));
+        }
+      }
+    } catch (err: any) {
+      console.warn('Could not fetch settings:', err);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchSettings();
+  }, [token]);
+
+  const handleChange = (key: string, value: string) => {
+    setSettings((prev) => ({ ...prev, [key]: value }));
+    if (key === 'menu_image_url') {
+      setImageTestStatus(null);
+    }
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (!file.type.startsWith('image/')) {
+      setStatusMessage({ type: 'error', text: 'Please select a valid image file (JPEG, PNG, WebP).' });
+      return;
+    }
+
+    if (file.size > 20 * 1024 * 1024) {
+      setStatusMessage({ type: 'error', text: 'Image file is too large. Maximum size is 20MB.' });
+      return;
+    }
+
+    setIsUploadingImage(true);
+    setStatusMessage(null);
+    setImageTestStatus(null);
+
+    try {
+      const reader = new FileReader();
+      reader.onload = async () => {
+        const base64 = reader.result as string;
+        try {
+          const res = await fetch('/api/admin/menu-picture/upload', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ imageBase64: base64, filename: file.name }),
+          });
+
+          const json = await res.json();
+          if (json.success && json.data?.url) {
+            setSettings((prev) => ({
+              ...prev,
+              menu_image_url: json.data.url,
+              menu_image_enabled: 'true',
+            }));
+            setStatusMessage({ type: 'success', text: `Menu picture uploaded successfully! (${(file.size / 1024).toFixed(1)} KB)` });
+            setImageTestStatus({ success: true, message: `Image saved to server & ready for WhatsApp! (${(file.size / 1024).toFixed(1)} KB)` });
+            onRefresh();
+          } else {
+            throw new Error(json.error || 'Failed to upload image.');
+          }
+        } catch (err: any) {
+          setStatusMessage({ type: 'error', text: err.message || 'Image upload failed.' });
+        } finally {
+          setIsUploadingImage(false);
+          if (fileInputRef.current) fileInputRef.current.value = '';
+        }
+      };
+
+      reader.onerror = () => {
+        setIsUploadingImage(false);
+        setStatusMessage({ type: 'error', text: 'Could not read local image file.' });
+      };
+
+      reader.readAsDataURL(file);
+    } catch (err: any) {
+      setIsUploadingImage(false);
+      setStatusMessage({ type: 'error', text: err.message || 'File upload error.' });
+    }
+  };
+
+  const handleTestImageUrl = async () => {
+    const url = settings.menu_image_url?.trim();
+    if (!url) {
+      setImageTestStatus({ success: false, message: 'Please enter an image URL first.' });
+      return;
+    }
+
+    setImageTestStatus(null);
+    try {
+      const res = await fetch('/api/admin/menu-picture/test-url', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ url }),
+      });
+
+      const json = await res.json();
+      if (json.success && json.data) {
+        setImageTestStatus({
+          success: true,
+          message: `Verified! Image downloads properly (${json.data.sizeFormatted})`,
+        });
+      } else {
+        setImageTestStatus({
+          success: false,
+          message: json.error || 'Cannot download from this URL. Please use direct image link or upload directly.',
+        });
+      }
+    } catch (err: any) {
+      setImageTestStatus({
+        success: false,
+        message: err.message || 'Error connecting to test server.',
+      });
+    }
+  };
+
+  const handleTestPing = async () => {
+    const url = settings.render_url?.trim();
+    if (!url) {
+      setPingTestResult({ success: false, latencyMs: 0, message: 'Please enter a Render URL.' });
+      return;
+    }
+
+    setIsTestingPing(true);
+    setPingTestResult(null);
+
+    try {
+      const res = await fetch('/api/admin/render-url/test', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ url }),
+      });
+      const json = await res.json();
+      if (json.data) {
+        setPingTestResult({
+          success: json.data.success,
+          latencyMs: json.data.latencyMs,
+          message: json.data.message || (json.data.success ? 'Connected successfully!' : 'Ping failed'),
+        });
+      } else {
+        setPingTestResult({
+          success: json.success,
+          latencyMs: 0,
+          message: json.message || json.error || 'Test complete',
+        });
+      }
+    } catch (err: any) {
+      setPingTestResult({
+        success: false,
+        latencyMs: 0,
+        message: err.message || 'Ping request failed',
+      });
+    } finally {
+      setIsTestingPing(false);
+    }
+  };
+
+  const handleSaveAll = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSaving(true);
+    setStatusMessage(null);
+
+    try {
+      if (onSaveBatchSettings) {
+        await onSaveBatchSettings(settings);
+      } else {
+        // Fallback: save individually
+        for (const [k, v] of Object.entries(settings)) {
+          await onSaveSetting(k, v);
+        }
+      }
+
+      // Sync with KeepAliveService and Vercel edge rewrites
+      if (settings.render_url) {
+        try {
+          await fetch('/api/admin/render-url', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              renderUrl: settings.render_url,
+              enabled: settings.keep_alive_enabled !== 'false',
+              intervalMinutes: parseInt(settings.keep_alive_interval_minutes || '10', 10),
+              testImmediately: false,
+            }),
+          });
+        } catch {
+          // ignore
+        }
+      }
+
+      setStatusMessage({ type: 'success', text: 'All bot and deployment settings updated successfully!' });
+      onRefresh();
+    } catch (err: any) {
+      setStatusMessage({ type: 'error', text: err.message || 'Failed to update settings.' });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleResetDefaults = () => {
+    if (confirm('Reset all settings to recommended defaults?')) {
+      setSettings({
+        bot_name: 'ALI-MD BOT',
+        prefix: '.',
+        owner_name: 'ALI-MD Owner',
+        auto_read: 'false',
+        welcome_msg_enabled: 'true',
+        response_footer: '⚡ Powered by ALI-MD BOT',
+        anti_spam_cooldown: '3',
+        menu_image_enabled: 'true',
+        menu_image_url: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80',
+      });
+    }
+  };
+
+  if (isLoading) {
+    return (
+      <div className="glass-panel rounded-2xl p-12 text-center border-slate-800 space-y-3">
+        <Loader2 className="w-8 h-8 text-cyan-400 animate-spin mx-auto" />
+        <p className="text-xs text-slate-400">Loading bot configuration from database...</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6 max-w-3xl mx-auto">
+      {/* Top Header */}
+      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+        <div>
+          <h2 className="text-xl sm:text-2xl font-extrabold text-white flex items-center space-x-2">
+            <Settings className="w-6 h-6 text-cyan-400" />
+            <span>Bot Configuration & System Settings</span>
+          </h2>
+          <p className="text-xs text-slate-400">
+            Control bot identity, prefix triggers, behavior flags, and automated responses.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleResetDefaults}
+          className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-400 hover:text-slate-200 text-xs font-semibold flex items-center space-x-1.5 transition-all cursor-pointer"
+        >
+          <RotateCcw className="w-3.5 h-3.5" />
+          <span>Reset Defaults</span>
+        </button>
+      </div>
+
+      {statusMessage && (
+        <div
+          className={`p-3.5 rounded-xl border text-xs flex items-center space-x-2.5 ${
+            statusMessage.type === 'success'
+              ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-200'
+              : 'bg-rose-950/70 border-rose-500/40 text-rose-200'
+          }`}
+        >
+          {statusMessage.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          )}
+          <span>{statusMessage.text}</span>
+        </div>
+      )}
+
+      <form onSubmit={handleSaveAll} className="space-y-6">
+        {/* Section 1: Identity & Triggers */}
+        <div className="glass-panel-glow rounded-2xl p-6 border-slate-800 space-y-4">
+          <div className="flex items-center space-x-2 border-b border-slate-800/80 pb-3">
+            <Bot className="w-4 h-4 text-cyan-400" />
+            <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+              Identity & Command Triggers
+            </h3>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                Bot Display Name
+              </label>
+              <input
+                type="text"
+                value={settings.bot_name || ''}
+                onChange={(e) => handleChange('bot_name', e.target.value)}
+                placeholder="ALI-MD BOT"
+                required
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400 font-medium"
+              />
+              <p className="text-[11px] text-slate-500 mt-1">
+                Used in header messages and <code className="text-cyan-300">{'{botName}'}</code> variable.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                Command Prefix
+              </label>
+              <div className="relative">
+                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
+                  <Hash className="w-4 h-4" />
+                </div>
+                <input
+                  type="text"
+                  maxLength={3}
+                  value={settings.prefix || '.'}
+                  onChange={(e) => handleChange('prefix', e.target.value.trim())}
+                  placeholder="."
+                  required
+                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white font-mono focus:outline-none focus:border-cyan-400 font-bold"
+                />
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1">
+                Trigger character for commands (e.g. <code className="text-cyan-300">.</code> or <code className="text-cyan-300">!</code> or <code className="text-cyan-300">/</code>).
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                Owner Name
+              </label>
+              <div className="relative">
+                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
+                  <User className="w-4 h-4" />
+                </div>
+                <input
+                  type="text"
+                  value={settings.owner_name || ''}
+                  onChange={(e) => handleChange('owner_name', e.target.value)}
+                  placeholder="ALI-MD Owner"
+                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400"
+                />
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1">
+                Displayed in `.owner` response and system info.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                Anti-Spam Cooldown (seconds)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={30}
+                value={settings.anti_spam_cooldown || '3'}
+                onChange={(e) => handleChange('anti_spam_cooldown', e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400 font-mono"
+              />
+              <p className="text-[11px] text-slate-500 mt-1">
+                Cooldown period between consecutive commands per user.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Section 2: Automation & Behavior Flags */}
+        <div className="glass-panel-glow rounded-2xl p-6 border-slate-800 space-y-4">
+          <div className="flex items-center space-x-2 border-b border-slate-800/80 pb-3">
+            <Shield className="w-4 h-4 text-emerald-400" />
+            <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+              Automation & Behavior
+            </h3>
+          </div>
+
+          <div className="space-y-4">
+            <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/80">
+              <div>
+                <span className="text-xs font-bold text-white block">Auto-Read Messages</span>
+                <span className="text-[11px] text-slate-400">
+                  Automatically mark incoming WhatsApp messages as read (blue ticks).
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  handleChange('auto_read', settings.auto_read === 'true' ? 'false' : 'true')
+                }
+                className={`w-12 h-6 rounded-full transition-colors relative cursor-pointer ${
+                  settings.auto_read === 'true' ? 'bg-cyan-500' : 'bg-slate-800'
+                }`}
+              >
+                <span
+                  className={`w-5 h-5 rounded-full bg-white absolute top-0.5 transition-transform ${
+                    settings.auto_read === 'true' ? 'right-0.5' : 'left-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/80">
+              <div>
+                <span className="text-xs font-bold text-white block">Send Welcome Banner on Connect</span>
+                <span className="text-[11px] text-slate-400">
+                  Sends an instant confirmation banner to the connected number when paired.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  handleChange(
+                    'welcome_msg_enabled',
+                    settings.welcome_msg_enabled === 'true' ? 'false' : 'true'
+                  )
+                }
+                className={`w-12 h-6 rounded-full transition-colors relative cursor-pointer ${
+                  settings.welcome_msg_enabled === 'true' ? 'bg-cyan-500' : 'bg-slate-800'
+                }`}
+              >
+                <span
+                  className={`w-5 h-5 rounded-full bg-white absolute top-0.5 transition-transform ${
+                    settings.welcome_msg_enabled === 'true' ? 'right-0.5' : 'left-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                Default Response Footer
+              </label>
+              <input
+                type="text"
+                value={settings.response_footer || ''}
+                onChange={(e) => handleChange('response_footer', e.target.value)}
+                placeholder="⚡ Powered by ALI-MD BOT"
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400 font-mono"
+              />
+              <p className="text-[11px] text-slate-500 mt-1">
+                Optional custom footer signature attached to responses.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Section 3: Menu Picture & Media Banner */}
+        <div className="glass-panel-glow rounded-2xl p-6 border-slate-800 space-y-4">
+          <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+            <div className="flex items-center space-x-2">
+              <ImageIcon className="w-4 h-4 text-pink-400" />
+              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                Menu Picture & Media Banner
+              </h3>
+            </div>
+            <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-pink-500/20 text-pink-300 border border-pink-500/30">
+              WhatsApp Media
+            </span>
+          </div>
+
+          <p className="text-xs text-slate-400">
+            Control the picture sent automatically alongside the formatted menu whenever a user triggers <code className="text-cyan-300 font-mono">{settings.prefix || '.'}menu</code> on WhatsApp.
+          </p>
+
+          <div className="space-y-4">
+            {/* Toggle */}
+            <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/80">
+              <div>
+                <span className="text-xs font-bold text-white block">Send Picture with Menu</span>
+                <span className="text-[11px] text-slate-400">
+                  When enabled, the bot delivers the command list as an image caption with the picture below.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  handleChange(
+                    'menu_image_enabled',
+                    settings.menu_image_enabled === 'true' ? 'false' : 'true'
+                  )
+                }
+                className={`w-12 h-6 rounded-full transition-colors relative cursor-pointer ${
+                  settings.menu_image_enabled === 'true' ? 'bg-pink-500' : 'bg-slate-800'
+                }`}
+              >
+                <span
+                  className={`w-5 h-5 rounded-full bg-white absolute top-0.5 transition-transform ${
+                    settings.menu_image_enabled === 'true' ? 'right-0.5' : 'left-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* Direct Upload & Image URL Input */}
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="text-xs font-bold text-slate-300 uppercase tracking-wider">
+                  Menu Picture Source
+                </label>
+                <div className="flex items-center space-x-2">
+                  <input
+                    type="file"
+                    ref={fileInputRef}
+                    onChange={handleFileUpload}
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={isUploadingImage}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="px-2.5 py-1 rounded-lg bg-pink-500/10 hover:bg-pink-500/20 text-pink-300 border border-pink-500/30 text-[11px] font-semibold flex items-center space-x-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+                  >
+                    {isUploadingImage ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Uploading...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Upload Photo from Device</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={settings.menu_image_url || ''}
+                  onChange={(e) => handleChange('menu_image_url', e.target.value)}
+                  placeholder="https://... or click Upload Photo"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-pink-400 font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={handleTestImageUrl}
+                  className="px-3 py-2 shrink-0 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 text-xs font-semibold cursor-pointer transition-colors"
+                >
+                  Test Link
+                </button>
+              </div>
+
+              {imageTestStatus && (
+                <div
+                  className={`mt-2 p-2 rounded-lg text-[11px] flex items-center space-x-2 ${
+                    imageTestStatus.success
+                      ? 'bg-emerald-950/60 border border-emerald-500/30 text-emerald-300'
+                      : 'bg-rose-950/60 border border-rose-500/30 text-rose-300'
+                  }`}
+                >
+                  {imageTestStatus.success ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                  )}
+                  <span>{imageTestStatus.message}</span>
+                </div>
+              )}
+
+              <p className="text-[11px] text-slate-500 mt-1">
+                Upload any picture directly from your phone/PC, or enter an external direct image URL.
+              </p>
+            </div>
+
+            {/* Quick Presets */}
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <span className="text-[11px] text-slate-400 font-medium">Quick Presets:</span>
+              <button
+                type="button"
+                onClick={() =>
+                  handleChange(
+                    'menu_image_url',
+                    'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80'
+                  )
+                }
+                className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-slate-700 text-[11px] text-slate-300 transition-colors cursor-pointer"
+              >
+                Cyber Abstract
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  handleChange(
+                    'menu_image_url',
+                    'https://images.unsplash.com/photo-1526374965328-7f61d4dc18c5?auto=format&fit=crop&w=1200&q=80'
+                  )
+                }
+                className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-slate-700 text-[11px] text-slate-300 transition-colors cursor-pointer"
+              >
+                Matrix Code
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  handleChange(
+                    'menu_image_url',
+                    'https://images.unsplash.com/photo-1578632767115-351597cf2477?auto=format&fit=crop&w=1200&q=80'
+                  )
+                }
+                className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-slate-700 text-[11px] text-slate-300 transition-colors cursor-pointer"
+              >
+                Anime Aesthetic
+              </button>
+            </div>
+
+            {/* Image Preview */}
+            {settings.menu_image_enabled === 'true' && settings.menu_image_url && (
+              <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-slate-400">
+                  <span className="font-semibold text-slate-300">Picture Banner Preview</span>
+                  <a
+                    href={settings.menu_image_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="flex items-center space-x-1 text-pink-400 hover:text-pink-300 hover:underline"
+                  >
+                    <span>Open Link</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+                <div className="relative w-full h-40 sm:h-48 rounded-lg overflow-hidden bg-slate-900 border border-slate-800">
+                  <img
+                    src={settings.menu_image_url}
+                    alt="Menu Banner Preview"
+                    onError={(e) => {
+                      (e.target as HTMLElement).style.display = 'none';
+                    }}
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/70 backdrop-blur-sm text-[10px] font-mono text-white border border-white/10">
+                    🖼️ Sent with {settings.prefix || '.'}menu
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* ==================================================== */}
+        {/* RENDER DEPLOYMENT & 24/7 KEEP-ALIVE CARD */}
+        {/* ==================================================== */}
+        <div className="glass-panel-glow rounded-2xl p-6 border-cyan-500/30 space-y-4">
+          <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+            <div className="flex items-center space-x-2.5 text-cyan-400">
+              <Cloud className="w-5 h-5" />
+              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                Render Deployment &amp; 24/7 Operation Guardian
+              </h3>
+            </div>
+            <span className="px-2.5 py-0.5 rounded-full bg-cyan-950/80 border border-cyan-500/30 text-cyan-300 text-[10px] font-bold font-mono">
+              Auto Keep-Alive
+            </span>
+          </div>
+
+          <p className="text-xs text-slate-400">
+            Render spins down inactive web services after 15 minutes. With 24/7 Keep-Alive enabled, the bot automatically issues self-pings to keep the container awake continuously.
+          </p>
+
+          <div className="space-y-3">
+            <div>
+              <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                Render Backend Service URL
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="url"
+                  value={settings.render_url || ''}
+                  onChange={(e) => {
+                    handleChange('render_url', e.target.value);
+                    setPingTestResult(null);
+                  }}
+                  placeholder="https://your-bot.onrender.com"
+                  className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-cyan-300 focus:outline-none focus:border-cyan-400 font-mono font-semibold"
+                />
+                <button
+                  type="button"
+                  disabled={isTestingPing}
+                  onClick={handleTestPing}
+                  className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-800 text-xs font-bold flex items-center space-x-1.5 cursor-pointer disabled:opacity-50 transition-colors shrink-0"
+                >
+                  {isTestingPing ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+                  ) : (
+                    <Zap className="w-3.5 h-3.5 text-amber-400" />
+                  )}
+                  <span>Test Ping</span>
+                </button>
+              </div>
+            </div>
+
+            {pingTestResult && (
+              <div
+                className={`p-3 rounded-xl text-xs font-mono border flex items-center justify-between ${
+                  pingTestResult.success
+                    ? 'bg-emerald-950/50 border-emerald-500/30 text-emerald-300'
+                    : 'bg-rose-950/50 border-rose-500/30 text-rose-300'
+                }`}
+              >
+                <div className="flex items-center space-x-2">
+                  {pingTestResult.success ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                  )}
+                  <span>{pingTestResult.message}</span>
+                </div>
+                {pingTestResult.latencyMs > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-slate-900 text-white font-bold text-[11px] ml-2">
+                    ⚡ {pingTestResult.latencyMs} ms
+                  </span>
+                )}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between">
+                <div>
+                  <span className="text-xs font-bold text-white block">24/7 Keep-Alive Self-Pinger</span>
+                  <span className="text-[10px] text-slate-400">Prevent hosting spin-down</span>
+                </div>
+                <select
+                  value={settings.keep_alive_enabled || 'true'}
+                  onChange={(e) => handleChange('keep_alive_enabled', e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400 cursor-pointer font-semibold"
+                >
+                  <option value="true">Enabled</option>
+                  <option value="false">Disabled</option>
+                </select>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between">
+                <div>
+                  <span className="text-xs font-bold text-white block">Self-Ping Interval</span>
+                  <span className="text-[10px] text-slate-400">Render sleeps after 15m</span>
+                </div>
+                <select
+                  value={settings.keep_alive_interval_minutes || '10'}
+                  onChange={(e) => handleChange('keep_alive_interval_minutes', e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400 cursor-pointer font-mono font-bold"
+                >
+                  <option value="5">Every 5 mins</option>
+                  <option value="10">Every 10 mins (Optimal)</option>
+                  <option value="14">Every 14 mins</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Live Preview Box */}
+        <div className="glass-panel rounded-2xl p-5 border-slate-800 space-y-2">
+          <div className="flex items-center space-x-1.5 text-xs text-slate-400">
+            <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+            <span className="font-semibold uppercase tracking-wider text-[10px]">
+              Live Header & Command Preview
+            </span>
+          </div>
+          <div className="p-3.5 rounded-xl bg-slate-950 font-mono text-xs text-cyan-300 border border-slate-800 whitespace-pre-wrap">
+            {`╭━━━〔 ${settings.bot_name || 'ALI-MD BOT'} 〕━━━╮\n┃ 🔧 Prefix: ${settings.prefix || '.'}\n┃ 👑 Owner: ${settings.owner_name || 'ALI-MD Owner'}\n┃ 🤖 Status: ONLINE\n╰━━━━━━━━━━━━━━━━━━━━╯`}
+          </div>
+        </div>
+
+        {/* Action Button */}
+        <div className="flex justify-end pt-2">
+          <button
+            type="submit"
+            disabled={isSaving}
+            className="w-full sm:w-auto px-6 py-2.5 rounded-xl font-bold text-xs sm:text-sm text-slate-950 bg-gradient-to-r from-cyan-400 to-cyan-300 hover:from-cyan-300 hover:to-cyan-200 active:scale-[0.98] transition-all flex items-center justify-center space-x-2 shadow-lg shadow-cyan-500/20 cursor-pointer disabled:opacity-50"
+          >
+            {isSaving ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Saving Settings...</span>
+              </>
+            ) : (
+              <>
+                <Save className="w-4 h-4" />
+                <span>Save All Settings</span>
+              </>
+            )}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};

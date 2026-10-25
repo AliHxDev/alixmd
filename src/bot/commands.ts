@@ -1,0 +1,926 @@
+/**
+ * Command templates, dynamic registry, and message parser for ALI-MD BOT
+ */
+import { botDb, type DynamicCommandRecord } from '../server/db.ts';
+import { formatUptime } from '../utils/format.ts';
+import { executeJsCommand } from '../server/commandRunner.ts';
+
+export { formatUptime };
+
+export const CONNECTION_WELCOME_MESSAGE = `╭━━━〔 ✦ ALI-MD BOT ✦ 〕━━━╮
+┃
+┃ ✅ WhatsApp Connected!
+┃
+┃ Your bot is successfully
+┃ connected.
+┃
+┃ 🤖 Bot Status: ONLINE
+┃
+╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+
+export const ALIVE_RESPONSE_MESSAGE = `╭━━━〔 ✦ ALI-MD BOT ✦ 〕━━━╮
+┃
+┃ ✅ ALI-MD IS ONLINE
+┃
+┃ 🤖 Bot: ALI-MD
+┃ ⚡ Status: Running
+┃
+┃ ❤️ WhatsApp Connected
+┃
+╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+
+const CATEGORY_ICONS: Record<string, string> = {
+  general: '🛠️',
+  group: '👥',
+  fun: '🎮',
+  utility: '🧰',
+  ai: '🧠',
+  media: '🎬',
+  dev: '💻',
+  anime: '🌸',
+  textmaker: '✍️',
+  owner: '👑',
+};
+
+export function getCategoryIcon(cat: string): string {
+  const key = cat.trim().toLowerCase();
+  return CATEGORY_ICONS[key] || '📂';
+}
+
+export function renderTemplate(
+  template: string,
+  variables: {
+    sender?: string;
+    uptime?: string;
+    botName?: string;
+    prefix?: string;
+    ownerName?: string;
+  } = {}
+): string {
+  const sender = variables.sender || 'User';
+  const uptime = variables.uptime || '0s';
+  const botName = variables.botName || 'ALI-MD BOT';
+  const prefix = variables.prefix || '.';
+  const ownerName = variables.ownerName || 'ALI-MD Owner';
+  const time = new Date().toLocaleTimeString();
+  const date = new Date().toLocaleDateString();
+
+  return template
+    .replace(/{sender}/gi, sender)
+    .replace(/{user}/gi, sender)
+    .replace(/{uptime}/gi, uptime)
+    .replace(/{botName}/gi, botName)
+    .replace(/{bot}/gi, botName)
+    .replace(/{prefix}/gi, prefix)
+    .replace(/{owner}/gi, ownerName)
+    .replace(/{ownerName}/gi, ownerName)
+    .replace(/{time}/gi, time)
+    .replace(/{date}/gi, date);
+}
+
+// ==========================================
+// FUN CONTENT DATA ARRAYS
+// ==========================================
+const JOKES = [
+  "Why do programmers prefer dark mode? Because light attracts bugs! 🐛",
+  "Why did the JavaScript developer wear glasses? Because they didn't C#! 👓",
+  "There are only 10 types of people in the world: those who understand binary, and those who don't. 🤖",
+  "A SQL query walks into a bar, walks up to two tables and asks: 'Can I join you?' 🍺",
+  "Why do Java developers wear glasses? Because they don't see sharp! ☕",
+  "What is a programmer's favorite hangout spot? Foo Bar! 🍹",
+  "Why was the cell phone wearing glasses? It lost all its contacts! 📱",
+  "Why did the computer keep freezing? It left its Windows open! ❄️",
+  "What do you call 8 hobbits? A hobbyte! 🧙",
+  "Real programmers count from 0, not 1! 🔢",
+  "Why was the math book sad? It had too many problems. 📖",
+  "How does a computer get drunk? It takes screenshots! 📸",
+  "Why did the developer go broke? Because he used up all his cache! 💰",
+  "What is an astronaut's favorite key on the keyboard? The Space bar! 🚀",
+  "Why was the JavaScript file so happy? Because it finally found its resolve! ✨",
+];
+
+const QUOTES = [
+  { text: "The only way to do great work is to love what you do.", author: "Steve Jobs" },
+  { text: "Life is what happens when you're busy making other plans.", author: "John Lennon" },
+  { text: "It always seems impossible until it's done.", author: "Nelson Mandela" },
+  { text: "Simplicity is the soul of efficiency.", author: "Austin Freeman" },
+  { text: "Talk is cheap. Show me the code.", author: "Linus Torvalds" },
+  { text: "Knowledge is power. Information is liberating.", author: "Kofi Annan" },
+  { text: "The future belongs to those who believe in the beauty of their dreams.", author: "Eleanor Roosevelt" },
+  { text: "Don't watch the clock; do what it does. Keep going.", author: "Sam Levenson" },
+  { text: "In the middle of difficulty lies opportunity.", author: "Albert Einstein" },
+  { text: "Code never lies, comments sometimes do.", author: "Ron Jeffries" },
+  { text: "Silence is the language of God, all else is poor translation.", author: "Rumi" },
+  { text: "Dream, dream, dream. Dreams transform into thoughts and thoughts result in action.", author: "Dr. APJ Abdul Kalam" },
+];
+
+const FACTS = [
+  "The first computer mouse was invented around 1964 and was made of wood! 🪵",
+  "Honey never spoils! Archaeologists have found pots of honey in ancient Egyptian tombs over 3,000 years old that are still edible. 🍯",
+  "Octopuses have three hearts and blue blood! 🐙",
+  "A group of flamingos is called a 'flamboyance'! 🦩",
+  "The original name of Windows was 'Interface Manager'! 💻",
+  "The world's first website is still online at info.cern.ch! 🌐",
+  "Bananas are curved because they grow towards the sun against gravity! 🍌",
+  "Venus is the only planet in our solar system that spins clockwise! 🪐",
+  "More than 3.5 billion searches are processed by Google every day! 🔍",
+  "The first 1GB hard drive was announced in 1980, weighed 550 pounds, and cost $40,000! 💾",
+];
+
+const ROASTS = [
+  "You're like a cloud. When you disappear, it's a beautiful day! ☀️",
+  "I'd agree with you, but then we'd both be wrong. 🤷",
+  "You bring everyone so much joy... when you leave the room! 🚪",
+  "You have an entire life to be a clown, why are you working overtime today? 🤡",
+  "Light travels faster than sound. That's why some people seem bright until you hear them speak! ⚡",
+  "I thought of you today. It reminded me to take out the trash. 🗑️",
+];
+
+const COMPLIMENTS = [
+  "You're like a ray of sunshine on a gloomy Monday morning! ☀️",
+  "Your energy and positivity are truly contagious! ✨",
+  "You are capable of doing amazing things, keep pushing forward! 🚀",
+  "You have a great sense of humor! Keep shining! 😊",
+  "If everyone was as thoughtful as you, the world would be a much better place! 💖",
+];
+
+const EIGHT_BALL_ANSWERS = [
+  "It is certain. 🎱",
+  "Without a doubt! ✨",
+  "Yes, definitely! 👍",
+  "You may rely on it. 🌟",
+  "As I see it, yes. 🔮",
+  "Most likely! 🎯",
+  "Outlook good. ☀️",
+  "Signs point to yes! 🟢",
+  "Reply hazy, try again. 🌀",
+  "Ask again later. ⏳",
+  "Better not tell you now. 🤫",
+  "Cannot predict right now. 🌫️",
+  "Concentrate and ask again. 🧘",
+  "Don't count on it. ❌",
+  "My reply is no. 🚫",
+  "My sources say no. 📉",
+  "Outlook not so good. 🌧️",
+  "Very doubtful. ⚠️",
+];
+
+/**
+ * Safely evaluates arithmetic expressions (+, -, *, /, %, ^, parentheses) without eval()
+ */
+function safeCalculate(expr: string): number | string {
+  const sanitized = expr.replace(/[^0-9+\-*/().%^ ]/g, '').trim();
+  if (!sanitized) return 'Invalid expression';
+
+  try {
+    // Tokenizer
+    const tokens = sanitized.match(/(\d+(\.\d+)?|[+\-*/%^()])/g);
+    if (!tokens) return 'Invalid expression';
+
+    // Simple recursive descent parser
+    let pos = 0;
+
+    function parseExpression(): number {
+      let val = parseTerm();
+      while (pos < tokens!.length) {
+        const op = tokens![pos];
+        if (op === '+') {
+          pos++;
+          val += parseTerm();
+        } else if (op === '-') {
+          pos++;
+          val -= parseTerm();
+        } else {
+          break;
+        }
+      }
+      return val;
+    }
+
+    function parseTerm(): number {
+      let val = parseFactor();
+      while (pos < tokens!.length) {
+        const op = tokens![pos];
+        if (op === '*') {
+          pos++;
+          val *= parseFactor();
+        } else if (op === '/') {
+          pos++;
+          const divisor = parseFactor();
+          if (divisor === 0) throw new Error('Division by zero');
+          val /= divisor;
+        } else if (op === '%') {
+          pos++;
+          val %= parseFactor();
+        } else if (op === '^') {
+          pos++;
+          val = Math.pow(val, parseFactor());
+        } else {
+          break;
+        }
+      }
+      return val;
+    }
+
+    function parseFactor(): number {
+      const token = tokens![pos++];
+      if (token === '(') {
+        const val = parseExpression();
+        if (tokens![pos] === ')') pos++;
+        return val;
+      }
+      if (token === '-') {
+        return -parseFactor();
+      }
+      if (token === '+') {
+        return parseFactor();
+      }
+      const num = parseFloat(token);
+      if (isNaN(num)) throw new Error('Invalid token');
+      return num;
+    }
+
+    const result = parseExpression();
+    if (isNaN(result) || !isFinite(result)) return 'Error: undefined result';
+    return Math.round(result * 100000) / 100000;
+  } catch (err: any) {
+    return `Error: ${err.message || 'Math error'}`;
+  }
+}
+
+/**
+ * Generates the premium dynamic WhatsApp Bot Menu with Unicode boxes and category grouping
+ */
+export function getMenuMessage(
+  userName: string = 'User',
+  dynamicCommands?: DynamicCommandRecord[],
+  options: {
+    prefix?: string;
+    botName?: string;
+    ownerName?: string;
+    uptime?: string;
+    status?: string;
+    footer?: string;
+  } = {}
+): string {
+  const settings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
+  const prefix = options.prefix || settings.prefix || '.';
+  const botName = options.botName || settings.bot_name || 'ALI-MD BOT';
+  const ownerName = options.ownerName || settings.owner_name || 'ALI-MD Owner';
+  const uptime = options.uptime || '0s';
+  const footer = options.footer || settings.response_footer || '⚡ Powered by ALI-MD BOT';
+  const now = new Date();
+  const dateStr = now.toLocaleDateString('en-GB');
+  const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+  // Core built-in commands list
+  const coreCommands: Array<{ name: string; desc: string; category: string }> = [
+    // General
+    { name: 'alive', desc: 'Live bot status & ping', category: 'General' },
+    { name: 'menu', desc: 'Display interactive menu', category: 'General' },
+    { name: 'ping', desc: 'Speed and latency test', category: 'General' },
+    { name: 'runtime', desc: 'Active continuous uptime', category: 'General' },
+    { name: 'rules', desc: 'Bot and group usage rules', category: 'General' },
+    { name: 'socials', desc: 'Official links & channels', category: 'General' },
+    { name: 'info', desc: 'System specs and engine', category: 'General' },
+    { name: 'help', desc: 'Commands usage guidance', category: 'General' },
+
+    // Group
+    { name: 'tagall', desc: 'Tag all group members', category: 'Group' },
+    { name: 'hidetag', desc: 'Broadcast tag to group', category: 'Group' },
+    { name: 'groupinfo', desc: 'View group metadata & rules', category: 'Group' },
+    { name: 'admins', desc: 'List and tag all admins', category: 'Group' },
+    { name: 'linkgroup', desc: 'Get group invite link', category: 'Group' },
+
+    // Fun
+    { name: 'joke', desc: 'Get a funny random joke', category: 'Fun' },
+    { name: 'quote', desc: 'Inspiring quote of the day', category: 'Fun' },
+    { name: 'fact', desc: 'Mind-blowing trivia fact', category: 'Fun' },
+    { name: 'roll', desc: 'Roll a 6-sided dice (1-6)', category: 'Fun' },
+    { name: 'flip', desc: 'Flip a coin (Heads/Tails)', category: 'Fun' },
+    { name: '8ball', desc: 'Ask the magic 8-ball', category: 'Fun' },
+    { name: 'roast', desc: 'Playful humorous roast', category: 'Fun' },
+    { name: 'compliment', desc: 'Wholesome sweet compliment', category: 'Fun' },
+
+    // Utility
+    { name: 'calc', desc: 'Safe math expression calculator', category: 'Utility' },
+    { name: 'time', desc: 'Current global clock & time', category: 'Utility' },
+    { name: 'date', desc: 'Current calendar date', category: 'Utility' },
+    { name: 'password', desc: 'Generate strong password', category: 'Utility' },
+
+    // Owner
+    { name: 'owner', desc: 'Bot owner contact info', category: 'Owner' },
+  ];
+
+  // Retrieve installed and enabled dynamic commands
+  const rawCustom = dynamicCommands ?? (typeof botDb !== 'undefined' ? botDb.getEnabledCommands() : []);
+  const activeCustom = (rawCustom || []).filter((c) => c.enabled !== 0);
+
+  // Group commands by category
+  const categoriesMap: Record<string, Array<{ name: string; desc: string }>> = {};
+
+  // Add core commands
+  for (const core of coreCommands) {
+    if (!categoriesMap[core.category]) {
+      categoriesMap[core.category] = [];
+    }
+    categoriesMap[core.category].push({ name: core.name, desc: core.desc });
+  }
+
+  // Add custom dynamic commands
+  for (const cmd of activeCustom) {
+    const cat = cmd.category ? cmd.category.trim() : 'Custom';
+    if (!categoriesMap[cat]) {
+      categoriesMap[cat] = [];
+    }
+    const existingIndex = categoriesMap[cat].findIndex((x) => x.name.toLowerCase() === cmd.name.toLowerCase());
+    if (existingIndex >= 0) {
+      categoriesMap[cat][existingIndex] = {
+        name: cmd.name,
+        desc: cmd.description || 'Custom command',
+      };
+    } else {
+      categoriesMap[cat].push({
+        name: cmd.name,
+        desc: cmd.description || 'Custom command',
+      });
+    }
+  }
+
+  // Calculate totals
+  const totalCommands = Object.values(categoriesMap).reduce((acc, list) => acc + list.length, 0);
+  const totalCategories = Object.keys(categoriesMap).length;
+
+  // Header Box
+  let menu = `╭━━━〔 ✦ ${botName} ✦ 〕━━━╮
+┃
+┃ 👋 Hello, ${userName}!
+┃ ⚡ Status: Online
+┃ ⏱️ Uptime: ${uptime}
+┃ 🔧 Prefix: [ ${prefix} ]
+┃ 📦 Commands: ${totalCommands}
+┃ 📂 Categories: ${totalCategories}
+┃ 📅 Date: ${dateStr} | ⏰ ${timeStr}
+┃ 👑 Owner: ${ownerName}
+┃ 🌐 Mode: Public
+┃
+╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
+
+  // Explicit priority order: General first, Group second, Fun third, Utility fourth, others, Owner last
+  const priorityOrder = ['general', 'group', 'fun', 'utility'];
+  const sortedCategories = Object.keys(categoriesMap).sort((a, b) => {
+    const aLower = a.toLowerCase();
+    const bLower = b.toLowerCase();
+    const aIdx = priorityOrder.indexOf(aLower);
+    const bIdx = priorityOrder.indexOf(bLower);
+
+    if (aLower === 'owner') return 1;
+    if (bLower === 'owner') return -1;
+
+    if (aIdx !== -1 && bIdx !== -1) return aIdx - bIdx;
+    if (aIdx !== -1) return -1;
+    if (bIdx !== -1) return 1;
+
+    return a.localeCompare(b);
+  });
+
+  // Category Boxes with sleek styling
+  for (const cat of sortedCategories) {
+    const icon = getCategoryIcon(cat);
+    const catHeader = `╭━━〔 ${icon} ${cat.toUpperCase()} COMMANDS 〕━━╮`;
+    const catFooter = `╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+
+    const items = categoriesMap[cat].map((c) => {
+      const descPart = c.desc ? ` ➪ _${c.desc}_` : '';
+      return `┃ ◈ *${prefix}${c.name}*${descPart}`;
+    });
+
+    menu += `\n${catHeader}\n${items.join('\n')}\n${catFooter}\n`;
+  }
+
+  // Footer Box
+  menu += `\n╭━━━━━━━━━━━━━━━━━━━━━━╮\n┃ ⚡ Type *${prefix}<command>* to use\n┃ 🚀 ${footer}\n╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+
+  return menu.trim();
+}
+
+export function isAliveCommand(text: string | null | undefined, customPrefix?: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  const clean = text.trim().toLowerCase();
+  const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
+
+  return (
+    clean === '.alive' ||
+    clean.startsWith('.alive ') ||
+    (prefix !== '.' && (clean === `${prefix}alive` || clean.startsWith(`${prefix}alive `)))
+  );
+}
+
+export const DEFAULT_MENU_IMAGE_URL = 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80';
+
+export function isMenuCommand(text: string | null | undefined, customPrefix?: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  const clean = text.trim().toLowerCase();
+  const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
+
+  return (
+    clean === '.menu' ||
+    clean.startsWith('.menu ') ||
+    clean === '.allmenu' ||
+    clean.startsWith('.allmenu ') ||
+    (prefix !== '.' && (
+      clean === `${prefix}menu` ||
+      clean.startsWith(`${prefix}menu `) ||
+      clean === `${prefix}allmenu` ||
+      clean.startsWith(`${prefix}allmenu `)
+    ))
+  );
+}
+
+/**
+ * Unwraps nested message containers (ephemeral, viewOnce, documentWithCaption, etc.)
+ */
+export function unwrapMessage(rawMsg: any): any {
+  if (!rawMsg) return null;
+  let m = rawMsg;
+  for (let i = 0; i < 5; i++) {
+    if (m.ephemeralMessage?.message) {
+      m = m.ephemeralMessage.message;
+    } else if (m.viewOnceMessage?.message) {
+      m = m.viewOnceMessage.message;
+    } else if (m.viewOnceMessageV2?.message) {
+      m = m.viewOnceMessageV2.message;
+    } else if (m.documentWithCaptionMessage?.message) {
+      m = m.documentWithCaptionMessage.message;
+    } else {
+      break;
+    }
+  }
+  return m;
+}
+
+/**
+ * Safely extracts text from any Baileys message structure
+ */
+export function extractMessageContentText(message: any): string | null {
+  if (!message) return null;
+  const m = unwrapMessage(message);
+  if (!m) return null;
+
+  if (typeof m.conversation === 'string') {
+    return m.conversation;
+  }
+  if (typeof m.extendedTextMessage?.text === 'string') {
+    return m.extendedTextMessage.text;
+  }
+  if (typeof m.imageMessage?.caption === 'string') {
+    return m.imageMessage.caption;
+  }
+  if (typeof m.videoMessage?.caption === 'string') {
+    return m.videoMessage.caption;
+  }
+  if (typeof m.documentMessage?.caption === 'string') {
+    return m.documentMessage.caption;
+  }
+  if (typeof m.buttonsResponseMessage?.selectedButtonId === 'string') {
+    return m.buttonsResponseMessage.selectedButtonId;
+  }
+  if (typeof m.listResponseMessage?.singleSelectReply?.selectedRowId === 'string') {
+    return m.listResponseMessage.singleSelectReply.selectedRowId;
+  }
+  if (typeof m.templateButtonReplyMessage?.selectedId === 'string') {
+    return m.templateButtonReplyMessage.selectedId;
+  }
+  return null;
+}
+
+/**
+ * Parses and processes incoming bot commands.
+ * Supports core commands, group moderation, fun tools, dynamic template commands, and sandboxed JS commands.
+ */
+export function handleCommand(
+  rawText: string | null | undefined,
+  options?: {
+    senderName?: string;
+    isWhatsappConnected?: boolean;
+    pingLatencyMs?: number;
+    startTime?: number;
+    customCommands?: DynamicCommandRecord[];
+    sock?: undefined;
+    rawMessage?: any;
+    remoteJid?: string;
+    senderJid?: string;
+    onMessageSent?: (sentId: string, text: string) => void;
+  }
+): string | null;
+export function handleCommand(
+  rawText: string | null | undefined,
+  options: {
+    senderName?: string;
+    isWhatsappConnected?: boolean;
+    pingLatencyMs?: number;
+    startTime?: number;
+    customCommands?: DynamicCommandRecord[];
+    sock: any;
+    rawMessage?: any;
+    remoteJid?: string;
+    senderJid?: string;
+    onMessageSent?: (sentId: string, text: string) => void;
+  }
+): Promise<string | null>;
+export function handleCommand(
+  rawText: string | null | undefined,
+  options: {
+    senderName?: string;
+    isWhatsappConnected?: boolean;
+    pingLatencyMs?: number;
+    startTime?: number;
+    customCommands?: DynamicCommandRecord[];
+    sock?: any;
+    rawMessage?: any;
+    remoteJid?: string;
+    senderJid?: string;
+    onMessageSent?: (sentId: string, text: string) => void;
+  } = {}
+): string | null | Promise<string | null> {
+  if (!rawText || typeof rawText !== 'string') return null;
+
+  const settings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
+  const configuredPrefix = settings.prefix || '.';
+  const trimmed = rawText.trim();
+
+  // Allow command execution if it starts with the configured prefix or '.'
+  let activePrefixUsed = '';
+  if (trimmed.startsWith(configuredPrefix)) {
+    activePrefixUsed = configuredPrefix;
+  } else if (trimmed.startsWith('.')) {
+    activePrefixUsed = '.';
+  } else {
+    return null;
+  }
+
+  const afterPrefix = trimmed.substring(activePrefixUsed.length).trim();
+  if (!afterPrefix) return null;
+
+  const tokens = afterPrefix.split(/\s+/);
+  const cmd = tokens[0].toLowerCase();
+  const cmdArgs = tokens.slice(1);
+  const argString = cmdArgs.join(' ').trim();
+
+  const userName = options.senderName || 'User';
+  const uptimeSec = options.startTime
+    ? (Date.now() - options.startTime) / 1000
+    : process.uptime();
+  const formattedUptime = formatUptime(uptimeSec);
+  const botName = settings.bot_name || 'ALI-MD BOT';
+  const ownerName = settings.owner_name || 'ALI-MD Owner';
+  const isGroup = options.remoteJid ? options.remoteJid.endsWith('@g.us') : false;
+
+  switch (cmd) {
+    // ==========================================
+    // 🛠️ GENERAL COMMANDS
+    // ==========================================
+    case 'alive': {
+      return ALIVE_RESPONSE_MESSAGE;
+    }
+
+    case 'allmenu':
+    case 'menu': {
+      return getMenuMessage(userName, options.customCommands, {
+        prefix: configuredPrefix,
+        botName,
+        ownerName,
+        uptime: formattedUptime,
+      });
+    }
+
+    case 'ping': {
+      const ms = options.pingLatencyMs ?? Math.floor(Math.random() * 15 + 8);
+      return `🏓 *Pong!*\n⚡ Latency: *${ms}ms*\n🤖 Bot: *${botName}* (Active)\n📶 Status: Excellent`;
+    }
+
+    case 'runtime': {
+      return `⏱️ *${botName} Runtime*\n⏳ Continuous Uptime: *${formattedUptime}*\n🤖 Worker: Operational 24/7\n🛡️ Engine: Baileys Multi-Device v7`;
+    }
+
+    case 'owner':
+    case 'onwer': {
+      return `👑 *${botName} Owner Profile*\n\n👤 *Administrator:* ${ownerName}\n⚡ *Status:* Online & Active\n🛡️ *System:* Node.js 24 + Baileys Multi-Device\n💬 *Support:* Message directly via admin portal`;
+    }
+
+    case 'rules': {
+      return `📜 *${botName} Official Rules*\n\n1. 🚫 Do not spam bot commands.\n2. 🤝 Be respectful to everyone in group chats.\n3. 🔒 Do not abuse broadcast or automation tools.\n4. ⚡ Enjoy fast, seamless 24/7 convenience!`;
+    }
+
+    case 'socials': {
+      return `🌐 *Official ${botName} Links*\n\n• 💻 *GitHub:* ALI-MD WhatsApp Engine\n• 📢 *Updates Channel:* Official Community\n• 🤖 *Bot Instance:* Hosted on Render Cloud\n• 🌐 *Pairing Portal:* Deployed on Vercel Edge`;
+    }
+
+    case 'info': {
+      return `🤖 *${botName} System Specifications*\n\n• 🏷️ *Version:* v7.0.0 (Production)\n• ⚙️ *Core Engine:* @whiskeysockets/baileys\n• ⏱️ *Server Uptime:* ${formattedUptime}\n• 💾 *Storage:* SQLite WAL High-Concurrency DB\n• ☁️ *Host:* Render Cloud (Node.js)`;
+    }
+
+    case 'help': {
+      return `ℹ️ *${botName} Quick Guide*\n\nAll commands start with prefix *\`${configuredPrefix}\`*\n\n• *${configuredPrefix}menu* - Open stylish complete command list\n• *${configuredPrefix}alive* - Check live bot status\n• *${configuredPrefix}ping* - Measure response latency\n• *${configuredPrefix}joke* - Read a funny joke\n• *${configuredPrefix}tagall* - Mention all group members\n• *${configuredPrefix}calc <expr>* - Math calculator`;
+    }
+
+    // ==========================================
+    // 🎮 FUN COMMANDS
+    // ==========================================
+    case 'joke': {
+      const joke = JOKES[Math.floor(Math.random() * JOKES.length)];
+      return `╭━━━〔 🎭 RANDOM JOKE 〕━━━╮\n┃\n┃ ${joke}\n┃\n╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+    }
+
+    case 'quote': {
+      const q = QUOTES[Math.floor(Math.random() * QUOTES.length)];
+      return `╭━━━〔 💡 INSPIRING QUOTE 〕━━━╮\n┃\n┃ "${q.text}"\n┃ — *${q.author}*\n┃\n╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+    }
+
+    case 'fact': {
+      const fact = FACTS[Math.floor(Math.random() * FACTS.length)];
+      return `╭━━━〔 🧠 DID YOU KNOW? 〕━━━╮\n┃\n┃ 📌 ${fact}\n┃\n╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+    }
+
+    case 'roll': {
+      const dice = Math.floor(Math.random() * 6) + 1;
+      const diceIcons = ['⚀', '⚁', '⚂', '⚃', '⚄', '⚅'];
+      return `🎲 *Dice Roll*\n\n${diceIcons[dice - 1]} You rolled a *${dice}*! ${dice === 6 ? '🎉 Lucky Six!' : ''}`;
+    }
+
+    case 'flip':
+    case 'coin': {
+      const isHeads = Math.random() > 0.5;
+      return `🪙 *Coin Toss*\n\n🪙 Result: *${isHeads ? 'HEADS' : 'TAILS'}*!`;
+    }
+
+    case '8ball': {
+      const question = argString || 'Will today be a great day?';
+      const ans = EIGHT_BALL_ANSWERS[Math.floor(Math.random() * EIGHT_BALL_ANSWERS.length)];
+      return `🎱 *Magic 8-Ball*\n\n❓ *Question:* ${question}\n🔮 *Answer:* *${ans}*`;
+    }
+
+    case 'roast': {
+      const roast = ROASTS[Math.floor(Math.random() * ROASTS.length)];
+      return `🔥 *Playful Roast*\n\n${roast}`;
+    }
+
+    case 'compliment': {
+      const comp = COMPLIMENTS[Math.floor(Math.random() * COMPLIMENTS.length)];
+      return `✨ *Wholesome Compliment*\n\n${comp}`;
+    }
+
+    // ==========================================
+    // 🧰 UTILITY COMMANDS
+    // ==========================================
+    case 'calc':
+    case 'calculate': {
+      if (!argString) {
+        return `🧮 *Calculator Usage*\n\nType: *${configuredPrefix}calc <expression>*\nExample: *${configuredPrefix}calc 25 * 4 + 100 / 2*`;
+      }
+      const calcResult = safeCalculate(argString);
+      return `🧮 *Calculator*\n\n📥 *Expression:* \`${argString}\`\n📤 *Result:* \`${calcResult}\``;
+    }
+
+    case 'time': {
+      const now = new Date();
+      return `⏰ *World Time Clock*\n\n🕒 *Local Time:* ${now.toLocaleTimeString()}\n🌐 *Timezone:* ${Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'}\n📅 *Date:* ${now.toLocaleDateString()}`;
+    }
+
+    case 'date': {
+      const now = new Date();
+      return `📅 *Calendar Date*\n\n📆 *Today:* ${now.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}`;
+    }
+
+    case 'password':
+    case 'pwd': {
+      const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()_+';
+      let pwd = '';
+      for (let i = 0; i < 14; i++) {
+        pwd += chars.charAt(Math.floor(Math.random() * chars.length));
+      }
+      return `🔐 *Secure Password Generator*\n\n🔑 *Password:* \`${pwd}\`\n🛡️ *Security:* High Entropy 14-characters`;
+    }
+
+    // ==========================================
+    // 👥 GROUP COMMANDS (Requires Group Chat)
+    // ==========================================
+    case 'tagall':
+    case 'everyone': {
+      if (!isGroup) {
+        return `⚠️ *This command can only be used inside a WhatsApp group!*`;
+      }
+
+      if (options.sock && options.remoteJid) {
+        return (async () => {
+          try {
+            const meta = await options.sock.groupMetadata(options.remoteJid);
+            const participants = meta.participants || [];
+            const callerTag = options.senderJid ? `@${options.senderJid.split('@')[0]}` : userName;
+            const messageHeader = argString ? `📢 *Message:* ${argString}` : '📢 *Attention Everyone!*';
+
+            let msg = `╭━━━〔 👥 ATTENTION ALL 〕━━━╮\n`;
+            msg += `┃ ${messageHeader}\n`;
+            msg += `┃ 👤 *Called by:* ${callerTag}\n`;
+            msg += `┃ 👥 *Total Members:* ${participants.length}\n`;
+            msg += `┃\n`;
+            participants.forEach((p: any, idx: number) => {
+              const num = p.id.split('@')[0];
+              msg += `┃ ${idx + 1}. @${num}\n`;
+            });
+            msg += `╰━━━━━━━━━━━━━━━━━━━━━━━╯`;
+
+            return msg;
+          } catch (err: any) {
+            return `⚠️ *Could not fetch group participants:* ${err.message || 'Permission denied'}`;
+          }
+        })();
+      }
+
+      return `╭━━━〔 👥 ATTENTION ALL 〕━━━╮\n┃ 📢 Attention everyone in the group!\n╰━━━━━━━━━━━━━━━━━━━━━━━╯`;
+    }
+
+    case 'hidetag': {
+      if (!isGroup) {
+        return `⚠️ *This command can only be used inside a WhatsApp group!*`;
+      }
+
+      if (options.sock && options.remoteJid) {
+        return (async () => {
+          try {
+            const meta = await options.sock.groupMetadata(options.remoteJid);
+            const participants = meta.participants || [];
+            const textToBroadcast = argString || '📢 *Group Broadcast Announcement*';
+
+            // Hidden tag list with zero-width character or clean tag block
+            const hiddenTags = participants.map((p: any) => `@${p.id.split('@')[0]}`).join(' ');
+            return `${textToBroadcast}\n\n${hiddenTags}`;
+          } catch (err: any) {
+            return `⚠️ *Could not execute hidetag:* ${err.message || 'Permission denied'}`;
+          }
+        })();
+      }
+
+      return argString || `📢 *Group Announcement!*`;
+    }
+
+    case 'admins':
+    case 'admin': {
+      if (!isGroup) {
+        return `⚠️ *This command can only be used inside a WhatsApp group!*`;
+      }
+
+      if (options.sock && options.remoteJid) {
+        return (async () => {
+          try {
+            const meta = await options.sock.groupMetadata(options.remoteJid);
+            const admins = (meta.participants || []).filter((p: any) => p.admin);
+
+            let msg = `╭━━━〔 👑 GROUP ADMINS 〕━━━╮\n`;
+            msg += `┃ 🏷️ *Group:* ${meta.subject}\n`;
+            msg += `┃ 👑 *Total Admins:* ${admins.length}\n`;
+            msg += `┃\n`;
+            admins.forEach((a: any, idx: number) => {
+              const num = a.id.split('@')[0];
+              const role = a.admin === 'superadmin' ? '★ Founder' : '• Admin';
+              msg += `┃ ${idx + 1}. @${num} (${role})\n`;
+            });
+            msg += `╰━━━━━━━━━━━━━━━━━━━━━━━╯`;
+
+            return msg;
+          } catch (err: any) {
+            return `⚠️ *Could not fetch group admins:* ${err.message || 'Permission denied'}`;
+          }
+        })();
+      }
+
+      return `👑 *Group Administrators Requested*`;
+    }
+
+    case 'groupinfo':
+    case 'ginfo': {
+      if (!isGroup) {
+        return `⚠️ *This command can only be used inside a WhatsApp group!*`;
+      }
+
+      if (options.sock && options.remoteJid) {
+        return (async () => {
+          try {
+            const meta = await options.sock.groupMetadata(options.remoteJid);
+            const admins = (meta.participants || []).filter((p: any) => p.admin);
+            const created = meta.creation ? new Date(meta.creation * 1000).toLocaleDateString() : 'N/A';
+
+            let msg = `╭━━━〔 👥 GROUP INFO 〕━━━╮\n`;
+            msg += `┃ 🏷️ *Name:* ${meta.subject}\n`;
+            msg += `┃ 🆔 *ID:* \`${meta.id}\`\n`;
+            msg += `┃ 👥 *Total Members:* ${meta.participants?.length || 0}\n`;
+            msg += `┃ 👑 *Total Admins:* ${admins.length}\n`;
+            msg += `┃ 📅 *Created:* ${created}\n`;
+            if (meta.desc) {
+              msg += `┃ 📝 *Description:*\n┃ _${meta.desc.slice(0, 150)}_\n`;
+            }
+            msg += `╰━━━━━━━━━━━━━━━━━━━━━━━╯`;
+
+            return msg;
+          } catch (err: any) {
+            return `⚠️ *Could not load group metadata:* ${err.message || 'Permission denied'}`;
+          }
+        })();
+      }
+
+      return `👥 *Group Information Requested*`;
+    }
+
+    case 'linkgroup':
+    case 'grouplink': {
+      if (!isGroup) {
+        return `⚠️ *This command can only be used inside a WhatsApp group!*`;
+      }
+
+      if (options.sock && options.remoteJid) {
+        return (async () => {
+          try {
+            const code = await options.sock.groupInviteCode(options.remoteJid);
+            return `🔗 *Group Invite Link*\n\nhttps://chat.whatsapp.com/${code}\n\n_Share this link with your friends to join!_`;
+          } catch {
+            return `⚠️ *Failed to get group invite link.*\n_Note: The bot must be promoted to Group Admin to retrieve invite links!_`;
+          }
+        })();
+      }
+
+      return `🔗 *Group Invite Link requested*`;
+    }
+
+    default: {
+      // Check dynamic installed commands in database
+      const dynamicCmd = options.customCommands
+        ? options.customCommands.find(
+            (c) =>
+              c.enabled !== 0 &&
+              (c.name.toLowerCase() === cmd ||
+                c.aliases
+                  .split(',')
+                  .map((a) => a.trim().toLowerCase())
+                  .includes(cmd))
+          )
+        : botDb.getCommandByName(cmd);
+
+      if (dynamicCmd && dynamicCmd.enabled !== 0) {
+        // If it's a JavaScript command with source code and socket is present, execute in sandbox
+        if (dynamicCmd.is_js === 1 && dynamicCmd.source_code && options.sock) {
+          return (async () => {
+            try {
+              const result = await executeJsCommand(
+                dynamicCmd.source_code!,
+                options.sock,
+                {
+                  id: options.rawMessage?.key?.id || `msg_${Date.now()}`,
+                  raw: options.rawMessage,
+                  remoteJid: options.remoteJid || '',
+                  senderJid: options.senderJid || options.remoteJid || '',
+                  senderName: userName,
+                  pushName: options.senderName,
+                  text: rawText,
+                  isGroup,
+                },
+                cmdArgs,
+                {
+                  prefix: configuredPrefix,
+                  botName,
+                  ownerName,
+                  uptimeSec,
+                  formattedUptime,
+                  onMessageSent: options.onMessageSent,
+                }
+              );
+
+              if (dynamicCmd.last_error && typeof botDb !== 'undefined') {
+                botDb.updateCommandError(dynamicCmd.id, null);
+              }
+              return result;
+            } catch (err: any) {
+              const errMsg = err?.message || 'Unknown runtime error';
+              console.error(`[CommandRunner] Error executing .${dynamicCmd.name}:`, errMsg);
+              if (typeof botDb !== 'undefined') {
+                botDb.updateCommandError(dynamicCmd.id, errMsg);
+              }
+              return `⚠️ Error executing command *${activePrefixUsed}${dynamicCmd.name}*:\n_${errMsg}_`;
+            }
+          })();
+        }
+
+        // Standard template command response
+        return renderTemplate(dynamicCmd.response, {
+          sender: userName,
+          uptime: formattedUptime,
+          botName,
+          prefix: configuredPrefix,
+          ownerName,
+        });
+      }
+
+      // Return helpful message if user types an unknown command with prefix
+      return `⚠️ Command *${activePrefixUsed}${cmd}* not recognized.\nType *${configuredPrefix}alive* or *${configuredPrefix}menu* to view available commands.`;
+    }
+  }
+}

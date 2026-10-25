@@ -1,0 +1,8 @@
+session/
+sessions/
+auth_info/
+data/
+*.db
+*.log
+.git/
+node_modules/

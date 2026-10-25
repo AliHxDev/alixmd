@@ -1,0 +1,282 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  isAliveCommand,
+  isMenuCommand,
+  extractMessageContentText,
+  handleCommand,
+  formatUptime,
+  ALIVE_RESPONSE_MESSAGE,
+} from './commands.ts';
+
+test('isAliveCommand matches .alive command', () => {
+  assert.equal(isAliveCommand('.alive'), true);
+  assert.equal(isAliveCommand('.ALIVE'), true);
+  assert.equal(isAliveCommand('  .alive  '), true);
+  assert.equal(isAliveCommand('.alive test'), true);
+  assert.equal(isAliveCommand('alive'), false);
+  assert.equal(isAliveCommand('.hello'), false);
+});
+
+test('isMenuCommand matches .menu command and aliases', () => {
+  assert.equal(isMenuCommand('.menu'), true);
+  assert.equal(isMenuCommand('.MENU'), true);
+  assert.equal(isMenuCommand('  .menu  '), true);
+  assert.equal(isMenuCommand('.allmenu'), true);
+  assert.equal(isMenuCommand('!menu', '!'), true);
+  assert.equal(isMenuCommand('menu'), false);
+});
+
+test('extractMessageContentText handles various structures and unwrapping', () => {
+  // Plain conversation
+  assert.equal(extractMessageContentText({ conversation: '.alive' }), '.alive');
+
+  // Extended text message
+  assert.equal(extractMessageContentText({ extendedTextMessage: { text: '.menu' } }), '.menu');
+
+  // Ephemeral wrapped message
+  assert.equal(
+    extractMessageContentText({ ephemeralMessage: { message: { conversation: '.ping' } } }),
+    '.ping'
+  );
+
+  // View once wrapped message
+  assert.equal(
+    extractMessageContentText({ viewOnceMessage: { message: { conversation: '.runtime' } } }),
+    '.runtime'
+  );
+
+  // Image with caption
+  assert.equal(extractMessageContentText({ imageMessage: { caption: '.alive' } }), '.alive');
+});
+
+test('handleCommand responds to .alive, .menu, .ping, .runtime, .help', () => {
+  const aliveRes = handleCommand('.alive');
+  assert.equal(aliveRes, ALIVE_RESPONSE_MESSAGE);
+
+  const menuRes = handleCommand('.menu', { senderName: 'Ali' });
+  assert.ok(menuRes?.includes('Hello, Ali!'));
+
+  const pingRes = handleCommand('.ping');
+  assert.ok(pingRes?.includes('Pong!'));
+
+  const unknownRes = handleCommand('.test');
+  assert.ok(unknownRes?.includes('Command *.test* not recognized'));
+
+  // Non-commands return null
+  assert.equal(handleCommand('hello there'), null);
+});
+
+test('formatUptime formats seconds correctly', () => {
+  assert.equal(formatUptime(45), '45s');
+  assert.equal(formatUptime(125), '2m 5s');
+  assert.equal(formatUptime(3665), '1h 1m 5s');
+  assert.equal(formatUptime(90065), '1d 1h 1m 5s');
+});
+
+test('handleCommand responds to dynamic custom commands with variable replacement', () => {
+  const dynamicCommands = [
+    {
+      id: 99,
+      name: 'hello',
+      description: 'Greets user',
+      category: 'General',
+      response: 'Hello {sender}! Welcome to {botName}. Uptime: {uptime}',
+      aliases: 'hi,hey',
+      enabled: 1,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    },
+    {
+      id: 100,
+      name: 'disabledcmd',
+      description: 'Disabled',
+      category: 'General',
+      response: 'Should not reply',
+      aliases: '',
+      enabled: 0,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    },
+  ];
+
+  const res1 = handleCommand('.hello', { senderName: 'Ahmad', customCommands: dynamicCommands });
+  assert.ok(res1?.includes('Hello Ahmad!'));
+  assert.ok(res1?.includes('ALI-MD BOT'));
+
+  // Test alias
+  const resAlias = handleCommand('.hi', { senderName: 'Fatima', customCommands: dynamicCommands });
+  assert.ok(resAlias?.includes('Hello Fatima!'));
+
+  // Disabled command is treated as unknown
+  const resDisabled = handleCommand('.disabledcmd', { customCommands: dynamicCommands });
+  assert.ok(resDisabled?.includes('not recognized'));
+});
+
+test('getMenuMessage renders attractive Unicode layout with dynamic category grouping', () => {
+  const dynamicCommands: any[] = [
+    {
+      id: 1,
+      name: 'imagine',
+      category: 'AI',
+      description: 'Generate AI images',
+      enabled: 1,
+    },
+    {
+      id: 2,
+      name: 'chat',
+      category: 'AI',
+      description: 'Chat with AI',
+      enabled: 1,
+    },
+    {
+      id: 3,
+      name: 'disabledAi',
+      category: 'AI',
+      description: 'Should not show',
+      enabled: 0,
+    },
+  ];
+
+  const menu = handleCommand('.menu', {
+    senderName: 'Zainab',
+    customCommands: dynamicCommands,
+  });
+
+  assert.ok(menu);
+  assert.ok(menu.includes('Hello, Zainab!'));
+  assert.ok(menu.includes('AI COMMANDS') || menu.includes('AI'));
+  assert.ok(menu.includes('.imagine'));
+  assert.ok(menu.includes('.chat'));
+  // Disabled command should NEVER appear in menu
+  assert.equal(menu.includes('.disabledAi'), false);
+  // Header and Unicode boxes
+  assert.ok(menu.includes('╭━━━〔 ✦ ALI-MD BOT ✦ 〕━━━╮'));
+  assert.ok(menu.includes('╰━━━━━━━━━━━━━━━━━━━━━━╯'));
+});
+
+test('generateMasterPrompt produces complete technical specification for ChatGPT', async () => {
+  const { generateMasterPrompt } = await import('../server/masterPrompt.ts');
+  const result = generateMasterPrompt();
+
+  assert.ok(result.prompt.length > 1000);
+  assert.ok(result.prompt.includes('ALI-MD BOT'));
+  assert.ok(result.prompt.includes('@whiskeysockets/baileys'));
+  assert.ok(result.prompt.includes('module.exports'));
+  assert.ok(result.prompt.includes('sock.sendMessage'));
+  assert.ok(result.prompt.includes('context.reply'));
+  assert.ok(result.prompt.includes('What should the command do?'));
+  assert.ok(result.prompt.includes('Command Name'));
+  assert.ok(result.prompt.includes('Complete, Working JavaScript Code'));
+  assert.ok(result.metadata.baileysVersion);
+  assert.ok(result.metadata.categories.length > 0);
+});
+
+test('supports Baileys plugins with require("@whiskeysockets/baileys") and composite msg objects', async () => {
+  const { validateCommandCode, executeJsCommand } = await import('../server/commandRunner.ts');
+
+  const userPluginCode = `/**
+ * ViewOnce Command - Reveal view-once messages
+ */
+
+const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
+
+module.exports = {
+  name: 'viewonce',
+  aliases: ['readvo', 'read', 'vv', 'readviewonce'],
+  category: 'general',
+  description: 'Reveal view-once messages (images/videos/audio)',
+  usage: '.viewonce (reply to view-once message)',
+  
+  async execute(sock, msg, args) {
+    try {
+      const chatId = msg.key.remoteJid;
+
+      // Try to get contextInfo from different message types (reply can be from text, image, video, etc.)
+      const ctx = msg.message?.extendedTextMessage?.contextInfo
+        || msg.message?.imageMessage?.contextInfo
+        || msg.message?.videoMessage?.contextInfo
+        || msg.message?.buttonsResponseMessage?.contextInfo
+        || msg.message?.listResponseMessage?.contextInfo;
+
+      if (!ctx?.quotedMessage || !ctx?.stanzaId) {
+        return await sock.sendMessage(
+          chatId,
+          { text: '🗑️ Reply to a *view-once* message to reveal it.' },
+          { quoted: msg }
+        );
+      }
+
+      const quotedMsg = ctx.quotedMessage;
+
+      // Check various patterns used for view-once messages
+      const hasViewOnce =
+        !!quotedMsg.viewOnceMessageV2 ||
+        !!quotedMsg.viewOnceMessageV2Extension ||
+        !!quotedMsg.viewOnceMessage ||
+        !!quotedMsg.viewOnce ||
+        !!quotedMsg?.imageMessage?.viewOnce ||
+        !!quotedMsg?.videoMessage?.viewOnce ||
+        !!quotedMsg?.audioMessage?.viewOnce;
+
+      if (!hasViewOnce) {
+        return await sock.sendMessage(
+          chatId,
+          { text: '❌ This is not a view-once message!' },
+          { quoted: msg }
+        );
+      }
+    } catch (error) {
+      console.error('Error in viewonce command:', error);
+    }
+  }
+};`;
+
+  // 1. Static validation test
+  const validation = validateCommandCode(userPluginCode);
+  assert.equal(validation.valid, true, validation.error);
+  assert.equal(validation.metadata?.name, 'viewonce');
+  assert.deepEqual(validation.metadata?.alias, ['readvo', 'read', 'vv', 'readviewonce']);
+
+  // 2. Execution test with mock Baileys socket and mock message without quoted context
+  let sentMessagePayload: any = null;
+  const mockSock = {
+    sendMessage: async (jid: string, content: any, options: any) => {
+      sentMessagePayload = { jid, content, options };
+      return { key: { id: 'sent_123' } };
+    },
+  };
+
+  const rawMessage = {
+    key: { remoteJid: '1234567890@s.whatsapp.net', id: 'msg_001', fromMe: false },
+    message: { conversation: '.viewonce' },
+  };
+
+  await executeJsCommand(
+    userPluginCode,
+    mockSock,
+    {
+      id: 'msg_001',
+      raw: rawMessage,
+      remoteJid: '1234567890@s.whatsapp.net',
+      senderJid: '1234567890@s.whatsapp.net',
+      senderName: 'TestUser',
+      pushName: 'TestUser',
+      text: '.viewonce',
+      isGroup: false,
+    },
+    [],
+    {
+      prefix: '.',
+      botName: 'ALI-MD BOT',
+      ownerName: 'Muhammad Ali',
+      uptimeSec: 100,
+      formattedUptime: '1m 40s',
+    }
+  );
+
+  assert.ok(sentMessagePayload);
+  assert.equal(sentMessagePayload.jid, '1234567890@s.whatsapp.net');
+  assert.ok(sentMessagePayload.content?.text?.includes('Reply to a *view-once* message'));
+});
+

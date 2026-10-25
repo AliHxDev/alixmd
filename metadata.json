@@ -1,0 +1,8 @@
+{
+  "name": "ALI-MD BOT",
+  "description": "A premium, responsive web interface for pairing and managing your WhatsApp bot using Baileys and Node.js.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

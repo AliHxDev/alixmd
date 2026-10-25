@@ -1,0 +1,1278 @@
+import fs from 'fs';
+import path from 'path';
+import AdmZip from 'adm-zip';
+import { Router, Request, Response } from 'express';
+import { whatsappService, resolveImageBuffer } from './whatsapp.ts';
+import { validatePhoneNumber } from '../utils/phone.ts';
+import { botDb } from './db.ts';
+import { validateCommandCode } from './commandRunner.ts';
+import { getMenuMessage } from '../bot/commands.ts';
+import { formatUptime } from '../utils/format.ts';
+import { generateMasterPrompt } from './masterPrompt.ts';
+import {
+  isPasswordConfigured,
+  verifyPassword,
+  checkRateLimit,
+  recordFailedAttempt,
+  clearRateLimit,
+  createAdminSession,
+  requireAdminAuth,
+  extractToken,
+} from './auth.ts';
+import { keepAliveService } from './keepAlive.ts';
+
+export const apiRouter = Router();
+
+// ==========================================
+// PUBLIC ENDPOINTS (Preserved & Functional)
+// ==========================================
+
+// Retrieve live WhatsApp bot status and recent activity logs
+// Public health check and ping endpoints
+apiRouter.get('/health', (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    status: 'ok',
+    bot: 'ALI-MD BOT',
+    timestamp: Date.now(),
+    uptime: process.uptime(),
+    keepAlive: keepAliveService.getStatus().enabled,
+  });
+});
+
+apiRouter.get('/ping', (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    status: 'ok',
+    bot: 'ALI-MD BOT',
+    timestamp: Date.now(),
+    uptime: process.uptime(),
+    keepAlive: keepAliveService.getStatus().enabled,
+  });
+});
+
+apiRouter.get('/status', (_req: Request, res: Response) => {
+  const status = whatsappService.getStatus();
+  res.json({ success: true, data: status });
+});
+
+// Alias for pairing status check
+apiRouter.get('/pairing/status', (_req: Request, res: Response) => {
+  const status = whatsappService.getStatus();
+  res.json({
+    success: true,
+    data: {
+      connected: status.connected,
+      connectionState: status.connectionState,
+      pairingCode: status.pairingCode,
+      phoneNumber: status.phoneNumber,
+      userJid: status.userJid,
+      workerStatus: status.workerStatus,
+      lastActivityAt: status.lastActivityAt,
+    },
+  });
+});
+
+// Request real Baileys pairing code (supports both /pair and /pairing/request)
+const handlePairingRequest = async (req: Request, res: Response) => {
+  const { phone, phoneNumber } = req.body || {};
+  const targetPhone = phone || phoneNumber;
+
+  const validation = validatePhoneNumber(targetPhone);
+  if (!validation.valid || !validation.normalized) {
+    return res.status(400).json({
+      success: false,
+      error: validation.error || 'Invalid phone number format. Please provide country code + number.',
+    });
+  }
+
+  try {
+    const rawCode = await whatsappService.requestPairingCode(validation.normalized);
+    const cleanCode = (rawCode || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+    const formattedCode = cleanCode.length === 8
+      ? `${cleanCode.slice(0, 4)}-${cleanCode.slice(4)}`
+      : cleanCode;
+
+    return res.json({
+      success: true,
+      data: {
+        pairingCode: cleanCode,
+        formattedCode,
+        phone: validation.normalized,
+        expiresInSeconds: 60,
+        instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Link with phone number instead, then enter this code.',
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err.message || 'Failed to request pairing code from WhatsApp servers',
+    });
+  }
+};
+
+apiRouter.post('/pair', handlePairingRequest);
+apiRouter.post('/pairing/request', handlePairingRequest);
+
+// Reset session and delete credentials
+apiRouter.post('/bot/reset', async (_req: Request, res: Response) => {
+  try {
+    await whatsappService.resetSession();
+    return res.json({ success: true, message: 'Session reset successfully' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ==========================================
+// ADMIN AUTHENTICATION ENDPOINTS
+// ==========================================
+
+// Check admin configuration & session status
+apiRouter.get('/admin/auth-status', (req: Request, res: Response) => {
+  const configured = isPasswordConfigured();
+  const token = extractToken(req);
+  let authenticated = false;
+
+  if (configured && token) {
+    const session = botDb.getSession(token);
+    authenticated = !!session;
+  }
+
+  res.json({
+    success: true,
+    data: {
+      configured,
+      authenticated,
+    },
+  });
+});
+
+// Admin login
+apiRouter.post('/admin/login', (req: Request, res: Response) => {
+  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+
+  if (!isPasswordConfigured()) {
+    return res.status(503).json({
+      success: false,
+      error: 'ADMIN_PASSWORD environment variable is not configured on the server. Please set ADMIN_PASSWORD in your environment.',
+      code: 'PASSWORD_NOT_CONFIGURED',
+    });
+  }
+
+  // Check rate limiting
+  const rateLimit = checkRateLimit(ip);
+  if (!rateLimit.allowed) {
+    return res.status(429).json({
+      success: false,
+      error: `Too many failed login attempts. Please try again in ${rateLimit.retryAfterSeconds} seconds.`,
+      retryAfterSeconds: rateLimit.retryAfterSeconds,
+    });
+  }
+
+  const { password } = req.body || {};
+  if (!password || typeof password !== 'string') {
+    return res.status(400).json({
+      success: false,
+      error: 'Password is required.',
+    });
+  }
+
+  const isValid = verifyPassword(password);
+  if (!isValid) {
+    const result = recordFailedAttempt(ip);
+    botDb.logAudit('FAILED_LOGIN', `Failed admin login attempt from ${ip}`, ip);
+    return res.status(401).json({
+      success: false,
+      error: 'Incorrect password. Access denied.',
+      remainingAttempts: result.remainingAttempts,
+      retryAfterSeconds: result.retryAfterSeconds,
+    });
+  }
+
+  // Successful login
+  clearRateLimit(ip);
+  const token = createAdminSession(ip);
+  botDb.logAudit('ADMIN_LOGIN', 'Owner successfully authenticated to Admin Panel', ip);
+
+  res.json({
+    success: true,
+    data: {
+      token,
+      message: 'Authentication successful',
+    },
+  });
+});
+
+// Admin logout
+apiRouter.post('/admin/logout', requireAdminAuth, (req: Request, res: Response) => {
+  const token = extractToken(req);
+  if (token) {
+    botDb.deleteSession(token);
+  }
+  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+  botDb.logAudit('ADMIN_LOGOUT', 'Owner logged out from Admin Panel', ip);
+  res.json({ success: true, message: 'Logged out successfully' });
+});
+
+// ==========================================
+// ADMIN PROTECTED DASHBOARD ENDPOINTS
+// ==========================================
+
+// Dashboard Overview metrics
+apiRouter.get('/admin/overview', requireAdminAuth, (_req: Request, res: Response) => {
+  const botStatus = whatsappService.getStatus();
+  const commands = botDb.getCommands();
+  const enabledCommands = commands.filter((c) => c.enabled);
+  const categories = botDb.getCategories();
+  const inbox = botDb.getInbox({ limit: 1 });
+  const recentLogs = botDb.getAuditLogs(10);
+  const memory = process.memoryUsage();
+  const connectedAccounts = botDb.getConnectedAccounts();
+  const sessionString = whatsappService.getSessionString();
+
+  res.json({
+    success: true,
+    data: {
+      bot: botStatus,
+      totalCommands: commands.length,
+      enabledCommands: enabledCommands.length,
+      totalCategories: categories.length,
+      totalInboxMessages: inbox.total,
+      totalConnectedAccounts: connectedAccounts.length,
+      sessionString,
+      memory: {
+        rssMb: Math.round(memory.rss / 1024 / 1024),
+        heapUsedMb: Math.round(memory.heapUsed / 1024 / 1024),
+      },
+      systemUptime: Math.floor(process.uptime()),
+      recentAuditLogs: recentLogs,
+    },
+  });
+});
+
+// Connected Sessions listing and details
+apiRouter.get('/admin/sessions', requireAdminAuth, (_req: Request, res: Response) => {
+  const status = whatsappService.getStatus();
+  const registeredAccounts = botDb.getConnectedAccounts();
+  const sessionString = whatsappService.getSessionString();
+  const latestBackup = botDb.getLatestSessionBackup();
+  const sessions: any[] = [];
+  const seenPhones = new Set<string>();
+
+  // 1. Current runtime active session
+  if (status.hasSession || status.phoneNumber || status.connected) {
+    const activePhone = status.phoneNumber || (status.userJid ? status.userJid.split('@')[0] : 'Unknown');
+    seenPhones.add(activePhone);
+    sessions.push({
+      id: 'session-primary',
+      phoneNumber: activePhone,
+      connectionStatus: status.connectionState,
+      botWorkerStatus: status.workerStatus,
+      connectedAt: status.connectedAt,
+      lastActivityAt: status.lastActivityAt,
+      processedMessagesCount: status.processedMessagesCount,
+      executedCommandsCount: status.executedCommandsCount,
+      sessionHealth: status.sessionHealth,
+      userJid: status.userJid,
+      isPrimary: true,
+    });
+  }
+
+  // 2. Previously paired accounts preserved in persistent database
+  for (const acc of registeredAccounts) {
+    if (!seenPhones.has(acc.phone_number)) {
+      seenPhones.add(acc.phone_number);
+      sessions.push({
+        id: `account-${acc.phone_number}`,
+        phoneNumber: acc.phone_number,
+        connectionStatus: acc.status === 'active' && status.connected ? 'open' : 'standby',
+        botWorkerStatus: 'preserved',
+        connectedAt: acc.last_connected_at,
+        lastActivityAt: acc.last_connected_at,
+        processedMessagesCount: 0,
+        executedCommandsCount: 0,
+        sessionHealth: acc.status === 'active' ? 'Optimal' : 'Standby',
+        userJid: acc.user_jid,
+        displayName: acc.display_name,
+        isPrimary: false,
+      });
+    }
+  }
+
+  res.json({
+    success: true,
+    data: {
+      sessions,
+      activeCount: status.connected ? 1 : 0,
+      sessionString,
+      hasBackup: !!latestBackup,
+      backupUpdated: latestBackup?.updated_at || null,
+      backupPhone: latestBackup?.phone_number || null,
+    },
+  });
+});
+
+// Restore session from string or database backup
+apiRouter.post('/admin/sessions/restore', requireAdminAuth, async (req: Request, res: Response) => {
+  const { sessionString } = req.body || {};
+  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+
+  try {
+    if (sessionString && typeof sessionString === 'string' && sessionString.trim()) {
+      await whatsappService.restoreFromSessionString(sessionString.trim());
+      botDb.logAudit('SESSION_RESTORE', 'Restored WhatsApp session via Session String', ip);
+      return res.json({ success: true, message: 'Session restored successfully from Session String! Bot is reconnecting.' });
+    }
+
+    const restored = whatsappService.restoreSessionIfNeeded();
+    if (!restored) {
+      return res.status(400).json({
+        success: false,
+        error: 'No valid backup found in database or environment. Please pair a number first or provide a Session String.',
+      });
+    }
+
+    await whatsappService.reconnectSession();
+    botDb.logAudit('SESSION_RESTORE', 'Restored WhatsApp session from persistent SQLite backup', ip);
+    return res.json({ success: true, message: 'Session restored successfully from database backup! Connecting...' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Reconnect specific session
+apiRouter.post('/admin/sessions/reconnect', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    await whatsappService.reconnectSession();
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('SESSION_RECONNECT', 'Manual session reconnect triggered', ip);
+    res.json({ success: true, message: 'Session reconnect initiated.' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Disconnect specific session
+apiRouter.post('/admin/sessions/disconnect', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    await whatsappService.resetSession();
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('SESSION_DISCONNECT', 'Session disconnected by owner', ip);
+    res.json({ success: true, message: 'Session disconnected and credentials cleared.' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Restart bot worker
+apiRouter.post('/admin/restart', requireAdminAuth, async (req: Request, res: Response) => {
+  const { reason } = req.body || {};
+  try {
+    await whatsappService.restartWorker(reason || 'Manual Admin Restart');
+    res.json({ success: true, message: 'Bot worker restarted successfully.' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Restart history & system errors
+apiRouter.get('/admin/restart-history', requireAdminAuth, (_req: Request, res: Response) => {
+  const history = botDb.getRestartHistory(20);
+  res.json({ success: true, data: history });
+});
+
+// ==========================================
+// COMMAND MANAGER ENDPOINTS
+// ==========================================
+
+// Get all dynamic commands
+apiRouter.get('/admin/commands', requireAdminAuth, (_req: Request, res: Response) => {
+  const commands = botDb.getCommands();
+  res.json({ success: true, data: commands });
+});
+
+// Dynamic WhatsApp Menu Preview
+apiRouter.get('/admin/menu-preview', requireAdminAuth, (req: Request, res: Response) => {
+  const userName = (req.query.user as string) || 'Ali (Owner)';
+  const settings = botDb.getSettings();
+  const uptime = formatUptime(process.uptime());
+  const menuText = getMenuMessage(userName, undefined, {
+    prefix: settings.prefix || '.',
+    botName: settings.bot_name || 'ALI-MD BOT',
+    ownerName: settings.owner_name || 'ALI-MD Owner',
+    uptime,
+    footer: settings.response_footer,
+  });
+
+  const commands = botDb.getCommands();
+  const activeCustom = commands.filter((c) => c.enabled !== 0);
+
+  res.json({
+    success: true,
+    data: {
+      menuText,
+      totalCommands: activeCustom.length + 6,
+      prefix: settings.prefix || '.',
+      botName: settings.bot_name || 'ALI-MD BOT',
+      ownerName: settings.owner_name || 'ALI-MD Owner',
+      menuImageUrl: settings.menu_image_url || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80',
+      menuImageEnabled: settings.menu_image_enabled !== 'false',
+    },
+  });
+});
+
+// Create dynamic command (supports both template and JS)
+apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Response) => {
+  const { name, description, category, response, aliases, enabled, source_code, file_name, is_js, notifyUsers } = req.body || {};
+  if (!name || typeof name !== 'string') {
+    return res.status(400).json({
+      success: false,
+      error: 'Command name is required.',
+    });
+  }
+
+  // If JS command, validate source_code
+  let finalSource = source_code || null;
+  let isJsFlag = is_js === true || !!source_code;
+  if (isJsFlag && source_code) {
+    const val = validateCommandCode(source_code);
+    if (!val.valid) {
+      return res.status(400).json({ success: false, error: val.error || 'Invalid JavaScript command code.' });
+    }
+  }
+
+  try {
+    const cmd = botDb.createCommand({
+      name,
+      description,
+      category,
+      response: response || 'Command executed.',
+      aliases,
+      enabled,
+      source_code: finalSource,
+      file_name: file_name || `${name}.js`,
+      is_js: isJsFlag,
+      last_loaded_at: Date.now(),
+      last_error: null,
+    });
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('CREATE_COMMAND', `Created custom command .${cmd.name} (${isJsFlag ? 'JS Plugin' : 'Template'})`, ip);
+
+    // If user selected the option to notify connected numbers, send WhatsApp announcement
+    let notificationResult: any = null;
+    if (notifyUsers === true) {
+      try {
+        notificationResult = await whatsappService.notifyNewCommand({
+          name: cmd.name,
+          description: cmd.description,
+          category: cmd.category,
+          aliases: cmd.aliases,
+        });
+        if (notificationResult && notificationResult.sent > 0) {
+          botDb.logAudit(
+            'NOTIFY_NEW_COMMAND',
+            `Sent WhatsApp announcement for new command .${cmd.name} to ${notificationResult.sent} connected numbers`,
+            ip
+          );
+        }
+      } catch (notifyErr: any) {
+        console.warn(`[notifyNewCommand] ${notifyErr.message}`);
+      }
+    }
+
+    res.json({
+      success: true,
+      data: cmd,
+      notification: notificationResult,
+      message: notificationResult && notificationResult.sent > 0
+        ? `Command .${cmd.name} created and announcement sent to ${notificationResult.sent} connected users!`
+        : `Command .${cmd.name} created successfully.`,
+    });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// Broadcast WhatsApp notification for an existing command to all connected numbers
+apiRouter.post('/admin/commands/:id/notify', requireAdminAuth, async (req: Request, res: Response) => {
+  const id = parseInt(req.params.id, 10);
+  if (isNaN(id)) {
+    return res.status(400).json({ success: false, error: 'Invalid command ID' });
+  }
+
+  const cmd = botDb.getCommandById(id);
+  if (!cmd) {
+    return res.status(404).json({ success: false, error: 'Command not found' });
+  }
+
+  try {
+    const result = await whatsappService.notifyNewCommand({
+      name: cmd.name,
+      description: cmd.description,
+      category: cmd.category,
+      aliases: cmd.aliases,
+    });
+
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit(
+      'MANUAL_COMMAND_NOTIFY',
+      `Broadcasted announcement for .${cmd.name} to ${result.sent} recipients (${result.failed} failed)`,
+      ip
+    );
+
+    res.json({
+      success: true,
+      data: result,
+      message: `Announcement for .${cmd.name} sent to ${result.sent} connected recipients!`,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Failed to dispatch command notification' });
+  }
+});
+
+// Update dynamic command
+apiRouter.put('/admin/commands/:id', requireAdminAuth, (req: Request, res: Response) => {
+  const id = parseInt(req.params.id, 10);
+  if (isNaN(id)) {
+    return res.status(400).json({ success: false, error: 'Invalid command ID' });
+  }
+
+  const { source_code } = req.body || {};
+  if (source_code) {
+    const val = validateCommandCode(source_code);
+    if (!val.valid) {
+      return res.status(400).json({ success: false, error: val.error || 'Invalid JavaScript command code.' });
+    }
+    req.body.last_loaded_at = Date.now();
+    req.body.last_error = null;
+    req.body.is_js = true;
+  }
+
+  try {
+    const updated = botDb.updateCommand(id, req.body || {});
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('UPDATE_COMMAND', `Updated command .${updated.name}`, ip);
+    res.json({ success: true, data: updated });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// Delete dynamic command
+apiRouter.delete('/admin/commands/:id', requireAdminAuth, (req: Request, res: Response) => {
+  const id = parseInt(req.params.id, 10);
+  if (isNaN(id)) {
+    return res.status(400).json({ success: false, error: 'Invalid command ID' });
+  }
+
+  const cmd = botDb.getCommandById(id);
+  const success = botDb.deleteCommand(id);
+  if (!success) {
+    return res.status(404).json({ success: false, error: 'Command not found' });
+  }
+
+  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+  botDb.logAudit('DELETE_COMMAND', `Deleted command #${id} (${cmd ? cmd.name : ''})`, ip);
+  res.json({ success: true, message: 'Command deleted successfully.' });
+});
+
+// Toggle command status (enable/disable)
+apiRouter.post('/admin/commands/:id/toggle', requireAdminAuth, (req: Request, res: Response) => {
+  const id = parseInt(req.params.id, 10);
+  const { enabled } = req.body || {};
+  if (isNaN(id) || typeof enabled !== 'boolean') {
+    return res.status(400).json({ success: false, error: 'Invalid parameters' });
+  }
+
+  try {
+    const cmd = botDb.toggleCommand(id, enabled);
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('TOGGLE_COMMAND', `${enabled ? 'Enabled' : 'Disabled'} command .${cmd.name}`, ip);
+    res.json({ success: true, data: cmd });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// Reload command (re-verify & refresh runtime status)
+apiRouter.post('/admin/commands/:id/reload', requireAdminAuth, (req: Request, res: Response) => {
+  const id = parseInt(req.params.id, 10);
+  if (isNaN(id)) {
+    return res.status(400).json({ success: false, error: 'Invalid command ID' });
+  }
+
+  const cmd = botDb.getCommandById(id);
+  if (!cmd) {
+    return res.status(404).json({ success: false, error: 'Command not found.' });
+  }
+
+  try {
+    if (cmd.is_js && cmd.source_code) {
+      const val = validateCommandCode(cmd.source_code);
+      if (!val.valid) {
+        botDb.updateCommandError(id, val.error || 'Validation error');
+        return res.status(400).json({ success: false, error: `Reload failed: ${val.error}` });
+      }
+    }
+    const updated = botDb.updateCommand(id, {
+      last_error: null,
+      last_loaded_at: Date.now(),
+    });
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('RELOAD_COMMAND', `Reloaded command .${cmd.name}`, ip);
+    res.json({ success: true, message: `Command .${cmd.name} successfully verified and reloaded!`, data: updated });
+  } catch (err: any) {
+    botDb.updateCommandError(id, err.message);
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// Download command source file (.js)
+apiRouter.get('/admin/commands/:id/download', requireAdminAuth, (req: Request, res: Response) => {
+  const id = parseInt(req.params.id, 10);
+  if (isNaN(id)) {
+    return res.status(400).json({ success: false, error: 'Invalid command ID' });
+  }
+
+  const cmd = botDb.getCommandById(id);
+  if (!cmd) {
+    return res.status(404).json({ success: false, error: 'Command not found.' });
+  }
+
+  const fileName = cmd.file_name || `${cmd.name}.js`;
+  const content =
+    cmd.source_code ||
+    `module.exports = {\n  name: "${cmd.name}",\n  alias: ${JSON.stringify(cmd.aliases ? cmd.aliases.split(',') : [])},\n  category: "${cmd.category}",\n  description: "${cmd.description || ''}",\n  response: ${JSON.stringify(cmd.response)}\n};\n`;
+
+  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+  res.send(content);
+});
+
+// Upload and validate JS command file (with overwrite protection)
+apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Request, res: Response) => {
+  const { fileName, content, customName, customCategory, customDescription, overwrite, notifyUsers } = req.body || {};
+  if (!content || typeof content !== 'string') {
+    return res.status(400).json({ success: false, error: 'JavaScript code content is required.' });
+  }
+
+  // Validate code with strict sandbox & security rules
+  const val = validateCommandCode(content);
+  if (!val.valid || !val.metadata) {
+    return res.status(400).json({
+      success: false,
+      error: val.error || 'JavaScript command validation failed.',
+    });
+  }
+
+  const meta = val.metadata;
+  const name = (customName && typeof customName === 'string' ? customName.trim().toLowerCase().replace(/^\./, '') : meta.name);
+  const category = (customCategory && typeof customCategory === 'string' ? customCategory.trim() : meta.category) || 'General';
+  const description = (customDescription && typeof customDescription === 'string' ? customDescription.trim() : meta.description) || 'Installed JS command';
+  const aliases = meta.alias.join(',');
+  const safeFileName = fileName && typeof fileName === 'string' ? fileName : `${name}.js`;
+
+  const existing = botDb.getCommandByName(name);
+  if (existing) {
+    if (!overwrite) {
+      return res.status(409).json({
+        success: false,
+        code: 'COMMAND_EXISTS',
+        existingId: existing.id,
+        message: `Command .${name} already exists. Do you want to replace it?`,
+      });
+    }
+
+    // Overwrite existing command
+    const updated = botDb.updateCommand(existing.id, {
+      name,
+      description,
+      category,
+      aliases,
+      source_code: content,
+      file_name: safeFileName,
+      is_js: true,
+      last_error: null,
+      last_loaded_at: Date.now(),
+      enabled: true,
+    });
+
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('OVERWRITE_JS_COMMAND', `Updated JS command .${updated.name}`, ip);
+
+    let notificationResult: any = null;
+    if (notifyUsers === true) {
+      try {
+        notificationResult = await whatsappService.notifyNewCommand({
+          name: updated.name,
+          description: updated.description,
+          category: updated.category,
+          aliases: updated.aliases,
+        });
+      } catch (err: any) {
+        console.warn(`[notifyNewCommand] ${err.message}`);
+      }
+    }
+
+    return res.json({
+      success: true,
+      message: notificationResult && notificationResult.sent > 0
+        ? `Command .${name} updated and announcement sent to ${notificationResult.sent} connected users!`
+        : `Command .${name} successfully updated and re-registered!`,
+      data: updated,
+      notification: notificationResult,
+    });
+  }
+
+  // Create new command
+  try {
+    const cmd = botDb.createCommand({
+      name,
+      description,
+      category,
+      response: `Command .${name} executed.`,
+      aliases,
+      enabled: true,
+      source_code: content,
+      file_name: safeFileName,
+      is_js: true,
+      last_error: null,
+      last_loaded_at: Date.now(),
+    });
+
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('INSTALL_JS_COMMAND', `Validated and installed JS command .${cmd.name}`, ip);
+
+    let notificationResult: any = null;
+    if (notifyUsers === true) {
+      try {
+        notificationResult = await whatsappService.notifyNewCommand({
+          name: cmd.name,
+          description: cmd.description,
+          category: cmd.category,
+          aliases: cmd.aliases,
+        });
+      } catch (err: any) {
+        console.warn(`[notifyNewCommand] ${err.message}`);
+      }
+    }
+
+    res.json({
+      success: true,
+      message: notificationResult && notificationResult.sent > 0
+        ? `Command .${name} added to menu and announcement sent to ${notificationResult.sent} connected users!`
+        : `Command .${name} successfully validated, registered, and added to the menu!`,
+      data: cmd,
+      notification: notificationResult,
+    });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// ==========================================
+// CATEGORY MANAGEMENT ENDPOINTS
+// ==========================================
+
+// Get all categories
+apiRouter.get('/admin/categories', requireAdminAuth, (_req: Request, res: Response) => {
+  const cats = botDb.getCategories();
+  res.json({ success: true, data: cats });
+});
+
+// Create new category
+apiRouter.post('/admin/categories', requireAdminAuth, (req: Request, res: Response) => {
+  const { name, description } = req.body || {};
+  if (!name || typeof name !== 'string') {
+    return res.status(400).json({ success: false, error: 'Category name is required.' });
+  }
+
+  try {
+    const cat = botDb.createCategory(name, description || '');
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('CREATE_CATEGORY', `Created category "${cat.name}"`, ip);
+    res.json({ success: true, data: cat });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// Rename category
+apiRouter.put('/admin/categories/:name', requireAdminAuth, (req: Request, res: Response) => {
+  const oldName = req.params.name;
+  const { newName } = req.body || {};
+  if (!newName || typeof newName !== 'string') {
+    return res.status(400).json({ success: false, error: 'New category name is required.' });
+  }
+
+  try {
+    botDb.renameCategory(oldName, newName);
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('RENAME_CATEGORY', `Renamed category "${oldName}" to "${newName}"`, ip);
+    res.json({ success: true, message: `Category renamed to "${newName}".` });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// Delete category
+apiRouter.delete('/admin/categories/:name', requireAdminAuth, (req: Request, res: Response) => {
+  const name = req.params.name;
+  try {
+    botDb.deleteCategory(name);
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('DELETE_CATEGORY', `Deleted category "${name}"`, ip);
+    res.json({ success: true, message: `Category "${name}" deleted successfully.` });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+// ==========================================
+// MASTER PROMPT ENDPOINTS
+// ==========================================
+
+// Get the saved or dynamically generated Master Prompt
+apiRouter.get('/admin/master-prompt', requireAdminAuth, (_req: Request, res: Response) => {
+  try {
+    const settings = botDb.getSettings();
+    let prompt = settings.master_prompt;
+    let generatedAt = settings.master_prompt_generated_at;
+
+    // If never generated yet, generate fresh prompt automatically
+    if (!prompt) {
+      const result = generateMasterPrompt();
+      prompt = result.prompt;
+      generatedAt = result.metadata.generatedAt;
+      botDb.updateSetting('master_prompt', prompt);
+      botDb.updateSetting('master_prompt_generated_at', generatedAt);
+    }
+
+    const { metadata } = generateMasterPrompt();
+    if (generatedAt) {
+      metadata.generatedAt = generatedAt;
+    }
+
+    res.json({
+      success: true,
+      data: {
+        prompt,
+        metadata,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Failed to retrieve master prompt.' });
+  }
+});
+
+// Re-generate and save the Master Prompt from the current codebase
+apiRouter.post('/admin/master-prompt/generate', requireAdminAuth, (req: Request, res: Response) => {
+  try {
+    const result = generateMasterPrompt();
+    botDb.updateSetting('master_prompt', result.prompt);
+    botDb.updateSetting('master_prompt_generated_at', result.metadata.generatedAt);
+
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('GENERATE_MASTER_PROMPT', `Generated updated Master Prompt for ALI-MD BOT (${result.prompt.length} chars)`, ip);
+
+    res.json({
+      success: true,
+      message: 'Master Prompt successfully generated and updated from current codebase!',
+      data: result,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Failed to generate master prompt.' });
+  }
+});
+
+// ==========================================
+// MESSAGE CENTER ENDPOINTS
+// ==========================================
+
+// Send WhatsApp message to explicit recipient
+apiRouter.post('/admin/messages/send', requireAdminAuth, async (req: Request, res: Response) => {
+  const { recipient, message } = req.body || {};
+
+  const validation = validatePhoneNumber(recipient);
+  if (!validation.valid || !validation.normalized) {
+    return res.status(400).json({
+      success: false,
+      error: validation.error || 'Invalid recipient phone number.',
+    });
+  }
+
+  if (!message || typeof message !== 'string' || !message.trim()) {
+    return res.status(400).json({
+      success: false,
+      error: 'Message text cannot be empty.',
+    });
+  }
+
+  try {
+    const result = await whatsappService.sendMessage(validation.normalized, message.trim());
+    return res.json({
+      success: true,
+      data: {
+        messageId: result.messageId,
+        recipient: validation.normalized,
+        sentAt: Date.now(),
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err.message || 'Failed to dispatch message to WhatsApp servers.',
+    });
+  }
+});
+
+// Get broadcast recipients count and audience preview
+apiRouter.get('/admin/messages/recipients', requireAdminAuth, async (_req: Request, res: Response) => {
+  try {
+    const recipients = await whatsappService.getBroadcastRecipients();
+    const groups = recipients.filter((r) => r.isGroup);
+    const contacts = recipients.filter((r) => !r.isGroup);
+
+    return res.json({
+      success: true,
+      data: {
+        total: recipients.length,
+        groupsCount: groups.length,
+        contactsCount: contacts.length,
+        recipients: recipients.slice(0, 50),
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Broadcast message to all chats, groups, or audience
+apiRouter.post('/admin/messages/broadcast', requireAdminAuth, async (req: Request, res: Response) => {
+  const { message, targetType, customRecipients } = req.body || {};
+
+  if (!message || typeof message !== 'string' || !message.trim()) {
+    return res.status(400).json({
+      success: false,
+      error: 'Broadcast message content cannot be empty.',
+    });
+  }
+
+  try {
+    let customJids: string[] | undefined = undefined;
+    if (Array.isArray(customRecipients) && customRecipients.length > 0) {
+      customJids = customRecipients;
+    }
+
+    const result = await whatsappService.broadcastMessage(message.trim(), {
+      targetType: targetType || 'all',
+      customJids,
+    });
+
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('BROADCAST_MESSAGE', `Dispatched broadcast to ${result.sent} recipients (${result.failed} failed)`, ip);
+
+    return res.json({
+      success: true,
+      data: result,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err.message || 'Failed to send broadcast.',
+    });
+  }
+});
+
+// ==========================================
+// INBOX ENDPOINTS
+// ==========================================
+
+// Retrieve stored inbox messages with search & pagination
+apiRouter.get('/admin/inbox', requireAdminAuth, (req: Request, res: Response) => {
+  const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+  const direction = typeof req.query.direction === 'string' ? req.query.direction : undefined;
+  const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
+  const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 25;
+  const offset = req.query.offset ? parseInt(req.query.offset as string, 10) : 0;
+
+  const result = botDb.getInbox({
+    search,
+    direction,
+    sessionId,
+    limit,
+    offset,
+  });
+
+  res.json({
+    success: true,
+    data: result,
+  });
+});
+
+// Clear inbox messages
+apiRouter.delete('/admin/inbox', requireAdminAuth, (req: Request, res: Response) => {
+  const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
+  const deletedCount = botDb.clearInbox(sessionId);
+  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+  botDb.logAudit('CLEAR_INBOX', `Purged ${deletedCount} messages from inbox`, ip);
+
+  res.json({
+    success: true,
+    message: `Cleared ${deletedCount} messages from inbox.`,
+  });
+});
+
+// ==========================================
+// ACTIVITY LOGS & SETTINGS ENDPOINTS
+// ==========================================
+
+// Retrieve logs (audit logs & Baileys bot logs)
+apiRouter.get('/admin/logs', requireAdminAuth, (_req: Request, res: Response) => {
+  const auditLogs = botDb.getAuditLogs(60);
+  const botLogs = whatsappService.getStatus().logs;
+
+  res.json({
+    success: true,
+    data: {
+      auditLogs,
+      botLogs,
+    },
+  });
+});
+
+// Retrieve bot settings
+apiRouter.get('/admin/settings', requireAdminAuth, (_req: Request, res: Response) => {
+  const settings = botDb.getSettings();
+  res.json({ success: true, data: settings });
+});
+
+// Update bot settings (supports single key-value or batch dictionary)
+apiRouter.put('/admin/settings', requireAdminAuth, (req: Request, res: Response) => {
+  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+  const { key, value, settings } = req.body || {};
+
+  if (settings && typeof settings === 'object') {
+    let count = 0;
+    for (const [k, v] of Object.entries(settings)) {
+      if (typeof k === 'string' && v !== undefined) {
+        botDb.updateSetting(k, String(v));
+        count++;
+      }
+    }
+    botDb.logAudit('UPDATE_SETTINGS_BATCH', `Updated ${count} bot settings in batch`, ip);
+    return res.json({ success: true, message: `${count} settings updated successfully.` });
+  }
+
+  if (!key || typeof key !== 'string' || value === undefined) {
+    return res.status(400).json({ success: false, error: 'Key and value (or settings object) are required.' });
+  }
+
+  botDb.updateSetting(key, String(value));
+  botDb.logAudit('UPDATE_SETTING', `Updated setting ${key} = ${value}`, ip);
+
+  res.json({ success: true, message: 'Setting updated successfully.' });
+});
+
+// ==========================================
+// MENU PICTURE UPLOAD & VALIDATION
+// ==========================================
+
+// Upload custom menu picture banner directly (base64)
+apiRouter.post('/admin/menu-picture/upload', requireAdminAuth, (req: Request, res: Response) => {
+  const { imageBase64 } = req.body || {};
+  if (!imageBase64 || typeof imageBase64 !== 'string') {
+    return res.status(400).json({ success: false, error: 'Base64 image data is required.' });
+  }
+
+  try {
+    const uploadsDir = path.resolve(process.cwd(), 'data', 'uploads');
+    if (!fs.existsSync(uploadsDir)) {
+      fs.mkdirSync(uploadsDir, { recursive: true });
+    }
+
+    // Extract base64 payload
+    let base64Data = imageBase64;
+    let ext = 'jpg';
+    if (imageBase64.includes(';base64,')) {
+      const parts = imageBase64.split(';base64,');
+      const mime = parts[0].split(':')[1] || '';
+      if (mime.includes('png')) ext = 'png';
+      else if (mime.includes('webp')) ext = 'webp';
+      else if (mime.includes('gif')) ext = 'gif';
+      base64Data = parts[1];
+    }
+
+    const safeName = `menu_banner_${Date.now()}.${ext}`;
+    const targetPath = path.join(uploadsDir, safeName);
+    const buffer = Buffer.from(base64Data, 'base64');
+
+    if (buffer.length < 50) {
+      return res.status(400).json({ success: false, error: 'Uploaded file is too small or invalid image.' });
+    }
+
+    fs.writeFileSync(targetPath, buffer);
+
+    const relativeUrl = `/uploads/${safeName}`;
+    botDb.updateSetting('menu_image_url', relativeUrl);
+    botDb.updateSetting('menu_image_enabled', 'true');
+
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('UPLOAD_MENU_PICTURE', `Uploaded custom menu picture banner (${(buffer.length / 1024).toFixed(1)} KB)`, ip);
+
+    res.json({
+      success: true,
+      data: {
+        url: relativeUrl,
+        sizeBytes: buffer.length,
+        savedAs: safeName,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Failed to save menu picture' });
+  }
+});
+
+// Test menu picture URL resolving
+apiRouter.post('/admin/menu-picture/test-url', requireAdminAuth, async (req: Request, res: Response) => {
+  const { url } = req.body || {};
+  if (!url || typeof url !== 'string') {
+    return res.status(400).json({ success: false, error: 'Image URL is required' });
+  }
+
+  try {
+    const buffer = await resolveImageBuffer(url);
+    if (!buffer || buffer.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Failed to download or parse image from the provided URL. Please verify the URL is a direct image link.',
+      });
+    }
+
+    res.json({
+      success: true,
+      data: {
+        valid: true,
+        sizeBytes: buffer.length,
+        sizeFormatted: `${(buffer.length / 1024).toFixed(1)} KB`,
+      },
+    });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err.message || 'Error resolving image' });
+  }
+});
+
+// ==========================================
+// VERCEL PAIRING SITE EXPORTER (ZIP)
+// ==========================================
+
+apiRouter.get('/download/vercel-pairing-site', (_req: Request, res: Response) => {
+  try {
+    const sourceDir = path.resolve(process.cwd(), 'vercel-pairing-site');
+    if (!fs.existsSync(sourceDir)) {
+      return res.status(404).json({ success: false, error: 'Pairing site package not found.' });
+    }
+
+    const zip = new AdmZip();
+    // Recursively add files except node_modules, dist, and .git
+    const addCleanFolder = (dirPath: string, zipSubPath: string) => {
+      const items = fs.readdirSync(dirPath);
+      for (const item of items) {
+        if (item === 'node_modules' || item === 'dist' || item === '.git' || item === '.DS_Store') continue;
+        const fullItemPath = path.join(dirPath, item);
+        const stat = fs.statSync(fullItemPath);
+        const currentZipPath = zipSubPath ? `${zipSubPath}/${item}` : item;
+        if (stat.isDirectory()) {
+          addCleanFolder(fullItemPath, currentZipPath);
+        } else {
+          zip.addLocalFile(fullItemPath, zipSubPath);
+        }
+      }
+    };
+    addCleanFolder(sourceDir, '');
+    const zipBuffer = zip.toBuffer();
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="ali-md-vercel-pairing-site.zip"');
+    res.setHeader('Content-Length', zipBuffer.length);
+    res.send(zipBuffer);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Failed to generate zip file' });
+  }
+});
+
+// ==========================================
+// RENDER DEPLOYMENT & 24/7 KEEP-ALIVE ENDPOINTS
+// ==========================================
+
+// Get currently configured Render URL and keep-alive status
+apiRouter.get('/admin/render-url', requireAdminAuth, (_req: Request, res: Response) => {
+  try {
+    const status = keepAliveService.getStatus();
+    res.json({
+      success: true,
+      data: status,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Failed to retrieve Render URL settings' });
+  }
+});
+
+// Update Render URL and 24/7 Keep-Alive settings
+apiRouter.post('/admin/render-url', requireAdminAuth, async (req: Request, res: Response) => {
+  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+  const { renderUrl, enabled, intervalMinutes, testImmediately } = req.body || {};
+
+  try {
+    const result = keepAliveService.updateConfig({
+      renderUrl,
+      enabled,
+      intervalMinutes: intervalMinutes ? parseInt(intervalMinutes, 10) : undefined,
+    });
+
+    let testResult = null;
+    if (testImmediately !== false) {
+      testResult = await keepAliveService.pingNow();
+    }
+
+    botDb.logAudit(
+      'UPDATE_RENDER_URL',
+      `Updated Render deployment URL to "${renderUrl || result.data.renderUrl}" (24/7 Keep-Alive: ${result.data.enabled ? 'Enabled' : 'Disabled'})`,
+      ip
+    );
+
+    res.json({
+      success: true,
+      message: result.message,
+      data: {
+        ...result.data,
+        immediateTest: testResult,
+      },
+    });
+  } catch (err: any) {
+    res.status(400).json({
+      success: false,
+      error: err.message || 'Failed to update Render URL.',
+    });
+  }
+});
+
+// Test ping connection to any Render URL
+apiRouter.post('/admin/render-url/test', requireAdminAuth, async (req: Request, res: Response) => {
+  const { url } = req.body || {};
+  try {
+    const result = await keepAliveService.pingNow(url);
+    res.json({
+      success: result.success,
+      data: result,
+      message: result.message,
+    });
+  } catch (err: any) {
+    res.status(400).json({
+      success: false,
+      error: err.message || 'Ping test encountered an error.',
+    });
+  }
+});
+
+

@@ -1,0 +1,945 @@
+import fs from 'fs';
+import path from 'path';
+import { DatabaseSync } from 'node:sqlite';
+
+export interface DynamicCommandRecord {
+  id: number;
+  name: string;
+  description: string;
+  category: string;
+  response: string;
+  aliases: string;
+  enabled: number;
+  source_code?: string | null;
+  file_name?: string | null;
+  last_error?: string | null;
+  last_loaded_at?: number | null;
+  is_js?: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CategoryRecord {
+  name: string;
+  description: string;
+  created_at: number;
+  command_count?: number;
+}
+
+export interface InboxMessageRecord {
+  id: string;
+  session_id: string;
+  remote_jid: string;
+  chat_name: string;
+  sender_name: string;
+  text: string;
+  direction: 'in' | 'out';
+  is_command: number;
+  timestamp: number;
+}
+
+export interface AuditLogRecord {
+  id: number;
+  action: string;
+  details: string;
+  ip: string;
+  timestamp: number;
+}
+
+export interface RestartEventRecord {
+  id: number;
+  reason: string;
+  status: string;
+  timestamp: number;
+}
+
+export interface AdminSessionRecord {
+  token: string;
+  created_at: number;
+  expires_at: number;
+  ip: string;
+}
+
+export interface SessionBackupRecord {
+  session_id: string;
+  phone_number: string | null;
+  user_jid: string | null;
+  creds_json: string;
+  session_string: string | null;
+  connected_at: number | null;
+  last_active_at: number | null;
+  is_active: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ConnectedAccountRecord {
+  phone_number: string;
+  user_jid: string | null;
+  display_name: string | null;
+  first_paired_at: number;
+  last_connected_at: number;
+  status: string;
+}
+
+export const DEFAULT_SUGGESTED_CATEGORIES = [
+  { name: 'AI', description: 'Artificial Intelligence, LLMs, and generation commands' },
+  { name: 'Anime', description: 'Anime, manga, and character info' },
+  { name: 'Dev', description: 'Developer tools, code utilities, and diagnostics' },
+  { name: 'Fun', description: 'Games, entertainment, and trivia' },
+  { name: 'General', description: 'Core bot navigation, alive, and status commands' },
+  { name: 'Group', description: 'Group administration and moderation' },
+  { name: 'Media', description: 'Image, video, audio, and sticker processing' },
+  { name: 'Owner', description: 'Restricted administrative commands' },
+  { name: 'TextMaker', description: 'Fancy text styling and transformations' },
+  { name: 'Utility', description: 'Everyday tools, conversion, and information' },
+];
+
+export class BotDatabase {
+  private db: DatabaseSync;
+  private dbPath: string;
+
+  constructor(customPath?: string) {
+    if (customPath) {
+      this.dbPath = customPath;
+    } else {
+      const dataDir = path.resolve(process.cwd(), 'data');
+      if (!fs.existsSync(dataDir)) {
+        fs.mkdirSync(dataDir, { recursive: true });
+      }
+      this.dbPath = path.join(dataDir, 'bot.sqlite');
+    }
+    this.db = new DatabaseSync(this.dbPath);
+    try {
+      this.db.exec('PRAGMA busy_timeout = 10000;');
+      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA synchronous = NORMAL;');
+    } catch {
+      // ignore pragma issues on in-memory or readonly
+    }
+    this.initSchema();
+  }
+
+  private initSchema() {
+    let retries = 5;
+    while (retries > 0) {
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS dynamic_commands (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        description TEXT,
+        category TEXT DEFAULT 'General',
+        response TEXT NOT NULL,
+        aliases TEXT DEFAULT '',
+        enabled INTEGER DEFAULT 1,
+        source_code TEXT,
+        file_name TEXT,
+        last_error TEXT,
+        last_loaded_at INTEGER,
+        is_js INTEGER DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS categories (
+        name TEXT PRIMARY KEY,
+        description TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS inbox_messages (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        remote_jid TEXT NOT NULL,
+        chat_name TEXT,
+        sender_name TEXT,
+        text TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        is_command INTEGER DEFAULT 0,
+        timestamp INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_inbox_timestamp ON inbox_messages(timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_messages(session_id);
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        action TEXT NOT NULL,
+        details TEXT,
+        ip TEXT,
+        timestamp INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs(timestamp DESC);
+
+      CREATE TABLE IF NOT EXISTS restart_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL,
+        timestamp INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS admin_sessions (
+        token TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        ip TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS bot_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS session_backups (
+        session_id TEXT PRIMARY KEY,
+        phone_number TEXT,
+        user_jid TEXT,
+        creds_json TEXT NOT NULL,
+        session_string TEXT,
+        connected_at INTEGER,
+        last_active_at INTEGER,
+        is_active INTEGER DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS connected_accounts (
+        phone_number TEXT PRIMARY KEY,
+        user_jid TEXT,
+        display_name TEXT,
+        first_paired_at INTEGER NOT NULL,
+        last_connected_at INTEGER NOT NULL,
+        status TEXT DEFAULT 'active'
+      );
+
+      CREATE TABLE IF NOT EXISTS session_auth_files (
+        session_id TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        file_content TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, file_name)
+      );
+    `);
+
+    // Migration columns for existing database
+    const migrationColumns = [
+      'ALTER TABLE dynamic_commands ADD COLUMN source_code TEXT;',
+      'ALTER TABLE dynamic_commands ADD COLUMN file_name TEXT;',
+      'ALTER TABLE dynamic_commands ADD COLUMN last_error TEXT;',
+      'ALTER TABLE dynamic_commands ADD COLUMN last_loaded_at INTEGER;',
+      'ALTER TABLE dynamic_commands ADD COLUMN is_js INTEGER DEFAULT 0;',
+    ];
+    for (const sql of migrationColumns) {
+      try {
+        this.db.exec(sql);
+      } catch {
+        // column already exists, safe to ignore
+      }
+    }
+
+    this.seedDefaultCategories();
+    this.seedDefaultCommands();
+    this.seedDefaultSettings();
+    break;
+      } catch (err: any) {
+        retries--;
+        if (retries === 0) throw err;
+        try {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private seedDefaultCategories() {
+    const insert = this.db.prepare(
+      'INSERT OR IGNORE INTO categories (name, description, created_at) VALUES (?, ?, ?)'
+    );
+    const now = Date.now();
+    for (const cat of DEFAULT_SUGGESTED_CATEGORIES) {
+      insert.run(cat.name, cat.description, now);
+    }
+  }
+
+  private seedDefaultCommands() {
+    const now = Date.now();
+    const insert = this.db.prepare(`
+      INSERT OR IGNORE INTO dynamic_commands (name, description, category, response, aliases, enabled, is_js, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?)
+    `);
+
+    // General
+    insert.run('rules', 'Bot and group usage rules', 'General', '📜 *ALI-MD Bot Rules*\n1. Do not spam commands\n2. Be respectful in group chats\n3. Enjoy automated convenience!', 'guidelines,rule', now, now);
+    insert.run('socials', 'Official links and socials', 'General', '🌐 *Official ALI-MD Links*\n• GitHub: ALI-MD Bot\n• Channel: Official Updates\n• Bot Status: Operational', 'links,github', now, now);
+    insert.run('info', 'Bot operational specifications', 'General', '🤖 *System Information*\n• Bot: {botName}\n• User: {sender}\n• Active Uptime: {uptime}\n• Engine: Baileys v7 + SQLite', 'botinfo,about', now, now);
+
+    // Group
+    insert.run('tagall', 'Tag all group members', 'Group', '📢 *Tagging all group members...*', 'everyone,all', now, now);
+    insert.run('hidetag', 'Broadcast tag to group members', 'Group', '📢 *Group Announcement!*', 'htag', now, now);
+    insert.run('groupinfo', 'View group metadata & rules', 'Group', '👥 *Group Information and Metadata*', 'ginfo', now, now);
+    insert.run('admins', 'List and tag all group admins', 'Group', '👑 *Group Administrators List*', 'admin', now, now);
+    insert.run('linkgroup', 'Get group invite link', 'Group', '🔗 *Group Invite Link*', 'grouplink', now, now);
+
+    // Fun
+    insert.run('joke', 'Get a funny random joke', 'Fun', '🎭 *Telling a funny joke...*', 'funny', now, now);
+    insert.run('quote', 'Inspirational quote of the day', 'Fun', '💡 *Quote of the Day*', 'inspire', now, now);
+    insert.run('fact', 'Mind-blowing trivia fact', 'Fun', '🧠 *Did You Know?*', 'trivia', now, now);
+    insert.run('roll', 'Roll a 6-sided dice (1-6)', 'Fun', '🎲 *Rolling the dice...*', 'dice', now, now);
+    insert.run('flip', 'Flip a coin (Heads or Tails)', 'Fun', '🪙 *Flipping a coin...*', 'coin', now, now);
+    insert.run('8ball', 'Ask the magic 8-ball', 'Fun', '🎱 *Magic 8-Ball response...*', 'magic8', now, now);
+    insert.run('roast', 'Playful humorous roast', 'Fun', '🔥 *Playful Roast*', 'burn', now, now);
+    insert.run('compliment', 'Wholesome sweet compliment', 'Fun', '✨ *Wholesome Compliment*', 'praise', now, now);
+
+    // Utility
+    insert.run('calc', 'Safe math expression calculator', 'Utility', '🧮 *Math calculation result*', 'calculate', now, now);
+    insert.run('time', 'Current global clock & time', 'Utility', '⏰ *Current time and zone*', 'clock', now, now);
+    insert.run('date', 'Current calendar date', 'Utility', '📅 *Today\'s calendar date*', 'today', now, now);
+    insert.run('password', 'Generate strong password', 'Utility', '🔐 *Secure Password Generated*', 'pwd', now, now);
+  }
+
+  private seedDefaultSettings() {
+    const getSetting = this.db.prepare('SELECT value FROM bot_settings WHERE key = ?');
+    if (!getSetting.get('bot_name')) {
+      this.db.prepare('INSERT INTO bot_settings (key, value) VALUES (?, ?)').run('bot_name', 'ALI-MD BOT');
+    }
+    if (!getSetting.get('prefix')) {
+      this.db.prepare('INSERT INTO bot_settings (key, value) VALUES (?, ?)').run('prefix', '.');
+    }
+    if (!getSetting.get('owner_name')) {
+      this.db.prepare('INSERT INTO bot_settings (key, value) VALUES (?, ?)').run('owner_name', 'ALI-MD Owner');
+    }
+    if (!getSetting.get('welcome_msg_enabled')) {
+      this.db.prepare('INSERT INTO bot_settings (key, value) VALUES (?, ?)').run('welcome_msg_enabled', 'true');
+    }
+    if (!getSetting.get('response_footer')) {
+      this.db.prepare('INSERT INTO bot_settings (key, value) VALUES (?, ?)').run('response_footer', '⚡ Powered by ALI-MD BOT');
+    }
+    if (!getSetting.get('menu_image_url')) {
+      this.db.prepare('INSERT INTO bot_settings (key, value) VALUES (?, ?)').run('menu_image_url', 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80');
+    }
+    if (!getSetting.get('menu_image_enabled')) {
+      this.db.prepare('INSERT INTO bot_settings (key, value) VALUES (?, ?)').run('menu_image_enabled', 'true');
+    }
+  }
+
+  // --- Categories Management ---
+  public getCategories(): CategoryRecord[] {
+    const rows = this.db.prepare('SELECT * FROM categories ORDER BY name ASC').all() as unknown as CategoryRecord[];
+    // Append command counts dynamically
+    const countRows = this.db.prepare(`
+      SELECT category, COUNT(*) as cnt FROM dynamic_commands GROUP BY category
+    `).all() as unknown as { category: string; cnt: number }[];
+
+    const countMap: Record<string, number> = {};
+    for (const r of countRows) {
+      countMap[r.category] = r.cnt;
+    }
+
+    return rows.map((cat) => ({
+      ...cat,
+      command_count: countMap[cat.name] || 0,
+    }));
+  }
+
+  public ensureCategory(name: string, description: string = ''): void {
+    const clean = name.trim();
+    if (!clean) return;
+    this.db.prepare('INSERT OR IGNORE INTO categories (name, description, created_at) VALUES (?, ?, ?)')
+      .run(clean, description || `${clean} commands`, Date.now());
+  }
+
+  public createCategory(name: string, description: string = ''): CategoryRecord {
+    const clean = name.trim();
+    if (!clean || !/^[a-zA-Z0-9_\-\s]{1,40}$/.test(clean)) {
+      throw new Error('Category name must be 1-40 alphanumeric characters.');
+    }
+    const existing = this.db.prepare('SELECT * FROM categories WHERE LOWER(name) = ?').get(clean.toLowerCase());
+    if (existing) {
+      throw new Error(`Category "${clean}" already exists.`);
+    }
+    const now = Date.now();
+    this.db.prepare('INSERT INTO categories (name, description, created_at) VALUES (?, ?, ?)')
+      .run(clean, description.trim() || `${clean} commands`, now);
+    return { name: clean, description, created_at: now, command_count: 0 };
+  }
+
+  public renameCategory(oldName: string, newName: string): void {
+    const cleanOld = oldName.trim();
+    const cleanNew = newName.trim();
+    if (!cleanNew || !/^[a-zA-Z0-9_\-\s]{1,40}$/.test(cleanNew)) {
+      throw new Error('New category name must be 1-40 alphanumeric characters.');
+    }
+
+    // Check if new name exists
+    const target = this.db.prepare('SELECT * FROM categories WHERE LOWER(name) = ?').get(cleanNew.toLowerCase());
+    if (target && cleanOld.toLowerCase() !== cleanNew.toLowerCase()) {
+      throw new Error(`Category "${cleanNew}" already exists.`);
+    }
+
+    // Update categories table
+    this.db.prepare('UPDATE categories SET name = ? WHERE name = ?').run(cleanNew, cleanOld);
+    // Move existing commands to the renamed category
+    this.db.prepare('UPDATE dynamic_commands SET category = ? WHERE category = ?').run(cleanNew, cleanOld);
+  }
+
+  public deleteCategory(name: string): void {
+    const clean = name.trim();
+    // Check if there are commands in this category
+    const check = this.db.prepare('SELECT COUNT(*) as cnt FROM dynamic_commands WHERE category = ?').get(clean) as any;
+    if (check && check.cnt > 0) {
+      throw new Error(`Cannot delete category "${clean}" because it contains ${check.cnt} command(s). Move or delete the commands first.`);
+    }
+    this.db.prepare('DELETE FROM categories WHERE name = ?').run(clean);
+  }
+
+  // --- Dynamic Commands ---
+  public getCommands(): DynamicCommandRecord[] {
+    const stmt = this.db.prepare('SELECT * FROM dynamic_commands ORDER BY category ASC, name ASC');
+    return stmt.all() as unknown as DynamicCommandRecord[];
+  }
+
+  public getEnabledCommands(): DynamicCommandRecord[] {
+    const stmt = this.db.prepare('SELECT * FROM dynamic_commands WHERE enabled = 1 ORDER BY name ASC');
+    return stmt.all() as unknown as DynamicCommandRecord[];
+  }
+
+  public getCommandByName(name: string): DynamicCommandRecord | null {
+    const cleanName = name.toLowerCase().trim().replace(/^\./, '');
+    const stmt = this.db.prepare('SELECT * FROM dynamic_commands WHERE LOWER(name) = ? LIMIT 1');
+    const directMatch = stmt.get(cleanName) as unknown as DynamicCommandRecord | undefined;
+    if (directMatch) return directMatch;
+
+    // Check aliases
+    const all = this.getCommands();
+    for (const cmd of all) {
+      if (cmd.aliases) {
+        const aliasList = cmd.aliases.split(',').map((a) => a.trim().toLowerCase());
+        if (aliasList.includes(cleanName)) {
+          return cmd;
+        }
+      }
+    }
+    return null;
+  }
+
+  public getCommandById(id: number): DynamicCommandRecord | null {
+    const stmt = this.db.prepare('SELECT * FROM dynamic_commands WHERE id = ? LIMIT 1');
+    return (stmt.get(id) as unknown as DynamicCommandRecord) || null;
+  }
+
+  public createCommand(data: {
+    name: string;
+    description?: string;
+    category?: string;
+    response: string;
+    aliases?: string;
+    enabled?: boolean;
+    source_code?: string | null;
+    file_name?: string | null;
+    is_js?: boolean;
+    last_error?: string | null;
+    last_loaded_at?: number | null;
+  }): DynamicCommandRecord {
+    const cleanName = data.name.toLowerCase().trim().replace(/^\./, '');
+    if (!cleanName || !/^[a-z0-9_-]+$/.test(cleanName)) {
+      throw new Error('Command name must contain only letters, numbers, hyphens, and underscores.');
+    }
+
+    const existing = this.getCommandByName(cleanName);
+    if (existing) {
+      throw new Error(`Command or alias "${cleanName}" already exists.`);
+    }
+
+    const category = data.category?.trim() || 'General';
+    this.ensureCategory(category);
+
+    const now = Date.now();
+    const insert = this.db.prepare(`
+      INSERT INTO dynamic_commands (
+        name, description, category, response, aliases, enabled,
+        source_code, file_name, last_error, last_loaded_at, is_js,
+        created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    insert.run(
+      cleanName,
+      data.description?.trim() || '',
+      category,
+      data.response ? data.response.trim() : '',
+      data.aliases ? data.aliases.toLowerCase().replace(/\s+/g, '') : '',
+      data.enabled === false ? 0 : 1,
+      data.source_code || null,
+      data.file_name || `${cleanName}.js`,
+      data.last_error || null,
+      data.last_loaded_at || now,
+      data.is_js ? 1 : 0,
+      now,
+      now
+    );
+
+    return this.getCommandByName(cleanName)!;
+  }
+
+  public updateCommand(
+    id: number,
+    data: {
+      name?: string;
+      description?: string;
+      category?: string;
+      response?: string;
+      aliases?: string;
+      enabled?: boolean;
+      source_code?: string | null;
+      file_name?: string | null;
+      last_error?: string | null;
+      last_loaded_at?: number | null;
+      is_js?: boolean;
+    }
+  ): DynamicCommandRecord {
+    const existing = this.getCommandById(id);
+    if (!existing) {
+      throw new Error('Command not found');
+    }
+
+    const name = data.name !== undefined ? data.name.toLowerCase().trim().replace(/^\./, '') : existing.name;
+    if (!name || !/^[a-z0-9_-]+$/.test(name)) {
+      throw new Error('Command name must contain only letters, numbers, hyphens, and underscores.');
+    }
+
+    // Check duplicate name on other rows
+    if (name !== existing.name) {
+      const dup = this.getCommandByName(name);
+      if (dup && dup.id !== id) {
+        throw new Error(`Command "${name}" already exists.`);
+      }
+    }
+
+    const category = data.category !== undefined ? data.category.trim() : existing.category;
+    if (category) {
+      this.ensureCategory(category);
+    }
+
+    const description = data.description !== undefined ? data.description.trim() : (existing.description || '');
+    const response = data.response !== undefined ? data.response.trim() : (existing.response || '');
+    const aliases = data.aliases !== undefined ? data.aliases.toLowerCase().replace(/\s+/g, '') : (existing.aliases || '');
+    const enabled = data.enabled !== undefined ? (data.enabled ? 1 : 0) : (existing.enabled ? 1 : 0);
+    const source_code = data.source_code !== undefined ? (data.source_code || null) : (existing.source_code || null);
+    const file_name = data.file_name !== undefined ? (data.file_name || null) : (existing.file_name || null);
+    const last_error = data.last_error !== undefined ? (data.last_error || null) : (existing.last_error || null);
+    const last_loaded_at = data.last_loaded_at !== undefined ? (data.last_loaded_at || null) : (existing.last_loaded_at || null);
+    const is_js = data.is_js !== undefined ? (data.is_js ? 1 : 0) : (existing.is_js ? 1 : 0);
+    const now = Date.now();
+
+    const stmt = this.db.prepare(`
+      UPDATE dynamic_commands
+      SET name = ?, description = ?, category = ?, response = ?, aliases = ?, enabled = ?,
+          source_code = ?, file_name = ?, last_error = ?, last_loaded_at = ?, is_js = ?, updated_at = ?
+      WHERE id = ?
+    `);
+
+    stmt.run(
+      name,
+      description,
+      category,
+      response,
+      aliases,
+      enabled,
+      source_code,
+      file_name,
+      last_error,
+      last_loaded_at,
+      is_js,
+      now,
+      id
+    );
+
+    return this.getCommandById(id)!;
+  }
+
+  public updateCommandError(id: number, error: string | null): void {
+    const stmt = this.db.prepare('UPDATE dynamic_commands SET last_error = ?, updated_at = ? WHERE id = ?');
+    stmt.run(error, Date.now(), id);
+  }
+
+  public deleteCommand(id: number): boolean {
+    const stmt = this.db.prepare('DELETE FROM dynamic_commands WHERE id = ?');
+    const result = stmt.run(id);
+    return (result.changes ?? 0) > 0;
+  }
+
+  public toggleCommand(id: number, enabled: boolean): DynamicCommandRecord {
+    const stmt = this.db.prepare('UPDATE dynamic_commands SET enabled = ?, updated_at = ? WHERE id = ?');
+    stmt.run(enabled ? 1 : 0, Date.now(), id);
+    return this.getCommandById(id)!;
+  }
+
+  // --- Inbox Messages ---
+  public saveMessage(msg: {
+    id: string;
+    sessionId: string;
+    remoteJid: string;
+    chatName?: string;
+    senderName?: string;
+    text: string;
+    direction: 'in' | 'out';
+    isCommand?: boolean;
+    timestamp?: number;
+  }): void {
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO inbox_messages (id, session_id, remote_jid, chat_name, sender_name, text, direction, is_command, timestamp)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    stmt.run(
+      msg.id,
+      msg.sessionId,
+      msg.remoteJid,
+      msg.chatName || msg.remoteJid.replace('@s.whatsapp.net', ''),
+      msg.senderName || 'Unknown',
+      msg.text,
+      msg.direction,
+      msg.isCommand ? 1 : 0,
+      msg.timestamp || Date.now()
+    );
+  }
+
+  public getInbox(options: {
+    search?: string;
+    direction?: string;
+    sessionId?: string;
+    limit?: number;
+    offset?: number;
+  } = {}): { messages: InboxMessageRecord[]; total: number } {
+    const limit = options.limit || 50;
+    const offset = options.offset || 0;
+
+    let whereClause = '1=1';
+    const params: any[] = [];
+
+    if (options.sessionId) {
+      whereClause += ' AND session_id = ?';
+      params.push(options.sessionId);
+    }
+
+    if (options.direction && (options.direction === 'in' || options.direction === 'out')) {
+      whereClause += ' AND direction = ?';
+      params.push(options.direction);
+    }
+
+    if (options.search) {
+      whereClause += ' AND (text LIKE ? OR sender_name LIKE ? OR remote_jid LIKE ?)';
+      const term = `%${options.search}%`;
+      params.push(term, term, term);
+    }
+
+    // Count total
+    const countStmt = this.db.prepare(`SELECT COUNT(*) as total FROM inbox_messages WHERE ${whereClause}`);
+    const countResult: any = countStmt.get(...params);
+    const total = countResult ? countResult.total : 0;
+
+    // Get messages
+    const dataStmt = this.db.prepare(`
+      SELECT * FROM inbox_messages
+      WHERE ${whereClause}
+      ORDER BY timestamp DESC
+      LIMIT ? OFFSET ?
+    `);
+    const messages = dataStmt.all(...params, limit, offset) as unknown as InboxMessageRecord[];
+
+    return { messages, total };
+  }
+
+  public clearInbox(sessionId?: string): number {
+    if (sessionId) {
+      const stmt = this.db.prepare('DELETE FROM inbox_messages WHERE session_id = ?');
+      return Number(stmt.run(sessionId).changes ?? 0);
+    } else {
+      const stmt = this.db.prepare('DELETE FROM inbox_messages');
+      return Number(stmt.run().changes ?? 0);
+    }
+  }
+
+  public getDistinctContacts(): { remoteJid: string; chatName: string }[] {
+    try {
+      const stmt = this.db.prepare(`
+        SELECT remote_jid as remoteJid, chat_name as chatName, MAX(timestamp) as lastSeen
+        FROM inbox_messages
+        WHERE remote_jid != 'status@broadcast' AND remote_jid NOT LIKE '%@broadcast'
+        GROUP BY remote_jid
+        ORDER BY lastSeen DESC
+      `);
+      return stmt.all() as unknown as { remoteJid: string; chatName: string }[];
+    } catch {
+      return [];
+    }
+  }
+
+  // --- Audit Logs ---
+  public logAudit(action: string, details: string, ip: string = '127.0.0.1'): void {
+    const stmt = this.db.prepare(`
+      INSERT INTO audit_logs (action, details, ip, timestamp)
+      VALUES (?, ?, ?, ?)
+    `);
+    stmt.run(action, details, ip, Date.now());
+  }
+
+  public getAuditLogs(limit: number = 50): AuditLogRecord[] {
+    const stmt = this.db.prepare('SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT ?');
+    return stmt.all(limit) as unknown as AuditLogRecord[];
+  }
+
+  // --- Restart Events ---
+  public logRestartEvent(reason: string, status: string): void {
+    const stmt = this.db.prepare(`
+      INSERT INTO restart_events (reason, status, timestamp)
+      VALUES (?, ?, ?)
+    `);
+    stmt.run(reason, status, Date.now());
+  }
+
+  public getRestartHistory(limit: number = 20): RestartEventRecord[] {
+    const stmt = this.db.prepare('SELECT * FROM restart_events ORDER BY timestamp DESC LIMIT ?');
+    return stmt.all(limit) as unknown as RestartEventRecord[];
+  }
+
+  // --- Admin Sessions ---
+  public createSession(token: string, expiresAt: number, ip: string = ''): void {
+    const stmt = this.db.prepare(`
+      INSERT INTO admin_sessions (token, created_at, expires_at, ip)
+      VALUES (?, ?, ?, ?)
+    `);
+    stmt.run(token, Date.now(), expiresAt, ip);
+  }
+
+  public getSession(token: string): AdminSessionRecord | null {
+    const stmt = this.db.prepare('SELECT * FROM admin_sessions WHERE token = ? LIMIT 1');
+    const session = stmt.get(token) as unknown as AdminSessionRecord | undefined;
+    if (!session) return null;
+
+    if (session.expires_at < Date.now()) {
+      this.deleteSession(token);
+      return null;
+    }
+    return session;
+  }
+
+  public deleteSession(token: string): void {
+    this.db.prepare('DELETE FROM admin_sessions WHERE token = ?').run(token);
+  }
+
+  public cleanExpiredSessions(): void {
+    this.db.prepare('DELETE FROM admin_sessions WHERE expires_at < ?').run(Date.now());
+  }
+
+  // --- Bot Settings ---
+  public getSettings(): Record<string, string> {
+    const rows = this.db.prepare('SELECT key, value FROM bot_settings').all() as unknown as { key: string; value: string }[];
+    const map: Record<string, string> = {};
+    for (const r of rows) {
+      map[r.key] = r.value;
+    }
+    if (!map.menu_image_url) {
+      map.menu_image_url = 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80';
+    }
+    if (!map.menu_image_enabled) {
+      map.menu_image_enabled = 'true';
+    }
+    if (!map.render_url) {
+      map.render_url = (process.env.RENDER_EXTERNAL_URL || 'https://alixmd-mo4x.onrender.com').trim();
+    }
+    if (!map.keep_alive_enabled) {
+      map.keep_alive_enabled = 'true';
+    }
+    if (!map.keep_alive_interval_minutes) {
+      map.keep_alive_interval_minutes = '10';
+    }
+    return map;
+  }
+
+  public updateSetting(key: string, value: string): void {
+    this.db.prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)').run(key, value);
+  }
+
+  // --- Session Backups (Persistent Auth Recovery) ---
+  public saveSessionBackup(data: {
+    sessionId: string;
+    phoneNumber?: string | null;
+    userJid?: string | null;
+    credsJson: string;
+    sessionString?: string | null;
+    connectedAt?: number | null;
+  }): void {
+    const now = Date.now();
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO session_backups (
+        session_id, phone_number, user_jid, creds_json, session_string,
+        connected_at, last_active_at, is_active, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, COALESCE((SELECT created_at FROM session_backups WHERE session_id = ?), ?), ?)
+    `);
+    stmt.run(
+      data.sessionId,
+      data.phoneNumber || null,
+      data.userJid || null,
+      data.credsJson,
+      data.sessionString || null,
+      data.connectedAt || now,
+      now,
+      data.sessionId,
+      now,
+      now
+    );
+  }
+
+  public getLatestSessionBackup(): SessionBackupRecord | null {
+    try {
+      const stmt = this.db.prepare(`
+        SELECT * FROM session_backups
+        WHERE is_active = 1 AND creds_json IS NOT NULL
+        ORDER BY updated_at DESC
+        LIMIT 1
+      `);
+      const row = stmt.get() as unknown as SessionBackupRecord | undefined;
+      return row || null;
+    } catch {
+      return null;
+    }
+  }
+
+  public getSessionBackup(sessionId: string): SessionBackupRecord | null {
+    try {
+      const stmt = this.db.prepare('SELECT * FROM session_backups WHERE session_id = ?');
+      const row = stmt.get(sessionId) as unknown as SessionBackupRecord | undefined;
+      return row || null;
+    } catch {
+      return null;
+    }
+  }
+
+  public getAllSessionBackups(): SessionBackupRecord[] {
+    try {
+      const stmt = this.db.prepare('SELECT * FROM session_backups ORDER BY updated_at DESC');
+      return stmt.all() as unknown as SessionBackupRecord[];
+    } catch {
+      return [];
+    }
+  }
+
+  public deleteSessionBackup(sessionId: string): void {
+    try {
+      this.db.prepare('DELETE FROM session_backups WHERE session_id = ?').run(sessionId);
+      this.db.prepare('DELETE FROM session_auth_files WHERE session_id = ?').run(sessionId);
+    } catch {
+      // ignore
+    }
+  }
+
+  // --- Session Auth Files Persistence (Indestructible Keys & Creds) ---
+  public saveSessionAuthFile(sessionId: string, fileName: string, fileContent: string): void {
+    try {
+      const now = Date.now();
+      const stmt = this.db.prepare(`
+        INSERT OR REPLACE INTO session_auth_files (session_id, file_name, file_content, updated_at)
+        VALUES (?, ?, ?, ?)
+      `);
+      stmt.run(sessionId, fileName, fileContent, now);
+    } catch {
+      // ignore
+    }
+  }
+
+  public getSessionAuthFiles(sessionId: string): { file_name: string; file_content: string }[] {
+    try {
+      const stmt = this.db.prepare(`
+        SELECT file_name, file_content FROM session_auth_files
+        WHERE session_id = ?
+      `);
+      return stmt.all(sessionId) as unknown as { file_name: string; file_content: string }[];
+    } catch {
+      return [];
+    }
+  }
+
+  public getAllSessionAuthFiles(): { session_id: string; file_name: string; file_content: string }[] {
+    try {
+      const stmt = this.db.prepare('SELECT session_id, file_name, file_content FROM session_auth_files');
+      return stmt.all() as unknown as { session_id: string; file_name: string; file_content: string }[];
+    } catch {
+      return [];
+    }
+  }
+
+  public deleteSessionAuthFiles(sessionId: string): void {
+    try {
+      this.db.prepare('DELETE FROM session_auth_files WHERE session_id = ?').run(sessionId);
+    } catch {
+      // ignore
+    }
+  }
+
+  // --- Connected Accounts Tracking ---
+  public upsertConnectedAccount(data: {
+    phoneNumber: string;
+    userJid?: string | null;
+    displayName?: string | null;
+    status?: string;
+  }): void {
+    const now = Date.now();
+    const cleanPhone = data.phoneNumber.replace(/[^0-9]/g, '');
+    if (!cleanPhone) return;
+
+    const stmt = this.db.prepare(`
+      INSERT INTO connected_accounts (
+        phone_number, user_jid, display_name, first_paired_at, last_connected_at, status
+      )
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(phone_number) DO UPDATE SET
+        user_jid = COALESCE(excluded.user_jid, connected_accounts.user_jid),
+        display_name = COALESCE(excluded.display_name, connected_accounts.display_name),
+        last_connected_at = excluded.last_connected_at,
+        status = excluded.status
+    `);
+    stmt.run(
+      cleanPhone,
+      data.userJid || `${cleanPhone}@s.whatsapp.net`,
+      data.displayName || null,
+      now,
+      now,
+      data.status || 'active'
+    );
+  }
+
+  public getConnectedAccounts(): ConnectedAccountRecord[] {
+    try {
+      const stmt = this.db.prepare('SELECT * FROM connected_accounts ORDER BY last_connected_at DESC');
+      return stmt.all() as unknown as ConnectedAccountRecord[];
+    } catch {
+      return [];
+    }
+  }
+
+  public removeConnectedAccount(phoneNumber: string): void {
+    try {
+      const cleanPhone = phoneNumber.replace(/[^0-9]/g, '');
+      this.db.prepare('DELETE FROM connected_accounts WHERE phone_number = ?').run(cleanPhone);
+    } catch {
+      // ignore
+    }
+  }
+
+  public close(): void {
+    try {
+      this.db.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export const botDb = new BotDatabase();

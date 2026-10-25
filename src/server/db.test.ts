@@ -1,0 +1,103 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'fs';
+import path from 'path';
+import { BotDatabase } from './db.ts';
+
+test('BotDatabase initializes schema, seeds defaults, and performs command CRUD', () => {
+  const tempDbPath = path.resolve(process.cwd(), 'temp_test_db_unit.sqlite');
+  if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
+
+  const db = new BotDatabase(tempDbPath);
+
+  // Check default seed commands
+  const initialCommands = db.getCommands();
+  assert.ok(initialCommands.length >= 3, 'Should seed default commands');
+  assert.ok(initialCommands.some((c) => c.name === 'rules'));
+
+  // Create command
+  const created = db.createCommand({
+    name: 'customcmd',
+    description: 'Custom test command',
+    category: 'Test',
+    response: 'Hello from custom command!',
+    aliases: 'testcmd,mycmd',
+    enabled: true,
+  });
+
+  assert.equal(created.name, 'customcmd');
+  assert.equal(created.category, 'Test');
+
+  // Query by alias
+  const byAlias = db.getCommandByName('testcmd');
+  assert.ok(byAlias);
+  assert.equal(byAlias?.id, created.id);
+
+  // Toggle command
+  const disabled = db.toggleCommand(created.id, false);
+  assert.equal(disabled.enabled, 0);
+
+  // Update command
+  const updated = db.updateCommand(created.id, {
+    response: 'Updated response text',
+  });
+  assert.equal(updated.response, 'Updated response text');
+
+  // Delete command
+  const deleted = db.deleteCommand(created.id);
+  assert.equal(deleted, true);
+  assert.equal(db.getCommandByName('customcmd'), null);
+
+  // Test Inbox messages
+  db.saveMessage({
+    id: 'msg-123',
+    sessionId: '923402748529',
+    remoteJid: '923001234567@s.whatsapp.net',
+    senderName: 'TestUser',
+    text: 'Hello world test message',
+    direction: 'in',
+    isCommand: false,
+  });
+
+  const inbox = db.getInbox({ sessionId: '923402748529' });
+  assert.equal(inbox.total, 1);
+  assert.equal(inbox.messages[0].text, 'Hello world test message');
+
+  // Test Audit logs
+  db.logAudit('TEST_ACTION', 'Unit test audit event', '127.0.0.1');
+  const logs = db.getAuditLogs(10);
+  assert.ok(logs.length >= 1);
+  assert.equal(logs[0].action, 'TEST_ACTION');
+
+  // Test Sessions
+  const token = 'token-xyz-123';
+  db.createSession(token, Date.now() + 100000, '127.0.0.1');
+  const session = db.getSession(token);
+  assert.ok(session);
+  assert.equal(session?.token, token);
+
+  db.deleteSession(token);
+  assert.equal(db.getSession(token), null);
+
+  // Test Session Backups & Auth Files (Indestructible across updates)
+  db.saveSessionBackup({
+    sessionId: '923402748529',
+    phoneNumber: '923402748529',
+    userJid: '923402748529@s.whatsapp.net',
+    credsJson: JSON.stringify({ me: { id: '923402748529:1@s.whatsapp.net' }, registered: true }),
+    sessionString: 'ALIXMD~testsessionstring',
+  });
+  const backup = db.getLatestSessionBackup();
+  assert.ok(backup);
+  assert.equal(backup?.phone_number, '923402748529');
+
+  db.saveSessionAuthFile('923402748529', 'creds.json', '{"me":{"id":"923402748529"}}');
+  db.saveSessionAuthFile('923402748529', 'pre-key-1.json', '{"key":"secret"}');
+  const authFiles = db.getSessionAuthFiles('923402748529');
+  assert.equal(authFiles.length, 2);
+  assert.ok(authFiles.some((f) => f.file_name === 'creds.json'));
+  assert.ok(authFiles.some((f) => f.file_name === 'pre-key-1.json'));
+
+  db.close();
+  if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
+});

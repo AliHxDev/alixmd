@@ -1,0 +1,108 @@
+export interface LogEntry {
+  id: string;
+  timestamp: string;
+  message: string;
+  type: 'info' | 'success' | 'warn' | 'error';
+}
+
+export interface BotStatus {
+  connected: boolean;
+  connectionState: 'idle' | 'pairing' | 'connecting' | 'open' | 'close';
+  pairingCode: string | null;
+  phoneNumber: string | null;
+  userJid: string | null;
+  connectedAt: number | null;
+  processUptimeSeconds?: number;
+  logs: LogEntry[];
+  hasSession: boolean;
+  workerStatus?: 'operational' | 'restarting' | 'stopped';
+  processedMessagesCount?: number;
+  executedCommandsCount?: number;
+  lastActivityAt?: number | null;
+  sessionHealth?: 'Optimal' | 'Degraded' | 'Offline';
+}
+
+export interface DynamicCommand {
+  id: number;
+  name: string;
+  description: string;
+  category: string;
+  response: string;
+  aliases: string;
+  enabled: number;
+  source_code?: string | null;
+  file_name?: string | null;
+  last_error?: string | null;
+  last_loaded_at?: number | null;
+  is_js?: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CategoryItem {
+  name: string;
+  description: string;
+  created_at: number;
+  command_count?: number;
+}
+
+export interface InboxMessage {
+  id: string;
+  session_id: string;
+  remote_jid: string;
+  chat_name: string;
+  sender_name: string;
+  text: string;
+  direction: 'in' | 'out';
+  is_command: number;
+  timestamp: number;
+}
+
+export interface AuditLog {
+  id: number;
+  action: string;
+  details: string;
+  ip: string;
+  timestamp: number;
+}
+
+export interface RestartEvent {
+  id: number;
+  reason: string;
+  status: string;
+  timestamp: number;
+}
+
+export interface ConnectedAccount {
+  phoneNumber: string;
+  userJid?: string | null;
+  displayName?: string | null;
+  firstPairedAt: number;
+  lastConnectedAt: number;
+  status: 'active' | 'standby' | 'disconnected';
+}
+
+export interface SessionBackupInfo {
+  sessionId: string;
+  phoneNumber?: string;
+  userJid?: string;
+  hasBackup: boolean;
+  sessionString?: string;
+  updatedAt: number;
+}
+
+export interface AdminOverviewData {
+  bot: BotStatus;
+  totalCommands: number;
+  enabledCommands: number;
+  totalCategories?: number;
+  totalInboxMessages: number;
+  totalConnectedAccounts?: number;
+  sessionString?: string | null;
+  memory: {
+    rssMb: number;
+    heapUsedMb: number;
+  };
+  systemUptime: number;
+  recentAuditLogs: AuditLog[];
+}
