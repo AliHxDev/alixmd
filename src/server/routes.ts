@@ -3,7 +3,7 @@ import path from 'path';
 import AdmZip from 'adm-zip';
 import { Router, Request, Response } from 'express';
 import { whatsappService, resolveImageBuffer } from './whatsapp.ts';
-import { validatePhoneNumber } from '../utils/phone.ts';
+import { validatePhoneNumber, sanitizePairingCode, validatePairingCode } from '../utils/phone.ts';
 import { botDb } from './db.ts';
 import { validateCommandCode } from './commandRunner.ts';
 import { getMenuMessage } from '../bot/commands.ts';
@@ -75,7 +75,7 @@ apiRouter.get('/pairing/status', (_req: Request, res: Response) => {
 
 // Request real Baileys pairing code (supports both /pair and /pairing/request)
 const handlePairingRequest = async (req: Request, res: Response) => {
-  const { phone, phoneNumber } = req.body || {};
+  const { phone, phoneNumber, customCode } = req.body || {};
   const targetPhone = phone || phoneNumber;
 
   const validation = validatePhoneNumber(targetPhone);
@@ -87,11 +87,17 @@ const handlePairingRequest = async (req: Request, res: Response) => {
   }
 
   try {
-    const rawCode = await whatsappService.requestPairingCode(validation.normalized);
+    const rawCode = await whatsappService.requestPairingCode(
+      validation.normalized,
+      customCode && typeof customCode === 'string' ? customCode.trim() : undefined
+    );
     const cleanCode = (rawCode || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
     const formattedCode = cleanCode.length === 8
       ? `${cleanCode.slice(0, 4)}-${cleanCode.slice(4)}`
       : cleanCode;
+
+    const settings = botDb.getSettings();
+    const isCustom = settings.custom_pairing_code_enabled !== 'false' || Boolean(customCode);
 
     return res.json({
       success: true,
@@ -99,6 +105,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
         pairingCode: cleanCode,
         formattedCode,
         phone: validation.normalized,
+        isCustomCode: isCustom,
         expiresInSeconds: 60,
         instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Link with phone number instead, then enter this code.',
       },
@@ -1056,7 +1063,11 @@ apiRouter.put('/admin/settings', requireAdminAuth, (req: Request, res: Response)
     let count = 0;
     for (const [k, v] of Object.entries(settings)) {
       if (typeof k === 'string' && v !== undefined) {
-        botDb.updateSetting(k, String(v));
+        let valToSave = String(v);
+        if (k === 'custom_pairing_code') {
+          valToSave = sanitizePairingCode(valToSave);
+        }
+        botDb.updateSetting(k, valToSave);
         count++;
       }
     }
@@ -1068,8 +1079,13 @@ apiRouter.put('/admin/settings', requireAdminAuth, (req: Request, res: Response)
     return res.status(400).json({ success: false, error: 'Key and value (or settings object) are required.' });
   }
 
-  botDb.updateSetting(key, String(value));
-  botDb.logAudit('UPDATE_SETTING', `Updated setting ${key} = ${value}`, ip);
+  let finalValue = String(value);
+  if (key === 'custom_pairing_code') {
+    finalValue = sanitizePairingCode(finalValue);
+  }
+
+  botDb.updateSetting(key, finalValue);
+  botDb.logAudit('UPDATE_SETTING', `Updated setting ${key} = ${finalValue}`, ip);
 
   res.json({ success: true, message: 'Setting updated successfully.' });
 });

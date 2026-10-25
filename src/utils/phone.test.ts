@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizePhoneNumber, validatePhoneNumber, formatPairingCode } from './phone.ts';
+import {
+  normalizePhoneNumber,
+  validatePhoneNumber,
+  formatPairingCode,
+  sanitizePairingCode,
+  validatePairingCode,
+} from './phone.ts';
 
 test('normalizePhoneNumber removes non-digit characters', () => {
   assert.equal(normalizePhoneNumber('+1 (555) 234-5678', '+1'), '15552345678');
@@ -40,4 +46,22 @@ test('formatPairingCode formats 8-character string with middle dash', () => {
   assert.equal(formatPairingCode('12345678'), '1234-5678');
   assert.equal(formatPairingCode('abcdEFGH'), 'ABCD-EFGH');
   assert.equal(formatPairingCode('ABCD-EFGH'), 'ABCD-EFGH');
+});
+
+test('sanitizePairingCode handles ALIXMD24 and Crockford keypad rules', () => {
+  // ALIXMD24 has 'I' which maps to '1' for WhatsApp keypad compatibility
+  assert.equal(sanitizePairingCode('ALIXMD24'), 'AL1XMD24');
+  assert.equal(sanitizePairingCode('alixmd24'), 'AL1XMD24');
+  assert.equal(sanitizePairingCode('AL1X-MD24'), 'AL1XMD24');
+  assert.equal(sanitizePairingCode('BOSS7788'), 'BOSS7788');
+  assert.equal(sanitizePairingCode(''), 'AL1XMD24');
+});
+
+test('validatePairingCode checks length and normalizes', () => {
+  assert.equal(validatePairingCode('').valid, false);
+  assert.equal(validatePairingCode('12345').valid, false);
+  assert.equal(validatePairingCode('1234567890').valid, false);
+  const result = validatePairingCode('ALIXMD24');
+  assert.equal(result.valid, true);
+  assert.equal(result.normalized, 'AL1XMD24');
 });

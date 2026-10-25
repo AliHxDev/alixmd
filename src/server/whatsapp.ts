@@ -17,7 +17,7 @@ import {
   isMenuCommand,
   DEFAULT_MENU_IMAGE_URL,
 } from '../bot/commands.ts';
-import { normalizePhoneNumber } from '../utils/phone.ts';
+import { normalizePhoneNumber, sanitizePairingCode } from '../utils/phone.ts';
 import { botDb } from './db.ts';
 
 const makeWASocket: any = (baileysPkg as any).default || baileysPkg;
@@ -996,7 +996,7 @@ class WhatsAppService {
     }
   }
 
-  public async requestPairingCode(phone: string): Promise<string> {
+  public async requestPairingCode(phone: string, requestedCustomCode?: string): Promise<string> {
     const cleanPhone = normalizePhoneNumber(phone);
 
     // Prevent duplicate simultaneous pairing requests
@@ -1008,11 +1008,25 @@ class WhatsAppService {
       throw new Error('WhatsApp is already connected and active.');
     }
 
+    // Determine custom pairing code (from request or bot admin settings)
+    const settings = botDb.getSettings();
+    const isCustomEnabled = settings.custom_pairing_code_enabled !== 'false';
+    let targetCode: string | undefined = undefined;
+
+    if (requestedCustomCode && requestedCustomCode.trim()) {
+      targetCode = sanitizePairingCode(requestedCustomCode.trim());
+    } else if (isCustomEnabled) {
+      targetCode = sanitizePairingCode(settings.custom_pairing_code || 'AL1XMD24');
+    }
+
     this.isPairingInProgress = true;
     this.phoneNumber = cleanPhone;
     this.welcomeMessageSent = false;
 
-    this.addLog(`Initiating pairing handshake for WhatsApp: +${cleanPhone}...`, 'info');
+    this.addLog(
+      `Initiating pairing handshake for WhatsApp: +${cleanPhone}${targetCode ? ` with custom code [${targetCode}]` : ''}...`,
+      'info'
+    );
 
     try {
       // Clear any partial unauthenticated session data so a clean, fresh keypair is created
@@ -1064,10 +1078,14 @@ class WhatsAppService {
         throw new Error('This session is already registered. Reset session if you want to link a different number.');
       }
 
-      const code = await sock.requestPairingCode(cleanPhone);
+      // Call Baileys with target custom pairing code (or undefined for random)
+      const code = await sock.requestPairingCode(cleanPhone, targetCode);
       this.pairingCode = code;
       this.connectionState = 'pairing';
-      this.addLog(`Pairing code generated: ${code}. Enter in WhatsApp Linked Devices now!`, 'success');
+      this.addLog(
+        `Pairing code generated: ${code}${targetCode ? ` (Custom Code: ${targetCode})` : ''}. Enter in WhatsApp Linked Devices now!`,
+        'success'
+      );
       return code;
     } catch (err: any) {
       this.addLog(`Failed to request pairing code: ${err.message}`, 'error');

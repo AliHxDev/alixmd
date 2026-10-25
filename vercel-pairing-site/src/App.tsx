@@ -62,6 +62,7 @@ export default function App() {
   const [copied, setCopied] = useState(false);
   const [isPairedSuccess, setIsPairedSuccess] = useState(false);
   const [connectedUserJid, setConnectedUserJid] = useState<string | null>(null);
+  const [isCustomCode, setIsCustomCode] = useState(false);
 
   // FAQ Accordion Active State
   const [openFaq, setOpenFaq] = useState<number | null>(null);
@@ -153,6 +154,7 @@ export default function App() {
 
       setPairingCode(code);
       setFormattedCode(formatted);
+      setIsCustomCode(Boolean(json.data?.isCustomCode));
       setExpiresIn(60);
       setIsPairedSuccess(false);
 
@@ -430,10 +432,18 @@ export default function App() {
                 {pairingCode && (
                   <div className="mt-6 pt-6 border-t border-slate-800/80 space-y-4">
                     <div className="flex items-center justify-between text-xs text-slate-400">
-                      <span className="font-bold uppercase tracking-wider text-emerald-400 flex items-center space-x-1.5">
-                        <Sparkles className="w-3.5 h-3.5" />
-                        <span>Your Pairing Code</span>
-                      </span>
+                      <div className="flex items-center space-x-2">
+                        <span className="font-bold uppercase tracking-wider text-emerald-400 flex items-center space-x-1.5">
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>Your Pairing Code</span>
+                        </span>
+                        {isCustomCode && (
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 flex items-center gap-1 font-bold">
+                            <Zap className="w-3 h-3 text-cyan-400" />
+                            <span>VIP Code</span>
+                          </span>
+                        )}
+                      </div>
                       <span className="text-[11px] font-mono">
                         Valid for:{' '}
                         <strong className={expiresIn <= 15 ? 'text-rose-400 font-bold' : 'text-slate-300'}>

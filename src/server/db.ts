@@ -759,6 +759,12 @@ export class BotDatabase {
     if (!map.keep_alive_interval_minutes) {
       map.keep_alive_interval_minutes = '10';
     }
+    if (!map.custom_pairing_code_enabled) {
+      map.custom_pairing_code_enabled = 'true';
+    }
+    if (!map.custom_pairing_code) {
+      map.custom_pairing_code = 'AL1XMD24';
+    }
     return map;
   }
 

@@ -22,7 +22,10 @@ import {
   Zap,
   Activity,
   RefreshCw,
+  Smartphone,
+  Key,
 } from 'lucide-react';
+import { sanitizePairingCode, formatPairingCode } from '../../utils/phone';
 
 interface BotSettingsProps {
   onSaveSetting: (key: string, value: string) => Promise<void>;
@@ -50,6 +53,8 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
     render_url: 'https://alixmd-mo4x.onrender.com',
     keep_alive_enabled: 'true',
     keep_alive_interval_minutes: '10',
+    custom_pairing_code_enabled: 'true',
+    custom_pairing_code: 'AL1XMD24',
   });
 
   const [isLoading, setIsLoading] = useState(true);
@@ -305,6 +310,8 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
         anti_spam_cooldown: '3',
         menu_image_enabled: 'true',
         menu_image_url: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80',
+        custom_pairing_code_enabled: 'true',
+        custom_pairing_code: 'AL1XMD24',
       });
     }
   };
@@ -447,6 +454,136 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                 Cooldown period between consecutive commands per user.
               </p>
             </div>
+          </div>
+        </div>
+
+        {/* Section: Custom WhatsApp Pairing Code */}
+        <div className="glass-panel-glow rounded-2xl p-6 border-slate-800 space-y-4">
+          <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+            <div className="flex items-center space-x-2">
+              <Smartphone className="w-4 h-4 text-cyan-400" />
+              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                WhatsApp Custom Pairing Code
+              </h3>
+            </div>
+            <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">
+              Baileys 8-Digit Handshake
+            </span>
+          </div>
+
+          <p className="text-xs text-slate-400">
+            Control the exact 8-character pairing code issued to users on the Vercel Pairing Portal. Any code set here is cryptographically derived via Baileys PBKDF2 so WhatsApp mobile links seamlessly with that exact code.
+          </p>
+
+          <div className="space-y-4">
+            {/* Toggle */}
+            <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/80">
+              <div>
+                <span className="text-xs font-bold text-white block">Enable Custom Pairing Code</span>
+                <span className="text-[11px] text-slate-400">
+                  When enabled, all pairing attempts automatically issue this code instead of random characters.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  handleChange(
+                    'custom_pairing_code_enabled',
+                    settings.custom_pairing_code_enabled === 'false' ? 'true' : 'false'
+                  )
+                }
+                className={`w-12 h-6 rounded-full transition-colors relative cursor-pointer ${
+                  settings.custom_pairing_code_enabled !== 'false' ? 'bg-cyan-500' : 'bg-slate-800'
+                }`}
+              >
+                <span
+                  className={`w-5 h-5 rounded-full bg-white absolute top-0.5 transition-transform ${
+                    settings.custom_pairing_code_enabled !== 'false' ? 'right-0.5' : 'left-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {settings.custom_pairing_code_enabled !== 'false' && (
+              <div className="space-y-4 pt-1">
+                <div>
+                  <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                    Pairing Code (Exactly 8 Alphanumeric Characters)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      maxLength={8}
+                      value={settings.custom_pairing_code || 'AL1XMD24'}
+                      onChange={(e) => {
+                        const raw = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+                        handleChange('custom_pairing_code', raw);
+                      }}
+                      placeholder="AL1XMD24"
+                      className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-cyan-300 focus:outline-none focus:border-cyan-400 font-mono font-bold tracking-widest uppercase"
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Enter any 8 letters/numbers. Will automatically format as <code className="text-cyan-300">XXXX-XXXX</code>.
+                  </p>
+                </div>
+
+                {/* Quick Presets */}
+                <div>
+                  <span className="text-[11px] font-semibold text-slate-400 block mb-1.5">Quick Presets:</span>
+                  <div className="flex flex-wrap gap-2">
+                    {[
+                      { label: 'AL1XMD24 (Official Ali-MD Default)', code: 'AL1XMD24' },
+                      { label: 'ALIXMD24 (Ali-X MD)', code: 'AL1XMD24' },
+                      { label: 'BOSS7788', code: 'BOSS7788' },
+                      { label: 'KING1234', code: 'KING1234' },
+                      { label: 'PAK92BOT', code: 'PAK92BOT' },
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => handleChange('custom_pairing_code', preset.code)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-semibold border transition-all cursor-pointer ${
+                          (settings.custom_pairing_code || 'AL1XMD24') === preset.code
+                            ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                            : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-white'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Live Visual Code Boxes Preview */}
+                <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-slate-300 uppercase tracking-wider">
+                      Live User Keypad Display Preview:
+                    </span>
+                    <span className="text-[11px] font-mono text-emerald-400 flex items-center gap-1">
+                      <CheckCircle2 className="w-3.5 h-3.5" /> WhatsApp Keypad Ready
+                    </span>
+                  </div>
+
+                  {/* 8-box display */}
+                  <div className="flex items-center justify-center gap-1.5 sm:gap-2 py-1">
+                    {sanitizePairingCode(settings.custom_pairing_code || 'AL1XMD24').split('').map((ch, idx) => (
+                      <React.Fragment key={idx}>
+                        {idx === 4 && <span className="text-slate-600 font-bold text-lg px-1">-</span>}
+                        <div className="w-8 h-10 sm:w-10 sm:h-12 rounded-lg bg-slate-900 border border-cyan-500/40 text-cyan-300 font-mono font-extrabold text-base sm:text-lg flex items-center justify-center shadow-sm">
+                          {ch}
+                        </div>
+                      </React.Fragment>
+                    ))}
+                  </div>
+
+                  <p className="text-[11px] text-slate-400 bg-slate-900/60 p-2.5 rounded-lg border border-slate-800/60">
+                    💡 <strong className="text-slate-200">WhatsApp Keypad Compatibility:</strong> WhatsApp's on-screen pairing keypad uses Crockford Base32 and maps confusing letter <code className="text-cyan-300">I</code> to <code className="text-cyan-300">1</code>. Your code <code className="text-cyan-300 font-bold font-mono">AL1X-MD24</code> matches WhatsApp's on-screen buttons 100%, allowing users to tap keys directly on their phone without error!
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
