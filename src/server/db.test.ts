@@ -98,6 +98,28 @@ test('BotDatabase initializes schema, seeds defaults, and performs command CRUD'
   assert.ok(authFiles.some((f) => f.file_name === 'creds.json'));
   assert.ok(authFiles.some((f) => f.file_name === 'pre-key-1.json'));
 
+  // Test in-memory settings caching & fast path
+  const settingsFirst = db.getSettings();
+  assert.ok(settingsFirst.prefix);
+  db.updateSetting('prefix', '!');
+  const settingsSecond = db.getSettings();
+  assert.equal(settingsSecond.prefix, '!');
+
+  // Test enabled commands caching
+  const enabledFirst = db.getEnabledCommands();
+  assert.ok(enabledFirst.length > 0);
+  const newCmd = db.createCommand({
+    name: 'cachetest',
+    response: 'tested',
+    category: 'Test',
+    enabled: true,
+  });
+  const enabledSecond = db.getEnabledCommands();
+  assert.ok(enabledSecond.some((c) => c.name === 'cachetest'));
+  db.deleteCommand(newCmd.id);
+  const enabledThird = db.getEnabledCommands();
+  assert.ok(!enabledThird.some((c) => c.name === 'cachetest'));
+
   db.close();
   if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
 });

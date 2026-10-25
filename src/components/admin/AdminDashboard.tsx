@@ -14,6 +14,7 @@ import {
   WifiOff,
   ShieldCheck,
   ChevronRight,
+  Radio,
 } from 'lucide-react';
 import { AdminOverview } from './AdminOverview.tsx';
 import { ConnectedSessions } from './ConnectedSessions.tsx';
@@ -22,6 +23,7 @@ import { InboxView } from './InboxView.tsx';
 import { MessageCenter } from './MessageCenter.tsx';
 import { BotControls } from './BotControls.tsx';
 import { BotSettings } from './BotSettings.tsx';
+import { AutoJoinManager } from './AutoJoinManager.tsx';
 import { ToastContainer, type ToastMessage } from './Toast.tsx';
 import type {
   AdminOverviewData,
@@ -44,6 +46,7 @@ export type AdminTab =
   | 'sessions'
   | 'commands'
   | 'inbox'
+  | 'autojoin'
   | 'send'
   | 'controls'
   | 'settings';
@@ -611,6 +614,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </button>
 
         <button
+          onClick={() => setActiveTab('autojoin')}
+          className={`px-3.5 py-2 rounded-xl font-bold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
+            activeTab === 'autojoin'
+              ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
+              : 'text-slate-400 hover:text-white hover:bg-slate-900/60'
+          }`}
+        >
+          <Radio className="w-4 h-4" />
+          <span>Channels &amp; Groups</span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('send')}
           className={`px-3.5 py-2 rounded-xl font-bold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
             activeTab === 'send'
@@ -706,6 +721,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             onClearInbox={handleClearInbox}
             onRefresh={() => fetchInbox(inboxPage, inboxSearch, inboxDirection)}
             isLoading={isLoading}
+          />
+        )}
+
+        {activeTab === 'autojoin' && (
+          <AutoJoinManager
+            token={token}
+            onRefresh={refreshAllData}
+            isBotConnected={isConnected}
           />
         )}
 

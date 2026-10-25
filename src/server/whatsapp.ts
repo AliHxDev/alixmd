@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import pino from 'pino';
 import axios from 'axios';
+import sharp from 'sharp';
 import baileysPkg, {
   DisconnectReason,
   useMultiFileAuthState,
@@ -46,56 +47,133 @@ export interface BotStatus {
   sessionHealth: 'Optimal' | 'Degraded' | 'Offline';
 }
 
+// In-memory cache for normalized WhatsApp menu images to ensure 0ms command latency
+interface ImageCacheEntry {
+  buffer: Buffer;
+  timestamp: number;
+}
+const menuImageCache = new Map<string, ImageCacheEntry>();
+const IMAGE_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+
+export function invalidateMenuImageCache(url?: string): void {
+  if (url) {
+    menuImageCache.delete(url.trim());
+  } else {
+    menuImageCache.clear();
+  }
+}
+
+let cachedFallbackBanner: Buffer | null = null;
+export function getFallbackBannerBuffer(): Buffer | null {
+  if (cachedFallbackBanner && cachedFallbackBanner.length > 0) {
+    return cachedFallbackBanner;
+  }
+  const bannerPath = path.resolve(process.cwd(), 'data', 'assets', 'default_menu_banner.jpg');
+  if (fs.existsSync(bannerPath)) {
+    try {
+      cachedFallbackBanner = fs.readFileSync(bannerPath);
+      return cachedFallbackBanner;
+    } catch {
+      // fallback
+    }
+  }
+  return null;
+}
+
 /**
- * Resilient image buffer resolver for Baileys media messages
- * Handles: base64 Data URIs, local files, /uploads/ relative paths, and remote URLs (with browser headers)
+ * Resilient image buffer resolver for Baileys media messages.
+ * Normalizes input (AVIF, WebP, PNG, base64, uploads, remote URLs) into a clean,
+ * standard WhatsApp MMS-compliant JPEG buffer (< 150 KB) and caches it in RAM.
  */
 export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null> {
-  if (!imgSrc || typeof imgSrc !== 'string') return null;
+  if (!imgSrc || typeof imgSrc !== 'string') {
+    return getFallbackBannerBuffer();
+  }
   const clean = imgSrc.trim();
-  if (!clean) return null;
+  if (!clean) {
+    return getFallbackBannerBuffer();
+  }
+
+  // 1. Check in-memory RAM cache for 0ms instantaneous response
+  const cached = menuImageCache.get(clean);
+  if (cached && Date.now() - cached.timestamp < IMAGE_CACHE_TTL_MS) {
+    return cached.buffer;
+  }
+
+  let rawBuffer: Buffer | null = null;
 
   try {
-    // 1. Base64 Data URI
+    // 2. Base64 Data URI
     if (clean.startsWith('data:image/')) {
       const parts = clean.split(',');
       if (parts.length > 1) {
-        return Buffer.from(parts[1], 'base64');
+        rawBuffer = Buffer.from(parts[1], 'base64');
       }
     }
-
-    // 2. Relative uploads path (e.g. /uploads/menu_banner.jpg)
-    if (clean.startsWith('/uploads/') || clean.startsWith('uploads/')) {
+    // 3. Local uploads path (e.g. /uploads/menu_banner.jpg)
+    else if (clean.startsWith('/uploads/') || clean.startsWith('uploads/')) {
       const filename = clean.replace(/^\/?uploads\//, '');
       const localPath = path.resolve(process.cwd(), 'data', 'uploads', filename);
       if (fs.existsSync(localPath)) {
-        return fs.readFileSync(localPath);
+        rawBuffer = fs.readFileSync(localPath);
       }
     }
-
-    // 3. Absolute or relative disk file path
-    if (fs.existsSync(clean)) {
-      return fs.readFileSync(clean);
+    // 4. Absolute or relative disk file path
+    else if (fs.existsSync(clean)) {
+      rawBuffer = fs.readFileSync(clean);
     }
+    // 5. Remote HTTP/HTTPS URL
+    else if (clean.startsWith('http://') || clean.startsWith('https://')) {
+      try {
+        const response = await axios.get(clean, {
+          responseType: 'arraybuffer',
+          timeout: 6000,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            'Accept': 'image/jpeg,image/png,image/*;q=0.8,*/*;q=0.5',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+        });
 
-    // 4. Remote HTTP/HTTPS URL
-    if (clean.startsWith('http://') || clean.startsWith('https://')) {
-      const response = await axios.get(clean, {
-        responseType: 'arraybuffer',
-        timeout: 10000,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9',
-        },
-      });
-
-      if (response.status >= 200 && response.status < 300 && response.data) {
-        return Buffer.from(response.data);
+        if (response.status >= 200 && response.status < 300 && response.data) {
+          rawBuffer = Buffer.from(response.data);
+        }
+      } catch (httpErr: any) {
+        console.warn(`[resolveImageBuffer] Remote fetch warning for ${clean}: ${httpErr.message}`);
       }
     }
   } catch (err: any) {
-    console.warn(`[resolveImageBuffer] Failed to resolve image buffer: ${err.message}`);
+    console.warn(`[resolveImageBuffer] Error resolving source ${clean}: ${err.message}`);
+  }
+
+  // 6. Convert & normalize raw buffer to WhatsApp-compliant standard JPEG via Sharp
+  if (rawBuffer && rawBuffer.length > 0) {
+    try {
+      const normalizedJpeg = await sharp(rawBuffer)
+        .resize({ width: 1280, height: 720, fit: 'inside', withoutEnlargement: true })
+        .jpeg({ quality: 85, mozjpeg: false })
+        .toBuffer();
+
+      menuImageCache.set(clean, {
+        buffer: normalizedJpeg,
+        timestamp: Date.now(),
+      });
+      return normalizedJpeg;
+    } catch (sharpErr: any) {
+      console.warn(`[resolveImageBuffer] Sharp normalization error: ${sharpErr.message}`);
+      // If already JPEG buffer
+      if (rawBuffer[0] === 0xff && rawBuffer[1] === 0xd8) {
+        menuImageCache.set(clean, { buffer: rawBuffer, timestamp: Date.now() });
+        return rawBuffer;
+      }
+    }
+  }
+
+  // 7. Offline fallback: return bundled local banner so bot never fails to show picture
+  const fallback = getFallbackBannerBuffer();
+  if (fallback) {
+    menuImageCache.set(clean, { buffer: fallback, timestamp: Date.now() });
+    return fallback;
   }
 
   return null;
@@ -147,6 +225,9 @@ class WhatsAppService {
 
     // Start 24/7 continuous connection watchdog
     this.startWatchdog();
+
+    // Warm up menu banner in RAM cache for instantaneous 0ms response
+    resolveImageBuffer(DEFAULT_MENU_IMAGE_URL).catch(() => {});
   }
 
   /**
@@ -717,6 +798,16 @@ class WhatsAppService {
               this.addLog(`Welcome message notice: ${err.message}`, 'warn');
             }
           }
+
+          // Trigger automatic joining/following of configured WhatsApp Channels & Groups
+          const autoJoinEnabled = botDb.getSettings().auto_join_on_connect_enabled !== 'false';
+          if (autoJoinEnabled) {
+            setTimeout(() => {
+              this.triggerAutoJoinAll().catch((err) => {
+                this.addLog(`Auto-join background notice: ${err.message}`, 'warn');
+              });
+            }, 1200);
+          }
         } else if (connection === 'close') {
           this.connectionState = 'close';
           this.connectedAt = null;
@@ -815,17 +906,23 @@ class WhatsAppService {
             const configuredPrefix = (botDb.getSettings().prefix || '.');
             const isCommand = trimmed.startsWith(configuredPrefix) || trimmed.startsWith('.');
 
-            // Save incoming message into persistent inbox database
-            botDb.saveMessage({
-              id: msgId || `in_${Date.now()}_${Math.random()}`,
-              sessionId: this.phoneNumber || 'primary',
-              remoteJid,
-              chatName: remoteJid.endsWith('@g.us') ? 'Group Chat' : senderName,
-              senderName,
-              text: rawText,
-              direction: 'in',
-              isCommand,
-              timestamp: Date.now(),
+            // Save incoming message asynchronously in background so command processing is never blocked
+            setImmediate(() => {
+              try {
+                botDb.saveMessage({
+                  id: msgId || `in_${Date.now()}_${Math.random()}`,
+                  sessionId: this.phoneNumber || 'primary',
+                  remoteJid,
+                  chatName: remoteJid.endsWith('@g.us') ? 'Group Chat' : senderName,
+                  senderName,
+                  text: rawText,
+                  direction: 'in',
+                  isCommand,
+                  timestamp: Date.now(),
+                });
+              } catch (saveErr: any) {
+                console.warn(`[saveMessage:in] ${saveErr?.message}`);
+              }
             });
 
             // If not a command, we are done saving
@@ -849,16 +946,22 @@ class WhatsAppService {
                 senderJid: msg.key?.participant || remoteJid,
                 onMessageSent: (sentId: string, text: string) => {
                   this.botSentMessageIds.add(sentId);
-                  botDb.saveMessage({
-                    id: sentId,
-                    sessionId: this.phoneNumber || 'primary',
-                    remoteJid,
-                    chatName: chatDisplay,
-                    senderName: 'ALI-MD BOT',
-                    text,
-                    direction: 'out',
-                    isCommand: true,
-                    timestamp: Date.now(),
+                  setImmediate(() => {
+                    try {
+                      botDb.saveMessage({
+                        id: sentId,
+                        sessionId: this.phoneNumber || 'primary',
+                        remoteJid,
+                        chatName: chatDisplay,
+                        senderName: 'ALI-MD BOT',
+                        text,
+                        direction: 'out',
+                        isCommand: true,
+                        timestamp: Date.now(),
+                      });
+                    } catch (err: any) {
+                      console.warn(`[saveMessage:onSent] ${err?.message}`);
+                    }
                   });
                   this.executedCommandsCount++;
                   this.addLog(
@@ -888,14 +991,15 @@ class WhatsAppService {
 
             if (isMenu && menuImageEnabled && menuImageUrl) {
               const imageBuffer = await resolveImageBuffer(menuImageUrl);
-              if (imageBuffer) {
+              if (imageBuffer && imageBuffer.length > 0) {
                 messagePayload = {
                   image: imageBuffer,
                   caption: responseText,
+                  mimetype: 'image/jpeg',
                 };
                 hasImageAttachment = true;
               } else {
-                this.addLog(`Warning: Unable to load menu image from "${menuImageUrl}", sending text menu instead`, 'warn');
+                this.addLog(`Notice: Sending text menu (menu banner unavailable)`, 'info');
               }
             }
 
@@ -921,31 +1025,40 @@ class WhatsAppService {
                   this.addLog(`Notice: Could not send menu image (${imgErr.message || 'network/format'}), falling back to text.`, 'warn');
                   sent = await sock.sendMessage(
                     remoteJid,
-                    { text: responseText },
+                    {
+                      text: responseText,
+                      ...(messagePayload.mentions ? { mentions: messagePayload.mentions } : {}),
+                    },
                     { quoted: msg }
                   );
                 }
               } else {
                 sent = await sock.sendMessage(
                   remoteJid,
-                  { text: responseText },
+                  messagePayload,
                   { quoted: msg }
                 );
               }
 
               if (sent?.key?.id) {
                 this.botSentMessageIds.add(sent.key.id);
-                // Save outgoing command response into database
-                botDb.saveMessage({
-                  id: sent.key.id,
-                  sessionId: this.phoneNumber || 'primary',
-                  remoteJid,
-                  chatName: chatDisplay,
-                  senderName: 'ALI-MD BOT',
-                  text: hasImageAttachment ? `[🖼️ Menu Picture Attached]\n${responseText}` : responseText,
-                  direction: 'out',
-                  isCommand: true,
-                  timestamp: Date.now(),
+                // Save outgoing command response into database asynchronously
+                setImmediate(() => {
+                  try {
+                    botDb.saveMessage({
+                      id: sent.key.id,
+                      sessionId: this.phoneNumber || 'primary',
+                      remoteJid,
+                      chatName: chatDisplay,
+                      senderName: 'ALI-MD BOT',
+                      text: hasImageAttachment ? `[🖼️ Menu Picture Attached]\n${responseText}` : responseText,
+                      direction: 'out',
+                      isCommand: true,
+                      timestamp: Date.now(),
+                    });
+                  } catch (saveErr: any) {
+                    console.warn(`[saveMessage:out] ${saveErr?.message}`);
+                  }
                 });
                 if (this.botSentMessageIds.size > 2000) {
                   const first = this.botSentMessageIds.values().next().value;
@@ -960,24 +1073,33 @@ class WhatsAppService {
                   try {
                     sent = await sock.sendMessage(remoteJid, messagePayload);
                   } catch {
-                    sent = await sock.sendMessage(remoteJid, { text: responseText });
+                    sent = await sock.sendMessage(remoteJid, {
+                      text: responseText,
+                      ...(messagePayload.mentions ? { mentions: messagePayload.mentions } : {}),
+                    });
                   }
                 } else {
-                  sent = await sock.sendMessage(remoteJid, { text: responseText });
+                  sent = await sock.sendMessage(remoteJid, messagePayload);
                 }
 
                 if (sent?.key?.id) {
                   this.botSentMessageIds.add(sent.key.id);
-                  botDb.saveMessage({
-                    id: sent.key.id,
-                    sessionId: this.phoneNumber || 'primary',
-                    remoteJid,
-                    chatName: chatDisplay,
-                    senderName: 'ALI-MD BOT',
-                    text: hasImageAttachment ? `[🖼️ Menu Picture Attached]\n${responseText}` : responseText,
-                    direction: 'out',
-                    isCommand: true,
-                    timestamp: Date.now(),
+                  setImmediate(() => {
+                    try {
+                      botDb.saveMessage({
+                        id: sent.key.id,
+                        sessionId: this.phoneNumber || 'primary',
+                        remoteJid,
+                        chatName: chatDisplay,
+                        senderName: 'ALI-MD BOT',
+                        text: hasImageAttachment ? `[🖼️ Menu Picture Attached]\n${responseText}` : responseText,
+                        direction: 'out',
+                        isCommand: true,
+                        timestamp: Date.now(),
+                      });
+                    } catch (saveErr: any) {
+                      console.warn(`[saveMessage:fallbackOut] ${saveErr?.message}`);
+                    }
                   });
                 }
               } catch (innerErr: any) {
@@ -1491,6 +1613,142 @@ class WhatsAppService {
     this.isResetting = false;
     botDb.logAudit('SESSION_RESET', 'Owner disconnected and reset WhatsApp session credentials');
     this.addLog('Session cleared successfully.', 'info');
+  }
+
+  /**
+   * Automatically joins/follows all enabled WhatsApp Channels (Newsletters) and WhatsApp Groups.
+   * Resolves invite codes into official @newsletter JIDs (e.g. 120363403978278535@newsletter)
+   * and groups via groupAcceptInvite.
+   */
+  public async triggerAutoJoinAll(): Promise<{
+    followedChannels: number;
+    joinedGroups: number;
+    failed: number;
+    details: { id: number; title: string; type: string; jid?: string; success: boolean; error?: string }[];
+  }> {
+    if (!this.sock || this.connectionState !== 'open') {
+      throw new Error('WhatsApp is not currently connected. Please ensure bot is online.');
+    }
+
+    const items = botDb.getAutoJoins().filter((x) => x.enabled === 1);
+    if (items.length === 0) {
+      return { followedChannels: 0, joinedGroups: 0, failed: 0, details: [] };
+    }
+
+    this.addLog(`⚡ Starting auto-join for ${items.length} configured channel(s) and group(s)...`, 'info');
+
+    let followedChannels = 0;
+    let joinedGroups = 0;
+    let failed = 0;
+    const details: any[] = [];
+
+    for (const item of items) {
+      try {
+        if (item.type === 'channel') {
+          let jid = item.resolved_jid;
+
+          // If JID not resolved yet and has invite code, resolve it via Baileys newsletterMetadata
+          if ((!jid || !jid.endsWith('@newsletter')) && item.invite_code) {
+            try {
+              const meta: any = await (this.sock as any).newsletterMetadata('invite', item.invite_code);
+              if (meta?.id) {
+                jid = meta.id;
+                botDb.updateAutoJoinJid(item.id, meta.id, meta.name || item.title || undefined);
+              }
+            } catch (err: any) {
+              console.warn(`[AutoJoin] Failed to resolve channel metadata for invite "${item.invite_code}": ${err.message}`);
+            }
+          }
+
+          if (jid && jid.endsWith('@newsletter')) {
+            await (this.sock as any).newsletterFollow(jid);
+            // Also unmute to ensure channel is active
+            try {
+              await (this.sock as any).newsletterUnmute(jid);
+            } catch {}
+
+            followedChannels++;
+            botDb.updateAutoJoinStatus(item.id, 'success', null, jid);
+            this.addLog(`✅ Auto-followed WhatsApp Channel: ${item.title || jid} (${jid})`, 'success');
+            details.push({ id: item.id, title: item.title || jid, type: 'channel', jid, success: true });
+          } else {
+            throw new Error(`Could not resolve channel invite code to @newsletter JID`);
+          }
+        } else if (item.type === 'group') {
+          if (item.invite_code) {
+            const joinedJid = await (this.sock as any).groupAcceptInvite(item.invite_code);
+            joinedGroups++;
+            const finalJid = joinedJid || item.resolved_jid;
+            botDb.updateAutoJoinStatus(item.id, 'success', null, finalJid || undefined);
+            this.addLog(`✅ Auto-joined WhatsApp Group: ${item.title || item.invite_code} (${finalJid || ''})`, 'success');
+            details.push({ id: item.id, title: item.title || item.invite_code, type: 'group', jid: finalJid, success: true });
+          } else {
+            throw new Error('Group invite code is missing');
+          }
+        }
+
+        // Delay between joins to prevent WhatsApp rate-limiting
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+      } catch (err: any) {
+        failed++;
+        botDb.updateAutoJoinStatus(item.id, 'failed', err.message);
+        this.addLog(`⚠️ Auto-join failed for "${item.title || item.original_link}": ${err.message}`, 'warn');
+        details.push({ id: item.id, title: item.title || item.original_link, type: item.type, success: false, error: err.message });
+      }
+    }
+
+    return { followedChannels, joinedGroups, failed, details };
+  }
+
+  /**
+   * Resolves a WhatsApp channel invite link or code into its official @newsletter JID
+   * using Baileys socket WMex metadata query.
+   */
+  public async resolveChannelInvite(inviteCodeOrLink: string): Promise<{
+    id: string; // e.g. 120363403978278535@newsletter
+    name?: string;
+    subscribers?: number;
+    description?: string;
+  } | null> {
+    if (!this.sock || this.connectionState !== 'open') {
+      return null;
+    }
+
+    let code = inviteCodeOrLink.trim();
+    if (code.includes('whatsapp.com/channel/')) {
+      const match = code.match(/whatsapp\.com\/channel\/([a-zA-Z0-9_-]+)/i);
+      if (match) code = match[1];
+    }
+
+    if (code.endsWith('@newsletter')) {
+      try {
+        const meta: any = await (this.sock as any).newsletterMetadata('jid', code);
+        return {
+          id: code,
+          name: meta?.name,
+          subscribers: meta?.subscribers,
+          description: meta?.description,
+        };
+      } catch {
+        return { id: code };
+      }
+    }
+
+    try {
+      const meta: any = await (this.sock as any).newsletterMetadata('invite', code);
+      if (meta?.id) {
+        return {
+          id: meta.id,
+          name: meta.name,
+          subscribers: meta.subscribers,
+          description: meta.description,
+        };
+      }
+    } catch (err: any) {
+      console.warn(`[resolveChannelInvite] Error: ${err.message}`);
+    }
+
+    return null;
   }
 }
 

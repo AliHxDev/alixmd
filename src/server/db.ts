@@ -82,6 +82,21 @@ export interface ConnectedAccountRecord {
   status: string;
 }
 
+export interface AutoJoinRecord {
+  id: number;
+  type: 'channel' | 'group';
+  original_link: string;
+  invite_code?: string | null;
+  resolved_jid?: string | null;
+  title?: string | null;
+  enabled: number;
+  last_joined_at?: number | null;
+  last_status?: string | null;
+  last_error?: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
 export const DEFAULT_SUGGESTED_CATEGORIES = [
   { name: 'AI', description: 'Artificial Intelligence, LLMs, and generation commands' },
   { name: 'Anime', description: 'Anime, manga, and character info' },
@@ -98,6 +113,20 @@ export const DEFAULT_SUGGESTED_CATEGORIES = [
 export class BotDatabase {
   private db: DatabaseSync;
   private dbPath: string;
+  private settingsCache: Record<string, string> | null = null;
+  private commandsCache: DynamicCommandRecord[] | null = null;
+  private enabledCommandsCache: DynamicCommandRecord[] | null = null;
+  private commandNameLookup: Map<string, DynamicCommandRecord> | null = null;
+
+  public invalidateSettingsCache(): void {
+    this.settingsCache = null;
+  }
+
+  public invalidateCommandCache(): void {
+    this.commandsCache = null;
+    this.enabledCommandsCache = null;
+    this.commandNameLookup = null;
+  }
 
   constructor(customPath?: string) {
     if (customPath) {
@@ -221,6 +250,21 @@ export class BotDatabase {
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (session_id, file_name)
       );
+
+      CREATE TABLE IF NOT EXISTS bot_auto_joins (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        type TEXT NOT NULL,
+        original_link TEXT NOT NULL,
+        invite_code TEXT,
+        resolved_jid TEXT,
+        title TEXT,
+        enabled INTEGER DEFAULT 1,
+        last_joined_at INTEGER,
+        last_status TEXT DEFAULT 'pending',
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
 
     // Migration columns for existing database
@@ -242,6 +286,7 @@ export class BotDatabase {
     this.seedDefaultCategories();
     this.seedDefaultCommands();
     this.seedDefaultSettings();
+    this.seedDefaultAutoJoins();
     break;
       } catch (err: any) {
         retries--;
@@ -326,6 +371,29 @@ export class BotDatabase {
     }
   }
 
+  private seedDefaultAutoJoins() {
+    try {
+      const check = this.db.prepare('SELECT COUNT(*) as cnt FROM bot_auto_joins').get() as any;
+      if (check && check.cnt === 0) {
+        const now = Date.now();
+        this.db.prepare(`
+          INSERT INTO bot_auto_joins (type, original_link, invite_code, resolved_jid, title, enabled, last_status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, 1, 'pending', ?, ?)
+        `).run(
+          'channel',
+          'https://whatsapp.com/channel/120363403978278535@newsletter',
+          '120363403978278535@newsletter',
+          '120363403978278535@newsletter',
+          'Official WhatsApp Channel',
+          now,
+          now
+        );
+      }
+    } catch {
+      // safe fallback
+    }
+  }
+
   // --- Categories Management ---
   public getCategories(): CategoryRecord[] {
     const rows = this.db.prepare('SELECT * FROM categories ORDER BY name ASC').all() as unknown as CategoryRecord[];
@@ -384,6 +452,7 @@ export class BotDatabase {
     this.db.prepare('UPDATE categories SET name = ? WHERE name = ?').run(cleanNew, cleanOld);
     // Move existing commands to the renamed category
     this.db.prepare('UPDATE dynamic_commands SET category = ? WHERE category = ?').run(cleanNew, cleanOld);
+    this.invalidateCommandCache();
   }
 
   public deleteCategory(name: string): void {
@@ -394,39 +463,74 @@ export class BotDatabase {
       throw new Error(`Cannot delete category "${clean}" because it contains ${check.cnt} command(s). Move or delete the commands first.`);
     }
     this.db.prepare('DELETE FROM categories WHERE name = ?').run(clean);
+    this.invalidateCommandCache();
   }
 
   // --- Dynamic Commands ---
   public getCommands(): DynamicCommandRecord[] {
+    if (this.commandsCache) {
+      return this.commandsCache;
+    }
     const stmt = this.db.prepare('SELECT * FROM dynamic_commands ORDER BY category ASC, name ASC');
-    return stmt.all() as unknown as DynamicCommandRecord[];
+    const rows = stmt.all() as unknown as DynamicCommandRecord[];
+    this.commandsCache = rows;
+    return rows;
   }
 
   public getEnabledCommands(): DynamicCommandRecord[] {
+    if (this.enabledCommandsCache) {
+      return this.enabledCommandsCache;
+    }
     const stmt = this.db.prepare('SELECT * FROM dynamic_commands WHERE enabled = 1 ORDER BY name ASC');
-    return stmt.all() as unknown as DynamicCommandRecord[];
+    const rows = stmt.all() as unknown as DynamicCommandRecord[];
+    this.enabledCommandsCache = rows;
+    return rows;
+  }
+
+  private buildCommandLookup(): Map<string, DynamicCommandRecord> {
+    const map = new Map<string, DynamicCommandRecord>();
+    const all = this.getCommands();
+    for (const cmd of all) {
+      const nameKey = cmd.name.toLowerCase().trim().replace(/^\./, '');
+      if (nameKey && !map.has(nameKey)) {
+        map.set(nameKey, cmd);
+      }
+      if (cmd.aliases) {
+        for (const a of cmd.aliases.split(',')) {
+          const aliasKey = a.toLowerCase().trim().replace(/^\./, '');
+          if (aliasKey && !map.has(aliasKey)) {
+            map.set(aliasKey, cmd);
+          }
+        }
+      }
+    }
+    this.commandNameLookup = map;
+    return map;
   }
 
   public getCommandByName(name: string): DynamicCommandRecord | null {
     const cleanName = name.toLowerCase().trim().replace(/^\./, '');
+    if (!this.commandNameLookup) {
+      this.buildCommandLookup();
+    }
+    const cached = this.commandNameLookup?.get(cleanName);
+    if (cached) return cached;
+
+    // Fallback direct SQLite query if lookup missed
     const stmt = this.db.prepare('SELECT * FROM dynamic_commands WHERE LOWER(name) = ? LIMIT 1');
     const directMatch = stmt.get(cleanName) as unknown as DynamicCommandRecord | undefined;
-    if (directMatch) return directMatch;
-
-    // Check aliases
-    const all = this.getCommands();
-    for (const cmd of all) {
-      if (cmd.aliases) {
-        const aliasList = cmd.aliases.split(',').map((a) => a.trim().toLowerCase());
-        if (aliasList.includes(cleanName)) {
-          return cmd;
-        }
-      }
+    if (directMatch) {
+      this.commandNameLookup?.set(cleanName, directMatch);
+      return directMatch;
     }
     return null;
   }
 
   public getCommandById(id: number): DynamicCommandRecord | null {
+    if (this.commandsCache) {
+      const found = this.commandsCache.find((c) => c.id === id);
+      if (found) return found;
+    }
     const stmt = this.db.prepare('SELECT * FROM dynamic_commands WHERE id = ? LIMIT 1');
     return (stmt.get(id) as unknown as DynamicCommandRecord) || null;
   }
@@ -483,6 +587,7 @@ export class BotDatabase {
       now
     );
 
+    this.invalidateCommandCache();
     return this.getCommandByName(cleanName)!;
   }
 
@@ -559,23 +664,27 @@ export class BotDatabase {
       id
     );
 
+    this.invalidateCommandCache();
     return this.getCommandById(id)!;
   }
 
   public updateCommandError(id: number, error: string | null): void {
     const stmt = this.db.prepare('UPDATE dynamic_commands SET last_error = ?, updated_at = ? WHERE id = ?');
     stmt.run(error, Date.now(), id);
+    this.invalidateCommandCache();
   }
 
   public deleteCommand(id: number): boolean {
     const stmt = this.db.prepare('DELETE FROM dynamic_commands WHERE id = ?');
     const result = stmt.run(id);
+    this.invalidateCommandCache();
     return (result.changes ?? 0) > 0;
   }
 
   public toggleCommand(id: number, enabled: boolean): DynamicCommandRecord {
     const stmt = this.db.prepare('UPDATE dynamic_commands SET enabled = ?, updated_at = ? WHERE id = ?');
     stmt.run(enabled ? 1 : 0, Date.now(), id);
+    this.invalidateCommandCache();
     return this.getCommandById(id)!;
   }
 
@@ -739,6 +848,9 @@ export class BotDatabase {
 
   // --- Bot Settings ---
   public getSettings(): Record<string, string> {
+    if (this.settingsCache) {
+      return { ...this.settingsCache };
+    }
     const rows = this.db.prepare('SELECT key, value FROM bot_settings').all() as unknown as { key: string; value: string }[];
     const map: Record<string, string> = {};
     for (const r of rows) {
@@ -765,11 +877,18 @@ export class BotDatabase {
     if (!map.custom_pairing_code) {
       map.custom_pairing_code = 'AL1XMD24';
     }
-    return map;
+    if (!map.auto_join_on_connect_enabled) {
+      map.auto_join_on_connect_enabled = 'true';
+    }
+    this.settingsCache = map;
+    return { ...this.settingsCache };
   }
 
   public updateSetting(key: string, value: string): void {
     this.db.prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)').run(key, value);
+    if (this.settingsCache) {
+      this.settingsCache[key] = value;
+    }
   }
 
   // --- Session Backups (Persistent Auth Recovery) ---
@@ -937,6 +1056,106 @@ export class BotDatabase {
     } catch {
       // ignore
     }
+  }
+
+  // --- Auto-Join Channels & Groups Management ---
+  public getAutoJoins(): AutoJoinRecord[] {
+    try {
+      const stmt = this.db.prepare('SELECT * FROM bot_auto_joins ORDER BY id ASC');
+      return stmt.all() as unknown as AutoJoinRecord[];
+    } catch {
+      return [];
+    }
+  }
+
+  public getAutoJoinById(id: number): AutoJoinRecord | null {
+    const stmt = this.db.prepare('SELECT * FROM bot_auto_joins WHERE id = ? LIMIT 1');
+    return (stmt.get(id) as unknown as AutoJoinRecord) || null;
+  }
+
+  public createAutoJoin(data: {
+    type: 'channel' | 'group';
+    original_link: string;
+    invite_code?: string | null;
+    resolved_jid?: string | null;
+    title?: string | null;
+    enabled?: boolean;
+  }): AutoJoinRecord {
+    const now = Date.now();
+    const cleanLink = data.original_link.trim();
+    const enabledVal = data.enabled === false ? 0 : 1;
+
+    const stmt = this.db.prepare(`
+      INSERT INTO bot_auto_joins (
+        type, original_link, invite_code, resolved_jid, title, enabled, last_status, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+    `);
+
+    const result = stmt.run(
+      data.type,
+      cleanLink,
+      data.invite_code || null,
+      data.resolved_jid || null,
+      data.title ? data.title.trim() : null,
+      enabledVal,
+      now,
+      now
+    );
+
+    const newId = Number(result.lastInsertRowid);
+    return this.getAutoJoinById(newId)!;
+  }
+
+  public updateAutoJoinJid(id: number, resolvedJid: string, title?: string): void {
+    const now = Date.now();
+    if (title) {
+      this.db.prepare(`
+        UPDATE bot_auto_joins
+        SET resolved_jid = ?, title = ?, updated_at = ?
+        WHERE id = ?
+      `).run(resolvedJid, title, now, id);
+    } else {
+      this.db.prepare(`
+        UPDATE bot_auto_joins
+        SET resolved_jid = ?, updated_at = ?
+        WHERE id = ?
+      `).run(resolvedJid, now, id);
+    }
+  }
+
+  public updateAutoJoinStatus(
+    id: number,
+    status: 'pending' | 'success' | 'failed',
+    error?: string | null,
+    resolvedJid?: string
+  ): void {
+    const now = Date.now();
+    if (resolvedJid) {
+      this.db.prepare(`
+        UPDATE bot_auto_joins
+        SET last_status = ?, last_error = ?, last_joined_at = (CASE WHEN ? = 'success' THEN ? ELSE last_joined_at END), resolved_jid = ?, updated_at = ?
+        WHERE id = ?
+      `).run(status, error || null, status, now, resolvedJid, now, id);
+    } else {
+      this.db.prepare(`
+        UPDATE bot_auto_joins
+        SET last_status = ?, last_error = ?, last_joined_at = (CASE WHEN ? = 'success' THEN ? ELSE last_joined_at END), updated_at = ?
+        WHERE id = ?
+      `).run(status, error || null, status, now, now, id);
+    }
+  }
+
+  public toggleAutoJoin(id: number, enabled: boolean): AutoJoinRecord {
+    const now = Date.now();
+    this.db.prepare('UPDATE bot_auto_joins SET enabled = ?, updated_at = ? WHERE id = ?')
+      .run(enabled ? 1 : 0, now, id);
+    return this.getAutoJoinById(id)!;
+  }
+
+  public deleteAutoJoin(id: number): boolean {
+    const stmt = this.db.prepare('DELETE FROM bot_auto_joins WHERE id = ?');
+    return Number(stmt.run(id).changes ?? 0) > 0;
   }
 
   public close(): void {

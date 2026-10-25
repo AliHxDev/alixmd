@@ -6,6 +6,7 @@ import {
   formatPairingCode,
   sanitizePairingCode,
   validatePairingCode,
+  parseAutoJoinLink,
 } from './phone.ts';
 
 test('normalizePhoneNumber removes non-digit characters', () => {
@@ -64,4 +65,34 @@ test('validatePairingCode checks length and normalizes', () => {
   const result = validatePairingCode('ALIXMD24');
   assert.equal(result.valid, true);
   assert.equal(result.normalized, 'AL1XMD24');
+});
+
+test('parseAutoJoinLink handles direct newsletter JIDs, channel URLs, and group URLs', () => {
+  // Direct @newsletter JID
+  const jidRes = parseAutoJoinLink('120363403978278535@newsletter');
+  assert.equal(jidRes.valid, true);
+  assert.equal(jidRes.type, 'channel');
+  assert.equal(jidRes.resolvedJid, '120363403978278535@newsletter');
+
+  // Channel Invite URL
+  const channelUrlRes = parseAutoJoinLink('https://whatsapp.com/channel/0029Va4K0PZ4Crfhj3P5kO2m');
+  assert.equal(channelUrlRes.valid, true);
+  assert.equal(channelUrlRes.type, 'channel');
+  assert.equal(channelUrlRes.inviteCode, '0029Va4K0PZ4Crfhj3P5kO2m');
+
+  // Bare numbers converted to @newsletter
+  const numRes = parseAutoJoinLink('120363403978278535');
+  assert.equal(numRes.valid, true);
+  assert.equal(numRes.type, 'channel');
+  assert.equal(numRes.resolvedJid, '120363403978278535@newsletter');
+
+  // Group Invite URL
+  const groupUrlRes = parseAutoJoinLink('https://chat.whatsapp.com/AbcDef12345678');
+  assert.equal(groupUrlRes.valid, true);
+  assert.equal(groupUrlRes.type, 'group');
+  assert.equal(groupUrlRes.inviteCode, 'AbcDef12345678');
+
+  // Invalid input
+  assert.equal(parseAutoJoinLink('').valid, false);
+  assert.equal(parseAutoJoinLink('https://google.com').valid, false);
 });

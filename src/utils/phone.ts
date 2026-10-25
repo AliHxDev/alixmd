@@ -198,3 +198,110 @@ export function formatPairingCode(code: string): string {
   }
   return code;
 }
+
+export interface ParsedAutoJoin {
+  valid: boolean;
+  type: 'channel' | 'group';
+  inviteCode?: string | null;
+  resolvedJid?: string | null;
+  displayHint?: string;
+  error?: string;
+}
+
+/**
+ * Parses and validates WhatsApp Channel and Group invite links or JIDs.
+ * Automatically handles:
+ * - Channel URLs: https://whatsapp.com/channel/0029Va...
+ * - Group URLs: https://chat.whatsapp.com/...
+ * - Direct Newsletter JIDs: 120363403978278535@newsletter
+ * - Direct raw numbers: 120363403978278535 -> 120363403978278535@newsletter
+ */
+export function parseAutoJoinLink(input: string): ParsedAutoJoin {
+  if (!input || typeof input !== 'string') {
+    return { valid: false, type: 'channel', error: 'Link or JID cannot be empty.' };
+  }
+  const clean = input.trim();
+
+  // 1. Direct Newsletter JID (e.g. 120363403978278535@newsletter)
+  if (clean.includes('@newsletter')) {
+    const match = clean.match(/([0-9]{15,25}@newsletter)/i);
+    if (match) {
+      return {
+        valid: true,
+        type: 'channel',
+        resolvedJid: match[1].toLowerCase(),
+        displayHint: 'Direct Newsletter JID',
+      };
+    }
+  }
+
+  // 2. Direct Group JID (e.g. 120363...@g.us)
+  if (clean.includes('@g.us')) {
+    const match = clean.match(/([0-9-]+@g\.us)/i);
+    if (match) {
+      return {
+        valid: true,
+        type: 'group',
+        resolvedJid: match[1].toLowerCase(),
+        displayHint: 'Direct Group JID',
+      };
+    }
+  }
+
+  // 3. WhatsApp Channel link (e.g. https://whatsapp.com/channel/0029Va4K0PZ4Crfhj3P5kO2m)
+  const channelMatch = clean.match(/whatsapp\.com\/channel\/([a-zA-Z0-9_-]+)/i);
+  if (channelMatch) {
+    const code = channelMatch[1];
+    if (code.endsWith('@newsletter')) {
+      return {
+        valid: true,
+        type: 'channel',
+        resolvedJid: code.toLowerCase(),
+        displayHint: 'Newsletter JID',
+      };
+    }
+    return {
+      valid: true,
+      type: 'channel',
+      inviteCode: code,
+      displayHint: 'Channel Invite Link (Auto-converts to @newsletter)',
+    };
+  }
+
+  // 4. WhatsApp Group invite link (e.g. https://chat.whatsapp.com/AbcDef123456)
+  const groupMatch = clean.match(/chat\.whatsapp\.com\/([a-zA-Z0-9_-]+)/i);
+  if (groupMatch) {
+    return {
+      valid: true,
+      type: 'group',
+      inviteCode: groupMatch[1],
+      displayHint: 'WhatsApp Group Invite Link',
+    };
+  }
+
+  // 5. Bare invite code for channel (starts with 0029V...)
+  if (/^0029[a-zA-Z0-9_-]{10,25}$/.test(clean)) {
+    return {
+      valid: true,
+      type: 'channel',
+      inviteCode: clean,
+      displayHint: 'Channel Invite Code',
+    };
+  }
+
+  // 6. Bare digits (e.g. 120363403978278535) -> convert to newsletter JID!
+  if (/^[0-9]{15,25}$/.test(clean)) {
+    return {
+      valid: true,
+      type: 'channel',
+      resolvedJid: `${clean}@newsletter`,
+      displayHint: 'Converted to @newsletter JID',
+    };
+  }
+
+  return {
+    valid: false,
+    type: 'channel',
+    error: 'Please enter a valid WhatsApp channel link (whatsapp.com/channel/...), group invite link (chat.whatsapp.com/...), or @newsletter JID.',
+  };
+}

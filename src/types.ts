@@ -106,3 +106,18 @@ export interface AdminOverviewData {
   systemUptime: number;
   recentAuditLogs: AuditLog[];
 }
+
+export interface AutoJoinItem {
+  id: number;
+  type: 'channel' | 'group';
+  original_link: string;
+  invite_code?: string | null;
+  resolved_jid?: string | null; // e.g. 120363403978278535@newsletter or ...@g.us
+  title?: string | null;
+  enabled: number;
+  last_joined_at?: number | null;
+  last_status?: 'pending' | 'success' | 'failed' | null;
+  last_error?: string | null;
+  created_at: number;
+  updated_at: number;
+}

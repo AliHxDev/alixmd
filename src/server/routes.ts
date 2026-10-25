@@ -2,8 +2,13 @@ import fs from 'fs';
 import path from 'path';
 import AdmZip from 'adm-zip';
 import { Router, Request, Response } from 'express';
-import { whatsappService, resolveImageBuffer } from './whatsapp.ts';
-import { validatePhoneNumber, sanitizePairingCode, validatePairingCode } from '../utils/phone.ts';
+import { whatsappService, resolveImageBuffer, invalidateMenuImageCache } from './whatsapp.ts';
+import {
+  validatePhoneNumber,
+  sanitizePairingCode,
+  validatePairingCode,
+  parseAutoJoinLink,
+} from '../utils/phone.ts';
 import { botDb } from './db.ts';
 import { validateCommandCode } from './commandRunner.ts';
 import { getMenuMessage } from '../bot/commands.ts';
@@ -1068,6 +1073,9 @@ apiRouter.put('/admin/settings', requireAdminAuth, (req: Request, res: Response)
           valToSave = sanitizePairingCode(valToSave);
         }
         botDb.updateSetting(k, valToSave);
+        if (k === 'menu_image_url' || k === 'menu_image_enabled') {
+          invalidateMenuImageCache();
+        }
         count++;
       }
     }
@@ -1085,6 +1093,9 @@ apiRouter.put('/admin/settings', requireAdminAuth, (req: Request, res: Response)
   }
 
   botDb.updateSetting(key, finalValue);
+  if (key === 'menu_image_url' || key === 'menu_image_enabled') {
+    invalidateMenuImageCache();
+  }
   botDb.logAudit('UPDATE_SETTING', `Updated setting ${key} = ${finalValue}`, ip);
 
   res.json({ success: true, message: 'Setting updated successfully.' });
@@ -1132,6 +1143,9 @@ apiRouter.post('/admin/menu-picture/upload', requireAdminAuth, (req: Request, re
     const relativeUrl = `/uploads/${safeName}`;
     botDb.updateSetting('menu_image_url', relativeUrl);
     botDb.updateSetting('menu_image_enabled', 'true');
+    invalidateMenuImageCache();
+    // Pre-warm newly uploaded menu banner in background for 0ms command latency
+    resolveImageBuffer(relativeUrl).catch(() => {});
 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('UPLOAD_MENU_PICTURE', `Uploaded custom menu picture banner (${(buffer.length / 1024).toFixed(1)} KB)`, ip);
@@ -1175,6 +1189,192 @@ apiRouter.post('/admin/menu-picture/test-url', requireAdminAuth, async (req: Req
     });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message || 'Error resolving image' });
+  }
+});
+
+// ==========================================
+// AUTO-JOIN CHANNELS & GROUPS ENDPOINTS
+// ==========================================
+
+// Get all configured auto-join channels and groups
+apiRouter.get('/admin/auto-joins', requireAdminAuth, (_req: Request, res: Response) => {
+  try {
+    const items = botDb.getAutoJoins();
+    const settings = botDb.getSettings();
+    const autoJoinEnabled = settings.auto_join_on_connect_enabled !== 'false';
+    const isBotConnected = whatsappService.getStatus().connected;
+
+    res.json({
+      success: true,
+      data: {
+        items,
+        autoJoinEnabled,
+        isBotConnected,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Failed to fetch auto-joins' });
+  }
+});
+
+// Resolve a channel or group link to its JID (e.g. 120363403978278535@newsletter)
+apiRouter.post('/admin/auto-joins/resolve', requireAdminAuth, async (req: Request, res: Response) => {
+  const { link } = req.body || {};
+  if (!link || typeof link !== 'string') {
+    return res.status(400).json({ success: false, error: 'Link or JID is required.' });
+  }
+
+  const parsed = parseAutoJoinLink(link);
+  if (!parsed.valid) {
+    return res.status(400).json({ success: false, error: parsed.error });
+  }
+
+  let resolvedJid = parsed.resolvedJid || null;
+  let title = '';
+  let subscribers: number | undefined = undefined;
+
+  // If it's a channel and bot is online, query WhatsApp server WMex metadata
+  if (parsed.type === 'channel') {
+    try {
+      const meta = await whatsappService.resolveChannelInvite(parsed.inviteCode || resolvedJid || link);
+      if (meta?.id) {
+        resolvedJid = meta.id;
+        title = meta.name || '';
+        subscribers = meta.subscribers;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  res.json({
+    success: true,
+    data: {
+      type: parsed.type,
+      inviteCode: parsed.inviteCode,
+      resolvedJid,
+      title,
+      subscribers,
+      displayHint: parsed.displayHint,
+    },
+  });
+});
+
+// Add a new auto-join channel or group
+apiRouter.post('/admin/auto-joins', requireAdminAuth, async (req: Request, res: Response) => {
+  const { link, title, enabled } = req.body || {};
+  if (!link || typeof link !== 'string' || !link.trim()) {
+    return res.status(400).json({ success: false, error: 'WhatsApp link or JID is required.' });
+  }
+
+  const parsed = parseAutoJoinLink(link.trim());
+  if (!parsed.valid) {
+    return res.status(400).json({ success: false, error: parsed.error });
+  }
+
+  let resolvedJid = parsed.resolvedJid || null;
+  let channelTitle = (title && typeof title === 'string' ? title.trim() : '');
+
+  // If channel and bot is online, resolve metadata immediately
+  if (parsed.type === 'channel' && (!resolvedJid || !resolvedJid.endsWith('@newsletter'))) {
+    try {
+      const meta = await whatsappService.resolveChannelInvite(parsed.inviteCode || link);
+      if (meta?.id) {
+        resolvedJid = meta.id;
+        if (!channelTitle && meta.name) {
+          channelTitle = meta.name;
+        }
+      }
+    } catch {
+      // will be resolved when bot connects
+    }
+  }
+
+  if (!channelTitle) {
+    channelTitle = parsed.type === 'channel' ? 'WhatsApp Channel' : 'WhatsApp Group';
+  }
+
+  try {
+    const item = botDb.createAutoJoin({
+      type: parsed.type,
+      original_link: link.trim(),
+      invite_code: parsed.inviteCode,
+      resolved_jid: resolvedJid,
+      title: channelTitle,
+      enabled: enabled !== false,
+    });
+
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit(
+      'ADD_AUTO_JOIN',
+      `Added auto-join ${parsed.type}: ${channelTitle} (${resolvedJid || parsed.inviteCode || 'pending JID'})`,
+      ip
+    );
+
+    res.json({
+      success: true,
+      message: `${parsed.type === 'channel' ? 'Channel' : 'Group'} added to auto-join list!`,
+      data: item,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Failed to save auto-join item.' });
+  }
+});
+
+// Toggle auto-join item status
+apiRouter.put('/admin/auto-joins/:id/toggle', requireAdminAuth, (req: Request, res: Response) => {
+  const id = parseInt(req.params.id, 10);
+  const { enabled } = req.body || {};
+  if (isNaN(id) || typeof enabled !== 'boolean') {
+    return res.status(400).json({ success: false, error: 'Invalid parameters' });
+  }
+
+  try {
+    const item = botDb.toggleAutoJoin(id, enabled);
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('TOGGLE_AUTO_JOIN', `${enabled ? 'Enabled' : 'Disabled'} auto-join for ${item.title || item.original_link}`, ip);
+    res.json({ success: true, data: item });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// Delete auto-join item
+apiRouter.delete('/admin/auto-joins/:id', requireAdminAuth, (req: Request, res: Response) => {
+  const id = parseInt(req.params.id, 10);
+  if (isNaN(id)) {
+    return res.status(400).json({ success: false, error: 'Invalid ID' });
+  }
+
+  const item = botDb.getAutoJoinById(id);
+  const deleted = botDb.deleteAutoJoin(id);
+  if (!deleted) {
+    return res.status(404).json({ success: false, error: 'Auto-join item not found' });
+  }
+
+  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+  botDb.logAudit('DELETE_AUTO_JOIN', `Deleted auto-join #${id} (${item ? item.title : ''})`, ip);
+  res.json({ success: true, message: 'Auto-join rule removed successfully.' });
+});
+
+// Manually trigger auto-join immediately (Test / Force Join)
+apiRouter.post('/admin/auto-joins/run-now', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const result = await whatsappService.triggerAutoJoinAll();
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit(
+      'RUN_AUTO_JOIN',
+      `Manual Auto-Join ran: ${result.followedChannels} channels, ${result.joinedGroups} groups (${result.failed} failed)`,
+      ip
+    );
+
+    res.json({
+      success: true,
+      message: `Auto-join completed! Followed ${result.followedChannels} channel(s), joined ${result.joinedGroups} group(s).`,
+      data: result,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Auto-join execution failed' });
   }
 });
 
