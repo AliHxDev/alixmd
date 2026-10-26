@@ -880,6 +880,18 @@ export class BotDatabase {
     if (!map.auto_join_on_connect_enabled) {
       map.auto_join_on_connect_enabled = 'true';
     }
+    if (!map.menu_forward_channel_enabled) {
+      map.menu_forward_channel_enabled = 'true';
+    }
+    if (!map.menu_forward_channel_link) {
+      map.menu_forward_channel_link = 'https://whatsapp.com/channel/120363403978278535@newsletter';
+    }
+    if (!map.menu_forward_channel_jid) {
+      map.menu_forward_channel_jid = '120363403978278535@newsletter';
+    }
+    if (!map.menu_forward_channel_name) {
+      map.menu_forward_channel_name = 'Official WhatsApp Channel';
+    }
     this.settingsCache = map;
     return { ...this.settingsCache };
   }

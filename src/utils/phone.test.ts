@@ -49,11 +49,13 @@ test('formatPairingCode formats 8-character string with middle dash', () => {
   assert.equal(formatPairingCode('ABCD-EFGH'), 'ABCD-EFGH');
 });
 
-test('sanitizePairingCode handles ALIXMD24 and Crockford keypad rules', () => {
-  // ALIXMD24 has 'I' which maps to '1' for WhatsApp keypad compatibility
-  assert.equal(sanitizePairingCode('ALIXMD24'), 'AL1XMD24');
-  assert.equal(sanitizePairingCode('alixmd24'), 'AL1XMD24');
+test('sanitizePairingCode handles AL1XMD24 and ALIXMD24 distinctly', () => {
+  assert.equal(sanitizePairingCode('AL1XMD24'), 'AL1XMD24');
+  assert.equal(sanitizePairingCode('ALIXMD24'), 'ALIXMD24');
+  assert.equal(sanitizePairingCode('alixmd24'), 'ALIXMD24');
+  assert.equal(sanitizePairingCode('al1xmd24'), 'AL1XMD24');
   assert.equal(sanitizePairingCode('AL1X-MD24'), 'AL1XMD24');
+  assert.equal(sanitizePairingCode('ALIX-MD24'), 'ALIXMD24');
   assert.equal(sanitizePairingCode('BOSS7788'), 'BOSS7788');
   assert.equal(sanitizePairingCode(''), 'AL1XMD24');
 });
@@ -62,9 +64,12 @@ test('validatePairingCode checks length and normalizes', () => {
   assert.equal(validatePairingCode('').valid, false);
   assert.equal(validatePairingCode('12345').valid, false);
   assert.equal(validatePairingCode('1234567890').valid, false);
-  const result = validatePairingCode('ALIXMD24');
-  assert.equal(result.valid, true);
-  assert.equal(result.normalized, 'AL1XMD24');
+  const result1 = validatePairingCode('AL1XMD24');
+  assert.equal(result1.valid, true);
+  assert.equal(result1.normalized, 'AL1XMD24');
+  const result2 = validatePairingCode('ALIXMD24');
+  assert.equal(result2.valid, true);
+  assert.equal(result2.normalized, 'ALIXMD24');
 });
 
 test('parseAutoJoinLink handles direct newsletter JIDs, channel URLs, and group URLs', () => {

@@ -152,10 +152,6 @@ export function sanitizePairingCode(raw: string, fallback: string = 'AL1XMD24'):
   // Uppercase and strip spaces, hyphens, and non-alphanumeric chars
   let clean = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
 
-  // Crockford keypad normalizations for WhatsApp on-screen keyboard
-  // WhatsApp's pairing keypad has no 'I' key and maps 'I' to '1'
-  clean = clean.replace(/I/g, '1');
-
   // If clean is empty, return fallback
   if (!clean) return fallback;
 

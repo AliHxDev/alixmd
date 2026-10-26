@@ -986,6 +986,25 @@ class WhatsAppService {
             const menuImageEnabled = currentSettings.menu_image_enabled !== 'false';
             const menuImageUrl = (currentSettings.menu_image_url || DEFAULT_MENU_IMAGE_URL).trim();
 
+            // Official Channel / Newsletter Forwarding context
+            const forwardChannelEnabled = currentSettings.menu_forward_channel_enabled !== 'false';
+            let channelJid = (currentSettings.menu_forward_channel_jid || '').trim();
+            const channelName = (currentSettings.menu_forward_channel_name || currentSettings.bot_name || 'Official WhatsApp Channel').trim();
+
+            if (!channelJid) {
+              try {
+                const autoJoins = botDb.getAutoJoins();
+                const firstChannel = autoJoins.find((j) => j.type === 'channel' && j.resolved_jid);
+                if (firstChannel?.resolved_jid) {
+                  channelJid = firstChannel.resolved_jid;
+                } else {
+                  channelJid = '120363403978278535@newsletter';
+                }
+              } catch {
+                channelJid = '120363403978278535@newsletter';
+              }
+            }
+
             let messagePayload: any = { text: responseText };
             let hasImageAttachment = false;
 
@@ -1007,8 +1026,29 @@ class WhatsAppService {
             const mentionMatches = Array.from(responseText.matchAll(/@(\d{7,16})/g)).map(
               (m) => `${m[1]}@s.whatsapp.net`
             );
+
+            // Construct contextInfo with official WhatsApp newsletter forwarding headers
+            let contextInfo: any = undefined;
+            if (isMenu && forwardChannelEnabled && channelJid) {
+              contextInfo = {
+                forwardingScore: 999,
+                isForwarded: true,
+                forwardedNewsletterMessageInfo: {
+                  newsletterJid: channelJid,
+                  newsletterName: channelName,
+                  serverMessageId: 100,
+                },
+              };
+            }
+
             if (mentionMatches.length > 0) {
+              contextInfo = contextInfo || {};
+              contextInfo.mentionedJid = mentionMatches;
               messagePayload.mentions = mentionMatches;
+            }
+
+            if (contextInfo) {
+              messagePayload.contextInfo = contextInfo;
             }
 
             // Reply to the same chat
@@ -1027,6 +1067,7 @@ class WhatsAppService {
                     remoteJid,
                     {
                       text: responseText,
+                      ...(contextInfo ? { contextInfo } : {}),
                       ...(messagePayload.mentions ? { mentions: messagePayload.mentions } : {}),
                     },
                     { quoted: msg }
@@ -1075,6 +1116,7 @@ class WhatsAppService {
                   } catch {
                     sent = await sock.sendMessage(remoteJid, {
                       text: responseText,
+                      ...(contextInfo ? { contextInfo } : {}),
                       ...(messagePayload.mentions ? { mentions: messagePayload.mentions } : {}),
                     });
                   }

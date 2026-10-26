@@ -24,8 +24,10 @@ import {
   RefreshCw,
   Smartphone,
   Key,
+  Share2,
+  Layers,
 } from 'lucide-react';
-import { sanitizePairingCode, formatPairingCode } from '../../utils/phone';
+import { sanitizePairingCode, formatPairingCode, parseAutoJoinLink } from '../../utils/phone';
 
 interface BotSettingsProps {
   onSaveSetting: (key: string, value: string) => Promise<void>;
@@ -55,6 +57,10 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
     keep_alive_interval_minutes: '10',
     custom_pairing_code_enabled: 'true',
     custom_pairing_code: 'AL1XMD24',
+    menu_forward_channel_enabled: 'true',
+    menu_forward_channel_link: 'https://whatsapp.com/channel/120363403978278535@newsletter',
+    menu_forward_channel_jid: '120363403978278535@newsletter',
+    menu_forward_channel_name: 'Official WhatsApp Channel',
   });
 
   const [isLoading, setIsLoading] = useState(true);
@@ -504,55 +510,142 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
               </button>
             </div>
 
+            {/* Pairing Code Mode Selector */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  handleChange('custom_pairing_code_enabled', 'true');
+                  if (!settings.custom_pairing_code) {
+                    handleChange('custom_pairing_code', 'AL1XMD24');
+                  }
+                }}
+                className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                  settings.custom_pairing_code_enabled !== 'false'
+                    ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-200 shadow-sm'
+                    : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
+                }`}
+              >
+                <div className="flex items-center space-x-2 mb-1">
+                  <Sparkles className="w-4 h-4 text-cyan-400 shrink-0" />
+                  <span className="text-xs font-bold text-white">⭐ Predefined Code</span>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-tight">
+                  1-click ready-made code. No manual typing required.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  handleChange('custom_pairing_code_enabled', 'false');
+                }}
+                className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                  settings.custom_pairing_code_enabled === 'false'
+                    ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200 shadow-sm'
+                    : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
+                }`}
+              >
+                <div className="flex items-center space-x-2 mb-1">
+                  <Zap className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span className="text-xs font-bold text-white">⚡ Auto (WhatsApp Random)</span>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-tight">
+                  Official WhatsApp dynamic 8-character random code.
+                </p>
+              </button>
+
+              <div className="p-3 rounded-xl border border-slate-800 bg-slate-950/60 flex flex-col justify-between">
+                <span className="text-[11px] font-bold text-slate-300 block mb-1">Current Active Mode:</span>
+                <span className="text-xs font-mono font-extrabold text-cyan-300 flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                  {settings.custom_pairing_code_enabled === 'false'
+                    ? 'Random Dynamic'
+                    : formatPairingCode(settings.custom_pairing_code || 'AL1XMD24')}
+                </span>
+              </div>
+            </div>
+
             {settings.custom_pairing_code_enabled !== 'false' && (
-              <div className="space-y-4 pt-1">
+              <div className="space-y-4 pt-2">
+                {/* 1-Click Select Presets */}
                 <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-bold text-slate-300 uppercase tracking-wider">
+                      Select Code (Single-Click Selection):
+                    </span>
+                    <span className="text-[11px] text-cyan-400 font-mono">
+                      Selected: <strong>{settings.custom_pairing_code || 'AL1XMD24'}</strong>
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {[
+                      { label: 'AL1XMD24 (Official Ali-MD Default)', code: 'AL1XMD24', badge: 'Default' },
+                      { label: 'ALIXMD24 (Ali-X MD)', code: 'ALIXMD24', badge: 'Popular' },
+                      { label: 'BOSS7788', code: 'BOSS7788', badge: 'VIP' },
+                      { label: 'KING1234', code: 'KING1234', badge: 'Classic' },
+                      { label: 'PAK92BOT', code: 'PAK92BOT', badge: 'Official' },
+                    ].map((preset) => {
+                      const isSelected = (settings.custom_pairing_code || 'AL1XMD24') === preset.code;
+                      return (
+                        <button
+                          key={preset.code}
+                          type="button"
+                          onClick={() => {
+                            handleChange('custom_pairing_code', preset.code);
+                            handleChange('custom_pairing_code_enabled', 'true');
+                          }}
+                          className={`p-2.5 rounded-xl text-left border transition-all cursor-pointer flex items-center justify-between ${
+                            isSelected
+                              ? 'bg-gradient-to-r from-cyan-500/25 to-blue-500/15 border-cyan-400 ring-2 ring-cyan-400/30 text-white shadow-md'
+                              : 'bg-slate-900/90 text-slate-300 border-slate-800 hover:border-slate-700 hover:text-white'
+                          }`}
+                        >
+                          <div>
+                            <span className="text-xs font-mono font-extrabold text-cyan-300 block">
+                              {formatPairingCode(preset.code)}
+                            </span>
+                            <span className="text-[11px] text-slate-400 block mt-0.5">
+                              {preset.label}
+                            </span>
+                          </div>
+                          {isSelected ? (
+                            <span className="w-5 h-5 rounded-full bg-cyan-400 text-slate-950 flex items-center justify-center shrink-0">
+                              <Check className="w-3.5 h-3.5 stroke-[3]" />
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
+                              {preset.badge}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Optional Custom Input for Apni Marzi */}
+                <div className="pt-2 border-t border-slate-800/80">
                   <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
-                    Pairing Code (Exactly 8 Alphanumeric Characters)
+                    Or Type Custom Code (Apni Marzi Se Likhein - Optional)
                   </label>
                   <div className="flex gap-2">
                     <input
                       type="text"
                       maxLength={8}
-                      value={settings.custom_pairing_code || 'AL1XMD24'}
+                      value={settings.custom_pairing_code || ''}
                       onChange={(e) => {
                         const raw = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
                         handleChange('custom_pairing_code', raw);
                       }}
-                      placeholder="AL1XMD24"
+                      placeholder="e.g. AL1XMD24"
                       className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-cyan-300 focus:outline-none focus:border-cyan-400 font-mono font-bold tracking-widest uppercase"
                     />
                   </div>
                   <p className="text-[11px] text-slate-500 mt-1">
-                    Enter any 8 letters/numbers. Will automatically format as <code className="text-cyan-300">XXXX-XXXX</code>.
+                    Agar presets me se koi select karna ho to upar button click karein. Agar apni marzi ka likhna ho to yahan 8 characters type karein.
                   </p>
-                </div>
-
-                {/* Quick Presets */}
-                <div>
-                  <span className="text-[11px] font-semibold text-slate-400 block mb-1.5">Quick Presets:</span>
-                  <div className="flex flex-wrap gap-2">
-                    {[
-                      { label: 'AL1XMD24 (Official Ali-MD Default)', code: 'AL1XMD24' },
-                      { label: 'ALIXMD24 (Ali-X MD)', code: 'AL1XMD24' },
-                      { label: 'BOSS7788', code: 'BOSS7788' },
-                      { label: 'KING1234', code: 'KING1234' },
-                      { label: 'PAK92BOT', code: 'PAK92BOT' },
-                    ].map((preset) => (
-                      <button
-                        key={preset.label}
-                        type="button"
-                        onClick={() => handleChange('custom_pairing_code', preset.code)}
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-semibold border transition-all cursor-pointer ${
-                          (settings.custom_pairing_code || 'AL1XMD24') === preset.code
-                            ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
-                            : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-white'
-                        }`}
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
-                  </div>
                 </div>
 
                 {/* Live Visual Code Boxes Preview */}
@@ -579,7 +672,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                   </div>
 
                   <p className="text-[11px] text-slate-400 bg-slate-900/60 p-2.5 rounded-lg border border-slate-800/60">
-                    💡 <strong className="text-slate-200">WhatsApp Keypad Compatibility:</strong> WhatsApp's on-screen pairing keypad uses Crockford Base32 and maps confusing letter <code className="text-cyan-300">I</code> to <code className="text-cyan-300">1</code>. Your code <code className="text-cyan-300 font-bold font-mono">AL1X-MD24</code> matches WhatsApp's on-screen buttons 100%, allowing users to tap keys directly on their phone without error!
+                    💡 <strong className="text-slate-200">Device Link Code:</strong> Vercel Pairing Portal par yahi code show hoga aur user WhatsApp Mobile &gt; Linked Devices me directly tap karke pair karega.
                   </p>
                 </div>
               </div>
@@ -854,6 +947,188 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                   />
                   <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/70 backdrop-blur-sm text-[10px] font-mono text-white border border-white/10">
                     🖼️ Sent with {settings.prefix || '.'}menu
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* ==================================================== */}
+        {/* SECTION 4: WHATSAPP CHANNEL / NEWSLETTER FORWARDING */}
+        {/* ==================================================== */}
+        <div className="glass-panel-glow rounded-2xl p-6 border-emerald-500/30 space-y-4">
+          <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+            <div className="flex items-center space-x-2 text-emerald-400">
+              <Share2 className="w-4 h-4" />
+              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                WhatsApp Channel / Newsletter Forwarding
+              </h3>
+            </div>
+            <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-mono">
+              Channel ContextInfo
+            </span>
+          </div>
+
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Admin panel se channel ka link add karein. Jab bhi koi user WhatsApp par <code className="text-cyan-300 font-mono">{settings.prefix || '.'}menu</code> likhega, to menu message par official WhatsApp header show hoga: <strong className="text-emerald-300">"Forwarded from {settings.menu_forward_channel_name || 'Official Channel'}"</strong>.
+          </p>
+
+          <div className="space-y-4">
+            {/* Toggle */}
+            <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/80">
+              <div>
+                <span className="text-xs font-bold text-white block">Forward Menu from Channel</span>
+                <span className="text-[11px] text-slate-400">
+                  Enable official WhatsApp newsletter forwarding tag on menu messages.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  handleChange(
+                    'menu_forward_channel_enabled',
+                    settings.menu_forward_channel_enabled === 'false' ? 'true' : 'false'
+                  )
+                }
+                className={`w-12 h-6 rounded-full transition-colors relative cursor-pointer ${
+                  settings.menu_forward_channel_enabled !== 'false' ? 'bg-emerald-500' : 'bg-slate-800'
+                }`}
+              >
+                <span
+                  className={`w-5 h-5 rounded-full bg-white absolute top-0.5 transition-transform ${
+                    settings.menu_forward_channel_enabled !== 'false' ? 'right-0.5' : 'left-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {settings.menu_forward_channel_enabled !== 'false' && (
+              <div className="space-y-4 pt-1">
+                {/* Channel Link / JID Input */}
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-xs font-bold text-slate-300 uppercase tracking-wider">
+                      Channel Link or Newsletter JID
+                    </label>
+                    <span className="text-[10px] text-emerald-400 font-mono">
+                      Auto-converts to @newsletter
+                    </span>
+                  </div>
+
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={settings.menu_forward_channel_link || ''}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        handleChange('menu_forward_channel_link', val);
+                        const parsed = parseAutoJoinLink(val);
+                        if (parsed.valid && parsed.resolvedJid) {
+                          handleChange('menu_forward_channel_jid', parsed.resolvedJid);
+                        }
+                      }}
+                      placeholder="https://whatsapp.com/channel/120363403978278535@newsletter"
+                      className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-emerald-300 focus:outline-none focus:border-emerald-400 font-mono"
+                    />
+                  </div>
+
+                  {/* Newsletter JID Badge */}
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-emerald-950/60 border border-emerald-500/30 text-emerald-300 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span>JID: <strong>{settings.menu_forward_channel_jid || '120363403978278535@newsletter'}</strong></span>
+                    </span>
+                  </div>
+
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Channel link paste karein (e.g. <code className="text-emerald-400">https://whatsapp.com/channel/...</code>) ya direct newsletter JID daalein.
+                  </p>
+                </div>
+
+                {/* Channel Name */}
+                <div>
+                  <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                    Channel Display Name (Forwarded Header Title)
+                  </label>
+                  <input
+                    type="text"
+                    value={settings.menu_forward_channel_name || 'Official WhatsApp Channel'}
+                    onChange={(e) => handleChange('menu_forward_channel_name', e.target.value)}
+                    placeholder="ALI-MD Official Channel"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-emerald-400 font-medium"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Yeh name user ko WhatsApp par message ke top par "Forwarded from &lt;Name&gt;" ke roop me show hoga.
+                  </p>
+                </div>
+
+                {/* Quick Channel Presets */}
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <span className="text-[11px] text-slate-400 font-medium">Quick Presets:</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleChange('menu_forward_channel_link', 'https://whatsapp.com/channel/120363403978278535@newsletter');
+                      handleChange('menu_forward_channel_jid', '120363403978278535@newsletter');
+                      handleChange('menu_forward_channel_name', 'ALI-MD Official Updates');
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] text-emerald-300 transition-colors cursor-pointer"
+                  >
+                    Official Ali-MD Channel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleChange('menu_forward_channel_link', 'https://whatsapp.com/channel/120363403978278535@newsletter');
+                      handleChange('menu_forward_channel_jid', '120363403978278535@newsletter');
+                      handleChange('menu_forward_channel_name', 'Ali-X MD Community');
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 transition-colors cursor-pointer"
+                  >
+                    Ali-X MD Community
+                  </button>
+                </div>
+
+                {/* WhatsApp Visual Message Bubble Live Preview */}
+                <div className="p-4 rounded-xl bg-slate-950/90 border border-emerald-500/30 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-slate-300 uppercase tracking-wider">
+                      Live WhatsApp Client View:
+                    </span>
+                    <span className="text-[10px] font-mono text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-500/30">
+                      Channel Badge Active
+                    </span>
+                  </div>
+
+                  {/* Simulated WhatsApp Chat Bubble */}
+                  <div className="max-w-md mx-auto bg-[#1f2c34] text-slate-100 rounded-2xl p-3 shadow-lg border border-slate-700/60 space-y-2">
+                    {/* Forwarded Header */}
+                    <div className="flex items-center space-x-1.5 text-[11px] text-[#8696a0] border-b border-[#2a3942] pb-1.5">
+                      <Share2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span className="italic">Forwarded from:</span>
+                      <strong className="text-emerald-300 not-italic font-semibold">
+                        {settings.menu_forward_channel_name || 'Official WhatsApp Channel'}
+                      </strong>
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 ml-auto" />
+                    </div>
+
+                    {/* Image Banner Thumbnail */}
+                    <div className="relative rounded-lg overflow-hidden bg-slate-900 h-24 border border-slate-700/40 flex items-center justify-center">
+                      <img
+                        src={settings.menu_image_url || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80'}
+                        alt="Preview"
+                        className="w-full h-full object-cover opacity-80"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent flex items-end p-2">
+                        <span className="text-[10px] font-bold font-mono text-white">🖼️ Menu Picture Banner</span>
+                      </div>
+                    </div>
+
+                    {/* Caption Preview */}
+                    <div className="text-[11px] font-mono text-slate-200 leading-snug whitespace-pre-line bg-[#111b21] p-2.5 rounded-lg border border-[#2a3942]">
+                      {`╭━━━〔 ✦ ${settings.bot_name || 'ALI-MD BOT'} ✦ 〕━━━╮\n┃ 👋 Hello, User!\n┃ ⚡ Status: Online\n┃ 🔧 Prefix: [ ${settings.prefix || '.'} ]\n╰━━━━━━━━━━━━━━━━━━━━━━╯`}
+                    </div>
                   </div>
                 </div>
               </div>
