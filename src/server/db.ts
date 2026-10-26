@@ -132,7 +132,7 @@ export class BotDatabase {
     if (customPath) {
       this.dbPath = customPath;
     } else {
-      const dataDir = path.resolve(process.cwd(), 'data');
+      const dataDir = process.env.DATA_DIR || path.resolve(process.cwd(), 'data');
       if (!fs.existsSync(dataDir)) {
         fs.mkdirSync(dataDir, { recursive: true });
       }
