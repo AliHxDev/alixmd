@@ -27,6 +27,8 @@ interface ConnectedSession {
   executedCommandsCount: number;
   sessionHealth: string;
   userJid: string | null;
+  displayName?: string | null;
+  isPrimary?: boolean;
 }
 
 interface ConnectedSessionsProps {
@@ -53,7 +55,7 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
   const filteredSessions = sessions.filter((s) => {
     const matchesSearch =
       s.phoneNumber.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (s.userJid && s.userJid.toLowerCase().includes(searchTerm.toLowerCase()));
+      (s.displayName && s.displayName.toLowerCase().includes(searchTerm.toLowerCase()));
 
     const isConn = s.connectionStatus === 'open';
     if (statusFilter === 'connected') return matchesSearch && isConn;
@@ -203,14 +205,14 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                           className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
                             isConn
                               ? 'bg-emerald-950/80 border-emerald-500/50 text-emerald-400'
-                              : 'bg-slate-900 border-cyan-500/30 text-cyan-300'
+                              : 'bg-slate-900 border-slate-700 text-slate-400'
                           }`}
                         >
-                          {isConn ? 'WhatsApp Connected' : 'Standby / Ready'}
+                          {isConn ? 'WhatsApp Connected' : 'Unlinked / Offline'}
                         </span>
                       </div>
-                      <p className="text-xs text-slate-400 font-mono">
-                        JID: {s.userJid || `${s.phoneNumber}@s.whatsapp.net`}
+                      <p className="text-xs text-slate-400">
+                        {s.displayName || (s.isPrimary ? 'Primary Active Account' : 'WhatsApp Companion')}
                       </p>
                     </div>
                   </div>

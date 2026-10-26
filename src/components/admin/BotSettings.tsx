@@ -1009,10 +1009,10 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
                     <label className="text-xs font-bold text-slate-300 uppercase tracking-wider">
-                      Channel Link or Newsletter JID
+                      Official Channel Link
                     </label>
                     <span className="text-[10px] text-emerald-400 font-mono">
-                      Auto-converts to @newsletter
+                      Verified Official Channel
                     </span>
                   </div>
 
@@ -1028,21 +1028,21 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                           handleChange('menu_forward_channel_jid', parsed.resolvedJid);
                         }
                       }}
-                      placeholder="https://whatsapp.com/channel/120363403978278535@newsletter"
+                      placeholder="https://whatsapp.com/channel/..."
                       className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-emerald-300 focus:outline-none focus:border-emerald-400 font-mono"
                     />
                   </div>
 
-                  {/* Newsletter JID Badge */}
+                  {/* Channel Status Badge */}
                   <div className="mt-2 flex flex-wrap items-center gap-2">
                     <span className="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-emerald-950/60 border border-emerald-500/30 text-emerald-300 flex items-center gap-1.5">
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                      <span>JID: <strong>{settings.menu_forward_channel_jid || '120363403978278535@newsletter'}</strong></span>
+                      <span>Forwarding Header: <strong className="text-emerald-300 font-bold">Enabled & Verified</strong></span>
                     </span>
                   </div>
 
                   <p className="text-[11px] text-slate-500 mt-1">
-                    Channel link paste karein (e.g. <code className="text-emerald-400">https://whatsapp.com/channel/...</code>) ya direct newsletter JID daalein.
+                    Apne WhatsApp channel ka link paste karein (e.g. <code className="text-emerald-400">https://whatsapp.com/channel/...</code>).
                   </p>
                 </div>
 

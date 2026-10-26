@@ -98,6 +98,32 @@ test('BotDatabase initializes schema, seeds defaults, and performs command CRUD'
   assert.ok(authFiles.some((f) => f.file_name === 'creds.json'));
   assert.ok(authFiles.some((f) => f.file_name === 'pre-key-1.json'));
 
+  // Test Session Backup Cleanup on Unlink / Re-pair
+  db.deleteSessionBackup('923402748529');
+  assert.equal(db.getLatestSessionBackup(), null, 'Session backup should be deleted after unlinking');
+  assert.equal(db.getSessionAuthFiles('923402748529').length, 0, 'Auth keys should be deleted after unlinking');
+
+  // Test Auto-Join CRUD & Status Updates for newly added targets
+  const newAutoJoin = db.createAutoJoin({
+    type: 'channel',
+    original_link: 'https://whatsapp.com/channel/0029VaTest',
+    invite_code: '0029VaTest',
+    title: 'Test Channel',
+    enabled: true,
+  });
+  assert.equal(newAutoJoin.title, 'Test Channel');
+  assert.equal(newAutoJoin.type, 'channel');
+  assert.equal(newAutoJoin.enabled, 1);
+
+  db.updateAutoJoinStatus(newAutoJoin.id, 'success', null, '120363403978278535@newsletter');
+  const updatedAutoJoin = db.getAutoJoinById(newAutoJoin.id);
+  assert.equal(updatedAutoJoin?.last_status, 'success');
+  assert.equal(updatedAutoJoin?.resolved_jid, '120363403978278535@newsletter');
+  assert.ok(updatedAutoJoin?.last_joined_at);
+
+  db.deleteAutoJoin(newAutoJoin.id);
+  assert.equal(db.getAutoJoinById(newAutoJoin.id), null);
+
   // Test in-memory settings caching & fast path
   const settingsFirst = db.getSettings();
   assert.ok(settingsFirst.prefix);

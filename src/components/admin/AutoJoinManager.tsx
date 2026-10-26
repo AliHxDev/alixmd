@@ -112,7 +112,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
       setStatusMessage({
         type: 'success',
         text: `Successfully added ${json.data?.type === 'channel' ? 'Channel' : 'Group'}! ${
-          json.data?.resolved_jid ? `Converted to ${json.data.resolved_jid}` : 'Will resolve JID upon bot connection.'
+          isBotConnected ? 'Auto-joining for connected account now.' : 'Will automatically join upon connection.'
         }`,
       });
       setLinkInput('');
@@ -233,7 +233,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
             </span>
           </div>
           <p className="text-xs text-slate-400 mt-1">
-            Whenever a WhatsApp number pairs or connects to the bot, it will automatically join/follow these channels and groups. Links automatically convert to official <code className="text-cyan-300">@newsletter</code> JIDs!
+            Whenever a WhatsApp number pairs or connects to the bot, it will automatically join/follow these channels and groups. Any newly added channel or group will also be joined automatically by connected accounts without re-pairing!
           </p>
         </div>
 
@@ -312,7 +312,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="sm:col-span-2">
               <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
-                Channel / Group Link or Newsletter JID
+                Channel / Group Invite Link
               </label>
               <div className="relative">
                 <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
@@ -322,7 +322,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
                   type="text"
                   value={linkInput}
                   onChange={(e) => setLinkInput(e.target.value)}
-                  placeholder="https://whatsapp.com/channel/0029Va... or 120363403978278535@newsletter"
+                  placeholder="https://whatsapp.com/channel/... or https://chat.whatsapp.com/..."
                   required
                   className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400 font-mono"
                 />
@@ -360,11 +360,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
                 )}
                 <span>
                   {parsedPreview.valid
-                    ? `Detected: ${parsedPreview.type === 'channel' ? 'WhatsApp Channel' : 'Group'} • ${
-                        parsedPreview.resolvedJid
-                          ? `Resolved JID: ${parsedPreview.resolvedJid}`
-                          : `Invite Code: ${parsedPreview.inviteCode} (auto-resolves to @newsletter)`
-                      }`
+                    ? `Detected: ${parsedPreview.type === 'channel' ? 'WhatsApp Channel' : 'Group'} • Verified Invite Link`
                     : parsedPreview.error}
                 </span>
               </div>
@@ -497,31 +493,20 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
                         </span>
                       </div>
 
-                      {/* Resolved JID Badge */}
+                      {/* Target Status & Link */}
                       <div className="flex flex-wrap items-center gap-2">
                         {item.resolved_jid ? (
-                          <div className="flex items-center space-x-1.5 bg-slate-900 px-2 py-0.5 rounded-lg border border-slate-800 text-[11px] font-mono text-cyan-300">
-                            <span className="truncate">{item.resolved_jid}</span>
-                            <button
-                              type="button"
-                              onClick={() => handleCopyJid(item.id, item.resolved_jid!)}
-                              className="text-slate-500 hover:text-white cursor-pointer ml-1"
-                              title="Copy JID"
-                            >
-                              {copiedId === item.id ? (
-                                <Check className="w-3 h-3 text-emerald-400" />
-                              ) : (
-                                <Copy className="w-3 h-3" />
-                              )}
-                            </button>
-                          </div>
+                          <span className="text-[11px] font-medium text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded-lg border border-emerald-500/30 flex items-center gap-1">
+                            <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                            <span>Target Verified</span>
+                          </span>
                         ) : (
                           <span className="text-[10px] text-amber-400 font-mono bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20 flex items-center gap-1">
-                            <Clock className="w-3 h-3" /> Pending connection resolution
+                            <Clock className="w-3 h-3" /> Ready for connection
                           </span>
                         )}
 
-                        <span className="text-[10px] text-slate-500 truncate max-w-xs font-mono">
+                        <span className="text-[10px] text-slate-400 truncate max-w-xs font-mono">
                           {item.original_link}
                         </span>
                       </div>

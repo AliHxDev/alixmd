@@ -295,16 +295,17 @@ apiRouter.get('/admin/sessions', requireAdminAuth, (_req: Request, res: Response
   for (const acc of registeredAccounts) {
     if (!seenPhones.has(acc.phone_number)) {
       seenPhones.add(acc.phone_number);
+      const isAccActive = acc.status === 'active' && status.connected;
       sessions.push({
         id: `account-${acc.phone_number}`,
         phoneNumber: acc.phone_number,
-        connectionStatus: acc.status === 'active' && status.connected ? 'open' : 'standby',
-        botWorkerStatus: 'preserved',
+        connectionStatus: isAccActive ? 'open' : (acc.status === 'disconnected' ? 'disconnected' : 'standby'),
+        botWorkerStatus: isAccActive ? 'operational' : 'standby',
         connectedAt: acc.last_connected_at,
         lastActivityAt: acc.last_connected_at,
         processedMessagesCount: 0,
         executedCommandsCount: 0,
-        sessionHealth: acc.status === 'active' ? 'Optimal' : 'Standby',
+        sessionHealth: isAccActive ? 'Optimal' : (acc.status === 'disconnected' ? 'Unlinked' : 'Standby'),
         userJid: acc.user_jid,
         displayName: acc.display_name,
         isPrimary: false,
@@ -368,10 +369,31 @@ apiRouter.post('/admin/sessions/reconnect', requireAdminAuth, async (req: Reques
 // Disconnect specific session
 apiRouter.post('/admin/sessions/disconnect', requireAdminAuth, async (req: Request, res: Response) => {
   try {
-    await whatsappService.resetSession();
+    const { sessionId, phoneNumber } = req.body || {};
+    let targetPhone = phoneNumber;
+    if (!targetPhone && typeof sessionId === 'string' && sessionId.startsWith('account-')) {
+      targetPhone = sessionId.replace('account-', '');
+    }
+    await whatsappService.resetSession(targetPhone);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
-    botDb.logAudit('SESSION_DISCONNECT', 'Session disconnected by owner', ip);
+    botDb.logAudit('SESSION_DISCONNECT', `Session disconnected by owner (${targetPhone || 'active'})`, ip);
     res.json({ success: true, message: 'Session disconnected and credentials cleared.' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Delete session history record
+apiRouter.delete('/admin/sessions/:id', requireAdminAuth, (req: Request, res: Response) => {
+  try {
+    const id = req.params.id;
+    const phone = id.replace('account-', '').replace('session-', '');
+    botDb.removeConnectedAccount(phone);
+    botDb.deleteSessionBackup(phone);
+    botDb.deleteSessionAuthFiles(phone);
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('SESSION_DELETE', `Session record removed for +${phone}`, ip);
+    res.json({ success: true, message: 'Session history record removed.' });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -1304,16 +1326,23 @@ apiRouter.post('/admin/auto-joins', requireAdminAuth, async (req: Request, res: 
       enabled: enabled !== false,
     });
 
+    // If WhatsApp is currently connected, process and join this new target immediately!
+    if (item.enabled && whatsappService.isConnected()) {
+      whatsappService.processAutoJoinItem(item, true).catch((err) => {
+        console.warn(`[AutoJoin] Immediate processing error for new target #${item.id}:`, err?.message);
+      });
+    }
+
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
       'ADD_AUTO_JOIN',
-      `Added auto-join ${parsed.type}: ${channelTitle} (${resolvedJid || parsed.inviteCode || 'pending JID'})`,
+      `Added auto-join ${parsed.type}: ${channelTitle}`,
       ip
     );
 
     res.json({
       success: true,
-      message: `${parsed.type === 'channel' ? 'Channel' : 'Group'} added to auto-join list!`,
+      message: `${parsed.type === 'channel' ? 'Channel' : 'Group'} added! ${whatsappService.isConnected() ? 'Connected bot is joining it automatically now.' : 'Will be joined upon connection.'}`,
       data: item,
     });
   } catch (err: any) {
@@ -1331,6 +1360,14 @@ apiRouter.put('/admin/auto-joins/:id/toggle', requireAdminAuth, (req: Request, r
 
   try {
     const item = botDb.toggleAutoJoin(id, enabled);
+
+    // If toggled to enabled and bot is connected, immediately join
+    if (enabled && whatsappService.isConnected()) {
+      whatsappService.processAutoJoinItem(item, false).catch((err) => {
+        console.warn(`[AutoJoin] Immediate processing error for toggled target #${id}:`, err?.message);
+      });
+    }
+
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('TOGGLE_AUTO_JOIN', `${enabled ? 'Enabled' : 'Disabled'} auto-join for ${item.title || item.original_link}`, ip);
     res.json({ success: true, data: item });

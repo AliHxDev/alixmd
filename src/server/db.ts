@@ -970,8 +970,17 @@ export class BotDatabase {
 
   public deleteSessionBackup(sessionId: string): void {
     try {
-      this.db.prepare('DELETE FROM session_backups WHERE session_id = ?').run(sessionId);
+      this.db.prepare('DELETE FROM session_backups WHERE session_id = ? OR phone_number = ?').run(sessionId, sessionId);
       this.db.prepare('DELETE FROM session_auth_files WHERE session_id = ?').run(sessionId);
+    } catch {
+      // ignore
+    }
+  }
+
+  public deleteAllSessionBackups(): void {
+    try {
+      this.db.prepare('DELETE FROM session_backups').run();
+      this.db.prepare('DELETE FROM session_auth_files').run();
     } catch {
       // ignore
     }

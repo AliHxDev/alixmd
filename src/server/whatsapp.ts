@@ -19,7 +19,7 @@ import {
   DEFAULT_MENU_IMAGE_URL,
 } from '../bot/commands.ts';
 import { normalizePhoneNumber, sanitizePairingCode } from '../utils/phone.ts';
-import { botDb } from './db.ts';
+import { botDb, type AutoJoinRecord } from './db.ts';
 
 const makeWASocket: any = (baileysPkg as any).default || baileysPkg;
 
@@ -653,6 +653,10 @@ class WhatsAppService {
     };
   }
 
+  public isConnected(): boolean {
+    return this.sock !== null && this.connectionState === 'open';
+  }
+
   public async initWhatsApp(forPairingNumber?: string): Promise<WASocket> {
     if (this.isInitializing) {
       await new Promise((r) => setTimeout(r, 600));
@@ -793,7 +797,7 @@ class WhatsAppService {
             this.welcomeMessageSent = true;
             try {
               await sock.sendMessage(this.userJid, { text: CONNECTION_WELCOME_MESSAGE });
-              this.addLog(`Automatic welcome message sent to ${this.userJid}`, 'success');
+              this.addLog('Automatic welcome message sent to paired WhatsApp account.', 'success');
             } catch (err: any) {
               this.addLog(`Welcome message notice: ${err.message}`, 'warn');
             }
@@ -817,16 +821,31 @@ class WhatsAppService {
 
           // Check reason for disconnection
           if (statusCode === DisconnectReason.loggedOut) {
-            this.addLog('WhatsApp session unlinked or logged out. Session credentials safely preserved.', 'warn');
+            const loggedOutPhone = this.phoneNumber;
+            this.addLog('WhatsApp session was logged out or unlinked. Resetting session credentials...', 'warn');
             this.connectionState = 'idle';
             this.pairingCode = null;
-            if (this.phoneNumber) {
+            this.userJid = null;
+            this.phoneNumber = null;
+            this.connectedAt = null;
+            this.welcomeMessageSent = false;
+            this.cleanSessionFolder();
+            if (loggedOutPhone) {
+              botDb.deleteSessionBackup(loggedOutPhone);
+              botDb.deleteSessionAuthFiles(loggedOutPhone);
               botDb.upsertConnectedAccount({
-                phoneNumber: this.phoneNumber,
-                status: 'standby',
+                phoneNumber: loggedOutPhone,
+                status: 'disconnected',
               });
             }
-            // Do NOT wipe sessionDir automatically - allows easy restart/reconnect
+            try {
+              const b1 = path.resolve(process.cwd(), 'data', 'session_backup.json');
+              if (fs.existsSync(b1)) fs.unlinkSync(b1);
+              const b2 = path.resolve(process.cwd(), 'data', 'session_full_backup.json');
+              if (fs.existsSync(b2)) fs.unlinkSync(b2);
+            } catch {}
+            botDb.logAudit('SESSION_LOGOUT', `WhatsApp session for ${loggedOutPhone ? `+${loggedOutPhone}` : 'active account'} logged out and cleaned`);
+            this.addLog('Session reset cleanly. Ready for re-linking anytime.', 'info');
           } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
             // CRITICAL: Status code 515 (restartRequired) is sent by WhatsApp server immediately after
             // the user enters the pairing code into their phone. WhatsApp asks the companion client to restart
@@ -1193,10 +1212,16 @@ class WhatsAppService {
     );
 
     try {
-      // Clear any partial unauthenticated session data so a clean, fresh keypair is created
-      if (!this.hasRegisteredSession()) {
-        this.cleanSessionFolder();
-      }
+      // Clean up previous socket and any stale/unlinked session files so a fresh, clean cryptographic keypair is generated
+      this.cleanSessionFolder();
+      botDb.deleteSessionBackup(cleanPhone);
+      botDb.deleteSessionAuthFiles(cleanPhone);
+      try {
+        const backupFile = path.resolve(process.cwd(), 'data', 'session_backup.json');
+        if (fs.existsSync(backupFile)) fs.unlinkSync(backupFile);
+        const fullBackupFile = path.resolve(process.cwd(), 'data', 'session_full_backup.json');
+        if (fs.existsSync(fullBackupFile)) fs.unlinkSync(fullBackupFile);
+      } catch {}
 
       // Initialize socket
       const sock = await this.initWhatsApp(cleanPhone);
@@ -1619,15 +1644,15 @@ class WhatsAppService {
     await this.initWhatsApp();
   }
 
-  public async resetSession(): Promise<void> {
+  public async resetSession(specificPhone?: string): Promise<void> {
     this.isResetting = true;
-    this.addLog('Clearing session credentials...', 'warn');
+    this.addLog('Clearing session credentials and resetting connection state...', 'warn');
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
     }
 
-    const currentPhone = this.phoneNumber;
+    const currentPhone = specificPhone || this.phoneNumber;
     this.cleanSessionFolder();
 
     try {
@@ -1635,12 +1660,21 @@ class WhatsAppService {
       if (fs.existsSync(backupFile)) {
         fs.unlinkSync(backupFile);
       }
+      const fullBackupFile = path.resolve(process.cwd(), 'data', 'session_full_backup.json');
+      if (fs.existsSync(fullBackupFile)) {
+        fs.unlinkSync(fullBackupFile);
+      }
+
       if (currentPhone) {
+        botDb.deleteSessionBackup(currentPhone);
+        botDb.deleteSessionAuthFiles(currentPhone);
         botDb.upsertConnectedAccount({
           phoneNumber: currentPhone,
           status: 'disconnected',
         });
       }
+      botDb.deleteSessionBackup('primary');
+      botDb.deleteSessionAuthFiles('primary');
     } catch {
       // ignore
     }
@@ -1653,16 +1687,102 @@ class WhatsAppService {
     this.welcomeMessageSent = false;
     this.isPairingInProgress = false;
     this.isResetting = false;
-    botDb.logAudit('SESSION_RESET', 'Owner disconnected and reset WhatsApp session credentials');
-    this.addLog('Session cleared successfully.', 'info');
+    botDb.logAudit('SESSION_RESET', `Owner unlinked session credentials${currentPhone ? ` for +${currentPhone}` : ''}`);
+    this.addLog('Session cleared cleanly. Ready for re-linking anytime.', 'info');
+  }
+
+  /**
+   * Processes a single auto-join target for the active WhatsApp account.
+   * Prevents duplicate join attempts if already successfully joined (unless force=true).
+   */
+  public async processAutoJoinItem(
+    item: AutoJoinRecord,
+    force = false
+  ): Promise<{ success: boolean; error?: string; jid?: string }> {
+    if (!this.sock || this.connectionState !== 'open') {
+      return { success: false, error: 'WhatsApp bot is not currently connected' };
+    }
+
+    if (!force && item.last_status === 'success') {
+      return { success: true, jid: item.resolved_jid || undefined };
+    }
+
+    try {
+      if (item.type === 'channel') {
+        let jid = item.resolved_jid;
+
+        // If JID not resolved yet and has invite code, resolve via newsletterMetadata
+        if ((!jid || !jid.endsWith('@newsletter')) && item.invite_code) {
+          try {
+            const meta: any = await (this.sock as any).newsletterMetadata('invite', item.invite_code);
+            if (meta?.id) {
+              jid = meta.id;
+              botDb.updateAutoJoinJid(item.id, meta.id, meta.name || item.title || undefined);
+            }
+          } catch (err: any) {
+            console.warn(`[AutoJoin] Failed to resolve channel metadata for "${item.invite_code}": ${err.message}`);
+          }
+        }
+
+        if (jid && jid.endsWith('@newsletter')) {
+          try {
+            await (this.sock as any).newsletterFollow(jid);
+            try {
+              await (this.sock as any).newsletterUnmute(jid);
+            } catch {}
+          } catch (followErr: any) {
+            const msg = (followErr?.message || '').toLowerCase();
+            // WhatsApp throws 409 or conflict if already following
+            if (msg.includes('already') || msg.includes('409') || msg.includes('conflict')) {
+              // Treated as success
+            } else {
+              throw followErr;
+            }
+          }
+
+          botDb.updateAutoJoinStatus(item.id, 'success', null, jid);
+          this.addLog(`✅ Auto-followed WhatsApp Channel: ${item.title || 'Official Channel'}`, 'success');
+          return { success: true, jid };
+        } else {
+          throw new Error('Could not resolve channel invite to official newsletter target');
+        }
+      } else if (item.type === 'group') {
+        if (item.invite_code) {
+          let finalJid = item.resolved_jid;
+          try {
+            const joinedJid = await (this.sock as any).groupAcceptInvite(item.invite_code);
+            if (joinedJid) finalJid = joinedJid;
+          } catch (groupErr: any) {
+            const msg = (groupErr?.message || '').toLowerCase();
+            // WhatsApp throws 409 if already in group
+            if (msg.includes('already') || msg.includes('409') || msg.includes('conflict')) {
+              // Treated as success
+            } else {
+              throw groupErr;
+            }
+          }
+
+          botDb.updateAutoJoinStatus(item.id, 'success', null, finalJid || undefined);
+          this.addLog(`✅ Auto-joined WhatsApp Group: ${item.title || 'Official Group'}`, 'success');
+          return { success: true, jid: finalJid || undefined };
+        } else {
+          throw new Error('Group invite code is missing');
+        }
+      }
+
+      return { success: false, error: 'Unknown target type' };
+    } catch (err: any) {
+      botDb.updateAutoJoinStatus(item.id, 'failed', err.message);
+      this.addLog(`⚠️ Auto-join failed for "${item.title || item.original_link}": ${err.message}`, 'warn');
+      return { success: false, error: err.message };
+    }
   }
 
   /**
    * Automatically joins/follows all enabled WhatsApp Channels (Newsletters) and WhatsApp Groups.
-   * Resolves invite codes into official @newsletter JIDs (e.g. 120363403978278535@newsletter)
-   * and groups via groupAcceptInvite.
+   * Works for both newly paired and already-connected accounts.
    */
-  public async triggerAutoJoinAll(): Promise<{
+  public async triggerAutoJoinAll(force = false): Promise<{
     followedChannels: number;
     joinedGroups: number;
     failed: number;
@@ -1677,7 +1797,7 @@ class WhatsAppService {
       return { followedChannels: 0, joinedGroups: 0, failed: 0, details: [] };
     }
 
-    this.addLog(`⚡ Starting auto-join for ${items.length} configured channel(s) and group(s)...`, 'info');
+    this.addLog(`⚡ Processing auto-join for ${items.length} configured target(s)...`, 'info');
 
     let followedChannels = 0;
     let joinedGroups = 0;
@@ -1685,58 +1805,44 @@ class WhatsAppService {
     const details: any[] = [];
 
     for (const item of items) {
-      try {
-        if (item.type === 'channel') {
-          let jid = item.resolved_jid;
-
-          // If JID not resolved yet and has invite code, resolve it via Baileys newsletterMetadata
-          if ((!jid || !jid.endsWith('@newsletter')) && item.invite_code) {
-            try {
-              const meta: any = await (this.sock as any).newsletterMetadata('invite', item.invite_code);
-              if (meta?.id) {
-                jid = meta.id;
-                botDb.updateAutoJoinJid(item.id, meta.id, meta.name || item.title || undefined);
-              }
-            } catch (err: any) {
-              console.warn(`[AutoJoin] Failed to resolve channel metadata for invite "${item.invite_code}": ${err.message}`);
-            }
-          }
-
-          if (jid && jid.endsWith('@newsletter')) {
-            await (this.sock as any).newsletterFollow(jid);
-            // Also unmute to ensure channel is active
-            try {
-              await (this.sock as any).newsletterUnmute(jid);
-            } catch {}
-
-            followedChannels++;
-            botDb.updateAutoJoinStatus(item.id, 'success', null, jid);
-            this.addLog(`✅ Auto-followed WhatsApp Channel: ${item.title || jid} (${jid})`, 'success');
-            details.push({ id: item.id, title: item.title || jid, type: 'channel', jid, success: true });
-          } else {
-            throw new Error(`Could not resolve channel invite code to @newsletter JID`);
-          }
-        } else if (item.type === 'group') {
-          if (item.invite_code) {
-            const joinedJid = await (this.sock as any).groupAcceptInvite(item.invite_code);
-            joinedGroups++;
-            const finalJid = joinedJid || item.resolved_jid;
-            botDb.updateAutoJoinStatus(item.id, 'success', null, finalJid || undefined);
-            this.addLog(`✅ Auto-joined WhatsApp Group: ${item.title || item.invite_code} (${finalJid || ''})`, 'success');
-            details.push({ id: item.id, title: item.title || item.invite_code, type: 'group', jid: finalJid, success: true });
-          } else {
-            throw new Error('Group invite code is missing');
-          }
-        }
-
-        // Delay between joins to prevent WhatsApp rate-limiting
-        await new Promise((resolve) => setTimeout(resolve, 1200));
-      } catch (err: any) {
-        failed++;
-        botDb.updateAutoJoinStatus(item.id, 'failed', err.message);
-        this.addLog(`⚠️ Auto-join failed for "${item.title || item.original_link}": ${err.message}`, 'warn');
-        details.push({ id: item.id, title: item.title || item.original_link, type: item.type, success: false, error: err.message });
+      // If not forcing and already successfully joined, avoid duplicate network calls
+      if (!force && item.last_status === 'success') {
+        if (item.type === 'channel') followedChannels++;
+        else joinedGroups++;
+        details.push({
+          id: item.id,
+          title: item.title || item.original_link,
+          type: item.type,
+          jid: item.resolved_jid || undefined,
+          success: true,
+        });
+        continue;
       }
+
+      const res = await this.processAutoJoinItem(item, force);
+      if (res.success) {
+        if (item.type === 'channel') followedChannels++;
+        else joinedGroups++;
+        details.push({
+          id: item.id,
+          title: item.title || item.original_link,
+          type: item.type,
+          jid: res.jid,
+          success: true,
+        });
+      } else {
+        failed++;
+        details.push({
+          id: item.id,
+          title: item.title || item.original_link,
+          type: item.type,
+          success: false,
+          error: res.error,
+        });
+      }
+
+      // Small delay between joins to respect WhatsApp rate limits
+      await new Promise((resolve) => setTimeout(resolve, 1000));
     }
 
     return { followedChannels, joinedGroups, failed, details };
