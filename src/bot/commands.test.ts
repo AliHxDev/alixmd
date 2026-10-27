@@ -7,6 +7,7 @@ import {
   handleCommand,
   formatUptime,
   ALIVE_RESPONSE_MESSAGE,
+  getCategorySubmenuMessage,
 } from './commands.ts';
 
 test('isAliveCommand matches .alive command', () => {
@@ -48,6 +49,24 @@ test('extractMessageContentText handles various structures and unwrapping', () =
 
   // Image with caption
   assert.equal(extractMessageContentText({ imageMessage: { caption: '.alive' } }), '.alive');
+
+  // WhatsApp Button responses (Quick Reply, Template, Interactive)
+  assert.equal(
+    extractMessageContentText({ buttonsResponseMessage: { selectedButtonId: '.alive' } }),
+    '.alive'
+  );
+  assert.equal(
+    extractMessageContentText({ templateButtonReplyMessage: { selectedId: '.owner' } }),
+    '.owner'
+  );
+  assert.equal(
+    extractMessageContentText({
+      interactiveResponseMessage: {
+        nativeFlowResponseMessage: { paramsJson: JSON.stringify({ id: '.runtime' }) },
+      },
+    }),
+    '.runtime'
+  );
 });
 
 test('handleCommand responds to .alive, .menu, .ping, .runtime, .help', () => {
@@ -278,5 +297,53 @@ module.exports = {
   assert.ok(sentMessagePayload);
   assert.equal(sentMessagePayload.jid, '1234567890@s.whatsapp.net');
   assert.ok(sentMessagePayload.content?.text?.includes('Reply to a *view-once* message'));
+});
+
+test('handleCommand responds to category submenus and button label aliases', () => {
+  // Category submenus
+  const genMenu = handleCommand('.general', { senderName: 'Ali' });
+  assert.ok(genMenu?.includes('GENERAL COMMANDS'));
+  assert.ok(genMenu?.includes('.alive'));
+  assert.ok(genMenu?.includes('.ping'));
+
+  const groupMenu = handleCommand('.group');
+  assert.ok(groupMenu?.includes('GROUP COMMANDS'));
+  assert.ok(groupMenu?.includes('.tagall'));
+
+  const funMenu = handleCommand('.fun');
+  assert.ok(funMenu?.includes('FUN & ENTERTAINMENT'));
+  assert.ok(funMenu?.includes('.joke'));
+
+  const utilMenu = handleCommand('.utility');
+  assert.ok(utilMenu?.includes('USEFUL UTILITY TOOLS'));
+  assert.ok(utilMenu?.includes('.calc'));
+
+  // Button title aliases (when user taps button on WhatsApp client returning label)
+  const aliveBtn = handleCommand('⚡ Alive Status');
+  assert.equal(aliveBtn, ALIVE_RESPONSE_MESSAGE);
+
+  const pingBtn = handleCommand('🏓 Speed Ping');
+  assert.ok(pingBtn?.includes('Pong!'));
+
+  const ownerBtn = handleCommand('👑 Owner Info');
+  assert.ok(ownerBtn?.includes('Owner Profile'));
+
+  const catBtn = handleCommand('General Commands');
+  assert.ok(catBtn?.includes('GENERAL COMMANDS'));
+
+  const jokeBtn = handleCommand('Random Joke');
+  assert.ok(jokeBtn?.includes('JOKE'));
+});
+
+test('getCategorySubmenuMessage renders sleek unicode boxes and commands', () => {
+  const rendered = getCategorySubmenuMessage('Fun', 'Ali', [], {
+    prefix: '.',
+    botName: 'ALI-MD BOT',
+    uptime: '5h',
+  });
+  assert.ok(rendered.includes('FUN COMMANDS'));
+  assert.ok(rendered.includes('Hello, Ali!'));
+  assert.ok(rendered.includes('.joke'));
+  assert.ok(rendered.includes('.quote'));
 });
 

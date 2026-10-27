@@ -26,6 +26,11 @@ export interface KeepAliveStatus {
   recentPings: PingRecord[];
 }
 
+let whatsappServiceRef: any = null;
+export function registerWhatsAppService(service: any) {
+  whatsappServiceRef = service;
+}
+
 export class KeepAliveService {
   private renderUrl: string;
   private enabled: boolean;
@@ -42,14 +47,51 @@ export class KeepAliveService {
 
   constructor() {
     const settings = botDb.getSettings();
-    this.renderUrl = (
-      settings.render_url ||
+    const envUrl = (
       process.env.RENDER_EXTERNAL_URL ||
-      'https://alixmd-mo4x.onrender.com'
-    ).trim();
+      (process.env.RENDER_EXTERNAL_HOSTNAME ? `https://${process.env.RENDER_EXTERNAL_HOSTNAME}` : null)
+    );
+
+    const savedUrl = (settings.render_url || '').trim();
+    if (savedUrl && !savedUrl.includes('alixmd-mo4x.onrender.com')) {
+      this.renderUrl = savedUrl;
+    } else if (envUrl) {
+      this.renderUrl = envUrl.trim();
+    } else {
+      this.renderUrl = savedUrl || 'https://ali-md-bot.onrender.com';
+    }
+
     this.enabled = settings.keep_alive_enabled !== 'false';
-    const parsedInterval = parseInt(settings.keep_alive_interval_minutes || '10', 10);
-    this.intervalMinutes = isNaN(parsedInterval) ? 10 : Math.max(2, Math.min(parsedInterval, 14));
+    const parsedInterval = parseInt(settings.keep_alive_interval_minutes || '4', 10);
+    // 4 minutes default ensures Render never hits 15-minute inactivity sleep
+    this.intervalMinutes = isNaN(parsedInterval) ? 4 : Math.max(2, Math.min(parsedInterval, 10));
+  }
+
+  /**
+   * Dynamically auto-detects public Render hostname from incoming requests
+   */
+  public updateAutoDetectedUrl(rawUrl: string, force: boolean = false): void {
+    const validation = KeepAliveService.cleanUrl(rawUrl);
+    if (!validation.valid) return;
+
+    const isPlaceholder =
+      !this.renderUrl ||
+      this.renderUrl.includes('alixmd-mo4x.onrender.com') ||
+      this.renderUrl.includes('ali-md-bot.onrender.com');
+
+    if (
+      force ||
+      isPlaceholder ||
+      (!this.renderUrl.includes('.onrender.com') && validation.url.includes('.onrender.com'))
+    ) {
+      console.log(`[Keep-Alive 24/7] Auto-detected public Render URL: ${validation.url}`);
+      this.renderUrl = validation.url;
+      botDb.updateSetting('render_url', validation.url);
+      try {
+        this.syncVercelRewrites(validation.url);
+      } catch {}
+      this.start();
+    }
   }
 
   /**
@@ -91,10 +133,10 @@ export class KeepAliveService {
       `[Keep-Alive 24/7] Worker started. Target: ${this.renderUrl} (Interval: ${this.intervalMinutes}m to prevent Render sleep)`
     );
 
-    // Initial warm-up ping 25 seconds after boot (unreferenced so it does not block shutdown)
+    // Initial warm-up ping 15 seconds after boot (unreferenced so it does not block shutdown)
     this.warmupTimer = setTimeout(() => {
       this.pingNow().catch(() => {});
-    }, 25000);
+    }, 15000);
     if (this.warmupTimer.unref) {
       this.warmupTimer.unref();
     }
@@ -136,6 +178,24 @@ export class KeepAliveService {
   }> {
     const targetBase = targetUrlOverride || this.renderUrl;
     const cleanResult = KeepAliveService.cleanUrl(targetBase);
+
+    // 1. Keep WhatsApp socket connection warm with presence update
+    try {
+      if (whatsappServiceRef && typeof whatsappServiceRef.sendPresenceKeepAlive === 'function') {
+        whatsappServiceRef.sendPresenceKeepAlive().catch(() => {});
+      }
+    } catch {
+      // safe ignore
+    }
+
+    // 2. Loopback local ping to keep Node event loop and process active
+    try {
+      const localPort = process.env.PORT || '3000';
+      axios.get(`http://127.0.0.1:${localPort}/health`, { timeout: 4000 }).catch(() => {});
+    } catch {
+      // safe ignore
+    }
+
     if (!cleanResult.valid) {
       this.lastPingStatus = 'failed';
       this.lastPingError = cleanResult.error || 'Invalid target URL';

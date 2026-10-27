@@ -4,9 +4,13 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { apiRouter } from './src/server/routes.js';
-import { keepAliveService } from './src/server/keepAlive.ts';
+import { keepAliveService, registerWhatsAppService } from './src/server/keepAlive.ts';
+import { whatsappService } from './src/server/whatsapp.ts';
 
 dotenv.config();
+
+// Bridge WhatsApp socket presence with 24/7 KeepAlive worker
+registerWhatsAppService(whatsappService);
 
 // Process crash resilience: catch uncaught errors to ensure 24/7 continuous uptime
 process.on('uncaughtException', (err: any) => {
@@ -54,6 +58,16 @@ app.use((req, res, next) => {
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
   if (req.method === 'OPTIONS') {
     return res.sendStatus(200);
+  }
+  next();
+});
+
+// Auto-detect public hosting domain (e.g. *.onrender.com) from incoming requests
+app.use((req, _res, next) => {
+  const host = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
+  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
+  if (host && host.includes('.onrender.com')) {
+    keepAliveService.updateAutoDetectedUrl(`${proto}://${host}`);
   }
   next();
 });

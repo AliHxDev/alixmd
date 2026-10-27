@@ -8,6 +8,9 @@ import baileysPkg, {
   useMultiFileAuthState,
   makeCacheableSignalKeyStore,
   Browsers,
+  generateWAMessageFromContent,
+  prepareWAMessageMedia,
+  proto,
   type WASocket,
   type ConnectionState,
 } from '@whiskeysockets/baileys';
@@ -16,6 +19,7 @@ import {
   extractMessageContentText,
   handleCommand,
   isMenuCommand,
+  getCategorySubmenuMessage,
   DEFAULT_MENU_IMAGE_URL,
 } from '../bot/commands.ts';
 import { normalizePhoneNumber, sanitizePairingCode } from '../utils/phone.ts';
@@ -657,6 +661,111 @@ class WhatsAppService {
     return this.sock !== null && this.connectionState === 'open';
   }
 
+  public sendPresenceKeepAlive(): void {
+    if (this.sock && this.connectionState === 'open') {
+      try {
+        (this.sock as any).sendPresenceUpdate?.('available').catch(() => {});
+      } catch {}
+    }
+  }
+
+  /**
+   * Sends modern WhatsApp interactive native-flow buttons & selectable list messages.
+   * Gracefully falls back to template/standard buttons or clean text if rejected by client.
+   */
+  public async sendInteractiveMessage(
+    sock: WASocket,
+    remoteJid: string,
+    options: {
+      bodyText: string;
+      title?: string;
+      footer?: string;
+      imageBuffer?: Buffer | null;
+      buttons: Array<{
+        name: 'quick_reply' | 'cta_url' | 'single_select';
+        buttonParamsJson: string;
+      }>;
+      contextInfo?: any;
+      mentions?: string[];
+      quoted?: any;
+      fallbackPayload?: any;
+    }
+  ): Promise<any> {
+    try {
+      let headerObj: any = {
+        title: options.title || '',
+        hasMediaAttachment: false,
+      };
+
+      if (options.imageBuffer && options.imageBuffer.length > 0 && typeof (sock as any).waUploadToServer === 'function') {
+        try {
+          const media = await prepareWAMessageMedia(
+            { image: options.imageBuffer },
+            { upload: (sock as any).waUploadToServer }
+          );
+          if (media?.imageMessage) {
+            headerObj = {
+              title: options.title || '',
+              hasMediaAttachment: true,
+              imageMessage: media.imageMessage,
+            };
+          }
+        } catch (mediaErr: any) {
+          console.warn(`[sendInteractiveMessage] Media prep warning: ${mediaErr?.message}`);
+        }
+      }
+
+      const interactiveMessage = proto.Message.InteractiveMessage.create({
+        body: proto.Message.InteractiveMessage.Body.create({ text: options.bodyText }),
+        footer: proto.Message.InteractiveMessage.Footer.create({
+          text: options.footer || '⚡ ALI-MD BOT • 24/7 Active',
+        }),
+        header: proto.Message.InteractiveMessage.Header.create(headerObj),
+        nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
+          buttons: options.buttons,
+        }),
+        ...(options.contextInfo ? { contextInfo: options.contextInfo } : {}),
+      });
+
+      const messageContent = {
+        viewOnceMessage: {
+          message: {
+            messageContextInfo: {
+              deviceListMetadata: {},
+              deviceListMetadataVersion: 2,
+            },
+            interactiveMessage,
+          },
+        },
+      };
+
+      const waMsg = generateWAMessageFromContent(remoteJid, messageContent, {
+        quoted: options.quoted,
+        userJid: sock.user?.id || this.userJid || '123456789@s.whatsapp.net',
+      } as any);
+
+      await sock.relayMessage(remoteJid, waMsg.message!, {
+        messageId: waMsg.key.id!,
+      });
+
+      return waMsg;
+    } catch (interactiveErr: any) {
+      console.warn(`[sendInteractiveMessage] Interactive message relay notice: ${interactiveErr?.message}, using fallback.`);
+      if (options.fallbackPayload) {
+        return await sock.sendMessage(remoteJid, options.fallbackPayload, { quoted: options.quoted });
+      }
+      return await sock.sendMessage(
+        remoteJid,
+        {
+          text: options.bodyText,
+          ...(options.contextInfo ? { contextInfo: options.contextInfo } : {}),
+          ...(options.mentions ? { mentions: options.mentions } : {}),
+        },
+        { quoted: options.quoted }
+      );
+    }
+  }
+
   public async initWhatsApp(forPairingNumber?: string): Promise<WASocket> {
     if (this.isInitializing) {
       await new Promise((r) => setTimeout(r, 600));
@@ -1041,6 +1150,302 @@ class WhatsAppService {
               }
             }
 
+            // Determine interactive buttons based on command type
+            let interactiveButtons: Array<{
+              name: 'quick_reply' | 'cta_url' | 'single_select';
+              buttonParamsJson: string;
+            }> = [];
+
+            const channelLink = (
+              currentSettings.menu_forward_channel_link ||
+              'https://whatsapp.com/channel/120363403978278535@newsletter'
+            ).trim();
+
+            if (isMenu) {
+              interactiveButtons = [
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '⚡ Alive Status',
+                    id: `${configuredPrefix}alive`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '🏓 Speed Ping',
+                    id: `${configuredPrefix}ping`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '👑 Owner Info',
+                    id: `${configuredPrefix}owner`,
+                  }),
+                },
+                {
+                  name: 'single_select',
+                  buttonParamsJson: JSON.stringify({
+                    title: '📂 Browse Categories',
+                    sections: [
+                      {
+                        title: 'Command Categories',
+                        highlight_label: '⚡ Instant',
+                        rows: [
+                          {
+                            header: '🛠️ General',
+                            title: 'General Commands',
+                            description: 'Alive, ping, rules, info, runtime',
+                            id: `${configuredPrefix}general`,
+                          },
+                          {
+                            header: '👥 Group',
+                            title: 'Group Controls',
+                            description: 'Tagall, hidetag, admins, link',
+                            id: `${configuredPrefix}group`,
+                          },
+                          {
+                            header: '🎮 Fun',
+                            title: 'Fun & Entertainment',
+                            description: 'Jokes, quotes, facts, 8ball, coin',
+                            id: `${configuredPrefix}fun`,
+                          },
+                          {
+                            header: '🧰 Utility',
+                            title: 'Everyday Tools',
+                            description: 'Calculator, clock, date, password',
+                            id: `${configuredPrefix}utility`,
+                          },
+                          {
+                            header: '👑 Owner',
+                            title: 'Owner Profile',
+                            description: 'Developer & bot administrator',
+                            id: `${configuredPrefix}owner`,
+                          },
+                          {
+                            header: '📜 Rules',
+                            title: 'Bot Rules',
+                            description: 'Official bot & group rules',
+                            id: `${configuredPrefix}rules`,
+                          },
+                          {
+                            header: '⏱️ Runtime',
+                            title: 'Active Runtime',
+                            description: '24/7 continuous uptime monitor',
+                            id: `${configuredPrefix}runtime`,
+                          },
+                        ],
+                      },
+                    ],
+                  }),
+                },
+                {
+                  name: 'cta_url',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '📢 Join Official Channel',
+                    url: channelLink,
+                  }),
+                },
+              ];
+            } else if (cmdName === 'general' || cmdName === 'gen') {
+              interactiveButtons = [
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '⚡ Alive Status',
+                    id: `${configuredPrefix}alive`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '🏓 Speed Ping',
+                    id: `${configuredPrefix}ping`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '📜 Bot Rules',
+                    id: `${configuredPrefix}rules`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '📋 Main Menu',
+                    id: `${configuredPrefix}menu`,
+                  }),
+                },
+              ];
+            } else if (cmdName === 'group') {
+              interactiveButtons = [
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '📢 Tag All',
+                    id: `${configuredPrefix}tagall`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '👑 Group Admins',
+                    id: `${configuredPrefix}admins`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '👥 Group Info',
+                    id: `${configuredPrefix}groupinfo`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '📋 Main Menu',
+                    id: `${configuredPrefix}menu`,
+                  }),
+                },
+              ];
+            } else if (cmdName === 'fun') {
+              interactiveButtons = [
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '🎭 Random Joke',
+                    id: `${configuredPrefix}joke`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '💡 Inspiring Quote',
+                    id: `${configuredPrefix}quote`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '🧠 Trivia Fact',
+                    id: `${configuredPrefix}fact`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '📋 Main Menu',
+                    id: `${configuredPrefix}menu`,
+                  }),
+                },
+              ];
+            } else if (cmdName === 'utility' || cmdName === 'util') {
+              interactiveButtons = [
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '⏰ Current Time',
+                    id: `${configuredPrefix}time`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '📅 Today Date',
+                    id: `${configuredPrefix}date`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '🔐 Strong Password',
+                    id: `${configuredPrefix}password`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '📋 Main Menu',
+                    id: `${configuredPrefix}menu`,
+                  }),
+                },
+              ];
+            } else if (cmdName === 'alive') {
+              interactiveButtons = [
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '📋 Main Menu',
+                    id: `${configuredPrefix}menu`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '🏓 Speed Ping',
+                    id: `${configuredPrefix}ping`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '👑 Owner Info',
+                    id: `${configuredPrefix}owner`,
+                  }),
+                },
+              ];
+            } else if (cmdName === 'ping') {
+              interactiveButtons = [
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '⚡ Alive Status',
+                    id: `${configuredPrefix}alive`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '📋 Main Menu',
+                    id: `${configuredPrefix}menu`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '⏱️ Runtime',
+                    id: `${configuredPrefix}runtime`,
+                  }),
+                },
+              ];
+            } else if (cmdName === 'owner' || cmdName === 'onwer') {
+              interactiveButtons = [
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '📋 Main Menu',
+                    id: `${configuredPrefix}menu`,
+                  }),
+                },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '⚡ Alive Status',
+                    id: `${configuredPrefix}alive`,
+                  }),
+                },
+                {
+                  name: 'cta_url',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: '📢 Join Channel',
+                    url: channelLink,
+                  }),
+                },
+              ];
+            }
+
             // Extract mentions from responseText if present (e.g. for .tagall or .admins)
             const mentionMatches = Array.from(responseText.matchAll(/@(\d{7,16})/g)).map(
               (m) => `${m[1]}@s.whatsapp.net`
@@ -1070,10 +1475,22 @@ class WhatsAppService {
               messagePayload.contextInfo = contextInfo;
             }
 
-            // Reply to the same chat
+            // Reply to the same chat using modern Interactive Buttons with fallback
             try {
               let sent: any = null;
-              if (hasImageAttachment) {
+              if (interactiveButtons.length > 0) {
+                sent = await this.sendInteractiveMessage(sock, remoteJid, {
+                  bodyText: responseText,
+                  title: currentSettings.bot_name || 'ALI-MD BOT',
+                  footer: currentSettings.response_footer || '⚡ Powered by ALI-MD BOT',
+                  imageBuffer: hasImageAttachment && (messagePayload as any).image ? (messagePayload as any).image : null,
+                  buttons: interactiveButtons,
+                  contextInfo,
+                  mentions: mentionMatches.length > 0 ? mentionMatches : undefined,
+                  quoted: msg,
+                  fallbackPayload: messagePayload,
+                });
+              } else if (hasImageAttachment) {
                 try {
                   sent = await sock.sendMessage(
                     remoteJid,
@@ -1081,7 +1498,6 @@ class WhatsAppService {
                     { quoted: msg }
                   );
                 } catch (imgErr: any) {
-                  this.addLog(`Notice: Could not send menu image (${imgErr.message || 'network/format'}), falling back to text.`, 'warn');
                   sent = await sock.sendMessage(
                     remoteJid,
                     {

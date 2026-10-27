@@ -56,3 +56,11 @@ test('KeepAliveService handles config update with validation', () => {
 
   service.stop();
 });
+
+test('KeepAliveService updates auto-detected Render URL correctly', () => {
+  const service = new KeepAliveService();
+  service.updateAutoDetectedUrl('https://my-live-instance.onrender.com', true);
+  const status = service.getStatus();
+  assert.equal(status.renderUrl, 'https://my-live-instance.onrender.com');
+  service.stop();
+});

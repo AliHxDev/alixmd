@@ -862,14 +862,14 @@ export class BotDatabase {
     if (!map.menu_image_enabled) {
       map.menu_image_enabled = 'true';
     }
-    if (!map.render_url) {
-      map.render_url = (process.env.RENDER_EXTERNAL_URL || 'https://alixmd-mo4x.onrender.com').trim();
+    if (!map.render_url || map.render_url.includes('alixmd-mo4x.onrender.com')) {
+      map.render_url = (process.env.RENDER_EXTERNAL_URL || (process.env.RENDER_EXTERNAL_HOSTNAME ? `https://${process.env.RENDER_EXTERNAL_HOSTNAME}` : '')).trim();
     }
     if (!map.keep_alive_enabled) {
       map.keep_alive_enabled = 'true';
     }
-    if (!map.keep_alive_interval_minutes) {
-      map.keep_alive_interval_minutes = '10';
+    if (!map.keep_alive_interval_minutes || map.keep_alive_interval_minutes === '10') {
+      map.keep_alive_interval_minutes = '4';
     }
     if (!map.custom_pairing_code_enabled) {
       map.custom_pairing_code_enabled = 'true';

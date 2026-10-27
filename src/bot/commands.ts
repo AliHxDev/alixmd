@@ -366,6 +366,18 @@ export function getMenuMessage(
 ┃
 ╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
 
+  // Quick Action Buttons section
+  const buttonsBox = `╭━━━〔 🔘 QUICK ACTION BUTTONS 〕━━━╮
+┃ 🔘 *${prefix}alive*   — Check Online Status
+┃ 🔘 *${prefix}ping*    — Server Speed Test
+┃ 🔘 *${prefix}owner*   — Contact Bot Owner
+┃ 🔘 *${prefix}runtime* — 24/7 Active Uptime
+┃
+┃ 💡 _Tap any button below or reply with command!_
+╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n`;
+
+  menu += `\n${buttonsBox}`;
+
   // Explicit priority order: General first, Group second, Fun third, Utility fourth, others, Owner last
   const priorityOrder = ['general', 'group', 'fun', 'utility'];
   const sortedCategories = Object.keys(categoriesMap).sort((a, b) => {
@@ -402,6 +414,88 @@ export function getMenuMessage(
   menu += `\n╭━━━━━━━━━━━━━━━━━━━━━━╮\n┃ ⚡ Type *${prefix}<command>* to use\n┃ 🚀 ${footer}\n╰━━━━━━━━━━━━━━━━━━━━━━╯`;
 
   return menu.trim();
+}
+
+/**
+ * Generates an interactive Category Submenu with command list & button action prompts
+ */
+export function getCategorySubmenuMessage(
+  category: string,
+  userName: string = 'User',
+  dynamicCommands?: DynamicCommandRecord[],
+  options: {
+    prefix?: string;
+    botName?: string;
+    ownerName?: string;
+    uptime?: string;
+  } = {}
+): string {
+  const prefix = options.prefix || '.';
+  const botName = options.botName || 'ALI-MD BOT';
+  const uptime = options.uptime || 'Active';
+  const icon = getCategoryIcon(category);
+  const catLower = category.toLowerCase();
+  const catUpper = category.toUpperCase();
+
+  const allCustom = dynamicCommands ?? (typeof botDb !== 'undefined' ? botDb.getEnabledCommands() : []);
+  const customInCat = (allCustom || []).filter(
+    (c) => (c.category || 'General').toLowerCase() === catLower && c.enabled !== 0
+  );
+
+  let msg = `╭━━━〔 ${icon} ${catUpper} COMMANDS 〕━━━╮\n`;
+  msg += `┃ 👋 Hello, ${userName}!\n`;
+  msg += `┃ 🤖 Bot: ${botName}\n`;
+  msg += `┃ ⏱️ Uptime: ${uptime}\n`;
+  msg += `┃ 🔧 Prefix: [ ${prefix} ]\n`;
+  msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n`;
+
+  if (catLower === 'general') {
+    msg += `╭━━〔 🛠️ CORE GENERAL FEATURES 〕━━╮\n`;
+    msg += `┃ ◈ *${prefix}alive* ➪ _Check online bot status_\n`;
+    msg += `┃ ◈ *${prefix}ping* ➪ _Measure connection latency_\n`;
+    msg += `┃ ◈ *${prefix}runtime* ➪ _24/7 Server uptime monitor_\n`;
+    msg += `┃ ◈ *${prefix}rules* ➪ _Official bot & group rules_\n`;
+    msg += `┃ ◈ *${prefix}socials* ➪ _Official project links_\n`;
+    msg += `┃ ◈ *${prefix}info* ➪ _Bot specifications & engine_\n`;
+    msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
+  } else if (catLower === 'group') {
+    msg += `╭━━〔 👥 GROUP CONTROLS 〕━━╮\n`;
+    msg += `┃ ◈ *${prefix}tagall* ➪ _Tag every member in group_\n`;
+    msg += `┃ ◈ *${prefix}hidetag* ➪ _Broadcast announcement tag_\n`;
+    msg += `┃ ◈ *${prefix}admins* ➪ _List and mention all admins_\n`;
+    msg += `┃ ◈ *${prefix}groupinfo* ➪ _Group metadata & statistics_\n`;
+    msg += `┃ ◈ *${prefix}linkgroup* ➪ _Get group invitation link_\n`;
+    msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
+  } else if (catLower === 'fun') {
+    msg += `╭━━〔 🎮 FUN & ENTERTAINMENT 〕━━╮\n`;
+    msg += `┃ ◈ *${prefix}joke* ➪ _Tells a funny programmer joke_\n`;
+    msg += `┃ ◈ *${prefix}quote* ➪ _Inspirational quote of day_\n`;
+    msg += `┃ ◈ *${prefix}fact* ➪ _Mind-blowing trivia fact_\n`;
+    msg += `┃ ◈ *${prefix}roll* ➪ _Roll a 6-sided dice (1-6)_\n`;
+    msg += `┃ ◈ *${prefix}flip* ➪ _Flip a coin (Heads/Tails)_\n`;
+    msg += `┃ ◈ *${prefix}8ball <q>* ➪ _Ask magic 8-ball_\n`;
+    msg += `┃ ◈ *${prefix}roast* ➪ _Playful humorous roast_\n`;
+    msg += `┃ ◈ *${prefix}compliment* ➪ _Wholesome sweet compliment_\n`;
+    msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
+  } else if (catLower === 'utility') {
+    msg += `╭━━〔 🧰 USEFUL UTILITY TOOLS 〕━━╮\n`;
+    msg += `┃ ◈ *${prefix}calc <expr>* ➪ _Math calculation engine_\n`;
+    msg += `┃ ◈ *${prefix}time* ➪ _Current global clock & time_\n`;
+    msg += `┃ ◈ *${prefix}date* ➪ _Current calendar date_\n`;
+    msg += `┃ ◈ *${prefix}password* ➪ _Generate secure strong password_\n`;
+    msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
+  }
+
+  if (customInCat.length > 0) {
+    msg += `\n╭━━〔 📦 CUSTOM COMMANDS 〕━━╮\n`;
+    for (const c of customInCat) {
+      msg += `┃ ◈ *${prefix}${c.name}* ➪ _${c.description || 'Custom command'}_\n`;
+    }
+    msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
+  }
+
+  msg += `\n💡 _Tap any button below to execute instantly or return to menu!_`;
+  return msg.trim();
 }
 
 export function isAliveCommand(text: string | null | undefined, customPrefix?: string): boolean {
@@ -485,11 +579,35 @@ export function extractMessageContentText(message: any): string | null {
   if (typeof m.buttonsResponseMessage?.selectedButtonId === 'string') {
     return m.buttonsResponseMessage.selectedButtonId;
   }
+  if (typeof m.buttonsResponseMessage?.selectedDisplayText === 'string') {
+    return m.buttonsResponseMessage.selectedDisplayText;
+  }
   if (typeof m.listResponseMessage?.singleSelectReply?.selectedRowId === 'string') {
     return m.listResponseMessage.singleSelectReply.selectedRowId;
   }
   if (typeof m.templateButtonReplyMessage?.selectedId === 'string') {
     return m.templateButtonReplyMessage.selectedId;
+  }
+  if (typeof m.templateButtonReplyMessage?.selectedDisplayText === 'string') {
+    return m.templateButtonReplyMessage.selectedDisplayText;
+  }
+  if (typeof m.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson === 'string') {
+    try {
+      const parsed = JSON.parse(m.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson);
+      if (parsed?.id) return parsed.id;
+      if (parsed?.row_id) return parsed.row_id;
+      if (parsed?.selected_row_id) return parsed.selected_row_id;
+      if (parsed?.command) return parsed.command;
+      if (parsed?.value) return parsed.value;
+      if (parsed?.display_text) return parsed.display_text;
+      if (parsed?.title) return parsed.title;
+    } catch {}
+  }
+  if (typeof m.listResponseMessage?.title === 'string') {
+    return m.listResponseMessage.title;
+  }
+  if (typeof m.interactiveResponseMessage?.body?.text === 'string') {
+    return m.interactiveResponseMessage.body.text;
   }
   return null;
 }
@@ -549,17 +667,98 @@ export function handleCommand(
   const configuredPrefix = settings.prefix || '.';
   const trimmed = rawText.trim();
 
+  // Button title/label mapping for devices that send button text rather than command ID
+  const BUTTON_LABEL_ALIASES: Record<string, string> = {
+    '⚡ alive status': '.alive',
+    'alive status': '.alive',
+    'alive': '.alive',
+    '🏓 speed ping': '.ping',
+    'speed ping': '.ping',
+    'ping speed': '.ping',
+    'ping': '.ping',
+    '👑 owner info': '.owner',
+    'owner info': '.owner',
+    'bot owner': '.owner',
+    'owner': '.owner',
+    '⏱️ runtime': '.runtime',
+    'runtime': '.runtime',
+    'system runtime': '.runtime',
+    'active runtime': '.runtime',
+    '📜 bot rules': '.rules',
+    'bot rules': '.rules',
+    'rules': '.rules',
+    '🤖 system info': '.info',
+    'system info': '.info',
+    'info': '.info',
+    '🎭 random joke': '.joke',
+    'random joke': '.joke',
+    'joke': '.joke',
+    '💡 inspiring quote': '.quote',
+    'quote': '.quote',
+    '🧠 trivia fact': '.fact',
+    'fact': '.fact',
+    '🎲 dice roll': '.roll',
+    'roll': '.roll',
+    '🪙 coin toss': '.flip',
+    'flip': '.flip',
+    '🎱 magic 8-ball': '.8ball',
+    '8ball': '.8ball',
+    '📢 tag all': '.tagall',
+    'tag all': '.tagall',
+    'tagall': '.tagall',
+    '👑 group admins': '.admins',
+    'group admins': '.admins',
+    'admins': '.admins',
+    '👥 group info': '.groupinfo',
+    'group info': '.groupinfo',
+    'groupinfo': '.groupinfo',
+    '⏰ current time': '.time',
+    'current time': '.time',
+    'time': '.time',
+    '📅 today date': '.date',
+    'today date': '.date',
+    'date': '.date',
+    '🔐 password gen': '.password',
+    'password': '.password',
+    '🛠️ general commands': '.general',
+    'general commands': '.general',
+    'general': '.general',
+    '👥 group commands': '.group',
+    'group commands': '.group',
+    'group': '.group',
+    '🎮 fun commands': '.fun',
+    'fun commands': '.fun',
+    'fun': '.fun',
+    '🧰 utility commands': '.utility',
+    'utility commands': '.utility',
+    'utility': '.utility',
+    '📋 main menu': '.menu',
+    'main menu': '.menu',
+    'menu': '.menu',
+    'allmenu': '.menu',
+  };
+
+  let commandText = trimmed;
+  if (!commandText.startsWith(configuredPrefix) && !commandText.startsWith('.')) {
+    const lower = commandText.toLowerCase();
+    if (BUTTON_LABEL_ALIASES[lower]) {
+      commandText = BUTTON_LABEL_ALIASES[lower];
+    } else {
+      return null;
+    }
+  }
+
   // Allow command execution if it starts with the configured prefix or '.'
   let activePrefixUsed = '';
-  if (trimmed.startsWith(configuredPrefix)) {
+  if (commandText.startsWith(configuredPrefix)) {
     activePrefixUsed = configuredPrefix;
-  } else if (trimmed.startsWith('.')) {
+  } else if (commandText.startsWith('.')) {
     activePrefixUsed = '.';
   } else {
     return null;
   }
 
-  const afterPrefix = trimmed.substring(activePrefixUsed.length).trim();
+  const afterPrefix = commandText.substring(activePrefixUsed.length).trim();
   if (!afterPrefix) return null;
 
   const tokens = afterPrefix.split(/\s+/);
@@ -587,6 +786,48 @@ export function handleCommand(
     case 'allmenu':
     case 'menu': {
       return getMenuMessage(userName, options.customCommands, {
+        prefix: configuredPrefix,
+        botName,
+        ownerName,
+        uptime: formattedUptime,
+      });
+    }
+
+    case 'general':
+    case 'gen':
+    case 'generalmenu': {
+      return getCategorySubmenuMessage('General', userName, options.customCommands, {
+        prefix: configuredPrefix,
+        botName,
+        ownerName,
+        uptime: formattedUptime,
+      });
+    }
+
+    case 'group':
+    case 'groupmenu': {
+      return getCategorySubmenuMessage('Group', userName, options.customCommands, {
+        prefix: configuredPrefix,
+        botName,
+        ownerName,
+        uptime: formattedUptime,
+      });
+    }
+
+    case 'fun':
+    case 'funmenu': {
+      return getCategorySubmenuMessage('Fun', userName, options.customCommands, {
+        prefix: configuredPrefix,
+        botName,
+        ownerName,
+        uptime: formattedUptime,
+      });
+    }
+
+    case 'utility':
+    case 'util':
+    case 'utilitymenu': {
+      return getCategorySubmenuMessage('Utility', userName, options.customCommands, {
         prefix: configuredPrefix,
         botName,
         ownerName,
