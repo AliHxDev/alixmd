@@ -4,7 +4,7 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { apiRouter } from './src/server/routes.js';
-import { keepAliveService, registerWhatsAppService } from './src/server/keepAlive.ts';
+import { keepAliveService, registerWhatsAppService, isPlaceholderUrl } from './src/server/keepAlive.ts';
 import { whatsappService } from './src/server/whatsapp.ts';
 
 dotenv.config();
@@ -50,6 +50,8 @@ const healthResponse = () => ({
 
 app.get('/health', (_req, res) => res.json(healthResponse()));
 app.get('/ping', (_req, res) => res.json(healthResponse()));
+app.get('/api/health', (_req, res) => res.json(healthResponse()));
+app.get('/api/ping', (_req, res) => res.json(healthResponse()));
 
 // CORS and Preflight handler for AI Studio iframe & proxy environments
 app.use((req, res, next) => {
@@ -66,7 +68,7 @@ app.use((req, res, next) => {
 app.use((req, _res, next) => {
   const host = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
   const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
-  if (host && host.includes('.onrender.com')) {
+  if (host && host.includes('.onrender.com') && !isPlaceholderUrl(host)) {
     keepAliveService.updateAutoDetectedUrl(`${proto}://${host}`);
   }
   next();

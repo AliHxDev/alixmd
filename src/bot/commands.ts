@@ -373,7 +373,13 @@ export function getMenuMessage(
 ┃ 🔘 *${prefix}owner*   — Contact Bot Owner
 ┃ 🔘 *${prefix}runtime* — 24/7 Active Uptime
 ┃
-┃ 💡 _Tap any button below or reply with command!_
+┃ 📂 *QUICK SUB-MENUS:*
+┃ 🔘 *${prefix}general* — General Features
+┃ 🔘 *${prefix}group*   — Group Controls
+┃ 🔘 *${prefix}fun*     — Fun & Games
+┃ 🔘 *${prefix}utility* — Daily Tools
+┃
+┃ 💡 _Tap any button below or reply with any command!_
 ╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n`;
 
   menu += `\n${buttonsBox}`;
@@ -498,6 +504,152 @@ export function getCategorySubmenuMessage(
   return msg.trim();
 }
 
+export const BUTTON_LABEL_ALIASES: Record<string, string> = {
+  '⚡ alive status': '.alive',
+  'alive status': '.alive',
+  'alive': '.alive',
+  '🏓 speed ping': '.ping',
+  'speed ping': '.ping',
+  'ping speed': '.ping',
+  'ping': '.ping',
+  '👑 owner info': '.owner',
+  'owner info': '.owner',
+  'bot owner': '.owner',
+  'owner': '.owner',
+  'onwer': '.owner',
+  '⏱️ runtime': '.runtime',
+  'runtime': '.runtime',
+  'system runtime': '.runtime',
+  'active runtime': '.runtime',
+  'uptime': '.runtime',
+  '📜 bot rules': '.rules',
+  'bot rules': '.rules',
+  'rules': '.rules',
+  '🤖 system info': '.info',
+  'system info': '.info',
+  'info': '.info',
+  'help': '.menu',
+  'help menu': '.menu',
+  '.help': '.menu',
+  '🎭 random joke': '.joke',
+  'random joke': '.joke',
+  'joke': '.joke',
+  'jokes': '.joke',
+  '💡 inspiring quote': '.quote',
+  'quote': '.quote',
+  'quotes': '.quote',
+  '🧠 trivia fact': '.fact',
+  'fact': '.fact',
+  'facts': '.fact',
+  '🎲 dice roll': '.roll',
+  'roll': '.roll',
+  'dice': '.roll',
+  '🪙 coin toss': '.flip',
+  'flip': '.flip',
+  'coin': '.flip',
+  '🎱 magic 8-ball': '.8ball',
+  '8ball': '.8ball',
+  '📢 tag all': '.tagall',
+  'tag all': '.tagall',
+  'tagall': '.tagall',
+  'everyone': '.tagall',
+  '👑 group admins': '.admins',
+  'group admins': '.admins',
+  'admins': '.admins',
+  'admin': '.admins',
+  '👥 group info': '.groupinfo',
+  'group info': '.groupinfo',
+  'groupinfo': '.groupinfo',
+  '⏰ current time': '.time',
+  'current time': '.time',
+  'time': '.time',
+  '📅 today date': '.date',
+  'today date': '.date',
+  'date': '.date',
+  '🔐 password gen': '.password',
+  'password': '.password',
+  'pwd': '.password',
+  '🛠️ general commands': '.general',
+  'general commands': '.general',
+  'general': '.general',
+  'gen': '.general',
+  '👥 group commands': '.group',
+  'group commands': '.group',
+  'group': '.group',
+  '🎮 fun commands': '.fun',
+  'fun commands': '.fun',
+  'fun': '.fun',
+  '🧰 utility commands': '.utility',
+  'utility commands': '.utility',
+  'utility': '.utility',
+  'util': '.utility',
+  '📋 main menu': '.menu',
+  'main menu': '.menu',
+  'menu': '.menu',
+  'allmenu': '.menu',
+};
+
+export function isButtonAlias(text: string | null | undefined): boolean {
+  if (!text || typeof text !== 'string') return false;
+  const clean = text.trim().toLowerCase();
+  return clean in BUTTON_LABEL_ALIASES;
+}
+
+/**
+ * Resolves incoming command text (with prefix, without prefix, or from button clicks) to a normalized command string
+ */
+export function resolveIncomingCommand(text: string | null | undefined, customPrefix?: string): string | null {
+  if (!text || typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
+  const lower = trimmed.toLowerCase();
+
+  // 1. Direct match in button label aliases
+  if (BUTTON_LABEL_ALIASES[lower]) {
+    return BUTTON_LABEL_ALIASES[lower];
+  }
+
+  // 2. Starts with configured prefix
+  if (trimmed.startsWith(prefix)) {
+    return trimmed;
+  }
+
+  // 3. Starts with dot prefix '.'
+  if (trimmed.startsWith('.')) {
+    return trimmed;
+  }
+
+  // 4. Common commands sent without prefix (e.g. "menu", "allmenu", "help", "alive", "ping", "runtime", "owner", etc.)
+  const firstToken = lower.split(/\s+/)[0];
+  const restOfText = trimmed.substring(firstToken.length).trim();
+  const restArg = restOfText ? ` ${restOfText}` : '';
+
+  if (firstToken === 'menu' || firstToken === 'allmenu' || firstToken === 'help') {
+    return `.menu${restArg}`;
+  }
+  if (firstToken === 'alive' || firstToken === 'ping' || firstToken === 'runtime' || firstToken === 'owner' || firstToken === 'rules' || firstToken === 'info') {
+    return `.${firstToken}${restArg}`;
+  }
+  if (firstToken === 'general' || firstToken === 'gen' || firstToken === 'group' || firstToken === 'fun' || firstToken === 'utility' || firstToken === 'util') {
+    return `.${firstToken}${restArg}`;
+  }
+  if (firstToken === 'joke' || firstToken === 'quote' || firstToken === 'fact' || firstToken === 'roll' || firstToken === 'flip' || firstToken === '8ball' || firstToken === 'calc' || firstToken === 'time' || firstToken === 'date' || firstToken === 'password') {
+    return `.${firstToken}${restArg}`;
+  }
+  if (firstToken === 'tagall' || firstToken === 'hidetag' || firstToken === 'admins' || firstToken === 'groupinfo' || firstToken === 'linkgroup') {
+    return `.${firstToken}${restArg}`;
+  }
+
+  return null;
+}
+
+export function isBotCommand(text: string | null | undefined, customPrefix?: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  return resolveIncomingCommand(text, customPrefix) !== null;
+}
+
 export function isAliveCommand(text: string | null | undefined, customPrefix?: string): boolean {
   if (!text || typeof text !== 'string') return false;
   const clean = text.trim().toLowerCase();
@@ -506,6 +658,10 @@ export function isAliveCommand(text: string | null | undefined, customPrefix?: s
   return (
     clean === '.alive' ||
     clean.startsWith('.alive ') ||
+    clean === 'alive' ||
+    clean.startsWith('alive ') ||
+    clean === '⚡ alive status' ||
+    clean === 'alive status' ||
     (prefix !== '.' && (clean === `${prefix}alive` || clean.startsWith(`${prefix}alive `)))
   );
 }
@@ -522,11 +678,23 @@ export function isMenuCommand(text: string | null | undefined, customPrefix?: st
     clean.startsWith('.menu ') ||
     clean === '.allmenu' ||
     clean.startsWith('.allmenu ') ||
+    clean === '.help' ||
+    clean.startsWith('.help ') ||
+    clean === 'menu' ||
+    clean.startsWith('menu ') ||
+    clean === 'allmenu' ||
+    clean.startsWith('allmenu ') ||
+    clean === 'help' ||
+    clean.startsWith('help ') ||
+    clean === '📋 main menu' ||
+    clean === 'main menu' ||
     (prefix !== '.' && (
       clean === `${prefix}menu` ||
       clean.startsWith(`${prefix}menu `) ||
       clean === `${prefix}allmenu` ||
-      clean.startsWith(`${prefix}allmenu `)
+      clean.startsWith(`${prefix}allmenu `) ||
+      clean === `${prefix}help` ||
+      clean.startsWith(`${prefix}help `)
     ))
   );
 }
@@ -666,87 +834,11 @@ export function handleCommand(
   const settings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
   const configuredPrefix = settings.prefix || '.';
   const trimmed = rawText.trim();
-
-  // Button title/label mapping for devices that send button text rather than command ID
-  const BUTTON_LABEL_ALIASES: Record<string, string> = {
-    '⚡ alive status': '.alive',
-    'alive status': '.alive',
-    'alive': '.alive',
-    '🏓 speed ping': '.ping',
-    'speed ping': '.ping',
-    'ping speed': '.ping',
-    'ping': '.ping',
-    '👑 owner info': '.owner',
-    'owner info': '.owner',
-    'bot owner': '.owner',
-    'owner': '.owner',
-    '⏱️ runtime': '.runtime',
-    'runtime': '.runtime',
-    'system runtime': '.runtime',
-    'active runtime': '.runtime',
-    '📜 bot rules': '.rules',
-    'bot rules': '.rules',
-    'rules': '.rules',
-    '🤖 system info': '.info',
-    'system info': '.info',
-    'info': '.info',
-    '🎭 random joke': '.joke',
-    'random joke': '.joke',
-    'joke': '.joke',
-    '💡 inspiring quote': '.quote',
-    'quote': '.quote',
-    '🧠 trivia fact': '.fact',
-    'fact': '.fact',
-    '🎲 dice roll': '.roll',
-    'roll': '.roll',
-    '🪙 coin toss': '.flip',
-    'flip': '.flip',
-    '🎱 magic 8-ball': '.8ball',
-    '8ball': '.8ball',
-    '📢 tag all': '.tagall',
-    'tag all': '.tagall',
-    'tagall': '.tagall',
-    '👑 group admins': '.admins',
-    'group admins': '.admins',
-    'admins': '.admins',
-    '👥 group info': '.groupinfo',
-    'group info': '.groupinfo',
-    'groupinfo': '.groupinfo',
-    '⏰ current time': '.time',
-    'current time': '.time',
-    'time': '.time',
-    '📅 today date': '.date',
-    'today date': '.date',
-    'date': '.date',
-    '🔐 password gen': '.password',
-    'password': '.password',
-    '🛠️ general commands': '.general',
-    'general commands': '.general',
-    'general': '.general',
-    '👥 group commands': '.group',
-    'group commands': '.group',
-    'group': '.group',
-    '🎮 fun commands': '.fun',
-    'fun commands': '.fun',
-    'fun': '.fun',
-    '🧰 utility commands': '.utility',
-    'utility commands': '.utility',
-    'utility': '.utility',
-    '📋 main menu': '.menu',
-    'main menu': '.menu',
-    'menu': '.menu',
-    'allmenu': '.menu',
-  };
-
-  let commandText = trimmed;
-  if (!commandText.startsWith(configuredPrefix) && !commandText.startsWith('.')) {
-    const lower = commandText.toLowerCase();
-    if (BUTTON_LABEL_ALIASES[lower]) {
-      commandText = BUTTON_LABEL_ALIASES[lower];
-    } else {
-      return null;
-    }
+  const resolved = resolveIncomingCommand(trimmed, configuredPrefix);
+  if (!resolved) {
+    return null;
   }
+  const commandText = resolved;
 
   // Allow command execution if it starts with the configured prefix or '.'
   let activePrefixUsed = '';

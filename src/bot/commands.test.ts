@@ -10,22 +10,25 @@ import {
   getCategorySubmenuMessage,
 } from './commands.ts';
 
-test('isAliveCommand matches .alive command', () => {
+test('isAliveCommand matches .alive command and alive alias', () => {
   assert.equal(isAliveCommand('.alive'), true);
   assert.equal(isAliveCommand('.ALIVE'), true);
   assert.equal(isAliveCommand('  .alive  '), true);
   assert.equal(isAliveCommand('.alive test'), true);
-  assert.equal(isAliveCommand('alive'), false);
+  assert.equal(isAliveCommand('alive'), true);
   assert.equal(isAliveCommand('.hello'), false);
 });
 
-test('isMenuCommand matches .menu command and aliases', () => {
+test('isMenuCommand matches .menu command, aliases, and prefixless menu', () => {
   assert.equal(isMenuCommand('.menu'), true);
   assert.equal(isMenuCommand('.MENU'), true);
   assert.equal(isMenuCommand('  .menu  '), true);
   assert.equal(isMenuCommand('.allmenu'), true);
   assert.equal(isMenuCommand('!menu', '!'), true);
-  assert.equal(isMenuCommand('menu'), false);
+  assert.equal(isMenuCommand('menu'), true);
+  assert.equal(isMenuCommand('allmenu'), true);
+  assert.equal(isMenuCommand('help'), true);
+  assert.equal(isMenuCommand('.randomnoncommand'), false);
 });
 
 test('extractMessageContentText handles various structures and unwrapping', () => {
@@ -346,4 +349,42 @@ test('getCategorySubmenuMessage renders sleek unicode boxes and commands', () =>
   assert.ok(rendered.includes('.joke'));
   assert.ok(rendered.includes('.quote'));
 });
+
+test('resolveIncomingCommand and isBotCommand handle prefix, prefixless, and button aliases', async () => {
+  const { resolveIncomingCommand, isBotCommand } = await import('./commands.ts');
+
+  assert.equal(resolveIncomingCommand('.menu'), '.menu');
+  assert.equal(resolveIncomingCommand('menu'), '.menu');
+  assert.equal(resolveIncomingCommand('allmenu'), '.menu');
+  assert.equal(resolveIncomingCommand('help'), '.menu');
+  assert.equal(resolveIncomingCommand('.alive'), '.alive');
+  assert.equal(resolveIncomingCommand('alive'), '.alive');
+  assert.equal(resolveIncomingCommand('ping'), '.ping');
+  assert.equal(resolveIncomingCommand('runtime'), '.runtime');
+  assert.equal(resolveIncomingCommand('📋 Main Menu'), '.menu');
+  assert.equal(resolveIncomingCommand('⚡ Alive Status'), '.alive');
+  assert.equal(resolveIncomingCommand('!menu', '!'), '!menu');
+  assert.equal(resolveIncomingCommand('not a command at all'), null);
+
+  assert.equal(isBotCommand('.menu'), true);
+  assert.equal(isBotCommand('menu'), true);
+  assert.equal(isBotCommand('.ping'), true);
+  assert.equal(isBotCommand('ping'), true);
+  assert.equal(isBotCommand('random message'), false);
+});
+
+test('handleCommand responds to .menu, menu, allmenu, and help identically', () => {
+  const res1 = handleCommand('.menu', { senderName: 'Tester' });
+  const res2 = handleCommand('menu', { senderName: 'Tester' });
+  const res3 = handleCommand('allmenu', { senderName: 'Tester' });
+  const res4 = handleCommand('help', { senderName: 'Tester' });
+
+  assert.ok(res1?.includes('QUICK ACTION BUTTONS'));
+  assert.ok(res2?.includes('QUICK ACTION BUTTONS'));
+  assert.ok(res3?.includes('QUICK ACTION BUTTONS'));
+  assert.ok(res4?.includes('QUICK ACTION BUTTONS'));
+  assert.ok(res1?.includes('Hello, Tester!'));
+  assert.ok(res2?.includes('Hello, Tester!'));
+});
+
 

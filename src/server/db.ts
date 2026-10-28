@@ -287,6 +287,18 @@ export class BotDatabase {
     this.seedDefaultCommands();
     this.seedDefaultSettings();
     this.seedDefaultAutoJoins();
+    try {
+      const current = this.db.prepare("SELECT value FROM bot_settings WHERE key = 'render_url'").get() as any;
+      if (current?.value && (
+        current.value.includes('my-live-instance.onrender.com') ||
+        current.value.includes('alixmd-mo4x.onrender.com') ||
+        current.value.includes('ali-md-bot.onrender.com')
+      )) {
+        this.db.prepare("UPDATE bot_settings SET value = '' WHERE key = 'render_url'").run();
+      }
+    } catch {
+      // safe fallback
+    }
     break;
       } catch (err: any) {
         retries--;
@@ -862,7 +874,12 @@ export class BotDatabase {
     if (!map.menu_image_enabled) {
       map.menu_image_enabled = 'true';
     }
-    if (!map.render_url || map.render_url.includes('alixmd-mo4x.onrender.com')) {
+    if (
+      !map.render_url ||
+      map.render_url.includes('alixmd-mo4x.onrender.com') ||
+      map.render_url.includes('my-live-instance.onrender.com') ||
+      map.render_url.includes('ali-md-bot.onrender.com')
+    ) {
       map.render_url = (process.env.RENDER_EXTERNAL_URL || (process.env.RENDER_EXTERNAL_HOSTNAME ? `https://${process.env.RENDER_EXTERNAL_HOSTNAME}` : '')).trim();
     }
     if (!map.keep_alive_enabled) {

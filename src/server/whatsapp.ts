@@ -19,6 +19,9 @@ import {
   extractMessageContentText,
   handleCommand,
   isMenuCommand,
+  isBotCommand,
+  isButtonAlias,
+  resolveIncomingCommand,
   getCategorySubmenuMessage,
   DEFAULT_MENU_IMAGE_URL,
 } from '../bot/commands.ts';
@@ -131,7 +134,7 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
       try {
         const response = await axios.get(clean, {
           responseType: 'arraybuffer',
-          timeout: 6000,
+          timeout: 2500,
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
             'Accept': 'image/jpeg,image/png,image/*;q=0.8,*/*;q=0.5',
@@ -692,6 +695,12 @@ class WhatsAppService {
     }
   ): Promise<any> {
     try {
+      // Only keep native flow button types supported by WhatsApp clients
+      const validButtons = options.buttons.filter(
+        (b) => b.name === 'quick_reply' || b.name === 'cta_url'
+      );
+      if (validButtons.length === 0) return null;
+
       let headerObj: any = {
         title: options.title || '',
         hasMediaAttachment: false,
@@ -722,21 +731,13 @@ class WhatsAppService {
         }),
         header: proto.Message.InteractiveMessage.Header.create(headerObj),
         nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
-          buttons: options.buttons,
+          buttons: validButtons,
         }),
         ...(options.contextInfo ? { contextInfo: options.contextInfo } : {}),
       });
 
       const messageContent = {
-        viewOnceMessage: {
-          message: {
-            messageContextInfo: {
-              deviceListMetadata: {},
-              deviceListMetadataVersion: 2,
-            },
-            interactiveMessage,
-          },
-        },
+        interactiveMessage,
       };
 
       const waMsg = generateWAMessageFromContent(remoteJid, messageContent, {
@@ -750,19 +751,8 @@ class WhatsAppService {
 
       return waMsg;
     } catch (interactiveErr: any) {
-      console.warn(`[sendInteractiveMessage] Interactive message relay notice: ${interactiveErr?.message}, using fallback.`);
-      if (options.fallbackPayload) {
-        return await sock.sendMessage(remoteJid, options.fallbackPayload, { quoted: options.quoted });
-      }
-      return await sock.sendMessage(
-        remoteJid,
-        {
-          text: options.bodyText,
-          ...(options.contextInfo ? { contextInfo: options.contextInfo } : {}),
-          ...(options.mentions ? { mentions: options.mentions } : {}),
-        },
-        { quoted: options.quoted }
-      );
+      console.warn(`[sendInteractiveMessage] Interactive message relay notice: ${interactiveErr?.message}`);
+      return null;
     }
   }
 
@@ -1032,7 +1022,7 @@ class WhatsAppService {
             const senderName = msg.pushName || (msg.key?.fromMe ? 'Owner' : 'User');
             const trimmed = rawText.trim();
             const configuredPrefix = (botDb.getSettings().prefix || '.');
-            const isCommand = trimmed.startsWith(configuredPrefix) || trimmed.startsWith('.');
+            const isCommand = isBotCommand(rawText, configuredPrefix);
 
             // Save incoming message asynchronously in background so command processing is never blocked
             setImmediate(() => {
@@ -1058,6 +1048,7 @@ class WhatsAppService {
 
             // Route command through the command parser (with dynamic JS & template support)
             const cmdName = trimmed.split(/\s+/)[0];
+            const normalizedCmd = cmdName.replace(/^[\.\!\#\/]/, '').toLowerCase();
             const chatDisplay = remoteJid.endsWith('@g.us')
               ? '[Group Chat]'
               : remoteJid.replace('@s.whatsapp.net', '');
@@ -1185,62 +1176,6 @@ class WhatsAppService {
                   }),
                 },
                 {
-                  name: 'single_select',
-                  buttonParamsJson: JSON.stringify({
-                    title: '📂 Browse Categories',
-                    sections: [
-                      {
-                        title: 'Command Categories',
-                        highlight_label: '⚡ Instant',
-                        rows: [
-                          {
-                            header: '🛠️ General',
-                            title: 'General Commands',
-                            description: 'Alive, ping, rules, info, runtime',
-                            id: `${configuredPrefix}general`,
-                          },
-                          {
-                            header: '👥 Group',
-                            title: 'Group Controls',
-                            description: 'Tagall, hidetag, admins, link',
-                            id: `${configuredPrefix}group`,
-                          },
-                          {
-                            header: '🎮 Fun',
-                            title: 'Fun & Entertainment',
-                            description: 'Jokes, quotes, facts, 8ball, coin',
-                            id: `${configuredPrefix}fun`,
-                          },
-                          {
-                            header: '🧰 Utility',
-                            title: 'Everyday Tools',
-                            description: 'Calculator, clock, date, password',
-                            id: `${configuredPrefix}utility`,
-                          },
-                          {
-                            header: '👑 Owner',
-                            title: 'Owner Profile',
-                            description: 'Developer & bot administrator',
-                            id: `${configuredPrefix}owner`,
-                          },
-                          {
-                            header: '📜 Rules',
-                            title: 'Bot Rules',
-                            description: 'Official bot & group rules',
-                            id: `${configuredPrefix}rules`,
-                          },
-                          {
-                            header: '⏱️ Runtime',
-                            title: 'Active Runtime',
-                            description: '24/7 continuous uptime monitor',
-                            id: `${configuredPrefix}runtime`,
-                          },
-                        ],
-                      },
-                    ],
-                  }),
-                },
-                {
                   name: 'cta_url',
                   buttonParamsJson: JSON.stringify({
                     display_text: '📢 Join Official Channel',
@@ -1248,7 +1183,7 @@ class WhatsAppService {
                   }),
                 },
               ];
-            } else if (cmdName === 'general' || cmdName === 'gen') {
+            } else if (normalizedCmd === 'general' || normalizedCmd === 'gen') {
               interactiveButtons = [
                 {
                   name: 'quick_reply',
@@ -1279,7 +1214,7 @@ class WhatsAppService {
                   }),
                 },
               ];
-            } else if (cmdName === 'group') {
+            } else if (normalizedCmd === 'group') {
               interactiveButtons = [
                 {
                   name: 'quick_reply',
@@ -1310,7 +1245,7 @@ class WhatsAppService {
                   }),
                 },
               ];
-            } else if (cmdName === 'fun') {
+            } else if (normalizedCmd === 'fun') {
               interactiveButtons = [
                 {
                   name: 'quick_reply',
@@ -1341,7 +1276,7 @@ class WhatsAppService {
                   }),
                 },
               ];
-            } else if (cmdName === 'utility' || cmdName === 'util') {
+            } else if (normalizedCmd === 'utility' || normalizedCmd === 'util') {
               interactiveButtons = [
                 {
                   name: 'quick_reply',
@@ -1372,7 +1307,7 @@ class WhatsAppService {
                   }),
                 },
               ];
-            } else if (cmdName === 'alive') {
+            } else if (normalizedCmd === 'alive') {
               interactiveButtons = [
                 {
                   name: 'quick_reply',
@@ -1396,7 +1331,7 @@ class WhatsAppService {
                   }),
                 },
               ];
-            } else if (cmdName === 'ping') {
+            } else if (normalizedCmd === 'ping') {
               interactiveButtons = [
                 {
                   name: 'quick_reply',
@@ -1420,7 +1355,7 @@ class WhatsAppService {
                   }),
                 },
               ];
-            } else if (cmdName === 'owner' || cmdName === 'onwer') {
+            } else if (normalizedCmd === 'owner' || normalizedCmd === 'onwer') {
               interactiveButtons = [
                 {
                   name: 'quick_reply',
@@ -1475,22 +1410,11 @@ class WhatsAppService {
               messagePayload.contextInfo = contextInfo;
             }
 
-            // Reply to the same chat using modern Interactive Buttons with fallback
+            // Reply to the same chat: Primary reliable delivery first, then companion interactive buttons
             try {
               let sent: any = null;
-              if (interactiveButtons.length > 0) {
-                sent = await this.sendInteractiveMessage(sock, remoteJid, {
-                  bodyText: responseText,
-                  title: currentSettings.bot_name || 'ALI-MD BOT',
-                  footer: currentSettings.response_footer || '⚡ Powered by ALI-MD BOT',
-                  imageBuffer: hasImageAttachment && (messagePayload as any).image ? (messagePayload as any).image : null,
-                  buttons: interactiveButtons,
-                  contextInfo,
-                  mentions: mentionMatches.length > 0 ? mentionMatches : undefined,
-                  quoted: msg,
-                  fallbackPayload: messagePayload,
-                });
-              } else if (hasImageAttachment) {
+
+              if (hasImageAttachment) {
                 try {
                   sent = await sock.sendMessage(
                     remoteJid,
@@ -1514,6 +1438,26 @@ class WhatsAppService {
                   messagePayload,
                   { quoted: msg }
                 );
+              }
+
+              // Also dispatch interactive native flow buttons for mobile clients
+              if (interactiveButtons.length > 0) {
+                try {
+                  const interactiveTitle = isMenu
+                    ? `⚡ *${currentSettings.bot_name || 'ALI-MD BOT'} Quick Actions*`
+                    : `🔘 *Quick Actions:*`;
+                  await this.sendInteractiveMessage(sock, remoteJid, {
+                    bodyText: interactiveTitle,
+                    title: currentSettings.bot_name || 'ALI-MD BOT',
+                    footer: currentSettings.response_footer || '⚡ Powered by ALI-MD BOT',
+                    buttons: interactiveButtons,
+                    contextInfo,
+                    quoted: msg,
+                  });
+                } catch (btnErr: any) {
+                  // Interactive button relay is optional enhancement; primary response is already safely delivered
+                  console.warn(`[sendInteractiveMessage] Notice: ${btnErr?.message}`);
+                }
               }
 
               if (sent?.key?.id) {

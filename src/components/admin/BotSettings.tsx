@@ -52,7 +52,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
     anti_spam_cooldown: '3',
     menu_image_enabled: 'true',
     menu_image_url: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80',
-    render_url: 'https://alixmd-mo4x.onrender.com',
+    render_url: '',
     keep_alive_enabled: 'true',
     keep_alive_interval_minutes: '10',
     custom_pairing_code_enabled: 'true',

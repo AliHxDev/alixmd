@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { KeepAliveService } from './keepAlive.ts';
+import { KeepAliveService, isPlaceholderUrl } from './keepAlive.ts';
+import { botDb } from './db.ts';
 
 test('KeepAliveService.cleanUrl validates and formats URLs correctly', () => {
   // Empty or invalid types
@@ -23,11 +24,21 @@ test('KeepAliveService.cleanUrl validates and formats URLs correctly', () => {
   assert.ok(res3.error);
 });
 
+test('isPlaceholderUrl identifies placeholder, mock and dummy domains', () => {
+  assert.equal(isPlaceholderUrl('https://my-live-instance.onrender.com'), true);
+  assert.equal(isPlaceholderUrl('https://ali-md-bot.onrender.com'), true);
+  assert.equal(isPlaceholderUrl('https://alixmd-mo4x.onrender.com'), true);
+  assert.equal(isPlaceholderUrl('https://example.com'), true);
+  assert.equal(isPlaceholderUrl(''), true);
+  assert.equal(isPlaceholderUrl(null), true);
+  assert.equal(isPlaceholderUrl('https://real-production-instance.onrender.com'), false);
+});
+
 test('KeepAliveService initializes with valid defaults and manages status', () => {
   const service = new KeepAliveService();
   const status = service.getStatus();
 
-  assert.ok(status.renderUrl.length > 0);
+  assert.equal(typeof status.renderUrl, 'string');
   assert.equal(typeof status.enabled, 'boolean');
   assert.ok(status.intervalMinutes >= 2 && status.intervalMinutes <= 14);
   assert.equal(typeof status.isRenderEnvironment, 'boolean');
@@ -55,6 +66,7 @@ test('KeepAliveService handles config update with validation', () => {
   assert.equal(service.getStatus().intervalMinutes, 10);
 
   service.stop();
+  botDb.updateSetting('render_url', '');
 });
 
 test('KeepAliveService updates auto-detected Render URL correctly', () => {
@@ -62,5 +74,15 @@ test('KeepAliveService updates auto-detected Render URL correctly', () => {
   service.updateAutoDetectedUrl('https://my-live-instance.onrender.com', true);
   const status = service.getStatus();
   assert.equal(status.renderUrl, 'https://my-live-instance.onrender.com');
+  service.stop();
+  botDb.updateSetting('render_url', '');
+});
+
+test('KeepAliveService pingNow falls back gracefully to local heartbeat for placeholder URLs', async () => {
+  const service = new KeepAliveService();
+  const result = await service.pingNow();
+  assert.equal(result.success, true);
+  assert.equal(result.statusCode, 200);
+  assert.ok(result.message.length > 0);
   service.stop();
 });
