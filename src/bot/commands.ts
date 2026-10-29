@@ -366,24 +366,6 @@ export function getMenuMessage(
 ┃
 ╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
 
-  // Quick Action Buttons section
-  const buttonsBox = `╭━━━〔 🔘 QUICK ACTION BUTTONS 〕━━━╮
-┃ 🔘 *${prefix}alive*   — Check Online Status
-┃ 🔘 *${prefix}ping*    — Server Speed Test
-┃ 🔘 *${prefix}owner*   — Contact Bot Owner
-┃ 🔘 *${prefix}runtime* — 24/7 Active Uptime
-┃
-┃ 📂 *QUICK SUB-MENUS:*
-┃ 🔘 *${prefix}general* — General Features
-┃ 🔘 *${prefix}group*   — Group Controls
-┃ 🔘 *${prefix}fun*     — Fun & Games
-┃ 🔘 *${prefix}utility* — Daily Tools
-┃
-┃ 💡 _Tap any button below or reply with any command!_
-╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n`;
-
-  menu += `\n${buttonsBox}`;
-
   // Explicit priority order: General first, Group second, Fun third, Utility fourth, others, Owner last
   const priorityOrder = ['general', 'group', 'fun', 'utility'];
   const sortedCategories = Object.keys(categoriesMap).sort((a, b) => {
@@ -500,7 +482,7 @@ export function getCategorySubmenuMessage(
     msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
   }
 
-  msg += `\n💡 _Tap any button below to execute instantly or return to menu!_`;
+  msg += `\n💡 _Type any command above (e.g. *${prefix}alive*) or reply with *${prefix}menu*!_`;
   return msg.trim();
 }
 

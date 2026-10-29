@@ -379,10 +379,15 @@ test('handleCommand responds to .menu, menu, allmenu, and help identically', () 
   const res3 = handleCommand('allmenu', { senderName: 'Tester' });
   const res4 = handleCommand('help', { senderName: 'Tester' });
 
-  assert.ok(res1?.includes('QUICK ACTION BUTTONS'));
-  assert.ok(res2?.includes('QUICK ACTION BUTTONS'));
-  assert.ok(res3?.includes('QUICK ACTION BUTTONS'));
-  assert.ok(res4?.includes('QUICK ACTION BUTTONS'));
+  // Verify that buttons are completely removed from menu responses
+  assert.equal(res1?.includes('QUICK ACTION BUTTONS'), false);
+  assert.equal(res2?.includes('QUICK ACTION BUTTONS'), false);
+  assert.equal(res3?.includes('QUICK ACTION BUTTONS'), false);
+  assert.equal(res4?.includes('QUICK ACTION BUTTONS'), false);
+  assert.ok(res1?.includes('GENERAL COMMANDS'));
+  assert.ok(res2?.includes('GENERAL COMMANDS'));
+  assert.ok(res3?.includes('GENERAL COMMANDS'));
+  assert.ok(res4?.includes('GENERAL COMMANDS'));
   assert.ok(res1?.includes('Hello, Tester!'));
   assert.ok(res2?.includes('Hello, Tester!'));
 });
