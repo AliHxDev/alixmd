@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Navbar } from './components/Navbar';
+import { PairingPortal } from './components/PairingPortal';
 import { AdminLogin } from './components/admin/AdminLogin';
 import { AdminDashboard } from './components/admin/AdminDashboard';
 import type { BotStatus } from './types';
@@ -9,6 +10,7 @@ const ADMIN_TOKEN_KEY = 'ali_md_admin_token';
 export default function App() {
   const [status, setStatus] = useState<BotStatus | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [viewMode, setViewMode] = useState<'portal' | 'admin'>('portal');
 
   // Admin Auth State
   const [adminToken, setAdminToken] = useState<string | null>(() => {
@@ -93,6 +95,16 @@ export default function App() {
     setIsAdminAuthenticated(false);
   };
 
+  if (viewMode === 'portal') {
+    return (
+      <PairingPortal
+        status={status}
+        onOpenAdmin={() => setViewMode('admin')}
+        isAdminAuthenticated={isAdminAuthenticated}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-gradient-to-b from-slate-950 via-slate-900 to-indigo-950 text-slate-100 flex flex-col selection:bg-cyan-500 selection:text-slate-950">
       {/* Global Header */}
@@ -108,19 +120,21 @@ export default function App() {
         isAdminAuthenticated={isAdminAuthenticated}
       />
 
-      {/* Main Content Area: Render hosts ONLY the Admin Panel */}
+      {/* Main Content Area: Admin Control Panel */}
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-10 flex flex-col justify-start">
         {isAdminAuthenticated && adminToken ? (
           <AdminDashboard
             token={adminToken}
             onLogout={handleAdminLogout}
             publicStatus={status}
+            onBackToPublic={() => setViewMode('portal')}
           />
         ) : (
           <div className="my-auto">
             <AdminLogin
               onLoginSuccess={handleAdminLoginSuccess}
               isConfigured={isAdminConfigured}
+              onBackToPublic={() => setViewMode('portal')}
             />
           </div>
         )}
@@ -130,10 +144,15 @@ export default function App() {
       <footer className="border-t border-slate-900 bg-slate-950/90 py-4 text-center text-[11px] text-slate-500 flex flex-col sm:flex-row items-center justify-center gap-2 sm:gap-6">
         <p>ALI-MD BOT • Official Admin Control Panel (Render Host)</p>
         <span className="hidden sm:inline text-slate-700">•</span>
-        <span className="text-slate-400">
-          Pairing Portal deployed independently on Vercel
-        </span>
+        <button
+          type="button"
+          onClick={() => setViewMode('portal')}
+          className="text-emerald-400 hover:text-emerald-300 underline underline-offset-4 transition-colors cursor-pointer"
+        >
+          Return to Pairing Control Center
+        </button>
       </footer>
     </div>
   );
 }
+

@@ -7,7 +7,7 @@ import { apiRouter } from './src/server/routes.js';
 import { keepAliveService, registerWhatsAppService, isPlaceholderUrl } from './src/server/keepAlive.ts';
 import { whatsappService } from './src/server/whatsapp.ts';
 
-dotenv.config();
+dotenv.config({ override: true });
 
 // Bridge WhatsApp socket presence with 24/7 KeepAlive worker
 registerWhatsAppService(whatsappService);
@@ -84,6 +84,7 @@ async function startServer() {
     const vite = await createServer({
       server: {
         middlewareMode: true,
+        allowedHosts: true,
       },
       appType: 'spa',
     });

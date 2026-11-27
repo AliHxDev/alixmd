@@ -1,14 +1,19 @@
 @import "tailwindcss";
 
 :root {
-  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  font-family: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, sans-serif;
   color-scheme: dark;
+  --bg: #070b12;
+  --panel: rgba(14, 22, 34, 0.76);
+  --line: rgba(148, 163, 184, 0.13);
+  --muted: #8b9bb0;
+  --mint: #4be3ab;
 }
 
 body {
   margin: 0;
-  background-color: #020617;
-  color: #f8fafc;
+  background-color: #070b12;
+  color: #e7edf5;
   overflow-x: hidden;
 }
 
@@ -16,96 +21,159 @@ body {
   font-family: 'JetBrains Mono', monospace;
 }
 
-/* Glass Panels with dynamic lighting */
-.glass-card {
-  background: rgba(15, 23, 42, 0.75);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid rgba(51, 65, 85, 0.6);
+.portal-shell {
+  min-height: 100vh;
+  overflow-x: hidden;
+  color: #e7edf5;
+  background:
+    radial-gradient(ellipse at 12% 4%, rgba(16, 185, 129, 0.13), transparent 33%),
+    radial-gradient(ellipse at 88% 16%, rgba(14, 165, 233, 0.10), transparent 30%),
+    radial-gradient(ellipse at 50% 100%, rgba(99, 102, 241, 0.07), transparent 40%),
+    #070b12;
 }
 
-.glass-card-glow {
-  background: radial-gradient(circle at 50% 0%, rgba(16, 185, 129, 0.08) 0%, rgba(15, 23, 42, 0.9) 75%);
-  backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
-  border: 1px solid rgba(16, 185, 129, 0.25);
-  box-shadow: 0 0 50px -10px rgba(16, 185, 129, 0.15), 0 20px 25px -5px rgba(0, 0, 0, 0.5);
+.portal-grid-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0.22;
+  background-image:
+    linear-gradient(rgba(148, 163, 184, 0.055) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(148, 163, 184, 0.055) 1px, transparent 1px);
+  background-size: 54px 54px;
+  mask-image: linear-gradient(to bottom, black, transparent 88%);
 }
 
-/* Animations */
-@keyframes floatSlow {
-  0%, 100% {
-    transform: translateY(0px) scale(1);
-  }
-  50% {
-    transform: translateY(-8px) scale(1.02);
-  }
-}
-
-@keyframes pulseGlow {
-  0%, 100% {
-    opacity: 0.4;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.8;
-    transform: scale(1.08);
+@keyframes portal-ambient {
+  to {
+    transform: translateX(-35%) translateY(110px) scale(1.25);
+    opacity: 0.65;
   }
 }
 
-@keyframes radarWave {
-  0% {
-    transform: scale(0.95);
-    opacity: 0.8;
-  }
-  100% {
-    transform: scale(2.2);
-    opacity: 0;
-  }
+@keyframes portal-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-8px); }
 }
 
-@keyframes shimmerCode {
-  0% {
-    background-position: -200% 0;
-  }
-  100% {
-    background-position: 200% 0;
-  }
+@keyframes portal-pulse-ring {
+  0% { box-shadow: 0 0 0 0 rgba(75, 227, 171, 0.38); }
+  70% { box-shadow: 0 0 0 9px rgba(75, 227, 171, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(75, 227, 171, 0); }
 }
 
-.animate-float {
-  animation: floatSlow 5s ease-in-out infinite;
+@keyframes portal-shimmer {
+  0% { background-position: 180% 0; }
+  100% { background-position: -180% 0; }
 }
 
-.animate-pulse-glow {
-  animation: pulseGlow 4s ease-in-out infinite;
+@keyframes portal-scan {
+  0% { transform: translateY(-130%); }
+  100% { transform: translateY(240%); }
 }
 
-.radar-ring {
-  animation: radarWave 2.4s cubic-bezier(0, 0.2, 0.8, 1) infinite;
+.portal-ambient-glow {
+  position: fixed;
+  width: 560px;
+  height: 560px;
+  top: -280px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 0;
+  pointer-events: none;
+  background: radial-gradient(circle, rgba(16, 185, 129, 0.12), transparent 68%);
+  filter: blur(12px);
+  animation: portal-ambient 12s ease-in-out infinite alternate;
 }
 
-.shimmer-text {
-  background: linear-gradient(90deg, #34d399 0%, #ffffff 50%, #22d3ee 100%);
-  background-size: 200% auto;
-  color: transparent;
+.portal-glass {
+  background: linear-gradient(145deg, rgba(17, 27, 41, 0.88), rgba(10, 17, 27, 0.82));
+  border: 1px solid rgba(148, 163, 184, 0.13);
+  box-shadow: 0 22px 70px rgba(0, 0, 0, 0.22);
+  backdrop-filter: blur(18px);
+}
+
+.portal-glass-soft {
+  background: rgba(17, 28, 42, 0.58);
+  border: 1px solid rgba(148, 163, 184, 0.11);
+}
+
+.portal-panel {
+  border-radius: 22px;
+}
+
+.portal-muted {
+  color: #8b9bb0;
+}
+
+.portal-eyebrow {
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.portal-gradient-text {
+  background: linear-gradient(100deg, #eafff6 5%, #78f2c5 48%, #74d7f7 100%);
   -webkit-background-clip: text;
   background-clip: text;
-  animation: shimmerCode 4s linear infinite;
+  color: transparent;
 }
 
-/* Custom Scrollbar */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+.portal-brand-mark {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  background: linear-gradient(135deg, #72f4c8, #19c98a 55%, #0e7490);
+  box-shadow: 0 12px 35px rgba(25, 201, 138, 0.22);
 }
-::-webkit-scrollbar-track {
-  background: #020617;
+
+.portal-brand-mark::after {
+  content: "";
+  position: absolute;
+  inset: -60%;
+  z-index: -1;
+  background: linear-gradient(110deg, transparent 38%, rgba(255, 255, 255, 0.4) 49%, transparent 60%);
+  transform: translateX(-70%);
+  animation: portal-shimmer 5s linear infinite;
+  background-size: 200% 100%;
 }
-::-webkit-scrollbar-thumb {
-  background: #1e293b;
-  border-radius: 9999px;
+
+.portal-live-dot {
+  animation: portal-pulse-ring 2s infinite;
 }
-::-webkit-scrollbar-thumb:hover {
-  background: #334155;
+
+.portal-float {
+  animation: portal-float 7s ease-in-out infinite;
+}
+
+.portal-scan-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 55px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, rgba(75, 227, 171, 0.12), transparent);
+  animation: portal-scan 6.5s linear infinite;
+}
+
+.portal-card-hover {
+  transition: transform 0.22s ease, border-color 0.22s ease, background-color 0.22s ease, box-shadow 0.22s ease;
+}
+
+.portal-card-hover:hover {
+  transform: translateY(-2px);
+  border-color: rgba(75, 227, 171, 0.34);
+  box-shadow: 0 18px 46px rgba(2, 6, 23, 0.34);
+}
+
+.portal-code-box {
+  background: linear-gradient(180deg, rgba(6, 11, 19, 0.94), rgba(11, 18, 29, 0.88));
+  border: 1px solid rgba(148, 163, 184, 0.13);
+}
+
+.portal-code-box.ready {
+  border-color: rgba(75, 227, 171, 0.42);
+  box-shadow: 0 0 42px rgba(25, 201, 138, 0.14);
 }
