@@ -1545,12 +1545,7 @@ function getActiveRenderBackendUrl(req: Request): string {
   if (kaUrl && !kaUrl.includes('localhost') && !kaUrl.includes('test-bot-deploy')) {
     return kaUrl;
   }
-  const host = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
-  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
-  if (host && !host.includes('localhost')) {
-    return `${proto}://${host}`.replace(/\/+$/, '');
-  }
-  return 'https://your-bot-backend.onrender.com';
+  return 'https://alixmd-7de8.onrender.com';
 }
 
 function syncStaticFolderConfigs(renderUrl: string) {
@@ -1568,38 +1563,27 @@ function syncStaticFolderConfigs(renderUrl: string) {
       fs.writeFileSync(botCfgPath, updated, 'utf8');
     }
   } catch {}
-
-  try {
-    const adminCfgPath = path.resolve(process.cwd(), 'admin-panel', 'config.js');
-    if (fs.existsSync(adminCfgPath)) {
-      const content = fs.readFileSync(adminCfgPath, 'utf8');
-      const updated = content.replace(
-        /BACKEND_API_URL:\s*"[^"]*"/,
-        `BACKEND_API_URL: "${clean}"`
-      );
-      fs.writeFileSync(adminCfgPath, updated, 'utf8');
-    }
-  } catch {}
 }
 
-// 1. Download 'bot' folder ready to drop into aligillani.dev repo (aligillani.dev/bot)
-apiRouter.get('/download/bot-folder', (req: Request, res: Response) => {
-  try {
-    const sourceDir = path.resolve(process.cwd(), 'bot');
-    if (!fs.existsSync(sourceDir)) {
-      return res.status(404).json({ success: false, error: 'bot folder not found.' });
-    }
+function buildBotFolderZipBuffer(req: Request): Buffer {
+  const sourceDir = path.resolve(process.cwd(), 'bot');
+  const activeBackendUrl = getActiveRenderBackendUrl(req);
+  const zip = new AdmZip();
 
-    const activeBackendUrl = getActiveRenderBackendUrl(req);
-    const zip = new AdmZip();
-
-    const items = fs.readdirSync(sourceDir);
+  const addRecursive = (dirPath: string, zipFolderPrefix: string) => {
+    const items = fs.readdirSync(dirPath);
     for (const item of items) {
-      if (item === 'node_modules' || item === 'dist' || item === '.git' || item === '.DS_Store') continue;
-      const fullPath = path.join(sourceDir, item);
+      if (item === 'node_modules' || item === 'dist' || item === '.git' || item === '.DS_Store') {
+        continue;
+      }
+      const fullPath = path.join(dirPath, item);
       const stat = fs.statSync(fullPath);
-      if (stat.isFile()) {
-        if (item === 'config.js') {
+      const nextZipPrefix = zipFolderPrefix ? `${zipFolderPrefix}/${item}` : item;
+
+      if (stat.isDirectory()) {
+        addRecursive(fullPath, nextZipPrefix);
+      } else if (stat.isFile()) {
+        if (item === 'config.js' && zipFolderPrefix === 'bot') {
           const raw = fs.readFileSync(fullPath, 'utf8');
           const injected = raw.replace(
             /BACKEND_API_URL:\s*"[^"]*"/,
@@ -1607,12 +1591,25 @@ apiRouter.get('/download/bot-folder', (req: Request, res: Response) => {
           );
           zip.addFile('bot/config.js', Buffer.from(injected, 'utf8'));
         } else {
-          zip.addLocalFile(fullPath, 'bot');
+          zip.addLocalFile(fullPath, zipFolderPrefix);
         }
       }
     }
+  };
 
-    const zipBuffer = zip.toBuffer();
+  addRecursive(sourceDir, 'bot');
+  return zip.toBuffer();
+}
+
+// Download unified 'bot' folder containing both aligillani.dev/bot and aligillani.dev/bot/admin
+apiRouter.get('/download/bot-folder', (req: Request, res: Response) => {
+  try {
+    const sourceDir = path.resolve(process.cwd(), 'bot');
+    if (!fs.existsSync(sourceDir)) {
+      return res.status(404).json({ success: false, error: 'bot folder not found.' });
+    }
+
+    const zipBuffer = buildBotFolderZipBuffer(req);
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', 'attachment; filename="bot-folder-for-aligillani.dev.zip"');
     res.setHeader('Content-Length', zipBuffer.length);
@@ -1622,43 +1619,21 @@ apiRouter.get('/download/bot-folder', (req: Request, res: Response) => {
   }
 });
 
-// 2. Download standalone 'admin-panel' folder for separate Vercel hosting
+// Alias route: also downloads the unified 'bot' folder (which now includes bot/admin)
 apiRouter.get('/download/admin-panel', (req: Request, res: Response) => {
   try {
-    const sourceDir = path.resolve(process.cwd(), 'admin-panel');
+    const sourceDir = path.resolve(process.cwd(), 'bot');
     if (!fs.existsSync(sourceDir)) {
-      return res.status(404).json({ success: false, error: 'admin-panel folder not found.' });
+      return res.status(404).json({ success: false, error: 'bot folder not found.' });
     }
 
-    const activeBackendUrl = getActiveRenderBackendUrl(req);
-    const zip = new AdmZip();
-
-    const items = fs.readdirSync(sourceDir);
-    for (const item of items) {
-      if (item === 'node_modules' || item === 'dist' || item === '.git' || item === '.DS_Store') continue;
-      const fullPath = path.join(sourceDir, item);
-      const stat = fs.statSync(fullPath);
-      if (stat.isFile()) {
-        if (item === 'config.js') {
-          const raw = fs.readFileSync(fullPath, 'utf8');
-          const injected = raw.replace(
-            /BACKEND_API_URL:\s*"[^"]*"/,
-            `BACKEND_API_URL: "${activeBackendUrl}"`
-          );
-          zip.addFile('config.js', Buffer.from(injected, 'utf8'));
-        } else {
-          zip.addLocalFile(fullPath, '');
-        }
-      }
-    }
-
-    const zipBuffer = zip.toBuffer();
+    const zipBuffer = buildBotFolderZipBuffer(req);
     res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', 'attachment; filename="ali-md-admin-panel-vercel.zip"');
+    res.setHeader('Content-Disposition', 'attachment; filename="bot-folder-for-aligillani.dev.zip"');
     res.setHeader('Content-Length', zipBuffer.length);
     res.send(zipBuffer);
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to generate admin-panel.zip' });
+    res.status(500).json({ success: false, error: err.message || 'Failed to generate bot.zip' });
   }
 });
 

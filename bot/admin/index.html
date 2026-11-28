@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MR ALI MD — Standalone Admin Control Panel</title>
-  <meta name="description" content="Lightweight standalone Admin Control Panel for MR ALI MD WhatsApp Bot hosted on Vercel." />
+  <title>MR ALI MD — Admin Control Panel | aligillani.dev/bot/admin</title>
+  <meta name="description" content="Lightweight Admin Control Panel for MR ALI MD WhatsApp Bot at aligillani.dev/bot/admin." />
   <script src="https://cdn.tailwindcss.com"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -36,14 +36,14 @@
         <div>
           <div class="flex items-center gap-2">
             <h1 id="admin-brand" class="font-extrabold text-sm sm:text-base text-white">MR ALI MD — Admin Panel</h1>
-            <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">Vercel Standalone</span>
+            <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">/bot/admin</span>
           </div>
-          <p id="header-endpoint" class="text-[11px] font-mono text-slate-400">Render API: Checking...</p>
+          <p id="header-endpoint" class="text-[11px] font-mono text-slate-400">Render API: https://alixmd-7de8.onrender.com</p>
         </div>
       </div>
 
       <div class="flex items-center gap-2">
-        <a id="link-pairing-site" href="https://aligillani.dev/bot" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-emerald-400 text-xs font-semibold transition">
+        <a id="link-pairing-site" href="../" class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-emerald-400 text-xs font-semibold transition">
           ⚡ Pairing Site (/bot)
         </a>
         <button id="btn-api-modal" type="button" class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 text-xs font-mono cursor-pointer">
@@ -76,10 +76,10 @@
           <input
             id="login-backend-url"
             type="url"
-            placeholder="https://your-bot-backend.onrender.com"
+            placeholder="https://alixmd-7de8.onrender.com"
             class="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-xs font-mono text-slate-200"
           />
-          <p class="text-[11px] text-slate-500 mt-1">Default loaded from <code class="text-slate-300">admin-panel/config.js</code></p>
+          <p class="text-[11px] text-slate-500 mt-1">Loaded automatically from <code class="text-slate-300">bot/config.js</code></p>
         </div>
 
         <div>
@@ -254,11 +254,11 @@
         <p class="text-xs text-slate-400">Prevents your Render container from sleeping by pinging <code class="text-emerald-400">/health</code> every few minutes.</p>
         <div>
           <label class="block text-xs text-slate-400 mb-1">Public Render Service URL</label>
-          <input id="ka-render-url" type="url" placeholder="https://your-bot.onrender.com" class="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white" />
+          <input id="ka-render-url" type="url" placeholder="https://alixmd-7de8.onrender.com" class="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white" />
         </div>
         <div>
           <label class="block text-xs text-slate-400 mb-1">Ping Interval (Minutes)</label>
-          <input id="ka-interval" type="number" min="1" max="14" value="5" class="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white" />
+          <input id="ka-interval" type="number" min="1" max="14" value="4" class="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white" />
         </div>
         <button type="submit" class="w-full py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-extrabold text-xs cursor-pointer">
           ⚡ Save & Test Render Keep-Alive
@@ -296,7 +296,8 @@
     </section>
   </main>
 
-  <script src="./config.js"></script>
+  <!-- Load shared bot/config.js from parent directory -->
+  <script src="../config.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

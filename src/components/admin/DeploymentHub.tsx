@@ -46,7 +46,7 @@ interface KeepAliveData {
 }
 
 export const DeploymentHub: React.FC<DeploymentHubProps> = ({ token }) => {
-  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://alixmd-mo4x.onrender.com';
+  const currentOrigin = 'https://alixmd-7de8.onrender.com';
   const [renderUrlInput, setRenderUrlInput] = useState(currentOrigin);
   const [keepAliveEnabled, setKeepAliveEnabled] = useState(true);
   const [intervalMinutes, setIntervalMinutes] = useState(10);

@@ -3,6 +3,7 @@
  * Every single command in FEI_COMMANDS_CATALOG executes real logic here (live APIs,
  * real Baileys socket actions, real encoders/calculators, and zero fake placeholders).
  */
+import { Readable } from 'stream';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import {
   FEI_COMMANDS_CATALOG,
@@ -10,6 +11,7 @@ import {
   findFeiCommand,
   type FeiCommandSpec,
 } from './commandCatalog.ts';
+import { streamMediaToTempFile } from '../utils/mediaCache.ts';
 
 export function unicodeBox(title: string, body: string, footer?: string): string {
   const lines = String(body || '').trim().split(/\r?\n/);
@@ -280,21 +282,47 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
         const isVid = Boolean(inner.videoMessage);
         const isAud = Boolean(inner.audioMessage);
         if (isImg || isVid || isAud) {
-          const buffer = await downloadMediaMessage(
+          // Stream encrypted WhatsApp media directly to a temporary disk file instead of buffering in RAM
+          const mediaStream = (await downloadMediaMessage(
             { key: rawMessage.key, message: inner } as any,
-            'buffer',
+            'stream',
             {},
             { reuploadRequest: sock.updateMediaMessage, logger: sock.logger } as any
-          );
-          const targetJid = name === 'vv2' && senderJid ? senderJid : remoteJid;
-          const caption = `✅ *View-Once Media Revealed*\n${footer}`;
-          if (isImg) await sock.sendMessage(targetJid, { image: buffer, caption });
-          else if (isVid) await sock.sendMessage(targetJid, { video: buffer, caption });
-          else if (isAud) await sock.sendMessage(targetJid, { audio: buffer, mimetype: 'audio/mpeg' });
+          )) as unknown as Readable;
+
+          const ext = isImg ? 'jpg' : isVid ? 'mp4' : 'mp3';
+          const tempHandle = await streamMediaToTempFile(mediaStream, {
+            prefix: `vv_${name}`,
+            extension: ext,
+            maxBytes: 25 * 1024 * 1024, // 25 MB streaming safety ceiling
+          });
+
+          try {
+            const targetJid = name === 'vv2' && senderJid ? senderJid : remoteJid;
+            const caption = `✅ *View-Once Media Revealed*\n${footer}`;
+            if (isImg) {
+              await sock.sendMessage(targetJid, {
+                image: { stream: tempHandle.createReadStream() },
+                caption,
+              });
+            } else if (isVid) {
+              await sock.sendMessage(targetJid, {
+                video: { stream: tempHandle.createReadStream() },
+                caption,
+              });
+            } else if (isAud) {
+              await sock.sendMessage(targetJid, {
+                audio: { stream: tempHandle.createReadStream() },
+                mimetype: 'audio/mpeg',
+              });
+            }
+          } finally {
+            await tempHandle.cleanup();
+          }
           return name === 'vv2' ? '✅ View-once media recovered and sent to your private DM.' : '';
         }
       } catch (err: any) {
-        return unicodeBox('⚠️ VIEW-ONCE RECOVERY', `Could not download view-once media: ${err?.message || 'Sender offline'}`, footer);
+        return unicodeBox('⚠️ VIEW-ONCE RECOVERY', `Could not stream view-once media: ${err?.message || 'Sender offline'}`, footer);
       }
     }
 

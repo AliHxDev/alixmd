@@ -29,8 +29,19 @@ import {
   getCategorySubmenuMessage,
   DEFAULT_MENU_IMAGE_URL,
 } from '../bot/commands.ts';
+import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
 import { normalizePhoneNumber, sanitizePairingCode } from '../utils/phone.ts';
+import {
+  BoundedImageBufferCache,
+  createByteLimitTransform,
+  type ImageBufferCacheStats,
+} from '../utils/mediaCache.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
+
+// Optimize libvips (Sharp) native memory footprint for 512MB Render containers
+sharp.cache(false);
+sharp.concurrency(1);
 
 const makeWASocket: any = (baileysPkg as any).default || baileysPkg;
 
@@ -58,32 +69,34 @@ export interface BotStatus {
   sessionHealth: 'Optimal' | 'Degraded' | 'Offline';
 }
 
-// In-memory cache for normalized WhatsApp menu images to ensure 0ms command latency
-interface ImageCacheEntry {
-  buffer: Buffer;
-  timestamp: number;
-}
-const menuImageCache = new Map<string, ImageCacheEntry>();
-const IMAGE_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+// Memory-bounded LRU + TTL cache for normalized WhatsApp menu images
+const menuImageCache = new BoundedImageBufferCache({
+  ttlMs: 15 * 60 * 1000, // 15-minute expiration TTL
+  maxEntries: 12, // Max 12 cached images
+  maxBytes: 4 * 1024 * 1024, // Max 4 MB total RAM budget
+  maxSingleEntryBytes: 512 * 1024, // Max 512 KB per normalized JPEG
+  sweepIntervalMs: 2 * 60 * 1000, // Active expiration sweep every 2 minutes
+});
 
 export function invalidateMenuImageCache(url?: string): void {
-  if (url) {
-    menuImageCache.delete(url.trim());
-  } else {
-    menuImageCache.clear();
-  }
+  menuImageCache.invalidate(url);
 }
 
-let cachedFallbackBanner: Buffer | null = null;
+export function getImageBufferCacheStats(): ImageBufferCacheStats {
+  return menuImageCache.getStats();
+}
+
+const FALLBACK_BANNER_KEY = '__fallback_default_banner__';
 export function getFallbackBannerBuffer(): Buffer | null {
-  if (cachedFallbackBanner && cachedFallbackBanner.length > 0) {
-    return cachedFallbackBanner;
-  }
+  const cached = menuImageCache.get(FALLBACK_BANNER_KEY);
+  if (cached) return cached;
+
   const bannerPath = path.resolve(process.cwd(), 'data', 'assets', 'default_menu_banner.jpg');
   if (fs.existsSync(bannerPath)) {
     try {
-      cachedFallbackBanner = fs.readFileSync(bannerPath);
-      return cachedFallbackBanner;
+      const buf = fs.readFileSync(bannerPath);
+      menuImageCache.set(FALLBACK_BANNER_KEY, buf);
+      return buf;
     } catch {
       // fallback
     }
@@ -92,9 +105,29 @@ export function getFallbackBannerBuffer(): Buffer | null {
 }
 
 /**
- * Resilient image buffer resolver for Baileys media messages.
- * Normalizes input (AVIF, WebP, PNG, base64, uploads, remote URLs) into a clean,
- * standard WhatsApp MMS-compliant JPEG buffer (< 150 KB) and caches it in RAM.
+ * Streams a Readable image source directly through a sequential-read Sharp JPEG
+ * compressor without buffering the full uncompressed input file in V8 heap memory.
+ */
+async function streamNormalizeToJpegBuffer(
+  sourceStream: Readable,
+  maxInputBytes: number = 8 * 1024 * 1024
+): Promise<Buffer> {
+  const limiter = createByteLimitTransform(maxInputBytes);
+  const transformer = sharp({ sequentialRead: true })
+    .resize({ width: 1280, height: 720, fit: 'inside', withoutEnlargement: true })
+    .jpeg({ quality: 82, mozjpeg: false });
+
+  const chunks: Buffer[] = [];
+  transformer.on('data', (chunk: Buffer) => chunks.push(chunk));
+
+  await pipeline(sourceStream, limiter, transformer);
+  return Buffer.concat(chunks);
+}
+
+/**
+ * Resilient, streaming image buffer resolver for Baileys media messages.
+ * Streams disk files and remote URLs directly through Sharp into a compact
+ * WhatsApp-compliant JPEG buffer (< 150 KB) and caches it in BoundedImageBufferCache.
  */
 export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null> {
   if (!imgSrc || typeof imgSrc !== 'string') {
@@ -105,96 +138,84 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
     return getFallbackBannerBuffer();
   }
 
-  // 1. Check in-memory RAM cache for 0ms instantaneous response
+  // 1. Check bounded LRU + TTL RAM cache for 0ms instantaneous response
   const cached = menuImageCache.get(clean);
-  if (cached && Date.now() - cached.timestamp < IMAGE_CACHE_TTL_MS) {
-    return cached.buffer;
+  if (cached) {
+    return cached;
   }
 
-  let rawBuffer: Buffer | null = null;
-
   try {
+    let normalizedJpeg: Buffer | null = null;
+
     // 2. Base64 Data URI
     if (clean.startsWith('data:image/')) {
       const parts = clean.split(',');
       if (parts.length > 1) {
-        rawBuffer = Buffer.from(parts[1], 'base64');
+        const rawBuffer = Buffer.from(parts[1], 'base64');
+        normalizedJpeg = await streamNormalizeToJpegBuffer(Readable.from([rawBuffer]));
       }
     }
-    // 3. Local uploads path (e.g. /uploads/menu_banner.jpg)
+    // 3. Local uploads path (streamed from disk instead of fs.readFileSync)
     else if (clean.startsWith('/uploads/') || clean.startsWith('uploads/')) {
       const filename = clean.replace(/^\/?uploads\//, '');
       const localPath = path.resolve(process.cwd(), 'data', 'uploads', filename);
       if (fs.existsSync(localPath)) {
-        rawBuffer = fs.readFileSync(localPath);
+        normalizedJpeg = await streamNormalizeToJpegBuffer(fs.createReadStream(localPath));
       }
     }
-    // 3b. Local public assets path (e.g. /assets/aistudio/...)
+    // 3b. Local public assets path (streamed from disk)
     else if (clean.startsWith('/assets/') || clean.startsWith('assets/')) {
       const relAsset = clean.replace(/^\/+/, '');
       const publicAssetPath = path.resolve(process.cwd(), 'public', relAsset);
       const rootAssetPath = path.resolve(process.cwd(), relAsset);
-      if (fs.existsSync(publicAssetPath)) {
-        rawBuffer = fs.readFileSync(publicAssetPath);
-      } else if (fs.existsSync(rootAssetPath)) {
-        rawBuffer = fs.readFileSync(rootAssetPath);
+      const targetPath = fs.existsSync(publicAssetPath)
+        ? publicAssetPath
+        : fs.existsSync(rootAssetPath)
+        ? rootAssetPath
+        : null;
+      if (targetPath) {
+        normalizedJpeg = await streamNormalizeToJpegBuffer(fs.createReadStream(targetPath));
       }
     }
-    // 4. Absolute or relative disk file path
+    // 4. Absolute or relative disk file path (streamed from disk)
     else if (fs.existsSync(clean)) {
-      rawBuffer = fs.readFileSync(clean);
+      normalizedJpeg = await streamNormalizeToJpegBuffer(fs.createReadStream(clean));
     }
-    // 5. Remote HTTP/HTTPS URL
+    // 5. Remote HTTP/HTTPS URL (streamed via responseType: 'stream' instead of 'arraybuffer')
     else if (clean.startsWith('http://') || clean.startsWith('https://')) {
       try {
         const response = await axios.get(clean, {
-          responseType: 'arraybuffer',
-          timeout: 2500,
+          responseType: 'stream',
+          timeout: 3500,
+          maxContentLength: 8 * 1024 * 1024,
           headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-            'Accept': 'image/jpeg,image/png,image/*;q=0.8,*/*;q=0.5',
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            Accept: 'image/jpeg,image/png,image/*;q=0.8,*/*;q=0.5',
             'Accept-Language': 'en-US,en;q=0.9',
           },
         });
 
         if (response.status >= 200 && response.status < 300 && response.data) {
-          rawBuffer = Buffer.from(response.data);
+          normalizedJpeg = await streamNormalizeToJpegBuffer(response.data as Readable);
         }
       } catch (httpErr: any) {
-        console.warn(`[resolveImageBuffer] Remote fetch warning for ${clean}: ${httpErr.message}`);
+        console.warn(`[resolveImageBuffer] Remote stream warning for ${clean}: ${httpErr.message}`);
       }
+    }
+
+    if (normalizedJpeg && normalizedJpeg.length > 0) {
+      menuImageCache.set(clean, normalizedJpeg);
+      return normalizedJpeg;
     }
   } catch (err: any) {
-    console.warn(`[resolveImageBuffer] Error resolving source ${clean}: ${err.message}`);
+    console.warn(`[resolveImageBuffer] Stream normalization warning for ${clean}: ${err.message}`);
   }
 
-  // 6. Convert & normalize raw buffer to WhatsApp-compliant standard JPEG via Sharp
-  if (rawBuffer && rawBuffer.length > 0) {
-    try {
-      const normalizedJpeg = await sharp(rawBuffer)
-        .resize({ width: 1280, height: 720, fit: 'inside', withoutEnlargement: true })
-        .jpeg({ quality: 85, mozjpeg: false })
-        .toBuffer();
-
-      menuImageCache.set(clean, {
-        buffer: normalizedJpeg,
-        timestamp: Date.now(),
-      });
-      return normalizedJpeg;
-    } catch (sharpErr: any) {
-      console.warn(`[resolveImageBuffer] Sharp normalization error: ${sharpErr.message}`);
-      // If already JPEG buffer
-      if (rawBuffer[0] === 0xff && rawBuffer[1] === 0xd8) {
-        menuImageCache.set(clean, { buffer: rawBuffer, timestamp: Date.now() });
-        return rawBuffer;
-      }
-    }
-  }
-
-  // 7. Offline fallback: return bundled local banner so bot never fails to show picture
+  // 6. Offline fallback: return bundled local banner so bot never fails to show picture
   const fallback = getFallbackBannerBuffer();
   if (fallback) {
-    menuImageCache.set(clean, { buffer: fallback, timestamp: Date.now() });
+    menuImageCache.set(clean, fallback);
     return fallback;
   }
 
@@ -1222,11 +1243,11 @@ class WhatsAppService {
               continue;
             }
 
-            // Prevent duplicate message processing
+            // Prevent duplicate message processing (bounded to 500 IDs to keep RAM minimal)
             if (msgId && this.processedMessageIds.has(msgId)) continue;
             if (msgId) {
               this.processedMessageIds.add(msgId);
-              if (this.processedMessageIds.size > 2000) {
+              if (this.processedMessageIds.size > 500) {
                 const first = this.processedMessageIds.values().next().value;
                 if (first) this.processedMessageIds.delete(first);
               }
@@ -1290,6 +1311,10 @@ class WhatsAppService {
                 senderJid: msg.key?.participant || remoteJid,
                 onMessageSent: (sentId: string, text: string) => {
                   this.botSentMessageIds.add(sentId);
+                  if (this.botSentMessageIds.size > 500) {
+                    const oldest = this.botSentMessageIds.values().next().value;
+                    if (oldest) this.botSentMessageIds.delete(oldest);
+                  }
                   setImmediate(() => {
                     try {
                       botDb.saveMessage({

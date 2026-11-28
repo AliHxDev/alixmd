@@ -1,12 +1,13 @@
 /**
  * ============================================================================
- * 🛡️ MR ALI MD — STANDALONE LIGHTWEIGHT ADMIN PANEL ENGINE (Vercel -> Render)
+ * 🛡️ MR ALI MD — ADMIN PANEL ENGINE (aligillani.dev/bot/admin)
  * ============================================================================
+ * Uses the shared `bot/config.js` (`window.BOT_CONFIG.BACKEND_API_URL`).
  */
 (function () {
   const URL_STORAGE_KEY = 'ali_md_render_backend_url';
   const TOKEN_STORAGE_KEY = 'ali_md_admin_token';
-  const cfg = window.ADMIN_CONFIG || {};
+  const cfg = window.BOT_CONFIG || window.ADMIN_CONFIG || {};
 
   function isPlaceholder(url) {
     return !url || url.includes('your-bot-backend.onrender.com');
@@ -15,9 +16,11 @@
   function getBackendUrl() {
     const saved = (localStorage.getItem(URL_STORAGE_KEY) || '').trim().replace(/\/+$/, '');
     if (saved && /^https?:\/\//i.test(saved)) return saved;
-    const fromCfg = String(cfg.BACKEND_API_URL || '').trim().replace(/\/+$/, '');
+    const fromCfg = String(cfg.BACKEND_API_URL || 'https://alixmd-7de8.onrender.com')
+      .trim()
+      .replace(/\/+$/, '');
     if (fromCfg && !isPlaceholder(fromCfg)) return fromCfg;
-    return '';
+    return 'https://alixmd-7de8.onrender.com';
   }
 
   function setBackendUrl(url) {
@@ -71,21 +74,16 @@
   const viewDashboard = document.getElementById('view-dashboard');
   const btnLogout = document.getElementById('btn-logout');
   const headerEndpoint = document.getElementById('header-endpoint');
-  const linkPairingSite = document.getElementById('link-pairing-site');
 
   const formLogin = document.getElementById('form-login');
   const loginBackendUrl = document.getElementById('login-backend-url');
   const loginPassword = document.getElementById('login-password');
   const loginError = document.getElementById('login-error');
 
-  if (cfg.PAIRING_SITE_URL && linkPairingSite) {
-    linkPairingSite.href = cfg.PAIRING_SITE_URL;
-  }
-
   function updateEndpointBadge() {
     const base = getBackendUrl();
     headerEndpoint.textContent = `Render API: ${base || window.location.origin}`;
-    if (loginBackendUrl) loginBackendUrl.value = base || cfg.BACKEND_API_URL || '';
+    if (loginBackendUrl) loginBackendUrl.value = base || cfg.BACKEND_API_URL || 'https://alixmd-7de8.onrender.com';
   }
 
   function showLoginView() {
@@ -105,8 +103,8 @@
 
   // Top "Render URL" button
   document.getElementById('btn-api-modal').addEventListener('click', () => {
-    const current = getBackendUrl() || cfg.BACKEND_API_URL || '';
-    const next = window.prompt('Enter your Render Bot Backend URL (e.g. https://ali-md-bot.onrender.com):', current);
+    const current = getBackendUrl() || cfg.BACKEND_API_URL || 'https://alixmd-7de8.onrender.com';
+    const next = window.prompt('Enter your Render Bot Backend URL:', current);
     if (next !== null) {
       setBackendUrl(next);
       if (getToken()) loadAllAdminData();
@@ -185,11 +183,11 @@
       if (!json.success || !json.data) return;
       const d = json.data;
       const status = d.status || {};
-      const connected = status.connectionStatus === 'connected';
+      const connected = status.connectionStatus === 'connected' || status.connected === true;
 
       document.getElementById('dash-status').textContent = connected ? '🟢 Connected' : '🟡 Disconnected';
       document.getElementById('dash-phone').textContent = status.phoneNumber ? `+${status.phoneNumber}` : 'No number linked';
-      document.getElementById('dash-uptime').textContent = formatUptime(status.uptime || 0);
+      document.getElementById('dash-uptime').textContent = formatUptime(status.uptime || status.processUptimeSeconds || 0);
       document.getElementById('dash-ram').textContent = d.system?.memoryUsageMb ? `${Math.round(d.system.memoryUsageMb)} MB RAM` : 'Lightweight Mode';
       document.getElementById('dash-prefix').textContent = `Prefix: [ ${status.prefix || '.'} ]`;
 
@@ -208,7 +206,7 @@
         ? logs
             .map(
               (l) =>
-                `<div class="py-1 border-b border-slate-900"><span class="text-slate-500">[${new Date(l.timestamp).toLocaleTimeString()}]</span> <span class="text-emerald-400">${l.level || 'INFO'}</span>: ${l.message}</div>`
+                `<div class="py-1 border-b border-slate-900"><span class="text-slate-500">[${new Date(l.timestamp).toLocaleTimeString()}]</span> <span class="text-emerald-400">${l.level || l.type || 'INFO'}</span>: ${l.message}</div>`
             )
             .join('')
         : '<div class="text-slate-500">No logs recorded yet.</div>';
@@ -293,7 +291,7 @@
       const json = await res.json();
       if (json.success && json.data) {
         document.getElementById('ka-render-url').value = json.data.renderUrl || getBackendUrl();
-        document.getElementById('ka-interval').value = json.data.intervalMinutes || 5;
+        document.getElementById('ka-interval').value = json.data.intervalMinutes || 4;
         document.getElementById('dash-keepalive').textContent = json.data.enabled ? '🟢 Active' : '⚪ Paused';
         document.getElementById('dash-pings').textContent = `${json.data.successfulPings || 0} Pings OK`;
       }
@@ -443,7 +441,7 @@
         method: 'POST',
         body: JSON.stringify({
           renderUrl: document.getElementById('ka-render-url').value.trim(),
-          intervalMinutes: Number(document.getElementById('ka-interval').value) || 5,
+          intervalMinutes: Number(document.getElementById('ka-interval').value) || 4,
           enabled: true,
           testImmediately: true
         })

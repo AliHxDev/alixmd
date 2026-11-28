@@ -19,7 +19,7 @@ function getInitialViewMode(): ViewMode {
   if (typeof window === 'undefined') return 'api-status';
   const path = window.location.pathname.toLowerCase();
   const hash = window.location.hash.toLowerCase();
-  if (path.startsWith('/admin') || hash.includes('admin')) {
+  if (path.startsWith('/bot/admin') || path.startsWith('/admin') || hash.includes('admin')) {
     return 'admin';
   }
   if (path.startsWith('/bot') || hash.includes('bot') || hash.includes('pair')) {
@@ -216,25 +216,19 @@ export default function App() {
             </button>
           </div>
 
-          {/* Download Vercel Packages (bot/ for aligillani.dev/bot & admin-panel/ for Vercel) */}
+          {/* Download Unified /bot Folder (Includes aligillani.dev/bot & aligillani.dev/bot/admin) */}
           <div className="space-y-2.5 pt-1">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              📦 Vercel Frontend Packages (With 1-Place Render URL in config.js)
+              📦 Unified <code className="text-emerald-400 font-mono">bot/</code> Folder for{' '}
+              <code className="text-white font-mono">aligillani.dev/bot</code> &{' '}
+              <code className="text-cyan-400 font-mono">aligillani.dev/bot/admin</code>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <a
-                href="/api/download/bot-folder"
-                className="py-2.5 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs transition flex items-center justify-center gap-1.5 shadow-lg shadow-emerald-500/15"
-              >
-                <span>📥 Download /bot Folder</span>
-              </a>
-              <a
-                href="/api/download/admin-panel"
-                className="py-2.5 px-4 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-extrabold text-xs transition flex items-center justify-center gap-1.5 shadow-lg shadow-cyan-500/15"
-              >
-                <span>📥 Download Admin Panel</span>
-              </a>
-            </div>
+            <a
+              href="/api/download/bot-folder"
+              className="w-full py-3 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs sm:text-sm transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20"
+            >
+              <span>📥 Download /bot Folder (Includes /bot & /bot/admin)</span>
+            </a>
           </div>
 
           {/* Optional Preview Switchers for Testing */}
@@ -252,7 +246,7 @@ export default function App() {
               onClick={() => setViewMode('admin')}
               className="hover:text-cyan-400 underline underline-offset-4 cursor-pointer"
             >
-              Preview Admin Panel (/admin)
+              Preview Admin Panel (/bot/admin)
             </button>
             <span>•</span>
             <a

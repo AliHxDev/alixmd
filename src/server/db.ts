@@ -892,7 +892,12 @@ export class BotDatabase {
       map.render_url.includes('my-live-instance.onrender.com') ||
       map.render_url.includes('ali-md-bot.onrender.com')
     ) {
-      map.render_url = (process.env.RENDER_EXTERNAL_URL || (process.env.RENDER_EXTERNAL_HOSTNAME ? `https://${process.env.RENDER_EXTERNAL_HOSTNAME}` : '')).trim();
+      map.render_url = (
+        process.env.RENDER_EXTERNAL_URL ||
+        (process.env.RENDER_EXTERNAL_HOSTNAME
+          ? `https://${process.env.RENDER_EXTERNAL_HOSTNAME}`
+          : 'https://alixmd-7de8.onrender.com')
+      ).trim();
     }
     if (!map.keep_alive_enabled) {
       map.keep_alive_enabled = 'true';

@@ -1,30 +1,39 @@
 /**
  * ============================================================================
- * 👇 1 SINGLE PLACE TO SET YOUR RENDER BACKEND URL 👇
+ * 👇 AAPKA LIVE RENDER BACKEND URL YAHAN SET KAR DIYA GAYA HAI 👇
  * ============================================================================
- * Jab aap bot backend ko Render.com (ya Railway/Koyeb) par host karein,
- * to apna Render URL neechay RENDER_BACKEND_URL me paste kar dein.
- *
- * Example:
- *   export const RENDER_BACKEND_URL = 'https://ali-md-bot.onrender.com';
- *
- * Agar empty ('') chhorhenge to same-domain (/api/...) use hoga (e.g. jab Render
- * par direct khola ho ya local dev me).
  */
+export const LIVE_RENDER_BACKEND_URL = 'https://alixmd-7de8.onrender.com';
+
 export const RENDER_BACKEND_URL: string =
   (typeof window !== 'undefined' && (window as any).BOT_BACKEND_URL) ||
   ((import.meta as any).env?.VITE_BACKEND_URL as string) ||
-  '';
+  LIVE_RENDER_BACKEND_URL;
 
 const STORAGE_KEY = 'ali_md_render_backend_url';
 
 /**
+ * Checks if the current browser tab is running on the backend server itself
+ * (Render.com instance, localhost, or AI Studio Cloud Run container).
+ */
+function isRunningOnBackendOrigin(): boolean {
+  if (typeof window === 'undefined') return true;
+  const host = (window.location.hostname || '').toLowerCase();
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host.endsWith('.onrender.com') ||
+    host.endsWith('.run.app')
+  );
+}
+
+/**
  * Returns the active backend base URL (trimmed, without trailing slash).
+ * - If user explicitly saved a custom URL in localStorage, uses that.
+ * - If running on Vercel (e.g. aligillani.dev or *.vercel.app), uses https://alixmd-7de8.onrender.com.
+ * - If running directly on the backend server (Render / localhost / preview), uses same-origin ('') for zero-latency local routing.
  */
 export function getBackendBaseUrl(): string {
-  const configured = String(RENDER_BACKEND_URL || '').trim().replace(/\/+$/, '');
-  if (configured) return configured;
-
   if (typeof window !== 'undefined') {
     try {
       const saved = (localStorage.getItem(STORAGE_KEY) || '').trim().replace(/\/+$/, '');
@@ -35,7 +44,14 @@ export function getBackendBaseUrl(): string {
       // ignore storage errors
     }
   }
-  return '';
+
+  if (isRunningOnBackendOrigin()) {
+    return '';
+  }
+
+  return String(RENDER_BACKEND_URL || LIVE_RENDER_BACKEND_URL)
+    .trim()
+    .replace(/\/+$/, '');
 }
 
 /**
@@ -71,7 +87,7 @@ export function resolveApiUrl(pathOrUrl: string): string {
 
 /**
  * Safe wrapper around window.fetch that automatically prepends RENDER_BACKEND_URL
- * to any '/api/...' or '/uploads/...' request.
+ * to any '/api/...' or '/uploads/...' request when hosted on Vercel.
  */
 export function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const target = typeof input === 'string' ? resolveApiUrl(input) : input;
@@ -79,8 +95,7 @@ export function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
 }
 
 /**
- * Safely attempts to install a global fetch interceptor where allowed by the browser,
- * without throwing in iframe environments where window.fetch has only a getter.
+ * Safely attempts to install a global fetch interceptor where allowed by the browser.
  */
 export function installBackendFetchInterceptor(): void {
   if (typeof window === 'undefined') return;
@@ -102,7 +117,6 @@ export function installBackendFetchInterceptor(): void {
       writable: true,
     });
   } catch {
-    // In sandboxed iframes where window.fetch is a non-configurable getter,
-    // apiFetch() / resolveApiUrl() handles routing safely without mutating window.fetch.
+    // Safe fallback in sandboxed iframes
   }
 }

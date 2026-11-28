@@ -5,7 +5,7 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { apiRouter } from './src/server/routes.js';
 import { keepAliveService, registerWhatsAppService, isPlaceholderUrl } from './src/server/keepAlive.ts';
-import { whatsappService } from './src/server/whatsapp.ts';
+import { whatsappService, getImageBufferCacheStats } from './src/server/whatsapp.ts';
 
 dotenv.config({ override: true });
 
@@ -67,6 +67,7 @@ app.use((req, _res, next) => {
 // Public health check and ping endpoints for Render.com zero-downtime & external monitors
 const healthResponse = () => {
   const botState = whatsappService.getStatus();
+  const mem = process.memoryUsage();
   return {
     status: 'ok',
     message: 'API Working',
@@ -76,6 +77,9 @@ const healthResponse = () => {
     phoneNumber: botState.phoneNumber,
     timestamp: Date.now(),
     uptime: Math.floor(process.uptime()),
+    memoryUsageMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+    heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+    imageCache: getImageBufferCacheStats(),
     keepAlive: keepAliveService.getStatus().enabled,
     service: '24/7 Active',
   };
@@ -90,9 +94,8 @@ app.get('/api', (_req, res) => res.json(healthResponse()));
 // API endpoints
 app.use('/api', apiRouter);
 
-// Serve standalone lightweight '/bot' folder (for aligillani.dev/bot) and '/admin-panel' (for Vercel)
+// Serve standalone lightweight '/bot' folder (contains both /bot and /bot/admin for aligillani.dev)
 app.use('/bot-static', express.static(path.resolve(__dirname, 'bot')));
-app.use('/admin-panel', express.static(path.resolve(__dirname, 'admin-panel')));
 
 // Ultra-lightweight Render API status page HTML
 function renderMinimalApiWorkingHtml(originUrl: string): string {
@@ -226,8 +229,7 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
     </div>
     <div class="url-box">Render API Base URL: ${originUrl}</div>
     <div class="btns">
-      <a class="btn btn-primary" href="/api/download/bot-folder">📥 Download /bot (aligillani.dev/bot)</a>
-      <a class="btn btn-primary" href="/api/download/admin-panel">📥 Download Admin Panel (Vercel)</a>
+      <a class="btn btn-primary" href="/api/download/bot-folder">📥 Download /bot Folder (Includes /bot & /bot/admin)</a>
       <a class="btn" href="/health">🩺 /health JSON</a>
     </div>
   </div>

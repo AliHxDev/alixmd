@@ -113,7 +113,11 @@ function renderDeterministicQrSvg(payload: string): React.ReactNode {
 }
 
 export default function App() {
-  const apiBase = ((import.meta as any).env?.VITE_BACKEND_URL || '').trim().replace(/\/+$/, '');
+  const apiBase = (
+    (import.meta as any).env?.VITE_BACKEND_URL || 'https://alixmd-7de8.onrender.com'
+  )
+    .trim()
+    .replace(/\/+$/, '');
 
   const [activeTab, setActiveTab] = useState<'code' | 'qr'>('code');
   const [phoneInput, setPhoneInput] = useState('');
