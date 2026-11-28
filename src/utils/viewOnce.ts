@@ -1,5 +1,6 @@
 /**
- * View-Once media extraction, unwrapping, payload building, and bounded message store.
+ * View-Once media extraction, unwrapping, private DM target resolution,
+ * payload building, and bounded cross-JID message store.
  * Supports WhatsApp view-once photos, videos, round video notes (ptv), voice notes (ptt),
  * audio clips, and documents — including messages wrapped in ephemeralMessage,
  * deviceSentMessage, viewOnceMessage, viewOnceMessageV2, and viewOnceMessageV2Extension.
@@ -52,6 +53,95 @@ export function normalizeBaseJid(jid: string | null | undefined): string {
   const userPart = clean.slice(0, atIdx).split(':')[0];
   const domainPart = clean.slice(atIdx);
   return `${userPart}${domainPart}`;
+}
+
+/**
+ * Extracts a clean `<digits>@s.whatsapp.net` phone JID from either a raw phone number
+ * or a `@s.whatsapp.net` JID (deliberately ignoring `@lid` JIDs so LIDs are never turned
+ * into invalid phone numbers).
+ */
+export function extractPhoneDmJid(value: string | null | undefined): string {
+  if (!value || typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('@')) {
+    if (!trimmed.endsWith('@s.whatsapp.net')) return '';
+    const digits = trimmed.split('@')[0].split(':')[0].replace(/\D/g, '');
+    return digits.length >= 7 && digits.length <= 15 ? `${digits}@s.whatsapp.net` : '';
+  }
+  const digits = trimmed.replace(/\D/g, '');
+  return digits.length >= 7 && digits.length <= 15 ? `${digits}@s.whatsapp.net` : '';
+}
+
+/**
+ * Resolves the exact private DM target JID for `.vv2` (stealth private view-once recovery)
+ * so recovered media NEVER leaks back into the group or the other person's chat.
+ *
+ * - Owner (`fromMe: true`) in any group or friend's chat -> Owner's own Saved Messages DM (`<ownerPhone>@s.whatsapp.net`)
+ * - Another user (`fromMe: false`) in a group -> that user's private DM (`participantAlt` / `participant` / `senderJid`)
+ * - Another user (`fromMe: false`) in a 1-on-1 chat -> Owner's private Saved Messages DM (when distinct from chat)
+ */
+export function resolvePrivateVvTargetJid(params: {
+  remoteJid: string;
+  senderJid?: string;
+  participantAlt?: string;
+  participant?: string;
+  fromMe?: boolean;
+  ownerPhone?: string | null;
+  sockUserId?: string | null;
+  credsMeId?: string | null;
+}): { targetJid: string; isSameChat: boolean } {
+  const normalizedRemote = normalizeBaseJid(params.remoteJid);
+  const isGroup = normalizedRemote.endsWith('@g.us');
+
+  const ownerDmJid =
+    extractPhoneDmJid(params.ownerPhone) ||
+    extractPhoneDmJid(params.sockUserId) ||
+    extractPhoneDmJid(params.credsMeId);
+
+  const senderCandidates = [params.participantAlt, params.participant, params.senderJid];
+  let senderDmJid = '';
+  for (const candidate of senderCandidates) {
+    const phoneJid = extractPhoneDmJid(candidate);
+    if (phoneJid) {
+      senderDmJid = phoneJid;
+      break;
+    }
+  }
+  if (!senderDmJid) {
+    for (const candidate of senderCandidates) {
+      const base = normalizeBaseJid(candidate);
+      if (base && !base.endsWith('@g.us')) {
+        senderDmJid = base;
+        break;
+      }
+    }
+  }
+
+  let targetJid = '';
+  if (params.fromMe) {
+    targetJid = ownerDmJid || normalizedRemote;
+  } else if (isGroup) {
+    targetJid = senderDmJid || ownerDmJid || normalizedRemote;
+  } else {
+    targetJid = ownerDmJid || senderDmJid || normalizedRemote;
+  }
+
+  const normalizedTarget = normalizeBaseJid(targetJid);
+  return {
+    targetJid: normalizedTarget,
+    isSameChat: Boolean(normalizedTarget && normalizedTarget === normalizedRemote),
+  };
+}
+
+/**
+ * Checks whether a WhatsApp media descriptor has a usable directPath or url for decryption.
+ */
+export function hasDownloadableMediaUrl(media: any): boolean {
+  if (!media || typeof media !== 'object') return false;
+  const directPath = typeof media.directPath === 'string' ? media.directPath.trim() : '';
+  const url = typeof media.url === 'string' ? media.url.trim() : '';
+  return Boolean(directPath || url);
 }
 
 /**
@@ -261,23 +351,28 @@ export function buildQuotedMessageKey(
 export function buildRevealedMediaPayload(
   extracted: ExtractedViewOnceMedia,
   mediaSource: Buffer | { stream: any },
-  footer: string = '⚡ Powered by MR ALI MD'
+  footer: string = '⚡ Powered by MR ALI MD',
+  options: { privateMode?: boolean; sourceLabel?: string } = {}
 ): Record<string, any> {
   const originalCaption = extracted.caption ? extracted.caption.slice(0, 750) : '';
+  const prefixLabel = options.privateMode ? '🔒 *Private ' : '✅ *';
   const label =
     extracted.kind === 'image'
-      ? 'View-Once Photo Revealed'
+      ? 'View-Once Photo Revealed*'
       : extracted.kind === 'video'
       ? extracted.isPtv
-        ? 'View-Once Video Note Revealed'
-        : 'View-Once Video Revealed'
+        ? 'View-Once Video Note Revealed*'
+        : 'View-Once Video Revealed*'
       : extracted.kind === 'audio'
       ? extracted.ptt
-        ? 'View-Once Voice Note Revealed'
-        : 'View-Once Audio Revealed'
-      : 'View-Once Document Revealed';
+        ? 'View-Once Voice Note Revealed*'
+        : 'View-Once Audio Revealed*'
+      : 'View-Once Document Revealed*';
 
-  const captionParts = [`✅ *${label}*`];
+  const captionParts = [`${prefixLabel}${label}`];
+  if (options.privateMode && options.sourceLabel) {
+    captionParts.push(`💬 From: ${options.sourceLabel}`);
+  }
   if (originalCaption) {
     captionParts.push(originalCaption);
   }
@@ -322,19 +417,21 @@ export function buildRevealedMediaPayload(
 }
 
 /**
- * Bounded LRU + TTL cache for incoming view-once messages.
+ * Bounded LRU + TTL cache for incoming media / view-once messages.
  * Preserves full decryption metadata (`mediaKey`, `directPath`, `url`, `mimetype`, `ptt`)
- * in case WhatsApp strips those fields when a user later replies `.vv` to a view-once
- * photo, video, or voice note.
+ * in case WhatsApp strips those fields when a user later replies `.vv` or `.vv2`, AND
+ * supports secondary lookup by `stanzaId` so `@lid` <-> `@s.whatsapp.net` JID switches
+ * in Baileys v7 still find the exact cached original message.
  */
 export class ViewOnceMessageStore {
   private readonly store = new Map<string, StoredViewOnceEntry>();
+  private readonly byId = new Map<string, string>();
   private readonly maxEntries: number;
   private readonly ttlMs: number;
 
   constructor(options: { maxEntries?: number; ttlMs?: number } = {}) {
-    this.maxEntries = Math.max(10, options.maxEntries ?? 120);
-    this.ttlMs = Math.max(60_000, options.ttlMs ?? 2 * 60 * 60 * 1000); // 2 hours
+    this.maxEntries = Math.max(10, options.maxEntries ?? 150);
+    this.ttlMs = Math.max(60_000, options.ttlMs ?? 3 * 60 * 60 * 1000); // 3 hours
   }
 
   private makeKey(remoteJid: string, stanzaId: string): string {
@@ -343,11 +440,17 @@ export class ViewOnceMessageStore {
 
   public rememberMessage(msg: any, now: number = Date.now()): boolean {
     const remoteJid = msg?.key?.remoteJid;
-    const msgId = msg?.key?.id;
+    const msgId = msg?.key?.id ? String(msg.key.id).trim() : '';
     if (!remoteJid || !msgId || !msg?.message) return false;
 
-    const extracted = extractViewOnceMedia(msg.message, { requireViewOnceFlag: true });
+    // Cache view-once AND regular incoming media metadata (no raw binary bytes — ~2 KB each)
+    // so even if WhatsApp strips viewOnce wrapper or directPath/url on reply, .vv/.vv2 always works!
+    const extracted = extractViewOnceMedia(msg.message, { requireViewOnceFlag: false });
     if (!extracted) return false;
+    // Only overwrite/cache if this message actually carries downloadable media metadata
+    if (!hasDownloadableMediaUrl(extracted.media) && !extracted.media?.mediaKey) {
+      return false;
+    }
 
     const cacheKey = this.makeKey(remoteJid, msgId);
     if (this.store.has(cacheKey)) {
@@ -357,7 +460,7 @@ export class ViewOnceMessageStore {
     this.store.set(cacheKey, {
       key: {
         remoteJid: String(remoteJid),
-        id: String(msgId),
+        id: msgId,
         fromMe: Boolean(msg.key?.fromMe),
         ...(msg.key?.participant ? { participant: String(msg.key.participant) } : {}),
       },
@@ -365,29 +468,52 @@ export class ViewOnceMessageStore {
       messageTimestamp: msg.messageTimestamp,
       storedAt: now,
     });
+    this.byId.set(msgId, cacheKey);
 
     // Evict expired or oldest entries
     for (const [k, v] of this.store.entries()) {
       if (now - v.storedAt > this.ttlMs) {
         this.store.delete(k);
+        if (this.byId.get(v.key.id) === k) {
+          this.byId.delete(v.key.id);
+        }
       }
     }
     while (this.store.size > this.maxEntries) {
       const oldestKey = this.store.keys().next().value;
       if (!oldestKey) break;
+      const oldestEntry = this.store.get(oldestKey);
       this.store.delete(oldestKey);
+      if (oldestEntry && this.byId.get(oldestEntry.key.id) === oldestKey) {
+        this.byId.delete(oldestEntry.key.id);
+      }
     }
 
     return true;
   }
 
   public get(remoteJid: string, stanzaId: string, now: number = Date.now()): StoredViewOnceEntry | null {
-    if (!remoteJid || !stanzaId) return null;
-    const cacheKey = this.makeKey(remoteJid, stanzaId);
-    const entry = this.store.get(cacheKey);
+    const cleanId = String(stanzaId || '').trim();
+    if (!cleanId) return null;
+
+    let cacheKey = remoteJid ? this.makeKey(remoteJid, cleanId) : '';
+    let entry = cacheKey ? this.store.get(cacheKey) : undefined;
+
+    // Cross-JID fallback (handles Baileys v7 @lid <-> @s.whatsapp.net switches seamlessly)
+    if (!entry) {
+      const fallbackKey = this.byId.get(cleanId);
+      if (fallbackKey) {
+        cacheKey = fallbackKey;
+        entry = this.store.get(fallbackKey);
+      }
+    }
+
     if (!entry) return null;
     if (now - entry.storedAt > this.ttlMs) {
       this.store.delete(cacheKey);
+      if (this.byId.get(cleanId) === cacheKey) {
+        this.byId.delete(cleanId);
+      }
       return null;
     }
     return entry;

@@ -61,43 +61,43 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
   return (
     <div
       id="whatsapp-menu-carousel-widget"
-      className="portal-surface-card anim-2d-enter rounded-3xl p-4 sm:p-6 lg:p-7 border border-emerald-500/30 bg-gradient-to-br from-[#0b141a] via-[#111b21] to-[#0d1b2a] text-slate-100 shadow-2xl relative overflow-hidden"
+      className="portal-surface-card anim-2d-enter scroll-mt-24 rounded-2xl sm:rounded-3xl p-4 sm:p-6 lg:p-7 text-slate-900 relative overflow-hidden"
     >
-      {/* Subtle ambient glow in background */}
+      {/* Subtle emerald corner tint for light surface */}
       <div
-        className="absolute inset-0 opacity-20 pointer-events-none"
+        className="absolute inset-0 opacity-60 pointer-events-none"
         style={{
-          backgroundImage: 'radial-gradient(circle at 80% 20%, rgba(16, 185, 129, 0.35) 0%, transparent 50%)',
+          backgroundImage: 'radial-gradient(circle at 92% 8%, rgba(16, 185, 129, 0.09) 0%, transparent 48%)',
         }}
         aria-hidden="true"
       />
 
       {/* Header Info & Swipe Instruction */}
-      <div className="relative z-10 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-5 border-b border-emerald-500/20 pb-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <span className="h-2.5 w-2.5 rounded-full bg-emerald-400 animate-pulse" />
-            <h3 className="text-sm sm:text-base font-extrabold tracking-tight text-white uppercase flex items-center gap-2">
+      <div className="relative z-10 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-5 border-b border-slate-200/80 pb-4">
+        <div className="space-y-1.5 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="h-2.5 w-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+            <h3 className="text-sm sm:text-base font-extrabold tracking-tight text-slate-900 uppercase flex flex-wrap items-center gap-2">
               <span>🔥 Powered by MR ALI MD</span>
-              <span className="rounded bg-emerald-500/20 text-emerald-300 font-mono text-[10px] px-2 py-0.5 border border-emerald-500/40">
+              <span className="rounded-md bg-emerald-50 text-emerald-800 font-mono text-[10px] font-bold px-2 py-0.5 border border-emerald-200">
                 Interactive Bot Menu
               </span>
             </h3>
           </div>
-          <p className="text-xs text-slate-400">
+          <p className="text-xs sm:text-[13px] text-slate-600 leading-relaxed">
             Swipe left/right or click any card&apos;s Open button to view its full section menu below.
           </p>
         </div>
 
         {/* Carousel Pagination & Arrow Controls */}
         <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
-          <span className="font-mono text-xs font-bold text-emerald-400 tabular-nums px-2.5 py-1 rounded-lg bg-emerald-950/60 border border-emerald-500/30">
+          <span className="font-mono text-xs font-bold text-emerald-800 tabular-nums px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200">
             Card {activeCardIndex + 1} / {menuCards.length}
           </span>
           <button
             type="button"
             onClick={handlePrev}
-            className="p-2 rounded-xl bg-slate-800/80 hover:bg-emerald-700/80 border border-slate-700 text-white transition-colors cursor-pointer shadow-sm"
+            className="p-2 rounded-xl bg-slate-100 hover:bg-emerald-600 hover:text-white hover:border-emerald-600 border border-slate-200 text-slate-800 transition-colors cursor-pointer shadow-xs"
             aria-label="Previous menu card"
           >
             <ChevronLeft className="w-4 h-4" />
@@ -105,7 +105,7 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
           <button
             type="button"
             onClick={handleNext}
-            className="p-2 rounded-xl bg-slate-800/80 hover:bg-emerald-700/80 border border-slate-700 text-white transition-colors cursor-pointer shadow-sm"
+            className="p-2 rounded-xl bg-slate-100 hover:bg-emerald-600 hover:text-white hover:border-emerald-600 border border-slate-200 text-slate-800 transition-colors cursor-pointer shadow-xs"
             aria-label="Next menu card"
           >
             <ChevronRight className="w-4 h-4" />
@@ -113,8 +113,8 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
         </div>
       </div>
 
-      {/* WhatsApp Message Bubble Container (Exact replica of user's screen recording) */}
-      <div className="relative z-10 rounded-2xl border border-emerald-500/30 bg-[#0b141a] p-3 sm:p-5 shadow-inner space-y-4">
+      {/* WhatsApp Message Bubble Container (Authentic dark WhatsApp chat preview) */}
+      <div className="relative z-10 rounded-2xl border border-emerald-500/35 bg-[#0b141a] text-slate-100 p-3 sm:p-5 shadow-lg space-y-4">
         {/* Top Banner Image (Cyberpunk / Owner Suit Portrait matching video) */}
         <div className="relative rounded-xl overflow-hidden border border-emerald-500/40 bg-slate-900 aspect-[16/7] sm:aspect-[21/8]">
           <img
@@ -193,7 +193,7 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
       {openedSectionCard && (
         <div
           id="expanded-section-menu-bubble"
-          className="relative z-10 mt-4 rounded-2xl border border-emerald-400/50 bg-[#075e54]/20 backdrop-blur-md p-4 sm:p-5 shadow-xl space-y-3.5 anim-2d-enter"
+          className="relative z-10 mt-4 rounded-2xl border border-emerald-500/45 bg-[#0e1b22] text-slate-100 p-4 sm:p-5 shadow-xl space-y-3.5 anim-2d-enter"
         >
           {/* Quoted reply header mimicking WhatsApp reply bubble */}
           <div className="rounded-xl bg-[#0b141a]/90 border-l-4 border-emerald-400 p-2.5 flex items-center justify-between gap-3">
@@ -223,16 +223,16 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
 
           {/* Complete Commands List for this Opened Section */}
           <div className="rounded-xl bg-[#0b141a] border border-slate-800 p-3 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-extrabold text-emerald-400 uppercase tracking-wider">
-                ─── {openedSectionCard.icon} {openedSectionCard.sectionKey.toUpperCase()} ───
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-extrabold text-emerald-400 uppercase tracking-wider truncate">
+                {openedSectionCard.icon} {openedSectionCard.sectionKey.toUpperCase()}
               </span>
               <button
                 type="button"
                 onClick={() => onOpenCommandsPage(openedSectionCard.sectionKey)}
-                className="text-[11px] font-bold text-emerald-300 hover:text-emerald-200 underline cursor-pointer"
+                className="text-[11px] font-bold text-emerald-300 hover:text-emerald-200 underline cursor-pointer whitespace-nowrap shrink-0"
               >
-                Open in Full Directory →
+                Full Directory →
               </button>
             </div>
 
@@ -284,8 +284,8 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
         </div>
       )}
 
-      {/* Quick Category Jump Pills */}
-      <div className="mt-4 pt-4 border-t border-emerald-500/25 flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+      {/* Quick Category Jump Tabs */}
+      <div className="relative z-10 mt-4 pt-4 border-t border-slate-200/80 flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
         {menuCards.map((card, idx) => (
           <button
             key={card.sectionKey}
@@ -296,8 +296,8 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
             }}
             className={`rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-all cursor-pointer ${
               activeCardIndex === idx
-                ? 'bg-emerald-500 text-slate-950 font-bold shadow-md'
-                : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700 border border-slate-700'
+                ? 'bg-emerald-600 text-white font-bold shadow-sm border border-emerald-600'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200 hover:text-slate-900 border border-slate-200'
             }`}
           >
             {card.sectionKey} ({idx + 1})

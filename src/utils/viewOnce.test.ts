@@ -6,6 +6,8 @@ import {
   buildRevealedMediaPayload,
   extractQuotedContext,
   extractViewOnceMedia,
+  hasDownloadableMediaUrl,
+  resolvePrivateVvTargetJid,
   unwrapNestedMessage,
 } from './viewOnce.ts';
 
@@ -171,7 +173,7 @@ test('buildRevealedMediaPayload preserves playable Opus PTT voice note settings 
   assert.ok(String(imgPayload.caption).includes('Hello view once'));
 });
 
-test('ViewOnceMessageStore caches incoming view-once messages and retrieves them by remoteJid + stanzaId', () => {
+test('ViewOnceMessageStore caches incoming view-once messages and retrieves across @lid and @s.whatsapp.net', () => {
   const store = new ViewOnceMessageStore({ maxEntries: 10, ttlMs: 60_000 });
   const t0 = 1_700_000_000_000;
 
@@ -187,15 +189,21 @@ test('ViewOnceMessageStore caches incoming view-once messages and retrieves them
     false
   );
 
-  // Incoming view-once voice note MUST be stored
+  // Incoming view-once voice note arriving under @lid MUST be stored
   assert.equal(
     store.rememberMessage(
       {
-        key: { remoteJid: '12345@s.whatsapp.net', id: 'VO_VOICE_1' },
+        key: { remoteJid: '9988776655@lid', id: 'VO_VOICE_1' },
         message: {
           viewOnceMessageV2Extension: {
             message: {
-              audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt: true, seconds: 8 },
+              audioMessage: {
+                mimetype: 'audio/ogg; codecs=opus',
+                ptt: true,
+                seconds: 8,
+                directPath: '/v/t62.7117-24/abc123',
+                mediaKey: new Uint8Array([9, 8, 7]),
+              },
             },
           },
         },
@@ -205,10 +213,67 @@ test('ViewOnceMessageStore caches incoming view-once messages and retrieves them
     true
   );
 
-  const hit = store.get('12345@s.whatsapp.net', 'VO_VOICE_1', t0 + 5_000);
-  assert.ok(hit);
-  assert.equal(hit.key.id, 'VO_VOICE_1');
+  // Lookup by exact @lid works
+  const exactHit = store.get('9988776655@lid', 'VO_VOICE_1', t0 + 5_000);
+  assert.ok(exactHit);
+  assert.equal(exactHit.key.id, 'VO_VOICE_1');
+
+  // Cross-JID lookup when reply .vv arrives under @s.whatsapp.net ALSO hits the cached message!
+  const crossLidHit = store.get('923001234567@s.whatsapp.net', 'VO_VOICE_1', t0 + 6_000);
+  assert.ok(crossLidHit);
+  assert.equal(crossLidHit.key.id, 'VO_VOICE_1');
 
   // Expired after TTL
-  assert.equal(store.get('12345@s.whatsapp.net', 'VO_VOICE_1', t0 + 70_000), null);
+  assert.equal(store.get('923001234567@s.whatsapp.net', 'VO_VOICE_1', t0 + 70_000), null);
 });
+
+test('hasDownloadableMediaUrl detects missing directPath/url vs valid media links', () => {
+  assert.equal(hasDownloadableMediaUrl(null), false);
+  assert.equal(hasDownloadableMediaUrl({ mediaKey: new Uint8Array([1]) }), false);
+  assert.equal(hasDownloadableMediaUrl({ directPath: '/v/t62.7118-24/12345' }), true);
+  assert.equal(hasDownloadableMediaUrl({ url: 'https://mmg.whatsapp.net/o1/v/t62.7118-24/12345' }), true);
+});
+
+test('resolvePrivateVvTargetJid always routes .vv2 to private DM and never leaks into friend chat or group', () => {
+  // 1. Owner replies .vv2 in Friend's 1-on-1 chat -> Owner's Saved Messages DM (NOT Friend's chat!)
+  const ownerInFriendChat = resolvePrivateVvTargetJid({
+    remoteJid: '923119998888@s.whatsapp.net',
+    fromMe: true,
+    ownerPhone: '923001234567',
+    sockUserId: '923001234567:42@s.whatsapp.net',
+  });
+  assert.equal(ownerInFriendChat.targetJid, '923001234567@s.whatsapp.net');
+  assert.equal(ownerInFriendChat.isSameChat, false);
+
+  // 2. Owner replies .vv2 when sock.user.id is a @lid -> uses ownerPhone cleanly (never creates bogus LID@s.whatsapp.net)
+  const ownerWithLidSock = resolvePrivateVvTargetJid({
+    remoteJid: '120363012345678901@g.us',
+    fromMe: true,
+    ownerPhone: '923001234567',
+    sockUserId: '1849302849201:12@lid',
+  });
+  assert.equal(ownerWithLidSock.targetJid, '923001234567@s.whatsapp.net');
+  assert.equal(ownerWithLidSock.isSameChat, false);
+
+  // 3. Another user replies .vv2 in a Group -> that user's private DM (prefers participantAlt phone JID over @lid)
+  const memberInGroup = resolvePrivateVvTargetJid({
+    remoteJid: '120363012345678901@g.us',
+    fromMe: false,
+    participant: '5544332211@lid',
+    participantAlt: '923225554444@s.whatsapp.net',
+    ownerPhone: '923001234567',
+  });
+  assert.equal(memberInGroup.targetJid, '923225554444@s.whatsapp.net');
+  assert.equal(memberInGroup.isSameChat, false);
+
+  // 4. Another user replies .vv2 in 1-on-1 chat with bot -> Owner's private DM (does NOT echo in same chat)
+  const friendInDm = resolvePrivateVvTargetJid({
+    remoteJid: '923119998888@s.whatsapp.net',
+    senderJid: '923119998888@s.whatsapp.net',
+    fromMe: false,
+    ownerPhone: '923001234567',
+  });
+  assert.equal(friendInDm.targetJid, '923001234567@s.whatsapp.net');
+  assert.equal(friendInDm.isSameChat, false);
+});
+

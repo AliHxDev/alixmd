@@ -1064,6 +1064,7 @@ export function handleCommand(
     rawMessage?: any;
     remoteJid?: string;
     senderJid?: string;
+    ownerPhone?: string;
     onMessageSent?: (sentId: string, text: string) => void;
   }
 ): string | null;
@@ -1079,6 +1080,7 @@ export function handleCommand(
     rawMessage?: any;
     remoteJid?: string;
     senderJid?: string;
+    ownerPhone?: string;
     onMessageSent?: (sentId: string, text: string) => void;
   }
 ): Promise<string | null>;
@@ -1094,6 +1096,7 @@ export function handleCommand(
     rawMessage?: any;
     remoteJid?: string;
     senderJid?: string;
+    ownerPhone?: string;
     onMessageSent?: (sentId: string, text: string) => void;
   } = {}
 ): string | null | Promise<string | null> {
@@ -1555,9 +1558,14 @@ export function handleCommand(
         return `⚠️ Command *${activePrefixUsed}${cmd}* not recognized.\nType *${configuredPrefix}alive* or *${configuredPrefix}menu* to view available commands.`;
       }
 
-      // Check the FEI XMD / ALI-MD catalog (unless overridden by an enabled custom command from Admin Panel)
+      // Check the FEI XMD / ALI-MD catalog (unless overridden by an enabled custom command from Admin Panel).
+      // Core native view-once commands (.vv, .vv2, .autovv) always use the upgraded native handler in live runtime
+      // so stale legacy JS scripts in SQLite can never hijack .vv and fail with missing directPath errors.
       const feiSpec = findFeiCommand(cmd);
-      const hasCustomOverride = Boolean(dynamicCmd && dynamicCmd.enabled !== 0);
+      const isProtectedNativeViewOnce = Boolean(
+        !options.customCommands && feiSpec && ['vv', 'vv2', 'autovv'].includes(feiSpec.name.toLowerCase())
+      );
+      const hasCustomOverride = Boolean(dynamicCmd && dynamicCmd.enabled !== 0 && !isProtectedNativeViewOnce);
 
       if (feiSpec && !hasCustomOverride) {
         const footerText = settings.response_footer || `⚡ Powered by ${botName}`;
@@ -1577,6 +1585,7 @@ export function handleCommand(
             isGroup,
             sock: options.sock,
             rawMessage: options.rawMessage,
+            ownerPhone: options.ownerPhone,
             onMessageSent: options.onMessageSent,
           });
         }

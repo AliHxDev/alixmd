@@ -17,6 +17,8 @@ import {
   buildRevealedMediaPayload,
   extractQuotedContext,
   extractViewOnceMedia,
+  hasDownloadableMediaUrl,
+  resolvePrivateVvTargetJid,
   viewOnceMessageStore,
 } from '../utils/viewOnce.ts';
 
@@ -227,6 +229,7 @@ export interface FeiExecutionContext {
   isGroup: boolean;
   sock?: any;
   rawMessage?: any;
+  ownerPhone?: string;
   onMessageSent?: (sentId: string, text: string) => void;
 }
 
@@ -264,28 +267,51 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
       );
     }
 
+    const isPrivateMode = name === 'vv2';
     const quotedCtx = extractQuotedContext(rawMessage);
 
     if (!quotedCtx || (!quotedCtx.quotedMessage && !quotedCtx.stanzaId)) {
       return unicodeBox(
         `👁️ ${name.toUpperCase()} VIEW-ONCE RECOVERY`,
         `Reply directly to a view-once photo, video, or voice note with *${prefix}${name}* to reveal it ${
-          name === 'vv2' ? 'privately into your DM' : 'into this chat'
+          isPrivateMode ? 'privately into your DM' : 'into this chat'
         }.`,
         footer
       );
     }
 
     if (sock && remoteJid) {
+      const privateTarget = isPrivateMode
+        ? resolvePrivateVvTargetJid({
+            remoteJid,
+            senderJid,
+            participantAlt: rawMessage?.key?.participantAlt,
+            participant: rawMessage?.key?.participant,
+            fromMe: Boolean(rawMessage?.key?.fromMe),
+            ownerPhone: ctx.ownerPhone,
+            sockUserId: sock.user?.id,
+            credsMeId: sock.authState?.creds?.me?.id,
+          })
+        : { targetJid: remoteJid, isSameChat: true };
+
+      const targetJid = privateTarget.targetJid || remoteJid;
+      const isStealthPrivate = isPrivateMode && !privateTarget.isSameChat;
+
       try {
-        // 1. Prefer the full cached incoming view-once message (preserves mediaKey/directPath/ptt
-        //    even if WhatsApp strips them from the quoted reply stub!)
+        // 1. Prefer the full cached incoming message (preserves mediaKey/directPath/url/ptt
+        //    across @lid <-> @s.whatsapp.net switches even when WhatsApp strips them on reply!)
         const cachedOriginal = quotedCtx.stanzaId
           ? viewOnceMessageStore.get(remoteJid, quotedCtx.stanzaId)
           : null;
 
-        const sourceMessage = cachedOriginal?.message || quotedCtx.quotedMessage;
-        const extracted = extractViewOnceMedia(sourceMessage, { requireViewOnceFlag: false });
+        let sourceMessage = cachedOriginal?.message || quotedCtx.quotedMessage;
+        let extracted = extractViewOnceMedia(sourceMessage, { requireViewOnceFlag: false });
+
+        // If cached entry somehow lacked media, fall back to quotedMessage
+        if (!extracted && quotedCtx.quotedMessage && sourceMessage !== quotedCtx.quotedMessage) {
+          sourceMessage = quotedCtx.quotedMessage;
+          extracted = extractViewOnceMedia(sourceMessage, { requireViewOnceFlag: false });
+        }
 
         if (!extracted) {
           return unicodeBox(
@@ -295,17 +321,62 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
           );
         }
 
-        // React ⏳ immediately so user knows extraction started
-        try {
-          await sock.sendMessage(remoteJid, { react: { text: '⏳', key: rawMessage.key } });
-        } catch {}
+        // Only react in the current chat for public .vv (keep .vv2 100% stealth!)
+        if (!isStealthPrivate) {
+          try {
+            await sock.sendMessage(remoteJid, { react: { text: '⏳', key: rawMessage.key } });
+          } catch {}
+        }
 
         const quotedKey =
           cachedOriginal?.key ||
-          buildQuotedMessageKey(rawMessage, quotedCtx, [sock.user?.id, (sock.user as any)?.lid]);
+          buildQuotedMessageKey(rawMessage, quotedCtx, [
+            sock.user?.id,
+            (sock.user as any)?.lid,
+            ctx.ownerPhone ? `${ctx.ownerPhone}@s.whatsapp.net` : null,
+          ]);
 
-        // Helper to download decrypted media stream cleanly (tries direct downloadContentFromMessage first,
-        // then falls back to downloadMediaMessage with exact quotedKey + updateMediaMessage reuploadRequest!)
+        const buildWrappedForBaileys = (item: NonNullable<typeof extracted>) =>
+          item.kind === 'image'
+            ? { imageMessage: item.media }
+            : item.kind === 'video'
+            ? item.isPtv
+              ? { ptvMessage: item.media }
+              : { videoMessage: item.media }
+            : item.kind === 'audio'
+            ? { audioMessage: item.media }
+            : { documentMessage: item.media };
+
+        // 2. If WhatsApp stripped both directPath & url from a pre-restart quoted stub,
+        //    proactively request media re-upload via sock.updateMediaMessage BEFORE downloading!
+        //    (Baileys downloadMediaMessage only auto-reuploads on HTTP 404/410, NOT missing directPath 400!)
+        if (!hasDownloadableMediaUrl(extracted.media) && typeof sock.updateMediaMessage === 'function') {
+          try {
+            const refreshed = await sock.updateMediaMessage({
+              key: quotedKey,
+              message: sourceMessage || buildWrappedForBaileys(extracted),
+              messageTimestamp: cachedOriginal?.messageTimestamp || rawMessage?.messageTimestamp,
+            } as any);
+            const refreshedExtracted = extractViewOnceMedia(refreshed?.message, {
+              requireViewOnceFlag: false,
+            });
+            if (refreshedExtracted && hasDownloadableMediaUrl(refreshedExtracted.media)) {
+              sourceMessage = refreshed.message;
+              extracted = refreshedExtracted;
+            }
+          } catch {
+            // Continue to downloadMediaMessage fallback below
+          }
+        }
+
+        if (!hasDownloadableMediaUrl(extracted.media)) {
+          throw new Error(
+            'WhatsApp did not include a media download link for this older view-once message (it may have been sent before the bot connected or already expired). Ask the sender to send a fresh view-once and reply again.'
+          );
+        }
+
+        // 3. Acquire decrypted media stream (direct downloadContentFromMessage first,
+        //    then downloadMediaMessage with updateMediaMessage re-upload support as fallback)
         const acquireMediaStream = async (): Promise<Readable> => {
           const mediaTypeMap = {
             image: 'image',
@@ -314,7 +385,7 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
             document: 'document',
           } as const;
 
-          if (extracted.media?.mediaKey && (extracted.media?.directPath || extracted.media?.url)) {
+          if (extracted.media?.mediaKey && hasDownloadableMediaUrl(extracted.media)) {
             try {
               const directStream = await downloadContentFromMessage(
                 extracted.media,
@@ -326,21 +397,10 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
             }
           }
 
-          const wrappedForBaileys =
-            extracted.kind === 'image'
-              ? { imageMessage: extracted.media }
-              : extracted.kind === 'video'
-              ? extracted.isPtv
-                ? { ptvMessage: extracted.media }
-                : { videoMessage: extracted.media }
-              : extracted.kind === 'audio'
-              ? { audioMessage: extracted.media }
-              : { documentMessage: extracted.media };
-
           const dlStream = (await downloadMediaMessage(
             {
               key: quotedKey,
-              message: sourceMessage || wrappedForBaileys,
+              message: buildWrappedForBaileys(extracted),
               messageTimestamp: cachedOriginal?.messageTimestamp || rawMessage?.messageTimestamp,
             } as any,
             'stream',
@@ -374,11 +434,6 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
             throw new Error('WhatsApp returned empty media data. Please ask the sender to stay online and retry.');
           }
 
-          const targetJid =
-            name === 'vv2'
-              ? (sock.user?.id ? `${sock.user.id.split(':')[0].split('@')[0]}@s.whatsapp.net` : senderJid || remoteJid)
-              : remoteJid;
-
           // For voice notes/audio (< 5 MB), send as a clean Buffer so Baileys reliably sets
           // Opus PTT voice note headers & waveform; for larger videos/files, stream from temp file.
           const mediaSource =
@@ -386,37 +441,74 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
               ? await (await import('fs')).promises.readFile(tempHandle.filePath)
               : { stream: tempHandle.createReadStream() };
 
-          const payload = buildRevealedMediaPayload(extracted, mediaSource, footer);
+          const sourceLabel = isGroup
+            ? `${senderName} (Group)`
+            : remoteJid.replace(/@s\.whatsapp\.net|@lid/g, '');
+
+          const payload = buildRevealedMediaPayload(extracted, mediaSource, footer, {
+            privateMode: isPrivateMode,
+            sourceLabel,
+          });
+
           const sentMedia = await sock.sendMessage(
             targetJid,
             payload,
-            name === 'vv2' ? undefined : { quoted: rawMessage }
+            isPrivateMode ? undefined : { quoted: rawMessage }
           );
           if (sentMedia?.key?.id && ctx.onMessageSent) {
-            ctx.onMessageSent(sentMedia.key.id, `[👁️ View-Once ${extracted.kind} revealed]`);
+            ctx.onMessageSent(
+              sentMedia.key.id,
+              `[👁️ ${isPrivateMode ? 'Private ' : ''}View-Once ${extracted.kind} revealed]`
+            );
           }
 
-          // For voice notes/audio, WhatsApp does not show captions on audio bubbles,
-          // so send a crisp confirmation label only for vv2 DM delivery (keep chat clean for .vv!).
-          try {
-            await sock.sendMessage(remoteJid, { react: { text: '✅', key: rawMessage.key } });
-          } catch {}
+          // For private .vv2 voice notes (WhatsApp audio bubbles cannot carry captions),
+          // send a small context tag privately in the DM (NEVER in the original chat!).
+          if (isStealthPrivate && extracted.kind === 'audio') {
+            try {
+              const infoMsg = await sock.sendMessage(targetJid, {
+                text: `🔒 *Private View-Once Voice Note*\n💬 From: ${sourceLabel}`,
+              });
+              if (infoMsg?.key?.id && ctx.onMessageSent) {
+                ctx.onMessageSent(infoMsg.key.id, '[🔒 Private View-Once Voice Note info]');
+              }
+            } catch {}
+          }
+
+          if (!isStealthPrivate) {
+            try {
+              await sock.sendMessage(remoteJid, { react: { text: '✅', key: rawMessage.key } });
+            } catch {}
+          }
         } finally {
           await tempHandle.cleanup();
         }
 
-        return name === 'vv2'
-          ? `✅ View-once ${extracted.kind === 'audio' ? 'voice note' : extracted.kind} recovered and sent privately to your DM.`
-          : '';
+        // Return empty string for BOTH .vv and .vv2 so whatsapp.ts NEVER posts
+        // any extra message or owner picture back into the original chat!
+        return '';
       } catch (err: any) {
+        const errorBox = unicodeBox(
+          '⚠️ VIEW-ONCE RECOVERY',
+          `Could not download view-once media: ${err?.message || 'Sender offline or media expired.'}\nTip: Reply directly to a fresh view-once photo, video, or voice note with *${prefix}${name}*.`,
+          footer
+        );
+
+        if (isStealthPrivate) {
+          // Even on failure, keep .vv2 private by notifying the user in their DM instead of leaking in the chat!
+          try {
+            const errSent = await sock.sendMessage(targetJid, { text: errorBox });
+            if (errSent?.key?.id && ctx.onMessageSent) {
+              ctx.onMessageSent(errSent.key.id, '[⚠️ Private View-Once error]');
+            }
+          } catch {}
+          return '';
+        }
+
         try {
           await sock.sendMessage(remoteJid, { react: { text: '❌', key: rawMessage.key } });
         } catch {}
-        return unicodeBox(
-          '⚠️ VIEW-ONCE RECOVERY',
-          `Could not download view-once media: ${err?.message || 'Sender offline or media expired.'}\nTip: Reply directly to the view-once photo, video, or voice note with *${prefix}${name}*.`,
-          footer
-        );
+        return errorBox;
       }
     }
 

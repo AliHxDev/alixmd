@@ -1528,7 +1528,8 @@ class WhatsAppService {
                 sock,
                 rawMessage: msg,
                 remoteJid,
-                senderJid: msg.key?.participant || remoteJid,
+                senderJid: msg.key?.participantAlt || msg.key?.participant || remoteJid,
+                ownerPhone: sessionPhoneOverride || this.phoneNumber || undefined,
                 onMessageSent: (sentId: string, text: string) => {
                   this.botSentMessageIds.add(sentId);
                   if (this.botSentMessageIds.size > 500) {
