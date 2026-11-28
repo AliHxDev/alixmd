@@ -1,7 +1,8 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { Readable, Transform } from 'stream';
+import sharp from 'sharp';
+import { Readable, Transform, Writable } from 'stream';
 import { pipeline } from 'stream/promises';
 
 export interface ImageCacheEntry {
@@ -310,4 +311,30 @@ export async function streamMediaToTempFile(
     createReadStream: () => fs.createReadStream(filePath),
     cleanup,
   };
+}
+
+/**
+ * Streams an image source through a byte-capped Sharp pipeline into a compact
+ * WhatsApp-compliant JPEG buffer (< 150 KB). Uses an explicit Writable sink
+ * so Node's stream pipeline always drains Sharp's readable output completely.
+ */
+export async function normalizeImageStreamToJpeg(
+  sourceStream: Readable,
+  maxInputBytes: number = 8 * 1024 * 1024
+): Promise<Buffer> {
+  const limiter = createByteLimitTransform(maxInputBytes);
+  const transformer = sharp({ sequentialRead: true })
+    .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
+    .jpeg({ quality: 82, mozjpeg: false });
+
+  const chunks: Buffer[] = [];
+  const collector = new Writable({
+    write(chunk, _encoding, callback) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      callback();
+    },
+  });
+
+  await pipeline(sourceStream, limiter, transformer, collector);
+  return Buffer.concat(chunks);
 }

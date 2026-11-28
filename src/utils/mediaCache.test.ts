@@ -5,6 +5,7 @@ import fs from 'fs';
 import {
   BoundedImageBufferCache,
   streamMediaToTempFile,
+  normalizeImageStreamToJpeg,
 } from './mediaCache.ts';
 
 test('BoundedImageBufferCache expires entries after TTL and prunes expired buffers', () => {
@@ -119,4 +120,17 @@ test('streamMediaToTempFile aborts and deletes temp file if stream exceeds maxBy
       }),
     /exceeds maximum streaming limit/
   );
+});
+
+test('normalizeImageStreamToJpeg drains sharp stream completely and outputs valid JPEG bytes', async () => {
+  const portraitPath =
+    'public/assets/aistudio/media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp';
+  assert.equal(fs.existsSync(portraitPath), true, 'Owner portrait asset must exist');
+
+  const jpegBuf = await normalizeImageStreamToJpeg(fs.createReadStream(portraitPath));
+  assert.ok(jpegBuf.length > 10_000, `Expected normalized JPEG > 10KB, got ${jpegBuf.length} bytes`);
+  // Verify JPEG magic header FF D8 FF
+  assert.equal(jpegBuf[0], 0xff);
+  assert.equal(jpegBuf[1], 0xd8);
+  assert.equal(jpegBuf[2], 0xff);
 });

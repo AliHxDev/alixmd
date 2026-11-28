@@ -31,11 +31,10 @@ import {
   DEFAULT_MENU_IMAGE_URL,
 } from '../bot/commands.ts';
 import { Readable } from 'stream';
-import { pipeline } from 'stream/promises';
 import { normalizePhoneNumber, sanitizePairingCode, parseAutoJoinLink } from '../utils/phone.ts';
 import {
   BoundedImageBufferCache,
-  createByteLimitTransform,
+  normalizeImageStreamToJpeg,
   type ImageBufferCacheStats,
 } from '../utils/mediaCache.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
@@ -79,7 +78,10 @@ const menuImageCache = new BoundedImageBufferCache({
   sweepIntervalMs: 2 * 60 * 1000, // Active expiration sweep every 2 minutes
 });
 
+let menuImageCacheVersion = 0;
+
 export function invalidateMenuImageCache(url?: string): void {
+  menuImageCacheVersion++;
   menuImageCache.invalidate(url);
 }
 
@@ -105,24 +107,27 @@ export function getFallbackBannerBuffer(): Buffer | null {
   return null;
 }
 
-/**
- * Streams a Readable image source directly through a sequential-read Sharp JPEG
- * compressor without buffering the full uncompressed input file in V8 heap memory.
- */
-async function streamNormalizeToJpegBuffer(
-  sourceStream: Readable,
-  maxInputBytes: number = 8 * 1024 * 1024
-): Promise<Buffer> {
-  const limiter = createByteLimitTransform(maxInputBytes);
-  const transformer = sharp({ sequentialRead: true })
-    .resize({ width: 1280, height: 720, fit: 'inside', withoutEnlargement: true })
-    .jpeg({ quality: 82, mozjpeg: false });
-
-  const chunks: Buffer[] = [];
-  transformer.on('data', (chunk: Buffer) => chunks.push(chunk));
-
-  await pipeline(sourceStream, limiter, transformer);
-  return Buffer.concat(chunks);
+async function getFallbackOwnerPortraitBuffer(): Promise<Buffer | null> {
+  const portraitCandidates = [
+    path.resolve(
+      process.cwd(),
+      'public',
+      'assets',
+      'aistudio',
+      'media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp'
+    ),
+    path.resolve(process.cwd(), 'public', 'bot', 'assets', 'owner-avatar.webp'),
+    path.resolve(process.cwd(), 'dist', 'bot', 'assets', 'owner-avatar.webp'),
+  ];
+  for (const candidate of portraitCandidates) {
+    if (fs.existsSync(candidate)) {
+      try {
+        const buf = await normalizeImageStreamToJpeg(fs.createReadStream(candidate));
+        if (buf && buf.length > 0) return buf;
+      } catch {}
+    }
+  }
+  return getFallbackBannerBuffer();
 }
 
 /**
@@ -132,11 +137,11 @@ async function streamNormalizeToJpegBuffer(
  */
 export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null> {
   if (!imgSrc || typeof imgSrc !== 'string') {
-    return getFallbackBannerBuffer();
+    return getFallbackOwnerPortraitBuffer();
   }
   const clean = imgSrc.trim();
   if (!clean) {
-    return getFallbackBannerBuffer();
+    return getFallbackOwnerPortraitBuffer();
   }
 
   // 1. Check bounded LRU + TTL RAM cache for 0ms instantaneous response
@@ -153,7 +158,7 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
       const parts = clean.split(',');
       if (parts.length > 1) {
         const rawBuffer = Buffer.from(parts[1], 'base64');
-        normalizedJpeg = await streamNormalizeToJpegBuffer(Readable.from([rawBuffer]));
+        normalizedJpeg = await normalizeImageStreamToJpeg(Readable.from([rawBuffer]));
       }
     }
     // 3. Local uploads path (streamed from disk instead of fs.readFileSync, with SQLite fallback for Render restarts)
@@ -161,35 +166,39 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
       const filename = clean.replace(/^\/?uploads\//, '');
       const localPath = path.resolve(process.cwd(), 'data', 'uploads', filename);
       if (fs.existsSync(localPath)) {
-        normalizedJpeg = await streamNormalizeToJpegBuffer(fs.createReadStream(localPath));
+        normalizedJpeg = await normalizeImageStreamToJpeg(fs.createReadStream(localPath));
       } else {
         const persistedUri = botDb.getSettings().menu_image_data_uri;
         if (persistedUri && persistedUri.startsWith('data:image/')) {
           const parts = persistedUri.split(',');
           if (parts.length > 1) {
             const rawBuffer = Buffer.from(parts[1], 'base64');
-            normalizedJpeg = await streamNormalizeToJpegBuffer(Readable.from([rawBuffer]));
+            normalizedJpeg = await normalizeImageStreamToJpeg(Readable.from([rawBuffer]));
           }
         }
       }
     }
-    // 3b. Local public assets path (streamed from disk)
-    else if (clean.startsWith('/assets/') || clean.startsWith('assets/')) {
+    // 3b. Local public/dist assets path (/assets/... or /bot/assets/...)
+    else if (
+      clean.startsWith('/assets/') ||
+      clean.startsWith('assets/') ||
+      clean.startsWith('/bot/assets/') ||
+      clean.startsWith('bot/assets/')
+    ) {
       const relAsset = clean.replace(/^\/+/, '');
-      const publicAssetPath = path.resolve(process.cwd(), 'public', relAsset);
-      const rootAssetPath = path.resolve(process.cwd(), relAsset);
-      const targetPath = fs.existsSync(publicAssetPath)
-        ? publicAssetPath
-        : fs.existsSync(rootAssetPath)
-        ? rootAssetPath
-        : null;
+      const candidates = [
+        path.resolve(process.cwd(), 'public', relAsset),
+        path.resolve(process.cwd(), 'dist', relAsset),
+        path.resolve(process.cwd(), relAsset),
+      ];
+      const targetPath = candidates.find((p) => fs.existsSync(p)) || null;
       if (targetPath) {
-        normalizedJpeg = await streamNormalizeToJpegBuffer(fs.createReadStream(targetPath));
+        normalizedJpeg = await normalizeImageStreamToJpeg(fs.createReadStream(targetPath));
       }
     }
     // 4. Absolute or relative disk file path (streamed from disk)
     else if (fs.existsSync(clean)) {
-      normalizedJpeg = await streamNormalizeToJpegBuffer(fs.createReadStream(clean));
+      normalizedJpeg = await normalizeImageStreamToJpeg(fs.createReadStream(clean));
     }
     // 5. Remote HTTP/HTTPS URL (streamed via responseType: 'stream' instead of 'arraybuffer')
     else if (clean.startsWith('http://') || clean.startsWith('https://')) {
@@ -207,7 +216,7 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
         });
 
         if (response.status >= 200 && response.status < 300 && response.data) {
-          normalizedJpeg = await streamNormalizeToJpegBuffer(response.data as Readable);
+          normalizedJpeg = await normalizeImageStreamToJpeg(response.data as Readable);
         }
       } catch (httpErr: any) {
         console.warn(`[resolveImageBuffer] Remote stream warning for ${clean}: ${httpErr.message}`);
@@ -222,8 +231,8 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
     console.warn(`[resolveImageBuffer] Stream normalization warning for ${clean}: ${err.message}`);
   }
 
-  // 6. Offline fallback: return bundled local banner so bot never fails to show picture
-  const fallback = getFallbackBannerBuffer();
+  // 6. Offline fallback: prefer owner's bundled portrait so bot always sends user's picture
+  const fallback = await getFallbackOwnerPortraitBuffer();
   if (fallback) {
     menuImageCache.set(clean, fallback);
     return fallback;
@@ -250,6 +259,8 @@ class WhatsAppService {
   private ephemeralPairDir: string | null = null;
   private ephemeralPairTimer: NodeJS.Timeout | null = null;
   private secondarySessions = new Map<string, { sock: WASocket; dir: string }>();
+  private preparedMediaCache = new WeakMap<WASocket, { cacheKey: string; imageMessage: any; cachedAt: number }>();
+  private sessionBackupTimer: NodeJS.Timeout | null = null;
   private cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
   private phoneNumber: string | null = null;
   private userJid: string | null = null;
@@ -289,8 +300,14 @@ class WhatsAppService {
     // Start 24/7 continuous connection watchdog
     this.startWatchdog();
 
-    // Warm up menu banner in RAM cache for instantaneous 0ms response
+    // Warm up default & configured menu banners in RAM cache for instantaneous 0ms response
     resolveImageBuffer(DEFAULT_MENU_IMAGE_URL).catch(() => {});
+    try {
+      const configuredImg = (botDb.getSettings().menu_image_url || '').trim();
+      if (configuredImg && configuredImg !== DEFAULT_MENU_IMAGE_URL) {
+        resolveImageBuffer(configuredImg).catch(() => {});
+      }
+    } catch {}
   }
 
   /**
@@ -552,16 +569,12 @@ class WhatsAppService {
       }
       fs.writeFileSync(
         path.join(dataDir, 'session_full_backup.json'),
-        JSON.stringify(
-          {
-            phoneNumber: phone,
-            userJid: this.userJid,
-            keys: fullArchive,
-            updatedAt: Date.now(),
-          },
-          null,
-          2
-        )
+        JSON.stringify({
+          phoneNumber: phone,
+          userJid: this.userJid,
+          keys: fullArchive,
+          updatedAt: Date.now(),
+        })
       );
     } catch (err: any) {
       console.warn(`[syncSessionFilesToDatabase] ${err.message}`);
@@ -737,6 +750,60 @@ class WhatsAppService {
     }
   }
 
+  private async getOrPrepareImageMessage(
+    sock: WASocket,
+    imageBuffer: Buffer,
+    cacheKeyHint?: string
+  ): Promise<any | null> {
+    if (!imageBuffer || imageBuffer.length === 0 || typeof (sock as any).waUploadToServer !== 'function') {
+      return null;
+    }
+    const cacheKey = `${menuImageCacheVersion}:${cacheKeyHint || imageBuffer.length}`;
+    const existing = this.preparedMediaCache.get(sock);
+    if (existing && existing.cacheKey === cacheKey && Date.now() - existing.cachedAt < 10 * 60 * 1000) {
+      return existing.imageMessage;
+    }
+    try {
+      const media = await prepareWAMessageMedia(
+        { image: imageBuffer, mimetype: 'image/jpeg' },
+        { upload: (sock as any).waUploadToServer }
+      );
+      if (media?.imageMessage) {
+        this.preparedMediaCache.set(sock, {
+          cacheKey,
+          imageMessage: media.imageMessage,
+          cachedAt: Date.now(),
+        });
+        return media.imageMessage;
+      }
+    } catch (mediaErr: any) {
+      console.warn(`[prepareImageMessage] Media prep warning: ${mediaErr?.message}`);
+    }
+    return null;
+  }
+
+  private warmUpSocketForInstantMenu(sock: WASocket): void {
+    // 1. Flush Baileys initial event buffer quickly so first live commands aren't held waiting for offline sync
+    setTimeout(() => {
+      try {
+        (sock.ev as any).flush?.();
+      } catch {}
+    }, 800);
+
+    // 2. Pre-warm configured menu banner & WhatsApp CDN imageMessage upload in background
+    setTimeout(async () => {
+      try {
+        const settings = botDb.getSettings();
+        if (settings.menu_image_enabled === 'false') return;
+        const menuUrl = (settings.menu_image_url || DEFAULT_MENU_IMAGE_URL).trim();
+        const buf = await resolveImageBuffer(menuUrl);
+        if (buf && buf.length > 0) {
+          await this.getOrPrepareImageMessage(sock, buf, menuUrl);
+        }
+      } catch {}
+    }, 600);
+  }
+
   /**
    * Sends modern WhatsApp interactive native-flow buttons & selectable list messages.
    * Wraps the InteractiveMessage inside viewOnceMessage.message and passes the required
@@ -751,6 +818,7 @@ class WhatsAppService {
       title?: string;
       footer?: string;
       imageBuffer?: Buffer | null;
+      imageCacheKey?: string;
       buttons: Array<{
         name: 'quick_reply' | 'cta_url' | 'single_select' | 'cta_copy';
         buttonParamsJson: string;
@@ -777,22 +845,22 @@ class WhatsAppService {
         hasMediaAttachment: false,
       };
 
-      if (options.imageBuffer && options.imageBuffer.length > 0 && typeof (sock as any).waUploadToServer === 'function') {
-        try {
-          const media = await prepareWAMessageMedia(
-            { image: options.imageBuffer },
-            { upload: (sock as any).waUploadToServer }
-          );
-          if (media?.imageMessage) {
-            headerObj = {
-              title: options.title || '',
-              subtitle: options.title || '',
-              hasMediaAttachment: true,
-              imageMessage: media.imageMessage,
-            };
-          }
-        } catch (mediaErr: any) {
-          console.warn(`[sendInteractiveMessage] Media prep warning: ${mediaErr?.message}`);
+      if (options.imageBuffer && options.imageBuffer.length > 0) {
+        const preparedImg = await this.getOrPrepareImageMessage(
+          sock,
+          options.imageBuffer,
+          options.imageCacheKey
+        );
+        if (preparedImg) {
+          headerObj = {
+            title: options.title || '',
+            subtitle: options.title || '',
+            hasMediaAttachment: true,
+            imageMessage: preparedImg,
+          };
+        } else {
+          // Guarantee caller falls back to standard image+caption message rather than sending without picture
+          return null;
         }
       }
 
@@ -874,6 +942,7 @@ class WhatsAppService {
       ownerName: string;
       prefix: string;
       imageBuffer?: Buffer | null;
+      imageCacheKey?: string;
       contextInfo?: any;
       quoted?: any;
     }
@@ -883,18 +952,12 @@ class WhatsAppService {
       const sections = FEI_MENU_SECTIONS.slice(0, 14);
 
       let sharedImageMsg: any = null;
-      if (options.imageBuffer && options.imageBuffer.length > 0 && typeof (sock as any).waUploadToServer === 'function') {
-        try {
-          const media = await prepareWAMessageMedia(
-            { image: options.imageBuffer },
-            { upload: (sock as any).waUploadToServer }
-          );
-          if (media?.imageMessage) {
-            sharedImageMsg = media.imageMessage;
-          }
-        } catch (err: any) {
-          console.warn(`[sendMenuCarouselMessage] Banner upload warning: ${err?.message}`);
-        }
+      if (options.imageBuffer && options.imageBuffer.length > 0) {
+        sharedImageMsg = await this.getOrPrepareImageMessage(
+          sock,
+          options.imageBuffer,
+          options.imageCacheKey
+        );
       }
 
       const cards = sections.map((sec, idx) => {
@@ -1044,6 +1107,8 @@ class WhatsAppService {
       );
 
       // Use makeCacheableSignalKeyStore to prevent signal key caching desyncs
+      // Skip heavy RECENT/PUSH_NAME/STATUS history blobs (keep INITIAL_BOOTSTRAP for LID mappings)
+      // so newly paired devices respond to .menu immediately without a 20s sync storm!
       const sock = makeWASocket({
         version: waVersion,
         auth: {
@@ -1053,9 +1118,12 @@ class WhatsAppService {
         logger,
         printQRInTerminal: false,
         browser: Browsers.ubuntu('Chrome'), // Canonical supported browser identity for pairing code
+        fireInitQueries: false,
         syncFullHistory: false,
+        shouldSyncHistoryMessage: ({ syncType }: proto.Message.IHistorySyncNotification) =>
+          syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
         markOnlineOnConnect: true,
-        generateHighQualityLinkPreview: true,
+        generateHighQualityLinkPreview: false,
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
         keepAliveIntervalMs: 15000,
@@ -1063,60 +1131,79 @@ class WhatsAppService {
 
       this.sock = sock;
 
-      // Ensure credentials are saved to disk as soon as Baileys updates them and synced to SQLite
+      // Save creds.json fast on every creds.update, and DEBOUNCE heavy SQLite/full-archive
+      // backups so post-connect creds.update bursts never freeze the event loop during first .menu!
       let pendingCredsSave: Promise<void> = Promise.resolve();
+      const persistPairedSessionBackup = () => {
+        try {
+          const credsPath = path.join(this.sessionDir, 'creds.json');
+          if (!fs.existsSync(credsPath)) return;
+          const raw = fs.readFileSync(credsPath, 'utf-8');
+          const creds = JSON.parse(raw);
+          if (!this.isCredsPaired(creds)) return;
+
+          const phone = creds.me?.id ? creds.me.id.split(':')[0] : (this.phoneNumber || 'primary');
+          const userJid = creds.me?.id ? `${phone}@s.whatsapp.net` : (this.userJid || undefined);
+          const sessionString = 'ALIXMD~' + Buffer.from(raw).toString('base64');
+
+          this.phoneNumber = phone;
+          this.userJid = userJid || `${phone}@s.whatsapp.net`;
+
+          botDb.saveSessionBackup({
+            sessionId: phone,
+            phoneNumber: phone,
+            userJid,
+            credsJson: raw,
+            sessionString,
+            connectedAt: this.connectedAt || Date.now(),
+          });
+
+          botDb.upsertConnectedAccount({
+            phoneNumber: phone,
+            userJid,
+            displayName: creds.me?.name || 'ALI-MD Paired Account',
+            status: 'active',
+          });
+
+          this.syncSessionFilesToDatabase(phone);
+
+          const dataDir = path.resolve(process.cwd(), 'data');
+          if (!fs.existsSync(dataDir)) {
+            fs.mkdirSync(dataDir, { recursive: true });
+          }
+          const backupFile = path.join(dataDir, 'session_backup.json');
+          fs.writeFileSync(
+            backupFile,
+            JSON.stringify({
+              phoneNumber: phone,
+              userJid,
+              credsRaw: raw,
+              sessionString,
+              updatedAt: Date.now(),
+            })
+          );
+        } catch (err: any) {
+          console.warn(`[persistPairedSessionBackup] ${err.message}`);
+        }
+      };
+
+      const scheduleSessionBackupSync = () => {
+        if (this.sessionBackupTimer) {
+          clearTimeout(this.sessionBackupTimer);
+        }
+        this.sessionBackupTimer = setTimeout(() => {
+          this.sessionBackupTimer = null;
+          persistPairedSessionBackup();
+        }, 8000);
+        if (this.sessionBackupTimer.unref) {
+          this.sessionBackupTimer.unref();
+        }
+      };
+
       const syncCredentialsBackup = async () => {
         try {
           await saveCreds();
-          const credsPath = path.join(this.sessionDir, 'creds.json');
-          if (fs.existsSync(credsPath)) {
-            const raw = fs.readFileSync(credsPath, 'utf-8');
-            const creds = JSON.parse(raw);
-            // Only persist backups for genuinely paired credentials (ignore pre-pair creds.me placeholder)
-            if (this.isCredsPaired(creds)) {
-              const phone = creds.me?.id ? creds.me.id.split(':')[0] : (this.phoneNumber || 'primary');
-              const userJid = creds.me?.id ? `${phone}@s.whatsapp.net` : (this.userJid || undefined);
-              const sessionString = 'ALIXMD~' + Buffer.from(raw).toString('base64');
-
-              this.phoneNumber = phone;
-              this.userJid = userJid || `${phone}@s.whatsapp.net`;
-
-              botDb.saveSessionBackup({
-                sessionId: phone,
-                phoneNumber: phone,
-                userJid,
-                credsJson: raw,
-                sessionString,
-                connectedAt: this.connectedAt || Date.now(),
-              });
-
-              botDb.upsertConnectedAccount({
-                phoneNumber: phone,
-                userJid,
-                displayName: creds.me?.name || 'ALI-MD Paired Account',
-                status: 'active',
-              });
-
-              // Indestructible key persistence: Sync all signal key files and creds into SQLite
-              this.syncSessionFilesToDatabase(phone);
-
-              const dataDir = path.resolve(process.cwd(), 'data');
-              if (!fs.existsSync(dataDir)) {
-                fs.mkdirSync(dataDir, { recursive: true });
-              }
-              const backupFile = path.join(dataDir, 'session_backup.json');
-              fs.writeFileSync(
-                backupFile,
-                JSON.stringify({
-                  phoneNumber: phone,
-                  userJid,
-                  credsRaw: raw,
-                  sessionString,
-                  updatedAt: Date.now(),
-                }, null, 2)
-              );
-            }
-          }
+          scheduleSessionBackupSync();
         } catch (err: any) {
           console.warn(`[syncCredentialsBackup] ${err.message}`);
         }
@@ -1153,39 +1240,47 @@ class WhatsAppService {
 
           this.addLog('Your bot is successfully connected and operational 24/7! ✅', 'success');
 
-          // Send automatic connection message once per session with the portrait image
+          // Immediately flush initial event buffer & pre-warm menu banner upload for 0ms first .menu!
+          this.warmUpSocketForInstantMenu(sock);
+          scheduleSessionBackupSync();
+
+          // Send automatic connection message once per session (non-blocking so commands are never queued behind it)
           if (!this.welcomeMessageSent && this.userJid) {
             this.welcomeMessageSent = true;
-            try {
-              const welcomeImgBuffer = await resolveImageBuffer(CONNECTION_WELCOME_IMAGE_URL);
-              if (welcomeImgBuffer && welcomeImgBuffer.length > 0) {
-                const sentWelcome = await sock.sendMessage(this.userJid, {
-                  image: welcomeImgBuffer,
-                  caption: CONNECTION_WELCOME_MESSAGE,
-                });
-                if (sentWelcome?.key?.id) {
-                  this.botSentMessageIds.add(sentWelcome.key.id);
+            const targetWelcomeJid = this.userJid;
+            void (async () => {
+              try {
+                const configuredWelcomeImg = (botDb.getSettings().menu_image_url || CONNECTION_WELCOME_IMAGE_URL).trim();
+                const welcomeImgBuffer = await resolveImageBuffer(configuredWelcomeImg);
+                if (welcomeImgBuffer && welcomeImgBuffer.length > 0) {
+                  const sentWelcome = await sock.sendMessage(targetWelcomeJid, {
+                    image: welcomeImgBuffer,
+                    caption: CONNECTION_WELCOME_MESSAGE,
+                  });
+                  if (sentWelcome?.key?.id) {
+                    this.botSentMessageIds.add(sentWelcome.key.id);
+                  }
+                } else {
+                  const sentWelcome = await sock.sendMessage(targetWelcomeJid, { text: CONNECTION_WELCOME_MESSAGE });
+                  if (sentWelcome?.key?.id) {
+                    this.botSentMessageIds.add(sentWelcome.key.id);
+                  }
                 }
-              } else {
-                const sentWelcome = await sock.sendMessage(this.userJid, { text: CONNECTION_WELCOME_MESSAGE });
-                if (sentWelcome?.key?.id) {
-                  this.botSentMessageIds.add(sentWelcome.key.id);
-                }
+                this.addLog('Automatic welcome message with portrait image sent to paired WhatsApp account.', 'success');
+              } catch (err: any) {
+                this.addLog(`Welcome message notice: ${err.message}`, 'warn');
               }
-              this.addLog('Automatic welcome message with portrait image sent to paired WhatsApp account.', 'success');
-            } catch (err: any) {
-              this.addLog(`Welcome message notice: ${err.message}`, 'warn');
-            }
+            })();
           }
 
-          // Trigger automatic joining/following of configured WhatsApp Channels & Groups for every connected number
+          // Defer auto-join by 6s so channel/group queries never delay the user's very first .menu command
           const autoJoinEnabled = botDb.getSettings().auto_join_on_connect_enabled !== 'false';
           if (autoJoinEnabled) {
             setTimeout(() => {
               this.triggerAutoJoinAll(true).catch((err) => {
                 this.addLog(`Auto-join background notice: ${err.message}`, 'warn');
               });
-            }, 1500);
+            }, 6000);
           }
         } else if (connection === 'close') {
           this.connectionState = 'close';
@@ -1297,20 +1392,24 @@ class WhatsAppService {
   }
 
   private attachMessageHandler(sock: WASocket, sessionPhoneOverride?: string): void {
-      sock.ev.on('messages.upsert', async ({ messages }: { messages: any[]; type: any }) => {
+      sock.ev.on('messages.upsert', ({ messages, type }: { messages: any[]; type: any }) => {
+        // Ignore historical/offline 'append' batches so initial sync never floods or delays live commands
+        if (type && type !== 'notify') return;
+
         for (const msg of messages) {
+          void (async () => {
           try {
-            if (!msg || !msg.message) continue;
+            if (!msg || !msg.message) return;
 
             const msgId = msg.key?.id;
 
             // Prevent infinite reply loops: Ignore messages that were dispatched by the bot itself
             if (msgId && this.botSentMessageIds.has(msgId)) {
-              continue;
+              return;
             }
 
             // Prevent duplicate message processing (bounded to 500 IDs to keep RAM minimal)
-            if (msgId && this.processedMessageIds.has(msgId)) continue;
+            if (msgId && this.processedMessageIds.has(msgId)) return;
             if (msgId) {
               this.processedMessageIds.add(msgId);
               if (this.processedMessageIds.size > 500) {
@@ -1321,12 +1420,12 @@ class WhatsAppService {
 
             const remoteJid = msg.key?.remoteJid;
             if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@broadcast')) {
-              continue;
+              return;
             }
 
             // Extract message content including unwrapping ephemeral and viewOnce messages
             const rawText = extractMessageContentText(msg.message);
-            if (!rawText) continue;
+            if (!rawText) return;
 
             this.processedMessagesCount++;
             this.lastActivityAt = Date.now();
@@ -1341,7 +1440,7 @@ class WhatsAppService {
               try {
                 botDb.saveMessage({
                   id: msgId || `in_${Date.now()}_${Math.random()}`,
-                  sessionId: this.phoneNumber || 'primary',
+                  sessionId: sessionPhoneOverride || this.phoneNumber || 'primary',
                   remoteJid,
                   chatName: remoteJid.endsWith('@g.us') ? 'Group Chat' : senderName,
                   senderName,
@@ -1356,7 +1455,7 @@ class WhatsAppService {
             });
 
             // If not a command, we are done saving
-            if (!isCommand) continue;
+            if (!isCommand) return;
 
             // Route command through the command parser (with dynamic JS & template support)
             const cmdName = trimmed.split(/\s+/)[0];
@@ -1385,7 +1484,7 @@ class WhatsAppService {
                     try {
                       botDb.saveMessage({
                         id: sentId,
-                        sessionId: this.phoneNumber || 'primary',
+                        sessionId: sessionPhoneOverride || this.phoneNumber || 'primary',
                         remoteJid,
                         chatName: chatDisplay,
                         senderName: 'ALI-MD BOT',
@@ -1407,7 +1506,7 @@ class WhatsAppService {
               })
             );
 
-            if (!responseText) continue;
+            if (!responseText) return;
 
             this.executedCommandsCount++;
 
@@ -1424,13 +1523,12 @@ class WhatsAppService {
             const menuImageEnabled = currentSettings.menu_image_enabled !== 'false';
             const menuImageUrl = (currentSettings.menu_image_url || DEFAULT_MENU_IMAGE_URL).trim();
 
-            // Official Channel / Newsletter Forwarding context
+            // Official Channel / Newsletter Forwarding context (never block first .menu awaiting network metadata!)
             const forwardChannelEnabled = currentSettings.menu_forward_channel_enabled !== 'false';
             let channelJid = (currentSettings.menu_forward_channel_jid || '').trim();
             const channelLink = (currentSettings.menu_forward_channel_link || '').trim();
             const channelName = (currentSettings.menu_forward_channel_name || currentSettings.bot_name || 'Official WhatsApp Channel').trim();
 
-            // If user configured a channel invite link (https://whatsapp.com/channel/0029...), resolve its real @newsletter JID lazily
             if (forwardChannelEnabled && channelLink && (!channelJid || !channelJid.endsWith('@newsletter'))) {
               try {
                 const parsedLink = parseAutoJoinLink(channelLink);
@@ -1438,11 +1536,15 @@ class WhatsAppService {
                   channelJid = parsedLink.resolvedJid;
                   botDb.updateSetting('menu_forward_channel_jid', channelJid);
                 } else if (parsedLink.valid && parsedLink.inviteCode) {
-                  const meta: any = await (sock as any).newsletterMetadata('invite', parsedLink.inviteCode).catch(() => null);
-                  if (meta?.id && String(meta.id).endsWith('@newsletter')) {
-                    channelJid = String(meta.id);
-                    botDb.updateSetting('menu_forward_channel_jid', channelJid);
-                  }
+                  // Resolve in background so current .menu reply is 100% instant!
+                  void (sock as any)
+                    .newsletterMetadata('invite', parsedLink.inviteCode)
+                    .then((meta: any) => {
+                      if (meta?.id && String(meta.id).endsWith('@newsletter')) {
+                        botDb.updateSetting('menu_forward_channel_jid', String(meta.id));
+                      }
+                    })
+                    .catch(() => {});
                 }
               } catch {
                 // fall back below
@@ -1531,6 +1633,7 @@ class WhatsAppService {
                   title: `📂 ${matchedSubmenuSection.toUpperCase()} MENU`,
                   footer: `🔥 Powered by ${currentSettings.owner_name || 'MR ALI MD'} • Tap ALL MENU to return`,
                   imageBuffer,
+                  imageCacheKey: menuImageUrl,
                   buttons: sectionButtons,
                   contextInfo,
                   quoted: msg,
@@ -1560,6 +1663,7 @@ class WhatsAppService {
                   ownerName: currentSettings.owner_name || 'MR ALI MD',
                   prefix: configuredPrefix,
                   imageBuffer,
+                  imageCacheKey: menuImageUrl,
                   contextInfo,
                   quoted: msg,
                 });
@@ -1665,6 +1769,7 @@ class WhatsAppService {
                   title: `✦ ${currentSettings.bot_name || 'MR ALI MD'} ✦`,
                   footer: `👑 Powered by ${currentSettings.owner_name || 'MR ALI MD'}`,
                   imageBuffer,
+                  imageCacheKey: menuImageUrl,
                   buttons: interactiveButtons,
                   contextInfo,
                   quoted: msg,
@@ -1686,12 +1791,15 @@ class WhatsAppService {
                   sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
                 }
               } else if (isAlive) {
-                const welcomeImgBuffer = await resolveImageBuffer(CONNECTION_WELCOME_IMAGE_URL);
-                if (welcomeImgBuffer && welcomeImgBuffer.length > 0) {
+                const aliveImageBuffer = menuImageEnabled
+                  ? await resolveImageBuffer(menuImageUrl || CONNECTION_WELCOME_IMAGE_URL)
+                  : null;
+                hasImageAttachment = Boolean(aliveImageBuffer && aliveImageBuffer.length > 0);
+                if (aliveImageBuffer && aliveImageBuffer.length > 0) {
                   sent = await sock.sendMessage(
                     remoteJid,
                     {
-                      image: welcomeImgBuffer,
+                      image: aliveImageBuffer,
                       caption: responseText,
                       ...(contextInfo ? { contextInfo } : {}),
                     },
@@ -1701,15 +1809,61 @@ class WhatsAppService {
                   sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
                 }
               } else {
-                // Non-menu commands: send standard text response
-                try {
-                  sent = await sock.sendMessage(
-                    remoteJid,
-                    messagePayload,
-                    { quoted: msg }
-                  );
-                } catch (textErr: any) {
-                  sent = await sock.sendMessage(remoteJid, messagePayload);
+                // All other commands (.ping, .runtime, .owner, .info, .support, custom commands, etc.):
+                // Attach the user's configured picture whenever menu_image_enabled is active!
+                const cmdImageBuffer =
+                  menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
+                hasImageAttachment = Boolean(cmdImageBuffer && cmdImageBuffer.length > 0);
+
+                if (cmdImageBuffer && cmdImageBuffer.length > 0) {
+                  const isLongCaption = responseText.length > 3500;
+                  if (!isLongCaption) {
+                    const imgPayload: any = {
+                      image: cmdImageBuffer,
+                      caption: responseText,
+                      ...(contextInfo ? { contextInfo } : {}),
+                      ...(mentionMatches.length > 0 ? { mentions: mentionMatches } : {}),
+                    };
+                    try {
+                      sent = await sock.sendMessage(remoteJid, imgPayload, { quoted: msg });
+                    } catch {
+                      try {
+                        sent = await sock.sendMessage(remoteJid, imgPayload);
+                      } catch {
+                        sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
+                      }
+                    }
+                  } else {
+                    const richTextPayload: any = {
+                      text: responseText,
+                      contextInfo: {
+                        ...(contextInfo || {}),
+                        externalAdReply: {
+                          title: currentSettings.bot_name || 'MR ALI MD',
+                          body: currentSettings.owner_name || 'ALI-MD Owner',
+                          thumbnail: cmdImageBuffer,
+                          mediaType: 1,
+                          renderLargerThumbnail: true,
+                        },
+                      },
+                      ...(mentionMatches.length > 0 ? { mentions: mentionMatches } : {}),
+                    };
+                    try {
+                      sent = await sock.sendMessage(remoteJid, richTextPayload, { quoted: msg });
+                    } catch {
+                      sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
+                    }
+                  }
+                } else {
+                  try {
+                    sent = await sock.sendMessage(
+                      remoteJid,
+                      messagePayload,
+                      { quoted: msg }
+                    );
+                  } catch (textErr: any) {
+                    sent = await sock.sendMessage(remoteJid, messagePayload);
+                  }
                 }
               }
 
@@ -1783,6 +1937,7 @@ class WhatsAppService {
           } catch (err: any) {
             this.addLog(`Error processing incoming message: ${err.message}`, 'error');
           }
+          })();
         }
       });
   }
@@ -1864,9 +2019,12 @@ class WhatsAppService {
         logger,
         printQRInTerminal: false,
         browser: Browsers.ubuntu('Chrome'),
+        fireInitQueries: false,
         syncFullHistory: false,
+        shouldSyncHistoryMessage: ({ syncType }: proto.Message.IHistorySyncNotification) =>
+          syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
         markOnlineOnConnect: true,
-        generateHighQualityLinkPreview: true,
+        generateHighQualityLinkPreview: false,
         connectTimeoutMs: 45000,
         defaultQueryTimeoutMs: 45000,
         keepAliveIntervalMs: 15000,
@@ -1913,7 +2071,8 @@ class WhatsAppService {
             status: 'active',
           });
           this.addLog(`✅ New WhatsApp device (+${linkedPhone}) fully connected via ${sourceLabel}!`, 'success');
-          await this.runPostConnectForSocket(liveSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
+          this.warmUpSocketForInstantMenu(liveSock);
+          void this.runPostConnectForSocket(liveSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
         } else if (u.connection === 'close') {
           const statusCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
           if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
@@ -2256,7 +2415,8 @@ class WhatsAppService {
    */
   private async runPostConnectForSocket(targetSock: WASocket, targetJid: string, phone: string): Promise<void> {
     try {
-      const welcomeImgBuffer = await resolveImageBuffer(CONNECTION_WELCOME_IMAGE_URL);
+      const configuredWelcomeImg = (botDb.getSettings().menu_image_url || CONNECTION_WELCOME_IMAGE_URL).trim();
+      const welcomeImgBuffer = await resolveImageBuffer(configuredWelcomeImg);
       if (welcomeImgBuffer && welcomeImgBuffer.length > 0) {
         await targetSock.sendMessage(targetJid, {
           image: welcomeImgBuffer,
@@ -2273,30 +2433,33 @@ class WhatsAppService {
     const autoJoinEnabled = botDb.getSettings().auto_join_on_connect_enabled !== 'false';
     if (!autoJoinEnabled) return;
 
-    const items = botDb.getAutoJoins().filter((x) => x.enabled === 1);
-    for (const item of items) {
-      try {
-        if (item.type === 'channel') {
-          let jid = item.resolved_jid;
-          if ((!jid || !jid.endsWith('@newsletter')) && item.invite_code) {
-            const meta: any = await (targetSock as any).newsletterMetadata('invite', item.invite_code).catch(() => null);
-            if (meta?.id) {
-              jid = meta.id;
-              botDb.updateAutoJoinJid(item.id, meta.id, meta.name || item.title || undefined);
+    // Defer auto-join by 5s so channel/group queries never delay the user's very first .menu command
+    setTimeout(async () => {
+      const items = botDb.getAutoJoins().filter((x) => x.enabled === 1);
+      for (const item of items) {
+        try {
+          if (item.type === 'channel') {
+            let jid = item.resolved_jid;
+            if ((!jid || !jid.endsWith('@newsletter')) && item.invite_code) {
+              const meta: any = await (targetSock as any).newsletterMetadata('invite', item.invite_code).catch(() => null);
+              if (meta?.id) {
+                jid = meta.id;
+                botDb.updateAutoJoinJid(item.id, meta.id, meta.name || item.title || undefined);
+              }
             }
+            if (jid && jid.endsWith('@newsletter')) {
+              await (targetSock as any).newsletterFollow(jid).catch(() => {});
+              await (targetSock as any).newsletterUnmute(jid).catch(() => {});
+            }
+          } else if (item.type === 'group' && item.invite_code) {
+            await (targetSock as any).groupAcceptInvite(item.invite_code).catch(() => {});
           }
-          if (jid && jid.endsWith('@newsletter')) {
-            await (targetSock as any).newsletterFollow(jid).catch(() => {});
-            await (targetSock as any).newsletterUnmute(jid).catch(() => {});
-          }
-        } else if (item.type === 'group' && item.invite_code) {
-          await (targetSock as any).groupAcceptInvite(item.invite_code).catch(() => {});
+          await new Promise((r) => setTimeout(r, 700));
+        } catch {
+          // ignore individual auto-join error
         }
-        await new Promise((r) => setTimeout(r, 700));
-      } catch {
-        // ignore individual auto-join error
       }
-    }
+    }, 5000);
   }
 
   public async requestPairingCode(phone: string, requestedCustomCode?: string): Promise<string> {
