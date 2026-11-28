@@ -16,16 +16,20 @@ const ADMIN_TOKEN_KEY = 'ali_md_admin_token';
 type ViewMode = 'api-status' | 'portal' | 'commands' | 'admin';
 
 function getInitialViewMode(): ViewMode {
-  if (typeof window === 'undefined') return 'api-status';
+  if (typeof window === 'undefined') return 'portal';
+  const forced = (window as any).__INITIAL_VIEW_MODE__;
+  if (forced === 'admin' || forced === 'portal' || forced === 'api-status') {
+    return forced;
+  }
   const path = window.location.pathname.toLowerCase();
   const hash = window.location.hash.toLowerCase();
   if (path.startsWith('/bot/admin') || path.startsWith('/admin') || hash.includes('admin')) {
     return 'admin';
   }
-  if (path.startsWith('/bot') || hash.includes('bot') || hash.includes('pair')) {
-    return 'portal';
+  if (path.startsWith('/api-status') || hash.includes('api-status')) {
+    return 'api-status';
   }
-  return 'api-status';
+  return 'portal';
 }
 
 function formatUptime(seconds?: number): string {
@@ -263,50 +267,67 @@ export default function App() {
     );
   }
 
-  const renderDeploySetupBar = () => (
-    <div className="bg-slate-950/95 border-b border-emerald-500/25 px-3 sm:px-6 py-2 text-xs flex flex-wrap items-center justify-between gap-2 z-40">
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          onClick={() => setViewMode('api-status')}
-          className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 font-mono font-semibold text-[11px] cursor-pointer"
-        >
-          🟢 Render API Status
-        </button>
-        <span className="text-slate-400 hidden md:inline">
-          Render API:{' '}
-          <code className="text-slate-200 font-mono">
-            {backendUrl || RENDER_BACKEND_URL || 'Same-Origin (/api)'}
-          </code>
-        </span>
-      </div>
+  const isStandaloneVercelPortal =
+    typeof window !== 'undefined' &&
+    Boolean((window as any).__HIDE_DEPLOY_BAR__);
 
-      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-        <a
-          href="/api/download/bot-folder"
-          className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-semibold text-[11px] transition"
-        >
-          📥 Download /bot Folder
-        </a>
-        <a
-          href="/api/download/admin-panel"
-          className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-300 font-semibold text-[11px] transition"
-        >
-          📥 Download Admin Panel
-        </a>
-        <button
-          type="button"
-          onClick={() => {
-            setBackendInput(getBackendBaseUrl());
-            setShowDeployModal(true);
-          }}
-          className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-mono text-[11px] transition cursor-pointer"
-        >
-          ⚙️ Set Render URL
-        </button>
+  const renderDeploySetupBar = () => {
+    if (isStandaloneVercelPortal) return null;
+    return (
+      <div className="bg-slate-950/95 border-b border-emerald-500/25 px-3 sm:px-6 py-2 text-xs flex flex-wrap items-center justify-between gap-2 z-40">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setViewMode('portal')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border font-mono font-semibold text-[11px] cursor-pointer ${
+              viewMode === 'portal' || viewMode === 'commands'
+                ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                : 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/30 text-emerald-300'
+            }`}
+          >
+            🌐 Pairing Site (/bot)
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('admin')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border font-mono font-semibold text-[11px] cursor-pointer ${
+              viewMode === 'admin'
+                ? 'bg-cyan-500 text-slate-950 border-cyan-400'
+                : 'bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-500/30 text-cyan-300'
+            }`}
+          >
+            🛡️ Admin Panel (/bot/admin)
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('api-status')}
+            className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-mono font-semibold text-[11px] cursor-pointer"
+          >
+            🟢 Render API View
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+          <a
+            href="/api/download/bot-folder"
+            className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-[11px] transition"
+          >
+            📥 Download /bot Folder (Exact UI for Vercel)
+          </a>
+          <button
+            type="button"
+            onClick={() => {
+              setBackendInput(getBackendBaseUrl() || RENDER_BACKEND_URL);
+              setShowDeployModal(true);
+            }}
+            className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-mono text-[11px] transition cursor-pointer"
+          >
+            ⚙️ Render URL
+          </button>
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   const renderDeployModal = () =>
     showDeployModal ? (
@@ -334,7 +355,7 @@ export default function App() {
                 type="url"
                 value={backendInput}
                 onChange={(e) => setBackendInput(e.target.value)}
-                placeholder="https://your-bot-backend.onrender.com"
+                placeholder="https://alixmd-7de8.onrender.com"
                 className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-xs font-mono text-white"
               />
             </div>
@@ -398,14 +419,14 @@ export default function App() {
             token={adminToken}
             onLogout={handleAdminLogout}
             publicStatus={status}
-            onBackToPublic={() => setViewMode('api-status')}
+            onBackToPublic={() => setViewMode('portal')}
           />
         ) : (
           <div className="my-auto">
             <AdminLogin
               onLoginSuccess={handleAdminLoginSuccess}
               isConfigured={isAdminConfigured}
-              onBackToPublic={() => setViewMode('api-status')}
+              onBackToPublic={() => setViewMode('portal')}
             />
           </div>
         )}

@@ -19,6 +19,7 @@ import {
   Save,
   CheckCircle,
 } from 'lucide-react';
+import { apiFetch, resolveApiUrl } from '../../config/backendUrl';
 
 interface DeploymentHubProps {
   token: string;
@@ -85,7 +86,7 @@ export const DeploymentHub: React.FC<DeploymentHubProps> = ({ token }) => {
   const fetchRenderSettings = async () => {
     setIsLoadingSettings(true);
     try {
-      const res = await fetch('/api/admin/render-url', {
+      const res = await apiFetch('/api/admin/render-url', {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/json',
@@ -125,7 +126,7 @@ export const DeploymentHub: React.FC<DeploymentHubProps> = ({ token }) => {
 
     setIsSaving(true);
     try {
-      const res = await fetch('/api/admin/render-url', {
+      const res = await apiFetch('/api/admin/render-url', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -170,7 +171,7 @@ export const DeploymentHub: React.FC<DeploymentHubProps> = ({ token }) => {
     setStatusMessage(null);
 
     try {
-      const res = await fetch('/api/admin/render-url/test', {
+      const res = await apiFetch('/api/admin/render-url/test', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -204,7 +205,7 @@ export const DeploymentHub: React.FC<DeploymentHubProps> = ({ token }) => {
 
   const handleDownloadZip = () => {
     setIsDownloading(true);
-    window.location.href = '/api/download/vercel-pairing-site';
+    window.location.href = resolveApiUrl('/api/download/bot-folder');
     setTimeout(() => setIsDownloading(false), 2000);
   };
 
@@ -212,7 +213,7 @@ export const DeploymentHub: React.FC<DeploymentHubProps> = ({ token }) => {
     setIsTesting(true);
     setTestResult(null);
     try {
-      const res = await fetch('/api/pair', {
+      const res = await apiFetch('/api/pair', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

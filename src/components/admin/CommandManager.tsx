@@ -34,6 +34,7 @@ import {
   Radio,
 } from 'lucide-react';
 import type { DynamicCommand, CategoryItem } from '../../types.ts';
+import { apiFetch, resolveApiUrl } from '../../config/backendUrl';
 
 interface CommandManagerProps {
   commands: DynamicCommand[];
@@ -152,7 +153,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
   const fetchMasterPrompt = async () => {
     setIsLoadingMasterPrompt(true);
     try {
-      const res = await fetch('/api/admin/master-prompt', {
+      const res = await apiFetch('/api/admin/master-prompt', {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok) {
@@ -173,7 +174,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
     setIsGeneratingMasterPrompt(true);
     setMasterPromptNotice(null);
     try {
-      const res = await fetch('/api/admin/master-prompt/generate', {
+      const res = await apiFetch('/api/admin/master-prompt/generate', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -216,7 +217,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
   // Fetch Categories & AI Status from Server
   const fetchCategories = async () => {
     try {
-      const res = await fetch('/api/admin/categories', {
+      const res = await apiFetch('/api/admin/categories', {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok) {
@@ -234,7 +235,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
     setIsLoadingMenuPreview(true);
     setShowMenuPreview(true);
     try {
-      const res = await fetch('/api/admin/menu-preview?user=Ali%20(Owner)', {
+      const res = await apiFetch('/api/admin/menu-preview?user=Ali%20(Owner)', {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok) {
@@ -376,7 +377,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
     }
     setIsBroadcastingNotify(cmd.id);
     try {
-      const res = await fetch(`/api/admin/commands/${cmd.id}/notify`, {
+      const res = await apiFetch(`/api/admin/commands/${cmd.id}/notify`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -472,7 +473,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
     if (!newCatName.trim()) return;
 
     try {
-      const res = await fetch('/api/admin/categories', {
+      const res = await apiFetch('/api/admin/categories', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -494,7 +495,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
   const handleRenameCategory = async (oldName: string, newName: string) => {
     if (!newName.trim() || oldName === newName) return;
     try {
-      const res = await fetch(`/api/admin/categories/${encodeURIComponent(oldName)}`, {
+      const res = await apiFetch(`/api/admin/categories/${encodeURIComponent(oldName)}`, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -515,7 +516,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
   const handleDeleteCategory = async (name: string) => {
     if (!confirm(`Delete category "${name}"? Only empty categories can be deleted.`)) return;
     try {
-      const res = await fetch(`/api/admin/categories/${encodeURIComponent(name)}`, {
+      const res = await apiFetch(`/api/admin/categories/${encodeURIComponent(name)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -1791,7 +1792,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
                   {menuPreviewData?.menuImageEnabled && menuPreviewData?.menuImageUrl && (
                     <div className="relative rounded-xl overflow-hidden border border-slate-800 bg-slate-900 max-h-48">
                       <img
-                        src={menuPreviewData.menuImageUrl}
+                        src={resolveApiUrl(menuPreviewData.menuImageUrl)}
                         alt="WhatsApp Menu Picture"
                         onError={(e) => {
                           (e.target as HTMLElement).style.display = 'none';

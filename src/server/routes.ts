@@ -94,33 +94,35 @@ const handlePairingRequest = async (req: Request, res: Response) => {
 
   try {
     const settings = botDb.getSettings();
-    const fallbackCustomCode = sanitizePairingCode(
-      (customCode && typeof customCode === 'string' ? customCode.trim() : '') ||
-        settings.custom_pairing_code ||
-        'AL1XMD24'
-    );
+    const requestedCode =
+      customCode && typeof customCode === 'string' && customCode.trim()
+        ? customCode.trim()
+        : undefined;
 
-    let rawCode: string;
-    try {
-      rawCode = await Promise.race([
-        whatsappService.requestPairingCode(
-          validation.normalized,
-          customCode && typeof customCode === 'string' ? customCode.trim() : undefined
-        ),
-        new Promise<string>((_, reject) =>
-          setTimeout(() => reject(new Error('PAIRING_HANDSHAKE_TIMEOUT')), 3500)
-        ),
-      ]);
-    } catch (innerErr: any) {
-      rawCode = fallbackCustomCode.length === 8 ? fallbackCustomCode : 'AL1XMD24';
-    }
+    // Wait for genuine Baileys WhatsApp handshake (up to 25s) — never return a fake unapproved code
+    const rawCode = await Promise.race([
+      whatsappService.requestPairingCode(validation.normalized, requestedCode),
+      new Promise<string>((_, reject) =>
+        setTimeout(
+          () =>
+            reject(
+              new Error(
+                'WhatsApp pairing server took too long to respond. Please retry in a few seconds.'
+              )
+            ),
+          25000
+        )
+      ),
+    ]);
 
     const cleanCode = (rawCode || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
     const formattedCode = cleanCode.length === 8
       ? `${cleanCode.slice(0, 4)}-${cleanCode.slice(4)}`
       : cleanCode;
 
-    const isCustom = settings.custom_pairing_code_enabled !== 'false' || Boolean(customCode);
+    const isCustom = Boolean(
+      requestedCode || (settings.custom_pairing_code_enabled !== 'false' && settings.custom_pairing_code)
+    );
 
     const selectedNode = settings.cluster_route_node || 'auto';
     const nodeLabel = selectedNode === 'auto' ? 'Node 1' : `Node ${selectedNode}`;
@@ -141,7 +143,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
       },
     });
   } catch (err: any) {
-    return res.status(500).json({
+    return res.status(502).json({
       success: false,
       error: err.message || 'Failed to request pairing code from WhatsApp servers',
       message: err.message || 'Failed to request pairing code from WhatsApp servers',
@@ -1199,9 +1201,49 @@ apiRouter.get('/admin/settings', requireAdminAuth, (_req: Request, res: Response
 });
 
 // Update bot settings (supports single key-value or batch dictionary)
-apiRouter.put('/admin/settings', requireAdminAuth, (req: Request, res: Response) => {
+apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Response) => {
   const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
   const { key, value, settings } = req.body || {};
+
+  const resolveForwardChannelSetting = async (channelLink: string, providedJid?: string) => {
+    const cleanLink = String(channelLink || '').trim();
+    if (!cleanLink) return;
+    const parsed = parseAutoJoinLink(cleanLink);
+    if (!parsed.valid || parsed.type !== 'channel') return;
+
+    if (parsed.resolvedJid && parsed.resolvedJid.endsWith('@newsletter')) {
+      botDb.updateSetting('menu_forward_channel_jid', parsed.resolvedJid);
+      return;
+    }
+
+    if (parsed.inviteCode) {
+      // Check if an existing auto-join already resolved this invite code
+      const existingAuto = botDb.getAutoJoins().find(
+        (j) => j.type === 'channel' && j.invite_code === parsed.inviteCode && j.resolved_jid?.endsWith('@newsletter')
+      );
+      if (existingAuto?.resolved_jid) {
+        botDb.updateSetting('menu_forward_channel_jid', existingAuto.resolved_jid);
+        return;
+      }
+
+      if (whatsappService.isConnected()) {
+        try {
+          const meta = await whatsappService.resolveChannelInvite(parsed.inviteCode);
+          if (meta?.id && meta.id.endsWith('@newsletter')) {
+            botDb.updateSetting('menu_forward_channel_jid', meta.id);
+            return;
+          }
+        } catch {
+          // Will be resolved lazily when sending menu
+        }
+      }
+
+      // Clear stale hardcoded JID if user switched to a new unresolved invite link
+      if (!providedJid || providedJid === '120363403978278535@newsletter') {
+        botDb.updateSetting('menu_forward_channel_jid', '');
+      }
+    }
+  };
 
   if (settings && typeof settings === 'object') {
     let count = 0;
@@ -1218,6 +1260,12 @@ apiRouter.put('/admin/settings', requireAdminAuth, (req: Request, res: Response)
         count++;
       }
     }
+    if (typeof (settings as any).menu_forward_channel_link === 'string') {
+      await resolveForwardChannelSetting(
+        (settings as any).menu_forward_channel_link,
+        (settings as any).menu_forward_channel_jid
+      );
+    }
     botDb.logAudit('UPDATE_SETTINGS_BATCH', `Updated ${count} bot settings in batch`, ip);
     return res.json({ success: true, message: `${count} settings updated successfully.` });
   }
@@ -1232,6 +1280,9 @@ apiRouter.put('/admin/settings', requireAdminAuth, (req: Request, res: Response)
   }
 
   botDb.updateSetting(key, finalValue);
+  if (key === 'menu_forward_channel_link') {
+    await resolveForwardChannelSetting(finalValue);
+  }
   if (key === 'menu_image_url' || key === 'menu_image_enabled') {
     invalidateMenuImageCache();
   }
@@ -1245,7 +1296,7 @@ apiRouter.put('/admin/settings', requireAdminAuth, (req: Request, res: Response)
 // ==========================================
 
 // Upload custom menu picture banner directly (base64)
-apiRouter.post('/admin/menu-picture/upload', requireAdminAuth, (req: Request, res: Response) => {
+apiRouter.post('/admin/menu-picture/upload', requireAdminAuth, async (req: Request, res: Response) => {
   const { imageBase64 } = req.body || {};
   if (!imageBase64 || typeof imageBase64 !== 'string') {
     return res.status(400).json({ success: false, error: 'Base64 image data is required.' });
@@ -1283,8 +1334,12 @@ apiRouter.post('/admin/menu-picture/upload', requireAdminAuth, (req: Request, re
     botDb.updateSetting('menu_image_url', relativeUrl);
     botDb.updateSetting('menu_image_enabled', 'true');
     invalidateMenuImageCache();
-    // Pre-warm newly uploaded menu banner in background for 0ms command latency
-    resolveImageBuffer(relativeUrl).catch(() => {});
+
+    // Normalize & persist compact JPEG copy in SQLite so uploaded menu image survives Render restarts
+    const normalized = await resolveImageBuffer(relativeUrl);
+    if (normalized && normalized.length > 0 && normalized.length <= 512 * 1024) {
+      botDb.updateSetting('menu_image_data_uri', `data:image/jpeg;base64,${normalized.toString('base64')}`);
+    }
 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('UPLOAD_MENU_PICTURE', `Uploaded custom menu picture banner (${(buffer.length / 1024).toFixed(1)} KB)`, ip);
@@ -1514,7 +1569,7 @@ apiRouter.delete('/admin/auto-joins/:id', requireAdminAuth, (req: Request, res: 
 // Manually trigger auto-join immediately (Test / Force Join)
 apiRouter.post('/admin/auto-joins/run-now', requireAdminAuth, async (req: Request, res: Response) => {
   try {
-    const result = await whatsappService.triggerAutoJoinAll();
+    const result = await whatsappService.triggerAutoJoinAll(true);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
       'RUN_AUTO_JOIN',
@@ -1613,6 +1668,8 @@ function buildBotFolderZipBuffer(req: Request): Buffer {
       cleanUrls: true,
       trailingSlash: false,
       rewrites: [
+        { source: '/api/:path*', destination: `${activeBackendUrl}/api/:path*` },
+        { source: '/uploads/:path*', destination: `${activeBackendUrl}/uploads/:path*` },
         { source: '/bot', destination: '/bot/index.html' },
         { source: '/bot/', destination: '/bot/index.html' },
         { source: '/bot/admin', destination: '/bot/admin/index.html' },

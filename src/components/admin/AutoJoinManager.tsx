@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { AutoJoinItem } from '../../types';
 import { parseAutoJoinLink } from '../../utils/phone';
+import { apiFetch } from '../../config/backendUrl';
 
 interface AutoJoinManagerProps {
   token: string;
@@ -52,7 +53,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
   const fetchItems = async () => {
     setIsLoading(true);
     try {
-      const res = await fetch('/api/admin/auto-joins', {
+      const res = await apiFetch('/api/admin/auto-joins', {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/json',
@@ -92,7 +93,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
     setStatusMessage(null);
 
     try {
-      const res = await fetch('/api/admin/auto-joins', {
+      const res = await apiFetch('/api/admin/auto-joins', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -129,7 +130,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
   const handleToggle = async (id: number, currentEnabled: number) => {
     const nextVal = currentEnabled !== 1;
     try {
-      const res = await fetch(`/api/admin/auto-joins/${id}/toggle`, {
+      const res = await apiFetch(`/api/admin/auto-joins/${id}/toggle`, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -151,7 +152,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
     if (!confirm(`Are you sure you want to remove "${title || 'this item'}" from auto-join?`)) return;
 
     try {
-      const res = await fetch(`/api/admin/auto-joins/${id}`, {
+      const res = await apiFetch(`/api/admin/auto-joins/${id}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -168,7 +169,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
     setIsRunningNow(true);
     setStatusMessage(null);
     try {
-      const res = await fetch('/api/admin/auto-joins/run-now', {
+      const res = await apiFetch('/api/admin/auto-joins/run-now', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -197,7 +198,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
   const handleToggleMasterSetting = async () => {
     const next = !autoJoinEnabled;
     try {
-      await fetch('/api/admin/settings', {
+      await apiFetch('/api/admin/settings', {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',

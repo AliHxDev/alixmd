@@ -28,6 +28,7 @@ import {
   Layers,
 } from 'lucide-react';
 import { sanitizePairingCode, formatPairingCode, parseAutoJoinLink } from '../../utils/phone';
+import { apiFetch, resolveApiUrl } from '../../config/backendUrl';
 
 interface BotSettingsProps {
   onSaveSetting: (key: string, value: string) => Promise<void>;
@@ -79,7 +80,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
   const fetchSettings = async () => {
     setIsLoading(true);
     try {
-      const res = await fetch('/api/admin/settings', {
+      const res = await apiFetch('/api/admin/settings', {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/json',
@@ -135,7 +136,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
       reader.onload = async () => {
         const base64 = reader.result as string;
         try {
-          const res = await fetch('/api/admin/menu-picture/upload', {
+          const res = await apiFetch('/api/admin/menu-picture/upload', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -186,7 +187,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
 
     setImageTestStatus(null);
     try {
-      const res = await fetch('/api/admin/menu-picture/test-url', {
+      const res = await apiFetch('/api/admin/menu-picture/test-url', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -226,7 +227,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
     setPingTestResult(null);
 
     try {
-      const res = await fetch('/api/admin/render-url/test', {
+      const res = await apiFetch('/api/admin/render-url/test', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -277,7 +278,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
       // Sync with KeepAliveService and Vercel edge rewrites
       if (settings.render_url) {
         try {
-          await fetch('/api/admin/render-url', {
+          await apiFetch('/api/admin/render-url', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -927,7 +928,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                 <div className="flex items-center justify-between text-[11px] text-slate-400">
                   <span className="font-semibold text-slate-300">Picture Banner Preview</span>
                   <a
-                    href={settings.menu_image_url}
+                    href={resolveApiUrl(settings.menu_image_url)}
                     target="_blank"
                     rel="noreferrer"
                     className="flex items-center space-x-1 text-pink-400 hover:text-pink-300 hover:underline"
@@ -938,7 +939,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                 </div>
                 <div className="relative w-full h-40 sm:h-48 rounded-lg overflow-hidden bg-slate-900 border border-slate-800">
                   <img
-                    src={settings.menu_image_url}
+                    src={resolveApiUrl(settings.menu_image_url)}
                     alt="Menu Banner Preview"
                     onError={(e) => {
                       (e.target as HTMLElement).style.display = 'none';
@@ -1026,6 +1027,8 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                         const parsed = parseAutoJoinLink(val);
                         if (parsed.valid && parsed.resolvedJid) {
                           handleChange('menu_forward_channel_jid', parsed.resolvedJid);
+                        } else if (parsed.valid && parsed.inviteCode) {
+                          handleChange('menu_forward_channel_jid', '');
                         }
                       }}
                       placeholder="https://whatsapp.com/channel/..."
@@ -1116,7 +1119,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                     {/* Image Banner Thumbnail */}
                     <div className="relative rounded-lg overflow-hidden bg-slate-900 h-24 border border-slate-700/40 flex items-center justify-center">
                       <img
-                        src={settings.menu_image_url || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80'}
+                        src={resolveApiUrl(settings.menu_image_url || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80')}
                         alt="Preview"
                         className="w-full h-full object-cover opacity-80"
                       />

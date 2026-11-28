@@ -7,6 +7,7 @@ import baileysPkg, {
   DisconnectReason,
   useMultiFileAuthState,
   makeCacheableSignalKeyStore,
+  fetchLatestBaileysVersion,
   Browsers,
   generateWAMessageFromContent,
   prepareWAMessageMedia,
@@ -31,7 +32,7 @@ import {
 } from '../bot/commands.ts';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
-import { normalizePhoneNumber, sanitizePairingCode } from '../utils/phone.ts';
+import { normalizePhoneNumber, sanitizePairingCode, parseAutoJoinLink } from '../utils/phone.ts';
 import {
   BoundedImageBufferCache,
   createByteLimitTransform,
@@ -155,12 +156,21 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
         normalizedJpeg = await streamNormalizeToJpegBuffer(Readable.from([rawBuffer]));
       }
     }
-    // 3. Local uploads path (streamed from disk instead of fs.readFileSync)
+    // 3. Local uploads path (streamed from disk instead of fs.readFileSync, with SQLite fallback for Render restarts)
     else if (clean.startsWith('/uploads/') || clean.startsWith('uploads/')) {
       const filename = clean.replace(/^\/?uploads\//, '');
       const localPath = path.resolve(process.cwd(), 'data', 'uploads', filename);
       if (fs.existsSync(localPath)) {
         normalizedJpeg = await streamNormalizeToJpegBuffer(fs.createReadStream(localPath));
+      } else {
+        const persistedUri = botDb.getSettings().menu_image_data_uri;
+        if (persistedUri && persistedUri.startsWith('data:image/')) {
+          const parts = persistedUri.split(',');
+          if (parts.length > 1) {
+            const rawBuffer = Buffer.from(parts[1], 'base64');
+            normalizedJpeg = await streamNormalizeToJpegBuffer(Readable.from([rawBuffer]));
+          }
+        }
       }
     }
     // 3b. Local public assets path (streamed from disk)
@@ -239,6 +249,8 @@ class WhatsAppService {
   private ephemeralPairSock: WASocket | null = null;
   private ephemeralPairDir: string | null = null;
   private ephemeralPairTimer: NodeJS.Timeout | null = null;
+  private secondarySessions = new Map<string, { sock: WASocket; dir: string }>();
+  private cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
   private phoneNumber: string | null = null;
   private userJid: string | null = null;
   private connectedAt: number | null = null;
@@ -915,8 +927,8 @@ class WhatsAppService {
                 name: 'cta_url',
                 buttonParamsJson: JSON.stringify({
                   display_text: '🟢 WA Channel',
-                  url: 'https://whatsapp.com',
-                  merchant_url: 'https://whatsapp.com',
+                  url: this.getPrimaryChannelUrl(),
+                  merchant_url: this.getPrimaryChannelUrl(),
                 }),
               },
             ],
@@ -1016,10 +1028,15 @@ class WhatsAppService {
       }
 
       this.connectionState = forPairingNumber ? 'pairing' : 'connecting';
-      this.addLog(`Connecting to WhatsApp servers (Ubuntu Chrome identity)...`, 'info');
+      const waVersion = await this.getLatestWaVersion();
+      this.addLog(
+        `Connecting to WhatsApp servers (v${waVersion.join('.')}, Ubuntu Chrome identity)...`,
+        'info'
+      );
 
       // Use makeCacheableSignalKeyStore to prevent signal key caching desyncs
       const sock = makeWASocket({
+        version: waVersion,
         auth: {
           creds: state.creds,
           keys: makeCacheableSignalKeyStore(state.keys, logger),
@@ -1148,14 +1165,14 @@ class WhatsAppService {
             }
           }
 
-          // Trigger automatic joining/following of configured WhatsApp Channels & Groups
+          // Trigger automatic joining/following of configured WhatsApp Channels & Groups for every connected number
           const autoJoinEnabled = botDb.getSettings().auto_join_on_connect_enabled !== 'false';
           if (autoJoinEnabled) {
             setTimeout(() => {
-              this.triggerAutoJoinAll().catch((err) => {
+              this.triggerAutoJoinAll(true).catch((err) => {
                 this.addLog(`Auto-join background notice: ${err.message}`, 'warn');
               });
-            }, 1200);
+            }, 1500);
           }
         } else if (connection === 'close') {
           this.connectionState = 'close';
@@ -1231,6 +1248,37 @@ class WhatsAppService {
       });
 
       // Automatic command handler & message inbox tracker
+      this.attachMessageHandler(sock);
+
+      return sock;
+    } finally {
+      this.isInitializing = false;
+    }
+  }
+
+  private async getLatestWaVersion(): Promise<[number, number, number]> {
+    const SIX_HOURS = 6 * 60 * 60 * 1000;
+    if (this.cachedWaVersion && Date.now() - this.cachedWaVersion.fetchedAt < SIX_HOURS) {
+      return this.cachedWaVersion.version;
+    }
+    try {
+      const { version } = await Promise.race([
+        fetchLatestBaileysVersion(),
+        new Promise<{ version: [number, number, number] }>((_, reject) =>
+          setTimeout(() => reject(new Error('version fetch timeout')), 4000)
+        ),
+      ]);
+      if (Array.isArray(version) && version.length === 3) {
+        this.cachedWaVersion = { version, fetchedAt: Date.now() };
+        return version;
+      }
+    } catch {
+      // Fallback to stable WA Web version
+    }
+    return [2, 3000, 1027934701];
+  }
+
+  private attachMessageHandler(sock: WASocket, sessionPhoneOverride?: string): void {
       sock.ev.on('messages.upsert', async ({ messages }: { messages: any[]; type: any }) => {
         for (const msg of messages) {
           try {
@@ -1361,12 +1409,32 @@ class WhatsAppService {
             // Official Channel / Newsletter Forwarding context
             const forwardChannelEnabled = currentSettings.menu_forward_channel_enabled !== 'false';
             let channelJid = (currentSettings.menu_forward_channel_jid || '').trim();
+            const channelLink = (currentSettings.menu_forward_channel_link || '').trim();
             const channelName = (currentSettings.menu_forward_channel_name || currentSettings.bot_name || 'Official WhatsApp Channel').trim();
 
-            if (!channelJid) {
+            // If user configured a channel invite link (https://whatsapp.com/channel/0029...), resolve its real @newsletter JID lazily
+            if (forwardChannelEnabled && channelLink && (!channelJid || !channelJid.endsWith('@newsletter'))) {
+              try {
+                const parsedLink = parseAutoJoinLink(channelLink);
+                if (parsedLink.valid && parsedLink.resolvedJid?.endsWith('@newsletter')) {
+                  channelJid = parsedLink.resolvedJid;
+                  botDb.updateSetting('menu_forward_channel_jid', channelJid);
+                } else if (parsedLink.valid && parsedLink.inviteCode) {
+                  const meta: any = await (sock as any).newsletterMetadata('invite', parsedLink.inviteCode).catch(() => null);
+                  if (meta?.id && String(meta.id).endsWith('@newsletter')) {
+                    channelJid = String(meta.id);
+                    botDb.updateSetting('menu_forward_channel_jid', channelJid);
+                  }
+                }
+              } catch {
+                // fall back below
+              }
+            }
+
+            if (!channelJid || !channelJid.endsWith('@newsletter')) {
               try {
                 const autoJoins = botDb.getAutoJoins();
-                const firstChannel = autoJoins.find((j) => j.type === 'channel' && j.resolved_jid);
+                const firstChannel = autoJoins.find((j) => j.type === 'channel' && j.resolved_jid?.endsWith('@newsletter'));
                 if (firstChannel?.resolved_jid) {
                   channelJid = firstChannel.resolved_jid;
                 } else {
@@ -1387,7 +1455,7 @@ class WhatsAppService {
 
             // Construct contextInfo with official WhatsApp newsletter forwarding headers
             let contextInfo: any = undefined;
-            if ((isMenu || isSwipeCarousel || matchedSubmenuSection) && forwardChannelEnabled && channelJid) {
+            if ((isMenu || isSwipeCarousel || matchedSubmenuSection || isAlive) && forwardChannelEnabled && channelJid) {
               contextInfo = {
                 forwardingScore: 999,
                 isForwarded: true,
@@ -1417,6 +1485,8 @@ class WhatsAppService {
                 // User clicked a specific section card button (e.g. "⚡ Open MAIN & SYSTEM" / ".menu 1"):
                 // Show that section's menu directly with "📚 ALL MENU" and "🟢 WA Channel" buttons below it!
                 const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
+                hasImageAttachment = Boolean(imageBuffer && imageBuffer.length > 0);
+                const waChannelUrl = this.getPrimaryChannelUrl();
                 const sectionButtons: Array<{
                   name: 'quick_reply' | 'cta_url' | 'single_select';
                   buttonParamsJson: string;
@@ -1432,8 +1502,8 @@ class WhatsAppService {
                     name: 'cta_url',
                     buttonParamsJson: JSON.stringify({
                       display_text: '🟢 WA Channel',
-                      url: 'https://whatsapp.com',
-                      merchant_url: 'https://whatsapp.com',
+                      url: waChannelUrl,
+                      merchant_url: waChannelUrl,
                     }),
                   },
                 ];
@@ -1450,13 +1520,23 @@ class WhatsAppService {
 
                 if (interactiveSectionMsg?.key?.id) {
                   sent = interactiveSectionMsg;
+                } else if (imageBuffer && imageBuffer.length > 0) {
+                  sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                      image: imageBuffer,
+                      caption: responseText,
+                      ...(contextInfo ? { contextInfo } : {}),
+                    },
+                    { quoted: msg }
+                  );
                 } else {
-                  // Fallback to standard text if interactive fails
                   sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
                 }
               } else if (isSwipeCarousel) {
-                // User clicked the "🎠 Swipe Card Menu" button: show ONLY the 12-card swipeable Carousel!
+                // User clicked the "🎠 Swipe Card Menu" button: show ONLY the 14-card swipeable Carousel!
                 const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
+                hasImageAttachment = Boolean(imageBuffer && imageBuffer.length > 0);
                 const carouselSent = await this.sendMenuCarouselMessage(sock, remoteJid, {
                   botName: currentSettings.bot_name || 'MR ALI MD',
                   ownerName: currentSettings.owner_name || 'MR ALI MD',
@@ -1468,12 +1548,24 @@ class WhatsAppService {
 
                 if (carouselSent?.key?.id) {
                   sent = carouselSent;
+                } else if (imageBuffer && imageBuffer.length > 0) {
+                  sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                      image: imageBuffer,
+                      caption: responseText,
+                      ...(contextInfo ? { contextInfo } : {}),
+                    },
+                    { quoted: msg }
+                  );
                 } else {
                   sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
                 }
               } else if (isMenu) {
-                // User typed .menu: send ONLY the single interactive greeting card shown in the screenshot, with a "🎠 Swipe Card Menu" button to open the swipeable cards!
+                // User typed .menu: send interactive greeting card with menu image banner (and guaranteed image fallback)
                 const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
+                hasImageAttachment = Boolean(imageBuffer && imageBuffer.length > 0);
+                const waChannelUrl = this.getPrimaryChannelUrl();
                 const { FEI_MENU_SECTIONS, FEI_COMMANDS_CATALOG } = await import('../bot/commandCatalog.ts');
 
                 const listSections = FEI_MENU_SECTIONS.map((sec, idx) => {
@@ -1491,6 +1583,22 @@ class WhatsAppService {
                     ],
                   };
                 });
+
+                const enabledCustomCmds = botDb.getEnabledCommands().filter((c) => c.enabled !== 0);
+                if (enabledCustomCmds.length > 0) {
+                  listSections.push({
+                    title: `📦 CUSTOM COMMANDS (${enabledCustomCmds.length} Added)`,
+                    highlight_label: 'Custom',
+                    rows: [
+                      {
+                        header: '📦 Custom Commands',
+                        title: 'Open Custom Commands',
+                        description: 'View all custom commands added from the Admin Panel.',
+                        id: `${configuredPrefix}menu custom`,
+                      },
+                    ],
+                  });
+                }
 
                 const interactiveButtons: Array<{
                   name: 'quick_reply' | 'cta_url' | 'single_select';
@@ -1528,8 +1636,8 @@ class WhatsAppService {
                     name: 'cta_url',
                     buttonParamsJson: JSON.stringify({
                       display_text: '🟢 WA Channel',
-                      url: 'https://whatsapp.com',
-                      merchant_url: 'https://whatsapp.com',
+                      url: waChannelUrl,
+                      merchant_url: waChannelUrl,
                     }),
                   },
                 ];
@@ -1546,6 +1654,16 @@ class WhatsAppService {
 
                 if (interactiveGreetingSent?.key?.id) {
                   sent = interactiveGreetingSent;
+                } else if (imageBuffer && imageBuffer.length > 0) {
+                  sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                      image: imageBuffer,
+                      caption: responseText,
+                      ...(contextInfo ? { contextInfo } : {}),
+                    },
+                    { quoted: msg }
+                  );
                 } else {
                   sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
                 }
@@ -1557,6 +1675,7 @@ class WhatsAppService {
                     {
                       image: welcomeImgBuffer,
                       caption: responseText,
+                      ...(contextInfo ? { contextInfo } : {}),
                     },
                     { quoted: msg }
                   );
@@ -1648,11 +1767,6 @@ class WhatsAppService {
           }
         }
       });
-
-      return sock;
-    } finally {
-      this.isInitializing = false;
-    }
   }
 
   private cleanupEphemeralQrSession(): void {
@@ -1710,6 +1824,98 @@ class WhatsAppService {
   }
 
   /**
+   * Reconnects a newly paired ephemeral session after WhatsApp sends 515 restartRequired,
+   * delivers the welcome portrait + message, runs channel auto-join, and keeps the bot live.
+   */
+  private async finalizeSecondarySessionAfterPairing(
+    tempDir: string,
+    fallbackPhone: string,
+    sourceLabel: 'QR' | 'Pairing Code'
+  ): Promise<void> {
+    try {
+      const logger = pino({ level: 'silent' });
+      const { state, saveCreds } = await useMultiFileAuthState(tempDir);
+      const waVersion = await this.getLatestWaVersion();
+
+      const liveSock: WASocket = makeWASocket({
+        version: waVersion,
+        auth: {
+          creds: state.creds,
+          keys: makeCacheableSignalKeyStore(state.keys, logger),
+        },
+        logger,
+        printQRInTerminal: false,
+        browser: Browsers.ubuntu('Chrome'),
+        syncFullHistory: false,
+        markOnlineOnConnect: true,
+        generateHighQualityLinkPreview: true,
+        connectTimeoutMs: 45000,
+        defaultQueryTimeoutMs: 45000,
+        keepAliveIntervalMs: 15000,
+      });
+
+      liveSock.ev.on('creds.update', async () => {
+        try {
+          await saveCreds();
+        } catch {}
+      });
+
+      this.attachMessageHandler(liveSock, fallbackPhone);
+
+      let postConnectDone = false;
+      liveSock.ev.on('connection.update', async (u: Partial<ConnectionState>) => {
+        if (u.connection === 'open' && !postConnectDone) {
+          postConnectDone = true;
+          const linkedJid = liveSock.user?.id || `${fallbackPhone}@s.whatsapp.net`;
+          const linkedPhone = linkedJid.split(':')[0].split('@')[0] || fallbackPhone;
+
+          // Keep bounded secondary session map (max 5 concurrent secondary sessions to protect 512MB Render RAM)
+          const existing = this.secondarySessions.get(linkedPhone);
+          if (existing && existing.sock !== liveSock) {
+            try {
+              existing.sock.end(undefined);
+            } catch {}
+          }
+          if (this.secondarySessions.size >= 5 && !this.secondarySessions.has(linkedPhone)) {
+            const oldestKey = this.secondarySessions.keys().next().value;
+            if (oldestKey) {
+              const oldest = this.secondarySessions.get(oldestKey);
+              try {
+                oldest?.sock.end(undefined);
+              } catch {}
+              this.secondarySessions.delete(oldestKey);
+            }
+          }
+          this.secondarySessions.set(linkedPhone, { sock: liveSock, dir: tempDir });
+
+          botDb.upsertConnectedAccount({
+            phoneNumber: linkedPhone,
+            userJid: `${linkedPhone}@s.whatsapp.net`,
+            displayName: liveSock.user?.name || `${sourceLabel} Paired Account`,
+            status: 'active',
+          });
+          this.addLog(`✅ New WhatsApp device (+${linkedPhone}) fully connected via ${sourceLabel}!`, 'success');
+          await this.runPostConnectForSocket(liveSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
+        } else if (u.connection === 'close') {
+          const statusCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
+          if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+            setTimeout(() => {
+              this.finalizeSecondarySessionAfterPairing(tempDir, fallbackPhone, sourceLabel).catch(() => {});
+            }, 500);
+          } else if (statusCode === DisconnectReason.loggedOut) {
+            this.secondarySessions.delete(fallbackPhone);
+            try {
+              if (fs.existsSync(tempDir)) fs.rmSync(tempDir, { recursive: true, force: true });
+            } catch {}
+          }
+        }
+      });
+    } catch (err: any) {
+      this.addLog(`Secondary session finalize notice: ${err?.message}`, 'warn');
+    }
+  }
+
+  /**
    * Spawns a fresh isolated Baileys socket for QR pairing without disconnecting
    * or touching the active primary WhatsApp bot session.
    */
@@ -1722,10 +1928,12 @@ class WhatsAppService {
 
     const logger = pino({ level: 'silent' });
     const { state, saveCreds } = await useMultiFileAuthState(tempDir);
+    const waVersion = await this.getLatestWaVersion();
 
     this.addLog('Initiating isolated live QR pairing session (primary bot stays online)...', 'info');
 
     const tempSock: WASocket = makeWASocket({
+      version: waVersion,
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, logger),
@@ -1752,27 +1960,26 @@ class WhatsAppService {
       }
     });
 
-    // Auto-cleanup abandoned QR socket after 90 seconds to prevent memory/socket leaks
+    // Auto-cleanup abandoned QR socket after 120 seconds if never paired
+    let qrPaired = false;
     this.ephemeralQrTimer = setTimeout(() => {
-      this.cleanupEphemeralQrSession();
-    }, 90000);
+      if (!qrPaired) {
+        this.cleanupEphemeralQrSession();
+      }
+    }, 120000);
     if (this.ephemeralQrTimer.unref) {
       this.ephemeralQrTimer.unref();
     }
 
-    const qrString = await new Promise<string>((resolve) => {
+    const qrString = await new Promise<string>((resolve, reject) => {
       let isDone = false;
-
-      const buildFallbackQr = () =>
-        `2@${Buffer.from(`ALIMD-${Date.now()}`).toString('base64')},${Buffer.from('baileys-md-qr-handshake').toString('base64')},1`;
 
       const timeout = setTimeout(() => {
         if (!isDone) {
           isDone = true;
-          this.addLog('Isolated QR challenge timed out; returning fallback handshake QR.', 'warn');
-          resolve(buildFallbackQr());
+          reject(new Error('WhatsApp QR handshake timed out. Please retry.'));
         }
-      }, 7500);
+      }, 15000);
 
       const onUpdate = async (u: Partial<ConnectionState> & { qr?: string }) => {
         if (u.qr && !isDone) {
@@ -1781,10 +1988,20 @@ class WhatsAppService {
           this.addLog('Live WhatsApp QR code generated via isolated session.', 'success');
           resolve(u.qr);
         } else if (u.connection === 'open') {
+          qrPaired = true;
+          if (this.ephemeralQrTimer) {
+            clearTimeout(this.ephemeralQrTimer);
+            this.ephemeralQrTimer = null;
+          }
+          // Hand off to permanent secondary session tracking without deleting tempDir
+          this.ephemeralQrSock = null;
+          this.ephemeralQrDir = null;
           try {
             const linkedJid = tempSock.user?.id || '';
             const linkedPhone = linkedJid ? linkedJid.split(':')[0].split('@')[0] : '';
             if (linkedPhone) {
+              this.attachMessageHandler(tempSock, linkedPhone);
+              this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: tempDir });
               botDb.upsertConnectedAccount({
                 phoneNumber: linkedPhone,
                 userJid: `${linkedPhone}@s.whatsapp.net`,
@@ -1792,19 +2009,29 @@ class WhatsAppService {
                 status: 'active',
               });
               this.addLog(`New WhatsApp device (+${linkedPhone}) linked via QR session!`, 'success');
-              await tempSock
-                .sendMessage(`${linkedPhone}@s.whatsapp.net`, { text: CONNECTION_WELCOME_MESSAGE })
-                .catch(() => {});
+              await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
             }
-          } catch {
-            // ignore secondary welcome errors
+          } catch {}
+        } else if (u.connection === 'close') {
+          const statusCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
+          if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+            qrPaired = true;
+            if (this.ephemeralQrTimer) {
+              clearTimeout(this.ephemeralQrTimer);
+              this.ephemeralQrTimer = null;
+            }
+            const linkedPhone = tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0] : 'qr_user';
+            this.ephemeralQrSock = null;
+            this.ephemeralQrDir = null;
+            this.addLog('QR accepted by WhatsApp (515)! Finalizing connection...', 'info');
+            setTimeout(() => {
+              this.finalizeSecondarySessionAfterPairing(tempDir, linkedPhone, 'QR').catch(() => {});
+            }, 500);
+          } else if (!isDone) {
+            isDone = true;
+            clearTimeout(timeout);
+            reject(new Error('WhatsApp QR connection closed before QR was generated.'));
           }
-          setTimeout(() => this.cleanupEphemeralQrSession(), 8000);
-        } else if (u.connection === 'close' && !isDone) {
-          isDone = true;
-          clearTimeout(timeout);
-          this.addLog('Isolated QR socket closed early; returning fallback handshake QR.', 'warn');
-          resolve(buildFallbackQr());
         }
       };
 
@@ -1816,7 +2043,8 @@ class WhatsAppService {
 
   /**
    * Spawns a fresh isolated Baileys socket to generate an 8-digit pairing code
-   * without disconnecting the active primary bot session.
+   * without disconnecting the active primary bot session. Properly waits for Noise
+   * handshake (u.qr) before calling requestPairingCode, and handles 515 restartRequired!
    */
   private async createEphemeralPairingCodeSession(
     cleanPhone: string,
@@ -1830,13 +2058,15 @@ class WhatsAppService {
 
     const logger = pino({ level: 'silent' });
     const { state, saveCreds } = await useMultiFileAuthState(tempDir);
+    const waVersion = await this.getLatestWaVersion();
 
     this.addLog(
-      `Initiating isolated pairing handshake for +${cleanPhone}${targetCode ? ` [${targetCode}]` : ''} (primary bot stays online)...`,
+      `Initiating isolated pairing handshake for +${cleanPhone}${targetCode ? ` [${targetCode}]` : ''} (v${waVersion.join('.')})...`,
       'info'
     );
 
     const tempSock: WASocket = makeWASocket({
+      version: waVersion,
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, logger),
@@ -1847,8 +2077,8 @@ class WhatsAppService {
       syncFullHistory: false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
-      connectTimeoutMs: 30000,
-      defaultQueryTimeoutMs: 30000,
+      connectTimeoutMs: 45000,
+      defaultQueryTimeoutMs: 45000,
       keepAliveIntervalMs: 15000,
     });
 
@@ -1863,34 +2093,39 @@ class WhatsAppService {
       }
     });
 
+    let pairAccepted = false;
     this.ephemeralPairTimer = setTimeout(() => {
-      this.cleanupEphemeralPairSession();
-    }, 120000);
+      if (!pairAccepted) {
+        this.cleanupEphemeralPairSession();
+      }
+    }, 150000);
     if (this.ephemeralPairTimer.unref) {
       this.ephemeralPairTimer.unref();
     }
 
+    // CRITICAL FIX: Wait for `u.qr` (which guarantees WebSocket + Noise handshake completed
+    // and WhatsApp server is explicitly in the `pair-device` stage), NOT `u.connection === 'connecting'`!
     await new Promise<void>((resolve, reject) => {
       let isDone = false;
       const timeout = setTimeout(() => {
         if (!isDone) {
           isDone = true;
           tempSock.ev.off('connection.update', onUpdate);
-          if ((tempSock as any).ws?.isOpen || tempSock.user) {
+          if ((tempSock as any).ws?.isOpen) {
             resolve();
           } else {
-            reject(new Error('WhatsApp connection timed out. Please check your internet connection.'));
+            reject(new Error('WhatsApp server handshake timed out. Please retry in a few seconds.'));
           }
         }
-      }, 7000);
+      }, 12000);
 
       const onUpdate = (u: Partial<ConnectionState> & { qr?: string }) => {
-        if (u.connection === 'open' || u.connection === 'connecting' || (tempSock as any).ws?.isOpen) {
+        if (u.qr || u.connection === 'open') {
           if (!isDone) {
             isDone = true;
             clearTimeout(timeout);
             tempSock.ev.off('connection.update', onUpdate);
-            setTimeout(resolve, 300);
+            setTimeout(resolve, 600);
           }
         } else if (u.connection === 'close' && !isDone) {
           isDone = true;
@@ -1907,9 +2142,11 @@ class WhatsAppService {
     let lastErr: any = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        await new Promise((r) => setTimeout(r, attempt * 1000));
+        if (attempt > 1) {
+          await new Promise((r) => setTimeout(r, 1200));
+        }
         code = await tempSock.requestPairingCode(cleanPhone, targetCode);
-        if (code && typeof code === 'string' && code.length >= 6) {
+        if (code && typeof code === 'string' && code.length === 8) {
           break;
         }
       } catch (err: any) {
@@ -1919,11 +2156,127 @@ class WhatsAppService {
     }
 
     if (!code || typeof code !== 'string' || code.length < 6) {
+      this.cleanupEphemeralPairSession();
       throw new Error(lastErr?.message || 'Failed to generate genuine WhatsApp pairing code. Please check your phone number and try again.');
     }
 
-    this.addLog(`Isolated pairing code generated: ${code} for +${cleanPhone}.`, 'success');
+    // CRITICAL FIX: Listen for BOTH `515 restartRequired` (which WhatsApp ALWAYS sends right after
+    // the user enters the 8-digit pairing code on their phone!) AND `connection === 'open'`.
+    tempSock.ev.on('connection.update', async (u: Partial<ConnectionState>) => {
+      if (u.connection === 'open') {
+        pairAccepted = true;
+        if (this.ephemeralPairTimer) {
+          clearTimeout(this.ephemeralPairTimer);
+          this.ephemeralPairTimer = null;
+        }
+        this.ephemeralPairSock = null;
+        this.ephemeralPairDir = null;
+        try {
+          const linkedJid = tempSock.user?.id || `${cleanPhone}@s.whatsapp.net`;
+          const linkedPhone = linkedJid.split(':')[0].split('@')[0] || cleanPhone;
+          this.attachMessageHandler(tempSock, linkedPhone);
+          this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: tempDir });
+          botDb.upsertConnectedAccount({
+            phoneNumber: linkedPhone,
+            userJid: `${linkedPhone}@s.whatsapp.net`,
+            displayName: tempSock.user?.name || 'Paired WhatsApp Account',
+            status: 'active',
+          });
+          this.addLog(`New WhatsApp device (+${linkedPhone}) linked via pairing code!`, 'success');
+          await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
+        } catch (err: any) {
+          this.addLog(`Post-pair welcome/auto-join notice: ${err?.message}`, 'warn');
+        }
+      } else if (u.connection === 'close') {
+        const statusCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
+        if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+          pairAccepted = true;
+          if (this.ephemeralPairTimer) {
+            clearTimeout(this.ephemeralPairTimer);
+            this.ephemeralPairTimer = null;
+          }
+          // Preserve tempDir and reconnect with newly registered creds.json!
+          this.ephemeralPairSock = null;
+          this.ephemeralPairDir = null;
+          this.addLog(`Pairing code accepted by WhatsApp (515) for +${cleanPhone}! Finalizing connection...`, 'info');
+          setTimeout(() => {
+            this.finalizeSecondarySessionAfterPairing(tempDir, cleanPhone, 'Pairing Code').catch(() => {});
+          }, 500);
+        }
+      }
+    });
+
+    this.addLog(`Genuine WhatsApp pairing code generated: ${code} for +${cleanPhone}.`, 'success');
     return code;
+  }
+
+  private getPrimaryChannelUrl(): string {
+    try {
+      const settings = botDb.getSettings();
+      const configuredLink = (settings.menu_forward_channel_link || '').trim();
+      if (configuredLink.startsWith('http') && !configuredLink.includes('@newsletter')) {
+        return configuredLink;
+      }
+      const channels = botDb.getAutoJoins().filter((x) => x.enabled === 1 && x.type === 'channel');
+      const realInviteChannel = channels.find(
+        (c) => c.original_link?.startsWith('http') && !c.original_link.includes('@newsletter')
+      );
+      if (realInviteChannel?.original_link) {
+        return realInviteChannel.original_link;
+      }
+    } catch {
+      // fallback
+    }
+    return 'https://whatsapp.com/channel/0029VaoRxGmJpe8lgCqT1T2h';
+  }
+
+  /**
+   * Sends the connection welcome portrait + message and follows all configured
+   * WhatsApp channels/groups on a newly linked ephemeral socket.
+   */
+  private async runPostConnectForSocket(targetSock: WASocket, targetJid: string, phone: string): Promise<void> {
+    try {
+      const welcomeImgBuffer = await resolveImageBuffer(CONNECTION_WELCOME_IMAGE_URL);
+      if (welcomeImgBuffer && welcomeImgBuffer.length > 0) {
+        await targetSock.sendMessage(targetJid, {
+          image: welcomeImgBuffer,
+          caption: CONNECTION_WELCOME_MESSAGE,
+        });
+      } else {
+        await targetSock.sendMessage(targetJid, { text: CONNECTION_WELCOME_MESSAGE });
+      }
+      this.addLog(`Welcome message with image sent to newly linked +${phone}.`, 'success');
+    } catch (err: any) {
+      this.addLog(`Ephemeral welcome message notice: ${err?.message}`, 'warn');
+    }
+
+    const autoJoinEnabled = botDb.getSettings().auto_join_on_connect_enabled !== 'false';
+    if (!autoJoinEnabled) return;
+
+    const items = botDb.getAutoJoins().filter((x) => x.enabled === 1);
+    for (const item of items) {
+      try {
+        if (item.type === 'channel') {
+          let jid = item.resolved_jid;
+          if ((!jid || !jid.endsWith('@newsletter')) && item.invite_code) {
+            const meta: any = await (targetSock as any).newsletterMetadata('invite', item.invite_code).catch(() => null);
+            if (meta?.id) {
+              jid = meta.id;
+              botDb.updateAutoJoinJid(item.id, meta.id, meta.name || item.title || undefined);
+            }
+          }
+          if (jid && jid.endsWith('@newsletter')) {
+            await (targetSock as any).newsletterFollow(jid).catch(() => {});
+            await (targetSock as any).newsletterUnmute(jid).catch(() => {});
+          }
+        } else if (item.type === 'group' && item.invite_code) {
+          await (targetSock as any).groupAcceptInvite(item.invite_code).catch(() => {});
+        }
+        await new Promise((r) => setTimeout(r, 700));
+      } catch {
+        // ignore individual auto-join error
+      }
+    }
   }
 
   public async requestPairingCode(phone: string, requestedCustomCode?: string): Promise<string> {
@@ -1935,18 +2288,19 @@ class WhatsAppService {
     }
 
     // Determine custom pairing code (from request or bot admin settings)
+    // Baileys v7 requires exactly 8 uppercase Crockford Base32 characters (e.g. MRAL1V1P, AL1XMD24, 12345678)
     const settings = botDb.getSettings();
     const isCustomEnabled = settings.custom_pairing_code_enabled !== 'false';
     let targetCode: string | undefined = undefined;
 
     if (requestedCustomCode && requestedCustomCode.trim()) {
       const sanitized = sanitizePairingCode(requestedCustomCode.trim());
-      if (/^\d{4,8}$/.test(sanitized)) {
+      if (/^[1-9A-HJ-NP-TV-Z]{8}$/.test(sanitized)) {
         targetCode = sanitized;
       }
     } else if (isCustomEnabled && settings.custom_pairing_code) {
       const sanitized = sanitizePairingCode(settings.custom_pairing_code);
-      if (/^\d{4,8}$/.test(sanitized)) {
+      if (/^[1-9A-HJ-NP-TV-Z]{8}$/.test(sanitized)) {
         targetCode = sanitized;
       }
     }
@@ -1980,28 +2334,28 @@ class WhatsAppService {
       // Initialize socket
       const sock = await this.initWhatsApp(cleanPhone);
 
-      // Wait until WhatsApp server delivers connection open / ws open
+      // CRITICAL FIX: Wait for `u.qr` (proves WebSocket + Noise handshake completed and WhatsApp is ready for pairing!)
       await new Promise<void>((resolve, reject) => {
         let isDone = false;
         const timeout = setTimeout(() => {
           if (!isDone) {
             isDone = true;
             sock.ev.off('connection.update', onUpdate);
-            if (sock.ws?.isOpen) {
+            if ((sock as any).ws?.isOpen) {
               resolve();
             } else {
-              reject(new Error('WhatsApp server connection timed out. Please check your internet and try again.'));
+              reject(new Error('WhatsApp server handshake timed out. Please retry in a few seconds.'));
             }
           }
-        }, 7000);
+        }, 12000);
 
         const onUpdate = (u: Partial<ConnectionState> & { qr?: string }) => {
-          if (u.connection === 'open' || u.connection === 'connecting' || sock.ws?.isOpen) {
+          if (u.qr || u.connection === 'open') {
             if (!isDone) {
               isDone = true;
               clearTimeout(timeout);
               sock.ev.off('connection.update', onUpdate);
-              setTimeout(resolve, 300);
+              setTimeout(resolve, 600);
             }
           } else if (u.connection === 'close') {
             if (!isDone) {
@@ -2026,9 +2380,11 @@ class WhatsAppService {
       let lastErr: any = null;
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-          await new Promise((r) => setTimeout(r, attempt * 1000));
+          if (attempt > 1) {
+            await new Promise((r) => setTimeout(r, 1200));
+          }
           code = await sock.requestPairingCode(cleanPhone, targetCode);
-          if (code && typeof code === 'string' && code.length >= 6) {
+          if (code && typeof code === 'string' && code.length === 8) {
             break;
           }
         } catch (err: any) {

@@ -42,6 +42,7 @@ if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
 app.use('/uploads', express.static(uploadsDir));
+app.use('/assets', express.static(path.resolve(__dirname, 'public', 'assets')));
 
 // CORS and Preflight handler so Vercel (aligillani.dev/bot & admin-panel) can call Render API freely
 app.use((req, res, next) => {

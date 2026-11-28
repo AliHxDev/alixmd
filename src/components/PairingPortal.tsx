@@ -40,6 +40,7 @@ import {
 } from '../utils/pairingPortal';
 import type { BotStatus } from '../types';
 import { apiFetch } from '../config/backendUrl';
+import { sanitizePairingCode, formatPairingCode } from '../utils/phone';
 import { CommandsDirectoryPage } from './CommandsDirectoryPage';
 import { Pairing2DScene } from './Pairing2DScene';
 import { WhatsAppMenuCarousel } from './WhatsAppMenuCarousel';
@@ -364,13 +365,13 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
     setShowPairResult(true);
     setPairCode('');
     setPairDisplay('···· ····');
-    setPairStatusNote('Connecting to MR ALI MD bot backend…');
+    setPairStatusNote('Connecting to WhatsApp servers (takes 5–15s)…');
     setPairTimerLabel('Connecting');
 
     try {
       const payload: Record<string, string> = { phone: cleanPhone };
-      if (cleanCustomCode.length === 8) {
-        payload.customCode = cleanCustomCode;
+      if (cleanCustomCode.length >= 4) {
+        payload.customCode = sanitizePairingCode(cleanCustomCode);
       }
 
       const res = await apiFetch('/api/pair/code', {
@@ -921,7 +922,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                         <span>Custom 8-Character Code (Optional: MRALIVIP)</span>
                       </button>
                       {showCustomCodeInput && (
-                        <div className="mt-2">
+                        <div className="mt-2 space-y-1.5">
                           <input
                             id="custom-code-input"
                             type="text"
@@ -932,9 +933,24 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                                 e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 8)
                               )
                             }
-                            placeholder="Enter 8-character custom code"
+                            placeholder="4–8 chars (e.g. MRALIVIP or ALIXMD24)"
                             className="portal-input-clean py-2.5 px-3.5 text-base sm:text-xs font-mono tracking-widest uppercase"
                           />
+                          {customPairCode.length >= 4 && (
+                            <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500 px-0.5">
+                              <span>
+                                WhatsApp Code:{' '}
+                                <code className="font-mono font-bold text-blue-700">
+                                  {formatPairingCode(sanitizePairingCode(customPairCode))}
+                                </code>
+                              </span>
+                              {/[0IOU]/.test(customPairCode) && (
+                                <span className="text-[10px] text-slate-400">
+                                  I→1, 0/O→8, U→V (WA keypad safe)
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>

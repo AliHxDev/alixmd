@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build",
+    "build": "vite build && node scripts/sync-bot-bundle.mjs",
     "vercel-build": "cd vercel-pairing-site && npm install && npm run build",
     "start": "tsx server.ts",
     "preview": "vite preview",

@@ -446,6 +446,7 @@ export function resolveSectionFromMenuQuery(
   if (cmd === 'group' || cmd === 'groupmenu') return 'Group';
   if (cmd === 'fun' || cmd === 'funmenu') return 'Fun';
   if (cmd === 'utility' || cmd === 'util' || cmd === 'utilitymenu') return 'Utility';
+  if (cmd === 'custom' || cmd === 'custommenu') return 'Custom';
 
   if ((cmd === 'menu' || cmd === 'allmenu') && argString) {
     const num = parseInt(argString, 10);
@@ -453,6 +454,9 @@ export function resolveSectionFromMenuQuery(
       return FEI_MENU_SECTIONS[num - 1].key;
     }
     const cleanArg = argString.toLowerCase().trim();
+    if (cleanArg === 'custom' || cleanArg === 'custom commands') {
+      return 'Custom';
+    }
     const exactOrPartial =
       FEI_MENU_SECTIONS.find((s) => s.key.toLowerCase() === cleanArg) ||
       FEI_MENU_SECTIONS.find((s) => s.key.toLowerCase().includes(cleanArg) || cleanArg.includes(s.key.toLowerCase()));
@@ -500,6 +504,7 @@ export function getCategorySubmenuMessage(
   const allCustom = dynamicCommands ?? (typeof botDb !== 'undefined' ? botDb.getEnabledCommands() : []);
   const customInCat = (allCustom || []).filter((c) => {
     if (c.enabled === 0) return false;
+    if (catLower === 'custom') return true;
     const cCat = (c.category || 'General').toLowerCase();
     return cCat === catLower;
   });
@@ -1386,11 +1391,9 @@ export function handleCommand(
         return `⚠️ Command *${activePrefixUsed}${cmd}* not recognized.\nType *${configuredPrefix}alive* or *${configuredPrefix}menu* to view available commands.`;
       }
 
-      // Check the 202-command FEI XMD / ALI-MD catalog (unless overridden by a custom JS plugin or customCommands array)
+      // Check the FEI XMD / ALI-MD catalog (unless overridden by an enabled custom command from Admin Panel)
       const feiSpec = findFeiCommand(cmd);
-      const hasCustomOverride =
-        Boolean(options.customCommands && dynamicCmd) ||
-        Boolean(dynamicCmd && dynamicCmd.is_js === 1 && dynamicCmd.source_code);
+      const hasCustomOverride = Boolean(dynamicCmd && dynamicCmd.enabled !== 0);
 
       if (feiSpec && !hasCustomOverride) {
         const footerText = settings.response_footer || `⚡ Powered by ${botName}`;

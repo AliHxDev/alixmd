@@ -6,7 +6,8 @@
 export const LIVE_RENDER_BACKEND_URL = 'https://alixmd-7de8.onrender.com';
 
 export const RENDER_BACKEND_URL: string =
-  (typeof window !== 'undefined' && (window as any).BOT_BACKEND_URL) ||
+  (typeof window !== 'undefined' &&
+    ((window as any).BOT_CONFIG?.BACKEND_API_URL || (window as any).BOT_BACKEND_URL)) ||
   ((import.meta as any).env?.VITE_BACKEND_URL as string) ||
   LIVE_RENDER_BACKEND_URL;
 
@@ -34,10 +35,17 @@ function isRunningOnBackendOrigin(): boolean {
  * - If running directly on the backend server (Render / localhost / preview), uses same-origin ('') for zero-latency local routing.
  */
 export function getBackendBaseUrl(): string {
+  const onBackendOrigin = isRunningOnBackendOrigin();
+
   if (typeof window !== 'undefined') {
     try {
       const saved = (localStorage.getItem(STORAGE_KEY) || '').trim().replace(/\/+$/, '');
-      if (saved && /^https?:\/\//i.test(saved)) {
+      const isInvalidSaved =
+        !saved ||
+        !/^https?:\/\//i.test(saved) ||
+        saved.includes('your-') ||
+        (!onBackendOrigin && (saved.includes('localhost') || saved.includes('127.0.0.1')));
+      if (!isInvalidSaved) {
         return saved;
       }
     } catch {
@@ -45,13 +53,17 @@ export function getBackendBaseUrl(): string {
     }
   }
 
-  if (isRunningOnBackendOrigin()) {
+  if (onBackendOrigin) {
     return '';
   }
 
-  return String(RENDER_BACKEND_URL || LIVE_RENDER_BACKEND_URL)
-    .trim()
-    .replace(/\/+$/, '');
+  const runtimeConfigured =
+    (typeof window !== 'undefined' &&
+      ((window as any).BOT_CONFIG?.BACKEND_API_URL || (window as any).BOT_BACKEND_URL)) ||
+    RENDER_BACKEND_URL ||
+    LIVE_RENDER_BACKEND_URL;
+
+  return String(runtimeConfigured).trim().replace(/\/+$/, '');
 }
 
 /**
@@ -79,7 +91,13 @@ export function resolveApiUrl(pathOrUrl: string): string {
   if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
   const base = getBackendBaseUrl();
   if (!base) return pathOrUrl;
-  if (pathOrUrl.startsWith('/api/') || pathOrUrl === '/api' || pathOrUrl.startsWith('/uploads/')) {
+  if (
+    pathOrUrl.startsWith('/api/') ||
+    pathOrUrl === '/api' ||
+    pathOrUrl.startsWith('/uploads/') ||
+    pathOrUrl === '/health' ||
+    pathOrUrl === '/ping'
+  ) {
     return `${base}${pathOrUrl}`;
   }
   return pathOrUrl;

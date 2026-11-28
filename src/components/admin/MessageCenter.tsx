@@ -17,6 +17,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { validatePhoneNumber } from '../../utils/phone.ts';
+import { apiFetch } from '../../config/backendUrl';
 
 interface MessageCenterProps {
   token: string;
@@ -76,7 +77,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
   const fetchRecipients = useCallback(async () => {
     setIsLoadingRecipients(true);
     try {
-      const res = await fetch('/api/admin/messages/recipients', {
+      const res = await apiFetch('/api/admin/messages/recipients', {
         headers: {
           Accept: 'application/json',
           Authorization: `Bearer ${token}`,
@@ -192,7 +193,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
       if (onBroadcastMessage) {
         result = await onBroadcastMessage(messageText.trim(), broadcastTarget);
       } else {
-        const res = await fetch('/api/admin/messages/broadcast', {
+        const res = await apiFetch('/api/admin/messages/broadcast', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
