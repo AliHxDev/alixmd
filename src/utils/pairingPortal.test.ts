@@ -7,6 +7,7 @@ import {
   PORTAL_COMMAND_SHORTCUTS,
   buildClusterNodes,
   computeClusterMetrics,
+  detectCompletedPairingEvent,
   filterAndSearchFeiCommands,
   filterPortalCommands,
   formatPortalPairingCode,
@@ -100,6 +101,77 @@ test('formatPortalPairingCode normalizes 8-character pairing code with hyphen', 
   assert.equal(formatPortalPairingCode('al1xmd24'), 'AL1X-MD24');
   assert.equal(formatPortalPairingCode('ABCD-1234'), 'ABCD-1234');
   assert.equal(formatPortalPairingCode(''), '— — — —');
+});
+
+test('detectCompletedPairingEvent detects primary, secondary Pair Another Number, QR, and ignores stale events', () => {
+  const startedAt = 1_700_000_010_000;
+
+  // Stale event from before attempt started -> ignored
+  assert.equal(
+    detectCompletedPairingEvent(
+      {
+        connected: true,
+        phoneNumber: '923001111111',
+        connectedAt: startedAt - 60_000,
+        lastPairedEvent: {
+          phoneNumber: '923001111111',
+          method: 'code',
+          pairedAt: startedAt - 60_000,
+        },
+      },
+      { startedAt, method: 'code', targetPhone: '923002222222', wasConnectedAtStart: true }
+    ),
+    null
+  );
+
+  // Secondary number paired while primary was already connected ("Pair Another Number") -> detected!
+  const secondary = detectCompletedPairingEvent(
+    {
+      connected: true,
+      phoneNumber: '923001111111',
+      connectedAt: startedAt - 60_000,
+      lastPairedEvent: {
+        phoneNumber: '923002222222',
+        displayName: 'Second Phone',
+        method: 'code',
+        pairedAt: startedAt + 5_000,
+      },
+    },
+    { startedAt, method: 'code', targetPhone: '923002222222', wasConnectedAtStart: true }
+  );
+  assert.ok(secondary);
+  assert.equal(secondary.phoneNumber, '923002222222');
+  assert.equal(secondary.displayName, 'Second Phone');
+  assert.equal(secondary.method, 'code');
+
+  // QR pairing completed -> detected!
+  const qrMatch = detectCompletedPairingEvent(
+    {
+      connected: true,
+      lastPairedEvent: {
+        phoneNumber: '923451234567',
+        method: 'qr',
+        pairedAt: startedAt + 4_000,
+      },
+    },
+    { startedAt, method: 'qr', targetPhone: null, wasConnectedAtStart: false }
+  );
+  assert.ok(qrMatch);
+  assert.equal(qrMatch.phoneNumber, '923451234567');
+  assert.equal(qrMatch.method, 'qr');
+
+  // Fallback when primary flips disconnected -> connected without lastPairedEvent
+  const primaryFallback = detectCompletedPairingEvent(
+    {
+      connected: true,
+      phoneNumber: '923009998888',
+      connectedAt: startedAt + 2_000,
+      lastPairedEvent: null,
+    },
+    { startedAt, method: 'code', targetPhone: '923009998888', wasConnectedAtStart: false }
+  );
+  assert.ok(primaryFallback);
+  assert.equal(primaryFallback.phoneNumber, '923009998888');
 });
 
 

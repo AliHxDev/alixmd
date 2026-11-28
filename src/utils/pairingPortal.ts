@@ -240,3 +240,70 @@ export function formatPortalPairingCode(rawCode: string): string {
   return clean || '— — — —';
 }
 
+export interface PairedEventSnapshot {
+  phoneNumber: string;
+  displayName?: string | null;
+  method: 'code' | 'qr';
+  pairedAt: number;
+}
+
+export interface ActivePairAttempt {
+  startedAt: number;
+  method: 'code' | 'qr';
+  targetPhone: string | null;
+  wasConnectedAtStart: boolean;
+}
+
+export interface PairingStatusCheckInput {
+  connected?: boolean;
+  phoneNumber?: string | null;
+  userJid?: string | null;
+  connectedAt?: number | null;
+  lastPairedEvent?: PairedEventSnapshot | null;
+}
+
+/**
+ * Pure helper to determine whether an active pairing attempt (primary or secondary
+ * "Pair Another Number") has completed based on backend status snapshots.
+ */
+export function detectCompletedPairingEvent(
+  status: PairingStatusCheckInput | null | undefined,
+  attempt: ActivePairAttempt | null
+): PairedEventSnapshot | null {
+  if (!status || !attempt) return null;
+
+  // Allow small clock skew between browser and backend server (up to 3s)
+  const threshold = attempt.startedAt - 3000;
+
+  // 1. Explicit lastPairedEvent recorded by backend (supports both primary & secondary/multi-device pairing)
+  const evt = status.lastPairedEvent;
+  if (evt && evt.phoneNumber && typeof evt.pairedAt === 'number' && evt.pairedAt >= threshold) {
+    return {
+      phoneNumber: String(evt.phoneNumber).replace(/\D/g, '') || evt.phoneNumber,
+      displayName: evt.displayName || null,
+      method: evt.method === 'qr' ? 'qr' : 'code',
+      pairedAt: evt.pairedAt,
+    };
+  }
+
+  // 2. Fallback: primary bot transitioned from disconnected -> connected during this pairing attempt
+  if (status.connected && !attempt.wasConnectedAtStart) {
+    const connectedAt = typeof status.connectedAt === 'number' ? status.connectedAt : Date.now();
+    if (connectedAt >= threshold) {
+      const phone =
+        (status.phoneNumber || (status.userJid ? status.userJid.split('@')[0] : '') || attempt.targetPhone || '')
+          .replace(/\D/g, '');
+      if (phone) {
+        return {
+          phoneNumber: phone,
+          displayName: null,
+          method: attempt.method,
+          pairedAt: connectedAt,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+

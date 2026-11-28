@@ -73,6 +73,8 @@ apiRouter.get('/pairing/status', (_req: Request, res: Response) => {
       pairingCode: status.pairingCode,
       phoneNumber: status.phoneNumber,
       userJid: status.userJid,
+      connectedAt: status.connectedAt,
+      lastPairedEvent: status.lastPairedEvent || null,
       workerStatus: status.workerStatus,
       lastActivityAt: status.lastActivityAt,
     },

@@ -5,6 +5,13 @@ export interface LogEntry {
   type: 'info' | 'success' | 'warn' | 'error';
 }
 
+export interface PairedEventInfo {
+  phoneNumber: string;
+  displayName?: string | null;
+  method: 'code' | 'qr';
+  pairedAt: number;
+}
+
 export interface BotStatus {
   connected: boolean;
   connectionState: 'idle' | 'pairing' | 'connecting' | 'open' | 'close';
@@ -12,6 +19,7 @@ export interface BotStatus {
   phoneNumber: string | null;
   userJid: string | null;
   connectedAt: number | null;
+  lastPairedEvent?: PairedEventInfo | null;
   processUptimeSeconds?: number;
   logs: LogEntry[];
   hasSession: boolean;

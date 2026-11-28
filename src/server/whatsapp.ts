@@ -23,11 +23,16 @@ import {
   isMenuCommand,
   isSwipeCarouselCommand,
   isAliveCommand,
+  isPairCommand,
   isBotCommand,
   isButtonAlias,
   resolveIncomingCommand,
   resolveSectionFromMenuQuery,
   getCategorySubmenuMessage,
+  parsePairCommandArgs,
+  resolveRenderPairingApiUrl,
+  formatPairUsageMessage,
+  formatPairCodeMessage,
   DEFAULT_MENU_IMAGE_URL,
 } from '../bot/commands.ts';
 import { Readable } from 'stream';
@@ -37,6 +42,7 @@ import {
   normalizeImageStreamToJpeg,
   type ImageBufferCacheStats,
 } from '../utils/mediaCache.ts';
+import { viewOnceMessageStore } from '../utils/viewOnce.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 
 // Optimize libvips (Sharp) native memory footprint for 512MB Render containers
@@ -52,6 +58,13 @@ export interface LogEntry {
   type: 'info' | 'success' | 'warn' | 'error';
 }
 
+export interface PairedEventInfo {
+  phoneNumber: string;
+  displayName?: string | null;
+  method: 'code' | 'qr';
+  pairedAt: number;
+}
+
 export interface BotStatus {
   connected: boolean;
   connectionState: 'idle' | 'pairing' | 'connecting' | 'open' | 'close';
@@ -59,6 +72,7 @@ export interface BotStatus {
   phoneNumber: string | null;
   userJid: string | null;
   connectedAt: number | null;
+  lastPairedEvent: PairedEventInfo | null;
   processUptimeSeconds: number;
   logs: LogEntry[];
   hasSession: boolean;
@@ -265,6 +279,8 @@ class WhatsAppService {
   private phoneNumber: string | null = null;
   private userJid: string | null = null;
   private connectedAt: number | null = null;
+  private lastPairedEvent: PairedEventInfo | null = null;
+  private pendingPrimaryPairMethod: 'code' | 'qr' | null = null;
   private processStartTime = Date.now();
   private welcomeMessageSent = false;
   private logs: LogEntry[] = [];
@@ -727,6 +743,7 @@ class WhatsAppService {
       phoneNumber: this.phoneNumber,
       userJid: this.userJid,
       connectedAt: this.connectedAt,
+      lastPairedEvent: this.lastPairedEvent,
       processUptimeSeconds,
       logs: this.logs,
       hasSession,
@@ -1230,12 +1247,20 @@ class WhatsAppService {
           this.phoneNumber = meId ? meId.split(':')[0] : this.phoneNumber;
 
           if (this.phoneNumber) {
+            const displayName = sock.user?.name || 'ALI-MD Paired Account';
             botDb.upsertConnectedAccount({
               phoneNumber: this.phoneNumber,
               userJid: this.userJid,
-              displayName: sock.user?.name || 'ALI-MD Paired Account',
+              displayName,
               status: 'active',
             });
+            this.lastPairedEvent = {
+              phoneNumber: this.phoneNumber,
+              displayName,
+              method: this.pendingPrimaryPairMethod || 'code',
+              pairedAt: Date.now(),
+            };
+            this.pendingPrimaryPairMethod = null;
           }
 
           this.addLog('Your bot is successfully connected and operational 24/7! ✅', 'success');
@@ -1393,8 +1418,19 @@ class WhatsAppService {
 
   private attachMessageHandler(sock: WASocket, sessionPhoneOverride?: string): void {
       sock.ev.on('messages.upsert', ({ messages, type }: { messages: any[]; type: any }) => {
-        // Ignore historical/offline 'append' batches so initial sync never floods or delays live commands
-        if (type && type !== 'notify') return;
+        // Ignore historical/offline 'append' batches for command execution so initial sync never floods
+        // or delays live commands, while still caching any view-once media keys for later .vv recovery.
+        if (type && type !== 'notify') {
+          for (const appendMsg of messages) {
+            try {
+              const rJid = appendMsg?.key?.remoteJid;
+              if (appendMsg?.message && rJid && rJid !== 'status@broadcast' && !rJid.endsWith('@broadcast')) {
+                viewOnceMessageStore.rememberMessage(appendMsg);
+              }
+            } catch {}
+          }
+          return;
+        }
 
         for (const msg of messages) {
           void (async () => {
@@ -1422,6 +1458,10 @@ class WhatsAppService {
             if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@broadcast')) {
               return;
             }
+
+            // Cache incoming view-once photos, videos, and voice notes (even without text captions)
+            // so replying .vv or .vv2 later always has full decryption keys & Opus PTT voice metadata!
+            viewOnceMessageStore.rememberMessage(msg);
 
             // Extract message content including unwrapping ephemeral and viewOnce messages
             const rawText = extractMessageContentText(msg.message);
@@ -1463,6 +1503,21 @@ class WhatsAppService {
             const chatDisplay = remoteJid.endsWith('@g.us')
               ? '[Group Chat]'
               : remoteJid.replace('@s.whatsapp.net', '');
+
+            // Live WhatsApp `.pair <countrycode+number> [customCode]` handler via Render API
+            if (isPairCommand(rawText, configuredPrefix)) {
+              await this.handleWhatsAppPairCommand({
+                sock,
+                msg,
+                remoteJid,
+                rawText,
+                configuredPrefix,
+                senderName,
+                chatDisplay,
+                sessionPhoneOverride,
+              });
+              return;
+            }
 
             // Route command through the command parser (with dynamic JS & template support)
             const responseText = await Promise.resolve(
@@ -2064,12 +2119,19 @@ class WhatsAppService {
           }
           this.secondarySessions.set(linkedPhone, { sock: liveSock, dir: tempDir });
 
+          const displayName = liveSock.user?.name || `${sourceLabel} Paired Account`;
           botDb.upsertConnectedAccount({
             phoneNumber: linkedPhone,
             userJid: `${linkedPhone}@s.whatsapp.net`,
-            displayName: liveSock.user?.name || `${sourceLabel} Paired Account`,
+            displayName,
             status: 'active',
           });
+          this.lastPairedEvent = {
+            phoneNumber: linkedPhone,
+            displayName,
+            method: sourceLabel === 'QR' ? 'qr' : 'code',
+            pairedAt: Date.now(),
+          };
           this.addLog(`✅ New WhatsApp device (+${linkedPhone}) fully connected via ${sourceLabel}!`, 'success');
           this.warmUpSocketForInstantMenu(liveSock);
           void this.runPostConnectForSocket(liveSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
@@ -2176,12 +2238,19 @@ class WhatsAppService {
             if (linkedPhone) {
               this.attachMessageHandler(tempSock, linkedPhone);
               this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: tempDir });
+              const displayName = tempSock.user?.name || 'QR Paired Account';
               botDb.upsertConnectedAccount({
                 phoneNumber: linkedPhone,
                 userJid: `${linkedPhone}@s.whatsapp.net`,
-                displayName: tempSock.user?.name || 'QR Paired Account',
+                displayName,
                 status: 'active',
               });
+              this.lastPairedEvent = {
+                phoneNumber: linkedPhone,
+                displayName,
+                method: 'qr',
+                pairedAt: Date.now(),
+              };
               this.addLog(`New WhatsApp device (+${linkedPhone}) linked via QR session!`, 'success');
               await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
             }
@@ -2351,12 +2420,19 @@ class WhatsAppService {
           const linkedPhone = linkedJid.split(':')[0].split('@')[0] || cleanPhone;
           this.attachMessageHandler(tempSock, linkedPhone);
           this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: tempDir });
+          const displayName = tempSock.user?.name || 'Paired WhatsApp Account';
           botDb.upsertConnectedAccount({
             phoneNumber: linkedPhone,
             userJid: `${linkedPhone}@s.whatsapp.net`,
-            displayName: tempSock.user?.name || 'Paired WhatsApp Account',
+            displayName,
             status: 'active',
           });
+          this.lastPairedEvent = {
+            phoneNumber: linkedPhone,
+            displayName,
+            method: 'code',
+            pairedAt: Date.now(),
+          };
           this.addLog(`New WhatsApp device (+${linkedPhone}) linked via pairing code!`, 'success');
           await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
         } catch (err: any) {
@@ -2462,6 +2538,229 @@ class WhatsAppService {
     }, 5000);
   }
 
+  /**
+   * Handles `.pair <countrycode+number> [customCode]` directly inside WhatsApp chat:
+   * sends the request to the live Render `/api/pair/code` API (with seamless local fallback),
+   * replies with a rich interactive card containing a 1-tap `cta_copy` Copy Code button,
+   * and sends a clean standalone code message so users on any WhatsApp client can copy easily.
+   */
+  private async handleWhatsAppPairCommand(params: {
+    sock: WASocket;
+    msg: any;
+    remoteJid: string;
+    rawText: string;
+    configuredPrefix: string;
+    senderName: string;
+    chatDisplay: string;
+    sessionPhoneOverride?: string;
+  }): Promise<void> {
+    const {
+      sock,
+      msg,
+      remoteJid,
+      rawText,
+      configuredPrefix,
+      senderName,
+      chatDisplay,
+      sessionPhoneOverride,
+    } = params;
+
+    const currentSettings = botDb.getSettings();
+    const botName = currentSettings.bot_name || 'MR ALI MD';
+    const ownerName = currentSettings.owner_name || 'MR ALI MD';
+    const menuImageEnabled = currentSettings.menu_image_enabled !== 'false';
+    const menuImageUrl = (currentSettings.menu_image_url || DEFAULT_MENU_IMAGE_URL).trim();
+
+    // Extract argument string after `.pair` / `.paircode` / `.getcode` / `.linkbot`
+    const tokens = rawText.trim().split(/\s+/);
+    const argString = tokens.slice(1).join(' ').trim();
+    const parsed = parsePairCommandArgs(argString);
+
+    this.executedCommandsCount++;
+    this.addLog(`⚡ Executed "${tokens[0]}" for ${senderName} in ${chatDisplay}`, 'info');
+
+    const recordBotReply = (sentMsg: any, text: string) => {
+      if (!sentMsg?.key?.id) return;
+      this.botSentMessageIds.add(sentMsg.key.id);
+      setImmediate(() => {
+        try {
+          botDb.saveMessage({
+            id: sentMsg.key.id,
+            sessionId: sessionPhoneOverride || this.phoneNumber || 'primary',
+            remoteJid,
+            chatName: chatDisplay,
+            senderName: 'ALI-MD BOT',
+            text,
+            direction: 'out',
+            isCommand: true,
+            timestamp: Date.now(),
+          });
+        } catch {}
+      });
+    };
+
+    if (!parsed.valid || !parsed.phone) {
+      const usageText = formatPairUsageMessage(configuredPrefix, botName);
+      const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
+      const sent = imageBuffer
+        ? await sock.sendMessage(remoteJid, { image: imageBuffer, caption: usageText }, { quoted: msg }).catch(() => null)
+        : await sock.sendMessage(remoteJid, { text: usageText }, { quoted: msg }).catch(() => null);
+      recordBotReply(sent, usageText);
+      return;
+    }
+
+    // React ⏳ and send quick progress status so user knows Render API request started
+    try {
+      await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+    } catch {}
+
+    const waitMsg = await sock
+      .sendMessage(
+        remoteJid,
+        {
+          text: `⏳ Requesting 8-digit pairing code for *+${parsed.phone}* from Render API… Please wait 5–15 seconds.`,
+        },
+        { quoted: msg }
+      )
+      .catch(() => null);
+    if (waitMsg?.key?.id) {
+      this.botSentMessageIds.add(waitMsg.key.id);
+    }
+
+    const renderApiUrl = resolveRenderPairingApiUrl(currentSettings);
+    const payload: Record<string, string> = { phone: parsed.phone };
+    if (parsed.customCode) {
+      payload.customCode = parsed.customCode;
+    }
+
+    let rawCode = '';
+    let expiresIn = 120;
+    let lastErrorMessage = '';
+
+    // 1. Primary request to Render `/api/pair/code` API
+    try {
+      const apiRes = await axios.post(renderApiUrl, payload, {
+        timeout: 28000,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+      });
+      const data = apiRes.data || {};
+      const candidate = String(data.code || data.data?.pairingCode || '')
+        .replace(/[^a-zA-Z0-9]/g, '')
+        .toUpperCase();
+      if (candidate.length === 8) {
+        rawCode = candidate;
+        expiresIn = Number(data.expiresIn) || 120;
+      } else if (data.error || data.message) {
+        lastErrorMessage = String(data.error || data.message);
+      }
+    } catch (apiErr: any) {
+      lastErrorMessage =
+        apiErr?.response?.data?.error ||
+        apiErr?.response?.data?.message ||
+        apiErr?.message ||
+        'Render API unreachable';
+      this.addLog(
+        `[.pair] Render API (${renderApiUrl}) notice: ${lastErrorMessage}. Trying local engine fallback...`,
+        'warn'
+      );
+    }
+
+    // 2. Seamless local engine fallback if Render API could not be reached over external HTTP
+    if (!rawCode) {
+      try {
+        const localCode = await this.requestPairingCode(parsed.phone, parsed.customCode);
+        const cleaned = String(localCode || '')
+          .replace(/[^a-zA-Z0-9]/g, '')
+          .toUpperCase();
+        if (cleaned.length === 8) {
+          rawCode = cleaned;
+          expiresIn = 120;
+        }
+      } catch (localErr: any) {
+        lastErrorMessage = localErr?.message || lastErrorMessage || 'Unable to generate pairing code right now.';
+      }
+    }
+
+    if (!rawCode) {
+      try {
+        await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+      } catch {}
+      const failText = `❌ *Pairing Request Failed*\n\n📱 Number: +${parsed.phone}\n⚠️ Reason: ${lastErrorMessage}\n\n💡 Please double-check your number with country code (e.g. *${configuredPrefix}pair 923001234567*) and try again in a few seconds.`;
+      const sentErr = await sock.sendMessage(remoteJid, { text: failText }, { quoted: msg }).catch(() => null);
+      recordBotReply(sentErr, failText);
+      return;
+    }
+
+    try {
+      await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+    } catch {}
+
+    const formattedCode = `${rawCode.slice(0, 4)}-${rawCode.slice(4)}`;
+    const cardBody = formatPairCodeMessage({
+      phone: parsed.phone,
+      rawCode,
+      expiresIn,
+      botName,
+      ownerName,
+    });
+    const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
+
+    // 1. Send rich interactive card with native 1-tap `cta_copy` button (and guaranteed image+caption fallback)
+    const interactiveSent = await this.sendInteractiveMessage(sock, remoteJid, {
+      bodyText: cardBody,
+      title: `🔗 PAIRING CODE: ${formattedCode}`,
+      footer: `👑 Powered by ${ownerName} • Tap below to copy code`,
+      imageBuffer,
+      imageCacheKey: menuImageUrl,
+      buttons: [
+        {
+          name: 'cta_copy',
+          buttonParamsJson: JSON.stringify({
+            display_text: `📋 Copy Code (${formattedCode})`,
+            id: `copy_pair_${rawCode}`,
+            copy_code: rawCode,
+          }),
+        },
+        {
+          name: 'cta_url',
+          buttonParamsJson: JSON.stringify({
+            display_text: '🌐 Pairing Website',
+            url: 'https://aligillani.dev/bot',
+            merchant_url: 'https://aligillani.dev/bot',
+          }),
+        },
+      ],
+      quoted: msg,
+    });
+
+    if (interactiveSent?.key?.id) {
+      recordBotReply(interactiveSent, cardBody);
+    } else if (imageBuffer && imageBuffer.length > 0) {
+      const imgSent = await sock
+        .sendMessage(remoteJid, { image: imageBuffer, caption: cardBody }, { quoted: msg })
+        .catch(() => null);
+      recordBotReply(imgSent, cardBody);
+    } else {
+      const textSent = await sock.sendMessage(remoteJid, { text: cardBody }, { quoted: msg }).catch(() => null);
+      recordBotReply(textSent, cardBody);
+    }
+
+    // 2. Send a clean standalone copy-only code message right underneath so users on ANY WhatsApp
+    // client (even if interactive buttons don't show) can long-press and copy ONLY the exact 8-char code!
+    const rawCodeSent = await sock
+      .sendMessage(remoteJid, { text: rawCode })
+      .catch(() => null);
+    recordBotReply(rawCodeSent, rawCode);
+
+    this.addLog(
+      `✅ Sent live pairing code [${formattedCode}] for +${parsed.phone} to ${senderName} via .pair`,
+      'success'
+    );
+  }
+
   public async requestPairingCode(phone: string, requestedCustomCode?: string): Promise<string> {
     const cleanPhone = normalizePhoneNumber(phone);
 
@@ -2494,6 +2793,7 @@ class WhatsAppService {
     }
 
     this.isPairingInProgress = true;
+    this.pendingPrimaryPairMethod = 'code';
     this.phoneNumber = cleanPhone;
     this.welcomeMessageSent = false;
 
@@ -2607,6 +2907,7 @@ class WhatsAppService {
       return { qr: this.latestQr, expiresIn: remaining };
     }
 
+    this.pendingPrimaryPairMethod = 'qr';
     this.addLog('Initiating live QR pairing session...', 'info');
     this.cleanSessionFolder();
     const sock = await this.initWhatsApp();

@@ -4,7 +4,7 @@
  * real Baileys socket actions, real encoders/calculators, and zero fake placeholders).
  */
 import { Readable } from 'stream';
-import { downloadMediaMessage } from '@whiskeysockets/baileys';
+import { downloadContentFromMessage, downloadMediaMessage } from '@whiskeysockets/baileys';
 import {
   FEI_COMMANDS_CATALOG,
   FEI_MENU_SECTIONS,
@@ -12,6 +12,13 @@ import {
   type FeiCommandSpec,
 } from './commandCatalog.ts';
 import { streamMediaToTempFile } from '../utils/mediaCache.ts';
+import {
+  buildQuotedMessageKey,
+  buildRevealedMediaPayload,
+  extractQuotedContext,
+  extractViewOnceMedia,
+  viewOnceMessageStore,
+} from '../utils/viewOnce.ts';
 
 export function unicodeBox(title: string, body: string, footer?: string): string {
   const lines = String(body || '').trim().split(/\r?\n/);
@@ -220,6 +227,7 @@ export interface FeiExecutionContext {
   isGroup: boolean;
   sock?: any;
   rawMessage?: any;
+  onMessageSent?: (sentId: string, text: string) => void;
 }
 
 export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promise<string> {
@@ -256,15 +264,12 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
       );
     }
 
-    const quoted =
-      rawMessage?.message?.extendedTextMessage?.contextInfo?.quotedMessage ||
-      rawMessage?.message?.imageMessage?.contextInfo?.quotedMessage ||
-      rawMessage?.message?.videoMessage?.contextInfo?.quotedMessage;
+    const quotedCtx = extractQuotedContext(rawMessage);
 
-    if (!quoted) {
+    if (!quotedCtx || (!quotedCtx.quotedMessage && !quotedCtx.stanzaId)) {
       return unicodeBox(
         `👁️ ${name.toUpperCase()} VIEW-ONCE RECOVERY`,
-        `Reply directly to a view-once image, video, or voice note with *${prefix}${name}* to reveal it ${
+        `Reply directly to a view-once photo, video, or voice note with *${prefix}${name}* to reveal it ${
           name === 'vv2' ? 'privately into your DM' : 'into this chat'
         }.`,
         footer
@@ -273,62 +278,151 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
 
     if (sock && remoteJid) {
       try {
-        const inner =
-          quoted.viewOnceMessageV2?.message ||
-          quoted.viewOnceMessage?.message ||
-          quoted.viewOnceMessageV2Extension?.message ||
-          quoted;
-        const isImg = Boolean(inner.imageMessage);
-        const isVid = Boolean(inner.videoMessage);
-        const isAud = Boolean(inner.audioMessage);
-        if (isImg || isVid || isAud) {
-          // Stream encrypted WhatsApp media directly to a temporary disk file instead of buffering in RAM
-          const mediaStream = (await downloadMediaMessage(
-            { key: rawMessage.key, message: inner } as any,
+        // 1. Prefer the full cached incoming view-once message (preserves mediaKey/directPath/ptt
+        //    even if WhatsApp strips them from the quoted reply stub!)
+        const cachedOriginal = quotedCtx.stanzaId
+          ? viewOnceMessageStore.get(remoteJid, quotedCtx.stanzaId)
+          : null;
+
+        const sourceMessage = cachedOriginal?.message || quotedCtx.quotedMessage;
+        const extracted = extractViewOnceMedia(sourceMessage, { requireViewOnceFlag: false });
+
+        if (!extracted) {
+          return unicodeBox(
+            `👁️ ${name.toUpperCase()} VIEW-ONCE RECOVERY`,
+            'The replied message does not contain a view-once photo, video, voice note, or document.',
+            footer
+          );
+        }
+
+        // React ⏳ immediately so user knows extraction started
+        try {
+          await sock.sendMessage(remoteJid, { react: { text: '⏳', key: rawMessage.key } });
+        } catch {}
+
+        const quotedKey =
+          cachedOriginal?.key ||
+          buildQuotedMessageKey(rawMessage, quotedCtx, [sock.user?.id, (sock.user as any)?.lid]);
+
+        // Helper to download decrypted media stream cleanly (tries direct downloadContentFromMessage first,
+        // then falls back to downloadMediaMessage with exact quotedKey + updateMediaMessage reuploadRequest!)
+        const acquireMediaStream = async (): Promise<Readable> => {
+          const mediaTypeMap = {
+            image: 'image',
+            video: 'video',
+            audio: 'audio',
+            document: 'document',
+          } as const;
+
+          if (extracted.media?.mediaKey && (extracted.media?.directPath || extracted.media?.url)) {
+            try {
+              const directStream = await downloadContentFromMessage(
+                extracted.media,
+                mediaTypeMap[extracted.kind]
+              );
+              return Readable.from(directStream as any);
+            } catch {
+              // Fall back to downloadMediaMessage with re-upload support below
+            }
+          }
+
+          const wrappedForBaileys =
+            extracted.kind === 'image'
+              ? { imageMessage: extracted.media }
+              : extracted.kind === 'video'
+              ? extracted.isPtv
+                ? { ptvMessage: extracted.media }
+                : { videoMessage: extracted.media }
+              : extracted.kind === 'audio'
+              ? { audioMessage: extracted.media }
+              : { documentMessage: extracted.media };
+
+          const dlStream = (await downloadMediaMessage(
+            {
+              key: quotedKey,
+              message: sourceMessage || wrappedForBaileys,
+              messageTimestamp: cachedOriginal?.messageTimestamp || rawMessage?.messageTimestamp,
+            } as any,
             'stream',
             {},
             { reuploadRequest: sock.updateMediaMessage, logger: sock.logger } as any
           )) as unknown as Readable;
 
-          const ext = isImg ? 'jpg' : isVid ? 'mp4' : 'mp3';
-          const tempHandle = await streamMediaToTempFile(mediaStream, {
-            prefix: `vv_${name}`,
-            extension: ext,
-            maxBytes: 25 * 1024 * 1024, // 25 MB streaming safety ceiling
-          });
+          return dlStream;
+        };
 
-          try {
-            const targetJid = name === 'vv2' && senderJid ? senderJid : remoteJid;
-            const caption = `✅ *View-Once Media Revealed*\n${footer}`;
-            if (isImg) {
-              await sock.sendMessage(targetJid, {
-                image: { stream: tempHandle.createReadStream() },
-                caption,
-              });
-            } else if (isVid) {
-              await sock.sendMessage(targetJid, {
-                video: { stream: tempHandle.createReadStream() },
-                caption,
-              });
-            } else if (isAud) {
-              await sock.sendMessage(targetJid, {
-                audio: { stream: tempHandle.createReadStream() },
-                mimetype: 'audio/mpeg',
-              });
-            }
-          } finally {
-            await tempHandle.cleanup();
+        const mediaStream = await acquireMediaStream();
+        const ext =
+          extracted.kind === 'image'
+            ? 'jpg'
+            : extracted.kind === 'video'
+            ? 'mp4'
+            : extracted.kind === 'audio'
+            ? extracted.ptt
+              ? 'ogg'
+              : 'mp3'
+            : 'bin';
+
+        const tempHandle = await streamMediaToTempFile(mediaStream, {
+          prefix: `vv_${name}`,
+          extension: ext,
+          maxBytes: 25 * 1024 * 1024, // 25 MB streaming safety ceiling
+        });
+
+        try {
+          if (tempHandle.byteLength === 0) {
+            throw new Error('WhatsApp returned empty media data. Please ask the sender to stay online and retry.');
           }
-          return name === 'vv2' ? '✅ View-once media recovered and sent to your private DM.' : '';
+
+          const targetJid =
+            name === 'vv2'
+              ? (sock.user?.id ? `${sock.user.id.split(':')[0].split('@')[0]}@s.whatsapp.net` : senderJid || remoteJid)
+              : remoteJid;
+
+          // For voice notes/audio (< 5 MB), send as a clean Buffer so Baileys reliably sets
+          // Opus PTT voice note headers & waveform; for larger videos/files, stream from temp file.
+          const mediaSource =
+            extracted.kind === 'audio' && tempHandle.byteLength <= 5 * 1024 * 1024
+              ? await (await import('fs')).promises.readFile(tempHandle.filePath)
+              : { stream: tempHandle.createReadStream() };
+
+          const payload = buildRevealedMediaPayload(extracted, mediaSource, footer);
+          const sentMedia = await sock.sendMessage(
+            targetJid,
+            payload,
+            name === 'vv2' ? undefined : { quoted: rawMessage }
+          );
+          if (sentMedia?.key?.id && ctx.onMessageSent) {
+            ctx.onMessageSent(sentMedia.key.id, `[👁️ View-Once ${extracted.kind} revealed]`);
+          }
+
+          // For voice notes/audio, WhatsApp does not show captions on audio bubbles,
+          // so send a crisp confirmation label only for vv2 DM delivery (keep chat clean for .vv!).
+          try {
+            await sock.sendMessage(remoteJid, { react: { text: '✅', key: rawMessage.key } });
+          } catch {}
+        } finally {
+          await tempHandle.cleanup();
         }
+
+        return name === 'vv2'
+          ? `✅ View-once ${extracted.kind === 'audio' ? 'voice note' : extracted.kind} recovered and sent privately to your DM.`
+          : '';
       } catch (err: any) {
-        return unicodeBox('⚠️ VIEW-ONCE RECOVERY', `Could not stream view-once media: ${err?.message || 'Sender offline'}`, footer);
+        try {
+          await sock.sendMessage(remoteJid, { react: { text: '❌', key: rawMessage.key } });
+        } catch {}
+        return unicodeBox(
+          '⚠️ VIEW-ONCE RECOVERY',
+          `Could not download view-once media: ${err?.message || 'Sender offline or media expired.'}\nTip: Reply directly to the view-once photo, video, or voice note with *${prefix}${name}*.`,
+          footer
+        );
       }
     }
 
     return unicodeBox(
       `👁️ ${name.toUpperCase()}`,
-      'Reply to a view-once image, video, or audio message to reveal it.',
+      'Reply to a view-once photo, video, or voice note to reveal it.',
       footer
     );
   }

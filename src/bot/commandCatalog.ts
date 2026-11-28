@@ -140,14 +140,15 @@ export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = [
 
   // 9. General (18 working core commands)
   { name: 'menu', aliases: ['allmenu', 'cmenu', 'typemenu'], sectionKey: 'General', usage: '.menu', description: 'Open the interactive greeting menu card with category browser.', badge: 'Core', featured: true },
+  { name: 'pair', aliases: ['paircode', 'getcode', 'linkbot'], sectionKey: 'General', usage: '.pair <countrycode+number> [customCode]', description: 'Generate a live 8-digit WhatsApp pairing code via Render API right inside chat.', badge: 'Pairing', featured: true },
   { name: 'swipemenu', aliases: ['cardsmenu'], sectionKey: 'General', usage: '.swipemenu', description: 'Open the 14-card swipeable WhatsApp carousel menu.', badge: 'Carousel', featured: true },
   { name: 'alive', aliases: ['botstatus'], sectionKey: 'General', usage: '.alive', description: 'Verify bot online status with official portrait banner.', badge: 'System', featured: true },
   { name: 'ping', aliases: ['speed', 'ping2', 'pings'], sectionKey: 'General', usage: '.ping', description: 'Measure real-time bot connection latency in milliseconds.', badge: 'Latency', featured: true },
   { name: 'runtime', aliases: ['uptime', 'activetime'], sectionKey: 'General', usage: '.runtime', description: 'Check continuous 24/7 server uptime duration.', badge: 'Uptime', featured: true },
   { name: 'owner', aliases: ['creator'], sectionKey: 'General', usage: '.owner', description: 'Display bot owner and administrator profile.', badge: 'Owner', featured: true },
   { name: 'help', aliases: ['support', 'tips'], sectionKey: 'General', usage: '.help', description: 'Show quick usage tips and command guide.', badge: 'Guide' },
-  { name: 'vv', aliases: ['viewonce'], sectionKey: 'General', usage: '.vv (reply to view-once)', description: 'Reveal any view-once photo, video, or voice note in current chat.', badge: 'View-Once', featured: true },
-  { name: 'vv2', aliases: ['vv3'], sectionKey: 'General', usage: '.vv2 (reply to view-once)', description: 'Recover any view-once media privately into your DM.', badge: 'Private VV' },
+  { name: 'vv', aliases: ['viewonce', 'readvo', 'rvo', 'vc'], sectionKey: 'General', usage: '.vv (reply to view-once)', description: 'Reveal any view-once photo, video, or voice note in current chat.', badge: 'View-Once', featured: true },
+  { name: 'vv2', aliases: ['vv3', 'vvd'], sectionKey: 'General', usage: '.vv2 (reply to view-once)', description: 'Recover any view-once photo, video, or voice note privately into your DM.', badge: 'Private VV' },
   { name: 'calc', aliases: ['calculate'], sectionKey: 'General', usage: '.calc <expression>', description: 'Evaluate mathematical expressions (e.g. .calc (25*4)+10).', badge: 'Math', featured: true },
   { name: 'time', aliases: ['timenow', 'worldtime'], sectionKey: 'General', usage: '.time', description: 'Display current server clock time and UTC timestamp.', badge: 'Clock' },
   { name: 'date', aliases: ['dayinfo'], sectionKey: 'General', usage: '.date', description: 'Display current formatted calendar date.', badge: 'Calendar' },

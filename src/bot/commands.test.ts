@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {
   isAliveCommand,
   isMenuCommand,
+  isPairCommand,
   extractMessageContentText,
   handleCommand,
   formatUptime,
   ALIVE_RESPONSE_MESSAGE,
   getCategorySubmenuMessage,
+  parsePairCommandArgs,
+  resolveRenderPairingApiUrl,
 } from './commands.ts';
 
 test('isAliveCommand matches .alive command and alive alias', () => {
@@ -390,6 +393,53 @@ test('handleCommand responds to .menu, menu, allmenu, and help identically', () 
   assert.ok(res4?.includes('GENERAL COMMANDS'));
   assert.ok(res1?.includes('Hello, Tester!'));
   assert.ok(res2?.includes('Hello, Tester!'));
+});
+
+test('isPairCommand and parsePairCommandArgs handle country-code numbers, spaces, and optional custom codes', () => {
+  assert.equal(isPairCommand('.pair 923001234567'), true);
+  assert.equal(isPairCommand('.pair'), true);
+  assert.equal(isPairCommand('.paircode +92 300 1234567'), true);
+  assert.equal(isPairCommand('!pair 923001234567', '!'), true);
+  assert.equal(isPairCommand('.menu'), false);
+
+  const basic = parsePairCommandArgs('923001234567');
+  assert.equal(basic.valid, true);
+  assert.equal(basic.phone, '923001234567');
+  assert.equal(basic.customCode, undefined);
+
+  const spacedWithCustom = parsePairCommandArgs('+92 300 1234567 MRALIVIP');
+  assert.equal(spacedWithCustom.valid, true);
+  assert.equal(spacedWithCustom.phone, '923001234567');
+  assert.equal(spacedWithCustom.customCode, 'MRAL1V1P');
+
+  const empty = parsePairCommandArgs('');
+  assert.equal(empty.valid, false);
+
+  const invalid = parsePairCommandArgs('123');
+  assert.equal(invalid.valid, false);
+});
+
+test('resolveRenderPairingApiUrl targets Render /api/pair/code and skips localhost/placeholders', () => {
+  assert.equal(
+    resolveRenderPairingApiUrl({}, ''),
+    'https://alixmd-7de8.onrender.com/api/pair/code'
+  );
+  assert.equal(
+    resolveRenderPairingApiUrl({ keep_alive_url: 'https://test-bot-deploy.onrender.com' }, ''),
+    'https://alixmd-7de8.onrender.com/api/pair/code'
+  );
+  assert.equal(
+    resolveRenderPairingApiUrl({ keep_alive_url: 'https://alixmd-7de8.onrender.com/health' }, ''),
+    'https://alixmd-7de8.onrender.com/api/pair/code'
+  );
+  assert.equal(
+    resolveRenderPairingApiUrl({}, 'https://custom-bot.onrender.com/'),
+    'https://custom-bot.onrender.com/api/pair/code'
+  );
+
+  // handleCommand('.pair') without args returns clear usage guide
+  const usage = handleCommand('.pair', { senderName: 'Ali' });
+  assert.ok(typeof usage === 'string' && usage.includes('.pair 923001234567'));
 });
 
 

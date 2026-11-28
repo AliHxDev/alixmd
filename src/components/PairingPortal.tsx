@@ -15,12 +15,14 @@ import {
   KeyRound,
   Monitor,
   Phone,
+  PlusCircle,
   QrCode,
   RefreshCw,
   Server,
   Shield,
   ShieldCheck,
   Shuffle,
+  Sparkles,
   Terminal,
   Wifi,
   Zap,
@@ -34,9 +36,12 @@ import {
   OWNER_PROFILE_IMAGE_URL,
   buildClusterNodes,
   computeClusterMetrics,
+  detectCompletedPairingEvent,
   formatPortalPairingCode,
   getFeaturedMainCommands,
+  type ActivePairAttempt,
   type ClusterNodeInfo,
+  type PairedEventSnapshot,
 } from '../utils/pairingPortal';
 import type { BotStatus } from '../types';
 import { apiFetch } from '../config/backendUrl';
@@ -112,6 +117,11 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
   const [qrStatusNote, setQrStatusNote] = useState(
     'Open WhatsApp → Linked Devices → Link a Device → Scan QR.'
   );
+
+  // Pairing completion celebration & "Pair Another Number" state
+  const [activePairAttempt, setActivePairAttempt] = useState<ActivePairAttempt | null>(null);
+  const [pairedSuccess, setPairedSuccess] = useState<PairedEventSnapshot | null>(null);
+  const [pairAnotherMode, setPairAnotherMode] = useState<boolean>(false);
 
   // 49-Node cluster state (collapsed by default for visual clarity)
   const [nodes, setNodes] = useState<ClusterNodeInfo[]>(() =>
@@ -347,6 +357,98 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
     };
   }, [loadClusterStatus, logActivity]);
 
+  const completePairingSuccess = useCallback(
+    (matched: PairedEventSnapshot) => {
+      if (pairCountdownRef.current) {
+        clearInterval(pairCountdownRef.current);
+        pairCountdownRef.current = null;
+      }
+      setActivePairAttempt(null);
+      setPairAnotherMode(false);
+      setPairedSuccess(matched);
+      setShowPairResult(false);
+      setPairCode('');
+      setQrDataUrl(null);
+      logActivity(
+        `WhatsApp +${matched.phoneNumber} paired successfully via ${
+          matched.method === 'qr' ? 'Live QR Scan' : '8-Digit Code'
+        }!`,
+        'success'
+      );
+      showToast(`+${matched.phoneNumber} paired successfully!`, 'success');
+      loadClusterStatus(true);
+    },
+    [loadClusterStatus, logActivity, showToast]
+  );
+
+  // Detect pairing completion from parent status updates
+  useEffect(() => {
+    if (!activePairAttempt || pairedSuccess) return;
+    const matched = detectCompletedPairingEvent(status, activePairAttempt);
+    if (matched) {
+      completePairingSuccess(matched);
+    }
+  }, [activePairAttempt, pairedSuccess, status, completePairingSuccess]);
+
+  // Poll /api/pairing/status every 2.5s while a user is actively pairing (handles primary & secondary numbers)
+  useEffect(() => {
+    if (!activePairAttempt || pairedSuccess) return;
+    let cancelled = false;
+
+    const checkPairingStatus = async () => {
+      try {
+        const res = await apiFetch('/api/pairing/status', {
+          headers: { Accept: 'application/json' },
+        });
+        if (!res.ok || cancelled) return;
+        const payload = await res.json().catch(() => null);
+        const snap = payload?.data || payload;
+        const matched = detectCompletedPairingEvent(snap, activePairAttempt);
+        if (matched && !cancelled) {
+          completePairingSuccess(matched);
+        }
+      } catch {
+        // Retry on next poll tick
+      }
+    };
+
+    const interval = setInterval(checkPairingStatus, 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [activePairAttempt, pairedSuccess, completePairingSuccess]);
+
+  // Reset the pairing studio cleanly so the user can pair another WhatsApp number
+  const handlePairAnotherNumber = useCallback(
+    (targetMode: 'pair' | 'qr' = 'pair') => {
+      if (pairCountdownRef.current) {
+        clearInterval(pairCountdownRef.current);
+        pairCountdownRef.current = null;
+      }
+      setPairAnotherMode(true);
+      setPairedSuccess(null);
+      setActivePairAttempt(null);
+      setPhoneInput('');
+      setCustomPairCode('');
+      setShowPairResult(false);
+      setPairCode('');
+      setPairDisplay('— — — —');
+      setPairTimerLabel('Waiting for API');
+      setPairStatusNote('Your real pairing code will appear here after the backend responds.');
+      setQrDataUrl(null);
+      setQrStatusNote('Open WhatsApp → Linked Devices → Link a Device → Scan QR.');
+      setActiveMode(targetMode);
+      logActivity('Pairing studio reset — ready to link another WhatsApp number.', 'info');
+      if (targetMode === 'pair') {
+        setTimeout(() => {
+          phoneInputRef.current?.focus();
+        }, 80);
+      }
+    },
+    [logActivity]
+  );
+
   // Request real 8-digit Baileys pairing code
   const handleRequestPairingCode = async () => {
     const cleanPhone = phoneInput.replace(/\D/g, '');
@@ -360,6 +462,15 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
       .replace(/[^a-zA-Z0-9]/g, '')
       .toUpperCase()
       .slice(0, 8);
+
+    const attemptStart = Date.now();
+    setPairedSuccess(null);
+    setActivePairAttempt({
+      startedAt: attemptStart,
+      method: 'code',
+      targetPhone: cleanPhone,
+      wasConnectedAtStart: Boolean(status?.connected),
+    });
 
     setIsRequestingCode(true);
     setShowPairResult(true);
@@ -424,6 +535,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
       showToast('Pairing code generated!', 'success');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to create pairing session.';
+      setActivePairAttempt(null);
       setPairDisplay('— — — —');
       setPairTimerLabel('Request failed');
       setPairStatusNote(msg);
@@ -436,6 +548,15 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
 
   // Request live QR code from real backend
   const handleCreateQrSession = async () => {
+    const attemptStart = Date.now();
+    setPairedSuccess(null);
+    setActivePairAttempt({
+      startedAt: attemptStart,
+      method: 'qr',
+      targetPhone: null,
+      wasConnectedAtStart: Boolean(status?.connected),
+    });
+
     setIsRequestingQr(true);
     setQrStatusNote('Generating a fresh QR session from MR ALI MD backend…');
 
@@ -476,6 +597,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
       showToast('Live QR code ready', 'success');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to create QR session.';
+      setActivePairAttempt(null);
       setQrStatusNote(msg);
       logActivity(`QR session failed: ${msg}`, 'error');
       showToast(msg, 'error');
@@ -573,6 +695,19 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
 
   const isBotConnected = status?.connected ?? false;
   const linkedPhone = status?.phoneNumber || (status?.userJid ? status.userJid.split('@')[0] : null);
+
+  // Show the celebratory paired success card whenever a pairing just succeeded OR an active
+  // session is already connected (until the user clicks "Pair Another Number")
+  const displayedPairedSuccess: PairedEventSnapshot | null =
+    pairedSuccess ??
+    (!pairAnotherMode && isBotConnected && linkedPhone
+      ? {
+          phoneNumber: linkedPhone,
+          displayName: status?.lastPairedEvent?.displayName || null,
+          method: status?.lastPairedEvent?.method || 'code',
+          pairedAt: status?.lastPairedEvent?.pairedAt || status?.connectedAt || Date.now(),
+        }
+      : null);
 
   const openCommandsPage = (section: string = 'All') => {
     setSelectedCategory(section);
@@ -825,10 +960,114 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                 <Pairing2DScene
                   activeMode={activeMode}
                   isBusy={isRequestingCode || isRequestingQr}
-                  isConnected={isBotConnected}
+                  isConnected={Boolean(displayedPairedSuccess) || isBotConnected}
                   hasActiveCode={Boolean(pairCode)}
                 />
 
+                {displayedPairedSuccess ? (
+                  <div
+                    id="pair-success-card"
+                    role="status"
+                    aria-live="polite"
+                    className="rounded-2xl border border-emerald-200/90 bg-gradient-to-br from-emerald-50/90 via-white to-blue-50/45 p-4 sm:p-5 space-y-4 shadow-sm"
+                  >
+                    {/* Celebratory Verified Header */}
+                    <div className="flex items-start gap-3.5">
+                      <div className="h-12 w-12 rounded-2xl bg-emerald-600 text-white grid place-items-center shrink-0 shadow-md shadow-emerald-600/25">
+                        <CheckCircle2 className="w-6 h-6" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-emerald-700">
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>WhatsApp Connected</span>
+                        </div>
+                        <h3 className="text-base sm:text-lg font-extrabold text-slate-900 leading-tight mt-0.5">
+                          Number Paired Successfully!
+                        </h3>
+                        <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                          Your WhatsApp bot is now live and running 24/7 on cloud servers.
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Paired Device Summary Strip */}
+                    <div className="rounded-xl border border-emerald-200/80 bg-white px-3.5 py-3 flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="h-9 w-9 rounded-xl bg-emerald-50 border border-emerald-200/80 grid place-items-center shrink-0">
+                          <Phone className="w-4 h-4 text-emerald-700" />
+                        </div>
+                        <div className="min-w-0">
+                          <p
+                            id="paired-phone-number"
+                            className="font-mono text-sm sm:text-base font-extrabold text-slate-900 tabular-nums truncate"
+                          >
+                            +{displayedPairedSuccess.phoneNumber}
+                          </p>
+                          <p className="text-[11px] font-medium text-slate-500 truncate">
+                            {displayedPairedSuccess.displayName
+                              ? `${displayedPairedSuccess.displayName} · `
+                              : ''}
+                            {displayedPairedSuccess.method === 'qr'
+                              ? 'Linked via Live QR Scan'
+                              : 'Linked via 8-Digit Code'}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1 text-[11px] font-bold text-emerald-700 whitespace-nowrap">
+                        <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+                        Online 24/7
+                      </span>
+                    </div>
+
+                    {/* Quick Test Tip */}
+                    <div className="rounded-xl border border-blue-100 bg-blue-50/75 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs text-slate-700 leading-snug">
+                        Send <code className="font-mono font-extrabold text-blue-700">.menu</code> in any WhatsApp chat to test your bot.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => copyText('.menu', 'Copied .menu command!')}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-white border border-blue-200 px-2.5 py-1 text-[11px] font-bold text-blue-700 hover:bg-blue-100/60 transition-colors cursor-pointer shrink-0"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>Copy .menu</span>
+                      </button>
+                    </div>
+
+                    {/* Primary Action: Pair Another Number */}
+                    <div className="space-y-2 pt-0.5">
+                      <button
+                        id="pair-another-number-btn"
+                        type="button"
+                        onClick={() => handlePairAnotherNumber('pair')}
+                        className="portal-cobalt-btn btn-2d-shimmer w-full rounded-xl px-5 py-3.5 text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                      >
+                        <PlusCircle className="w-4 h-4" />
+                        <span>Pair Another Number</span>
+                      </button>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handlePairAnotherNumber('qr')}
+                          className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:border-blue-300 hover:text-blue-700 hover:bg-blue-50/40 transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          <QrCode className="w-3.5 h-3.5 text-blue-600" />
+                          <span>Pair via QR</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openCommandsPage('All')}
+                          className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:border-blue-300 hover:text-blue-700 hover:bg-blue-50/40 transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          <Terminal className="w-3.5 h-3.5 text-blue-600" />
+                          <span>All Commands</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <>
                 {/* Segmented Method Switcher */}
                 <div
                   className="grid grid-cols-2 gap-1.5 rounded-xl bg-white border border-slate-200/90 p-1"
@@ -1073,6 +1312,8 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
 
                     <p className="text-xs text-slate-500">{qrStatusNote}</p>
                   </div>
+                )}
+                  </>
                 )}
               </div>
             </section>

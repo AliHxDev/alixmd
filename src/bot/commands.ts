@@ -3,6 +3,7 @@
  */
 import { botDb, type DynamicCommandRecord } from '../server/db.ts';
 import { formatUptime } from '../utils/format.ts';
+import { validatePhoneNumber, sanitizePairingCode, formatPairingCode } from '../utils/phone.ts';
 import { executeJsCommand } from '../server/commandRunner.ts';
 import {
   FEI_COMMANDS_CATALOG,
@@ -759,6 +760,158 @@ export function isAliveCommand(text: string | null | undefined, customPrefix?: s
 
 export const DEFAULT_MENU_IMAGE_URL = '/assets/aistudio/media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp';
 
+export const DEFAULT_RENDER_PAIRING_BASE_URL = 'https://alixmd-7de8.onrender.com';
+
+export function isPairCommand(text: string | null | undefined, customPrefix?: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  const clean = text.trim().toLowerCase();
+  const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
+  const prefixes = prefix !== '.' ? [prefix, '.'] : ['.'];
+  const keywords = ['pair', 'paircode', 'getcode', 'linkbot'];
+
+  for (const p of prefixes) {
+    for (const kw of keywords) {
+      if (clean === `${p}${kw}` || clean.startsWith(`${p}${kw} `)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export interface ParsedPairCommandArgs {
+  valid: boolean;
+  phone?: string;
+  customCode?: string;
+  error?: string;
+}
+
+/**
+ * Parses `.pair <countrycode+number> [optionalCustomCode]`.
+ * Supports spaced or punctuated numbers like `+92 300 1234567` and optional
+ * trailing 4-8 character custom pairing codes like `MRALIVIP`.
+ */
+export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
+  const trimmed = String(argString || '').trim();
+  if (!trimmed) {
+    return { valid: false, error: 'Missing phone number with country code.' };
+  }
+
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  let customCode: string | undefined;
+  let phoneTokens = [...tokens];
+
+  // If the last token looks like a custom 4-8 char code (has letters, or follows an already-valid phone number)
+  if (tokens.length >= 2) {
+    const lastToken = tokens[tokens.length - 1];
+    const cleanLast = lastToken.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+    const restPhoneCandidate = tokens.slice(0, -1).join('');
+    const restDigits = restPhoneCandidate.replace(/\D/g, '');
+    const hasLetter = /[A-Z]/.test(cleanLast);
+
+    if (cleanLast.length >= 4 && cleanLast.length <= 8 && (hasLetter || restDigits.length >= 8)) {
+      if (restDigits.length >= 7) {
+        phoneTokens = tokens.slice(0, -1);
+        const sanitized = sanitizePairingCode(cleanLast);
+        if (/^[1-9A-HJ-NP-TV-Z]{8}$/.test(sanitized)) {
+          customCode = sanitized;
+        }
+      }
+    }
+  }
+
+  const rawPhone = phoneTokens.join('');
+  const validation = validatePhoneNumber(rawPhone);
+  if (!validation.valid || !validation.normalized) {
+    return {
+      valid: false,
+      error: validation.error || 'Invalid phone number. Include country code (e.g. 923001234567).',
+    };
+  }
+
+  return {
+    valid: true,
+    phone: validation.normalized,
+    customCode,
+  };
+}
+
+/**
+ * Resolves the live Render API `/api/pair/code` endpoint URL.
+ */
+export function resolveRenderPairingApiUrl(
+  settings?: Record<string, string>,
+  envUrl?: string
+): string {
+  const candidates = [
+    (envUrl ?? process.env.RENDER_EXTERNAL_URL ?? '').trim(),
+    (settings?.keep_alive_url ?? '').trim(),
+    DEFAULT_RENDER_PAIRING_BASE_URL,
+  ];
+
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const parsed = new URL(candidate.startsWith('http') ? candidate : `https://${candidate}`);
+      const host = parsed.hostname.toLowerCase();
+      if (
+        !host ||
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host.includes('example.com') ||
+        host.includes('test-bot-deploy') ||
+        host.includes('placeholder')
+      ) {
+        continue;
+      }
+      const cleanOrigin = `${parsed.protocol}//${parsed.host}`.replace(/\/+$/, '');
+      return `${cleanOrigin}/api/pair/code`;
+    } catch {
+      continue;
+    }
+  }
+
+  return `${DEFAULT_RENDER_PAIRING_BASE_URL}/api/pair/code`;
+}
+
+export function formatPairUsageMessage(prefix: string = '.', botName: string = 'MR ALI MD'): string {
+  return `╭━━━〔 🔗 *${botName.toUpperCase()} PAIRING* 〕━━━┈⊷
+┃ 📱 *Usage:* ${prefix}pair 923001234567
+┃ ✨ *Custom Code:* ${prefix}pair 923001234567 MRALIVIP
+┃ 🌍 *Tip:* Enter number with country code (no + or 0)
+╰━━━━━━━━━━━━━━━━━━┈⊷
+
+➤ Send *${prefix}pair <countrycode+number>* to get your live 8-digit WhatsApp pairing code instantly!`;
+}
+
+export function formatPairCodeMessage(params: {
+  phone: string;
+  rawCode: string;
+  expiresIn?: number;
+  botName?: string;
+  ownerName?: string;
+}): string {
+  const formatted = formatPairingCode(params.rawCode);
+  const expires = params.expiresIn && params.expiresIn > 0 ? params.expiresIn : 120;
+  const botName = (params.botName || 'MR ALI MD').toUpperCase();
+  const ownerName = params.ownerName || 'MR ALI MD';
+
+  return `╭━━━〔 🔗 *${botName} PAIRING CODE* 〕━━━┈⊷
+┃ 📱 *Number:* +${params.phone}
+┃ 🔑 *Code:* *${formatted}*
+┃ ⏱️ *Expires In:* ${expires}s
+┃ 🟢 *Server:* Render Cloud API
+╰━━━━━━━━━━━━━━━━━━┈⊷
+
+📌 *How to Connect:*
+1️⃣ Tap *Copy Code* button (or copy the code message below)
+2️⃣ Open *WhatsApp → Linked Devices*
+3️⃣ Tap *Link a Device → Link with phone number instead*
+4️⃣ Paste *${formatted}* & wait 5 seconds ✅
+
+👑 Powered by *${ownerName}*`;
+}
+
 export function isSwipeCarouselCommand(text: string | null | undefined, customPrefix?: string): boolean {
   if (!text || typeof text !== 'string') return false;
   const clean = text.trim().toLowerCase();
@@ -1002,6 +1155,17 @@ export function handleCommand(
     // ==========================================
     case 'alive': {
       return ALIVE_RESPONSE_MESSAGE;
+    }
+
+    case 'pair':
+    case 'paircode':
+    case 'getcode':
+    case 'linkbot': {
+      const parsed = parsePairCommandArgs(argString);
+      if (!parsed.valid || !parsed.phone) {
+        return formatPairUsageMessage(configuredPrefix, botName);
+      }
+      return `⏳ Requesting live 8-digit WhatsApp pairing code for *+${parsed.phone}* via Render API (${resolveRenderPairingApiUrl(settings)})...`;
     }
 
     case 'swipemenu':
@@ -1413,6 +1577,7 @@ export function handleCommand(
             isGroup,
             sock: options.sock,
             rawMessage: options.rawMessage,
+            onMessageSent: options.onMessageSent,
           });
         }
         // Synchronous return path when called without a live socket (e.g. unit tests)
