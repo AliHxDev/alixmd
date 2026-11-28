@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { DatabaseSync } from 'node:sqlite';
+import { FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS } from '../bot/commandCatalog.ts';
 
 export interface DynamicCommandRecord {
   id: number;
@@ -320,42 +321,41 @@ export class BotDatabase {
     for (const cat of DEFAULT_SUGGESTED_CATEGORIES) {
       insert.run(cat.name, cat.description, now);
     }
+    for (const sec of FEI_MENU_SECTIONS) {
+      insert.run(sec.key, sec.description, now);
+    }
   }
 
   private seedDefaultCommands() {
     const now = Date.now();
+    const validCatalogNames = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name));
+    const existingAutoSeeded = this.db
+      .prepare("SELECT name FROM dynamic_commands WHERE is_js = 0 AND response LIKE '╭━━〔%'")
+      .all() as { name: string }[];
+    const deleteStmt = this.db.prepare('DELETE FROM dynamic_commands WHERE name = ? AND is_js = 0');
+    for (const row of existingAutoSeeded) {
+      if (!validCatalogNames.has(row.name)) {
+        deleteStmt.run(row.name);
+      }
+    }
+
     const insert = this.db.prepare(`
       INSERT OR IGNORE INTO dynamic_commands (name, description, category, response, aliases, enabled, is_js, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?)
     `);
 
-    // General
-    insert.run('rules', 'Bot and group usage rules', 'General', '📜 *ALI-MD Bot Rules*\n1. Do not spam commands\n2. Be respectful in group chats\n3. Enjoy automated convenience!', 'guidelines,rule', now, now);
-    insert.run('socials', 'Official links and socials', 'General', '🌐 *Official ALI-MD Links*\n• GitHub: ALI-MD Bot\n• Channel: Official Updates\n• Bot Status: Operational', 'links,github', now, now);
-    insert.run('info', 'Bot operational specifications', 'General', '🤖 *System Information*\n• Bot: {botName}\n• User: {sender}\n• Active Uptime: {uptime}\n• Engine: Baileys v7 + SQLite', 'botinfo,about', now, now);
-
-    // Group
-    insert.run('tagall', 'Tag all group members', 'Group', '📢 *Tagging all group members...*', 'everyone,all', now, now);
-    insert.run('hidetag', 'Broadcast tag to group members', 'Group', '📢 *Group Announcement!*', 'htag', now, now);
-    insert.run('groupinfo', 'View group metadata & rules', 'Group', '👥 *Group Information and Metadata*', 'ginfo', now, now);
-    insert.run('admins', 'List and tag all group admins', 'Group', '👑 *Group Administrators List*', 'admin', now, now);
-    insert.run('linkgroup', 'Get group invite link', 'Group', '🔗 *Group Invite Link*', 'grouplink', now, now);
-
-    // Fun
-    insert.run('joke', 'Get a funny random joke', 'Fun', '🎭 *Telling a funny joke...*', 'funny', now, now);
-    insert.run('quote', 'Inspirational quote of the day', 'Fun', '💡 *Quote of the Day*', 'inspire', now, now);
-    insert.run('fact', 'Mind-blowing trivia fact', 'Fun', '🧠 *Did You Know?*', 'trivia', now, now);
-    insert.run('roll', 'Roll a 6-sided dice (1-6)', 'Fun', '🎲 *Rolling the dice...*', 'dice', now, now);
-    insert.run('flip', 'Flip a coin (Heads or Tails)', 'Fun', '🪙 *Flipping a coin...*', 'coin', now, now);
-    insert.run('8ball', 'Ask the magic 8-ball', 'Fun', '🎱 *Magic 8-Ball response...*', 'magic8', now, now);
-    insert.run('roast', 'Playful humorous roast', 'Fun', '🔥 *Playful Roast*', 'burn', now, now);
-    insert.run('compliment', 'Wholesome sweet compliment', 'Fun', '✨ *Wholesome Compliment*', 'praise', now, now);
-
-    // Utility
-    insert.run('calc', 'Safe math expression calculator', 'Utility', '🧮 *Math calculation result*', 'calculate', now, now);
-    insert.run('time', 'Current global clock & time', 'Utility', '⏰ *Current time and zone*', 'clock', now, now);
-    insert.run('date', 'Current calendar date', 'Utility', '📅 *Today\'s calendar date*', 'today', now, now);
-    insert.run('password', 'Generate strong password', 'Utility', '🔐 *Secure Password Generated*', 'pwd', now, now);
+    // Seed verified working MR ALI MD commands across the 14 menu sections
+    for (const spec of FEI_COMMANDS_CATALOG) {
+      insert.run(
+        spec.name,
+        spec.description,
+        spec.sectionKey,
+        `╭━━〔 ${spec.badge.toUpperCase()} · ${spec.name.toUpperCase()} 〕━━┈⊷\n┃ ✧ Usage: ${spec.usage}\n┃ ✧ ${spec.description}\n╰━━━━━━━━━━━━┈⊷`,
+        spec.aliases.join(','),
+        now,
+        now
+      );
+    }
   }
 
   private seedDefaultSettings() {
@@ -375,8 +375,16 @@ export class BotDatabase {
     if (!getSetting.get('response_footer')) {
       this.db.prepare('INSERT INTO bot_settings (key, value) VALUES (?, ?)').run('response_footer', '⚡ Powered by ALI-MD BOT');
     }
-    if (!getSetting.get('menu_image_url')) {
-      this.db.prepare('INSERT INTO bot_settings (key, value) VALUES (?, ?)').run('menu_image_url', 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80');
+    const existingMenuImg = getSetting.get('menu_image_url') as { value?: string } | undefined;
+    if (
+      !existingMenuImg ||
+      !existingMenuImg.value ||
+      existingMenuImg.value.includes('WhatsApp_Image_2026-11-27_at_10.02.08_AM') ||
+      existingMenuImg.value.includes('images.unsplash.com')
+    ) {
+      this.db
+        .prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)')
+        .run('menu_image_url', '/assets/aistudio/media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp');
     }
     if (!getSetting.get('menu_image_enabled')) {
       this.db.prepare('INSERT INTO bot_settings (key, value) VALUES (?, ?)').run('menu_image_enabled', 'true');
@@ -868,8 +876,12 @@ export class BotDatabase {
     for (const r of rows) {
       map[r.key] = r.value;
     }
-    if (!map.menu_image_url) {
-      map.menu_image_url = 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80';
+    if (
+      !map.menu_image_url ||
+      map.menu_image_url.includes('images.unsplash.com') ||
+      map.menu_image_url.includes('WhatsApp_Image_2026-11-27_at_10.02.08_AM')
+    ) {
+      map.menu_image_url = '/assets/aistudio/media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp';
     }
     if (!map.menu_image_enabled) {
       map.menu_image_enabled = 'true';

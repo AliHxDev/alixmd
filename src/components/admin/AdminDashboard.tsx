@@ -25,6 +25,7 @@ import { BotControls } from './BotControls.tsx';
 import { BotSettings } from './BotSettings.tsx';
 import { AutoJoinManager } from './AutoJoinManager.tsx';
 import { ToastContainer, type ToastMessage } from './Toast.tsx';
+import { apiFetch } from '../../config/backendUrl.ts';
 import type {
   AdminOverviewData,
   DynamicCommand,
@@ -103,7 +104,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         Authorization: `Bearer ${token}`,
         ...(options.headers || {}),
       };
-      const res = await fetch(url, { ...options, headers });
+      const res = await apiFetch(url, { ...options, headers });
       if (res.status === 401) {
         addToast('error', 'Session expired. Please log in again.');
         onLogout();

@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MR ALI MD — Standalone Admin Control Panel</title>
+  <meta name="description" content="Lightweight standalone Admin Control Panel for MR ALI MD WhatsApp Bot hosted on Vercel." />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+      background-color: #050811;
+      color: #f1f5f9;
+    }
+    .font-mono {
+      font-family: 'JetBrains Mono', monospace;
+    }
+    .glass-card {
+      background: rgba(12, 18, 32, 0.85);
+      backdrop-filter: blur(16px);
+      border: 1px solid rgba(51, 65, 85, 0.65);
+    }
+  </style>
+</head>
+<body class="min-h-screen bg-[#050811] text-slate-100 flex flex-col">
+  <!-- Top Bar -->
+  <header class="sticky top-0 z-30 border-b border-slate-800/90 bg-[#050811]/90 backdrop-blur-md">
+    <div class="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400 font-bold text-sm">
+          🛡️
+        </div>
+        <div>
+          <div class="flex items-center gap-2">
+            <h1 id="admin-brand" class="font-extrabold text-sm sm:text-base text-white">MR ALI MD — Admin Panel</h1>
+            <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">Vercel Standalone</span>
+          </div>
+          <p id="header-endpoint" class="text-[11px] font-mono text-slate-400">Render API: Checking...</p>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <a id="link-pairing-site" href="https://aligillani.dev/bot" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-emerald-400 text-xs font-semibold transition">
+          ⚡ Pairing Site (/bot)
+        </a>
+        <button id="btn-api-modal" type="button" class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 text-xs font-mono cursor-pointer">
+          ⚙️ Render URL
+        </button>
+        <button id="btn-logout" type="button" class="hidden px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-semibold cursor-pointer">
+          Log Out
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Toast Banner -->
+  <div id="toast-box" class="hidden fixed bottom-5 right-5 z-50 px-4 py-3 rounded-xl bg-slate-900 border border-emerald-500/50 text-xs font-semibold text-white shadow-2xl"></div>
+
+  <!-- VIEW 1: LOGIN SCREEN -->
+  <main id="view-login" class="flex-1 flex items-center justify-center p-4">
+    <div class="w-full max-w-md glass-card rounded-2xl p-6 sm:p-7 space-y-5 shadow-2xl">
+      <div class="text-center space-y-1.5">
+        <div class="w-12 h-12 mx-auto rounded-2xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-2xl">
+          🔐
+        </div>
+        <h2 class="text-xl font-extrabold text-white">Admin Control Login</h2>
+        <p class="text-xs text-slate-400">Authenticate with your Render Bot <code class="text-emerald-400 font-mono">ADMIN_PASSWORD</code></p>
+      </div>
+
+      <form id="form-login" class="space-y-4">
+        <div>
+          <label class="block text-xs font-semibold uppercase tracking-wider text-slate-300 mb-1">Render Backend URL</label>
+          <input
+            id="login-backend-url"
+            type="url"
+            placeholder="https://your-bot-backend.onrender.com"
+            class="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-xs font-mono text-slate-200"
+          />
+          <p class="text-[11px] text-slate-500 mt-1">Default loaded from <code class="text-slate-300">admin-panel/config.js</code></p>
+        </div>
+
+        <div>
+          <label class="block text-xs font-semibold uppercase tracking-wider text-slate-300 mb-1">Admin Password</label>
+          <input
+            id="login-password"
+            type="password"
+            required
+            placeholder="Enter ADMIN_PASSWORD (default: admin123)"
+            class="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-sm text-white"
+          />
+        </div>
+
+        <p id="login-error" class="hidden text-xs text-rose-400 font-medium"></p>
+
+        <button
+          id="btn-login-submit"
+          type="submit"
+          class="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-sm transition cursor-pointer"
+        >
+          🚀 Connect & Sign In
+        </button>
+      </form>
+    </div>
+  </main>
+
+  <!-- VIEW 2: FULL ADMIN DASHBOARD -->
+  <main id="view-dashboard" class="hidden flex-1 max-w-6xl w-full mx-auto px-4 py-6 space-y-6">
+    <!-- Top Quick Metrics Row -->
+    <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div class="glass-card rounded-2xl p-4">
+        <div class="text-[11px] text-slate-400 uppercase font-semibold">Bot Status</div>
+        <div id="dash-status" class="text-base font-extrabold text-emerald-400 mt-1">Checking...</div>
+        <div id="dash-phone" class="text-xs font-mono text-slate-400 mt-0.5">—</div>
+      </div>
+      <div class="glass-card rounded-2xl p-4">
+        <div class="text-[11px] text-slate-400 uppercase font-semibold">Uptime & RAM</div>
+        <div id="dash-uptime" class="text-base font-extrabold text-white font-mono mt-1">—</div>
+        <div id="dash-ram" class="text-xs font-mono text-slate-400 mt-0.5">— MB</div>
+      </div>
+      <div class="glass-card rounded-2xl p-4">
+        <div class="text-[11px] text-slate-400 uppercase font-semibold">Active Commands</div>
+        <div id="dash-cmd-count" class="text-base font-extrabold text-cyan-400 font-mono mt-1">171</div>
+        <div id="dash-prefix" class="text-xs font-mono text-slate-400 mt-0.5">Prefix: [ . ]</div>
+      </div>
+      <div class="glass-card rounded-2xl p-4">
+        <div class="text-[11px] text-slate-400 uppercase font-semibold">24/7 Keep-Alive</div>
+        <div id="dash-keepalive" class="text-base font-extrabold text-emerald-400 mt-1">Active</div>
+        <div id="dash-pings" class="text-xs font-mono text-slate-400 mt-0.5">Self-Pinger Ready</div>
+      </div>
+    </div>
+
+    <!-- Navigation Tabs -->
+    <div class="flex items-center gap-2 overflow-x-auto pb-1 border-b border-slate-800">
+      <button type="button" data-tab="overview" class="admin-tab px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs whitespace-nowrap cursor-pointer">⚡ Controls & Pairing</button>
+      <button type="button" data-tab="commands" class="admin-tab px-4 py-2 rounded-xl bg-slate-900 text-slate-300 hover:bg-slate-800 text-xs whitespace-nowrap cursor-pointer">📚 Commands Manager</button>
+      <button type="button" data-tab="settings" class="admin-tab px-4 py-2 rounded-xl bg-slate-900 text-slate-300 hover:bg-slate-800 text-xs whitespace-nowrap cursor-pointer">⚙️ Bot Settings & Keep-Alive</button>
+      <button type="button" data-tab="send" class="admin-tab px-4 py-2 rounded-xl bg-slate-900 text-slate-300 hover:bg-slate-800 text-xs whitespace-nowrap cursor-pointer">💬 Send Message</button>
+      <button type="button" data-tab="logs" class="admin-tab px-4 py-2 rounded-xl bg-slate-900 text-slate-300 hover:bg-slate-800 text-xs whitespace-nowrap cursor-pointer">🖥️ Live Server Logs</button>
+    </div>
+
+    <!-- TAB: OVERVIEW & CONTROLS -->
+    <section id="tab-overview" class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <!-- Quick Bot Controls -->
+      <div class="glass-card rounded-2xl p-5 space-y-4">
+        <h3 class="text-sm font-extrabold text-white">⚡ Bot Power & Session Controls</h3>
+        <p class="text-xs text-slate-400">Restart the Baileys socket on Render, refresh status, or disconnect the current session.</p>
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+          <button id="btn-refresh-all" type="button" class="py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-white cursor-pointer">
+            ↻ Refresh Data
+          </button>
+          <button id="btn-restart-bot" type="button" class="py-2.5 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-xs font-bold text-amber-300 cursor-pointer">
+            🔄 Restart Socket
+          </button>
+          <button id="btn-logout-bot" type="button" class="py-2.5 px-3 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-xs font-bold text-rose-300 cursor-pointer">
+            🔌 Unlink WhatsApp
+          </button>
+        </div>
+
+        <!-- Direct Admin Pairing Generator -->
+        <div class="pt-3 border-t border-slate-800 space-y-3">
+          <h4 class="text-xs font-bold uppercase tracking-wider text-emerald-400">🔢 Generate Pairing Code Directly</h4>
+          <div class="flex gap-2">
+            <input
+              id="admin-pair-phone"
+              type="tel"
+              placeholder="923001234567"
+              class="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+            />
+            <button id="btn-admin-pair" type="button" class="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer">
+              Get Code
+            </button>
+          </div>
+          <div id="admin-pair-output" class="hidden p-3 rounded-xl bg-slate-950 border border-emerald-500/40 text-center font-mono text-xl font-extrabold text-emerald-400 tracking-widest"></div>
+        </div>
+      </div>
+
+      <!-- Auto-Join Channel / Group Manager -->
+      <div class="glass-card rounded-2xl p-5 space-y-4">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-extrabold text-white">📢 Auto-Join Channels & Groups</h3>
+          <button id="btn-run-autojoin" type="button" class="px-3 py-1 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-xs font-bold cursor-pointer">
+            ▶ Run Now
+          </button>
+        </div>
+        <form id="form-add-autojoin" class="flex flex-col sm:flex-row gap-2">
+          <input
+            id="autojoin-link"
+            type="text"
+            required
+            placeholder="https://whatsapp.com/channel/... or JID"
+            class="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"
+          />
+          <button type="submit" class="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs cursor-pointer">
+            + Add
+          </button>
+        </form>
+        <div id="autojoin-list" class="space-y-2 max-h-48 overflow-y-auto text-xs"></div>
+      </div>
+    </section>
+
+    <!-- TAB: COMMANDS MANAGER -->
+    <section id="tab-commands" class="hidden space-y-5">
+      <div class="glass-card rounded-2xl p-5 space-y-4">
+        <h3 class="text-sm font-extrabold text-white">➕ Create / Update Custom Bot Command</h3>
+        <form id="form-add-cmd" class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+          <input id="cmd-name" type="text" required placeholder="Command name (e.g. price)" class="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white" />
+          <input id="cmd-cat" type="text" placeholder="Category (e.g. General)" value="General" class="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white" />
+          <input id="cmd-resp" type="text" required placeholder="Reply message text..." class="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white" />
+          <button type="submit" class="sm:col-span-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs cursor-pointer">
+            💾 Save Custom Command
+          </button>
+        </form>
+      </div>
+
+      <div class="glass-card rounded-2xl p-5 space-y-4">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <h3 class="text-sm font-extrabold text-white">📚 Active Commands List</h3>
+          <input id="admin-cmd-search" type="search" placeholder="Filter commands..." class="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white" />
+        </div>
+        <div id="admin-cmd-list" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-96 overflow-y-auto"></div>
+      </div>
+    </section>
+
+    <!-- TAB: SETTINGS & KEEP-ALIVE -->
+    <section id="tab-settings" class="hidden grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <form id="form-bot-settings" class="glass-card rounded-2xl p-5 space-y-4">
+        <h3 class="text-sm font-extrabold text-white">⚙️ Bot Identity & Prefix Settings</h3>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Bot Name</label>
+          <input id="set-bot-name" type="text" class="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Owner Name</label>
+          <input id="set-owner-name" type="text" class="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Command Prefix</label>
+          <input id="set-prefix" type="text" class="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Menu Picture URL</label>
+          <input id="set-menu-img" type="text" class="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white" />
+        </div>
+        <button type="submit" class="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs cursor-pointer">
+          💾 Save Bot Settings
+        </button>
+      </form>
+
+      <form id="form-keepalive" class="glass-card rounded-2xl p-5 space-y-4">
+        <h3 class="text-sm font-extrabold text-white">🌐 Render 24/7 Self-Ping Keep-Alive</h3>
+        <p class="text-xs text-slate-400">Prevents your Render container from sleeping by pinging <code class="text-emerald-400">/health</code> every few minutes.</p>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Public Render Service URL</label>
+          <input id="ka-render-url" type="url" placeholder="https://your-bot.onrender.com" class="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Ping Interval (Minutes)</label>
+          <input id="ka-interval" type="number" min="1" max="14" value="5" class="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white" />
+        </div>
+        <button type="submit" class="w-full py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-extrabold text-xs cursor-pointer">
+          ⚡ Save & Test Render Keep-Alive
+        </button>
+      </form>
+    </section>
+
+    <!-- TAB: SEND MESSAGE -->
+    <section id="tab-send" class="hidden max-w-xl">
+      <form id="form-send-msg" class="glass-card rounded-2xl p-5 space-y-4">
+        <h3 class="text-sm font-extrabold text-white">💬 Send Direct WhatsApp Message</h3>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Recipient Number or JID</label>
+          <input id="send-to" type="text" required placeholder="923001234567" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Message Text</label>
+          <textarea id="send-text" rows="4" required placeholder="Type message to send from bot..." class="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"></textarea>
+        </div>
+        <button type="submit" class="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs cursor-pointer">
+          🚀 Send WhatsApp Message
+        </button>
+      </form>
+    </section>
+
+    <!-- TAB: LIVE LOGS -->
+    <section id="tab-logs" class="hidden">
+      <div class="glass-card rounded-2xl p-5 space-y-3">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-extrabold text-white">🖥️ Recent Render Bot Activity Logs</h3>
+          <button id="btn-refresh-logs" type="button" class="text-xs font-mono text-emerald-400 cursor-pointer">↻ Refresh</button>
+        </div>
+        <div id="logs-container" class="p-3 rounded-xl bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 space-y-1.5 max-h-96 overflow-y-auto"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="./config.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

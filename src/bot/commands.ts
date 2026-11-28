@@ -4,42 +4,68 @@
 import { botDb, type DynamicCommandRecord } from '../server/db.ts';
 import { formatUptime } from '../utils/format.ts';
 import { executeJsCommand } from '../server/commandRunner.ts';
+import {
+  FEI_COMMANDS_CATALOG,
+  FEI_MENU_SECTIONS,
+  findFeiCommand,
+} from './commandCatalog.ts';
+import { executeFeiCatalogCommand } from './feiCommandEngine.ts';
 
-export { formatUptime };
+export { formatUptime, FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS };
 
-export const CONNECTION_WELCOME_MESSAGE = `╭━━━〔 ✦ ALI-MD BOT ✦ 〕━━━╮
-┃
-┃ ✅ WhatsApp Connected!
-┃
-┃ Your bot is successfully
-┃ connected.
-┃
-┃ 🤖 Bot Status: ONLINE
-┃
-╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+export const CONNECTION_WELCOME_IMAGE_URL = '/assets/aistudio/media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp';
 
-export const ALIVE_RESPONSE_MESSAGE = `╭━━━〔 ✦ ALI-MD BOT ✦ 〕━━━╮
-┃
-┃ ✅ ALI-MD IS ONLINE
-┃
-┃ 🤖 Bot: ALI-MD
-┃ ⚡ Status: Running
-┃
-┃ ❤️ WhatsApp Connected
-┃
-╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+export const CONNECTION_WELCOME_MESSAGE = `╭━━━〔 ⚡ 𝗠𝗥 𝗔𝗟𝗜 𝗠𝗗 ⚡ 〕━━━┈⊷
+┃ 🟢 𝗦𝘁𝗮𝘁𝘂𝘀: 𝗖𝗼𝗻𝗻𝗲𝗰𝘁𝗲𝗱
+┃ ⚙️ 𝗦𝘆𝘀𝘁𝗲𝗺: 𝗔𝗰𝘁𝗶𝘃𝗲
+┃ 🌐 𝗦𝗲𝗿𝘃𝗲𝗿: 𝗥𝘂𝗻𝗻𝗶𝗻𝗴
+┃ 🔥 𝗠𝗼𝗱𝘂𝗹𝗲𝘀: 𝗔𝗰𝘁𝗶𝘃𝗲
+╰━━━━━━━━━━━━━━━━━━┈⊷
+
+ ➤ *.𝗺𝗲𝗻𝘂* type karein commands ke liye
+
+╭━━━〔 👑 𝗣𝗢𝗪𝗘𝗥𝗘𝗗 𝗕𝗬 〕━━━┈⊷
+┃ 🚀 𝗠𝗥 𝗔𝗟𝗜 𝗠𝗗
+╰━━━━━━━━━━━━━━━━━━┈⊷`;
+
+export const ALIVE_RESPONSE_MESSAGE = `╭━━━〔 ⚡ 𝗠𝗥 𝗔𝗟𝗜 𝗠𝗗 ⚡ 〕━━━┈⊷
+┃ 🟢 𝗦𝘁𝗮𝘁𝘂𝘀: 𝗢𝗻𝗹𝗶𝗻𝗲 (𝟮𝟰/𝟳)
+┃ ⚙️ 𝗦𝘆𝘀𝘁𝗲𝗺: 𝗔𝗰𝘁𝗶𝘃𝗲
+┃ 🌐 𝗦𝗲𝗿𝘃𝗲𝗿: 𝗥𝘂𝗻𝗻𝗶𝗻𝗴
+┃ 🔥 𝗠𝗼𝗱𝘂𝗹𝗲𝘀: 𝗔𝗰𝘁𝗶𝘃𝗲
+╰━━━━━━━━━━━━━━━━━━┈⊷
+
+ ➤ *.𝗺𝗲𝗻𝘂* type karein commands ke liye
+
+╭━━━〔 👑 𝗣𝗢𝗪𝗘𝗥𝗘𝗗 𝗕𝗬 〕━━━┈⊷
+┃ 🚀 𝗠𝗥 𝗔𝗟𝗜 𝗠𝗗
+╰━━━━━━━━━━━━━━━━━━┈⊷`;
 
 const CATEGORY_ICONS: Record<string, string> = {
-  general: '🛠️',
+  'ai & media': '⚡',
+  channel: '📢',
+  'audio edit': '🎧',
+  download: '📥',
+  downloads: '📥',
+  search: '🔍',
+  anime: '🌸',
+  'text effects': '✨',
+  'lookup & tools': '🧰',
+  general: '🏠',
   group: '👥',
+  'group tools': '👥',
+  security: '🛡️',
   fun: '🎮',
+  'fun games': '🎮',
+  'fun mix': '🎉',
+  islamic: '🕌',
+  owner: '👑',
+  'owner tools': '👑',
   utility: '🧰',
-  ai: '🧠',
+  ai: '⚡',
   media: '🎬',
   dev: '💻',
-  anime: '🌸',
-  textmaker: '✍️',
-  owner: '👑',
+  textmaker: '✨',
 };
 
 export function getCategoryIcon(cat: string): string {
@@ -273,43 +299,20 @@ export function getMenuMessage(
   const dateStr = now.toLocaleDateString('en-GB');
   const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
-  // Core built-in commands list
+  // Core built-in commands list (includes the full 202-command FEI XMD / ALI-MD catalog across 18 sections)
   const coreCommands: Array<{ name: string; desc: string; category: string }> = [
-    // General
-    { name: 'alive', desc: 'Live bot status & ping', category: 'General' },
-    { name: 'menu', desc: 'Display interactive menu', category: 'General' },
-    { name: 'ping', desc: 'Speed and latency test', category: 'General' },
-    { name: 'runtime', desc: 'Active continuous uptime', category: 'General' },
+    ...FEI_COMMANDS_CATALOG.map((c) => ({
+      name: c.name,
+      desc: c.description,
+      category: c.sectionKey,
+    })),
     { name: 'rules', desc: 'Bot and group usage rules', category: 'General' },
     { name: 'socials', desc: 'Official links & channels', category: 'General' },
     { name: 'info', desc: 'System specs and engine', category: 'General' },
-    { name: 'help', desc: 'Commands usage guidance', category: 'General' },
-
-    // Group
-    { name: 'tagall', desc: 'Tag all group members', category: 'Group' },
-    { name: 'hidetag', desc: 'Broadcast tag to group', category: 'Group' },
-    { name: 'groupinfo', desc: 'View group metadata & rules', category: 'Group' },
-    { name: 'admins', desc: 'List and tag all admins', category: 'Group' },
-    { name: 'linkgroup', desc: 'Get group invite link', category: 'Group' },
-
-    // Fun
-    { name: 'joke', desc: 'Get a funny random joke', category: 'Fun' },
-    { name: 'quote', desc: 'Inspiring quote of the day', category: 'Fun' },
-    { name: 'fact', desc: 'Mind-blowing trivia fact', category: 'Fun' },
-    { name: 'roll', desc: 'Roll a 6-sided dice (1-6)', category: 'Fun' },
-    { name: 'flip', desc: 'Flip a coin (Heads/Tails)', category: 'Fun' },
-    { name: '8ball', desc: 'Ask the magic 8-ball', category: 'Fun' },
-    { name: 'roast', desc: 'Playful humorous roast', category: 'Fun' },
-    { name: 'compliment', desc: 'Wholesome sweet compliment', category: 'Fun' },
-
-    // Utility
-    { name: 'calc', desc: 'Safe math expression calculator', category: 'Utility' },
-    { name: 'time', desc: 'Current global clock & time', category: 'Utility' },
-    { name: 'date', desc: 'Current calendar date', category: 'Utility' },
-    { name: 'password', desc: 'Generate strong password', category: 'Utility' },
-
-    // Owner
-    { name: 'owner', desc: 'Bot owner contact info', category: 'Owner' },
+    { name: 'hidetag', desc: 'Broadcast tag to group', category: 'Group Tools' },
+    { name: 'roast', desc: 'Playful humorous roast', category: 'Fun Mix' },
+    { name: 'compliment', desc: 'Wholesome sweet compliment', category: 'Fun Mix' },
+    { name: 'password', desc: 'Generate strong password', category: 'Media Tools' },
   ];
 
   // Retrieve installed and enabled dynamic commands
@@ -384,24 +387,81 @@ export function getMenuMessage(
     return a.localeCompare(b);
   });
 
-  // Category Boxes with sleek styling
+  // Category Boxes with sleek ┌───⭓ ⚡ SECTION ⭓─── and │ ⬡ .cmd styling
   for (const cat of sortedCategories) {
     const icon = getCategoryIcon(cat);
-    const catHeader = `╭━━〔 ${icon} ${cat.toUpperCase()} COMMANDS 〕━━╮`;
-    const catFooter = `╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+    const catHeader = `┌───⭓ ⚡ ${icon} ${cat.toUpperCase()} COMMANDS ⭓───`;
+    const catFooter = `└───────────────────⭓`;
 
     const items = categoriesMap[cat].map((c) => {
-      const descPart = c.desc ? ` ➪ _${c.desc}_` : '';
-      return `┃ ◈ *${prefix}${c.name}*${descPart}`;
+      return `│ ⬡ *${prefix}${c.name}*`;
     });
 
     menu += `\n${catHeader}\n${items.join('\n')}\n${catFooter}\n`;
   }
 
-  // Footer Box
-  menu += `\n╭━━━━━━━━━━━━━━━━━━━━━━╮\n┃ ⚡ Type *${prefix}<command>* to use\n┃ 🚀 ${footer}\n╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+  // Footer Boxes matching user specification
+  menu += `\n╭━━━〔 👑 𝗣𝗢𝗪𝗘𝗥𝗘𝗗 𝗕𝗬 〕━━━┈⊷\n┃ 🚀 *${ownerName.toUpperCase()}*\n┃ 🔍 google.com/search?q=mr+ali+md\n╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┈⊷`;
+  menu += `\n\n╭━━━〔 🔍 *SEARCH ON GOOGLE* 〕━━━┈⊷\n┃ 🚀 *${ownerName}:*\n┃ google.com/search?q=mr+ali+md\n╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┈⊷`;
+  menu += `\n\n╭━━━━━━━━━━━━━━━━━━━━━━╮\n┃ ⚡ Type *${prefix}<command>* to use\n┃ 🚀 ${footer}\n╰━━━━━━━━━━━━━━━━━━━━━━╯`;
 
   return menu.trim();
+}
+
+/**
+ * Resolves whether a command text targets a specific category section submenu
+ * (e.g. ".menu 1", ".menu AI Chat", "⚡ Open GROUP TOOLS", ".general", ".group", ".fun", ".utility").
+ * Returns the matched category name/key or null if it's the main full menu or another command.
+ */
+export function resolveSectionFromMenuQuery(
+  rawText: string | null | undefined,
+  customPrefix?: string
+): string | null {
+  if (!rawText || typeof rawText !== 'string') return null;
+  const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
+  const resolved = resolveIncomingCommand(rawText.trim(), prefix);
+  if (!resolved) return null;
+
+  let activePrefix = '';
+  if (resolved.startsWith(prefix)) activePrefix = prefix;
+  else if (resolved.startsWith('.')) activePrefix = '.';
+  else return null;
+
+  const afterPrefix = resolved.substring(activePrefix.length).trim();
+  if (!afterPrefix) return null;
+
+  const tokens = afterPrefix.split(/\s+/);
+  let cmd = tokens[0].toLowerCase();
+  let argString = tokens.slice(1).join(' ').trim();
+
+  if (/^menu\d+$/.test(cmd)) {
+    argString = cmd.replace('menu', '');
+    cmd = 'menu';
+  } else if (/^allmenu\d+$/.test(cmd)) {
+    argString = cmd.replace('allmenu', '');
+    cmd = 'menu';
+  }
+
+  if (cmd === 'general' || cmd === 'gen' || cmd === 'generalmenu') return 'General';
+  if (cmd === 'group' || cmd === 'groupmenu') return 'Group';
+  if (cmd === 'fun' || cmd === 'funmenu') return 'Fun';
+  if (cmd === 'utility' || cmd === 'util' || cmd === 'utilitymenu') return 'Utility';
+
+  if ((cmd === 'menu' || cmd === 'allmenu') && argString) {
+    const num = parseInt(argString, 10);
+    if (!isNaN(num) && num >= 1 && num <= FEI_MENU_SECTIONS.length) {
+      return FEI_MENU_SECTIONS[num - 1].key;
+    }
+    const cleanArg = argString.toLowerCase().trim();
+    const exactOrPartial =
+      FEI_MENU_SECTIONS.find((s) => s.key.toLowerCase() === cleanArg) ||
+      FEI_MENU_SECTIONS.find((s) => s.key.toLowerCase().includes(cleanArg) || cleanArg.includes(s.key.toLowerCase()));
+    if (exactOrPartial) {
+      return exactOrPartial.key;
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -425,10 +485,26 @@ export function getCategorySubmenuMessage(
   const catLower = category.toLowerCase();
   const catUpper = category.toUpperCase();
 
+  // Match catalog commands for this section (handling aliases like 'group' -> 'Group', 'fun' -> 'Fun', 'utility' -> 'Lookup & Tools')
+  const catalogCommands = FEI_COMMANDS_CATALOG.filter((c) => {
+    const secLower = c.sectionKey.toLowerCase();
+    if (secLower === catLower) return true;
+    if ((catLower === 'group' || catLower === 'group tools') && secLower === 'group') return true;
+    if ((catLower === 'fun' || catLower === 'fun games' || catLower === 'fun mix') && secLower === 'fun') return true;
+    if ((catLower === 'utility' || catLower === 'media tools') && secLower === 'lookup & tools') return true;
+    if ((catLower === 'ai' || catLower === 'ai chat' || catLower === 'ai media') && secLower === 'ai & media') return true;
+    if ((catLower === 'downloads' || catLower === 'download') && secLower === 'download') return true;
+    return false;
+  });
+
   const allCustom = dynamicCommands ?? (typeof botDb !== 'undefined' ? botDb.getEnabledCommands() : []);
-  const customInCat = (allCustom || []).filter(
-    (c) => (c.category || 'General').toLowerCase() === catLower && c.enabled !== 0
-  );
+  const customInCat = (allCustom || []).filter((c) => {
+    if (c.enabled === 0) return false;
+    const cCat = (c.category || 'General').toLowerCase();
+    return cCat === catLower;
+  });
+
+  const ownerName = options.ownerName || 'MR ALI MD';
 
   let msg = `╭━━━〔 ${icon} ${catUpper} COMMANDS 〕━━━╮\n`;
   msg += `┃ 👋 Hello, ${userName}!\n`;
@@ -437,52 +513,43 @@ export function getCategorySubmenuMessage(
   msg += `┃ 🔧 Prefix: [ ${prefix} ]\n`;
   msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n`;
 
-  if (catLower === 'general') {
-    msg += `╭━━〔 🛠️ CORE GENERAL FEATURES 〕━━╮\n`;
-    msg += `┃ ◈ *${prefix}alive* ➪ _Check online bot status_\n`;
-    msg += `┃ ◈ *${prefix}ping* ➪ _Measure connection latency_\n`;
-    msg += `┃ ◈ *${prefix}runtime* ➪ _24/7 Server uptime monitor_\n`;
-    msg += `┃ ◈ *${prefix}rules* ➪ _Official bot & group rules_\n`;
-    msg += `┃ ◈ *${prefix}socials* ➪ _Official project links_\n`;
-    msg += `┃ ◈ *${prefix}info* ➪ _Bot specifications & engine_\n`;
-    msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
-  } else if (catLower === 'group') {
-    msg += `╭━━〔 👥 GROUP CONTROLS 〕━━╮\n`;
-    msg += `┃ ◈ *${prefix}tagall* ➪ _Tag every member in group_\n`;
-    msg += `┃ ◈ *${prefix}hidetag* ➪ _Broadcast announcement tag_\n`;
-    msg += `┃ ◈ *${prefix}admins* ➪ _List and mention all admins_\n`;
-    msg += `┃ ◈ *${prefix}groupinfo* ➪ _Group metadata & statistics_\n`;
-    msg += `┃ ◈ *${prefix}linkgroup* ➪ _Get group invitation link_\n`;
-    msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
-  } else if (catLower === 'fun') {
-    msg += `╭━━〔 🎮 FUN & ENTERTAINMENT 〕━━╮\n`;
-    msg += `┃ ◈ *${prefix}joke* ➪ _Tells a funny programmer joke_\n`;
-    msg += `┃ ◈ *${prefix}quote* ➪ _Inspirational quote of day_\n`;
-    msg += `┃ ◈ *${prefix}fact* ➪ _Mind-blowing trivia fact_\n`;
-    msg += `┃ ◈ *${prefix}roll* ➪ _Roll a 6-sided dice (1-6)_\n`;
-    msg += `┃ ◈ *${prefix}flip* ➪ _Flip a coin (Heads/Tails)_\n`;
-    msg += `┃ ◈ *${prefix}8ball <q>* ➪ _Ask magic 8-ball_\n`;
-    msg += `┃ ◈ *${prefix}roast* ➪ _Playful humorous roast_\n`;
-    msg += `┃ ◈ *${prefix}compliment* ➪ _Wholesome sweet compliment_\n`;
-    msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
-  } else if (catLower === 'utility') {
-    msg += `╭━━〔 🧰 USEFUL UTILITY TOOLS 〕━━╮\n`;
-    msg += `┃ ◈ *${prefix}calc <expr>* ➪ _Math calculation engine_\n`;
-    msg += `┃ ◈ *${prefix}time* ➪ _Current global clock & time_\n`;
-    msg += `┃ ◈ *${prefix}date* ➪ _Current calendar date_\n`;
-    msg += `┃ ◈ *${prefix}password* ➪ _Generate secure strong password_\n`;
-    msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
-  }
+  const subTitle =
+    catLower === 'general'
+      ? '🛠️ CORE GENERAL FEATURES'
+      : catLower === 'group'
+      ? '👥 GROUP CONTROLS'
+      : catLower === 'fun'
+      ? '🎮 FUN & ENTERTAINMENT'
+      : catLower === 'utility'
+      ? '🧰 USEFUL UTILITY TOOLS'
+      : `⚡ ${catUpper}`;
 
-  if (customInCat.length > 0) {
-    msg += `\n╭━━〔 📦 CUSTOM COMMANDS 〕━━╮\n`;
-    for (const c of customInCat) {
-      msg += `┃ ◈ *${prefix}${c.name}* ➪ _${c.description || 'Custom command'}_\n`;
+  msg += `┌───⭓ ${subTitle} (${catalogCommands.length}) ⭓───\n`;
+  for (const c of catalogCommands) {
+    msg += `│ ⬡ *${prefix}${c.name}*\n`;
+  }
+  if (catLower === 'utility') {
+    for (const extra of ['calc', 'time', 'date', 'password']) {
+      if (!catalogCommands.some((c) => c.name === extra)) {
+        msg += `│ ⬡ *${prefix}${extra}*\n`;
+      }
     }
-    msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
+  }
+  msg += `└───────────────────⭓\n`;
+
+  // Append any custom commands not already in catalogCommands
+  const catalogNames = new Set(catalogCommands.map((c) => c.name.toLowerCase()));
+  const extraCustom = customInCat.filter((c) => !catalogNames.has(c.name.toLowerCase()));
+  if (extraCustom.length > 0) {
+    msg += `\n┌───⭓ 📦 CUSTOM COMMANDS ⭓───\n`;
+    for (const c of extraCustom) {
+      msg += `│ ⬡ *${prefix}${c.name}*\n`;
+    }
+    msg += `└───────────────────⭓\n`;
   }
 
-  msg += `\n💡 _Type any command above (e.g. *${prefix}alive*) or reply with *${prefix}menu*!_`;
+  msg += `\n╭━━━〔 👑 𝗣𝗢𝗪𝗘𝗥𝗘𝗗 𝗕𝗬 〕━━━┈⊷\n┃ 🚀 *${ownerName.toUpperCase()}*\n┃ 🔍 google.com/search?q=mr+ali+md\n╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┈⊷`;
+  msg += `\n\n💡 _Type any command above (e.g. *${prefix}alive*) or tap *📚 ALL MENU* below!_`;
   return msg.trim();
 }
 
@@ -569,12 +636,33 @@ export const BUTTON_LABEL_ALIASES: Record<string, string> = {
   'main menu': '.menu',
   'menu': '.menu',
   'allmenu': '.menu',
+  '📂 open all menu': '.menu',
+  '🔗 send .menu': '.menu',
+  '📋 all menu (.menu)': '.menu',
+  '📋 all menu': '.menu',
+  '📚 all menu': '.menu',
+  '🎠 swipe card menu': '.swipemenu',
+  'swipe card menu': '.swipemenu',
+  '🎠 swipe menu': '.swipemenu',
+  'swipe menu': '.swipemenu',
+  '✨ swipe cards menu': '.swipemenu',
+  'swipemenu': '.swipemenu',
+  '💡 help & support': '.support',
+  'help & support': '.support',
+  '❓ help & support': '.support',
+  'support': '.support',
+  'tips': '.support',
+  '⚡ bot alive status': '.alive',
+  '🛠️ general': '.general',
+  '👥 group tools': '.group',
 };
 
 export function isButtonAlias(text: string | null | undefined): boolean {
   if (!text || typeof text !== 'string') return false;
   const clean = text.trim().toLowerCase();
-  return clean in BUTTON_LABEL_ALIASES;
+  if (clean in BUTTON_LABEL_ALIASES) return true;
+  if (/^(?:⚡\s*|📂\s*)?open\s+(.+)$/i.test(clean)) return true;
+  return false;
 }
 
 /**
@@ -593,6 +681,16 @@ export function resolveIncomingCommand(text: string | null | undefined, customPr
     return BUTTON_LABEL_ALIASES[lower];
   }
 
+  // 1b. Carousel card button click: "⚡ Open <Category>" or "Open <Category> Commands"
+  const openMatch = lower.match(/^(?:⚡\s*|📂\s*)?open\s+(.+?)(?:\s+commands)?$/i);
+  if (openMatch && openMatch[1]) {
+    const catTarget = openMatch[1].trim();
+    if (catTarget === 'all menu' || catTarget === 'menu') {
+      return '.menu';
+    }
+    return `.menu ${catTarget}`;
+  }
+
   // 2. Starts with configured prefix
   if (trimmed.startsWith(prefix)) {
     return trimmed;
@@ -608,7 +706,13 @@ export function resolveIncomingCommand(text: string | null | undefined, customPr
   const restOfText = trimmed.substring(firstToken.length).trim();
   const restArg = restOfText ? ` ${restOfText}` : '';
 
-  if (firstToken === 'menu' || firstToken === 'allmenu' || firstToken === 'help') {
+  if (firstToken === 'swipemenu' || firstToken === 'cardsmenu' || firstToken === 'carousel') {
+    return '.swipemenu';
+  }
+  if (firstToken === 'support' || firstToken === 'tips' || firstToken === 'helptips' || firstToken === 'guide') {
+    return '.support';
+  }
+  if (firstToken === 'menu' || firstToken === 'allmenu' || firstToken === 'help' || firstToken.includes('menu') || firstToken.includes('allmenu')) {
     return `.menu${restArg}`;
   }
   if (firstToken === 'alive' || firstToken === 'ping' || firstToken === 'runtime' || firstToken === 'owner' || firstToken === 'rules' || firstToken === 'info') {
@@ -648,14 +752,36 @@ export function isAliveCommand(text: string | null | undefined, customPrefix?: s
   );
 }
 
-export const DEFAULT_MENU_IMAGE_URL = 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80';
+export const DEFAULT_MENU_IMAGE_URL = '/assets/aistudio/media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp';
 
-export function isMenuCommand(text: string | null | undefined, customPrefix?: string): boolean {
+export function isSwipeCarouselCommand(text: string | null | undefined, customPrefix?: string): boolean {
   if (!text || typeof text !== 'string') return false;
   const clean = text.trim().toLowerCase();
   const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
 
   return (
+    clean === '.swipemenu' ||
+    clean === `${prefix}swipemenu` ||
+    clean === 'swipemenu' ||
+    clean === '.cardsmenu' ||
+    clean === `${prefix}cardsmenu` ||
+    clean === '🎠 swipe card menu' ||
+    clean === 'swipe card menu' ||
+    clean === '🎠 swipe menu' ||
+    clean === 'swipe menu' ||
+    clean === '✨ swipe cards menu'
+  );
+}
+
+export function isMenuCommand(text: string | null | undefined, customPrefix?: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  if (isSwipeCarouselCommand(text, customPrefix)) return false;
+  const clean = text.trim().toLowerCase();
+  const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
+
+  return (
+    clean.includes('menu') ||
+    clean.includes('help') ||
     clean === '.menu' ||
     clean.startsWith('.menu ') ||
     clean === '.allmenu' ||
@@ -665,11 +791,13 @@ export function isMenuCommand(text: string | null | undefined, customPrefix?: st
     clean === 'menu' ||
     clean.startsWith('menu ') ||
     clean === 'allmenu' ||
-    clean.startsWith('allmenu ') ||
+    clean === 'allmenu ' ||
     clean === 'help' ||
-    clean.startsWith('help ') ||
+    clean === 'help ' ||
     clean === '📋 main menu' ||
     clean === 'main menu' ||
+    clean === '📂 open all menu' ||
+    clean === '🔗 send .menu' ||
     (prefix !== '.' && (
       clean === `${prefix}menu` ||
       clean.startsWith(`${prefix}menu `) ||
@@ -836,9 +964,23 @@ export function handleCommand(
   if (!afterPrefix) return null;
 
   const tokens = afterPrefix.split(/\s+/);
-  const cmd = tokens[0].toLowerCase();
-  const cmdArgs = tokens.slice(1);
-  const argString = cmdArgs.join(' ').trim();
+  let cmd = tokens[0].toLowerCase();
+  let cmdArgs = tokens.slice(1);
+  let argString = cmdArgs.join(' ').trim();
+
+  if (/^menu\d+$/.test(cmd)) {
+    const num = cmd.replace('menu', '');
+    cmd = 'menu';
+    if (!argString) argString = num;
+  } else if (/^allmenu\d+$/.test(cmd)) {
+    const num = cmd.replace('allmenu', '');
+    cmd = 'menu';
+    if (!argString) argString = num;
+  } else if (cmd === 'allmenu') {
+    cmd = 'menu';
+  } else if (cmd === 'vc') {
+    cmd = 'vv';
+  }
 
   const userName = options.senderName || 'User';
   const uptimeSec = options.startTime
@@ -857,8 +999,31 @@ export function handleCommand(
       return ALIVE_RESPONSE_MESSAGE;
     }
 
+    case 'swipemenu':
+    case 'cardsmenu':
     case 'allmenu':
     case 'menu': {
+      const num = parseInt(argString, 10);
+      if (!isNaN(num) && num >= 1 && num <= FEI_MENU_SECTIONS.length) {
+        const sec = FEI_MENU_SECTIONS[num - 1];
+        return getCategorySubmenuMessage(sec.key, userName, options.customCommands, {
+          prefix: configuredPrefix,
+          botName,
+          ownerName,
+          uptime: formattedUptime,
+        });
+      }
+      if (argString) {
+        const found = FEI_MENU_SECTIONS.find((s) => s.key.toLowerCase().includes(argString.toLowerCase()));
+        if (found) {
+          return getCategorySubmenuMessage(found.key, userName, options.customCommands, {
+            prefix: configuredPrefix,
+            botName,
+            ownerName,
+            uptime: formattedUptime,
+          });
+        }
+      }
       return getMenuMessage(userName, options.customCommands, {
         prefix: configuredPrefix,
         botName,
@@ -935,8 +1100,28 @@ export function handleCommand(
       return `🤖 *${botName} System Specifications*\n\n• 🏷️ *Version:* v7.0.0 (Production)\n• ⚙️ *Core Engine:* @whiskeysockets/baileys\n• ⏱️ *Server Uptime:* ${formattedUptime}\n• 💾 *Storage:* SQLite WAL High-Concurrency DB\n• ☁️ *Host:* Render Cloud (Node.js)`;
     }
 
-    case 'help': {
-      return `ℹ️ *${botName} Quick Guide*\n\nAll commands start with prefix *\`${configuredPrefix}\`*\n\n• *${configuredPrefix}menu* - Open stylish complete command list\n• *${configuredPrefix}alive* - Check live bot status\n• *${configuredPrefix}ping* - Measure response latency\n• *${configuredPrefix}joke* - Read a funny joke\n• *${configuredPrefix}tagall* - Mention all group members\n• *${configuredPrefix}calc <expr>* - Math calculator`;
+    case 'help':
+    case 'support':
+    case 'tips':
+    case 'helptips':
+    case 'guide': {
+      return `╭━━━〔 💡 *${botName.toUpperCase()} HELP & SUPPORT* 〕━━━┈⊷
+┃ 👋 Hello, *${userName}*!
+┃ 🔧 *Active Prefix:* [ ${configuredPrefix} ]
+╰━━━━━━━━━━━━━━━━━━┈⊷
+
+╭━━━〔 📌 *COMMON USAGE TIPS* 〕━━━┈⊷
+┃ 1️⃣ *Explore Commands:* Type *${configuredPrefix}menu* to open the main menu or tap *🎠 Swipe Card Menu* (*${configuredPrefix}swipemenu*) to browse 12 interactive category cards.
+┃ 2️⃣ *Quick Category Access:* Type *${configuredPrefix}menu 1* through *${configuredPrefix}menu 18* (or tap any card button) to view all commands in a specific section.
+┃ 3️⃣ *Reveal View-Once Media:* Reply directly to any view-once photo, video, or voice note with *${configuredPrefix}vv* (or *${configuredPrefix}vc*).
+┃ 4️⃣ *AI & Media Downloads:* Use *${configuredPrefix}ai <question>* for instant AI answers, or *${configuredPrefix}play <song>* / *${configuredPrefix}ytmp4 <url>* for media downloads.
+┃ 5️⃣ *Group Management:* Use *${configuredPrefix}tagall*, *${configuredPrefix}hidetag*, or *${configuredPrefix}groupinfo* inside groups for fast administration.
+┃ 6️⃣ *Health & Diagnostics:* Type *${configuredPrefix}alive*, *${configuredPrefix}ping*, or *${configuredPrefix}runtime* anytime to verify 24/7 bot status.
+╰━━━━━━━━━━━━━━━━━━┈⊷
+
+╭━━━〔 👑 *POWERED BY* 〕━━━┈⊷
+┃ 🚀 *${ownerName}*
+╰━━━━━━━━━━━━━━━━━━┈⊷`;
     }
 
     // ==========================================
@@ -1167,6 +1352,22 @@ export function handleCommand(
     }
 
     default: {
+      // Check if an explicit customCommands list disabled this command
+      if (options.customCommands) {
+        const explicitlyDisabled = options.customCommands.find(
+          (c) =>
+            c.enabled === 0 &&
+            (c.name.toLowerCase() === cmd ||
+              c.aliases
+                .split(',')
+                .map((a) => a.trim().toLowerCase())
+                .includes(cmd))
+        );
+        if (explicitlyDisabled) {
+          return `⚠️ Command *${activePrefixUsed}${cmd}* not recognized.\nType *${configuredPrefix}alive* or *${configuredPrefix}menu* to view available commands.`;
+        }
+      }
+
       // Check dynamic installed commands in database
       const dynamicCmd = options.customCommands
         ? options.customCommands.find(
@@ -1179,6 +1380,43 @@ export function handleCommand(
                   .includes(cmd))
           )
         : botDb.getCommandByName(cmd);
+
+      // If command is explicitly disabled in DB and not in customCommands override
+      if (!options.customCommands && dynamicCmd && dynamicCmd.enabled === 0) {
+        return `⚠️ Command *${activePrefixUsed}${cmd}* not recognized.\nType *${configuredPrefix}alive* or *${configuredPrefix}menu* to view available commands.`;
+      }
+
+      // Check the 202-command FEI XMD / ALI-MD catalog (unless overridden by a custom JS plugin or customCommands array)
+      const feiSpec = findFeiCommand(cmd);
+      const hasCustomOverride =
+        Boolean(options.customCommands && dynamicCmd) ||
+        Boolean(dynamicCmd && dynamicCmd.is_js === 1 && dynamicCmd.source_code);
+
+      if (feiSpec && !hasCustomOverride) {
+        const footerText = settings.response_footer || `⚡ Powered by ${botName}`;
+        if (options.sock) {
+          return executeFeiCatalogCommand({
+            cmdSpec: feiSpec,
+            argString,
+            cmdArgs,
+            prefix: configuredPrefix,
+            botName,
+            ownerName,
+            footer: footerText,
+            formattedUptime,
+            senderName: userName,
+            remoteJid: options.remoteJid,
+            senderJid: options.senderJid,
+            isGroup,
+            sock: options.sock,
+            rawMessage: options.rawMessage,
+          });
+        }
+        // Synchronous return path when called without a live socket (e.g. unit tests)
+        return `╭━━〔 ⚡ ${feiSpec.name.toUpperCase()} · ${feiSpec.sectionKey.toUpperCase()} 〕━━┈⊷\n┃ ✧ Usage: ${feiSpec.usage}\n┃ ✧ ${feiSpec.description}${
+          argString ? `\n┃ ✧ Input: ${argString}` : ''
+        }\n╰━━━━━━━━━━━━┈⊷\n\n${footerText}`;
+      }
 
       if (dynamicCmd && dynamicCmd.enabled !== 0) {
         // If it's a JavaScript command with source code and socket is present, execute in sandbox

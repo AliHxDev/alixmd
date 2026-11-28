@@ -5,20 +5,18 @@ import {
   Copy,
   Check,
   RefreshCw,
-  Cpu,
-  Terminal,
-  Activity,
-  ExternalLink,
-  SlidersHorizontal,
-  Sparkles,
   Trash2,
-  AlertCircle,
-  CheckCircle2,
   ArrowRight,
-  Globe,
   ShieldCheck,
-  Wifi,
 } from 'lucide-react';
+import {
+  FEI_COMMANDS_CATALOG,
+  FEI_MENU_SECTIONS,
+} from '../../src/bot/commandCatalog';
+import {
+  OWNER_PROFILE_IMAGE_URL,
+  filterAndSearchFeiCommands,
+} from '../../src/utils/pairingPortal';
 
 interface ClusterNode {
   id: number;
@@ -29,15 +27,6 @@ interface ClusterNode {
   load: number;
 }
 
-interface PortalCommand {
-  cmd: string;
-  cat: 'media' | 'ai' | 'group' | 'greet';
-  badge: string;
-  desc: string;
-}
-
-type CommandCategory = 'all' | 'media' | 'ai' | 'group' | 'greet';
-
 interface ActivityEntry {
   id: string;
   title: string;
@@ -47,21 +36,6 @@ interface ActivityEntry {
 }
 
 const REGIONS = ['PK-KHI', 'PK-LHE', 'PK-ISB', 'UAE-DXB', 'SG-SIN', 'DE-FRA', 'UK-LON'];
-
-const PORTAL_COMMANDS: PortalCommand[] = [
-  { cmd: '.alive', cat: 'greet', badge: 'System', desc: 'Confirm bot session status, uptime, and response time.' },
-  { cmd: '.menu', cat: 'greet', badge: 'Core', desc: 'Open the full categorized command index in chat.' },
-  { cmd: '.ping', cat: 'ai', badge: 'Health', desc: 'Measure round-trip execution speed in milliseconds.' },
-  { cmd: '.tiktok <url>', cat: 'media', badge: 'Media', desc: 'Fetch clean TikTok video or audio streams.' },
-  { cmd: '.ytmp3 <query>', cat: 'media', badge: 'Audio', desc: 'Convert a search or link directly into audio.' },
-  { cmd: '.sticker', cat: 'media', badge: 'Studio', desc: 'Turn replied images or short clips into stickers.' },
-  { cmd: '.ai <prompt>', cat: 'ai', badge: 'AI', desc: 'Run fast conversational queries and drafting helpers.' },
-  { cmd: '.translate <lang>', cat: 'ai', badge: 'Tools', desc: 'Translate any replied message instantly.' },
-  { cmd: '.tagall', cat: 'group', badge: 'Admin', desc: 'Notify active group members with a clean summary.' },
-  { cmd: '.antilink on', cat: 'group', badge: 'Guard', desc: 'Automatically filter unauthorized invite links.' },
-  { cmd: '.welcome on', cat: 'greet', badge: 'Group', desc: 'Send automated onboarding cards for new members.' },
-  { cmd: '.owner', cat: 'greet', badge: 'Info', desc: 'Display verified creator contact and support card.' },
-];
 
 function buildDefaultNodes(baseLatency = 36): ClusterNode[] {
   return Array.from({ length: 49 }, (_, idx) => {
@@ -166,7 +140,8 @@ export default function App() {
   const [activeSessions, setActiveSessions] = useState<number>(218);
   const [isPingingCluster, setIsPingingCluster] = useState(false);
 
-  const [activeCategory, setActiveCategory] = useState<CommandCategory>('all');
+  const [activeCategory, setActiveCategory] = useState<string>('All');
+  const [commandSearch, setCommandSearch] = useState<string>('');
   const [copiedCommand, setCopiedCommand] = useState<string | null>(null);
 
   const [activityFeed, setActivityFeed] = useState<ActivityEntry[]>([]);
@@ -339,8 +314,11 @@ export default function App() {
   const avgLatency = Math.round(
     onlineNodes.reduce((acc, n) => acc + (n.latency || 40), 0) / Math.max(1, onlineNodes.length)
   );
-  const filteredCommands =
-    activeCategory === 'all' ? PORTAL_COMMANDS : PORTAL_COMMANDS.filter((c) => c.cat === activeCategory);
+  const filteredCommands = filterAndSearchFeiCommands(
+    FEI_COMMANDS_CATALOG,
+    activeCategory,
+    commandSearch
+  );
 
   const handleRequestCode = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -577,21 +555,32 @@ export default function App() {
       {/* Top Navigation */}
       <header className="sticky top-0 z-40 border-b border-white/[0.07] bg-[#070b12]/80 backdrop-blur-xl">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
-          <a href="#top" className="flex items-center gap-3 group">
-            <div className="portal-brand-mark h-10 w-10 rounded-xl flex items-center justify-center font-black text-slate-950 text-sm tracking-tighter">
-              SM
+          <a href="#top" className="flex items-center gap-3.5 group">
+            <div className="relative shrink-0">
+              <div className="h-11 w-11 rounded-2xl p-[1.5px] bg-gradient-to-br from-emerald-300 via-teal-400 to-cyan-400 shadow-[0_0_24px_rgba(75,227,171,0.38)]">
+                <img
+                  src={OWNER_PROFILE_IMAGE_URL}
+                  alt="MR ALI MD Official Founder"
+                  referrerPolicy="no-referrer"
+                  className="h-full w-full rounded-[14px] object-cover object-top"
+                />
+              </div>
+              <span
+                className="absolute -bottom-0.5 -right-0.5 h-3.5 w-3.5 rounded-full bg-emerald-400 border-2 border-[#070b12] shadow-[0_0_10px_#34d399]"
+                title="VIP Verified Owner"
+              />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <span className="font-extrabold tracking-tight text-white text-sm sm:text-base">
-                  MR SAQIB MD
+                <span className="font-black tracking-tight text-white text-sm sm:text-base">
+                  MR ALI MD
                 </span>
-                <span className="text-[10px] font-mono uppercase tracking-widest px-2 py-0.5 rounded-md bg-emerald-400/10 text-emerald-300 border border-emerald-400/20">
-                  v5.0
+                <span className="text-[10px] font-mono font-bold uppercase tracking-widest text-emerald-300">
+                  VIP · v5.0
                 </span>
               </div>
               <p className="text-[11px] portal-muted hidden sm:block">
-                Multi-Device WhatsApp Pairing Portal
+                Official VIP Pairing Control Center
               </p>
             </div>
           </a>
@@ -666,17 +655,20 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="portal-glass-soft rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="h-10 w-10 rounded-xl bg-emerald-400/10 border border-emerald-400/20 flex items-center justify-center text-emerald-300 font-bold text-xs">
-                    SA
-                  </div>
+              <div className="portal-glass-soft rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border border-emerald-400/20">
+                <div className="flex items-center gap-3.5">
+                  <img
+                    src={OWNER_PROFILE_IMAGE_URL}
+                    alt="Founder & Architect Portrait"
+                    referrerPolicy="no-referrer"
+                    className="h-14 w-14 rounded-2xl object-cover object-top border-2 border-emerald-400/60 shadow-md shrink-0"
+                  />
                   <div>
                     <div className="text-xs font-bold text-white">
-                      Architected by MR SAQIB ·ALI-MD Engine
+                      Lead Architect &amp; System Owner · ALI-MD VIP Edition
                     </div>
-                    <div className="text-[11px] portal-muted">
-                      Active node: <span className="text-emerald-300 font-medium">{selectedNodeLabel}</span>
+                    <div className="text-[11px] portal-muted mt-0.5">
+                      Active node: <span className="text-emerald-300 font-medium">{selectedNodeLabel}</span> · 202 Commands
                     </div>
                   </div>
                 </div>
@@ -1119,60 +1111,89 @@ export default function App() {
           </div>
         </section>
 
-        {/* POPULAR COMMANDS */}
+        {/* 202-COMMAND SUITE EXPLORER */}
         <section id="commands" className="portal-glass portal-panel p-6 sm:p-7 space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
             <div>
-              <span className="portal-eyebrow text-emerald-300">Quick Reference</span>
-              <h2 className="text-xl font-extrabold text-white mt-0.5">Popular Bot Commands</h2>
+              <div className="flex items-center gap-2">
+                <span className="portal-eyebrow text-emerald-300">Complete Command Suite</span>
+                <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-md bg-emerald-400/10 text-emerald-300 border border-emerald-400/20 tabular-nums">
+                  {FEI_COMMANDS_CATALOG.length} Commands · {FEI_MENU_SECTIONS.length} Sections
+                </span>
+              </div>
+              <h2 className="text-xl font-extrabold text-white mt-0.5">Interactive Command Explorer</h2>
               <p className="text-xs portal-muted mt-0.5">
-                Tap any command card to copy it straight to your clipboard.
+                Tap any command card to copy its syntax straight to your clipboard.
               </p>
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
-              {(
-                [
-                  { id: 'all', label: 'All' },
-                  { id: 'media', label: 'Media' },
-                  { id: 'ai', label: 'AI & Tools' },
-                  { id: 'group', label: 'Groups' },
-                  { id: 'greet', label: 'Greetings' },
-                ] as { id: CommandCategory; label: string }[]
-              ).map((cat) => (
+            <div className="w-full lg:w-72">
+              <input
+                type="search"
+                value={commandSearch}
+                onChange={(e) => setCommandSearch(e.target.value)}
+                placeholder="Search 202 commands (.flux, .vv, .tiktok)…"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/80 border border-white/10 focus:border-emerald-400/60 focus:outline-none text-xs font-mono text-white placeholder:text-slate-600 transition"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={() => setActiveCategory('All')}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer tabular-nums ${
+                activeCategory === 'All'
+                  ? 'bg-emerald-400/15 text-emerald-300 border-emerald-400/30'
+                  : 'bg-white/[0.04] text-slate-300 border-white/10 hover:text-white'
+              }`}
+            >
+              All ({FEI_COMMANDS_CATALOG.length})
+            </button>
+            {FEI_MENU_SECTIONS.map((sec) => {
+              const count = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey === sec.key).length;
+              return (
                 <button
-                  key={cat.id}
+                  key={sec.key}
                   type="button"
-                  onClick={() => setActiveCategory(cat.id)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
-                    activeCategory === cat.id
+                  onClick={() => setActiveCategory(sec.key)}
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer inline-flex items-center gap-1.5 tabular-nums ${
+                    activeCategory === sec.key
                       ? 'bg-emerald-400/15 text-emerald-300 border-emerald-400/30'
                       : 'bg-white/[0.04] text-slate-300 border-white/10 hover:text-white'
                   }`}
                 >
-                  {cat.label}
+                  <span>{sec.icon}</span>
+                  <span>{sec.key}</span>
+                  <span className="text-[10px] font-mono opacity-75">({count})</span>
                 </button>
-              ))}
-            </div>
+              );
+            })}
           </div>
 
-          <div id="commands-grid" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div id="commands-grid" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 max-h-[600px] overflow-y-auto pr-1">
             {filteredCommands.map((item) => (
               <button
-                key={item.cmd}
+                key={item.name}
                 type="button"
-                onClick={() => handleCopyCommand(item.cmd)}
-                className="portal-card-hover text-left rounded-2xl p-4 bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.07] transition group cursor-pointer"
+                onClick={() => handleCopyCommand(item.usage)}
+                className="portal-card-hover text-left rounded-2xl p-4 bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.07] transition group cursor-pointer flex flex-col justify-between gap-2"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-sm font-bold text-emerald-300 group-hover:text-emerald-200">
-                    {item.cmd}
-                  </span>
-                  <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-white/[0.06] text-slate-300">
-                    {copiedCommand === item.cmd ? 'Copied!' : item.badge}
-                  </span>
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-sm font-bold text-emerald-300 group-hover:text-emerald-200 truncate">
+                      .{item.name}
+                    </span>
+                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-white/[0.06] text-slate-300 shrink-0">
+                      {copiedCommand === item.usage ? 'Copied!' : item.badge}
+                    </span>
+                  </div>
+                  <p className="text-xs portal-muted mt-2 leading-relaxed line-clamp-2">{item.description}</p>
                 </div>
-                <p className="text-xs portal-muted mt-2 leading-relaxed">{item.desc}</p>
+                <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between text-[10px] font-mono text-slate-400">
+                  <span className="truncate">{item.usage}</span>
+                  <span className="text-emerald-300 font-bold shrink-0">COPY</span>
+                </div>
               </button>
             ))}
           </div>
@@ -1183,7 +1204,7 @@ export default function App() {
           <div className="lg:col-span-5 portal-glass portal-panel p-6 sm:p-7 flex flex-col justify-between space-y-5">
             <div className="space-y-4">
               <span className="portal-eyebrow text-emerald-300">Developer Hub</span>
-              <h3 className="text-xl font-extrabold text-white">MR SAQIB MD Ecosystem</h3>
+              <h3 className="text-xl font-extrabold text-white">MR ALI MD Ecosystem</h3>
               <p className="text-xs portal-muted leading-relaxed">
                 Clean, modular WhatsApp automation built around reliable multi-device pairing, low-latency node routing, and straightforward command extensibility.
               </p>
@@ -1266,7 +1287,7 @@ export default function App() {
 
       <footer className="relative z-10 border-t border-white/[0.07] bg-slate-950/60">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs portal-muted">
-          <div>© {new Date().getFullYear()} MR SAQIB MD · Pairing Control Center</div>
+          <div>© {new Date().getFullYear()} MR ALI MD · Pairing Control Center</div>
           <div className="flex items-center gap-4">
             <a href="#pairing" className="hover:text-white transition">
               Pair Device

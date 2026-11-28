@@ -1,3 +1,20 @@
+import {
+  FEI_COMMANDS_CATALOG,
+  FEI_MENU_SECTIONS,
+  type FeiCommandSpec,
+  type FeiMenuSection,
+} from '../bot/commandCatalog.ts';
+
+export {
+  FEI_COMMANDS_CATALOG,
+  FEI_MENU_SECTIONS,
+  type FeiCommandSpec,
+  type FeiMenuSection,
+};
+
+export const OWNER_PROFILE_IMAGE_URL =
+  '/assets/aistudio/media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp';
+
 export interface ClusterNodeInfo {
   id: string;
   name: string;
@@ -64,7 +81,6 @@ export function buildClusterNodes(options: {
   return Array.from({ length: CLUSTER_NODE_COUNT }, (_, idx) => {
     const id = String(idx + 1);
     const host = `${HOST_POOL[idx % HOST_POOL.length]}-${String((idx % 7) + 1).padStart(2, '0')}`;
-    // Keep nodes 1..46 online, 47..48 standby/online, node 49 maintenance or online depending on index
     const isOnline = idx !== 43 && idx !== 47;
     const jitter = ((idx * 17) % 31) - 12;
     const latency = isOnline ? Math.max(14, baseLatency + jitter) : null;
@@ -122,7 +138,7 @@ export function computeClusterMetrics(
 }
 
 /**
- * Filters command shortcuts by category ('All' or specific category).
+ * Filters legacy command shortcuts by category ('All' or specific category).
  */
 export function filterPortalCommands(
   commands: PortalCommandShortcut[],
@@ -132,6 +148,69 @@ export function filterPortalCommands(
     return commands;
   }
   return commands.filter((item) => item.cat.toLowerCase() === category.toLowerCase());
+}
+
+/**
+ * Filters and searches the full 202-command catalog across the 18 menu sections.
+ */
+export function filterAndSearchFeiCommands(
+  commands: FeiCommandSpec[],
+  sectionKey: string = 'All',
+  searchQuery: string = ''
+): FeiCommandSpec[] {
+  const cleanSection = String(sectionKey || 'All').trim().toLowerCase();
+  const cleanSearch = String(searchQuery || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^[\.\!\#\/]+/, '');
+
+  return commands.filter((cmd) => {
+    if (cleanSection && cleanSection !== 'all') {
+      if (cmd.sectionKey.toLowerCase() !== cleanSection) {
+        return false;
+      }
+    }
+    if (!cleanSearch) {
+      return true;
+    }
+    const nameMatch = cmd.name.toLowerCase().includes(cleanSearch);
+    const aliasMatch = cmd.aliases.some((a) => a.toLowerCase().includes(cleanSearch));
+    const descMatch = cmd.description.toLowerCase().includes(cleanSearch);
+    const usageMatch = cmd.usage.toLowerCase().includes(cleanSearch);
+    const sectionMatch = cmd.sectionKey.toLowerCase().includes(cleanSearch);
+    return nameMatch || aliasMatch || descMatch || usageMatch || sectionMatch;
+  });
+}
+
+export const FEATURED_MAIN_COMMAND_NAMES: readonly string[] = [
+  'menu',
+  'alive',
+  'ping',
+  'ai',
+  'flux',
+  'play',
+  'tiktok',
+  'vv',
+  'antidelete',
+  'tagall',
+  'weather',
+  'autostatus',
+];
+
+/**
+ * Returns the 12 core main commands shown on the Pairing Portal home view
+ * before the user opens the dedicated All Commands Explorer page.
+ */
+export function getFeaturedMainCommands(
+  commands: FeiCommandSpec[] = FEI_COMMANDS_CATALOG
+): FeiCommandSpec[] {
+  const byName = new Map(commands.map((c) => [c.name.toLowerCase(), c]));
+  const featured: FeiCommandSpec[] = [];
+  for (const name of FEATURED_MAIN_COMMAND_NAMES) {
+    const found = byName.get(name.toLowerCase());
+    if (found) featured.push(found);
+  }
+  return featured.length > 0 ? featured : commands.slice(0, 12);
 }
 
 /**
@@ -146,3 +225,4 @@ export function formatPortalPairingCode(rawCode: string): string {
   }
   return clean || '— — — —';
 }
+

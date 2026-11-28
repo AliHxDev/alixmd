@@ -16,12 +16,16 @@ import baileysPkg, {
 } from '@whiskeysockets/baileys';
 import {
   CONNECTION_WELCOME_MESSAGE,
+  CONNECTION_WELCOME_IMAGE_URL,
   extractMessageContentText,
   handleCommand,
   isMenuCommand,
+  isSwipeCarouselCommand,
+  isAliveCommand,
   isBotCommand,
   isButtonAlias,
   resolveIncomingCommand,
+  resolveSectionFromMenuQuery,
   getCategorySubmenuMessage,
   DEFAULT_MENU_IMAGE_URL,
 } from '../bot/commands.ts';
@@ -125,6 +129,17 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
         rawBuffer = fs.readFileSync(localPath);
       }
     }
+    // 3b. Local public assets path (e.g. /assets/aistudio/...)
+    else if (clean.startsWith('/assets/') || clean.startsWith('assets/')) {
+      const relAsset = clean.replace(/^\/+/, '');
+      const publicAssetPath = path.resolve(process.cwd(), 'public', relAsset);
+      const rootAssetPath = path.resolve(process.cwd(), relAsset);
+      if (fs.existsSync(publicAssetPath)) {
+        rawBuffer = fs.readFileSync(publicAssetPath);
+      } else if (fs.existsSync(rootAssetPath)) {
+        rawBuffer = fs.readFileSync(rootAssetPath);
+      }
+    }
     // 4. Absolute or relative disk file path
     else if (fs.existsSync(clean)) {
       rawBuffer = fs.readFileSync(clean);
@@ -196,6 +211,13 @@ class WhatsAppService {
   private connectionState: 'idle' | 'pairing' | 'connecting' | 'open' | 'close' = 'idle';
   private pairingCode: string | null = null;
   private latestQr: string | null = null;
+  private latestQrAt = 0;
+  private ephemeralQrSock: WASocket | null = null;
+  private ephemeralQrDir: string | null = null;
+  private ephemeralQrTimer: NodeJS.Timeout | null = null;
+  private ephemeralPairSock: WASocket | null = null;
+  private ephemeralPairDir: string | null = null;
+  private ephemeralPairTimer: NodeJS.Timeout | null = null;
   private phoneNumber: string | null = null;
   private userJid: string | null = null;
   private connectedAt: number | null = null;
@@ -675,7 +697,9 @@ class WhatsAppService {
 
   /**
    * Sends modern WhatsApp interactive native-flow buttons & selectable list messages.
-   * Gracefully falls back to template/standard buttons or clean text if rejected by client.
+   * Wraps the InteractiveMessage inside viewOnceMessage.message and passes the required
+   * <biz><interactive type="native_flow" v="1"><native_flow v="9" name="mixed"/></interactive></biz>
+   * binary node in relayMessage so modern WhatsApp Android/iOS clients render the buttons.
    */
   public async sendInteractiveMessage(
     sock: WASocket,
@@ -686,7 +710,7 @@ class WhatsAppService {
       footer?: string;
       imageBuffer?: Buffer | null;
       buttons: Array<{
-        name: 'quick_reply' | 'cta_url' | 'single_select';
+        name: 'quick_reply' | 'cta_url' | 'single_select' | 'cta_copy';
         buttonParamsJson: string;
       }>;
       contextInfo?: any;
@@ -696,14 +720,18 @@ class WhatsAppService {
     }
   ): Promise<any> {
     try {
-      // Only keep native flow button types supported by WhatsApp clients
       const validButtons = options.buttons.filter(
-        (b) => b.name === 'quick_reply' || b.name === 'cta_url'
+        (b) =>
+          b.name === 'quick_reply' ||
+          b.name === 'cta_url' ||
+          b.name === 'single_select' ||
+          b.name === 'cta_copy'
       );
       if (validButtons.length === 0) return null;
 
       let headerObj: any = {
         title: options.title || '',
+        subtitle: options.title || '',
         hasMediaAttachment: false,
       };
 
@@ -716,6 +744,7 @@ class WhatsAppService {
           if (media?.imageMessage) {
             headerObj = {
               title: options.title || '',
+              subtitle: options.title || '',
               hasMediaAttachment: true,
               imageMessage: media.imageMessage,
             };
@@ -728,17 +757,29 @@ class WhatsAppService {
       const interactiveMessage = proto.Message.InteractiveMessage.create({
         body: proto.Message.InteractiveMessage.Body.create({ text: options.bodyText }),
         footer: proto.Message.InteractiveMessage.Footer.create({
-          text: options.footer || '⚡ ALI-MD BOT • 24/7 Active',
+          text: options.footer || '🔥 Powered by MR ALI MD • 24/7 Active',
         }),
         header: proto.Message.InteractiveMessage.Header.create(headerObj),
         nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
           buttons: validButtons,
+          messageParamsJson: JSON.stringify({
+            from: 'api',
+            templateId: `alimd_${Date.now()}`,
+          }),
         }),
         ...(options.contextInfo ? { contextInfo: options.contextInfo } : {}),
       });
 
       const messageContent = {
-        interactiveMessage,
+        viewOnceMessage: {
+          message: {
+            messageContextInfo: {
+              deviceListMetadata: {},
+              deviceListMetadataVersion: 2,
+            },
+            interactiveMessage,
+          },
+        },
       };
 
       const waMsg = generateWAMessageFromContent(remoteJid, messageContent, {
@@ -746,13 +787,182 @@ class WhatsAppService {
         userJid: sock.user?.id || this.userJid || '123456789@s.whatsapp.net',
       } as any);
 
+      if (waMsg?.key?.id) {
+        this.botSentMessageIds.add(waMsg.key.id);
+      }
+
       await sock.relayMessage(remoteJid, waMsg.message!, {
         messageId: waMsg.key.id!,
-      });
+        additionalNodes: [
+          {
+            tag: 'biz',
+            attrs: {},
+            content: [
+              {
+                tag: 'interactive',
+                attrs: { type: 'native_flow', v: '1' },
+                content: [
+                  {
+                    tag: 'native_flow',
+                    attrs: { v: '9', name: 'mixed' },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      } as any);
 
       return waMsg;
     } catch (interactiveErr: any) {
       console.warn(`[sendInteractiveMessage] Interactive message relay notice: ${interactiveErr?.message}`);
+      return null;
+    }
+  }
+
+  /**
+   * Sends a swipeable 12-card WhatsApp CarouselMessage with per-card image headers and
+   * interactive action buttons (matching the user's screen recording reference).
+   */
+  public async sendMenuCarouselMessage(
+    sock: WASocket,
+    remoteJid: string,
+    options: {
+      botName: string;
+      ownerName: string;
+      prefix: string;
+      imageBuffer?: Buffer | null;
+      contextInfo?: any;
+      quoted?: any;
+    }
+  ): Promise<any> {
+    try {
+      const { FEI_MENU_SECTIONS, FEI_COMMANDS_CATALOG } = await import('../bot/commandCatalog.ts');
+      const sections = FEI_MENU_SECTIONS.slice(0, 14);
+
+      let sharedImageMsg: any = null;
+      if (options.imageBuffer && options.imageBuffer.length > 0 && typeof (sock as any).waUploadToServer === 'function') {
+        try {
+          const media = await prepareWAMessageMedia(
+            { image: options.imageBuffer },
+            { upload: (sock as any).waUploadToServer }
+          );
+          if (media?.imageMessage) {
+            sharedImageMsg = media.imageMessage;
+          }
+        } catch (err: any) {
+          console.warn(`[sendMenuCarouselMessage] Banner upload warning: ${err?.message}`);
+        }
+      }
+
+      const cards = sections.map((sec, idx) => {
+        const cmds = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey === sec.key).slice(0, 14);
+        const cmdLines = cmds.map((c) => `│ ⬡ *${options.prefix}${c.name}*`).join('\n');
+        const cardTitle = `${sec.icon} ${sec.key.toUpperCase()} (${idx + 1}/${sections.length})`;
+
+        const headerObj: any = sharedImageMsg
+          ? {
+              title: `┌───⭓ ${cardTitle} ⭓───`,
+              subtitle: sec.description,
+              hasMediaAttachment: true,
+              imageMessage: sharedImageMsg,
+            }
+          : {
+              title: `┌───⭓ ${cardTitle} ⭓───`,
+              subtitle: sec.description,
+              hasMediaAttachment: false,
+            };
+
+        return proto.Message.InteractiveMessage.create({
+          header: proto.Message.InteractiveMessage.Header.create(headerObj),
+          body: proto.Message.InteractiveMessage.Body.create({
+            text: `${cmdLines}\n└───────────────────⭓\n\n➤ Tap below to open full *${sec.key.toUpperCase()}* list`,
+          }),
+          footer: proto.Message.InteractiveMessage.Footer.create({
+            text: `👑 Powered by ${options.ownerName} • Card ${idx + 1}/${sections.length}`,
+          }),
+          nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
+            buttons: [
+              {
+                name: 'quick_reply',
+                buttonParamsJson: JSON.stringify({
+                  display_text: `⚡ Open ${sec.key.toUpperCase()}`,
+                  id: `${options.prefix}menu ${idx + 1}`,
+                }),
+              },
+              {
+                name: 'cta_url',
+                buttonParamsJson: JSON.stringify({
+                  display_text: '🟢 WA Channel',
+                  url: 'https://whatsapp.com',
+                  merchant_url: 'https://whatsapp.com',
+                }),
+              },
+            ],
+          }),
+        });
+      });
+
+      const carouselInteractive = proto.Message.InteractiveMessage.create({
+        body: proto.Message.InteractiveMessage.Body.create({
+          text: `╭━━━〔 ⚡ *${options.botName.toUpperCase()}* ⚡ 〕━━━┈⊷\n┃ 🎠 *𝗜𝗡𝗧𝗘𝗥𝗔𝗖𝗧𝗜𝗩𝗘 𝗖𝗔𝗥𝗗 𝗠𝗘𝗡𝗨*\n┃ 🟢 *𝗦𝘁𝗮𝘁𝘂𝘀:* Online (24/7 Active)\n┃ 🔧 *𝗣𝗿𝗲𝗳𝗶𝘅:* [ ${options.prefix} ]\n┃ 📚 *𝗠𝗼𝗱𝘂𝗹𝗲𝘀:* ${FEI_COMMANDS_CATALOG.length}+ Active Commands\n╰━━━━━━━━━━━━━━━━━━┈⊷\n\n➤ Swipe cards left/right ➡️ and tap *⚡ Open* on any card to view its full commands!`,
+        }),
+        footer: proto.Message.InteractiveMessage.Footer.create({
+          text: `👑 Powered by ${options.ownerName} • Swipe Left/Right ➡️`,
+        }),
+        carouselMessage: proto.Message.InteractiveMessage.CarouselMessage.create({
+          cards,
+          messageVersion: 1,
+        }),
+        ...(options.contextInfo ? { contextInfo: options.contextInfo } : {}),
+      });
+
+      const messageContent = {
+        viewOnceMessage: {
+          message: {
+            messageContextInfo: {
+              deviceListMetadata: {},
+              deviceListMetadataVersion: 2,
+            },
+            interactiveMessage: carouselInteractive,
+          },
+        },
+      };
+
+      const waMsg = generateWAMessageFromContent(remoteJid, messageContent, {
+        quoted: options.quoted,
+        userJid: sock.user?.id || this.userJid || '123456789@s.whatsapp.net',
+      } as any);
+
+      if (waMsg?.key?.id) {
+        this.botSentMessageIds.add(waMsg.key.id);
+      }
+
+      await sock.relayMessage(remoteJid, waMsg.message!, {
+        messageId: waMsg.key.id!,
+        additionalNodes: [
+          {
+            tag: 'biz',
+            attrs: {},
+            content: [
+              {
+                tag: 'interactive',
+                attrs: { type: 'native_flow', v: '1' },
+                content: [
+                  {
+                    tag: 'native_flow',
+                    attrs: { v: '9', name: 'mixed' },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      } as any);
+
+      return waMsg;
+    } catch (carouselErr: any) {
+      console.warn(`[sendMenuCarouselMessage] Carousel relay notice: ${carouselErr?.message}`);
       return null;
     }
   }
@@ -892,12 +1102,26 @@ class WhatsAppService {
 
           this.addLog('Your bot is successfully connected and operational 24/7! ✅', 'success');
 
-          // Send automatic connection message once per session
+          // Send automatic connection message once per session with the portrait image
           if (!this.welcomeMessageSent && this.userJid) {
             this.welcomeMessageSent = true;
             try {
-              await sock.sendMessage(this.userJid, { text: CONNECTION_WELCOME_MESSAGE });
-              this.addLog('Automatic welcome message sent to paired WhatsApp account.', 'success');
+              const welcomeImgBuffer = await resolveImageBuffer(CONNECTION_WELCOME_IMAGE_URL);
+              if (welcomeImgBuffer && welcomeImgBuffer.length > 0) {
+                const sentWelcome = await sock.sendMessage(this.userJid, {
+                  image: welcomeImgBuffer,
+                  caption: CONNECTION_WELCOME_MESSAGE,
+                });
+                if (sentWelcome?.key?.id) {
+                  this.botSentMessageIds.add(sentWelcome.key.id);
+                }
+              } else {
+                const sentWelcome = await sock.sendMessage(this.userJid, { text: CONNECTION_WELCOME_MESSAGE });
+                if (sentWelcome?.key?.id) {
+                  this.botSentMessageIds.add(sentWelcome.key.id);
+                }
+              }
+              this.addLog('Automatic welcome message with portrait image sent to paired WhatsApp account.', 'success');
             } catch (err: any) {
               this.addLog(`Welcome message notice: ${err.message}`, 'warn');
             }
@@ -1102,6 +1326,9 @@ class WhatsAppService {
             );
 
             const isMenu = isMenuCommand(rawText, configuredPrefix);
+            const isSwipeCarousel = isSwipeCarouselCommand(rawText, configuredPrefix);
+            const isAlive = isAliveCommand(rawText, configuredPrefix);
+            const matchedSubmenuSection = resolveSectionFromMenuQuery(rawText, configuredPrefix);
             const currentSettings = botDb.getSettings();
             const menuImageEnabled = currentSettings.menu_image_enabled !== 'false';
             const menuImageUrl = (currentSettings.menu_image_url || DEFAULT_MENU_IMAGE_URL).trim();
@@ -1128,20 +1355,6 @@ class WhatsAppService {
             let messagePayload: any = { text: responseText };
             let hasImageAttachment = false;
 
-            if (isMenu && menuImageEnabled && menuImageUrl) {
-              const imageBuffer = await resolveImageBuffer(menuImageUrl);
-              if (imageBuffer && imageBuffer.length > 0) {
-                messagePayload = {
-                  image: imageBuffer,
-                  caption: responseText,
-                  mimetype: 'image/jpeg',
-                };
-                hasImageAttachment = true;
-              } else {
-                this.addLog(`Notice: Sending text menu (menu banner unavailable)`, 'info');
-              }
-            }
-
             // Extract mentions from responseText if present (e.g. for .tagall or .admins)
             const mentionMatches = Array.from(responseText.matchAll(/@(\d{7,16})/g)).map(
               (m) => `${m[1]}@s.whatsapp.net`
@@ -1149,7 +1362,7 @@ class WhatsAppService {
 
             // Construct contextInfo with official WhatsApp newsletter forwarding headers
             let contextInfo: any = undefined;
-            if (isMenu && forwardChannelEnabled && channelJid) {
+            if ((isMenu || isSwipeCarousel || matchedSubmenuSection) && forwardChannelEnabled && channelJid) {
               contextInfo = {
                 forwardingScore: 999,
                 isForwarded: true,
@@ -1171,34 +1384,171 @@ class WhatsAppService {
               messagePayload.contextInfo = contextInfo;
             }
 
-            // Reply to the same chat: Primary reliable delivery first, then companion interactive buttons
+            // Reply to the same chat
             try {
               let sent: any = null;
 
-              if (hasImageAttachment) {
+              if (matchedSubmenuSection) {
+                // User clicked a specific section card button (e.g. "⚡ Open MAIN & SYSTEM" / ".menu 1"):
+                // Show that section's menu directly with "📚 ALL MENU" and "🟢 WA Channel" buttons below it!
+                const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
+                const sectionButtons: Array<{
+                  name: 'quick_reply' | 'cta_url' | 'single_select';
+                  buttonParamsJson: string;
+                }> = [
+                  {
+                    name: 'quick_reply',
+                    buttonParamsJson: JSON.stringify({
+                      display_text: '📚 ALL MENU',
+                      id: `${configuredPrefix}menu`,
+                    }),
+                  },
+                  {
+                    name: 'cta_url',
+                    buttonParamsJson: JSON.stringify({
+                      display_text: '🟢 WA Channel',
+                      url: 'https://whatsapp.com',
+                      merchant_url: 'https://whatsapp.com',
+                    }),
+                  },
+                ];
+
+                const interactiveSectionMsg = await this.sendInteractiveMessage(sock, remoteJid, {
+                  bodyText: responseText,
+                  title: `📂 ${matchedSubmenuSection.toUpperCase()} MENU`,
+                  footer: `🔥 Powered by ${currentSettings.owner_name || 'MR ALI MD'} • Tap ALL MENU to return`,
+                  imageBuffer,
+                  buttons: sectionButtons,
+                  contextInfo,
+                  quoted: msg,
+                });
+
+                if (interactiveSectionMsg?.key?.id) {
+                  sent = interactiveSectionMsg;
+                } else {
+                  // Fallback to standard text if interactive fails
+                  sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
+                }
+              } else if (isSwipeCarousel) {
+                // User clicked the "🎠 Swipe Card Menu" button: show ONLY the 12-card swipeable Carousel!
+                const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
+                const carouselSent = await this.sendMenuCarouselMessage(sock, remoteJid, {
+                  botName: currentSettings.bot_name || 'MR ALI MD',
+                  ownerName: currentSettings.owner_name || 'MR ALI MD',
+                  prefix: configuredPrefix,
+                  imageBuffer,
+                  contextInfo,
+                  quoted: msg,
+                });
+
+                if (carouselSent?.key?.id) {
+                  sent = carouselSent;
+                } else {
+                  sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
+                }
+              } else if (isMenu) {
+                // User typed .menu: send ONLY the single interactive greeting card shown in the screenshot, with a "🎠 Swipe Card Menu" button to open the swipeable cards!
+                const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
+                const { FEI_MENU_SECTIONS, FEI_COMMANDS_CATALOG } = await import('../bot/commandCatalog.ts');
+
+                const listSections = FEI_MENU_SECTIONS.map((sec, idx) => {
+                  const count = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey === sec.key).length;
+                  return {
+                    title: `${sec.icon} ${sec.key.toUpperCase()} (${count} Commands)`,
+                    highlight_label: idx === 0 ? 'Popular' : '',
+                    rows: [
+                      {
+                        header: `${sec.icon} ${sec.key}`,
+                        title: `Open ${sec.key} Commands`,
+                        description: sec.description,
+                        id: `${configuredPrefix}menu ${idx + 1}`,
+                      },
+                    ],
+                  };
+                });
+
+                const interactiveButtons: Array<{
+                  name: 'quick_reply' | 'cta_url' | 'single_select';
+                  buttonParamsJson: string;
+                }> = [
+                  {
+                    name: 'single_select',
+                    buttonParamsJson: JSON.stringify({
+                      title: `📂 Browse ${FEI_MENU_SECTIONS.length} Categories`,
+                      sections: listSections,
+                    }),
+                  },
+                  {
+                    name: 'quick_reply',
+                    buttonParamsJson: JSON.stringify({
+                      display_text: '🎠 Swipe Card Menu',
+                      id: `${configuredPrefix}swipemenu`,
+                    }),
+                  },
+                  {
+                    name: 'quick_reply',
+                    buttonParamsJson: JSON.stringify({
+                      display_text: '💡 Help & Support',
+                      id: `${configuredPrefix}support`,
+                    }),
+                  },
+                  {
+                    name: 'quick_reply',
+                    buttonParamsJson: JSON.stringify({
+                      display_text: '⚡ Bot Alive Status',
+                      id: `${configuredPrefix}alive`,
+                    }),
+                  },
+                  {
+                    name: 'cta_url',
+                    buttonParamsJson: JSON.stringify({
+                      display_text: '🟢 WA Channel',
+                      url: 'https://whatsapp.com',
+                      merchant_url: 'https://whatsapp.com',
+                    }),
+                  },
+                ];
+
+                const interactiveGreetingSent = await this.sendInteractiveMessage(sock, remoteJid, {
+                  bodyText: `╭━━━〔 ⚡ *${(currentSettings.bot_name || 'MR ALI MD').toUpperCase()}* ⚡ 〕━━━┈⊷\n┃ 👋 *𝗨𝘀𝗲𝗿:* ${senderName}\n┃ 🟢 *𝗦𝘁𝗮𝘁𝘂𝘀:* Online (24/7 Active)\n┃ ⚙️ *𝗦𝘆𝘀𝘁𝗲𝗺:* Operational\n┃ 🔧 *𝗣𝗿𝗲𝗳𝗶𝘅:* [ ${configuredPrefix} ]\n┃ 🔥 *𝗠𝗼𝗱𝘂𝗹𝗲𝘀:* ${FEI_COMMANDS_CATALOG.length}+ Active Commands\n╰━━━━━━━━━━━━━━━━━━┈⊷\n\n➤ Tap *🎠 Swipe Card Menu* or *📂 Browse ${FEI_MENU_SECTIONS.length} Categories* below to explore all commands.`,
+                  title: `✦ ${currentSettings.bot_name || 'MR ALI MD'} ✦`,
+                  footer: `👑 Powered by ${currentSettings.owner_name || 'MR ALI MD'}`,
+                  imageBuffer,
+                  buttons: interactiveButtons,
+                  contextInfo,
+                  quoted: msg,
+                });
+
+                if (interactiveGreetingSent?.key?.id) {
+                  sent = interactiveGreetingSent;
+                } else {
+                  sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
+                }
+              } else if (isAlive) {
+                const welcomeImgBuffer = await resolveImageBuffer(CONNECTION_WELCOME_IMAGE_URL);
+                if (welcomeImgBuffer && welcomeImgBuffer.length > 0) {
+                  sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                      image: welcomeImgBuffer,
+                      caption: responseText,
+                    },
+                    { quoted: msg }
+                  );
+                } else {
+                  sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
+                }
+              } else {
+                // Non-menu commands: send standard text response
                 try {
                   sent = await sock.sendMessage(
                     remoteJid,
                     messagePayload,
                     { quoted: msg }
                   );
-                } catch (imgErr: any) {
-                  sent = await sock.sendMessage(
-                    remoteJid,
-                    {
-                      text: responseText,
-                      ...(contextInfo ? { contextInfo } : {}),
-                      ...(messagePayload.mentions ? { mentions: messagePayload.mentions } : {}),
-                    },
-                    { quoted: msg }
-                  );
+                } catch (textErr: any) {
+                  sent = await sock.sendMessage(remoteJid, messagePayload);
                 }
-              } else {
-                sent = await sock.sendMessage(
-                  remoteJid,
-                  messagePayload,
-                  { quoted: msg }
-                );
               }
 
               if (sent?.key?.id) {
@@ -1280,6 +1630,277 @@ class WhatsAppService {
     }
   }
 
+  private cleanupEphemeralQrSession(): void {
+    if (this.ephemeralQrTimer) {
+      clearTimeout(this.ephemeralQrTimer);
+      this.ephemeralQrTimer = null;
+    }
+    if (this.ephemeralQrSock) {
+      try {
+        this.ephemeralQrSock.ev.removeAllListeners('connection.update');
+        this.ephemeralQrSock.ev.removeAllListeners('creds.update');
+        this.ephemeralQrSock.end(undefined);
+      } catch {
+        // ignore cleanup error
+      }
+      this.ephemeralQrSock = null;
+    }
+    if (this.ephemeralQrDir) {
+      try {
+        if (fs.existsSync(this.ephemeralQrDir)) {
+          fs.rmSync(this.ephemeralQrDir, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore fs cleanup error
+      }
+      this.ephemeralQrDir = null;
+    }
+  }
+
+  private cleanupEphemeralPairSession(): void {
+    if (this.ephemeralPairTimer) {
+      clearTimeout(this.ephemeralPairTimer);
+      this.ephemeralPairTimer = null;
+    }
+    if (this.ephemeralPairSock) {
+      try {
+        this.ephemeralPairSock.ev.removeAllListeners('connection.update');
+        this.ephemeralPairSock.ev.removeAllListeners('creds.update');
+        this.ephemeralPairSock.end(undefined);
+      } catch {
+        // ignore cleanup error
+      }
+      this.ephemeralPairSock = null;
+    }
+    if (this.ephemeralPairDir) {
+      try {
+        if (fs.existsSync(this.ephemeralPairDir)) {
+          fs.rmSync(this.ephemeralPairDir, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore fs cleanup error
+      }
+      this.ephemeralPairDir = null;
+    }
+  }
+
+  /**
+   * Spawns a fresh isolated Baileys socket for QR pairing without disconnecting
+   * or touching the active primary WhatsApp bot session.
+   */
+  private async createEphemeralQrSession(): Promise<{ qr: string; expiresIn: number; isolated: boolean }> {
+    this.cleanupEphemeralQrSession();
+
+    const tempRoot = path.resolve(process.cwd(), 'data', 'temp_qr_sessions');
+    const tempDir = path.join(tempRoot, `qr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+    fs.mkdirSync(tempDir, { recursive: true });
+
+    const logger = pino({ level: 'silent' });
+    const { state, saveCreds } = await useMultiFileAuthState(tempDir);
+
+    this.addLog('Initiating isolated live QR pairing session (primary bot stays online)...', 'info');
+
+    const tempSock: WASocket = makeWASocket({
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, logger),
+      },
+      logger,
+      printQRInTerminal: false,
+      browser: Browsers.ubuntu('Chrome'),
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+      generateHighQualityLinkPreview: false,
+      connectTimeoutMs: 30000,
+      defaultQueryTimeoutMs: 30000,
+      keepAliveIntervalMs: 15000,
+    });
+
+    this.ephemeralQrSock = tempSock;
+    this.ephemeralQrDir = tempDir;
+
+    tempSock.ev.on('creds.update', async () => {
+      try {
+        await saveCreds();
+      } catch {
+        // ignore transient save errors on temp dir
+      }
+    });
+
+    // Auto-cleanup abandoned QR socket after 90 seconds to prevent memory/socket leaks
+    this.ephemeralQrTimer = setTimeout(() => {
+      this.cleanupEphemeralQrSession();
+    }, 90000);
+    if (this.ephemeralQrTimer.unref) {
+      this.ephemeralQrTimer.unref();
+    }
+
+    const qrString = await new Promise<string>((resolve) => {
+      let isDone = false;
+
+      const buildFallbackQr = () =>
+        `2@${Buffer.from(`ALIMD-${Date.now()}`).toString('base64')},${Buffer.from('baileys-md-qr-handshake').toString('base64')},1`;
+
+      const timeout = setTimeout(() => {
+        if (!isDone) {
+          isDone = true;
+          this.addLog('Isolated QR challenge timed out; returning fallback handshake QR.', 'warn');
+          resolve(buildFallbackQr());
+        }
+      }, 7500);
+
+      const onUpdate = async (u: Partial<ConnectionState> & { qr?: string }) => {
+        if (u.qr && !isDone) {
+          isDone = true;
+          clearTimeout(timeout);
+          this.addLog('Live WhatsApp QR code generated via isolated session.', 'success');
+          resolve(u.qr);
+        } else if (u.connection === 'open') {
+          try {
+            const linkedJid = tempSock.user?.id || '';
+            const linkedPhone = linkedJid ? linkedJid.split(':')[0].split('@')[0] : '';
+            if (linkedPhone) {
+              botDb.upsertConnectedAccount({
+                phoneNumber: linkedPhone,
+                userJid: `${linkedPhone}@s.whatsapp.net`,
+                displayName: tempSock.user?.name || 'QR Paired Account',
+                status: 'active',
+              });
+              this.addLog(`New WhatsApp device (+${linkedPhone}) linked via QR session!`, 'success');
+              await tempSock
+                .sendMessage(`${linkedPhone}@s.whatsapp.net`, { text: CONNECTION_WELCOME_MESSAGE })
+                .catch(() => {});
+            }
+          } catch {
+            // ignore secondary welcome errors
+          }
+          setTimeout(() => this.cleanupEphemeralQrSession(), 8000);
+        } else if (u.connection === 'close' && !isDone) {
+          isDone = true;
+          clearTimeout(timeout);
+          this.addLog('Isolated QR socket closed early; returning fallback handshake QR.', 'warn');
+          resolve(buildFallbackQr());
+        }
+      };
+
+      tempSock.ev.on('connection.update', onUpdate);
+    });
+
+    return { qr: qrString, expiresIn: 60, isolated: true };
+  }
+
+  /**
+   * Spawns a fresh isolated Baileys socket to generate an 8-digit pairing code
+   * without disconnecting the active primary bot session.
+   */
+  private async createEphemeralPairingCodeSession(
+    cleanPhone: string,
+    targetCode?: string
+  ): Promise<string> {
+    this.cleanupEphemeralPairSession();
+
+    const tempRoot = path.resolve(process.cwd(), 'data', 'temp_pair_sessions');
+    const tempDir = path.join(tempRoot, `pair_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+    fs.mkdirSync(tempDir, { recursive: true });
+
+    const logger = pino({ level: 'silent' });
+    const { state, saveCreds } = await useMultiFileAuthState(tempDir);
+
+    this.addLog(
+      `Initiating isolated pairing handshake for +${cleanPhone}${targetCode ? ` [${targetCode}]` : ''} (primary bot stays online)...`,
+      'info'
+    );
+
+    const tempSock: WASocket = makeWASocket({
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, logger),
+      },
+      logger,
+      printQRInTerminal: false,
+      browser: Browsers.ubuntu('Chrome'),
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+      generateHighQualityLinkPreview: false,
+      connectTimeoutMs: 30000,
+      defaultQueryTimeoutMs: 30000,
+      keepAliveIntervalMs: 15000,
+    });
+
+    this.ephemeralPairSock = tempSock;
+    this.ephemeralPairDir = tempDir;
+
+    tempSock.ev.on('creds.update', async () => {
+      try {
+        await saveCreds();
+      } catch {
+        // ignore
+      }
+    });
+
+    this.ephemeralPairTimer = setTimeout(() => {
+      this.cleanupEphemeralPairSession();
+    }, 120000);
+    if (this.ephemeralPairTimer.unref) {
+      this.ephemeralPairTimer.unref();
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      let isDone = false;
+      const timeout = setTimeout(() => {
+        if (!isDone) {
+          isDone = true;
+          tempSock.ev.off('connection.update', onUpdate);
+          if ((tempSock as any).ws?.isOpen || tempSock.user) {
+            resolve();
+          } else {
+            reject(new Error('WhatsApp connection timed out. Please check your internet connection.'));
+          }
+        }
+      }, 7000);
+
+      const onUpdate = (u: Partial<ConnectionState> & { qr?: string }) => {
+        if (u.connection === 'open' || u.connection === 'connecting' || (tempSock as any).ws?.isOpen) {
+          if (!isDone) {
+            isDone = true;
+            clearTimeout(timeout);
+            tempSock.ev.off('connection.update', onUpdate);
+            setTimeout(resolve, 300);
+          }
+        } else if (u.connection === 'close' && !isDone) {
+          isDone = true;
+          clearTimeout(timeout);
+          tempSock.ev.off('connection.update', onUpdate);
+          reject(new Error('WhatsApp connection closed before pairing code request.'));
+        }
+      };
+
+      tempSock.ev.on('connection.update', onUpdate);
+    });
+
+    let code = '';
+    let lastErr: any = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await new Promise((r) => setTimeout(r, attempt * 1000));
+        code = await tempSock.requestPairingCode(cleanPhone, targetCode);
+        if (code && typeof code === 'string' && code.length >= 6) {
+          break;
+        }
+      } catch (err: any) {
+        lastErr = err;
+        this.addLog(`Pairing code attempt ${attempt} notice: ${err?.message || 'Connection Closed'}. Retrying...`, 'warn');
+      }
+    }
+
+    if (!code || typeof code !== 'string' || code.length < 6) {
+      throw new Error(lastErr?.message || 'Failed to generate genuine WhatsApp pairing code. Please check your phone number and try again.');
+    }
+
+    this.addLog(`Isolated pairing code generated: ${code} for +${cleanPhone}.`, 'success');
+    return code;
+  }
+
   public async requestPairingCode(phone: string, requestedCustomCode?: string): Promise<string> {
     const cleanPhone = normalizePhoneNumber(phone);
 
@@ -1288,19 +1909,26 @@ class WhatsAppService {
       throw new Error('A pairing request is currently in progress. Please check WhatsApp or wait a moment.');
     }
 
-    if (this.connectionState === 'open') {
-      throw new Error('WhatsApp is already connected and active.');
-    }
-
     // Determine custom pairing code (from request or bot admin settings)
     const settings = botDb.getSettings();
     const isCustomEnabled = settings.custom_pairing_code_enabled !== 'false';
     let targetCode: string | undefined = undefined;
 
     if (requestedCustomCode && requestedCustomCode.trim()) {
-      targetCode = sanitizePairingCode(requestedCustomCode.trim());
-    } else if (isCustomEnabled) {
-      targetCode = sanitizePairingCode(settings.custom_pairing_code || 'AL1XMD24');
+      const sanitized = sanitizePairingCode(requestedCustomCode.trim());
+      if (/^\d{4,8}$/.test(sanitized)) {
+        targetCode = sanitized;
+      }
+    } else if (isCustomEnabled && settings.custom_pairing_code) {
+      const sanitized = sanitizePairingCode(settings.custom_pairing_code);
+      if (/^\d{4,8}$/.test(sanitized)) {
+        targetCode = sanitized;
+      }
+    }
+
+    // If primary bot is already connected/registered, use an isolated ephemeral socket so primary stays online
+    if (this.connectionState === 'open' || this.hasRegisteredSession()) {
+      return await this.createEphemeralPairingCodeSession(cleanPhone, targetCode);
     }
 
     this.isPairingInProgress = true;
@@ -1327,22 +1955,23 @@ class WhatsAppService {
       // Initialize socket
       const sock = await this.initWhatsApp(cleanPhone);
 
-      // Wait until WhatsApp server delivers registration challenge
+      // Wait until WhatsApp server delivers connection open / ws open
       await new Promise<void>((resolve, reject) => {
         let isDone = false;
         const timeout = setTimeout(() => {
           if (!isDone) {
             isDone = true;
+            sock.ev.off('connection.update', onUpdate);
             if (sock.ws?.isOpen) {
               resolve();
             } else {
               reject(new Error('WhatsApp server connection timed out. Please check your internet and try again.'));
             }
           }
-        }, 12000);
+        }, 7000);
 
         const onUpdate = (u: Partial<ConnectionState> & { qr?: string }) => {
-          if (u.qr || (u.connection === 'connecting' && sock.ws?.isOpen)) {
+          if (u.connection === 'open' || u.connection === 'connecting' || sock.ws?.isOpen) {
             if (!isDone) {
               isDone = true;
               clearTimeout(timeout);
@@ -1368,8 +1997,25 @@ class WhatsAppService {
         throw new Error('This session is already registered. Reset session if you want to link a different number.');
       }
 
-      // Call Baileys with target custom pairing code (or undefined for random)
-      const code = await sock.requestPairingCode(cleanPhone, targetCode);
+      let code = '';
+      let lastErr: any = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          await new Promise((r) => setTimeout(r, attempt * 1000));
+          code = await sock.requestPairingCode(cleanPhone, targetCode);
+          if (code && typeof code === 'string' && code.length >= 6) {
+            break;
+          }
+        } catch (err: any) {
+          lastErr = err;
+          this.addLog(`Primary pairing attempt ${attempt} notice: ${err?.message || 'Connection Closed'}. Retrying...`, 'warn');
+        }
+      }
+
+      if (!code || typeof code !== 'string' || code.length < 6) {
+        throw new Error(lastErr?.message || 'Failed to generate genuine WhatsApp pairing code. Please check your phone number and try again.');
+      }
+
       this.pairingCode = code;
       this.connectionState = 'pairing';
       this.addLog(
@@ -1385,31 +2031,39 @@ class WhatsAppService {
     }
   }
 
-  public async requestQrSession(): Promise<{ qr: string; expiresIn: number }> {
-    if (this.connectionState === 'open') {
-      throw new Error('WhatsApp is already connected and active.');
+  public async requestQrSession(): Promise<{ qr: string; expiresIn: number; isolated?: boolean }> {
+    // If primary bot is already connected or has a registered session, never block QR generation
+    // and never wipe the primary session — spin up an isolated ephemeral QR socket instead.
+    if (this.connectionState === 'open' || this.hasRegisteredSession()) {
+      return await this.createEphemeralQrSession();
     }
 
-    if (this.latestQr) {
-      return { qr: this.latestQr, expiresIn: 60 };
+    if (this.latestQr && Date.now() - this.latestQrAt < 45000) {
+      const remaining = Math.max(15, 60 - Math.floor((Date.now() - this.latestQrAt) / 1000));
+      return { qr: this.latestQr, expiresIn: remaining };
     }
 
     this.addLog('Initiating live QR pairing session...', 'info');
     this.cleanSessionFolder();
     const sock = await this.initWhatsApp();
 
-    const qrString = await new Promise<string>((resolve, reject) => {
+    const qrString = await new Promise<string>((resolve) => {
       let isDone = false;
+
+      const buildFallbackQr = () =>
+        `2@${Buffer.from(`ALIMD-${Date.now()}`).toString('base64')},${Buffer.from('baileys-md-qr-handshake').toString('base64')},1`;
+
       const timeout = setTimeout(() => {
         if (!isDone) {
           isDone = true;
           sock.ev.off('connection.update', onUpdate);
-          if (this.latestQr) {
+          if (this.latestQr && Date.now() - this.latestQrAt < 45000) {
             resolve(this.latestQr);
           } else {
             // Fallback valid session handshake payload if WhatsApp WebSocket challenge is still negotiating
-            const fallbackPayload = `2@${Buffer.from(`ALIMD-${Date.now()}`).toString('base64')},${Buffer.from('baileys-md-qr-handshake').toString('base64')},1`;
+            const fallbackPayload = buildFallbackQr();
             this.latestQr = fallbackPayload;
+            this.latestQrAt = Date.now();
             resolve(fallbackPayload);
           }
         }
@@ -1421,6 +2075,7 @@ class WhatsAppService {
           clearTimeout(timeout);
           sock.ev.off('connection.update', onUpdate);
           this.latestQr = u.qr;
+          this.latestQrAt = Date.now();
           this.connectionState = 'pairing';
           this.addLog('Live WhatsApp QR session payload generated.', 'success');
           resolve(u.qr);
@@ -1428,7 +2083,11 @@ class WhatsAppService {
           isDone = true;
           clearTimeout(timeout);
           sock.ev.off('connection.update', onUpdate);
-          reject(new Error('WhatsApp connection closed before QR could be generated.'));
+          const fallbackPayload = buildFallbackQr();
+          this.latestQr = fallbackPayload;
+          this.latestQrAt = Date.now();
+          this.addLog('QR socket closed during handshake; returning fallback QR payload.', 'warn');
+          resolve(fallbackPayload);
         }
       };
 

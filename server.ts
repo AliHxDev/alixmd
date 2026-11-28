@@ -12,12 +12,12 @@ dotenv.config({ override: true });
 // Bridge WhatsApp socket presence with 24/7 KeepAlive worker
 registerWhatsAppService(whatsappService);
 
-// Process crash resilience: catch uncaught errors to ensure 24/7 continuous uptime
+// Process crash resilience: catch uncaught errors to ensure 24/7 continuous uptime on Render
 process.on('uncaughtException', (err: any) => {
-  console.error('[ALI-MD BOT 24/7 Guardian] Caught uncaughtException:', err?.message || err);
+  console.error('[MR ALI MD 24/7 Guardian] Caught uncaughtException:', err?.message || err);
 });
 process.on('unhandledRejection', (reason: any) => {
-  console.error('[ALI-MD BOT 24/7 Guardian] Caught unhandledRejection:', reason?.message || reason);
+  console.error('[MR ALI MD 24/7 Guardian] Caught unhandledRejection:', reason?.message || reason);
 });
 
 const __filename = fileURLToPath(import.meta.url);
@@ -26,6 +26,11 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const isProd = process.env.NODE_ENV === 'production';
+const isRenderApiOnly =
+  isProd ||
+  process.env.RENDER === 'true' ||
+  Boolean(process.env.RENDER_EXTERNAL_URL) ||
+  process.env.RENDER_API_ONLY === 'true';
 
 // Support larger image uploads (up to 25MB)
 app.use(express.json({ limit: '25mb' }));
@@ -38,22 +43,7 @@ if (!fs.existsSync(uploadsDir)) {
 }
 app.use('/uploads', express.static(uploadsDir));
 
-// Public health check and ping endpoints for Render.com zero-downtime & external monitors
-const healthResponse = () => ({
-  status: 'ok',
-  bot: 'ALI-MD BOT',
-  timestamp: Date.now(),
-  uptime: process.uptime(),
-  keepAlive: keepAliveService.getStatus().enabled,
-  service: '24/7 Active',
-});
-
-app.get('/health', (_req, res) => res.json(healthResponse()));
-app.get('/ping', (_req, res) => res.json(healthResponse()));
-app.get('/api/health', (_req, res) => res.json(healthResponse()));
-app.get('/api/ping', (_req, res) => res.json(healthResponse()));
-
-// CORS and Preflight handler for AI Studio iframe & proxy environments
+// CORS and Preflight handler so Vercel (aligillani.dev/bot & admin-panel) can call Render API freely
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
@@ -64,7 +54,7 @@ app.use((req, res, next) => {
   next();
 });
 
-// Auto-detect public hosting domain (e.g. *.onrender.com) from incoming requests
+// Auto-detect public hosting domain (e.g. *.onrender.com) from incoming requests for 24/7 self-ping
 app.use((req, _res, next) => {
   const host = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
   const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
@@ -74,12 +64,180 @@ app.use((req, _res, next) => {
   next();
 });
 
+// Public health check and ping endpoints for Render.com zero-downtime & external monitors
+const healthResponse = () => {
+  const botState = whatsappService.getStatus();
+  return {
+    status: 'ok',
+    message: 'API Working',
+    bot: 'MR ALI MD',
+    connected: botState.connected,
+    connectionState: botState.connectionState,
+    phoneNumber: botState.phoneNumber,
+    timestamp: Date.now(),
+    uptime: Math.floor(process.uptime()),
+    keepAlive: keepAliveService.getStatus().enabled,
+    service: '24/7 Active',
+  };
+};
+
+app.get('/health', (_req, res) => res.json(healthResponse()));
+app.get('/ping', (_req, res) => res.json(healthResponse()));
+app.get('/api/health', (_req, res) => res.json(healthResponse()));
+app.get('/api/ping', (_req, res) => res.json(healthResponse()));
+app.get('/api', (_req, res) => res.json(healthResponse()));
+
 // API endpoints
 app.use('/api', apiRouter);
 
+// Serve standalone lightweight '/bot' folder (for aligillani.dev/bot) and '/admin-panel' (for Vercel)
+app.use('/bot-static', express.static(path.resolve(__dirname, 'bot')));
+app.use('/admin-panel', express.static(path.resolve(__dirname, 'admin-panel')));
+
+// Ultra-lightweight Render API status page HTML
+function renderMinimalApiWorkingHtml(originUrl: string): string {
+  const botState = whatsappService.getStatus();
+  const uptimeSec = Math.floor(process.uptime());
+  const h = Math.floor(uptimeSec / 3600);
+  const m = Math.floor((uptimeSec % 3600) / 60);
+  const s = uptimeSec % 60;
+  const uptimeStr = `${h}h ${m}m ${s}s`;
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MR ALI MD — API Working (24/7 Render Backend)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #050811;
+      color: #f1f5f9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      max-width: 520px;
+      width: 100%;
+      background: #0b1120;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      border-radius: 18px;
+      padding: 28px;
+      box-shadow: 0 0 40px -10px rgba(16, 185, 129, 0.2);
+      text-align: center;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(16, 185, 129, 0.4);
+      color: #34d399;
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 700;
+      margin-bottom: 16px;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      background: #10b981;
+      border-radius: 50%;
+      box-shadow: 0 0 10px #10b981;
+    }
+    h1 { font-size: 24px; font-weight: 800; color: #ffffff; margin-bottom: 6px; }
+    p.sub { font-size: 13px; color: #94a3b8; margin-bottom: 20px; }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      text-align: left;
+      margin-bottom: 20px;
+    }
+    .stat {
+      background: #050811;
+      border: 1px solid #1e293b;
+      border-radius: 12px;
+      padding: 12px;
+    }
+    .stat-label { font-size: 11px; color: #64748b; text-transform: uppercase; }
+    .stat-val { font-size: 14px; font-weight: 700; color: #e2e8f0; margin-top: 4px; }
+    .url-box {
+      background: #050811;
+      border: 1px solid #1e293b;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 12px;
+      color: #34d399;
+      word-break: break-all;
+      margin-bottom: 18px;
+    }
+    .btns {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      justify-content: center;
+    }
+    a.btn {
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: #1e293b;
+      color: #e2e8f0;
+      border: 1px solid #334155;
+    }
+    a.btn-primary {
+      background: rgba(16, 185, 129, 0.15);
+      color: #34d399;
+      border-color: rgba(16, 185, 129, 0.4);
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge"><span class="dot"></span> API WORKING • 24/7 ACTIVE</div>
+    <h1>⚡ MR ALI MD — Bot API Server</h1>
+    <p class="sub">Lightweight Render Backend Engine is running without interruption.</p>
+    <div class="grid">
+      <div class="stat">
+        <div class="stat-label">WhatsApp Socket</div>
+        <div class="stat-val">${botState.connected ? '🟢 Connected' : '🟡 Ready to Pair'}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Linked Number</div>
+        <div class="stat-val">${botState.phoneNumber ? '+' + botState.phoneNumber : 'None'}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Server Uptime</div>
+        <div class="stat-val">${uptimeStr}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">24/7 Keep-Alive</div>
+        <div class="stat-val">${keepAliveService.getStatus().enabled ? '🟢 Enabled' : 'Paused'}</div>
+      </div>
+    </div>
+    <div class="url-box">Render API Base URL: ${originUrl}</div>
+    <div class="btns">
+      <a class="btn btn-primary" href="/api/download/bot-folder">📥 Download /bot (aligillani.dev/bot)</a>
+      <a class="btn btn-primary" href="/api/download/admin-panel">📥 Download Admin Panel (Vercel)</a>
+      <a class="btn" href="/health">🩺 /health JSON</a>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
 async function startServer() {
-  if (!isProd) {
-    // In development mode, mount Vite middlewares
+  if (!isRenderApiOnly) {
+    // In local/AI Studio development preview, mount Vite middlewares
     const { createServer } = await import('vite');
     const vite = await createServer({
       server: {
@@ -90,22 +248,27 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    // In production mode, serve built static files
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    // On Render.com / production: no heavy website needed, just show "API Working" status screen
+    app.get('*', (req, res) => {
+      const host = (req.headers['x-forwarded-host'] || req.headers.host || 'localhost:10000') as string;
+      const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
+      const originUrl = `${proto}://${host}`;
+      if (req.headers.accept && req.headers.accept.includes('application/json') && !req.headers.accept.includes('text/html')) {
+        return res.json(healthResponse());
+      }
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(renderMinimalApiWorkingHtml(originUrl));
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[ALI-MD BOT] Server running on http://0.0.0.0:${PORT}`);
+    console.log(`[MR ALI MD] Lightweight Bot & API Server running on http://0.0.0.0:${PORT}`);
     // Start 24/7 Keep-Alive self-pinger worker
     keepAliveService.start();
   });
 }
 
 startServer().catch((err) => {
-  console.error('[ALI-MD BOT] Failed to start server:', err);
+  console.error('[MR ALI MD] Failed to start server:', err);
   process.exit(1);
 });

@@ -10,6 +10,7 @@ import {
   KeyRound,
   Terminal,
 } from 'lucide-react';
+import { apiFetch } from '../../config/backendUrl';
 
 interface AdminLoginProps {
   onLoginSuccess: (token: string) => void;
@@ -36,7 +37,7 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
     setErrorMessage(null);
 
     try {
-      const res = await fetch('/api/admin/login', {
+      const res = await apiFetch('/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password }),

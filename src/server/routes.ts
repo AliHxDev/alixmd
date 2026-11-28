@@ -1533,13 +1533,141 @@ apiRouter.post('/admin/auto-joins/run-now', requireAdminAuth, async (req: Reques
 });
 
 // ==========================================
-// VERCEL PAIRING SITE EXPORTER (ZIP)
+// VERCEL & ALIGILLANI.DEV/BOT PACKAGE EXPORTERS (ZIP)
 // ==========================================
+
+function getActiveRenderBackendUrl(req: Request): string {
+  const queryUrl = typeof req.query.backendUrl === 'string' ? req.query.backendUrl.trim() : '';
+  if (queryUrl && /^https?:\/\//i.test(queryUrl)) {
+    return queryUrl.replace(/\/+$/, '');
+  }
+  const kaUrl = (keepAliveService.getStatus().renderUrl || '').trim().replace(/\/+$/, '');
+  if (kaUrl && !kaUrl.includes('localhost') && !kaUrl.includes('test-bot-deploy')) {
+    return kaUrl;
+  }
+  const host = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
+  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
+  if (host && !host.includes('localhost')) {
+    return `${proto}://${host}`.replace(/\/+$/, '');
+  }
+  return 'https://your-bot-backend.onrender.com';
+}
+
+function syncStaticFolderConfigs(renderUrl: string) {
+  const clean = String(renderUrl || '').trim().replace(/\/+$/, '');
+  if (!clean || !/^https?:\/\//i.test(clean)) return;
+
+  try {
+    const botCfgPath = path.resolve(process.cwd(), 'bot', 'config.js');
+    if (fs.existsSync(botCfgPath)) {
+      const content = fs.readFileSync(botCfgPath, 'utf8');
+      const updated = content.replace(
+        /BACKEND_API_URL:\s*"[^"]*"/,
+        `BACKEND_API_URL: "${clean}"`
+      );
+      fs.writeFileSync(botCfgPath, updated, 'utf8');
+    }
+  } catch {}
+
+  try {
+    const adminCfgPath = path.resolve(process.cwd(), 'admin-panel', 'config.js');
+    if (fs.existsSync(adminCfgPath)) {
+      const content = fs.readFileSync(adminCfgPath, 'utf8');
+      const updated = content.replace(
+        /BACKEND_API_URL:\s*"[^"]*"/,
+        `BACKEND_API_URL: "${clean}"`
+      );
+      fs.writeFileSync(adminCfgPath, updated, 'utf8');
+    }
+  } catch {}
+}
+
+// 1. Download 'bot' folder ready to drop into aligillani.dev repo (aligillani.dev/bot)
+apiRouter.get('/download/bot-folder', (req: Request, res: Response) => {
+  try {
+    const sourceDir = path.resolve(process.cwd(), 'bot');
+    if (!fs.existsSync(sourceDir)) {
+      return res.status(404).json({ success: false, error: 'bot folder not found.' });
+    }
+
+    const activeBackendUrl = getActiveRenderBackendUrl(req);
+    const zip = new AdmZip();
+
+    const items = fs.readdirSync(sourceDir);
+    for (const item of items) {
+      if (item === 'node_modules' || item === 'dist' || item === '.git' || item === '.DS_Store') continue;
+      const fullPath = path.join(sourceDir, item);
+      const stat = fs.statSync(fullPath);
+      if (stat.isFile()) {
+        if (item === 'config.js') {
+          const raw = fs.readFileSync(fullPath, 'utf8');
+          const injected = raw.replace(
+            /BACKEND_API_URL:\s*"[^"]*"/,
+            `BACKEND_API_URL: "${activeBackendUrl}"`
+          );
+          zip.addFile('bot/config.js', Buffer.from(injected, 'utf8'));
+        } else {
+          zip.addLocalFile(fullPath, 'bot');
+        }
+      }
+    }
+
+    const zipBuffer = zip.toBuffer();
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="bot-folder-for-aligillani.dev.zip"');
+    res.setHeader('Content-Length', zipBuffer.length);
+    res.send(zipBuffer);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Failed to generate bot.zip' });
+  }
+});
+
+// 2. Download standalone 'admin-panel' folder for separate Vercel hosting
+apiRouter.get('/download/admin-panel', (req: Request, res: Response) => {
+  try {
+    const sourceDir = path.resolve(process.cwd(), 'admin-panel');
+    if (!fs.existsSync(sourceDir)) {
+      return res.status(404).json({ success: false, error: 'admin-panel folder not found.' });
+    }
+
+    const activeBackendUrl = getActiveRenderBackendUrl(req);
+    const zip = new AdmZip();
+
+    const items = fs.readdirSync(sourceDir);
+    for (const item of items) {
+      if (item === 'node_modules' || item === 'dist' || item === '.git' || item === '.DS_Store') continue;
+      const fullPath = path.join(sourceDir, item);
+      const stat = fs.statSync(fullPath);
+      if (stat.isFile()) {
+        if (item === 'config.js') {
+          const raw = fs.readFileSync(fullPath, 'utf8');
+          const injected = raw.replace(
+            /BACKEND_API_URL:\s*"[^"]*"/,
+            `BACKEND_API_URL: "${activeBackendUrl}"`
+          );
+          zip.addFile('config.js', Buffer.from(injected, 'utf8'));
+        } else {
+          zip.addLocalFile(fullPath, '');
+        }
+      }
+    }
+
+    const zipBuffer = zip.toBuffer();
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="ali-md-admin-panel-vercel.zip"');
+    res.setHeader('Content-Length', zipBuffer.length);
+    res.send(zipBuffer);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Failed to generate admin-panel.zip' });
+  }
+});
 
 apiRouter.get('/download/vercel-pairing-site', (_req: Request, res: Response) => {
   try {
-    const sourceDir = path.resolve(process.cwd(), 'vercel-pairing-site');
-    if (!fs.existsSync(sourceDir)) {
+    const sourceDir = path.resolve(process.cwd(), 'bot');
+    const fallbackDir = path.resolve(process.cwd(), 'vercel-pairing-site');
+    const targetDir = fs.existsSync(sourceDir) ? sourceDir : fallbackDir;
+    if (!fs.existsSync(targetDir)) {
       return res.status(404).json({ success: false, error: 'Pairing site package not found.' });
     }
 
@@ -1559,11 +1687,11 @@ apiRouter.get('/download/vercel-pairing-site', (_req: Request, res: Response) =>
         }
       }
     };
-    addCleanFolder(sourceDir, '');
+    addCleanFolder(targetDir, 'bot');
     const zipBuffer = zip.toBuffer();
 
     res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', 'attachment; filename="ali-md-vercel-pairing-site.zip"');
+    res.setHeader('Content-Disposition', 'attachment; filename="bot-folder-for-aligillani.dev.zip"');
     res.setHeader('Content-Length', zipBuffer.length);
     res.send(zipBuffer);
   } catch (err: any) {
@@ -1599,6 +1727,10 @@ apiRouter.post('/admin/render-url', requireAdminAuth, async (req: Request, res: 
       enabled,
       intervalMinutes: intervalMinutes ? parseInt(intervalMinutes, 10) : undefined,
     });
+
+    if (result.data?.renderUrl) {
+      syncStaticFolderConfigs(result.data.renderUrl);
+    }
 
     let testResult = null;
     if (testImmediately !== false) {

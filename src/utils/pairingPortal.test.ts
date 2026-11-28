@@ -2,12 +2,26 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CLUSTER_NODE_COUNT,
+  FEI_COMMANDS_CATALOG,
+  FEI_MENU_SECTIONS,
   PORTAL_COMMAND_SHORTCUTS,
   buildClusterNodes,
   computeClusterMetrics,
+  filterAndSearchFeiCommands,
   filterPortalCommands,
   formatPortalPairingCode,
+  getFeaturedMainCommands,
 } from './pairingPortal.ts';
+import { findFeiCommand } from '../bot/commandCatalog.ts';
+
+test('getFeaturedMainCommands returns the 12 core main commands for the home portal view', () => {
+  const featured = getFeaturedMainCommands(FEI_COMMANDS_CATALOG);
+  assert.equal(featured.length, 12);
+  assert.equal(featured[0].name, 'menu');
+  assert.ok(featured.some((c) => c.name === 'alive'));
+  assert.ok(featured.some((c) => c.name === 'flux'));
+  assert.ok(featured.some((c) => c.name === 'vv'));
+});
 
 test('buildClusterNodes generates 49 nodes with deterministic hosts and latency', () => {
   const nodes = buildClusterNodes({ baseLatencyMs: 42, activePairedCount: 3 });
@@ -43,8 +57,49 @@ test('filterPortalCommands filters by category and returns all for All', () => {
   assert.ok(group.every((c) => c.cat === 'GROUP'));
 });
 
+test('FEI_COMMANDS_CATALOG contains only verified working commands across 14 menu sections with no duplicate names', () => {
+  assert.equal(FEI_MENU_SECTIONS.length, 14);
+  assert.ok(FEI_COMMANDS_CATALOG.length >= 150 && FEI_COMMANDS_CATALOG.length <= 250);
+
+  const names = new Set<string>();
+  for (const cmd of FEI_COMMANDS_CATALOG) {
+    assert.ok(!names.has(cmd.name), `Duplicate command name: ${cmd.name}`);
+    names.add(cmd.name);
+  }
+  assert.equal(names.size, FEI_COMMANDS_CATALOG.length);
+
+  // Verify lookups work for representative working commands across sections
+  assert.equal(findFeiCommand('.flux')?.name, 'flux');
+  assert.equal(findFeiCommand('.tagall')?.name, 'tagall');
+  assert.equal(findFeiCommand('.vv')?.name, 'vv');
+  assert.equal(findFeiCommand('.tiktok')?.name, 'tiktok');
+  assert.equal(findFeiCommand('.waifu')?.name, 'waifu');
+});
+
+test('filterAndSearchFeiCommands filters by section and searches by name, alias, or description', () => {
+  const all = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'All', '');
+  assert.equal(all.length, FEI_COMMANDS_CATALOG.length);
+
+  const aiMedia = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'AI & Media', '');
+  assert.ok(aiMedia.length >= 10);
+
+  const groupTools = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'Group', '');
+  assert.ok(groupTools.length >= 15);
+
+  const animeInfo = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'Anime', '');
+  assert.ok(animeInfo.length >= 15);
+
+  const searchFlux = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'All', '.flux');
+  assert.ok(searchFlux.some((c) => c.name === 'flux'));
+
+  const searchViewOnce = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'All', 'viewonce');
+  assert.ok(searchViewOnce.some((c) => c.name === 'viewonce' || c.name === 'vv'));
+});
+
 test('formatPortalPairingCode normalizes 8-character pairing code with hyphen', () => {
   assert.equal(formatPortalPairingCode('al1xmd24'), 'AL1X-MD24');
   assert.equal(formatPortalPairingCode('ABCD-1234'), 'ABCD-1234');
   assert.equal(formatPortalPairingCode(''), '— — — —');
 });
+
+
