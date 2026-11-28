@@ -1552,17 +1552,26 @@ function syncStaticFolderConfigs(renderUrl: string) {
   const clean = String(renderUrl || '').trim().replace(/\/+$/, '');
   if (!clean || !/^https?:\/\//i.test(clean)) return;
 
-  try {
-    const botCfgPath = path.resolve(process.cwd(), 'bot', 'config.js');
-    if (fs.existsSync(botCfgPath)) {
-      const content = fs.readFileSync(botCfgPath, 'utf8');
-      const updated = content.replace(
-        /BACKEND_API_URL:\s*"[^"]*"/,
-        `BACKEND_API_URL: "${clean}"`
-      );
-      fs.writeFileSync(botCfgPath, updated, 'utf8');
-    }
-  } catch {}
+  const filesToSync = [
+    path.resolve(process.cwd(), 'bot', 'config.js'),
+    path.resolve(process.cwd(), 'bot', 'index.html'),
+    path.resolve(process.cwd(), 'bot', 'admin', 'index.html'),
+    path.resolve(process.cwd(), 'public', 'bot', 'config.js'),
+    path.resolve(process.cwd(), 'public', 'bot', 'index.html'),
+    path.resolve(process.cwd(), 'public', 'bot', 'admin', 'index.html'),
+  ];
+  for (const filePath of filesToSync) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const content = fs.readFileSync(filePath, 'utf8');
+        const updated = content.replace(
+          /BACKEND_API_URL:\s*"[^"]*"/g,
+          `BACKEND_API_URL: "${clean}"`
+        );
+        fs.writeFileSync(filePath, updated, 'utf8');
+      }
+    } catch {}
+  }
 }
 
 function buildBotFolderZipBuffer(req: Request): Buffer {
@@ -1583,13 +1592,13 @@ function buildBotFolderZipBuffer(req: Request): Buffer {
       if (stat.isDirectory()) {
         addRecursive(fullPath, nextZipPrefix);
       } else if (stat.isFile()) {
-        if (item === 'config.js' && zipFolderPrefix === 'bot') {
+        if (item.endsWith('.js') || item.endsWith('.html')) {
           const raw = fs.readFileSync(fullPath, 'utf8');
           const injected = raw.replace(
-            /BACKEND_API_URL:\s*"[^"]*"/,
+            /BACKEND_API_URL:\s*"[^"]*"/g,
             `BACKEND_API_URL: "${activeBackendUrl}"`
           );
-          zip.addFile('bot/config.js', Buffer.from(injected, 'utf8'));
+          zip.addFile(nextZipPrefix, Buffer.from(injected, 'utf8'));
         } else {
           zip.addLocalFile(fullPath, zipFolderPrefix);
         }
@@ -1598,6 +1607,23 @@ function buildBotFolderZipBuffer(req: Request): Buffer {
   };
 
   addRecursive(sourceDir, 'bot');
+
+  const vercelJsonSnippet = JSON.stringify(
+    {
+      cleanUrls: true,
+      trailingSlash: false,
+      rewrites: [
+        { source: '/bot', destination: '/bot/index.html' },
+        { source: '/bot/', destination: '/bot/index.html' },
+        { source: '/bot/admin', destination: '/bot/admin/index.html' },
+        { source: '/bot/admin/', destination: '/bot/admin/index.html' },
+      ],
+    },
+    null,
+    2
+  );
+  zip.addFile('vercel.json', Buffer.from(vercelJsonSnippet, 'utf8'));
+
   return zip.toBuffer();
 }
 

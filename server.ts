@@ -95,6 +95,7 @@ app.get('/api', (_req, res) => res.json(healthResponse()));
 app.use('/api', apiRouter);
 
 // Serve standalone lightweight '/bot' folder (contains both /bot and /bot/admin for aligillani.dev)
+app.use('/bot', express.static(path.resolve(__dirname, 'bot')));
 app.use('/bot-static', express.static(path.resolve(__dirname, 'bot')));
 
 // Ultra-lightweight Render API status page HTML

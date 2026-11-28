@@ -1,12 +1,27 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "framework": "vite",
-  "buildCommand": "cd vercel-pairing-site && npm install && npm run build",
-  "outputDirectory": "vercel-pairing-site/dist",
+  "cleanUrls": true,
+  "trailingSlash": false,
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://test-bot-deploy.onrender.com/api/:path*"
+      "destination": "https://alixmd-7de8.onrender.com/api/:path*"
+    },
+    {
+      "source": "/bot",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/bot/",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/bot/admin",
+      "destination": "/bot/admin/index.html"
+    },
+    {
+      "source": "/bot/admin/",
+      "destination": "/bot/admin/index.html"
     },
     {
       "source": "/(.*)",
@@ -14,3 +29,4 @@
     }
   ]
 }
+
