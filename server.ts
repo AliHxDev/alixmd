@@ -81,6 +81,7 @@ const healthResponse = () => {
     memoryUsageMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
     heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
     imageCache: getImageBufferCacheStats(),
+    cloudVault: whatsappService.getCloudVaultStatus(),
     keepAlive: keepAliveService.getStatus().enabled,
     service: '24/7 Active',
   };
@@ -265,10 +266,40 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[MR ALI MD] Lightweight Bot & API Server running on http://0.0.0.0:${PORT}`);
     // Start 24/7 Keep-Alive self-pinger worker
     keepAliveService.start();
+  });
+
+  // Graceful handoff for Render zero-downtime redeploys: flush all primary & secondary
+  // WhatsApp sessions to SQLite + encrypted Cloud Vault and close sockets cleanly so
+  // the new container resumes every user immediately without 440 conflict or re-pairing.
+  let shuttingDown = false;
+  const handleShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[MR ALI MD] Received ${signal}. Flushing sessions & closing sockets cleanly...`);
+    try {
+      await whatsappService.gracefulShutdown(signal);
+    } catch (err: any) {
+      console.error('[MR ALI MD] Graceful shutdown error:', err?.message || err);
+    }
+    try {
+      httpServer.close(() => {
+        process.exit(0);
+      });
+      setTimeout(() => process.exit(0), 2500).unref();
+    } catch {
+      process.exit(0);
+    }
+  };
+
+  process.on('SIGTERM', () => {
+    void handleShutdown('SIGTERM');
+  });
+  process.on('SIGINT', () => {
+    void handleShutdown('SIGINT');
   });
 }
 

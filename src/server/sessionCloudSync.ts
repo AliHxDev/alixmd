@@ -1,0 +1,431 @@
+/**
+ * Indestructible Multi-Session Cloud Vault for Render Free Tier & Zero-Downtime Redeploys.
+ *
+ * Render's free tier wipes local files (`./data/`) on every git push / redeploy.
+ * This zero-dependency module packs ALL paired WhatsApp sessions (primary + all secondary users),
+ * compresses them with gzip, encrypts them with AES-256-GCM, and mirrors them to whichever
+ * persistent cloud backend is configured via environment variables:
+ *   1. Upstash Redis REST (`UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN`)
+ *   2. GitHub Private Gist (`GITHUB_TOKEN` + optional `SESSION_GIST_ID`)
+ *   3. Custom Cloud KV URL (`SESSION_CLOUD_URL` + optional `SESSION_CLOUD_TOKEN`)
+ */
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+
+export interface VaultSessionEntry {
+  phone: string;
+  role: 'primary' | 'secondary';
+  userJid?: string | null;
+  updatedAt: number;
+  files: Record<string, string>;
+}
+
+export interface MultiSessionVault {
+  version: 1;
+  updatedAt: number;
+  primaryPhone: string | null;
+  sessions: Record<string, VaultSessionEntry>;
+}
+
+export interface EncryptedVaultEnvelope {
+  v: 1;
+  alg: 'aes-256-gcm+gzip';
+  iv: string;
+  tag: string;
+  data: string;
+  updatedAt: number;
+  sessionCount: number;
+}
+
+export type CloudVaultProvider = 'upstash' | 'github-gist' | 'custom-url' | 'none';
+
+export interface CloudVaultStatus {
+  configured: boolean;
+  provider: CloudVaultProvider;
+  lastPushAt: number | null;
+  lastPullAt: number | null;
+  lastRestoredCount: number;
+  lastError: string | null;
+  gistId?: string | null;
+}
+
+const GIST_FILENAME = 'mr-ali-md-session-vault.enc.json';
+const GIST_DESCRIPTION = 'MR ALI MD Multi-Session Encrypted Vault (Auto-Managed)';
+const UPSTASH_KEY = 'mr_ali_md:session_vault:v1';
+
+/**
+ * Filters a Baileys auth directory map down to essential cryptographic keys so
+ * multi-user vaults stay compact, fast to upload, and well within free-tier limits.
+ */
+export function selectEssentialAuthFiles(
+  files: Record<string, string>,
+  maxPreKeys = 60
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  const preKeys: Array<{ name: string; num: number; content: string }> = [];
+
+  for (const [name, content] of Object.entries(files)) {
+    if (!name.endsWith('.json') || typeof content !== 'string' || !content) continue;
+    if (name === 'creds.json') {
+      result[name] = content;
+      continue;
+    }
+    const preKeyMatch = /^pre-key-(\d+)\.json$/.exec(name);
+    if (preKeyMatch) {
+      preKeys.push({ name, num: Number(preKeyMatch[1]) || 0, content });
+      continue;
+    }
+    // Keep all critical Signal session, sender-key, LID mapping, and app-state keys
+    if (
+      name.startsWith('session-') ||
+      name.startsWith('sender-key-') ||
+      name.startsWith('app-state-sync-') ||
+      name.startsWith('lid-mapping-') ||
+      name.startsWith('device-list-') ||
+      name.startsWith('tctoken-')
+    ) {
+      result[name] = content;
+    }
+  }
+
+  // Keep highest-numbered (most recent) pre-keys
+  preKeys.sort((a, b) => b.num - a.num);
+  for (const pk of preKeys.slice(0, maxPreKeys)) {
+    result[pk.name] = pk.content;
+  }
+
+  return result;
+}
+
+function deriveAesKey(secret: string): Buffer {
+  return crypto.createHash('sha256').update(secret || 'mr-ali-md-default-vault-key-v1', 'utf8').digest();
+}
+
+export function encryptVaultPayload(vault: MultiSessionVault, secret: string): EncryptedVaultEnvelope {
+  const key = deriveAesKey(secret);
+  const iv = crypto.randomBytes(12);
+  const compressed = zlib.gzipSync(Buffer.from(JSON.stringify(vault), 'utf8'), { level: 6 });
+
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
+  const tag = cipher.getAuthTag();
+
+  return {
+    v: 1,
+    alg: 'aes-256-gcm+gzip',
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    data: encrypted.toString('base64'),
+    updatedAt: vault.updatedAt || Date.now(),
+    sessionCount: Object.keys(vault.sessions || {}).length,
+  };
+}
+
+export function decryptVaultPayload(
+  envelope: EncryptedVaultEnvelope | string,
+  secret: string
+): MultiSessionVault | null {
+  try {
+    const parsed: EncryptedVaultEnvelope =
+      typeof envelope === 'string' ? JSON.parse(envelope) : envelope;
+    if (!parsed || parsed.v !== 1 || !parsed.iv || !parsed.tag || !parsed.data) {
+      return null;
+    }
+
+    const key = deriveAesKey(secret);
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      key,
+      Buffer.from(parsed.iv, 'base64')
+    );
+    decipher.setAuthTag(Buffer.from(parsed.tag, 'base64'));
+    const compressed = Buffer.concat([
+      decipher.update(Buffer.from(parsed.data, 'base64')),
+      decipher.final(),
+    ]);
+    const jsonStr = zlib.gunzipSync(compressed).toString('utf8');
+    const vault = JSON.parse(jsonStr) as MultiSessionVault;
+    if (!vault || vault.version !== 1 || !vault.sessions || typeof vault.sessions !== 'object') {
+      return null;
+    }
+    return vault;
+  } catch {
+    return null;
+  }
+}
+
+export function detectCloudVaultProvider(env: NodeJS.ProcessEnv = process.env): CloudVaultProvider {
+  if (env.UPSTASH_REDIS_REST_URL?.trim() && env.UPSTASH_REDIS_REST_TOKEN?.trim()) {
+    return 'upstash';
+  }
+  if (env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim()) {
+    return 'github-gist';
+  }
+  if (env.SESSION_CLOUD_URL?.trim()) {
+    return 'custom-url';
+  }
+  return 'none';
+}
+
+export class SessionCloudSyncService {
+  private lastPushAt: number | null = null;
+  private lastPullAt: number | null = null;
+  private lastRestoredCount = 0;
+  private lastError: string | null = null;
+  private discoveredGistId: string | null = null;
+  private pushInFlight: Promise<boolean> | null = null;
+
+  private getSecret(): string {
+    return (
+      process.env.SESSION_ENCRYPTION_KEY?.trim() ||
+      process.env.ADMIN_PASSWORD?.trim() ||
+      process.env.GITHUB_TOKEN?.trim() ||
+      process.env.UPSTASH_REDIS_REST_TOKEN?.trim() ||
+      'mr-ali-md-default-vault-key-v1'
+    );
+  }
+
+  public getProvider(): CloudVaultProvider {
+    return detectCloudVaultProvider(process.env);
+  }
+
+  public isConfigured(): boolean {
+    return this.getProvider() !== 'none';
+  }
+
+  public getStatus(): CloudVaultStatus {
+    const provider = this.getProvider();
+    return {
+      configured: provider !== 'none',
+      provider,
+      lastPushAt: this.lastPushAt,
+      lastPullAt: this.lastPullAt,
+      lastRestoredCount: this.lastRestoredCount,
+      lastError: this.lastError,
+      gistId: process.env.SESSION_GIST_ID?.trim() || this.discoveredGistId,
+    };
+  }
+
+  private getGitHubToken(): string {
+    return (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim();
+  }
+
+  private async resolveGitHubGistId(createIfMissing: boolean): Promise<string | null> {
+    const explicit = process.env.SESSION_GIST_ID?.trim();
+    if (explicit) return explicit;
+    if (this.discoveredGistId) return this.discoveredGistId;
+
+    const token = this.getGitHubToken();
+    if (!token) return null;
+
+    // 1. Search authenticated user's gists for existing managed vault
+    const listRes = await fetch('https://api.github.com/gists?per_page=50', {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'mr-ali-md-bot',
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (listRes.ok) {
+      const gists = (await listRes.json()) as any[];
+      const match = gists.find(
+        (g) =>
+          g?.files?.[GIST_FILENAME] ||
+          String(g?.description || '').includes('MR ALI MD Multi-Session Encrypted Vault')
+      );
+      if (match?.id) {
+        this.discoveredGistId = String(match.id);
+        return this.discoveredGistId;
+      }
+    }
+
+    if (!createIfMissing) return null;
+
+    // 2. Auto-create a private (secret) Gist if none exists yet
+    const createRes = await fetch('https://api.github.com/gists', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'mr-ali-md-bot',
+      },
+      body: JSON.stringify({
+        description: GIST_DESCRIPTION,
+        public: false,
+        files: {
+          [GIST_FILENAME]: { content: '{}' },
+        },
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (!createRes.ok) {
+      const text = await createRes.text().catch(() => '');
+      throw new Error(`GitHub Gist create failed (${createRes.status}): ${text.slice(0, 120)}`);
+    }
+
+    const created = (await createRes.json()) as any;
+    if (created?.id) {
+      this.discoveredGistId = String(created.id);
+      return this.discoveredGistId;
+    }
+    return null;
+  }
+
+  public async pushVault(vault: MultiSessionVault): Promise<boolean> {
+    const provider = this.getProvider();
+    if (provider === 'none') return false;
+
+    const run = async (): Promise<boolean> => {
+      try {
+        const envelope = encryptVaultPayload(vault, this.getSecret());
+        const serialized = JSON.stringify(envelope);
+
+        if (provider === 'upstash') {
+          const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
+          const token = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
+          const res = await fetch(`${baseUrl}/set/${encodeURIComponent(UPSTASH_KEY)}`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'text/plain',
+            },
+            body: serialized,
+            signal: AbortSignal.timeout(12000),
+          });
+          if (!res.ok) {
+            throw new Error(`Upstash SET failed (${res.status})`);
+          }
+        } else if (provider === 'github-gist') {
+          const gistId = await this.resolveGitHubGistId(true);
+          if (!gistId) throw new Error('Could not resolve or create private GitHub Gist');
+          const token = this.getGitHubToken();
+          const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+            method: 'PATCH',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Accept: 'application/vnd.github+json',
+              'Content-Type': 'application/json',
+              'User-Agent': 'mr-ali-md-bot',
+            },
+            body: JSON.stringify({
+              description: GIST_DESCRIPTION,
+              files: {
+                [GIST_FILENAME]: { content: serialized },
+              },
+            }),
+            signal: AbortSignal.timeout(12000),
+          });
+          if (!res.ok) {
+            throw new Error(`GitHub Gist PATCH failed (${res.status})`);
+          }
+        } else if (provider === 'custom-url') {
+          const url = process.env.SESSION_CLOUD_URL!.trim();
+          const token = (process.env.SESSION_CLOUD_TOKEN || '').trim();
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (token) headers.Authorization = `Bearer ${token}`;
+          const res = await fetch(url, {
+            method: 'PUT',
+            headers,
+            body: serialized,
+            signal: AbortSignal.timeout(12000),
+          });
+          if (!res.ok) {
+            throw new Error(`Custom Cloud PUT failed (${res.status})`);
+          }
+        }
+
+        this.lastPushAt = Date.now();
+        this.lastError = null;
+        return true;
+      } catch (err: any) {
+        this.lastError = err?.message || 'Cloud vault push failed';
+        console.warn(`[SessionCloudSync:push:${provider}] ${this.lastError}`);
+        return false;
+      }
+    };
+
+    const next = this.pushInFlight ? this.pushInFlight.then(() => run()) : run();
+    this.pushInFlight = next.finally(() => {
+      if (this.pushInFlight === next) this.pushInFlight = null;
+    });
+    return next;
+  }
+
+  public async pullVault(): Promise<MultiSessionVault | null> {
+    const provider = this.getProvider();
+    if (provider === 'none') return null;
+
+    try {
+      let rawEnvelope: string | null = null;
+
+      if (provider === 'upstash') {
+        const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
+        const token = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
+        const res = await fetch(`${baseUrl}/get/${encodeURIComponent(UPSTASH_KEY)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!res.ok) throw new Error(`Upstash GET failed (${res.status})`);
+        const json = (await res.json()) as { result?: string | null };
+        rawEnvelope = typeof json?.result === 'string' ? json.result : null;
+      } else if (provider === 'github-gist') {
+        const gistId = await this.resolveGitHubGistId(false);
+        if (!gistId) return null;
+        const token = this.getGitHubToken();
+        const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'mr-ali-md-bot',
+          },
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!res.ok) throw new Error(`GitHub Gist GET failed (${res.status})`);
+        const gist = (await res.json()) as any;
+        const fileEntry = gist?.files?.[GIST_FILENAME];
+        if (fileEntry?.truncated && fileEntry?.raw_url) {
+          const rawRes = await fetch(fileEntry.raw_url, {
+            headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'mr-ali-md-bot' },
+            signal: AbortSignal.timeout(12000),
+          });
+          if (rawRes.ok) rawEnvelope = await rawRes.text();
+        } else if (typeof fileEntry?.content === 'string') {
+          rawEnvelope = fileEntry.content;
+        }
+      } else if (provider === 'custom-url') {
+        const url = process.env.SESSION_CLOUD_URL!.trim();
+        const token = (process.env.SESSION_CLOUD_TOKEN || '').trim();
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const res = await fetch(url, {
+          headers,
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!res.ok) throw new Error(`Custom Cloud GET failed (${res.status})`);
+        rawEnvelope = await res.text();
+      }
+
+      this.lastPullAt = Date.now();
+      if (!rawEnvelope || rawEnvelope.trim() === '{}' || !rawEnvelope.trim()) {
+        return null;
+      }
+
+      const vault = decryptVaultPayload(rawEnvelope, this.getSecret());
+      if (vault) {
+        this.lastRestoredCount = Object.keys(vault.sessions || {}).length;
+        this.lastError = null;
+      }
+      return vault;
+    } catch (err: any) {
+      this.lastError = err?.message || 'Cloud vault pull failed';
+      console.warn(`[SessionCloudSync:pull:${provider}] ${this.lastError}`);
+      return null;
+    }
+  }
+}
+
+export const sessionCloudSync = new SessionCloudSyncService();

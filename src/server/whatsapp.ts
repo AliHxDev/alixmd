@@ -43,6 +43,12 @@ import {
   type ImageBufferCacheStats,
 } from '../utils/mediaCache.ts';
 import { viewOnceMessageStore } from '../utils/viewOnce.ts';
+import {
+  sessionCloudSync,
+  selectEssentialAuthFiles,
+  type MultiSessionVault,
+  type VaultSessionEntry,
+} from './sessionCloudSync.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 
 // Optimize libvips (Sharp) native memory footprint for 512MB Render containers
@@ -257,11 +263,12 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
 
 class WhatsAppService {
   private sock: WASocket | null = null;
+  private dataRoot = process.env.DATA_DIR
+    ? path.resolve(process.env.DATA_DIR)
+    : path.resolve(process.cwd(), 'data');
   private sessionDir =
-    process.env.SESSION_DIR ||
-    (process.env.DATA_DIR
-      ? path.join(process.env.DATA_DIR, 'session')
-      : path.resolve(process.cwd(), 'data', 'session'));
+    process.env.SESSION_DIR || path.join(this.dataRoot, 'session');
+  private secondarySessionsRoot = path.join(this.dataRoot, 'sessions');
   private connectionState: 'idle' | 'pairing' | 'connecting' | 'open' | 'close' = 'idle';
   private pairingCode: string | null = null;
   private latestQr: string | null = null;
@@ -273,8 +280,11 @@ class WhatsAppService {
   private ephemeralPairDir: string | null = null;
   private ephemeralPairTimer: NodeJS.Timeout | null = null;
   private secondarySessions = new Map<string, { sock: WASocket; dir: string }>();
+  private secondaryReconnectTimers = new Map<string, NodeJS.Timeout>();
+  private secondaryReconnectAttempts = new Map<string, number>();
   private preparedMediaCache = new WeakMap<WASocket, { cacheKey: string; imageMessage: any; cachedAt: number }>();
   private sessionBackupTimer: NodeJS.Timeout | null = null;
+  private cloudSyncTimer: NodeJS.Timeout | null = null;
   private cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
   private phoneNumber: string | null = null;
   private userJid: string | null = null;
@@ -288,6 +298,7 @@ class WhatsAppService {
   private isInitializing = false;
   private isPairingInProgress = false;
   private isResetting = false;
+  private isShuttingDown = false;
   private processedMessageIds = new Set<string>();
   private botSentMessageIds = new Set<string>();
   private reconnectAttempts = 0;
@@ -301,17 +312,15 @@ class WhatsAppService {
 
   constructor() {
     this.addLog('ALI-MD BOT engine initialized.', 'info');
-    // First, attempt automatic restoration of existing session credentials & cryptographic keys
-    this.restoreSessionIfNeeded();
+    try {
+      if (!fs.existsSync(this.secondarySessionsRoot)) {
+        fs.mkdirSync(this.secondarySessionsRoot, { recursive: true });
+      }
+    } catch {}
 
-    if (this.hasRegisteredSession()) {
-      this.addLog('Existing authenticated session found. Connecting automatically...', 'info');
-      this.initWhatsApp().catch((err) => {
-        this.addLog(`Auto-reconnect error: ${err.message}`, 'error');
-      });
-    } else {
-      this.addLog('Bot ready for pairing. Connect your number via Vercel pairing portal.', 'info');
-    }
+    // Restore local + cloud sessions (primary AND all secondary paired users) so bot updates
+    // and Render redeploys NEVER force users to disconnect and re-pair!
+    void this.bootstrapAllSessionsOnStartup();
 
     // Start 24/7 continuous connection watchdog
     this.startWatchdog();
@@ -327,6 +336,179 @@ class WhatsAppService {
   }
 
   /**
+   * Restores primary AND every secondary paired user session from local disk, SQLite,
+   * and (if configured) encrypted Cloud Vault on every server restart or Render redeploy.
+   */
+  private async bootstrapAllSessionsOnStartup(): Promise<void> {
+    try {
+      // 1. Try local disk + SQLite restore for primary session first
+      let hasLocalPrimary = this.restoreSessionIfNeeded();
+
+      // 2. If Cloud Session Vault is configured (GitHub Private Gist / Upstash Redis / Custom KV),
+      //    pull the encrypted multi-session vault to recover ALL users after an ephemeral Render redeploy!
+      if (sessionCloudSync.isConfigured()) {
+        const vault = await sessionCloudSync.pullVault();
+        if (vault && vault.sessions && Object.keys(vault.sessions).length > 0) {
+          let restoredCount = 0;
+          for (const [phoneKey, entry] of Object.entries(vault.sessions)) {
+            if (!entry?.files?.['creds.json']) continue;
+            const cleanPhone = String(entry.phone || phoneKey).replace(/\D/g, '');
+            if (!cleanPhone) continue;
+
+            const isPrimaryEntry =
+              entry.role === 'primary' ||
+              (vault.primaryPhone && cleanPhone === vault.primaryPhone) ||
+              (!hasLocalPrimary && restoredCount === 0);
+
+            if (isPrimaryEntry && !this.hasRegisteredSession()) {
+              fs.mkdirSync(this.sessionDir, { recursive: true });
+              for (const [fname, content] of Object.entries(entry.files)) {
+                if (fname.endsWith('.json') && typeof content === 'string') {
+                  fs.writeFileSync(path.join(this.sessionDir, fname), content, 'utf-8');
+                  botDb.saveSessionAuthFile(cleanPhone, fname, content);
+                }
+              }
+              this.phoneNumber = cleanPhone;
+              this.userJid = entry.userJid || `${cleanPhone}@s.whatsapp.net`;
+              botDb.saveSessionBackup({
+                sessionId: cleanPhone,
+                phoneNumber: cleanPhone,
+                userJid: this.userJid,
+                credsJson: entry.files['creds.json'],
+                sessionString: 'ALIXMD~' + Buffer.from(entry.files['creds.json']).toString('base64'),
+                connectedAt: entry.updatedAt || Date.now(),
+              });
+              botDb.upsertConnectedAccount({
+                phoneNumber: cleanPhone,
+                userJid: this.userJid,
+                status: 'active',
+              });
+              hasLocalPrimary = true;
+              restoredCount++;
+            } else if (!isPrimaryEntry) {
+              const secDir = path.join(this.secondarySessionsRoot, cleanPhone);
+              const secCredsPath = path.join(secDir, 'creds.json');
+              if (!fs.existsSync(secCredsPath)) {
+                fs.mkdirSync(secDir, { recursive: true });
+                for (const [fname, content] of Object.entries(entry.files)) {
+                  if (fname.endsWith('.json') && typeof content === 'string') {
+                    fs.writeFileSync(path.join(secDir, fname), content, 'utf-8');
+                    botDb.saveSessionAuthFile(cleanPhone, fname, content);
+                  }
+                }
+                botDb.saveSessionBackup({
+                  sessionId: cleanPhone,
+                  phoneNumber: cleanPhone,
+                  userJid: entry.userJid || `${cleanPhone}@s.whatsapp.net`,
+                  credsJson: entry.files['creds.json'],
+                  sessionString: 'ALIXMD~' + Buffer.from(entry.files['creds.json']).toString('base64'),
+                  connectedAt: entry.updatedAt || Date.now(),
+                });
+                botDb.upsertConnectedAccount({
+                  phoneNumber: cleanPhone,
+                  userJid: entry.userJid || `${cleanPhone}@s.whatsapp.net`,
+                  status: 'active',
+                });
+                restoredCount++;
+              }
+            }
+          }
+          if (restoredCount > 0) {
+            this.addLog(
+              `☁️ Restored ${restoredCount} WhatsApp session(s) automatically from Cloud Vault (${sessionCloudSync.getProvider()})!`,
+              'success'
+            );
+          }
+        }
+      }
+
+      if (this.isShuttingDown) return;
+
+      // 3. Auto-connect Primary Session
+      if (this.hasRegisteredSession()) {
+        this.welcomeMessageSent = true; // Do not spam welcome message on routine update/redeploy!
+        this.addLog('Existing authenticated primary session found. Reconnecting silently...', 'info');
+        this.initWhatsApp().catch((err) => {
+          this.addLog(`Auto-reconnect error: ${err.message}`, 'error');
+        });
+      } else {
+        this.addLog('Bot ready for pairing. Connect your number via Vercel pairing portal.', 'info');
+      }
+
+      // 4. Discover & Auto-Reconnect ALL Secondary Paired User Sessions (from disk & SQLite)
+      const primaryPhoneClean = (this.phoneNumber || '').replace(/\D/g, '');
+      const secondaryMap = new Map<string, string>(); // phone -> dir
+
+      // 4a. From persistent data/sessions/<phone> folders
+      if (fs.existsSync(this.secondarySessionsRoot)) {
+        for (const entry of fs.readdirSync(this.secondarySessionsRoot, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          const cleanPhone = entry.name.replace(/\D/g, '');
+          if (!cleanPhone || cleanPhone === primaryPhoneClean) continue;
+          const dir = path.join(this.secondarySessionsRoot, entry.name);
+          const credsFile = path.join(dir, 'creds.json');
+          if (fs.existsSync(credsFile)) {
+            try {
+              const creds = JSON.parse(fs.readFileSync(credsFile, 'utf-8'));
+              if (this.isCredsPaired(creds)) {
+                secondaryMap.set(cleanPhone, dir);
+              }
+            } catch {}
+          }
+        }
+      }
+
+      // 4b. From SQLite session_backups & session_auth_files (for any secondary user not yet on disk)
+      try {
+        const allBackups = botDb.getAllSessionBackups();
+        for (const backup of allBackups) {
+          if (backup.is_active === 0 || !backup.creds_json) continue;
+          const cleanPhone = String(backup.phone_number || backup.session_id || '').replace(/\D/g, '');
+          if (!cleanPhone || cleanPhone === primaryPhoneClean || secondaryMap.has(cleanPhone)) continue;
+          try {
+            const creds = JSON.parse(backup.creds_json);
+            if (!this.isCredsPaired(creds)) continue;
+            const secDir = path.join(this.secondarySessionsRoot, cleanPhone);
+            fs.mkdirSync(secDir, { recursive: true });
+            const authFiles = botDb.getSessionAuthFiles(backup.session_id);
+            if (authFiles.length > 0) {
+              for (const af of authFiles) {
+                fs.writeFileSync(path.join(secDir, af.file_name), af.file_content, 'utf-8');
+              }
+            } else {
+              fs.writeFileSync(path.join(secDir, 'creds.json'), backup.creds_json, 'utf-8');
+            }
+            secondaryMap.set(cleanPhone, secDir);
+          } catch {}
+        }
+      } catch {}
+
+      if (secondaryMap.size > 0) {
+        this.addLog(
+          `🔄 Auto-reconnecting ${secondaryMap.size} paired secondary WhatsApp user(s) seamlessly...`,
+          'info'
+        );
+        let idx = 0;
+        for (const [secPhone, secDir] of secondaryMap.entries()) {
+          if (idx >= 10) break; // Cap concurrent sockets for 512MB Render RAM safety
+          const delayMs = 1200 * (idx + 1);
+          idx++;
+          const t = setTimeout(() => {
+            if (!this.isShuttingDown) {
+              this.finalizeSecondarySessionAfterPairing(secDir, secPhone, 'Pairing Code', {
+                isRestore: true,
+              }).catch(() => {});
+            }
+          }, delayMs);
+          if (t.unref) t.unref();
+        }
+      }
+    } catch (err: any) {
+      this.addLog(`Startup session bootstrap notice: ${err?.message || err}`, 'warn');
+    }
+  }
+
+  /**
    * Continuous 24/7 watchdog: verifies socket liveness, recovers from silent drops,
    * and prevents bot from remaining offline when idle.
    */
@@ -336,6 +518,7 @@ class WhatsAppService {
     }
 
     this.watchdogInterval = setInterval(() => {
+      if (this.isShuttingDown) return;
       try {
         // 1. If has genuinely registered/paired session (NOT mid-pairing!) and connection dropped
         if (
@@ -365,6 +548,21 @@ class WhatsAppService {
             this.initWhatsApp().catch((err) => {
               this.addLog(`Watchdog socket revive error: ${err.message}`, 'error');
             });
+          }
+        }
+
+        // 3. Monitor all connected secondary user sockets so none silently go stale
+        for (const [secPhone, info] of Array.from(this.secondarySessions.entries())) {
+          const wsState = (info.sock as any)?.ws?.readyState;
+          if ((wsState === 2 || wsState === 3) && !this.secondaryReconnectTimers.has(secPhone)) {
+            this.addLog(`Watchdog detected dead channel for secondary user +${secPhone}. Reviving...`, 'warn');
+            try {
+              info.sock.end(undefined);
+            } catch {}
+            this.secondarySessions.delete(secPhone);
+            this.finalizeSecondarySessionAfterPairing(info.dir, secPhone, 'Pairing Code', {
+              isRestore: true,
+            }).catch(() => {});
           }
         }
       } catch (err: any) {
@@ -463,7 +661,7 @@ class WhatsAppService {
       }
 
       // 2. Full filesystem archive in data/session_full_backup.json
-      const fullBackupFile = path.resolve(process.cwd(), 'data', 'session_full_backup.json');
+      const fullBackupFile = path.join(this.dataRoot, 'session_full_backup.json');
       if (fs.existsSync(fullBackupFile)) {
         try {
           const raw = fs.readFileSync(fullBackupFile, 'utf-8');
@@ -504,7 +702,7 @@ class WhatsAppService {
       }
 
       // 4. Local fallback file data/session_backup.json
-      const backupFile = path.resolve(process.cwd(), 'data', 'session_backup.json');
+      const backupFile = path.join(this.dataRoot, 'session_backup.json');
       if (fs.existsSync(backupFile)) {
         try {
           const raw = fs.readFileSync(backupFile, 'utf-8');
@@ -558,43 +756,271 @@ class WhatsAppService {
 
   /**
    * Mirrors all Baileys authentication files (creds & Signal cryptographic keys)
-   * into persistent SQLite database and data/session_full_backup.json
+   * from any session folder (primary or secondary) into SQLite & local archive,
+   * then schedules an encrypted Cloud Vault sync.
    */
-  public syncSessionFilesToDatabase(phone: string): void {
-    if (!fs.existsSync(this.sessionDir)) return;
+  public syncSessionDirToDatabase(phone: string, dir: string, isPrimary = false): void {
+    if (!phone || !dir || !fs.existsSync(dir)) return;
+    const cleanPhone = phone.replace(/\D/g, '') || phone;
     try {
-      const files = fs.readdirSync(this.sessionDir);
-      const fullArchive: Record<string, string> = {};
+      const files = fs.readdirSync(dir);
+      const rawFiles: Record<string, string> = {};
 
       for (const f of files) {
         if (f.endsWith('.json')) {
-          const filePath = path.join(this.sessionDir, f);
+          const filePath = path.join(dir, f);
           try {
             const content = fs.readFileSync(filePath, 'utf-8');
-            botDb.saveSessionAuthFile(phone, f, content);
-            fullArchive[f] = content;
+            rawFiles[f] = content;
           } catch {
             // ignore individual read issue
           }
         }
       }
 
-      const dataDir = path.resolve(process.cwd(), 'data');
-      if (!fs.existsSync(dataDir)) {
-        fs.mkdirSync(dataDir, { recursive: true });
+      const essential = selectEssentialAuthFiles(rawFiles);
+      for (const [f, content] of Object.entries(essential)) {
+        botDb.saveSessionAuthFile(cleanPhone, f, content);
       }
-      fs.writeFileSync(
-        path.join(dataDir, 'session_full_backup.json'),
-        JSON.stringify({
-          phoneNumber: phone,
-          userJid: this.userJid,
-          keys: fullArchive,
-          updatedAt: Date.now(),
-        })
-      );
+
+      if (essential['creds.json']) {
+        try {
+          const creds = JSON.parse(essential['creds.json']);
+          if (this.isCredsPaired(creds)) {
+            const userJid = `${cleanPhone}@s.whatsapp.net`;
+            botDb.saveSessionBackup({
+              sessionId: cleanPhone,
+              phoneNumber: cleanPhone,
+              userJid,
+              credsJson: essential['creds.json'],
+              sessionString: 'ALIXMD~' + Buffer.from(essential['creds.json']).toString('base64'),
+              connectedAt: Date.now(),
+            });
+          }
+        } catch {}
+      }
+
+      if (isPrimary) {
+        if (!fs.existsSync(this.dataRoot)) {
+          fs.mkdirSync(this.dataRoot, { recursive: true });
+        }
+        fs.writeFileSync(
+          path.join(this.dataRoot, 'session_full_backup.json'),
+          JSON.stringify({
+            phoneNumber: cleanPhone,
+            userJid: this.userJid || `${cleanPhone}@s.whatsapp.net`,
+            keys: essential,
+            updatedAt: Date.now(),
+          })
+        );
+      }
+
+      this.scheduleCloudVaultSync();
     } catch (err: any) {
-      console.warn(`[syncSessionFilesToDatabase] ${err.message}`);
+      console.warn(`[syncSessionDirToDatabase:${cleanPhone}] ${err.message}`);
     }
+  }
+
+  public syncSessionFilesToDatabase(phone: string): void {
+    this.syncSessionDirToDatabase(phone, this.sessionDir, true);
+  }
+
+  private buildMultiSessionVault(): MultiSessionVault {
+    const sessions: Record<string, VaultSessionEntry> = {};
+    const primaryPhoneClean = (this.phoneNumber || '').replace(/\D/g, '') || null;
+
+    const readDirFiles = (dir: string): Record<string, string> => {
+      if (!dir || !fs.existsSync(dir)) return {};
+      const out: Record<string, string> = {};
+      for (const f of fs.readdirSync(dir)) {
+        if (!f.endsWith('.json')) continue;
+        try {
+          out[f] = fs.readFileSync(path.join(dir, f), 'utf-8');
+        } catch {}
+      }
+      return selectEssentialAuthFiles(out);
+    };
+
+    // 1. Primary session
+    if (this.hasRegisteredSession()) {
+      const primaryFiles = readDirFiles(this.sessionDir);
+      if (primaryFiles['creds.json']) {
+        let pPhone = primaryPhoneClean;
+        try {
+          const parsed = JSON.parse(primaryFiles['creds.json']);
+          if (parsed?.me?.id) pPhone = parsed.me.id.split(':')[0].split('@')[0].replace(/\D/g, '');
+        } catch {}
+        if (pPhone) {
+          sessions[pPhone] = {
+            phone: pPhone,
+            role: 'primary',
+            userJid: `${pPhone}@s.whatsapp.net`,
+            updatedAt: Date.now(),
+            files: primaryFiles,
+          };
+        }
+      }
+    }
+
+    // 2. Active & on-disk secondary sessions
+    const secondaryDirs = new Map<string, string>();
+    for (const [phone, info] of this.secondarySessions.entries()) {
+      secondaryDirs.set(phone.replace(/\D/g, ''), info.dir);
+    }
+    if (fs.existsSync(this.secondarySessionsRoot)) {
+      for (const entry of fs.readdirSync(this.secondarySessionsRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const p = entry.name.replace(/\D/g, '');
+        if (p && !secondaryDirs.has(p)) {
+          secondaryDirs.set(p, path.join(this.secondarySessionsRoot, entry.name));
+        }
+      }
+    }
+
+    for (const [secPhone, secDir] of secondaryDirs.entries()) {
+      if (!secPhone || sessions[secPhone]) continue;
+      const secFiles = readDirFiles(secDir);
+      if (!secFiles['creds.json']) continue;
+      try {
+        const parsed = JSON.parse(secFiles['creds.json']);
+        if (!this.isCredsPaired(parsed)) continue;
+      } catch {
+        continue;
+      }
+      sessions[secPhone] = {
+        phone: secPhone,
+        role: 'secondary',
+        userJid: `${secPhone}@s.whatsapp.net`,
+        updatedAt: Date.now(),
+        files: secFiles,
+      };
+    }
+
+    return {
+      version: 1,
+      updatedAt: Date.now(),
+      primaryPhone: primaryPhoneClean,
+      sessions,
+    };
+  }
+
+  public scheduleCloudVaultSync(delayMs = 4500): void {
+    if (!sessionCloudSync.isConfigured() || this.isShuttingDown) return;
+    if (this.cloudSyncTimer) clearTimeout(this.cloudSyncTimer);
+    this.cloudSyncTimer = setTimeout(() => {
+      this.cloudSyncTimer = null;
+      void this.flushCloudVaultNow();
+    }, delayMs);
+    if (this.cloudSyncTimer.unref) this.cloudSyncTimer.unref();
+  }
+
+  public async flushCloudVaultNow(): Promise<boolean> {
+    if (!sessionCloudSync.isConfigured()) return false;
+    try {
+      const vault = this.buildMultiSessionVault();
+      return await sessionCloudSync.pushVault(vault);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Moves/copies a newly paired secondary session out of a temporary pairing directory
+   * into durable `data/sessions/<phone>` storage so restarts & updates keep it alive.
+   */
+  private promoteSecondaryDir(sourceDir: string, phone: string): string {
+    const cleanPhone = phone.replace(/\D/g, '') || phone;
+    const durableDir = path.join(this.secondarySessionsRoot, cleanPhone);
+    if (path.resolve(sourceDir) === path.resolve(durableDir)) {
+      return durableDir;
+    }
+    try {
+      fs.mkdirSync(durableDir, { recursive: true });
+      if (fs.existsSync(sourceDir)) {
+        for (const f of fs.readdirSync(sourceDir)) {
+          if (f.endsWith('.json')) {
+            fs.copyFileSync(path.join(sourceDir, f), path.join(durableDir, f));
+          }
+        }
+      }
+      return durableDir;
+    } catch {
+      return sourceDir;
+    }
+  }
+
+  /**
+   * Graceful shutdown handler for Render zero-downtime redeploys (`SIGTERM` / `SIGINT`).
+   * Flushes all primary + secondary sessions to SQLite and Cloud Vault, then cleanly closes
+   * every WhatsApp socket so the new Render container connects with zero 440 conflict!
+   */
+  public async gracefulShutdown(signal = 'SIGTERM'): Promise<void> {
+    if (this.isShuttingDown) return;
+    this.isShuttingDown = true;
+    this.workerStatus = 'restarting';
+    this.addLog(`Received ${signal}. Flushing all WhatsApp sessions & handing off cleanly...`, 'info');
+
+    // Stop all background timers immediately so no socket attempts reconnect during shutdown
+    if (this.watchdogInterval) {
+      clearInterval(this.watchdogInterval);
+      this.watchdogInterval = null;
+    }
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+    if (this.sessionBackupTimer) {
+      clearTimeout(this.sessionBackupTimer);
+      this.sessionBackupTimer = null;
+    }
+    if (this.cloudSyncTimer) {
+      clearTimeout(this.cloudSyncTimer);
+      this.cloudSyncTimer = null;
+    }
+    for (const timer of this.secondaryReconnectTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.secondaryReconnectTimers.clear();
+
+    // Flush primary + secondary sessions to SQLite
+    try {
+      if (this.phoneNumber && this.hasRegisteredSession()) {
+        this.syncSessionDirToDatabase(this.phoneNumber, this.sessionDir, true);
+      }
+      for (const [secPhone, info] of this.secondarySessions.entries()) {
+        this.syncSessionDirToDatabase(secPhone, info.dir, false);
+      }
+    } catch {}
+
+    // Push encrypted Cloud Vault with a 4.5s hard ceiling so Render never SIGKILLs mid-flush
+    if (sessionCloudSync.isConfigured()) {
+      try {
+        await Promise.race([
+          this.flushCloudVaultNow(),
+          new Promise((resolve) => setTimeout(resolve, 4500)),
+        ]);
+      } catch {}
+    }
+
+    // Close all WhatsApp sockets cleanly so the new Render container takes over without 440 conflict
+    try {
+      this.sock?.end(undefined);
+    } catch {}
+    this.sock = null;
+    for (const info of this.secondarySessions.values()) {
+      try {
+        info.sock.end(undefined);
+      } catch {}
+    }
+    this.secondarySessions.clear();
+  }
+
+  public getCloudVaultStatus() {
+    return {
+      ...sessionCloudSync.getStatus(),
+      activeSecondarySessions: this.secondarySessions.size,
+      totalActiveSessions: (this.connectionState === 'open' ? 1 : 0) + this.secondarySessions.size,
+    };
   }
 
   public getSessionString(): string | null {
@@ -760,9 +1186,15 @@ class WhatsAppService {
   }
 
   public sendPresenceKeepAlive(): void {
+    if (this.isShuttingDown) return;
     if (this.sock && this.connectionState === 'open') {
       try {
         (this.sock as any).sendPresenceUpdate?.('available').catch(() => {});
+      } catch {}
+    }
+    for (const info of this.secondarySessions.values()) {
+      try {
+        (info.sock as any).sendPresenceUpdate?.('available').catch(() => {});
       } catch {}
     }
   }
@@ -1184,7 +1616,7 @@ class WhatsAppService {
 
           this.syncSessionFilesToDatabase(phone);
 
-          const dataDir = path.resolve(process.cwd(), 'data');
+          const dataDir = this.dataRoot;
           if (!fs.existsSync(dataDir)) {
             fs.mkdirSync(dataDir, { recursive: true });
           }
@@ -1358,18 +1790,30 @@ class WhatsAppService {
                 this.addLog(`Finalize connection error: ${err.message}`, 'error');
               });
             }, 350);
+          } else if (this.isShuttingDown) {
+            // Graceful deploy shutdown in progress — do not reconnect
+            return;
           } else if (!this.isResetting && this.hasRegisteredSession()) {
-            // Exponential backoff automatic recovery ONLY for already-paired sessions
+            // Exponential backoff automatic recovery ONLY for already-paired sessions.
+            // On 440 (connectionReplaced during Render zero-downtime deploy overlap), wait 8s
+            // so the old container finishes closing cleanly instead of fighting it!
             this.reconnectAttempts++;
-            const backoffDelay = Math.min(2500 * Math.pow(1.3, Math.min(this.reconnectAttempts, 8)), 45000);
+            const isDeployConflict =
+              statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
+            const backoffDelay = isDeployConflict
+              ? Math.min(8000 + this.reconnectAttempts * 2000, 25000)
+              : Math.min(2500 * Math.pow(1.3, Math.min(this.reconnectAttempts, 8)), 45000);
             this.addLog(
-              `Auto-reconnecting to WhatsApp in ${(backoffDelay / 1000).toFixed(1)}s (recovery attempt #${this.reconnectAttempts})...`,
+              isDeployConflict
+                ? `Deploy overlap (440) detected — waiting ${(backoffDelay / 1000).toFixed(1)}s for clean handoff before reconnecting...`
+                : `Auto-reconnecting to WhatsApp in ${(backoffDelay / 1000).toFixed(1)}s (recovery attempt #${this.reconnectAttempts})...`,
               'info'
             );
             this.connectionState = 'connecting';
             if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
             this.reconnectTimeout = setTimeout(() => {
               this.reconnectTimeout = null;
+              if (this.isShuttingDown) return;
               this.initWhatsApp().catch((err) => {
                 this.addLog(`Reconnection attempt #${this.reconnectAttempts} failed: ${err.message}`, 'error');
               });
@@ -2053,18 +2497,54 @@ class WhatsAppService {
   }
 
   /**
-   * Reconnects a newly paired ephemeral session after WhatsApp sends 515 restartRequired,
-   * delivers the welcome portrait + message, runs channel auto-join, and keeps the bot live.
+   * Reconnects a newly paired or startup-restored secondary session, persists it
+   * into durable `data/sessions/<phone>` + SQLite + encrypted Cloud Vault, and
+   * automatically recovers from any non-logout disconnects (408/428/440/500/515).
    */
   private async finalizeSecondarySessionAfterPairing(
     tempDir: string,
     fallbackPhone: string,
-    sourceLabel: 'QR' | 'Pairing Code'
+    sourceLabel: 'QR' | 'Pairing Code',
+    options: { isRestore?: boolean } = {}
   ): Promise<void> {
+    if (this.isShuttingDown) return;
     try {
+      const cleanFallback = (fallbackPhone || '').replace(/\D/g, '') || fallbackPhone;
+      // Promote temporary pairing folder into durable data/sessions/<phone> when phone is known
+      let activeDir = tempDir;
+      if (cleanFallback && /^\d{7,16}$/.test(cleanFallback)) {
+        const promoted = this.promoteSecondaryDir(tempDir, cleanFallback);
+        if (promoted !== tempDir) {
+          try {
+            if (fs.existsSync(tempDir) && (tempDir.includes('temp_qr_sessions') || tempDir.includes('temp_pair_sessions'))) {
+              fs.rmSync(tempDir, { recursive: true, force: true });
+            }
+          } catch {}
+          activeDir = promoted;
+        }
+      }
+
+      if (!fs.existsSync(path.join(activeDir, 'creds.json'))) {
+        return;
+      }
+
       const logger = pino({ level: 'silent' });
-      const { state, saveCreds } = await useMultiFileAuthState(tempDir);
+      const { state, saveCreds } = await useMultiFileAuthState(activeDir);
       const waVersion = await this.getLatestWaVersion();
+
+      let activePhone = cleanFallback;
+      let secCredsSyncTimer: ReturnType<typeof setTimeout> | null = null;
+      const scheduleSecDbSync = () => {
+        if (this.isShuttingDown) return;
+        if (secCredsSyncTimer) clearTimeout(secCredsSyncTimer);
+        secCredsSyncTimer = setTimeout(() => {
+          secCredsSyncTimer = null;
+          if (activePhone && /^\d{7,16}$/.test(activePhone)) {
+            this.syncSessionDirToDatabase(activePhone, activeDir, false);
+          }
+        }, 6000);
+        if (secCredsSyncTimer.unref) secCredsSyncTimer.unref();
+      };
 
       const liveSock: WASocket = makeWASocket({
         version: waVersion,
@@ -2089,26 +2569,44 @@ class WhatsAppService {
       liveSock.ev.on('creds.update', async () => {
         try {
           await saveCreds();
+          scheduleSecDbSync();
         } catch {}
       });
 
-      this.attachMessageHandler(liveSock, fallbackPhone);
+      this.attachMessageHandler(liveSock, activePhone);
 
       let postConnectDone = false;
       liveSock.ev.on('connection.update', async (u: Partial<ConnectionState>) => {
         if (u.connection === 'open' && !postConnectDone) {
           postConnectDone = true;
-          const linkedJid = liveSock.user?.id || `${fallbackPhone}@s.whatsapp.net`;
-          const linkedPhone = linkedJid.split(':')[0].split('@')[0] || fallbackPhone;
+          const linkedJid = liveSock.user?.id || `${activePhone}@s.whatsapp.net`;
+          const linkedPhone = linkedJid.split(':')[0].split('@')[0].replace(/\D/g, '') || activePhone;
+          activePhone = linkedPhone;
 
-          // Keep bounded secondary session map (max 5 concurrent secondary sessions to protect 512MB Render RAM)
+          // Ensure QR-paired users whose phone was only known after connect are also promoted to durable dir
+          if (linkedPhone && /^\d{7,16}$/.test(linkedPhone)) {
+            const promoted = this.promoteSecondaryDir(activeDir, linkedPhone);
+            if (promoted !== activeDir) {
+              activeDir = promoted;
+            }
+          }
+
+          // Clear any pending reconnect timer & reset backoff counter
+          const pendingTimer = this.secondaryReconnectTimers.get(linkedPhone);
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            this.secondaryReconnectTimers.delete(linkedPhone);
+          }
+          this.secondaryReconnectAttempts.set(linkedPhone, 0);
+
+          // Keep bounded secondary session map (up to 10 concurrent secondary users)
           const existing = this.secondarySessions.get(linkedPhone);
           if (existing && existing.sock !== liveSock) {
             try {
               existing.sock.end(undefined);
             } catch {}
           }
-          if (this.secondarySessions.size >= 5 && !this.secondarySessions.has(linkedPhone)) {
+          if (this.secondarySessions.size >= 10 && !this.secondarySessions.has(linkedPhone)) {
             const oldestKey = this.secondarySessions.keys().next().value;
             if (oldestKey) {
               const oldest = this.secondarySessions.get(oldestKey);
@@ -2118,7 +2616,7 @@ class WhatsAppService {
               this.secondarySessions.delete(oldestKey);
             }
           }
-          this.secondarySessions.set(linkedPhone, { sock: liveSock, dir: tempDir });
+          this.secondarySessions.set(linkedPhone, { sock: liveSock, dir: activeDir });
 
           const displayName = liveSock.user?.name || `${sourceLabel} Paired Account`;
           botDb.upsertConnectedAccount({
@@ -2127,26 +2625,94 @@ class WhatsAppService {
             displayName,
             status: 'active',
           });
-          this.lastPairedEvent = {
-            phoneNumber: linkedPhone,
-            displayName,
-            method: sourceLabel === 'QR' ? 'qr' : 'code',
-            pairedAt: Date.now(),
-          };
-          this.addLog(`✅ New WhatsApp device (+${linkedPhone}) fully connected via ${sourceLabel}!`, 'success');
+
+          // Immediately persist credentials & keys to SQLite + encrypted Cloud Vault
+          this.syncSessionDirToDatabase(linkedPhone, activeDir, false);
           this.warmUpSocketForInstantMenu(liveSock);
-          void this.runPostConnectForSocket(liveSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
+
+          if (!options.isRestore) {
+            this.lastPairedEvent = {
+              phoneNumber: linkedPhone,
+              displayName,
+              method: sourceLabel === 'QR' ? 'qr' : 'code',
+              pairedAt: Date.now(),
+            };
+            this.addLog(`✅ New WhatsApp device (+${linkedPhone}) fully connected via ${sourceLabel}!`, 'success');
+            void this.runPostConnectForSocket(liveSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
+          } else {
+            this.addLog(`🔄 Restored secondary WhatsApp user (+${linkedPhone}) seamlessly online!`, 'success');
+          }
         } else if (u.connection === 'close') {
+          if (secCredsSyncTimer) {
+            clearTimeout(secCredsSyncTimer);
+            secCredsSyncTimer = null;
+          }
+          if (this.isShuttingDown) return;
+
           const statusCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
-          if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
-            setTimeout(() => {
-              this.finalizeSecondarySessionAfterPairing(tempDir, fallbackPhone, sourceLabel).catch(() => {});
-            }, 500);
-          } else if (statusCode === DisconnectReason.loggedOut) {
-            this.secondarySessions.delete(fallbackPhone);
+          const targetPhone = activePhone || cleanFallback;
+
+          if (statusCode === DisconnectReason.loggedOut) {
+            this.secondarySessions.delete(targetPhone);
+            const t = this.secondaryReconnectTimers.get(targetPhone);
+            if (t) clearTimeout(t);
+            this.secondaryReconnectTimers.delete(targetPhone);
+            this.secondaryReconnectAttempts.delete(targetPhone);
+
             try {
-              if (fs.existsSync(tempDir)) fs.rmSync(tempDir, { recursive: true, force: true });
+              if (fs.existsSync(activeDir)) fs.rmSync(activeDir, { recursive: true, force: true });
             } catch {}
+            try {
+              botDb.deleteSessionBackup(targetPhone);
+              botDb.deleteSessionAuthFiles(targetPhone);
+              botDb.upsertConnectedAccount({
+                phoneNumber: targetPhone,
+                userJid: `${targetPhone}@s.whatsapp.net`,
+                displayName: 'Logged Out Device',
+                status: 'disconnected',
+              });
+            } catch {}
+            this.addLog(`Secondary device (+${targetPhone}) logged out from WhatsApp. Removed session cleanly.`, 'warn');
+            this.scheduleCloudVaultSync(1500);
+          } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+            const timer = setTimeout(() => {
+              this.secondaryReconnectTimers.delete(targetPhone);
+              this.finalizeSecondarySessionAfterPairing(activeDir, targetPhone, sourceLabel, {
+                isRestore: options.isRestore,
+              }).catch(() => {});
+            }, 500);
+            if (timer.unref) timer.unref();
+            this.secondaryReconnectTimers.set(targetPhone, timer);
+          } else {
+            // Auto-reconnect on ALL transient disconnects (408, 428, 440 deploy overlap, 500, network drop)
+            const current = this.secondarySessions.get(targetPhone);
+            if (current && current.sock === liveSock) {
+              this.secondarySessions.delete(targetPhone);
+            }
+            const prevAttempts = this.secondaryReconnectAttempts.get(targetPhone) || 0;
+            const nextAttempts = prevAttempts + 1;
+            this.secondaryReconnectAttempts.set(targetPhone, nextAttempts);
+
+            const isConflict440 = statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
+            const delayMs = isConflict440
+              ? Math.min(6500 + Math.floor(Math.random() * 2500) + prevAttempts * 3000, 30000)
+              : Math.min(2500 * Math.pow(1.6, Math.min(prevAttempts, 6)), 45000);
+
+            if (this.secondaryReconnectTimers.has(targetPhone)) {
+              clearTimeout(this.secondaryReconnectTimers.get(targetPhone)!);
+            }
+            this.addLog(
+              `Secondary user (+${targetPhone}) disconnected (code: ${statusCode || 'network'}). Auto-reconnecting in ${(delayMs / 1000).toFixed(1)}s...`,
+              'warn'
+            );
+            const timer = setTimeout(() => {
+              this.secondaryReconnectTimers.delete(targetPhone);
+              this.finalizeSecondarySessionAfterPairing(activeDir, targetPhone, sourceLabel, {
+                isRestore: true,
+              }).catch(() => {});
+            }, delayMs);
+            if (timer.unref) timer.unref();
+            this.secondaryReconnectTimers.set(targetPhone, timer);
           }
         }
       });
@@ -2162,7 +2728,7 @@ class WhatsAppService {
   private async createEphemeralQrSession(): Promise<{ qr: string; expiresIn: number; isolated: boolean }> {
     this.cleanupEphemeralQrSession();
 
-    const tempRoot = path.resolve(process.cwd(), 'data', 'temp_qr_sessions');
+    const tempRoot = path.join(this.dataRoot, 'temp_qr_sessions');
     const tempDir = path.join(tempRoot, `qr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
     fs.mkdirSync(tempDir, { recursive: true });
 
@@ -2234,11 +2800,15 @@ class WhatsAppService {
           this.ephemeralQrSock = null;
           this.ephemeralQrDir = null;
           try {
+            await pendingQrCredsSave;
+            await saveCreds();
             const linkedJid = tempSock.user?.id || '';
-            const linkedPhone = linkedJid ? linkedJid.split(':')[0].split('@')[0] : '';
+            const linkedPhone = linkedJid ? linkedJid.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
             if (linkedPhone) {
+              const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
               this.attachMessageHandler(tempSock, linkedPhone);
-              this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: tempDir });
+              this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: durableDir });
+              this.syncSessionDirToDatabase(linkedPhone, durableDir, false);
               const displayName = tempSock.user?.name || 'QR Paired Account';
               botDb.upsertConnectedAccount({
                 phoneNumber: linkedPhone,
@@ -2253,6 +2823,7 @@ class WhatsAppService {
                 pairedAt: Date.now(),
               };
               this.addLog(`New WhatsApp device (+${linkedPhone}) linked via QR session!`, 'success');
+              this.warmUpSocketForInstantMenu(tempSock);
               await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
             }
           } catch {}
@@ -2264,7 +2835,7 @@ class WhatsAppService {
               clearTimeout(this.ephemeralQrTimer);
               this.ephemeralQrTimer = null;
             }
-            const linkedPhone = tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0] : 'qr_user';
+            const linkedPhone = tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : 'qr_user';
             this.ephemeralQrSock = null;
             this.ephemeralQrDir = null;
             this.addLog('QR accepted by WhatsApp (515)! Flushing credentials & finalizing connection...', 'info');
@@ -2275,6 +2846,16 @@ class WhatsAppService {
               } catch {}
               this.finalizeSecondarySessionAfterPairing(tempDir, linkedPhone, 'QR').catch(() => {});
             }, 350);
+          } else if (qrPaired && !this.isShuttingDown && statusCode !== DisconnectReason.loggedOut) {
+            const linkedPhone = tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
+            if (linkedPhone) {
+              const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
+              setTimeout(() => {
+                this.finalizeSecondarySessionAfterPairing(durableDir, linkedPhone, 'QR', {
+                  isRestore: true,
+                }).catch(() => {});
+              }, 3000);
+            }
           } else if (!isDone) {
             isDone = true;
             clearTimeout(timeout);
@@ -2300,7 +2881,7 @@ class WhatsAppService {
   ): Promise<string> {
     this.cleanupEphemeralPairSession();
 
-    const tempRoot = path.resolve(process.cwd(), 'data', 'temp_pair_sessions');
+    const tempRoot = path.join(this.dataRoot, 'temp_pair_sessions');
     const tempDir = path.join(tempRoot, `pair_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
     fs.mkdirSync(tempDir, { recursive: true });
 
@@ -2417,10 +2998,14 @@ class WhatsAppService {
         this.ephemeralPairSock = null;
         this.ephemeralPairDir = null;
         try {
+          await pendingPairCredsSave;
+          await saveCreds();
           const linkedJid = tempSock.user?.id || `${cleanPhone}@s.whatsapp.net`;
-          const linkedPhone = linkedJid.split(':')[0].split('@')[0] || cleanPhone;
+          const linkedPhone = linkedJid.split(':')[0].split('@')[0].replace(/\D/g, '') || cleanPhone;
+          const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
           this.attachMessageHandler(tempSock, linkedPhone);
-          this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: tempDir });
+          this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: durableDir });
+          this.syncSessionDirToDatabase(linkedPhone, durableDir, false);
           const displayName = tempSock.user?.name || 'Paired WhatsApp Account';
           botDb.upsertConnectedAccount({
             phoneNumber: linkedPhone,
@@ -2435,6 +3020,7 @@ class WhatsAppService {
             pairedAt: Date.now(),
           };
           this.addLog(`New WhatsApp device (+${linkedPhone}) linked via pairing code!`, 'success');
+          this.warmUpSocketForInstantMenu(tempSock);
           await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
         } catch (err: any) {
           this.addLog(`Post-pair welcome/auto-join notice: ${err?.message}`, 'warn');
@@ -2458,6 +3044,14 @@ class WhatsAppService {
             } catch {}
             this.finalizeSecondarySessionAfterPairing(tempDir, cleanPhone, 'Pairing Code').catch(() => {});
           }, 350);
+        } else if (pairAccepted && !this.isShuttingDown && statusCode !== DisconnectReason.loggedOut) {
+          const linkedPhone = tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : cleanPhone;
+          const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
+          setTimeout(() => {
+            this.finalizeSecondarySessionAfterPairing(durableDir, linkedPhone, 'Pairing Code', {
+              isRestore: true,
+            }).catch(() => {});
+          }, 3000);
         }
       }
     });
