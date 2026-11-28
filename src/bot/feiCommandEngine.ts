@@ -270,16 +270,6 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
     const isPrivateMode = name === 'vv2';
     const quotedCtx = extractQuotedContext(rawMessage);
 
-    if (!quotedCtx || (!quotedCtx.quotedMessage && !quotedCtx.stanzaId)) {
-      return unicodeBox(
-        `👁️ ${name.toUpperCase()} VIEW-ONCE RECOVERY`,
-        `Reply directly to a view-once photo, video, or voice note with *${prefix}${name}* to reveal it ${
-          isPrivateMode ? 'privately into your DM' : 'into this chat'
-        }.`,
-        footer
-      );
-    }
-
     if (sock && remoteJid) {
       const privateTarget = isPrivateMode
         ? resolvePrivateVvTargetJid({
@@ -297,6 +287,33 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
       const targetJid = privateTarget.targetJid || remoteJid;
       const isStealthPrivate = isPrivateMode && !privateTarget.isSameChat;
 
+      // Loading reactions (⏳ -> 🔓 -> 👁️) for public .vv (skipped on .vv2 to stay 100% stealth!)
+      if (!isStealthPrivate && rawMessage?.key) {
+        const loadEmojis = ['⏳', '🔓', '👁️'];
+        for (const emoji of loadEmojis) {
+          try {
+            await sock.sendMessage(remoteJid, { react: { text: emoji, key: rawMessage.key } });
+          } catch {}
+        }
+      }
+
+      if (!quotedCtx || (!quotedCtx.quotedMessage && !quotedCtx.stanzaId)) {
+        const promptText = '❌ Please reply to a View-Once message.';
+        if (isStealthPrivate) {
+          try {
+            await sock.sendMessage(targetJid, { text: promptText });
+          } catch {}
+          return '';
+        }
+        try {
+          const sent = await sock.sendMessage(remoteJid, { text: promptText }, { quoted: rawMessage });
+          if (sent?.key?.id && ctx.onMessageSent) ctx.onMessageSent(sent.key.id, promptText);
+          return '';
+        } catch {
+          return promptText;
+        }
+      }
+
       try {
         // 1. Prefer the full cached incoming message (preserves mediaKey/directPath/url/ptt
         //    across @lid <-> @s.whatsapp.net switches even when WhatsApp strips them on reply!)
@@ -307,25 +324,26 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
         let sourceMessage = cachedOriginal?.message || quotedCtx.quotedMessage;
         let extracted = extractViewOnceMedia(sourceMessage, { requireViewOnceFlag: false });
 
-        // If cached entry somehow lacked media, fall back to quotedMessage
         if (!extracted && quotedCtx.quotedMessage && sourceMessage !== quotedCtx.quotedMessage) {
           sourceMessage = quotedCtx.quotedMessage;
           extracted = extractViewOnceMedia(sourceMessage, { requireViewOnceFlag: false });
         }
 
         if (!extracted) {
-          return unicodeBox(
-            `👁️ ${name.toUpperCase()} VIEW-ONCE RECOVERY`,
-            'The replied message does not contain a view-once photo, video, voice note, or document.',
-            footer
-          );
-        }
-
-        // Only react in the current chat for public .vv (keep .vv2 100% stealth!)
-        if (!isStealthPrivate) {
+          const notVoText = '❌ Not a View-Once media message.';
+          if (isStealthPrivate) {
+            try {
+              await sock.sendMessage(targetJid, { text: notVoText });
+            } catch {}
+            return '';
+          }
           try {
-            await sock.sendMessage(remoteJid, { react: { text: '⏳', key: rawMessage.key } });
-          } catch {}
+            const sent = await sock.sendMessage(remoteJid, { text: notVoText }, { quoted: rawMessage });
+            if (sent?.key?.id && ctx.onMessageSent) ctx.onMessageSent(sent.key.id, notVoText);
+            return '';
+          } catch {
+            return notVoText;
+          }
         }
 
         const quotedKey =
@@ -347,9 +365,8 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
             ? { audioMessage: item.media }
             : { documentMessage: item.media };
 
-        // 2. If WhatsApp stripped both directPath & url from a pre-restart quoted stub,
-        //    proactively request media re-upload via sock.updateMediaMessage BEFORE downloading!
-        //    (Baileys downloadMediaMessage only auto-reuploads on HTTP 404/410, NOT missing directPath 400!)
+        // 2. If WhatsApp stripped directPath & url on an older quoted stub, proactively request
+        //    media re-upload via sock.updateMediaMessage before calling downloadContentFromMessage!
         if (!hasDownloadableMediaUrl(extracted.media) && typeof sock.updateMediaMessage === 'function') {
           try {
             const refreshed = await sock.updateMediaMessage({
@@ -371,12 +388,11 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
 
         if (!hasDownloadableMediaUrl(extracted.media)) {
           throw new Error(
-            'WhatsApp did not include a media download link for this older view-once message (it may have been sent before the bot connected or already expired). Ask the sender to send a fresh view-once and reply again.'
+            'WhatsApp did not include a media download link for this older view-once message. Ask the sender to send a fresh view-once and reply again.'
           );
         }
 
-        // 3. Acquire decrypted media stream (direct downloadContentFromMessage first,
-        //    then downloadMediaMessage with updateMediaMessage re-upload support as fallback)
+        // 3. Download decrypted media via downloadContentFromMessage (with downloadMediaMessage fallback)
         const acquireMediaStream = async (): Promise<Readable> => {
           const mediaTypeMap = {
             image: 'image',
@@ -420,7 +436,7 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
             : extracted.kind === 'audio'
             ? extracted.ptt
               ? 'ogg'
-              : 'mp3'
+              : 'mp4'
             : 'bin';
 
         const tempHandle = await streamMediaToTempFile(mediaStream, {
@@ -434,10 +450,10 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
             throw new Error('WhatsApp returned empty media data. Please ask the sender to stay online and retry.');
           }
 
-          // For voice notes/audio (< 5 MB), send as a clean Buffer so Baileys reliably sets
-          // Opus PTT voice note headers & waveform; for larger videos/files, stream from temp file.
+          // Send photos, voice notes, and smaller videos (<= 8 MB) directly as Buffer for instant delivery
+          // and reliable WhatsApp playback headers; stream larger videos from temp file to protect RAM.
           const mediaSource =
-            extracted.kind === 'audio' && tempHandle.byteLength <= 5 * 1024 * 1024
+            tempHandle.byteLength <= 8 * 1024 * 1024
               ? await (await import('fs')).promises.readFile(tempHandle.filePath)
               : { stream: tempHandle.createReadStream() };
 
@@ -445,7 +461,7 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
             ? `${senderName} (Group)`
             : remoteJid.replace(/@s\.whatsapp\.net|@lid/g, '');
 
-          const payload = buildRevealedMediaPayload(extracted, mediaSource, footer, {
+          const payload = buildRevealedMediaPayload(extracted, mediaSource, '', {
             privateMode: isPrivateMode,
             sourceLabel,
           });
@@ -458,16 +474,14 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
           if (sentMedia?.key?.id && ctx.onMessageSent) {
             ctx.onMessageSent(
               sentMedia.key.id,
-              `[👁️ ${isPrivateMode ? 'Private ' : ''}View-Once ${extracted.kind} revealed]`
+              `[👁️ ${isPrivateMode ? 'Private ' : ''}View-Once ${extracted.kind} downloaded]`
             );
           }
 
-          // For private .vv2 voice notes (WhatsApp audio bubbles cannot carry captions),
-          // send a small context tag privately in the DM (NEVER in the original chat!).
           if (isStealthPrivate && extracted.kind === 'audio') {
             try {
               const infoMsg = await sock.sendMessage(targetJid, {
-                text: `🔒 *Private View-Once Voice Note*\n💬 From: ${sourceLabel}`,
+                text: `🔒 *Private View-Once Voice Note Downloaded*\n💬 From: ${sourceLabel}`,
               });
               if (infoMsg?.key?.id && ctx.onMessageSent) {
                 ctx.onMessageSent(infoMsg.key.id, '[🔒 Private View-Once Voice Note info]');
@@ -475,7 +489,7 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
             } catch {}
           }
 
-          if (!isStealthPrivate) {
+          if (!isStealthPrivate && rawMessage?.key) {
             try {
               await sock.sendMessage(remoteJid, { react: { text: '✅', key: rawMessage.key } });
             } catch {}
@@ -484,20 +498,13 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
           await tempHandle.cleanup();
         }
 
-        // Return empty string for BOTH .vv and .vv2 so whatsapp.ts NEVER posts
-        // any extra message or owner picture back into the original chat!
         return '';
       } catch (err: any) {
-        const errorBox = unicodeBox(
-          '⚠️ VIEW-ONCE RECOVERY',
-          `Could not download view-once media: ${err?.message || 'Sender offline or media expired.'}\nTip: Reply directly to a fresh view-once photo, video, or voice note with *${prefix}${name}*.`,
-          footer
-        );
+        const failMsg = `❌ Failed to download View-Once media.${err?.message ? `\n${err.message}` : ''}`;
 
         if (isStealthPrivate) {
-          // Even on failure, keep .vv2 private by notifying the user in their DM instead of leaking in the chat!
           try {
-            const errSent = await sock.sendMessage(targetJid, { text: errorBox });
+            const errSent = await sock.sendMessage(targetJid, { text: failMsg });
             if (errSent?.key?.id && ctx.onMessageSent) {
               ctx.onMessageSent(errSent.key.id, '[⚠️ Private View-Once error]');
             }
@@ -505,11 +512,23 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
           return '';
         }
 
+        if (rawMessage?.key) {
+          try {
+            await sock.sendMessage(remoteJid, { react: { text: '❌', key: rawMessage.key } });
+          } catch {}
+        }
         try {
-          await sock.sendMessage(remoteJid, { react: { text: '❌', key: rawMessage.key } });
-        } catch {}
-        return errorBox;
+          const sentErr = await sock.sendMessage(remoteJid, { text: failMsg }, { quoted: rawMessage });
+          if (sentErr?.key?.id && ctx.onMessageSent) ctx.onMessageSent(sentErr.key.id, failMsg);
+          return '';
+        } catch {
+          return failMsg;
+        }
       }
+    }
+
+    if (!quotedCtx || (!quotedCtx.quotedMessage && !quotedCtx.stanzaId)) {
+      return '❌ Please reply to a View-Once message.';
     }
 
     return unicodeBox(

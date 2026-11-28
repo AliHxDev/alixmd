@@ -351,23 +351,23 @@ export function buildQuotedMessageKey(
 export function buildRevealedMediaPayload(
   extracted: ExtractedViewOnceMedia,
   mediaSource: Buffer | { stream: any },
-  footer: string = '⚡ Powered by MR ALI MD',
+  footer: string = '',
   options: { privateMode?: boolean; sourceLabel?: string } = {}
 ): Record<string, any> {
   const originalCaption = extracted.caption ? extracted.caption.slice(0, 750) : '';
-  const prefixLabel = options.privateMode ? '🔒 *Private ' : '✅ *';
+  const prefixLabel = options.privateMode ? '🔒 Private ' : '✅ ';
   const label =
     extracted.kind === 'image'
-      ? 'View-Once Photo Revealed*'
+      ? 'View-Once Image Downloaded'
       : extracted.kind === 'video'
       ? extracted.isPtv
-        ? 'View-Once Video Note Revealed*'
-        : 'View-Once Video Revealed*'
+        ? 'View-Once Video Note Downloaded'
+        : 'View-Once Video Downloaded'
       : extracted.kind === 'audio'
       ? extracted.ptt
-        ? 'View-Once Voice Note Revealed*'
-        : 'View-Once Audio Revealed*'
-      : 'View-Once Document Revealed*';
+        ? 'View-Once Voice Note Downloaded'
+        : 'View-Once Audio Downloaded'
+      : 'View-Once Document Downloaded';
 
   const captionParts = [`${prefixLabel}${label}`];
   if (options.privateMode && options.sourceLabel) {
@@ -401,7 +401,7 @@ export function buildRevealedMediaPayload(
   if (extracted.kind === 'audio') {
     return {
       audio: mediaSource,
-      mimetype: extracted.mimetype || (extracted.ptt ? 'audio/ogg; codecs=opus' : 'audio/mpeg'),
+      mimetype: extracted.mimetype || (extracted.ptt ? 'audio/ogg; codecs=opus' : 'audio/mp4'),
       ptt: extracted.ptt,
       ...(extracted.seconds ? { seconds: extracted.seconds } : {}),
       ...(extracted.waveform ? { waveform: extracted.waveform } : {}),

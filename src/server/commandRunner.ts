@@ -120,22 +120,42 @@ export function validateCommandCode(code: string): ValidationResult {
     }
   }
 
-  // Check required structure in code (module.exports or export object with name)
+  // Check required structure in code (module.exports or exports)
   const hasModuleExports = code.includes('module.exports') || code.includes('exports =');
-  const hasName = /name\s*:\s*['"`][a-zA-Z0-9_-]+['"`]/.test(code);
 
-  if (!hasModuleExports || !hasName) {
+  if (!hasModuleExports) {
     return {
       valid: false,
-      error: 'Invalid module interface. Command must export an object containing at least "name" and "execute(sock, msg, args)".',
+      error: 'Invalid module interface. Command must export an object ({ name, execute }) or a handler function via module.exports.',
     };
   }
 
   // Dry run compile inside a safe sandbox
   try {
     const sandboxModule = testCompileSandbox(code);
+
+    // Support direct function plugin exports: `async function vvCommand(sock, from, msg) { ... } module.exports = vvCommand;`
+    if (typeof sandboxModule === 'function') {
+      const rawFnName = String(sandboxModule.name || '').trim();
+      const derivedName = rawFnName
+        .replace(/(?:Command|Cmd|Handler|Plugin)$/i, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '');
+      const cleanName = derivedName || 'customcmd';
+      return {
+        valid: true,
+        metadata: {
+          name: cleanName,
+          alias: [],
+          category: 'General',
+          description: `Custom ${cleanName} plugin`,
+          usage: `.${cleanName}`,
+        },
+      };
+    }
+
     if (!sandboxModule || typeof sandboxModule !== 'object') {
-      return { valid: false, error: 'Module must export an object.' };
+      return { valid: false, error: 'Module must export an object or a handler function.' };
     }
 
     if (!sandboxModule.name || typeof sandboxModule.name !== 'string') {
@@ -423,17 +443,20 @@ export async function executeJsCommand(
   script.runInContext(vmContext, { timeout: 3000 });
   const mod = sandbox.module.exports || sandbox.exports;
 
-  if (!mod || typeof mod.execute !== 'function') {
-    // If it doesn't have an execute function, check if it exports response text
-    if (typeof mod.response === 'string') {
-      return mod.response;
-    }
-    throw new Error('Command module has no executable execute() function or response.');
-  }
-
   // 2. Execute command with 30s maximum timeout (allowing media download/stream operations)
   let timer: NodeJS.Timeout | null = null;
-  const executionPromise = mod.execute(safeSock, msgPayload, args, commandContext);
+  let executionPromise: Promise<any>;
+
+  if (typeof mod === 'function') {
+    // Support classic `(sock, from, msg, args, ctx)` function plugin exports
+    executionPromise = Promise.resolve(mod(safeSock, message.remoteJid, msgPayload, args, commandContext));
+  } else if (mod && typeof mod.execute === 'function') {
+    executionPromise = Promise.resolve(mod.execute(safeSock, msgPayload, args, commandContext));
+  } else if (mod && typeof mod.response === 'string') {
+    return mod.response;
+  } else {
+    throw new Error('Command module has no executable execute() function or response.');
+  }
 
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error('Command execution timed out after 30 seconds.')), 30000);

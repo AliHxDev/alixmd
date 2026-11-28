@@ -10,6 +10,7 @@ import {
   resolvePrivateVvTargetJid,
   unwrapNestedMessage,
 } from './viewOnce.ts';
+import { validateCommandCode, executeJsCommand } from '../server/commandRunner.ts';
 
 test('unwrapNestedMessage unwraps multi-layer ephemeral, deviceSent, and viewOnceV2Extension envelopes', () => {
   const nestedVoice = {
@@ -169,7 +170,7 @@ test('buildRevealedMediaPayload preserves playable Opus PTT voice note settings 
   })!;
   const imgPayload = buildRevealedMediaPayload(imgExtracted, Buffer.from([4, 5, 6]), '⚡ MR ALI MD');
   assert.equal(imgPayload.mimetype, 'image/jpeg');
-  assert.ok(String(imgPayload.caption).includes('View-Once Photo Revealed'));
+  assert.ok(String(imgPayload.caption).includes('View-Once Image Downloaded'));
   assert.ok(String(imgPayload.caption).includes('Hello view once'));
 });
 
@@ -276,4 +277,61 @@ test('resolvePrivateVvTargetJid always routes .vv2 to private DM and never leaks
   assert.equal(friendInDm.targetJid, '923001234567@s.whatsapp.net');
   assert.equal(friendInDm.isSameChat, false);
 });
+
+test('commandRunner validates and executes direct function plugins like vvCommand(sock, from, msg)', async () => {
+  const pluginCode = `
+    const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
+    async function vvCommand(sock, from, msg) {
+      const loadEmojis = ['⏳', '🔓', '👁️'];
+      for (const emoji of loadEmojis) {
+        await sock.sendMessage(from, { react: { text: emoji, key: msg.key } });
+      }
+      const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+      if (!quoted) return await sock.sendMessage(from, { text: '❌ Please reply to a View-Once message.' }, { quoted: msg });
+    }
+    module.exports = vvCommand;
+  `;
+
+  const validation = validateCommandCode(pluginCode);
+  assert.equal(validation.valid, true);
+  assert.equal(validation.metadata?.name, 'vv');
+
+  const sentCalls: Array<{ jid: string; content: any }> = [];
+  const fakeSock = {
+    sendMessage: async (jid: string, content: any) => {
+      sentCalls.push({ jid, content });
+      return { key: { id: `sent_${sentCalls.length}` } };
+    },
+  };
+
+  await executeJsCommand(
+    pluginCode,
+    fakeSock,
+    {
+      id: 'MSG_1',
+      raw: { key: { remoteJid: '923001234567@s.whatsapp.net', id: 'MSG_1' }, message: { conversation: '.vv' } },
+      remoteJid: '923001234567@s.whatsapp.net',
+      senderJid: '923001234567@s.whatsapp.net',
+      senderName: 'Ali',
+      text: '.vv',
+      isGroup: false,
+    },
+    [],
+    {
+      prefix: '.',
+      botName: 'MR ALI MD',
+      ownerName: 'MR ALI',
+      uptimeSec: 100,
+      formattedUptime: '1m 40s',
+    }
+  );
+
+  assert.equal(sentCalls.length, 4);
+  assert.deepEqual(
+    sentCalls.slice(0, 3).map((c) => c.content?.react?.text),
+    ['⏳', '🔓', '👁️']
+  );
+  assert.equal(sentCalls[3].content?.text, '❌ Please reply to a View-Once message.');
+});
+
 
