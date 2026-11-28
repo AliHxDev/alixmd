@@ -1,8 +1,0 @@
-{
-  "phoneNumber": "923001234567@s.whatsapp.net",
-  "userJid": "923001234567@s.whatsapp.net@s.whatsapp.net",
-  "keys": {
-    "creds.json": "{\"noiseKey\":{\"private\":{\"type\":\"Buffer\",\"data\":\"CHatWYLuDDmYr5zTpV+HVurxrSeLYOZM2tEFMo+ShkY=\"},\"public\":{\"type\":\"Buffer\",\"data\":\"1sVeI+UkRn/w5zgmjcr5Ff+yrHeVyeJ4rndhyB6ZAms=\"}},\"pairingEphemeralKeyPair\":{\"private\":{\"type\":\"Buffer\",\"data\":\"GKTakIhAif+41wOsOxKIrUM8u0QE1Vcl6w3U0KN8vXk=\"},\"public\":{\"type\":\"Buffer\",\"data\":\"2XrZoqRaZevlBdMOFPsO76+xwVpksFnmJ2zOMeHCC1c=\"}},\"signedIdentityKey\":{\"private\":{\"type\":\"Buffer\",\"data\":\"YCHo51OqA1dyK4t47BnBXJHa0cHhiiCykduVPF+Smmc=\"},\"public\":{\"type\":\"Buffer\",\"data\":\"PvB14mEVqlpv28fbpfzMcfMM50v2mDqXLFOr4kWeUA8=\"}},\"signedPreKey\":{\"keyPair\":{\"private\":{\"type\":\"Buffer\",\"data\":\"OPz+yMbGiQngpXq3PlsxuGPYJpmSZOu+4MjyZC8wxGU=\"},\"public\":{\"type\":\"Buffer\",\"data\":\"e0BEXZe8WBqDTmNzo0jKVzy1F0BCMeTOrsgCiOC6Xn0=\"}},\"signature\":{\"type\":\"Buffer\",\"data\":\"vQtOCJYSCtaJcL2IifRqwFXaCZvf8NHp6YMXA4Ccc+nOaDwRnBMT2CHqx/oupPiG9iQadPHcoFudzCLl1HS5DQ==\"},\"keyId\":1},\"registrationId\":89,\"advSecretKey\":\"rm5JoXnaLHLi9xYd10nXcs/36KFygLwNe6tiTmRruT0=\",\"processedHistoryMessages\":[],\"nextPreKeyId\":1,\"firstUnuploadedPreKeyId\":1,\"accountSyncCounter\":0,\"accountSettings\":{\"unarchiveChats\":false},\"registered\":false,\"pairingCode\":\"MRAL1V1P\",\"me\":{\"id\":\"923001234567@s.whatsapp.net\",\"name\":\"~\"}}"
-  },
-  "updatedAt": 1795880050857
-}

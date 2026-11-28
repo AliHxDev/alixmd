@@ -304,10 +304,12 @@ class WhatsAppService {
 
     this.watchdogInterval = setInterval(() => {
       try {
-        // 1. If has registered session but connection is not open and no active reconnect is running
+        // 1. If has genuinely registered/paired session (NOT mid-pairing!) and connection dropped
         if (
           this.hasRegisteredSession() &&
           this.connectionState !== 'open' &&
+          this.connectionState !== 'pairing' &&
+          this.connectionState !== 'connecting' &&
           !this.isInitializing &&
           !this.isPairingInProgress &&
           !this.isResetting
@@ -454,7 +456,7 @@ class WhatsAppService {
         const backup = botDb.getLatestSessionBackup();
         if (backup && backup.creds_json) {
           const credsObj = JSON.parse(backup.creds_json);
-          if (credsObj?.registered || credsObj?.me) {
+          if (this.isCredsPaired(credsObj)) {
             fs.writeFileSync(credsPath, backup.creds_json, 'utf-8');
             if (backup.phone_number) {
               this.phoneNumber = backup.phone_number;
@@ -476,7 +478,7 @@ class WhatsAppService {
           const parsed = JSON.parse(raw);
           if (parsed?.credsRaw) {
             const credsObj = JSON.parse(parsed.credsRaw);
-            if (credsObj?.registered || credsObj?.me) {
+            if (this.isCredsPaired(credsObj)) {
               fs.writeFileSync(credsPath, parsed.credsRaw, 'utf-8');
               if (parsed.phoneNumber) {
                 this.phoneNumber = parsed.phoneNumber;
@@ -639,13 +641,20 @@ class WhatsAppService {
     return true;
   }
 
+  private isCredsPaired(creds: any): boolean {
+    // CRITICAL: Baileys requestPairingCode() writes creds.me = { id, name: '~' } BEFORE
+    // the user enters the 8-digit code in WhatsApp! Only treat credentials as paired when
+    // creds.registered === true OR creds.account (signed ADVSignedDeviceIdentity) exists.
+    return Boolean(creds && (creds.registered === true || (creds.account && creds.me?.id)));
+  }
+
   public hasRegisteredSession(): boolean {
     const credsPath = path.join(this.sessionDir, 'creds.json');
     if (!fs.existsSync(credsPath)) return false;
     try {
       const raw = fs.readFileSync(credsPath, 'utf-8');
       const creds = JSON.parse(raw);
-      return creds?.registered === true || !!(creds?.me?.id);
+      return this.isCredsPaired(creds);
     } catch {
       return false;
     }
@@ -1055,6 +1064,7 @@ class WhatsAppService {
       this.sock = sock;
 
       // Ensure credentials are saved to disk as soon as Baileys updates them and synced to SQLite
+      let pendingCredsSave: Promise<void> = Promise.resolve();
       const syncCredentialsBackup = async () => {
         try {
           await saveCreds();
@@ -1062,7 +1072,8 @@ class WhatsAppService {
           if (fs.existsSync(credsPath)) {
             const raw = fs.readFileSync(credsPath, 'utf-8');
             const creds = JSON.parse(raw);
-            if (creds && (creds.registered || creds.me)) {
+            // Only persist backups for genuinely paired credentials (ignore pre-pair creds.me placeholder)
+            if (this.isCredsPaired(creds)) {
               const phone = creds.me?.id ? creds.me.id.split(':')[0] : (this.phoneNumber || 'primary');
               const userJid = creds.me?.id ? `${phone}@s.whatsapp.net` : (this.userJid || undefined);
               const sessionString = 'ALIXMD~' + Buffer.from(raw).toString('base64');
@@ -1111,7 +1122,9 @@ class WhatsAppService {
         }
       };
 
-      sock.ev.on('creds.update', syncCredentialsBackup);
+      sock.ev.on('creds.update', () => {
+        pendingCredsSave = pendingCredsSave.then(() => syncCredentialsBackup()).catch(() => {});
+      });
 
       sock.ev.on('connection.update', async (update: Partial<ConnectionState>) => {
         const { connection, lastDisconnect } = update;
@@ -1210,19 +1223,23 @@ class WhatsAppService {
             this.addLog('Session reset cleanly. Ready for re-linking anytime.', 'info');
           } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
             // CRITICAL: Status code 515 (restartRequired) is sent by WhatsApp server immediately after
-            // the user enters the pairing code into their phone. WhatsApp asks the companion client to restart
-            // with the newly paired credentials. We MUST reconnect immediately within 400ms.
-            this.addLog('Pairing accepted by WhatsApp! Finalizing connection...', 'info');
+            // the user enters the pairing code into their phone. Flush saveCreds() to disk BEFORE
+            // reconnecting so the new socket loads the signed account credentials immediately!
+            this.addLog('Pairing accepted by WhatsApp! Flushing credentials & finalizing connection...', 'info');
             this.connectionState = 'connecting';
             if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
-            this.reconnectTimeout = setTimeout(() => {
+            this.reconnectTimeout = setTimeout(async () => {
               this.reconnectTimeout = null;
+              try {
+                await pendingCredsSave;
+                await saveCreds();
+              } catch {}
               this.initWhatsApp().catch((err) => {
                 this.addLog(`Finalize connection error: ${err.message}`, 'error');
               });
-            }, 400);
-          } else if (!this.isResetting) {
-            // Exponential backoff automatic recovery for network drops, timeouts, or server restarts
+            }, 350);
+          } else if (!this.isResetting && this.hasRegisteredSession()) {
+            // Exponential backoff automatic recovery ONLY for already-paired sessions
             this.reconnectAttempts++;
             const backoffDelay = Math.min(2500 * Math.pow(1.3, Math.min(this.reconnectAttempts, 8)), 45000);
             this.addLog(
@@ -1239,6 +1256,7 @@ class WhatsAppService {
             }, backoffDelay);
           } else {
             this.connectionState = 'idle';
+            this.pairingCode = null;
           }
         } else if (connection === 'connecting') {
           if (this.connectionState !== 'pairing') {
@@ -1952,12 +1970,9 @@ class WhatsAppService {
     this.ephemeralQrSock = tempSock;
     this.ephemeralQrDir = tempDir;
 
-    tempSock.ev.on('creds.update', async () => {
-      try {
-        await saveCreds();
-      } catch {
-        // ignore transient save errors on temp dir
-      }
+    let pendingQrCredsSave: Promise<void> = Promise.resolve();
+    tempSock.ev.on('creds.update', () => {
+      pendingQrCredsSave = pendingQrCredsSave.then(() => saveCreds()).catch(() => {});
     });
 
     // Auto-cleanup abandoned QR socket after 120 seconds if never paired
@@ -2023,10 +2038,14 @@ class WhatsAppService {
             const linkedPhone = tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0] : 'qr_user';
             this.ephemeralQrSock = null;
             this.ephemeralQrDir = null;
-            this.addLog('QR accepted by WhatsApp (515)! Finalizing connection...', 'info');
-            setTimeout(() => {
+            this.addLog('QR accepted by WhatsApp (515)! Flushing credentials & finalizing connection...', 'info');
+            setTimeout(async () => {
+              try {
+                await pendingQrCredsSave;
+                await saveCreds();
+              } catch {}
               this.finalizeSecondarySessionAfterPairing(tempDir, linkedPhone, 'QR').catch(() => {});
-            }, 500);
+            }, 350);
           } else if (!isDone) {
             isDone = true;
             clearTimeout(timeout);
@@ -2085,12 +2104,9 @@ class WhatsAppService {
     this.ephemeralPairSock = tempSock;
     this.ephemeralPairDir = tempDir;
 
-    tempSock.ev.on('creds.update', async () => {
-      try {
-        await saveCreds();
-      } catch {
-        // ignore
-      }
+    let pendingPairCredsSave: Promise<void> = Promise.resolve();
+    tempSock.ev.on('creds.update', () => {
+      pendingPairCredsSave = pendingPairCredsSave.then(() => saveCreds()).catch(() => {});
     });
 
     let pairAccepted = false;
@@ -2198,10 +2214,14 @@ class WhatsAppService {
           // Preserve tempDir and reconnect with newly registered creds.json!
           this.ephemeralPairSock = null;
           this.ephemeralPairDir = null;
-          this.addLog(`Pairing code accepted by WhatsApp (515) for +${cleanPhone}! Finalizing connection...`, 'info');
-          setTimeout(() => {
+          this.addLog(`Pairing code accepted by WhatsApp (515) for +${cleanPhone}! Flushing credentials & finalizing connection...`, 'info');
+          setTimeout(async () => {
+            try {
+              await pendingPairCredsSave;
+              await saveCreds();
+            } catch {}
             this.finalizeSecondarySessionAfterPairing(tempDir, cleanPhone, 'Pairing Code').catch(() => {});
-          }, 500);
+          }, 350);
         }
       }
     });
