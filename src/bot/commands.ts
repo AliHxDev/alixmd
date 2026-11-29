@@ -634,12 +634,18 @@ export function unwrapMessage(rawMsg: any): any {
   for (let i = 0; i < 5; i++) {
     if (m.ephemeralMessage?.message) {
       m = m.ephemeralMessage.message;
+    } else if (m.deviceSentMessage?.message) {
+      m = m.deviceSentMessage.message;
     } else if (m.viewOnceMessage?.message) {
       m = m.viewOnceMessage.message;
     } else if (m.viewOnceMessageV2?.message) {
       m = m.viewOnceMessageV2.message;
+    } else if (m.viewOnceMessageV2Extension?.message) {
+      m = m.viewOnceMessageV2Extension.message;
     } else if (m.documentWithCaptionMessage?.message) {
       m = m.documentWithCaptionMessage.message;
+    } else if (m.editedMessage?.message) {
+      m = m.editedMessage.message;
     } else {
       break;
     }

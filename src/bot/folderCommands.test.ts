@@ -1111,4 +1111,224 @@ test('ytFallbackAxios routes dead AI, Lyrics, TikTok, ImageGen, IMDB, Quotes, Pr
   }
 });
 
+test('interactiveSelector parses interactiveResponseMessage, deviceSentMessage, listResponseMessage, and @lid self-chat JIDs', async () => {
+  const { createRequire } = await import('module');
+  const req = createRequire(import.meta.url);
+  const selector = req('../bot-runtime/utils/interactiveSelector.cjs');
+
+  // 1. Native flow interactiveResponseMessage wrapped inside deviceSentMessage + ephemeralMessage (self-chat)
+  const nativeMsg = {
+    ephemeralMessage: {
+      message: {
+        deviceSentMessage: {
+          destinationJid: '923000000001@s.whatsapp.net',
+          message: {
+            interactiveResponseMessage: {
+              body: { text: '[18+] Animal Instincts (1992)\n🎬 Select movie #19' },
+              nativeFlowResponseMessage: {
+                name: 'single_select',
+                paramsJson: JSON.stringify({ id: 'movie_18', title: '[18+] Animal Instincts' }),
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  assert.equal(selector.parseIndexedSelection(nativeMsg, 'movie_', 25), 18);
+
+  // 2. Fallback label parsing when paramsJson lacks id
+  const labelOnlyMsg = {
+    interactiveResponseMessage: {
+      nativeFlowResponseMessage: {
+        paramsJson: JSON.stringify({ description: '🎬 Select movie #19' }),
+      },
+    },
+  };
+  assert.equal(selector.parseIndexedSelection(labelOnlyMsg, 'movie_', 25), 18);
+
+  // 3. Legacy listResponseMessage & plain numeric reply
+  assert.equal(
+    selector.parseIndexedSelection({ listResponseMessage: { singleSelectReply: { selectedRowId: 'dl_2' } } }, 'dl_', 5),
+    2
+  );
+  assert.equal(selector.parseIndexedSelection({ conversation: '10' }, 'movie_', 25), 9);
+
+  // 4. Must NOT treat bot commands as selections
+  assert.equal(selector.parseIndexedSelection({ conversation: '.movie animal' }, 'movie_', 25), null);
+  assert.equal(selector.parseIndexedSelection({ conversation: '.menu' }, 'movie_', 25), null);
+
+  // 5. Same chat JID matching across @lid / remoteJidAlt / self-chat bot LID
+  const mockSock = { user: { id: '923000000001:4@s.whatsapp.net', lid: '111111111111:4@lid' } };
+  assert.equal(
+    selector.isSameChatJid({ remoteJid: '111111111111@lid' }, '923000000001@s.whatsapp.net', mockSock),
+    true
+  );
+  assert.equal(
+    selector.isSameChatJid(
+      { remoteJid: '333333333333@lid', remoteJidAlt: '923002222222@s.whatsapp.net' },
+      '923002222222@s.whatsapp.net',
+      mockSock
+    ),
+    true
+  );
+  assert.equal(
+    selector.isSameChatJid({ remoteJid: '923009999999@s.whatsapp.net' }, '923002222222@s.whatsapp.net', mockSock),
+    false
+  );
+});
+
+test('.movie handles interactiveResponseMessage selection (including dead entry retry) and delivers MP4 document', async () => {
+  const { EventEmitter } = await import('events');
+  const { createRequire } = await import('module');
+  const req = createRequire(import.meta.url);
+  const axios = req('axios');
+
+  const { sock, sentMessages } = createMockSock('923000000001');
+  sock.ev = new EventEmitter();
+
+  const origGet = axios.get;
+  axios.get = async (url: string, cfg?: any) => {
+    const u = String(url);
+    if (u.includes('/search/animal.html')) {
+      return {
+        data: `<html><body>
+          <div><a href="/c100/first-animal.html"><div><div></div><div>First Animal (2024) Hindi [HDRip]</div></div></a></div>
+          <div><a href="/c199/dead-entry.html"><div><div></div><div>Dead Entry (1992)</div></div></a></div>
+        </body></html>`,
+      };
+    }
+    if (u.includes('/c199/dead-entry.html')) {
+      return { data: '<html><body><h1>Mp4Moviez Home</h1></body></html>' };
+    }
+    if (u.includes('/c100/first-animal.html')) {
+      return {
+        data: `<html><body>
+          <h1>First Animal (2024)</h1>
+          <div class="jatt"><b>Rating:</b><div>8.2/10</div></div>
+          <div class="mast"><a href="/first-animal-hd-100.html">Download</a></div>
+        </body></html>`,
+      };
+    }
+    if (u.includes('/first-animal-hd-100.html')) {
+      return {
+        data: `<html><body>
+          <div class="mast"><a href="/dl.php?id=100&q=480">First Animal 480p.mp4</a> [350 Mb]</div>
+        </body></html>`,
+      };
+    }
+    if (u.includes('/dl.php?id=100&q=480')) {
+      return {
+        status: 200,
+        headers: { 'content-type': 'video/mp4' },
+        request: { res: { responseUrl: 'https://cdn.example/first-animal-480p.mp4' } },
+        data: { destroy: () => {} },
+      };
+    }
+    if (cfg?.responseType === 'arraybuffer') {
+      throw new Error('no poster');
+    }
+    throw new Error(`Unexpected GET in .movie test: ${u}`);
+  };
+
+  const selfJid = '923000000001@s.whatsapp.net';
+  try {
+    await handleCommand('.movie animal', {
+      sock,
+      senderName: 'Owner',
+      remoteJid: selfJid,
+      senderJid: selfJid,
+      rawMessage: {
+        key: { id: 'mv_cmd_1', remoteJid: selfJid, fromMe: true },
+        message: { conversation: '.movie animal' },
+      },
+    });
+
+    assert.ok(
+      sentMessages.some((m) => String(m.content?.text || '').includes('MP4MOVIEZ SEARCH')),
+      'Expected .movie search list to be sent'
+    );
+
+    // 1. User selects broken entry #2 via interactiveResponseMessage -> bot notifies AND keeps listener active
+    const beforeDead = sentMessages.length;
+    sock.ev.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'mv_sel_dead', remoteJid: '111111111111@lid', fromMe: true },
+          message: {
+            deviceSentMessage: {
+              message: {
+                interactiveResponseMessage: {
+                  nativeFlowResponseMessage: {
+                    paramsJson: JSON.stringify({ id: 'movie_1', description: '🎬 Select movie #2' }),
+                  },
+                },
+              },
+            },
+          },
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(
+      sentMessages.slice(beforeDead).some((m) => String(m.content?.text || '').includes('No download links found')),
+      'Expected clear message when selected movie entry has no download links'
+    );
+
+    // 2. Without re-running .movie, user picks working entry #1 via interactiveResponseMessage
+    const beforePick = sentMessages.length;
+    sock.ev.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'mv_sel_1', remoteJid: selfJid, fromMe: true },
+          message: {
+            interactiveResponseMessage: {
+              nativeFlowResponseMessage: {
+                paramsJson: JSON.stringify({ id: 'movie_0', title: 'First Animal (2024)' }),
+              },
+            },
+          },
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(
+      sentMessages.slice(beforePick).some((m) => String(m.content?.text || '').includes('Select Quality to Download')),
+      'Expected download quality list after selecting movie via interactiveResponseMessage'
+    );
+
+    // 3. User picks quality #1 via interactiveResponseMessage -> bot sends resolved MP4 document
+    const beforeDl = sentMessages.length;
+    sock.ev.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'mv_dl_1', remoteJid: selfJid, fromMe: true },
+          message: {
+            ephemeralMessage: {
+              message: {
+                interactiveResponseMessage: {
+                  nativeFlowResponseMessage: {
+                    paramsJson: JSON.stringify({ id: 'dl_0', title: 'First Animal 480p.mp4' }),
+                  },
+                },
+              },
+            },
+          },
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(
+      sentMessages.slice(beforeDl).some((m) => m.content?.document?.url === 'https://cdn.example/first-animal-480p.mp4'),
+      'Expected .movie dlHandler to resolve direct MP4 URL and send document'
+    );
+  } finally {
+    axios.get = origGet;
+  }
+});
+
+
 
