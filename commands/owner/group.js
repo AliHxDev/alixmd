@@ -23,7 +23,7 @@ async (sock, mek, m, {
         }
 
         if (!isOwner && !isCreator) {
-            return reply(`🌸 Only my Queen can use this! 👸💖`);
+            return reply(`⛔ Only Owner can use this!`);
         }
 
         await reply("👋 Leaving group...\n🌸 Goodbye everyone! 💖");

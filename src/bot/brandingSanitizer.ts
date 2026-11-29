@@ -67,25 +67,35 @@ export function sanitizeBrandText(raw: string, brand: BrandConfig): string {
     [/𝗣𝗼𝘄𝗲𝗿𝗲𝗱\s*𝗯𝘆\s*𝗠𝗜𝗦𝗛𝗨\s*𝗤𝗨𝗘𝗘𝗡/gu, `Powered by ${bot}`],
     [/𝗠𝗜𝗦𝗛𝗨\s*𝗤𝗨𝗘𝗘𝗡/gu, bot],
     [/MISHU\s*QUEEN/gi, bot],
+    [/Only\s+(?:my\s+)?Queen\s+can\s+use\s+this[^\n]*/gi, `⛔ Only ${owner} can use this!`],
+    [/Only\s+admins\s+and\s+Queen\s+can\s+use\s+this[^\n]*/gi, `⛔ Only admins and ${owner} can use this!`],
+    [/Only\s+admins\s+and\s+Queen\s+can\s+create\s+polls[^\n]*/gi, `⛔ Only admins and ${owner} can create polls!`],
     [/Saved\s+by\s+Queen/gi, `Saved by ${bot}`],
     [/\bQueen\s+can\b/gi, `${bot} can`],
     [/\bQueen\s+command\b/gi, `${bot} command`],
     [/\bQueen\s+(?:Anita|Elisa|Ruva|Nima|Alya|Mishu)\b/gi, bot],
+    [/©?\s*Powered by\s+(?:The\s+)?(?:TechX|𝙏𝙚𝙘𝙝𝙓)[\s-]*MD/gi, `⚡ Powered by ${bot}`],
+    [/(?:Provided|Coded|Created)\s+by\s+(?:The\s+)?(?:TechX|𝙏𝙚𝙘𝙝𝙓)[\s-]*MD/gi, `Provided by ${owner}`],
+    [/THE\s+TECHX[\s-]*MD/gi, bot],
     [/𝙏𝙚𝙘𝙝𝙓\s*𝙈𝘿/gu, bot],
-    [/\bTechX\s*MD\b/gi, bot],
+    [/\bTechX[\s-]*MD\b/gi, bot],
     [/\bKHAN[\s-]*MD\b/gi, bot],
+    [/\bJAWAD[\s-]*MD\b/gi, bot],
+    [/\bJawadTech(?:X|XD)?\b/gi, owner],
+    [/\bGiftedTech(?:\s*API)?\b/gi, owner],
+    [/\bDavid\s*Cyril(?:\s*Tech)?\b/gi, owner],
+    [/\bArslan[\s-]*(?:Tech|MD|API)?\b/gi, owner],
+    [/\bmr_?unique_?hacker\b/gi, owner],
     [/\bKnight\s*Bot(?:\s*MD)?\b/gi, bot],
+    [/\bKnightAPI\b/gi, bot],
     [/\bPrince\s*Tech(?:n)?\b/gi, owner],
-    [/\bGifted\s*Tech\b/gi, owner],
-    [/\bJawad\s*Tech(?:XD)?\b/gi, owner],
-    [/\bDavid\s*Cyril\b/gi, owner],
-    [/\bArslan[\s-]*(?:MD|Tech)?\b/gi, owner],
     [/\bShaban[\s-]*(?:MD|Tech)?\b/gi, owner],
     [/\bFEI[\s-]*MD\b/gi, bot],
     [/💕⃝🕊️\s*Bot\s*💕⃝🕊️/gu, `✦ ${bot} ✦`],
     [/🦋⃟\s*Bot\s*🦋⃟‌?💙࿐?/gu, `⚡ ${bot}`],
     [/🌸\s*Bot\s*🌸/gu, `✦ ${bot} ✦`],
     [/Powered\s+by\s+Bot\b/gi, `Powered by ${bot}`],
+    [/By\s+Bot\b/gi, `By ${owner}`],
     [/Powered\s+by\s+https?:\/\/luxurystudioweb\.com[^\s]*/gi, `Powered by ${bot}`],
     [/&\s*LuxuryStudioWeb/gi, `• ${owner}`],
     [/Powered\s+by\s+Nekos\.best\s*\+\s*waifu\.pics/gi, `Powered by ${bot}`],
@@ -181,4 +191,30 @@ export function sanitizeOutgoingPayload(content: any, brand: BrandConfig): any {
   }
 
   return next;
+}
+
+/**
+ * Sanitizes proto messages passed to sock.relayMessage (interactive messages, buttons, etc.)
+ */
+export function sanitizeOutgoingMessageProto(message: any, brand: BrandConfig): any {
+  if (!message || typeof message !== 'object') return message;
+  const clone = JSON.parse(JSON.stringify(message));
+
+  const sanitizeSub = (node: any) => {
+    if (!node || typeof node !== 'object') return;
+    for (const k of Object.keys(node)) {
+      if (typeof node[k] === 'string') {
+        node[k] = sanitizeBrandText(node[k], brand);
+      } else if (typeof node[k] === 'object') {
+        sanitizeSub(node[k]);
+      }
+    }
+    if (node.forwardedNewsletterMessageInfo) {
+      node.forwardedNewsletterMessageInfo.newsletterJid = brand.newsletterJid;
+      node.forwardedNewsletterMessageInfo.newsletterName = brand.channelName || brand.botName;
+    }
+  };
+
+  sanitizeSub(clone);
+  return clone;
 }

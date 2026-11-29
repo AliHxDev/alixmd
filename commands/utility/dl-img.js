@@ -43,7 +43,7 @@ cmd({
                 from,
                 { 
                     image: { url: image.url },
-                    caption: `*📷 Result for*: ${query}\n> *© Powered by 𝙏𝙚𝙘𝙝𝙓 𝙈𝘿*`
+                    caption: `*📷 Result for*: ${query}\n> *⚡ Powered by ALI-MD*`
                 },
                 { quoted: mek }
             );

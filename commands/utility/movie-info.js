@@ -63,7 +63,7 @@ async (conn, mek, m, { from, reply, sender, args }) => {
                     forwardingScore: 999,
                     isForwarded: true,
                     forwardedNewsletterMessageInfo: {
-                        newsletterJid: config.newsletterJid || '120363431913895899@newsletter',
+                        newsletterJid: config.newsletterJid || '120363403978278535@newsletter',
                         newsletterName: config.channelName || 'Mr ' + require('../../config').botName + '',
                         serverMessageId: -1
                     }

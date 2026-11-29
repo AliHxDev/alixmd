@@ -3,7 +3,7 @@ import path from 'path';
 import * as baileysModule from '@whiskeysockets/baileys';
 import { botDb } from '../server/db.ts';
 import { formatUptime } from '../utils/format.ts';
-import { buildBrandConfig, sanitizeOutgoingPayload } from './brandingSanitizer.ts';
+import { buildBrandConfig, sanitizeOutgoingPayload, sanitizeOutgoingMessageProto } from './brandingSanitizer.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -274,6 +274,17 @@ function wrapSocketForTracking(
             onMessageSent(sent.key.id, textPreview);
           }
           return sent;
+        };
+      }
+      if (prop === 'relayMessage') {
+        return async (jid: string, message: any, sendOpts?: any) => {
+          let finalMessage = message;
+          try {
+            const liveSettings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
+            const brand = buildBrandConfig(liveSettings);
+            finalMessage = sanitizeOutgoingMessageProto(message, brand);
+          } catch {}
+          return await target.relayMessage(jid, finalMessage, sendOpts);
         };
       }
       if (prop === 'profilePictureUrl' && typeof target.profilePictureUrl === 'function') {

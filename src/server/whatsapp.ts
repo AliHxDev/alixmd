@@ -2391,7 +2391,7 @@ class WhatsAppService {
                 const totalMenuCount = FEI_COMMANDS_CATALOG.length + enabledCustomCmds.length;
                 const liveUptime = formatUptime((Date.now() - this.processStartTime) / 1000);
                 const interactiveGreetingSent = await this.sendInteractiveMessage(sock, remoteJid, {
-                  bodyText: `╭───〔 ✦ *${(currentSettings.bot_name || 'MR ALI MD').toUpperCase()}* ✦ 〕\n│ 👋 Hello, *${senderName}*!\n│ 🟢 *Status:* Online 24/7\n│ ⏱️ *Uptime:* ${liveUptime}\n│ 🔧 *Prefix:* [ ${configuredPrefix} ]\n│ 📦 *Commands:* ${totalMenuCount} Active\n│ 👑 *Owner:* ${currentSettings.owner_name || 'MR ALI MD'}\n╰─────────────────\n\n➤ Tap *📂 Browse Categories* or *🎠 Swipe Card Menu* below.\n➤ Or type *${configuredPrefix}menu <number>* _(e.g. ${configuredPrefix}menu 2)_`,
+                  bodyText: responseText,
                   title: `✦ ${currentSettings.bot_name || 'MR ALI MD'} ✦`,
                   footer: `✦ Powered by ${currentSettings.owner_name || 'MR ALI MD'}`,
                   imageBuffer,

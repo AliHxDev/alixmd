@@ -69,13 +69,13 @@ module.exports = {
           `Usage:\n` +
           `  .setnewsletter <newsletter JID>\n` +
           `  Or reply to a newsletter message with .setnewsletter\n\n` +
-          `Example: .setnewsletter 120363161513685998@newsletter`
+          `Example: .setnewsletter 120363403978278535@newsletter`
         );
       }
       
       // Validate JID format (should end with @newsletter)
       if (!newsletterJid.endsWith('@newsletter')) {
-        return extra.reply('❌ Invalid newsletter JID format!\n\nNewsletter JID must end with `@newsletter`\nExample: `120363161513685998@newsletter`');
+        return extra.reply('❌ Invalid newsletter JID format!\n\nNewsletter JID must end with `@newsletter`\nExample: `120363403978278535@newsletter`');
       }
       
       // Saved in this session's settings

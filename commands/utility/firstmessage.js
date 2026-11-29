@@ -86,7 +86,7 @@ module.exports = {
       pendingGreets.add(pgKey(extra.sender));
       try {
         const botName = config.botName || 'Bot';
-        const newsletterJid = config.newsletterJid || '120363161513685998@newsletter';
+        const newsletterJid = config.newsletterJid || '120363403978278535@newsletter';
         const caption = message || `👋 Hello! Welcome to ${botName}.`;
 
         const contextInfo = {

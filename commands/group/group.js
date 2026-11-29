@@ -56,7 +56,7 @@ define({
 }) => {
   try {
     if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-    if (!isAdmins && !isOwner && !isCreator) return reply("🌸 Only admins and Queen can use this! 👸💖");
+    if (!isAdmins && !isOwner && !isCreator) return reply("⛔ Only admins and Owner can use this!");
     if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
     let users = getTargetUsers(mek, m, mentionedJid);
@@ -136,7 +136,7 @@ define({
 }) => {
   try {
     if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-    if (!isAdmins && !isOwner && !isCreator) return reply("🌸 Only admins and Queen can use this! 👸💖");
+    if (!isAdmins && !isOwner && !isCreator) return reply("⛔ Only admins and Owner can use this!");
     if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
     let users = getTargetUsers(mek, m, mentionedJid);
@@ -193,7 +193,7 @@ define({
 }) => {
   try {
     if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-    if (!isAdmins && !isOwner && !isCreator) return reply("🌸 Only admins and Queen can use this! 👸💖");
+    if (!isAdmins && !isOwner && !isCreator) return reply("⛔ Only admins and Owner can use this!");
     if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
     let users = getTargetUsers(mek, m, mentionedJid);
@@ -246,7 +246,7 @@ define({
 }) => {
   try {
     if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-    if (!isAdmins && !isOwner && !isCreator) return reply("🌸 Only admins and Queen can use this! 👸💖");
+    if (!isAdmins && !isOwner && !isCreator) return reply("⛔ Only admins and Owner can use this!");
 
     try {
       const groupMetadata = await sock.groupMetadata(from);
@@ -297,7 +297,7 @@ define({
 }) => {
   try {
     if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-    if (!isAdmins && !isOwner && !isCreator) return reply("🌸 Only admins and Queen can use this! 👸💖");
+    if (!isAdmins && !isOwner && !isCreator) return reply("⛔ Only admins and Owner can use this!");
     if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
     let users = getTargetUsers(mek, m, mentionedJid);
@@ -433,7 +433,7 @@ define({
 │  ✿ 👑 𝗔𝗗𝗠𝗜𝗡 𝗦𝗧𝗔𝗧𝗨𝗦 ✿
 │  ✿━━━━━━━━━━━━━━━✿
 │  ✿ 👤 You: @${sender.split('@')[0]}
-│  ✿ 👑 Queen: ${isCreator ? '✅ YES' : '❌ NO'}
+│  ✿ 👑 Owner: ${isCreator ? '✅ YES' : '❌ NO'}
 │  ✿ 👥 Members: ${participants?.length || 'N/A'}
 │  ✿ 🤖 Bot Admin: ${isBotAdmins ? '✅ YES' : '❌ NO'}
 │  ✿ 👤 You Admin: ${isAdmins ? '✅ YES' : '❌ NO'}
@@ -472,7 +472,7 @@ async (sock, mek, m, {
 }) => {
     try {
         if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-        if (!isOwner && !isCreator) return reply("🌸 Only my Queen can use this! 👸💖");
+        if (!isOwner && !isCreator) return reply("⛔ Only Owner can use this!");
         if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
         const allParticipants = groupMetadata.participants || [];
@@ -523,7 +523,7 @@ async (sock, mek, m, {
 }) => {
     try {
         if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-        if (!isOwner && !isCreator) return reply("🌸 Only my Queen can use this! 👸💖");
+        if (!isOwner && !isCreator) return reply("⛔ Only Owner can use this!");
         if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
         const botOwner = sock.user.id.split(":")[0];
@@ -579,7 +579,7 @@ async (sock, mek, m, {
 }) => {
     try {
         if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-        if (!isOwner && !isCreator) return reply("🌸 Only my Queen can use this! 👸💖");
+        if (!isOwner && !isCreator) return reply("⛔ Only Owner can use this!");
         if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
         const botOwner = sock.user.id.split(":")[0];
@@ -637,7 +637,7 @@ async (sock, mek, m, {
 }) => {
     try {
         if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-        if (!isAdmins && !isOwner && !isCreator) return reply("🌸 Only admins and Queen can use this! 👸💖");
+        if (!isAdmins && !isOwner && !isCreator) return reply("⛔ Only admins and Owner can use this!");
         if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
         await sock.groupRevokeInvite(from);
@@ -669,7 +669,7 @@ async (sock, mek, m, {
 }) => {
     try {
         if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-        if (!isOwner && !isCreator) return reply("🌸 Only my Queen can use this! 👸💖");
+        if (!isOwner && !isCreator) return reply("⛔ Only Owner can use this!");
         if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
         if (!q) return reply("🌸 Please provide a country code.\nExample: .out 92 💕");
@@ -716,7 +716,7 @@ define({
 }) => {
     try {
         if (!isOwner && !isCreator) {
-            return reply(`🌸 Only my Queen can use this! 👸💖`);
+            return reply(`⛔ Only Owner can use this!`);
         }
 
         if (!text) {
@@ -769,7 +769,7 @@ async (sock, mek, m, {
 }) => {
     try {
         if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-        if (!isAdmins && !isOwner && !isCreator) return reply("🌸 Only admins and Queen can use this! 👸💖");
+        if (!isAdmins && !isOwner && !isCreator) return reply("⛔ Only admins and Owner can use this!");
         if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
         await sock.groupSettingUpdate(from, "announcement");
@@ -805,7 +805,7 @@ async (sock, mek, m, {
 }) => {
     try {
         if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-        if (!isAdmins && !isOwner && !isCreator) return reply("🌸 Only admins and Queen can use this! 👸💖");
+        if (!isAdmins && !isOwner && !isCreator) return reply("⛔ Only admins and Owner can use this!");
         if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
         await sock.groupSettingUpdate(from, "not_announcement");
@@ -841,7 +841,7 @@ async (sock, mek, m, {
 }) => {
     try {
         if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-        if (!isAdmins && !isOwner && !isCreator) return reply("🌸 Only admins and Queen can use this! 👸💖");
+        if (!isAdmins && !isOwner && !isCreator) return reply("⛔ Only admins and Owner can use this!");
         if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
         await sock.groupSettingUpdate(from, "locked");
@@ -872,7 +872,7 @@ async (sock, mek, m, {
 }) => {
     try {
         if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-        if (!isAdmins && !isOwner && !isCreator) return reply("🌸 Only admins and Queen can use this! 👸💖");
+        if (!isAdmins && !isOwner && !isCreator) return reply("⛔ Only admins and Owner can use this!");
         if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
         await sock.groupSettingUpdate(from, "unlocked");
@@ -902,7 +902,7 @@ define({
 }) => {
     try {
         if (!isGroup) return reply("🌸 This feature is only for groups! 💕");
-        if (!isAdmins && !isOwner && !isCreator) return reply("🌸 Only admins and Queen can use this! 👸💖");
+        if (!isAdmins && !isOwner && !isCreator) return reply("⛔ Only admins and Owner can use this!");
         if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
         const inviteCode = await sock.groupInviteCode(from);
@@ -935,7 +935,7 @@ define({
     try {
         // Only allow the creator/owner to use the command
         if (!isOwner && !isCreator) {
-            return reply(`🌸 Only my Queen can use this! 👸💖`);
+            return reply(`⛔ Only Owner can use this!`);
         }
 
         // If there's no input, check if the message is a reply with a link
@@ -987,7 +987,7 @@ async (sock, mek, m, {
 }) => {
     try {
         if (!isGroup) return reply(`🌸 This command only works in groups! 💕`);
-        if (!isAdmins && !isOwner && !isCreator) return reply(`🌸 Only admins and Queen can use this! 👸💖`);
+        if (!isAdmins && !isOwner && !isCreator) return reply(`⛔ Only admins and Owner can use this!`);
         if (!isBotAdmins) return reply(`🌸 I need admin rights to fetch group details! 💕`);
 
         let ppUrl;
@@ -1051,7 +1051,7 @@ async (sock, mek, m, {
 }) => {
     try {
         if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-        if (!isAdmins && !isOwner && !isCreator) return reply("🌸 Only admins and Queen can use this! 👸💖");
+        if (!isAdmins && !isOwner && !isCreator) return reply("⛔ Only admins and Owner can use this!");
         if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
         if (!q) return reply("🌸 Please provide a new group name! 💕");
 
@@ -1084,7 +1084,7 @@ async (sock, mek, m, {
 }) => {
     try {
         if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-        if (!isAdmins && !isOwner && !isCreator) return reply("🌸 Only admins and Queen can use this! 👸💖");
+        if (!isAdmins && !isOwner && !isCreator) return reply("⛔ Only admins and Owner can use this!");
         if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
         if (!q) return reply("🌸 Please provide a new group description! 💕");
 
@@ -1122,7 +1122,7 @@ async (sock, mek, m, {
         }
         if (!isAdmins && !isOwner && !isCreator) {
             await sock.sendMessage(from, { react: { text: '❌', key: m.key } });
-            return reply("🌸 Only admins and Queen can use this! 👸💖");
+            return reply("⛔ Only admins and Owner can use this!");
         }
         if (!isBotAdmins) {
             await sock.sendMessage(from, { react: { text: '❌', key: m.key } });
@@ -1175,7 +1175,7 @@ async (sock, mek, m, {
         }
         if (!isAdmins && !isOwner && !isCreator) {
             await sock.sendMessage(from, { react: { text: '❌', key: m.key } });
-            return reply("🌸 Only admins and Queen can use this! 👸💖");
+            return reply("⛔ Only admins and Owner can use this!");
         }
         if (!isBotAdmins) {
             await sock.sendMessage(from, { react: { text: '❌', key: m.key } });
@@ -1226,7 +1226,7 @@ async (sock, mek, m, {
         }
         if (!isAdmins && !isOwner && !isCreator) {
             await sock.sendMessage(from, { react: { text: '❌', key: m.key } });
-            return reply("🌸 Only admins and Queen can use this! 👸💖");
+            return reply("⛔ Only admins and Owner can use this!");
         }
         if (!isBotAdmins) {
             await sock.sendMessage(from, { react: { text: '❌', key: m.key } });
@@ -1271,7 +1271,7 @@ async (sock, mek, m, {
 }) => {
     try {
         if (!isGroup) return reply("🌸 This command only works in groups! 💕");
-        if (!isAdmins && !isOwner && !isCreator) return reply("🌸 Only admins and Queen can use this! 👸💖");
+        if (!isAdmins && !isOwner && !isCreator) return reply("⛔ Only admins and Owner can use this!");
         if (!isBotAdmins) return reply("🌸 Please make me admin first! 👑💖");
 
         await sock.groupSettingUpdate(from, "unlocked");

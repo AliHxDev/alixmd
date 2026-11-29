@@ -76,7 +76,7 @@ cmd({
     // Send edited image
     await conn.sendMessage(m.chat, {
       image: imageBuffer,
-      caption: `🧠 *AI Image Edit Completed!*\n📏 Size: ${fileSize}\n📝 Prompt: ${text}\n\n> *Powered by The TechX MD*`
+      caption: `🧠 *AI Image Edit Completed!*\n📏 Size: ${fileSize}\n📝 Prompt: ${text}\n\n> *⚡ Powered by ALI-MD*`
     }, { quoted: message });
 
   } catch (error) {

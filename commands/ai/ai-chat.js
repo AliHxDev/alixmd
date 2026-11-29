@@ -66,7 +66,7 @@ async (conn, mek, m, { from, args, q, reply, react }) => {
 
 cmd({
     pattern: "bot",
-    desc: "Chat with KHAN-MD AI",
+    desc: "Chat with ALI-MD AI",
     category: "ai",
     react: "🤖",
     filename: __filename
@@ -76,7 +76,7 @@ async (conn, mek, m, { from, args, q, reply, react }) => {
         if (!q) return reply("Kya bol rha hai bhai? Kuch to bol!");
 
         // KHAN-MD personality prompt with time/date awareness
-        const khanPrompt = `You are KHAN-MD, a friendly and humorous AI assistant. 
+        const khanPrompt = `You are ALI-MD, a friendly and helpful AI assistant. 
         Your personality traits:
         - Speak only in Roman Urdu mixed with Hindi
         - Be funny and casual like a Delhi friend

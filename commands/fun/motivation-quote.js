@@ -27,7 +27,7 @@ async (conn, mek, m, { from, reply }) => {
 
 _— ${data.response.author}_
 
-_Provided by The TechX MD_
+_Provided by ALI-MD_
 `.trim();
 
         await reply(quoteMessage);

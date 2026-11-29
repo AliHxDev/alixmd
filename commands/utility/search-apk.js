@@ -37,7 +37,7 @@ cmd({
 🌐 *App Link:* ${app.link}
 🧑‍💻 *Dev Page:* ${app.link_dev}
 
-🔋 *Powered By 𝙏𝙚𝙘𝙝𝙓*
+⚡ *Powered By ALI-MD*
     `.trim();
 
     await conn.sendMessage(from, {

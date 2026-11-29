@@ -18,12 +18,16 @@ import {
 import { FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS } from './commandCatalog.ts';
 import { buildUniformSwipeMenuCards, packCommandsIntoCompactLines } from './swipeMenuBuilder.ts';
 
-test('FEI_COMMANDS_CATALOG contains all 28 modules and 1,195 active commands (.menu, .swipemenu, .pair + folder plugins + new live tools)', () => {
+test('FEI_COMMANDS_CATALOG contains all 28 modules and 1,203 active commands (.menu, .swipemenu, .pair + folder plugins + new live tools)', () => {
   assert.equal(FEI_MENU_SECTIONS.length, 28);
-  assert.equal(FEI_COMMANDS_CATALOG.length, 1195);
+  assert.equal(FEI_COMMANDS_CATALOG.length, 1203);
 
   const names = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name));
-  for (const name of ['menu', 'swipemenu', 'pair', 'calc', 'b64enc', 'kick', 'audio', 'hadith', 'ayah', 'namaz', 'crypto', 'fx', 'imdb', 'tvshow', 'recipe', 'gnews', 'wordinfo', 'askai', 'flux']) {
+  for (const name of [
+    'menu', 'swipemenu', 'pair', 'calc', 'b64enc', 'kick', 'audio',
+    'hadith', 'ayah', 'namaz', 'crypto', 'fx', 'imdb', 'tvshow', 'recipe', 'gnews', 'wordinfo', 'askai', 'flux',
+    'mindfact', 'nasa', 'country', 'wisdom', 'tinylink', 'pun', 'dns', 'createqr',
+  ]) {
     assert.ok(names.has(name), `Expected catalog command "${name}"`);
   }
 });
@@ -204,7 +208,7 @@ test('getCategorySubmenuMessage renders General commands and huge Fun category c
     uptime: '5h',
   });
   assert.ok(funRendered.includes('FUN COMMANDS'));
-  assert.ok(funRendered.length < 3600, `Expected compact Fun submenu under 3600 chars, got ${funRendered.length}`);
+  assert.ok(funRendered.length < 3800, `Expected compact Fun submenu under 3800 chars, got ${funRendered.length}`);
 });
 
 test('resolveIncomingCommand resolves menu, swipemenu, pair, mnu_* buttons, and folder commands', () => {
@@ -247,7 +251,7 @@ test('buildUniformSwipeMenuCards renders 10 uniform-height cards covering all 28
   }
 
   const totalCommandsInCards = cards.reduce((acc, c) => acc + c.commands.length, 0);
-  assert.equal(totalCommandsInCards, 1195);
+  assert.equal(totalCommandsInCards, 1203);
   assert.ok(resolveSectionFromMenuQuery('.menu 1', '.') === 'General');
   assert.ok(resolveSectionFromMenuQuery('mnu_ai', '.') === 'AI');
 

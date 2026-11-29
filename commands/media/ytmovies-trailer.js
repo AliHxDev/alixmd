@@ -64,7 +64,7 @@ async (sock, mek, m, { from, reply, text, pushname }) => {
 │  ✿ 📌 Movie will be sent as *DOCUMENT*
 ╰═══✿══════════════╝
 
-💖 𝗣𝗼𝘄𝗲𝗿𝗲𝗱 𝗯𝘆 𝗠𝗜𝗦𝗛𝗨 𝗤𝗨𝗘𝗘𝗡 🌸`);
+⚡ Powered by ALI-MD`);
         }
 
         await sock.sendMessage(from, { react: { text: '🌸', key: mek.key } });
@@ -91,7 +91,7 @@ async (sock, mek, m, { from, reply, text, pushname }) => {
 
 🌸 Reply with a *number* (1-${Math.min(movieList.length, 10)}) to download as DOCUMENT!
 
-💖 𝗣𝗼𝘄𝗲𝗿𝗲𝗱 𝗯𝘆 𝗠𝗜𝗦𝗛𝗨 𝗤𝗨𝗘𝗘𝗡 🌸`;
+⚡ Powered by ALI-MD`;
 
         const sentMsg = await sock.sendMessage(from, {
             image: { url: 'https://i.ibb.co/tPBqm8Pj/file-00000000faa8820892863f11bf1c1adc.png' },
@@ -129,7 +129,7 @@ async (sock, mek, m, { from, reply, text, pushname }) => {
 │  ✿ ⏳ Processing...
 ╰═══✿══════════════╝
 
-🌸 𝗣𝗼𝘄𝗲𝗿𝗲𝗱 𝗯𝘆 𝗠𝗜𝗦𝗛𝗨 𝗤𝗨𝗘𝗘𝗡 💖`
+⚡ Powered by ALI-MD`
         }, { quoted: replyMsg });
 
         const { data } = await axios.get(apiUrl, { timeout: 60000 });
@@ -177,7 +177,7 @@ async (sock, mek, m, { from, reply, text, pushname }) => {
 │  ✿ 👑 By Bot
 ╰═══✿══════════════╝
 
-🌸 𝗣𝗼𝘄𝗲𝗿𝗲𝗱 𝗯𝘆 𝗠𝗜𝗦𝗛𝗨 𝗤𝗨𝗘𝗘𝗡 💖`;
+⚡ Powered by ALI-MD`;
 
         await sock.sendMessage(from, {
             document: fileBuffer,
@@ -190,7 +190,7 @@ async (sock, mek, m, { from, reply, text, pushname }) => {
                 isForwarded: true,
                 forwardedNewsletterMessageInfo: {
                     newsletterJid: require('../../config').newsletterJid,
-                    newsletterName: '🌸 Bot 🌸',
+                    newsletterName: 'ALI-MD Official',
                     serverMessageId: 143
                 }
             }

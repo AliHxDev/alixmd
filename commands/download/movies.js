@@ -1,15 +1,9 @@
 const { define } = require('../../utils/adapter');
-
 const { sendInteractiveMessage } = require('gifted-btns');
-
 const axios = require("axios");
-
 const cheerio = require("cheerio");
-
 const { URL } = require("url");
-
 const sharp = require("sharp");
-
 const config = require('../../utils/adapterSettings');
 
 const BASE_URL = "https://www.mp4moviez.ad";
@@ -72,32 +66,39 @@ define({
             return reply("❌ No movies found. Please try different keywords.");
         }
 
-        // ── 2. BUILD SEARCH SECTIONS ──
+        // ── 2. BUILD SEARCH SECTIONS & TEXT LIST ──
         const sections = [];
-        const chunkSize = 5;
+        const chunkSize = 10;
+        let listText = `🎬 *MP4MOVIEZ SEARCH*\n\n🔎 *Results for:* ${query.toUpperCase()}\n📌 *Found:* ${results.length} movies\n\n`;
+
         for (let i = 0; i < Math.min(results.length, 15); i += chunkSize) {
             const chunk = results.slice(i, i + chunkSize);
             sections.push({
                 title: `📽️ Movies ${i + 1}-${Math.min(i + chunkSize, results.length)}`,
                 rows: chunk.map((movie, idx) => ({
                     title: movie.title.substring(0, 45) + (movie.title.length > 45 ? '...' : ''),
-                    description: `🎬 Tap to select`,
+                    description: `🎬 Select movie #${i + idx + 1}`,
                     id: `movie_${i + idx}`
                 }))
             });
         }
 
-        // ── 3. SEND SEARCH AS SINGLE SELECT ──
-        const searchText = `🎬 *MP4MOVIEZ SEARCH*\n\n🔎 *Results for:* ${query.toUpperCase()}\n📌 *Found:* ${results.length} movies\n\n💖 *Tap to select a movie from the list*`;
+        const maxDisplay = Math.min(results.length, 15);
+        for (let i = 0; i < maxDisplay; i++) {
+            listText += `*${i + 1}.* ${results[i].title}\n`;
+        }
 
+        listText += `\n💡 *Simply reply with the number (1-${maxDisplay}) or tap button to select!*`;
+
+        // ── 3. SEND SEARCH AS INTERACTIVE & TEXT LIST ──
         await sendInteractiveMessage(sock, from, {
-            text: searchText,
-            footer: `🎬 ${results.length} movies found | 💖 Bot`,
+            text: listText,
+            footer: `🎬 ${results.length} movies found | ${config.botName || 'ALI-MD'}`,
             interactiveButtons: [
                 {
                     name: 'single_select',
                     buttonParamsJson: JSON.stringify({
-                        title: '📽️ ᴛᴀᴘ ᴛᴏ sᴇʟᴇᴄᴛ ᴍᴏᴠɪᴇ 🎬',
+                        title: '📽️ ᴛᴀᴘ ᴛᴏ sᴇʟᴇᴄᴛ ᴍᴏᴠɪ🇪 🎬',
                         sections: sections
                     })
                 },
@@ -114,25 +115,11 @@ define({
                         display_text: '📜 Menu',
                         id: `${config.PREFIX || '.'}menu`
                     })
-                },
-                {
-                    name: 'cta_url',
-                    buttonParamsJson: JSON.stringify({
-                        display_text: '💖 GROUP',
-                        url: config.GROUP_LINK || 'https://whatsapp.com'
-                    })
-                },
-                {
-                    name: 'cta_url',
-                    buttonParamsJson: JSON.stringify({
-                        display_text: '🎀 CHANNEL',
-                        url: config.CHANNEL_LINK || 'https://whatsapp.com'
-                    })
                 }
             ]
         });
 
-        // ── 4. FIXED: LISTENER FOR MOVIE SELECTION ──
+        // ── 4. ROBUST LISTENER FOR MOVIE SELECTION ──
         const movieHandler = async (update) => {
             try {
                 const incoming = update.messages?.[0];
@@ -144,7 +131,6 @@ define({
                 // ── CHECK FOR LIST RESPONSE ──
                 if (msg.listResponseMessage?.singleSelectReply?.selectedRowId) {
                     const id = msg.listResponseMessage.singleSelectReply.selectedRowId;
-                    console.log('[Movies] Selected ID:', id);
                     if (id && id.startsWith('movie_')) {
                         selectedIndex = parseInt(id.replace('movie_', ''));
                     }
@@ -152,22 +138,25 @@ define({
                 // ── CHECK FOR BUTTON RESPONSE ──
                 else if (msg.buttonsResponseMessage?.selectedButtonId) {
                     const id = msg.buttonsResponseMessage.selectedButtonId;
-                    console.log('[Movies] Button ID:', id);
                     if (id && id.startsWith('movie_')) {
                         selectedIndex = parseInt(id.replace('movie_', ''));
                     }
                 }
-                // ── CHECK FOR TEXT RESPONSE ──
-                else if (msg.extendedTextMessage?.text) {
-                    const text = msg.extendedTextMessage.text.trim();
-                    console.log('[Movies] Text:', text);
-                    if (text && text.startsWith('movie_')) {
-                        selectedIndex = parseInt(text.replace('movie_', ''));
+                // ── CHECK FOR TEXT / NUMBER REPLY ──
+                const txt = msg.conversation || msg.extendedTextMessage?.text || '';
+                if (txt && typeof txt === 'string') {
+                    const clean = txt.trim().replace(/^[\.\#\$\!]/, '');
+                    if (clean.startsWith('movie_')) {
+                        selectedIndex = parseInt(clean.replace('movie_', ''));
+                    } else if (/^\d+$/.test(clean)) {
+                        const num = parseInt(clean, 10);
+                        if (num >= 1 && num <= results.length) {
+                            selectedIndex = num - 1;
+                        }
                     }
                 }
 
-                if (selectedIndex === null || !results[selectedIndex]) {
-                    console.log('[Movies] Invalid selection:', selectedIndex);
+                if (selectedIndex === null || isNaN(selectedIndex) || !results[selectedIndex]) {
                     return;
                 }
 
@@ -229,7 +218,7 @@ define({
                     return reply("❌ No download links found for this movie.");
                 }
 
-                // ── 7. BUILD DOWNLOAD SECTIONS ──
+                // ── 7. BUILD DOWNLOAD SECTIONS & TEXT LIST ──
                 const dlSections = [{
                     title: '📥 Dᴏᴡɴʟᴏᴀᴅ Oᴘᴛɪᴏɴs',
                     rows: downloads.slice(0, 10).map((d, i) => ({
@@ -239,24 +228,19 @@ define({
                     }))
                 }];
 
-                // ── 8. BUILD DETAILS CAPTION ──
-                const infoCap = `🎬 *${movie.title.toUpperCase()}*\n━━━━━━━━━━━━━━━━━━\n⭐ *Rating:* ${movie.rating || "N/A"}\n🎭 *Genre:* ${movie.genre || "N/A"}\n📅 *Release:* ${movie.releaseDate || "N/A"}\n\n📥 *Tap to select quality from the list*`;
+                let dlListText = `🎬 *${movie.title.toUpperCase()}*\n━━━━━━━━━━━━━━━━━━\n⭐ *Rating:* ${movie.rating || "N/A"}\n🎭 *Genre:* ${movie.genre || "N/A"}\n📅 *Release:* ${movie.releaseDate || "N/A"}\n\n📥 *Select Quality to Download:*\n\n`;
+                const maxDl = Math.min(downloads.length, 10);
+                for (let i = 0; i < maxDl; i++) {
+                    dlListText += `*${i + 1}.* ${downloads[i].title} — [${downloads[i].size}]\n`;
+                }
+                dlListText += `\n💡 *Simply reply with the number (1-${maxDl}) or tap button to download!*`;
 
-                // ── 9. SEND MOVIE DETAILS WITH POSTER ──
-                await sock.sendMessage(from, {
-                    image: { url: movie.poster || "https://i.ibb.co/tPBqm8Pj/file-00000000faa8820892863f11bf1c1adc.png" },
-                    caption: infoCap,
-                    contextInfo: {
-                        mentionedJid: [m.sender],
-                        forwardingScore: 999,
-                        isForwarded: true
-                    }
-                }, { quoted: incoming });
-
-                // ── 10. SEND DOWNLOAD AS SINGLE SELECT ──
+                // ── 8. SEND MOVIE DETAILS WITH POSTER & DOWNLOAD LIST ──
+                const posterUrl = movie.poster && movie.poster !== 'N/A' ? movie.poster : "https://i.ibb.co/tPBqm8Pj/file-00000000faa8820892863f11bf1c1adc.png";
+                
                 await sendInteractiveMessage(sock, from, {
-                    text: `🎬 *${movie.title}*\n\n📥 *Select quality to download:*`,
-                    footer: `💖 ${downloads.length} qualities available`,
+                    text: dlListText,
+                    footer: `💖 ${downloads.length} qualities available | ${config.botName || 'ALI-MD'}`,
                     interactiveButtons: [
                         {
                             name: 'single_select',
@@ -268,35 +252,14 @@ define({
                         {
                             name: 'quick_reply',
                             buttonParamsJson: JSON.stringify({
-                                display_text: '🔍 Search Again',
+                                display_text: '🔄 Search Again',
                                 id: `${config.PREFIX || '.'}movie`
-                            })
-                        },
-                        {
-                            name: 'quick_reply',
-                            buttonParamsJson: JSON.stringify({
-                                display_text: '📜 Menu',
-                                id: `${config.PREFIX || '.'}menu`
-                            })
-                        },
-                        {
-                            name: 'cta_url',
-                            buttonParamsJson: JSON.stringify({
-                                display_text: '💖 GROUP',
-                                url: config.GROUP_LINK || 'https://whatsapp.com'
-                            })
-                        },
-                        {
-                            name: 'cta_url',
-                            buttonParamsJson: JSON.stringify({
-                                display_text: '🎀 CHANNEL',
-                                url: config.CHANNEL_LINK || 'https://whatsapp.com'
                             })
                         }
                     ]
                 });
 
-                // ── 11. FIXED: DOWNLOAD HANDLER ──
+                // ── 9. ROBUST DOWNLOAD HANDLER ──
                 const dlHandler = async (dlUpdate) => {
                     try {
                         const dlIncoming = dlUpdate.messages?.[0];
@@ -315,7 +278,6 @@ define({
                         // ── CHECK FOR LIST RESPONSE ──
                         if (dlMsg.listResponseMessage?.singleSelectReply?.selectedRowId) {
                             const id = dlMsg.listResponseMessage.singleSelectReply.selectedRowId;
-                            console.log('[Movies] Download ID:', id);
                             if (id && id.startsWith('dl_')) {
                                 dlIndex = parseInt(id.replace('dl_', ''));
                             }
@@ -327,16 +289,21 @@ define({
                                 dlIndex = parseInt(id.replace('dl_', ''));
                             }
                         }
-                        // ── CHECK FOR TEXT RESPONSE ──
-                        else if (dlMsg.extendedTextMessage?.text) {
-                            const text = dlMsg.extendedTextMessage.text.trim();
-                            if (text && text.startsWith('dl_')) {
-                                dlIndex = parseInt(text.replace('dl_', ''));
+                        // ── CHECK FOR TEXT / NUMBER REPLY ──
+                        const dlTxt = dlMsg.conversation || dlMsg.extendedTextMessage?.text || '';
+                        if (dlTxt && typeof dlTxt === 'string') {
+                            const cleanDl = dlTxt.trim().replace(/^[\.\#\$\!]/, '');
+                            if (cleanDl.startsWith('dl_')) {
+                                dlIndex = parseInt(cleanDl.replace('dl_', ''));
+                            } else if (/^\d+$/.test(cleanDl)) {
+                                const dNum = parseInt(cleanDl, 10);
+                                if (dNum >= 1 && dNum <= downloads.length) {
+                                    dlIndex = dNum - 1;
+                                }
                             }
                         }
 
-                        if (dlIndex === null || !downloads[dlIndex]) {
-                            console.log('[Movies] Invalid download selection:', dlIndex);
+                        if (dlIndex === null || isNaN(dlIndex) || !downloads[dlIndex]) {
                             return;
                         }
 
@@ -354,7 +321,7 @@ define({
                                 mimetype: "video/mp4",
                                 fileName: `${movie.title || 'movie'}.mp4`,
                                 jpegThumbnail: thumbnail,
-                                caption: `✅ *${movie.title || 'Movie'}*\n📦 Size: ${target.size || 'Unknown'}\n\n💖 Powered by Bot`,
+                                caption: `✅ *${movie.title || 'Movie'}*\n📦 Size: ${target.size || 'Unknown'}\n\n💖 Powered by ${config.botName || 'ALI-MD'}`,
                                 contextInfo: {
                                     mentionedJid: [m.sender],
                                     forwardingScore: 999,

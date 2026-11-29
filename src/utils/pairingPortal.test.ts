@@ -50,9 +50,9 @@ test('filterPortalCommands filters by category and returns all for All', () => {
   assert.equal(aiOnly[0].cmd, '.ai <prompt>');
 });
 
-test('FEI_COMMANDS_CATALOG contains all 28 modules and 1,195 commands including aliases', () => {
+test('FEI_COMMANDS_CATALOG contains all 28 modules and 1,203 commands including aliases', () => {
   assert.equal(FEI_MENU_SECTIONS.length, 28);
-  assert.equal(FEI_COMMANDS_CATALOG.length, 1195);
+  assert.equal(FEI_COMMANDS_CATALOG.length, 1203);
 
   assert.equal(findFeiCommand('.menu')?.name, 'menu');
   assert.equal(findFeiCommand('.swipemenu')?.name, 'swipemenu');
@@ -74,11 +74,19 @@ test('FEI_COMMANDS_CATALOG contains all 28 modules and 1,195 commands including 
   assert.equal(findFeiCommand('.imdb')?.name, 'imdb');
   assert.equal(findFeiCommand('.askai')?.name, 'askai');
   assert.equal(findFeiCommand('.flux')?.name, 'flux');
+  assert.equal(findFeiCommand('.mindfact')?.name, 'mindfact');
+  assert.equal(findFeiCommand('.nasa')?.name, 'nasa');
+  assert.equal(findFeiCommand('.country')?.name, 'country');
+  assert.equal(findFeiCommand('.wisdom')?.name, 'wisdom');
+  assert.equal(findFeiCommand('.tinylink')?.name, 'tinylink');
+  assert.equal(findFeiCommand('.pun')?.name, 'pun');
+  assert.equal(findFeiCommand('.dns')?.name, 'dns');
+  assert.equal(findFeiCommand('.createqr')?.name, 'createqr');
 });
 
-test('filterAndSearchFeiCommands filters by section and searches across 1,195 commands', () => {
+test('filterAndSearchFeiCommands filters by section and searches across 1,203 commands', () => {
   const all = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'All', '');
-  assert.equal(all.length, 1195);
+  assert.equal(all.length, 1203);
 
   const ai = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'AI', '');
   assert.ok(ai.length >= 70);

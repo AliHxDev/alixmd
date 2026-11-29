@@ -36,7 +36,7 @@ define({
     try {
         // 👑 Only Owner can use
         if (!isOwner && !isCreator) {
-            return reply(`🌸 Only my Queen can use this! 👸💖`);
+            return reply(`⛔ Only Owner can use this!`);
         }
 
         // ── Check if replying ──
@@ -169,7 +169,7 @@ define({
 }) => {
     try {
         if (!isOwner && !isCreator) {
-            return reply(`🌸 Only my Queen can use this! 👸💖`);
+            return reply(`⛔ Only Owner can use this!`);
         }
 
         if (!isReply || !quoted) {

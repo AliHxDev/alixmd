@@ -54,6 +54,14 @@ const ADDED_PRO_COMMANDS: FeiCommandSpec[] = [
   { name: 'wordinfo', aliases: ['dict', 'meaning'], sectionKey: 'Utility', usage: '.wordinfo <word>', description: 'English dictionary definitions & phonetics', badge: 'Utility' },
   { name: 'askai', aliases: ['smartai', 'askgpt'], sectionKey: 'AI', usage: '.askai <question>', description: 'Fast live AI assistant (supports reply context)', badge: 'AI', featured: true },
   { name: 'flux', aliases: ['artai', 'drawai', 'genimg'], sectionKey: 'AI', usage: '.flux <prompt>', description: 'Generate HD AI artwork from text prompts', badge: 'AI', featured: true },
+  { name: 'mindfact', aliases: ['fact2', 'trivia2'], sectionKey: 'Random', usage: '.mindfact', description: 'Get an interesting verified random fact', badge: 'Random', featured: true },
+  { name: 'nasa', aliases: ['apod', 'space'], sectionKey: 'Utility', usage: '.nasa', description: 'NASA Astronomy Picture of the Day with HD photo', badge: 'Utility', featured: true },
+  { name: 'country', aliases: ['countryinfo', 'nation'], sectionKey: 'Utility', usage: '.country <name>', description: 'Lookup country details, population, capital & flag', badge: 'Utility', featured: true },
+  { name: 'wisdom', aliases: ['lifeadvice', 'lifetip'], sectionKey: 'Quotes', usage: '.wisdom', description: 'Get meaningful wisdom & life advice', badge: 'Quotes', featured: true },
+  { name: 'tinylink', aliases: ['shorturl2', 'makelink'], sectionKey: 'Utility', usage: '.tinylink <link>', description: 'Shorten long URLs using TinyURL', badge: 'Utility', featured: true },
+  { name: 'pun', aliases: ['jokes2', 'laugh'], sectionKey: 'Fun', usage: '.pun', description: 'Get a hilarious clean joke or pun', badge: 'Fun', featured: true },
+  { name: 'dns', aliases: ['whois', 'lookup'], sectionKey: 'Dev', usage: '.dns <domain>', description: 'Cloudflare DNS lookup for any domain', badge: 'Dev', featured: true },
+  { name: 'createqr', aliases: ['qr2', 'makeqr'], sectionKey: 'Utility', usage: '.createqr <text|link>', description: 'Generate a clean QR Code image', badge: 'Utility', featured: true },
 ];
 
 export const FEI_MENU_SECTIONS: FeiMenuSection[] = catalogData.sections as FeiMenuSection[];

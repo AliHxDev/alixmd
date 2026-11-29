@@ -151,32 +151,24 @@ export function getMenuMessage(
 
   let menu = `╭───〔 ✦ *${botName.toUpperCase()}* ✦ 〕\n`;
   menu += `│ 👋 Hello, *${userName}*!\n`;
-  menu += `│ 🟢 *Status:* Online  •  *Mode:* Public\n`;
-  menu += `│ ⏱️ *Uptime:* ${uptime}  •  *Prefix:* [ ${prefix} ]\n`;
+  menu += `│ 👑 *Owner:* ${ownerName}\n`;
+  menu += `│ ⚡ *Prefix:* [ ${prefix} ]  •  ⏱️ *Uptime:* ${uptime}\n`;
   menu += `│ 📦 *Commands:* ${totalCommands} (${totalCategories} Categories)\n`;
   menu += `│ 📅 ${dateStr}  •  ⏰ ${timeStr}\n`;
-  menu += `│ 👑 *Owner:* ${ownerName}\n`;
-  menu += `╰─────────────────\n\n`;
+  menu += `╰─────────────────────────\n\n`;
 
-  menu += `╭───〔 📚 *CATEGORIES* 〕\n`;
-  for (let i = 0; i < sectionEntries.length; i += 2) {
-    const left = sectionEntries[i];
-    const right = sectionEntries[i + 1];
-    const leftStr = `${left.num} ${left.icon} ${left.key} (${left.count})`;
-    if (right) {
-      const rightStr = `${right.num} ${right.icon} ${right.key} (${right.count})`;
-      menu += `│ ${leftStr}  •  ${rightStr}\n`;
-    } else {
-      menu += `│ ${leftStr}\n`;
-    }
+  menu += `╭───〔 📚 *COMMAND CATEGORIES* 〕\n`;
+  for (const entry of sectionEntries) {
+    menu += `│ ${entry.num} ${entry.icon} *${entry.key}* (${entry.count})\n`;
   }
-  menu += `╰─────────────────\n\n`;
+  menu += `╰─────────────────────────\n\n`;
 
-  menu += `⚡ *Quick Guide:*\n`;
-  menu += `• *${prefix}menu <no|name>* — Open category _(e.g. ${prefix}menu 2)_\n`;
-  menu += `• *${prefix}swipemenu* — Interactive swipe cards\n`;
-  menu += `• *${prefix}pair <number>* — Link WhatsApp device\n\n`;
-  menu += `✦ *${footer}*`;
+  menu += `╭───〔 💡 *QUICK GUIDE* 〕\n`;
+  menu += `│ • *${prefix}menu <no>* — Open category _(e.g. ${prefix}menu 1)_\n`;
+  menu += `│ • *${prefix}swipemenu* — Interactive swipe cards\n`;
+  menu += `│ • *${prefix}pair <num>* — Link WhatsApp device\n`;
+  menu += `╰─────────────────────────\n\n`;
+  menu += `> ⚡ *Powered by ${footer}*`;
 
   return menu.trim();
 }
@@ -273,16 +265,16 @@ export function getCategorySubmenuMessage(
   msg += `│ 👋 Hello, *${userName}*!\n`;
   msg += `│ 🤖 *Bot:* ${botName}  •  *Prefix:* [ ${prefix} ]\n`;
   msg += `│ ⏱️ *Uptime:* ${uptime}  •  *Total:* ${catalogCommands.length}\n`;
-  msg += `╰─────────────────\n\n`;
+  msg += `╰─────────────────────────\n\n`;
 
   if (catalogCommands.length > 0) {
     msg += `╭───〔 ✦ *COMMANDS LIST* ✦ 〕\n`;
     const names = catalogCommands.map((c) => `*${prefix}${c.name}*`);
-    const perLine = names.length > 80 ? 4 : names.length > 35 ? 3 : names.length > 14 ? 2 : 1;
+    const perLine = names.length > 60 ? 3 : names.length > 25 ? 2 : 1;
     for (let i = 0; i < names.length; i += perLine) {
-      msg += `│ ▸ ${names.slice(i, i + perLine).join('  •  ')}\n`;
+      msg += `│ • ${names.slice(i, i + perLine).join('   •   ')}\n`;
     }
-    msg += `╰─────────────────\n`;
+    msg += `╰─────────────────────────\n`;
   }
 
   const catalogNames = new Set(catalogCommands.map((c) => c.name.toLowerCase()));
@@ -290,13 +282,13 @@ export function getCategorySubmenuMessage(
   if (extraCustom.length > 0) {
     msg += `\n╭───〔 📦 *CUSTOM (${extraCustom.length})* 〕\n`;
     for (const c of extraCustom) {
-      msg += `│ ▸ *${prefix}${c.name}*\n`;
+      msg += `│ • *${prefix}${c.name}*\n`;
     }
-    msg += `╰─────────────────\n`;
+    msg += `╰─────────────────────────\n`;
   }
 
   msg += `\n💡 _Type *${prefix}menu* for categories or *${prefix}swipemenu* for cards_\n`;
-  msg += `✦ *Powered by ${ownerName}*`;
+  msg += `> ⚡ *Powered by ${ownerName}*`;
   return msg.trim();
 }
 

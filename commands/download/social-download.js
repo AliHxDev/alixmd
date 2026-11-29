@@ -368,7 +368,7 @@ define({
                 isForwarded: true,
                 forwardedNewsletterMessageInfo: {
                     newsletterJid: require('../../config').newsletterJid,
-                    newsletterName: '🌸 Bot 🌸',
+                    newsletterName: 'ALI-MD Official',
                     serverMessageId: 143
                 }
             }
@@ -427,7 +427,7 @@ define({
                     isForwarded: true,
                     forwardedNewsletterMessageInfo: {
                         newsletterJid: require('../../config').newsletterJid,
-                        newsletterName: '🌸 Bot 🌸',
+                        newsletterName: 'ALI-MD Official',
                         serverMessageId: 143
                     }
                 }
@@ -442,7 +442,7 @@ define({
                     isForwarded: true,
                     forwardedNewsletterMessageInfo: {
                         newsletterJid: require('../../config').newsletterJid,
-                        newsletterName: '🌸 Bot 🌸',
+                        newsletterName: 'ALI-MD Official',
                         serverMessageId: 143
                     }
                 }
@@ -459,7 +459,7 @@ define({
                     isForwarded: true,
                     forwardedNewsletterMessageInfo: {
                         newsletterJid: require('../../config').newsletterJid,
-                        newsletterName: '🌸 Bot 🌸',
+                        newsletterName: 'ALI-MD Official',
                         serverMessageId: 143
                     }
                 }
@@ -527,7 +527,7 @@ define({
                 isForwarded: true,
                 forwardedNewsletterMessageInfo: {
                     newsletterJid: require('../../config').newsletterJid,
-                    newsletterName: '🌸 Bot 🌸',
+                    newsletterName: 'ALI-MD Official',
                     serverMessageId: 143
                 }
             }
@@ -603,7 +603,7 @@ define({
                 isForwarded: true,
                 forwardedNewsletterMessageInfo: {
                     newsletterJid: require('../../config').newsletterJid,
-                    newsletterName: '🌸 Bot 🌸',
+                    newsletterName: 'ALI-MD Official',
                     serverMessageId: 143
                 }
             }
@@ -629,7 +629,7 @@ define({
                 isForwarded: true,
                 forwardedNewsletterMessageInfo: {
                     newsletterJid: require('../../config').newsletterJid,
-                    newsletterName: '🌸 Bot 🌸',
+                    newsletterName: 'ALI-MD Official',
                     serverMessageId: 143
                 }
             }

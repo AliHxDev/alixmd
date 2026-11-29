@@ -76,7 +76,7 @@ cmd({
 │ • *Title:* ${title || 'Unknown'}
 │ • *Artist:* ${artists || 'Unknown'}
 │
-╰─「 Powered by *THE TECHX MD* 」`;
+╰─「 Powered by *ALI-MD* 」`;
 
     // Send message with contextInfo for forward tag
     await client.sendMessage(message.chat, {

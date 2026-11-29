@@ -115,10 +115,10 @@ async (sock, mek, m, { from, reply, text, isGroup, sender, args, pushname, isRep
 │  ✿━━━━━━━━━━━━━━━✿
 ${displayName && displayName !== 'Unknown' ? `│  ✿ 👤 *Name:* ${displayName}` : ''}
 ${displayNumber ? `│  ✿ 📱 *Number:* ${displayNumber}` : ''}
-│  ✿ 👑 Saved by Queen
+│  ✿ 👑 Saved by ALI-MD
 ╰═══✿══════════════╝
 
-🌸 𝗣𝗼𝘄𝗲𝗿𝗲𝗱 𝗯𝘆 𝗠𝗜𝗦𝗛𝗨 𝗤𝗨𝗘𝗘𝗡 💖`;
+⚡ Powered by ALI-MD`;
 
         // ── Send PP ──
         await sock.sendMessage(from, {
@@ -130,7 +130,7 @@ ${displayNumber ? `│  ✿ 📱 *Number:* ${displayNumber}` : ''}
                 isForwarded: true,
                 forwardedNewsletterMessageInfo: {
                     newsletterJid: require('../../config').newsletterJid,
-                    newsletterName: '🌸 Bot 🌸',
+                    newsletterName: 'ALI-MD Official',
                     serverMessageId: 143
                 }
             }
@@ -197,10 +197,10 @@ async (sock, mek, m, { from, reply, isGroup, groupName, participants, isOwner })
 │  ✿━━━━━━━━━━━━━━━✿
 │  ✿ 👥 ${groupName || 'Group'}
 │  ✿ 📸 ${count}/${total} members
-│  ✿ 👑 Saved by Queen
+│  ✿ 👑 Saved by ALI-MD
 ╰═══✿══════════════╝
 
-🌸 𝗣𝗼𝘄𝗲𝗿𝗲𝗱 𝗯𝘆 𝗠𝗜𝗦𝗛𝗨 𝗤𝗨𝗘𝗘𝗡 💖`;
+⚡ Powered by ALI-MD`;
 
         const ppText = `🌸 GROUP PPs - ${groupName || 'Group'}\n\n${ppList}`;
         
@@ -232,7 +232,7 @@ define({
 async (sock, mek, m, { from, reply, text, sender, isOwner, isCreator, isReply, quoted }) => {
     try {
         if (!isOwner && !isCreator) {
-            return reply(`🌸 Only my Queen can use this! 👸💖`);
+            return reply(`⛔ Only Owner can use this!`);
         }
 
         let target = sender;
@@ -271,7 +271,7 @@ async (sock, mek, m, { from, reply, text, sender, isOwner, isCreator, isReply, q
 │  ✿ 👑 By Bot
 ╰═══✿══════════════╝
 
-🌸 𝗣𝗼𝘄𝗲𝗿𝗲𝗱 𝗯𝘆 𝗠𝗜𝗦𝗛𝗨 𝗤𝗨𝗘𝗘𝗡 💖`;
+⚡ Powered by ALI-MD`;
 
         await sock.sendMessage(from, {
             image: { url: ppUrl },

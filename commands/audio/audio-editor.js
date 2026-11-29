@@ -93,7 +93,7 @@ async function handleAudioEffect(client, mek, m, { from, reply, effect, emoji, n
                 isForwarded: true,
                 forwardedNewsletterMessageInfo: {
                     newsletterJid: require('../../config').newsletterJid,
-                    newsletterName: '💕⃝🕊️ Bot 💕⃝🕊️',
+                    newsletterName: 'ALI-MD Official',
                     serverMessageId: 143
                 }
             }

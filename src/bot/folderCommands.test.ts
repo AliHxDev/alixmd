@@ -50,16 +50,17 @@ function createMockSock(botNum = '923000000001') {
   return { sock, sentMessages, participantActions };
 }
 
-test('loadAllFolderCommands loads all 461 plugin files cleanly with 0 errors', () => {
+test('loadAllFolderCommands loads all 462 plugin files cleanly with 0 errors', () => {
   const stats = getLoadedFolderStats();
   assert.equal(stats.errors.length, 0, `Load errors: ${JSON.stringify(stats.errors)}`);
-  assert.equal(stats.totalFiles, 461);
-  assert.ok(stats.uniqueCount >= 1194, `Expected >= 1194 unique commands, got ${stats.uniqueCount}`);
+  assert.equal(stats.totalFiles, 462);
+  assert.ok(stats.uniqueCount >= 1195, `Expected >= 1195 unique commands, got ${stats.uniqueCount}`);
 
   for (const name of [
     'menu', 'list', 'ping', 'ai', 'claude', 'calc', 'b64enc', 'ctof', 'reversetext',
     'ban', 'kick', 'ttt', 'groupstats', 'play', 'tiktok', 'getpp', 'gettpp', 'take', 'vv', 'vv2', 'yt',
     'hadith', 'ayah', 'namaz', 'crypto', 'fx', 'imdb', 'tvshow', 'recipe', 'gnews', 'wordinfo', 'askai', 'flux',
+    'mindfact', 'nasa', 'country', 'wisdom', 'tinylink', 'pun', 'dns', 'createqr',
   ]) {
     const cmd = findFolderCommand(name);
     assert.ok(cmd, `Expected folder command "${name}" to be registered`);

@@ -112,7 +112,7 @@ module.exports = {
           forwardingScore: 1,
           isForwarded: true,
           forwardedNewsletterMessageInfo: {
-            newsletterJid: cfg.newsletterJid || '120363161513685998@newsletter',
+            newsletterJid: cfg.newsletterJid || '120363403978278535@newsletter',
             newsletterName: botName,
             serverMessageId: -1
           }

@@ -34,7 +34,7 @@ async (sock, mek, m, { from, reply, text }) => {
 • \`.lyrics Blinding Lights\`
 • \`.lyrics Pasoori\`
 
-💖 𝗣𝗼𝘄𝗲𝗿𝗲𝗱 𝗯𝘆 𝗠𝗜𝗦𝗛𝗨 𝗤𝗨𝗘𝗘𝗡 🌸
+⚡ Powered by ALI-MD
             `;
             return reply(helpMsg);
         }
@@ -73,7 +73,7 @@ async (sock, mek, m, { from, reply, text }) => {
 │  ✿ ${lyricsOutput}
 ╰═══✿══════════════╝
 
-🌸 𝗣𝗼𝘄𝗲𝗿𝗲𝗱 𝗯𝘆 𝗠𝗜𝗦𝗛𝗨 𝗤𝗨𝗘𝗘𝗡 💖
+⚡ Powered by ALI-MD
         `.trim();
 
         // ✅ STEP 4: Send with image if available
@@ -87,7 +87,7 @@ async (sock, mek, m, { from, reply, text }) => {
                     isForwarded: true,
                     forwardedNewsletterMessageInfo: {
                         newsletterJid: require('../../config').newsletterJid,
-                        newsletterName: '🌸 Bot 🌸',
+                        newsletterName: 'ALI-MD Official',
                         serverMessageId: 143
                     }
                 }
@@ -101,7 +101,7 @@ async (sock, mek, m, { from, reply, text }) => {
                     isForwarded: true,
                     forwardedNewsletterMessageInfo: {
                         newsletterJid: require('../../config').newsletterJid,
-                        newsletterName: '🌸 Bot 🌸',
+                        newsletterName: 'ALI-MD Official',
                         serverMessageId: 143
                     }
                 }
@@ -246,7 +246,7 @@ ${lyrics}
 │  ✿ 👑 By Bot
 ╰═══✿══════════════╝
 
-🌸 𝗣𝗼𝘄𝗲𝗿𝗲𝗱 𝗯𝘆 𝗠𝗜𝗦𝗛𝗨 𝗤𝗨𝗘𝗘𝗡 💖
+⚡ Powered by ALI-MD
         `;
 
         await sock.sendMessage(from, {
@@ -259,7 +259,7 @@ ${lyrics}
                 isForwarded: true,
                 forwardedNewsletterMessageInfo: {
                     newsletterJid: require('../../config').newsletterJid,
-                    newsletterName: '🌸 Bot 🌸',
+                    newsletterName: 'ALI-MD Official',
                     serverMessageId: 143
                 }
             }

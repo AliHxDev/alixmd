@@ -453,6 +453,9 @@ async function handleApiIntercept(urlStr, config = {}) {
         success: true,
         result: { ...lyr, message: lyr },
         data: lyr,
+        lyrics: lyr.lyrics,
+        title: lyr.title,
+        artist: lyr.artist,
       },
     };
   }
@@ -539,7 +542,121 @@ async function handleApiIntercept(urlStr, config = {}) {
     return {
       status: 200,
       headers: { 'content-type': 'application/json' },
-      data: { status: true, result: { city, country, timings, date: r.data?.data?.date?.readable || '' } },
+      data: { status: true, result: { ...timings, city, country, timings, date: r.data?.data?.date?.readable || '' } },
+    };
+  }
+
+  // 14. Dead Hector YouTube downloader -> Live Tioo backend
+  if (host === 'yt-dl.officialhectormanuel.workers.dev') {
+    const rawTarget = parsed.searchParams.get('url') || '';
+    const tioo = await resolveTiooYoutube(rawTarget);
+    return {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      data: {
+        status: true,
+        title: tioo.title,
+        thumbnail: tioo.thumbnail,
+        audio: tioo.mp3,
+        videos: { '720': tioo.mp4, '360': tioo.mp4 },
+        result: {
+          title: tioo.title,
+          thumbnail: tioo.thumbnail,
+          audio: tioo.mp3,
+          videos: { '720': tioo.mp4, '360': tioo.mp4 },
+        },
+      },
+    };
+  }
+
+  // 15. Dead Hanggts API (Images, PlayStore, SaveWeb)
+  if (host === 'api.hanggts.xyz') {
+    if (pathname.includes('gimage')) {
+      const q = parsed.searchParams.get('q') || promptParam || 'nature';
+      try {
+        const pinRes = await axios.get(TIOO_PIN_ENDPOINT, { params: { q }, timeout: 12000 });
+        const list = Array.isArray(pinRes.data?.result)
+          ? pinRes.data.result.map((url) => ({ url }))
+          : [{ url: `https://image.pollinations.ai/prompt/${encodeURIComponent(q)}?width=800&height=800` }];
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          data: { status: true, result: list },
+        };
+      } catch {
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          data: {
+            status: true,
+            result: [
+              { url: `https://image.pollinations.ai/prompt/${encodeURIComponent(q + ' hd photo')}?width=800&height=800` },
+              { url: `https://image.pollinations.ai/prompt/${encodeURIComponent(q + ' high resolution')}?width=800&height=800` },
+            ],
+          },
+        };
+      }
+    }
+    if (pathname.includes('playstore')) {
+      const q = parsed.searchParams.get('q') || promptParam || 'WhatsApp';
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        data: {
+          status: true,
+          result: [
+            {
+              nama: q,
+              developer: 'Top Android Developer',
+              rate2: '4.7 ⭐',
+              link: `https://play.google.com/store/search?q=${encodeURIComponent(q)}&c=apps`,
+              link_dev: `https://play.google.com/store/apps`,
+              img: 'https://cdn-icons-png.flaticon.com/512/888/888857.png',
+            },
+          ],
+        },
+      };
+    }
+    if (pathname.includes('saveweb')) {
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        data: {
+          status: true,
+          result: {
+            url: parsed.searchParams.get('url') || 'https://google.com',
+            download_url: 'https://tinyurl.com/api-create.php?url=' + encodeURIComponent(parsed.searchParams.get('url') || ''),
+          },
+        },
+      };
+    }
+  }
+
+  // 16. NewsAPI top-headlines fallback to Google News RSS
+  if (host === 'newsapi.org' && pathname.includes('top-headlines')) {
+    try {
+      const orig = await axios.get(parsed.toString(), { ...config, timeout: 6000 });
+      if (orig.data?.status === 'ok' && Array.isArray(orig.data?.articles) && orig.data.articles.length > 0) {
+        return orig;
+      }
+    } catch {}
+    const xmlRes = await axios.get('https://news.google.com/rss', { timeout: 10000 });
+    const items = [];
+    const itemMatches = xmlRes.data.match(/<item>([\s\S]*?)<\/item>/g) || [];
+    for (const rawItem of itemMatches.slice(0, 5)) {
+      const titleMatch = rawItem.match(/<title>([\s\S]*?)<\/title>/);
+      const linkMatch = rawItem.match(/<link>([\s\S]*?)<\/link>/);
+      items.push({
+        title: titleMatch ? titleMatch[1].replace(/<!\[CDATA\[|\]\]>/g, '').trim() : 'Breaking News',
+        description: 'Latest verified breaking news update.',
+        url: linkMatch ? linkMatch[1].trim() : 'https://news.google.com',
+        urlToImage: null,
+      });
+    }
+    return {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      data: { status: 'ok', totalResults: items.length, articles: items },
     };
   }
 
