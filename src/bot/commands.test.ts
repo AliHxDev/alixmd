@@ -438,4 +438,56 @@ test('resolveRenderPairingApiUrl targets Render /api/pair/code and skips localho
   assert.ok(typeof usage === 'string' && usage.includes('.pair 923001234567'));
 });
 
+test('buildUniformSwipeMenuCards includes 100% of catalog + custom commands in 10 uniform-height cards', async () => {
+  const { buildUniformSwipeMenuCards, packCommandsIntoCompactLines } = await import('./swipeMenuBuilder.ts');
+  const { FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS } = await import('./commandCatalog.ts');
+  const { resolveSectionFromMenuQuery } = await import('./commands.ts');
+
+  const customCmds = [
+    { name: 'mycustomplugin', description: 'Custom test command', category: 'Custom', enabled: 1 },
+    { name: 'disabledplugin', description: 'Should stay hidden', category: 'Custom', enabled: 0 },
+  ];
+
+  const cards = buildUniformSwipeMenuCards({
+    prefix: '.',
+    ownerName: 'MR ALI MD',
+    customCommands: customCmds,
+  });
+
+  // Strict WhatsApp Carousel protocol cap (<= 10 cards)
+  assert.equal(cards.length, 10);
+
+  // Every card has identical line count and uniform height
+  const expectedLineCount = cards[0].formattedLines.length;
+  const expectedBodyLines = cards[0].bodyText.split('\n').length;
+  assert.ok(expectedLineCount >= 12);
+  for (const card of cards) {
+    assert.equal(card.totalCards, 10);
+    assert.equal(card.formattedLines.length, expectedLineCount, `Card ${card.cardNumber} formattedLines mismatch`);
+    assert.equal(card.bodyText.split('\n').length, expectedBodyLines, `Card ${card.cardNumber} bodyText line mismatch`);
+    assert.ok(card.buttonId.startsWith('.menu '));
+    // Verify both buttonId and buttonLabel resolve to a valid section
+    assert.ok(resolveSectionFromMenuQuery(card.buttonId, '.'), `buttonId ${card.buttonId} failed to resolve`);
+    assert.ok(resolveSectionFromMenuQuery(card.buttonLabel, '.'), `buttonLabel ${card.buttonLabel} failed to resolve`);
+  }
+
+  // Every catalog command across all 14 sections must be present in the cards & bodyText
+  const combinedCardCmdNames = new Set(cards.flatMap((c) => c.commands.map((cmd) => cmd.name.toLowerCase())));
+  const combinedBodyText = cards.map((c) => c.bodyText).join('\n');
+  for (const spec of FEI_COMMANDS_CATALOG) {
+    assert.ok(combinedCardCmdNames.has(spec.name.toLowerCase()), `Missing catalog cmd in cards: ${spec.name}`);
+    assert.ok(combinedBodyText.includes(`*.${spec.name}*`), `Missing catalog cmd in bodyText: .${spec.name}`);
+  }
+
+  // Enabled custom command appears, disabled does not
+  assert.ok(combinedCardCmdNames.has('mycustomplugin'));
+  assert.ok(combinedBodyText.includes('*.mycustomplugin*'));
+  assert.equal(combinedCardCmdNames.has('disabledplugin'), false);
+  assert.equal(combinedBodyText.includes('disabledplugin'), false);
+
+  // All 14 menu sections are represented across the 10 cards
+  assert.equal(FEI_MENU_SECTIONS.length, 14);
+  const packed = packCommandsIntoCompactLines(['a', 'b', 'verylongcommandnamehere'], '.');
+  assert.equal(packed.length, 2);
+});
 

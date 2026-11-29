@@ -25,7 +25,7 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
   const [activeCardIndex, setActiveCardIndex] = useState(0);
   const [openedSectionKey, setOpenedSectionKey] = useState<string | null>(null);
 
-  // Group commands into 14 uniform WhatsApp bot menu cards (fixed 6 commands per card preview so card height never jumps!)
+  // Group commands into 14 uniform WhatsApp bot menu cards (all commands shown inside a fixed-height grid so every card keeps uniform size)
   const totalCards = FEI_MENU_SECTIONS.length;
   const menuCards = FEI_MENU_SECTIONS.map((sec, idx) => {
     const commandsInSec = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey === sec.key);
@@ -37,8 +37,8 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
       title: `${sec.icon} ${sec.key.toUpperCase()} (${idx + 1}/${totalCards})`,
       badge: sec.badge,
       description: sec.description,
-      commands: commandsInSec.slice(0, 6), // uniform 6 commands (3 rows x 2 cols) per card preview
-      allCommands: commandsInSec, // full section commands for expanded submenu
+      commands: commandsInSec,
+      allCommands: commandsInSec,
     };
   });
 
@@ -86,7 +86,7 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
             </h3>
           </div>
           <p className="text-xs sm:text-[13px] text-slate-600 leading-relaxed">
-            Swipe left/right or click any card&apos;s Open button to view its full section menu below.
+            Swipe left/right or click any card&apos;s Open button to view all commands in that section.
           </p>
         </div>
 
@@ -135,35 +135,37 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
           </div>
         </div>
 
-        {/* Command Bullet List (Uniform 6-item 3x2 grid — fixed height across all 14 cards) */}
+        {/* Complete Command Grid (Fixed height container showing 100% of commands in uniform card height) */}
         <div className="space-y-1.5 pt-1">
           <div className="flex items-center justify-between gap-2 mb-2">
             <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
-              📋 Featured in {currentCard.sectionKey} ({currentCard.commands.length} of {currentCard.allCommands.length})
+              📋 All {currentCard.sectionKey} Commands ({currentCard.allCommands.length})
             </p>
             <span className="text-[10px] font-mono text-slate-400">
-              Tap Open for all {currentCard.allCommands.length}
+              100% Commands Included
             </span>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-h-[196px]">
-            {currentCard.commands.map((cmd) => (
-              <button
-                key={cmd.name}
-                type="button"
-                onClick={() => onCopyCommand(cmd.usage)}
-                className="group h-[58px] rounded-xl bg-[#111b21] hover:bg-emerald-950/40 border border-slate-800 hover:border-emerald-500/50 px-3 py-2 text-left transition-all cursor-pointer flex items-center justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <code className="font-mono text-xs font-bold text-emerald-300 group-hover:text-emerald-200 block truncate">
-                    ❖ {cmd.usage}
-                  </code>
-                  <p className="text-[11px] text-slate-400 truncate mt-0.5">
-                    {cmd.description}
-                  </p>
-                </div>
-                <Copy className="w-3.5 h-3.5 text-slate-500 group-hover:text-emerald-400 shrink-0 transition-colors" />
-              </button>
-            ))}
+          <div className="h-[224px] overflow-y-auto pr-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {currentCard.commands.map((cmd) => (
+                <button
+                  key={cmd.name}
+                  type="button"
+                  onClick={() => onCopyCommand(cmd.usage)}
+                  className="group h-[58px] rounded-xl bg-[#111b21] hover:bg-emerald-950/40 border border-slate-800 hover:border-emerald-500/50 px-3 py-2 text-left transition-all cursor-pointer flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <code className="font-mono text-xs font-bold text-emerald-300 group-hover:text-emerald-200 block truncate">
+                      ❖ {cmd.usage}
+                    </code>
+                    <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                      {cmd.description}
+                    </p>
+                  </div>
+                  <Copy className="w-3.5 h-3.5 text-slate-500 group-hover:text-emerald-400 shrink-0 transition-colors" />
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 

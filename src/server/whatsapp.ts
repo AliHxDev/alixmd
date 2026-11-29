@@ -1385,10 +1385,8 @@ class WhatsAppService {
   }
 
   /**
-   * Sends a swipeable WhatsApp CarouselMessage with per-card image headers and
-   * interactive action buttons.
-   * Note: WhatsApp mobile clients cap native carouselMessage at 10 cards maximum per carousel
-   * and require a fresh or valid media handle per card header.
+   * Sends a swipeable 10-card WhatsApp CarouselMessage displaying 100% of all 14 categories
+   * and all active commands (+ custom plugins) in uniform-height cards.
    */
   public async sendMenuCarouselMessage(
     sock: WASocket,
@@ -1404,10 +1402,8 @@ class WhatsAppService {
     }
   ): Promise<any> {
     try {
-      const { FEI_MENU_SECTIONS, FEI_COMMANDS_CATALOG } = await import('../bot/commandCatalog.ts');
-      // WhatsApp Android/iOS native carouselMessage enforces a strict 10-card protocol limit;
-      // sending >10 cards causes WhatsApp mobile clients to silently drop the entire carousel message!
-      const sections = FEI_MENU_SECTIONS.slice(0, 10);
+      const { FEI_COMMANDS_CATALOG } = await import('../bot/commandCatalog.ts');
+      const { buildUniformSwipeMenuCards } = await import('../bot/swipeMenuBuilder.ts');
 
       let sharedImageMsg: any = null;
       if (options.imageBuffer && options.imageBuffer.length > 0) {
@@ -1418,59 +1414,42 @@ class WhatsAppService {
         );
       }
 
-      const CARDS_PER_ROW_LINES = 6;
-      const cards = sections.map((sec) => {
-        const realSectionIndex = FEI_MENU_SECTIONS.findIndex((s) => s.key === sec.key);
-        const menuNum = realSectionIndex >= 0 ? realSectionIndex + 1 : 1;
-        const allInSec = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey === sec.key);
-        const previewCmds = allInSec.slice(0, CARDS_PER_ROW_LINES);
+      const customCmds = botDb.getEnabledCommands().filter((c) => c.enabled !== 0);
+      const uniformCards = buildUniformSwipeMenuCards({
+        prefix: options.prefix,
+        ownerName: options.ownerName,
+        customCommands: customCmds,
+      });
 
-        // Guarantee every single card has the exact same 6 lines and uniform single-line width
-        // so WhatsApp never stretches or shrinks adjacent cards while swiping!
-        const uniformLines: string[] = [];
-        for (let i = 0; i < CARDS_PER_ROW_LINES; i++) {
-          const c = previewCmds[i];
-          if (c) {
-            const shortBadge = (c.badge || sec.badge || 'Cmd').slice(0, 12);
-            uniformLines.push(`┃ ⬡ *${options.prefix}${c.name}*  ·  _${shortBadge}_`);
-          } else {
-            uniformLines.push(`┃ ⬡ *${options.prefix}menu ${menuNum}*  ·  _More_`);
-          }
-        }
-
-        const cardTitle = `${sec.icon} ${sec.key.toUpperCase()}`;
-        const uniformSubtitle = `⚡ ${allInSec.length} Active Commands • ${sec.badge}`;
-
+      const cards = uniformCards.map((card) => {
         const headerObj: any = sharedImageMsg
           ? {
-              title: cardTitle,
-              subtitle: uniformSubtitle,
+              title: card.title,
+              subtitle: card.subtitle,
               hasMediaAttachment: true,
               imageMessage: sharedImageMsg,
             }
           : {
-              title: cardTitle,
-              subtitle: uniformSubtitle,
+              title: card.title,
+              subtitle: card.subtitle,
               hasMediaAttachment: false,
             };
 
         return proto.Message.InteractiveMessage.create({
           header: proto.Message.InteractiveMessage.Header.create(headerObj),
           body: proto.Message.InteractiveMessage.Body.create({
-            text: `╭━━〔 ${sec.icon} *${sec.key.toUpperCase()}* 〕━━┈⊷\n${uniformLines.join(
-              '\n'
-            )}\n╰━━━━━━━━━━━━━━━┈⊷\n➤ Tap *Open* for all ${allInSec.length} commands`,
+            text: card.bodyText,
           }),
           footer: proto.Message.InteractiveMessage.Footer.create({
-            text: `👑 ${options.ownerName} • Section ${menuNum}`,
+            text: card.footerText,
           }),
           nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
             buttons: [
               {
                 name: 'quick_reply',
                 buttonParamsJson: JSON.stringify({
-                  display_text: `⚡ Open ${sec.key}`,
-                  id: `${options.prefix}menu ${menuNum}`,
+                  display_text: card.buttonLabel,
+                  id: card.buttonId,
                 }),
               },
               {
@@ -1485,9 +1464,10 @@ class WhatsAppService {
         });
       });
 
+      const totalVisibleCommands = uniformCards.reduce((sum, c) => sum + c.commands.length, 0);
       const carouselInteractive = proto.Message.InteractiveMessage.create({
         body: proto.Message.InteractiveMessage.Body.create({
-          text: `╭━━━〔 ⚡ *${options.botName.toUpperCase()}* ⚡ 〕━━━┈⊷\n┃ 🎠 *𝗜𝗡𝗧𝗘𝗥𝗔𝗖𝗧𝗜𝗩𝗘 𝗦𝗪𝗜𝗣𝗘 𝗠𝗘𝗡𝗨*\n┃ 🟢 *𝗦𝘁𝗮𝘁𝘂𝘀:* Online (24/7 Active)\n┃ 🔧 *𝗣𝗿𝗲𝗳𝗶𝘅:* [ ${options.prefix} ]\n┃ 📚 *𝗠𝗼𝗱𝘂𝗹𝗲𝘀:* ${FEI_COMMANDS_CATALOG.length}+ Active Commands\n╰━━━━━━━━━━━━━━━━━━┈⊷\n\n➤ Swipe cards left/right ➡️ and tap *⚡ Open* on any card!`,
+          text: `╭━━━〔 ⚡ *${options.botName.toUpperCase()}* ⚡ 〕━━━┈⊷\n┃ 🎠 *𝗜𝗡𝗧𝗘𝗥𝗔𝗖𝗧𝗜𝗩𝗘 𝗦𝗪𝗜𝗣𝗘 𝗠𝗘𝗡𝗨*\n┃ 🟢 *𝗦𝘁𝗮𝘁𝘂𝘀:* Online (24/7 Active)\n┃ 🔧 *𝗣𝗿𝗲𝗳𝗶𝘅:* [ ${options.prefix} ]\n┃ 📚 *𝗖𝗼𝗺𝗺𝗮𝗻𝗱𝘀:* ${totalVisibleCommands || FEI_COMMANDS_CATALOG.length} Total Commands\n╰━━━━━━━━━━━━━━━━━━┈⊷\n\n➤ Swipe cards left/right ➡️ — saari commands har card me show hain!`,
         }),
         footer: proto.Message.InteractiveMessage.Footer.create({
           text: `👑 Powered by ${options.ownerName} • Swipe Left/Right ➡️`,
