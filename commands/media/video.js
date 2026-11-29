@@ -253,12 +253,17 @@ async function sendVideo(sock, jid, msg, videoUrl, title) {
     await toWhatsAppMp4(input, output);
     const video = fs.readFileSync(output);
     if (!looksLikeMedia(video)) throw new Error('Converted file is not a video');
-    await sock.sendMessage(jid, {
+    const payload = {
       video,
       mimetype: 'video/mp4',
       fileName,
       caption,
-    }, { quoted: msg });
+    };
+    try {
+      await sock.sendMessage(jid, payload, { quoted: msg });
+    } catch {
+      await sock.sendMessage(jid, payload);
+    }
   } finally {
     for (const file of [input, output]) {
       if (fs.existsSync(file)) fs.unlinkSync(file);
@@ -274,32 +279,41 @@ module.exports = {
   usage: ',video <video name or URL>',
 
   async execute(sock, msg, args, extra) {
+    const from = extra?.from || msg.key.remoteJid;
+    const reply = extra?.reply
+      || ((text) => sock.sendMessage(from, { text }, { quoted: msg }));
     try {
-      const query = args.join(' ').trim();
-      const from = extra?.from || msg.key.remoteJid;
-      const reply = extra?.reply
-        || ((text) => sock.sendMessage(from, { text }, { quoted: msg }));
+      const safeArgs = Array.isArray(args) ? args : [];
+      const query = safeArgs.join(' ').trim();
 
       if (!query) {
-        return reply('Usage: `,video <name or YouTube URL>`\nExample: `,video sirra`');
+        return await reply('Usage: `,video <name or YouTube URL>`\nExample: `,video sirra`');
       }
 
       let preview = null;
       if (isYouTubeUrl(query)) {
         const url = extractUrl(query);
-        const ytId = (url.match(/(?:youtu\.be\/|v=)([a-zA-Z0-9_-]{11})/) || [])[1];
+        const ytId = (url.match(/(?:youtu\.be\/|v=|shorts\/|live\/)([a-zA-Z0-9_-]{11})/) || [])[1];
         preview = {
           url,
           title: 'YouTube Video',
           thumbnail: ytId ? `https://i.ytimg.com/vi/${ytId}/sddefault.jpg` : null,
         };
       } else {
-        const search = await yts(query);
-        preview = search?.videos?.[0];
-        if (!preview) return reply('❌ No results found. Try another search.');
+        try {
+          const search = await yts(query);
+          preview = search?.videos?.[0];
+        } catch {}
+        if (!preview) {
+          try {
+            const tiooRes = await axios.get('https://backend1.tioo.eu.org/yts', { params: { q: query }, timeout: 15000 });
+            preview = tiooRes.data?.videos?.[0];
+          } catch {}
+        }
+        if (!preview) return await reply('❌ No results found. Try another search.');
       }
 
-      await sock.sendMessage(from, { react: { text: '🎬', key: msg.key } });
+      await sock.sendMessage(from, { react: { text: '🎬', key: msg.key } }).catch(() => {});
 
       if (preview.thumbnail) {
         try {
@@ -308,12 +322,12 @@ module.exports = {
             caption: `${formatInfo(preview)}\n\nDownloading...`,
           }, { quoted: msg });
         } catch {
-          await reply(`${formatInfo(preview)}\n\nDownloading...`);
+          await reply(`${formatInfo(preview)}\n\nDownloading...`).catch(() => {});
         }
       }
 
       const dl = await resolveVideo({
-        url: isYouTubeUrl(query) ? extractUrl(query) : undefined,
+        url: isYouTubeUrl(query) ? extractUrl(query) : preview.url,
         query: isYouTubeUrl(query) ? undefined : query,
       });
 
@@ -324,10 +338,8 @@ module.exports = {
       await sendVideo(sock, from, msg, dl.dl_url, dl.title || preview.title);
     } catch (err) {
       console.error('[video]', err?.message || err);
-      const from = extra?.from || msg.key.remoteJid;
-      const reply = extra?.reply
-        || ((text) => sock.sendMessage(from, { text }, { quoted: msg }));
-      await reply(`❌ Download failed: ${err?.message || 'Unknown error'}`);
+      const errMsg = err?.message || (Array.isArray(err?.errors) && err.errors.map((e) => e?.message).filter(Boolean).join('; ')) || 'Unknown error';
+      await reply(`❌ Download failed: ${errMsg}`).catch(() => {});
     }
   },
 };

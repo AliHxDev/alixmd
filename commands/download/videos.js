@@ -22,8 +22,12 @@ const tempDir = path.join(require('os').tmpdir(), 'cmd_tmp');
 
 if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
 
+const TIOO_YTS_ENDPOINT = 'https://backend1.tioo.eu.org/yts';
+const YT_OEMBED_ENDPOINT = 'https://www.youtube.com/oembed';
+const STD_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36';
+
 function girlBox(title, rows) {
-    const body = rows.map(([emoji, label, value]) => 
+    const body = rows.map(([emoji, label, value]) =>
         `│  ✿ ${emoji} ${label}: ${value || ''}`
     ).join('\n');
     return `
@@ -37,19 +41,57 @@ ${body}
 `;
 }
 
+function extractYouTubeId(input) {
+    const s = String(input || '').trim();
+    const match = s.match(/(?:youtube\.com\/(?:watch\?.*?v=|embed\/|shorts\/|live\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/i);
+    if (match && match[1]) return match[1];
+    return null;
+}
+
+function formatErrorMessage(err) {
+    if (!err) return 'Download failed';
+    if (typeof err === 'string' && err.trim()) return err.trim();
+    if (err.message && String(err.message).trim()) return String(err.message).trim();
+    if (Array.isArray(err.errors) && err.errors.length > 0) {
+        const inner = err.errors.map((e) => e?.message || e?.code).filter(Boolean).join('; ');
+        if (inner) return inner;
+    }
+    if (err.cause?.message) return String(err.cause.message).trim();
+    if (err.code) return String(err.code);
+    return 'Download failed';
+}
+
+function isLikelyHtml(buf, contentType) {
+    const ct = String(contentType || '').toLowerCase();
+    if (ct.includes('text/html') || ct.includes('application/json')) return true;
+    if (!Buffer.isBuffer(buf) || buf.length < 16) return true;
+    const head = buf.slice(0, 64).toString('utf8').trim().toLowerCase();
+    return head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('{');
+}
+
+function looksLikeVideoBuffer(buf, contentType) {
+    if (!Buffer.isBuffer(buf) || buf.length < 4096) return false;
+    if (isLikelyHtml(buf, contentType)) return false;
+    if (buf.slice(4, 8).toString('ascii') === 'ftyp') return true; // MP4 / MOV
+    if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return true; // MKV / WebM
+    if (String(contentType || '').toLowerCase().includes('video/')) return true;
+    return false;
+}
+
 const APIS = {
     primary: async (url, type) => {
         try {
             const endpoint = type === 'video' ? 'ytmp4' : 'ytmp3';
             const response = await axios.get(`https://arslan-apis-v2.vercel.app/download/${endpoint}`, {
                 params: { url: url },
-                timeout: 30000
+                timeout: 35000
             });
-            if (response.data?.status === true && response.data?.result?.download?.url) {
+            const dlUrl = response.data?.result?.download?.url || response.data?.result?.download_url || response.data?.result?.url;
+            if (response.data?.status === true && dlUrl) {
                 return {
                     success: true,
-                    downloadUrl: response.data.result.download.url,
-                    title: response.data.result.metadata?.title || '🌸 Media',
+                    downloadUrl: dlUrl,
+                    title: response.data.result.metadata?.title || response.data.result.title || '🌸 Media',
                     quality: response.data.result.metadata?.quality || (type === 'video' ? '360p' : '128kbps')
                 };
             }
@@ -63,7 +105,7 @@ const APIS = {
             const format = type === 'video' ? 'mp4' : 'mp3';
             const response = await axios.get(`https://eliteprotech-apis.zone.id/ytdown`, {
                 params: { url: url, format: format },
-                timeout: 30000
+                timeout: 35000
             });
             if (response.data?.success && response.data?.downloadURL) {
                 return {
@@ -83,7 +125,7 @@ const APIS = {
             const endpoint = type === 'video' ? 'ytmp4v2' : 'ytmp3v2';
             const response = await axios.get(`https://api.giftedtech.co.ke/api/download/${endpoint}`, {
                 params: { apikey: 'gifted', url: url },
-                timeout: 30000
+                timeout: 35000
             });
             if (response.data?.success && response.data?.result?.download_url) {
                 return {
@@ -97,13 +139,121 @@ const APIS = {
         } catch (e) {
             return { success: false };
         }
+    },
+    directTioo: async (url, type, queryHint = '') => {
+        try {
+            const { resolveTiooYoutube } = require('../../utils/ytFallbackAxios');
+            const yt = await resolveTiooYoutube(url, { videoOnly: type === 'video', queryHint });
+            const dlUrl = type === 'video' ? (yt?.mp4 || yt?.mp3) : (yt?.mp3 || yt?.mp4);
+            if (dlUrl) {
+                return {
+                    success: true,
+                    downloadUrl: dlUrl,
+                    title: yt.title || '🌸 Media',
+                    quality: type === 'video' ? '360p' : '128kbps'
+                };
+            }
+            return { success: false };
+        } catch (e) {
+            return { success: false };
+        }
     }
 };
 
 async function searchVideo(query) {
-    const search = await yts(query);
-    if (!search.videos || search.videos.length === 0) throw new Error("🌸 No results found! 💕");
-    return search.videos[0];
+    try {
+        const search = await yts(query);
+        if (search?.videos?.length) return search.videos[0];
+    } catch {}
+
+    try {
+        const tiooRes = await axios.get(TIOO_YTS_ENDPOINT, { params: { q: query }, timeout: 15000 });
+        if (tiooRes.data?.videos?.length) return tiooRes.data.videos[0];
+    } catch {}
+
+    throw new Error("🌸 No results found! 💕");
+}
+
+async function resolveVideoCandidates(videoUrl, queryHint = '') {
+    const candidates = [];
+    const seen = new Set();
+
+    for (const [name, apiFn] of Object.entries(APIS)) {
+        try {
+            console.log(`🌸 [VIDEO] Trying ${name}...`);
+            const res = await apiFn(videoUrl, 'video', queryHint);
+            if (res?.success && res?.downloadUrl && !seen.has(res.downloadUrl)) {
+                seen.add(res.downloadUrl);
+                candidates.push(res);
+                console.log(`🌸 [VIDEO] ✅ ${name} resolved`);
+                break;
+            }
+        } catch {}
+    }
+
+    if (candidates.length === 0) {
+        const direct = await APIS.directTioo(videoUrl, 'video', queryHint);
+        if (direct?.success && direct?.downloadUrl && !seen.has(direct.downloadUrl)) {
+            candidates.push(direct);
+        }
+    }
+
+    if (candidates.length === 0) {
+        throw new Error("🌸 All video APIs failed! Please try again. 💕");
+    }
+
+    return candidates[0];
+}
+
+async function downloadVerifiedVideoBuffer(downloadUrl) {
+    const res = await axios.get(downloadUrl, {
+        responseType: 'arraybuffer',
+        timeout: 120000,
+        maxContentLength: 85 * 1024 * 1024,
+        maxBodyLength: 85 * 1024 * 1024,
+        headers: {
+            'User-Agent': STD_UA,
+            Accept: 'video/mp4,video/*,*/*',
+        },
+        validateStatus: (s) => s >= 200 && s < 400,
+    });
+    const buf = Buffer.from(res.data);
+    const ct = res.headers?.['content-type'] || '';
+    if (!looksLikeVideoBuffer(buf, ct)) {
+        throw new Error('Upstream returned invalid or empty video stream');
+    }
+    return buf;
+}
+
+async function fetchVideoBufferWithRetry(videoUrl, initialResult, queryHint = '') {
+    try {
+        return {
+            buffer: await downloadVerifiedVideoBuffer(initialResult.downloadUrl),
+            result: initialResult,
+        };
+    } catch (firstErr) {
+        const retryResult = await APIS.directTioo(videoUrl, 'video', queryHint);
+        if (retryResult?.success && retryResult?.downloadUrl && retryResult.downloadUrl !== initialResult.downloadUrl) {
+            return {
+                buffer: await downloadVerifiedVideoBuffer(retryResult.downloadUrl),
+                result: retryResult,
+            };
+        }
+        throw firstErr;
+    }
+}
+
+async function sendQuotedWithFallback(sock, from, mek, payload) {
+    try {
+        return await sock.sendMessage(from, payload, { quoted: fakevCard });
+    } catch {
+        try {
+            if (mek?.key) {
+                return await sock.sendMessage(from, payload, { quoted: mek });
+            }
+        } catch {}
+        return await sock.sendMessage(from, payload);
+    }
 }
 
 async function trimVideo(inputPath, outputPath, start, duration) {
@@ -125,9 +275,26 @@ define({
     category: "download",
     react: "🌸",
     filename: __filename
-}, async (sock, mek, m, { from, args, reply }) => {
+}, async (sock, mek, m, { from, args, reply, text }) => {
+    const safeReply = async (payload) => {
+        try {
+            return await reply(payload);
+        } catch (replyErr) {
+            console.error('🎬 Video reply fallback error:', formatErrorMessage(replyErr));
+            if (sock?.sendMessage && from) {
+                const msgObj = typeof payload === 'string' ? { text: payload } : payload;
+                return await sock.sendMessage(from, msgObj).catch(() => null);
+            }
+            return null;
+        }
+    };
+
     try {
-        if (!args.length) {
+        const safeArgs = Array.isArray(args) && args.length > 0
+            ? args
+            : String(text || m?.q || '').trim().split(/\s+/).filter(Boolean);
+
+        if (!safeArgs.length) {
             const helpMsg = `
 ╭═══✿══════════════╗
 │  ✿ 🎬 𝗩𝗜𝗗𝗘𝗢 𝗗𝗢𝗪𝗡𝗟𝗢𝗔𝗗𝗘𝗥 ✿
@@ -140,33 +307,34 @@ define({
 
 🌸 𝗣𝗼𝘄𝗲𝗿𝗲𝗱 𝗯𝘆 𝗠𝗜𝗦𝗛𝗨 𝗤𝗨𝗘𝗘𝗡 💖
             `;
-            return reply(helpMsg);
+            return await safeReply(helpMsg);
         }
 
-        let query = args.join(" ");
+        let query = safeArgs.join(" ");
         let trimStart = null;
         let trimDuration = null;
-        
+
         // Check for trim command
-        if (args.includes("trim")) {
-            const trimIndex = args.indexOf("trim");
-            if (args.length > trimIndex + 2) {
-                trimStart = args[trimIndex + 1];
-                trimDuration = args[trimIndex + 2];
-                query = args.slice(0, trimIndex).join(" ");
+        if (safeArgs.includes("trim")) {
+            const trimIndex = safeArgs.indexOf("trim");
+            if (safeArgs.length > trimIndex + 2) {
+                trimStart = safeArgs[trimIndex + 1];
+                trimDuration = safeArgs[trimIndex + 2];
+                query = safeArgs.slice(0, trimIndex).join(" ");
             }
         }
 
-        await sock.sendMessage(from, { react: { text: "🌸", key: mek.key } });
+        await sock.sendMessage(from, { react: { text: "🌸", key: mek.key } }).catch(() => {});
 
         // Get video URL and info
         let videoUrl, videoTitle, videoThumb, videoDuration, videoViews;
-        
-        if (query.includes('youtube.com') || query.includes('youtu.be')) {
-            videoUrl = query;
-            try {
-                const videoId = videoUrl.match(/(?:youtu\.be\/|v=)([a-zA-Z0-9_-]{11})/)?.[1];
-                if (videoId) {
+
+        if (/youtube\.com|youtu\.be/i.test(query)) {
+            const urlMatch = query.match(/https?:\/\/[^\s]+/i);
+            videoUrl = urlMatch ? urlMatch[0] : query;
+            const videoId = extractYouTubeId(videoUrl);
+            if (videoId) {
+                try {
                     const search = await yts({ videoId });
                     if (search) {
                         videoTitle = search.title;
@@ -174,8 +342,18 @@ define({
                         videoDuration = search.timestamp;
                         videoViews = search.views;
                     }
+                } catch {}
+                if (!videoTitle) {
+                    try {
+                        const oe = await axios.get(YT_OEMBED_ENDPOINT, {
+                            params: { url: `https://www.youtube.com/watch?v=${videoId}`, format: 'json' },
+                            timeout: 7000
+                        });
+                        videoTitle = oe.data?.title || videoTitle;
+                        videoThumb = oe.data?.thumbnail_url || videoThumb;
+                    } catch {}
                 }
-            } catch(e) {}
+            }
         } else {
             const searchResult = await searchVideo(query);
             videoUrl = searchResult.url;
@@ -190,70 +368,56 @@ define({
         // ============ SEND THUMBNAIL WITH GIRL STYLE ============
         if (videoThumb) {
             const thumbnailCaption = girlBox('🎬 VIDEO INFO', [
-                ['🎬', 'Title', videoTitle.substring(0, 60) + (videoTitle.length > 60 ? '...' : '')],
+                ['🎬', 'Title', String(videoTitle).substring(0, 60) + (String(videoTitle).length > 60 ? '...' : '')],
                 ['⏱️', 'Duration', videoDuration || 'Unknown'],
                 ['👁️', 'Views', videoViews || 'N/A'],
                 ['⏳', 'Status', 'Processing...']
             ]);
-            await sock.sendMessage(from, {
+            await sendQuotedWithFallback(sock, from, mek, {
                 image: { url: videoThumb },
                 caption: thumbnailCaption
-            }, { quoted: fakevCard });
+            }).catch(() => {});
         }
 
-        // Try APIs in order
-        let result = null;
-        for (const [name, apiFn] of Object.entries(APIS)) {
-            try {
-                console.log(`🌸 [VIDEO] Trying ${name}...`);
-                result = await apiFn(videoUrl, 'video');
-                if (result.success && result.downloadUrl) {
-                    console.log(`🌸 [VIDEO] ✅ ${name} success`);
-                    break;
-                }
-            } catch(e) {}
-        }
+        const initialResult = await resolveVideoCandidates(videoUrl, videoTitle !== '🌸 Video' ? videoTitle : query);
+        const { buffer: videoBuffer, result } = await fetchVideoBufferWithRetry(
+            videoUrl,
+            initialResult,
+            videoTitle !== '🌸 Video' ? videoTitle : query
+        );
 
-        if (!result || !result.downloadUrl) throw new Error("🌸 All APIs failed! 💕");
+        let finalTitle = String(result.title || videoTitle || '🌸 Video');
 
-        let finalVideoUrl = result.downloadUrl;
-        let finalTitle = result.title || videoTitle;
-        
-        // If trim requested, download and process with ffmpeg
+        // If trim requested, process verified buffer with ffmpeg
         if (trimStart && trimDuration) {
-            await sock.sendMessage(from, { react: { text: "✂️", key: mek.key } });
-            
-            const tempInput = path.join(tempDir, `input_${Date.now()}.mp4`);
-            const tempOutput = path.join(tempDir, `output_${Date.now()}.mp4`);
-            
-            const writer = fs.createWriteStream(tempInput);
-            const response = await axios({ url: finalVideoUrl, method: 'GET', responseType: 'stream' });
-            response.data.pipe(writer);
-            
-            await new Promise((resolve, reject) => {
-                writer.on('finish', resolve);
-                writer.on('error', reject);
-            });
-            
-            await trimVideo(tempInput, tempOutput, trimStart, trimDuration);
-            
-            const caption = girlBox('✂️ TRIMMED VIDEO', [
-                ['🎬', 'Title', finalTitle.substring(0, 60) + (finalTitle.length > 60 ? '...' : '')],
-                ['✂️', 'Trim', `${trimStart} to ${trimDuration}`],
-                ['🎚️', 'Quality', result.quality || 'HD'],
-                ['⏱️', 'Duration', videoDuration || 'Unknown'],
-                ['✅', 'Status', 'Done!']
-            ]);
+            await sock.sendMessage(from, { react: { text: "✂️", key: mek.key } }).catch(() => {});
 
-            await sock.sendMessage(from, {
-                video: { url: tempOutput },
-                mimetype: 'video/mp4',
-                caption: caption
-            }, { quoted: fakevCard });
-            
-            // Cleanup
-            fs.unlinkSync(tempInput);
-            fs.unlinkSync(tempOutput);
+            const stamp = `${Date.now()}_${Math.random().toString(16).slice(2)}`;
+            const tempInput = path.join(tempDir, `input_${stamp}.mp4`);
+            const tempOutput = path.join(tempDir, `output_${stamp}.mp4`);
+
+            try {
+                fs.writeFileSync(tempInput, videoBuffer);
+                await trimVideo(tempInput, tempOutput, trimStart, trimDuration);
+                const trimmedBuffer = fs.readFileSync(tempOutput);
+
+                const caption = girlBox('✂️ TRIMMED VIDEO', [
+                    ['🎬', 'Title', finalTitle.substring(0, 60) + (finalTitle.length > 60 ? '...' : '')],
+                    ['✂️', 'Trim', `${trimStart} to ${trimDuration}`],
+                    ['🎚️', 'Quality', result.quality || 'HD'],
+                    ['⏱️', 'Duration', videoDuration || 'Unknown'],
+                    ['✅', 'Status', 'Done!']
+                ]);
+
+                await sendQuotedWithFallback(sock, from, mek, {
+                    video: trimmedBuffer,
+                    mimetype: 'video/mp4',
+                    caption: caption
+                });
+            } finally {
+                if (fs.existsSync(tempInput)) fs.unlinkSync(tempInput);
+                if (fs.existsSync(tempOutput)) fs.unlinkSync(tempOutput);
+            }
         } else {
             const caption = girlBox('🎬 VIDEO', [
                 ['🎬', 'Title', finalTitle.substring(0, 60) + (finalTitle.length > 60 ? '...' : '')],
@@ -263,23 +427,24 @@ define({
                 ['✅', 'Status', 'Downloaded!']
             ]);
 
-            await sock.sendMessage(from, {
-                video: { url: finalVideoUrl },
+            await sendQuotedWithFallback(sock, from, mek, {
+                video: videoBuffer,
                 mimetype: 'video/mp4',
                 caption: caption
-            }, { quoted: fakevCard });
+            });
         }
 
-        await sock.sendMessage(from, { react: { text: "💖", key: mek.key } });
+        await sock.sendMessage(from, { react: { text: "💖", key: mek.key } }).catch(() => {});
 
     } catch (err) {
         console.error('🌸 Video Error:', err);
+        const errMsg = formatErrorMessage(err);
         const errorMsg = girlBox('❌ VIDEO ERROR', [
-            ['❌', 'Error', err.message || 'Download failed'],
+            ['❌', 'Error', errMsg],
             ['🔄', 'Status', 'Please try again']
         ]);
-        reply(errorMsg);
-        await sock.sendMessage(from, { react: { text: "❌", key: mek.key } });
+        await safeReply(errorMsg);
+        await sock.sendMessage(from, { react: { text: "❌", key: mek.key } }).catch(() => {});
     }
 });
 
@@ -290,62 +455,76 @@ define({
     category: "download",
     react: "🌸",
     filename: __filename
-}, async (sock, mek, m, { from, args, reply }) => {
-    try {
-        if (!args.length) {
-            return reply(`🌸 Provide song name or link!\nExample: .vdoc Imagine Dragons Believer 💕`);
+}, async (sock, mek, m, { from, args, reply, text }) => {
+    const safeReply = async (payload) => {
+        try {
+            return await reply(payload);
+        } catch (replyErr) {
+            console.error('📄 Video Doc reply fallback error:', formatErrorMessage(replyErr));
+            if (sock?.sendMessage && from) {
+                const msgObj = typeof payload === 'string' ? { text: payload } : payload;
+                return await sock.sendMessage(from, msgObj).catch(() => null);
+            }
+            return null;
         }
-        
-        let query = args.join(" ");
-        await sock.sendMessage(from, { react: { text: "🌸", key: mek.key } });
+    };
+
+    try {
+        const safeArgs = Array.isArray(args) && args.length > 0
+            ? args
+            : String(text || m?.q || '').trim().split(/\s+/).filter(Boolean);
+
+        if (!safeArgs.length) {
+            return await safeReply(`🌸 Provide song name or link!\nExample: .vdoc Imagine Dragons Believer 💕`);
+        }
+
+        let query = safeArgs.join(" ");
+        await sock.sendMessage(from, { react: { text: "🌸", key: mek.key } }).catch(() => {});
 
         let videoUrl, videoTitle;
-        if (query.includes('youtube.com') || query.includes('youtu.be')) {
-            videoUrl = query;
+        if (/youtube\.com|youtu\.be/i.test(query)) {
+            const urlMatch = query.match(/https?:\/\/[^\s]+/i);
+            videoUrl = urlMatch ? urlMatch[0] : query;
         } else {
             const searchResult = await searchVideo(query);
             videoUrl = searchResult.url;
             videoTitle = searchResult.title;
         }
 
-        let result = null;
-        for (const [name, apiFn] of Object.entries(APIS)) {
-            try {
-                result = await apiFn(videoUrl, 'video');
-                if (result.success && result.downloadUrl) break;
-            } catch(e) {}
-        }
-        
-        if (!result || !result.downloadUrl) throw new Error("🌸 Download failed! 💕");
+        const initialResult = await resolveVideoCandidates(videoUrl, videoTitle || query);
+        const { buffer: videoBuffer, result } = await fetchVideoBufferWithRetry(
+            videoUrl,
+            initialResult,
+            videoTitle || query
+        );
 
-        const finalTitle = result.title || videoTitle || '🌸 video';
-        const safeFileName = finalTitle.replace(/[^\w\s-]/g, '').substring(0, 50);
-        
-        const { data: videoBuffer } = await axios.get(result.downloadUrl, { responseType: 'arraybuffer' });
+        const finalTitle = String(result.title || videoTitle || '🌸 video');
+        const safeFileName = finalTitle.replace(/[^\w\s-]/g, '').trim().substring(0, 50) || 'video';
 
         const caption = girlBox('📄 VIDEO DOCUMENT', [
             ['🎬', 'Title', finalTitle.substring(0, 60) + (finalTitle.length > 60 ? '...' : '')],
             ['🎚️', 'Quality', result.quality || 'HD'],
             ['✅', 'Status', 'Downloaded!']
         ]);
-        
-        await sock.sendMessage(from, {
-            document: Buffer.from(videoBuffer),
+
+        await sendQuotedWithFallback(sock, from, mek, {
+            document: videoBuffer,
             mimetype: 'video/mp4',
             fileName: `${safeFileName}.mp4`,
             caption: caption
-        }, { quoted: fakevCard });
+        });
 
-        await sock.sendMessage(from, { react: { text: "💖", key: mek.key } });
+        await sock.sendMessage(from, { react: { text: "💖", key: mek.key } }).catch(() => {});
 
     } catch (err) {
         console.error('🌸 Video Doc Error:', err);
+        const errMsg = formatErrorMessage(err);
         const errorMsg = girlBox('❌ DOC ERROR', [
-            ['❌', 'Error', err.message || 'Download failed'],
+            ['❌', 'Error', errMsg],
             ['🔄', 'Status', 'Please try again']
         ]);
-        reply(errorMsg);
-        await sock.sendMessage(from, { react: { text: "❌", key: mek.key } });
+        await safeReply(errorMsg);
+        await sock.sendMessage(from, { react: { text: "❌", key: mek.key } }).catch(() => {});
     }
 });
 

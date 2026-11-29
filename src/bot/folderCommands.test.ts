@@ -1458,7 +1458,142 @@ test('.song handles empty query, quoted reply rejections, and missing aliases wi
   assert.ok(customRes === null || typeof customRes === 'string');
 });
 
+test('.video and .vdoc download verified MP4 buffers with fallback retry, quote fallback, and AggregateError handling', async () => {
+  const { createRequire } = await import('module');
+  const req = createRequire(import.meta.url);
+  const ytProxy = req('../bot-runtime/utils/ytFallbackAxios.cjs');
+  const axios = req('axios');
 
+  const origGet = axios.get;
+  const fakeMp4 = Buffer.concat([
+    Buffer.from([0x00, 0x00, 0x00, 0x1c, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x35]),
+    Buffer.alloc(8192, 0x11),
+  ]);
+  let tiooCallCount = 0;
 
+  axios.get = async (url: string, cfg?: any) => {
+    const u = String(url);
+    if (u.startsWith('https://www.youtube.com/oembed')) {
+      return { status: 200, data: { title: 'Test Video Clip', thumbnail_url: '' } };
+    }
+    if (u.startsWith(ytProxy.TIOO_YTS_ENDPOINT)) {
+      return {
+        status: 200,
+        data: {
+          status: true,
+          videos: [
+            {
+              title: 'Test Video Clip',
+              url: 'https://www.youtube.com/watch?v=5Eqb_-j3FDA',
+              thumbnail: '',
+              timestamp: '3:44',
+              views: 1000,
+            },
+          ],
+        },
+      };
+    }
+    if (u.startsWith(ytProxy.TIOO_YT_ENDPOINT)) {
+      tiooCallCount++;
+      if (tiooCallCount === 1) {
+        return {
+          status: 200,
+          data: {
+            status: true,
+            title: 'Test Video Clip',
+            mp4: 'https://cdn.example/bad-html.mp4',
+          },
+        };
+      }
+      return {
+        status: 200,
+        data: {
+          status: true,
+          title: 'Test Video Clip',
+          mp4: 'https://cdn.example/good-video.mp4',
+        },
+      };
+    }
+    if (u === 'https://cdn.example/bad-html.mp4') {
+      return {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+        data: Buffer.from('<html>blocked</html>'),
+      };
+    }
+    if (u === 'https://cdn.example/good-video.mp4') {
+      return {
+        status: 200,
+        headers: { 'content-type': 'video/mp4' },
+        data: fakeMp4,
+      };
+    }
+    throw new Error(`Unexpected URL in .video test: ${u}`);
+  };
 
+  try {
+    // 1. Empty .video returns help message without throwing
+    const { sock: emptySock, sentMessages: emptySent } = createMockSock('923000000001');
+    const emptyRes = await handleCommand('.video', {
+      sock: emptySock,
+      senderName: 'Ali',
+      remoteJid: '923002222222@s.whatsapp.net',
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'vid_empty_1', remoteJid: '923002222222@s.whatsapp.net', fromMe: false },
+        message: { conversation: '.video' },
+      },
+    });
+    assert.ok(emptyRes === null || !String(emptyRes).includes('Error running'));
+    assert.ok(
+      emptySent.some((m) => String(m.content?.text || '').includes('.video <name or link>')),
+      'Expected .video without args to send usage box'
+    );
 
+    // 2. .video by YouTube URL recovers when first MP4 URL returns HTML AND quoted send fails once
+    const { sock, sentMessages } = createMockSock('923000000001');
+    const origSend = sock.sendMessage;
+    let failFirstQuotedVideo = true;
+    sock.sendMessage = async (jid: string, content: any, opts?: any) => {
+      if (failFirstQuotedVideo && opts?.quoted && Buffer.isBuffer(content?.video)) {
+        failFirstQuotedVideo = false;
+        throw new Error('quoted serialization failed');
+      }
+      return origSend(jid, content, opts);
+    };
+
+    await handleCommand('.video https://youtu.be/5Eqb_-j3FDA', {
+      sock,
+      senderName: 'Ali',
+      remoteJid: '923002222222@s.whatsapp.net',
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'vid_dl_1', remoteJid: '923002222222@s.whatsapp.net', fromMe: false },
+        message: { conversation: '.video https://youtu.be/5Eqb_-j3FDA' },
+      },
+    });
+    assert.ok(
+      sentMessages.some((m) => Buffer.isBuffer(m.content?.video) && m.content.video.length >= 8192),
+      'Expected .video to send verified MP4 Buffer after HTML CDN fallback and quote fallback'
+    );
+
+    // 3. .vdoc sends verified MP4 document buffer cleanly
+    const { sock: docSock, sentMessages: docSent } = createMockSock('923000000001');
+    await handleCommand('.vdoc https://youtu.be/5Eqb_-j3FDA', {
+      sock: docSock,
+      senderName: 'Ali',
+      remoteJid: '923002222222@s.whatsapp.net',
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'vdoc_dl_1', remoteJid: '923002222222@s.whatsapp.net', fromMe: false },
+        message: { conversation: '.vdoc https://youtu.be/5Eqb_-j3FDA' },
+      },
+    });
+    assert.ok(
+      docSent.some((m) => Buffer.isBuffer(m.content?.document) && m.content.document.length >= 8192),
+      'Expected .vdoc to send verified MP4 document Buffer'
+    );
+  } finally {
+    axios.get = origGet;
+  }
+});
