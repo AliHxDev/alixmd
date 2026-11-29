@@ -334,12 +334,18 @@ test('getCategorySubmenuMessage renders sleek unicode boxes and commands', () =>
 });
 
 test('resolveIncomingCommand and isBotCommand handle prefix, prefixless, and button aliases', async () => {
-  const { resolveIncomingCommand, isBotCommand } = await import('./commands.ts');
+  const { resolveIncomingCommand, isBotCommand, isSwipeCarouselCommand, isMenuCommand } = await import('./commands.ts');
 
   assert.equal(resolveIncomingCommand('.menu'), '.menu');
+  assert.equal(resolveIncomingCommand('۔menu'), '.menu');
   assert.equal(resolveIncomingCommand('menu'), '.menu');
   assert.equal(resolveIncomingCommand('allmenu'), '.menu');
   assert.equal(resolveIncomingCommand('help'), '.menu');
+  assert.equal(resolveIncomingCommand('.swipemenu'), '.swipemenu');
+  assert.equal(resolveIncomingCommand('۔swipemenu'), '.swipemenu');
+  assert.equal(resolveIncomingCommand('.swipe menu'), '.swipemenu');
+  assert.equal(resolveIncomingCommand('۔swipe menu'), '.swipemenu');
+  assert.equal(resolveIncomingCommand('swipe menu'), '.swipemenu');
   assert.equal(resolveIncomingCommand('.alive'), '.alive');
   assert.equal(resolveIncomingCommand('alive'), '.alive');
   assert.equal(resolveIncomingCommand('ping'), '.ping');
@@ -349,7 +355,17 @@ test('resolveIncomingCommand and isBotCommand handle prefix, prefixless, and but
   assert.equal(resolveIncomingCommand('!menu', '!'), '!menu');
   assert.equal(resolveIncomingCommand('not a command at all'), null);
 
+  assert.equal(isSwipeCarouselCommand('.swipemenu'), true);
+  assert.equal(isSwipeCarouselCommand('۔swipemenu'), true);
+  assert.equal(isSwipeCarouselCommand('.swipe menu'), true);
+  assert.equal(isSwipeCarouselCommand('۔swipe menu'), true);
+  assert.equal(isSwipeCarouselCommand('swipe menu'), true);
+  assert.equal(isMenuCommand('.menu'), true);
+  assert.equal(isMenuCommand('۔menu'), true);
+  assert.equal(isMenuCommand('.swipe menu'), false);
+
   assert.equal(isBotCommand('.menu'), true);
+  assert.equal(isBotCommand('.swipe menu'), true);
   assert.equal(isBotCommand('menu'), true);
   assert.equal(isBotCommand('.ping'), true);
   assert.equal(isBotCommand('ping'), true);

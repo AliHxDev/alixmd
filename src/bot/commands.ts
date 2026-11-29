@@ -651,6 +651,9 @@ export const BUTTON_LABEL_ALIASES: Record<string, string> = {
   'swipe card menu': '.swipemenu',
   '🎠 swipe menu': '.swipemenu',
   'swipe menu': '.swipemenu',
+  '.swipe menu': '.swipemenu',
+  '.cards menu': '.swipemenu',
+  'cards menu': '.swipemenu',
   '✨ swipe cards menu': '.swipemenu',
   'swipemenu': '.swipemenu',
   '💡 help & support': '.support',
@@ -685,6 +688,25 @@ export function resolveIncomingCommand(text: string | null | undefined, customPr
   // 1. Direct match in button label aliases
   if (BUTTON_LABEL_ALIASES[lower]) {
     return BUTTON_LABEL_ALIASES[lower];
+  }
+
+  // 1a. Normalize spaced swipe menu variations: ".swipe menu", "!swipe menu", "swipe menu", ".cards menu"
+  const withoutPrefix = lower.startsWith(prefix.toLowerCase())
+    ? lower.slice(prefix.length).trim()
+    : lower.startsWith('.')
+    ? lower.slice(1).trim()
+    : lower;
+  if (
+    withoutPrefix === 'swipe menu' ||
+    withoutPrefix === 'swipemenu' ||
+    withoutPrefix === 'swipe card menu' ||
+    withoutPrefix === 'swipe cards menu' ||
+    withoutPrefix === 'cards menu' ||
+    withoutPrefix === 'cardsmenu' ||
+    withoutPrefix === 'carousel' ||
+    withoutPrefix === 'carousel menu'
+  ) {
+    return '.swipemenu';
   }
 
   // 1b. Carousel card button click: "⚡ Open <Category>" or "Open <Category> Commands"
@@ -916,17 +938,23 @@ export function isSwipeCarouselCommand(text: string | null | undefined, customPr
   if (!text || typeof text !== 'string') return false;
   const clean = text.trim().replace(/^[\u06d4\u3002\uff0e]/, '.').toLowerCase();
   const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
+  const stripped = clean.startsWith(prefix.toLowerCase())
+    ? clean.slice(prefix.length).trim()
+    : clean.startsWith('.')
+    ? clean.slice(1).trim()
+    : clean;
 
   return (
-    clean === '.swipemenu' ||
-    clean === `${prefix}swipemenu` ||
-    clean === 'swipemenu' ||
-    clean === '.cardsmenu' ||
-    clean === `${prefix}cardsmenu` ||
+    stripped === 'swipemenu' ||
+    stripped === 'swipe menu' ||
+    stripped === 'swipe card menu' ||
+    stripped === 'swipe cards menu' ||
+    stripped === 'cardsmenu' ||
+    stripped === 'cards menu' ||
+    stripped === 'carousel' ||
+    stripped === 'carousel menu' ||
     clean === '🎠 swipe card menu' ||
-    clean === 'swipe card menu' ||
     clean === '🎠 swipe menu' ||
-    clean === 'swipe menu' ||
     clean === '✨ swipe cards menu'
   );
 }
@@ -934,7 +962,7 @@ export function isSwipeCarouselCommand(text: string | null | undefined, customPr
 export function isMenuCommand(text: string | null | undefined, customPrefix?: string): boolean {
   if (!text || typeof text !== 'string') return false;
   if (isSwipeCarouselCommand(text, customPrefix)) return false;
-  const clean = text.trim().toLowerCase();
+  const clean = text.trim().replace(/^[\u06d4\u3002\uff0e]/, '.').toLowerCase();
   const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
 
   return (

@@ -1201,21 +1201,29 @@ class WhatsAppService {
   private async getOrPrepareImageMessage(
     sock: WASocket,
     imageBuffer: Buffer,
-    cacheKeyHint?: string
+    cacheKeyHint?: string,
+    forceFreshUpload = false
   ): Promise<any | null> {
     if (!imageBuffer || imageBuffer.length === 0 || typeof (sock as any).waUploadToServer !== 'function') {
       return null;
     }
     const cacheKey = `${menuImageCacheVersion}:${cacheKeyHint || imageBuffer.length}`;
-    const existing = this.preparedMediaCache.get(sock);
-    if (existing && existing.cacheKey === cacheKey && Date.now() - existing.cachedAt < 10 * 60 * 1000) {
-      return existing.imageMessage;
+    if (!forceFreshUpload) {
+      const existing = this.preparedMediaCache.get(sock);
+      if (existing && existing.cacheKey === cacheKey && Date.now() - existing.cachedAt < 5 * 60 * 1000) {
+        return existing.imageMessage;
+      }
     }
     try {
-      const media = await prepareWAMessageMedia(
-        { image: imageBuffer, mimetype: 'image/jpeg' },
-        { upload: (sock as any).waUploadToServer }
-      );
+      const media = await Promise.race([
+        prepareWAMessageMedia(
+          { image: imageBuffer, mimetype: 'image/jpeg' },
+          { upload: (sock as any).waUploadToServer }
+        ),
+        new Promise<any>((_, reject) =>
+          setTimeout(() => reject(new Error('prepareWAMessageMedia timeout')), 8000)
+        ),
+      ]);
       if (media?.imageMessage) {
         this.preparedMediaCache.set(sock, {
           cacheKey,
@@ -1225,6 +1233,7 @@ class WhatsAppService {
         return media.imageMessage;
       }
     } catch (mediaErr: any) {
+      this.preparedMediaCache.delete(sock);
       console.warn(`[prepareImageMessage] Media prep warning: ${mediaErr?.message}`);
     }
     return null;
@@ -1306,9 +1315,6 @@ class WhatsAppService {
             hasMediaAttachment: true,
             imageMessage: preparedImg,
           };
-        } else {
-          // Guarantee caller falls back to standard image+caption message rather than sending without picture
-          return null;
         }
       }
 
@@ -1379,8 +1385,10 @@ class WhatsAppService {
   }
 
   /**
-   * Sends a swipeable 12-card WhatsApp CarouselMessage with per-card image headers and
-   * interactive action buttons (matching the user's screen recording reference).
+   * Sends a swipeable WhatsApp CarouselMessage with per-card image headers and
+   * interactive action buttons.
+   * Note: WhatsApp mobile clients cap native carouselMessage at 10 cards maximum per carousel
+   * and require a fresh or valid media handle per card header.
    */
   public async sendMenuCarouselMessage(
     sock: WASocket,
@@ -1397,7 +1405,9 @@ class WhatsAppService {
   ): Promise<any> {
     try {
       const { FEI_MENU_SECTIONS, FEI_COMMANDS_CATALOG } = await import('../bot/commandCatalog.ts');
-      const sections = FEI_MENU_SECTIONS.slice(0, 14);
+      // WhatsApp Android/iOS native carouselMessage enforces a strict 10-card protocol limit;
+      // sending >10 cards causes WhatsApp mobile clients to silently drop the entire carousel message!
+      const sections = FEI_MENU_SECTIONS.slice(0, 10);
 
       let sharedImageMsg: any = null;
       if (options.imageBuffer && options.imageBuffer.length > 0) {
@@ -1409,7 +1419,9 @@ class WhatsAppService {
       }
 
       const CARDS_PER_ROW_LINES = 6;
-      const cards = sections.map((sec, idx) => {
+      const cards = sections.map((sec) => {
+        const realSectionIndex = FEI_MENU_SECTIONS.findIndex((s) => s.key === sec.key);
+        const menuNum = realSectionIndex >= 0 ? realSectionIndex + 1 : 1;
         const allInSec = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey === sec.key);
         const previewCmds = allInSec.slice(0, CARDS_PER_ROW_LINES);
 
@@ -1422,11 +1434,11 @@ class WhatsAppService {
             const shortBadge = (c.badge || sec.badge || 'Cmd').slice(0, 12);
             uniformLines.push(`┃ ⬡ *${options.prefix}${c.name}*  ·  _${shortBadge}_`);
           } else {
-            uniformLines.push(`┃ ⬡ *${options.prefix}menu ${idx + 1}*  ·  _More_`);
+            uniformLines.push(`┃ ⬡ *${options.prefix}menu ${menuNum}*  ·  _More_`);
           }
         }
 
-        const cardTitle = `${sec.icon} ${sec.key.toUpperCase()} (${idx + 1}/${sections.length})`;
+        const cardTitle = `${sec.icon} ${sec.key.toUpperCase()}`;
         const uniformSubtitle = `⚡ ${allInSec.length} Active Commands • ${sec.badge}`;
 
         const headerObj: any = sharedImageMsg
@@ -1450,7 +1462,7 @@ class WhatsAppService {
             )}\n╰━━━━━━━━━━━━━━━┈⊷\n➤ Tap *Open* for all ${allInSec.length} commands`,
           }),
           footer: proto.Message.InteractiveMessage.Footer.create({
-            text: `👑 ${options.ownerName} • Card ${idx + 1}/${sections.length}`,
+            text: `👑 ${options.ownerName} • Section ${menuNum}`,
           }),
           nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
             buttons: [
@@ -1458,15 +1470,14 @@ class WhatsAppService {
                 name: 'quick_reply',
                 buttonParamsJson: JSON.stringify({
                   display_text: `⚡ Open ${sec.key}`,
-                  id: `${options.prefix}menu ${idx + 1}`,
+                  id: `${options.prefix}menu ${menuNum}`,
                 }),
               },
               {
-                name: 'cta_url',
+                name: 'quick_reply',
                 buttonParamsJson: JSON.stringify({
-                  display_text: '🟢 WA Channel',
-                  url: this.getPrimaryChannelUrl(),
-                  merchant_url: this.getPrimaryChannelUrl(),
+                  display_text: '📚 All Menu',
+                  id: `${options.prefix}menu`,
                 }),
               },
             ],
