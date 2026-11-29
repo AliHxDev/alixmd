@@ -12,6 +12,7 @@ import {
   runGroupParticipantsHooks,
 } from './folderCommandExecutor.ts';
 import { handleCommand } from './commands.ts';
+import { buildBrandConfig, sanitizeBrandText, sanitizeOutgoingPayload } from './brandingSanitizer.ts';
 
 function createMockSock(botNum = '923000000001') {
   const sentMessages: Array<{ jid: string; content: any; opts: any; id: string }> = [];
@@ -49,13 +50,17 @@ function createMockSock(botNum = '923000000001') {
   return { sock, sentMessages, participantActions };
 }
 
-test('loadAllFolderCommands loads all 456 plugin files cleanly with 0 errors', () => {
+test('loadAllFolderCommands loads all 461 plugin files cleanly with 0 errors', () => {
   const stats = getLoadedFolderStats();
   assert.equal(stats.errors.length, 0, `Load errors: ${JSON.stringify(stats.errors)}`);
-  assert.equal(stats.totalFiles, 456);
-  assert.ok(stats.uniqueCount >= 1182, `Expected >= 1182 unique commands, got ${stats.uniqueCount}`);
+  assert.equal(stats.totalFiles, 461);
+  assert.ok(stats.uniqueCount >= 1194, `Expected >= 1194 unique commands, got ${stats.uniqueCount}`);
 
-  for (const name of ['menu', 'list', 'ping', 'ai', 'claude', 'calc', 'b64enc', 'ctof', 'reversetext', 'ban', 'kick', 'ttt', 'groupstats', 'play', 'tiktok', 'getpp', 'gettpp', 'take', 'vv', 'vv2', 'yt']) {
+  for (const name of [
+    'menu', 'list', 'ping', 'ai', 'claude', 'calc', 'b64enc', 'ctof', 'reversetext',
+    'ban', 'kick', 'ttt', 'groupstats', 'play', 'tiktok', 'getpp', 'gettpp', 'take', 'vv', 'vv2', 'yt',
+    'hadith', 'ayah', 'namaz', 'crypto', 'fx', 'imdb', 'tvshow', 'recipe', 'gnews', 'wordinfo', 'askai', 'flux',
+  ]) {
     const cmd = findFolderCommand(name);
     assert.ok(cmd, `Expected folder command "${name}" to be registered`);
     assert.equal(typeof cmd.execute, 'function');
@@ -159,6 +164,12 @@ test('.getpp and .gettpp fetch profile picture in DM (fromMe + @lid) and ephemer
     const ppSent1 = sentMessages.find(isImgMsg);
     assert.ok(ppSent1, `Expected .gettpp in DM to send image, got: ${JSON.stringify(sentMessages.map((m) => ({ jid: m.jid, text: m.content?.text, img: m.content?.image })))}`);
     assert.ok(String(ppSent1?.content?.caption || '').includes('923002222222'));
+    assert.equal(/mishu|queen|🌸\s*bot/i.test(String(ppSent1?.content?.caption || '')), false, 'Outgoing caption must not leak foreign branding');
+    assert.equal(
+      ppSent1?.content?.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid,
+      '120363403978278535@newsletter',
+      'Outgoing command response must forward from the user official channel'
+    );
 
     // 2) Ephemeral-wrapped reply in group to @lid participant -> must look up replied user, NOT admin sender
     const before2 = sentMessages.length;
@@ -720,4 +731,127 @@ test('ytFallbackAxios normalizes YouTube URLs and routes dead third-party APIs c
     axios.get = origGet;
   }
 });
+
+test('brandingSanitizer scrubs all foreign bot names/links and enforces user official channel forwarding', () => {
+  const brand = buildBrandConfig({
+    bot_name: 'ALI-MD BOT',
+    owner_name: 'MR ALI MD',
+    menu_forward_channel_jid: '120363403978278535@newsletter',
+    menu_forward_channel_name: 'ALI-MD Official',
+    menu_forward_channel_link: 'https://whatsapp.com/channel/120363403978278535@newsletter',
+    menu_forward_channel_enabled: 'true',
+  });
+
+  const dirty =
+    '🌸 𝗣𝗼𝘄𝗲𝗿𝗲𝗱 𝗯𝘆 𝗠𝗜𝗦𝗛𝗨 𝗤𝗨𝗘𝗘𝗡 💖 | Saved by Queen | TechX MD | KHAN-MD | Knight Bot | ' +
+    'https://whatsapp.com/channel/0029Va90zAnIHphOuO8Msp3A | 120363161513685998@newsletter';
+  const clean = sanitizeBrandText(dirty, brand);
+
+  assert.equal(/mishu|queen|techx|khan-md|knight bot|0029Va90zAnIHphOuO8Msp3A|120363161513685998/i.test(clean), false, `Found leaked brand in: ${clean}`);
+  assert.ok(clean.includes('ALI-MD BOT'));
+  assert.ok(clean.includes('https://whatsapp.com/channel/120363403978278535@newsletter'));
+  assert.ok(clean.includes('120363403978278535@newsletter'));
+
+  const payload = sanitizeOutgoingPayload(
+    {
+      text: 'Hello from 🌸 Bot 🌸',
+      contextInfo: {
+        forwardedNewsletterMessageInfo: {
+          newsletterJid: '120363161513685998@newsletter',
+          newsletterName: 'KnightBot MD',
+        },
+      },
+    },
+    brand
+  );
+  assert.ok(payload.text.includes('ALI-MD BOT'));
+  assert.equal(payload.contextInfo.isForwarded, true);
+  assert.equal(payload.contextInfo.forwardedNewsletterMessageInfo.newsletterJid, '120363403978278535@newsletter');
+  assert.equal(payload.contextInfo.forwardedNewsletterMessageInfo.newsletterName, 'ALI-MD Official');
+
+  // Protocol control frames must not be mutated
+  const reactPayload = { react: { text: '✅', key: { id: 'k1' } } };
+  assert.deepEqual(sanitizeOutgoingPayload(reactPayload, brand), reactPayload);
+});
+
+test('ytFallbackAxios routes dead AI, Lyrics, TikTok, ImageGen, IMDB, Quotes, Prayer, and Weather hosts to live endpoints', async () => {
+  const { createRequire } = await import('module');
+  const req = createRequire(import.meta.url);
+  const ytProxy = req('../bot-runtime/utils/ytFallbackAxios.cjs');
+  const axios = req('axios');
+
+  const origGet = axios.get;
+  const origPost = axios.post;
+
+  axios.post = async (url: string) => {
+    if (url.includes('text.pollinations.ai/openai')) {
+      return { data: { choices: [{ message: { content: 'Live AI Answer 42' } }] } };
+    }
+    throw new Error(`Unexpected POST URL: ${url}`);
+  };
+
+  axios.get = async (url: string) => {
+    if (url.includes('lrclib.net/api/search')) {
+      return { data: [{ trackName: 'Pasoori', artistName: 'Ali Sethi', plainLyrics: 'Agg lavan majboori nu' }] };
+    }
+    if (url.includes('tikwm.com/api')) {
+      return { data: { data: { play: 'https://cdn.tikwm/video.mp4', title: 'Cool TT', author: { nickname: 'Creator' } } } };
+    }
+    if (url.includes('image.pollinations.ai/prompt')) {
+      return { data: Buffer.from('FAKEPNGDATA'), headers: { 'content-type': 'image/png' } };
+    }
+    if (url.includes('api.popcat.xyz/imdb')) {
+      return { data: { title: 'Inception', year: '2010', rating: '8.8' } };
+    }
+    if (url.includes('zenquotes.io/api/random')) {
+      return { data: [{ q: 'Stay hungry, stay foolish.', a: 'Steve Jobs' }] };
+    }
+    if (url.includes('api.aladhan.com/v1/timingsByCity')) {
+      return { data: { data: { timings: { Fajr: '04:30', Dhuhr: '12:15', Asr: '16:45', Maghrib: '18:55', Isha: '20:15' } } } };
+    }
+    if (url.includes('wttr.in/Lahore')) {
+      return {
+        data: {
+          current_condition: [{ temp_C: '31', FeelsLikeC: '33', humidity: '45', windspeedKmph: '12', weatherDesc: [{ value: 'Sunny' }] }],
+          nearest_area: [{ areaName: [{ value: 'Lahore' }], country: [{ value: 'Pakistan' }] }],
+        },
+      };
+    }
+    throw new Error(`Unexpected GET URL: ${url}`);
+  };
+
+  try {
+    const pluginAxios = ytProxy.createPluginAxios();
+
+    const aiRes = await pluginAxios.get('https://api.princetechn.com/api/ai/claude?q=hello');
+    assert.equal(aiRes.data.result, 'Live AI Answer 42');
+    assert.equal(aiRes.data.message, 'Live AI Answer 42');
+
+    const lyricsRes = await pluginAxios.get('https://discardapi.dpdns.org/api/lyrics?q=pasoori');
+    assert.ok(String(lyricsRes.data.lyrics || '').includes('Agg lavan'));
+
+    const ttRes = await pluginAxios.get('https://api.nexoracle.com/downloader/tiktok?url=https://vt.tiktok.com/abc');
+    assert.equal(ttRes.data.result.video, 'https://cdn.tikwm/video.mp4');
+
+    const imgRes = await pluginAxios.get('https://text2img.hideme.eu.org/api?prompt=cyberpunk+cat', { responseType: 'arraybuffer' });
+    assert.ok(Buffer.isBuffer(imgRes.data));
+
+    const imdbRes = await pluginAxios.get('https://apis.davidcyriltech.my.id/imdb?query=Inception');
+    assert.equal(imdbRes.data.movie.title, 'Inception');
+
+    const quoteRes = await pluginAxios.get('https://apis.davidcyriltech.my.id/random/quotes');
+    assert.ok(String(quoteRes.data.quote || '').includes('Stay hungry'));
+
+    const namazRes = await pluginAxios.get('https://api.nexoracle.com/islamic/prayer-times?city=Lahore');
+    assert.equal(namazRes.data.result.Fajr, '04:30');
+
+    const weatherRes = await pluginAxios.get('https://api.openweathermap.org/data/2.5/weather?q=Lahore&appid=deadkey');
+    assert.equal(weatherRes.data.name, 'Lahore');
+    assert.equal(weatherRes.data.main.temp, 31);
+  } finally {
+    axios.get = origGet;
+    axios.post = origPost;
+  }
+});
+
 

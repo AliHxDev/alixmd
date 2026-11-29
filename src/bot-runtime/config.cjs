@@ -27,8 +27,8 @@ const base = {
     .filter(Boolean),
   packname: process.env.PACKNAME || 'MR ALI MD',
   version: '3.0.0',
-  newsletterJid: process.env.NEWSLETTER_JID || '120363161513685998@newsletter',
-  channelLink: process.env.CHANNEL_LINK || 'https://whatsapp.com/channel/0029Va90zAnIHphOuO8Msp3A',
+  newsletterJid: process.env.NEWSLETTER_JID || '120363403978278535@newsletter',
+  channelLink: process.env.CHANNEL_LINK || 'https://whatsapp.com/channel/120363403978278535@newsletter',
   channelName: process.env.CHANNEL_NAME || 'MR ALI MD OFFICIAL',
   newsletterName: process.env.NEWSLETTER_NAME || 'MR ALI MD OFFICIAL',
   groupLink: process.env.GROUP_LINK || 'https://chat.whatsapp.com',
@@ -138,7 +138,7 @@ const config = {
     base.sudoNumbers = Array.isArray(v) ? v : [v];
   },
   get packname() {
-    return base.packname;
+    return getLiveSettings().bot_name || base.packname;
   },
   set packname(v) {
     base.packname = v;
@@ -147,13 +147,15 @@ const config = {
     return base.version;
   },
   get newsletterJid() {
-    return getLiveSettings().newsletter_jid || base.newsletterJid;
+    const s = getLiveSettings();
+    return s.menu_forward_channel_jid || s.newsletter_jid || base.newsletterJid;
   },
   set newsletterJid(v) {
     base.newsletterJid = v;
   },
   get channelLink() {
-    return getLiveSettings().channel_link || base.channelLink;
+    const s = getLiveSettings();
+    return s.menu_forward_channel_link || s.channel_link || base.channelLink;
   },
   set channelLink(v) {
     base.channelLink = v;
@@ -162,16 +164,20 @@ const config = {
     return this.channelLink;
   },
   get channelName() {
-    return base.channelName;
+    const s = getLiveSettings();
+    return s.menu_forward_channel_name || s.bot_name || base.channelName;
+  },
+  get newsletterName() {
+    return this.channelName;
   },
   get GROUP_LINK() {
     return base.groupLink;
   },
   get DESCRIPTION() {
-    return base.description;
+    return `${this.botName} WhatsApp Multi-Device Bot`;
   },
   get DEV() {
-    return base.dev;
+    return this.OWNER_NAME || base.dev;
   },
   get DEFAULT_COUNTRY_CODE() {
     return base.defaultCountryCode;

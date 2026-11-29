@@ -3,6 +3,7 @@ import path from 'path';
 import * as baileysModule from '@whiskeysockets/baileys';
 import { botDb } from '../server/db.ts';
 import { formatUptime } from '../utils/format.ts';
+import { buildBrandConfig, sanitizeOutgoingPayload } from './brandingSanitizer.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -256,13 +257,19 @@ function wrapSocketForTracking(
     get(target, prop, receiver) {
       if (prop === 'sendMessage') {
         return async (jid: string, content: any, sendOpts?: any) => {
-          const sent = await target.sendMessage(jid, content, sendOpts);
+          let finalContent = content;
+          try {
+            const liveSettings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
+            const brand = buildBrandConfig(liveSettings);
+            finalContent = sanitizeOutgoingPayload(content, brand);
+          } catch {}
+          const sent = await target.sendMessage(jid, finalContent, sendOpts);
           if (sent?.key?.id && onMessageSent) {
             const textPreview =
-              typeof content?.text === 'string'
-                ? content.text
-                : typeof content?.caption === 'string'
-                ? content.caption
+              typeof finalContent?.text === 'string'
+                ? finalContent.text
+                : typeof finalContent?.caption === 'string'
+                ? finalContent.caption
                 : '[Media Response]';
             onMessageSent(sent.key.id, textPreview);
           }

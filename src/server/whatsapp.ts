@@ -33,6 +33,7 @@ import {
   resolveIncomingCommand,
   resolveSectionFromMenuQuery,
   getCategorySubmenuMessage,
+  formatUptime,
   DEFAULT_MENU_IMAGE_URL,
 } from '../bot/commands.ts';
 import {
@@ -1535,10 +1536,10 @@ class WhatsAppService {
       const totalVisibleCommands = uniformCards.reduce((sum, c) => sum + c.commands.length, 0);
       const carouselInteractive = proto.Message.InteractiveMessage.create({
         body: proto.Message.InteractiveMessage.Body.create({
-          text: `╭━━━〔 ⚡ *${options.botName.toUpperCase()}* ⚡ 〕━━━┈⊷\n┃ 🎠 *𝗜𝗡𝗧𝗘𝗥𝗔𝗖𝗧𝗜𝗩𝗘 𝗦𝗪𝗜𝗣𝗘 𝗠𝗘𝗡𝗨*\n┃ 🟢 *𝗦𝘁𝗮𝘁𝘂𝘀:* Online (24/7 Active)\n┃ 🔧 *𝗣𝗿𝗲𝗳𝗶𝘅:* [ ${options.prefix} ]\n┃ 📚 *𝗖𝗼𝗺𝗺𝗮𝗻𝗱𝘀:* ${totalVisibleCommands || FEI_COMMANDS_CATALOG.length} Total Commands\n╰━━━━━━━━━━━━━━━━━━┈⊷\n\n➤ Swipe cards left/right ➡️ — saari commands har card me show hain!`,
+          text: `╭───〔 ✦ *${options.botName.toUpperCase()}* ✦ 〕\n│ 🎠 *Interactive Swipe Menu*\n│ 🟢 *Status:* Online 24/7\n│ 🔧 *Prefix:* [ ${options.prefix} ]\n│ 📦 *Commands:* ${totalVisibleCommands || FEI_COMMANDS_CATALOG.length} Ready\n╰─────────────────\n\n➤ Swipe left or right to browse all categories.`,
         }),
         footer: proto.Message.InteractiveMessage.Footer.create({
-          text: `👑 Powered by ${options.ownerName} • Swipe Left/Right ➡️`,
+          text: `✦ Powered by ${options.ownerName} • Swipe Cards ➡️`,
         }),
         carouselMessage: proto.Message.InteractiveMessage.CarouselMessage.create({
           cards,
@@ -2194,9 +2195,9 @@ class WhatsAppService {
               (m) => `${m[1]}@s.whatsapp.net`
             );
 
-            // Construct contextInfo with official WhatsApp newsletter forwarding headers
+            // Construct contextInfo with official WhatsApp newsletter forwarding headers on ALL command replies
             let contextInfo: any = undefined;
-            if ((isMenu || isSwipeCarousel || matchedSubmenuSection) && forwardChannelEnabled && channelJid) {
+            if (forwardChannelEnabled && channelJid) {
               contextInfo = {
                 forwardingScore: 999,
                 isForwarded: true,
@@ -2388,10 +2389,11 @@ class WhatsAppService {
                 ];
 
                 const totalMenuCount = FEI_COMMANDS_CATALOG.length + enabledCustomCmds.length;
+                const liveUptime = formatUptime((Date.now() - this.processStartTime) / 1000);
                 const interactiveGreetingSent = await this.sendInteractiveMessage(sock, remoteJid, {
-                  bodyText: `╭━━━〔 ⚡ *${(currentSettings.bot_name || 'MR ALI MD').toUpperCase()}* ⚡ 〕━━━┈⊷\n┃ 👋 *𝗨𝘀𝗲𝗿:* ${senderName}\n┃ 🟢 *𝗦𝘁𝗮𝘁𝘂𝘀:* Online (24/7 Active)\n┃ ⚙️ *𝗦𝘆𝘀𝘁𝗲𝗺:* Operational\n┃ 🔧 *𝗣𝗿𝗲𝗳𝗶𝘅:* [ ${configuredPrefix} ]\n┃ 🔥 *𝗖𝗼𝗺𝗺𝗮𝗻𝗱𝘀:* ${totalMenuCount} Active\n╰━━━━━━━━━━━━━━━━━━┈⊷\n\n➤ Tap *🎠 Swipe Card Menu* or *📂 Browse Categories* below.`,
+                  bodyText: `╭───〔 ✦ *${(currentSettings.bot_name || 'MR ALI MD').toUpperCase()}* ✦ 〕\n│ 👋 Hello, *${senderName}*!\n│ 🟢 *Status:* Online 24/7\n│ ⏱️ *Uptime:* ${liveUptime}\n│ 🔧 *Prefix:* [ ${configuredPrefix} ]\n│ 📦 *Commands:* ${totalMenuCount} Active\n│ 👑 *Owner:* ${currentSettings.owner_name || 'MR ALI MD'}\n╰─────────────────\n\n➤ Tap *📂 Browse Categories* or *🎠 Swipe Card Menu* below.\n➤ Or type *${configuredPrefix}menu <number>* _(e.g. ${configuredPrefix}menu 2)_`,
                   title: `✦ ${currentSettings.bot_name || 'MR ALI MD'} ✦`,
-                  footer: `👑 Powered by ${currentSettings.owner_name || 'MR ALI MD'}`,
+                  footer: `✦ Powered by ${currentSettings.owner_name || 'MR ALI MD'}`,
                   imageBuffer,
                   imageCacheKey: menuImageUrl,
                   buttons: interactiveButtons,

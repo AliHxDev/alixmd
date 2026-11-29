@@ -1,9 +1,17 @@
 const axios = require('axios');
 const yts = require('yt-search');
+const { translate: gTranslate } = require('@vitalets/google-translate-api');
 
 const YT_WATCH_BASE = 'https://www.youtube.com/watch?v=';
 const TIOO_YT_ENDPOINT = 'https://backend1.tioo.eu.org/YouTube';
 const TIOO_YTS_ENDPOINT = 'https://backend1.tioo.eu.org/yts';
+const TIOO_PIN_ENDPOINT = 'https://backend1.tioo.eu.org/pinterest';
+const POLLINATIONS_OPENAI_ENDPOINT = 'https://text.pollinations.ai/openai';
+const POLLINATIONS_IMG_BASE = 'https://image.pollinations.ai/prompt/';
+const TIKWM_ENDPOINT = 'https://www.tikwm.com/api/';
+const LRCLIB_ENDPOINT = 'https://lrclib.net/api/search';
+
+const STD_UA = 'MR-ALI-MD-Bot/3.0 (https://github.com/mralimd)';
 
 function extractYouTubeId(input) {
   const s = String(input || '').trim();
@@ -16,6 +24,67 @@ function extractYouTubeId(input) {
 function normalizeYouTubeUrl(input) {
   const id = extractYouTubeId(input);
   return id ? `${YT_WATCH_BASE}${id}` : String(input || '').trim();
+}
+
+async function queryLiveAI(promptText, systemPrompt = '') {
+  const q = String(promptText || '').trim();
+  if (!q) throw new Error('Prompt is required');
+
+  const messages = [];
+  if (systemPrompt && String(systemPrompt).trim()) {
+    messages.push({ role: 'system', content: String(systemPrompt).trim() });
+  }
+  messages.push({ role: 'user', content: q });
+
+  const res = await axios.post(
+    POLLINATIONS_OPENAI_ENDPOINT,
+    { model: 'openai', messages },
+    {
+      timeout: 30000,
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': STD_UA,
+      },
+    }
+  );
+
+  const answer =
+    res.data?.choices?.[0]?.message?.content ||
+    (typeof res.data === 'string' ? res.data : '');
+
+  if (!answer || !String(answer).trim()) {
+    throw new Error('AI returned an empty response');
+  }
+  return String(answer).trim();
+}
+
+async function generateLiveImage(promptText, config = {}) {
+  const cleanPrompt = String(promptText || 'cyberpunk neon art').trim();
+  const imgUrl = `${POLLINATIONS_IMG_BASE}${encodeURIComponent(cleanPrompt)}?width=768&height=768&nologo=true`;
+  if (config?.responseType === 'arraybuffer') {
+    const r = await axios.get(imgUrl, {
+      responseType: 'arraybuffer',
+      timeout: 35000,
+      headers: { 'User-Agent': STD_UA },
+    });
+    return {
+      status: 200,
+      headers: { 'content-type': r.headers?.['content-type'] || 'image/jpeg' },
+      data: r.data,
+    };
+  }
+  return {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+    data: {
+      status: true,
+      success: true,
+      url: imgUrl,
+      image: imgUrl,
+      result: imgUrl,
+      data: { url: imgUrl, image: imgUrl, image_url: imgUrl },
+    },
+  };
 }
 
 async function resolveTiooYoutube(rawUrlOrQuery) {
@@ -58,6 +127,59 @@ async function resolveTiooYoutube(rawUrlOrQuery) {
   };
 }
 
+async function resolveTikTokLive(ttUrl) {
+  const res = await axios.get(TIKWM_ENDPOINT, {
+    params: { url: ttUrl, hd: 1 },
+    timeout: 25000,
+  });
+  const d = res.data?.data;
+  if (!d || (!d.play && !d.hdplay && !d.wmplay)) {
+    throw new Error('TikTok video could not be extracted');
+  }
+  const videoUrl = d.hdplay || d.play || d.wmplay;
+  return {
+    status: true,
+    success: true,
+    code: 0,
+    data: d,
+    result: {
+      title: d.title || 'TikTok Video',
+      author: d.author?.nickname || d.author?.unique_id || 'TikTok',
+      thumbnail: d.cover || d.origin_cover || null,
+      video: videoUrl,
+      nowm: videoUrl,
+      no_watermark: videoUrl,
+      audio: d.music || d.music_info?.play || null,
+      download_url: videoUrl,
+      url: videoUrl,
+      duration: d.duration || 0,
+    },
+  };
+}
+
+async function resolveLiveLyrics(query) {
+  const q = String(query || '').trim();
+  const r = await axios.get(LRCLIB_ENDPOINT, {
+    params: { q },
+    timeout: 15000,
+    headers: { 'User-Agent': STD_UA },
+  });
+  const list = Array.isArray(r.data) ? r.data : [];
+  const best = list.find((item) => item?.plainLyrics) || list[0];
+  if (best && (best.plainLyrics || best.syncedLyrics)) {
+    const cleanLyrics = best.plainLyrics || String(best.syncedLyrics || '').replace(/\[\d+:\d+(?:\.\d+)?\]\s*/g, '');
+    return {
+      title: best.trackName || best.name || q,
+      artist: best.artistName || 'Unknown Artist',
+      lyrics: cleanLyrics.trim(),
+      image: null,
+      thumbnail: null,
+      url: '',
+    };
+  }
+  throw new Error('Lyrics not found');
+}
+
 function buildUrlWithParams(url, config) {
   try {
     const parsed = new URL(url);
@@ -72,7 +194,31 @@ function buildUrlWithParams(url, config) {
   }
 }
 
-async function handleYouTubeApiIntercept(urlStr, config = {}) {
+function buildUniversalAiResponse(answer) {
+  return {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+    data: {
+      status: true,
+      success: true,
+      result: answer,
+      results: answer,
+      response: answer,
+      reply: answer,
+      answer,
+      message: answer,
+      msg: answer,
+      data: {
+        text: answer,
+        response: answer,
+        result: answer,
+        msg: answer,
+      },
+    },
+  };
+}
+
+async function handleApiIntercept(urlStr, config = {}) {
   const parsed = buildUrlWithParams(urlStr, config);
   if (!parsed) return null;
 
@@ -80,6 +226,18 @@ async function handleYouTubeApiIntercept(urlStr, config = {}) {
   const pathname = parsed.pathname.toLowerCase();
   const targetUrlParam = parsed.searchParams.get('url') || parsed.searchParams.get('query') || '';
   const formatParam = (parsed.searchParams.get('format') || '').toLowerCase();
+  const promptParam =
+    parsed.searchParams.get('q') ||
+    parsed.searchParams.get('text') ||
+    parsed.searchParams.get('prompt') ||
+    parsed.searchParams.get('question') ||
+    parsed.searchParams.get('query') ||
+    parsed.searchParams.get('content') ||
+    parsed.searchParams.get('msg') ||
+    '';
+  const sysParam = parsed.searchParams.get('prompt') && parsed.searchParams.get('question')
+    ? parsed.searchParams.get('prompt')
+    : '';
 
   // 1. tioo /yts search with resilient yt-search fallback
   if (host === 'backend1.tioo.eu.org' && pathname === '/yts') {
@@ -126,8 +284,9 @@ async function handleYouTubeApiIntercept(urlStr, config = {}) {
   const isPrinceYt = host === 'api.princetechn.com' && /^\/api\/download\/yt/.test(pathname);
   const isHectorYt = host === 'yt-dl.officialhectormanuel.workers.dev';
   const isPrexzyYt = host === 'prexzyapis.com' && /^\/download\/yt/.test(pathname);
+  const isJawadYt = host === 'jawad-tech.vercel.app' && /^\/download\/yt/.test(pathname);
 
-  if (isDavidCyrilYt || isArslanYt || isEliteProYt || isGiftedYt || isPrinceYt || isHectorYt || isPrexzyYt) {
+  if (isDavidCyrilYt || isArslanYt || isEliteProYt || isGiftedYt || isPrinceYt || isHectorYt || isPrexzyYt || isJawadYt) {
     if (isGiftedYt && pathname.includes('alldl') && !extractYouTubeId(targetUrlParam)) {
       return null;
     }
@@ -175,7 +334,6 @@ async function handleYouTubeApiIntercept(urlStr, config = {}) {
       };
     }
 
-    // DavidCyril, Arslan, Gifted, Prince unified shape
     return {
       status: 200,
       headers: { 'content-type': 'application/json' },
@@ -203,7 +361,205 @@ async function handleYouTubeApiIntercept(urlStr, config = {}) {
     };
   }
 
+  // 4. Dead AI Image / Logo / Text2Img endpoints -> Live Pollinations Image Generator
+  const isImageGenDeadHost =
+    host === 'text2img.hideme.eu.org' ||
+    (host === 'jerrycoder.oggyapi.workers.dev' && (pathname.startsWith('/ai/poll') || pathname.startsWith('/ephoto/'))) ||
+    (host === 'api.princetechn.com' && pathname.includes('fluximg')) ||
+    (host === 'api.dreaded.site' && pathname.includes('imagine')) ||
+    (host === 'api.botcahx.eu.org' && pathname.includes('/photooxy/'));
+
+  if (isImageGenDeadHost) {
+    const styleName = pathname.split('/').filter(Boolean).pop() || '';
+    const baseText = promptParam || parsed.searchParams.get('text1') || 'MR ALI MD';
+    const richPrompt = pathname.includes('ephoto') || pathname.includes('photooxy')
+      ? `Stylish glowing 3D typography logo text "${baseText}" in ${styleName} graphic design style, dark clean background, crisp readable letters`
+      : baseText;
+    return generateLiveImage(richPrompt, config);
+  }
+
+  // 5. Dead AI Chat endpoints -> Live Pollinations OpenAI endpoint
+  const isDeadAiChat =
+    (host === 'api.princetechn.com' && pathname.includes('/ai/')) ||
+    (host === 'api.xyro.site' && pathname.includes('/ai/')) ||
+    (host === 'api.zenzxz.my.id' && pathname.includes('/ai/')) ||
+    (host === 'jawad-tech.vercel.app' && pathname.includes('/ai/')) ||
+    host === 'lance-frank-asta.onrender.com' ||
+    (host === 'vapis.my.id' && pathname.includes('/openai')) ||
+    (host === 'api.ryzendesu.vip' && pathname.includes('/ai/')) ||
+    (host === 'apis.davidcyriltech.my.id' && pathname.includes('/ai/chatbot')) ||
+    (host === 'api.giftedtech.co.ke' && pathname.includes('/ai/')) ||
+    (host === 'api.siputzx.my.id' && pathname.includes('/ai/')) ||
+    (host === 'api.dreaded.site' && /\/(chatgpt|gpt|gemini|claude|ai)/.test(pathname)) ||
+    (host === 'delirius-apiofc.vercel.app' && pathname.startsWith('/ia/')) ||
+    (host === 'luxurystudioweb.com' && pathname.startsWith('/ai/api/') && pathname.length > '/ai/api/'.length);
+
+  if (isDeadAiChat && promptParam) {
+    const answer = await queryLiveAI(promptParam, sysParam);
+    return buildUniversalAiResponse(answer);
+  }
+
+  // 6. Dead TikTok Downloader endpoints -> Live TikWM API
+  const isDeadTikTok =
+    (host === 'api.nexoracle.com' && pathname.includes('tiktok')) ||
+    (host === 'jerrycoder.oggyapi.workers.dev' && pathname.includes('tiktok')) ||
+    (host === 'api.princetechn.com' && pathname.includes('tiktok')) ||
+    (host === 'api.giftedtech.co.ke' && pathname.includes('tiktok')) ||
+    (host === 'apis.davidcyriltech.my.id' && pathname.includes('tiktok'));
+
+  if (isDeadTikTok && targetUrlParam) {
+    const tt = await resolveTikTokLive(targetUrlParam);
+    return { status: 200, headers: { 'content-type': 'application/json' }, data: tt };
+  }
+
+  // 7. Dead Pinterest Search endpoints -> Live tioo Pinterest
+  const isDeadPinterestSearch =
+    (host === 'api.siputzx.my.id' && pathname.includes('pinterest')) ||
+    (host === 'api.princetechn.com' && pathname.includes('pinterest'));
+
+  if (isDeadPinterestSearch && (promptParam || parsed.searchParams.get('query'))) {
+    const q = promptParam || parsed.searchParams.get('query');
+    const r = await axios.get(TIOO_PIN_ENDPOINT, { params: { q }, timeout: 15000 });
+    const items = r.data?.result?.result || [];
+    const mapped = items
+      .map((it) => ({
+        title: it.caption || q,
+        image: it.image || it.images_url || it.url,
+        images_url: it.image || it.images_url || it.url,
+        url: it.image || it.images_url || it.url,
+      }))
+      .filter((x) => x.image);
+    return {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      data: { status: true, success: true, data: mapped, result: mapped },
+    };
+  }
+
+  // 8. Dead Lyrics APIs -> Live LRCLIB API
+  const isDeadLyrics =
+    (host === 'discardapi.dpdns.org' && pathname.includes('lyrics')) ||
+    (host === 'api.vreden.my.id' && pathname.includes('lyrics')) ||
+    (host === 'api.siputzx.my.id' && pathname.includes('lyrics'));
+
+  if (isDeadLyrics) {
+    const songQuery = parsed.searchParams.get('song') || parsed.searchParams.get('query') || promptParam;
+    const lyr = await resolveLiveLyrics(songQuery);
+    return {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      data: {
+        status: true,
+        success: true,
+        result: { ...lyr, message: lyr },
+        data: lyr,
+      },
+    };
+  }
+
+  // 9. Dead IMDB API -> Live Popcat IMDB
+  if (host === 'apis.davidcyriltech.my.id' && pathname.includes('imdb')) {
+    const q = parsed.searchParams.get('query') || promptParam;
+    const r = await axios.get('https://api.popcat.xyz/imdb', { params: { q }, timeout: 15000 });
+    return {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      data: { status: true, movie: r.data, result: r.data },
+    };
+  }
+
+  // 10. Dead Translate API -> Local Google Translate package
+  if (host === 'api.dreaded.site' && pathname.includes('translate')) {
+    const txt = parsed.searchParams.get('text') || promptParam;
+    const to = parsed.searchParams.get('lang') || parsed.searchParams.get('to') || 'en';
+    const tr = await gTranslate(txt, { to });
+    return {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      data: { status: true, translated: tr.text, result: tr.text, text: tr.text },
+    };
+  }
+
+  // 11. Dead Quote / Flirt APIs -> Live ZenQuotes
+  if (
+    (host === 'apis.davidcyriltech.my.id' && pathname.includes('quotes')) ||
+    (host === 'api.shizo.top' && pathname.includes('quote'))
+  ) {
+    const r = await axios.get('https://zenquotes.io/api/random', { timeout: 10000 });
+    const item = Array.isArray(r.data) ? r.data[0] : {};
+    const quoteText = item?.q ? `${item.q} — ${item.a || 'Unknown'}` : 'Stay focused and keep building.';
+    return {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      data: {
+        status: true,
+        result: quoteText,
+        quote: item?.q || quoteText,
+        author: item?.a || 'Unknown',
+        response: { quote: item?.q || quoteText, author: item?.a || 'Unknown' },
+      },
+    };
+  }
+
+  // 12. OpenWeatherMap fallback via live wttr.in when expired/blocked
+  if (host === 'api.openweathermap.org' && pathname.includes('/weather')) {
+    const city = parsed.searchParams.get('q') || 'Lahore';
+    try {
+      const r = await axios.get(parsed.toString(), { ...config, timeout: 8000 });
+      if (r.status === 200 && r.data?.main) return r;
+    } catch {}
+    const w = await axios.get(`https://wttr.in/${encodeURIComponent(city)}?format=j1`, { timeout: 12000 });
+    const cur = w.data?.current_condition?.[0] || {};
+    const area = w.data?.nearest_area?.[0]?.areaName?.[0]?.value || city;
+    return {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      data: {
+        name: area,
+        weather: [{ description: cur.weatherDesc?.[0]?.value || 'Clear sky' }],
+        main: {
+          temp: Number(cur.temp_C || 25),
+          feels_like: Number(cur.FeelsLikeC || cur.temp_C || 25),
+          humidity: Number(cur.humidity || 50),
+        },
+        wind: { speed: Number(cur.windspeedKmph || 10) },
+      },
+    };
+  }
+
+  // 13. Dead Prayer-Times host -> Live AlAdhan API
+  if (host === 'api.nexoracle.com' && pathname.includes('prayer')) {
+    const city = parsed.searchParams.get('city') || parsed.searchParams.get('q') || 'Lahore';
+    const country = parsed.searchParams.get('country') || 'Pakistan';
+    const r = await axios.get('https://api.aladhan.com/v1/timingsByCity', {
+      params: { city, country, method: 1 },
+      timeout: 12000,
+    });
+    const timings = r.data?.data?.timings || {};
+    return {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      data: { status: true, result: { city, country, timings, date: r.data?.data?.date?.readable || '' } },
+    };
+  }
+
   return null;
+}
+
+function withSafeHeaders(urlStr, config = {}) {
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.hostname.endsWith('wikipedia.org') || parsed.hostname.endsWith('wikimedia.org')) {
+      return {
+        ...config,
+        headers: {
+          'User-Agent': STD_UA,
+          ...(config.headers || {}),
+        },
+      };
+    }
+  } catch {}
+  return config;
 }
 
 function createPluginAxios() {
@@ -211,31 +567,33 @@ function createPluginAxios() {
     async apply(target, thisArg, argArray) {
       const [urlOrConfig, maybeConfig] = argArray;
       if (typeof urlOrConfig === 'string') {
-        const intercepted = await handleYouTubeApiIntercept(urlOrConfig, maybeConfig || {});
+        const intercepted = await handleApiIntercept(urlOrConfig, maybeConfig || {});
         if (intercepted) return intercepted;
+        return Reflect.apply(target, thisArg, [urlOrConfig, withSafeHeaders(urlOrConfig, maybeConfig || {})]);
       } else if (urlOrConfig && typeof urlOrConfig === 'object') {
         if ((!urlOrConfig.method || String(urlOrConfig.method).toUpperCase() === 'GET') && urlOrConfig.url) {
-          const intercepted = await handleYouTubeApiIntercept(urlOrConfig.url, urlOrConfig);
+          const intercepted = await handleApiIntercept(urlOrConfig.url, urlOrConfig);
           if (intercepted) return intercepted;
         }
+        return Reflect.apply(target, thisArg, [withSafeHeaders(urlOrConfig.url || '', urlOrConfig)]);
       }
       return Reflect.apply(target, thisArg, argArray);
     },
     get(target, prop, receiver) {
       if (prop === 'get') {
         return async (url, config = {}) => {
-          const intercepted = await handleYouTubeApiIntercept(url, config);
+          const intercepted = await handleApiIntercept(url, config);
           if (intercepted) return intercepted;
-          return target.get(url, config);
+          return target.get(url, withSafeHeaders(url, config));
         };
       }
       if (prop === 'request') {
         return async (config = {}) => {
           if ((!config.method || String(config.method).toUpperCase() === 'GET') && config.url) {
-            const intercepted = await handleYouTubeApiIntercept(config.url, config);
+            const intercepted = await handleApiIntercept(config.url, config);
             if (intercepted) return intercepted;
           }
-          return target.request(config);
+          return target.request(withSafeHeaders(config.url || '', config));
         };
       }
       const val = Reflect.get(target, prop, receiver);
@@ -247,8 +605,13 @@ function createPluginAxios() {
 module.exports = {
   createPluginAxios,
   resolveTiooYoutube,
+  resolveTikTokLive,
+  resolveLiveLyrics,
+  queryLiveAI,
+  generateLiveImage,
   normalizeYouTubeUrl,
   extractYouTubeId,
   TIOO_YT_ENDPOINT,
   TIOO_YTS_ENDPOINT,
+  POLLINATIONS_OPENAI_ENDPOINT,
 };

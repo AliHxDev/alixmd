@@ -22,18 +22,14 @@ export const DEFAULT_MENU_IMAGE_URL = CONNECTION_WELCOME_IMAGE_URL;
 
 export const DEFAULT_RENDER_PAIRING_BASE_URL = 'https://alixmd-7de8.onrender.com';
 
-export const CONNECTION_WELCOME_MESSAGE = `╭━━━〔 ⚡ 𝗠𝗥 𝗔𝗟𝗜 𝗠𝗗 ⚡ 〕━━━┈⊷
-┃ 🟢 𝗦𝘁𝗮𝘁𝘂𝘀: 𝗖𝗼𝗻𝗻𝗲𝗰𝘁𝗲𝗱
-┃ ⚙️ 𝗦𝘆𝘀𝘁𝗲𝗺: 𝗔𝗰𝘁𝗶𝘃𝗲
-┃ 🌐 𝗦𝗲𝗿𝘃𝗲𝗿: 𝗥𝘂𝗻𝗻𝗶𝗻𝗴
-┃ 🔥 𝗠𝗼𝗱𝘂𝗹𝗲𝘀: ${FEI_COMMANDS_CATALOG.length} 𝗖𝗼𝗺𝗺𝗮𝗻𝗱𝘀
-╰━━━━━━━━━━━━━━━━━━┈⊷
+export const CONNECTION_WELCOME_MESSAGE = `╭───〔 ✦ *MR ALI MD* ✦ 〕
+│ 🟢 *Status:* Connected
+│ ⚙️ *System:* Active 24/7
+│ 📦 *Commands:* ${FEI_COMMANDS_CATALOG.length} Ready
+╰─────────────────
 
- ➤ *.𝗺𝗲𝗻𝘂* • *.𝘀𝘄𝗶𝗽𝗲𝗺𝗲𝗻𝘂* • *.𝗽𝗮𝗶𝗿* type karein
-
-╭━━━〔 👑 𝗣𝗢𝗪𝗘𝗥𝗘𝗗 𝗕𝗬 〕━━━┈⊷
-┃ 🚀 𝗠𝗥 𝗔𝗟𝗜 𝗠𝗗
-╰━━━━━━━━━━━━━━━━━━┈⊷`;
+➤ Type *.menu* • *.swipemenu* • *.pair*
+✦ _Powered by MR ALI MD_`;
 
 const CATEGORY_ICONS: Record<string, string> = (() => {
   const map: Record<string, string> = { custom: '📦' };
@@ -138,33 +134,49 @@ export function getMenuMessage(
   const totalCommands = Object.values(categoriesMap).reduce((acc, list) => acc + list.length, 0);
   const totalCategories = Object.keys(categoriesMap).length;
 
-  let menu = `╭━━━〔 ✦ ${botName} ✦ 〕━━━╮
-┃
-┃ 👋 Hello, ${userName}!
-┃ ⚡ Status: Online
-┃ ⏱️ Uptime: ${uptime}
-┃ 🔧 Prefix: [ ${prefix} ]
-┃ 📦 Commands: ${totalCommands}
-┃ 📂 Categories: ${totalCategories}
-┃ 📅 Date: ${dateStr} | ⏰ ${timeStr}
-┃ 👑 Owner: ${ownerName}
-┃ 🌐 Mode: Public
-┃
-╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n`;
-
-  menu += `┏━━━〔 📚 *COMMAND CATEGORIES* 〕━━━┓\n`;
-  FEI_MENU_SECTIONS.forEach((sec, idx) => {
-    const count = (categoriesMap[sec.key] || []).length;
-    menu += `┃ ${String(idx + 1).padStart(2, '0')} ${sec.icon} ${sec.key}  ‹${count}›\n`;
-  });
+  const sectionEntries = FEI_MENU_SECTIONS.map((sec, idx) => ({
+    num: String(idx + 1).padStart(2, '0'),
+    icon: sec.icon,
+    key: sec.key,
+    count: (categoriesMap[sec.key] || []).length,
+  }));
   if (categoriesMap.Custom?.length) {
-    menu += `┃ ${String(FEI_MENU_SECTIONS.length + 1).padStart(2, '0')} 📦 Custom  ‹${categoriesMap.Custom.length}›\n`;
+    sectionEntries.push({
+      num: String(FEI_MENU_SECTIONS.length + 1).padStart(2, '0'),
+      icon: '📦',
+      key: 'Custom',
+      count: categoriesMap.Custom.length,
+    });
   }
-  menu += `┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛\n`;
-  menu += `\n💡 *${prefix}menu <number|category>* → e.g. *${prefix}menu 2* or *${prefix}menu ai*`;
-  menu += `\n💡 *${prefix}menu all* → view full list | *${prefix}swipemenu* → swipe cards`;
-  menu += `\n\n╭━━━〔 👑 𝗣𝗢𝗪𝗘𝗥𝗘𝗗 𝗕𝗬 〕━━━┈⊷\n┃ 🚀 *${ownerName.toUpperCase()}*\n┃ 🔍 google.com/search?q=mr+ali+md\n╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┈⊷`;
-  menu += `\n\n╭━━━━━━━━━━━━━━━━━━━━━━╮\n┃ ⚡ ${footer}\n╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+
+  let menu = `╭───〔 ✦ *${botName.toUpperCase()}* ✦ 〕\n`;
+  menu += `│ 👋 Hello, *${userName}*!\n`;
+  menu += `│ 🟢 *Status:* Online  •  *Mode:* Public\n`;
+  menu += `│ ⏱️ *Uptime:* ${uptime}  •  *Prefix:* [ ${prefix} ]\n`;
+  menu += `│ 📦 *Commands:* ${totalCommands} (${totalCategories} Categories)\n`;
+  menu += `│ 📅 ${dateStr}  •  ⏰ ${timeStr}\n`;
+  menu += `│ 👑 *Owner:* ${ownerName}\n`;
+  menu += `╰─────────────────\n\n`;
+
+  menu += `╭───〔 📚 *CATEGORIES* 〕\n`;
+  for (let i = 0; i < sectionEntries.length; i += 2) {
+    const left = sectionEntries[i];
+    const right = sectionEntries[i + 1];
+    const leftStr = `${left.num} ${left.icon} ${left.key} (${left.count})`;
+    if (right) {
+      const rightStr = `${right.num} ${right.icon} ${right.key} (${right.count})`;
+      menu += `│ ${leftStr}  •  ${rightStr}\n`;
+    } else {
+      menu += `│ ${leftStr}\n`;
+    }
+  }
+  menu += `╰─────────────────\n\n`;
+
+  menu += `⚡ *Quick Guide:*\n`;
+  menu += `• *${prefix}menu <no|name>* — Open category _(e.g. ${prefix}menu 2)_\n`;
+  menu += `• *${prefix}swipemenu* — Interactive swipe cards\n`;
+  menu += `• *${prefix}pair <number>* — Link WhatsApp device\n\n`;
+  menu += `✦ *${footer}*`;
 
   return menu.trim();
 }
@@ -257,35 +269,34 @@ export function getCategorySubmenuMessage(
 
   const ownerName = options.ownerName || 'MR ALI MD';
 
-  let msg = `╭━━━〔 ${icon} ${catUpper} COMMANDS 〕━━━╮\n`;
-  msg += `┃ 👋 Hello, ${userName}!\n`;
-  msg += `┃ 🤖 Bot: ${botName}\n`;
-  msg += `┃ ⏱️ Uptime: ${uptime}\n`;
-  msg += `┃ 🔧 Prefix: [ ${prefix} ]\n`;
-  msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n`;
+  let msg = `╭───〔 ${icon} *${catUpper} COMMANDS* 〕\n`;
+  msg += `│ 👋 Hello, *${userName}*!\n`;
+  msg += `│ 🤖 *Bot:* ${botName}  •  *Prefix:* [ ${prefix} ]\n`;
+  msg += `│ ⏱️ *Uptime:* ${uptime}  •  *Total:* ${catalogCommands.length}\n`;
+  msg += `╰─────────────────\n\n`;
 
   if (catalogCommands.length > 0) {
-    msg += `┌───⭓ 🛠️ ${catUpper} (${catalogCommands.length}) ⭓───\n`;
+    msg += `╭───〔 ✦ *COMMANDS LIST* ✦ 〕\n`;
     const names = catalogCommands.map((c) => `*${prefix}${c.name}*`);
-    const perLine = names.length > 80 ? 4 : names.length > 35 ? 3 : names.length > 16 ? 2 : 1;
+    const perLine = names.length > 80 ? 4 : names.length > 35 ? 3 : names.length > 14 ? 2 : 1;
     for (let i = 0; i < names.length; i += perLine) {
-      msg += `│ ⬡ ${names.slice(i, i + perLine).join('  •  ')}\n`;
+      msg += `│ ▸ ${names.slice(i, i + perLine).join('  •  ')}\n`;
     }
-    msg += `└───────────────────⭓\n`;
+    msg += `╰─────────────────\n`;
   }
 
   const catalogNames = new Set(catalogCommands.map((c) => c.name.toLowerCase()));
   const extraCustom = customInCat.filter((c) => !catalogNames.has(c.name.toLowerCase()));
   if (extraCustom.length > 0) {
-    msg += `\n┌───⭓ 📦 CUSTOM COMMANDS (${extraCustom.length}) ⭓───\n`;
+    msg += `\n╭───〔 📦 *CUSTOM (${extraCustom.length})* 〕\n`;
     for (const c of extraCustom) {
-      msg += `│ ⬡ *${prefix}${c.name}*\n`;
+      msg += `│ ▸ *${prefix}${c.name}*\n`;
     }
-    msg += `└───────────────────⭓\n`;
+    msg += `╰─────────────────\n`;
   }
 
-  msg += `\n╭━━━〔 👑 𝗣𝗢𝗪𝗘𝗥𝗘𝗗 𝗕𝗬 〕━━━┈⊷\n┃ 🚀 *${ownerName.toUpperCase()}*\n┃ 🔍 google.com/search?q=mr+ali+md\n╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┈⊷`;
-  msg += `\n\n💡 _Type *${prefix}menu*, *${prefix}swipemenu*, or *${prefix}pair* anytime!_`;
+  msg += `\n💡 _Type *${prefix}menu* for categories or *${prefix}swipemenu* for cards_\n`;
+  msg += `✦ *Powered by ${ownerName}*`;
   return msg.trim();
 }
 

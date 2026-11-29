@@ -41,12 +41,37 @@ function normalizeCommandUsage(name: string, aliases: string[] = [], rawUsage?: 
   return `.${cleanName} ${raw}`;
 }
 
+const ADDED_PRO_COMMANDS: FeiCommandSpec[] = [
+  { name: 'hadith', aliases: ['bukhari', 'hadees'], sectionKey: 'Islamic', usage: '.hadith [number]', description: 'Read authentic Sahih al-Bukhari Hadith', badge: 'Islamic', featured: true },
+  { name: 'ayah', aliases: ['ayat', 'verse'], sectionKey: 'Islamic', usage: '.ayah [surah:ayah]', description: 'Quran Ayah with Arabic, Urdu & English translation', badge: 'Islamic', featured: true },
+  { name: 'namaz', aliases: ['salat', 'prayertimes', 'azan'], sectionKey: 'Islamic', usage: '.namaz <city> [country]', description: 'Accurate daily Prayer / Namaz times for any city', badge: 'Islamic', featured: true },
+  { name: 'crypto', aliases: ['coin', 'btcprice'], sectionKey: 'Finance', usage: '.crypto <coin>', description: 'Live cryptocurrency prices in USD & PKR', badge: 'Finance', featured: true },
+  { name: 'fx', aliases: ['rate', 'exchange'], sectionKey: 'Finance', usage: '.fx <amount> <FROM> <TO>', description: 'Live foreign exchange currency converter', badge: 'Finance', featured: true },
+  { name: 'imdb', aliases: ['film', 'movieinfo'], sectionKey: 'Media', usage: '.imdb <movie name>', description: 'Search IMDB movie ratings, cast & poster', badge: 'Media', featured: true },
+  { name: 'tvshow', aliases: ['series', 'drama'], sectionKey: 'Media', usage: '.tvshow <series name>', description: 'Search TV shows & web series info', badge: 'Media' },
+  { name: 'recipe', aliases: ['cook', 'meal'], sectionKey: 'Utility', usage: '.recipe <dish name>', description: 'Find dish recipes with ingredients & steps', badge: 'Utility' },
+  { name: 'gnews', aliases: ['headlines', 'breaking'], sectionKey: 'Utility', usage: '.gnews [topic]', description: 'Live breaking news headlines (Pakistan & World)', badge: 'Utility', featured: true },
+  { name: 'wordinfo', aliases: ['dict', 'meaning'], sectionKey: 'Utility', usage: '.wordinfo <word>', description: 'English dictionary definitions & phonetics', badge: 'Utility' },
+  { name: 'askai', aliases: ['smartai', 'askgpt'], sectionKey: 'AI', usage: '.askai <question>', description: 'Fast live AI assistant (supports reply context)', badge: 'AI', featured: true },
+  { name: 'flux', aliases: ['artai', 'drawai', 'genimg'], sectionKey: 'AI', usage: '.flux <prompt>', description: 'Generate HD AI artwork from text prompts', badge: 'AI', featured: true },
+];
+
 export const FEI_MENU_SECTIONS: FeiMenuSection[] = catalogData.sections as FeiMenuSection[];
 
-export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = (catalogData.commands as FeiCommandSpec[]).map((cmd) => ({
-  ...cmd,
-  usage: normalizeCommandUsage(cmd.name, cmd.aliases, cmd.usage),
-}));
+export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = (() => {
+  const base = (catalogData.commands as FeiCommandSpec[]).map((cmd) => ({
+    ...cmd,
+    usage: normalizeCommandUsage(cmd.name, cmd.aliases, cmd.usage),
+  }));
+  const seen = new Set(base.map((c) => c.name.toLowerCase()));
+  for (const extra of ADDED_PRO_COMMANDS) {
+    if (!seen.has(extra.name.toLowerCase())) {
+      seen.add(extra.name.toLowerCase());
+      base.push(extra);
+    }
+  }
+  return base;
+})();
 
 export const FEI_COMMAND_LOOKUP: Map<string, FeiCommandSpec> = (() => {
   const map = new Map<string, FeiCommandSpec>();

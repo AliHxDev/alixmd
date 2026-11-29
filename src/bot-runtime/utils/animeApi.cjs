@@ -12,24 +12,26 @@ async function nekosBest(category = 'waifu') {
   return item ? { url: item.url, source: 'nekos.best', artist: item.artist_name || '' } : null;
 }
 
-async function waifuPics(category = 'waifu', type = 'sfw') {
-  const r = await axios.get(`https://api.waifu.pics/${type}/${encodeURIComponent(category || 'waifu')}`, { timeout: 12000 });
-  return r.data?.url ? { url: r.data.url, source: 'waifu.pics' } : null;
+async function waifuPics(category = 'waifu') {
+  const safeCat = NEKOS_BEST_CATS.includes(String(category || '').toLowerCase()) ? category : 'waifu';
+  return nekosBest(safeCat);
 }
 
 async function nekosia(category = 'catgirl') {
   try {
-    const r = await axios.get(`https://api.nekosia.cat/api/v1/images/${encodeURIComponent(category)}`, { timeout: 12000 });
-    const url = r.data?.image?.compressed?.url || r.data?.image?.original?.url;
-    if (url) return { url, source: 'nekosia.cat' };
+    const res = await nekosBest('neko');
+    if (res?.url) return res;
   } catch {}
-  return waifuPics('neko');
+  return {
+    url: `https://image.pollinations.ai/prompt/anime%20${encodeURIComponent(category || 'waifu')}%20artwork?width=768&height=768&nologo=true`,
+    source: 'pollinations',
+  };
 }
 
 async function randomImage(category = 'waifu') {
   const providers = [
     () => nekosBest(category),
-    () => waifuPics(category),
+    () => nekosBest('waifu'),
     () => nekosia(category),
   ];
   for (const fn of providers) {

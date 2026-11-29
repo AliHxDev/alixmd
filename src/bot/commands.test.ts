@@ -18,18 +18,14 @@ import {
 import { FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS } from './commandCatalog.ts';
 import { buildUniformSwipeMenuCards, packCommandsIntoCompactLines } from './swipeMenuBuilder.ts';
 
-test('FEI_COMMANDS_CATALOG contains all 28 modules and 1,183 active commands (.menu, .swipemenu, .pair + folder plugins)', () => {
+test('FEI_COMMANDS_CATALOG contains all 28 modules and 1,195 active commands (.menu, .swipemenu, .pair + folder plugins + new live tools)', () => {
   assert.equal(FEI_MENU_SECTIONS.length, 28);
-  assert.equal(FEI_COMMANDS_CATALOG.length, 1183);
+  assert.equal(FEI_COMMANDS_CATALOG.length, 1195);
 
   const names = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name));
-  assert.ok(names.has('menu'));
-  assert.ok(names.has('swipemenu'));
-  assert.ok(names.has('pair'));
-  assert.ok(names.has('calc'));
-  assert.ok(names.has('b64enc'));
-  assert.ok(names.has('kick'));
-  assert.ok(names.has('audio'));
+  for (const name of ['menu', 'swipemenu', 'pair', 'calc', 'b64enc', 'kick', 'audio', 'hadith', 'ayah', 'namaz', 'crypto', 'fx', 'imdb', 'tvshow', 'recipe', 'gnews', 'wordinfo', 'askai', 'flux']) {
+    assert.ok(names.has(name), `Expected catalog command "${name}"`);
+  }
 });
 
 test('isMenuCommand, isMenuOverviewQuery, isSwipeCarouselCommand, and isPairCommand match variations accurately', () => {
@@ -116,12 +112,14 @@ test('extractMessageContentText handles various structures and unwrapping', () =
 
 test('handleCommand responds to .menu, .swipemenu, .pair, .menu <section|cmd>, folder catalog hints, and custom plugins', async () => {
   const menuRes = handleCommand('.menu', { senderName: 'Ali', customCommands: [] });
-  assert.ok(menuRes?.includes('Hello, Ali!'));
+  assert.ok(menuRes?.includes('Hello, *Ali*!'));
   assert.ok(menuRes?.includes('General'));
   assert.ok(menuRes?.includes('28'));
+  assert.equal(menuRes?.includes('google.com/search?q=mr+ali+md'), false);
+  assert.ok(menuRes?.includes('╭───〔'));
 
   const swipeRes = handleCommand('.swipemenu', { senderName: 'Ali', customCommands: [] });
-  assert.ok(swipeRes?.includes('Hello, Ali!'));
+  assert.ok(swipeRes?.includes('Hello, *Ali*!'));
   assert.ok(swipeRes?.includes('.swipemenu'));
 
   const pairUsageRes = handleCommand('.pair', { senderName: 'Ali', customCommands: [] });
@@ -195,7 +193,7 @@ test('getCategorySubmenuMessage renders General commands and huge Fun category c
     uptime: '5h',
   });
   assert.ok(rendered.includes('GENERAL COMMANDS'));
-  assert.ok(rendered.includes('Hello, Ali!'));
+  assert.ok(rendered.includes('Hello, *Ali*!'));
   assert.ok(rendered.includes('.menu'));
   assert.ok(rendered.includes('.swipemenu'));
   assert.ok(rendered.includes('.ping'));
@@ -249,7 +247,7 @@ test('buildUniformSwipeMenuCards renders 10 uniform-height cards covering all 28
   }
 
   const totalCommandsInCards = cards.reduce((acc, c) => acc + c.commands.length, 0);
-  assert.equal(totalCommandsInCards, 1183);
+  assert.equal(totalCommandsInCards, 1195);
   assert.ok(resolveSectionFromMenuQuery('.menu 1', '.') === 'General');
   assert.ok(resolveSectionFromMenuQuery('mnu_ai', '.') === 'AI');
 

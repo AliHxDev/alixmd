@@ -168,22 +168,22 @@ export function buildUniformSwipeMenuCards(options: {
     const paddedLines = [...packed];
     paddedLines.push(
       remaining > 0
-        ? `┃ ➕ *+${remaining} more* → _${prefix}menu ${secIndex}_`
-        : `┃ 💡 _Tap button below for details_`
+        ? `│ ➕ *+${remaining} more* — _${prefix}menu ${secIndex}_`
+        : `│ 💡 _Tap button below to explore_`
     );
     while (paddedLines.length < maxLines) {
-      paddedLines.push('┃ \u200B');
+      paddedLines.push('│ \u200B');
     }
 
     const title = `${group.icon} ${group.title} (${cardNumber}/${totalCards})`;
-    const subtitle = `⚡ ${commands.length} Commands • ${group.sectionKeys.join(' / ')}`;
+    const subtitle = `✦ ${commands.length} Commands • ${group.sectionKeys.join(' / ')}`;
     const buttonLabel = `⚡ Open ${group.primarySectionKey}`;
     const bodyText =
-      `╭━━〔 ${group.icon} *${group.title}* 〕━━┈⊷\n` +
-      `${paddedLines.join('\n')}\n` +
-      `╰━━━━━━━━━━━━━━━┈⊷\n` +
-      `📂 *Sections:* ${group.sectionKeys.join(' • ')}`;
-    const footerText = `👑 ${ownerName} • ${commands.length} Cmds • Card ${cardNumber}/${totalCards}`;
+      `╭───〔 ${group.icon} *${group.title}* 〕\n` +
+      `${paddedLines.map((l) => l.replace(/^┃/, '│')).join('\n')}\n` +
+      `╰─────────────────\n` +
+      `📂 _${group.sectionKeys.join(' • ')}_`;
+    const footerText = `✦ ${ownerName} • ${commands.length} Cmds • ${cardNumber}/${totalCards}`;
 
     return {
       cardNumber,
