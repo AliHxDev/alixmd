@@ -2073,6 +2073,17 @@ class WhatsAppService {
                 console.log(
                   `[ViewOnceCache] id=${m.key?.id} type=${type} media=${meta.mediaKeyName} url=${meta.hasUrl} directPath=${meta.hasDirectPath} key=${meta.hasMediaKey}`
                 );
+                // If view-once arrived with mediaKey but stripped url/directPath, immediately request media retry
+                if (!meta.hasUrl && !meta.hasDirectPath && meta.hasMediaKey && typeof (sock as any).updateMediaMessage === 'function') {
+                  void (async () => {
+                    try {
+                      const refreshed = await (sock as any).updateMediaMessage(m);
+                      if (refreshed?.message) {
+                        cacheIncomingMessage({ key: m.key, message: refreshed.message });
+                      }
+                    } catch {}
+                  })();
+                }
               }
             } else if (
               m?.key?.id &&
@@ -2087,6 +2098,48 @@ class WhatsAppService {
               };
               if (typeof (sock as any).requestPlaceholderResend === 'function') {
                 void (sock as any).requestPlaceholderResend(m.key, msgData).catch(() => {});
+              }
+              if (typeof (sock as any).sendPeerDataOperationMessage === 'function' && m.key?.remoteJid) {
+                void (async () => {
+                  try {
+                    const jids = new Set<string>([String(m.key.remoteJid)]);
+                    if (m.key.remoteJidAlt) jids.add(String(m.key.remoteJidAlt));
+                    const lidMapping = (sock as any).signalRepository?.lidMapping;
+                    if (lidMapping) {
+                      for (const j of Array.from(jids)) {
+                        try {
+                          if (j.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
+                            const pn = await lidMapping.getPNForLID(j);
+                            if (pn) jids.add(String(pn));
+                          } else if (j.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
+                            const lid = await lidMapping.getLIDForPN(j);
+                            if (lid) jids.add(String(lid));
+                          }
+                        } catch {}
+                      }
+                    }
+                    const batchKeys: any[] = [];
+                    for (const rJid of jids) {
+                      for (const fm of [Boolean(m.key.fromMe), !m.key.fromMe]) {
+                        batchKeys.push({
+                          messageKey: {
+                            remoteJid: rJid,
+                            fromMe: fm,
+                            id: m.key.id,
+                            ...(m.key.participant ? { participant: m.key.participant } : {}),
+                          },
+                        });
+                      }
+                    }
+                    await new Promise((r) => setTimeout(r, 350));
+                    if (!getCachedViewOnceBuffer(m.key.id, m.key.remoteJid)) {
+                      await (sock as any).sendPeerDataOperationMessage({
+                        placeholderMessageResendRequest: batchKeys.slice(0, 8),
+                        peerDataOperationRequestType: 4,
+                      });
+                    }
+                  } catch {}
+                })();
               }
               if (typeof (sock as any).fetchMessageHistory === 'function' && m.key?.remoteJid) {
                 const tsMs = Number(m.messageTimestamp || Math.floor(Date.now() / 1000)) * 1000;
@@ -2848,6 +2901,62 @@ class WhatsAppService {
             const promoted = this.promoteSecondaryDir(activeDir, linkedPhone);
             if (promoted !== activeDir) {
               activeDir = promoted;
+            }
+          }
+
+          // If the owner scanned QR (Android Companion mode) with the SAME phone number as an
+          // already-connected Chrome Web primary session, promote the new Android session to primary!
+          const currentPrimaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
+          const currentPrimaryMode = readCompanionMode(this.sessionDir);
+          if (
+            !options.isRestore &&
+            secCompanionMode === 'android' &&
+            currentPrimaryPhone &&
+            linkedPhone === currentPrimaryPhone &&
+            currentPrimaryMode !== 'android'
+          ) {
+            try {
+              const oldPrimary = this.sock;
+              if (oldPrimary && oldPrimary !== liveSock) {
+                try {
+                  oldPrimary.ev.removeAllListeners('connection.update');
+                  oldPrimary.ev.removeAllListeners('creds.update');
+                  oldPrimary.ev.removeAllListeners('messages.upsert');
+                  oldPrimary.end(undefined);
+                } catch {}
+              }
+              this.cleanSessionFolder();
+              fs.mkdirSync(this.sessionDir, { recursive: true });
+              if (fs.existsSync(activeDir)) {
+                for (const f of fs.readdirSync(activeDir)) {
+                  if (f.endsWith('.json')) {
+                    fs.copyFileSync(path.join(activeDir, f), path.join(this.sessionDir, f));
+                  }
+                }
+              }
+              writeCompanionMode(this.sessionDir, 'android');
+              this.sock = liveSock;
+              this.connectionState = 'open';
+              this.connectedAt = Date.now();
+              this.phoneNumber = linkedPhone;
+              this.userJid = `${linkedPhone}@s.whatsapp.net`;
+              this.secondarySessions.delete(linkedPhone);
+              this.syncSessionFilesToDatabase(linkedPhone);
+              this.lastPairedEvent = {
+                phoneNumber: linkedPhone,
+                displayName: liveSock.user?.name || 'Android Companion Account',
+                method: 'qr',
+                pairedAt: Date.now(),
+              };
+              this.addLog(
+                `✅ Upgraded primary session (+${linkedPhone}) to Android Companion mode (View-Once Ready)!`,
+                'success'
+              );
+              this.warmUpSocketForInstantMenu(liveSock);
+              void this.runPostConnectForSocket(liveSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
+              return;
+            } catch (upgradeErr: any) {
+              console.warn(`[upgradePrimaryToAndroid] ${upgradeErr?.message}`);
             }
           }
 

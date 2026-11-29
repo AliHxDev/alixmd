@@ -111,11 +111,13 @@ function normalizeMediaNode(node) {
   const directPath = node.directPath || node.direct_path || undefined;
   const url = node.url || node.staticUrl || undefined;
   const mediaKey = toBufferMaybe(node.mediaKey || node.media_key);
+  const jpegThumbnail = toBufferMaybe(node.jpegThumbnail || node.jpeg_thumbnail);
   return {
     ...node,
     ...(directPath ? { directPath } : {}),
     ...(url ? { url } : {}),
     ...(mediaKey ? { mediaKey } : {}),
+    ...(jpegThumbnail ? { jpegThumbnail } : {}),
   };
 }
 
@@ -182,6 +184,103 @@ function normDigits(jid) {
   return String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
 }
 
+async function buildCandidateMessageKeys(sock, ctx) {
+  const stanzaId = ctx?.stanzaId;
+  const remoteJid = ctx?.remoteJid;
+  const remoteJidAlt = ctx?.remoteJidAlt;
+  if (!stanzaId) return [];
+
+  const jidSet = new Set();
+  if (remoteJid) jidSet.add(String(remoteJid));
+  if (remoteJidAlt) jidSet.add(String(remoteJidAlt));
+
+  const lidMapping = sock?.signalRepository?.lidMapping;
+  if (lidMapping) {
+    for (const j of Array.from(jidSet)) {
+      try {
+        if (j.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
+          const pn = await lidMapping.getPNForLID(j);
+          if (pn) jidSet.add(String(pn));
+        } else if (j.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
+          const lid = await lidMapping.getLIDForPN(j);
+          if (lid) jidSet.add(String(lid));
+        }
+      } catch {}
+    }
+  }
+
+  const partSet = new Set();
+  if (ctx?.participant) partSet.add(String(ctx.participant));
+  if (lidMapping && ctx?.participant) {
+    try {
+      const p = String(ctx.participant);
+      if (p.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
+        const pn = await lidMapping.getPNForLID(p);
+        if (pn) partSet.add(String(pn));
+      } else if (p.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
+        const lid = await lidMapping.getLIDForPN(p);
+        if (lid) partSet.add(String(lid));
+      }
+    } catch {}
+  }
+
+  const botNum = normDigits(sock?.user?.id || sock?.authState?.creds?.me?.id);
+  const botLidNum = normDigits(sock?.user?.lid || sock?.authState?.creds?.me?.lid);
+  const partNums = Array.from(partSet).map((p) => normDigits(p)).filter(Boolean);
+  const isLikelyOwnSent = partNums.some(
+    (pn) => (botNum && pn === botNum) || (botLidNum && pn === botLidNum)
+  );
+  const fromMeOrder = isLikelyOwnSent ? [true, false] : [false, true];
+
+  const candidateKeys = [];
+  const seen = new Set();
+
+  for (const rJid of jidSet) {
+    const isGroup = rJid.endsWith('@g.us');
+    for (const fromMe of fromMeOrder) {
+      if (isGroup && partSet.size > 0) {
+        for (const part of partSet) {
+          const sig = `${rJid}|${fromMe}|${part}|${stanzaId}`;
+          if (!seen.has(sig)) {
+            seen.add(sig);
+            candidateKeys.push({
+              remoteJid: rJid,
+              fromMe,
+              id: stanzaId,
+              participant: part,
+            });
+          }
+        }
+      } else {
+        const sig = `${rJid}|${fromMe}||${stanzaId}`;
+        if (!seen.has(sig)) {
+          seen.add(sig);
+          candidateKeys.push({
+            remoteJid: rJid,
+            fromMe,
+            id: stanzaId,
+          });
+        }
+        // In 1:1 @lid or DM chats, also include participant variant if provided in contextInfo
+        for (const part of partSet) {
+          const sigP = `${rJid}|${fromMe}|${part}|${stanzaId}`;
+          if (!seen.has(sigP)) {
+            seen.add(sigP);
+            candidateKeys.push({
+              remoteJid: rJid,
+              fromMe,
+              id: stanzaId,
+              participant: part,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return candidateKeys;
+}
+
 async function tryRecoverMediaFromCacheOrPhone(sock, ctx) {
   const stanzaId = ctx?.stanzaId;
   const remoteJid = ctx?.remoteJid;
@@ -220,40 +319,60 @@ async function tryRecoverMediaFromCacheOrPhone(sock, ctx) {
   ctx.__pdoTried = true;
 
   if (sock && (remoteJid || remoteJidAlt)) {
-    const botNum = normDigits(sock.user?.id);
-    const botLidNum = normDigits(sock.user?.lid);
-    const partNum = normDigits(ctx.participant);
-    const isOwnSent = Boolean(partNum && (partNum === botNum || (botLidNum && partNum === botLidNum)));
-    const targetJid = remoteJid || remoteJidAlt;
-    const isGroup = String(targetJid).endsWith('@g.us');
-
-    const msgKey = {
-      remoteJid: targetJid,
-      fromMe: isOwnSent,
+    const candidateKeys = await buildCandidateMessageKeys(sock, ctx);
+    const primaryKey = candidateKeys[0] || {
+      remoteJid: remoteJid || remoteJidAlt,
+      fromMe: false,
       id: stanzaId,
-      ...(isGroup && ctx.participant ? { participant: ctx.participant } : {}),
     };
 
+    const hasDirectPdo = typeof sock.sendPeerDataOperationMessage === 'function';
     const hasPdo =
+      hasDirectPdo ||
       typeof sock.requestPlaceholderResend === 'function' ||
       typeof sock.fetchMessageHistory === 'function';
 
     if (hasPdo) {
       try {
+        if (hasDirectPdo && candidateKeys.length > 0) {
+          // Immediately dispatch a single multi-key PDO batch covering both @lid & @s.whatsapp.net
+          // and both fromMe:false & fromMe:true (bypasses Baileys' 2000ms delay & 8s single-key lock!)
+          void sock
+            .sendPeerDataOperationMessage({
+              placeholderMessageResendRequest: candidateKeys.slice(0, 8).map((k) => ({ messageKey: k })),
+              peerDataOperationRequestType: 4, // PLACEHOLDER_MESSAGE_RESEND
+            })
+            .catch(() => {});
+        }
         if (typeof sock.requestPlaceholderResend === 'function') {
-          void sock.requestPlaceholderResend(msgKey, { key: msgKey }).catch(() => {});
+          void sock.requestPlaceholderResend(primaryKey, { key: primaryKey }).catch(() => {});
         }
         if (typeof sock.fetchMessageHistory === 'function') {
-          void sock.fetchMessageHistory(5, msgKey, Date.now()).catch(() => {});
+          for (const k of candidateKeys.slice(0, 2)) {
+            void sock.fetchMessageHistory(8, k, Date.now()).catch(() => {});
+          }
         }
       } catch {}
 
-      // Baileys delays 2s internally before sending PDO request, then awaits primary phone reply
-      const deadline = Date.now() + 7200;
+      const deadline = Date.now() + 6500;
+      let retriedDirectPdo = false;
+      const startTime = Date.now();
       while (Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, 220));
         const recovered = checkCache();
         if (recovered) return recovered;
+
+        if (!retriedDirectPdo && hasDirectPdo && Date.now() - startTime > 2400 && candidateKeys.length > 0) {
+          retriedDirectPdo = true;
+          try {
+            void sock
+              .sendPeerDataOperationMessage({
+                placeholderMessageResendRequest: candidateKeys.slice(0, 8).map((k) => ({ messageKey: k })),
+                peerDataOperationRequestType: 4,
+              })
+              .catch(() => {});
+          } catch {}
+        }
       }
     }
   }
@@ -324,8 +443,15 @@ async function resolveInspectedViewOnce(sock, ctx) {
     if (cached?.message) {
       const fromCache = inspectViewOnceQuoted(cached.message);
       if (fromCache?.mediaNode || fromCache?.isViewOnce) {
+        // Merge so we keep jpegThumbnail or mediaKey from quotedMessage if cache didn't have url/directPath
+        const mergedMediaNode =
+          fromCache.mediaNode && inspected.mediaNode
+            ? { ...inspected.mediaNode, ...fromCache.mediaNode }
+            : fromCache.mediaNode || inspected.mediaNode;
         inspected = {
+          ...inspected,
           ...fromCache,
+          mediaNode: mergedMediaNode,
           isViewOnce: Boolean(
             fromCache.isViewOnce ||
               inspected.isViewOnce ||
@@ -357,6 +483,88 @@ async function resolveInspectedViewOnce(sock, ctx) {
   return inspected;
 }
 
+async function tryMediaRetryRecovery(sock, ctx, activeInspected, mediaNode, mediaKeyName) {
+  if (
+    !sock ||
+    typeof sock.updateMediaMessage !== 'function' ||
+    !ctx?.stanzaId ||
+    !mediaNode?.mediaKey ||
+    !mediaKeyName
+  ) {
+    return null;
+  }
+
+  const candidateKeys = await buildCandidateMessageKeys(sock, ctx);
+  const keysToTry =
+    candidateKeys.length > 0
+      ? candidateKeys.slice(0, 4)
+      : [
+          {
+            id: ctx.stanzaId,
+            remoteJid: ctx.remoteJid || ctx.remoteJidAlt || '',
+            participant: ctx.participant || undefined,
+            fromMe: false,
+          },
+        ];
+
+  for (const key of keysToTry) {
+    try {
+      const cloneNode = { ...mediaNode };
+      const wrappedMessage = activeInspected?.isViewOnce
+        ? { viewOnceMessageV2: { message: { [mediaKeyName]: cloneNode } } }
+        : { [mediaKeyName]: cloneNode };
+
+      const refreshed = await Promise.race([
+        sock.updateMediaMessage({
+          key,
+          message: wrappedMessage,
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('mediaretry timeout')), 4500)),
+      ]);
+      const refreshedInfo = inspectViewOnceQuoted(refreshed?.message || wrappedMessage);
+      if (refreshedInfo?.mediaNode && (refreshedInfo.mediaNode.url || refreshedInfo.mediaNode.directPath)) {
+        return {
+          ...refreshedInfo.mediaNode,
+          mediaKey: refreshedInfo.mediaNode.mediaKey || mediaNode.mediaKey,
+        };
+      }
+    } catch {
+      // try next candidate key
+    }
+  }
+  return null;
+}
+
+async function extractThumbnailFallbackBuffer(mediaNode, quotedMessage) {
+  let thumb = toBufferMaybe(mediaNode?.jpegThumbnail || mediaNode?.jpeg_thumbnail);
+  if ((!Buffer.isBuffer(thumb) || thumb.length === 0) && quotedMessage) {
+    const { unwrapped } = unwrapMessageContainers(quotedMessage);
+    for (const spec of MEDIA_PRIORITY) {
+      const candidate = unwrapped?.[spec.key] || quotedMessage?.[spec.key];
+      const t = toBufferMaybe(candidate?.jpegThumbnail || candidate?.jpeg_thumbnail);
+      if (Buffer.isBuffer(t) && t.length > 0) {
+        thumb = t;
+        break;
+      }
+    }
+  }
+  if (!Buffer.isBuffer(thumb) || thumb.length < 32) {
+    return null;
+  }
+  try {
+    const sharp = require('sharp');
+    const enhanced = await sharp(thumb)
+      .resize({ width: 1080, withoutEnlargement: false, kernel: 'lanczos3' })
+      .sharpen()
+      .jpeg({ quality: 92 })
+      .toBuffer();
+    if (Buffer.isBuffer(enhanced) && enhanced.length > 0) {
+      return enhanced;
+    }
+  } catch {}
+  return thumb;
+}
+
 async function downloadViewOnceMedia(sock, ctx, inspected) {
   let activeInspected = inspected;
 
@@ -386,14 +594,64 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
       if (recovered.preDownloadedBuffer && Buffer.isBuffer(recovered.preDownloadedBuffer)) {
         return { buffer: recovered.preDownloadedBuffer, inspected: recovered };
       }
-      activeInspected = recovered;
-      mediaNode = recovered.mediaNode;
-      dlType = recovered.dlType;
-      mediaKeyName = recovered.mediaKeyName;
+      activeInspected = {
+        ...activeInspected,
+        ...recovered,
+        mediaNode:
+          mediaNode && recovered.mediaNode
+            ? { ...mediaNode, ...recovered.mediaNode }
+            : recovered.mediaNode || mediaNode,
+      };
+      mediaNode = activeInspected.mediaNode;
+      dlType = activeInspected.dlType;
+      mediaKeyName = activeInspected.mediaKeyName;
+    }
+  }
+
+  const saveBufferToCache = (buf, overrideKind, overrideMimetype) => {
+    if (ctx?.stanzaId && Buffer.isBuffer(buf) && buf.length > 0) {
+      messageCacheBridge.cacheViewOnceBuffer({
+        msgId: ctx.stanzaId,
+        remoteJid: ctx.remoteJid || '',
+        buffer: buf,
+        kind: overrideKind || activeInspected?.kind || 'image',
+        dlType: dlType || 'image',
+        mediaKeyName: mediaKeyName || 'imageMessage',
+        mimetype: overrideMimetype || mediaNode?.mimetype || 'image/jpeg',
+        caption: mediaNode?.caption || '',
+        ptt: mediaNode?.ptt,
+        fileName: mediaNode?.fileName,
+        timestamp: Date.now(),
+      });
+    }
+  };
+
+  // If url & directPath are still missing, try WhatsApp's <receipt type="mediaretry"> protocol via sock.updateMediaMessage
+  // whenever mediaKey is available on mediaNode!
+  if (mediaNode && dlType && !mediaNode.url && !mediaNode.directPath && mediaNode.mediaKey) {
+    const retriedNode = await tryMediaRetryRecovery(sock, ctx, activeInspected, mediaNode, mediaKeyName);
+    if (retriedNode && (retriedNode.url || retriedNode.directPath)) {
+      mediaNode = retriedNode;
+      activeInspected = { ...activeInspected, mediaNode };
     }
   }
 
   if (!mediaNode || !dlType) {
+    const thumbBuf = await extractThumbnailFallbackBuffer(mediaNode, ctx?.quotedMessage);
+    if (thumbBuf) {
+      const fallbackInspected = {
+        isViewOnce: true,
+        mediaKeyName: 'imageMessage',
+        dlType: 'image',
+        kind: 'image',
+        mediaNode: {
+          ...(mediaNode || {}),
+          mimetype: 'image/jpeg',
+        },
+      };
+      saveBufferToCache(thumbBuf, 'image', 'image/jpeg');
+      return { buffer: thumbBuf, inspected: fallbackInspected };
+    }
     if (activeInspected?.isViewOnce) {
       const isAndroid = isAndroidCompanionSocket(sock);
       throw new Error(
@@ -406,6 +664,24 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
   }
 
   if (!mediaNode.url && !mediaNode.directPath) {
+    // If WhatsApp withheld url/directPath on a Pairing Code Web session, reveal using embedded jpegThumbnail if present!
+    const thumbBuf = await extractThumbnailFallbackBuffer(mediaNode, ctx?.quotedMessage);
+    if (thumbBuf) {
+      const fallbackInspected = {
+        ...activeInspected,
+        isViewOnce: true,
+        mediaKeyName: 'imageMessage',
+        dlType: 'image',
+        kind: 'image',
+        mediaNode: {
+          ...mediaNode,
+          mimetype: 'image/jpeg',
+        },
+      };
+      saveBufferToCache(thumbBuf, 'image', 'image/jpeg');
+      return { buffer: thumbBuf, inspected: fallbackInspected };
+    }
+
     const isAndroid = isAndroidCompanionSocket(sock);
     throw new Error(
       isAndroid
@@ -413,24 +689,6 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
         : 'WhatsApp withheld this view-once media because this session is linked as a Web device (Pairing Code). To enable .vv / View-Once reveal, disconnect & re-link using QR Code (Android Companion mode).'
     );
   }
-
-  const saveBufferToCache = (buf) => {
-    if (ctx?.stanzaId && Buffer.isBuffer(buf) && buf.length > 0) {
-      messageCacheBridge.cacheViewOnceBuffer({
-        msgId: ctx.stanzaId,
-        remoteJid: ctx.remoteJid || '',
-        buffer: buf,
-        kind: activeInspected.kind || 'image',
-        dlType: dlType || 'image',
-        mediaKeyName: mediaKeyName || 'imageMessage',
-        mimetype: mediaNode?.mimetype || 'image/jpeg',
-        caption: mediaNode?.caption || '',
-        ptt: mediaNode?.ptt,
-        fileName: mediaNode?.fileName,
-        timestamp: Date.now(),
-      });
-    }
-  };
 
   try {
     const stream = await downloadContentFromMessage(mediaNode, dlType);
@@ -472,46 +730,46 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
       } catch {}
     }
 
-    // Fallback 3: Retry once via sock.updateMediaMessage if CDN link expired (404/410)
+    // Fallback 3: Retry once via tryMediaRetryRecovery if CDN link expired (404/410)
     const msgStr = String(err?.message || '');
     const status = err?.output?.statusCode || err?.statusCode || err?.status;
     if (
-      sock &&
-      typeof sock.updateMediaMessage === 'function' &&
-      ctx?.stanzaId &&
-      (status === 404 || status === 410 || status === 401 || /404|410|expired|empty/i.test(msgStr))
+      status === 404 ||
+      status === 410 ||
+      status === 401 ||
+      /404|410|expired|empty/i.test(msgStr)
     ) {
       try {
-        const botNum = normDigits(sock.user?.id);
-        const botLidNum = normDigits(sock.user?.lid);
-        const partNum = normDigits(ctx.participant);
-        const isOwnSent = Boolean(partNum && (partNum === botNum || (botLidNum && partNum === botLidNum)));
-        const wrappedMessage = activeInspected?.isViewOnce
-          ? { viewOnceMessageV2: { message: { [mediaKeyName]: mediaNode } } }
-          : { [mediaKeyName]: mediaNode };
-
-        const refreshed = await sock.updateMediaMessage({
-          key: {
-            id: ctx.stanzaId,
-            remoteJid: ctx.remoteJid || '',
-            participant: ctx.participant || undefined,
-            fromMe: isOwnSent,
-          },
-          message: wrappedMessage,
-        });
-        const refreshedInfo = inspectViewOnceQuoted(refreshed?.message || ctx.quotedMessage);
-        if (refreshedInfo.mediaNode && (refreshedInfo.mediaNode.url || refreshedInfo.mediaNode.directPath)) {
-          const stream2 = await downloadContentFromMessage(refreshedInfo.mediaNode, dlType);
+        const refreshedNode = await tryMediaRetryRecovery(sock, ctx, activeInspected, mediaNode, mediaKeyName);
+        if (refreshedNode && (refreshedNode.url || refreshedNode.directPath)) {
+          const stream2 = await downloadContentFromMessage(refreshedNode, dlType);
           const buffer2 = await streamToBuffer(stream2);
           if (buffer2 && buffer2.length > 0) {
             saveBufferToCache(buffer2);
             return { buffer: buffer2, inspected: activeInspected };
           }
         }
-      } catch {
-        // fall through to original error
-      }
+      } catch {}
     }
+
+    // Fallback 4: If download failed completely, still reveal from jpegThumbnail if available
+    const thumbBuf = await extractThumbnailFallbackBuffer(mediaNode, ctx?.quotedMessage);
+    if (thumbBuf) {
+      const fallbackInspected = {
+        ...activeInspected,
+        isViewOnce: true,
+        mediaKeyName: 'imageMessage',
+        dlType: 'image',
+        kind: 'image',
+        mediaNode: {
+          ...mediaNode,
+          mimetype: 'image/jpeg',
+        },
+      };
+      saveBufferToCache(thumbBuf, 'image', 'image/jpeg');
+      return { buffer: thumbBuf, inspected: fallbackInspected };
+    }
+
     throw err;
   }
 }

@@ -710,6 +710,142 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
     const unquotedOut = sentMessages.slice(beforeUnquotedVv).find((m) => m.jid === preDlChat && Buffer.isBuffer(m.content?.image));
     assert.ok(unquotedOut, 'Expected unquoted .vv to reveal the latest view-once message in the chat');
     assert.equal(unquotedOut?.content?.caption, 'PreDownloaded VO');
+
+    // 13) Direct multi-key sendPeerDataOperationMessage recovers view-once in @lid DM chats (resolving LID->PN and both fromMe flags)
+    const lidPdoId = `vo_lid_pdo_${Date.now()}`;
+    const lidChat = '52266228834483@lid';
+    const pnChat = '923402748529@s.whatsapp.net';
+    let pdoBatchKeys: any[] = [];
+    sock.signalRepository = {
+      lidMapping: {
+        getPNForLID: async (lid: string) => (lid === lidChat ? pnChat : null),
+      },
+    };
+    sock.sendPeerDataOperationMessage = async (req: any) => {
+      pdoBatchKeys = req?.placeholderMessageResendRequest || [];
+      setTimeout(() => {
+        cacheIncomingMessage({
+          key: { id: lidPdoId, remoteJid: lidChat, fromMe: false },
+          message: voQuoted,
+        });
+      }, 120);
+      return 'direct_pdo_ok';
+    };
+    const beforeLidPdo = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Ali Hx',
+      remoteJid: lidChat,
+      senderJid: lidChat,
+      rawMessage: {
+        key: { id: 'vv_lid_pdo_1', remoteJid: lidChat, fromMe: true },
+        message: {
+          extendedTextMessage: {
+            text: '.vv',
+            contextInfo: {
+              stanzaId: lidPdoId,
+              quotedMessage: { viewOnceMessageV2: { message: { imageMessage: { viewOnce: true, mimetype: 'image/jpeg' } } } },
+            },
+          },
+        },
+      },
+    });
+    assert.ok(
+      pdoBatchKeys.some((r) => r?.messageKey?.remoteJid === pnChat && r?.messageKey?.fromMe === true) &&
+        pdoBatchKeys.some((r) => r?.messageKey?.remoteJid === lidChat && r?.messageKey?.fromMe === false),
+      'Expected direct PDO batch to include both @lid and resolved @s.whatsapp.net keys across fromMe true/false'
+    );
+    assert.ok(
+      sentMessages.slice(beforeLidPdo).some((m) => m.jid === lidChat && Buffer.isBuffer(m.content?.image)),
+      'Expected .vv to reveal view-once image in @lid chat via direct multi-key PDO'
+    );
+
+    // 14) sock.updateMediaMessage (mediaretry) recovers url/directPath when mediaNode only has mediaKey
+    const retryId = `vo_mediaretry_${Date.now()}`;
+    sock.sendPeerDataOperationMessage = undefined;
+    sock.requestPlaceholderResend = undefined;
+    sock.updateMediaMessage = async (msgObj: any) => {
+      return {
+        ...msgObj,
+        message: voQuoted,
+      };
+    };
+    const beforeRetry = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Ali Hx',
+      remoteJid: lidChat,
+      senderJid: lidChat,
+      rawMessage: {
+        key: { id: 'vv_retry_1', remoteJid: lidChat, fromMe: true },
+        message: {
+          extendedTextMessage: {
+            text: '.vv',
+            contextInfo: {
+              stanzaId: retryId,
+              quotedMessage: {
+                viewOnceMessageV2: {
+                  message: {
+                    imageMessage: {
+                      viewOnce: true,
+                      mimetype: 'image/jpeg',
+                      mediaKey: Buffer.alloc(32, 7),
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    assert.ok(
+      sentMessages.slice(beforeRetry).some((m) => m.jid === lidChat && Buffer.isBuffer(m.content?.image)),
+      'Expected .vv to recover missing url/directPath via sock.updateMediaMessage when mediaKey is present'
+    );
+
+    // 15) Fallback to jpegThumbnail (upscaled via sharp) when WhatsApp withholds url/directPath on a Web session
+    const thumbId = `vo_thumb_${Date.now()}`;
+    sock.updateMediaMessage = undefined;
+    const sharpMod = (await import('sharp')).default;
+    const tinyJpeg = await sharpMod({
+      create: { width: 16, height: 16, channels: 3, background: { r: 220, g: 50, b: 80 } },
+    })
+      .jpeg()
+      .toBuffer();
+    const beforeThumb = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Ali Hx',
+      remoteJid: lidChat,
+      senderJid: lidChat,
+      rawMessage: {
+        key: { id: 'vv_thumb_1', remoteJid: lidChat, fromMe: true },
+        message: {
+          extendedTextMessage: {
+            text: '.vv',
+            contextInfo: {
+              stanzaId: thumbId,
+              quotedMessage: {
+                viewOnceMessageV2: {
+                  message: {
+                    imageMessage: {
+                      viewOnce: true,
+                      mimetype: 'image/jpeg',
+                      caption: 'Thumb Revealed',
+                      jpegThumbnail: tinyJpeg,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    const thumbOut = sentMessages.slice(beforeThumb).find((m) => m.jid === lidChat && Buffer.isBuffer(m.content?.image));
+    assert.ok(thumbOut, 'Expected .vv to reveal view-once image from jpegThumbnail when url/directPath are withheld');
+    assert.equal(thumbOut?.content?.caption, 'Thumb Revealed');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
