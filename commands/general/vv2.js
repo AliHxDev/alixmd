@@ -4,10 +4,11 @@
  */
 
 const {
-  extractContextInfo,
+  resolveContextOrLatestViewOnce,
   resolveInspectedViewOnce,
   downloadViewOnceMedia,
   buildRevealedPayload,
+  sendWithQuoteFallback,
 } = require('../../utils/viewOnceHelper');
 
 function dmJid(extra, msg) {
@@ -26,16 +27,15 @@ module.exports = {
 
   async execute(sock, msg, args, extra) {
     const chatId = msg.key.remoteJid;
-    const fail = (text) => sock.sendMessage(chatId, { text }, { quoted: msg });
+    const fail = (text) => sendWithQuoteFallback(sock, chatId, { text }, msg);
 
     try {
-      const ctx = extractContextInfo(msg);
+      const fullCtx = resolveContextOrLatestViewOnce(msg, chatId, msg.key?.remoteJidAlt);
 
-      if (!ctx?.stanzaId) {
+      if (!fullCtx?.stanzaId) {
         return fail('🗑️ Reply to a *view-once* message.\nIt will be sent to your DM.');
       }
 
-      const fullCtx = { ...ctx, remoteJid: chatId, remoteJidAlt: msg.key?.remoteJidAlt };
       const inspected = await resolveInspectedViewOnce(sock, fullCtx);
       if (!inspected.isViewOnce) {
         return fail('❌ This is not a view-once message!');
@@ -52,7 +52,7 @@ module.exports = {
       await sock.sendMessage(dest, payload);
 
       if (dest !== chatId) {
-        await sock.sendMessage(chatId, { text: '✅ Sent to your DM.' }, { quoted: msg });
+        await sendWithQuoteFallback(sock, chatId, { text: '✅ Sent to your DM.' }, msg);
       }
     } catch (error) {
       console.error('Error in vv2 command:', error);
@@ -60,3 +60,4 @@ module.exports = {
     }
   },
 };
+

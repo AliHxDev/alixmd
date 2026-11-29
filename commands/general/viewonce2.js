@@ -1,8 +1,9 @@
 const {
-  extractContextInfo,
+  resolveContextOrLatestViewOnce,
   resolveInspectedViewOnce,
   downloadViewOnceMedia,
   buildRevealedPayload,
+  sendWithQuoteFallback,
 } = require('../../utils/viewOnceHelper');
 
 module.exports = {
@@ -16,32 +17,34 @@ module.exports = {
     try {
       const chatId = msg.key.remoteJid;
       const selfJid = extra.sender;
-      const ctx = extractContextInfo(msg);
+      const fullCtx = resolveContextOrLatestViewOnce(msg, chatId, msg.key?.remoteJidAlt);
 
-      if (!ctx?.stanzaId) {
-        return await sock.sendMessage(
+      if (!fullCtx?.stanzaId) {
+        return await sendWithQuoteFallback(
+          sock,
           chatId,
           { text: '🗑️ Reply to a *view-once* message to reveal it in your self-chat.' },
-          { quoted: msg }
+          msg
         );
       }
 
-      const fullCtx = { ...ctx, remoteJid: chatId, remoteJidAlt: msg.key?.remoteJidAlt };
       const inspected = await resolveInspectedViewOnce(sock, fullCtx);
       if (!inspected.isViewOnce) {
-        return await sock.sendMessage(
+        return await sendWithQuoteFallback(
+          sock,
           chatId,
           { text: '❌ This is not a view-once message!' },
-          { quoted: msg }
+          msg
         );
       }
 
       const __declared = Number(inspected.mediaNode?.fileLength?.toString?.() ?? 0) || 0;
       if (!require('../../utils/memoryGuard').canAllocate(__declared || 2 * 1024 * 1024)) {
-        return await sock.sendMessage(
+        return await sendWithQuoteFallback(
+          sock,
           msg.key.remoteJid,
           { text: '⚠️ Server memory is low right now. Please try again in a minute.' },
-          { quoted: msg }
+          msg
         );
       }
 
@@ -50,17 +53,19 @@ module.exports = {
 
       await sock.sendMessage(selfJid, payload);
 
-      await sock.sendMessage(
+      await sendWithQuoteFallback(
+        sock,
         chatId,
         { text: 'ㅤ' },
-        { quoted: msg }
+        msg
       );
     } catch (error) {
       console.error('[viewonce2]', error);
-      await sock.sendMessage(
+      await sendWithQuoteFallback(
+        sock,
         msg.key.remoteJid,
         { text: '❌ Failed to process: ' + (error.message || 'Unknown error') },
-        { quoted: msg }
+        msg
       );
     }
   },

@@ -652,6 +652,64 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
     } finally {
       fsSync.rmSync(tmpModeDir, { recursive: true, force: true });
     }
+
+    // 11) Pre-downloaded view-once buffer reveals image even when quotedMessage has url/directPath/viewOnce completely stripped after opening on phone
+    const { cacheViewOnceBuffer } = await import('./messageCache.ts');
+    const preDlId = `vo_predl_${Date.now()}`;
+    const preDlChat = '923007778889@s.whatsapp.net';
+    cacheViewOnceBuffer({
+      msgId: preDlId,
+      remoteJid: preDlChat,
+      buffer: Buffer.from('FFD8FFE000104A46494600010101006000600000FFD9', 'hex'),
+      kind: 'image',
+      dlType: 'image',
+      mediaKeyName: 'imageMessage',
+      mimetype: 'image/jpeg',
+      caption: 'PreDownloaded VO',
+      timestamp: Date.now(),
+    });
+    const beforePreDl = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Member',
+      remoteJid: preDlChat,
+      senderJid: preDlChat,
+      rawMessage: {
+        key: { id: 'vv_predl_1', remoteJid: preDlChat, fromMe: false },
+        message: {
+          extendedTextMessage: {
+            text: '.vv',
+            contextInfo: {
+              stanzaId: preDlId,
+              participant: preDlChat,
+              // Completely stripped quote stub after user opened view-once on phone
+              quotedMessage: {},
+            },
+          },
+        },
+      },
+    });
+    const preDlOut = sentMessages.slice(beforePreDl).find((m) => m.jid === preDlChat && Buffer.isBuffer(m.content?.image));
+    assert.ok(preDlOut, 'Expected .vv to reveal pre-downloaded view-once buffer even when quote stub is empty');
+    assert.equal(preDlOut?.content?.caption, 'PreDownloaded VO');
+
+    // 12) Unquoted .vv automatically reveals the most recent view-once message in that chat
+    const beforeUnquotedVv = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Member',
+      remoteJid: preDlChat,
+      senderJid: preDlChat,
+      rawMessage: {
+        key: { id: 'vv_unquoted_1', remoteJid: preDlChat, fromMe: false },
+        message: {
+          conversation: '.vv',
+        },
+      },
+    });
+    const unquotedOut = sentMessages.slice(beforeUnquotedVv).find((m) => m.jid === preDlChat && Buffer.isBuffer(m.content?.image));
+    assert.ok(unquotedOut, 'Expected unquoted .vv to reveal the latest view-once message in the chat');
+    assert.equal(unquotedOut?.content?.caption, 'PreDownloaded VO');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

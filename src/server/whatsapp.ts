@@ -46,6 +46,8 @@ import {
   cacheIncomingMessage,
   getBaileysMessageForRetry,
   inspectMessageMediaMeta,
+  markKnownViewOnceMessage,
+  getCachedViewOnceBuffer,
 } from '../bot/messageCache.ts';
 import { Readable } from 'stream';
 import { normalizePhoneNumber, sanitizePairingCode, parseAutoJoinLink } from '../utils/phone.ts';
@@ -1696,7 +1698,8 @@ class WhatsAppService {
         fireInitQueries: false,
         syncFullHistory: false,
         shouldSyncHistoryMessage: ({ syncType }: proto.Message.IHistorySyncNotification) =>
-          syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
+          syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP ||
+          syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
         markOnlineOnConnect: true,
         generateHighQualityLinkPreview: false,
         connectTimeoutMs: 60000,
@@ -2003,6 +2006,40 @@ class WhatsAppService {
         });
       }
 
+      // Intercept raw <message> stanzas containing <unavailable type="view_once_unavailable_fanout"/>
+      // or <unavailable type="view_once"/> BEFORE Baileys' messages-recv handler drops them.
+      // Rewriting type -> 'view_once_pdo' makes Baileys automatically execute requestPlaceholderResend(cleanKey, msgData)
+      // with full LID/PN metadata and emit the message to messages.upsert.
+      try {
+        const wsClient = (sock as any).ws;
+        if (wsClient && !(sock as any).__voWsHookAttached) {
+          (sock as any).__voWsHookAttached = true;
+          const onRawMessageStanza = (node: any) => {
+            try {
+              if (!node || !Array.isArray(node.content)) return;
+              for (const child of node.content) {
+                if (child && child.tag === 'unavailable') {
+                  const uType = child.attrs?.type;
+                  if (!uType || uType === 'view_once' || uType === 'view_once_unavailable_fanout') {
+                    const msgId = node.attrs?.id;
+                    const fromJid = node.attrs?.from;
+                    if (msgId) {
+                      markKnownViewOnceMessage(msgId, fromJid);
+                    }
+                    child.attrs = { ...(child.attrs || {}), type: 'view_once_pdo' };
+                  }
+                }
+              }
+            } catch {}
+          };
+          if (typeof wsClient.prependListener === 'function') {
+            wsClient.prependListener('CB:message', onRawMessageStanza);
+          } else if (typeof wsClient.on === 'function') {
+            wsClient.on('CB:message', onRawMessageStanza);
+          }
+        }
+      } catch {}
+
       try {
         sock.ev.on('messaging-history.set', ({ messages: histMsgs }: { messages?: any[] }) => {
           if (Array.isArray(histMsgs)) {
@@ -2039,11 +2076,26 @@ class WhatsAppService {
               }
             } else if (
               m?.key?.id &&
-              (m?.key?.isViewOnce || m?.messageStubParameters?.[0] === 'Message absent from node') &&
-              typeof (sock as any).requestPlaceholderResend === 'function'
+              (m?.key?.isViewOnce || m?.messageStubParameters?.[0] === 'Message absent from node')
             ) {
-              console.log(`[ViewOnceCache] Placeholder view-once id=${m.key.id}; requesting PDO resend...`);
-              void (sock as any).requestPlaceholderResend(m.key).catch(() => {});
+              markKnownViewOnceMessage(m.key.id, m.key.remoteJid);
+              const msgData = {
+                key: m.key,
+                messageTimestamp: m.messageTimestamp,
+                pushName: m.pushName,
+                participant: m.participant,
+              };
+              if (typeof (sock as any).requestPlaceholderResend === 'function') {
+                void (sock as any).requestPlaceholderResend(m.key, msgData).catch(() => {});
+              }
+              if (typeof (sock as any).fetchMessageHistory === 'function' && m.key?.remoteJid) {
+                const tsMs = Number(m.messageTimestamp || Math.floor(Date.now() / 1000)) * 1000;
+                setTimeout(() => {
+                  if (!getCachedViewOnceBuffer(m.key.id, m.key.remoteJid)) {
+                    void (sock as any).fetchMessageHistory(5, m.key, tsMs).catch(() => {});
+                  }
+                }, 3200);
+              }
             }
           }
         }
@@ -2762,7 +2814,8 @@ class WhatsAppService {
         fireInitQueries: false,
         syncFullHistory: false,
         shouldSyncHistoryMessage: ({ syncType }: proto.Message.IHistorySyncNotification) =>
-          syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
+          syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP ||
+          syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
         markOnlineOnConnect: true,
         generateHighQualityLinkPreview: false,
         connectTimeoutMs: 45000,

@@ -3,10 +3,11 @@
  */
 
 const {
-  extractContextInfo,
+  resolveContextOrLatestViewOnce,
   resolveInspectedViewOnce,
   downloadViewOnceMedia,
   buildRevealedPayload,
+  sendWithQuoteFallback,
 } = require('../../utils/viewOnceHelper');
 
 module.exports = {
@@ -19,41 +20,44 @@ module.exports = {
   async execute(sock, msg, args) {
     try {
       const chatId = msg.key.remoteJid;
-      const ctx = extractContextInfo(msg);
+      const fullCtx = resolveContextOrLatestViewOnce(msg, chatId, msg.key?.remoteJidAlt);
 
-      if (!ctx?.stanzaId || (!ctx?.quotedMessage && !ctx?.stanzaId)) {
-        return await sock.sendMessage(
+      if (!fullCtx?.stanzaId) {
+        return await sendWithQuoteFallback(
+          sock,
           chatId,
           { text: '🗑️ Reply to a *view-once* message to reveal it.' },
-          { quoted: msg }
+          msg
         );
       }
 
-      const fullCtx = { ...ctx, remoteJid: chatId, remoteJidAlt: msg.key?.remoteJidAlt };
       const inspected = await resolveInspectedViewOnce(sock, fullCtx);
       if (!inspected.isViewOnce) {
-        return await sock.sendMessage(
+        return await sendWithQuoteFallback(
+          sock,
           chatId,
           { text: '❌ This is not a view-once message!' },
-          { quoted: msg }
+          msg
         );
       }
 
       const { buffer, inspected: resolved } = await downloadViewOnceMedia(sock, fullCtx, inspected);
       const payload = buildRevealedPayload(buffer, resolved);
 
-      await sock.sendMessage(chatId, payload, { quoted: msg });
+      await sendWithQuoteFallback(sock, chatId, payload, msg);
     } catch (error) {
       console.error('Error in viewonce command:', error);
-      await sock.sendMessage(
+      await sendWithQuoteFallback(
+        sock,
         msg.key.remoteJid,
         {
           text:
             '❌ Error processing view-once message: ' +
             (error.message || 'Unknown error'),
         },
-        { quoted: msg }
+        msg
       );
     }
   },
 };
+

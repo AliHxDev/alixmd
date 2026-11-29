@@ -4,7 +4,15 @@ import * as baileysModule from '@whiskeysockets/baileys';
 import { botDb } from '../server/db.ts';
 import { formatUptime } from '../utils/format.ts';
 import { buildBrandConfig, sanitizeOutgoingPayload, sanitizeOutgoingMessageProto } from './brandingSanitizer.ts';
-import { enrichQuotedMessageFromCache, getCachedMessage } from './messageCache.ts';
+import {
+  enrichQuotedMessageFromCache,
+  getCachedMessage,
+  getCachedViewOnceBuffer,
+  cacheViewOnceBuffer,
+  getLatestViewOnceForChat,
+  isKnownViewOnceId,
+  markKnownViewOnceMessage,
+} from './messageCache.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -88,7 +96,15 @@ function getRuntime(): RuntimeBundle {
   const baileysBridge = require(path.join(runtimeRoot, 'lib', 'baileysBridge.cjs'));
   baileysBridge.setBaileys(baileysModule);
   const messageCacheBridge = require(path.join(runtimeRoot, 'lib', 'messageCacheBridge.cjs'));
-  messageCacheBridge.setMessageCacheApi({ getCachedMessage, enrichQuotedMessageFromCache });
+  messageCacheBridge.setMessageCacheApi({
+    getCachedMessage,
+    enrichQuotedMessageFromCache,
+    getCachedViewOnceBuffer,
+    cacheViewOnceBuffer,
+    getLatestViewOnceForChat,
+    isKnownViewOnceId,
+    markKnownViewOnceMessage,
+  });
   const config = require(path.join(runtimeRoot, 'config.cjs'));
   const loader = require(path.join(runtimeRoot, 'loadFolderCommands.cjs'));
   const adapter = require(path.join(runtimeRoot, 'utils', 'adapter.cjs'));
