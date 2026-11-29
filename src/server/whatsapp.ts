@@ -42,6 +42,7 @@ import {
   runPassiveFolderHooks,
   runGroupParticipantsHooks,
 } from '../bot/folderCommandExecutor.ts';
+import { cacheIncomingMessage, getBaileysMessageForRetry } from '../bot/messageCache.ts';
 import { Readable } from 'stream';
 import { normalizePhoneNumber, sanitizePairingCode, parseAutoJoinLink } from '../utils/phone.ts';
 import {
@@ -1653,6 +1654,7 @@ class WhatsAppService {
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
         keepAliveIntervalMs: 15000,
+        getMessage: async (key: any) => getBaileysMessageForRetry(key),
       });
 
       this.sock = sock;
@@ -1952,7 +1954,25 @@ class WhatsAppService {
         });
       }
 
+      try {
+        sock.ev.on('messaging-history.set', ({ messages: histMsgs }: { messages?: any[] }) => {
+          if (Array.isArray(histMsgs)) {
+            for (const hm of histMsgs) {
+              cacheIncomingMessage(hm);
+            }
+          }
+        });
+      } catch {}
+
       sock.ev.on('messages.upsert', ({ messages, type }: { messages: any[]; type: any }) => {
+        // Cache every incoming/offline message proto FIRST (including view-once photo/video/audio)
+        // so .vv/.vv2/.take recover url, directPath & mediaKey even if WhatsApp strips them from quotes!
+        if (Array.isArray(messages)) {
+          for (const m of messages) {
+            cacheIncomingMessage(m);
+          }
+        }
+
         // Ignore historical/offline 'append' batches for command execution so initial sync never floods
         // or delays live commands.
         if (type && type !== 'notify') {
@@ -2672,6 +2692,7 @@ class WhatsAppService {
         connectTimeoutMs: 45000,
         defaultQueryTimeoutMs: 45000,
         keepAliveIntervalMs: 15000,
+        getMessage: async (key: any) => getBaileysMessageForRetry(key),
       });
 
       liveSock.ev.on('creds.update', async () => {
@@ -2861,6 +2882,7 @@ class WhatsAppService {
       connectTimeoutMs: 30000,
       defaultQueryTimeoutMs: 30000,
       keepAliveIntervalMs: 15000,
+      getMessage: async (key: any) => getBaileysMessageForRetry(key),
     });
 
     this.ephemeralQrSock = tempSock;
@@ -3017,6 +3039,7 @@ class WhatsAppService {
       connectTimeoutMs: 45000,
       defaultQueryTimeoutMs: 45000,
       keepAliveIntervalMs: 15000,
+      getMessage: async (key: any) => getBaileysMessageForRetry(key),
     });
 
     this.ephemeralPairSock = tempSock;

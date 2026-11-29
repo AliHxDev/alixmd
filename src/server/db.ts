@@ -287,6 +287,14 @@ export class BotDatabase {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS cached_media_messages (
+        msg_id TEXT PRIMARY KEY,
+        remote_jid TEXT,
+        proto_b64 TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_cached_media_updated ON cached_media_messages(updated_at DESC);
     `);
 
     // Migration columns for existing database
@@ -1246,6 +1254,40 @@ export class BotDatabase {
   public deleteAutoJoin(id: number): boolean {
     const stmt = this.db.prepare('DELETE FROM bot_auto_joins WHERE id = ?');
     return Number(stmt.run(id).changes ?? 0) > 0;
+  }
+
+  public saveCachedMediaProto(msgId: string, remoteJid: string, protoB64: string): void {
+    if (!msgId || !protoB64) return;
+    try {
+      const now = Date.now();
+      this.db.prepare(`
+        INSERT OR REPLACE INTO cached_media_messages (msg_id, remote_jid, proto_b64, updated_at)
+        VALUES (?, ?, ?, ?)
+      `).run(msgId, remoteJid || '', protoB64, now);
+      this.db.prepare(`
+        DELETE FROM cached_media_messages
+        WHERE msg_id NOT IN (
+          SELECT msg_id FROM cached_media_messages ORDER BY updated_at DESC LIMIT 300
+        )
+      `).run();
+    } catch {
+      // non-fatal
+    }
+  }
+
+  public getCachedMediaProto(msgId: string): { remote_jid: string; proto_b64: string } | null {
+    if (!msgId) return null;
+    try {
+      const row = this.db.prepare(
+        'SELECT remote_jid, proto_b64 FROM cached_media_messages WHERE msg_id = ?'
+      ).get(msgId) as { remote_jid?: string; proto_b64?: string } | undefined;
+      if (row?.proto_b64) {
+        return { remote_jid: row.remote_jid || '', proto_b64: row.proto_b64 };
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
 
   public close(): void {

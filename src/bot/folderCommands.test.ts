@@ -13,6 +13,7 @@ import {
 } from './folderCommandExecutor.ts';
 import { handleCommand } from './commands.ts';
 import { buildBrandConfig, sanitizeBrandText, sanitizeOutgoingPayload } from './brandingSanitizer.ts';
+import { cacheIncomingMessage, clearMemoryMessageCache } from './messageCache.ts';
 
 function createMockSock(botNum = '923000000001') {
   const sentMessages: Array<{ jid: string; content: any; opts: any; id: string }> = [];
@@ -395,6 +396,93 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
     assert.ok(
       vv2GrpOut.some((m) => m.jid === '923002222222@s.whatsapp.net' && Buffer.isBuffer(m.content?.image)),
       'Expected .vv2 from @lid group member to reveal into their PN DM'
+    );
+
+    // 4) View-once containing messageContextInfo before imageMessage (would previously fail Object.keys()[0]!)
+    const beforeCtxInfo = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Member',
+      remoteJid: groupJid,
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'vv_ctx_info', remoteJid: groupJid, participant: '923002222222@s.whatsapp.net', fromMe: false },
+        message: {
+          extendedTextMessage: {
+            text: '.vv',
+            contextInfo: {
+              stanzaId: 'vo_ctx_1',
+              participant: '923001111111@s.whatsapp.net',
+              quotedMessage: {
+                viewOnceMessageV2Extension: {
+                  message: {
+                    messageContextInfo: { deviceListMetadataVersion: 2 },
+                    ephemeralMessage: {
+                      message: {
+                        imageMessage: {
+                          url: mediaUrl,
+                          mediaKey: enc.mediaKey,
+                          fileEncSha256: enc.fileEncSha256,
+                          fileSha256: enc.fileSha256,
+                          fileLength: rawImg.length,
+                          mimetype: 'image/jpeg',
+                          caption: 'Nested VO',
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    assert.ok(
+      sentMessages.slice(beforeCtxInfo).some((m) => m.jid === groupJid && Buffer.isBuffer(m.content?.image) && m.content?.caption === 'Nested VO'),
+      'Expected .vv to skip messageContextInfo and unwrap nested ephemeral view-once media'
+    );
+
+    // 5) WhatsApp strips url & directPath from quotedMessage; recovery via messageCache (even after memory clear -> SQLite!)
+    const cachedOrigId = `vo_stripped_${Date.now()}`;
+    cacheIncomingMessage({
+      key: { id: cachedOrigId, remoteJid: groupJid, participant: '923001111111@s.whatsapp.net', fromMe: false },
+      message: voQuoted,
+    });
+    clearMemoryMessageCache();
+
+    const beforeStripped = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Member',
+      remoteJid: groupJid,
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'vv_stripped_1', remoteJid: groupJid, participant: '923002222222@s.whatsapp.net', fromMe: false },
+        message: {
+          extendedTextMessage: {
+            text: '.vv',
+            contextInfo: {
+              stanzaId: cachedOrigId,
+              participant: '923001111111@s.whatsapp.net',
+              quotedMessage: {
+                viewOnceMessageV2: {
+                  message: {
+                    imageMessage: {
+                      viewOnce: true,
+                      mimetype: 'image/jpeg',
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    assert.ok(
+      sentMessages.slice(beforeStripped).some((m) => m.jid === groupJid && Buffer.isBuffer(m.content?.image)),
+      'Expected .vv to recover stripped url/directPath/mediaKey from durable SQLite/memory messageCache'
     );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -3,7 +3,12 @@
  * .vv still reveals it in the same chat.
  */
 
-const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
+const {
+  extractContextInfo,
+  inspectViewOnceQuoted,
+  downloadViewOnceMedia,
+  buildRevealedPayload,
+} = require('../../utils/viewOnceHelper');
 
 function dmJid(extra, msg) {
   let jid = extra?.sender || msg.key.participant || msg.key.remoteJid || '';
@@ -24,54 +29,18 @@ module.exports = {
     const fail = (text) => sock.sendMessage(chatId, { text }, { quoted: msg });
 
     try {
-      const ctx = msg.message?.extendedTextMessage?.contextInfo
-        || msg.message?.imageMessage?.contextInfo
-        || msg.message?.videoMessage?.contextInfo
-        || msg.message?.buttonsResponseMessage?.contextInfo
-        || msg.message?.listResponseMessage?.contextInfo;
+      const ctx = extractContextInfo(msg);
 
       if (!ctx?.quotedMessage || !ctx?.stanzaId) {
         return fail('🗑️ Reply to a *view-once* message.\nIt will be sent to your DM.');
       }
 
-      const quotedMsg = ctx.quotedMessage;
-      const hasViewOnce =
-        !!quotedMsg.viewOnceMessageV2 ||
-        !!quotedMsg.viewOnceMessageV2Extension ||
-        !!quotedMsg.viewOnceMessage ||
-        !!quotedMsg.viewOnce ||
-        !!quotedMsg?.imageMessage?.viewOnce ||
-        !!quotedMsg?.videoMessage?.viewOnce ||
-        !!quotedMsg?.audioMessage?.viewOnce;
-
-      if (!hasViewOnce) {
+      const inspected = inspectViewOnceQuoted(ctx.quotedMessage);
+      if (!inspected.isViewOnce) {
         return fail('❌ This is not a view-once message!');
       }
 
-      let actualMsg = null;
-      let mtype = null;
-
-      if (quotedMsg.viewOnceMessageV2Extension?.message) {
-        actualMsg = quotedMsg.viewOnceMessageV2Extension.message;
-        mtype = Object.keys(actualMsg)[0];
-      } else if (quotedMsg.viewOnceMessageV2?.message) {
-        actualMsg = quotedMsg.viewOnceMessageV2.message;
-        mtype = Object.keys(actualMsg)[0];
-      } else if (quotedMsg.viewOnceMessage?.message) {
-        actualMsg = quotedMsg.viewOnceMessage.message;
-        mtype = Object.keys(actualMsg)[0];
-      } else if (quotedMsg.imageMessage?.viewOnce) {
-        actualMsg = { imageMessage: quotedMsg.imageMessage };
-        mtype = 'imageMessage';
-      } else if (quotedMsg.videoMessage?.viewOnce) {
-        actualMsg = { videoMessage: quotedMsg.videoMessage };
-        mtype = 'videoMessage';
-      } else if (quotedMsg.audioMessage?.viewOnce) {
-        actualMsg = { audioMessage: quotedMsg.audioMessage };
-        mtype = 'audioMessage';
-      }
-
-      if (!actualMsg || !mtype) {
+      if (!inspected.mediaNode || !inspected.dlType) {
         return fail('❌ Unsupported view-once message type.');
       }
 
@@ -80,21 +49,8 @@ module.exports = {
         return fail('❌ Could not find your DM.');
       }
 
-      const downloadType =
-        mtype === 'imageMessage' ? 'image' : mtype === 'videoMessage' ? 'video' : 'audio';
-
-      const mediaStream = await downloadContentFromMessage(actualMsg[mtype], downloadType);
-      let buffer = Buffer.from([]);
-      for await (const chunk of mediaStream) {
-        buffer = Buffer.concat([buffer, chunk]);
-      }
-
-      const caption = actualMsg[mtype]?.caption || '';
-      const payload = /video/.test(mtype)
-        ? { video: buffer, caption, mimetype: 'video/mp4' }
-        : /image/.test(mtype)
-          ? { image: buffer, caption, mimetype: 'image/jpeg' }
-          : { audio: buffer, ptt: true, mimetype: 'audio/ogg; codecs=opus' };
+      const buffer = await downloadViewOnceMedia(sock, { ...ctx, remoteJid: chatId }, inspected);
+      const payload = buildRevealedPayload(buffer, inspected);
 
       await sock.sendMessage(dest, payload);
 
@@ -105,5 +61,5 @@ module.exports = {
       console.error('Error in vv2 command:', error);
       await fail('❌ Error processing view-once message: ' + (error.message || 'Unknown error'));
     }
-  }
+  },
 };

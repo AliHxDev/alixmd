@@ -4,6 +4,7 @@ import * as baileysModule from '@whiskeysockets/baileys';
 import { botDb } from '../server/db.ts';
 import { formatUptime } from '../utils/format.ts';
 import { buildBrandConfig, sanitizeOutgoingPayload, sanitizeOutgoingMessageProto } from './brandingSanitizer.ts';
+import { enrichQuotedMessageFromCache } from './messageCache.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -162,22 +163,33 @@ function normalizeMessageForPlugin(msg: any): any {
     'extendedTextMessage',
     'imageMessage',
     'videoMessage',
+    'ptvMessage',
     'audioMessage',
     'documentMessage',
     'stickerMessage',
     'buttonsResponseMessage',
     'listResponseMessage',
+    'interactiveResponseMessage',
+    'templateButtonReplyMessage',
   ];
 
   for (const k of ctxKeys) {
-    if (clonedMsgObj[k]?.contextInfo?.quotedMessage) {
-      const qUnwrapped = unwrapContainerPreserveViewOnce(clonedMsgObj[k].contextInfo.quotedMessage);
-      if (qUnwrapped && qUnwrapped !== clonedMsgObj[k].contextInfo.quotedMessage) {
+    const node = clonedMsgObj[k];
+    if (node?.contextInfo && (node.contextInfo.quotedMessage || node.contextInfo.stanzaId)) {
+      const qUnwrapped = node.contextInfo.quotedMessage
+        ? unwrapContainerPreserveViewOnce(node.contextInfo.quotedMessage)
+        : node.contextInfo.quotedMessage;
+      const qEnriched = enrichQuotedMessageFromCache(
+        qUnwrapped,
+        node.contextInfo.stanzaId,
+        msg?.key?.remoteJid
+      );
+      if (qEnriched && qEnriched !== node.contextInfo.quotedMessage) {
         clonedMsgObj[k] = {
-          ...clonedMsgObj[k],
+          ...node,
           contextInfo: {
-            ...clonedMsgObj[k].contextInfo,
-            quotedMessage: qUnwrapped,
+            ...node.contextInfo,
+            quotedMessage: qEnriched,
           },
         };
       }

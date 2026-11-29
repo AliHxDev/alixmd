@@ -51,43 +51,35 @@ module.exports = {
       const s = database.getChatSettings(from);
       if (!s.antiviewonce) return;
 
-      const isVO = !!(msg.message?.viewOnceMessageV2 || msg.message?.viewOnceMessage);
-      if (!isVO) return;
-
-      const content = extra.utils?.getMessageContent ? extra.utils.getMessageContent(msg) : null;
-      if (!content) return;
-
-      const type = Object.keys(content)[0];
-      const inner = content[type];
-      if (!inner) return;
+      const { inspectViewOnceQuoted, downloadViewOnceMedia, buildRevealedPayload } = require('../../utils/viewOnceHelper');
+      const inspected = inspectViewOnceQuoted(msg.message);
+      if (!inspected.isViewOnce || !inspected.mediaNode) return;
 
       const botJid = getBotJid(sock);
       if (!botJid) return;
 
-      const caption = inner.caption || '';
+      const caption = inspected.mediaNode.caption || '';
       const header =
         `*AntiViewOnce*\n` +
         `From: ${from}\n` +
         `Sender: ${extra.sender?.split('@')[0] || 'unknown'}\n\n` +
         (caption ? `Caption:\n${caption}` : '');
 
-      const msgForDl = { ...msg, message: content };
-      const buffer = await downloadMediaMessage(msgForDl, 'buffer', {});
+      const buffer = await downloadViewOnceMedia(
+        sock,
+        { stanzaId: msg.key?.id, remoteJid: from, participant: msg.key?.participant, quotedMessage: msg.message },
+        inspected
+      );
+      const payload = buildRevealedPayload(buffer, inspected);
 
-      if (type === 'imageMessage') {
-        await sock.sendMessage(botJid, { image: buffer, caption: header.trim() });
-      } else if (type === 'videoMessage') {
-        await sock.sendMessage(botJid, { video: buffer, caption: header.trim() });
-      } else if (type === 'audioMessage') {
+      if (inspected.kind === 'audio') {
         await sock.sendMessage(botJid, { text: header.trim() });
-        await sock.sendMessage(botJid, { audio: buffer, mimetype: inner.mimetype || 'audio/mpeg', ptt: !!inner.ptt });
-      } else if (type === 'documentMessage') {
-        await sock.sendMessage(botJid, {
-          document: buffer,
-          mimetype: inner.mimetype,
-          fileName: inner.fileName || 'file',
-          caption: header.trim()
-        });
+        await sock.sendMessage(botJid, payload);
+      } else if (inspected.kind === 'sticker') {
+        await sock.sendMessage(botJid, { text: header.trim() });
+        await sock.sendMessage(botJid, payload);
+      } else {
+        await sock.sendMessage(botJid, { ...payload, caption: header.trim() });
       }
     } catch {
       // ignore
