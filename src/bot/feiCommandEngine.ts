@@ -3,24 +3,25 @@
  * Every single command in FEI_COMMANDS_CATALOG executes real logic here (live APIs,
  * real Baileys socket actions, real encoders/calculators, and zero fake placeholders).
  */
-import { Readable } from 'stream';
-import { downloadContentFromMessage, downloadMediaMessage } from '@whiskeysockets/baileys';
 import {
   FEI_COMMANDS_CATALOG,
   FEI_MENU_SECTIONS,
   findFeiCommand,
   type FeiCommandSpec,
 } from './commandCatalog.ts';
-import { streamMediaToTempFile } from '../utils/mediaCache.ts';
 import {
-  buildQuotedMessageKey,
-  buildRevealedMediaPayload,
-  extractQuotedContext,
-  extractViewOnceMedia,
-  hasDownloadableMediaUrl,
-  resolvePrivateVvTargetJid,
-  viewOnceMessageStore,
-} from '../utils/viewOnce.ts';
+  parseGitHubRepoInput,
+  resolveFDroidApkDownload,
+  resolveFacebookDownload,
+  resolveGoogleDriveDirectUrl,
+  resolveInstagramDownload,
+  resolveOpenSourceAudioDownload,
+  resolveOpenSourceImageDownload,
+  resolveOpenSourceVideoDownload,
+  resolveTikTokDownload,
+  resolveTwitterDownload,
+  searchYouTubeVideos,
+} from '../utils/openSourceDownloaders.ts';
 
 export function unicodeBox(title: string, body: string, footer?: string): string {
   const lines = String(body || '').trim().split(/\r?\n/);
@@ -254,292 +255,7 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
   const sec = cmdSpec.sectionKey;
 
   // ==========================================================
-  // 1. VIEW-ONCE RECOVERY (.vv, .vv2, .vc, .viewonce, .autovv)
-  // ==========================================================
-  if (['vv', 'vv2', 'vc', 'viewonce', 'autovv'].includes(name)) {
-    if (name === 'autovv') {
-      const next = argString.toLowerCase() === 'off' ? false : true;
-      securityToggles.set('autovv', next);
-      return unicodeBox(
-        '👁️ AUTO VIEW-ONCE',
-        `Auto View-Once Recovery: *${next ? 'ACTIVE ✅' : 'DISABLED 🔕'}*\nUsage: ${prefix}autovv on | off`,
-        footer
-      );
-    }
-
-    const isPrivateMode = name === 'vv2';
-    const quotedCtx = extractQuotedContext(rawMessage);
-
-    if (sock && remoteJid) {
-      const privateTarget = isPrivateMode
-        ? resolvePrivateVvTargetJid({
-            remoteJid,
-            senderJid,
-            participantAlt: rawMessage?.key?.participantAlt,
-            participant: rawMessage?.key?.participant,
-            fromMe: Boolean(rawMessage?.key?.fromMe),
-            ownerPhone: ctx.ownerPhone,
-            sockUserId: sock.user?.id,
-            credsMeId: sock.authState?.creds?.me?.id,
-          })
-        : { targetJid: remoteJid, isSameChat: true };
-
-      const targetJid = privateTarget.targetJid || remoteJid;
-      const isStealthPrivate = isPrivateMode && !privateTarget.isSameChat;
-
-      // Loading reactions (⏳ -> 🔓 -> 👁️) for public .vv (skipped on .vv2 to stay 100% stealth!)
-      if (!isStealthPrivate && rawMessage?.key) {
-        const loadEmojis = ['⏳', '🔓', '👁️'];
-        for (const emoji of loadEmojis) {
-          try {
-            await sock.sendMessage(remoteJid, { react: { text: emoji, key: rawMessage.key } });
-          } catch {}
-        }
-      }
-
-      if (!quotedCtx || (!quotedCtx.quotedMessage && !quotedCtx.stanzaId)) {
-        const promptText = '❌ Please reply to a View-Once message.';
-        if (isStealthPrivate) {
-          try {
-            await sock.sendMessage(targetJid, { text: promptText });
-          } catch {}
-          return '';
-        }
-        try {
-          const sent = await sock.sendMessage(remoteJid, { text: promptText }, { quoted: rawMessage });
-          if (sent?.key?.id && ctx.onMessageSent) ctx.onMessageSent(sent.key.id, promptText);
-          return '';
-        } catch {
-          return promptText;
-        }
-      }
-
-      try {
-        // 1. Prefer the full cached incoming message (preserves mediaKey/directPath/url/ptt
-        //    across @lid <-> @s.whatsapp.net switches even when WhatsApp strips them on reply!)
-        const cachedOriginal = quotedCtx.stanzaId
-          ? viewOnceMessageStore.get(remoteJid, quotedCtx.stanzaId)
-          : null;
-
-        let sourceMessage = cachedOriginal?.message || quotedCtx.quotedMessage;
-        let extracted = extractViewOnceMedia(sourceMessage, { requireViewOnceFlag: false });
-
-        if (!extracted && quotedCtx.quotedMessage && sourceMessage !== quotedCtx.quotedMessage) {
-          sourceMessage = quotedCtx.quotedMessage;
-          extracted = extractViewOnceMedia(sourceMessage, { requireViewOnceFlag: false });
-        }
-
-        if (!extracted) {
-          const notVoText = '❌ Not a View-Once media message.';
-          if (isStealthPrivate) {
-            try {
-              await sock.sendMessage(targetJid, { text: notVoText });
-            } catch {}
-            return '';
-          }
-          try {
-            const sent = await sock.sendMessage(remoteJid, { text: notVoText }, { quoted: rawMessage });
-            if (sent?.key?.id && ctx.onMessageSent) ctx.onMessageSent(sent.key.id, notVoText);
-            return '';
-          } catch {
-            return notVoText;
-          }
-        }
-
-        const quotedKey =
-          cachedOriginal?.key ||
-          buildQuotedMessageKey(rawMessage, quotedCtx, [
-            sock.user?.id,
-            (sock.user as any)?.lid,
-            ctx.ownerPhone ? `${ctx.ownerPhone}@s.whatsapp.net` : null,
-          ]);
-
-        const buildWrappedForBaileys = (item: NonNullable<typeof extracted>) =>
-          item.kind === 'image'
-            ? { imageMessage: item.media }
-            : item.kind === 'video'
-            ? item.isPtv
-              ? { ptvMessage: item.media }
-              : { videoMessage: item.media }
-            : item.kind === 'audio'
-            ? { audioMessage: item.media }
-            : { documentMessage: item.media };
-
-        // 2. If WhatsApp stripped directPath & url on an older quoted stub, proactively request
-        //    media re-upload via sock.updateMediaMessage before calling downloadContentFromMessage!
-        if (!hasDownloadableMediaUrl(extracted.media) && typeof sock.updateMediaMessage === 'function') {
-          try {
-            const refreshed = await sock.updateMediaMessage({
-              key: quotedKey,
-              message: sourceMessage || buildWrappedForBaileys(extracted),
-              messageTimestamp: cachedOriginal?.messageTimestamp || rawMessage?.messageTimestamp,
-            } as any);
-            const refreshedExtracted = extractViewOnceMedia(refreshed?.message, {
-              requireViewOnceFlag: false,
-            });
-            if (refreshedExtracted && hasDownloadableMediaUrl(refreshedExtracted.media)) {
-              sourceMessage = refreshed.message;
-              extracted = refreshedExtracted;
-            }
-          } catch {
-            // Continue to downloadMediaMessage fallback below
-          }
-        }
-
-        if (!hasDownloadableMediaUrl(extracted.media)) {
-          throw new Error(
-            'WhatsApp did not include a media download link for this older view-once message. Ask the sender to send a fresh view-once and reply again.'
-          );
-        }
-
-        // 3. Download decrypted media via downloadContentFromMessage (with downloadMediaMessage fallback)
-        const acquireMediaStream = async (): Promise<Readable> => {
-          const mediaTypeMap = {
-            image: 'image',
-            video: 'video',
-            audio: 'audio',
-            document: 'document',
-          } as const;
-
-          if (extracted.media?.mediaKey && hasDownloadableMediaUrl(extracted.media)) {
-            try {
-              const directStream = await downloadContentFromMessage(
-                extracted.media,
-                mediaTypeMap[extracted.kind]
-              );
-              return Readable.from(directStream as any);
-            } catch {
-              // Fall back to downloadMediaMessage with re-upload support below
-            }
-          }
-
-          const dlStream = (await downloadMediaMessage(
-            {
-              key: quotedKey,
-              message: buildWrappedForBaileys(extracted),
-              messageTimestamp: cachedOriginal?.messageTimestamp || rawMessage?.messageTimestamp,
-            } as any,
-            'stream',
-            {},
-            { reuploadRequest: sock.updateMediaMessage, logger: sock.logger } as any
-          )) as unknown as Readable;
-
-          return dlStream;
-        };
-
-        const mediaStream = await acquireMediaStream();
-        const ext =
-          extracted.kind === 'image'
-            ? 'jpg'
-            : extracted.kind === 'video'
-            ? 'mp4'
-            : extracted.kind === 'audio'
-            ? extracted.ptt
-              ? 'ogg'
-              : 'mp4'
-            : 'bin';
-
-        const tempHandle = await streamMediaToTempFile(mediaStream, {
-          prefix: `vv_${name}`,
-          extension: ext,
-          maxBytes: 25 * 1024 * 1024, // 25 MB streaming safety ceiling
-        });
-
-        try {
-          if (tempHandle.byteLength === 0) {
-            throw new Error('WhatsApp returned empty media data. Please ask the sender to stay online and retry.');
-          }
-
-          // Send photos, voice notes, and smaller videos (<= 8 MB) directly as Buffer for instant delivery
-          // and reliable WhatsApp playback headers; stream larger videos from temp file to protect RAM.
-          const mediaSource =
-            tempHandle.byteLength <= 8 * 1024 * 1024
-              ? await (await import('fs')).promises.readFile(tempHandle.filePath)
-              : { stream: tempHandle.createReadStream() };
-
-          const sourceLabel = isGroup
-            ? `${senderName} (Group)`
-            : remoteJid.replace(/@s\.whatsapp\.net|@lid/g, '');
-
-          const payload = buildRevealedMediaPayload(extracted, mediaSource, '', {
-            privateMode: isPrivateMode,
-            sourceLabel,
-          });
-
-          const sentMedia = await sock.sendMessage(
-            targetJid,
-            payload,
-            isPrivateMode ? undefined : { quoted: rawMessage }
-          );
-          if (sentMedia?.key?.id && ctx.onMessageSent) {
-            ctx.onMessageSent(
-              sentMedia.key.id,
-              `[👁️ ${isPrivateMode ? 'Private ' : ''}View-Once ${extracted.kind} downloaded]`
-            );
-          }
-
-          if (isStealthPrivate && extracted.kind === 'audio') {
-            try {
-              const infoMsg = await sock.sendMessage(targetJid, {
-                text: `🔒 *Private View-Once Voice Note Downloaded*\n💬 From: ${sourceLabel}`,
-              });
-              if (infoMsg?.key?.id && ctx.onMessageSent) {
-                ctx.onMessageSent(infoMsg.key.id, '[🔒 Private View-Once Voice Note info]');
-              }
-            } catch {}
-          }
-
-          if (!isStealthPrivate && rawMessage?.key) {
-            try {
-              await sock.sendMessage(remoteJid, { react: { text: '✅', key: rawMessage.key } });
-            } catch {}
-          }
-        } finally {
-          await tempHandle.cleanup();
-        }
-
-        return '';
-      } catch (err: any) {
-        const failMsg = `❌ Failed to download View-Once media.${err?.message ? `\n${err.message}` : ''}`;
-
-        if (isStealthPrivate) {
-          try {
-            const errSent = await sock.sendMessage(targetJid, { text: failMsg });
-            if (errSent?.key?.id && ctx.onMessageSent) {
-              ctx.onMessageSent(errSent.key.id, '[⚠️ Private View-Once error]');
-            }
-          } catch {}
-          return '';
-        }
-
-        if (rawMessage?.key) {
-          try {
-            await sock.sendMessage(remoteJid, { react: { text: '❌', key: rawMessage.key } });
-          } catch {}
-        }
-        try {
-          const sentErr = await sock.sendMessage(remoteJid, { text: failMsg }, { quoted: rawMessage });
-          if (sentErr?.key?.id && ctx.onMessageSent) ctx.onMessageSent(sentErr.key.id, failMsg);
-          return '';
-        } catch {
-          return failMsg;
-        }
-      }
-    }
-
-    if (!quotedCtx || (!quotedCtx.quotedMessage && !quotedCtx.stanzaId)) {
-      return '❌ Please reply to a View-Once message.';
-    }
-
-    return unicodeBox(
-      `👁️ ${name.toUpperCase()}`,
-      'Reply to a view-once photo, video, or voice note to reveal it.',
-      footer
-    );
-  }
-
-  // ==========================================================
-  // 2. AI & MEDIA COMMANDS
+  // 1. AI & MEDIA COMMANDS
   // ==========================================================
   if (sec === 'AI & Media') {
     if (name === 'aimodels') {
@@ -729,7 +445,7 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
   }
 
   // ==========================================================
-  // 5. DOWNLOAD & SEARCH COMMANDS
+  // 5. DOWNLOAD & SEARCH COMMANDS (Open-Source Live Media Delivery)
   // ==========================================================
   if (sec === 'Download' || sec === 'Search') {
     if (!argString) {
@@ -740,44 +456,404 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
       );
     }
 
-    if (['yts', 'play', 'ytmp3', 'ytmp4'].includes(name)) {
-      try {
-        const res = await fetch(
-          `https://eliteprotech-apis.zone.id/search/ytsearch?q=${encodeURIComponent(argString)}`,
-          { signal: AbortSignal.timeout(10000) }
-        );
-        if (res.ok) {
-          const data = await res.json();
-          const videos = data?.results?.videos || data?.videos || [];
-          if (Array.isArray(videos) && videos.length > 0) {
-            const top = videos[0];
-            if (name === 'yts') {
-              const list = videos
-                .slice(0, 5)
-                .map(
-                  (v: any, idx: number) =>
-                    `*${idx + 1}. ${v.title || 'Video'}*\n⏱ ${v.duration || 'N/A'} • 👤 ${v.author?.name || v.author || 'Creator'}\n🔗 ${v.url || ''}`
-                )
-                .join('\n\n');
-              return unicodeBox('🔍 YOUTUBE SEARCH RESULTS', list, footer);
-            }
-            return unicodeBox(
-              `📥 ${name.toUpperCase()} STREAM`,
-              `Title: *${top.title || argString}*\nDuration: ${top.duration || 'N/A'}\nChannel: ${top.author?.name || top.author || 'YouTube'}\n🔗 Watch / Download: ${top.url || ''}`,
-              footer
-            );
-          }
-        }
-      } catch {
-        // fallback
+    // 5A. YouTube Search (.yts)
+    if (name === 'yts') {
+      const videos = await searchYouTubeVideos(argString, 5);
+      if (videos.length > 0) {
+        const list = videos
+          .map(
+            (v, idx) =>
+              `*${idx + 1}. ${v.title}*\n⏱ ${v.duration} • 👤 ${v.channel} • 👁 ${v.views}\n🔗 ${v.url}`
+          )
+          .join('\n\n');
+        return unicodeBox('🔍 YOUTUBE SEARCH RESULTS', list, footer);
       }
       return unicodeBox(
-        `📥 ${name.toUpperCase()}`,
-        `Query: *${argString}*\n🔗 YouTube Search: https://www.youtube.com/results?search_query=${encodeURIComponent(argString)}`,
+        '🔍 YOUTUBE SEARCH',
+        `Query: *${argString}*\n🔗 https://www.youtube.com/results?search_query=${encodeURIComponent(argString)}`,
         footer
       );
     }
 
+    // 5B. Full-Length Audio & Music Download (.play, .ytmp3, .spotify, .soundcloud)
+    if (['play', 'ytmp3', 'spotify', 'soundcloud'].includes(name)) {
+      if (sock && remoteJid && rawMessage?.key) {
+        try {
+          await sock.sendMessage(remoteJid, { react: { text: '🎧', key: rawMessage.key } });
+        } catch {}
+      }
+
+      const [audioInfo, ytMatches] = await Promise.all([
+        resolveOpenSourceAudioDownload(argString),
+        searchYouTubeVideos(argString, 1),
+      ]);
+      const ytTop = ytMatches[0];
+
+      if (audioInfo) {
+        const caption = unicodeBox(
+          `🎵 ${name.toUpperCase()} · ${audioInfo.provider.toUpperCase()}`,
+          `🎶 *Title:* ${audioInfo.title}\n👤 *Artist:* ${audioInfo.artist}\n⏱ *Duration:* ${audioInfo.duration}${
+            ytTop ? `\n📺 *YouTube:* ${ytTop.url}` : `\n🔗 *Source:* ${audioInfo.sourceUrl}`
+          }\n📥 *Direct Audio:* ${audioInfo.audioUrl}`,
+          footer
+        );
+
+        if (sock && remoteJid) {
+          try {
+            // Send artwork + track info card first if thumbnail available, then stream playable audio!
+            if (audioInfo.thumbnail || ytTop?.thumbnail) {
+              try {
+                const infoSent = await sock.sendMessage(
+                  remoteJid,
+                  {
+                    image: { url: (audioInfo.thumbnail || ytTop?.thumbnail)! },
+                    caption,
+                  },
+                  rawMessage ? { quoted: rawMessage } : undefined
+                );
+                if (infoSent?.key?.id && ctx.onMessageSent) {
+                  ctx.onMessageSent(infoSent.key.id, caption);
+                }
+              } catch {}
+            }
+
+            const audioSent = await sock.sendMessage(
+              remoteJid,
+              {
+                audio: { url: audioInfo.audioUrl },
+                mimetype: audioInfo.mimetype || 'audio/mp4',
+                ptt: false,
+                fileName: `${audioInfo.title.replace(/[^\w\s-]/g, '').trim() || 'track'}.mp3`,
+              },
+              rawMessage ? { quoted: rawMessage } : undefined
+            );
+            if (audioSent?.key?.id && ctx.onMessageSent) {
+              ctx.onMessageSent(audioSent.key.id, `[🎵 Audio: ${audioInfo.title}]`);
+            }
+            if (rawMessage?.key) {
+              try {
+                await sock.sendMessage(remoteJid, { react: { text: '✅', key: rawMessage.key } });
+              } catch {}
+            }
+            return '';
+          } catch {
+            // Fall through to text card with direct download URL if media upload fails
+          }
+        }
+        return caption;
+      }
+
+      if (ytTop) {
+        return unicodeBox(
+          `🎵 ${name.toUpperCase()} STREAM`,
+          `Title: *${ytTop.title}*\nChannel: ${ytTop.channel}\nDuration: ${ytTop.duration}\n🔗 Watch / Listen: ${ytTop.url}`,
+          footer
+        );
+      }
+      return unicodeBox(
+        `🎵 ${name.toUpperCase()}`,
+        `Query: *${argString}*\n🔗 https://www.youtube.com/results?search_query=${encodeURIComponent(argString)}`,
+        footer
+      );
+    }
+
+    // 5C. Video & MP4 Download (.ytmp4)
+    if (name === 'ytmp4') {
+      if (sock && remoteJid && rawMessage?.key) {
+        try {
+          await sock.sendMessage(remoteJid, { react: { text: '🎬', key: rawMessage.key } });
+        } catch {}
+      }
+
+      const [videoInfo, ytMatches] = await Promise.all([
+        resolveOpenSourceVideoDownload(argString),
+        searchYouTubeVideos(argString, 1),
+      ]);
+      const ytTop = ytMatches[0];
+
+      if (videoInfo) {
+        const caption = unicodeBox(
+          `🎬 YTMP4 · ${videoInfo.provider.toUpperCase()}`,
+          `🎥 *Title:* ${videoInfo.title}\n👤 *Channel:* ${videoInfo.author}\n⏱ *Duration:* ${videoInfo.duration}\n🔗 *YouTube:* ${videoInfo.sourceUrl}\n📥 *Direct MP4:* ${videoInfo.videoUrl}`,
+          footer
+        );
+
+        if (sock && remoteJid) {
+          try {
+            const vidSent = await sock.sendMessage(
+              remoteJid,
+              {
+                video: { url: videoInfo.videoUrl },
+                mimetype: 'video/mp4',
+                caption,
+              },
+              rawMessage ? { quoted: rawMessage } : undefined
+            );
+            if (vidSent?.key?.id && ctx.onMessageSent) {
+              ctx.onMessageSent(vidSent.key.id, `[🎬 Video: ${videoInfo.title}]`);
+            }
+            if (rawMessage?.key) {
+              try {
+                await sock.sendMessage(remoteJid, { react: { text: '✅', key: rawMessage.key } });
+              } catch {}
+            }
+            return '';
+          } catch {}
+        }
+        return caption;
+      }
+
+      if (ytTop) {
+        return unicodeBox(
+          '🎬 YOUTUBE VIDEO',
+          `🎥 *Title:* ${ytTop.title}\n👤 *Channel:* ${ytTop.channel}\n⏱ *Duration:* ${ytTop.duration} • 👁 ${ytTop.views}\n🔗 *Watch Link:* ${ytTop.url}`,
+          footer
+        );
+      }
+    }
+
+    // 5D. TikTok Video (.tiktok) & TikTok MP3 Audio (.tikmusic)
+    if (name === 'tiktok' || name === 'tikmusic') {
+      if (sock && remoteJid && rawMessage?.key) {
+        try {
+          await sock.sendMessage(remoteJid, { react: { text: '⏳', key: rawMessage.key } });
+        } catch {}
+      }
+
+      const tk = await resolveTikTokDownload(argString);
+      if (tk) {
+        const caption = unicodeBox(
+          `🎵 ${name === 'tikmusic' ? 'TIKTOK AUDIO MP3' : 'TIKTOK NO-WATERMARK HD'}`,
+          `🎬 *Title:* ${tk.title.slice(0, 220)}\n👤 *Creator:* ${tk.author}\n⏱ *Duration:* ${tk.duration}\n📥 *Direct Video:* ${tk.videoUrl}${
+            tk.audioUrl ? `\n🎧 *Direct Audio:* ${tk.audioUrl}` : ''
+          }`,
+          footer
+        );
+
+        if (sock && remoteJid) {
+          try {
+            if (name === 'tikmusic' && tk.audioUrl) {
+              const sentAudio = await sock.sendMessage(
+                remoteJid,
+                {
+                  audio: { url: tk.audioUrl },
+                  mimetype: 'audio/mpeg',
+                  ptt: false,
+                  fileName: 'tiktok-audio.mp3',
+                },
+                rawMessage ? { quoted: rawMessage } : undefined
+              );
+              if (sentAudio?.key?.id && ctx.onMessageSent) {
+                ctx.onMessageSent(sentAudio.key.id, `[🎵 TikTok Audio: ${tk.title}]`);
+              }
+              return '';
+            }
+
+            if (tk.videoUrl) {
+              const sentVid = await sock.sendMessage(
+                remoteJid,
+                {
+                  video: { url: tk.videoUrl },
+                  mimetype: 'video/mp4',
+                  caption,
+                },
+                rawMessage ? { quoted: rawMessage } : undefined
+              );
+              if (sentVid?.key?.id && ctx.onMessageSent) {
+                ctx.onMessageSent(sentVid.key.id, `[🎬 TikTok Video: ${tk.title}]`);
+              }
+              if (rawMessage?.key) {
+                try {
+                  await sock.sendMessage(remoteJid, { react: { text: '✅', key: rawMessage.key } });
+                } catch {}
+              }
+              return '';
+            }
+          } catch {}
+        }
+        return caption;
+      }
+
+      return unicodeBox(
+        `🎵 ${name.toUpperCase()}`,
+        `⚠️ Please provide a valid public TikTok video link.\nExample: *${prefix}${name} https://www.tiktok.com/@tiktok/video/7106594312292453675*`,
+        footer
+      );
+    }
+
+    // 5E. Facebook Video Downloader (.fb)
+    if (name === 'fb') {
+      if (sock && remoteJid && rawMessage?.key) {
+        try {
+          await sock.sendMessage(remoteJid, { react: { text: '⏳', key: rawMessage.key } });
+        } catch {}
+      }
+
+      const fb = await resolveFacebookDownload(argString);
+      if (fb) {
+        const caption = unicodeBox(
+          `📘 FACEBOOK VIDEO · ${fb.provider.toUpperCase()}`,
+          `🎬 *Title:* ${fb.title}\n🎞 *Quality:* ${fb.duration}\n📥 *Direct MP4:* ${fb.videoUrl}`,
+          footer
+        );
+
+        if (sock && remoteJid) {
+          try {
+            const sentVid = await sock.sendMessage(
+              remoteJid,
+              {
+                video: { url: fb.videoUrl },
+                mimetype: 'video/mp4',
+                caption,
+              },
+              rawMessage ? { quoted: rawMessage } : undefined
+            );
+            if (sentVid?.key?.id && ctx.onMessageSent) {
+              ctx.onMessageSent(sentVid.key.id, `[📘 Facebook Video]`);
+            }
+            return '';
+          } catch {}
+        }
+        return caption;
+      }
+
+      return unicodeBox(
+        '📘 FACEBOOK DOWNLOADER',
+        `Source URL: ${argString}\n⚠️ Make sure the Facebook video is public (e.g. https://www.facebook.com/facebook/videos/...).`,
+        footer
+      );
+    }
+
+    // 5F. Instagram Reel / Post Downloader (.insta)
+    if (name === 'insta') {
+      if (sock && remoteJid && rawMessage?.key) {
+        try {
+          await sock.sendMessage(remoteJid, { react: { text: '📸', key: rawMessage.key } });
+        } catch {}
+      }
+
+      const ig = await resolveInstagramDownload(argString);
+      if (ig) {
+        const caption = unicodeBox(
+          `📸 INSTAGRAM · ${ig.provider.toUpperCase()}`,
+          `🎬 *Post:* ${ig.title}\n🎞 *Type:* ${ig.mediaType.toUpperCase()}\n📥 *Direct Media:* ${ig.mediaUrl}`,
+          footer
+        );
+
+        if (sock && remoteJid) {
+          try {
+            const payload =
+              ig.mediaType === 'video'
+                ? { video: { url: ig.mediaUrl }, mimetype: 'video/mp4', caption }
+                : { image: { url: ig.mediaUrl }, caption };
+            const sentIg = await sock.sendMessage(
+              remoteJid,
+              payload,
+              rawMessage ? { quoted: rawMessage } : undefined
+            );
+            if (sentIg?.key?.id && ctx.onMessageSent) {
+              ctx.onMessageSent(sentIg.key.id, `[📸 Instagram ${ig.mediaType}]`);
+            }
+            return '';
+          } catch {}
+        }
+        return caption;
+      }
+
+      return unicodeBox(
+        '📸 INSTAGRAM DOWNLOADER',
+        `Source URL: ${argString}\n🔗 Instant Embed Mirror: ${argString.replace('instagram.com', 'eeinstagram.com')}`,
+        footer
+      );
+    }
+
+    // 5G. Twitter / X Video & Photo Downloader (.twitter)
+    if (name === 'twitter') {
+      const tw = await resolveTwitterDownload(argString);
+      if (tw) {
+        const caption = unicodeBox(
+          '🐦 TWITTER / X DOWNLOADER',
+          `👤 *Author:* ${tw.author}\n💬 *Post:* ${tw.title}\n📥 *Direct Media:* ${tw.mediaUrl}`,
+          footer
+        );
+
+        if (sock && remoteJid) {
+          try {
+            const payload =
+              tw.mediaType === 'video'
+                ? { video: { url: tw.mediaUrl }, mimetype: 'video/mp4', caption }
+                : { image: { url: tw.mediaUrl }, caption };
+            const sentTw = await sock.sendMessage(
+              remoteJid,
+              payload,
+              rawMessage ? { quoted: rawMessage } : undefined
+            );
+            if (sentTw?.key?.id && ctx.onMessageSent) {
+              ctx.onMessageSent(sentTw.key.id, `[🐦 Twitter ${tw.mediaType}]`);
+            }
+            return '';
+          } catch {}
+        }
+        return caption;
+      }
+      return unicodeBox(
+        '🐦 TWITTER / X DOWNLOADER',
+        `Usage: *${prefix}twitter https://x.com/<user>/status/<id>*\n🔗 FxTwitter Mirror: ${argString.replace(/(?:twitter\.com|x\.com)/i, 'fxtwitter.com')}`,
+        footer
+      );
+    }
+
+    // 5H. Android Open-Source APK Downloader (.apk)
+    if (name === 'apk') {
+      const apk = await resolveFDroidApkDownload(argString);
+      if (apk) {
+        return unicodeBox(
+          `🤖 ANDROID APK · ${apk.name.toUpperCase()}`,
+          `📦 *Package:* \`${apk.packageName}\`${apk.versionCode ? ` (v${apk.versionCode})` : ''}\n📝 *Summary:* ${apk.summary}\n📥 *Direct .APK Download:* ${apk.apkUrl}\n🔗 *F-Droid Page:* ${apk.pageUrl}`,
+          footer
+        );
+      }
+      return unicodeBox(
+        '🤖 APK SEARCH',
+        `Query: *${argString}*\n🔗 F-Droid Search: https://search.f-droid.org/?q=${encodeURIComponent(argString)}`,
+        footer
+      );
+    }
+
+    // 5I. 4K Wallpaper (.wallpaper) & Wikimedia Commons Image (.img)
+    if (name === 'wallpaper' || name === 'img') {
+      const img = await resolveOpenSourceImageDownload(
+        argString,
+        name === 'wallpaper' ? 'wallpaper' : 'commons'
+      );
+      if (img) {
+        const caption = unicodeBox(
+          `🖼️ ${name.toUpperCase()} · ${img.provider.toUpperCase()}`,
+          `🏷️ *Title:* ${img.title}${img.resolution ? `\n📐 *Resolution:* ${img.resolution}` : ''}\n📥 *Direct HD Image:* ${img.imageUrl}`,
+          footer
+        );
+
+        if (sock && remoteJid) {
+          try {
+            const sentImg = await sock.sendMessage(
+              remoteJid,
+              {
+                image: { url: img.imageUrl },
+                caption,
+              },
+              rawMessage ? { quoted: rawMessage } : undefined
+            );
+            if (sentImg?.key?.id && ctx.onMessageSent) {
+              ctx.onMessageSent(sentImg.key.id, `[🖼️ ${img.title}]`);
+            }
+            return '';
+          } catch {}
+        }
+        return caption;
+      }
+    }
+
+    // 5J. GitHub Developer Profile (.github)
     if (name === 'github') {
       const user = argString.replace(/^@/, '').split('/')[0].trim();
       try {
@@ -792,18 +868,107 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
             footer
           );
         }
-      } catch {
-        // fallback
-      }
+      } catch {}
       return unicodeBox('💻 GITHUB LOOKUP', `Profile: https://github.com/${encodeURIComponent(user)}`, footer);
     }
 
+    // 5K. GitHub Repository ZIP Downloader (.gitclone)
     if (name === 'gitclone') {
-      const repoPath = argString.replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').trim();
-      const zipUrl = `https://github.com/${repoPath}/archive/refs/heads/main.zip`;
+      const parsedRepo = parseGitHubRepoInput(argString);
+      if (!parsedRepo) {
+        return unicodeBox(
+          '📦 GITCLONE REPOSITORY',
+          `Usage: *${prefix}gitclone <owner/repo>*\nExample: *${prefix}gitclone WhiskeySockets/Baileys*`,
+          footer
+        );
+      }
+
+      let starsInfo = '';
+      try {
+        const r = await fetch(`https://api.github.com/repos/${parsedRepo.fullName}`, {
+          signal: AbortSignal.timeout(6500),
+        });
+        if (r.ok) {
+          const repoMeta = await r.json();
+          starsInfo = `\n⭐ *Stars:* ${repoMeta.stargazers_count ?? 0} • 🍴 *Forks:* ${repoMeta.forks_count ?? 0}\n📝 *About:* ${repoMeta.description || 'GitHub Repository'}`;
+        }
+      } catch {}
+
       return unicodeBox(
-        '📦 GITCLONE REPOSITORY',
-        `Repository: *${repoPath}*\n🔗 Direct ZIP Download: ${zipUrl}\n🔗 Repo Page: https://github.com/${repoPath}`,
+        `📦 GITCLONE · ${parsedRepo.fullName.toUpperCase()}`,
+        `📁 *Repository:* ${parsedRepo.fullName}${starsInfo}\n📥 *Direct ZIP Download:* ${parsedRepo.zipUrl}\n🔗 *GitHub Page:* ${parsedRepo.repoUrl}`,
+        footer
+      );
+    }
+
+    // 5L. GitHub Latest Release Downloader (.ghrelease)
+    if (name === 'ghrelease') {
+      const parsedRepo = parseGitHubRepoInput(argString);
+      if (!parsedRepo) {
+        return unicodeBox(
+          '🚀 GITHUB RELEASE DOWNLOADER',
+          `Usage: *${prefix}ghrelease <owner/repo>*\nExample: *${prefix}ghrelease WhiskeySockets/Baileys*`,
+          footer
+        );
+      }
+      try {
+        const res = await fetch(`https://api.github.com/repos/${parsedRepo.fullName}/releases/latest`, {
+          signal: AbortSignal.timeout(7000),
+        });
+        if (res.ok) {
+          const rel = await res.json();
+          const assets = Array.isArray(rel.assets)
+            ? rel.assets
+                .slice(0, 4)
+                .map((a: any) => `• *${a.name}:* ${a.browser_download_url}`)
+                .join('\n')
+            : '';
+          return unicodeBox(
+            `🚀 RELEASE · ${parsedRepo.fullName} (${rel.tag_name || 'latest'})`,
+            `🏷️ *Version:* ${rel.name || rel.tag_name}\n📅 *Published:* ${
+              rel.published_at ? new Date(rel.published_at).toLocaleDateString() : 'Latest'
+            }\n📦 *Source ZIP:* ${rel.zipball_url || parsedRepo.zipUrl}${assets ? `\n\n📥 *Assets:*\n${assets}` : ''}`,
+            footer
+          );
+        }
+      } catch {}
+      return unicodeBox(
+        '🚀 GITHUB RELEASES',
+        `Repository: *${parsedRepo.fullName}*\n🔗 Releases: ${parsedRepo.repoUrl}/releases`,
+        footer
+      );
+    }
+
+    // 5M. Google Drive & NPM Package Direct Downloader (.gdrive / .npmdl)
+    if (name === 'gdrive') {
+      const gd = resolveGoogleDriveDirectUrl(argString);
+      if (gd) {
+        return unicodeBox(
+          '☁️ GOOGLE DRIVE DIRECT DOWNLOAD',
+          `🆔 *File ID:* \`${gd.fileId}\`\n📥 *Direct Download Link:* ${gd.directUrl}\n🔗 *View Link:* ${gd.viewUrl}`,
+          footer
+        );
+      }
+      // If user passed an NPM package name instead of a Drive URL, resolve the official NPM registry `.tgz` tarball!
+      try {
+        const pkgName = argString.trim().toLowerCase();
+        const npmRes = await fetch(`https://registry.npmjs.org/${pkgName}/latest`, {
+          signal: AbortSignal.timeout(6500),
+        });
+        if (npmRes.ok) {
+          const npmMeta = await npmRes.json();
+          if (npmMeta?.dist?.tarball) {
+            return unicodeBox(
+              `📦 NPM PACKAGE · ${npmMeta.name}@${npmMeta.version}`,
+              `📝 *Description:* ${npmMeta.description || 'NPM Package'}\n📥 *Direct .TGZ Tarball:* ${npmMeta.dist.tarball}`,
+              footer
+            );
+          }
+        }
+      } catch {}
+      return unicodeBox(
+        '☁️ GOOGLE DRIVE / NPM DOWNLOADER',
+        `Pass a Google Drive share link (https://drive.google.com/file/d/...) or an NPM package name (e.g. *${prefix}gdrive express*).`,
         footer
       );
     }
@@ -832,9 +997,7 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
             );
           }
         }
-      } catch {
-        // fallback
-      }
+      } catch {}
       return unicodeBox(
         '🎼 LYRICS SEARCH',
         `Track: *${argString}*\n🔗 Genius Lyrics: https://genius.com/search?q=${encodeURIComponent(argString)}`,
@@ -842,10 +1005,9 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
       );
     }
 
-    // tiktok, insta, fb media resolvers
     return unicodeBox(
-      `📥 ${name.toUpperCase()} MEDIA RESOLVER`,
-      `Source URL: ${argString}\nStatus: Media link verified. Open or share directly for HD playback.`,
+      `📥 ${name.toUpperCase()} DOWNLOADER`,
+      `Query / URL: ${argString}`,
       footer
     );
   }
@@ -1241,7 +1403,7 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
     if (name === 'privacy') {
       return unicodeBox(
         `🔒 ${botName} PRIVACY SAFEGUARDS`,
-        `• Zero private chat history harvesting\n• Opt-in anti-delete message recovery\n• On-demand view-once media reveal (.vv / .vv2)\n• Encrypted SQLite session credentials`,
+        `• Zero private chat history harvesting\n• Opt-in anti-delete message recovery\n• Encrypted SQLite & Cloud Vault session credentials`,
         footer
       );
     }

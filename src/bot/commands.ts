@@ -1139,8 +1139,6 @@ export function handleCommand(
     if (!argString) argString = num;
   } else if (cmd === 'allmenu') {
     cmd = 'menu';
-  } else if (cmd === 'vc') {
-    cmd = 'vv';
   }
 
   const userName = options.senderName || 'User';
@@ -1285,7 +1283,7 @@ export function handleCommand(
 ╭━━━〔 📌 *COMMON USAGE TIPS* 〕━━━┈⊷
 ┃ 1️⃣ *Explore Commands:* Type *${configuredPrefix}menu* to open the main menu or tap *🎠 Swipe Card Menu* (*${configuredPrefix}swipemenu*) to browse 12 interactive category cards.
 ┃ 2️⃣ *Quick Category Access:* Type *${configuredPrefix}menu 1* through *${configuredPrefix}menu 18* (or tap any card button) to view all commands in a specific section.
-┃ 3️⃣ *Reveal View-Once Media:* Reply directly to any view-once photo, video, or voice note with *${configuredPrefix}vv* (or *${configuredPrefix}vc*).
+┃ 3️⃣ *In-Chat Pairing:* Type *${configuredPrefix}pair <number>* to generate a live 8-digit pairing code directly in WhatsApp.
 ┃ 4️⃣ *AI & Media Downloads:* Use *${configuredPrefix}ai <question>* for instant AI answers, or *${configuredPrefix}play <song>* / *${configuredPrefix}ytmp4 <url>* for media downloads.
 ┃ 5️⃣ *Group Management:* Use *${configuredPrefix}tagall*, *${configuredPrefix}hidetag*, or *${configuredPrefix}groupinfo* inside groups for fast administration.
 ┃ 6️⃣ *Health & Diagnostics:* Type *${configuredPrefix}alive*, *${configuredPrefix}ping*, or *${configuredPrefix}runtime* anytime to verify 24/7 bot status.
@@ -1559,13 +1557,8 @@ export function handleCommand(
       }
 
       // Check the FEI XMD / ALI-MD catalog (unless overridden by an enabled custom command from Admin Panel).
-      // Core native view-once commands (.vv, .vv2, .autovv) always use the upgraded native handler in live runtime
-      // so stale legacy JS scripts in SQLite can never hijack .vv and fail with missing directPath errors.
       const feiSpec = findFeiCommand(cmd);
-      const isProtectedNativeViewOnce = Boolean(
-        !options.customCommands && feiSpec && ['vv', 'vv2', 'autovv'].includes(feiSpec.name.toLowerCase())
-      );
-      const hasCustomOverride = Boolean(dynamicCmd && dynamicCmd.enabled !== 0 && !isProtectedNativeViewOnce);
+      const hasCustomOverride = Boolean(dynamicCmd && dynamicCmd.enabled !== 0);
 
       if (feiSpec && !hasCustomOverride) {
         const footerText = settings.response_footer || `⚡ Powered by ${botName}`;

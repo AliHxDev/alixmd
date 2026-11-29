@@ -201,58 +201,32 @@ test('supports Baileys plugins with require("@whiskeysockets/baileys") and compo
   const { validateCommandCode, executeJsCommand } = await import('../server/commandRunner.ts');
 
   const userPluginCode = `/**
- * ViewOnce Command - Reveal view-once messages
+ * MediaCheck Command - Inspect replied message
  */
 
 const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
 
 module.exports = {
-  name: 'viewonce',
-  aliases: ['readvo', 'read', 'vv', 'readviewonce'],
+  name: 'mediacheck',
+  aliases: ['mcheck', 'inspectmedia'],
   category: 'general',
-  description: 'Reveal view-once messages (images/videos/audio)',
-  usage: '.viewonce (reply to view-once message)',
+  description: 'Inspect replied media message',
+  usage: '.mediacheck (reply to message)',
   
   async execute(sock, msg, args) {
     try {
       const chatId = msg.key.remoteJid;
-
-      // Try to get contextInfo from different message types (reply can be from text, image, video, etc.)
-      const ctx = msg.message?.extendedTextMessage?.contextInfo
-        || msg.message?.imageMessage?.contextInfo
-        || msg.message?.videoMessage?.contextInfo
-        || msg.message?.buttonsResponseMessage?.contextInfo
-        || msg.message?.listResponseMessage?.contextInfo;
+      const ctx = msg.message?.extendedTextMessage?.contextInfo;
 
       if (!ctx?.quotedMessage || !ctx?.stanzaId) {
         return await sock.sendMessage(
           chatId,
-          { text: '🗑️ Reply to a *view-once* message to reveal it.' },
-          { quoted: msg }
-        );
-      }
-
-      const quotedMsg = ctx.quotedMessage;
-
-      // Check various patterns used for view-once messages
-      const hasViewOnce =
-        !!quotedMsg.viewOnceMessageV2 ||
-        !!quotedMsg.viewOnceMessageV2Extension ||
-        !!quotedMsg.viewOnceMessage ||
-        !!quotedMsg.viewOnce ||
-        !!quotedMsg?.imageMessage?.viewOnce ||
-        !!quotedMsg?.videoMessage?.viewOnce ||
-        !!quotedMsg?.audioMessage?.viewOnce;
-
-      if (!hasViewOnce) {
-        return await sock.sendMessage(
-          chatId,
-          { text: '❌ This is not a view-once message!' },
+          { text: '📎 Reply to a media message to inspect it.' },
           { quoted: msg }
         );
       }
     } catch (error) {
-      console.error('Error in viewonce command:', error);
+      console.error('Error in mediacheck command:', error);
     }
   }
 };`;
@@ -260,8 +234,8 @@ module.exports = {
   // 1. Static validation test
   const validation = validateCommandCode(userPluginCode);
   assert.equal(validation.valid, true, validation.error);
-  assert.equal(validation.metadata?.name, 'viewonce');
-  assert.deepEqual(validation.metadata?.alias, ['readvo', 'read', 'vv', 'readviewonce']);
+  assert.equal(validation.metadata?.name, 'mediacheck');
+  assert.deepEqual(validation.metadata?.alias, ['mcheck', 'inspectmedia']);
 
   // 2. Execution test with mock Baileys socket and mock message without quoted context
   let sentMessagePayload: any = null;
@@ -274,7 +248,7 @@ module.exports = {
 
   const rawMessage = {
     key: { remoteJid: '1234567890@s.whatsapp.net', id: 'msg_001', fromMe: false },
-    message: { conversation: '.viewonce' },
+    message: { conversation: '.mediacheck' },
   };
 
   await executeJsCommand(
@@ -287,7 +261,7 @@ module.exports = {
       senderJid: '1234567890@s.whatsapp.net',
       senderName: 'TestUser',
       pushName: 'TestUser',
-      text: '.viewonce',
+      text: '.mediacheck',
       isGroup: false,
     },
     [],
@@ -302,7 +276,13 @@ module.exports = {
 
   assert.ok(sentMessagePayload);
   assert.equal(sentMessagePayload.jid, '1234567890@s.whatsapp.net');
-  assert.ok(sentMessagePayload.content?.text?.includes('Reply to a *view-once* message'));
+  assert.ok(sentMessagePayload.content?.text?.includes('Reply to a media message'));
+
+  // 3. Verify removed view-once commands (.vv, .vv2, .vc, .viewonce, .autovv) are no longer recognized
+  for (const removedCmd of ['.vv', '.vv2', '.vc', '.viewonce', '.autovv']) {
+    const res = String(await handleCommand(removedCmd, { customCommands: [] }));
+    assert.ok(res.includes('not recognized'), `Expected ${removedCmd} to be removed, got: ${res}`);
+  }
 });
 
 test('handleCommand responds to category submenus and button label aliases', () => {

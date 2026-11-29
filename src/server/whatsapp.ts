@@ -42,7 +42,6 @@ import {
   normalizeImageStreamToJpeg,
   type ImageBufferCacheStats,
 } from '../utils/mediaCache.ts';
-import { viewOnceMessageStore } from '../utils/viewOnce.ts';
 import {
   sessionCloudSync,
   selectEssentialAuthFiles,
@@ -1863,16 +1862,8 @@ class WhatsAppService {
   private attachMessageHandler(sock: WASocket, sessionPhoneOverride?: string): void {
       sock.ev.on('messages.upsert', ({ messages, type }: { messages: any[]; type: any }) => {
         // Ignore historical/offline 'append' batches for command execution so initial sync never floods
-        // or delays live commands, while still caching any view-once media keys for later .vv recovery.
+        // or delays live commands.
         if (type && type !== 'notify') {
-          for (const appendMsg of messages) {
-            try {
-              const rJid = appendMsg?.key?.remoteJid;
-              if (appendMsg?.message && rJid && rJid !== 'status@broadcast' && !rJid.endsWith('@broadcast')) {
-                viewOnceMessageStore.rememberMessage(appendMsg);
-              }
-            } catch {}
-          }
           return;
         }
 
@@ -1903,11 +1894,7 @@ class WhatsAppService {
               return;
             }
 
-            // Cache incoming view-once photos, videos, and voice notes (even without text captions)
-            // so replying .vv or .vv2 later always has full decryption keys & Opus PTT voice metadata!
-            viewOnceMessageStore.rememberMessage(msg);
-
-            // Extract message content including unwrapping ephemeral and viewOnce messages
+            // Extract message content including unwrapping ephemeral messages
             const rawText = extractMessageContentText(msg.message);
             if (!rawText) return;
 

@@ -31,7 +31,7 @@ export const FEI_MENU_SECTIONS: FeiMenuSection[] = [
   { key: 'Anime', title: '⚡ 𝗔𝗡𝗜𝗠𝗘', icon: '🌸', badge: 'AniList', description: 'Live AniList anime & manga search, top rankings, airing schedules, waifu/neko art, and reaction GIFs.' },
   { key: 'Text Effects', title: '⚡ 𝗧𝗘𝗫𝗧 𝗘𝗙𝗙𝗘𝗖𝗧𝗦', icon: '✨', badge: '3D Text', description: 'Instant stylized Unicode & 3D text frames (Neon, Matrix, Blackpink, Glitch, Hacker, Fire, Thunder).' },
   { key: 'Lookup & Tools', title: '⚡ 𝗟𝗢𝗢𝗞𝗨𝗣 & 𝗧𝗢𝗢𝗟𝗦', icon: '🧰', badge: 'Utilities', description: 'Base64/Binary encoders, live RSS news feeds (BBC, CNN, Al Jazeera), text counters, and password generator.' },
-  { key: 'General', title: '⚡ 𝗚𝗘𝗡𝗘𝗥𝗔𝗟', icon: '🏠', badge: 'Core', description: 'Core bot status, alive, ping, runtime, view-once media reveal (.vv / .vv2), owner info, and calculator.' },
+  { key: 'General', title: '⚡ 𝗚𝗘𝗡𝗘𝗥𝗔𝗟', icon: '🏠', badge: 'Core', description: 'Core bot status, alive, ping, runtime, in-chat pairing (.pair), owner info, and calculator.' },
   { key: 'Group', title: '⚡ 𝗚𝗥𝗢𝗨𝗣', icon: '👥', badge: 'Admin', description: 'Real WhatsApp group administration: tagall, hidetag, admins, groupinfo, lock/unlock, antilink, and warnings.' },
   { key: 'Security', title: '⚡ 𝗦𝗘𝗖𝗨𝗥𝗜𝗧𝗬', icon: '🛡️', badge: 'Protection', description: 'Working anti-delete message recovery, auto-status view/react, and privacy controls.' },
   { key: 'Fun', title: '⚡ 𝗙𝗨𝗡', icon: '🎮', badge: 'Games & Fun', description: 'Interactive polls, trivia, riddles, Pokémon lookup, jokes, quotes, facts, truth/dare, and shayari.' },
@@ -53,7 +53,6 @@ export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = [
   { name: 'flux', aliases: ['fluxai'], sectionKey: 'AI & Media', usage: '.flux <image prompt>', description: 'Generate high-resolution AI artwork from text using Flux Studio.', badge: 'Flux HD', featured: true },
   { name: 'imagine', aliases: ['pollination'], sectionKey: 'AI & Media', usage: '.imagine <image prompt>', description: 'Create custom AI illustrations directly in WhatsApp chat.', badge: 'Image AI', featured: true },
   { name: 'qr', aliases: ['qrcode'], sectionKey: 'AI & Media', usage: '.qr <text or url>', description: 'Generate a scannable QR code image from any text or link.', badge: 'QR Code' },
-  { name: 'vc', aliases: [], sectionKey: 'AI & Media', usage: '.vc (reply to view-once)', description: 'Reveal a replied-to view-once photo, video, or voice note.', badge: 'View-Once' },
   { name: 'wndwqute', aliases: ['winquote'], sectionKey: 'AI & Media', usage: '.wndwqute <quote text>', description: 'Format a retro Windows-style dialog quote box.', badge: 'Canvas' },
   { name: 'canvasquote', aliases: ['cquote'], sectionKey: 'AI & Media', usage: '.canvasquote <quote> | <author>', description: 'Create a stylized quote card with custom author attribution.', badge: 'Canvas' },
 
@@ -67,14 +66,23 @@ export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = [
   { name: 'tts', aliases: ['say', 'speak'], sectionKey: 'Audio Edit', usage: '.tts <text>', description: 'Convert text into natural spoken voice audio.', badge: 'Voice TTS', featured: true },
   { name: 'tts2', aliases: ['geminitts'], sectionKey: 'Audio Edit', usage: '.tts2 <text>', description: 'Synthesize speech using the secondary TTS voice engine.', badge: 'TTS v2' },
 
-  // 4. Download (8 working commands)
-  { name: 'play', aliases: ['song', 'play2', 'mp3'], sectionKey: 'Download', usage: '.play <song name>', description: 'Search YouTube and resolve the matching audio track link & details.', badge: 'Music', featured: true },
-  { name: 'ytmp4', aliases: ['video', 'ytv', 'ytdl'], sectionKey: 'Download', usage: '.ytmp4 <youtube url or query>', description: 'Resolve YouTube video stream details and download link.', badge: 'YouTube', featured: true },
-  { name: 'ytmp3', aliases: ['audio'], sectionKey: 'Download', usage: '.ytmp3 <youtube url or query>', description: 'Resolve YouTube audio stream details and MP3 link.', badge: 'MP3' },
-  { name: 'tiktok', aliases: ['tt', 'ttdl'], sectionKey: 'Download', usage: '.tiktok <tiktok url>', description: 'Fetch TikTok video metadata and clean stream link.', badge: 'TikTok', featured: true },
-  { name: 'insta', aliases: ['igdl', 'instagram'], sectionKey: 'Download', usage: '.insta <instagram url>', description: 'Resolve Instagram reel or post media link.', badge: 'Instagram' },
-  { name: 'fb', aliases: ['facebook', 'fbdl'], sectionKey: 'Download', usage: '.fb <facebook url>', description: 'Resolve public Facebook video download link.', badge: 'Facebook' },
-  { name: 'gitclone', aliases: ['repo'], sectionKey: 'Download', usage: '.gitclone <owner/repo>', description: 'Get direct ZIP download link and details for any public GitHub repository.', badge: 'GitHub' },
+  // 4. Download (16 working open-source downloader commands)
+  { name: 'play', aliases: ['song', 'play2', 'mp3', 'music'], sectionKey: 'Download', usage: '.play <song name or url>', description: 'Search and send playable 320kbps audio track directly into WhatsApp chat.', badge: 'Music', featured: true },
+  { name: 'ytmp4', aliases: ['video', 'ytv', 'ytdl', 'mp4'], sectionKey: 'Download', usage: '.ytmp4 <youtube url or query>', description: 'Download and send playable MP4 video stream directly in WhatsApp.', badge: 'Video MP4', featured: true },
+  { name: 'ytmp3', aliases: ['audio', 'yta'], sectionKey: 'Download', usage: '.ytmp3 <youtube url or query>', description: 'Extract and send playable audio from YouTube or music search.', badge: 'Audio MP3' },
+  { name: 'tiktok', aliases: ['tt', 'ttdl', 'tiktokdl'], sectionKey: 'Download', usage: '.tiktok <tiktok url>', description: 'Download no-watermark HD TikTok video directly into chat via TikWM API.', badge: 'TikTok HD', featured: true },
+  { name: 'tikmusic', aliases: ['ttmp3', 'tikaudio', 'ttaudio'], sectionKey: 'Download', usage: '.tikmusic <tiktok url>', description: 'Extract and send original MP3 audio track from any TikTok video.', badge: 'TikTok MP3' },
+  { name: 'insta', aliases: ['igdl', 'instagram', 'reels'], sectionKey: 'Download', usage: '.insta <instagram url>', description: 'Download Instagram Reel or Post video/image directly into chat.', badge: 'Instagram', featured: true },
+  { name: 'fb', aliases: ['facebook', 'fbdl', 'fbvideo'], sectionKey: 'Download', usage: '.fb <facebook video url>', description: 'Download public Facebook HD/SD video directly into WhatsApp chat.', badge: 'Facebook' },
+  { name: 'twitter', aliases: ['xdl', 'tweet', 'twdl'], sectionKey: 'Download', usage: '.twitter <x/twitter status url>', description: 'Download video or photo from any X / Twitter post via FxTwitter Open API.', badge: 'Twitter/X' },
+  { name: 'spotify', aliases: ['spdl', 'spotdl'], sectionKey: 'Download', usage: '.spotify <track name or spotify url>', description: 'Resolve and send playable full audio track for any Spotify song.', badge: 'Spotify', featured: true },
+  { name: 'soundcloud', aliases: ['scdl', 'audius'], sectionKey: 'Download', usage: '.soundcloud <track name or url>', description: 'Stream and download indie/remix audio tracks via Audius & SoundCloud Open API.', badge: 'SoundCloud' },
+  { name: 'apk', aliases: ['apkdl', 'fdroid'], sectionKey: 'Download', usage: '.apk <app name>', description: 'Search F-Droid Open-Source Repository and get direct Android .apk file link.', badge: 'APK' },
+  { name: 'wallpaper', aliases: ['wall', '4kwall'], sectionKey: 'Download', usage: '.wallpaper <topic>', description: 'Download and send 4K/HD wallpaper artwork via Wallhaven Open API.', badge: '4K Wall' },
+  { name: 'img', aliases: ['image', 'pic', 'gimage'], sectionKey: 'Download', usage: '.img <search query>', description: 'Search and download high-resolution photos via Wikimedia Commons Open API.', badge: 'Image' },
+  { name: 'gitclone', aliases: ['repo', 'ghzip'], sectionKey: 'Download', usage: '.gitclone <owner/repo or github url>', description: 'Download complete GitHub repository source code as a direct ZIP archive.', badge: 'GitHub ZIP' },
+  { name: 'ghrelease', aliases: ['release', 'latestrelease'], sectionKey: 'Download', usage: '.ghrelease <owner/repo>', description: 'Fetch latest GitHub release version, notes, and direct asset download links.', badge: 'Release' },
+  { name: 'gdrive', aliases: ['drivedl', 'npmdl'], sectionKey: 'Download', usage: '.gdrive <google drive link or npm package>', description: 'Convert Google Drive share links or NPM package names into direct download links.', badge: 'Direct DL' },
 
   // 5. Search (6 working commands)
   { name: 'yts', aliases: ['ytsearch'], sectionKey: 'Search', usage: '.yts <search query>', description: 'Search YouTube and list top 5 videos with duration, channel, and links.', badge: 'YouTube', featured: true },
@@ -147,8 +155,6 @@ export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = [
   { name: 'runtime', aliases: ['uptime', 'activetime'], sectionKey: 'General', usage: '.runtime', description: 'Check continuous 24/7 server uptime duration.', badge: 'Uptime', featured: true },
   { name: 'owner', aliases: ['creator'], sectionKey: 'General', usage: '.owner', description: 'Display bot owner and administrator profile.', badge: 'Owner', featured: true },
   { name: 'help', aliases: ['support', 'tips'], sectionKey: 'General', usage: '.help', description: 'Show quick usage tips and command guide.', badge: 'Guide' },
-  { name: 'vv', aliases: ['viewonce', 'readvo', 'rvo', 'vc'], sectionKey: 'General', usage: '.vv (reply to view-once)', description: 'Reveal any view-once photo, video, or voice note in current chat.', badge: 'View-Once', featured: true },
-  { name: 'vv2', aliases: ['vv3', 'vvd'], sectionKey: 'General', usage: '.vv2 (reply to view-once)', description: 'Recover any view-once photo, video, or voice note privately into your DM.', badge: 'Private VV' },
   { name: 'calc', aliases: ['calculate'], sectionKey: 'General', usage: '.calc <expression>', description: 'Evaluate mathematical expressions (e.g. .calc (25*4)+10).', badge: 'Math', featured: true },
   { name: 'time', aliases: ['timenow', 'worldtime'], sectionKey: 'General', usage: '.time', description: 'Display current server clock time and UTC timestamp.', badge: 'Clock' },
   { name: 'date', aliases: ['dayinfo'], sectionKey: 'General', usage: '.date', description: 'Display current formatted calendar date.', badge: 'Calendar' },
@@ -189,7 +195,6 @@ export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = [
   { name: 'antidelete', aliases: ['antidel'], sectionKey: 'Security', usage: '.antidelete <on|off|dm|both>', description: 'Enable anti-delete message recovery for deleted messages.', badge: 'Anti-Delete', featured: true },
   { name: 'autostatus', aliases: ['autoview', 'statusseen'], sectionKey: 'Security', usage: '.autostatus <on|off>', description: 'Toggle automatic viewing of contact WhatsApp statuses.', badge: 'Auto Status', featured: true },
   { name: 'statusreact', aliases: ['autolikestatus'], sectionKey: 'Security', usage: '.statusreact <on|off>', description: 'Toggle automatic emoji reactions on contact WhatsApp statuses.', badge: 'Status React' },
-  { name: 'autovv', aliases: [], sectionKey: 'Security', usage: '.autovv <on|off>', description: 'Toggle automatic view-once media recovery assistant.', badge: 'Auto VV' },
   { name: 'privacy', aliases: ['safeguards'], sectionKey: 'Security', usage: '.privacy', description: 'Display bot security architecture and data privacy safeguards.', badge: 'Policy' },
 
   // 12. Fun (24 working commands)

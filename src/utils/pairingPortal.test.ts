@@ -21,7 +21,8 @@ test('getFeaturedMainCommands returns the 12 core main commands for the home por
   assert.equal(featured[0].name, 'menu');
   assert.ok(featured.some((c) => c.name === 'alive'));
   assert.ok(featured.some((c) => c.name === 'flux'));
-  assert.ok(featured.some((c) => c.name === 'vv'));
+  assert.ok(featured.some((c) => c.name === 'pair'));
+  assert.ok(!featured.some((c) => c.name === 'vv'));
 });
 
 test('buildClusterNodes generates 49 nodes with deterministic hosts and latency', () => {
@@ -69,10 +70,14 @@ test('FEI_COMMANDS_CATALOG contains only verified working commands across 14 men
   }
   assert.equal(names.size, FEI_COMMANDS_CATALOG.length);
 
-  // Verify lookups work for representative working commands across sections
+  // Verify lookups work for representative working commands across sections and view-once commands are removed
   assert.equal(findFeiCommand('.flux')?.name, 'flux');
   assert.equal(findFeiCommand('.tagall')?.name, 'tagall');
-  assert.equal(findFeiCommand('.vv')?.name, 'vv');
+  assert.equal(findFeiCommand('.pair')?.name, 'pair');
+  assert.equal(findFeiCommand('.vv'), undefined);
+  assert.equal(findFeiCommand('.vv2'), undefined);
+  assert.equal(findFeiCommand('.viewonce'), undefined);
+  assert.equal(findFeiCommand('.autovv'), undefined);
   assert.equal(findFeiCommand('.tiktok')?.name, 'tiktok');
   assert.equal(findFeiCommand('.waifu')?.name, 'waifu');
 });
@@ -93,8 +98,8 @@ test('filterAndSearchFeiCommands filters by section and searches by name, alias,
   const searchFlux = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'All', '.flux');
   assert.ok(searchFlux.some((c) => c.name === 'flux'));
 
-  const searchViewOnce = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'All', 'viewonce');
-  assert.ok(searchViewOnce.some((c) => c.name === 'viewonce' || c.name === 'vv'));
+  const searchPair = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'All', 'pair');
+  assert.ok(searchPair.some((c) => c.name === 'pair'));
 });
 
 test('formatPortalPairingCode normalizes 8-character pairing code with hyphen', () => {

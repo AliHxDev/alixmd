@@ -328,6 +328,16 @@ export class BotDatabase {
 
   private seedDefaultCommands() {
     const now = Date.now();
+    // Always purge any removed view-once commands (.vv, .vv2, .vc, .viewonce, .readvo, .rvo, .autovv)
+    // including any custom JS viewonce plugins previously stored in SQLite
+    try {
+      this.db
+        .prepare(
+          "DELETE FROM dynamic_commands WHERE LOWER(name) IN ('vv', 'vv2', 'vv3', 'vvd', 'vc', 'viewonce', 'readvo', 'rvo', 'readviewonce', 'autovv')"
+        )
+        .run();
+    } catch {}
+
     const validCatalogNames = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name));
     const existingAutoSeeded = this.db
       .prepare("SELECT name FROM dynamic_commands WHERE is_js = 0 AND response LIKE '╭━━〔%'")
