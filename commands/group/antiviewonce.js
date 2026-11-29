@@ -65,17 +65,20 @@ module.exports = {
         `Sender: ${extra.sender?.split('@')[0] || 'unknown'}\n\n` +
         (caption ? `Caption:\n${caption}` : '');
 
-      const buffer = await downloadViewOnceMedia(
+      const { buffer, inspected: resolved } = await downloadViewOnceMedia(
         sock,
-        { stanzaId: msg.key?.id, remoteJid: from, participant: msg.key?.participant, quotedMessage: msg.message },
+        {
+          stanzaId: msg.key?.id,
+          remoteJid: from,
+          remoteJidAlt: msg.key?.remoteJidAlt,
+          participant: msg.key?.participant,
+          quotedMessage: msg.message,
+        },
         inspected
       );
-      const payload = buildRevealedPayload(buffer, inspected);
+      const payload = buildRevealedPayload(buffer, resolved);
 
-      if (inspected.kind === 'audio') {
-        await sock.sendMessage(botJid, { text: header.trim() });
-        await sock.sendMessage(botJid, payload);
-      } else if (inspected.kind === 'sticker') {
+      if (resolved.kind === 'audio' || resolved.kind === 'sticker') {
         await sock.sendMessage(botJid, { text: header.trim() });
         await sock.sendMessage(botJid, payload);
       } else {

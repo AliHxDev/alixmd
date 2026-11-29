@@ -565,6 +565,93 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
       sentMessages.slice(beforePdo).some((m) => m.jid === groupJid && Buffer.isBuffer(m.content?.image)),
       'Expected .vv to reveal image once PDO response arrives in cache'
     );
+
+    // 8) Empty quoted wrapper { viewOnceMessageV2: { message: {} } } recovers asynchronously via PDO without failing early
+    const pdoEmptyId = `vo_pdo_empty_${Date.now()}`;
+    sock.requestPlaceholderResend = async (key: any) => {
+      if (key?.id === pdoEmptyId) {
+        setTimeout(() => {
+          cacheIncomingMessage({
+            key: { id: pdoEmptyId, remoteJid: groupJid, fromMe: false },
+            message: voQuoted,
+          });
+        }, 150);
+      }
+      return 'req_pdo_empty';
+    };
+    const beforeEmptyStub = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Member',
+      remoteJid: groupJid,
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'vv_empty_stub_1', remoteJid: groupJid, participant: '923002222222@s.whatsapp.net', fromMe: false },
+        message: {
+          extendedTextMessage: {
+            text: '.vv',
+            contextInfo: {
+              stanzaId: pdoEmptyId,
+              participant: '923001111111@s.whatsapp.net',
+              quotedMessage: {
+                viewOnceMessageV2: { message: {} },
+              },
+            },
+          },
+        },
+      },
+    });
+    assert.ok(
+      sentMessages.slice(beforeEmptyStub).some((m) => m.jid === groupJid && Buffer.isBuffer(m.content?.image)),
+      'Expected .vv to recover empty viewOnceMessageV2 stub via PDO instead of rejecting with unsupported type'
+    );
+
+    // 9) Chrome Web session withheld error gives clear QR-companion re-link guidance
+    const missingId = `vo_missing_${Date.now()}`;
+    sock.requestPlaceholderResend = async () => 'req_missing';
+    const beforeMissing = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Member',
+      remoteJid: groupJid,
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'vv_missing_1', remoteJid: groupJid, participant: '923002222222@s.whatsapp.net', fromMe: false },
+        message: {
+          extendedTextMessage: {
+            text: '.vv',
+            contextInfo: {
+              stanzaId: missingId,
+              participant: '923001111111@s.whatsapp.net',
+              quotedMessage: {
+                viewOnceMessageV2: { message: { imageMessage: { viewOnce: true, mimetype: 'image/jpeg' } } },
+              },
+            },
+          },
+        },
+      },
+    });
+    const missingReply = sentMessages.slice(beforeMissing).find((m) => typeof m.content?.text === 'string');
+    assert.ok(
+      String(missingReply?.content?.text || '').includes('QR Code'),
+      `Expected Web-device failure message to advise QR Code Android companion linking, got: ${missingReply?.content?.text}`
+    );
+
+    // 10) Verify companion mode helpers return Android browser for QR and Ubuntu Chrome for pairing-code/legacy
+    const fsSync = await import('fs');
+    const osMod = await import('os');
+    const pathMod = await import('path');
+    const { readCompanionMode, writeCompanionMode, getBrowserForCompanionMode } = await import('../server/whatsapp.ts');
+    const tmpModeDir = fsSync.mkdtempSync(pathMod.join(osMod.tmpdir(), 'vo-mode-'));
+    try {
+      assert.equal(readCompanionMode(tmpModeDir), 'chrome');
+      assert.deepEqual(getBrowserForCompanionMode('chrome'), baileys.Browsers.ubuntu('Chrome'));
+      writeCompanionMode(tmpModeDir, 'android');
+      assert.equal(readCompanionMode(tmpModeDir), 'android');
+      assert.deepEqual(getBrowserForCompanionMode('android'), baileys.Browsers.android('13'));
+    } finally {
+      fsSync.rmSync(tmpModeDir, { recursive: true, force: true });
+    }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

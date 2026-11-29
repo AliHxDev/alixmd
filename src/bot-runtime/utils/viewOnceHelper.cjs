@@ -155,10 +155,13 @@ function normDigits(jid) {
 async function tryRecoverMediaFromCacheOrPhone(sock, ctx) {
   const stanzaId = ctx?.stanzaId;
   const remoteJid = ctx?.remoteJid;
+  const remoteJidAlt = ctx?.remoteJidAlt;
   if (!stanzaId) return null;
 
   const checkCache = () => {
-    const cached = messageCacheBridge.getCachedMessage(stanzaId, remoteJid);
+    const cached =
+      messageCacheBridge.getCachedMessage(stanzaId, remoteJid) ||
+      (remoteJidAlt ? messageCacheBridge.getCachedMessage(stanzaId, remoteJidAlt) : null);
     if (cached?.message) {
       const info = inspectViewOnceQuoted(cached.message);
       if (info?.mediaNode && (info.mediaNode.url || info.mediaNode.directPath)) {
@@ -171,15 +174,16 @@ async function tryRecoverMediaFromCacheOrPhone(sock, ctx) {
   const immediate = checkCache();
   if (immediate) return immediate;
 
-  if (sock && typeof sock.requestPlaceholderResend === 'function' && remoteJid) {
+  if (sock && typeof sock.requestPlaceholderResend === 'function' && (remoteJid || remoteJidAlt)) {
     const botNum = normDigits(sock.user?.id);
     const botLidNum = normDigits(sock.user?.lid);
     const partNum = normDigits(ctx.participant);
     const isOwnSent = Boolean(partNum && (partNum === botNum || (botLidNum && partNum === botLidNum)));
-    const isGroup = String(remoteJid).endsWith('@g.us');
+    const targetJid = remoteJid || remoteJidAlt;
+    const isGroup = String(targetJid).endsWith('@g.us');
 
     const msgKey = {
-      remoteJid,
+      remoteJid: targetJid,
       fromMe: isOwnSent,
       id: stanzaId,
       ...(isGroup && ctx.participant ? { participant: ctx.participant } : {}),
@@ -201,14 +205,48 @@ async function tryRecoverMediaFromCacheOrPhone(sock, ctx) {
   return null;
 }
 
-async function downloadViewOnceMedia(sock, ctx, inspected) {
-  let activeInspected = inspected;
-  let { mediaNode, dlType, mediaKeyName } = activeInspected;
-  if (!mediaNode || !dlType) {
-    throw new Error('Unsupported view-once message type.');
+function isAndroidCompanionSocket(sock) {
+  const browser = sock?.authState?.creds ? undefined : undefined;
+  const osOrBrowser = Array.isArray(sock?.ws?.config?.browser)
+    ? sock.ws.config.browser
+    : Array.isArray(sock?.config?.browser)
+    ? sock.config.browser
+    : null;
+  if (osOrBrowser && String(osOrBrowser[1] || '').toLowerCase().includes('android')) {
+    return true;
+  }
+  return Boolean(sock?.__isAndroidCompanion);
+}
+
+async function resolveInspectedViewOnce(sock, ctx) {
+  const quoted = ctx?.quotedMessage;
+  let inspected = inspectViewOnceQuoted(quoted);
+
+  // Even if quotedMessage was stripped down to an empty stub / placeholder,
+  // check cache + PDO before rejecting!
+  if ((!inspected.isViewOnce || !inspected.mediaNode || (!inspected.mediaNode.url && !inspected.mediaNode.directPath)) && ctx?.stanzaId) {
+    const cached =
+      messageCacheBridge.getCachedMessage(ctx.stanzaId, ctx.remoteJid) ||
+      (ctx.remoteJidAlt ? messageCacheBridge.getCachedMessage(ctx.stanzaId, ctx.remoteJidAlt) : null);
+    if (cached?.message) {
+      const fromCache = inspectViewOnceQuoted(cached.message);
+      if (fromCache?.mediaNode) {
+        inspected = {
+          ...fromCache,
+          isViewOnce: Boolean(fromCache.isViewOnce || inspected.isViewOnce),
+        };
+      }
+    }
   }
 
-  if (!mediaNode.url && !mediaNode.directPath) {
+  return inspected;
+}
+
+async function downloadViewOnceMedia(sock, ctx, inspected) {
+  let activeInspected = inspected;
+  let { mediaNode, dlType, mediaKeyName } = activeInspected || {};
+
+  if (!mediaNode || !dlType || (!mediaNode.url && !mediaNode.directPath)) {
     const recovered = await tryRecoverMediaFromCacheOrPhone(sock, ctx);
     if (recovered) {
       activeInspected = recovered;
@@ -218,15 +256,30 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
     }
   }
 
+  if (!mediaNode || !dlType) {
+    if (activeInspected?.isViewOnce) {
+      const isAndroid = isAndroidCompanionSocket(sock);
+      throw new Error(
+        isAndroid
+          ? 'WhatsApp did not deliver the media payload for this view-once message (it may have already been opened or sent before the bot connected).'
+          : 'WhatsApp withheld this view-once media because this session is linked as a Web device (Pairing Code). To enable .vv / View-Once reveal, disconnect & re-link using QR Code (Android Companion mode).'
+      );
+    }
+    throw new Error('Unsupported view-once message type.');
+  }
+
   if (!mediaNode.url && !mediaNode.directPath) {
+    const isAndroid = isAndroidCompanionSocket(sock);
     throw new Error(
-      'WhatsApp withheld the media link from this linked Web device (view_once privacy / already opened on phone). Keep the bot online before the view-once arrives or ask the sender to resend.'
+      isAndroid
+        ? 'WhatsApp stripped the view-once media link (it may have expired or been opened before delivery). Ask the sender to resend it.'
+        : 'WhatsApp withheld this view-once media because this session is linked as a Web device (Pairing Code). To enable .vv / View-Once reveal, disconnect & re-link using QR Code (Android Companion mode).'
     );
   }
 
   try {
     const stream = await downloadContentFromMessage(mediaNode, dlType);
-    return await streamToBuffer(stream);
+    return { buffer: await streamToBuffer(stream), inspected: activeInspected };
   } catch (err) {
     // Retry once via sock.updateMediaMessage if CDN link expired (404/410)
     const msgStr = String(err?.message || '');
@@ -238,19 +291,27 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
       (status === 404 || status === 410 || status === 401 || /404|410|expired/i.test(msgStr))
     ) {
       try {
+        const botNum = normDigits(sock.user?.id);
+        const botLidNum = normDigits(sock.user?.lid);
+        const partNum = normDigits(ctx.participant);
+        const isOwnSent = Boolean(partNum && (partNum === botNum || (botLidNum && partNum === botLidNum)));
+        const wrappedMessage = activeInspected?.isViewOnce
+          ? { viewOnceMessageV2: { message: { [mediaKeyName]: mediaNode } } }
+          : { [mediaKeyName]: mediaNode };
+
         const refreshed = await sock.updateMediaMessage({
           key: {
             id: ctx.stanzaId,
             remoteJid: ctx.remoteJid || '',
             participant: ctx.participant || undefined,
-            fromMe: false,
+            fromMe: isOwnSent,
           },
-          message: { [mediaKeyName]: mediaNode },
+          message: wrappedMessage,
         });
         const refreshedInfo = inspectViewOnceQuoted(refreshed?.message || ctx.quotedMessage);
         if (refreshedInfo.mediaNode && (refreshedInfo.mediaNode.url || refreshedInfo.mediaNode.directPath)) {
           const stream2 = await downloadContentFromMessage(refreshedInfo.mediaNode, dlType);
-          return await streamToBuffer(stream2);
+          return { buffer: await streamToBuffer(stream2), inspected: activeInspected };
         }
       } catch {
         // fall through to original error
@@ -314,6 +375,7 @@ module.exports = {
   unwrapMessageContainers,
   extractContextInfo,
   inspectViewOnceQuoted,
+  resolveInspectedViewOnce,
   downloadViewOnceMedia,
   buildRevealedPayload,
 };

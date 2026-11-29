@@ -1307,6 +1307,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                     </button>
 
                     <p className="text-xs text-slate-500">{qrStatusNote}</p>
+                    <p className="text-[11px] font-medium text-emerald-700/90">
+                      Android Companion Mode — enables full .vv / View-Once media reveal
+                    </p>
                   </div>
                 )}
                   </>

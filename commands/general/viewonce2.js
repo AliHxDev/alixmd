@@ -1,6 +1,6 @@
 const {
   extractContextInfo,
-  inspectViewOnceQuoted,
+  resolveInspectedViewOnce,
   downloadViewOnceMedia,
   buildRevealedPayload,
 } = require('../../utils/viewOnceHelper');
@@ -18,7 +18,7 @@ module.exports = {
       const selfJid = extra.sender;
       const ctx = extractContextInfo(msg);
 
-      if (!ctx?.quotedMessage || !ctx?.stanzaId) {
+      if (!ctx?.stanzaId) {
         return await sock.sendMessage(
           chatId,
           { text: '🗑️ Reply to a *view-once* message to reveal it in your self-chat.' },
@@ -26,19 +26,12 @@ module.exports = {
         );
       }
 
-      const inspected = inspectViewOnceQuoted(ctx.quotedMessage);
+      const fullCtx = { ...ctx, remoteJid: chatId, remoteJidAlt: msg.key?.remoteJidAlt };
+      const inspected = await resolveInspectedViewOnce(sock, fullCtx);
       if (!inspected.isViewOnce) {
         return await sock.sendMessage(
           chatId,
           { text: '❌ This is not a view-once message!' },
-          { quoted: msg }
-        );
-      }
-
-      if (!inspected.mediaNode || !inspected.dlType) {
-        return await sock.sendMessage(
-          chatId,
-          { text: '❌ Unsupported view-once message type.' },
           { quoted: msg }
         );
       }
@@ -52,8 +45,8 @@ module.exports = {
         );
       }
 
-      const buffer = await downloadViewOnceMedia(sock, { ...ctx, remoteJid: chatId }, inspected);
-      const payload = buildRevealedPayload(buffer, inspected);
+      const { buffer, inspected: resolved } = await downloadViewOnceMedia(sock, fullCtx, inspected);
+      const payload = buildRevealedPayload(buffer, resolved);
 
       await sock.sendMessage(selfJid, payload);
 

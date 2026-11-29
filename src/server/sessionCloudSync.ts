@@ -66,7 +66,7 @@ export function selectEssentialAuthFiles(
 
   for (const [name, content] of Object.entries(files)) {
     if (!name.endsWith('.json') || typeof content !== 'string' || !content) continue;
-    if (name === 'creds.json') {
+    if (name === 'creds.json' || name === 'companion_mode.json') {
       result[name] = content;
       continue;
     }

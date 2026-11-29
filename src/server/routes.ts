@@ -158,13 +158,15 @@ apiRouter.post('/pair/code', handlePairingRequest);
 apiRouter.post('/pairing/request', handlePairingRequest);
 
 // Request live QR session payload for QR tab
-apiRouter.post('/pair/qr', async (_req: Request, res: Response) => {
+apiRouter.post('/pair/qr', async (req: Request, res: Response) => {
   try {
-    const result = await whatsappService.requestQrSession();
+    const mode = req.body?.mode === 'chrome' ? 'chrome' : 'android';
+    const result = await whatsappService.requestQrSession(mode);
     return res.json({
       success: true,
       qr: result.qr,
       expiresIn: result.expiresIn,
+      companionMode: result.companionMode || mode,
       data: result,
     });
   } catch (err: any) {

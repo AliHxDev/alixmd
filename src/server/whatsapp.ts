@@ -68,6 +68,38 @@ sharp.concurrency(1);
 
 const makeWASocket: any = (baileysPkg as any).default || baileysPkg;
 
+export type CompanionMode = 'android' | 'chrome';
+
+const COMPANION_MODE_FILE = 'companion_mode.json';
+
+export function readCompanionMode(sessionDir: string): CompanionMode {
+  try {
+    const filePath = path.join(sessionDir, COMPANION_MODE_FILE);
+    if (!fs.existsSync(filePath)) return 'chrome';
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    return raw?.mode === 'android' ? 'android' : 'chrome';
+  } catch {
+    return 'chrome';
+  }
+}
+
+export function writeCompanionMode(sessionDir: string, mode: CompanionMode): void {
+  try {
+    if (!fs.existsSync(sessionDir)) {
+      fs.mkdirSync(sessionDir, { recursive: true });
+    }
+    fs.writeFileSync(
+      path.join(sessionDir, COMPANION_MODE_FILE),
+      JSON.stringify({ mode, updatedAt: Date.now() }),
+      'utf-8'
+    );
+  } catch {}
+}
+
+export function getBrowserForCompanionMode(mode: CompanionMode): [string, string, string] {
+  return mode === 'android' ? Browsers.android('13') : Browsers.ubuntu('Chrome');
+}
+
 export interface LogEntry {
   id: string;
   timestamp: string;
@@ -1631,9 +1663,21 @@ class WhatsAppService {
       }
 
       this.connectionState = forPairingNumber ? 'pairing' : 'connecting';
+      const companionMode: CompanionMode = forPairingNumber
+        ? 'chrome'
+        : this.pendingPrimaryPairMethod === 'qr'
+        ? readCompanionMode(this.sessionDir) === 'chrome' && fs.existsSync(path.join(this.sessionDir, COMPANION_MODE_FILE))
+          ? 'chrome'
+          : 'android'
+        : readCompanionMode(this.sessionDir);
+      if (forPairingNumber) {
+        writeCompanionMode(this.sessionDir, 'chrome');
+      } else if (!fs.existsSync(path.join(this.sessionDir, COMPANION_MODE_FILE))) {
+        writeCompanionMode(this.sessionDir, companionMode);
+      }
       const waVersion = await this.getLatestWaVersion();
       this.addLog(
-        `Connecting to WhatsApp servers (v${waVersion.join('.')}, Ubuntu Chrome identity)...`,
+        `Connecting to WhatsApp servers (v${waVersion.join('.')}, ${companionMode === 'android' ? 'Android Companion (View-Once Ready)' : 'Ubuntu Chrome Web'} identity)...`,
         'info'
       );
 
@@ -1648,7 +1692,7 @@ class WhatsAppService {
         },
         logger,
         printQRInTerminal: false,
-        browser: Browsers.ubuntu('Chrome'), // Canonical supported browser identity for pairing code
+        browser: getBrowserForCompanionMode(companionMode),
         fireInitQueries: false,
         syncFullHistory: false,
         shouldSyncHistoryMessage: ({ syncType }: proto.Message.IHistorySyncNotification) =>
@@ -1661,6 +1705,7 @@ class WhatsAppService {
         getMessage: async (key: any) => getBaileysMessageForRetry(key),
       });
 
+      (sock as any).__isAndroidCompanion = companionMode === 'android';
       this.sock = sock;
 
       // Save creds.json fast on every creds.update, and DEBOUNCE heavy SQLite/full-archive
@@ -2704,6 +2749,7 @@ class WhatsAppService {
         if (secCredsSyncTimer.unref) secCredsSyncTimer.unref();
       };
 
+      const secCompanionMode = readCompanionMode(activeDir);
       const liveSock: WASocket = makeWASocket({
         version: waVersion,
         auth: {
@@ -2712,7 +2758,7 @@ class WhatsAppService {
         },
         logger,
         printQRInTerminal: false,
-        browser: Browsers.ubuntu('Chrome'),
+        browser: getBrowserForCompanionMode(secCompanionMode),
         fireInitQueries: false,
         syncFullHistory: false,
         shouldSyncHistoryMessage: ({ syncType }: proto.Message.IHistorySyncNotification) =>
@@ -2724,6 +2770,8 @@ class WhatsAppService {
         keepAliveIntervalMs: 15000,
         getMessage: async (key: any) => getBaileysMessageForRetry(key),
       });
+
+      (liveSock as any).__isAndroidCompanion = secCompanionMode === 'android';
 
       liveSock.ev.on('creds.update', async () => {
         try {
@@ -2884,18 +2932,22 @@ class WhatsAppService {
    * Spawns a fresh isolated Baileys socket for QR pairing without disconnecting
    * or touching the active primary WhatsApp bot session.
    */
-  private async createEphemeralQrSession(): Promise<{ qr: string; expiresIn: number; isolated: boolean }> {
+  private async createEphemeralQrSession(companionMode: CompanionMode = 'android'): Promise<{ qr: string; expiresIn: number; isolated: boolean; companionMode: CompanionMode }> {
     this.cleanupEphemeralQrSession();
 
     const tempRoot = path.join(this.dataRoot, 'temp_qr_sessions');
     const tempDir = path.join(tempRoot, `qr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
     fs.mkdirSync(tempDir, { recursive: true });
+    writeCompanionMode(tempDir, companionMode);
 
     const logger = pino({ level: 'silent' });
     const { state, saveCreds } = await useMultiFileAuthState(tempDir);
     const waVersion = await this.getLatestWaVersion();
 
-    this.addLog('Initiating isolated live QR pairing session (primary bot stays online)...', 'info');
+    this.addLog(
+      `Initiating isolated live QR pairing session (${companionMode === 'android' ? 'Android Companion / View-Once ready' : 'Chrome Web'})...`,
+      'info'
+    );
 
     const tempSock: WASocket = makeWASocket({
       version: waVersion,
@@ -2905,7 +2957,7 @@ class WhatsAppService {
       },
       logger,
       printQRInTerminal: false,
-      browser: Browsers.ubuntu('Chrome'),
+      browser: getBrowserForCompanionMode(companionMode),
       syncFullHistory: false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
@@ -2915,6 +2967,7 @@ class WhatsAppService {
       getMessage: async (key: any) => getBaileysMessageForRetry(key),
     });
 
+    (tempSock as any).__isAndroidCompanion = companionMode === 'android';
     this.ephemeralQrSock = tempSock;
     this.ephemeralQrDir = tempDir;
 
@@ -3027,7 +3080,7 @@ class WhatsAppService {
       tempSock.ev.on('connection.update', onUpdate);
     });
 
-    return { qr: qrString, expiresIn: 60, isolated: true };
+    return { qr: qrString, expiresIn: 60, isolated: true, companionMode };
   }
 
   /**
@@ -3044,6 +3097,7 @@ class WhatsAppService {
     const tempRoot = path.join(this.dataRoot, 'temp_pair_sessions');
     const tempDir = path.join(tempRoot, `pair_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
     fs.mkdirSync(tempDir, { recursive: true });
+    writeCompanionMode(tempDir, 'chrome');
 
     const logger = pino({ level: 'silent' });
     const { state, saveCreds } = await useMultiFileAuthState(tempDir);
@@ -3062,7 +3116,7 @@ class WhatsAppService {
       },
       logger,
       printQRInTerminal: false,
-      browser: Browsers.ubuntu('Chrome'),
+      browser: getBrowserForCompanionMode('chrome'),
       syncFullHistory: false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
@@ -3072,6 +3126,7 @@ class WhatsAppService {
       getMessage: async (key: any) => getBaileysMessageForRetry(key),
     });
 
+    (tempSock as any).__isAndroidCompanion = false;
     this.ephemeralPairSock = tempSock;
     this.ephemeralPairDir = tempDir;
 
@@ -3599,21 +3654,32 @@ class WhatsAppService {
     }
   }
 
-  public async requestQrSession(): Promise<{ qr: string; expiresIn: number; isolated?: boolean }> {
+  public async requestQrSession(
+    requestedMode: CompanionMode = 'android'
+  ): Promise<{ qr: string; expiresIn: number; isolated?: boolean; companionMode?: CompanionMode }> {
+    const companionMode: CompanionMode = requestedMode === 'chrome' ? 'chrome' : 'android';
     // If primary bot is already connected or has a registered session, never block QR generation
     // and never wipe the primary session — spin up an isolated ephemeral QR socket instead.
     if (this.connectionState === 'open' || this.hasRegisteredSession()) {
-      return await this.createEphemeralQrSession();
+      return await this.createEphemeralQrSession(companionMode);
     }
 
-    if (this.latestQr && Date.now() - this.latestQrAt < 45000) {
+    if (
+      this.latestQr &&
+      Date.now() - this.latestQrAt < 45000 &&
+      readCompanionMode(this.sessionDir) === companionMode
+    ) {
       const remaining = Math.max(15, 60 - Math.floor((Date.now() - this.latestQrAt) / 1000));
-      return { qr: this.latestQr, expiresIn: remaining };
+      return { qr: this.latestQr, expiresIn: remaining, companionMode };
     }
 
     this.pendingPrimaryPairMethod = 'qr';
-    this.addLog('Initiating live QR pairing session...', 'info');
+    this.addLog(
+      `Initiating live QR pairing session (${companionMode === 'android' ? 'Android Companion / View-Once ready' : 'Chrome Web'})...`,
+      'info'
+    );
     this.cleanSessionFolder();
+    writeCompanionMode(this.sessionDir, companionMode);
     const sock = await this.initWhatsApp();
 
     const qrString = await new Promise<string>((resolve) => {
