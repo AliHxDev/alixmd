@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import pino from 'pino';
 import axios from 'axios';
 import sharp from 'sharp';
@@ -42,6 +43,13 @@ import {
   runPassiveFolderHooks,
   runGroupParticipantsHooks,
 } from '../bot/folderCommandExecutor.ts';
+import {
+  isConnectedSessionOwner,
+  shouldExecuteIncomingCommand,
+  parseModeCommand,
+  formatModeStatusMessage,
+  formatModeChangedMessage,
+} from '../bot/modeControl.ts';
 import {
   cacheIncomingMessage,
   getBaileysMessageForRetry,
@@ -101,6 +109,148 @@ export function writeCompanionMode(sessionDir: string, mode: CompanionMode): voi
 export function getBrowserForCompanionMode(mode: CompanionMode): [string, string, string] {
   return mode === 'android' ? Browsers.android('13') : Browsers.ubuntu('Chrome');
 }
+
+const CROCKFORD_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTVWXYZ';
+
+/**
+ * Generates an 8-character WhatsApp Pairing Code using a verified `sock.query` IQ
+ * (awaiting WhatsApp's `<iq type="result"><link_code_pairing_ref>` instead of
+ * Baileys' fire-and-forget `sendNode`) with canonical Chrome Web companion headers
+ * compatible with BOTH WhatsApp Messenger and WhatsApp Business.
+ */
+export async function requestVerifiedPairingCode(
+  sock: WASocket,
+  phoneNumber: string,
+  customPairingCode?: string
+): Promise<string> {
+  const cleanPhone = String(phoneNumber || '').replace(/\D/g, '');
+  if (!cleanPhone) {
+    throw new Error('Phone number is required for pairing code.');
+  }
+
+  let pairingCode = customPairingCode ? customPairingCode.trim().toUpperCase() : '';
+  if (!pairingCode) {
+    const buf = crypto.randomBytes(5);
+    let value = 0;
+    let bitCount = 0;
+    const chars: string[] = [];
+    for (const byte of buf) {
+      value = (value << 8) | (byte & 0xff);
+      bitCount += 8;
+      while (bitCount >= 5) {
+        chars.push(CROCKFORD_ALPHABET.charAt((value >>> (bitCount - 5)) & 31));
+        bitCount -= 5;
+      }
+    }
+    if (bitCount > 0) {
+      chars.push(CROCKFORD_ALPHABET.charAt((value << (5 - bitCount)) & 31));
+    }
+    pairingCode = chars.join('').slice(0, 8);
+  }
+  if (pairingCode.length !== 8) {
+    throw new Error('Custom pairing code must be exactly 8 chars');
+  }
+
+  const creds: any = (sock as any).authState?.creds;
+  if (!creds?.pairingEphemeralKeyPair?.public || !creds?.noiseKey?.public) {
+    return await sock.requestPairingCode(cleanPhone, customPairingCode);
+  }
+
+  creds.pairingCode = pairingCode;
+  creds.me = {
+    id: `${cleanPhone}@s.whatsapp.net`,
+    name: '~',
+  };
+  sock.ev.emit('creds.update', creds);
+
+  const salt = crypto.randomBytes(32);
+  const iv = crypto.randomBytes(16);
+  const derivedKey = crypto.pbkdf2Sync(pairingCode, salt, 2 << 16, 32, 'sha256');
+  const cipher = crypto.createCipheriv('aes-256-ctr', derivedKey, iv);
+  const pubBuf = Buffer.from(creds.pairingEphemeralKeyPair.public);
+  const ciphered = Buffer.concat([cipher.update(pubBuf), cipher.final()]);
+  const wrappedPub = Buffer.concat([salt, iv, ciphered]);
+
+  const generateMessageTag = (sock as any).generateMessageTag;
+  const queryFn = (sock as any).query;
+  const sendNodeFn = (sock as any).sendNode;
+  const tagId = typeof generateMessageTag === 'function' ? generateMessageTag() : `pair_${Date.now()}`;
+
+  const iqNode = {
+    tag: 'iq',
+    attrs: {
+      to: 's.whatsapp.net',
+      type: 'set',
+      id: tagId,
+      xmlns: 'md',
+    },
+    content: [
+      {
+        tag: 'link_code_companion_reg',
+        attrs: {
+          jid: creds.me.id,
+          stage: 'companion_hello',
+          should_show_push_notification: 'true',
+        },
+        content: [
+          {
+            tag: 'link_code_pairing_wrapped_companion_ephemeral_pub',
+            attrs: {},
+            content: wrappedPub,
+          },
+          {
+            tag: 'companion_server_auth_key_pub',
+            attrs: {},
+            content: Buffer.from(creds.noiseKey.public),
+          },
+          {
+            tag: 'companion_platform_id',
+            attrs: {},
+            content: '1',
+          },
+          {
+            tag: 'companion_platform_display',
+            attrs: {},
+            content: 'Chrome (Ubuntu)',
+          },
+          {
+            tag: 'link_code_pairing_nonce',
+            attrs: {},
+            content: '0',
+          },
+        ],
+      },
+    ],
+  };
+
+  if (typeof queryFn === 'function') {
+    try {
+      await Promise.race([
+        queryFn(iqNode),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('WhatsApp pairing IQ timed out. Please retry.')), 12000)
+        ),
+      ]);
+    } catch (iqErr: any) {
+      const code = Number(iqErr?.data || iqErr?.output?.statusCode || 0);
+      const msg = String(iqErr?.message || '');
+      if (code === 429 || /rate-overlimit|429/i.test(msg)) {
+        throw new Error(
+          'WhatsApp temporarily rate-limited pairing codes for this number. Please wait 2–3 minutes and try once.'
+        );
+      }
+      throw iqErr;
+    }
+  } else if (typeof sendNodeFn === 'function') {
+    await sendNodeFn(iqNode);
+  } else {
+    return await sock.requestPairingCode(cleanPhone, customPairingCode);
+  }
+
+  return pairingCode;
+}
+
+export const requestAndroidCompanionPairingCode = requestVerifiedPairingCode;
 
 export interface LogEntry {
   id: string;
@@ -324,6 +474,11 @@ class WhatsAppService {
   private ephemeralPairSock: WASocket | null = null;
   private ephemeralPairDir: string | null = null;
   private ephemeralPairTimer: NodeJS.Timeout | null = null;
+  private activePairSessions = new Map<
+    string,
+    { sock: WASocket; dir: string; code: string; customCode?: string; createdAt: number; timer: NodeJS.Timeout }
+  >();
+  private pairingCodeGeneratedAt = 0;
   private secondarySessions = new Map<string, { sock: WASocket; dir: string }>();
   private secondaryReconnectTimers = new Map<string, NodeJS.Timeout>();
   private secondaryReconnectAttempts = new Map<string, number>();
@@ -1695,6 +1850,7 @@ class WhatsAppService {
         logger,
         printQRInTerminal: false,
         browser: getBrowserForCompanionMode(companionMode),
+        qrTimeout: forPairingNumber ? 120000 : 60000,
         fireInitQueries: false,
         syncFullHistory: false,
         shouldSyncHistoryMessage: ({ syncType }: proto.Message.IHistorySyncNotification) =>
@@ -1835,6 +1991,8 @@ class WhatsAppService {
           // Send automatic connection message once per session (non-blocking so commands are never queued behind it)
           if (!this.welcomeMessageSent && this.userJid) {
             this.welcomeMessageSent = true;
+            // Every newly connected user starts in PUBLIC mode by default; they can switch via .private / .public anytime
+            botDb.setSessionBotMode(this.phoneNumber, 'public', true);
             const targetWelcomeJid = this.userJid;
             void (async () => {
               try {
@@ -2195,12 +2353,36 @@ class WhatsAppService {
               (!remoteJid.endsWith('@g.us') ? msg.key?.remoteJidAlt : undefined) ||
               remoteJid;
             const configuredPrefix = (botDb.getSettings().prefix || '.');
+            const isPrimarySession =
+              !sessionPhoneOverride ||
+              (Boolean(this.phoneNumber) && sessionPhoneOverride === this.phoneNumber);
+            const activeSessionPhone =
+              sessionPhoneOverride ||
+              (sock?.user?.id ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '') ||
+              this.phoneNumber ||
+              '';
+            const activeSessionLid = (sock?.user as any)?.lid || '';
+            const activeBotMode = botDb.getSessionBotMode(activeSessionPhone, isPrimarySession);
+            const accessContext = {
+              fromMe: Boolean(msg.key?.fromMe),
+              remoteJid,
+              senderJid,
+              participant: msg.key?.participant,
+              participantAlt: (msg.key as any)?.participantAlt,
+              remoteJidAlt: (msg.key as any)?.remoteJidAlt,
+              sessionPhone: activeSessionPhone,
+              sessionLid: activeSessionLid,
+            };
+            const isSessionOwner = isConnectedSessionOwner(accessContext);
 
             if (remoteJid.endsWith('@g.us')) {
               recordGroupActivity(remoteJid, senderJid);
             }
 
             if (!rawText) {
+              if (activeBotMode === 'private' && !isSessionOwner) {
+                return;
+              }
               const s = botDb.getSettings();
               await runPassiveFolderHooks({
                 sock,
@@ -2245,8 +2427,11 @@ class WhatsAppService {
               }
             });
 
-            // If not a command, run passive folder hooks (e.g. TicTacToe moves, autoreply, antilink, antibadword, chatbot, etc.)
+            // If not a command, run passive folder hooks (skipped for non-owners in private mode)
             if (!isCommand) {
+              if (activeBotMode === 'private' && !isSessionOwner) {
+                return;
+              }
               const s = botDb.getSettings();
               await runPassiveFolderHooks({
                 sock,
@@ -2266,11 +2451,60 @@ class WhatsAppService {
               return;
             }
 
+            // Public / Private Mode Gate:
+            // - Public mode: anyone in DM or groups can run commands.
+            // - Private mode: ignore commands from all other users; allow the connected user in ANY chat or group.
+            if (!shouldExecuteIncomingCommand({ mode: activeBotMode, ...accessContext })) {
+              return;
+            }
+
             // Route command through the command parser (with dynamic JS & template support)
             const cmdName = trimmed.split(/\s+/)[0];
             const chatDisplay = remoteJid.endsWith('@g.us')
               ? '[Group Chat]'
               : remoteJid.replace('@s.whatsapp.net', '');
+
+            // Handle .mode / .private / .public / .self directly (owner-only switch)
+            const modeCmd = parseModeCommand(rawText, configuredPrefix);
+            if (modeCmd.matched) {
+              const s = botDb.getSettings();
+              const botName = s.bot_name || 'MR ALI MD';
+              let replyText = '';
+
+              if (!isSessionOwner) {
+                replyText = '⛔ Only the connected bot owner can switch between *Private* and *Public* mode.';
+              } else if (modeCmd.action === 'status') {
+                replyText = formatModeStatusMessage(activeBotMode, configuredPrefix, botName);
+              } else if (modeCmd.action === 'invalid') {
+                replyText = `❌ Invalid mode: *${modeCmd.invalidArg}*\n\n${formatModeStatusMessage(
+                  activeBotMode,
+                  configuredPrefix,
+                  botName
+                )}`;
+              } else if (modeCmd.action === 'set' && modeCmd.targetMode) {
+                const alreadyActive = activeBotMode === modeCmd.targetMode;
+                botDb.setSessionBotMode(activeSessionPhone, modeCmd.targetMode, isPrimarySession);
+                replyText = formatModeChangedMessage(
+                  modeCmd.targetMode,
+                  alreadyActive,
+                  configuredPrefix,
+                  botName
+                );
+                this.addLog(
+                  `Bot mode for +${activeSessionPhone || 'primary'} set to ${modeCmd.targetMode.toUpperCase()} by ${senderName}`,
+                  'success'
+                );
+              }
+
+              if (replyText) {
+                try {
+                  const sent = await sock.sendMessage(remoteJid, { text: replyText }, { quoted: msg });
+                  if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+                  this.executedCommandsCount++;
+                } catch {}
+              }
+              return;
+            }
 
             if (isPairCommand(rawText, configuredPrefix)) {
               await this.handleWhatsAppPairCommand(
@@ -2777,7 +3011,29 @@ class WhatsAppService {
     }
   }
 
+  private cleanupEphemeralPairForPhone(phone: string, deleteDir = true): void {
+    const entry = this.activePairSessions.get(phone);
+    if (!entry) return;
+    this.activePairSessions.delete(phone);
+    clearTimeout(entry.timer);
+    try {
+      entry.sock.ev.removeAllListeners('connection.update');
+      entry.sock.ev.removeAllListeners('creds.update');
+      entry.sock.end(undefined);
+    } catch {}
+    if (deleteDir && entry.dir) {
+      try {
+        if (fs.existsSync(entry.dir)) {
+          fs.rmSync(entry.dir, { recursive: true, force: true });
+        }
+      } catch {}
+    }
+  }
+
   private cleanupEphemeralPairSession(): void {
+    for (const phone of Array.from(this.activePairSessions.keys())) {
+      this.cleanupEphemeralPairForPhone(phone, true);
+    }
     if (this.ephemeralPairTimer) {
       clearTimeout(this.ephemeralPairTimer);
       this.ephemeralPairTimer = null;
@@ -2945,11 +3201,11 @@ class WhatsAppService {
               this.lastPairedEvent = {
                 phoneNumber: linkedPhone,
                 displayName: liveSock.user?.name || 'Android Companion Account',
-                method: 'qr',
+                method: sourceLabel === 'QR' ? 'qr' : 'code',
                 pairedAt: Date.now(),
               };
               this.addLog(
-                `✅ Upgraded primary session (+${linkedPhone}) to Android Companion mode (View-Once Ready)!`,
+                `✅ Upgraded primary session (+${linkedPhone}) to Android Companion mode via ${sourceLabel} (View-Once Ready)!`,
                 'success'
               );
               this.warmUpSocketForInstantMenu(liveSock);
@@ -3254,11 +3510,34 @@ class WhatsAppService {
     cleanPhone: string,
     targetCode?: string
   ): Promise<string> {
-    this.cleanupEphemeralPairSession();
+    // Reuse an already-live pairing socket for this exact phone number (within 55s)
+    // so accidental double-clicks never kill the open socket while the user is typing the code!
+    const existingActive = this.activePairSessions.get(cleanPhone);
+    if (
+      existingActive &&
+      Date.now() - existingActive.createdAt < 55000 &&
+      (existingActive.sock as any)?.ws?.isOpen &&
+      (existingActive.customCode || '') === (targetCode || '')
+    ) {
+      this.addLog(
+        `Reusing live pairing code ${existingActive.code} for +${cleanPhone} (socket still active).`,
+        'info'
+      );
+      return existingActive.code;
+    }
+
+    // Clean up any stale/expired pairing socket ONLY for this phone number (never kill other users!)
+    this.cleanupEphemeralPairForPhone(cleanPhone, true);
+    if (this.activePairSessions.size >= 6) {
+      const oldestPhone = this.activePairSessions.keys().next().value;
+      if (oldestPhone) this.cleanupEphemeralPairForPhone(oldestPhone, true);
+    }
 
     const tempRoot = path.join(this.dataRoot, 'temp_pair_sessions');
     const tempDir = path.join(tempRoot, `pair_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
     fs.mkdirSync(tempDir, { recursive: true });
+    // Always use canonical Ubuntu Chrome Web identity for Pairing Code so BOTH
+    // WhatsApp Messenger and WhatsApp Business accept the code cleanly without "Couldn't link device".
     writeCompanionMode(tempDir, 'chrome');
 
     const logger = pino({ level: 'silent' });
@@ -3279,6 +3558,7 @@ class WhatsAppService {
       logger,
       printQRInTerminal: false,
       browser: getBrowserForCompanionMode('chrome'),
+      qrTimeout: 120000,
       syncFullHistory: false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
@@ -3289,8 +3569,6 @@ class WhatsAppService {
     });
 
     (tempSock as any).__isAndroidCompanion = false;
-    this.ephemeralPairSock = tempSock;
-    this.ephemeralPairDir = tempDir;
 
     let pendingPairCredsSave: Promise<void> = Promise.resolve();
     tempSock.ev.on('creds.update', () => {
@@ -3298,83 +3576,107 @@ class WhatsAppService {
     });
 
     let pairAccepted = false;
-    this.ephemeralPairTimer = setTimeout(() => {
+    const sessionTimer = setTimeout(() => {
       if (!pairAccepted) {
-        this.cleanupEphemeralPairSession();
+        this.cleanupEphemeralPairForPhone(cleanPhone, true);
       }
-    }, 150000);
-    if (this.ephemeralPairTimer.unref) {
-      this.ephemeralPairTimer.unref();
+    }, 180000);
+    if (sessionTimer.unref) {
+      sessionTimer.unref();
     }
 
     // CRITICAL FIX: Wait for `u.qr` (which guarantees WebSocket + Noise handshake completed
     // and WhatsApp server is explicitly in the `pair-device` stage), NOT `u.connection === 'connecting'`!
-    await new Promise<void>((resolve, reject) => {
-      let isDone = false;
-      const timeout = setTimeout(() => {
-        if (!isDone) {
-          isDone = true;
-          tempSock.ev.off('connection.update', onUpdate);
-          if ((tempSock as any).ws?.isOpen) {
-            resolve();
-          } else {
-            reject(new Error('WhatsApp server handshake timed out. Please retry in a few seconds.'));
-          }
-        }
-      }, 12000);
-
-      const onUpdate = (u: Partial<ConnectionState> & { qr?: string }) => {
-        if (u.qr || u.connection === 'open') {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let isDone = false;
+        const timeout = setTimeout(() => {
           if (!isDone) {
+            isDone = true;
+            tempSock.ev.off('connection.update', onUpdate);
+            if ((tempSock as any).ws?.isOpen) {
+              resolve();
+            } else {
+              reject(new Error('WhatsApp server handshake timed out. Please retry in a few seconds.'));
+            }
+          }
+        }, 12000);
+
+        const onUpdate = (u: Partial<ConnectionState> & { qr?: string }) => {
+          if (u.qr || u.connection === 'open') {
+            if (!isDone) {
+              isDone = true;
+              clearTimeout(timeout);
+              tempSock.ev.off('connection.update', onUpdate);
+              setTimeout(resolve, 450);
+            }
+          } else if (u.connection === 'close' && !isDone) {
             isDone = true;
             clearTimeout(timeout);
             tempSock.ev.off('connection.update', onUpdate);
-            setTimeout(resolve, 600);
+            reject(new Error('WhatsApp connection closed before pairing code request.'));
           }
-        } else if (u.connection === 'close' && !isDone) {
-          isDone = true;
-          clearTimeout(timeout);
-          tempSock.ev.off('connection.update', onUpdate);
-          reject(new Error('WhatsApp connection closed before pairing code request.'));
-        }
-      };
+        };
 
-      tempSock.ev.on('connection.update', onUpdate);
-    });
-
-    let code = '';
-    let lastErr: any = null;
-    for (let attempt = 1; attempt <= 3; attempt++) {
+        tempSock.ev.on('connection.update', onUpdate);
+      });
+    } catch (handshakeErr) {
+      clearTimeout(sessionTimer);
       try {
-        if (attempt > 1) {
-          await new Promise((r) => setTimeout(r, 1200));
-        }
-        code = await tempSock.requestPairingCode(cleanPhone, targetCode);
-        if (code && typeof code === 'string' && code.length === 8) {
-          break;
-        }
-      } catch (err: any) {
-        lastErr = err;
-        this.addLog(`Pairing code attempt ${attempt} notice: ${err?.message || 'Connection Closed'}. Retrying...`, 'warn');
-      }
+        tempSock.end(undefined);
+      } catch {}
+      try {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      } catch {}
+      throw handshakeErr;
+    }
+
+    // Single-shot verified pairing IQ per clean socket (never send duplicate nonce=0 on the same socket!)
+    let code = '';
+    try {
+      code = await requestVerifiedPairingCode(tempSock, cleanPhone, targetCode);
+    } catch (err: any) {
+      clearTimeout(sessionTimer);
+      try {
+        tempSock.end(undefined);
+      } catch {}
+      try {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      } catch {}
+      throw new Error(
+        err?.message || 'Failed to generate genuine WhatsApp pairing code. Please check your phone number and try again.'
+      );
     }
 
     if (!code || typeof code !== 'string' || code.length < 6) {
-      this.cleanupEphemeralPairSession();
-      throw new Error(lastErr?.message || 'Failed to generate genuine WhatsApp pairing code. Please check your phone number and try again.');
+      clearTimeout(sessionTimer);
+      try {
+        tempSock.end(undefined);
+      } catch {}
+      try {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      } catch {}
+      throw new Error('Failed to generate genuine WhatsApp pairing code. Please check your phone number and try again.');
     }
+
+    this.activePairSessions.set(cleanPhone, {
+      sock: tempSock,
+      dir: tempDir,
+      code,
+      customCode: targetCode,
+      createdAt: Date.now(),
+      timer: sessionTimer,
+    });
 
     // CRITICAL FIX: Listen for BOTH `515 restartRequired` (which WhatsApp ALWAYS sends right after
     // the user enters the 8-digit pairing code on their phone!) AND `connection === 'open'`.
     tempSock.ev.on('connection.update', async (u: Partial<ConnectionState>) => {
       if (u.connection === 'open') {
         pairAccepted = true;
-        if (this.ephemeralPairTimer) {
-          clearTimeout(this.ephemeralPairTimer);
-          this.ephemeralPairTimer = null;
+        clearTimeout(sessionTimer);
+        if (this.activePairSessions.get(cleanPhone)?.sock === tempSock) {
+          this.activePairSessions.delete(cleanPhone);
         }
-        this.ephemeralPairSock = null;
-        this.ephemeralPairDir = null;
         try {
           await pendingPairCredsSave;
           await saveCreds();
@@ -3407,13 +3709,11 @@ class WhatsAppService {
         const statusCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
         if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
           pairAccepted = true;
-          if (this.ephemeralPairTimer) {
-            clearTimeout(this.ephemeralPairTimer);
-            this.ephemeralPairTimer = null;
+          clearTimeout(sessionTimer);
+          if (this.activePairSessions.get(cleanPhone)?.sock === tempSock) {
+            this.activePairSessions.delete(cleanPhone);
           }
           // Preserve tempDir and reconnect with newly registered creds.json!
-          this.ephemeralPairSock = null;
-          this.ephemeralPairDir = null;
           this.addLog(`Pairing code accepted by WhatsApp (515) for +${cleanPhone}! Flushing credentials & finalizing connection...`, 'info');
           setTimeout(async () => {
             try {
@@ -3430,6 +3730,8 @@ class WhatsAppService {
               isRestore: true,
             }).catch(() => {});
           }, 3000);
+        } else if (!pairAccepted && this.activePairSessions.get(cleanPhone)?.sock === tempSock) {
+          this.cleanupEphemeralPairForPhone(cleanPhone, true);
         }
       }
     });
@@ -3463,6 +3765,8 @@ class WhatsAppService {
    * WhatsApp channels/groups on a newly linked ephemeral socket.
    */
   private async runPostConnectForSocket(targetSock: WASocket, targetJid: string, phone: string): Promise<void> {
+    // Every newly connected secondary user starts in PUBLIC mode by default; they can switch via .private / .public anytime
+    botDb.setSessionBotMode(phone, 'public', false);
     try {
       const configuredWelcomeImg = (botDb.getSettings().menu_image_url || CONNECTION_WELCOME_IMAGE_URL).trim();
       const welcomeImgBuffer = await resolveImageBuffer(configuredWelcomeImg);
@@ -3548,8 +3852,12 @@ class WhatsAppService {
     const parsed = parsePairCommandArgs(argString);
     if (!parsed.valid || !parsed.phone) {
       const usageMsg = formatPairUsageMessage(configuredPrefix, botName);
+      const replyText =
+        argString.trim().length > 0 && parsed.error
+          ? `❌ *${parsed.error}*\n\n${usageMsg}`
+          : usageMsg;
       try {
-        const sent = await sock.sendMessage(remoteJid, { text: usageMsg }, { quoted: quotedMsg });
+        const sent = await sock.sendMessage(remoteJid, { text: replyText }, { quoted: quotedMsg });
         if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
         this.executedCommandsCount++;
         this.addLog(`⚡ Executed "${configuredPrefix}pair" (usage) for ${senderName} in ${chatDisplay}`, 'info');
@@ -3557,10 +3865,18 @@ class WhatsAppService {
       return;
     }
 
+    const formattedRequestedCustom = parsed.customCode
+      ? `${parsed.customCode.slice(0, 4)}-${parsed.customCode.slice(4)}`
+      : '';
+
     try {
       const ackSent = await sock.sendMessage(
         remoteJid,
-        { text: `⏳ Generating live 8-digit WhatsApp pairing code for *+${parsed.phone}*...` },
+        {
+          text: parsed.customCode
+            ? `⏳ Pairing *+${parsed.phone}* with your custom code *${formattedRequestedCustom}*...`
+            : `⏳ Generating live 8-digit WhatsApp pairing code for *+${parsed.phone}*...`,
+        },
         { quoted: quotedMsg }
       );
       if (ackSent?.key?.id) this.botSentMessageIds.add(ackSent.key.id);
@@ -3570,8 +3886,20 @@ class WhatsAppService {
     let expiresIn = 120;
 
     try {
-      const apiUrl = resolveRenderPairingApiUrl(settings);
+      // Execute directly on this live WhatsApp backend FIRST so custom 8-char codes
+      // register immediately on the active bot instance without external HTTP loopback issues.
       try {
+        rawCode = await this.requestPairingCode(parsed.phone, parsed.customCode);
+      } catch (localErr: any) {
+        const isRateLimit = /rate-limit|429|wait 2/i.test(String(localErr?.message || ''));
+        if (isRateLimit) {
+          throw localErr;
+        }
+        this.addLog(
+          `Local pair attempt failed for +${parsed.phone}: ${localErr?.message || 'Socket error'} — trying Render API fallback`,
+          'warn'
+        );
+        const apiUrl = resolveRenderPairingApiUrl(settings);
         const resp = await axios.post(
           apiUrl,
           {
@@ -3588,16 +3916,9 @@ class WhatsAppService {
           if (typeof resp.data?.expiresIn === 'number' && resp.data.expiresIn > 0) {
             expiresIn = resp.data.expiresIn;
           }
+        } else {
+          throw localErr;
         }
-      } catch (httpErr: any) {
-        this.addLog(
-          `Render API pair fallback for +${parsed.phone}: ${httpErr?.message || 'HTTP error'} — using local socket`,
-          'warn'
-        );
-      }
-
-      if (!rawCode) {
-        rawCode = await this.requestPairingCode(parsed.phone, parsed.customCode);
       }
 
       const formattedDisplay =
@@ -3608,6 +3929,11 @@ class WhatsAppService {
         expiresIn,
         botName,
         ownerName,
+        isCustomCode: Boolean(parsed.customCode),
+        adjustedFrom:
+          parsed.rawCustomCode && parsed.rawCustomCode !== rawCode
+            ? parsed.rawCustomCode
+            : undefined,
       });
 
       const portalUrl = 'https://aligillani.dev/bot';
@@ -3690,10 +4016,10 @@ class WhatsAppService {
       throw new Error('A pairing request is currently in progress. Please check WhatsApp or wait a moment.');
     }
 
-    // Determine custom pairing code (from request or bot admin settings)
-    // Baileys v7 requires exactly 8 uppercase Crockford Base32 characters (e.g. MRAL1V1P, AL1XMD24, 12345678)
+    // Determine custom pairing code (ONLY when explicitly provided in request OR explicitly enabled in Admin Settings)
+    // Using fresh random Crockford codes by default prevents WhatsApp Messenger/Business "Couldn't link device" rejections!
     const settings = botDb.getSettings();
-    const isCustomEnabled = settings.custom_pairing_code_enabled !== 'false';
+    const isCustomEnabled = settings.custom_pairing_code_enabled === 'true';
     let targetCode: string | undefined = undefined;
 
     if (requestedCustomCode && requestedCustomCode.trim()) {
@@ -3711,6 +4037,19 @@ class WhatsAppService {
     // If primary bot is already connected/registered, use an isolated ephemeral socket so primary stays online
     if (this.connectionState === 'open' || this.hasRegisteredSession()) {
       return await this.createEphemeralPairingCodeSession(cleanPhone, targetCode);
+    }
+
+    // Reuse an already-live primary pairing code if the same number clicks twice within 55s
+    if (
+      this.connectionState === 'pairing' &&
+      this.pairingCode &&
+      this.phoneNumber === cleanPhone &&
+      Date.now() - this.pairingCodeGeneratedAt < 55000 &&
+      (this.sock as any)?.ws?.isOpen &&
+      (!targetCode || this.pairingCode === targetCode)
+    ) {
+      this.addLog(`Reusing live primary pairing code ${this.pairingCode} for +${cleanPhone}.`, 'info');
+      return this.pairingCode;
     }
 
     this.isPairingInProgress = true;
@@ -3759,7 +4098,7 @@ class WhatsAppService {
               isDone = true;
               clearTimeout(timeout);
               sock.ev.off('connection.update', onUpdate);
-              setTimeout(resolve, 600);
+              setTimeout(resolve, 450);
             }
           } else if (u.connection === 'close') {
             if (!isDone) {
@@ -3780,28 +4119,15 @@ class WhatsAppService {
         throw new Error('This session is already registered. Reset session if you want to link a different number.');
       }
 
-      let code = '';
-      let lastErr: any = null;
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          if (attempt > 1) {
-            await new Promise((r) => setTimeout(r, 1200));
-          }
-          code = await sock.requestPairingCode(cleanPhone, targetCode);
-          if (code && typeof code === 'string' && code.length === 8) {
-            break;
-          }
-        } catch (err: any) {
-          lastErr = err;
-          this.addLog(`Primary pairing attempt ${attempt} notice: ${err?.message || 'Connection Closed'}. Retrying...`, 'warn');
-        }
-      }
+      // Single-shot verified pairing IQ per clean socket (no duplicate nonce=0 retries on same socket!)
+      const code = await requestVerifiedPairingCode(sock, cleanPhone, targetCode);
 
       if (!code || typeof code !== 'string' || code.length < 6) {
-        throw new Error(lastErr?.message || 'Failed to generate genuine WhatsApp pairing code. Please check your phone number and try again.');
+        throw new Error('Failed to generate genuine WhatsApp pairing code. Please check your phone number and try again.');
       }
 
       this.pairingCode = code;
+      this.pairingCodeGeneratedAt = Date.now();
       this.connectionState = 'pairing';
       this.addLog(
         `Pairing code generated: ${code}${targetCode ? ` (Custom Code: ${targetCode})` : ''}. Enter in WhatsApp Linked Devices now!`,

@@ -432,6 +432,9 @@ export class BotDatabase {
     if (!getSetting.get('menu_image_enabled')) {
       this.db.prepare('INSERT INTO bot_settings (key, value) VALUES (?, ?)').run('menu_image_enabled', 'true');
     }
+    if (!getSetting.get('bot_mode')) {
+      this.db.prepare('INSERT INTO bot_settings (key, value) VALUES (?, ?)').run('bot_mode', 'public');
+    }
   }
 
   private seedDefaultAutoJoins() {
@@ -949,7 +952,7 @@ export class BotDatabase {
       map.keep_alive_interval_minutes = '4';
     }
     if (!map.custom_pairing_code_enabled) {
-      map.custom_pairing_code_enabled = 'true';
+      map.custom_pairing_code_enabled = 'false';
     }
     if (!map.custom_pairing_code) {
       map.custom_pairing_code = 'AL1XMD24';
@@ -969,6 +972,9 @@ export class BotDatabase {
     if (!map.menu_forward_channel_name) {
       map.menu_forward_channel_name = 'Official WhatsApp Channel';
     }
+    if (!map.bot_mode || (map.bot_mode !== 'public' && map.bot_mode !== 'private')) {
+      map.bot_mode = 'public';
+    }
     this.settingsCache = map;
     return { ...this.settingsCache };
   }
@@ -978,6 +984,44 @@ export class BotDatabase {
     if (this.settingsCache) {
       this.settingsCache[key] = value;
     }
+  }
+
+  public getSessionBotMode(sessionPhone?: string | null, isPrimary: boolean = false): 'public' | 'private' {
+    const settings = this.getSettings();
+    const cleanPhone = String(sessionPhone || '')
+      .split('@')[0]
+      .split(':')[0]
+      .replace(/\D/g, '');
+    if (cleanPhone) {
+      const sessionVal = settings[`bot_mode_session_${cleanPhone}`];
+      if (sessionVal === 'private' || sessionVal === 'public') {
+        return sessionVal;
+      }
+      // Secondary sessions default independently to 'public' if not explicitly toggled
+      if (!isPrimary) {
+        return 'public';
+      }
+    }
+    return settings.bot_mode === 'private' ? 'private' : 'public';
+  }
+
+  public setSessionBotMode(
+    sessionPhone: string | null | undefined,
+    mode: 'public' | 'private',
+    syncGlobal: boolean = false
+  ): 'public' | 'private' {
+    const normalized: 'public' | 'private' = mode === 'private' ? 'private' : 'public';
+    const cleanPhone = String(sessionPhone || '')
+      .split('@')[0]
+      .split(':')[0]
+      .replace(/\D/g, '');
+    if (cleanPhone) {
+      this.updateSetting(`bot_mode_session_${cleanPhone}`, normalized);
+    }
+    if (syncGlobal || !cleanPhone) {
+      this.updateSetting('bot_mode', normalized);
+    }
+    return normalized;
   }
 
   // --- Session Backups (Persistent Auth Recovery) ---

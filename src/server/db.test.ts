@@ -149,6 +149,24 @@ test('BotDatabase initializes schema, seeds defaults, and performs command CRUD'
   const enabledThird = db.getEnabledCommands();
   assert.ok(!enabledThird.some((c) => c.name === 'cachetest'));
 
+  // Test per-session Public / Private bot mode (defaults to public, independent per user)
+  assert.equal(db.getSettings().bot_mode, 'public');
+  assert.equal(db.getSessionBotMode('923001111111', true), 'public');
+  assert.equal(db.getSessionBotMode('923002222222', false), 'public');
+
+  db.setSessionBotMode('923001111111', 'private', true);
+  assert.equal(db.getSessionBotMode('923001111111', true), 'private');
+  assert.equal(db.getSettings().bot_mode, 'private');
+  // Secondary user stays public independently even when primary switches to private
+  assert.equal(db.getSessionBotMode('923002222222', false), 'public');
+
+  db.setSessionBotMode('923002222222', 'private', false);
+  assert.equal(db.getSessionBotMode('923002222222', false), 'private');
+  // Fresh connection resets user back to public
+  db.setSessionBotMode('923002222222', 'public', false);
+  assert.equal(db.getSessionBotMode('923002222222', false), 'public');
+  assert.equal(db.getSessionBotMode('923001111111', true), 'private');
+
   db.close();
   if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
 });

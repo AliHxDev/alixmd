@@ -69,7 +69,7 @@ test('isMenuCommand, isMenuOverviewQuery, isSwipeCarouselCommand, and isPairComm
   assert.equal(isBotCommand('.play believer'), true);
 });
 
-test('parsePairCommandArgs and resolveRenderPairingApiUrl parse phone, custom code, and URL safely', () => {
+test('parsePairCommandArgs and resolveRenderPairingApiUrl parse phone, custom 8-char/8-digit code, and URL safely', () => {
   const empty = parsePairCommandArgs('');
   assert.equal(empty.valid, false);
 
@@ -78,10 +78,49 @@ test('parsePairCommandArgs and resolveRenderPairingApiUrl parse phone, custom co
   assert.equal(valid.phone, '923001234567');
   assert.equal(valid.customCode, undefined);
 
+  const validSpacedUs = parsePairCommandArgs('+1 234 567 8901');
+  assert.equal(validSpacedUs.valid, true);
+  assert.equal(validSpacedUs.phone, '12345678901');
+  assert.equal(validSpacedUs.customCode, undefined);
+
   const validCustom = parsePairCommandArgs('923001234567 MRAL1V1P');
   assert.equal(validCustom.valid, true);
   assert.equal(validCustom.phone, '923001234567');
   assert.equal(validCustom.customCode, 'MRAL1V1P');
+
+  const valid8Digits = parsePairCommandArgs('923001234567 12345678');
+  assert.equal(valid8Digits.valid, true);
+  assert.equal(valid8Digits.phone, '923001234567');
+  assert.equal(valid8Digits.customCode, '12345678');
+
+  const validHyphen8Digits = parsePairCommandArgs('923001234567 1234-5678');
+  assert.equal(validHyphen8Digits.valid, true);
+  assert.equal(validHyphen8Digits.phone, '923001234567');
+  assert.equal(validHyphen8Digits.customCode, '12345678');
+
+  const validSplit4x4 = parsePairCommandArgs('923001234567 1234 5678');
+  assert.equal(validSplit4x4.valid, true);
+  assert.equal(validSplit4x4.phone, '923001234567');
+  assert.equal(validSplit4x4.customCode, '12345678');
+
+  const validComma = parsePairCommandArgs('923001234567, ALIXMD24');
+  assert.equal(validComma.valid, true);
+  assert.equal(validComma.phone, '923001234567');
+  assert.equal(validComma.customCode, 'AL1XMD24');
+  assert.equal(validComma.rawCustomCode, 'ALIXMD24');
+
+  const validSpacedPhoneWithCustom = parsePairCommandArgs('+92 300 1234567 87654321');
+  assert.equal(validSpacedPhoneWithCustom.valid, true);
+  assert.equal(validSpacedPhoneWithCustom.phone, '923001234567');
+  assert.equal(validSpacedPhoneWithCustom.customCode, '87654321');
+
+  const tooShortCustom = parsePairCommandArgs('923001234567 12345');
+  assert.equal(tooShortCustom.valid, false);
+  assert.ok(tooShortCustom.error?.includes('8'));
+
+  const tooLongCustom = parsePairCommandArgs('923001234567 123456789');
+  assert.equal(tooLongCustom.valid, false);
+  assert.ok(tooLongCustom.error?.includes('8'));
 
   assert.equal(
     resolveRenderPairingApiUrl({ keep_alive_url: 'http://localhost:3000' }, ''),

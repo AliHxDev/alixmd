@@ -123,7 +123,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
       : cleanCode;
 
     const isCustom = Boolean(
-      requestedCode || (settings.custom_pairing_code_enabled !== 'false' && settings.custom_pairing_code)
+      requestedCode || (settings.custom_pairing_code_enabled === 'true' && settings.custom_pairing_code)
     );
 
     const selectedNode = settings.cluster_route_node || 'auto';
@@ -1257,7 +1257,13 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
         if (k === 'custom_pairing_code') {
           valToSave = sanitizePairingCode(valToSave);
         }
-        botDb.updateSetting(k, valToSave);
+        if (k === 'bot_mode') {
+          valToSave = valToSave.toLowerCase() === 'private' ? 'private' : 'public';
+          const primaryPhone = whatsappService.getStatus().phoneNumber;
+          botDb.setSessionBotMode(primaryPhone, valToSave as 'public' | 'private', true);
+        } else {
+          botDb.updateSetting(k, valToSave);
+        }
         if (k === 'menu_image_url' || k === 'menu_image_enabled') {
           invalidateMenuImageCache();
         }
@@ -1283,7 +1289,13 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
     finalValue = sanitizePairingCode(finalValue);
   }
 
-  botDb.updateSetting(key, finalValue);
+  if (key === 'bot_mode') {
+    finalValue = finalValue.toLowerCase() === 'private' ? 'private' : 'public';
+    const primaryPhone = whatsappService.getStatus().phoneNumber;
+    botDb.setSessionBotMode(primaryPhone, finalValue as 'public' | 'private', true);
+  } else {
+    botDb.updateSetting(key, finalValue);
+  }
   if (key === 'menu_forward_channel_link') {
     await resolveForwardChannelSetting(finalValue);
   }

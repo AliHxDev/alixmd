@@ -657,7 +657,7 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
       throw new Error(
         isAndroid
           ? 'WhatsApp did not deliver the media payload for this view-once message (it may have already been opened or sent before the bot connected).'
-          : 'WhatsApp withheld this view-once media because this session is linked as a Web device (Pairing Code). To enable .vv / View-Once reveal, disconnect & re-link using QR Code (Android Companion mode).'
+          : 'WhatsApp withheld this view-once media because this old session is linked as a Web device. Re-pair your number once (Pairing Code or QR Code) to upgrade to Android Companion mode for full .vv / View-Once reveal.'
       );
     }
     throw new Error('Unsupported view-once message type.');
@@ -686,7 +686,7 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
     throw new Error(
       isAndroid
         ? 'WhatsApp stripped the view-once media link (it may have expired or been opened before delivery). Ask the sender to resend it.'
-        : 'WhatsApp withheld this view-once media because this session is linked as a Web device (Pairing Code). To enable .vv / View-Once reveal, disconnect & re-link using QR Code (Android Companion mode).'
+        : 'WhatsApp withheld this view-once media because this old session is linked as a Web device. Re-pair your number once (Pairing Code or QR Code) to upgrade to Android Companion mode for full .vv / View-Once reveal.'
     );
   }
 

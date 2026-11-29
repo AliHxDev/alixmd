@@ -56,12 +56,13 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
     render_url: '',
     keep_alive_enabled: 'true',
     keep_alive_interval_minutes: '10',
-    custom_pairing_code_enabled: 'true',
+    custom_pairing_code_enabled: 'false',
     custom_pairing_code: 'AL1XMD24',
     menu_forward_channel_enabled: 'true',
     menu_forward_channel_link: 'https://whatsapp.com/channel/120363403978278535@newsletter',
     menu_forward_channel_jid: '120363403978278535@newsletter',
     menu_forward_channel_name: 'Official WhatsApp Channel',
+    bot_mode: 'public',
   });
 
   const [isLoading, setIsLoading] = useState(true);
@@ -317,8 +318,9 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
         anti_spam_cooldown: '3',
         menu_image_enabled: 'true',
         menu_image_url: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1200&q=80',
-        custom_pairing_code_enabled: 'true',
+        custom_pairing_code_enabled: 'false',
         custom_pairing_code: 'AL1XMD24',
+        bot_mode: 'public',
       });
     }
   };
@@ -461,6 +463,69 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                 Cooldown period between consecutive commands per user.
               </p>
             </div>
+          </div>
+        </div>
+
+        {/* Section: Bot Access Mode (Public / Private) */}
+        <div className="glass-panel-glow rounded-2xl p-6 border-slate-800 space-y-4">
+          <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+            <div className="flex items-center space-x-2">
+              <Shield className="w-4 h-4 text-cyan-400" />
+              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                Bot Access Mode (Public / Private)
+              </h3>
+            </div>
+            <span
+              className={`text-[10px] uppercase font-bold tracking-wider px-2.5 py-0.5 rounded-full border ${
+                settings.bot_mode === 'private'
+                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                  : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+              }`}
+            >
+              {settings.bot_mode === 'private' ? 'Private Mode' : 'Public Mode'}
+            </span>
+          </div>
+
+          <p className="text-xs text-slate-400">
+            Every newly connected user starts in <strong className="text-white">Public Mode</strong>. Users can also switch anytime directly on WhatsApp using <code className="text-cyan-300">{settings.prefix || '.'}private</code> or <code className="text-cyan-300">{settings.prefix || '.'}public</code>.
+          </p>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => handleChange('bot_mode', 'public')}
+              className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
+                settings.bot_mode !== 'private'
+                  ? 'bg-emerald-500/15 border-emerald-400/50 text-white'
+                  : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:border-slate-700'
+              }`}
+            >
+              <div className="text-xs font-bold flex items-center justify-between">
+                <span>🌐 Public Mode (Default)</span>
+                {settings.bot_mode !== 'private' && <Check className="w-3.5 h-3.5 text-emerald-400" />}
+              </div>
+              <p className="text-[11px] text-slate-400 mt-1">
+                Anyone messaging in your DM or groups can trigger bot commands.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleChange('bot_mode', 'private')}
+              className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
+                settings.bot_mode === 'private'
+                  ? 'bg-amber-500/15 border-amber-400/50 text-white'
+                  : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:border-slate-700'
+              }`}
+            >
+              <div className="text-xs font-bold flex items-center justify-between">
+                <span>🔒 Private Mode</span>
+                {settings.bot_mode === 'private' && <Check className="w-3.5 h-3.5 text-amber-400" />}
+              </div>
+              <p className="text-[11px] text-slate-400 mt-1">
+                Only the connected user can run commands (in any DM or group). All other users are ignored.
+              </p>
+            </button>
           </div>
         </div>
 

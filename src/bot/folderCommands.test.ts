@@ -846,6 +846,53 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
     const thumbOut = sentMessages.slice(beforeThumb).find((m) => m.jid === lidChat && Buffer.isBuffer(m.content?.image));
     assert.ok(thumbOut, 'Expected .vv to reveal view-once image from jpegThumbnail when url/directPath are withheld');
     assert.equal(thumbOut?.content?.caption, 'Thumb Revealed');
+
+    // 16) requestVerifiedPairingCode generates random 8-char Crockford codes, sends canonical companion_platform_id '1', and surfaces 429 rate-overlimit cleanly
+    const { requestVerifiedPairingCode } = await import('../server/whatsapp.ts');
+    let sentPairingIq: any = null;
+    let emittedCreds: any = null;
+    const fakePairSock: any = {
+      authState: {
+        creds: {
+          pairingEphemeralKeyPair: { public: Buffer.alloc(32, 3) },
+          noiseKey: { public: Buffer.alloc(32, 5) },
+        },
+      },
+      ev: {
+        emit: (_evt: string, payload: any) => {
+          emittedCreds = payload;
+        },
+      },
+      generateMessageTag: () => 'tag_test_1',
+      query: async (iq: any) => {
+        sentPairingIq = iq;
+        return { tag: 'iq', attrs: { type: 'result' } };
+      },
+    };
+    const randomCode = await requestVerifiedPairingCode(fakePairSock, '923402748529');
+    assert.match(randomCode, /^[1-9A-HJ-NP-TV-Z]{8}$/, 'Expected random 8-char Crockford pairing code');
+    assert.equal(emittedCreds?.pairingCode, randomCode);
+    assert.equal(emittedCreds?.me?.id, '923402748529@s.whatsapp.net');
+    const regContent = sentPairingIq?.content?.[0]?.content || [];
+    const platformIdNode = regContent.find((n: any) => n.tag === 'companion_platform_id');
+    const wrappedPubNode = regContent.find((n: any) => n.tag === 'link_code_pairing_wrapped_companion_ephemeral_pub');
+    assert.equal(platformIdNode?.content, '1', 'Expected companion_platform_id to be canonical 1 for Messenger & Business');
+    assert.equal(wrappedPubNode?.content?.length, 32 + 16 + 32, 'Expected salt(32)+iv(16)+cipheredPub(32) wrapped key');
+
+    // Verify 429 rate-overlimit is caught immediately instead of returning a dead code
+    const rateLimitedSock: any = {
+      ...fakePairSock,
+      query: async () => {
+        const e: any = new Error('rate-overlimit');
+        e.data = 429;
+        throw e;
+      },
+    };
+    await assert.rejects(
+      () => requestVerifiedPairingCode(rateLimitedSock, '923402748529'),
+      /rate-limited/i,
+      'Expected 429 rate-overlimit IQ error to surface clear retry message'
+    );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

@@ -24,11 +24,12 @@ export const DEFAULT_RENDER_PAIRING_BASE_URL = 'https://alixmd-7de8.onrender.com
 
 export const CONNECTION_WELCOME_MESSAGE = `╭───〔 ✦ *MR ALI MD* ✦ 〕
 │ 🟢 *Status:* Connected
+│ 🌐 *Mode:* Public (change via *.private* / *.public*)
 │ ⚙️ *System:* Active 24/7
 │ 📦 *Commands:* ${FEI_COMMANDS_CATALOG.length} Ready
 ╰─────────────────
 
-➤ Type *.menu* • *.swipemenu* • *.pair*
+➤ Type *.menu* • *.swipemenu* • *.pair* • *.mode*
 ✦ _Powered by MR ALI MD_`;
 
 const CATEGORY_ICONS: Record<string, string> = (() => {
@@ -452,6 +453,7 @@ export interface ParsedPairCommandArgs {
   valid: boolean;
   phone?: string;
   customCode?: string;
+  rawCustomCode?: string;
   error?: string;
 }
 
@@ -461,30 +463,83 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
     return { valid: false, error: 'Missing phone number with country code.' };
   }
 
-  const tokens = trimmed.split(/\s+/).filter(Boolean);
-  let customCode: string | undefined;
-  let phoneTokens = [...tokens];
+  let rawPhoneCandidate = '';
+  let explicitCodeCandidate: string | null = null;
 
-  if (tokens.length >= 2) {
-    const lastToken = tokens[tokens.length - 1];
-    const cleanLast = lastToken.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-    const restPhoneCandidate = tokens.slice(0, -1).join('');
-    const restDigits = restPhoneCandidate.replace(/\D/g, '');
-    const hasLetter = /[A-Z]/.test(cleanLast);
+  // Support explicit delimiters like ".pair 923001234567, 12345678" or ".pair 923001234567|ALIX1234"
+  const delimitedParts = trimmed.split(/[,|/;]+/).map((p) => p.trim()).filter(Boolean);
+  if (delimitedParts.length >= 2 && delimitedParts[0].replace(/\D/g, '').length >= 8) {
+    rawPhoneCandidate = delimitedParts[0];
+    explicitCodeCandidate = delimitedParts.slice(1).join('');
+  } else {
+    const tokens = trimmed.split(/\s+/).filter(Boolean);
+    let phoneTokens = [...tokens];
 
-    if (cleanLast.length >= 4 && cleanLast.length <= 8 && (hasLetter || restDigits.length >= 8)) {
-      if (restDigits.length >= 7) {
-        phoneTokens = tokens.slice(0, -1);
-        const sanitized = sanitizePairingCode(cleanLast);
-        if (/^[1-9A-HJ-NP-TV-Z]{8}$/.test(sanitized)) {
-          customCode = sanitized;
-        }
+    // Check for space-split 4+4 custom code at the end (e.g. ".pair 923001234567 1234 5678" or "ALIX MD24")
+    if (tokens.length >= 3) {
+      const t1 = tokens[tokens.length - 2].replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+      const t2 = tokens[tokens.length - 1].replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+      const restDigits = tokens.slice(0, -2).join('').replace(/\D/g, '');
+      const hasLetter = /[A-Z]/.test(t1 + t2);
+
+      if (t1.length === 4 && t2.length === 4 && (restDigits.length >= 10 || (hasLetter && restDigits.length >= 8))) {
+        phoneTokens = tokens.slice(0, -2);
+        explicitCodeCandidate = t1 + t2;
       }
     }
+
+    // Check for single-token custom code at the end (e.g. ".pair 923001234567 12345678" or "1234-5678" or "MRAL1V1P")
+    if (explicitCodeCandidate === null && tokens.length >= 2) {
+      const lastToken = tokens[tokens.length - 1];
+      const cleanLast = lastToken.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+      const restDigits = tokens.slice(0, -1).join('').replace(/\D/g, '');
+      const hasLetter = /[A-Z]/.test(cleanLast);
+
+      if (
+        cleanLast.length === 8 &&
+        restDigits.length >= 8 &&
+        (hasLetter || restDigits.length >= 10 || restDigits.length + cleanLast.length > 15)
+      ) {
+        phoneTokens = tokens.slice(0, -1);
+        explicitCodeCandidate = cleanLast;
+      } else if (
+        cleanLast.length > 0 &&
+        ((hasLetter && restDigits.length >= 8) || restDigits.length >= 10)
+      ) {
+        // User clearly appended a custom code token after a full phone number, but it's not 8 chars
+        return {
+          valid: false,
+          error: `Custom pairing code must be exactly 8 characters/digits (you entered ${cleanLast.length}). Example: .pair 923001234567 12345678`,
+        };
+      }
+    }
+
+    rawPhoneCandidate = phoneTokens.join('');
   }
 
-  const rawPhone = phoneTokens.join('');
-  const validation = validatePhoneNumber(rawPhone);
+  let customCode: string | undefined;
+  let rawCustomCode: string | undefined;
+
+  if (explicitCodeCandidate !== null) {
+    const cleanCode = explicitCodeCandidate.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+    if (cleanCode.length !== 8) {
+      return {
+        valid: false,
+        error: `Custom pairing code must be exactly 8 characters/digits (you entered ${cleanCode.length}). Example: .pair 923001234567 12345678`,
+      };
+    }
+    const sanitized = sanitizePairingCode(cleanCode);
+    if (!/^[1-9A-HJ-NP-TV-Z]{8}$/.test(sanitized)) {
+      return {
+        valid: false,
+        error: 'Custom pairing code must contain 8 valid letters or numbers (e.g. 12345678 or MRAL1V1P).',
+      };
+    }
+    rawCustomCode = cleanCode;
+    customCode = sanitized;
+  }
+
+  const validation = validatePhoneNumber(rawPhoneCandidate);
   if (!validation.valid || !validation.normalized) {
     return {
       valid: false,
@@ -496,6 +551,7 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
     valid: true,
     phone: validation.normalized,
     customCode,
+    rawCustomCode,
   };
 }
 
@@ -536,12 +592,13 @@ export function resolveRenderPairingApiUrl(
 
 export function formatPairUsageMessage(prefix: string = '.', botName: string = 'MR ALI MD'): string {
   return `╭━━━〔 🔗 *${botName.toUpperCase()} PAIRING* 〕━━━┈⊷
-┃ 📱 *Usage:* ${prefix}pair 923001234567
-┃ ✨ *Custom Code:* ${prefix}pair 923001234567 MRALIVIP
+┃ 📱 *Auto Code:* ${prefix}pair 923001234567
+┃ 🔢 *Custom 8-Digit:* ${prefix}pair 923001234567 12345678
+┃ ✨ *Custom 8-Char:* ${prefix}pair 923001234567 MRAL1V1P
 ┃ 🌍 *Tip:* Enter number with country code (no + or 0)
 ╰━━━━━━━━━━━━━━━━━━┈⊷
 
-➤ Send *${prefix}pair <countrycode+number>* to get your live 8-digit WhatsApp pairing code instantly!`;
+➤ Send *${prefix}pair <number>* for an auto code, or *${prefix}pair <number> <8-char code>* to pair with your own custom 8-digit/character code!`;
 }
 
 export function formatPairCodeMessage(params: {
@@ -550,24 +607,33 @@ export function formatPairCodeMessage(params: {
   expiresIn?: number;
   botName?: string;
   ownerName?: string;
+  isCustomCode?: boolean;
+  adjustedFrom?: string;
 }): string {
   const formatted = formatPairingCode(params.rawCode);
   const expires = params.expiresIn && params.expiresIn > 0 ? params.expiresIn : 120;
   const botName = (params.botName || 'MR ALI MD').toUpperCase();
   const ownerName = params.ownerName || 'MR ALI MD';
+  const modeLine = params.isCustomCode
+    ? `┃ ✨ *Mode:* Custom 8-Char Code`
+    : `┃ 🟢 *Mode:* Auto Pairing Code`;
+  const adjustNote =
+    params.adjustedFrom && params.adjustedFrom !== params.rawCode
+      ? `\nℹ️ _Note: WhatsApp keypad does not support 0/I/O/U, so \`${params.adjustedFrom}\` was adjusted to *${formatted}*._\n`
+      : '';
 
   return `╭━━━〔 🔗 *${botName} PAIRING CODE* 〕━━━┈⊷
 ┃ 📱 *Number:* +${params.phone}
 ┃ 🔑 *Code:* *${formatted}*
 ┃ ⏱️ *Expires In:* ${expires}s
-┃ 🟢 *Server:* Render Cloud API
+${modeLine}
 ╰━━━━━━━━━━━━━━━━━━┈⊷
-
+${adjustNote}
 📌 *How to Connect:*
 1️⃣ Tap *Copy Code* button (or copy the code message below)
 2️⃣ Open *WhatsApp → Linked Devices*
 3️⃣ Tap *Link a Device → Link with phone number instead*
-4️⃣ Paste *${formatted}* & wait 5 seconds ✅
+4️⃣ Enter *${formatted}* & wait 5 seconds ✅
 
 👑 Powered by *${ownerName}*`;
 }
@@ -805,12 +871,14 @@ export function handleCommand(
   const isGroup = options.remoteJid ? options.remoteJid.endsWith('@g.us') : false;
 
   // 1. Live Pairing command (.pair)
-  if (cmd === 'pair' || cmd === 'paircode' || cmd === 'getcode' || cmd === 'linkbot') {
+  if (cmd === 'pair' || cmd === 'paircode' || cmd === 'getcode' || cmd === 'linkbot' || cmd === 'linkdevice' || cmd === 'getpair') {
     const parsed = parsePairCommandArgs(argString);
     if (!parsed.valid || !parsed.phone) {
-      return formatPairUsageMessage(configuredPrefix, botName);
+      const usage = formatPairUsageMessage(configuredPrefix, botName);
+      return argString.trim() && parsed.error ? `❌ *${parsed.error}*\n\n${usage}` : usage;
     }
-    return `⏳ Requesting live 8-digit WhatsApp pairing code for *+${parsed.phone}* via Render API (${resolveRenderPairingApiUrl(settings)})...`;
+    const customLabel = parsed.customCode ? ` with custom code *${formatPairingCode(parsed.customCode)}*` : '';
+    return `⏳ Requesting live 8-digit WhatsApp pairing code for *+${parsed.phone}*${customLabel}...`;
   }
 
   // 2. Carousel Swipe Menu (.swipemenu) & Main Overview / Category Submenus (.menu, .menu <1..28|cat>)

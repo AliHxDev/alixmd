@@ -207,7 +207,13 @@ const config = {
     return base.maxWarnings;
   },
   get selfMode() {
+    const live = getLiveSettings().bot_mode;
+    if (live === 'private') return true;
+    if (live === 'public') return false;
     return base.selfMode;
+  },
+  set selfMode(v) {
+    base.selfMode = Boolean(v);
   },
   get social() {
     return base.social;

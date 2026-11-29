@@ -7,9 +7,9 @@ const config = require('../../config');
 
 module.exports = {
   name: 'mode',
-  aliases: ['botmode', 'privatemode', 'publicmode'],
-  description: 'Toggle bot between private and public mode',
-  usage: '.mode <private/public>',
+  aliases: ['botmode', 'private', 'public', 'self', 'selfmode', 'privatemode', 'publicmode'],
+  description: 'Toggle bot between public and private mode',
+  usage: '.mode <public/private> | .public | .private',
   category: 'owner',
   ownerOnly: true,
   
