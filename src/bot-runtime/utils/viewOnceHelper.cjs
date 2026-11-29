@@ -1,4 +1,5 @@
 const { downloadContentFromMessage } = require('../lib/baileysBridge.cjs');
+const messageCacheBridge = require('../lib/messageCacheBridge.cjs');
 
 const MEDIA_PRIORITY = [
   { key: 'imageMessage', dlType: 'image', kind: 'image' },
@@ -11,6 +12,8 @@ const MEDIA_PRIORITY = [
 
 const WRAPPER_KEYS = [
   'ephemeralMessage',
+  'deviceSentMessage',
+  'futureProofMessage',
   'documentWithCaptionMessage',
   'editedMessage',
   'associatedChildMessage',
@@ -145,15 +148,79 @@ async function streamToBuffer(stream) {
   return Buffer.concat(chunks);
 }
 
+function normDigits(jid) {
+  return String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+}
+
+async function tryRecoverMediaFromCacheOrPhone(sock, ctx) {
+  const stanzaId = ctx?.stanzaId;
+  const remoteJid = ctx?.remoteJid;
+  if (!stanzaId) return null;
+
+  const checkCache = () => {
+    const cached = messageCacheBridge.getCachedMessage(stanzaId, remoteJid);
+    if (cached?.message) {
+      const info = inspectViewOnceQuoted(cached.message);
+      if (info?.mediaNode && (info.mediaNode.url || info.mediaNode.directPath)) {
+        return info;
+      }
+    }
+    return null;
+  };
+
+  const immediate = checkCache();
+  if (immediate) return immediate;
+
+  if (sock && typeof sock.requestPlaceholderResend === 'function' && remoteJid) {
+    const botNum = normDigits(sock.user?.id);
+    const botLidNum = normDigits(sock.user?.lid);
+    const partNum = normDigits(ctx.participant);
+    const isOwnSent = Boolean(partNum && (partNum === botNum || (botLidNum && partNum === botLidNum)));
+    const isGroup = String(remoteJid).endsWith('@g.us');
+
+    const msgKey = {
+      remoteJid,
+      fromMe: isOwnSent,
+      id: stanzaId,
+      ...(isGroup && ctx.participant ? { participant: ctx.participant } : {}),
+    };
+
+    try {
+      void sock.requestPlaceholderResend(msgKey).catch(() => {});
+    } catch {}
+
+    // Baileys delays 2s internally before sending PDO request, then awaits primary phone reply
+    const deadline = Date.now() + 7500;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 300));
+      const recovered = checkCache();
+      if (recovered) return recovered;
+    }
+  }
+
+  return null;
+}
+
 async function downloadViewOnceMedia(sock, ctx, inspected) {
-  const { mediaNode, dlType, mediaKeyName } = inspected;
+  let activeInspected = inspected;
+  let { mediaNode, dlType, mediaKeyName } = activeInspected;
   if (!mediaNode || !dlType) {
     throw new Error('Unsupported view-once message type.');
   }
 
   if (!mediaNode.url && !mediaNode.directPath) {
+    const recovered = await tryRecoverMediaFromCacheOrPhone(sock, ctx);
+    if (recovered) {
+      activeInspected = recovered;
+      mediaNode = recovered.mediaNode;
+      dlType = recovered.dlType;
+      mediaKeyName = recovered.mediaKeyName;
+    }
+  }
+
+  if (!mediaNode.url && !mediaNode.directPath) {
     throw new Error(
-      'WhatsApp stripped the media link from this quoted view-once message (likely sent before the bot connected or already opened). Please ask the sender to resend it.'
+      'WhatsApp withheld the media link from this linked Web device (view_once privacy / already opened on phone). Keep the bot online before the view-once arrives or ask the sender to resend.'
     );
   }
 

@@ -484,6 +484,87 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
       sentMessages.slice(beforeStripped).some((m) => m.jid === groupJid && Buffer.isBuffer(m.content?.image)),
       'Expected .vv to recover stripped url/directPath/mediaKey from durable SQLite/memory messageCache'
     );
+
+    // 6) Never overwrite a full cached message with a later stripped stub
+    cacheIncomingMessage({
+      key: { id: cachedOrigId, remoteJid: groupJid, fromMe: false },
+      message: { viewOnceMessageV2: { message: { imageMessage: { viewOnce: true, mimetype: 'image/jpeg' } } } },
+    });
+    const beforeNoOverwrite = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Member',
+      remoteJid: groupJid,
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'vv_no_ow', remoteJid: groupJid, participant: '923002222222@s.whatsapp.net', fromMe: false },
+        message: {
+          deviceSentMessage: {
+            destinationJid: groupJid,
+            message: {
+              extendedTextMessage: {
+                text: '.vv',
+                contextInfo: {
+                  stanzaId: cachedOrigId,
+                  participant: '923001111111@s.whatsapp.net',
+                  quotedMessage: { viewOnceMessageV2: { message: { imageMessage: { viewOnce: true } } } },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    assert.ok(
+      sentMessages.slice(beforeNoOverwrite).some((m) => m.jid === groupJid && Buffer.isBuffer(m.content?.image)),
+      'Expected .vv inside deviceSentMessage to preserve full cached media and ignore stripped stub overwrite'
+    );
+
+    // 7) Cache initially empty -> triggers sock.requestPlaceholderResend and recovers async PDO response
+    const pdoOrigId = `vo_pdo_${Date.now()}`;
+    let pdoRequestedId = '';
+    sock.requestPlaceholderResend = async (key: any) => {
+      pdoRequestedId = key?.id || '';
+      setTimeout(() => {
+        cacheIncomingMessage({
+          key: { id: pdoOrigId, remoteJid: groupJid, fromMe: false },
+          message: voQuoted,
+        });
+      }, 200);
+      return 'req_pdo_1';
+    };
+
+    const beforePdo = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Member',
+      remoteJid: groupJid,
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'vv_pdo_1', remoteJid: groupJid, participant: '923002222222@s.whatsapp.net', fromMe: false },
+        message: {
+          extendedTextMessage: {
+            text: '.vv',
+            contextInfo: {
+              stanzaId: pdoOrigId,
+              participant: '923001111111@s.whatsapp.net',
+              quotedMessage: {
+                viewOnceMessageV2: {
+                  message: {
+                    imageMessage: { viewOnce: true, mimetype: 'image/jpeg' },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    assert.equal(pdoRequestedId, pdoOrigId, 'Expected .vv to invoke sock.requestPlaceholderResend when media link missing');
+    assert.ok(
+      sentMessages.slice(beforePdo).some((m) => m.jid === groupJid && Buffer.isBuffer(m.content?.image)),
+      'Expected .vv to reveal image once PDO response arrives in cache'
+    );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

@@ -15,6 +15,8 @@ const MEDIA_KEYS = [
 
 const CONTAINER_KEYS = [
   'ephemeralMessage',
+  'deviceSentMessage',
+  'futureProofMessage',
   'documentWithCaptionMessage',
   'editedMessage',
   'associatedChildMessage',
@@ -105,19 +107,55 @@ function setMemoryEntry(cacheKey: string, val: any): void {
   }
 }
 
+export function inspectMessageMediaMeta(message: any): {
+  isViewOnce: boolean;
+  mediaKeyName: string | null;
+  hasUrl: boolean;
+  hasDirectPath: boolean;
+  hasMediaKey: boolean;
+} {
+  const entry = findMediaEntry(message);
+  if (!entry) {
+    return { isViewOnce: false, mediaKeyName: null, hasUrl: false, hasDirectPath: false, hasMediaKey: false };
+  }
+  return {
+    isViewOnce: entry.isViewOnce,
+    mediaKeyName: entry.key,
+    hasUrl: Boolean(entry.node?.url || entry.node?.staticUrl),
+    hasDirectPath: Boolean(entry.node?.directPath || entry.node?.direct_path),
+    hasMediaKey: Boolean(entry.node?.mediaKey || entry.node?.media_key),
+  };
+}
+
 export function cacheIncomingMessage(msg: any): void {
   if (!msg || !msg.message || !msg.key?.id) return;
   const msgId = String(msg.key.id).trim();
   const remoteJid = String(msg.key.remoteJid || '').trim();
   if (!msgId) return;
 
+  const mediaEntry = findMediaEntry(msg.message);
+  const incomingHasPath = Boolean(
+    mediaEntry?.node?.url || mediaEntry?.node?.directPath || mediaEntry?.node?.direct_path
+  );
+
+  // Never overwrite an already-cached message that has valid url/directPath with a stripped stub!
+  const existing = (remoteJid ? memoryStore.get(`${remoteJid}:${msgId}`) : null) || memoryStore.get(msgId);
+  if (existing?.message) {
+    const existingEntry = findMediaEntry(existing.message);
+    const existingHasPath = Boolean(
+      existingEntry?.node?.url || existingEntry?.node?.directPath || existingEntry?.node?.direct_path
+    );
+    if (existingHasPath && !incomingHasPath) {
+      return;
+    }
+  }
+
   if (remoteJid) {
     setMemoryEntry(`${remoteJid}:${msgId}`, msg);
   }
   setMemoryEntry(msgId, msg);
 
-  const mediaEntry = findMediaEntry(msg.message);
-  if (mediaEntry && (mediaEntry.node.url || mediaEntry.node.directPath || mediaEntry.isViewOnce)) {
+  if (mediaEntry && (incomingHasPath || mediaEntry.isViewOnce)) {
     const b64 = encodeMessageToBase64(msg.message);
     if (b64) {
       botDb.saveCachedMediaProto(msgId, remoteJid, b64);

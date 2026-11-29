@@ -42,7 +42,11 @@ import {
   runPassiveFolderHooks,
   runGroupParticipantsHooks,
 } from '../bot/folderCommandExecutor.ts';
-import { cacheIncomingMessage, getBaileysMessageForRetry } from '../bot/messageCache.ts';
+import {
+  cacheIncomingMessage,
+  getBaileysMessageForRetry,
+  inspectMessageMediaMeta,
+} from '../bot/messageCache.ts';
 import { Readable } from 'stream';
 import { normalizePhoneNumber, sanitizePairingCode, parseAutoJoinLink } from '../utils/phone.ts';
 import {
@@ -1964,12 +1968,38 @@ class WhatsAppService {
         });
       } catch {}
 
+      try {
+        sock.ev.on('messages.update', (updates: any[]) => {
+          if (!Array.isArray(updates)) return;
+          for (const u of updates) {
+            if (u?.key && u?.update?.message) {
+              cacheIncomingMessage({ key: u.key, message: u.update.message });
+            }
+          }
+        });
+      } catch {}
+
       sock.ev.on('messages.upsert', ({ messages, type }: { messages: any[]; type: any }) => {
         // Cache every incoming/offline message proto FIRST (including view-once photo/video/audio)
         // so .vv/.vv2/.take recover url, directPath & mediaKey even if WhatsApp strips them from quotes!
         if (Array.isArray(messages)) {
           for (const m of messages) {
-            cacheIncomingMessage(m);
+            if (m?.message) {
+              cacheIncomingMessage(m);
+              const meta = inspectMessageMediaMeta(m.message);
+              if (meta.isViewOnce) {
+                console.log(
+                  `[ViewOnceCache] id=${m.key?.id} type=${type} media=${meta.mediaKeyName} url=${meta.hasUrl} directPath=${meta.hasDirectPath} key=${meta.hasMediaKey}`
+                );
+              }
+            } else if (
+              m?.key?.id &&
+              (m?.key?.isViewOnce || m?.messageStubParameters?.[0] === 'Message absent from node') &&
+              typeof (sock as any).requestPlaceholderResend === 'function'
+            ) {
+              console.log(`[ViewOnceCache] Placeholder view-once id=${m.key.id}; requesting PDO resend...`);
+              void (sock as any).requestPlaceholderResend(m.key).catch(() => {});
+            }
           }
         }
 

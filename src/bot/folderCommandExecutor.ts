@@ -4,7 +4,7 @@ import * as baileysModule from '@whiskeysockets/baileys';
 import { botDb } from '../server/db.ts';
 import { formatUptime } from '../utils/format.ts';
 import { buildBrandConfig, sanitizeOutgoingPayload, sanitizeOutgoingMessageProto } from './brandingSanitizer.ts';
-import { enrichQuotedMessageFromCache } from './messageCache.ts';
+import { enrichQuotedMessageFromCache, getCachedMessage } from './messageCache.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -63,6 +63,8 @@ function getRuntime(): RuntimeBundle {
   const runtimeRoot = path.resolve(process.cwd(), 'src', 'bot-runtime');
   const baileysBridge = require(path.join(runtimeRoot, 'lib', 'baileysBridge.cjs'));
   baileysBridge.setBaileys(baileysModule);
+  const messageCacheBridge = require(path.join(runtimeRoot, 'lib', 'messageCacheBridge.cjs'));
+  messageCacheBridge.setMessageCacheApi({ getCachedMessage, enrichQuotedMessageFromCache });
   const config = require(path.join(runtimeRoot, 'config.cjs'));
   const loader = require(path.join(runtimeRoot, 'loadFolderCommands.cjs'));
   const adapter = require(path.join(runtimeRoot, 'utils', 'adapter.cjs'));
@@ -144,10 +146,14 @@ function normalizePnJid(jid: string | undefined | null): string {
  */
 function unwrapContainerPreserveViewOnce(raw: any): any {
   let m = raw;
-  for (let i = 0; i < 6 && m && typeof m === 'object'; i++) {
+  for (let i = 0; i < 8 && m && typeof m === 'object'; i++) {
     if (m.ephemeralMessage?.message) m = m.ephemeralMessage.message;
+    else if (m.deviceSentMessage?.message) m = m.deviceSentMessage.message;
+    else if (m.futureProofMessage?.message) m = m.futureProofMessage.message;
     else if (m.documentWithCaptionMessage?.message) m = m.documentWithCaptionMessage.message;
     else if (m.editedMessage?.message) m = m.editedMessage.message;
+    else if (m.associatedChildMessage?.message) m = m.associatedChildMessage.message;
+    else if (m.botInvokeMessage?.message) m = m.botInvokeMessage.message;
     else break;
   }
   return m;
