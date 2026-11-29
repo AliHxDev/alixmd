@@ -1,0 +1,26 @@
+/**
+ * Money calculators (offline, simple formulas; for planning only)
+ */
+const { make, nums, fmtNum } = require('../../utils/mini');
+
+const m2 = (n) => Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+module.exports = make('finance', [
+  { n: 'simpleinterest', a: ['si'], d: 'Simple interest: principal, rate %/year, years', u: '<principal> <rate> <years>', need: true, ex: '10000 8 3', run: ({ text }) => { const [p, r, t] = nums(text, 3); const i = p * r * t / 100; return `💰 Interest: *${m2(i)}*\nTotal: ${m2(p + i)}`; } },
+  { n: 'compoundinterest', a: ['ci'], d: 'Compound interest: principal, rate %/year, years, [times per year]', u: '<principal> <rate> <years> [n]', need: true, ex: '10000 8 3 12', run: ({ text }) => { const a = nums(text, 3); const [p, r, t] = a; const n = a[3] || 1; const total = p * (1 + r / 100 / n) ** (n * t); return `📈 Total: *${m2(total)}*\nInterest: ${m2(total - p)}`; } },
+  { n: 'emi', a: ['loanemi'], d: 'Monthly loan instalment: amount, rate %/year, months', u: '<amount> <rate> <months>', need: true, ex: '1000000 12 36', run: ({ text }) => { const [p, r, n] = nums(text, 3); const i = r / 1200; const e = i === 0 ? p / n : p * i * (1 + i) ** n / ((1 + i) ** n - 1); return `🏦 Monthly: *${m2(e)}*\nTotal paid: ${m2(e * n)}\nInterest: ${m2(e * n - p)}`; } },
+  { n: 'discount', d: 'Price after discount: price, discount %', u: '<price> <percent>', need: true, ex: '2500 20', run: ({ text }) => { const [p, d] = nums(text, 2); return `🏷️ Pay: *${m2(p * (1 - d / 100))}*\nYou save: ${m2(p * d / 100)}`; } },
+  { n: 'tax', a: ['gst', 'vat'], d: 'Add tax: amount, tax %', u: '<amount> <percent>', need: true, ex: '1000 17', run: ({ text }) => { const [a, t] = nums(text, 2); return `🧾 Tax: ${m2(a * t / 100)}\nTotal: *${m2(a * (1 + t / 100))}*`; } },
+  { n: 'untax', d: 'Remove tax from a total: total, tax %', u: '<total> <percent>', need: true, ex: '1170 17', run: ({ text }) => { const [a, t] = nums(text, 2); const base = a / (1 + t / 100); return `🧾 Before tax: *${m2(base)}*\nTax part: ${m2(a - base)}`; } },
+  { n: 'tip', d: 'Tip and total: bill, tip %', u: '<bill> <percent>', need: true, ex: '2000 10', run: ({ text }) => { const [b, t] = nums(text, 2); return `🍽️ Tip: ${m2(b * t / 100)}\nTotal: *${m2(b * (1 + t / 100))}*`; } },
+  { n: 'splitbill', d: 'Split a bill: total, people, [tip %]', u: '<total> <people> [tip%]', need: true, ex: '5000 4 10', run: ({ text }) => { const a = nums(text, 2); const tot = a[0] * (1 + (a[2] || 0) / 100); if (!(a[1] >= 1)) throw new Error('People must be at least 1.'); return `👥 Each pays: *${m2(tot / a[1])}* (total ${m2(tot)})`; } },
+  { n: 'profit', d: 'Profit and margin: cost price, selling price', u: '<cost> <sell>', need: true, ex: '800 1000', run: ({ text }) => { const [c, s] = nums(text, 2); const p = s - c; return `${p >= 0 ? '📈 Profit' : '📉 Loss'}: *${m2(Math.abs(p))}*\nOn cost (markup): ${fmtNum(c ? p / c * 100 : 0, 2)}%\nOn sale (margin): ${fmtNum(s ? p / s * 100 : 0, 2)}%`; } },
+  { n: 'sellprice', d: 'Selling price for a wanted profit %: cost, profit %', u: '<cost> <profit%>', need: true, ex: '800 25', run: ({ text }) => { const [c, p] = nums(text, 2); return `🏷️ Sell at: *${m2(c * (1 + p / 100))}*`; } },
+  { n: 'roi', d: 'Return on investment: invested, final value', u: '<invested> <final>', need: true, ex: '10000 13500', run: ({ text }) => { const [a, b] = nums(text, 2); if (a === 0) throw new Error('Invested amount cannot be 0.'); return `📊 ROI: *${fmtNum((b - a) / a * 100, 2)}%*  (gain ${m2(b - a)})`; } },
+  { n: 'hourlypay', d: 'Hourly rate → daily, monthly, yearly (8h, 22 days)', u: '<rate per hour>', need: true, ex: '500', run: ({ text }) => { const r = nums(text)[0]; return `⏱️ Day: ${m2(r * 8)}\n📅 Month: ${m2(r * 8 * 22)}\n📆 Year: ${m2(r * 8 * 22 * 12)}`; } },
+  { n: 'salaryhour', d: 'Monthly salary → hourly rate (22 days × 8 h)', u: '<monthly salary>', need: true, ex: '80000', run: ({ text }) => { const s = nums(text)[0]; return `⏱️ About *${m2(s / (22 * 8))}* per hour`; } },
+  { n: 'savegoal', d: 'Monthly saving for a goal: goal, months, [rate %/year]', u: '<goal> <months> [rate]', need: true, ex: '120000 12', run: ({ text }) => { const a = nums(text, 2); const [g, n] = a; const i = (a[2] || 0) / 1200; const pm = i === 0 ? g / n : g * i / ((1 + i) ** n - 1); return `🎯 Save *${m2(pm)}* each month for ${n} months`; } },
+  { n: 'cagr', d: 'Compound annual growth rate: start, end, years', u: '<start> <end> <years>', need: true, ex: '1000 2000 5', run: ({ text }) => { const [a, b, y] = nums(text, 3); if (!(a > 0 && y > 0)) throw new Error('Start and years must be above 0.'); return `📈 CAGR: *${fmtNum(((b / a) ** (1 / y) - 1) * 100, 2)}%* per year`; } },
+  { n: 'rule72', d: 'Years to double your money at a rate %', u: '<rate %>', need: true, ex: '8', run: ({ text }) => { const r = nums(text)[0]; if (!(r > 0)) throw new Error('Rate must be above 0.'); return `⏳ About *${fmtNum(72 / r, 1)} years* to double at ${r}%`; } },
+  { n: 'zakat', d: 'Zakat (2.5%) on savings', u: '<amount>', need: true, ex: '500000', run: ({ text }) => { const a = nums(text)[0]; return `🕌 Zakat 2.5% of ${m2(a)} = *${m2(a * 0.025)}*\n(Zakat is due when savings stay above nisab for a lunar year. Ask a scholar for your case.)`; } },
+]);
