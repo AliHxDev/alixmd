@@ -52,6 +52,30 @@ interface RuntimeBundle {
 
 let cachedRuntime: RuntimeBundle | null = null;
 const spamTracker = new Map<string, { timestamps: number[]; lastText: string; repeatCount: number }>();
+const GROUP_METADATA_TTL_MS = 30_000;
+const groupMetadataCache = new Map<string, { data: any; expiresAt: number }>();
+
+export function invalidateGroupMetadataCache(groupId?: string): void {
+  if (!groupId) {
+    groupMetadataCache.clear();
+    return;
+  }
+  groupMetadataCache.delete(groupId);
+}
+
+async function getCachedGroupMetadata(sock: any, groupId: string): Promise<any> {
+  if (!groupId || !sock || typeof sock.groupMetadata !== 'function') return null;
+  const now = Date.now();
+  const cached = groupMetadataCache.get(groupId);
+  if (cached && cached.expiresAt > now) {
+    return cached.data;
+  }
+  const fresh = await sock.groupMetadata(groupId);
+  if (fresh && typeof fresh === 'object') {
+    groupMetadataCache.set(groupId, { data: fresh, expiresAt: now + GROUP_METADATA_TTL_MS });
+  }
+  return fresh;
+}
 
 const DEFAULT_BAD_WORDS = [
   'fuck', 'bitch', 'asshole', 'bastard', 'motherfucker', 'madarchod',
@@ -273,6 +297,15 @@ function wrapSocketForTracking(
   if (!sock) return sock;
   return new Proxy(sock, {
     get(target, prop, receiver) {
+      if (prop === 'groupMetadata' && typeof target.groupMetadata === 'function') {
+        return async (jid: string) => getCachedGroupMetadata(target, jid);
+      }
+      if (prop === 'groupParticipantsUpdate' && typeof target.groupParticipantsUpdate === 'function') {
+        return async (jid: string, list: string[], action: string) => {
+          invalidateGroupMetadataCache(jid);
+          return await target.groupParticipantsUpdate(jid, list, action);
+        };
+      }
       if (prop === 'sendMessage') {
         return async (jid: string, content: any, sendOpts?: any) => {
           let finalContent = content;
@@ -378,7 +411,7 @@ export async function executeFolderCommand(
 
   if (isGroup && sock?.groupMetadata) {
     try {
-      groupMetadata = await sock.groupMetadata(remoteJid);
+      groupMetadata = await getCachedGroupMetadata(sock, remoteJid);
       participants = Array.isArray(groupMetadata?.participants) ? groupMetadata.participants : [];
     } catch {}
   }
@@ -892,6 +925,8 @@ export async function runGroupParticipantsHooks(options: {
     const { sock, update, ownerPhone, onMessageSent } = options;
     const groupId = update?.id;
     if (!groupId || !groupId.endsWith('@g.us')) return;
+
+    invalidateGroupMetadataCache(groupId);
 
     const gs = rt.database.getGroupSettings(groupId);
     if (!gs.antifake && !gs.welcome && !gs.goodbye) return;

@@ -1,7 +1,8 @@
 // Jawad Tech
 
 const { define: cmd } = require('../../utils/adapter');
-const fetch = require("node-fetch");
+const axios = require("axios");
+const config = require('../../config');
 
 cmd({
     pattern: "tiktoksearch",
@@ -19,58 +20,39 @@ cmd({
         }
 
         await reply(`🔎 Searching TikTok for: "${query}"...`);
-        
-        // Using the new API endpoint
+
         const url = `https://delirius-apiofc.vercel.app/search/tiktoksearch?query=${encodeURIComponent(query)}`;
-        const response = await fetch(url);
-        
-        if (!response.ok) {
-            throw new Error(`API request failed with status ${response.status}`);
-        }
-        
-        const data = await response.json();
-        
-        // Validate response based on the provided JSON structure
+        const response = await axios.get(url, { timeout: 30000 });
+        const data = response.data;
+
         if (!data?.meta || !data.meta.length) {
             return reply("❌ No TikTok videos found. Try different keywords");
         }
-        
-        const results = data.meta;
-        
-        // Get up to 5 random videos
-        const selectedVideos = results
-            .sort(() => 0.5 - Math.random())
-            .slice(0, 5);
-        
+
+        const selectedVideos = data.meta.slice(0, 2);
+
         for (const video of selectedVideos) {
-            // Format the caption
+            const authorName = typeof video.author === 'object' ? (video.author?.nickname || 'Creator') : (video.author || 'Creator');
             const caption = `📱 *TikTok Video*\n\n` +
                           `*🎵 Title*: ${video.title || 'No Title'}\n` +
-                          `*👤 Author*: ${video.author?.nickname || 'Unknown'}\n` +
-                          `*⏱️ Duration*: ${video.duration || 0}s\n` +
-                          `*❤️ Likes*: ${video.like?.toLocaleString() || '0'}\n` +
-                          `*💬 Comments*: ${video.coment?.toLocaleString() || '0'}\n` +
-                          `*🔁 Shares*: ${video.share?.toLocaleString() || '0'}\n` +
-                          `*🌐 Region*: ${video.region || 'Unknown'}\n\n` +
-                          `> *© Powered by 𝙏𝙚𝙘𝙝𝙓 𝙈𝘿*`;
-            
-            if (video.hd) {
+                          `*👤 Author*: ${authorName}\n` +
+                          `*⏱️ Duration*: ${video.duration || 0}s\n\n` +
+                          `> *⚡ Powered by ${config.botName || 'MR ALI MD'}*`;
+
+            const vidUrl = video.hd || video.nowm;
+            if (vidUrl) {
+                const vidResp = await axios.get(vidUrl, { responseType: 'arraybuffer', timeout: 35000 });
                 await conn.sendMessage(
                     from,
-                    { 
-                        video: { url: video.hd },
+                    {
+                        video: Buffer.from(vidResp.data),
+                        mimetype: 'video/mp4',
                         caption: caption
                     },
                     { quoted: mek }
                 );
-            } else {
-                reply(`❌ Failed to retrieve video for: "${video.title || 'Unknown'}"`);
             }
-            
-            // Add delay between sends to avoid rate limiting
-            await new Promise(resolve => setTimeout(resolve, 1500));
         }
-        
     } catch (error) {
         console.error('TikTok Search Error:', error);
         reply(`❌ Error: ${error.message || "Failed to fetch TikTok videos"}`);
@@ -89,52 +71,44 @@ async (conn, mek, m, { from, q, reply }) => {
     try {
         if (!q) return await reply("❌ *Please provide a search query!*\n\nExample: `.tiktoksearch trending songs`");
 
-        // ⏳ React - processing
         await conn.sendMessage(from, { react: { text: '⏳', key: m.key } });
-
         await reply(`🔍 *Searching TikTok for:* ${q}`);
 
-        const response = await fetch(`https://apis-starlights-team.koyeb.app/starlight/tiktoksearch?text=${encodeURIComponent(q)}`);
-        const data = await response.json();
+        const response = await axios.get(`https://apis-starlights-team.koyeb.app/starlight/tiktoksearch?text=${encodeURIComponent(q)}`, { timeout: 30000 });
+        const data = response.data;
 
         if (!data || !data.data || data.data.length === 0) {
             await conn.sendMessage(from, { react: { text: '❌', key: m.key } });
             return await reply("❌ *No TikTok videos found for your query.*\nTry a different keyword.");
         }
 
-        // Get up to 5 random results
-        const results = data.data.slice(0, 5).sort(() => Math.random() - 0.5);
-        
+        const results = data.data.slice(0, 2);
         let successCount = 0;
-        
+
         for (const video of results) {
             try {
-                const caption = `🎵 *${video.title || 'TikTok Video'}*\n\n👤 Author: ${video.author || 'Unknown'}\n⏱️ Duration: ${video.duration || "Unknown"}\n🔗 URL: ${video.link}\n\n_Powered by 𝙏𝙚𝙘𝙝𝙓 𝙈𝘿_`;
-
-                if (video.nowm) {
+                const caption = `🎵 *${video.title || 'TikTok Video'}*\n\n👤 Author: ${video.author || 'Unknown'}\n⏱️ Duration: ${video.duration || "Unknown"}\n\n_⚡ Powered by ${config.botName || 'MR ALI MD'}_`;
+                const vidUrl = video.nowm || video.hd;
+                if (vidUrl) {
+                    const vidResp = await axios.get(vidUrl, { responseType: 'arraybuffer', timeout: 35000 });
                     await conn.sendMessage(from, {
-                        video: { url: video.nowm },
+                        video: Buffer.from(vidResp.data),
+                        mimetype: 'video/mp4',
                         caption: caption
                     }, { quoted: mek });
                     successCount++;
-                    
-                    // Small delay between sends
-                    await new Promise(resolve => setTimeout(resolve, 1000));
                 }
             } catch (videoError) {
                 console.error(`Error sending video ${video.title}:`, videoError);
-                // Continue with next video
             }
         }
 
         if (successCount > 0) {
-            // ✅ React - success
             await conn.sendMessage(from, { react: { text: '✅', key: m.key } });
         } else {
             await conn.sendMessage(from, { react: { text: '❌', key: m.key } });
             await reply("❌ *Failed to download any videos.*\nThe API might be temporarily unavailable.");
         }
-
     } catch (error) {
         console.error("Error in TikTokSearch command:", error);
         await conn.sendMessage(from, { react: { text: '❌', key: m.key } });

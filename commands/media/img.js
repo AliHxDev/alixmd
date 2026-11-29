@@ -63,7 +63,7 @@ module.exports = {
 
       let response;
       try {
-        response = await fetchWithRetry(apiUrl, 3, 15000);
+        response = await fetchWithRetry(apiUrl, 1, 15000);
       } catch (err) {
         await sock.sendMessage(from, {
           text: `❌ Failed after multiple attempts. API may be down.`,
@@ -86,11 +86,11 @@ module.exports = {
 
       const imageUrls = data.results;
       const total = imageUrls.length;
-      const maxResults = 10;
+      const maxResults = 5;
       const displayUrls = imageUrls.slice(0, maxResults);
 
       await sock.sendMessage(from, {
-        text: `🖼️ Found *${total}* images. Sending first ${displayUrls.length}.`,
+        text: `🖼️ Found *${total}* images. Sending top ${displayUrls.length}.`,
         edit: msgKey
       });
 
@@ -100,7 +100,7 @@ module.exports = {
         try {
           const imgResp = await axios.get(url, {
             responseType: 'arraybuffer',
-            timeout: 15000,
+            timeout: 12000,
             headers: { 'User-Agent': USER_AGENTS[0] }
           });
           const imgBuffer = Buffer.from(imgResp.data);
@@ -112,10 +112,8 @@ module.exports = {
           sentCount++;
         } catch (err) {
           console.log(`Failed to download ${url}:`, err.message);
-          // Skip failed image
         }
-        // Small delay between sends
-        await new Promise(resolve => setTimeout(resolve, 800));
+        await new Promise(resolve => setTimeout(resolve, 150));
       }
 
       // Final status

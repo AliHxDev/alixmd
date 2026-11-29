@@ -149,26 +149,35 @@ export function getMenuMessage(
     });
   }
 
-  let menu = `╭───〔 ✦ *${botName.toUpperCase()}* ✦ 〕\n`;
+  let menu = `╭───〔 ✦ *${botName.toUpperCase()}* ✦ 〕───⊷\n`;
   menu += `│ 👋 Hello, *${userName}*!\n`;
   menu += `│ 👑 *Owner:* ${ownerName}\n`;
-  menu += `│ ⚡ *Prefix:* [ ${prefix} ]  •  ⏱️ *Uptime:* ${uptime}\n`;
+  menu += `│ ⚡ *Prefix:* [ ${prefix} ]  •  🟢 *Status:* Online\n`;
+  menu += `│ ⏱️ *Uptime:* ${uptime}\n`;
   menu += `│ 📦 *Commands:* ${totalCommands} (${totalCategories} Categories)\n`;
   menu += `│ 📅 ${dateStr}  •  ⏰ ${timeStr}\n`;
-  menu += `╰─────────────────────────\n\n`;
+  menu += `╰─────────────────────────⊷\n\n`;
 
-  menu += `╭───〔 📚 *COMMAND CATEGORIES* 〕\n`;
+  menu += `╭───〔 🔥 *FAST SHORTCUTS* 〕───⊷\n`;
+  menu += `│ 🎵 *${prefix}song*   🎬 *${prefix}video*   🍿 *${prefix}movie*\n`;
+  menu += `│ 🤖 *${prefix}ai*     🖼️ *${prefix}img*     👁️ *${prefix}vv*\n`;
+  menu += `│ 🎠 *${prefix}swipemenu*      🔗 *${prefix}pair*\n`;
+  menu += `╰─────────────────────────⊷\n\n`;
+
+  menu += `╭───〔 📚 *COMMAND CATEGORIES* 〕───⊷\n`;
   for (const entry of sectionEntries) {
-    menu += `│ ${entry.num} ${entry.icon} *${entry.key}* (${entry.count})\n`;
+    menu += `│ *${entry.num}.* ${entry.icon} *${entry.key}*  _(${entry.count} cmds)_\n`;
   }
-  menu += `╰─────────────────────────\n\n`;
+  menu += `╰─────────────────────────⊷\n\n`;
 
-  menu += `╭───〔 💡 *QUICK GUIDE* 〕\n`;
-  menu += `│ • *${prefix}menu <no>* — Open category _(e.g. ${prefix}menu 1)_\n`;
-  menu += `│ • *${prefix}swipemenu* — Interactive swipe cards\n`;
-  menu += `│ • *${prefix}pair <num>* — Link WhatsApp device\n`;
-  menu += `╰─────────────────────────\n\n`;
-  menu += `> ⚡ *Powered by ${footer}*`;
+  menu += `╭───〔 💡 *QUICK GUIDE* 〕───⊷\n`;
+  menu += `│ ▸ *${prefix}menu <no|name>* — Open category _(e.g. ${prefix}menu 1)_\n`;
+  menu += `│ ▸ *${prefix}swipemenu* — Interactive swipe cards\n`;
+  menu += `│ ▸ *${prefix}menu all* — View all ${totalCommands} commands\n`;
+  menu += `│ ▸ *${prefix}pair <num>* — Link WhatsApp device\n`;
+  menu += `╰─────────────────────────⊷\n\n`;
+  const cleanFooter = footer.replace(/^(?:⚡\s*)?(?:Powered\s+by\s+)?/i, '').trim() || botName;
+  menu += `> ⚡ *Powered by ${cleanFooter}*`;
 
   return menu.trim();
 }
@@ -261,30 +270,39 @@ export function getCategorySubmenuMessage(
 
   const ownerName = options.ownerName || 'MR ALI MD';
 
-  let msg = `╭───〔 ${icon} *${catUpper} COMMANDS* 〕\n`;
+  let msg = `╭───〔 ${icon} *${catUpper} COMMANDS* 〕───⊷\n`;
   msg += `│ 👋 Hello, *${userName}*!\n`;
   msg += `│ 🤖 *Bot:* ${botName}  •  *Prefix:* [ ${prefix} ]\n`;
   msg += `│ ⏱️ *Uptime:* ${uptime}  •  *Total:* ${catalogCommands.length}\n`;
-  msg += `╰─────────────────────────\n\n`;
+  msg += `╰─────────────────────────⊷\n\n`;
 
   if (catalogCommands.length > 0) {
-    msg += `╭───〔 ✦ *COMMANDS LIST* ✦ 〕\n`;
-    const names = catalogCommands.map((c) => `*${prefix}${c.name}*`);
-    const perLine = names.length > 60 ? 3 : names.length > 25 ? 2 : 1;
-    for (let i = 0; i < names.length; i += perLine) {
-      msg += `│ • ${names.slice(i, i + perLine).join('   •   ')}\n`;
+    msg += `╭───〔 ✦ *COMMANDS LIST* ✦ 〕───⊷\n`;
+    if (catalogCommands.length <= 18) {
+      for (const c of catalogCommands) {
+        const shortDesc = String(c.description || '').replace(/^[^\w\s]+\s*/, '').slice(0, 38);
+        msg += shortDesc
+          ? `│ ▸ *${prefix}${c.name}* — _${shortDesc}_\n`
+          : `│ ▸ *${prefix}${c.name}*\n`;
+      }
+    } else {
+      const names = catalogCommands.map((c) => `*${prefix}${c.name}*`);
+      const perLine = names.length > 60 ? 3 : 2;
+      for (let i = 0; i < names.length; i += perLine) {
+        msg += `│ • ${names.slice(i, i + perLine).join('  •  ')}\n`;
+      }
     }
-    msg += `╰─────────────────────────\n`;
+    msg += `╰─────────────────────────⊷\n`;
   }
 
   const catalogNames = new Set(catalogCommands.map((c) => c.name.toLowerCase()));
   const extraCustom = customInCat.filter((c) => !catalogNames.has(c.name.toLowerCase()));
   if (extraCustom.length > 0) {
-    msg += `\n╭───〔 📦 *CUSTOM (${extraCustom.length})* 〕\n`;
+    msg += `\n╭───〔 📦 *CUSTOM (${extraCustom.length})* 〕───⊷\n`;
     for (const c of extraCustom) {
-      msg += `│ • *${prefix}${c.name}*\n`;
+      msg += `│ ▸ *${prefix}${c.name}*\n`;
     }
-    msg += `╰─────────────────────────\n`;
+    msg += `╰─────────────────────────⊷\n`;
   }
 
   msg += `\n💡 _Type *${prefix}menu* for categories or *${prefix}swipemenu* for cards_\n`;

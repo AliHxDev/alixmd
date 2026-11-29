@@ -69,29 +69,26 @@ function collect(extra) {
 const header = (extra, cats, total) => {
   const owners = Array.isArray(config.ownerName) ? config.ownerName : [config.ownerName];
   return (
-`┏━━━━━━━━━━━━━━━━━━━━━┓
-┃  ✦ *${String(config.botName || 'BOT').toUpperCase()}* ✦
-┗━━━━━━━━━━━━━━━━━━━━━┛
- ◈ 👋 @${String(extra.sender).split('@')[0]}
- ◈ ⚡ Prefix    ➜ ${config.prefix}
- ◈ 🧩 Commands  ➜ ${total}
- ◈ 📂 Sections  ➜ ${cats}
- ◈ ⏱️ Uptime    ➜ ${fmtUptime(process.uptime())}
- ◈ 👑 Owner     ➜ ${owners[0] || 'Owner'}
- ◈ 🔖 Version   ➜ v${config.version || ''}
+`╭───〔 ✦ *${String(config.botName || 'BOT').toUpperCase()}* ✦ 〕───⊷
+│ 👋 @${String(extra.sender).split('@')[0]}
+│ ⚡ *Prefix:* [ ${config.prefix} ]  •  🟢 *Online*
+│ 🧩 *Commands:* ${total} (${cats} Categories)
+│ ⏱️ *Uptime:* ${fmtUptime(process.uptime())}
+│ 👑 *Owner:* ${owners[0] || 'Owner'}
+╰─────────────────────────⊷
 `);
 };
 
 const overview = (extra, data) => {
   let t = header(extra, data.order.length, data.total) + '\n';
-  t += `┏━━━〔 📚 *MENU* 〕━━━┓\n`;
+  t += `╭───〔 📚 *COMMAND CATEGORIES* 〕───⊷\n`;
   data.order.forEach(([key, icon, title], i) => {
-    t += `┃ ${String(i + 1).padStart(2, '0')} ${icon} ${title}  ‹${data.by[key].length}›\n`;
+    t += `│ *${String(i + 1).padStart(2, '0')}.* ${icon} *${title}*  _(${data.by[key].length})_\n`;
   });
-  t += `┗━━━━━━━━━━━━━━━━━━┛\n\n`;
-  t += `💡 ${config.prefix}menu <number|name>  → e.g. ${config.prefix}menu 3 / ${config.prefix}menu ${data.order[1]?.[0] || 'ai'}\n`;
-  t += `💡 ${config.prefix}menu all  → every command\n`;
-  t += `💡 ${config.prefix}help <command>  → details`;
+  t += `╰─────────────────────────⊷\n\n`;
+  t += `💡 *${config.prefix}menu <number|name>*  → e.g. ${config.prefix}menu 3 / ${config.prefix}menu ${data.order[1]?.[0] || 'ai'}\n`;
+  t += `💡 *${config.prefix}swipemenu*  → interactive swipe cards\n`;
+  t += `💡 *${config.prefix}menu all*  → every command`;
   if (config.channelLink) t += `\n\n📢 ${config.channelLink}`;
   return t;
 };
@@ -106,47 +103,69 @@ const HARD_LIMIT = 4000; // only used by very large categories in compact form (
 const section = (extra, data, key, room = LIMIT, hard = HARD_LIMIT) => {
   const [, icon, title] = data.order.find(([k]) => k === key);
   const list = data.by[key];
-  const head = `┏━━━〔 ${icon} *${title.toUpperCase()}* 〕━━━┓\n┃ ✦ ${list.length} command${list.length === 1 ? '' : 's'}\n┗━━━━━━━━━━━━━━━━━━┛\n\n`;
+  const head = `╭───〔 ${icon} *${title.toUpperCase()}* (${list.length}) 〕───⊷\n`;
+  const tail = `╰─────────────────────────⊷\n`;
   const names = list.map((n) => `${config.prefix}${n}`);
   const build = (items, per, bullet) => {
     let body = '';
-    for (let i = 0; i < items.length; i += per) body += (bullet ? '┃ ❖ ' : '┃ ') + items.slice(i, i + per).join(bullet ? '  ❖ ' : '  ') + '\n';
+    for (let i = 0; i < items.length; i += per) body += (bullet ? '│ • ' : '│ ') + items.slice(i, i + per).join(bullet ? '  • ' : '  ') + '\n';
     return body;
   };
   for (const per of [1, 2, 3, 4, 5, 6, 8, 10]) {
     const body = build(names, per, true);
-    if ((head + body).length <= room) return head + body;
+    if ((head + body + tail).length <= room) return head + body + tail;
   }
   const compact = build(names, 10, false);
-  if ((head + compact).length <= Math.max(room, hard)) return head + compact;
-  // last resort: keep as many names as fit
-  const cap = Math.max(room, hard) - head.length - 60;
+  if ((head + compact + tail).length <= Math.max(room, hard)) return head + compact + tail;
+  const cap = Math.max(room, hard) - head.length - tail.length - 60;
   let kept = names.length;
   while (kept > 0 && build(names.slice(0, kept), 10, false).length > cap) kept -= 5;
-  return head + build(names.slice(0, Math.max(kept, 0)), 10, false) + `┃ … +${names.length - Math.max(kept, 0)} more → ${config.prefix}menu all\n`;
+  return head + build(names.slice(0, Math.max(kept, 0)), 10, false) + `│ … +${names.length - Math.max(kept, 0)} more → ${config.prefix}menu all\n` + tail;
 };
 
-const footer = () => `\n┗━━〔 ${config.botName} 〕━━┛`;
+const footer = () => `\n> ⚡ *Powered by ${config.botName}*`;
 const channelButton = () => (config.channelLink ? [B.ctaUrl('📢 View Channel', config.channelLink)] : []);
+
+let cachedDefaultImg = { buf: null, expiresAt: 0 };
+let cachedDefaultGif = { buf: null, expiresAt: 0 };
 
 const menuImage = () => {
   const dir = sessionContext.sessionDir();
   const own = dir ? path.join(dir, 'menu_image.jpg') : null;
-  const brandImg = adminSettings.imagePath(); // default image set with .admin bot image
+  const brandImg = adminSettings.imagePath();
   const parentDir = sessionContext.current()?.parentDir;
   const par = parentDir ? path.join(parentDir, 'menu_image.jpg') : null;
-  for (const f of [par || own, par ? own : null, brandImg, path.join(__dirname, '../../utils/bot_image.jpg')]) {
+  const customCandidates = [par || own, par ? own : null, brandImg].filter(Boolean);
+  for (const f of customCandidates) {
     try { if (f && fs.existsSync(f)) return fs.readFileSync(f); } catch {}
   }
+  const now = Date.now();
+  if (cachedDefaultImg.buf && cachedDefaultImg.expiresAt > now) return cachedDefaultImg.buf;
+  const fallbackPath = path.join(__dirname, '../../utils/bot_image.jpg');
+  try {
+    if (fs.existsSync(fallbackPath)) {
+      cachedDefaultImg = { buf: fs.readFileSync(fallbackPath), expiresAt: now + 60000 };
+      return cachedDefaultImg.buf;
+    }
+  } catch {}
   return null;
 };
 
 /** menu animation: this session's own (database/menu_gif.mp4) or the bundled default */
 const menuGif = () => {
   const own = (() => { try { return sc.dbFile('menu_gif.mp4'); } catch { return null; } })();
-  for (const f of [own, path.join(__dirname, '../../utils/menu_default.mp4')]) {
-    try { if (f && fs.existsSync(f)) return fs.readFileSync(f); } catch {}
+  if (own) {
+    try { if (fs.existsSync(own)) return fs.readFileSync(own); } catch {}
   }
+  const now = Date.now();
+  if (cachedDefaultGif.buf && cachedDefaultGif.expiresAt > now) return cachedDefaultGif.buf;
+  const defaultGifPath = path.join(__dirname, '../../utils/menu_default.mp4');
+  try {
+    if (fs.existsSync(defaultGifPath)) {
+      cachedDefaultGif = { buf: fs.readFileSync(defaultGifPath), expiresAt: now + 60000 };
+      return cachedDefaultGif.buf;
+    }
+  } catch {}
   return null;
 };
 const style = () => {

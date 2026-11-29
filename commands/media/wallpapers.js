@@ -64,7 +64,7 @@ module.exports = {
 
       let response;
       try {
-        response = await fetchWithRetry(apiUrl, 3, 15000);
+        response = await fetchWithRetry(apiUrl, 1, 15000);
       } catch (err) {
         await sock.sendMessage(from, {
           text: `❌ Failed after multiple attempts. API may be down.`,
@@ -87,11 +87,11 @@ module.exports = {
 
       const results = data.results;
       const total = results.length;
-      const maxResults = 10;
+      const maxResults = 5;
       const displayResults = results.slice(0, maxResults);
 
       await sock.sendMessage(from, {
-        text: `🖼️ Found *${total}* wallpapers. Sending first ${displayResults.length}.`,
+        text: `🖼️ Found *${total}* wallpapers. Sending top ${displayResults.length}.`,
         edit: msgKey
       });
 
@@ -99,14 +99,13 @@ module.exports = {
       for (let i = 0; i < displayResults.length; i++) {
         const item = displayResults[i];
         const category = item.type || 'Unknown';
-        // Pick the first (largest) image from the array
         const imageUrl = item.image && item.image[0] ? item.image[0] : null;
         if (!imageUrl) continue;
 
         try {
           const imgResp = await axios.get(imageUrl, {
             responseType: 'arraybuffer',
-            timeout: 15000,
+            timeout: 12000,
             headers: { 'User-Agent': USER_AGENTS[0] }
           });
           const imgBuffer = Buffer.from(imgResp.data);
@@ -127,10 +126,8 @@ _Powered by ${config.botName}_`;
           sentCount++;
         } catch (err) {
           console.log(`Failed to download ${imageUrl}:`, err.message);
-          // Skip failed image
         }
-        // Small delay between sends
-        await new Promise(resolve => setTimeout(resolve, 800));
+        await new Promise(resolve => setTimeout(resolve, 150));
       }
 
       // Final status

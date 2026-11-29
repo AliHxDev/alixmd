@@ -1597,3 +1597,161 @@ test('.video and .vdoc download verified MP4 buffers with fallback retry, quote 
     axios.get = origGet;
   }
 });
+
+test('ytFallbackAxios rescues PrinceTech fun/img/wallpaper/ttstalk/apk, Shizo meme, Delirius xstalk, and caches groupMetadata', async () => {
+  const { createRequire } = await import('module');
+  const req = createRequire(import.meta.url);
+  const ytProxy = req('../bot-runtime/utils/ytFallbackAxios.cjs');
+  const axios = req('axios');
+  const { invalidateGroupMetadataCache } = await import('./folderCommandExecutor.ts');
+
+  const origGet = axios.get;
+  const origPost = axios.post;
+
+  axios.post = async (url: string) => {
+    if (url.includes('text.pollinations.ai/openai')) {
+      return { data: { choices: [{ message: { content: 'Keep pushing forward with courage!' } }] } };
+    }
+    throw new Error(`Unexpected POST: ${url}`);
+  };
+
+  axios.get = async (url: string) => {
+    const u = String(url);
+    if (u.includes('backend1.tioo.eu.org/pinterest')) {
+      return {
+        data: {
+          status: 200,
+          result: [
+            { image_url: 'https://i.pinimg.com/originals/a1.jpg', title: 'Pic 1' },
+            { image_url: 'https://i.pinimg.com/originals/a2.jpg', title: 'Pic 2' },
+          ],
+        },
+      };
+    }
+    if (u.includes('jerrycoder.oggyapi.workers.dev/stalk/tiktok')) {
+      return {
+        data: {
+          status: true,
+          result: {
+            id: '101',
+            username: 'khaby.lame',
+            nickname: 'Khaby Lame',
+            avatar: 'https://cdn.example/khaby.jpg',
+            followers: 160000000,
+            following: 80,
+            likes: 2500000000,
+            bio: 'Simple life',
+            verified: true,
+            private: false,
+          },
+        },
+      };
+    }
+    if (u.includes('ws75.aptoide.com/api/7/apps/search')) {
+      return {
+        data: {
+          datalist: {
+            list: [
+              {
+                name: 'WhatsApp Messenger',
+                package: 'com.whatsapp',
+                icon: 'https://cdn.example/wa.png',
+                updated: '2026-11-01',
+                developer: { name: 'WhatsApp LLC' },
+                file: { path: 'https://pool.apk.aptoide.com/wa.apk', filesize: 52428800, vername: '2.26.1' },
+              },
+            ],
+          },
+        },
+      };
+    }
+    if (u.includes('meme-api.com/gimme')) {
+      return { data: { url: 'https://i.redd.it/meme1.jpg', title: 'Funny Meme' } };
+    }
+    if (u === 'https://i.redd.it/meme1.jpg' || u.includes('image.pollinations.ai/prompt')) {
+      return { data: Buffer.from('FAKE_IMG_BYTES'), headers: { 'content-type': 'image/jpeg' } };
+    }
+    throw new Error(`Unexpected GET in rescue test: ${u}`);
+  };
+
+  try {
+    const pluginAxios = ytProxy.createPluginAxios();
+
+    // 1. PrinceTech /api/fun/motivation
+    const motRes = await pluginAxios.get('https://api.princetechn.com/api/fun/motivation?apikey=prince');
+    assert.equal(motRes.data.status, true);
+    assert.ok(String(motRes.data.result).includes('Keep pushing forward'));
+
+    // 2. PrinceTech /api/search/googleimage & /api/search/wallpaper
+    const gimgRes = await pluginAxios.get('https://api.princetechn.com/api/search/googleimage?apikey=prince&query=cat');
+    assert.equal(gimgRes.data.success, true);
+    assert.deepEqual(gimgRes.data.results, [
+      'https://i.pinimg.com/originals/a1.jpg',
+      'https://i.pinimg.com/originals/a2.jpg',
+    ]);
+
+    const wpRes = await pluginAxios.get('https://api.princetechn.com/api/search/wallpaper?apikey=prince&query=galaxy');
+    assert.equal(wpRes.data.success, true);
+    assert.equal(wpRes.data.results[0].image[0], 'https://i.pinimg.com/originals/a1.jpg');
+
+    // 3. PrinceTech /api/stalk/tiktokstalk
+    const ttStalkRes = await pluginAxios.get('https://api.princetechn.com/api/stalk/tiktokstalk?apikey=prince&username=khaby.lame');
+    assert.equal(ttStalkRes.data.result.name, 'Khaby Lame');
+    assert.equal(ttStalkRes.data.result.followers, 160000000);
+
+    // 4. PrinceTech /api/download/apkdl
+    const apkRes = await pluginAxios.get('https://api.princetechn.com/api/download/apkdl?apikey=prince&appName=WhatsApp');
+    assert.equal(apkRes.data.success, true);
+    assert.equal(apkRes.data.result.appname, 'WhatsApp Messenger');
+    assert.equal(apkRes.data.result.download_url, 'https://pool.apk.aptoide.com/wa.apk');
+
+    // 5. Shizo meme-search with arraybuffer
+    const memeRes = await pluginAxios.get('https://api.shizo.top/tools/meme-search?apikey=shizo', { responseType: 'arraybuffer' });
+    assert.ok(Buffer.isBuffer(memeRes.data));
+
+    // 6. Delirius xstalk & Deline iqc
+    const xStalkRes = await pluginAxios.get('https://delirius-apiofc.vercel.app/tools/xstalk?username=elonmusk');
+    assert.equal(xStalkRes.data.status, true);
+    assert.equal(xStalkRes.data.data.username, 'elonmusk');
+
+    const iqcRes = await pluginAxios.get('https://api.deline.web.id/maker/iqc?text=Hello', { responseType: 'arraybuffer' });
+    assert.ok(Buffer.isBuffer(iqcRes.data));
+
+    // 7. groupMetadata cache avoids redundant network calls on consecutive group commands
+    const { sock } = createMockSock('923000000001');
+    const groupJid = '120363000000999888@g.us';
+    invalidateGroupMetadataCache(groupJid);
+    let metadataCalls = 0;
+    const origGroupMeta = sock.groupMetadata;
+    sock.groupMetadata = async (jid: string) => {
+      metadataCalls++;
+      return origGroupMeta(jid);
+    };
+
+    await handleCommand('.groupinfo', {
+      sock,
+      senderName: 'Admin',
+      remoteJid: groupJid,
+      senderJid: '923001111111@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'gm_1', remoteJid: groupJid, participant: '923001111111@s.whatsapp.net', fromMe: false },
+        message: { conversation: '.groupinfo' },
+      },
+    });
+    await handleCommand('.tagall hello', {
+      sock,
+      senderName: 'Admin',
+      remoteJid: groupJid,
+      senderJid: '923001111111@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'gm_2', remoteJid: groupJid, participant: '923001111111@s.whatsapp.net', fromMe: false },
+        message: { conversation: '.tagall hello' },
+      },
+    });
+    assert.equal(metadataCalls, 1, `Expected groupMetadata to be cached across group commands, got ${metadataCalls} calls`);
+  } finally {
+    axios.get = origGet;
+    axios.post = origPost;
+  }
+});
+
