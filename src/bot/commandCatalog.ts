@@ -72,7 +72,8 @@ export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = [
   { name: 'ttshi', aliases: ['hinditts', 'speakhi'], sectionKey: 'Audio Edit', usage: '.ttshi <hindi text>', description: 'Convert Hindi text into spoken voice note.', badge: 'Hindi TTS' },
   { name: 'voicelist', aliases: ['ttslangs', 'voices'], sectionKey: 'Audio Edit', usage: '.voicelist', description: 'List all supported TTS voice synthesis languages and codes.', badge: 'Voices' },
 
-  // 4. Download (16 working open-source downloader commands)
+  // 4. Download (17 working open-source downloader commands + DLA universal media downloader)
+  { name: 'dla', aliases: ['dlall', 'alldl', 'mediadl'], sectionKey: 'Download', usage: '.dla [vd|mp3|1080|4k|best] <query or url> [--t start-end]', description: 'Download All Media Web Site: search & download songs/videos, URLs, quality presets (360..4k), time segments, & MP3.', badge: 'All-in-One', featured: true },
   { name: 'play', aliases: ['song', 'play2', 'mp3', 'music'], sectionKey: 'Download', usage: '.play <song name or url>', description: 'Search and send playable 320kbps audio track directly into WhatsApp chat.', badge: 'Music', featured: true },
   { name: 'ytmp4', aliases: ['video', 'ytv', 'ytdl', 'mp4'], sectionKey: 'Download', usage: '.ytmp4 <youtube url or query>', description: 'Download and send playable MP4 video stream directly in WhatsApp.', badge: 'Video MP4', featured: true },
   { name: 'ytmp3', aliases: ['audio', 'yta'], sectionKey: 'Download', usage: '.ytmp3 <youtube url or query>', description: 'Extract and send playable audio from YouTube or music search.', badge: 'Audio MP3' },

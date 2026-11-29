@@ -130,8 +130,11 @@ export class BotDatabase {
   }
 
   constructor(customPath?: string) {
+    const isTestRunner = process.execArgv.includes('--test') || process.env.NODE_TEST_CONTEXT !== undefined;
     if (customPath) {
       this.dbPath = customPath;
+    } else if (isTestRunner) {
+      this.dbPath = ':memory:';
     } else {
       const dataDir = process.env.DATA_DIR || path.resolve(process.cwd(), 'data');
       if (!fs.existsSync(dataDir)) {
@@ -139,15 +142,42 @@ export class BotDatabase {
       }
       this.dbPath = path.join(dataDir, 'bot.sqlite');
     }
-    this.db = new DatabaseSync(this.dbPath);
-    try {
-      this.db.exec('PRAGMA busy_timeout = 10000;');
-      this.db.exec('PRAGMA journal_mode = WAL;');
-      this.db.exec('PRAGMA synchronous = NORMAL;');
-    } catch {
-      // ignore pragma issues on in-memory or readonly
-    }
+    this.db = this.openDatabaseWithRecovery(this.dbPath);
     this.initSchema();
+  }
+
+  private openDatabaseWithRecovery(targetPath: string): DatabaseSync {
+    try {
+      const instance = new DatabaseSync(targetPath);
+      if (targetPath !== ':memory:') {
+        instance.exec('PRAGMA busy_timeout = 10000;');
+        instance.exec('PRAGMA journal_mode = WAL;');
+        instance.exec('PRAGMA synchronous = NORMAL;');
+        const check = instance.prepare('PRAGMA quick_check;').get() as { quick_check?: string } | undefined;
+        if (check?.quick_check && check.quick_check !== 'ok') {
+          throw new Error(`SQLite quick_check failed: ${check.quick_check}`);
+        }
+      }
+      return instance;
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (targetPath !== ':memory:' && (msg.includes('malformed') || msg.includes('corrupt') || msg.includes('quick_check'))) {
+        try {
+          for (const suffix of ['', '-wal', '-shm']) {
+            const p = `${targetPath}${suffix}`;
+            if (fs.existsSync(p)) fs.unlinkSync(p);
+          }
+        } catch {}
+        const fresh = new DatabaseSync(targetPath);
+        try {
+          fresh.exec('PRAGMA busy_timeout = 10000;');
+          fresh.exec('PRAGMA journal_mode = WAL;');
+          fresh.exec('PRAGMA synchronous = NORMAL;');
+        } catch {}
+        return fresh;
+      }
+      throw err;
+    }
   }
 
   private initSchema() {

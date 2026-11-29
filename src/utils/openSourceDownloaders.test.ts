@@ -10,6 +10,13 @@ import {
   resolveTikTokDownload,
   resolveFDroidApkDownload,
 } from './openSourceDownloaders.ts';
+import {
+  parseDlaCommandInput,
+  parseDlaQuality,
+  parseDlaTimeRanges,
+  getDlaFileDetails,
+  executeDlaCommand,
+} from './dlaPlugin.ts';
 import { findFeiCommand } from '../bot/commandCatalog.ts';
 
 test('extractYouTubeId extracts valid 11-char IDs from watch, shorts, youtu.be, and raw IDs', () => {
@@ -50,8 +57,46 @@ test('formatDurationSeconds formats seconds into MM:SS and HH:MM:SS cleanly', ()
   assert.equal(formatDurationSeconds(0), 'N/A');
 });
 
-test('all 16 open-source Download commands and aliases are registered in FEI_COMMANDS_CATALOG', () => {
+test('DLA plugin parses song search, video search with quality, URL with quality/time segments, mp3, and cookies', () => {
+  assert.equal(parseDlaQuality('1080')?.height, 1080);
+  assert.equal(parseDlaQuality('4k')?.height, 2160);
+  assert.equal(parseDlaQuality('best')?.label, 'Best available');
+  assert.equal(parseDlaTimeRanges('1:05-2:30'), '*00:01:05-00:02:30');
+
+  const helpCmd = parseDlaCommandInput('');
+  assert.equal(helpCmd.mode, 'help');
+
+  const songCmd = parseDlaCommandInput('Alan Walker Faded');
+  assert.equal(songCmd.mode, 'search_audio');
+  assert.equal(songCmd.query, 'Alan Walker Faded');
+
+  const vdCmd = parseDlaCommandInput('vd 1080 Alan Walker Faded');
+  assert.equal(vdCmd.mode, 'search_video');
+  assert.equal(vdCmd.quality?.height, 1080);
+  assert.equal(vdCmd.query, 'Alan Walker Faded');
+
+  const urlCmd = parseDlaCommandInput('1080 https://www.youtube.com/watch?v=60ItHLz5WEA --t 0:10-0:45');
+  assert.equal(urlCmd.mode, 'url_video');
+  assert.equal(urlCmd.quality?.height, 1080);
+  assert.equal(urlCmd.timeRanges, '*00:00:10-00:00:45');
+  assert.deepEqual(urlCmd.urls, ['https://www.youtube.com/watch?v=60ItHLz5WEA']);
+
+  const mp3UrlCmd = parseDlaCommandInput('mp3 https://www.youtube.com/watch?v=60ItHLz5WEA');
+  assert.equal(mp3UrlCmd.mode, 'url_audio');
+
+  const cookieCmd = parseDlaCommandInput('cookies # Netscape HTTP Cookie File');
+  assert.equal(cookieCmd.mode, 'cookies');
+  assert.equal(cookieCmd.cookieText, '# Netscape HTTP Cookie File');
+
+  assert.equal(getDlaFileDetails('https://example.com/app.apk').mimetype, 'application/vnd.android.package-archive');
+  assert.equal(getDlaFileDetails('https://example.com/clip.mp4').category, 'video');
+});
+
+test('all 17 open-source Download commands (including .dla) and aliases are registered in FEI_COMMANDS_CATALOG', () => {
   const downloadCommands = [
+    '.dla',
+    '.dlall',
+    '.alldl',
     '.play',
     '.song',
     '.mp3',
@@ -87,12 +132,13 @@ test('all 16 open-source Download commands and aliases are registered in FEI_COM
   }
 });
 
-test('live open-source downloaders resolve real streams for YouTube, Audio, TikTok, and F-Droid APK', async () => {
-  const [yt, audio, tk, apk] = await Promise.all([
+test('live open-source downloaders and .dla plugin resolve real streams for YouTube, Audio, TikTok, and F-Droid APK', async () => {
+  const [yt, audio, tk, apk, dlaHelp] = await Promise.all([
     searchYouTubeVideos('Alan Walker Faded', 2),
     resolveOpenSourceAudioDownload('Alan Walker Faded'),
     resolveTikTokDownload('https://www.tiktok.com/@tiktok/video/7106594312292453675'),
     resolveFDroidApkDownload('telegram'),
+    executeDlaCommand({ argString: '', prefix: '.', footer: '⚡ Powered by MR ALI MD' }),
   ]);
 
   assert.ok(yt.length > 0, 'Expected YouTube search to return live results');
@@ -106,4 +152,7 @@ test('live open-source downloaders resolve real streams for YouTube, Audio, TikT
 
   assert.ok(apk, 'Expected F-Droid open API to resolve Android APK');
   assert.ok(apk.apkUrl.startsWith('http'));
+
+  assert.ok(dlaHelp.includes('DLA UNIVERSAL DOWNLOADER'));
 });
+

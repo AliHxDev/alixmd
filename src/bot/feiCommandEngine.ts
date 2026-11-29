@@ -22,6 +22,7 @@ import {
   resolveTwitterDownload,
   searchYouTubeVideos,
 } from '../utils/openSourceDownloaders.ts';
+import { executeDlaCommand } from '../utils/dlaPlugin.ts';
 
 export function unicodeBox(title: string, body: string, footer?: string): string {
   const lines = String(body || '').trim().split(/\r?\n/);
@@ -477,6 +478,19 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
   // 5. DOWNLOAD & SEARCH COMMANDS (Open-Source Live Media Delivery)
   // ==========================================================
   if (sec === 'Download' || sec === 'Search') {
+    // 5.0 Universal DLA Media Downloader (.dla) - handles its own help / quoted text / URLs / quality presets
+    if (name === 'dla') {
+      return executeDlaCommand({
+        argString,
+        prefix,
+        footer,
+        sock,
+        remoteJid,
+        rawMessage,
+        onMessageSent: ctx.onMessageSent,
+      });
+    }
+
     if (!argString) {
       return unicodeBox(
         `📥 ${name.toUpperCase()}`,
