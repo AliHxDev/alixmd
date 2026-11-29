@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isMenuCommand,
+  isMenuOverviewQuery,
   isSwipeCarouselCommand,
   isPairCommand,
   parsePairCommandArgs,
@@ -17,16 +18,21 @@ import {
 import { FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS } from './commandCatalog.ts';
 import { buildUniformSwipeMenuCards, packCommandsIntoCompactLines } from './swipeMenuBuilder.ts';
 
-test('FEI_COMMANDS_CATALOG contains ONLY .menu, .swipemenu, and .pair', () => {
-  assert.equal(FEI_MENU_SECTIONS.length, 1);
-  assert.equal(FEI_COMMANDS_CATALOG.length, 3);
-  assert.deepEqual(
-    FEI_COMMANDS_CATALOG.map((c) => c.name),
-    ['menu', 'swipemenu', 'pair']
-  );
+test('FEI_COMMANDS_CATALOG contains all 28 modules and 1,183 active commands (.menu, .swipemenu, .pair + folder plugins)', () => {
+  assert.equal(FEI_MENU_SECTIONS.length, 28);
+  assert.equal(FEI_COMMANDS_CATALOG.length, 1183);
+
+  const names = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name));
+  assert.ok(names.has('menu'));
+  assert.ok(names.has('swipemenu'));
+  assert.ok(names.has('pair'));
+  assert.ok(names.has('calc'));
+  assert.ok(names.has('b64enc'));
+  assert.ok(names.has('kick'));
+  assert.ok(names.has('audio'));
 });
 
-test('isMenuCommand, isSwipeCarouselCommand, and isPairCommand match variations accurately', () => {
+test('isMenuCommand, isMenuOverviewQuery, isSwipeCarouselCommand, and isPairCommand match variations accurately', () => {
   assert.equal(isMenuCommand('.menu'), true);
   assert.equal(isMenuCommand('۔menu'), true);
   assert.equal(isMenuCommand('.MENU'), true);
@@ -36,6 +42,12 @@ test('isMenuCommand, isSwipeCarouselCommand, and isPairCommand match variations 
   assert.equal(isMenuCommand('menu'), true);
   assert.equal(isMenuCommand('allmenu'), true);
   assert.equal(isMenuCommand('.swipe menu'), false);
+
+  assert.equal(isMenuOverviewQuery('.menu'), true);
+  assert.equal(isMenuOverviewQuery('mnu_home'), true);
+  assert.equal(isMenuOverviewQuery('.menu 1'), false);
+  assert.equal(isMenuOverviewQuery('.menu all'), false);
+  assert.equal(isMenuOverviewQuery('.menu kick'), false);
 
   assert.equal(isSwipeCarouselCommand('.swipemenu'), true);
   assert.equal(isSwipeCarouselCommand('۔swipemenu'), true);
@@ -52,13 +64,9 @@ test('isMenuCommand, isSwipeCarouselCommand, and isPairCommand match variations 
   assert.equal(isPairCommand('🔗 Pair New Number'), true);
   assert.equal(isPairCommand('.menu'), false);
 
-  // Deleted commands must not trigger menu/prefixless bots
-  assert.equal(isMenuCommand('.help'), false);
-  assert.equal(isMenuCommand('help'), false);
-  assert.equal(isBotCommand('alive'), false);
-  assert.equal(isBotCommand('ping'), false);
-  assert.equal(isBotCommand('joke'), false);
-  assert.equal(isBotCommand('random message'), false);
+  assert.equal(isBotCommand('random message without prefix'), false);
+  assert.equal(isBotCommand('.calc 2+2'), true);
+  assert.equal(isBotCommand('.play believer'), true);
 });
 
 test('parsePairCommandArgs and resolveRenderPairingApiUrl parse phone, custom code, and URL safely', () => {
@@ -106,12 +114,11 @@ test('extractMessageContentText handles various structures and unwrapping', () =
   );
 });
 
-test('handleCommand responds to .menu, .swipemenu, .pair, and custom DB plugins while rejecting all deleted commands', async () => {
+test('handleCommand responds to .menu, .swipemenu, .pair, .menu <section|cmd>, folder catalog hints, and custom plugins', async () => {
   const menuRes = handleCommand('.menu', { senderName: 'Ali', customCommands: [] });
   assert.ok(menuRes?.includes('Hello, Ali!'));
-  assert.ok(menuRes?.includes('.menu'));
-  assert.ok(menuRes?.includes('.swipemenu'));
-  assert.ok(menuRes?.includes('.pair'));
+  assert.ok(menuRes?.includes('General'));
+  assert.ok(menuRes?.includes('28'));
 
   const swipeRes = handleCommand('.swipemenu', { senderName: 'Ali', customCommands: [] });
   assert.ok(swipeRes?.includes('Hello, Ali!'));
@@ -124,32 +131,16 @@ test('handleCommand responds to .menu, .swipemenu, .pair, and custom DB plugins 
   const pairRunRes = handleCommand('.pair 923001234567', { senderName: 'Ali', customCommands: [] });
   assert.ok(pairRunRes?.includes('+923001234567'));
 
-  // All previously deleted commands must return "not recognized"
-  const removedCommands = [
-    '.alive',
-    '.ping',
-    '.runtime',
-    '.owner',
-    '.dla shape of you',
-    '.play believer',
-    '.ytmp4 test',
-    '.tiktok https://tiktok.com/1',
-    '.ai hello',
-    '.joke',
-    '.tagall',
-    '.hidetag',
-    '.calc 2+2',
-    '.vv',
-    '.vv2',
-    '.viewonce',
-    '.help',
-    '.support',
-  ];
+  const menuKickHelp = handleCommand('.menu kick', { senderName: 'Ali', customCommands: [] });
+  assert.ok(menuKickHelp?.includes('.kick'));
+  assert.ok(menuKickHelp?.includes('Admin'));
 
-  for (const cmd of removedCommands) {
-    const res = String(await handleCommand(cmd, { customCommands: [] }));
-    assert.ok(res.includes('not recognized'), `Expected ${cmd} to be deleted/unrecognized, got: ${res}`);
-  }
+  // Without a live socket, recognized folder commands describe their usage; unknown commands report not recognized
+  const calcDesc = handleCommand('.calc 2+2', { customCommands: [] });
+  assert.ok(calcDesc?.includes('.calc'));
+
+  const unknownRes = String(await handleCommand('.nonexistentcmdxyz123', { customCommands: [] }));
+  assert.ok(unknownRes.includes('not recognized'));
 
   // Non-commands return null
   assert.equal(handleCommand('hello there'), null);
@@ -161,7 +152,7 @@ test('formatUptime formats seconds correctly', () => {
   assert.equal(formatUptime(3665), '1h 1m 5s');
 });
 
-test('handleCommand still supports future dynamic custom commands when explicitly registered', () => {
+test('handleCommand supports dynamic custom commands and disabled overrides', () => {
   const dynamicCommands = [
     {
       id: 99,
@@ -194,10 +185,10 @@ test('handleCommand still supports future dynamic custom commands when explicitl
   assert.ok(resAlias?.includes('Hello Fatima!'));
 
   const resDisabled = handleCommand('.disabledcmd', { customCommands: dynamicCommands });
-  assert.ok(resDisabled?.includes('not recognized'));
+  assert.ok(resDisabled?.includes('disabled'));
 });
 
-test('getCategorySubmenuMessage renders General commands (.menu, .swipemenu, and .pair) cleanly', () => {
+test('getCategorySubmenuMessage renders General commands and huge Fun category cleanly', () => {
   const rendered = getCategorySubmenuMessage('General', 'Ali', [], {
     prefix: '.',
     botName: 'ALI-MD BOT',
@@ -207,16 +198,24 @@ test('getCategorySubmenuMessage renders General commands (.menu, .swipemenu, and
   assert.ok(rendered.includes('Hello, Ali!'));
   assert.ok(rendered.includes('.menu'));
   assert.ok(rendered.includes('.swipemenu'));
-  assert.ok(rendered.includes('.pair'));
-  assert.equal(rendered.includes('.alive'), false);
-  assert.equal(rendered.includes('.calc'), false);
+  assert.ok(rendered.includes('.ping'));
+
+  const funRendered = getCategorySubmenuMessage('Fun', 'Ali', [], {
+    prefix: '.',
+    botName: 'ALI-MD BOT',
+    uptime: '5h',
+  });
+  assert.ok(funRendered.includes('FUN COMMANDS'));
+  assert.ok(funRendered.length < 3600, `Expected compact Fun submenu under 3600 chars, got ${funRendered.length}`);
 });
 
-test('resolveIncomingCommand resolves menu, swipemenu, pair, and button aliases', () => {
+test('resolveIncomingCommand resolves menu, swipemenu, pair, mnu_* buttons, and folder commands', () => {
   assert.equal(resolveIncomingCommand('.menu'), '.menu');
   assert.equal(resolveIncomingCommand('۔menu'), '.menu');
   assert.equal(resolveIncomingCommand('menu'), '.menu');
   assert.equal(resolveIncomingCommand('allmenu'), '.menu');
+  assert.equal(resolveIncomingCommand('mnu_ai'), '.menu ai');
+  assert.equal(resolveIncomingCommand('mnu_home'), '.menu');
   assert.equal(resolveIncomingCommand('.swipemenu'), '.swipemenu');
   assert.equal(resolveIncomingCommand('۔swipemenu'), '.swipemenu');
   assert.equal(resolveIncomingCommand('.swipe menu'), '.swipemenu');
@@ -230,33 +229,29 @@ test('resolveIncomingCommand resolves menu, swipemenu, pair, and button aliases'
   assert.equal(resolveIncomingCommand('not a command at all'), null);
 });
 
-test('buildUniformSwipeMenuCards renders uniform cards for ONLY .menu, .swipemenu, and .pair (and optional custom plugins)', () => {
+test('buildUniformSwipeMenuCards renders 10 uniform-height cards covering all 28 modules', () => {
   const cards = buildUniformSwipeMenuCards({
     prefix: '.',
     ownerName: 'MR ALI MD',
     customCommands: [],
   });
 
-  assert.equal(cards.length, 3);
+  assert.equal(cards.length, 10);
   const expectedLineCount = cards[0].formattedLines.length;
   const expectedBodyLines = cards[0].bodyText.split('\n').length;
 
   for (const card of cards) {
-    assert.equal(card.totalCards, 3);
+    assert.equal(card.totalCards, 10);
     assert.equal(card.formattedLines.length, expectedLineCount);
     assert.equal(card.bodyText.split('\n').length, expectedBodyLines);
-    assert.ok(card.buttonId.startsWith('.menu') || card.buttonId === '.pair');
+    assert.ok(card.buttonId.startsWith('.menu'));
     assert.ok(resolveIncomingCommand(card.buttonLabel, '.'));
   }
 
-  const combinedBody = cards.map((c) => c.bodyText).join('\n');
-  assert.ok(combinedBody.includes('*.menu*'));
-  assert.ok(combinedBody.includes('*.swipemenu*'));
-  assert.ok(combinedBody.includes('*.pair*'));
-  assert.equal(combinedBody.includes('.alive'), false);
-  assert.equal(combinedBody.includes('.play'), false);
-  assert.equal(combinedBody.includes('.dla'), false);
+  const totalCommandsInCards = cards.reduce((acc, c) => acc + c.commands.length, 0);
+  assert.equal(totalCommandsInCards, 1183);
   assert.ok(resolveSectionFromMenuQuery('.menu 1', '.') === 'General');
+  assert.ok(resolveSectionFromMenuQuery('mnu_ai', '.') === 'AI');
 
   const packed = packCommandsIntoCompactLines(['menu', 'swipemenu', 'pair'], '.');
   assert.ok(packed.length >= 1);

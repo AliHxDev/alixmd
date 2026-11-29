@@ -15,13 +15,10 @@ import {
 } from './pairingPortal.ts';
 import { findFeiCommand } from '../bot/commandCatalog.ts';
 
-test('getFeaturedMainCommands returns ONLY .menu, .swipemenu, and .pair', () => {
+test('getFeaturedMainCommands returns the 12 core highlighted commands including menu, swipemenu, and pair', () => {
   const featured = getFeaturedMainCommands(FEI_COMMANDS_CATALOG);
-  assert.equal(featured.length, 3);
-  assert.deepEqual(
-    featured.map((c) => c.name),
-    ['menu', 'swipemenu', 'pair']
-  );
+  assert.equal(featured.length, 12);
+  assert.deepEqual(featured.slice(0, 3).map((c) => c.name), ['menu', 'swipemenu', 'pair']);
 });
 
 test('buildClusterNodes generates 49 nodes with deterministic hosts and latency', () => {
@@ -47,40 +44,42 @@ test('computeClusterMetrics calculates online, offline, paired, and average late
 
 test('filterPortalCommands filters by category and returns all for All', () => {
   const all = filterPortalCommands(PORTAL_COMMAND_SHORTCUTS, 'All');
-  assert.equal(all.length, 3);
-  assert.deepEqual(
-    all.map((c) => c.cmd),
-    ['.menu', '.swipemenu', '.pair <countrycode+number>']
-  );
+  assert.equal(all.length, 6);
+  const aiOnly = filterPortalCommands(PORTAL_COMMAND_SHORTCUTS, 'AI');
+  assert.equal(aiOnly.length, 1);
+  assert.equal(aiOnly[0].cmd, '.ai <prompt>');
 });
 
-test('FEI_COMMANDS_CATALOG contains ONLY .menu, .swipemenu, and .pair', () => {
-  assert.equal(FEI_MENU_SECTIONS.length, 1);
-  assert.equal(FEI_COMMANDS_CATALOG.length, 3);
+test('FEI_COMMANDS_CATALOG contains all 28 modules and 1,183 commands including aliases', () => {
+  assert.equal(FEI_MENU_SECTIONS.length, 28);
+  assert.equal(FEI_COMMANDS_CATALOG.length, 1183);
 
   assert.equal(findFeiCommand('.menu')?.name, 'menu');
   assert.equal(findFeiCommand('.swipemenu')?.name, 'swipemenu');
   assert.equal(findFeiCommand('.swipe menu')?.name, 'swipemenu');
   assert.equal(findFeiCommand('.pair')?.name, 'pair');
-  assert.equal(findFeiCommand('.paircode')?.name, 'pair');
-  assert.equal(findFeiCommand('.alive'), undefined);
-  assert.equal(findFeiCommand('.flux'), undefined);
-  assert.equal(findFeiCommand('.play'), undefined);
-  assert.equal(findFeiCommand('.dla'), undefined);
-  assert.equal(findFeiCommand('.tiktok'), undefined);
-  assert.equal(findFeiCommand('.vv'), undefined);
+  assert.equal(findFeiCommand('.linkdevice')?.name, 'pair');
+  assert.equal(findFeiCommand('.calc')?.name, 'calc');
+  assert.equal(findFeiCommand('.ai')?.name, 'ai');
+  assert.equal(findFeiCommand('.play')?.name, 'audio');
+  assert.equal(findFeiCommand('.tiktok')?.name, 'tiktok');
+  assert.equal(findFeiCommand('.vv')?.name, 'viewonce');
+  assert.equal(findFeiCommand('.ttt')?.name, 'tictactoe');
+  assert.equal(findFeiCommand('.groupstats')?.name, 'groupstats');
 });
 
-test('filterAndSearchFeiCommands filters and searches .menu, .swipemenu, and .pair', () => {
+test('filterAndSearchFeiCommands filters by section and searches across 1,183 commands', () => {
   const all = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'All', '');
-  assert.equal(all.length, 3);
+  assert.equal(all.length, 1183);
 
-  const general = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'General', '');
-  assert.equal(general.length, 3);
+  const ai = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'AI', '');
+  assert.ok(ai.length >= 70);
 
   const searchPair = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'All', '.pair');
-  assert.equal(searchPair.length, 1);
-  assert.equal(searchPair[0].name, 'pair');
+  assert.ok(searchPair.some((c) => c.name === 'pair'));
+
+  const searchBase64 = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'Encode', 'base64');
+  assert.ok(searchBase64.some((c) => c.name === 'b64enc'));
 });
 
 test('formatPortalPairingCode normalizes 8-character pairing code with hyphen', () => {

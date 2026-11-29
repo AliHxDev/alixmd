@@ -77,7 +77,7 @@ interface DeviceTelemetry {
   batterySub: string;
 }
 
-const POPULAR_FILTER_TABS = ['All', 'General'] as const;
+const POPULAR_FILTER_TABS = ['All', 'General', 'AI', 'Download', 'Media', 'Group', 'Fun'] as const;
 type PopularFilterTab = (typeof POPULAR_FILTER_TABS)[number];
 
 export const PairingPortal: React.FC<PairingPortalProps> = ({
@@ -87,7 +87,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
   activePage,
   onNavigatePage,
 }) => {
-  // Active page inside public portal ('home' = Pairing + 12 Main Commands, 'commands' = Dedicated 202 Commands Page)
+  // Active page inside public portal ('home' = Pairing + 12 Main Commands, 'commands' = Full All-Commands Page)
   const [internalPage, setInternalPage] = useState<'home' | 'commands'>('home');
   const portalPage = activePage ?? internalPage;
   const setPortalPage = (nextPage: 'home' | 'commands') => {
@@ -685,9 +685,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
   const visiblePopularCommands =
     popularFilter === 'All'
       ? featuredMainCommands
-      : featuredMainCommands.filter(
+      : FEI_COMMANDS_CATALOG.filter(
           (cmd) => cmd.sectionKey.toLowerCase() === popularFilter.toLowerCase()
-        );
+        ).slice(0, 12);
 
   const isBotConnected = status?.connected ?? false;
   const linkedPhone = status?.phoneNumber || (status?.userJid ? status.userJid.split('@')[0] : null);
@@ -1496,7 +1496,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                       Main Bot Commands
                     </h2>
                     <p className="text-xs text-slate-500 leading-relaxed">
-                      Active commands (.menu, .swipemenu &amp; .pair) — tap any card to copy instantly.
+                      {FEI_COMMANDS_CATALOG.length} active commands across {FEI_MENU_SECTIONS.length} modules — tap any card to copy instantly.
                     </p>
                   </div>
                 </div>

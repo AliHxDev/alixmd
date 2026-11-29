@@ -23,5 +23,6 @@
     },
     "allowImportingTsExtensions": true,
     "noEmit": true
-  }
+  },
+  "exclude": ["commands", "src/bot-runtime", "node_modules", "dist"]
 }

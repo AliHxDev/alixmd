@@ -55,9 +55,12 @@ export interface PortalCommandShortcut {
 }
 
 export const PORTAL_COMMAND_SHORTCUTS: PortalCommandShortcut[] = [
-  { cmd: '.menu', desc: 'Open the interactive bot menu card', cat: 'Greetings', icon: '📋' },
-  { cmd: '.swipemenu', desc: 'Open the swipeable card carousel menu', cat: 'Greetings', icon: '🎠' },
+  { cmd: '.menu', desc: 'Open interactive menu across all 28 modules', cat: 'Greetings', icon: '📋' },
+  { cmd: '.swipemenu', desc: 'Open the 10-card uniform swipe carousel menu', cat: 'Greetings', icon: '🎠' },
   { cmd: '.pair <countrycode+number>', desc: 'Get an 8-digit WhatsApp pairing code in chat', cat: 'Greetings', icon: '🔗' },
+  { cmd: '.ai <prompt>', desc: 'Ask AI assistants, GPT, Claude, or Gemini', cat: 'AI', icon: '🤖' },
+  { cmd: '.play <song>', desc: 'Download music, videos, and social reels', cat: 'Media', icon: '📥' },
+  { cmd: '.tagall', desc: 'Tag members and manage group protections', cat: 'GROUP', icon: '🛡️' },
 ];
 
 export const CLUSTER_NODE_COUNT = 49;
@@ -191,6 +194,15 @@ export const FEATURED_MAIN_COMMAND_NAMES: readonly string[] = [
   'menu',
   'swipemenu',
   'pair',
+  'ping',
+  'ai',
+  'audio',
+  'tiktok',
+  'sticker',
+  'tagall',
+  'calc',
+  'weather',
+  'owner',
 ];
 
 /**

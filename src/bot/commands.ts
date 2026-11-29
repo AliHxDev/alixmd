@@ -1,6 +1,7 @@
 /**
  * Command templates, dynamic registry, and message parser for ALI-MD BOT
- * Active built-in commands: .menu, .swipemenu, and .pair (plus any custom plugins uploaded via Admin Panel).
+ * Supports .menu, .swipemenu, .pair, ALL 1,180+ folder commands in /commands/**,
+ * plus any custom plugins uploaded via Admin Panel.
  */
 import { botDb, type DynamicCommandRecord } from '../server/db.ts';
 import { formatUptime } from '../utils/format.ts';
@@ -9,6 +10,7 @@ import { executeJsCommand } from '../server/commandRunner.ts';
 import {
   FEI_COMMANDS_CATALOG,
   FEI_MENU_SECTIONS,
+  findFeiCommand,
 } from './commandCatalog.ts';
 
 export { formatUptime, FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS };
@@ -24,7 +26,7 @@ export const CONNECTION_WELCOME_MESSAGE = `╭━━━〔 ⚡ 𝗠𝗥 𝗔𝗟
 ┃ 🟢 𝗦𝘁𝗮𝘁𝘂𝘀: 𝗖𝗼𝗻𝗻𝗲𝗰𝘁𝗲𝗱
 ┃ ⚙️ 𝗦𝘆𝘀𝘁𝗲𝗺: 𝗔𝗰𝘁𝗶𝘃𝗲
 ┃ 🌐 𝗦𝗲𝗿𝘃𝗲𝗿: 𝗥𝘂𝗻𝗻𝗶𝗻𝗴
-┃ 🔥 𝗠𝗼𝗱𝘂𝗹𝗲𝘀: 𝗔𝗰𝘁𝗶𝘃𝗲
+┃ 🔥 𝗠𝗼𝗱𝘂𝗹𝗲𝘀: ${FEI_COMMANDS_CATALOG.length} 𝗖𝗼𝗺𝗺𝗮𝗻𝗱𝘀
 ╰━━━━━━━━━━━━━━━━━━┈⊷
 
  ➤ *.𝗺𝗲𝗻𝘂* • *.𝘀𝘄𝗶𝗽𝗲𝗺𝗲𝗻𝘂* • *.𝗽𝗮𝗶𝗿* type karein
@@ -33,10 +35,13 @@ export const CONNECTION_WELCOME_MESSAGE = `╭━━━〔 ⚡ 𝗠𝗥 𝗔𝗟
 ┃ 🚀 𝗠𝗥 𝗔𝗟𝗜 𝗠𝗗
 ╰━━━━━━━━━━━━━━━━━━┈⊷`;
 
-const CATEGORY_ICONS: Record<string, string> = {
-  general: '🏠',
-  custom: '📦',
-};
+const CATEGORY_ICONS: Record<string, string> = (() => {
+  const map: Record<string, string> = { custom: '📦' };
+  for (const sec of FEI_MENU_SECTIONS) {
+    map[sec.key.toLowerCase()] = sec.icon;
+  }
+  return map;
+})();
 
 export function getCategoryIcon(cat: string): string {
   const key = cat.trim().toLowerCase();
@@ -75,8 +80,7 @@ export function renderTemplate(
 }
 
 /**
- * Generates the dynamic WhatsApp Bot Menu showing .menu, .swipemenu, .pair,
- * and any enabled custom commands added in Admin Panel.
+ * Generates the WhatsApp Bot Menu overview showing all 28 categories & 1,180+ commands.
  */
 export function getMenuMessage(
   userName: string = 'User',
@@ -146,32 +150,28 @@ export function getMenuMessage(
 ┃ 👑 Owner: ${ownerName}
 ┃ 🌐 Mode: Public
 ┃
-╰━━━━━━━━━━━━━━━━━━━━━━╯\n`;
+╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n`;
 
-  const sortedCategories = Object.keys(categoriesMap).sort((a, b) => {
-    if (a.toLowerCase() === 'general') return -1;
-    if (b.toLowerCase() === 'general') return 1;
-    return a.localeCompare(b);
+  menu += `┏━━━〔 📚 *COMMAND CATEGORIES* 〕━━━┓\n`;
+  FEI_MENU_SECTIONS.forEach((sec, idx) => {
+    const count = (categoriesMap[sec.key] || []).length;
+    menu += `┃ ${String(idx + 1).padStart(2, '0')} ${sec.icon} ${sec.key}  ‹${count}›\n`;
   });
-
-  for (const cat of sortedCategories) {
-    const icon = getCategoryIcon(cat);
-    const catHeader = `┌───⭓ ⚡ ${icon} ${cat.toUpperCase()} COMMANDS ⭓───`;
-    const catFooter = `└───────────────────⭓`;
-
-    const items = categoriesMap[cat].map((c) => `│ ⬡ *${prefix}${c.name}*`);
-    menu += `\n${catHeader}\n${items.join('\n')}\n${catFooter}\n`;
+  if (categoriesMap.Custom?.length) {
+    menu += `┃ ${String(FEI_MENU_SECTIONS.length + 1).padStart(2, '0')} 📦 Custom  ‹${categoriesMap.Custom.length}›\n`;
   }
-
-  menu += `\n╭━━━〔 👑 𝗣𝗢𝗪𝗘𝗥𝗘𝗗 𝗕𝗬 〕━━━┈⊷\n┃ 🚀 *${ownerName.toUpperCase()}*\n┃ 🔍 google.com/search?q=mr+ali+md\n╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┈⊷`;
-  menu += `\n\n╭━━━━━━━━━━━━━━━━━━━━━━╮\n┃ ⚡ Type *${prefix}menu*, *${prefix}swipemenu*, or *${prefix}pair*\n┃ 🚀 ${footer}\n╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+  menu += `┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛\n`;
+  menu += `\n💡 *${prefix}menu <number|category>* → e.g. *${prefix}menu 2* or *${prefix}menu ai*`;
+  menu += `\n💡 *${prefix}menu all* → view full list | *${prefix}swipemenu* → swipe cards`;
+  menu += `\n\n╭━━━〔 👑 𝗣𝗢𝗪𝗘𝗥𝗘𝗗 𝗕𝗬 〕━━━┈⊷\n┃ 🚀 *${ownerName.toUpperCase()}*\n┃ 🔍 google.com/search?q=mr+ali+md\n╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┈⊷`;
+  menu += `\n\n╭━━━━━━━━━━━━━━━━━━━━━━╮\n┃ ⚡ ${footer}\n╰━━━━━━━━━━━━━━━━━━━━━━╯`;
 
   return menu.trim();
 }
 
 /**
  * Resolves whether a command text targets a specific category section submenu
- * (e.g. ".menu 1", ".menu General", "⚡ Open General", ".menu custom").
+ * (e.g. ".menu 1", ".menu ai", "mnu_ai", "⚡ Open General", ".menu custom").
  */
 export function resolveSectionFromMenuQuery(
   rawText: string | null | undefined,
@@ -203,16 +203,18 @@ export function resolveSectionFromMenuQuery(
   }
 
   if ((cmd === 'menu' || cmd === 'allmenu') && argString) {
+    const cleanArg = argString.toLowerCase().trim();
+    if (cleanArg === 'all') return null;
+
     const num = parseInt(argString, 10);
     if (!isNaN(num) && num >= 1 && num <= FEI_MENU_SECTIONS.length) {
       return FEI_MENU_SECTIONS[num - 1].key;
     }
-    const cleanArg = argString.toLowerCase().trim();
     if (cleanArg === 'custom' || cleanArg === 'custom commands') {
       return 'Custom';
     }
     const exactOrPartial =
-      FEI_MENU_SECTIONS.find((s) => s.key.toLowerCase() === cleanArg) ||
+      FEI_MENU_SECTIONS.find((s) => s.key.toLowerCase() === cleanArg || s.title.toLowerCase().includes(cleanArg)) ||
       FEI_MENU_SECTIONS.find((s) => s.key.toLowerCase().includes(cleanArg) || cleanArg.includes(s.key.toLowerCase()));
     if (exactOrPartial) {
       return exactOrPartial.key;
@@ -223,7 +225,7 @@ export function resolveSectionFromMenuQuery(
 }
 
 /**
- * Generates an interactive Category Submenu message showing commands in that section
+ * Generates an interactive Category Submenu message showing commands in that section.
  */
 export function getCategorySubmenuMessage(
   category: string,
@@ -263,9 +265,11 @@ export function getCategorySubmenuMessage(
   msg += `╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n`;
 
   if (catalogCommands.length > 0) {
-    msg += `┌───⭓ 🛠️ CORE COMMANDS (${catalogCommands.length}) ⭓───\n`;
-    for (const c of catalogCommands) {
-      msg += `│ ⬡ *${prefix}${c.name}*\n`;
+    msg += `┌───⭓ 🛠️ ${catUpper} (${catalogCommands.length}) ⭓───\n`;
+    const names = catalogCommands.map((c) => `*${prefix}${c.name}*`);
+    const perLine = names.length > 80 ? 4 : names.length > 35 ? 3 : names.length > 16 ? 2 : 1;
+    for (let i = 0; i < names.length; i += perLine) {
+      msg += `│ ⬡ ${names.slice(i, i + perLine).join('  •  ')}\n`;
     }
     msg += `└───────────────────⭓\n`;
   }
@@ -290,6 +294,7 @@ export const BUTTON_LABEL_ALIASES: Record<string, string> = {
   'main menu': '.menu',
   'menu': '.menu',
   'allmenu': '.menu',
+  'mnu_home': '.menu',
   '📂 open all menu': '.menu',
   '🔗 send .menu': '.menu',
   '📋 all menu (.menu)': '.menu',
@@ -315,12 +320,13 @@ export function isButtonAlias(text: string | null | undefined): boolean {
   if (!text || typeof text !== 'string') return false;
   const clean = text.trim().toLowerCase();
   if (clean in BUTTON_LABEL_ALIASES) return true;
+  if (/^mnu_[a-z0-9_-]+$/i.test(clean)) return true;
   if (/^(?:⚡\s*|📂\s*)?open\s+(.+)$/i.test(clean)) return true;
   return false;
 }
 
 /**
- * Resolves incoming command text (with prefix, menu/swipemenu/pair keywords, or button clicks)
+ * Resolves incoming command text (with prefix, menu/swipemenu/pair keywords, or button clicks).
  */
 export function resolveIncomingCommand(text: string | null | undefined, customPrefix?: string): string | null {
   if (!text || typeof text !== 'string') return null;
@@ -335,7 +341,14 @@ export function resolveIncomingCommand(text: string | null | undefined, customPr
     return BUTTON_LABEL_ALIASES[lower];
   }
 
-  // 1a. Normalize spaced swipe menu variations: ".swipe menu", "!swipe menu", "swipe menu", ".cards menu"
+  // 1a. Category button clicks from commands/general/menu.js (`mnu_ai`, `mnu_general`, ...)
+  if (lower.startsWith('mnu_')) {
+    const key = lower.slice(4).trim();
+    if (!key || key === 'home') return '.menu';
+    return `.menu ${key}`;
+  }
+
+  // 1b. Normalize spaced swipe menu variations
   const withoutPrefix = lower.startsWith(prefix.toLowerCase())
     ? lower.slice(prefix.length).trim()
     : lower.startsWith('.')
@@ -354,7 +367,7 @@ export function resolveIncomingCommand(text: string | null | undefined, customPr
     return '.swipemenu';
   }
 
-  // 1b. Carousel card button click: "⚡ Open <Category>" or "Open <Category> Commands"
+  // 1c. Carousel card button click: "⚡ Open <Category>" or "Open <Category> Commands"
   const openMatch = lower.match(/^(?:⚡\s*|📂\s*)?open\s+(.+?)(?:\s+commands)?$/i);
   if (openMatch && openMatch[1]) {
     const catTarget = openMatch[1].trim();
@@ -374,7 +387,7 @@ export function resolveIncomingCommand(text: string | null | undefined, customPr
     return trimmed;
   }
 
-  // 4. Prefixless menu/swipemenu triggers ONLY
+  // 4. Prefixless menu/swipemenu triggers ONLY (never trigger random chat sentences!)
   const firstToken = lower.split(/\s+/)[0];
   const restOfText = trimmed.substring(firstToken.length).trim();
   const restArg = restOfText ? ` ${restOfText}` : '';
@@ -402,7 +415,7 @@ export function isPairCommand(text: string | null | undefined, customPrefix?: st
   }
   const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
   const prefixes = prefix !== '.' ? [prefix, '.'] : ['.'];
-  const keywords = ['pair', 'paircode', 'getcode', 'linkbot'];
+  const keywords = ['pair', 'paircode', 'getcode', 'linkbot', 'linkdevice', 'getpair'];
 
   for (const p of prefixes) {
     for (const kw of keywords) {
@@ -421,11 +434,6 @@ export interface ParsedPairCommandArgs {
   error?: string;
 }
 
-/**
- * Parses `.pair <countrycode+number> [optionalCustomCode]`.
- * Supports spaced or punctuated numbers like `+92 300 1234567` and optional
- * trailing 4-8 character custom pairing codes like `MRALIVIP`.
- */
 export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
   const trimmed = String(argString || '').trim();
   if (!trimmed) {
@@ -470,9 +478,6 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
   };
 }
 
-/**
- * Resolves the live Render API `/api/pair/code` endpoint URL.
- */
 export function resolveRenderPairingApiUrl(
   settings?: Record<string, string>,
   envUrl?: string
@@ -587,6 +592,7 @@ export function isMenuCommand(text: string | null | undefined, customPrefix?: st
     clean.startsWith('menu ') ||
     clean === 'allmenu' ||
     clean.startsWith('allmenu ') ||
+    clean.startsWith('mnu_') ||
     clean === '📋 main menu' ||
     clean === 'main menu' ||
     clean === '📂 open all menu' ||
@@ -602,9 +608,23 @@ export function isMenuCommand(text: string | null | undefined, customPrefix?: st
   );
 }
 
-/**
- * Unwraps nested message containers (ephemeral, viewOnce, documentWithCaption, etc.)
- */
+export function isMenuOverviewQuery(text: string | null | undefined, customPrefix?: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  if (isSwipeCarouselCommand(text, customPrefix)) return false;
+  if (resolveSectionFromMenuQuery(text, customPrefix)) return false;
+
+  const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
+  const resolved = resolveIncomingCommand(text, prefix);
+  if (!resolved) return false;
+  const clean = resolved.trim().toLowerCase();
+  const bare = clean.startsWith(prefix.toLowerCase())
+    ? clean.slice(prefix.length).trim()
+    : clean.startsWith('.')
+    ? clean.slice(1).trim()
+    : clean;
+  return bare === 'menu' || bare === 'allmenu';
+}
+
 export function unwrapMessage(rawMsg: any): any {
   if (!rawMsg) return null;
   let m = rawMsg;
@@ -624,44 +644,21 @@ export function unwrapMessage(rawMsg: any): any {
   return m;
 }
 
-/**
- * Safely extracts text from any Baileys message structure
- */
 export function extractMessageContentText(message: any): string | null {
   if (!message) return null;
   const m = unwrapMessage(message);
   if (!m) return null;
 
-  if (typeof m.conversation === 'string') {
-    return m.conversation;
-  }
-  if (typeof m.extendedTextMessage?.text === 'string') {
-    return m.extendedTextMessage.text;
-  }
-  if (typeof m.imageMessage?.caption === 'string') {
-    return m.imageMessage.caption;
-  }
-  if (typeof m.videoMessage?.caption === 'string') {
-    return m.videoMessage.caption;
-  }
-  if (typeof m.documentMessage?.caption === 'string') {
-    return m.documentMessage.caption;
-  }
-  if (typeof m.buttonsResponseMessage?.selectedButtonId === 'string') {
-    return m.buttonsResponseMessage.selectedButtonId;
-  }
-  if (typeof m.buttonsResponseMessage?.selectedDisplayText === 'string') {
-    return m.buttonsResponseMessage.selectedDisplayText;
-  }
-  if (typeof m.listResponseMessage?.singleSelectReply?.selectedRowId === 'string') {
-    return m.listResponseMessage.singleSelectReply.selectedRowId;
-  }
-  if (typeof m.templateButtonReplyMessage?.selectedId === 'string') {
-    return m.templateButtonReplyMessage.selectedId;
-  }
-  if (typeof m.templateButtonReplyMessage?.selectedDisplayText === 'string') {
-    return m.templateButtonReplyMessage.selectedDisplayText;
-  }
+  if (typeof m.conversation === 'string') return m.conversation;
+  if (typeof m.extendedTextMessage?.text === 'string') return m.extendedTextMessage.text;
+  if (typeof m.imageMessage?.caption === 'string') return m.imageMessage.caption;
+  if (typeof m.videoMessage?.caption === 'string') return m.videoMessage.caption;
+  if (typeof m.documentMessage?.caption === 'string') return m.documentMessage.caption;
+  if (typeof m.buttonsResponseMessage?.selectedButtonId === 'string') return m.buttonsResponseMessage.selectedButtonId;
+  if (typeof m.buttonsResponseMessage?.selectedDisplayText === 'string') return m.buttonsResponseMessage.selectedDisplayText;
+  if (typeof m.listResponseMessage?.singleSelectReply?.selectedRowId === 'string') return m.listResponseMessage.singleSelectReply.selectedRowId;
+  if (typeof m.templateButtonReplyMessage?.selectedId === 'string') return m.templateButtonReplyMessage.selectedId;
+  if (typeof m.templateButtonReplyMessage?.selectedDisplayText === 'string') return m.templateButtonReplyMessage.selectedDisplayText;
   if (typeof m.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson === 'string') {
     try {
       const parsed = JSON.parse(m.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson);
@@ -674,18 +671,14 @@ export function extractMessageContentText(message: any): string | null {
       if (parsed?.title) return parsed.title;
     } catch {}
   }
-  if (typeof m.listResponseMessage?.title === 'string') {
-    return m.listResponseMessage.title;
-  }
-  if (typeof m.interactiveResponseMessage?.body?.text === 'string') {
-    return m.interactiveResponseMessage.body.text;
-  }
+  if (typeof m.listResponseMessage?.title === 'string') return m.listResponseMessage.title;
+  if (typeof m.interactiveResponseMessage?.body?.text === 'string') return m.interactiveResponseMessage.body.text;
   return null;
 }
 
 /**
  * Parses and processes incoming bot commands.
- * Active built-in commands: .menu, .swipemenu, and .pair (plus any custom plugins uploaded via Admin Panel).
+ * Executes .menu, .swipemenu, .pair, ALL 1,180+ commands in /commands/**, and custom Admin plugins.
  */
 export function handleCommand(
   rawText: string | null | undefined,
@@ -784,51 +777,63 @@ export function handleCommand(
   const ownerName = settings.owner_name || 'ALI-MD Owner';
   const isGroup = options.remoteJid ? options.remoteJid.endsWith('@g.us') : false;
 
-  switch (cmd) {
-    case 'pair':
-    case 'paircode':
-    case 'getcode':
-    case 'linkbot': {
-      const parsed = parsePairCommandArgs(argString);
-      if (!parsed.valid || !parsed.phone) {
-        return formatPairUsageMessage(configuredPrefix, botName);
-      }
-      return `⏳ Requesting live 8-digit WhatsApp pairing code for *+${parsed.phone}* via Render API (${resolveRenderPairingApiUrl(settings)})...`;
+  // 1. Live Pairing command (.pair)
+  if (cmd === 'pair' || cmd === 'paircode' || cmd === 'getcode' || cmd === 'linkbot') {
+    const parsed = parsePairCommandArgs(argString);
+    if (!parsed.valid || !parsed.phone) {
+      return formatPairUsageMessage(configuredPrefix, botName);
     }
+    return `⏳ Requesting live 8-digit WhatsApp pairing code for *+${parsed.phone}* via Render API (${resolveRenderPairingApiUrl(settings)})...`;
+  }
 
-    case 'swipemenu':
-    case 'cardsmenu':
-    case 'allmenu':
-    case 'menu': {
-      const num = parseInt(argString, 10);
-      if (!isNaN(num) && num >= 1 && num <= FEI_MENU_SECTIONS.length) {
-        const sec = FEI_MENU_SECTIONS[num - 1];
-        return getCategorySubmenuMessage(sec.key, userName, options.customCommands, {
+  // 2. Carousel Swipe Menu (.swipemenu) & Main Overview / Category Submenus (.menu, .menu <1..28|cat>)
+  if (cmd === 'swipemenu' || cmd === 'cardsmenu') {
+    return getMenuMessage(userName, options.customCommands, {
+      prefix: configuredPrefix,
+      botName,
+      ownerName,
+      uptime: formattedUptime,
+    });
+  }
+
+  if (cmd === 'menu') {
+    const num = parseInt(argString, 10);
+    if (!isNaN(num) && num >= 1 && num <= FEI_MENU_SECTIONS.length) {
+      const sec = FEI_MENU_SECTIONS[num - 1];
+      return getCategorySubmenuMessage(sec.key, userName, options.customCommands, {
+        prefix: configuredPrefix,
+        botName,
+        ownerName,
+        uptime: formattedUptime,
+      });
+    }
+    if (argString && argString.toLowerCase() !== 'all') {
+      if (argString.toLowerCase().trim() === 'custom') {
+        return getCategorySubmenuMessage('Custom', userName, options.customCommands, {
           prefix: configuredPrefix,
           botName,
           ownerName,
           uptime: formattedUptime,
         });
       }
-      if (argString) {
-        if (argString.toLowerCase().trim() === 'custom') {
-          return getCategorySubmenuMessage('Custom', userName, options.customCommands, {
-            prefix: configuredPrefix,
-            botName,
-            ownerName,
-            uptime: formattedUptime,
-          });
-        }
-        const found = FEI_MENU_SECTIONS.find((s) => s.key.toLowerCase().includes(argString.toLowerCase()));
-        if (found) {
-          return getCategorySubmenuMessage(found.key, userName, options.customCommands, {
-            prefix: configuredPrefix,
-            botName,
-            ownerName,
-            uptime: formattedUptime,
-          });
-        }
+      const found = FEI_MENU_SECTIONS.find(
+        (s) => s.key.toLowerCase() === argString.toLowerCase() || s.key.toLowerCase().includes(argString.toLowerCase())
+      );
+      if (found) {
+        return getCategorySubmenuMessage(found.key, userName, options.customCommands, {
+          prefix: configuredPrefix,
+          botName,
+          ownerName,
+          uptime: formattedUptime,
+        });
       }
+      // Check if user passed a single command name (e.g. .menu kick)
+      const spec = findFeiCommand(argString);
+      if (spec) {
+        return `╭━〔 ${configuredPrefix}${spec.name} 〕\n┃ 📝 ${spec.description}\n┃ 🧾 ${spec.usage}\n┃ 📂 ${spec.sectionKey}\n╰━━━━━━━━━━`;
+      }
+    }
+    if (!argString) {
       return getMenuMessage(userName, options.customCommands, {
         prefix: configuredPrefix,
         botName,
@@ -836,92 +841,126 @@ export function handleCommand(
         uptime: formattedUptime,
       });
     }
-
-    default: {
-      if (options.customCommands) {
-        const explicitlyDisabled = options.customCommands.find(
-          (c) =>
-            c.enabled === 0 &&
-            (c.name.toLowerCase() === cmd ||
-              c.aliases
-                .split(',')
-                .map((a) => a.trim().toLowerCase())
-                .includes(cmd))
-        );
-        if (explicitlyDisabled) {
-          return `⚠️ Command *${activePrefixUsed}${cmd}* not recognized.\nType *${configuredPrefix}menu*, *${configuredPrefix}swipemenu*, or *${configuredPrefix}pair* to view available commands.`;
-        }
-      }
-
-      const dynamicCmd = options.customCommands
-        ? options.customCommands.find(
-            (c) =>
-              c.enabled !== 0 &&
-              (c.name.toLowerCase() === cmd ||
-                c.aliases
-                  .split(',')
-                  .map((a) => a.trim().toLowerCase())
-                  .includes(cmd))
-          )
-        : botDb.getCommandByName(cmd);
-
-      if (!options.customCommands && dynamicCmd && dynamicCmd.enabled === 0) {
-        return `⚠️ Command *${activePrefixUsed}${cmd}* not recognized.\nType *${configuredPrefix}menu*, *${configuredPrefix}swipemenu*, or *${configuredPrefix}pair* to view available commands.`;
-      }
-
-      if (dynamicCmd && dynamicCmd.enabled !== 0) {
-        if (dynamicCmd.is_js === 1 && dynamicCmd.source_code && options.sock) {
-          return (async () => {
-            try {
-              const result = await executeJsCommand(
-                dynamicCmd.source_code!,
-                options.sock,
-                {
-                  id: options.rawMessage?.key?.id || `msg_${Date.now()}`,
-                  raw: options.rawMessage,
-                  remoteJid: options.remoteJid || '',
-                  senderJid: options.senderJid || options.remoteJid || '',
-                  senderName: userName,
-                  pushName: options.senderName,
-                  text: rawText,
-                  isGroup,
-                },
-                cmdArgs,
-                {
-                  prefix: configuredPrefix,
-                  botName,
-                  ownerName,
-                  uptimeSec,
-                  formattedUptime,
-                  onMessageSent: options.onMessageSent,
-                }
-              );
-
-              if (dynamicCmd.last_error && typeof botDb !== 'undefined') {
-                botDb.updateCommandError(dynamicCmd.id, null);
-              }
-              return result;
-            } catch (err: any) {
-              const errMsg = err?.message || 'Unknown runtime error';
-              console.error(`[CommandRunner] Error executing .${dynamicCmd.name}:`, errMsg);
-              if (typeof botDb !== 'undefined') {
-                botDb.updateCommandError(dynamicCmd.id, errMsg);
-              }
-              return `⚠️ Error executing command *${activePrefixUsed}${dynamicCmd.name}*:\n_${errMsg}_`;
-            }
-          })();
-        }
-
-        return renderTemplate(dynamicCmd.response, {
-          sender: userName,
-          uptime: formattedUptime,
-          botName,
-          prefix: configuredPrefix,
-          ownerName,
-        });
-      }
-
-      return `⚠️ Command *${activePrefixUsed}${cmd}* not recognized.\nType *${configuredPrefix}menu*, *${configuredPrefix}swipemenu*, or *${configuredPrefix}pair* to view available commands.`;
+    // `.menu all` -> execute folder menu.js when sock is live, or return full menu text synchronously
+    if (!options.sock) {
+      return getMenuMessage(userName, options.customCommands, {
+        prefix: configuredPrefix,
+        botName,
+        ownerName,
+        uptime: formattedUptime,
+      });
     }
   }
+
+  // 3. Custom Admin Panel commands override/supplement
+  if (options.customCommands) {
+    const explicitlyDisabled = options.customCommands.find(
+      (c) =>
+        c.enabled === 0 &&
+        (c.name.toLowerCase() === cmd ||
+          c.aliases.split(',').map((a) => a.trim().toLowerCase()).includes(cmd))
+    );
+    if (explicitlyDisabled) {
+      return `⚠️ Command *${activePrefixUsed}${cmd}* is disabled.`;
+    }
+  }
+
+  const dynamicCmd = options.customCommands
+    ? options.customCommands.find(
+        (c) =>
+          c.enabled !== 0 &&
+          (c.name.toLowerCase() === cmd ||
+            c.aliases.split(',').map((a) => a.trim().toLowerCase()).includes(cmd))
+      )
+    : botDb.getCommandByName(cmd);
+
+  if (dynamicCmd && dynamicCmd.enabled !== 0) {
+    if (dynamicCmd.is_js === 1 && dynamicCmd.source_code && options.sock) {
+      return (async () => {
+        try {
+          const result = await executeJsCommand(
+            dynamicCmd.source_code!,
+            options.sock,
+            {
+              id: options.rawMessage?.key?.id || `msg_${Date.now()}`,
+              raw: options.rawMessage,
+              remoteJid: options.remoteJid || '',
+              senderJid: options.senderJid || options.remoteJid || '',
+              senderName: userName,
+              pushName: options.senderName,
+              text: rawText,
+              isGroup,
+            },
+            cmdArgs,
+            {
+              prefix: configuredPrefix,
+              botName,
+              ownerName,
+              uptimeSec,
+              formattedUptime,
+              onMessageSent: options.onMessageSent,
+            }
+          );
+          if (dynamicCmd.last_error && typeof botDb !== 'undefined') {
+            botDb.updateCommandError(dynamicCmd.id, null);
+          }
+          return result;
+        } catch (err: any) {
+          const errMsg = err?.message || 'Unknown runtime error';
+          if (typeof botDb !== 'undefined') {
+            botDb.updateCommandError(dynamicCmd.id, errMsg);
+          }
+          return `⚠️ Error executing command *${activePrefixUsed}${dynamicCmd.name}*:\n_${errMsg}_`;
+        }
+      })();
+    }
+
+    return renderTemplate(dynamicCmd.response, {
+      sender: userName,
+      uptime: formattedUptime,
+      botName,
+      prefix: configuredPrefix,
+      ownerName,
+    });
+  }
+
+  // 4. ALL 1,180+ Folder Commands in /commands/**
+  const catalogMatch = findFeiCommand(cmd);
+  if (options.sock) {
+    return (async () => {
+      try {
+        const { findFolderCommand, executeFolderCommand } = await import('./folderCommandExecutor.ts');
+        const folderCmd = findFolderCommand(cmd);
+        if (folderCmd) {
+          return await executeFolderCommand(folderCmd, {
+            sock: options.sock,
+            msg: options.rawMessage || { key: { remoteJid: options.remoteJid, id: `msg_${Date.now()}` }, message: {} },
+            args: cmdArgs,
+            commandName: folderCmd.name,
+            rawText,
+            remoteJid: options.remoteJid || '',
+            senderJid: options.senderJid || options.remoteJid || '',
+            senderName: userName,
+            ownerPhone: options.ownerPhone,
+            prefix: configuredPrefix,
+            botName,
+            ownerName,
+            uptimeSec,
+            onMessageSent: options.onMessageSent,
+          });
+        }
+      } catch (err: any) {
+        const errMsg = err?.message || 'Command execution failed';
+        console.error(`[FolderCommand:${cmd}]`, errMsg);
+        return `⚠️ Error running *${activePrefixUsed}${cmd}*:\n_${errMsg}_`;
+      }
+      return `⚠️ Command *${activePrefixUsed}${cmd}* not recognized.\nType *${configuredPrefix}menu* or *${configuredPrefix}swipemenu* to view available commands.`;
+    })();
+  }
+
+  if (catalogMatch) {
+    return `⚡ *${configuredPrefix}${catalogMatch.name}* (${catalogMatch.sectionKey}) — ${catalogMatch.description}\nUsage: ${catalogMatch.usage}`;
+  }
+
+  return `⚠️ Command *${activePrefixUsed}${cmd}* not recognized.\nType *${configuredPrefix}menu*, *${configuredPrefix}swipemenu*, or *${configuredPrefix}pair* to view available commands.`;
 }

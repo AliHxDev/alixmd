@@ -10,12 +10,13 @@ test('BotDatabase initializes schema, seeds defaults, and performs command CRUD'
 
   const db = new BotDatabase(tempDbPath);
 
-  // Check default seed commands (only menu, swipemenu & pair)
+  // Check default seed commands (menu, swipemenu, pair + full commands folder catalog)
   const initialCommands = db.getCommands();
-  assert.equal(initialCommands.length, 3, 'Should seed only menu, swipemenu, and pair commands');
+  assert.ok(initialCommands.length >= 1183, 'Should seed menu, swipemenu, pair, and all folder commands');
   assert.ok(initialCommands.some((c) => c.name === 'menu'));
   assert.ok(initialCommands.some((c) => c.name === 'swipemenu'));
   assert.ok(initialCommands.some((c) => c.name === 'pair'));
+  assert.ok(initialCommands.some((c) => c.name === 'calc'));
 
   // Create command
   const created = db.createCommand({

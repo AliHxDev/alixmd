@@ -21,6 +21,7 @@ import {
   extractMessageContentText,
   handleCommand,
   isMenuCommand,
+  isMenuOverviewQuery,
   isSwipeCarouselCommand,
   isPairCommand,
   parsePairCommandArgs,
@@ -34,6 +35,11 @@ import {
   getCategorySubmenuMessage,
   DEFAULT_MENU_IMAGE_URL,
 } from '../bot/commands.ts';
+import {
+  setRuntimeSessionBridge,
+  recordGroupActivity,
+  runPassiveFolderHooks,
+} from '../bot/folderCommandExecutor.ts';
 import { Readable } from 'stream';
 import { normalizePhoneNumber, sanitizePairingCode, parseAutoJoinLink } from '../utils/phone.ts';
 import {
@@ -331,6 +337,68 @@ class WhatsAppService {
         resolveImageBuffer(configuredImg).catch(() => {});
       }
     } catch {}
+
+    // Expose live primary & secondary sockets to folder runtime commands (.pair, .sessions, .server, .cforward)
+    setRuntimeSessionBridge({
+      getLiveSessions: () => {
+        const sessions: Array<{ number: string; dbDir?: string; sock: any; getSock: () => any; parent?: string | null }> = [];
+        if (this.sock && this.connectionState === 'open' && this.phoneNumber) {
+          sessions.push({
+            number: this.phoneNumber,
+            sock: this.sock,
+            getSock: () => this.sock,
+            parent: null,
+          });
+        }
+        for (const [phone, info] of this.secondarySessions.entries()) {
+          sessions.push({
+            number: phone,
+            sock: info.sock,
+            getSock: () => info.sock,
+            parent: this.phoneNumber,
+          });
+        }
+        return sessions;
+      },
+      listSessions: () => {
+        const rows: Array<{ number: string; status: string; parent?: string | null }> = [];
+        if (this.phoneNumber) {
+          rows.push({
+            number: this.phoneNumber,
+            status: this.connectionState === 'open' ? 'open' : this.connectionState,
+            parent: null,
+          });
+        }
+        for (const [phone] of this.secondarySessions.entries()) {
+          rows.push({
+            number: phone,
+            status: 'open',
+            parent: this.phoneNumber,
+          });
+        }
+        return rows;
+      },
+      createSession: async (phone: string) => {
+        const code = await this.requestPairingCode(phone);
+        return { code };
+      },
+      removeSession: async (phone: string) => {
+        const clean = phone.replace(/\D/g, '');
+        const sec = this.secondarySessions.get(clean);
+        if (sec) {
+          try {
+            sec.sock?.end(undefined);
+          } catch {}
+          this.secondarySessions.delete(clean);
+          return true;
+        }
+        if (clean && clean === (this.phoneNumber || '').replace(/\D/g, '')) {
+          await this.resetSession(clean);
+          return true;
+        }
+        return false;
+      },
+    });
   }
 
   /**
@@ -1910,9 +1978,14 @@ class WhatsAppService {
             this.lastActivityAt = Date.now();
 
             const senderName = msg.pushName || (msg.key?.fromMe ? 'Owner' : 'User');
+            const senderJid = msg.key?.participantAlt || msg.key?.participant || remoteJid;
             const trimmed = rawText.trim();
             const configuredPrefix = (botDb.getSettings().prefix || '.');
             const isCommand = isBotCommand(rawText, configuredPrefix);
+
+            if (remoteJid.endsWith('@g.us')) {
+              recordGroupActivity(remoteJid, senderJid);
+            }
 
             // Save incoming message asynchronously in background so command processing is never blocked
             setImmediate(() => {
@@ -1933,8 +2006,26 @@ class WhatsAppService {
               }
             });
 
-            // If not a command, we are done saving
-            if (!isCommand) return;
+            // If not a command, run passive folder hooks (e.g. TicTacToe moves, autoreply, firstmessage, antiviewonce)
+            if (!isCommand) {
+              const s = botDb.getSettings();
+              await runPassiveFolderHooks({
+                sock,
+                msg,
+                remoteJid,
+                senderJid,
+                senderName,
+                ownerPhone: sessionPhoneOverride || this.phoneNumber || undefined,
+                prefix: configuredPrefix,
+                botName: s.bot_name || 'ALI-MD BOT',
+                ownerName: s.owner_name || 'ALI-MD Owner',
+                rawText,
+                onMessageSent: (sentId: string) => {
+                  this.botSentMessageIds.add(sentId);
+                },
+              });
+              return;
+            }
 
             // Route command through the command parser (with dynamic JS & template support)
             const cmdName = trimmed.split(/\s+/)[0];
@@ -2175,28 +2266,37 @@ class WhatsAppService {
                 } else {
                   sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
                 }
-              } else if (isMenu) {
+              } else if (isMenuOverviewQuery(rawText, configuredPrefix)) {
                 // User typed .menu: send interactive greeting card with menu image banner (and guaranteed image fallback)
                 const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
                 hasImageAttachment = Boolean(imageBuffer && imageBuffer.length > 0);
                 const waChannelUrl = this.getPrimaryChannelUrl();
                 const { FEI_MENU_SECTIONS, FEI_COMMANDS_CATALOG } = await import('../bot/commandCatalog.ts');
 
-                const listSections = FEI_MENU_SECTIONS.map((sec, idx) => {
+                const categoryRows = FEI_MENU_SECTIONS.map((sec, idx) => {
                   const count = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey === sec.key).length;
                   return {
-                    title: `${sec.icon} ${sec.key.toUpperCase()} (${count} Commands)`,
-                    highlight_label: idx === 0 ? 'Popular' : '',
-                    rows: [
-                      {
-                        header: `${sec.icon} ${sec.key}`,
-                        title: `Open ${sec.key} Commands`,
-                        description: sec.description,
-                        id: `${configuredPrefix}menu ${idx + 1}`,
-                      },
-                    ],
+                    header: `${sec.icon} ${sec.key} (${count})`,
+                    title: `Open ${sec.key} Commands`,
+                    description: sec.description,
+                    id: `${configuredPrefix}menu ${idx + 1}`,
                   };
                 });
+
+                const listSections: Array<{
+                  title: string;
+                  highlight_label?: string;
+                  rows: typeof categoryRows;
+                }> = [];
+                for (let i = 0; i < categoryRows.length; i += 8) {
+                  const chunkIndex = Math.floor(i / 8) + 1;
+                  const totalChunks = Math.ceil(categoryRows.length / 8);
+                  listSections.push({
+                    title: totalChunks > 1 ? `📂 Categories (${chunkIndex}/${totalChunks})` : '📂 Categories',
+                    ...(i === 0 ? { highlight_label: 'Popular' } : {}),
+                    rows: categoryRows.slice(i, i + 8),
+                  });
+                }
 
                 const enabledCustomCmds = botDb.getEnabledCommands().filter((c) => c.enabled !== 0);
                 if (enabledCustomCmds.length > 0) {

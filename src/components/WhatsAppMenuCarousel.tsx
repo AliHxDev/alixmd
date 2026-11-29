@@ -6,7 +6,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { buildUniformSwipeMenuCards } from '../bot/swipeMenuBuilder';
-import { OWNER_PROFILE_IMAGE_URL } from '../utils/pairingPortal';
+import { FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS, OWNER_PROFILE_IMAGE_URL } from '../utils/pairingPortal';
 
 interface WhatsAppMenuCarouselProps {
   onCopyCommand: (usage: string) => void;
@@ -81,7 +81,7 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
             </h3>
           </div>
           <p className="text-xs sm:text-[13px] text-slate-600 leading-relaxed">
-            Swipe left/right between .menu, .swipemenu, and .pair cards — uniform size across all cards.
+            Swipe left/right across all {menuCards.length} uniform cards — covering {FEI_MENU_SECTIONS.length} categories &amp; {FEI_COMMANDS_CATALOG.length} active commands.
           </p>
         </div>
 

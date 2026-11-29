@@ -1,7 +1,8 @@
 /**
- * Minimal Command Catalog for MR ALI MD
- * Active built-in commands: .menu, .swipemenu, and .pair.
+ * Full Dynamic Command Catalog for MR ALI MD
+ * Loaded directly from /commands/** (all 28 sections & 1,180+ commands) plus .swipemenu & .pair.
  */
+import catalogData from './folderCatalogData.json';
 
 export interface FeiMenuSection {
   key: string;
@@ -21,45 +22,31 @@ export interface FeiCommandSpec {
   featured?: boolean;
 }
 
-export const FEI_MENU_SECTIONS: FeiMenuSection[] = [
-  {
-    key: 'General',
-    title: '⚡ 𝗚𝗘𝗡𝗘𝗥𝗔𝗟',
-    icon: '🏠',
-    badge: 'Core',
-    description: 'Interactive main menu, swipeable card menu carousel, and live in-chat WhatsApp pairing.',
-  },
-];
+function normalizeCommandUsage(name: string, aliases: string[] = [], rawUsage?: string): string {
+  const cleanName = String(name || '').trim();
+  const raw = String(rawUsage || '').trim();
+  if (!raw) return `.${cleanName}`;
+  const lowerRaw = raw.toLowerCase();
+  const tokens = [cleanName, ...aliases].filter(Boolean).map((t) => t.toLowerCase());
+  const hasPrefixChar = /^[\.\!\#\/\,]/.test(raw) || /\s[\.\!\#\/\,][a-z0-9]/i.test(raw);
+  const containsToken = tokens.some((tok) => lowerRaw.includes(tok));
 
-export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = [
-  {
-    name: 'menu',
-    aliases: ['allmenu', 'menu1'],
-    sectionKey: 'General',
-    usage: '.menu',
-    description: 'Open the interactive bot greeting card and menu.',
-    badge: 'Core',
-    featured: true,
-  },
-  {
-    name: 'swipemenu',
-    aliases: ['swipe menu', 'cardsmenu', 'carousel'],
-    sectionKey: 'General',
-    usage: '.swipemenu',
-    description: 'Open the interactive swipeable card menu carousel.',
-    badge: 'Carousel',
-    featured: true,
-  },
-  {
-    name: 'pair',
-    aliases: ['paircode', 'getcode', 'linkbot'],
-    sectionKey: 'General',
-    usage: '.pair <countrycode+number> [customCode]',
-    description: 'Generate a live 8-digit WhatsApp pairing code via Render API right inside chat.',
-    badge: 'Pairing',
-    featured: true,
-  },
-];
+  if (hasPrefixChar || containsToken) {
+    if (!/^[\.\!\#\/\,]/.test(raw) && tokens.some((tok) => lowerRaw === tok || lowerRaw.startsWith(`${tok} `))) {
+      return `.${raw}`;
+    }
+    return raw;
+  }
+
+  return `.${cleanName} ${raw}`;
+}
+
+export const FEI_MENU_SECTIONS: FeiMenuSection[] = catalogData.sections as FeiMenuSection[];
+
+export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = (catalogData.commands as FeiCommandSpec[]).map((cmd) => ({
+  ...cmd,
+  usage: normalizeCommandUsage(cmd.name, cmd.aliases, cmd.usage),
+}));
 
 export const FEI_COMMAND_LOOKUP: Map<string, FeiCommandSpec> = (() => {
   const map = new Map<string, FeiCommandSpec>();

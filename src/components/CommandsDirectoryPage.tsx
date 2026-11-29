@@ -139,7 +139,7 @@ export const CommandsDirectoryPage: React.FC<CommandsDirectoryPageProps> = ({
             </div>
           </div>
 
-          {/* 18 Section Filter Buttons (Horizontally scrollable rail on mobile, clean wrap on desktop) */}
+          {/* Category Section Filter Buttons (Horizontally scrollable rail on mobile, clean wrap on desktop) */}
           <div
             id="cmd-filters"
             className="flex sm:flex-wrap gap-1.5 overflow-x-auto sm:overflow-visible pb-1 sm:pb-0 no-scrollbar"
