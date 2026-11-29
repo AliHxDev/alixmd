@@ -77,7 +77,7 @@ interface DeviceTelemetry {
   batterySub: string;
 }
 
-const POPULAR_FILTER_TABS = ['All', 'General', 'AI', 'Downloads', 'Group', 'Status'] as const;
+const POPULAR_FILTER_TABS = ['All', 'General'] as const;
 type PopularFilterTab = (typeof POPULAR_FILTER_TABS)[number];
 
 export const PairingPortal: React.FC<PairingPortalProps> = ({
@@ -685,13 +685,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
   const visiblePopularCommands =
     popularFilter === 'All'
       ? featuredMainCommands
-      : featuredMainCommands.filter((cmd) => {
-          const sec = cmd.sectionKey.toLowerCase();
-          if (popularFilter === 'AI') return sec.includes('ai');
-          if (popularFilter === 'Group') return sec.includes('group') || sec.includes('privacy');
-          if (popularFilter === 'Status') return sec.includes('status');
-          return sec === popularFilter.toLowerCase();
-        });
+      : featuredMainCommands.filter(
+          (cmd) => cmd.sectionKey.toLowerCase() === popularFilter.toLowerCase()
+        );
 
   const isBotConnected = status?.connected ?? false;
   const linkedPhone = status?.phoneNumber || (status?.userJid ? status.userJid.split('@')[0] : null);
@@ -1500,7 +1496,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                       Main Bot Commands
                     </h2>
                     <p className="text-xs text-slate-500 leading-relaxed">
-                      Essential daily commands — tap any card to copy instantly.
+                      Active commands (.menu, .swipemenu &amp; .pair) — tap any card to copy instantly.
                     </p>
                   </div>
                 </div>

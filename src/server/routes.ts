@@ -567,7 +567,7 @@ apiRouter.get('/admin/menu-preview', requireAdminAuth, (req: Request, res: Respo
     success: true,
     data: {
       menuText,
-      totalCommands: activeCustom.length + 6,
+      totalCommands: activeCustom.length,
       prefix: settings.prefix || '.',
       botName: settings.bot_name || 'ALI-MD BOT',
       ownerName: settings.owner_name || 'ALI-MD Owner',

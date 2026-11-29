@@ -22,17 +22,16 @@ import {
   handleCommand,
   isMenuCommand,
   isSwipeCarouselCommand,
-  isAliveCommand,
   isPairCommand,
+  parsePairCommandArgs,
+  resolveRenderPairingApiUrl,
+  formatPairUsageMessage,
+  formatPairCodeMessage,
   isBotCommand,
   isButtonAlias,
   resolveIncomingCommand,
   resolveSectionFromMenuQuery,
   getCategorySubmenuMessage,
-  parsePairCommandArgs,
-  resolveRenderPairingApiUrl,
-  formatPairUsageMessage,
-  formatPairCodeMessage,
   DEFAULT_MENU_IMAGE_URL,
 } from '../bot/commands.ts';
 import { Readable } from 'stream';
@@ -1939,27 +1938,25 @@ class WhatsAppService {
 
             // Route command through the command parser (with dynamic JS & template support)
             const cmdName = trimmed.split(/\s+/)[0];
-            const normalizedCmd = cmdName.replace(/^[\.\!\#\/]/, '').toLowerCase();
             const chatDisplay = remoteJid.endsWith('@g.us')
               ? '[Group Chat]'
               : remoteJid.replace('@s.whatsapp.net', '');
 
-            // Live WhatsApp `.pair <countrycode+number> [customCode]` handler via Render API
             if (isPairCommand(rawText, configuredPrefix)) {
-              await this.handleWhatsAppPairCommand({
+              await this.handleWhatsAppPairCommand(
                 sock,
-                msg,
                 remoteJid,
+                msg,
                 rawText,
                 configuredPrefix,
                 senderName,
                 chatDisplay,
-                sessionPhoneOverride,
-              });
+                sessionPhoneOverride || this.phoneNumber || 'primary'
+              );
               return;
             }
 
-            // Route command through the command parser (with dynamic JS & template support)
+            // Route command through the command parser (.menu / .swipemenu + dynamic plugins)
             const responseText = await Promise.resolve(
               handleCommand(rawText, {
                 senderName,
@@ -2013,7 +2010,6 @@ class WhatsAppService {
 
             const isMenu = isMenuCommand(rawText, configuredPrefix);
             const isSwipeCarousel = isSwipeCarouselCommand(rawText, configuredPrefix);
-            const isAlive = isAliveCommand(rawText, configuredPrefix);
             const matchedSubmenuSection = resolveSectionFromMenuQuery(rawText, configuredPrefix);
             const currentSettings = botDb.getSettings();
             const menuImageEnabled = currentSettings.menu_image_enabled !== 'false';
@@ -2064,14 +2060,14 @@ class WhatsAppService {
             let messagePayload: any = { text: responseText };
             let hasImageAttachment = false;
 
-            // Extract mentions from responseText if present (e.g. for .tagall or .admins)
+            // Extract mentions from responseText if present
             const mentionMatches = Array.from(responseText.matchAll(/@(\d{7,16})/g)).map(
               (m) => `${m[1]}@s.whatsapp.net`
             );
 
             // Construct contextInfo with official WhatsApp newsletter forwarding headers
             let contextInfo: any = undefined;
-            if ((isMenu || isSwipeCarousel || matchedSubmenuSection || isAlive) && forwardChannelEnabled && channelJid) {
+            if ((isMenu || isSwipeCarousel || matchedSubmenuSection) && forwardChannelEnabled && channelJid) {
               contextInfo = {
                 forwardingScore: 999,
                 isForwarded: true,
@@ -2239,15 +2235,8 @@ class WhatsAppService {
                   {
                     name: 'quick_reply',
                     buttonParamsJson: JSON.stringify({
-                      display_text: '💡 Help & Support',
-                      id: `${configuredPrefix}support`,
-                    }),
-                  },
-                  {
-                    name: 'quick_reply',
-                    buttonParamsJson: JSON.stringify({
-                      display_text: '⚡ Bot Alive Status',
-                      id: `${configuredPrefix}alive`,
+                      display_text: '🔗 Pair New Number',
+                      id: `${configuredPrefix}pair`,
                     }),
                   },
                   {
@@ -2260,8 +2249,9 @@ class WhatsAppService {
                   },
                 ];
 
+                const totalMenuCount = FEI_COMMANDS_CATALOG.length + enabledCustomCmds.length;
                 const interactiveGreetingSent = await this.sendInteractiveMessage(sock, remoteJid, {
-                  bodyText: `╭━━━〔 ⚡ *${(currentSettings.bot_name || 'MR ALI MD').toUpperCase()}* ⚡ 〕━━━┈⊷\n┃ 👋 *𝗨𝘀𝗲𝗿:* ${senderName}\n┃ 🟢 *𝗦𝘁𝗮𝘁𝘂𝘀:* Online (24/7 Active)\n┃ ⚙️ *𝗦𝘆𝘀𝘁𝗲𝗺:* Operational\n┃ 🔧 *𝗣𝗿𝗲𝗳𝗶𝘅:* [ ${configuredPrefix} ]\n┃ 🔥 *𝗠𝗼𝗱𝘂𝗹𝗲𝘀:* ${FEI_COMMANDS_CATALOG.length}+ Active Commands\n╰━━━━━━━━━━━━━━━━━━┈⊷\n\n➤ Tap *🎠 Swipe Card Menu* or *📂 Browse ${FEI_MENU_SECTIONS.length} Categories* below to explore all commands.`,
+                  bodyText: `╭━━━〔 ⚡ *${(currentSettings.bot_name || 'MR ALI MD').toUpperCase()}* ⚡ 〕━━━┈⊷\n┃ 👋 *𝗨𝘀𝗲𝗿:* ${senderName}\n┃ 🟢 *𝗦𝘁𝗮𝘁𝘂𝘀:* Online (24/7 Active)\n┃ ⚙️ *𝗦𝘆𝘀𝘁𝗲𝗺:* Operational\n┃ 🔧 *𝗣𝗿𝗲𝗳𝗶𝘅:* [ ${configuredPrefix} ]\n┃ 🔥 *𝗖𝗼𝗺𝗺𝗮𝗻𝗱𝘀:* ${totalMenuCount} Active\n╰━━━━━━━━━━━━━━━━━━┈⊷\n\n➤ Tap *🎠 Swipe Card Menu* or *📂 Browse Categories* below.`,
                   title: `✦ ${currentSettings.bot_name || 'MR ALI MD'} ✦`,
                   footer: `👑 Powered by ${currentSettings.owner_name || 'MR ALI MD'}`,
                   imageBuffer,
@@ -2278,24 +2268,6 @@ class WhatsAppService {
                     remoteJid,
                     {
                       image: imageBuffer,
-                      caption: responseText,
-                      ...(contextInfo ? { contextInfo } : {}),
-                    },
-                    { quoted: msg }
-                  );
-                } else {
-                  sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
-                }
-              } else if (isAlive) {
-                const aliveImageBuffer = menuImageEnabled
-                  ? await resolveImageBuffer(menuImageUrl || CONNECTION_WELCOME_IMAGE_URL)
-                  : null;
-                hasImageAttachment = Boolean(aliveImageBuffer && aliveImageBuffer.length > 0);
-                if (aliveImageBuffer && aliveImageBuffer.length > 0) {
-                  sent = await sock.sendMessage(
-                    remoteJid,
-                    {
-                      image: aliveImageBuffer,
                       caption: responseText,
                       ...(contextInfo ? { contextInfo } : {}),
                     },
@@ -3130,226 +3102,174 @@ class WhatsAppService {
   }
 
   /**
-   * Handles `.pair <countrycode+number> [customCode]` directly inside WhatsApp chat:
-   * sends the request to the live Render `/api/pair/code` API (with seamless local fallback),
-   * replies with a rich interactive card containing a 1-tap `cta_copy` Copy Code button,
-   * and sends a clean standalone code message so users on any WhatsApp client can copy easily.
+   * Handles live WhatsApp `.pair <number> [customCode]` command by requesting an 8-digit
+   * WhatsApp pairing code from the Render backend (or local socket fallback) and replying
+   * with an interactive Copy Code card plus a standalone tap-to-copy code message.
    */
-  private async handleWhatsAppPairCommand(params: {
-    sock: WASocket;
-    msg: any;
-    remoteJid: string;
-    rawText: string;
-    configuredPrefix: string;
-    senderName: string;
-    chatDisplay: string;
-    sessionPhoneOverride?: string;
-  }): Promise<void> {
-    const {
-      sock,
-      msg,
-      remoteJid,
-      rawText,
-      configuredPrefix,
-      senderName,
-      chatDisplay,
-      sessionPhoneOverride,
-    } = params;
+  private async handleWhatsAppPairCommand(
+    sock: WASocket,
+    remoteJid: string,
+    quotedMsg: any,
+    rawText: string,
+    configuredPrefix: string,
+    senderName: string,
+    chatDisplay: string,
+    sessionId: string
+  ): Promise<void> {
+    const settings = botDb.getSettings();
+    const botName = settings.bot_name || 'MR ALI MD';
+    const ownerName = settings.owner_name || 'MR ALI MD';
 
-    const currentSettings = botDb.getSettings();
-    const botName = currentSettings.bot_name || 'MR ALI MD';
-    const ownerName = currentSettings.owner_name || 'MR ALI MD';
-    const menuImageEnabled = currentSettings.menu_image_enabled !== 'false';
-    const menuImageUrl = (currentSettings.menu_image_url || DEFAULT_MENU_IMAGE_URL).trim();
+    const cleaned = rawText.trim().replace(/^[\u06d4\u3002\uff0e]/, '.');
+    const lower = cleaned.toLowerCase();
 
-    // Extract argument string after `.pair` / `.paircode` / `.getcode` / `.linkbot`
-    const tokens = rawText.trim().split(/\s+/);
-    const argString = tokens.slice(1).join(' ').trim();
+    let argString = '';
+    if (lower !== '🔗 pair usage' && lower !== '🔗 pair new number' && lower !== 'pair usage') {
+      const prefixUsed = lower.startsWith(configuredPrefix.toLowerCase())
+        ? configuredPrefix
+        : lower.startsWith('.')
+        ? '.'
+        : '';
+      const afterPrefix = prefixUsed ? cleaned.slice(prefixUsed.length).trim() : cleaned;
+      const firstSpace = afterPrefix.search(/\s+/);
+      argString = firstSpace >= 0 ? afterPrefix.slice(firstSpace).trim() : '';
+    }
+
     const parsed = parsePairCommandArgs(argString);
+    if (!parsed.valid || !parsed.phone) {
+      const usageMsg = formatPairUsageMessage(configuredPrefix, botName);
+      try {
+        const sent = await sock.sendMessage(remoteJid, { text: usageMsg }, { quoted: quotedMsg });
+        if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+        this.executedCommandsCount++;
+        this.addLog(`⚡ Executed "${configuredPrefix}pair" (usage) for ${senderName} in ${chatDisplay}`, 'info');
+      } catch {}
+      return;
+    }
 
-    this.executedCommandsCount++;
-    this.addLog(`⚡ Executed "${tokens[0]}" for ${senderName} in ${chatDisplay}`, 'info');
+    try {
+      const ackSent = await sock.sendMessage(
+        remoteJid,
+        { text: `⏳ Generating live 8-digit WhatsApp pairing code for *+${parsed.phone}*...` },
+        { quoted: quotedMsg }
+      );
+      if (ackSent?.key?.id) this.botSentMessageIds.add(ackSent.key.id);
+    } catch {}
 
-    const recordBotReply = (sentMsg: any, text: string) => {
-      if (!sentMsg?.key?.id) return;
-      this.botSentMessageIds.add(sentMsg.key.id);
+    let rawCode = '';
+    let expiresIn = 120;
+
+    try {
+      const apiUrl = resolveRenderPairingApiUrl(settings);
+      try {
+        const resp = await axios.post(
+          apiUrl,
+          {
+            phone: parsed.phone,
+            ...(parsed.customCode ? { customCode: parsed.customCode } : {}),
+          },
+          { timeout: 35000 }
+        );
+        const candidate = String(resp.data?.code || resp.data?.data?.pairingCode || '')
+          .replace(/[^a-zA-Z0-9]/g, '')
+          .toUpperCase();
+        if (candidate.length >= 6) {
+          rawCode = candidate;
+          if (typeof resp.data?.expiresIn === 'number' && resp.data.expiresIn > 0) {
+            expiresIn = resp.data.expiresIn;
+          }
+        }
+      } catch (httpErr: any) {
+        this.addLog(
+          `Render API pair fallback for +${parsed.phone}: ${httpErr?.message || 'HTTP error'} — using local socket`,
+          'warn'
+        );
+      }
+
+      if (!rawCode) {
+        rawCode = await this.requestPairingCode(parsed.phone, parsed.customCode);
+      }
+
+      const formattedDisplay =
+        rawCode.length === 8 ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}` : rawCode;
+      const bodyText = formatPairCodeMessage({
+        phone: parsed.phone,
+        rawCode,
+        expiresIn,
+        botName,
+        ownerName,
+      });
+
+      const portalUrl = 'https://aligillani.dev/bot';
+      let sentCard = await this.sendInteractiveMessage(sock, remoteJid, {
+        bodyText,
+        title: `🔗 ${botName.toUpperCase()} PAIRING CODE`,
+        footer: `👑 Powered by ${ownerName}`,
+        buttons: [
+          {
+            name: 'cta_copy',
+            buttonParamsJson: JSON.stringify({
+              display_text: `📋 Copy Code (${formattedDisplay})`,
+              id: `copy_pair_${rawCode}`,
+              copy_code: rawCode,
+            }),
+          },
+          {
+            name: 'cta_url',
+            buttonParamsJson: JSON.stringify({
+              display_text: '🌐 Open Pairing Portal',
+              url: portalUrl,
+              merchant_url: portalUrl,
+            }),
+          },
+        ],
+        quoted: quotedMsg,
+      });
+
+      if (!sentCard?.key?.id) {
+        sentCard = await sock.sendMessage(remoteJid, { text: bodyText }, { quoted: quotedMsg });
+      }
+      if (sentCard?.key?.id) this.botSentMessageIds.add(sentCard.key.id);
+
+      // Send standalone copy-only code message right underneath for effortless mobile tap-to-copy
+      const copyOnlySent = await sock.sendMessage(remoteJid, { text: rawCode });
+      if (copyOnlySent?.key?.id) this.botSentMessageIds.add(copyOnlySent.key.id);
+
+      this.executedCommandsCount++;
+      this.addLog(
+        `⚡ Executed "${configuredPrefix}pair ${parsed.phone}" -> [${formattedDisplay}] for ${senderName}`,
+        'success'
+      );
+
       setImmediate(() => {
         try {
           botDb.saveMessage({
-            id: sentMsg.key.id,
-            sessionId: sessionPhoneOverride || this.phoneNumber || 'primary',
+            id: sentCard?.key?.id || `pair_${Date.now()}`,
+            sessionId,
             remoteJid,
             chatName: chatDisplay,
             senderName: 'ALI-MD BOT',
-            text,
+            text: bodyText,
             direction: 'out',
             isCommand: true,
             timestamp: Date.now(),
           });
         } catch {}
       });
-    };
-
-    if (!parsed.valid || !parsed.phone) {
-      const usageText = formatPairUsageMessage(configuredPrefix, botName);
-      const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
-      const sent = imageBuffer
-        ? await sock.sendMessage(remoteJid, { image: imageBuffer, caption: usageText }, { quoted: msg }).catch(() => null)
-        : await sock.sendMessage(remoteJid, { text: usageText }, { quoted: msg }).catch(() => null);
-      recordBotReply(sent, usageText);
-      return;
-    }
-
-    // React ⏳ and send quick progress status so user knows Render API request started
-    try {
-      await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
-    } catch {}
-
-    const waitMsg = await sock
-      .sendMessage(
-        remoteJid,
-        {
-          text: `⏳ Requesting 8-digit pairing code for *+${parsed.phone}* from Render API… Please wait 5–15 seconds.`,
-        },
-        { quoted: msg }
-      )
-      .catch(() => null);
-    if (waitMsg?.key?.id) {
-      this.botSentMessageIds.add(waitMsg.key.id);
-    }
-
-    const renderApiUrl = resolveRenderPairingApiUrl(currentSettings);
-    const payload: Record<string, string> = { phone: parsed.phone };
-    if (parsed.customCode) {
-      payload.customCode = parsed.customCode;
-    }
-
-    let rawCode = '';
-    let expiresIn = 120;
-    let lastErrorMessage = '';
-
-    // 1. Primary request to Render `/api/pair/code` API
-    try {
-      const apiRes = await axios.post(renderApiUrl, payload, {
-        timeout: 28000,
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-      });
-      const data = apiRes.data || {};
-      const candidate = String(data.code || data.data?.pairingCode || '')
-        .replace(/[^a-zA-Z0-9]/g, '')
-        .toUpperCase();
-      if (candidate.length === 8) {
-        rawCode = candidate;
-        expiresIn = Number(data.expiresIn) || 120;
-      } else if (data.error || data.message) {
-        lastErrorMessage = String(data.error || data.message);
-      }
-    } catch (apiErr: any) {
-      lastErrorMessage =
-        apiErr?.response?.data?.error ||
-        apiErr?.response?.data?.message ||
-        apiErr?.message ||
-        'Render API unreachable';
-      this.addLog(
-        `[.pair] Render API (${renderApiUrl}) notice: ${lastErrorMessage}. Trying local engine fallback...`,
-        'warn'
-      );
-    }
-
-    // 2. Seamless local engine fallback if Render API could not be reached over external HTTP
-    if (!rawCode) {
+    } catch (err: any) {
+      const errMsg = err?.message || 'Unable to generate pairing code right now.';
+      this.addLog(`WhatsApp .pair failed for +${parsed.phone}: ${errMsg}`, 'error');
       try {
-        const localCode = await this.requestPairingCode(parsed.phone, parsed.customCode);
-        const cleaned = String(localCode || '')
-          .replace(/[^a-zA-Z0-9]/g, '')
-          .toUpperCase();
-        if (cleaned.length === 8) {
-          rawCode = cleaned;
-          expiresIn = 120;
-        }
-      } catch (localErr: any) {
-        lastErrorMessage = localErr?.message || lastErrorMessage || 'Unable to generate pairing code right now.';
-      }
-    }
-
-    if (!rawCode) {
-      try {
-        await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+        const failSent = await sock.sendMessage(
+          remoteJid,
+          {
+            text: `❌ *Pairing Failed for +${parsed.phone}*\n_${errMsg}_\n\n💡 Make sure the number includes country code (e.g. *${configuredPrefix}pair 923001234567*) and try again.`,
+          },
+          { quoted: quotedMsg }
+        );
+        if (failSent?.key?.id) this.botSentMessageIds.add(failSent.key.id);
       } catch {}
-      const failText = `❌ *Pairing Request Failed*\n\n📱 Number: +${parsed.phone}\n⚠️ Reason: ${lastErrorMessage}\n\n💡 Please double-check your number with country code (e.g. *${configuredPrefix}pair 923001234567*) and try again in a few seconds.`;
-      const sentErr = await sock.sendMessage(remoteJid, { text: failText }, { quoted: msg }).catch(() => null);
-      recordBotReply(sentErr, failText);
-      return;
     }
-
-    try {
-      await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
-    } catch {}
-
-    const formattedCode = `${rawCode.slice(0, 4)}-${rawCode.slice(4)}`;
-    const cardBody = formatPairCodeMessage({
-      phone: parsed.phone,
-      rawCode,
-      expiresIn,
-      botName,
-      ownerName,
-    });
-    const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
-
-    // 1. Send rich interactive card with native 1-tap `cta_copy` button (and guaranteed image+caption fallback)
-    const interactiveSent = await this.sendInteractiveMessage(sock, remoteJid, {
-      bodyText: cardBody,
-      title: `🔗 PAIRING CODE: ${formattedCode}`,
-      footer: `👑 Powered by ${ownerName} • Tap below to copy code`,
-      imageBuffer,
-      imageCacheKey: menuImageUrl,
-      buttons: [
-        {
-          name: 'cta_copy',
-          buttonParamsJson: JSON.stringify({
-            display_text: `📋 Copy Code (${formattedCode})`,
-            id: `copy_pair_${rawCode}`,
-            copy_code: rawCode,
-          }),
-        },
-        {
-          name: 'cta_url',
-          buttonParamsJson: JSON.stringify({
-            display_text: '🌐 Pairing Website',
-            url: 'https://aligillani.dev/bot',
-            merchant_url: 'https://aligillani.dev/bot',
-          }),
-        },
-      ],
-      quoted: msg,
-    });
-
-    if (interactiveSent?.key?.id) {
-      recordBotReply(interactiveSent, cardBody);
-    } else if (imageBuffer && imageBuffer.length > 0) {
-      const imgSent = await sock
-        .sendMessage(remoteJid, { image: imageBuffer, caption: cardBody }, { quoted: msg })
-        .catch(() => null);
-      recordBotReply(imgSent, cardBody);
-    } else {
-      const textSent = await sock.sendMessage(remoteJid, { text: cardBody }, { quoted: msg }).catch(() => null);
-      recordBotReply(textSent, cardBody);
-    }
-
-    // 2. Send a clean standalone copy-only code message right underneath so users on ANY WhatsApp
-    // client (even if interactive buttons don't show) can long-press and copy ONLY the exact 8-char code!
-    const rawCodeSent = await sock
-      .sendMessage(remoteJid, { text: rawCode })
-      .catch(() => null);
-    recordBotReply(rawCodeSent, rawCode);
-
-    this.addLog(
-      `✅ Sent live pairing code [${formattedCode}] for +${parsed.phone} to ${senderName} via .pair`,
-      'success'
-    );
   }
 
   public async requestPairingCode(phone: string, requestedCustomCode?: string): Promise<string> {

@@ -1814,7 +1814,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
 
             <div className="flex justify-between items-center pt-2">
               <span className="text-[11px] text-slate-400 font-mono">
-                {menuPreviewData?.totalCommands || commands.length + 6} Total Active Commands
+                {menuPreviewData?.totalCommands ?? commands.length} Total Active Commands
               </span>
 
               <div className="flex items-center space-x-2">

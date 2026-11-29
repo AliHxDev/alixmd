@@ -1,14 +1,13 @@
 /**
- * Uniform 10-Card Swipe Menu Builder for MR ALI MD
+ * Uniform Swipe Menu Builder for MR ALI MD
  *
- * Packages 100% of all 14 catalog categories AND all catalog + custom commands
- * into a 10-card WhatsApp Carousel (WhatsApp's strict 10-card protocol limit)
- * where EVERY card renders with the exact same line count and uniform height.
+ * Packages active built-in commands (.menu, .swipemenu, .pair) plus any custom
+ * plugins uploaded via Admin Panel into uniform-height WhatsApp Carousel cards
+ * (strictly capped at 10 cards per WhatsApp's CarouselMessage protocol limit).
  */
 
 import {
   FEI_COMMANDS_CATALOG,
-  FEI_MENU_SECTIONS,
   type FeiCommandSpec,
 } from './commandCatalog.ts';
 
@@ -36,102 +35,16 @@ export interface SwipeMenuCard {
   footerText: string;
 }
 
-interface CardGroupSpec {
+interface CardDraft {
   primarySectionKey: string;
-  sectionKeys: string[];
   icon: string;
   title: string;
   badge: string;
   buttonLabel: string;
+  buttonIdSuffix: string;
+  commands: FeiCommandSpec[];
 }
 
-const TEN_CARD_GROUPS: CardGroupSpec[] = [
-  {
-    primarySectionKey: 'General',
-    sectionKeys: ['General'],
-    icon: '🏠',
-    title: 'GENERAL & SYSTEM',
-    badge: 'Core',
-    buttonLabel: '⚡ Open General',
-  },
-  {
-    primarySectionKey: 'AI & Media',
-    sectionKeys: ['AI & Media', 'Text Effects'],
-    icon: '⚡',
-    title: 'AI & TEXT EFFECTS',
-    badge: 'AI & 3D Text',
-    buttonLabel: '⚡ Open AI & Media',
-  },
-  {
-    primarySectionKey: 'Download',
-    sectionKeys: ['Download'],
-    icon: '📥',
-    title: 'DOWNLOADER PRO',
-    badge: 'All Downloads',
-    buttonLabel: '⚡ Open Download',
-  },
-  {
-    primarySectionKey: 'Search',
-    sectionKeys: ['Search', 'Audio Edit', 'Channel'],
-    icon: '🔍',
-    title: 'SEARCH, TTS & CHANNEL',
-    badge: 'Audio & Web',
-    buttonLabel: '⚡ Open Search',
-  },
-  {
-    primarySectionKey: 'Anime',
-    sectionKeys: ['Anime'],
-    icon: '🌸',
-    title: 'ANIME & MANGA',
-    badge: 'AniList & GIFs',
-    buttonLabel: '⚡ Open Anime',
-  },
-  {
-    primarySectionKey: 'Group',
-    sectionKeys: ['Group'],
-    icon: '👥',
-    title: 'GROUP ADMIN',
-    badge: 'Moderation',
-    buttonLabel: '⚡ Open Group',
-  },
-  {
-    primarySectionKey: 'Lookup & Tools',
-    sectionKeys: ['Lookup & Tools'],
-    icon: '🧰',
-    title: 'TOOLS & NEWS',
-    badge: 'Utilities',
-    buttonLabel: '⚡ Open Tools',
-  },
-  {
-    primarySectionKey: 'Fun',
-    sectionKeys: ['Fun'],
-    icon: '🎮',
-    title: 'FUN & GAMES',
-    badge: 'Entertainment',
-    buttonLabel: '⚡ Open Fun',
-  },
-  {
-    primarySectionKey: 'Islamic',
-    sectionKeys: ['Islamic', 'Security'],
-    icon: '🕌',
-    title: 'ISLAMIC & SECURITY',
-    badge: 'Deen & Guard',
-    buttonLabel: '⚡ Open Islamic',
-  },
-  {
-    primarySectionKey: 'Owner',
-    sectionKeys: ['Owner'],
-    icon: '👑',
-    title: 'OWNER & PLUGINS',
-    badge: 'Admin Control',
-    buttonLabel: '⚡ Open Owner',
-  },
-];
-
-/**
- * Packs command tokens into compact, non-wrapping lines (max ~29 visual chars per line)
- * so every command in a group fits cleanly without ugly mid-command wrapping on mobile.
- */
 export function packCommandsIntoCompactLines(
   commandNames: string[],
   prefix: string,
@@ -146,7 +59,6 @@ export function packCommandsIntoCompactLines(
 
     if (nextName) {
       const second = `${prefix}${nextName}`;
-      // Visual length of "┃ • .cmd1  • .cmd2" is 4 + first.length + 4 + second.length
       const combinedVisualLen = 4 + first.length + 4 + second.length;
       if (combinedVisualLen <= maxVisualLineChars) {
         lines.push(`┃ • *${first}*  • *${second}*`);
@@ -163,8 +75,8 @@ export function packCommandsIntoCompactLines(
 }
 
 /**
- * Builds the 10 uniform-height WhatsApp carousel cards containing EVERY command
- * across all 14 categories plus any active custom commands from SQLite.
+ * Builds uniform-height WhatsApp carousel cards for .menu, .swipemenu, .pair,
+ * and any enabled custom Admin Panel commands (strictly <= 10 cards).
  */
 export function buildUniformSwipeMenuCards(options: {
   prefix?: string;
@@ -175,71 +87,116 @@ export function buildUniformSwipeMenuCards(options: {
   const ownerName = options.ownerName || 'MR ALI MD';
 
   const catalogNames = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name.toLowerCase()));
+  const menuSpec = FEI_COMMANDS_CATALOG.find((c) => c.name === 'menu')!;
+  const swipeSpec = FEI_COMMANDS_CATALOG.find((c) => c.name === 'swipemenu')!;
+  const pairSpec = FEI_COMMANDS_CATALOG.find((c) => c.name === 'pair')!;
+
   const extraCustomSpecs: FeiCommandSpec[] = (options.customCommands || [])
     .filter((c) => c.enabled !== 0 && c.name && !catalogNames.has(c.name.toLowerCase()))
     .map((c) => ({
-      name: c.name.toLowerCase().replace(/^\./, ''),
+      name: c.name.toLowerCase().replace(/^[\.\u06d4]/, ''),
       aliases: [],
-      sectionKey: 'Owner',
-      usage: `${prefix}${c.name.toLowerCase().replace(/^\./, '')}`,
+      sectionKey: 'Custom',
+      usage: `${prefix}${c.name.toLowerCase().replace(/^[\.\u06d4]/, '')}`,
       description: c.description || 'Custom plugin command',
       badge: 'Custom',
     }));
 
-  const rawGroups = TEN_CARD_GROUPS.map((group, idx) => {
-    const cmds = [
-      ...FEI_COMMANDS_CATALOG.filter((c) => group.sectionKeys.includes(c.sectionKey)),
-      ...(group.primarySectionKey === 'Owner' ? extraCustomSpecs : []),
-    ];
+  const drafts: CardDraft[] = [
+    {
+      primarySectionKey: 'General',
+      icon: '🏠',
+      title: 'MAIN MENU',
+      badge: 'Core',
+      buttonLabel: '⚡ Open General',
+      buttonIdSuffix: 'menu 1',
+      commands: [menuSpec],
+    },
+    {
+      primarySectionKey: 'General',
+      icon: '🎠',
+      title: 'SWIPE MENU',
+      badge: 'Carousel',
+      buttonLabel: '📚 All Menu',
+      buttonIdSuffix: 'menu',
+      commands: [swipeSpec],
+    },
+    {
+      primarySectionKey: 'General',
+      icon: '🔗',
+      title: 'WHATSAPP PAIRING',
+      badge: 'Pair Code',
+      buttonLabel: '🔗 Pair Usage',
+      buttonIdSuffix: 'pair',
+      commands: [pairSpec],
+    },
+  ];
+
+  // If custom Admin Panel commands exist later, group them into up to 7 additional cards (max 10 cards total)
+  if (extraCustomSpecs.length > 0) {
+    const chunkSize = Math.max(8, Math.ceil(extraCustomSpecs.length / 7));
+    for (let i = 0; i < extraCustomSpecs.length && drafts.length < 10; i += chunkSize) {
+      const slice = extraCustomSpecs.slice(i, i + chunkSize);
+      drafts.push({
+        primarySectionKey: 'Custom',
+        icon: '📦',
+        title: drafts.length === 3 ? 'CUSTOM PLUGINS' : `CUSTOM PLUGINS #${drafts.length - 2}`,
+        badge: 'Custom',
+        buttonLabel: '⚡ Open Custom',
+        buttonIdSuffix: 'menu custom',
+        commands: slice,
+      });
+    }
+  }
+
+  const totalCards = drafts.length;
+  const rawGroups = drafts.map((draft, idx) => {
     const packed = packCommandsIntoCompactLines(
-      cmds.map((c) => c.name),
+      draft.commands.map((c) => c.name),
       prefix
     );
-    return {
-      group,
-      cardNumber: idx + 1,
-      cmds,
-      packed,
-    };
+    return { draft, cardNumber: idx + 1, packed };
   });
 
-  // Compute unified fixed row count across all 10 cards so every card has identical height
-  const maxLines = Math.max(12, ...rawGroups.map((g) => g.packed.length));
+  // Compute uniform fixed row count across all cards so every card has identical height
+  const maxLines = Math.max(4, ...rawGroups.map((g) => g.packed.length));
 
-  return rawGroups.map(({ group, cardNumber, cmds, packed }) => {
-    const sectionIdx = FEI_MENU_SECTIONS.findIndex((s) => s.key === group.primarySectionKey);
-    const menuNumber = sectionIdx >= 0 ? sectionIdx + 1 : 1;
-
+  return rawGroups.map(({ draft, cardNumber, packed }) => {
     const paddedLines = [...packed];
     while (paddedLines.length < maxLines) {
-      if (paddedLines.length === packed.length && cmds.length < 15) {
-        paddedLines.push(`┃ 💡 _Type ${prefix}<cmd> to run_`);
+      if (paddedLines.length === packed.length) {
+        const hintCmd = draft.commands[0]?.name || 'menu';
+        paddedLines.push(
+          hintCmd === 'pair'
+            ? `┃ 💡 _Ex: ${prefix}pair 923001234567_`
+            : `┃ 💡 _Type ${prefix}${hintCmd} to run_`
+        );
       } else {
         paddedLines.push('┃ \u200B');
       }
     }
 
-    const title = `${group.icon} ${group.title} (${cardNumber}/${TEN_CARD_GROUPS.length})`;
-    const subtitle = `⚡ ${cmds.length} Commands • ${group.badge}`;
+    const title = `${draft.icon} ${draft.title} (${cardNumber}/${totalCards})`;
+    const subtitle = `⚡ ${draft.commands.length} Command${draft.commands.length === 1 ? '' : 's'} • ${draft.badge}`;
     const bodyText =
-      `╭━━〔 ${group.icon} *${group.title}* 〕━━┈⊷\n` +
+      `╭━━〔 ${draft.icon} *${draft.title}* 〕━━┈⊷\n` +
       `${paddedLines.join('\n')}\n` +
       `╰━━━━━━━━━━━━━━━┈⊷\n` +
-      `➤ All ${cmds.length} commands shown • Tap *Open* for details`;
-    const footerText = `👑 ${ownerName} • Card ${cardNumber}/${TEN_CARD_GROUPS.length}`;
+      `➤ Commands: *${prefix}menu* • *${prefix}swipemenu* • *${prefix}pair*`;
+    const footerText = `👑 ${ownerName} • Card ${cardNumber}/${totalCards}`;
 
     return {
       cardNumber,
-      totalCards: TEN_CARD_GROUPS.length,
-      primarySectionKey: group.primarySectionKey,
-      menuNumber,
-      icon: group.icon,
-      badge: group.badge,
+      totalCards,
+      primarySectionKey: draft.primarySectionKey,
+      menuNumber: 1,
+      icon: draft.icon,
+      badge: draft.badge,
       title,
       subtitle,
-      buttonLabel: group.buttonLabel,
-      buttonId: `${prefix}menu ${menuNumber}`,
-      commands: cmds,
+      buttonLabel: draft.buttonLabel,
+      buttonId: `${prefix}${draft.buttonIdSuffix}`,
+      commands: draft.commands,
       formattedLines: paddedLines,
       bodyText,
       footerText,

@@ -55,18 +55,9 @@ export interface PortalCommandShortcut {
 }
 
 export const PORTAL_COMMAND_SHORTCUTS: PortalCommandShortcut[] = [
-  { cmd: '.play Believer', desc: 'Find and play a song', cat: 'Media', icon: '♫' },
-  { cmd: '.ytmp4 funny video', desc: 'Download a video in MP4', cat: 'Media', icon: '▣' },
-  { cmd: '.tt https://vt.tiktok.com/...', desc: 'TikTok video downloader', cat: 'Media', icon: '♪' },
-  { cmd: '.ai Explain artificial intelligence', desc: 'Ask the bot an AI question', cat: 'AI', icon: '✧' },
-  { cmd: '.weather Lahore', desc: 'Get a weather forecast', cat: 'AI', icon: '☼' },
-  { cmd: '.translate Hello', desc: 'Translate text', cat: 'AI', icon: '文' },
-  { cmd: '.morning', desc: 'Send a morning greeting', cat: 'Greetings', icon: '☀' },
-  { cmd: '.goodnight', desc: 'Send a goodnight message', cat: 'Greetings', icon: '☾' },
-  { cmd: '.thanks', desc: 'Send a gratitude reply', cat: 'Greetings', icon: '♡' },
-  { cmd: '.tagall', desc: 'Mention group members', cat: 'GROUP', icon: '@' },
-  { cmd: '.hidetag Announcement', desc: 'Send a hidden group mention', cat: 'GROUP', icon: '◎' },
-  { cmd: '.antilink on', desc: 'Toggle anti-link protection', cat: 'GROUP', icon: '⌁' },
+  { cmd: '.menu', desc: 'Open the interactive bot menu card', cat: 'Greetings', icon: '📋' },
+  { cmd: '.swipemenu', desc: 'Open the swipeable card carousel menu', cat: 'Greetings', icon: '🎠' },
+  { cmd: '.pair <countrycode+number>', desc: 'Get an 8-digit WhatsApp pairing code in chat', cat: 'Greetings', icon: '🔗' },
 ];
 
 export const CLUSTER_NODE_COUNT = 49;
@@ -198,17 +189,8 @@ export function filterAndSearchFeiCommands(
 
 export const FEATURED_MAIN_COMMAND_NAMES: readonly string[] = [
   'menu',
-  'alive',
-  'ping',
+  'swipemenu',
   'pair',
-  'ai',
-  'flux',
-  'play',
-  'tiktok',
-  'antidelete',
-  'tagall',
-  'weather',
-  'autostatus',
 ];
 
 /**

@@ -121,7 +121,7 @@ export const CommandsDirectoryPage: React.FC<CommandsDirectoryPageProps> = ({
                 type="search"
                 value={searchQuery}
                 onChange={(e) => onSearchChange(e.target.value)}
-                placeholder="Search 202 commands..."
+                placeholder={`Search ${FEI_COMMANDS_CATALOG.length} commands...`}
                 className="portal-input-clean py-2.5 pl-10 pr-9 text-base sm:text-xs font-mono"
                 aria-label="Search bot commands"
               />

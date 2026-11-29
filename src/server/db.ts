@@ -99,16 +99,7 @@ export interface AutoJoinRecord {
 }
 
 export const DEFAULT_SUGGESTED_CATEGORIES = [
-  { name: 'AI', description: 'Artificial Intelligence, LLMs, and generation commands' },
-  { name: 'Anime', description: 'Anime, manga, and character info' },
-  { name: 'Dev', description: 'Developer tools, code utilities, and diagnostics' },
-  { name: 'Fun', description: 'Games, entertainment, and trivia' },
-  { name: 'General', description: 'Core bot navigation, alive, and status commands' },
-  { name: 'Group', description: 'Group administration and moderation' },
-  { name: 'Media', description: 'Image, video, audio, and sticker processing' },
-  { name: 'Owner', description: 'Restricted administrative commands' },
-  { name: 'TextMaker', description: 'Fancy text styling and transformations' },
-  { name: 'Utility', description: 'Everyday tools, conversion, and information' },
+  { name: 'General', description: 'Core bot menu and navigation commands' },
 ];
 
 export class BotDatabase {
@@ -358,19 +349,23 @@ export class BotDatabase {
 
   private seedDefaultCommands() {
     const now = Date.now();
-    // Always purge any removed view-once commands (.vv, .vv2, .vc, .viewonce, .readvo, .rvo, .autovv)
-    // including any custom JS viewonce plugins previously stored in SQLite
+    // One-time cleanup purging previously installed/seeded commands except .menu, .swipemenu, and .pair
     try {
-      this.db
-        .prepare(
-          "DELETE FROM dynamic_commands WHERE LOWER(name) IN ('vv', 'vv2', 'vv3', 'vvd', 'vc', 'viewonce', 'readvo', 'rvo', 'readviewonce', 'autovv')"
-        )
-        .run();
+      const purgedFlag = this.db
+        .prepare("SELECT value FROM bot_settings WHERE key = 'purged_all_except_menu_pair_v2'")
+        .get() as { value?: string } | undefined;
+      if (purgedFlag?.value !== 'true') {
+        this.db.prepare("DELETE FROM dynamic_commands WHERE LOWER(name) NOT IN ('menu', 'swipemenu', 'pair')").run();
+        this.db.prepare("DELETE FROM categories WHERE name != 'General'").run();
+        this.db
+          .prepare("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('purged_all_except_menu_pair_v2', 'true')")
+          .run();
+      }
     } catch {}
 
     const validCatalogNames = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name));
     const existingAutoSeeded = this.db
-      .prepare("SELECT name FROM dynamic_commands WHERE is_js = 0 AND response LIKE '╭━━〔%'")
+      .prepare('SELECT name FROM dynamic_commands WHERE is_js = 0')
       .all() as { name: string }[];
     const deleteStmt = this.db.prepare('DELETE FROM dynamic_commands WHERE name = ? AND is_js = 0');
     for (const row of existingAutoSeeded) {
@@ -384,7 +379,7 @@ export class BotDatabase {
       VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?)
     `);
 
-    // Seed verified working MR ALI MD commands across the 14 menu sections
+    // Seed only .menu, .swipemenu, and .pair
     for (const spec of FEI_COMMANDS_CATALOG) {
       insert.run(
         spec.name,
