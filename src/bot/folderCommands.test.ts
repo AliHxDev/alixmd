@@ -1403,6 +1403,62 @@ test('.song and ytFallbackAxios recover cleanly via JioSaavn/Audius when YouTube
   }
 });
 
+test('.song handles empty query, quoted reply rejections, and missing aliases without throwing FolderCommand errors', async () => {
+  const { sock, sentMessages } = createMockSock('923000000001');
+  const origSend = sock.sendMessage;
+  let rejectNextQuoted = true;
+  sock.sendMessage = async (jid: string, content: any, opts?: any) => {
+    if (rejectNextQuoted && opts?.quoted && content?.text) {
+      rejectNextQuoted = false;
+      throw new Error('Cannot read properties of undefined (reading \'includes\')');
+    }
+    return origSend(jid, content, opts);
+  };
+
+  // 1. Empty .song even when first quoted send fails -> falls back to unquoted reply cleanly
+  const res = await handleCommand('.song', {
+    sock,
+    senderName: 'Ali',
+    remoteJid: '923002222222@s.whatsapp.net',
+    senderJid: '923002222222@s.whatsapp.net',
+    rawMessage: {
+      key: { id: 'song_empty_1', remoteJid: '923002222222@s.whatsapp.net', fromMe: false },
+      message: { conversation: '.song' },
+    },
+  });
+  assert.ok(
+    res === null || !String(res).includes('Error running'),
+    `Expected .song empty query not to leak FolderCommand error, got: ${res}`
+  );
+  assert.ok(
+    sentMessages.some((m) => String(m.content?.text || '').includes('.song pasoori')),
+    'Expected .song empty query usage reply after unquoted retry'
+  );
+
+  // 2. Custom command record with null/undefined aliases never throws
+  const customRes = handleCommand('.ping', {
+    senderName: 'Ali',
+    customCommands: [
+      {
+        id: 1,
+        name: 'othercmd',
+        aliases: undefined as any,
+        category: 'General',
+        description: 'test',
+        response: 'ok',
+        enabled: 1,
+        is_js: 0,
+        source_code: null,
+        last_error: null,
+        created_at: 0,
+        updated_at: 0,
+      },
+    ],
+  });
+  assert.ok(customRes === null || typeof customRes === 'string');
+});
+
+
 
 
 

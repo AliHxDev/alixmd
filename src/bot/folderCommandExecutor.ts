@@ -418,14 +418,16 @@ export async function executeFolderCommand(
     }
   } catch {}
 
-  const configuredOwners = (Array.isArray(rt.config.ownerNumber)
-    ? rt.config.ownerNumber
-    : [rt.config.ownerNumber]
-  ).map(normalizeNum);
+  const rawOwnerNums = rt.config.ownerNumber;
+  const configuredOwners = (Array.isArray(rawOwnerNums)
+    ? rawOwnerNums
+    : rawOwnerNums ? [rawOwnerNums] : []
+  ).map(normalizeNum).filter(Boolean);
+  const rawSudo = typeof rt.database?.getSudoUsers === 'function' ? rt.database.getSudoUsers() : [];
   const sudoNums = [
-    ...(rt.config.sudoNumbers || []).map(normalizeNum),
-    ...(rt.database.getSudoUsers() || []).map(normalizeNum),
-  ];
+    ...(Array.isArray(rt.config.sudoNumbers) ? rt.config.sudoNumbers : []).map(normalizeNum),
+    ...(Array.isArray(rawSudo) ? rawSudo : []).map(normalizeNum),
+  ].filter(Boolean);
 
   const isGlobalOwner = Boolean(senderNum && configuredOwners.includes(senderNum));
   const isOwner = Boolean(
@@ -486,8 +488,19 @@ export async function executeFolderCommand(
       capturedText = payload.text || payload.caption || '';
       return { key: { id: `mock_${Date.now()}` } };
     }
-    const sent = await proxiedSock.sendMessage(remoteJid, payload, { quoted: msg, ...(replyOpts || {}) });
-    return sent;
+    try {
+      const sent = await proxiedSock.sendMessage(remoteJid, payload, { quoted: msg, ...(replyOpts || {}) });
+      return sent;
+    } catch (quoteErr) {
+      if (replyOpts?.quoted !== null) {
+        try {
+          return await proxiedSock.sendMessage(remoteJid, payload);
+        } catch {
+          throw quoteErr;
+        }
+      }
+      throw quoteErr;
+    }
   };
 
   const react = async (emoji: string) => {

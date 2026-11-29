@@ -115,9 +115,23 @@ define({
     filename: __filename
 },
 async (sock, mek, m, { from, reply, text }) => {
+    const queryText = String(text || m?.q || '').trim();
+    const safeReply = async (payload) => {
+        try {
+            return await reply(payload);
+        } catch (replyErr) {
+            console.error('🎵 Audio reply fallback error:', replyErr?.message || replyErr);
+            if (sock?.sendMessage && from) {
+                const msgObj = typeof payload === 'string' ? { text: payload } : payload;
+                return await sock.sendMessage(from, msgObj).catch(() => null);
+            }
+            return null;
+        }
+    };
+
     try {
-        if (!text) {
-            return reply("🎵 Example:\n.song pasoori\n.song https://youtu.be/xxx");
+        if (!queryText) {
+            return await safeReply("🎵 Example:\n.song pasoori\n.song https://youtu.be/xxx");
         }
 
         const botName = config.botName || 'ALI-MD BOT';
@@ -129,15 +143,15 @@ async (sock, mek, m, { from, reply, text }) => {
         let views = '';
         let directAudioUrl = '';
 
-        const isUrl = /^https?:\/\/(www\.|music\.)?(youtube\.com|youtu\.be)/i.test(text.trim());
+        const isUrl = /^https?:\/\/(www\.|music\.)?(youtube\.com|youtu\.be)/i.test(queryText);
 
         if (isUrl) {
-            videoUrl = text.trim();
+            videoUrl = queryText;
             try {
                 const search = await yts(videoUrl);
                 const vid = search?.videos?.[0];
                 if (vid) {
-                    title = vid.title || '';
+                    title = String(vid.title || '').trim();
                     artist = vid.author?.name || artist;
                     duration = vid.timestamp || '';
                     thumbnail = vid.thumbnail || '';
@@ -148,7 +162,7 @@ async (sock, mek, m, { from, reply, text }) => {
             if (!title) {
                 try {
                     const oe = await axios.get(YT_OEMBED, { params: { url: videoUrl, format: 'json' }, timeout: 7000 });
-                    title = oe.data?.title || '';
+                    title = String(oe.data?.title || '').trim();
                     artist = oe.data?.author_name || artist;
                     thumbnail = oe.data?.thumbnail_url || thumbnail;
                 } catch {}
@@ -157,42 +171,44 @@ async (sock, mek, m, { from, reply, text }) => {
         } else {
             let vid = null;
             try {
-                const search = await yts(text);
+                const search = await yts(queryText);
                 if (search?.videos?.length) vid = search.videos[0];
             } catch {}
 
             if (!vid) {
                 try {
-                    const tiooSearch = await axios.get(TIOO_YTS, { params: { q: text }, timeout: 12000 });
+                    const tiooSearch = await axios.get(TIOO_YTS, { params: { q: queryText }, timeout: 12000 });
                     if (tiooSearch.data?.videos?.length) vid = tiooSearch.data.videos[0];
                 } catch {}
             }
 
-            if (vid) {
-                videoUrl = vid.url;
-                title = vid.title;
+            if (vid && vid.url) {
+                videoUrl = String(vid.url);
+                title = String(vid.title || queryText || '🎵 Audio');
                 artist = vid.author?.name || artist;
                 duration = vid.timestamp || '';
                 thumbnail = vid.thumbnail || '';
                 views = vid.views || '';
             } else {
-                const direct = await searchFallbackDirectAudio(text);
+                const direct = await searchFallbackDirectAudio(queryText);
                 if (!direct) {
-                    return reply("❌ No audio found. Please try another song name!");
+                    return await safeReply("❌ No audio found. Please try another song name!");
                 }
-                title = direct.title;
-                artist = direct.artist;
-                duration = direct.duration;
+                title = String(direct.title || queryText || '🎵 Audio');
+                artist = direct.artist || artist;
+                duration = direct.duration || '';
                 thumbnail = direct.thumbnail || '';
                 directAudioUrl = direct.downloadUrl;
             }
         }
 
+        const safeTitle = String(title || queryText || '🎵 Audio');
+
         // STEP 1: Send Thumbnail Card
         const caption = `╭────────────────────◇
 │ 🎵 *${botName}*
 │ ✿━━━━━━━━━━━━━━━✿
-│ ♡⪼ 🎵 ${title.slice(0, 42)}${title.length > 42 ? '...' : ''}
+│ ♡⪼ 🎵 ${safeTitle.slice(0, 42)}${safeTitle.length > 42 ? '...' : ''}
 │ ♡⪼ 🎤 ${artist}
 │ ♡⪼ ⏱️ ${duration || 'Unknown'}
 │ ♡⪼ 👁️ ${views || 'HD Audio'}
@@ -206,26 +222,30 @@ async (sock, mek, m, { from, reply, text }) => {
 
         // STEP 2: Resolve Audio Stream URL (YouTube -> Tioo Retry -> JioSaavn -> Audius)
         if (!directAudioUrl && videoUrl) {
-            const apiUrl = `${BASE}/download/ytmp3?url=${encodeURIComponent(videoUrl)}&q=${encodeURIComponent(title || text)}`;
-            const { data } = await axios.get(apiUrl, { timeout: 60000 });
-            directAudioUrl =
-                data?.result?.download_url ||
-                data?.result?.downloadUrl ||
-                data?.result?.url ||
-                data?.url ||
-                data?.link ||
-                data?.result?.download?.url ||
-                '';
-            if (data?.result?.metadata?.title && title === '🎵 Audio') {
-                title = data.result.metadata.title;
+            try {
+                const apiUrl = `${BASE}/download/ytmp3?url=${encodeURIComponent(videoUrl)}&q=${encodeURIComponent(safeTitle !== '🎵 Audio' ? safeTitle : queryText)}`;
+                const { data } = await axios.get(apiUrl, { timeout: 60000 });
+                directAudioUrl =
+                    data?.result?.download_url ||
+                    data?.result?.downloadUrl ||
+                    data?.result?.url ||
+                    data?.url ||
+                    data?.link ||
+                    data?.result?.download?.url ||
+                    '';
+                if (data?.result?.metadata?.title && title === '🎵 Audio') {
+                    title = String(data.result.metadata.title);
+                }
+            } catch (ytErr) {
+                console.log('🎵 Primary YT resolver failed, trying direct audio fallback:', ytErr?.message || ytErr);
             }
         }
 
         if (!directAudioUrl) {
-            const fallback = await searchFallbackDirectAudio(title && title !== '🎵 Audio' ? title : text);
+            const fallback = await searchFallbackDirectAudio(title && title !== '🎵 Audio' ? title : queryText);
             if (fallback) {
                 directAudioUrl = fallback.downloadUrl;
-                if (title === '🎵 Audio') title = fallback.title;
+                if (title === '🎵 Audio') title = String(fallback.title || queryText);
             }
         }
 
@@ -238,7 +258,7 @@ async (sock, mek, m, { from, reply, text }) => {
         try {
             audioInfo = await downloadVerifiedAudioBuffer(directAudioUrl);
         } catch (primaryDlErr) {
-            const fallback = await searchFallbackDirectAudio(title && title !== '🎵 Audio' ? title : text);
+            const fallback = await searchFallbackDirectAudio(title && title !== '🎵 Audio' ? title : queryText);
             if (!fallback || fallback.downloadUrl === directAudioUrl) {
                 throw primaryDlErr;
             }
@@ -249,7 +269,7 @@ async (sock, mek, m, { from, reply, text }) => {
         let finalMime = 'audio/mpeg';
         let ext = 'mp3';
 
-        if (isMp4Container(finalBuffer) || String(audioInfo.ct).includes('mp4')) {
+        if (isMp4Container(finalBuffer) || String(audioInfo.ct || '').includes('mp4')) {
             try {
                 finalBuffer = await toAudio(finalBuffer, 'mp4');
                 finalMime = 'audio/mpeg';
@@ -260,24 +280,30 @@ async (sock, mek, m, { from, reply, text }) => {
             }
         }
 
-        const safeFileName = (title || 'song').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
+        const safeFileName = String(title || 'song').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
 
-        // STEP 4: Send Audio
-        await sock.sendMessage(from, {
+        // STEP 4: Send Audio (retry without fakevCard quote if quoted payload fails)
+        const audioPayload = {
             audio: finalBuffer,
             mimetype: finalMime,
             ptt: false,
             fileName: `${safeFileName}.${ext}`,
-        }, { quoted: fakevCard });
+        };
+        try {
+            await sock.sendMessage(from, audioPayload, { quoted: fakevCard });
+        } catch {
+            await sock.sendMessage(from, audioPayload, mek?.key ? { quoted: mek } : undefined);
+        }
 
     } catch (err) {
         console.error('🎵 Audio Error:', err);
+        const errMsg = String(err?.message || err || 'Unknown error');
 
-        if (err.code === 'ECONNABORTED' || String(err.message || '').includes('timeout')) {
-            return reply("⏳ Audio server timeout. Please try again in a moment.");
+        if (err?.code === 'ECONNABORTED' || errMsg.toLowerCase().includes('timeout')) {
+            return await safeReply("⏳ Audio server timeout. Please try again in a moment.");
         }
 
-        reply(`❌ Audio download failed: ${err.message || 'Unknown error'}`);
+        await safeReply(`❌ Audio download failed: ${errMsg}`);
     }
 });
 

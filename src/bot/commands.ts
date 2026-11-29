@@ -865,8 +865,8 @@ export function handleCommand(
   const resolvedCustomCmd = options.customCommands
     ? options.customCommands.find(
         (c) =>
-          c.name.toLowerCase() === cmd ||
-          c.aliases.split(',').map((a) => a.trim().toLowerCase()).includes(cmd)
+          String(c.name || '').toLowerCase() === cmd ||
+          String(c.aliases || '').split(',').map((a) => a.trim().toLowerCase()).includes(cmd)
       )
     : undefined;
   const dbCmd = !options.customCommands && typeof botDb !== 'undefined' ? botDb.getCommandByName(cmd) : undefined;
@@ -962,7 +962,7 @@ export function handleCommand(
         }
       } catch (err: any) {
         const errMsg = err?.message || 'Command execution failed';
-        console.error(`[FolderCommand:${cmd}]`, errMsg);
+        console.error(`[FolderCommand:${cmd}]`, errMsg, err?.stack || '');
         return `⚠️ Error running *${activePrefixUsed}${cmd}*:\n_${errMsg}_`;
       }
       if (dynamicCmd) {

@@ -55,8 +55,10 @@ function extractYouTubeId(input) {
 }
 
 async function resolveVideoInfo(text) {
-  if (text.includes('youtube.com') || text.includes('youtu.be')) {
-    const videoId = extractYouTubeId(text);
+  const safeText = String(text || '').trim();
+  if (!safeText) return null;
+  if (safeText.includes('youtube.com') || safeText.includes('youtu.be')) {
+    const videoId = extractYouTubeId(safeText);
     if (videoId) {
       try {
         const info = await yts({ videoId });
@@ -73,16 +75,34 @@ async function resolveVideoInfo(text) {
       }
     }
     return {
-      url: text.trim(),
+      url: safeText,
       title: 'YouTube Audio',
       thumbnail: null,
       timestamp: '—',
     };
   }
 
-  const search = await yts(text);
-  if (!search || !search.videos.length) return null;
-  return search.videos[0];
+  try {
+    const search = await yts(safeText);
+    if (search && Array.isArray(search.videos) && search.videos.length) {
+      return search.videos[0];
+    }
+  } catch {}
+
+  try {
+    const { resolveTiooYoutube } = require('../../utils/ytFallbackAxios');
+    const fb = await resolveTiooYoutube(safeText);
+    if (fb && (fb.mp3 || fb.sourceUrl)) {
+      return {
+        url: fb.sourceUrl || fb.mp3,
+        title: fb.title || safeText,
+        thumbnail: fb.thumbnail || null,
+        timestamp: fb.duration || '—',
+        directAudioUrl: fb.mp3 || null,
+      };
+    }
+  } catch {}
+  return null;
 }
 
 function toYouTubeWatchUrl(input) {
@@ -247,8 +267,8 @@ module.exports = {
 
   async execute(sock, msg, args) {
     try {
-      const text = args.join(' ');
-      const chatId = msg.key.remoteJid;
+      const text = (Array.isArray(args) ? args : []).join(' ').trim();
+      const chatId = msg?.key?.remoteJid;
 
       if (!text) {
         return await sock.sendMessage(
@@ -275,8 +295,11 @@ module.exports = {
       let downloadSuccess = false;
       let lastFailReason = '';
 
-      // Knight (knightbotapi.stream) first — other hosts are backup only.
+      // Try direct resolved fallback URL first if already found, then downloaders
       const apiMethods = [
+        ...(video.directAudioUrl
+          ? [{ name: 'Direct Fallback', method: async () => ({ download: video.directAudioUrl, title: video.title }) }]
+          : []),
         { name: 'Media API', method: () => knightSongDownload(video.url) },
         { name: 'Prince API', method: () => princeSongDownload(video.url) },
         { name: 'Hector', method: () => hectorSongDownload(video.url) },
@@ -354,7 +377,8 @@ module.exports = {
         throw new Error('Downloaded audio buffer is empty');
       }
 
-      const { name: detectedFormat, ext: fileExtension } = detectAudioFormat(audioBuffer);
+      const detected = detectAudioFormat(audioBuffer) || { name: 'MP3', ext: 'mp3' };
+      const { name: detectedFormat, ext: fileExtension } = detected;
 
       let finalBuffer = audioBuffer;
       let finalMimetype = 'audio/mpeg';
