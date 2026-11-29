@@ -61,19 +61,264 @@ async function queryLiveAI(promptText, systemPrompt = '') {
   return String(answer).trim();
 }
 
+const sharp = require('sharp');
+
+function escapeXml(unsafe) {
+  return String(unsafe || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function wrapTextLines(rawText, maxCharsPerLine = 32, maxLines = 10) {
+  const paragraphs = String(rawText || '').replace(/\r\n/g, '\n').split('\n');
+  const lines = [];
+
+  for (const para of paragraphs) {
+    const words = para.trim().split(/\s+/).filter(Boolean);
+    if (!words.length) {
+      if (lines.length > 0 && lines.length < maxLines) lines.push('');
+      continue;
+    }
+    let currentLine = '';
+    for (const word of words) {
+      if (word.length > maxCharsPerLine) {
+        if (currentLine) {
+          lines.push(currentLine);
+          currentLine = '';
+          if (lines.length >= maxLines) break;
+        }
+        for (let i = 0; i < word.length; i += maxCharsPerLine) {
+          lines.push(word.slice(i, i + maxCharsPerLine));
+          if (lines.length >= maxLines) break;
+        }
+        continue;
+      }
+      const candidate = currentLine ? `${currentLine} ${word}` : word;
+      if (candidate.length <= maxCharsPerLine) {
+        currentLine = candidate;
+      } else {
+        lines.push(currentLine);
+        currentLine = word;
+        if (lines.length >= maxLines) break;
+      }
+    }
+    if (currentLine && lines.length < maxLines) {
+      lines.push(currentLine);
+    }
+    if (lines.length >= maxLines) break;
+  }
+
+  return lines.length ? lines : ['Hello!'];
+}
+
+async function renderIphoneChatBuffer(options = {}) {
+  const rawText = String(options.text || 'Hello World').trim();
+  let senderName = String(options.senderName || 'iMessage').trim();
+  let messageBody = rawText;
+
+  // Allow "Name | Message" syntax
+  if (rawText.includes('|')) {
+    const parts = rawText.split('|');
+    const possibleName = parts[0].trim();
+    const possibleMsg = parts.slice(1).join('|').trim();
+    if (possibleName && possibleMsg && possibleName.length <= 28) {
+      senderName = possibleName;
+      messageBody = possibleMsg;
+    }
+  }
+
+  const quotedText = String(options.quotedText || '').trim();
+  const quotedSender = String(options.quotedSender || 'Replied Message').trim();
+  const chatTime = String(options.chatTime || '8:04 PM').trim();
+  const statusBarTime = String(options.statusBarTime || '11:20').trim();
+
+  const lines = wrapTextLines(messageBody, 30, 10);
+  const quotedLines = quotedText ? wrapTextLines(quotedText, 36, 2) : [];
+
+  const lineHeight = 52;
+  const bubblePaddingTop = 36;
+  const bubblePaddingBottom = 52;
+  const textBlockHeight = lines.length * lineHeight;
+  const bubbleHeight = Math.max(130, bubblePaddingTop + textBlockHeight + bubblePaddingBottom);
+
+  const longestLineChars = Math.max(10, ...lines.map((l) => l.length));
+  const bubbleWidth = Math.min(860, Math.max(380, longestLineChars * 24 + 110));
+
+  const quotedBlockHeight = quotedLines.length > 0 ? 130 : 0;
+  const chatStartY = 340 + quotedBlockHeight;
+  const totalHeight = Math.max(880, chatStartY + bubbleHeight + 250);
+
+  const initials =
+    senderName
+      .replace(/[^\p{L}\p{N}\s]/gu, '')
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((w) => w[0]?.toUpperCase() || '')
+      .join('') || 'IM';
+
+  const textTspans = lines
+    .map((line, idx) => {
+      const y = chatStartY + bubblePaddingTop + 36 + idx * lineHeight;
+      return `<text x="112" y="${y}" font-family="sans-serif" font-size="38" font-weight="400" fill="#FFFFFF">${escapeXml(line || ' ')}</text>`;
+    })
+    .join('\n');
+
+  const quotedSectionSvg =
+    quotedLines.length > 0
+      ? `
+    <g>
+      <path d="M 88 ${chatStartY - 12} Q 88 ${chatStartY - 52} 118 ${chatStartY - 52}" fill="none" stroke="#3A3A3C" stroke-width="4" stroke-linecap="round"/>
+      <rect x="115" y="${chatStartY - 125}" width="640" height="102" rx="26" fill="#141416" stroke="#2C2C2E" stroke-width="2"/>
+      <rect x="135" y="${chatStartY - 107}" width="6" height="66" rx="3" fill="#0A84FF"/>
+      <text x="155" y="${chatStartY - 82}" font-family="sans-serif" font-size="24" font-weight="700" fill="#0A84FF">${escapeXml(quotedSender.slice(0, 26))}</text>
+      <text x="155" y="${chatStartY - 46}" font-family="sans-serif" font-size="26" fill="#98989F">${escapeXml(quotedLines.join(' ').slice(0, 42))}</text>
+    </g>`
+      : '';
+
+  const bottomBarY = totalHeight - 140;
+  const homeBarY = totalHeight - 26;
+
+  const svg = `<svg width="1080" height="${totalHeight}" viewBox="0 0 1080 ${totalHeight}" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="avatarGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="50%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="bubbleGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#242428"/>
+      <stop offset="100%" stop-color="#1C1C1E"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Pure OLED Dark Background -->
+  <rect width="1080" height="${totalHeight}" fill="#000000"/>
+
+  <!-- iOS Navigation Header Background -->
+  <rect x="0" y="0" width="1080" height="255" fill="#121214"/>
+  <line x1="0" y1="255" x2="1080" y2="255" stroke="#262629" stroke-width="2"/>
+
+  <!-- iOS Status Bar -->
+  <text x="86" y="72" font-family="sans-serif" font-size="34" font-weight="700" fill="#FFFFFF">${escapeXml(statusBarTime)}</text>
+
+  <!-- Dynamic Island -->
+  <rect x="390" y="28" width="300" height="64" rx="32" fill="#000000" stroke="#1F1F22" stroke-width="2"/>
+  <circle cx="646" cy="60" r="13" fill="#0B0B14"/>
+  <circle cx="643" cy="57" r="4" fill="#2563EB" opacity="0.7"/>
+
+  <!-- Cellular / 5G / Battery -->
+  <rect x="820" y="60" width="8" height="14" rx="2" fill="#FFFFFF"/>
+  <rect x="833" y="54" width="8" height="20" rx="2" fill="#FFFFFF"/>
+  <rect x="846" y="47" width="8" height="27" rx="2" fill="#FFFFFF"/>
+  <rect x="859" y="40" width="8" height="34" rx="2" fill="#FFFFFF"/>
+  <text x="880" y="71" font-family="sans-serif" font-size="28" font-weight="700" fill="#FFFFFF">5G</text>
+  <rect x="938" y="44" width="68" height="32" rx="9" fill="none" stroke="#8E8E93" stroke-width="3"/>
+  <rect x="943" y="49" width="54" height="22" rx="5" fill="#30D158"/>
+  <rect x="1009" y="53" width="5" height="14" rx="2" fill="#8E8E93"/>
+
+  <!-- iOS Back Chevron & Unread Badge -->
+  <path d="M 68 150 L 44 174 L 68 198" fill="none" stroke="#0A84FF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="80" y="152" width="54" height="42" rx="21" fill="#0A84FF"/>
+  <text x="107" y="181" text-anchor="middle" font-family="sans-serif" font-size="26" font-weight="700" fill="#FFFFFF">12</text>
+
+  <!-- Center Contact Avatar & Name -->
+  <circle cx="540" cy="146" r="44" fill="url(#avatarGrad)"/>
+  <text x="540" y="159" text-anchor="middle" font-family="sans-serif" font-size="34" font-weight="700" fill="#FFFFFF">${escapeXml(initials)}</text>
+  <circle cx="574" cy="178" r="11" fill="#30D158" stroke="#121214" stroke-width="4"/>
+
+  <text x="540" y="226" text-anchor="middle" font-family="sans-serif" font-size="30" font-weight="700" fill="#FFFFFF">${escapeXml(senderName.slice(0, 24))}</text>
+
+  <!-- Right Video Call Icon -->
+  <rect x="945" y="152" width="52" height="36" rx="10" fill="none" stroke="#0A84FF" stroke-width="4"/>
+  <path d="M 999 164 L 1020 153 L 1020 187 L 999 176 Z" fill="#0A84FF"/>
+
+  <!-- Chat Timestamp Pill -->
+  <text x="540" y="302" text-anchor="middle" font-family="sans-serif" font-size="24" font-weight="600" fill="#8E8E93">iMessage  •  Today ${escapeXml(chatTime)}</text>
+
+  ${quotedSectionSvg}
+
+  <!-- Main iPhone Message Bubble -->
+  <path d="M 52 ${chatStartY + bubbleHeight} C 68 ${chatStartY + bubbleHeight} 76 ${chatStartY + bubbleHeight - 16} 76 ${chatStartY + bubbleHeight - 28} L 92 ${chatStartY + bubbleHeight - 10} C 78 ${chatStartY + bubbleHeight + 4} 58 ${chatStartY + bubbleHeight + 4} 52 ${chatStartY + bubbleHeight} Z" fill="#1C1C1E"/>
+  <rect x="74" y="${chatStartY}" width="${bubbleWidth}" height="${bubbleHeight}" rx="38" fill="url(#bubbleGrad)" stroke="#2C2C2E" stroke-width="2"/>
+
+  <!-- Message Text Lines -->
+  ${textTspans}
+
+  <!-- Inside-Bubble Timestamp -->
+  <text x="${74 + bubbleWidth - 34}" y="${chatStartY + bubbleHeight - 20}" text-anchor="end" font-family="sans-serif" font-size="22" fill="#8E8E93">${escapeXml(chatTime)}</text>
+
+  <!-- iOS Tapback Heart Badge -->
+  <rect x="${74 + bubbleWidth - 38}" y="${chatStartY - 22}" width="64" height="46" rx="23" fill="#2C2C2E" stroke="#000000" stroke-width="4"/>
+  <text x="${74 + bubbleWidth - 6}" y="${chatStartY + 10}" text-anchor="middle" font-family="sans-serif" font-size="26" fill="#FF375F">♥</text>
+
+  <!-- Delivery Footer -->
+  <text x="92" y="${chatStartY + bubbleHeight + 42}" font-family="sans-serif" font-size="23" font-weight="500" fill="#636366">Delivered  •  iPhone 16 Pro</text>
+
+  <!-- Bottom iMessage Input Bar -->
+  <rect x="0" y="${bottomBarY}" width="1080" height="140" fill="#0D0D0F"/>
+  <circle cx="76" cy="${bottomBarY + 52}" r="32" fill="#1C1C1E"/>
+  <path d="M 76 ${bottomBarY + 36} L 76 ${bottomBarY + 68} M 60 ${bottomBarY + 52} L 92 ${bottomBarY + 52}" stroke="#8E8E93" stroke-width="5" stroke-linecap="round"/>
+
+  <rect x="132" y="${bottomBarY + 18}" width="888" height="68" rx="34" fill="#161618" stroke="#2C2C2E" stroke-width="2"/>
+  <text x="172" y="${bottomBarY + 62}" font-family="sans-serif" font-size="30" fill="#636366">iMessage</text>
+  <circle cx="980" cy="${bottomBarY + 52}" r="24" fill="#0A84FF"/>
+  <path d="M 980 ${bottomBarY + 64} L 980 ${bottomBarY + 40} M 970 ${bottomBarY + 48} L 980 ${bottomBarY + 38} L 990 ${bottomBarY + 48}" fill="none" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- iOS Home Indicator -->
+  <rect x="350" y="${homeBarY}" width="380" height="10" rx="5" fill="#FFFFFF" opacity="0.85"/>
+</svg>`;
+
+  return sharp(Buffer.from(svg)).png().toBuffer();
+}
+
+async function renderFallbackGraphicBuffer(promptText) {
+  const clean = String(promptText || 'MR ALI MD').trim();
+  const lines = wrapTextLines(clean, 24, 4);
+  const tspans = lines
+    .map((line, i) => `<text x="512" y="${460 + i * 76}" text-anchor="middle" font-family="sans-serif" font-size="60" font-weight="800" fill="#FFFFFF">${escapeXml(line)}</text>`)
+    .join('\n');
+  const svg = `<svg width="1024" height="1024" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#0F172A"/>
+        <stop offset="50%" stop-color="#1E1B4B"/>
+        <stop offset="100%" stop-color="#311042"/>
+      </linearGradient>
+    </defs>
+    <rect width="1024" height="1024" fill="url(#bg)"/>
+    <rect x="64" y="64" width="896" height="896" rx="48" fill="none" stroke="#38BDF8" stroke-width="4" opacity="0.5"/>
+    ${tspans}
+  </svg>`;
+  return sharp(Buffer.from(svg)).png().toBuffer();
+}
+
 async function generateLiveImage(promptText, config = {}) {
   const cleanPrompt = String(promptText || 'cyberpunk neon art').trim();
   const imgUrl = `${POLLINATIONS_IMG_BASE}${encodeURIComponent(cleanPrompt)}?width=768&height=768&nologo=true`;
   if (config?.responseType === 'arraybuffer') {
-    const r = await axios.get(imgUrl, {
-      responseType: 'arraybuffer',
-      timeout: 35000,
-      headers: { 'User-Agent': STD_UA },
-    });
+    try {
+      const r = await axios.get(imgUrl, {
+        responseType: 'arraybuffer',
+        timeout: 15000,
+        headers: { 'User-Agent': STD_UA },
+      });
+      if (r.data && r.data.byteLength > 500) {
+        return {
+          status: 200,
+          headers: { 'content-type': r.headers?.['content-type'] || 'image/jpeg' },
+          data: r.data,
+        };
+      }
+    } catch {}
+    const fallbackBuf = await renderFallbackGraphicBuffer(cleanPrompt);
     return {
       status: 200,
-      headers: { 'content-type': r.headers?.['content-type'] || 'image/jpeg' },
-      data: r.data,
+      headers: { 'content-type': 'image/png' },
+      data: fallbackBuf,
     };
   }
   return {
@@ -521,23 +766,44 @@ async function handleApiIntercept(urlStr, config = {}) {
     };
   }
 
-  // 4. Dead AI Image / Logo / Text2Img endpoints -> Live Pollinations Image Generator
+  // 4a. iPhone Quoted Chat Screenshot Maker (api.deline.web.id/maker/iqc) -> Instant Local Sharp iOS 18 Renderer
+  if (host === 'api.deline.web.id' && pathname.includes('/maker/iqc')) {
+    const text = parsed.searchParams.get('text') || promptParam || 'Hello World';
+    const senderName = parsed.searchParams.get('senderName') || parsed.searchParams.get('name') || 'iMessage';
+    const quotedText = parsed.searchParams.get('quotedText') || '';
+    const quotedSender = parsed.searchParams.get('quotedSender') || 'Replied Message';
+    const chatTime = parsed.searchParams.get('chatTime') || '8:04 PM';
+    const statusBarTime = parsed.searchParams.get('statusBarTime') || '11:20';
+    const pngBuf = await renderIphoneChatBuffer({
+      text,
+      senderName,
+      quotedText,
+      quotedSender,
+      chatTime,
+      statusBarTime,
+    });
+    return {
+      status: 200,
+      headers: { 'content-type': 'image/png' },
+      data: pngBuf,
+    };
+  }
+
+  // 4b. Dead AI Image / Logo / Text2Img endpoints -> Live Pollinations Image Generator
   const isImageGenDeadHost =
     host === 'text2img.hideme.eu.org' ||
     (host === 'jerrycoder.oggyapi.workers.dev' && (pathname.startsWith('/ai/poll') || pathname.startsWith('/ephoto/'))) ||
     (host === 'api.princetechn.com' && pathname.includes('fluximg')) ||
     (host === 'api.dreaded.site' && pathname.includes('imagine')) ||
-    (host === 'api.botcahx.eu.org' && pathname.includes('/photooxy/')) ||
-    (host === 'api.deline.web.id' && pathname.includes('/maker/iqc'));
+    (host === 'api.botcahx.eu.org' && pathname.includes('/photooxy/'));
 
   if (isImageGenDeadHost) {
     const styleName = pathname.split('/').filter(Boolean).pop() || '';
     const baseText = promptParam || parsed.searchParams.get('text1') || 'MR ALI MD';
-    const richPrompt = pathname.includes('/maker/iqc')
-      ? `Clean modern iOS iPhone dark mode iMessage chat bubble screenshot displaying the message "${baseText}", sharp UI typography`
-      : pathname.includes('ephoto') || pathname.includes('photooxy')
-      ? `Stylish glowing 3D typography logo text "${baseText}" in ${styleName} graphic design style, dark clean background, crisp readable letters`
-      : baseText;
+    const richPrompt =
+      pathname.includes('ephoto') || pathname.includes('photooxy')
+        ? `Stylish glowing 3D typography logo text "${baseText}" in ${styleName} graphic design style, dark clean background, crisp readable letters`
+        : baseText;
     return generateLiveImage(richPrompt, config);
   }
 
@@ -1369,6 +1635,7 @@ module.exports = {
   resolveLiveLyrics,
   queryLiveAI,
   generateLiveImage,
+  renderIphoneChatBuffer,
   normalizeYouTubeUrl,
   extractYouTubeId,
   TIOO_YT_ENDPOINT,

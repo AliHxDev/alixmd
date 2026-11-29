@@ -1716,6 +1716,60 @@ test('ytFallbackAxios rescues PrinceTech fun/img/wallpaper/ttstalk/apk, Shizo me
 
     const iqcRes = await pluginAxios.get('https://api.deline.web.id/maker/iqc?text=Hello', { responseType: 'arraybuffer' });
     assert.ok(Buffer.isBuffer(iqcRes.data));
+    assert.equal(iqcRes.data.slice(1, 4).toString('ascii'), 'PNG', 'Expected .iqc to generate a real PNG buffer');
+
+    // End-to-end .iqc command execution (direct text + quoted reply + quote rejection fallback)
+    const { sock: iqcSock, sentMessages: iqcSent } = createMockSock('923000000001');
+    const origIqcSend = iqcSock.sendMessage;
+    let rejectFirstIqcQuote = true;
+    iqcSock.sendMessage = async (jid: string, content: any, opts?: any) => {
+      if (rejectFirstIqcQuote && opts?.quoted && Buffer.isBuffer(content?.image)) {
+        rejectFirstIqcQuote = false;
+        throw new Error('quote failed');
+      }
+      return origIqcSend(jid, content, opts);
+    };
+
+    await handleCommand('.iqc Ali | Assalamualaikum bhai kya hal ha', {
+      sock: iqcSock,
+      senderName: 'Ali',
+      remoteJid: '923002222222@s.whatsapp.net',
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'iqc_1', remoteJid: '923002222222@s.whatsapp.net', fromMe: false },
+        message: { conversation: '.iqc Ali | Assalamualaikum bhai kya hal ha' },
+      },
+    });
+    assert.ok(
+      iqcSent.some((m) => Buffer.isBuffer(m.content?.image) && m.content.image.slice(1, 4).toString('ascii') === 'PNG'),
+      'Expected .iqc command to send a valid PNG buffer even when quoted send throws'
+    );
+
+    // .iqc replying to a quoted message without extra args
+    const beforeQuotedIqc = iqcSent.length;
+    await handleCommand('.iqc', {
+      sock: iqcSock,
+      senderName: 'Ali',
+      remoteJid: '923002222222@s.whatsapp.net',
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'iqc_2', remoteJid: '923002222222@s.whatsapp.net', fromMe: false },
+        message: {
+          extendedTextMessage: {
+            text: '.iqc',
+            contextInfo: {
+              stanzaId: 'q_msg_1',
+              participant: '923009999999@s.whatsapp.net',
+              quotedMessage: { conversation: 'Quoted message inside iPhone chat' },
+            },
+          },
+        },
+      },
+    });
+    assert.ok(
+      iqcSent.slice(beforeQuotedIqc).some((m) => Buffer.isBuffer(m.content?.image) && m.content.image.length > 5000),
+      'Expected .iqc to render quoted message text when replied to a message'
+    );
 
     // 7. groupMetadata cache avoids redundant network calls on consecutive group commands
     const { sock } = createMockSock('923000000001');
