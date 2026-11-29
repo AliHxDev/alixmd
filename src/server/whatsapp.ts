@@ -1408,38 +1408,56 @@ class WhatsAppService {
         );
       }
 
+      const CARDS_PER_ROW_LINES = 6;
       const cards = sections.map((sec, idx) => {
-        const cmds = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey === sec.key).slice(0, 14);
-        const cmdLines = cmds.map((c) => `│ ⬡ *${options.prefix}${c.name}*`).join('\n');
+        const allInSec = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey === sec.key);
+        const previewCmds = allInSec.slice(0, CARDS_PER_ROW_LINES);
+
+        // Guarantee every single card has the exact same 6 lines and uniform single-line width
+        // so WhatsApp never stretches or shrinks adjacent cards while swiping!
+        const uniformLines: string[] = [];
+        for (let i = 0; i < CARDS_PER_ROW_LINES; i++) {
+          const c = previewCmds[i];
+          if (c) {
+            const shortBadge = (c.badge || sec.badge || 'Cmd').slice(0, 12);
+            uniformLines.push(`┃ ⬡ *${options.prefix}${c.name}*  ·  _${shortBadge}_`);
+          } else {
+            uniformLines.push(`┃ ⬡ *${options.prefix}menu ${idx + 1}*  ·  _More_`);
+          }
+        }
+
         const cardTitle = `${sec.icon} ${sec.key.toUpperCase()} (${idx + 1}/${sections.length})`;
+        const uniformSubtitle = `⚡ ${allInSec.length} Active Commands • ${sec.badge}`;
 
         const headerObj: any = sharedImageMsg
           ? {
-              title: `┌───⭓ ${cardTitle} ⭓───`,
-              subtitle: sec.description,
+              title: cardTitle,
+              subtitle: uniformSubtitle,
               hasMediaAttachment: true,
               imageMessage: sharedImageMsg,
             }
           : {
-              title: `┌───⭓ ${cardTitle} ⭓───`,
-              subtitle: sec.description,
+              title: cardTitle,
+              subtitle: uniformSubtitle,
               hasMediaAttachment: false,
             };
 
         return proto.Message.InteractiveMessage.create({
           header: proto.Message.InteractiveMessage.Header.create(headerObj),
           body: proto.Message.InteractiveMessage.Body.create({
-            text: `${cmdLines}\n└───────────────────⭓\n\n➤ Tap below to open full *${sec.key.toUpperCase()}* list`,
+            text: `╭━━〔 ${sec.icon} *${sec.key.toUpperCase()}* 〕━━┈⊷\n${uniformLines.join(
+              '\n'
+            )}\n╰━━━━━━━━━━━━━━━┈⊷\n➤ Tap *Open* for all ${allInSec.length} commands`,
           }),
           footer: proto.Message.InteractiveMessage.Footer.create({
-            text: `👑 Powered by ${options.ownerName} • Card ${idx + 1}/${sections.length}`,
+            text: `👑 ${options.ownerName} • Card ${idx + 1}/${sections.length}`,
           }),
           nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
             buttons: [
               {
                 name: 'quick_reply',
                 buttonParamsJson: JSON.stringify({
-                  display_text: `⚡ Open ${sec.key.toUpperCase()}`,
+                  display_text: `⚡ Open ${sec.key}`,
                   id: `${options.prefix}menu ${idx + 1}`,
                 }),
               },
@@ -1458,7 +1476,7 @@ class WhatsAppService {
 
       const carouselInteractive = proto.Message.InteractiveMessage.create({
         body: proto.Message.InteractiveMessage.Body.create({
-          text: `╭━━━〔 ⚡ *${options.botName.toUpperCase()}* ⚡ 〕━━━┈⊷\n┃ 🎠 *𝗜𝗡𝗧𝗘𝗥𝗔𝗖𝗧𝗜𝗩𝗘 𝗖𝗔𝗥𝗗 𝗠𝗘𝗡𝗨*\n┃ 🟢 *𝗦𝘁𝗮𝘁𝘂𝘀:* Online (24/7 Active)\n┃ 🔧 *𝗣𝗿𝗲𝗳𝗶𝘅:* [ ${options.prefix} ]\n┃ 📚 *𝗠𝗼𝗱𝘂𝗹𝗲𝘀:* ${FEI_COMMANDS_CATALOG.length}+ Active Commands\n╰━━━━━━━━━━━━━━━━━━┈⊷\n\n➤ Swipe cards left/right ➡️ and tap *⚡ Open* on any card to view its full commands!`,
+          text: `╭━━━〔 ⚡ *${options.botName.toUpperCase()}* ⚡ 〕━━━┈⊷\n┃ 🎠 *𝗜𝗡𝗧𝗘𝗥𝗔𝗖𝗧𝗜𝗩𝗘 𝗦𝗪𝗜𝗣𝗘 𝗠𝗘𝗡𝗨*\n┃ 🟢 *𝗦𝘁𝗮𝘁𝘂𝘀:* Online (24/7 Active)\n┃ 🔧 *𝗣𝗿𝗲𝗳𝗶𝘅:* [ ${options.prefix} ]\n┃ 📚 *𝗠𝗼𝗱𝘂𝗹𝗲𝘀:* ${FEI_COMMANDS_CATALOG.length}+ Active Commands\n╰━━━━━━━━━━━━━━━━━━┈⊷\n\n➤ Swipe cards left/right ➡️ and tap *⚡ Open* on any card!`,
         }),
         footer: proto.Message.InteractiveMessage.Footer.create({
           text: `👑 Powered by ${options.ownerName} • Swipe Left/Right ➡️`,

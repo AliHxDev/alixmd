@@ -676,7 +676,7 @@ export function isButtonAlias(text: string | null | undefined): boolean {
  */
 export function resolveIncomingCommand(text: string | null | undefined, customPrefix?: string): string | null {
   if (!text || typeof text !== 'string') return null;
-  const trimmed = text.trim();
+  const trimmed = text.trim().replace(/^[\u06d4\u3002\uff0e]/, '.');
   if (!trimmed) return null;
 
   const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
@@ -744,7 +744,7 @@ export function isBotCommand(text: string | null | undefined, customPrefix?: str
 
 export function isAliveCommand(text: string | null | undefined, customPrefix?: string): boolean {
   if (!text || typeof text !== 'string') return false;
-  const clean = text.trim().toLowerCase();
+  const clean = text.trim().replace(/^[\u06d4\u3002\uff0e]/, '.').toLowerCase();
   const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
 
   return (
@@ -764,7 +764,7 @@ export const DEFAULT_RENDER_PAIRING_BASE_URL = 'https://alixmd-7de8.onrender.com
 
 export function isPairCommand(text: string | null | undefined, customPrefix?: string): boolean {
   if (!text || typeof text !== 'string') return false;
-  const clean = text.trim().toLowerCase();
+  const clean = text.trim().replace(/^[\u06d4\u3002\uff0e]/, '.').toLowerCase();
   const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
   const prefixes = prefix !== '.' ? [prefix, '.'] : ['.'];
   const keywords = ['pair', 'paircode', 'getcode', 'linkbot'];
@@ -914,7 +914,7 @@ export function formatPairCodeMessage(params: {
 
 export function isSwipeCarouselCommand(text: string | null | undefined, customPrefix?: string): boolean {
   if (!text || typeof text !== 'string') return false;
-  const clean = text.trim().toLowerCase();
+  const clean = text.trim().replace(/^[\u06d4\u3002\uff0e]/, '.').toLowerCase();
   const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
 
   return (

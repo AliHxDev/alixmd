@@ -403,6 +403,20 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
     if (name === 'channelid') {
       return unicodeBox('📢 ACTIVE CHANNEL JID', `Newsletter JID: *${channelTarget}*\nForwarding Context: Active ✅`, footer);
     }
+    if (name === 'chlink') {
+      return unicodeBox(
+        '📢 OFFICIAL WHATSAPP CHANNEL',
+        `Follow the official ${botName} WhatsApp Channel for updates:\n🔗 https://whatsapp.com/channel/0029VaoRxGmJpe8lgCqT1T2h`,
+        footer
+      );
+    }
+    if (name === 'chinfo') {
+      return unicodeBox(
+        '📢 NEWSLETTER CONFIGURATION',
+        `• *Channel JID:* ${channelTarget}\n• *Forwarding Score:* 999 (Verified Badge)\n• *Auto-Join on Pair:* Active ✅\n• *Menu Context Badge:* Enabled`,
+        footer
+      );
+    }
     if (name === 'channels' || name === 'chstatus') {
       return unicodeBox(
         '📢 WHATSAPP CHANNEL STATUS',
@@ -421,10 +435,25 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
   // 4. AUDIO EDIT & TTS COMMANDS
   // ==========================================================
   if (sec === 'Audio Edit') {
-    if (!argString) {
-      return unicodeBox(`🎧 ${name.toUpperCase()} VOICE`, `Usage: ${prefix}${name} <text to speak>\nExample: ${prefix}${name} Assalam o Alaikum welcome to MR ALI MD`, footer);
+    if (name === 'voicelist') {
+      return unicodeBox(
+        '🎧 SUPPORTED TTS VOICE ENGINES',
+        `• *${prefix}tts <text>* — English Natural Voice (en)\n• *${prefix}tts2 <text>* — Secondary English Voice (en-GB)\n• *${prefix}ttsur <text>* — Urdu / Roman Urdu Voice (ur)\n• *${prefix}ttsar <text>* — Arabic Voice Synthesis (ar)\n• *${prefix}ttshi <text>* — Hindi Voice Synthesis (hi)`,
+        footer
+      );
     }
-    const ttsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(argString.slice(0, 200))}&tl=en&client=tw-ob`;
+    if (!argString) {
+      return unicodeBox(
+        `🎧 ${name.toUpperCase()} VOICE`,
+        `Usage: ${prefix}${name} <text to speak>\nExample: ${prefix}${name} Assalam o Alaikum welcome to MR ALI MD`,
+        footer
+      );
+    }
+    const langCode =
+      name === 'ttsur' ? 'ur' : name === 'ttsar' ? 'ar' : name === 'ttshi' ? 'hi' : name === 'tts2' ? 'en-gb' : 'en';
+    const ttsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(
+      argString.slice(0, 200)
+    )}&tl=${langCode}&client=tw-ob`;
     if (sock && remoteJid) {
       try {
         await sock.sendMessage(
@@ -438,7 +467,7 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
       }
     }
     return unicodeBox(
-      `🔊 ${name.toUpperCase()} VOICE SYNTHESIS`,
+      `🔊 ${name.toUpperCase()} VOICE SYNTHESIS (${langCode.toUpperCase()})`,
       `Text: "${argString.slice(0, 250)}"\n🔗 Audio Stream: ${ttsUrl}`,
       footer
     );
@@ -973,6 +1002,51 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
       );
     }
 
+    if (name === 'npmsearch') {
+      try {
+        const pkgName = argString.trim().toLowerCase();
+        const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(pkgName)}/latest`, {
+          signal: AbortSignal.timeout(7000),
+        });
+        if (res.ok) {
+          const d = await res.json();
+          return unicodeBox(
+            `📦 NPM · ${d.name}@${d.version}`,
+            `📝 *Description:* ${d.description || 'No description'}\n👤 *License:* ${d.license || 'MIT'}\n📥 *Tarball:* ${d.dist?.tarball || 'N/A'}\n🔗 https://www.npmjs.com/package/${d.name}`,
+            footer
+          );
+        }
+      } catch {}
+      return unicodeBox(
+        '📦 NPM SEARCH',
+        `Query: *${argString}*\n🔗 https://www.npmjs.com/search?q=${encodeURIComponent(argString)}`,
+        footer
+      );
+    }
+
+    if (name === 'define') {
+      try {
+        const word = argString.trim().split(/\s+/)[0];
+        const res = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`, {
+          signal: AbortSignal.timeout(7000),
+        });
+        if (res.ok) {
+          const list = await res.json();
+          const entry = list?.[0];
+          const meaning = entry?.meanings?.[0];
+          const def = meaning?.definitions?.[0]?.definition;
+          if (def) {
+            return unicodeBox(
+              `📖 DICTIONARY · ${String(entry.word || word).toUpperCase()}`,
+              `🗣 *Phonetic:* ${entry.phonetic || 'N/A'}\n🏷 *Part of Speech:* ${meaning.partOfSpeech || 'word'}\n📝 *Definition:* ${def}`,
+              footer
+            );
+          }
+        }
+      } catch {}
+      return unicodeBox('📖 DICTIONARY', `Word: *${argString}*`, footer);
+    }
+
     if (name === 'google') {
       return unicodeBox(
         '🔍 GOOGLE SEARCH',
@@ -1424,6 +1498,32 @@ export async function executeFeiCatalogCommand(ctx: FeiExecutionContext): Promis
       return unicodeBox(
         '💖 STATUS AUTO-REACTION',
         `Auto-React Contact Statuses: *${statusAutoState.statusreact ? 'ON ✅' : 'OFF 🔕'}*\nUsage: ${prefix}statusreact on | off`,
+        footer
+      );
+    }
+
+    if (name === 'antispam') {
+      const sub = argString.toLowerCase();
+      const next = sub === 'off' ? false : true;
+      securityToggles.set('antispam', next);
+      return unicodeBox(
+        '🛡️ ANTI-SPAM FLOOD GUARD',
+        `Command Rate-Limit Protection: *${next ? 'ACTIVE ✅' : 'OFF 🔕'}*\nUsage: ${prefix}antispam on | off`,
+        footer
+      );
+    }
+
+    if (name === 'secstatus') {
+      const chatKey = remoteJid || 'global';
+      const ad = antiDeleteState.get(chatKey) || { enabled: true, delivery: 'chat' };
+      const as = securityToggles.get('antispam') ?? true;
+      return unicodeBox(
+        '🛡️ SECURITY SHIELD STATUS',
+        `• *Anti-Delete Recovery:* ${ad.enabled ? `ACTIVE (${ad.delivery.toUpperCase()}) ✅` : 'OFF 🔕'}\n• *Auto-Status View:* ${
+          statusAutoState.autoview ? 'ON ✅' : 'OFF 🔕'
+        }\n• *Status Auto-React:* ${statusAutoState.statusreact ? 'ON ✅' : 'OFF 🔕'}\n• *Anti-Spam Guard:* ${
+          as ? 'ACTIVE ✅' : 'OFF 🔕'
+        }\n• *Session Vault Encryption:* AES-256-GCM ✅`,
         footer
       );
     }

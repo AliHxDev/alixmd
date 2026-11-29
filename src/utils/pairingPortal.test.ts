@@ -70,6 +70,15 @@ test('FEI_COMMANDS_CATALOG contains only verified working commands across 14 men
   }
   assert.equal(names.size, FEI_COMMANDS_CATALOG.length);
 
+  // Verify every one of the 14 menu sections has at least 6 commands so .swipemenu cards have uniform 6-item heights
+  for (const sec of FEI_MENU_SECTIONS) {
+    const inSec = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey === sec.key);
+    assert.ok(
+      inSec.length >= 6,
+      `Section "${sec.key}" has only ${inSec.length} commands; requires at least 6 for uniform .swipemenu cards`
+    );
+  }
+
   // Verify lookups work for representative working commands across sections and view-once commands are removed
   assert.equal(findFeiCommand('.flux')?.name, 'flux');
   assert.equal(findFeiCommand('.tagall')?.name, 'tagall');

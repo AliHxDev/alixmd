@@ -61,10 +61,16 @@ export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = [
   { name: 'channelid', aliases: ['getcid'], sectionKey: 'Channel', usage: '.channelid', description: 'Display the active forwarded newsletter / channel JID.', badge: 'JID' },
   { name: 'chstatus', aliases: ['channelstatus'], sectionKey: 'Channel', usage: '.chstatus', description: 'Check WhatsApp newsletter forwarding and sync status.', badge: 'Status' },
   { name: 'chsync', aliases: [], sectionKey: 'Channel', usage: '.chsync', description: 'Trigger background sync with configured auto-join WhatsApp channels.', badge: 'Sync' },
+  { name: 'chlink', aliases: ['channellink', 'walink'], sectionKey: 'Channel', usage: '.chlink', description: 'Display the official WhatsApp Channel invite link.', badge: 'Invite' },
+  { name: 'chinfo', aliases: ['channelinfo', 'newsletter'], sectionKey: 'Channel', usage: '.chinfo', description: 'Inspect newsletter forwarding score and auto-follow configuration.', badge: 'Info' },
 
-  // 3. Audio Edit (4 working commands)
-  { name: 'tts', aliases: ['say', 'speak'], sectionKey: 'Audio Edit', usage: '.tts <text>', description: 'Convert text into natural spoken voice audio.', badge: 'Voice TTS', featured: true },
+  // 3. Audio Edit (6 working commands)
+  { name: 'tts', aliases: ['say', 'speak'], sectionKey: 'Audio Edit', usage: '.tts <text>', description: 'Convert text into natural spoken English voice audio.', badge: 'Voice TTS', featured: true },
   { name: 'tts2', aliases: ['geminitts'], sectionKey: 'Audio Edit', usage: '.tts2 <text>', description: 'Synthesize speech using the secondary TTS voice engine.', badge: 'TTS v2' },
+  { name: 'ttsur', aliases: ['urdutts', 'speakur'], sectionKey: 'Audio Edit', usage: '.ttsur <urdu/roman text>', description: 'Convert Urdu or Roman Urdu text into spoken voice note.', badge: 'Urdu TTS' },
+  { name: 'ttsar', aliases: ['arabictts', 'speakar'], sectionKey: 'Audio Edit', usage: '.ttsar <arabic text>', description: 'Convert Arabic text into spoken voice note.', badge: 'Arabic TTS' },
+  { name: 'ttshi', aliases: ['hinditts', 'speakhi'], sectionKey: 'Audio Edit', usage: '.ttshi <hindi text>', description: 'Convert Hindi text into spoken voice note.', badge: 'Hindi TTS' },
+  { name: 'voicelist', aliases: ['ttslangs', 'voices'], sectionKey: 'Audio Edit', usage: '.voicelist', description: 'List all supported TTS voice synthesis languages and codes.', badge: 'Voices' },
 
   // 4. Download (16 working open-source downloader commands)
   { name: 'play', aliases: ['song', 'play2', 'mp3', 'music'], sectionKey: 'Download', usage: '.play <song name or url>', description: 'Search and send playable 320kbps audio track directly into WhatsApp chat.', badge: 'Music', featured: true },
@@ -89,6 +95,8 @@ export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = [
   { name: 'github', aliases: ['githubstalk'], sectionKey: 'Search', usage: '.github <username>', description: 'Fetch live GitHub developer profile, bio, repos, and followers.', badge: 'GitHub', featured: true },
   { name: 'google', aliases: ['gsearch'], sectionKey: 'Search', usage: '.google <query>', description: 'Generate instant Google & DuckDuckGo web search results.', badge: 'Google' },
   { name: 'lyrics', aliases: ['lyric'], sectionKey: 'Search', usage: '.lyrics <song title>', description: 'Search song lyrics and artist information.', badge: 'Lyrics' },
+  { name: 'npmsearch', aliases: ['npm', 'pkgsearch'], sectionKey: 'Search', usage: '.npmsearch <package name>', description: 'Search NPM Registry for JavaScript/TypeScript package details.', badge: 'NPM' },
+  { name: 'define', aliases: ['dict', 'dictionary', 'meaning'], sectionKey: 'Search', usage: '.define <english word>', description: 'Look up word pronunciation, part of speech, and definition.', badge: 'Dictionary' },
 
   // 6. Anime (24 working commands via live AniList GraphQL & Nekos.best APIs)
   { name: 'anime', aliases: ['animeinfo', 'animesearch'], sectionKey: 'Anime', usage: '.anime <title>', description: 'Search AniList for anime synopsis, score, episodes, status, and link.', badge: 'AniList', featured: true },
@@ -196,6 +204,8 @@ export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = [
   { name: 'autostatus', aliases: ['autoview', 'statusseen'], sectionKey: 'Security', usage: '.autostatus <on|off>', description: 'Toggle automatic viewing of contact WhatsApp statuses.', badge: 'Auto Status', featured: true },
   { name: 'statusreact', aliases: ['autolikestatus'], sectionKey: 'Security', usage: '.statusreact <on|off>', description: 'Toggle automatic emoji reactions on contact WhatsApp statuses.', badge: 'Status React' },
   { name: 'privacy', aliases: ['safeguards'], sectionKey: 'Security', usage: '.privacy', description: 'Display bot security architecture and data privacy safeguards.', badge: 'Policy' },
+  { name: 'antispam', aliases: ['spamguard'], sectionKey: 'Security', usage: '.antispam <on|off>', description: 'Toggle automated command rate-limit and flood protection.', badge: 'Anti-Spam' },
+  { name: 'secstatus', aliases: ['securitystatus', 'shield'], sectionKey: 'Security', usage: '.secstatus', description: 'Inspect all active security shields and protection toggles.', badge: 'Shield' },
 
   // 12. Fun (24 working commands)
   { name: 'joke', aliases: ['joke2', 'progjoke'], sectionKey: 'Fun', usage: '.joke', description: 'Tell a random funny programmer or general joke.', badge: 'Humor', featured: true },
@@ -233,10 +243,13 @@ export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = [
   { name: 'kalima', aliases: ['pillarsislam', 'pillarsiman'], sectionKey: 'Islamic', usage: '.kalima', description: 'Display the 6 Kalimas and 5 Pillars of Islam.', badge: 'Iman' },
   { name: 'allahname', aliases: ['asmaulhusna'], sectionKey: 'Islamic', usage: '.allahname', description: 'Reflect on the Beautiful Names of Allah (Asma-ul-Husna).', badge: '99 Names' },
 
-  // 14. Owner (7 working diagnostic & control commands)
+  // 14. Owner (6 working diagnostic & control commands)
   { name: 'bothealth', aliases: ['botstats', 'stats', 'status'], sectionKey: 'Owner', usage: '.bothealth', description: 'Display real-time process health, memory usage, and active command count.', badge: 'Health', featured: true },
   { name: 'serverinfo', aliases: ['cpuinfo', 'memory'], sectionKey: 'Owner', usage: '.serverinfo', description: 'Inspect live Node.js runtime, OS platform, RAM RSS, and CPU architecture.', badge: 'Server' },
   { name: 'sessions', aliases: ['usagestats'], sectionKey: 'Owner', usage: '.sessions', description: 'View active Multi-Device session connection status and uptime.', badge: 'Session' },
+  { name: 'vaultstatus', aliases: ['cloudvault', 'giststatus'], sectionKey: 'Owner', usage: '.vaultstatus', description: 'Inspect encrypted GitHub Gist / Redis Cloud Vault sync status.', badge: 'Cloud Vault' },
+  { name: 'cachestats', aliases: ['mediacache', 'ramcache'], sectionKey: 'Owner', usage: '.cachestats', description: 'Inspect in-memory LRU media cache hits and memory footprint.', badge: 'Cache' },
+  { name: 'keepalive', aliases: ['pingstatus', 'uptimeworker'], sectionKey: 'Owner', usage: '.keepalive', description: 'Check 24/7 Render self-ping keep-alive worker status.', badge: '24/7 Worker' },
 ];
 
 export const FEI_COMMAND_LOOKUP: Map<string, FeiCommandSpec> = (() => {

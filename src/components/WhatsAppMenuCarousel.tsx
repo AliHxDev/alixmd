@@ -25,18 +25,19 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
   const [activeCardIndex, setActiveCardIndex] = useState(0);
   const [openedSectionKey, setOpenedSectionKey] = useState<string | null>(null);
 
-  // Group commands into 12 rich WhatsApp bot menu cards matching the user's video recording
-  const menuCards = FEI_MENU_SECTIONS.slice(0, 12).map((sec, idx) => {
+  // Group commands into 14 uniform WhatsApp bot menu cards (fixed 6 commands per card preview so card height never jumps!)
+  const totalCards = FEI_MENU_SECTIONS.length;
+  const menuCards = FEI_MENU_SECTIONS.map((sec, idx) => {
     const commandsInSec = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey === sec.key);
     return {
       index: idx + 1,
-      total: 12,
+      total: totalCards,
       sectionKey: sec.key,
       icon: sec.icon,
-      title: `${sec.icon} ${sec.key.toUpperCase()} (${idx + 1}/12)`,
+      title: `${sec.icon} ${sec.key.toUpperCase()} (${idx + 1}/${totalCards})`,
       badge: sec.badge,
       description: sec.description,
-      commands: commandsInSec.slice(0, 12), // up to 12 commands on card preview
+      commands: commandsInSec.slice(0, 6), // uniform 6 commands (3 rows x 2 cols) per card preview
       allCommands: commandsInSec, // full section commands for expanded submenu
     };
   });
@@ -134,18 +135,23 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
           </div>
         </div>
 
-        {/* Command Bullet List */}
+        {/* Command Bullet List (Uniform 6-item 3x2 grid — fixed height across all 14 cards) */}
         <div className="space-y-1.5 pt-1">
-          <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 mb-2">
-            📋 Available Commands in this Card ({currentCard.commands.length})
-          </p>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-60 overflow-y-auto pr-1">
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
+              📋 Featured in {currentCard.sectionKey} ({currentCard.commands.length} of {currentCard.allCommands.length})
+            </p>
+            <span className="text-[10px] font-mono text-slate-400">
+              Tap Open for all {currentCard.allCommands.length}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-h-[196px]">
             {currentCard.commands.map((cmd) => (
               <button
                 key={cmd.name}
                 type="button"
                 onClick={() => onCopyCommand(cmd.usage)}
-                className="group rounded-xl bg-[#111b21] hover:bg-emerald-950/40 border border-slate-800 hover:border-emerald-500/50 p-2.5 text-left transition-all cursor-pointer flex items-center justify-between gap-2"
+                className="group h-[58px] rounded-xl bg-[#111b21] hover:bg-emerald-950/40 border border-slate-800 hover:border-emerald-500/50 px-3 py-2 text-left transition-all cursor-pointer flex items-center justify-between gap-2"
               >
                 <div className="min-w-0">
                   <code className="font-mono text-xs font-bold text-emerald-300 group-hover:text-emerald-200 block truncate">
@@ -163,7 +169,7 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
 
         {/* Card Footer Brand / Watermark */}
         <div className="pt-2 border-t border-slate-800 flex items-center justify-between text-[11px] text-slate-400 font-mono">
-          <span className="text-emerald-400 font-bold">🔥 MR ALI MD | Card {currentCard.index}/12</span>
+          <span className="text-emerald-400 font-bold">🔥 MR ALI MD | Card {currentCard.index}/{currentCard.total}</span>
           <span>WhatsApp Multi-Device</span>
         </div>
 
