@@ -69,7 +69,25 @@ async function uploadTempImage(buffer) {
   return uploadToCatbox(buffer, 'image.jpg');
 }
 
+const { resolveTiooYoutube } = require('./ytFallbackAxios.cjs');
+
 async function fetchDownloadApi(base, url) {
+  if (/youtube\.com|youtu\.be/i.test(String(url || ''))) {
+    const yt = await resolveTiooYoutube(url);
+    const wantVideo = /ytmp4|video/i.test(String(base || ''));
+    const dl = wantVideo ? (yt.mp4 || yt.mp3) : (yt.mp3 || yt.mp4);
+    return {
+      status: true,
+      title: yt.title,
+      thumbnail: yt.thumbnail,
+      download: dl,
+      downloadUrl: dl,
+      download_url: dl,
+      dl,
+      url: dl,
+      result: { title: yt.title, thumbnail: yt.thumbnail, download: dl, download_url: dl, url: dl },
+    };
+  }
   const r = await axios.get(`${base}?url=${encodeURIComponent(url)}`, { timeout: 25000 });
   return r.data;
 }
@@ -83,11 +101,11 @@ module.exports = {
   screenshotWebsite,
   translate,
   uploadTempImage,
-  getEliteProTechDownloadByUrl: (u) => fetchDownloadApi('https://api.giftedtech.co.ke/api/download/alldl?apikey=gifted&url=' + encodeURIComponent(u), u),
-  getYupraDownloadByUrl: (u) => fetchDownloadApi('https://apis.davidcyriltech.my.id/download/ytmp3', u),
-  getOkatsuDownloadByUrl: (u) => fetchDownloadApi('https://apis.davidcyriltech.my.id/download/ytmp3', u),
-  getIzumiDownloadByUrl: (u) => fetchDownloadApi('https://apis.davidcyriltech.my.id/download/ytmp3', u),
-  getEliteProTechVideoByUrl: (u) => fetchDownloadApi('https://apis.davidcyriltech.my.id/download/ytmp4', u),
-  getYupraVideoByUrl: (u) => fetchDownloadApi('https://apis.davidcyriltech.my.id/download/ytmp4', u),
-  getOkatsuVideoByUrl: (u) => fetchDownloadApi('https://apis.davidcyriltech.my.id/download/ytmp4', u),
+  getEliteProTechDownloadByUrl: (u) => fetchDownloadApi('ytmp3', u),
+  getYupraDownloadByUrl: (u) => fetchDownloadApi('ytmp3', u),
+  getOkatsuDownloadByUrl: (u) => fetchDownloadApi('ytmp3', u),
+  getIzumiDownloadByUrl: (u) => fetchDownloadApi('ytmp3', u),
+  getEliteProTechVideoByUrl: (u) => fetchDownloadApi('ytmp4', u),
+  getYupraVideoByUrl: (u) => fetchDownloadApi('ytmp4', u),
+  getOkatsuVideoByUrl: (u) => fetchDownloadApi('ytmp4', u),
 };

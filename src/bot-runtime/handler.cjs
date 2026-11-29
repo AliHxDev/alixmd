@@ -27,10 +27,28 @@ async function isAdmin(sock, groupId, participantJid) {
   try {
     const meta = await sock.groupMetadata(groupId);
     const num = normalizeNum(participantJid);
+    let altNum = '';
+    try {
+      if (String(participantJid).endsWith('@lid')) {
+        const pn = await sock?.signalRepository?.lidMapping?.getPNForLID?.(participantJid);
+        altNum = normalizeNum(pn);
+      } else if (String(participantJid).endsWith('@s.whatsapp.net')) {
+        const lid = await sock?.signalRepository?.lidMapping?.getLIDForPN?.(participantJid);
+        altNum = normalizeNum(lid);
+      }
+    } catch {}
     return (meta?.participants || []).some((p) => {
-      const pNum = normalizeNum(p.id) || normalizeNum(p.phoneNumber);
+      const pIdNum = normalizeNum(p.id);
+      const pPhoneNum = normalizeNum(p.phoneNumber);
+      const pLidNum = normalizeNum(p.lid);
       const isAdm = p.admin === 'admin' || p.admin === 'superadmin';
-      return isAdm && (p.id === participantJid || (num && pNum === num));
+      if (!isAdm) return false;
+      return (
+        p.id === participantJid ||
+        p.lid === participantJid ||
+        (num && (pIdNum === num || pPhoneNum === num || pLidNum === num)) ||
+        (altNum && (pIdNum === altNum || pPhoneNum === altNum || pLidNum === altNum))
+      );
     });
   } catch {
     return false;

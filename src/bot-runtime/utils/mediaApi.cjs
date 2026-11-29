@@ -16,10 +16,32 @@ function maskKey(k) {
   return s.slice(0, 2) + '***' + s.slice(-2);
 }
 
+const { resolveTiooYoutube } = require('./ytFallbackAxios.cjs');
+
 async function knightDownload(endpoint, params = {}, opts = {}) {
+  const cleanEp = String(endpoint || '').toLowerCase();
+  const urlOrQuery = params?.url || params?.query || '';
+  if (urlOrQuery && (cleanEp.includes('yt') || /youtube\.com|youtu\.be/i.test(String(urlOrQuery)))) {
+    const yt = await resolveTiooYoutube(urlOrQuery);
+    const wantVideo = cleanEp.includes('ytmp4') || cleanEp.includes('ytvideo') || cleanEp.includes('video');
+    const dlUrl = wantVideo ? (yt.mp4 || yt.mp3) : (yt.mp3 || yt.mp4);
+    return {
+      download: dlUrl,
+      title: yt.title || '',
+      url: yt.sourceUrl,
+      raw: {
+        title: yt.title,
+        thumbnail: yt.thumbnail,
+        download: dlUrl,
+        download_url: dlUrl,
+        url: yt.sourceUrl,
+      },
+    };
+  }
+
   const { baseUrl, apiKey } = getMediaApiConfig();
-  const cleanEp = String(endpoint || '').startsWith('/') ? endpoint : `/${endpoint}`;
-  const fullUrl = `${baseUrl.replace(/\/+$/, '')}${cleanEp}`;
+  const ep = String(endpoint || '').startsWith('/') ? endpoint : `/${endpoint}`;
+  const fullUrl = `${baseUrl.replace(/\/+$/, '')}${ep}`;
   const res = await axios.get(fullUrl, {
     params: { apikey: apiKey, ...params },
     timeout: opts.timeout || 45000,

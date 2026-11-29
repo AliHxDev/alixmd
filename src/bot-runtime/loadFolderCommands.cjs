@@ -6,6 +6,8 @@ const { createRequire } = require('module');
 const adapter = require('./utils/adapter.cjs');
 const commandLoader = require('./utils/commandLoader.cjs');
 const baileysBridge = require('./lib/baileysBridge.cjs');
+const { createPluginAxios } = require('./utils/ytFallbackAxios.cjs');
+const pluginAxios = createPluginAxios();
 
 const ROOT_DIR = process.cwd();
 const COMMANDS_DIR = path.join(ROOT_DIR, 'commands');
@@ -56,6 +58,9 @@ function loadCjsCommandFile(filePath) {
   m.require = function patchedRequire(req) {
     if (req === '@whiskeysockets/baileys') {
       return baileysBridge.getBaileys();
+    }
+    if (req === 'axios') {
+      return pluginAxios;
     }
     const mapped = resolveInternalModule(filePath, req);
     if (mapped) {
@@ -142,6 +147,18 @@ function loadAllFolderCommands(force = false) {
         file: path.relative(ROOT_DIR, filePath).replace(/\\/g, '/'),
         error: err && err.message ? err.message : String(err),
       });
+    }
+  }
+
+  // Safe typo/shorthand aliases if not claimed by any plugin
+  const FALLBACK_ALIASES = {
+    gettpp: 'getpp',
+    getdp: 'getpp',
+    dp: 'getpp',
+  };
+  for (const [alias, targetName] of Object.entries(FALLBACK_ALIASES)) {
+    if (!commandsMap.has(alias) && commandsMap.has(targetName)) {
+      commandsMap.set(alias, commandsMap.get(targetName));
     }
   }
 

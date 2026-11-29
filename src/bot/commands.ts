@@ -852,69 +852,71 @@ export function handleCommand(
     }
   }
 
-  // 3. Custom Admin Panel commands override/supplement
-  if (options.customCommands) {
-    const explicitlyDisabled = options.customCommands.find(
-      (c) =>
-        c.enabled === 0 &&
-        (c.name.toLowerCase() === cmd ||
-          c.aliases.split(',').map((a) => a.trim().toLowerCase()).includes(cmd))
-    );
-    if (explicitlyDisabled) {
-      return `⚠️ Command *${activePrefixUsed}${cmd}* is disabled.`;
-    }
-  }
-
-  const dynamicCmd = options.customCommands
+  // 3. Check Admin Panel disabled state & custom overrides
+  const resolvedCustomCmd = options.customCommands
     ? options.customCommands.find(
         (c) =>
-          c.enabled !== 0 &&
-          (c.name.toLowerCase() === cmd ||
-            c.aliases.split(',').map((a) => a.trim().toLowerCase()).includes(cmd))
+          c.name.toLowerCase() === cmd ||
+          c.aliases.split(',').map((a) => a.trim().toLowerCase()).includes(cmd)
       )
-    : botDb.getCommandByName(cmd);
+    : undefined;
+  const dbCmd = !options.customCommands && typeof botDb !== 'undefined' ? botDb.getCommandByName(cmd) : undefined;
+  const dynamicCmd = resolvedCustomCmd || dbCmd;
 
-  if (dynamicCmd && dynamicCmd.enabled !== 0) {
-    if (dynamicCmd.is_js === 1 && dynamicCmd.source_code && options.sock) {
-      return (async () => {
-        try {
-          const result = await executeJsCommand(
-            dynamicCmd.source_code!,
-            options.sock,
-            {
-              id: options.rawMessage?.key?.id || `msg_${Date.now()}`,
-              raw: options.rawMessage,
-              remoteJid: options.remoteJid || '',
-              senderJid: options.senderJid || options.remoteJid || '',
-              senderName: userName,
-              pushName: options.senderName,
-              text: rawText,
-              isGroup,
-            },
-            cmdArgs,
-            {
-              prefix: configuredPrefix,
-              botName,
-              ownerName,
-              uptimeSec,
-              formattedUptime,
-              onMessageSent: options.onMessageSent,
-            }
-          );
-          if (dynamicCmd.last_error && typeof botDb !== 'undefined') {
-            botDb.updateCommandError(dynamicCmd.id, null);
+  if (dynamicCmd && dynamicCmd.enabled === 0) {
+    return `⚠️ Command *${activePrefixUsed}${cmd}* is disabled.`;
+  }
+
+  // Custom Admin JS plugin takes priority over built-in folder plugins
+  if (dynamicCmd && dynamicCmd.is_js === 1 && dynamicCmd.source_code && options.sock) {
+    return (async () => {
+      try {
+        const result = await executeJsCommand(
+          dynamicCmd.source_code!,
+          options.sock,
+          {
+            id: options.rawMessage?.key?.id || `msg_${Date.now()}`,
+            raw: options.rawMessage,
+            remoteJid: options.remoteJid || '',
+            senderJid: options.senderJid || options.remoteJid || '',
+            senderName: userName,
+            pushName: options.senderName,
+            text: rawText,
+            isGroup,
+          },
+          cmdArgs,
+          {
+            prefix: configuredPrefix,
+            botName,
+            ownerName,
+            uptimeSec,
+            formattedUptime,
+            onMessageSent: options.onMessageSent,
           }
-          return result;
-        } catch (err: any) {
-          const errMsg = err?.message || 'Unknown runtime error';
-          if (typeof botDb !== 'undefined') {
-            botDb.updateCommandError(dynamicCmd.id, errMsg);
-          }
-          return `⚠️ Error executing command *${activePrefixUsed}${dynamicCmd.name}*:\n_${errMsg}_`;
+        );
+        if (dynamicCmd.last_error && typeof botDb !== 'undefined') {
+          botDb.updateCommandError(dynamicCmd.id, null);
         }
-      })();
-    }
+        return result;
+      } catch (err: any) {
+        const errMsg = err?.message || 'Unknown runtime error';
+        if (typeof botDb !== 'undefined') {
+          botDb.updateCommandError(dynamicCmd.id, errMsg);
+        }
+        return `⚠️ Error executing command *${activePrefixUsed}${dynamicCmd.name}*:\n_${errMsg}_`;
+      }
+    })();
+  }
 
+  // Only short-circuit to static text when the admin created/customized a non-stub text command.
+  // Auto-seeded catalog placeholders (`╭━━〔 ... 〕━━┈⊷`) must NEVER block live /commands/** execution!
+  const isAutoSeededCatalogStub = Boolean(
+    dynamicCmd &&
+      dynamicCmd.is_js !== 1 &&
+      /^╭━━〔 .*? 〕━━┈⊷/.test(String(dynamicCmd.response || '').trim())
+  );
+
+  if (dynamicCmd && dynamicCmd.is_js !== 1 && !isAutoSeededCatalogStub) {
     return renderTemplate(dynamicCmd.response, {
       sender: userName,
       uptime: formattedUptime,
@@ -954,12 +956,31 @@ export function handleCommand(
         console.error(`[FolderCommand:${cmd}]`, errMsg);
         return `⚠️ Error running *${activePrefixUsed}${cmd}*:\n_${errMsg}_`;
       }
+      if (dynamicCmd) {
+        return renderTemplate(dynamicCmd.response, {
+          sender: userName,
+          uptime: formattedUptime,
+          botName,
+          prefix: configuredPrefix,
+          ownerName,
+        });
+      }
       return `⚠️ Command *${activePrefixUsed}${cmd}* not recognized.\nType *${configuredPrefix}menu* or *${configuredPrefix}swipemenu* to view available commands.`;
     })();
   }
 
   if (catalogMatch) {
     return `⚡ *${configuredPrefix}${catalogMatch.name}* (${catalogMatch.sectionKey}) — ${catalogMatch.description}\nUsage: ${catalogMatch.usage}`;
+  }
+
+  if (dynamicCmd) {
+    return renderTemplate(dynamicCmd.response, {
+      sender: userName,
+      uptime: formattedUptime,
+      botName,
+      prefix: configuredPrefix,
+      ownerName,
+    });
   }
 
   return `⚠️ Command *${activePrefixUsed}${cmd}* not recognized.\nType *${configuredPrefix}menu*, *${configuredPrefix}swipemenu*, or *${configuredPrefix}pair* to view available commands.`;

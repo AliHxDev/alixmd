@@ -25,6 +25,8 @@ export interface FolderLoadedCommand {
   execute: (sock: any, msg: any, args: string[], extra: any) => Promise<any>;
   handleTicTacToeMove?: (sock: any, msg: any, extra: any) => Promise<boolean>;
   handleMessage?: (sock: any, msg: any, extra: any) => Promise<any>;
+  handleGroupUpdate?: (sock: any, update: any, extra: any) => Promise<any>;
+  handleChat?: (sock: any, msg: any, text: string, senderId: string) => Promise<any>;
 }
 
 interface RuntimeBundle {
@@ -47,6 +49,12 @@ interface RuntimeBundle {
 }
 
 let cachedRuntime: RuntimeBundle | null = null;
+const spamTracker = new Map<string, { timestamps: number[]; lastText: string; repeatCount: number }>();
+
+const DEFAULT_BAD_WORDS = [
+  'fuck', 'bitch', 'asshole', 'bastard', 'motherfucker', 'madarchod',
+  'bhenchod', 'chutiya', 'gandu', 'randi', 'harami', 'kamina', 'bsdk',
+];
 
 function getRuntime(): RuntimeBundle {
   if (cachedRuntime) return cachedRuntime;
@@ -117,6 +125,118 @@ function normalizeNum(jidOrPhone: string | undefined | null): string {
     .replace(/\D/g, '');
 }
 
+function normalizePnJid(jid: string | undefined | null): string {
+  const s = String(jid || '').trim();
+  if (!s) return '';
+  if (s.endsWith('@s.whatsapp.net')) {
+    const num = normalizeNum(s);
+    return num ? `${num}@s.whatsapp.net` : s;
+  }
+  return s;
+}
+
+/**
+ * Unwraps ephemeralMessage / documentWithCaptionMessage / editedMessage wrappers
+ * while strictly preserving viewOnceMessage / viewOnceMessageV2 / viewOnceMessageV2Extension
+ * so .vv, .vv2, .viewonce, .take, .getpp, .kick, .promote, etc. work inside disappearing chats.
+ */
+function unwrapContainerPreserveViewOnce(raw: any): any {
+  let m = raw;
+  for (let i = 0; i < 6 && m && typeof m === 'object'; i++) {
+    if (m.ephemeralMessage?.message) m = m.ephemeralMessage.message;
+    else if (m.documentWithCaptionMessage?.message) m = m.documentWithCaptionMessage.message;
+    else if (m.editedMessage?.message) m = m.editedMessage.message;
+    else break;
+  }
+  return m;
+}
+
+function normalizeMessageForPlugin(msg: any): any {
+  if (!msg || typeof msg !== 'object') return msg;
+  const unwrapped = unwrapContainerPreserveViewOnce(msg.message);
+  if (!unwrapped || typeof unwrapped !== 'object') return msg;
+
+  const clonedMsgObj: Record<string, any> = { ...unwrapped };
+  const ctxKeys = [
+    'extendedTextMessage',
+    'imageMessage',
+    'videoMessage',
+    'audioMessage',
+    'documentMessage',
+    'stickerMessage',
+    'buttonsResponseMessage',
+    'listResponseMessage',
+  ];
+
+  for (const k of ctxKeys) {
+    if (clonedMsgObj[k]?.contextInfo?.quotedMessage) {
+      const qUnwrapped = unwrapContainerPreserveViewOnce(clonedMsgObj[k].contextInfo.quotedMessage);
+      if (qUnwrapped && qUnwrapped !== clonedMsgObj[k].contextInfo.quotedMessage) {
+        clonedMsgObj[k] = {
+          ...clonedMsgObj[k],
+          contextInfo: {
+            ...clonedMsgObj[k].contextInfo,
+            quotedMessage: qUnwrapped,
+          },
+        };
+      }
+    }
+  }
+
+  return {
+    ...msg,
+    key: msg.key ? { ...msg.key } : undefined,
+    message: clonedMsgObj,
+  };
+}
+
+async function resolvePnJid(
+  sock: any,
+  jid: string | undefined | null,
+  participants: any[] = [],
+  msgKey?: any
+): Promise<string> {
+  const raw = String(jid || '').trim();
+  if (!raw) return '';
+  if (raw.endsWith('@s.whatsapp.net')) return normalizePnJid(raw);
+
+  if (msgKey?.remoteJid === raw && msgKey?.remoteJidAlt && String(msgKey.remoteJidAlt).endsWith('@s.whatsapp.net')) {
+    return normalizePnJid(msgKey.remoteJidAlt);
+  }
+  if (msgKey?.participant === raw && msgKey?.participantAlt && String(msgKey.participantAlt).endsWith('@s.whatsapp.net')) {
+    return normalizePnJid(msgKey.participantAlt);
+  }
+
+  const rawNum = normalizeNum(raw);
+  for (const p of participants || []) {
+    if (
+      p.id === raw ||
+      p.lid === raw ||
+      (rawNum && (normalizeNum(p.lid) === rawNum || normalizeNum(p.id) === rawNum))
+    ) {
+      if (p.phoneNumber) {
+        const pNum = normalizeNum(p.phoneNumber);
+        if (pNum) return `${pNum}@s.whatsapp.net`;
+      }
+      if (p.id && String(p.id).endsWith('@s.whatsapp.net')) {
+        return normalizePnJid(p.id);
+      }
+    }
+  }
+
+  try {
+    if (raw.endsWith('@lid') && sock?.signalRepository?.lidMapping?.getPNForLID) {
+      const pn = await sock.signalRepository.lidMapping.getPNForLID(raw);
+      if (pn) {
+        const pnNum = normalizeNum(pn);
+        if (pnNum) return `${pnNum}@s.whatsapp.net`;
+      }
+    }
+  } catch {}
+
+  return raw;
+}
+
 export function recordGroupActivity(chatId: string, senderJid: string): void {
   try {
     if (chatId && chatId.endsWith('@g.us') && senderJid) {
@@ -125,7 +245,12 @@ export function recordGroupActivity(chatId: string, senderJid: string): void {
   } catch {}
 }
 
-function wrapSocketForTracking(sock: any, onMessageSent?: (sentId: string, text: string) => void) {
+function wrapSocketForTracking(
+  sock: any,
+  onMessageSent?: (sentId: string, text: string) => void,
+  participants: any[] = [],
+  msgKey?: any
+) {
   if (!sock) return sock;
   return new Proxy(sock, {
     get(target, prop, receiver) {
@@ -142,6 +267,25 @@ function wrapSocketForTracking(sock: any, onMessageSent?: (sentId: string, text:
             onMessageSent(sent.key.id, textPreview);
           }
           return sent;
+        };
+      }
+      if (prop === 'profilePictureUrl' && typeof target.profilePictureUrl === 'function') {
+        return async (jid: string, type: any = 'image') => {
+          try {
+            const url = await target.profilePictureUrl(jid, type);
+            if (url) return url;
+          } catch (primaryErr) {
+            const resolved = await resolvePnJid(target, jid, participants, msgKey);
+            if (resolved && resolved !== jid) {
+              return await target.profilePictureUrl(resolved, type);
+            }
+            throw primaryErr;
+          }
+          const resolved = await resolvePnJid(target, jid, participants, msgKey);
+          if (resolved && resolved !== jid) {
+            return await target.profilePictureUrl(resolved, type);
+          }
+          return undefined;
         };
       }
       const val = Reflect.get(target, prop, receiver);
@@ -174,12 +318,12 @@ export async function executeFolderCommand(
   const rt = getRuntime();
   const {
     sock,
-    msg,
+    msg: rawMsg,
     args,
     commandName,
     rawText,
     remoteJid,
-    senderJid,
+    senderJid: rawSenderJid,
     senderName,
     ownerPhone,
     prefix,
@@ -189,9 +333,54 @@ export async function executeFolderCommand(
     onMessageSent,
   } = options;
 
+  const msg = normalizeMessageForPlugin(rawMsg);
   const isGroup = Boolean(remoteJid && remoteJid.endsWith('@g.us'));
-  const senderNum = normalizeNum(senderJid);
   const botNum = normalizeNum(sock?.user?.id || ownerPhone);
+
+  let groupMetadata: any = null;
+  let participants: any[] = [];
+
+  if (isGroup && sock?.groupMetadata) {
+    try {
+      groupMetadata = await sock.groupMetadata(remoteJid);
+      participants = Array.isArray(groupMetadata?.participants) ? groupMetadata.participants : [];
+    } catch {}
+  }
+
+  // Resolve effective sender JID carefully:
+  // - For .vv2 / .viewonce2 when bot owner runs it (`fromMe`), route to owner's private self-chat PN JID!
+  // - In private DMs for other commands (e.g. .getpp), target the chat partner's PN JID ("jiski chat me likha").
+  // - In groups, resolve member @lid -> PN @s.whatsapp.net when available.
+  const isPrivateRevealCmd = cmd.name === 'vv2' || cmd.name === 'viewonce2';
+  let effectiveSenderJid = rawSenderJid;
+
+  if (isPrivateRevealCmd && msg?.key?.fromMe && botNum) {
+    effectiveSenderJid = `${botNum}@s.whatsapp.net`;
+  } else if (!isGroup) {
+    const partnerRaw = msg?.key?.remoteJidAlt || remoteJid || rawSenderJid;
+    effectiveSenderJid = await resolvePnJid(sock, partnerRaw, [], msg?.key);
+  } else {
+    const candidateRaw = msg?.key?.participantAlt || msg?.key?.participant || rawSenderJid;
+    effectiveSenderJid = await resolvePnJid(sock, candidateRaw, participants, msg?.key);
+  }
+
+  const senderNum = normalizeNum(effectiveSenderJid);
+  const rawSenderNum = normalizeNum(rawSenderJid);
+  const participantNum = normalizeNum(msg?.key?.participant);
+
+  let senderAltLidNum = '';
+  let botLidNum = normalizeNum(sock?.user?.lid);
+  try {
+    const lidMap = sock?.signalRepository?.lidMapping;
+    if (lidMap) {
+      if (effectiveSenderJid?.endsWith('@s.whatsapp.net') && typeof lidMap.getLIDForPN === 'function') {
+        senderAltLidNum = normalizeNum(await lidMap.getLIDForPN(effectiveSenderJid));
+      }
+      if (!botLidNum && botNum && typeof lidMap.getLIDForPN === 'function') {
+        botLidNum = normalizeNum(await lidMap.getLIDForPN(`${botNum}@s.whatsapp.net`));
+      }
+    }
+  } catch {}
 
   const configuredOwners = (Array.isArray(rt.config.ownerNumber)
     ? rt.config.ownerNumber
@@ -210,40 +399,43 @@ export async function executeFolderCommand(
   );
   const isSudo = Boolean(isOwner || (senderNum && sudoNums.includes(senderNum)));
 
-  let groupMetadata: any = null;
-  let participants: any[] = [];
   let isAdmin = false;
   let isBotAdmin = false;
 
-  if (isGroup && sock?.groupMetadata) {
-    try {
-      groupMetadata = await sock.groupMetadata(remoteJid);
-      participants = Array.isArray(groupMetadata?.participants) ? groupMetadata.participants : [];
-      const botLidNum = normalizeNum(sock?.user?.lid);
+  if (isGroup && participants.length > 0) {
+    const senderCandidates = new Set(
+      [senderNum, rawSenderNum, participantNum, senderAltLidNum].filter(Boolean)
+    );
+    const botCandidates = new Set([botNum, botLidNum].filter(Boolean));
 
-      for (const p of participants) {
-        const pAdm = p.admin === 'admin' || p.admin === 'superadmin';
-        if (!pAdm) continue;
-        const pIdNum = normalizeNum(p.id);
-        const pPhoneNum = normalizeNum(p.phoneNumber);
-        const pLidNum = normalizeNum(p.lid);
-        if (
-          p.id === senderJid ||
-          (senderNum && (pIdNum === senderNum || pPhoneNum === senderNum || pLidNum === senderNum))
-        ) {
-          isAdmin = true;
-        }
-        if (
-          (botNum && (pIdNum === botNum || pPhoneNum === botNum)) ||
-          (botLidNum && (pLidNum === botLidNum || pIdNum === botLidNum))
-        ) {
-          isBotAdmin = true;
-        }
+    for (const p of participants) {
+      const pAdm = p.admin === 'admin' || p.admin === 'superadmin';
+      if (!pAdm) continue;
+      const pIdNum = normalizeNum(p.id);
+      const pPhoneNum = normalizeNum(p.phoneNumber);
+      const pLidNum = normalizeNum(p.lid);
+
+      if (
+        p.id === effectiveSenderJid ||
+        p.id === rawSenderJid ||
+        (pIdNum && senderCandidates.has(pIdNum)) ||
+        (pPhoneNum && senderCandidates.has(pPhoneNum)) ||
+        (pLidNum && senderCandidates.has(pLidNum))
+      ) {
+        isAdmin = true;
       }
-    } catch {}
+
+      if (
+        (pIdNum && botCandidates.has(pIdNum)) ||
+        (pPhoneNum && botCandidates.has(pPhoneNum)) ||
+        (pLidNum && botCandidates.has(pLidNum))
+      ) {
+        isBotAdmin = true;
+      }
+    }
   }
 
-  const proxiedSock = wrapSocketForTracking(sock, onMessageSent);
+  const proxiedSock = wrapSocketForTracking(sock, onMessageSent, participants, msg?.key);
 
   let capturedText: string | null = null;
 
@@ -309,8 +501,8 @@ export async function executeFolderCommand(
 
   const extra = {
     from: remoteJid,
-    sender: senderJid,
-    senderJid,
+    sender: effectiveSenderJid,
+    senderJid: effectiveSenderJid,
     pushName: senderName || 'User',
     isGroup,
     isOwner,
@@ -356,6 +548,54 @@ export async function executeFolderCommand(
   return capturedText;
 }
 
+async function enforceGroupAction(
+  sock: any,
+  chatId: string,
+  msg: any,
+  senderJid: string,
+  action: 'delete' | 'kick' | 'warn',
+  reason: string
+): Promise<boolean> {
+  const rt = getRuntime();
+  try {
+    await sock.sendMessage(chatId, { delete: msg.key });
+  } catch {}
+
+  if (action === 'kick') {
+    try {
+      await sock.sendMessage(chatId, {
+        text: `🚫 @${senderJid.split('@')[0]} removed: ${reason}`,
+        mentions: [senderJid],
+      });
+      await sock.groupParticipantsUpdate(chatId, [senderJid], 'remove');
+    } catch {}
+    return true;
+  }
+
+  if (action === 'warn') {
+    try {
+      const warn = rt.database.addWarning(chatId, senderJid, reason);
+      const maxWarnings = Number(rt.config.maxWarnings || 3);
+      if (warn.count >= maxWarnings) {
+        rt.database.clearWarnings(chatId, senderJid);
+        await sock.sendMessage(chatId, {
+          text: `⚠️ @${senderJid.split('@')[0]} reached ${maxWarnings}/${maxWarnings} warnings (${reason}) and was removed.`,
+          mentions: [senderJid],
+        });
+        await sock.groupParticipantsUpdate(chatId, [senderJid], 'remove');
+      } else {
+        await sock.sendMessage(chatId, {
+          text: `⚠️ @${senderJid.split('@')[0]} warned (${warn.count}/${maxWarnings}): ${reason}`,
+          mentions: [senderJid],
+        });
+      }
+    } catch {}
+    return true;
+  }
+
+  return true;
+}
+
 export async function runPassiveFolderHooks(options: {
   sock: any;
   msg: any;
@@ -371,11 +611,27 @@ export async function runPassiveFolderHooks(options: {
 }): Promise<boolean> {
   try {
     const rt = getRuntime();
-    const { sock, msg, remoteJid, senderJid, senderName, ownerPhone, prefix, botName, ownerName, rawText, onMessageSent } = options;
-    const proxiedSock = wrapSocketForTracking(sock, onMessageSent);
+    const {
+      sock,
+      msg: rawMsg,
+      remoteJid,
+      senderJid: rawSenderJid,
+      senderName,
+      ownerPhone,
+      prefix,
+      botName,
+      ownerName,
+      rawText,
+      onMessageSent,
+    } = options;
+    const msg = normalizeMessageForPlugin(rawMsg);
+    const proxiedSock = wrapSocketForTracking(sock, onMessageSent, [], msg?.key);
     const botNum = normalizeNum(sock?.user?.id || ownerPhone);
     const sessionNumber = normalizeNum(ownerPhone || botNum) || 'primary';
     const isGroup = Boolean(remoteJid && remoteJid.endsWith('@g.us'));
+    const senderJid = isGroup
+      ? await resolvePnJid(sock, rawSenderJid, [], msg?.key)
+      : await resolvePnJid(sock, msg?.key?.remoteJidAlt || rawSenderJid, [], msg?.key);
 
     const extra: any = {
       from: remoteJid,
@@ -402,34 +658,169 @@ export async function runPassiveFolderHooks(options: {
       { number: sessionNumber, sock: proxiedSock, getSock: () => proxiedSock },
       async () => {
         const cleanTrim = String(rawText || '').trim();
+        const commandsMap = rt.loader.loadAllFolderCommands().commandsMap;
 
         // 1. TicTacToe in-game moves (1-9 or surrender)
         if (/^[1-9]$/.test(cleanTrim) || /^(surrender|give up)$/i.test(cleanTrim)) {
-          const ttt = rt.loader.loadAllFolderCommands().commandsMap.get('tictactoe');
+          const ttt = commandsMap.get('tictactoe');
           if (ttt && typeof ttt.handleTicTacToeMove === 'function') {
             const moved = await ttt.handleTicTacToeMove(proxiedSock, msg, extra);
             if (moved) return true;
           }
         }
 
-        // 2. Auto-reply triggers (only if triggers exist)
+        // 2. Group passive moderation protections & chatbot
+        if (isGroup && !msg?.key?.fromMe) {
+          const gs = rt.database.getGroupSettings(remoteJid);
+          const anyGroupModEnabled = Boolean(
+            gs.antilink ||
+              gs.antibadword ||
+              gs.antisticker ||
+              gs.antitoxic ||
+              gs.antitag ||
+              gs.antimention ||
+              gs.antigroupmention ||
+              gs.antigroupstatus ||
+              gs.antiSpam ||
+              gs.antibot
+          );
+
+          let isSenderAdmin = false;
+          let participants: any[] = [];
+          if (anyGroupModEnabled && proxiedSock?.groupMetadata) {
+            try {
+              const meta = await proxiedSock.groupMetadata(remoteJid);
+              participants = Array.isArray(meta?.participants) ? meta.participants : [];
+              const sNum = normalizeNum(senderJid);
+              const rawNum = normalizeNum(rawSenderJid);
+              isSenderAdmin = participants.some((p: any) => {
+                if (p.admin !== 'admin' && p.admin !== 'superadmin') return false;
+                const pIdNum = normalizeNum(p.id);
+                const pPhoneNum = normalizeNum(p.phoneNumber);
+                const pLidNum = normalizeNum(p.lid);
+                return (
+                  p.id === senderJid ||
+                  p.id === rawSenderJid ||
+                  (sNum && (pIdNum === sNum || pPhoneNum === sNum || pLidNum === sNum)) ||
+                  (rawNum && (pIdNum === rawNum || pPhoneNum === rawNum || pLidNum === rawNum))
+                );
+              });
+            } catch {}
+          }
+
+          const sNum = normalizeNum(senderJid);
+          const configuredOwners = (Array.isArray(rt.config.ownerNumber)
+            ? rt.config.ownerNumber
+            : [rt.config.ownerNumber]
+          ).map(normalizeNum);
+          const isExempt = Boolean(
+            isSenderAdmin ||
+              (sNum && configuredOwners.includes(sNum)) ||
+              (botNum && sNum === botNum)
+          );
+
+          if (anyGroupModEnabled && !isExempt) {
+            // Antigroupstatus
+            if (gs.antigroupstatus && (msg?.message?.groupStatusMentionMessage || msg?.message?.statusMentionMessage)) {
+              return enforceGroupAction(proxiedSock, remoteJid, msg, senderJid, gs.antigroupstatusAction || 'delete', 'Group status not allowed');
+            }
+
+            // Antisticker
+            if (gs.antisticker && msg?.message?.stickerMessage) {
+              return enforceGroupAction(proxiedSock, remoteJid, msg, senderJid, gs.antistickerAction || 'delete', 'Stickers are not allowed');
+            }
+
+            // Antilink
+            if (gs.antilink && cleanTrim && /(?:https?:\/\/|chat\.whatsapp\.com\/|whatsapp\.com\/channel\/|wa\.me\/)/i.test(cleanTrim)) {
+              return enforceGroupAction(proxiedSock, remoteJid, msg, senderJid, gs.antilinkAction || 'delete', 'Links are not allowed');
+            }
+
+            // Antibadword / Antitoxic
+            if ((gs.antibadword || gs.antitoxic) && cleanTrim) {
+              const lower = cleanTrim.toLowerCase();
+              const customList: string[] = Array.isArray(gs.badWords) && gs.badWords.length ? gs.badWords : DEFAULT_BAD_WORDS;
+              if (customList.some((w) => new RegExp(`\\b${String(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lower))) {
+                return enforceGroupAction(proxiedSock, remoteJid, msg, senderJid, gs.antibadwordAction || 'delete', 'Inappropriate language');
+              }
+            }
+
+            // Antitag / Antigroupmention
+            const mentions =
+              msg?.message?.extendedTextMessage?.contextInfo?.mentionedJid ||
+              msg?.message?.imageMessage?.contextInfo?.mentionedJid ||
+              msg?.message?.videoMessage?.contextInfo?.mentionedJid ||
+              [];
+            if (
+              (gs.antitag || gs.antimention || gs.antigroupmention) &&
+              Array.isArray(mentions) &&
+              mentions.length >= Math.max(5, Math.floor((participants.length || 10) * 0.5))
+            ) {
+              const act = gs.antitagAction || gs.antigroupmentionAction || 'delete';
+              return enforceGroupAction(proxiedSock, remoteJid, msg, senderJid, act, 'Mass tagging is not allowed');
+            }
+
+            // Antispam
+            if (gs.antiSpam && cleanTrim) {
+              const key = `${remoteJid}::${sNum || senderJid}`;
+              const now = Date.now();
+              const rec = spamTracker.get(key) || { timestamps: [], lastText: '', repeatCount: 0 };
+              rec.timestamps = rec.timestamps.filter((t) => now - t < 8000);
+              rec.timestamps.push(now);
+              if (rec.lastText === cleanTrim) {
+                rec.repeatCount += 1;
+              } else {
+                rec.lastText = cleanTrim;
+                rec.repeatCount = 1;
+              }
+              spamTracker.set(key, rec);
+              if (rec.timestamps.length >= 5 || rec.repeatCount >= 3) {
+                rec.timestamps = [];
+                rec.repeatCount = 0;
+                return enforceGroupAction(proxiedSock, remoteJid, msg, senderJid, gs.antiSpamAction || 'warn', 'Spam detected');
+              }
+            }
+          }
+
+          // Chatbot (reply or @mention of bot)
+          if (gs.chatbot && cleanTrim) {
+            const cb = commandsMap.get('chatbot');
+            const ctx = msg?.message?.extendedTextMessage?.contextInfo;
+            const mentioned = ctx?.mentionedJid || [];
+            const botMentioned = mentioned.some((j: string) => normalizeNum(j) === botNum || j === sock?.user?.lid);
+            const repliedToBot = ctx?.participant && (normalizeNum(ctx.participant) === botNum || ctx.participant === sock?.user?.lid);
+            if ((botMentioned || repliedToBot) && cb && typeof cb.handleChat === 'function') {
+              await cb.handleChat(proxiedSock, msg, cleanTrim, senderJid);
+              return true;
+            }
+          }
+        }
+
+        // 3. Auto-reply triggers (only if triggers exist)
         const triggers = rt.database.getGlobalSetting('autoreply_triggers');
         if (triggers && Object.keys(triggers).length > 0) {
-          const ar = rt.loader.loadAllFolderCommands().commandsMap.get('autoreply');
+          const ar = commandsMap.get('autoreply');
           if (ar && typeof ar.handleMessage === 'function') {
             await ar.handleMessage(proxiedSock, msg, extra);
           }
         }
 
-        // 3. First-message auto-responder (private chat when configured)
-        const fm = rt.loader.loadAllFolderCommands().commandsMap.get('firstmessage');
+        // 4. First-message auto-responder (private chat when configured)
+        const fm = commandsMap.get('firstmessage');
         if (!isGroup && fm && typeof fm.handleMessage === 'function' && rt.database.getGlobalSetting('firstmessage_enabled')) {
           await fm.handleMessage(proxiedSock, msg, extra);
         }
 
-        // 4. Anti-viewonce auto-forward
-        const avo = rt.loader.loadAllFolderCommands().commandsMap.get('antiviewonce');
-        if (avo && typeof avo.handleMessage === 'function' && (msg?.message?.viewOnceMessage || msg?.message?.viewOnceMessageV2)) {
+        // 5. Anti-viewonce auto-forward
+        const avo = commandsMap.get('antiviewonce');
+        const hasVo = Boolean(
+          msg?.message?.viewOnceMessage ||
+            msg?.message?.viewOnceMessageV2 ||
+            msg?.message?.viewOnceMessageV2Extension ||
+            msg?.message?.imageMessage?.viewOnce ||
+            msg?.message?.videoMessage?.viewOnce ||
+            msg?.message?.audioMessage?.viewOnce
+        );
+        if (avo && typeof avo.handleMessage === 'function' && hasVo) {
           await avo.handleMessage(proxiedSock, msg, extra);
         }
 
@@ -438,5 +829,77 @@ export async function runPassiveFolderHooks(options: {
     );
   } catch {
     return false;
+  }
+}
+
+export async function runGroupParticipantsHooks(options: {
+  sock: any;
+  update: { id: string; participants: any[]; action: string };
+  ownerPhone?: string;
+  onMessageSent?: (sentId: string, text: string) => void;
+}): Promise<void> {
+  try {
+    const rt = getRuntime();
+    const { sock, update, ownerPhone, onMessageSent } = options;
+    const groupId = update?.id;
+    if (!groupId || !groupId.endsWith('@g.us')) return;
+
+    const gs = rt.database.getGroupSettings(groupId);
+    if (!gs.antifake && !gs.welcome && !gs.goodbye) return;
+
+    const proxiedSock = wrapSocketForTracking(sock, onMessageSent);
+    const botNum = normalizeNum(sock?.user?.id || ownerPhone);
+    const sessionNumber = normalizeNum(ownerPhone || botNum) || 'primary';
+
+    let groupMetadata: any = null;
+    try {
+      if (proxiedSock?.groupMetadata) {
+        groupMetadata = await proxiedSock.groupMetadata(groupId);
+      }
+    } catch {}
+
+    await rt.sessionContext.runWithSession(
+      { number: sessionNumber, sock: proxiedSock, getSock: () => proxiedSock },
+      async () => {
+        if (update.action === 'add' && gs.antifake) {
+          const af = rt.loader.loadAllFolderCommands().commandsMap.get('antifake');
+          if (af && typeof af.handleGroupUpdate === 'function') {
+            await af.handleGroupUpdate(proxiedSock, update, { groupMetadata });
+          }
+        }
+
+        const participantList = (update.participants || [])
+          .map((p: any) => (typeof p === 'string' ? p : p?.id || p?.jid || p?.participant))
+          .filter(Boolean);
+
+        if (!participantList.length) return;
+
+        if (update.action === 'add' && gs.welcome) {
+          const groupName = groupMetadata?.subject || 'this group';
+          const template = gs.welcomeMessage?.trim() || '👋 Welcome @user to *@group*!';
+          for (const memberJid of participantList) {
+            const pnJid = await resolvePnJid(proxiedSock, memberJid, groupMetadata?.participants || []);
+            const tag = `@${pnJid.split('@')[0]}`;
+            const text = template
+              .replace(/@user|\{user\}/gi, tag)
+              .replace(/@group|\{group\}/gi, groupName);
+            await proxiedSock.sendMessage(groupId, { text, mentions: [pnJid] });
+          }
+        } else if (update.action === 'remove' && gs.goodbye) {
+          const groupName = groupMetadata?.subject || 'this group';
+          const template = gs.goodbyeMessage?.trim() || '👋 Goodbye @user from *@group*.';
+          for (const memberJid of participantList) {
+            const pnJid = await resolvePnJid(proxiedSock, memberJid, groupMetadata?.participants || []);
+            const tag = `@${pnJid.split('@')[0]}`;
+            const text = template
+              .replace(/@user|\{user\}/gi, tag)
+              .replace(/@group|\{group\}/gi, groupName);
+            await proxiedSock.sendMessage(groupId, { text, mentions: [pnJid] });
+          }
+        }
+      }
+    );
+  } catch (err: any) {
+    console.warn(`[groupParticipantsHook] ${err?.message || err}`);
   }
 }

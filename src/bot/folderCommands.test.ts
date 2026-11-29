@@ -1,20 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import sharp from 'sharp';
+import * as baileys from '@whiskeysockets/baileys';
 import {
   getLoadedFolderStats,
   findFolderCommand,
   executeFolderCommand,
   recordGroupActivity,
   runPassiveFolderHooks,
+  runGroupParticipantsHooks,
 } from './folderCommandExecutor.ts';
 import { handleCommand } from './commands.ts';
 
 function createMockSock(botNum = '923000000001') {
   const sentMessages: Array<{ jid: string; content: any; opts: any; id: string }> = [];
+  const participantActions: Array<{ chatId: string; participants: string[]; action: string }> = [];
   let seq = 1;
 
   const sock: any = {
-    user: { id: `${botNum}@s.whatsapp.net`, name: 'ALI-MD TEST' },
+    user: { id: `${botNum}@s.whatsapp.net`, lid: '111111111111@lid', name: 'ALI-MD TEST' },
     sendMessage: async (jid: string, content: any, opts: any = {}) => {
       const id = `mock_sent_${seq++}`;
       sentMessages.push({ jid, content, opts, id });
@@ -24,14 +29,24 @@ function createMockSock(botNum = '923000000001') {
       id: jid,
       subject: 'Test Group',
       participants: [
-        { id: `${botNum}@s.whatsapp.net`, admin: 'admin' },
-        { id: '923001111111@s.whatsapp.net', admin: 'superadmin' },
-        { id: '923002222222@s.whatsapp.net', admin: null },
+        { id: `${botNum}@s.whatsapp.net`, lid: '111111111111@lid', admin: 'admin' },
+        { id: '923001111111@s.whatsapp.net', lid: '222222222222@lid', phoneNumber: '923001111111', admin: 'superadmin' },
+        { id: '333333333333@lid', lid: '333333333333@lid', phoneNumber: '923002222222', admin: null },
       ],
     }),
+    groupParticipantsUpdate: async (chatId: string, participants: string[], action: string) => {
+      participantActions.push({ chatId, participants, action });
+      return [];
+    },
+    signalRepository: {
+      lidMapping: {
+        getPNForLID: async (lid: string) => (lid.startsWith('333333') ? '923002222222@s.whatsapp.net' : null),
+        getLIDForPN: async (pn: string) => (pn.startsWith('923001111111') ? '222222222222@lid' : null),
+      },
+    },
   };
 
-  return { sock, sentMessages };
+  return { sock, sentMessages, participantActions };
 }
 
 test('loadAllFolderCommands loads all 456 plugin files cleanly with 0 errors', () => {
@@ -40,8 +55,7 @@ test('loadAllFolderCommands loads all 456 plugin files cleanly with 0 errors', (
   assert.equal(stats.totalFiles, 456);
   assert.ok(stats.uniqueCount >= 1182, `Expected >= 1182 unique commands, got ${stats.uniqueCount}`);
 
-  // Sample commands across categories and module formats
-  for (const name of ['menu', 'list', 'ping', 'ai', 'claude', 'calc', 'b64enc', 'ctof', 'reversetext', 'ban', 'kick', 'ttt', 'groupstats', 'play', 'tiktok']) {
+  for (const name of ['menu', 'list', 'ping', 'ai', 'claude', 'calc', 'b64enc', 'ctof', 'reversetext', 'ban', 'kick', 'ttt', 'groupstats', 'play', 'tiktok', 'getpp', 'gettpp', 'take', 'vv', 'vv2', 'yt']) {
     const cmd = findFolderCommand(name);
     assert.ok(cmd, `Expected folder command "${name}" to be registered`);
     assert.equal(typeof cmd.execute, 'function');
@@ -66,29 +80,406 @@ test('folder commands execute end-to-end across module styles and fire onMessage
     return sentMessages.slice(before);
   };
 
-  // Math command (.calc)
   const calcOut = await runLive('.calc (25 * 4) + 10');
   assert.ok(calcOut.some((m) => String(m.content?.text || '').includes('110')));
 
-  // Encode command (.b64enc)
   const b64Out = await runLive('.b64enc hello world');
   assert.ok(b64Out.some((m) => String(m.content?.text || '').includes('aGVsbG8gd29ybGQ=')));
 
-  // Convert command (.ctof)
   const ctofOut = await runLive('.ctof 100');
   assert.ok(ctofOut.some((m) => String(m.content?.text || '').includes('212')));
 
-  // Texttools command (.reversetext)
   const revOut = await runLive('.reversetext alimd');
   assert.ok(revOut.some((m) => String(m.content?.text || '').includes('dmila')));
 
-  // Group stats tracking + .groupstats command in group
   const groupJid = '120363000000000001@g.us';
   recordGroupActivity(groupJid, '923002222222@s.whatsapp.net');
   const gsOut = await runLive('.groupstats', '923001111111@s.whatsapp.net', groupJid);
   assert.ok(gsOut.length >= 1);
 
   assert.ok(trackedSentIds.length >= 4, 'Expected onMessageSent to record every outgoing command message ID');
+});
+
+test('handleCommand against real seeded botDb executes real plugins instead of returning static text boxes', async () => {
+  const { sock, sentMessages } = createMockSock();
+  const res = await handleCommand('.calc 7*8', {
+    sock,
+    senderName: 'Ali',
+    remoteJid: '923002222222@s.whatsapp.net',
+    senderJid: '923002222222@s.whatsapp.net',
+    rawMessage: {
+      key: { id: 'realdb_1', remoteJid: '923002222222@s.whatsapp.net', fromMe: false },
+      message: { conversation: '.calc 7*8' },
+    },
+  });
+
+  // Must NOT be the static catalog box
+  assert.equal(String(res || '').includes('╭━━〔'), false);
+  // Must have actually executed calc.js and sent 56
+  assert.ok(sentMessages.some((m) => String(m.content?.text || '').includes('56')));
+});
+
+test('.getpp and .gettpp fetch profile picture in DM (fromMe + @lid) and ephemeral group replies', async () => {
+  const tinyPng = await sharp({
+    create: { width: 8, height: 8, channels: 4, background: { r: 10, g: 120, b: 220, alpha: 1 } },
+  }).png().toBuffer();
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'image/png' });
+    res.end(tinyPng);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const { sock, sentMessages } = createMockSock('923000000001');
+    const ppCalls: string[] = [];
+    sock.profilePictureUrl = async (jid: string) => {
+      ppCalls.push(jid);
+      if (jid.endsWith('@lid')) throw new Error('item-not-found');
+      return `${baseUrl}/pp/${encodeURIComponent(jid)}.png`;
+    };
+
+    // 1) Owner runs .gettpp in someone's @lid DM (`fromMe: true`) -> should get partner's PN PP!
+    await handleCommand('.gettpp', {
+      sock,
+      senderName: 'Owner',
+      remoteJid: '333333333333@lid',
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'pp_1', remoteJid: '333333333333@lid', remoteJidAlt: '923002222222@s.whatsapp.net', fromMe: true },
+        message: { ephemeralMessage: { message: { conversation: '.gettpp' } } },
+      },
+    });
+
+    const isImgMsg = (m: any) => Buffer.isBuffer(m?.content?.image) || typeof m?.content?.image?.url === 'string';
+
+    assert.ok(ppCalls.includes('923002222222@s.whatsapp.net'));
+    const ppSent1 = sentMessages.find(isImgMsg);
+    assert.ok(ppSent1, `Expected .gettpp in DM to send image, got: ${JSON.stringify(sentMessages.map((m) => ({ jid: m.jid, text: m.content?.text, img: m.content?.image })))}`);
+    assert.ok(String(ppSent1?.content?.caption || '').includes('923002222222'));
+
+    // 2) Ephemeral-wrapped reply in group to @lid participant -> must look up replied user, NOT admin sender
+    const before2 = sentMessages.length;
+    const beforeCalls2 = ppCalls.length;
+    await handleCommand('.getpp', {
+      sock,
+      senderName: 'Admin',
+      remoteJid: '120363000000000001@g.us',
+      senderJid: '923001111111@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'pp_2', remoteJid: '120363000000000001@g.us', participant: '923001111111@s.whatsapp.net', fromMe: false },
+        message: {
+          ephemeralMessage: {
+            message: {
+              extendedTextMessage: {
+                text: '.getpp',
+                contextInfo: {
+                  stanzaId: 'q_1',
+                  participant: '333333333333@lid',
+                  quotedMessage: { conversation: 'hi' },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    const calls2 = ppCalls.slice(beforeCalls2);
+    assert.ok(calls2.includes('333333333333@lid'));
+    assert.ok(calls2.includes('923002222222@s.whatsapp.net'), 'Expected replied @lid user to resolve to PN PP, not admin sender');
+    const out2 = sentMessages.slice(before2);
+    assert.ok(out2.some(isImgMsg), 'Expected .getpp in ephemeral group reply to send image');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('.take steals sticker inside ephemeral chat & updates EXIF packname', async () => {
+  const rawWebp = await sharp({
+    create: { width: 64, height: 64, channels: 4, background: { r: 255, g: 60, b: 60, alpha: 1 } },
+  }).webp().toBuffer();
+
+  const enc = await baileys.encryptedStream(rawWebp, 'sticker');
+  const fs = await import('fs');
+  const encBuf = fs.readFileSync(enc.encFilePath);
+  try { fs.unlinkSync(enc.encFilePath); } catch {}
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': encBuf.length });
+    res.end(encBuf);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as any;
+  const mediaUrl = `http://127.0.0.1:${addr.port}/sticker.enc`;
+
+  try {
+    const { sock, sentMessages } = createMockSock('923000000001');
+    await handleCommand('.take My Custom Pack', {
+      sock,
+      senderName: 'Ali',
+      remoteJid: '923002222222@s.whatsapp.net',
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'tk_1', remoteJid: '923002222222@s.whatsapp.net', fromMe: false },
+        message: {
+          ephemeralMessage: {
+            message: {
+              extendedTextMessage: {
+                text: '.take My Custom Pack',
+                contextInfo: {
+                  stanzaId: 'stk_1',
+                  participant: '923002222222@s.whatsapp.net',
+                  quotedMessage: {
+                    ephemeralMessage: {
+                      message: {
+                        stickerMessage: {
+                          url: mediaUrl,
+                          mediaKey: enc.mediaKey,
+                          fileEncSha256: enc.fileEncSha256,
+                          fileSha256: enc.fileSha256,
+                          fileLength: rawWebp.length,
+                          mimetype: 'image/webp',
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const stickerMsg = sentMessages.find((m) => Buffer.isBuffer(m.content?.sticker));
+    assert.ok(stickerMsg, `Expected .take to send sticker Buffer, got: ${JSON.stringify(sentMessages.map((m) => m.content))}`);
+
+    const { createRequire } = await import('module');
+    const webp = createRequire(import.meta.url)('node-webpmux');
+    const img = new webp.Image();
+    await img.load(stickerMsg!.content.sticker);
+    assert.ok(img.exif, 'Expected stolen sticker to contain EXIF metadata');
+    assert.ok(img.exif.toString('utf8').includes('My Custom Pack'));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('.vv reveals view-once in same chat and .vv2 reveals view-once in private self-chat / user DM', async () => {
+  const rawImg = await sharp({
+    create: { width: 32, height: 32, channels: 3, background: { r: 0, g: 180, b: 90 } },
+  }).jpeg().toBuffer();
+
+  const enc = await baileys.encryptedStream(rawImg, 'image');
+  const fs = await import('fs');
+  const encBuf = fs.readFileSync(enc.encFilePath);
+  try { fs.unlinkSync(enc.encFilePath); } catch {}
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': encBuf.length });
+    res.end(encBuf);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as any;
+  const mediaUrl = `http://127.0.0.1:${addr.port}/vo.enc`;
+
+  const voQuoted = {
+    ephemeralMessage: {
+      message: {
+        viewOnceMessageV2: {
+          message: {
+            imageMessage: {
+              url: mediaUrl,
+              mediaKey: enc.mediaKey,
+              fileEncSha256: enc.fileEncSha256,
+              fileSha256: enc.fileSha256,
+              fileLength: rawImg.length,
+              mimetype: 'image/jpeg',
+              caption: 'Secret VO',
+            },
+          },
+        },
+      },
+    },
+  };
+
+  try {
+    const { sock, sentMessages } = createMockSock('923000000001');
+    const groupJid = '120363000000000001@g.us';
+
+    // 1) .vv inside group -> reveals in same group chat
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Member',
+      remoteJid: groupJid,
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'vv_1', remoteJid: groupJid, participant: '923002222222@s.whatsapp.net', fromMe: false },
+        message: {
+          ephemeralMessage: {
+            message: {
+              extendedTextMessage: {
+                text: '.vv',
+                contextInfo: { stanzaId: 'vo_1', participant: '923001111111@s.whatsapp.net', quotedMessage: voQuoted },
+              },
+            },
+          },
+        },
+      },
+    });
+    const vvOut = sentMessages.find((m) => m.jid === groupJid && Buffer.isBuffer(m.content?.image));
+    assert.ok(vvOut, 'Expected .vv to reveal view-once image in the same chat');
+    assert.equal(vvOut?.content?.caption, 'Secret VO');
+
+    // 2) Owner runs .vv2 inside a friend's DM (fromMe: true) -> must go to owner self-chat, NOT back to the friend!
+    const beforeVv2Dm = sentMessages.length;
+    const friendDm = '923005555555@s.whatsapp.net';
+    await handleCommand('.vv2', {
+      sock,
+      senderName: 'Owner',
+      remoteJid: friendDm,
+      senderJid: friendDm,
+      rawMessage: {
+        key: { id: 'vv2_dm', remoteJid: friendDm, fromMe: true },
+        message: {
+          extendedTextMessage: {
+            text: '.vv2',
+            contextInfo: { stanzaId: 'vo_2', participant: friendDm, quotedMessage: voQuoted },
+          },
+        },
+      },
+    });
+    const vv2DmOut = sentMessages.slice(beforeVv2Dm);
+    assert.ok(
+      vv2DmOut.some((m) => m.jid === '923000000001@s.whatsapp.net' && Buffer.isBuffer(m.content?.image)),
+      'Expected .vv2 (fromMe in DM) to send revealed image to owner private self-chat'
+    );
+    assert.equal(
+      vv2DmOut.some((m) => m.jid === friendDm && Buffer.isBuffer(m.content?.image)),
+      false,
+      'Must NOT send revealed view-once back to the partner DM'
+    );
+
+    // 3) Member with @lid runs .vv2 inside a group -> must send revealed image to their resolved PN DM
+    const beforeVv2Grp = sentMessages.length;
+    await handleCommand('.vv2', {
+      sock,
+      senderName: 'Member',
+      remoteJid: groupJid,
+      senderJid: '333333333333@lid',
+      rawMessage: {
+        key: { id: 'vv2_grp', remoteJid: groupJid, participant: '333333333333@lid', fromMe: false },
+        message: {
+          extendedTextMessage: {
+            text: '.vv2',
+            contextInfo: { stanzaId: 'vo_3', participant: '923001111111@s.whatsapp.net', quotedMessage: voQuoted },
+          },
+        },
+      },
+    });
+    const vv2GrpOut = sentMessages.slice(beforeVv2Grp);
+    assert.ok(
+      vv2GrpOut.some((m) => m.jid === '923002222222@s.whatsapp.net' && Buffer.isBuffer(m.content?.image)),
+      'Expected .vv2 from @lid group member to reveal into their PN DM'
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('group commands (.tagall, .kick, .antilink) and group participant hooks (.welcome) work end-to-end', async () => {
+  const { sock, sentMessages, participantActions } = createMockSock('923000000001');
+  const groupJid = '120363000000000099@g.us';
+
+  // 1. .tagall
+  await handleCommand('.tagall Hello Team', {
+    sock,
+    senderName: 'Admin',
+    remoteJid: groupJid,
+    senderJid: '923001111111@s.whatsapp.net',
+    rawMessage: {
+      key: { id: 'ta_1', remoteJid: groupJid, participant: '923001111111@s.whatsapp.net', fromMe: false },
+      message: { conversation: '.tagall Hello Team' },
+    },
+  });
+  const tagMsg = sentMessages.find((m) => String(m.content?.text || '').includes('Hello Team') && Array.isArray(m.content?.mentions));
+  assert.ok(tagMsg, 'Expected .tagall to mention all participants');
+
+  // 2. .kick in ephemeral group
+  await handleCommand('.kick', {
+    sock,
+    senderName: 'Admin',
+    remoteJid: groupJid,
+    senderJid: '923001111111@s.whatsapp.net',
+    rawMessage: {
+      key: { id: 'kk_1', remoteJid: groupJid, participant: '923001111111@s.whatsapp.net', fromMe: false },
+      message: {
+        ephemeralMessage: {
+          message: {
+            extendedTextMessage: {
+              text: '.kick',
+              contextInfo: {
+                stanzaId: 'bad_msg',
+                participant: '333333333333@lid',
+                quotedMessage: { conversation: 'spam' },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+  assert.ok(participantActions.some((a) => a.action === 'remove' && a.participants.includes('333333333333@lid')));
+
+  // 3. .antilink on + passive link enforcement
+  await handleCommand('.antilink on', {
+    sock,
+    senderName: 'Admin',
+    remoteJid: groupJid,
+    senderJid: '923001111111@s.whatsapp.net',
+    rawMessage: {
+      key: { id: 'al_1', remoteJid: groupJid, participant: '923001111111@s.whatsapp.net', fromMe: false },
+      message: { conversation: '.antilink on' },
+    },
+  });
+
+  const beforeLink = sentMessages.length;
+  const handled = await runPassiveFolderHooks({
+    sock,
+    msg: {
+      key: { id: 'spam_link_1', remoteJid: groupJid, participant: '333333333333@lid', fromMe: false },
+      message: { conversation: 'Join https://chat.whatsapp.com/ABC123' },
+    },
+    remoteJid: groupJid,
+    senderJid: '333333333333@lid',
+    senderName: 'Member',
+    prefix: '.',
+    botName: 'ALI-MD',
+    ownerName: 'MR ALI',
+    rawText: 'Join https://chat.whatsapp.com/ABC123',
+  });
+  assert.equal(handled, true);
+  assert.ok(sentMessages.slice(beforeLink).some((m) => m.content?.delete?.id === 'spam_link_1'));
+
+  // 4. .welcome on + group-participants.update add
+  await handleCommand('.welcome on', {
+    sock,
+    senderName: 'Admin',
+    remoteJid: groupJid,
+    senderJid: '923001111111@s.whatsapp.net',
+    rawMessage: {
+      key: { id: 'wl_1', remoteJid: groupJid, participant: '923001111111@s.whatsapp.net', fromMe: false },
+      message: { conversation: '.welcome on' },
+    },
+  });
+  const beforeJoin = sentMessages.length;
+  await runGroupParticipantsHooks({
+    sock,
+    update: { id: groupJid, participants: ['333333333333@lid'], action: 'add' },
+  });
+  assert.ok(sentMessages.slice(beforeJoin).some((m) => String(m.content?.text || '').includes('@923002222222')));
 });
 
 test('folder command permission guards enforce groupOnly, adminOnly, and ownerOnly', async () => {
@@ -113,7 +504,6 @@ test('folder command permission guards enforce groupOnly, adminOnly, and ownerOn
   const kickReply = sentMessages.slice(beforeKick)[0]?.content?.text || '';
   assert.ok(kickReply.toLowerCase().includes('group'));
 
-  // Non-owner trying ownerOnly/globalOwnerOnly command (.ban)
   const banCmd = findFolderCommand('ban')!;
   const beforeBan = sentMessages.length;
   await executeFolderCommand(banCmd, {
@@ -196,3 +586,138 @@ test('runPassiveFolderHooks handles TicTacToe session creation and active moves 
   });
   assert.equal(surrendered, true);
 });
+
+test('group moderation (.antisticker, .antibadword) deletes violating captionless/text messages cleanly', async () => {
+  const { sock, sentMessages } = createMockSock('923000000001');
+  const groupJid = '120363000000000123@g.us';
+
+  await handleCommand('.antisticker on', {
+    sock,
+    senderName: 'Admin',
+    remoteJid: groupJid,
+    senderJid: '923001111111@s.whatsapp.net',
+    rawMessage: {
+      key: { id: 'as_on', remoteJid: groupJid, participant: '923001111111@s.whatsapp.net', fromMe: false },
+      message: { conversation: '.antisticker on' },
+    },
+  });
+
+  const beforeSticker = sentMessages.length;
+  const stickerHandled = await runPassiveFolderHooks({
+    sock,
+    msg: {
+      key: { id: 'stk_bad_1', remoteJid: groupJid, participant: '333333333333@lid', fromMe: false },
+      message: { stickerMessage: { mimetype: 'image/webp' } },
+    },
+    remoteJid: groupJid,
+    senderJid: '333333333333@lid',
+    senderName: 'Member',
+    prefix: '.',
+    botName: 'ALI-MD',
+    ownerName: 'MR ALI',
+    rawText: '',
+  });
+  assert.equal(stickerHandled, true);
+  assert.ok(sentMessages.slice(beforeSticker).some((m) => m.content?.delete?.id === 'stk_bad_1'));
+
+  await handleCommand('.antibadword on', {
+    sock,
+    senderName: 'Admin',
+    remoteJid: groupJid,
+    senderJid: '923001111111@s.whatsapp.net',
+    rawMessage: {
+      key: { id: 'ab_on', remoteJid: groupJid, participant: '923001111111@s.whatsapp.net', fromMe: false },
+      message: { conversation: '.antibadword on' },
+    },
+  });
+
+  const beforeBad = sentMessages.length;
+  const badHandled = await runPassiveFolderHooks({
+    sock,
+    msg: {
+      key: { id: 'bad_txt_1', remoteJid: groupJid, participant: '333333333333@lid', fromMe: false },
+      message: { conversation: 'shut up idiot bastard' },
+    },
+    remoteJid: groupJid,
+    senderJid: '333333333333@lid',
+    senderName: 'Member',
+    prefix: '.',
+    botName: 'ALI-MD',
+    ownerName: 'MR ALI',
+    rawText: 'shut up idiot bastard',
+  });
+  assert.equal(badHandled, true);
+  assert.ok(sentMessages.slice(beforeBad).some((m) => m.content?.delete?.id === 'bad_txt_1'));
+});
+
+test('ytFallbackAxios normalizes YouTube URLs and routes dead third-party APIs cleanly', async () => {
+  const { createRequire } = await import('module');
+  const req = createRequire(import.meta.url);
+  const ytProxy = req('../bot-runtime/utils/ytFallbackAxios.cjs');
+  const axios = req('axios');
+
+  assert.equal(ytProxy.extractYouTubeId('https://youtu.be/5Eqb_-j3FDA?si=abc'), '5Eqb_-j3FDA');
+  assert.equal(ytProxy.normalizeYouTubeUrl('https://youtu.be/5Eqb_-j3FDA'), 'https://www.youtube.com/watch?v=5Eqb_-j3FDA');
+
+  const origGet = axios.get;
+  const requestedUrls: string[] = [];
+  axios.get = async (url: string, cfg?: any) => {
+    requestedUrls.push(`${url}?${new URLSearchParams(cfg?.params || {}).toString()}`);
+    if (url === ytProxy.TIOO_YT_ENDPOINT) {
+      return {
+        data: {
+          status: true,
+          title: 'Pasoori',
+          author: 'Ali Sethi',
+          thumbnail: 'https://i.ytimg.com/vi/5Eqb_-j3FDA/hqdefault.jpg',
+          mp3: 'https://cdn.example/pasoori.mp3',
+          mp4: 'https://cdn.example/pasoori.mp4',
+        },
+      };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  try {
+    const pluginAxios = ytProxy.createPluginAxios();
+    const resDavid = await pluginAxios.get('https://apis.davidcyriltech.my.id/download/ytmp3?url=https://youtu.be/5Eqb_-j3FDA');
+    assert.equal(resDavid.data.status, true);
+    assert.equal(resDavid.data.result.download_url, 'https://cdn.example/pasoori.mp3');
+
+    const resArslanVid = await pluginAxios.get('https://arslan-apis-v2.vercel.app/download/ytmp4', {
+      params: { url: 'https://youtu.be/5Eqb_-j3FDA' },
+    });
+    assert.equal(resArslanVid.data.result.download.url, 'https://cdn.example/pasoori.mp4');
+
+    const resElite = await pluginAxios.get('https://eliteprotech-apis.zone.id/ytdown', {
+      params: { url: 'https://youtu.be/5Eqb_-j3FDA', format: 'mp3' },
+    });
+    assert.equal(resElite.data.success, true);
+    assert.equal(resElite.data.downloadURL, 'https://cdn.example/pasoori.mp3');
+
+    assert.ok(
+      requestedUrls.every((u) => u.startsWith(ytProxy.TIOO_YT_ENDPOINT) && u.includes('watch%3Fv%3D5Eqb_-j3FDA')),
+      `Expected normalized watch URL routed to tioo, got: ${JSON.stringify(requestedUrls)}`
+    );
+
+    // End-to-end execution of .yt with a direct URL via handleCommand
+    const { sock, sentMessages } = createMockSock('923000000001');
+    await handleCommand('.yt https://youtu.be/5Eqb_-j3FDA', {
+      sock,
+      senderName: 'Ali',
+      remoteJid: '923002222222@s.whatsapp.net',
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'yt_1', remoteJid: '923002222222@s.whatsapp.net', fromMe: false },
+        message: { conversation: '.yt https://youtu.be/5Eqb_-j3FDA' },
+      },
+    });
+    assert.ok(
+      sentMessages.some((m) => m.content?.video?.url === 'https://cdn.example/pasoori.mp4'),
+      'Expected .yt to send video stream URL returned by fallback'
+    );
+  } finally {
+    axios.get = origGet;
+  }
+});
+

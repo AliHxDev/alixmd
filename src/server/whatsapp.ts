@@ -39,6 +39,7 @@ import {
   setRuntimeSessionBridge,
   recordGroupActivity,
   runPassiveFolderHooks,
+  runGroupParticipantsHooks,
 } from '../bot/folderCommandExecutor.ts';
 import { Readable } from 'stream';
 import { normalizePhoneNumber, sanitizePairingCode, parseAutoJoinLink } from '../utils/phone.ts';
@@ -1936,6 +1937,20 @@ class WhatsAppService {
   }
 
   private attachMessageHandler(sock: WASocket, sessionPhoneOverride?: string): void {
+      if (!(sock as any).__groupHooksAttached) {
+        (sock as any).__groupHooksAttached = true;
+        sock.ev.on('group-participants.update', (update: any) => {
+          void runGroupParticipantsHooks({
+            sock,
+            update,
+            ownerPhone: sessionPhoneOverride || this.phoneNumber || undefined,
+            onMessageSent: (sentId: string) => {
+              this.botSentMessageIds.add(sentId);
+            },
+          });
+        });
+      }
+
       sock.ev.on('messages.upsert', ({ messages, type }: { messages: any[]; type: any }) => {
         // Ignore historical/offline 'append' batches for command execution so initial sync never floods
         // or delays live commands.
@@ -1971,21 +1986,44 @@ class WhatsAppService {
             }
 
             // Extract message content including unwrapping ephemeral messages
-            const rawText = extractMessageContentText(msg.message);
-            if (!rawText) return;
-
-            this.processedMessagesCount++;
-            this.lastActivityAt = Date.now();
-
+            const rawText = extractMessageContentText(msg.message) || '';
             const senderName = msg.pushName || (msg.key?.fromMe ? 'Owner' : 'User');
-            const senderJid = msg.key?.participantAlt || msg.key?.participant || remoteJid;
-            const trimmed = rawText.trim();
+            const senderJid =
+              msg.key?.participantAlt ||
+              msg.key?.participant ||
+              (!remoteJid.endsWith('@g.us') ? msg.key?.remoteJidAlt : undefined) ||
+              remoteJid;
             const configuredPrefix = (botDb.getSettings().prefix || '.');
-            const isCommand = isBotCommand(rawText, configuredPrefix);
 
             if (remoteJid.endsWith('@g.us')) {
               recordGroupActivity(remoteJid, senderJid);
             }
+
+            if (!rawText) {
+              const s = botDb.getSettings();
+              await runPassiveFolderHooks({
+                sock,
+                msg,
+                remoteJid,
+                senderJid,
+                senderName,
+                ownerPhone: sessionPhoneOverride || this.phoneNumber || undefined,
+                prefix: configuredPrefix,
+                botName: s.bot_name || 'ALI-MD BOT',
+                ownerName: s.owner_name || 'ALI-MD Owner',
+                rawText: '',
+                onMessageSent: (sentId: string) => {
+                  this.botSentMessageIds.add(sentId);
+                },
+              });
+              return;
+            }
+
+            this.processedMessagesCount++;
+            this.lastActivityAt = Date.now();
+
+            const trimmed = rawText.trim();
+            const isCommand = isBotCommand(rawText, configuredPrefix);
 
             // Save incoming message asynchronously in background so command processing is never blocked
             setImmediate(() => {
@@ -2006,7 +2044,7 @@ class WhatsAppService {
               }
             });
 
-            // If not a command, run passive folder hooks (e.g. TicTacToe moves, autoreply, firstmessage, antiviewonce)
+            // If not a command, run passive folder hooks (e.g. TicTacToe moves, autoreply, antilink, antibadword, chatbot, etc.)
             if (!isCommand) {
               const s = botDb.getSettings();
               await runPassiveFolderHooks({
@@ -2056,7 +2094,7 @@ class WhatsAppService {
                 sock,
                 rawMessage: msg,
                 remoteJid,
-                senderJid: msg.key?.participantAlt || msg.key?.participant || remoteJid,
+                senderJid,
                 ownerPhone: sessionPhoneOverride || this.phoneNumber || undefined,
                 onMessageSent: (sentId: string, text: string) => {
                   this.botSentMessageIds.add(sentId);

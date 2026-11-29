@@ -96,6 +96,14 @@ function buildQuotedWrapper(msg) {
     msg: {
       ...innerNode,
       ...qUnwrapped,
+      key: {
+        remoteJid: ctxInfo.remoteJid || msg?.key?.remoteJid,
+        id: ctxInfo.stanzaId,
+        participant: ctxInfo.participant,
+        fromMe: false,
+      },
+      participant: ctxInfo.participant,
+      sender: ctxInfo.participant,
       mimetype: innerNode.mimetype || '',
       seconds: innerNode.seconds || 0,
     },

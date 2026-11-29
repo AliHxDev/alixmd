@@ -60,6 +60,11 @@ export const FEI_COMMAND_LOOKUP: Map<string, FeiCommandSpec> = (() => {
       }
     }
   }
+  for (const [alias, target] of Object.entries({ gettpp: 'getpp', getdp: 'getpp', dp: 'getpp' })) {
+    if (!map.has(alias) && map.has(target)) {
+      map.set(alias, map.get(target)!);
+    }
+  }
   return map;
 })();
 
