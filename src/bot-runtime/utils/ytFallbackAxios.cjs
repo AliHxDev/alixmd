@@ -6,6 +6,9 @@ const YT_WATCH_BASE = 'https://www.youtube.com/watch?v=';
 const TIOO_YT_ENDPOINT = 'https://backend1.tioo.eu.org/YouTube';
 const TIOO_YTS_ENDPOINT = 'https://backend1.tioo.eu.org/yts';
 const TIOO_PIN_ENDPOINT = 'https://backend1.tioo.eu.org/pinterest';
+const SAAVN_SEARCH_ENDPOINT = 'https://saavn.sumit.co/api/search/songs';
+const AUDIUS_SEARCH_ENDPOINT = 'https://discoveryprovider.audius.co/v1/tracks/search';
+const YT_OEMBED_ENDPOINT = 'https://www.youtube.com/oembed';
 const POLLINATIONS_OPENAI_ENDPOINT = 'https://text.pollinations.ai/openai';
 const POLLINATIONS_IMG_BASE = 'https://image.pollinations.ai/prompt/';
 const TIKWM_ENDPOINT = 'https://www.tikwm.com/api/';
@@ -87,44 +90,200 @@ async function generateLiveImage(promptText, config = {}) {
   };
 }
 
-async function resolveTiooYoutube(rawUrlOrQuery) {
+function cleanSongQuery(title) {
+  return String(title || '')
+    .replace(/\([^)]*(?:official|video|audio|lyrics?|mv|hd|4k|full song|feat\.?|ft\.?)[^)]*\)/gi, ' ')
+    .replace(/\[[^\]]*(?:official|video|audio|lyrics?|mv|hd|4k)[^\]]*\]/gi, ' ')
+    .replace(/\|.*$/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim() || String(title || '').trim();
+}
+
+async function fetchYoutubeOembedMeta(watchUrl) {
+  try {
+    const r = await axios.get(YT_OEMBED_ENDPOINT, {
+      params: { url: watchUrl, format: 'json' },
+      timeout: 7000,
+    });
+    if (r.data?.title) {
+      return {
+        title: r.data.title,
+        author: { name: r.data.author_name || 'Unknown' },
+        thumbnail: r.data.thumbnail_url || null,
+      };
+    }
+  } catch {}
+  return null;
+}
+
+async function resolveSaavnAudio(query) {
+  const q = cleanSongQuery(query);
+  if (!q) return null;
+  const r = await axios.get(SAAVN_SEARCH_ENDPOINT, {
+    params: { query: q, limit: 5 },
+    timeout: 12000,
+    headers: { 'User-Agent': STD_UA },
+  });
+  const list = r.data?.data?.results;
+  if (!Array.isArray(list) || !list.length) return null;
+  for (const song of list) {
+    const dlArr = Array.isArray(song?.downloadUrl) ? song.downloadUrl : [];
+    const best = dlArr[dlArr.length - 1]?.url || dlArr[0]?.url;
+    if (best) {
+      const artists = Array.isArray(song?.artists?.primary)
+        ? song.artists.primary.map((a) => a.name).filter(Boolean).join(', ')
+        : '';
+      const imgArr = Array.isArray(song?.image) ? song.image : [];
+      const thumb = imgArr[imgArr.length - 1]?.url || imgArr[0]?.url || null;
+      const durSec = Number(song?.duration || 0);
+      const mins = durSec > 0 ? Math.floor(durSec / 60) : 0;
+      const secs = durSec > 0 ? String(durSec % 60).padStart(2, '0') : '00';
+      return {
+        status: true,
+        title: song.name || q,
+        author: artists || 'Unknown Artist',
+        thumbnail: thumb,
+        duration: durSec > 0 ? `${mins}:${secs}` : '',
+        views: '',
+        mp3: best,
+        mp4: null,
+        audioMime: 'audio/mp4',
+        sourceUrl: best,
+        provider: 'saavn',
+      };
+    }
+  }
+  return null;
+}
+
+async function resolveAudiusAudio(query) {
+  const q = cleanSongQuery(query);
+  if (!q) return null;
+  const r = await axios.get(AUDIUS_SEARCH_ENDPOINT, {
+    params: { query: q, limit: 5 },
+    timeout: 12000,
+    headers: { 'User-Agent': STD_UA },
+  });
+  const list = r.data?.data;
+  if (!Array.isArray(list) || !list.length) return null;
+  const track = list.find((t) => t?.id);
+  if (!track) return null;
+  const streamUrl = `https://discoveryprovider.audius.co/v1/tracks/${track.id}/stream`;
+  const durSec = Number(track?.duration || 0);
+  const mins = durSec > 0 ? Math.floor(durSec / 60) : 0;
+  const secs = durSec > 0 ? String(durSec % 60).padStart(2, '0') : '00';
+  return {
+    status: true,
+    title: track.title || q,
+    author: track.user?.name || 'Unknown Artist',
+    thumbnail: track.artwork?.['480x480'] || track.artwork?.['150x150'] || null,
+    duration: durSec > 0 ? `${mins}:${secs}` : '',
+    views: '',
+    mp3: streamUrl,
+    mp4: null,
+    audioMime: 'audio/mpeg',
+    sourceUrl: streamUrl,
+    provider: 'audius',
+  };
+}
+
+async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
   let targetUrl = String(rawUrlOrQuery || '').trim();
   let metaFromSearch = null;
+  const hintQuery = String(options.queryHint || '').trim();
 
   if (!extractYouTubeId(targetUrl)) {
-    const search = await yts(targetUrl);
-    const vid = search?.videos?.[0];
-    if (!vid?.url) throw new Error('No YouTube results found');
-    targetUrl = vid.url;
-    metaFromSearch = vid;
+    try {
+      const search = await yts(targetUrl);
+      const vid = search?.videos?.[0];
+      if (vid?.url) {
+        targetUrl = normalizeYouTubeUrl(vid.url);
+        metaFromSearch = vid;
+      }
+    } catch {}
+
+    if (!extractYouTubeId(targetUrl)) {
+      try {
+        const ytsRes = await axios.get(TIOO_YTS_ENDPOINT, { params: { q: targetUrl }, timeout: 12000 });
+        const vid = ytsRes.data?.videos?.[0];
+        if (vid?.url) {
+          targetUrl = normalizeYouTubeUrl(vid.url);
+          metaFromSearch = vid;
+        }
+      } catch {}
+    }
+
+    if (!extractYouTubeId(targetUrl)) {
+      if (!options.videoOnly) {
+        const saavn = await resolveSaavnAudio(targetUrl).catch(() => null);
+        if (saavn) return saavn;
+        const audius = await resolveAudiusAudio(targetUrl).catch(() => null);
+        if (audius) return audius;
+      }
+      throw new Error('No YouTube results found');
+    }
   } else {
     targetUrl = normalizeYouTubeUrl(targetUrl);
   }
 
-  const res = await axios.get(TIOO_YT_ENDPOINT, {
-    params: { url: targetUrl },
-    timeout: 45000,
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
-    },
-  });
-
-  const data = res.data;
-  if (!data?.status || (!data?.mp3 && !data?.mp4)) {
-    throw new Error('YouTube downloader returned no media stream');
+  let lastData = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await axios.get(TIOO_YT_ENDPOINT, {
+        params: { url: targetUrl },
+        timeout: 30000,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
+        },
+      });
+      const data = res.data;
+      lastData = data;
+      if (data?.status && (data?.mp3 || data?.mp4)) {
+        return {
+          status: true,
+          title: data.title || metaFromSearch?.title || hintQuery || 'YouTube Media',
+          author: data.author || metaFromSearch?.author?.name || 'Unknown',
+          thumbnail: data.thumbnail || metaFromSearch?.thumbnail || null,
+          duration: metaFromSearch?.timestamp || '',
+          views: metaFromSearch?.views || '',
+          mp3: data.mp3 || null,
+          mp4: data.mp4 || null,
+          sourceUrl: targetUrl,
+          provider: 'tioo',
+        };
+      }
+    } catch {}
+    if (attempt < 2) {
+      await new Promise((r) => setTimeout(r, 900));
+    }
   }
 
-  return {
-    status: true,
-    title: data.title || metaFromSearch?.title || 'YouTube Media',
-    author: data.author || metaFromSearch?.author?.name || 'Unknown',
-    thumbnail: data.thumbnail || metaFromSearch?.thumbnail || null,
-    duration: metaFromSearch?.timestamp || '',
-    views: metaFromSearch?.views || '',
-    mp3: data.mp3 || null,
-    mp4: data.mp4 || null,
-    sourceUrl: targetUrl,
-  };
+  // Fallback for audio requests when YouTube extractor returns empty stream (e.g. { status: true } with no mp3/mp4)
+  if (!options.videoOnly) {
+    let songQuery = hintQuery || metaFromSearch?.title || (!extractYouTubeId(rawUrlOrQuery) ? String(rawUrlOrQuery) : '');
+    if (!songQuery && targetUrl) {
+      const vidId = extractYouTubeId(targetUrl);
+      if (vidId) {
+        try {
+          const info = await yts({ videoId: vidId });
+          if (info?.title) songQuery = info.title;
+        } catch {}
+        if (!songQuery) {
+          const oembed = await fetchYoutubeOembedMeta(targetUrl);
+          if (oembed?.title) songQuery = oembed.title;
+        }
+      }
+    }
+    if (songQuery) {
+      const saavn = await resolveSaavnAudio(songQuery).catch(() => null);
+      if (saavn) return saavn;
+      const audius = await resolveAudiusAudio(songQuery).catch(() => null);
+      if (audius) return audius;
+    }
+  }
+
+  void lastData;
+  throw new Error('YouTube downloader returned no media stream');
 }
 
 async function resolveTikTokLive(ttUrl) {
@@ -297,7 +456,8 @@ async function handleApiIntercept(urlStr, config = {}) {
       formatParam === 'mp4' ||
       /^\d{3,4}p$/.test(formatParam);
 
-    const yt = await resolveTiooYoutube(targetUrlParam);
+    const queryHint = parsed.searchParams.get('q') || parsed.searchParams.get('title') || '';
+    const yt = await resolveTiooYoutube(targetUrlParam, { videoOnly: wantVideo, queryHint });
     const dlUrl = wantVideo ? (yt.mp4 || yt.mp3) : (yt.mp3 || yt.mp4);
 
     if (isEliteProYt) {
@@ -722,6 +882,9 @@ function createPluginAxios() {
 module.exports = {
   createPluginAxios,
   resolveTiooYoutube,
+  resolveSaavnAudio,
+  resolveAudiusAudio,
+  cleanSongQuery,
   resolveTikTokLive,
   resolveLiveLyrics,
   queryLiveAI,
@@ -730,5 +893,7 @@ module.exports = {
   extractYouTubeId,
   TIOO_YT_ENDPOINT,
   TIOO_YTS_ENDPOINT,
+  SAAVN_SEARCH_ENDPOINT,
+  AUDIUS_SEARCH_ENDPOINT,
   POLLINATIONS_OPENAI_ENDPOINT,
 };

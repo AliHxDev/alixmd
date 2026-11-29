@@ -1330,5 +1330,79 @@ test('.movie handles interactiveResponseMessage selection (including dead entry 
   }
 });
 
+test('.song and ytFallbackAxios recover cleanly via JioSaavn/Audius when YouTube downloader returns empty stream', async () => {
+  const { createRequire } = await import('module');
+  const req = createRequire(import.meta.url);
+  const ytProxy = req('../bot-runtime/utils/ytFallbackAxios.cjs');
+  const axios = req('axios');
+
+  const origGet = axios.get;
+  let tiooCalls = 0;
+  const fakeMp3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(6000, 0xaa)]);
+
+  axios.get = async (url: string, cfg?: any) => {
+    const u = String(url);
+    // Tioo returns { status: true } with NO mp3 or mp4 (the exact bug user hit)
+    if (u.startsWith(ytProxy.TIOO_YT_ENDPOINT)) {
+      tiooCalls++;
+      return { status: 200, data: { status: true } };
+    }
+    if (u.startsWith('https://www.youtube.com/oembed')) {
+      return { status: 200, data: { title: 'Jhol | Coke Studio Pakistan | Season 15', author_name: 'Coke Studio' } };
+    }
+    if (u.startsWith(ytProxy.SAAVN_SEARCH_ENDPOINT)) {
+      return {
+        status: 200,
+        data: {
+          success: true,
+          data: {
+            results: [
+              {
+                name: 'Jhol',
+                duration: 219,
+                artists: { primary: [{ name: 'Maanu' }, { name: 'Annural Khalid' }] },
+                image: [{ url: 'https://cdn.example/jhol.jpg' }],
+                downloadUrl: [{ quality: '320kbps', url: 'https://cdn.example/jhol_320.mp3' }],
+              },
+            ],
+          },
+        },
+      };
+    }
+    if (u === 'https://cdn.example/jhol_320.mp3') {
+      return { status: 200, headers: { 'content-type': 'audio/mpeg' }, data: fakeMp3 };
+    }
+    throw new Error(`Unexpected URL in .song fallback test: ${u}`);
+  };
+
+  try {
+    // 1. Direct resolveTiooYoutube retries tioo twice then falls back to Saavn instead of throwing
+    const resolved = await ytProxy.resolveTiooYoutube('https://www.youtube.com/watch?v=-2RAq5o5pwc');
+    assert.equal(tiooCalls, 2);
+    assert.equal(resolved.mp3, 'https://cdn.example/jhol_320.mp3');
+    assert.equal(resolved.provider, 'saavn');
+
+    // 2. End-to-end .song command via URL (even when tioo fails completely) sends verified MP3 Buffer
+    const { sock, sentMessages } = createMockSock('923000000001');
+    await handleCommand('.song https://www.youtube.com/watch?v=-2RAq5o5pwc', {
+      sock,
+      senderName: 'Ali',
+      remoteJid: '923002222222@s.whatsapp.net',
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'song_fb_1', remoteJid: '923002222222@s.whatsapp.net', fromMe: false },
+        message: { conversation: '.song https://www.youtube.com/watch?v=-2RAq5o5pwc' },
+      },
+    });
+    assert.ok(
+      sentMessages.some((m) => Buffer.isBuffer(m.content?.audio) && m.content.audio.length >= 6000),
+      'Expected .song to send verified audio Buffer via fallback when YouTube stream is empty'
+    );
+  } finally {
+    axios.get = origGet;
+  }
+});
+
+
 
 
