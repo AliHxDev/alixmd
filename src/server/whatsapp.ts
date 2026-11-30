@@ -74,6 +74,8 @@ import {
 import {
   extractTikTokUrl,
   shouldAutoDownloadTikTok,
+  applyAutoTikTokCommandAction,
+  buildChannelForwardContext,
   resolveAndDownloadTikTok,
   downloadTikTokVideoWithFallback,
   formatAutoTikTokCaption,
@@ -2501,6 +2503,55 @@ class WhatsAppService {
     }
   }
 
+  /**
+   * Builds the official WhatsApp Channel ("Forwarded from <Channel>") contextInfo
+   * matching the bot's configured newsletter settings so downloaded TikTok videos,
+   * slideshows, and settings replies all carry the official channel forward badge.
+   */
+  private getChannelForwardContextInfo(effectiveBotName?: string): ReturnType<typeof buildChannelForwardContext> | undefined {
+    try {
+      const settings = botDb.getSettings();
+      if (settings.menu_forward_channel_enabled === 'false') {
+        return undefined;
+      }
+
+      let channelJid = (settings.menu_forward_channel_jid || '').trim();
+      if (!channelJid || !channelJid.endsWith('@newsletter')) {
+        const channelLink = (settings.menu_forward_channel_link || '').trim();
+        if (channelLink) {
+          const parsedLink = parseAutoJoinLink(channelLink);
+          if (parsedLink.valid && parsedLink.resolvedJid?.endsWith('@newsletter')) {
+            channelJid = parsedLink.resolvedJid;
+          }
+        }
+      }
+      if (!channelJid || !channelJid.endsWith('@newsletter')) {
+        const firstChannel = botDb
+          .getAutoJoins()
+          .find((j) => j.type === 'channel' && j.resolved_jid?.endsWith('@newsletter'));
+        channelJid = firstChannel?.resolved_jid || '120363403978278535@newsletter';
+      }
+
+      const channelName =
+        (settings.menu_forward_channel_name || '').trim() ||
+        (effectiveBotName || '').trim() ||
+        (settings.bot_name || '').trim() ||
+        'MR ALI MD Official';
+
+      return buildChannelForwardContext({
+        newsletterJid: channelJid,
+        newsletterName: channelName,
+        serverMessageId: 100,
+      });
+    } catch {
+      return buildChannelForwardContext({
+        newsletterJid: '120363403978278535@newsletter',
+        newsletterName: effectiveBotName || 'MR ALI MD Official',
+        serverMessageId: 100,
+      });
+    }
+  }
+
   private async handleAutoTikTokDownload(params: {
     sock: WASocket;
     msg: any;
@@ -2517,8 +2568,9 @@ class WhatsAppService {
 
       const result = await resolveAndDownloadTikTok(tiktokUrl);
       const { media } = result;
+      const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
 
-      // Handle TikTok Photo Slideshow posts cleanly
+      // Handle TikTok Photo Slideshow posts cleanly (forwarded from official WhatsApp Channel)
       if (result.kind === 'slideshow' && result.images && result.images.length > 0) {
         const caption = formatAutoTikTokCaption(media, {
           botName: effectiveBotName,
@@ -2528,9 +2580,10 @@ class WhatsAppService {
         });
 
         for (let i = 0; i < result.images.length; i++) {
-          const payload = {
+          const payload: any = {
             image: result.images[i],
             caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
+            ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
           };
           const sent = await sock
             .sendMessage(remoteJid, payload, i === 0 ? { quoted: msg } : undefined)
@@ -2551,7 +2604,7 @@ class WhatsAppService {
         throw new Error('No downloadable TikTok video buffer returned.');
       }
 
-      // Standard TikTok HD No-Watermark Video (with upload-retry + SD fallback if WhatsApp rejects large HD upload)
+      // Standard TikTok HD No-Watermark Video (forwarded from official WhatsApp Channel + upload retry)
       let activeVideo = result.video;
       const sendVideoPayload = async (vid: typeof activeVideo) => {
         const caption = formatAutoTikTokCaption(media, {
@@ -2559,10 +2612,11 @@ class WhatsAppService {
           prefix: configuredPrefix,
           isHd: vid.isHd,
         });
-        const payload = {
+        const payload: any = {
           video: vid.buffer,
           mimetype: 'video/mp4',
           caption,
+          ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
         };
         try {
           return await sock.sendMessage(remoteJid, payload, { quoted: msg });
@@ -2632,9 +2686,14 @@ class WhatsAppService {
       parsed,
     } = params;
 
+    const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
     const reply = async (text: string) => {
       try {
-        const sent = await sock.sendMessage(remoteJid, { text }, { quoted: msg });
+        const sent = await sock.sendMessage(
+          remoteJid,
+          { text, ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}) },
+          { quoted: msg }
+        );
         if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
         this.executedCommandsCount++;
       } catch {}
@@ -2885,41 +2944,34 @@ class WhatsAppService {
           );
           return;
         }
-        if (sub === 'on' || sub === 'enable') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoTiktok: true });
-          this.addLog(`🎵 Auto-TikTok HD enabled for +${sessionKey}`, 'success');
+
+        const transition = applyAutoTikTokCommandAction(sessionPrefs, sub, args[1]);
+        if (transition.handled && transition.patch) {
+          const updated = botDb.updateSessionFeaturePrefs(activeSessionPhone, transition.patch);
+          if (!updated.autoTiktok) {
+            this.addLog(`🎵 Auto-TikTok HD disabled for +${sessionKey}`, 'info');
+            await reply(
+              `❌ *Auto TikTok HD Disabled!*\n` +
+                `TikTok links will no longer auto-download.\n` +
+                `💡 Turn back on anytime: *${p}autotiktok on*`
+            );
+            return;
+          }
+          const activeLabel =
+            updated.autoTiktokScope === 'dm'
+              ? 'DM Only'
+              : updated.autoTiktokScope === 'group'
+              ? 'Groups Only'
+              : 'DM + Groups';
+          this.addLog(`🎵 Auto-TikTok HD enabled (${activeLabel}) for +${sessionKey}`, 'success');
           await reply(
-            `✅ *Auto TikTok HD Enabled!*\n` +
-              `🎬 Any TikTok link sent in *${scopeLabel}* will auto-download in *HD without watermark* (even if your bot is in Private Mode).\n` +
+            `✅ *Auto TikTok HD Enabled (${activeLabel})!*\n` +
+              `🎬 Any TikTok link sent in *${activeLabel}* will auto-download in *HD without watermark* (even if your bot is in Private Mode).\n` +
               `💡 Turn off anytime: *${p}autotiktok off*`
           );
           return;
         }
-        if (sub === 'off' || sub === 'disable') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoTiktok: false });
-          this.addLog(`🎵 Auto-TikTok HD disabled for +${sessionKey}`, 'info');
-          await reply(
-            `❌ *Auto TikTok HD Disabled!*\n` +
-              `TikTok links will no longer auto-download.\n` +
-              `💡 Turn back on anytime: *${p}autotiktok on*`
-          );
-          return;
-        }
-        if (sub === 'dm' || sub === 'private' || sub === 'inbox') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoTiktok: true, autoTiktokScope: 'dm' });
-          await reply(`✅ *Auto TikTok HD* set to *DM Only* (Enabled) 🎵`);
-          return;
-        }
-        if (sub === 'group' || sub === 'groups' || sub === 'gc') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoTiktok: true, autoTiktokScope: 'group' });
-          await reply(`✅ *Auto TikTok HD* set to *Groups Only* (Enabled) 🎵`);
-          return;
-        }
-        if (sub === 'all' || sub === 'both') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoTiktok: true, autoTiktokScope: 'all' });
-          await reply(`✅ *Auto TikTok HD* set to *DM + Groups* (Enabled) 🎵`);
-          return;
-        }
+
         await reply(
           `Usage: *${p}autotiktok on*, *${p}autotiktok off*, *${p}autotiktok dm*, *${p}autotiktok group*, or *${p}autotiktok all*`
         );

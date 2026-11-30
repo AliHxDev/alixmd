@@ -130,6 +130,125 @@ export function shouldAutoDownloadTikTok(
   return true;
 }
 
+export interface AutoTikTokCommandTransition {
+  handled: boolean;
+  patch?: { autoTiktok: boolean; autoTiktokScope?: AutoTikTokScope };
+  label?: string;
+}
+
+/**
+ * Pure state-transition resolver for `.autotiktok` / `.att` subcommands:
+ * supports `on`, `off`, `dm`, `dm on/off`, `group`, `groups`, `group on/off`, `all`.
+ */
+export function applyAutoTikTokCommandAction(
+  current: AutoTikTokPrefsLike,
+  rawSub: string | null | undefined,
+  rawSecondArg?: string | null
+): AutoTikTokCommandTransition {
+  const sub = String(rawSub || '').trim().toLowerCase();
+  const second = String(rawSecondArg || '').trim().toLowerCase();
+  const currentScope: AutoTikTokScope = current.autoTiktokScope || 'all';
+
+  if (sub === 'on' || sub === 'enable') {
+    return {
+      handled: true,
+      patch: { autoTiktok: true, autoTiktokScope: currentScope },
+      label: currentScope === 'dm' ? 'DM Only' : currentScope === 'group' ? 'Groups Only' : 'DM + Groups',
+    };
+  }
+
+  if (sub === 'off' || sub === 'disable') {
+    return {
+      handled: true,
+      patch: { autoTiktok: false },
+      label: 'OFF',
+    };
+  }
+
+  if (sub === 'dm' || sub === 'private' || sub === 'inbox') {
+    if (second === 'off' || second === 'disable') {
+      if (current.autoTiktok && currentScope === 'all') {
+        return {
+          handled: true,
+          patch: { autoTiktok: true, autoTiktokScope: 'group' },
+          label: 'Groups Only (DM Disabled)',
+        };
+      }
+      return {
+        handled: true,
+        patch: { autoTiktok: false },
+        label: 'OFF',
+      };
+    }
+    return {
+      handled: true,
+      patch: { autoTiktok: true, autoTiktokScope: 'dm' },
+      label: 'DM Only',
+    };
+  }
+
+  if (sub === 'group' || sub === 'groups' || sub === 'gc') {
+    if (second === 'off' || second === 'disable') {
+      if (current.autoTiktok && currentScope === 'all') {
+        return {
+          handled: true,
+          patch: { autoTiktok: true, autoTiktokScope: 'dm' },
+          label: 'DM Only (Groups Disabled)',
+        };
+      }
+      return {
+        handled: true,
+        patch: { autoTiktok: false },
+        label: 'OFF',
+      };
+    }
+    return {
+      handled: true,
+      patch: { autoTiktok: true, autoTiktokScope: 'group' },
+      label: 'Groups Only',
+    };
+  }
+
+  if (sub === 'all' || sub === 'both') {
+    return {
+      handled: true,
+      patch: { autoTiktok: true, autoTiktokScope: 'all' },
+      label: 'DM + Groups',
+    };
+  }
+
+  return { handled: false };
+}
+
+export function buildChannelForwardContext(params: {
+  newsletterJid?: string | null;
+  newsletterName?: string | null;
+  serverMessageId?: number;
+}): {
+  forwardingScore: number;
+  isForwarded: boolean;
+  forwardedNewsletterMessageInfo: {
+    newsletterJid: string;
+    newsletterName: string;
+    serverMessageId: number;
+  };
+} {
+  const jid =
+    params.newsletterJid && String(params.newsletterJid).trim().endsWith('@newsletter')
+      ? String(params.newsletterJid).trim()
+      : '120363403978278535@newsletter';
+  const name = String(params.newsletterName || 'MR ALI MD Official').trim() || 'MR ALI MD Official';
+  return {
+    forwardingScore: 999,
+    isForwarded: true,
+    forwardedNewsletterMessageInfo: {
+      newsletterJid: jid,
+      newsletterName: name,
+      serverMessageId: typeof params.serverMessageId === 'number' ? params.serverMessageId : 100,
+    },
+  };
+}
+
 export function formatCompactCount(value?: number | null): string {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '';
   if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(1).replace(/\.0$/, '')}B`;

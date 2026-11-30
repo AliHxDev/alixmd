@@ -154,3 +154,97 @@ test('parseSiputzxResponse and parseRuhendResponse extract real HD and SD no-wat
   assert.equal(ruhendParsed?.views, 598732);
   assert.equal(ruhendParsed?.likes, 98923);
 });
+
+test('All Auto TikTok controls (on, off, dm, dm off, group, groups, group off, all, att) persist in SQLite & gate chats accurately', async () => {
+  const { applyAutoTikTokCommandAction, buildChannelForwardContext } = await import('./autoTiktok.ts');
+  const { parseSessionFeatureCommand } = await import('./sessionFeatures.ts');
+  const { botDb } = await import('../server/db.ts');
+
+  const testPhone = '923999888777';
+  const dmJid = '923112223344@s.whatsapp.net';
+  const groupJid = '120363098765432100@g.us';
+
+  const runCmd = (raw: string, prefix = '.') => {
+    const parsed = parseSessionFeatureCommand(raw, prefix);
+    assert.equal(parsed.matched, true, `Expected "${raw}" to match`);
+    assert.equal(parsed.type, 'autotiktok');
+    assert.equal(parsed.ownerOnly, true);
+    const current = botDb.getSessionFeaturePrefs(testPhone);
+    const tr = applyAutoTikTokCommandAction(current, parsed.subCommand, parsed.args?.[1]);
+    assert.equal(tr.handled, true, `Expected "${raw}" transition to be handled`);
+    return botDb.updateSessionFeaturePrefs(testPhone, tr.patch!);
+  };
+
+  // 1) Fresh session defaults to ON for ALL (DM + Groups)
+  botDb.updateSessionFeaturePrefs(testPhone, { autoTiktok: true, autoTiktokScope: 'all' });
+  let prefs = botDb.getSessionFeaturePrefs(testPhone);
+  assert.equal(shouldAutoDownloadTikTok(prefs, dmJid), true);
+  assert.equal(shouldAutoDownloadTikTok(prefs, groupJid), true);
+
+  // 2) .autotiktok off -> blocks BOTH DM and Group
+  prefs = runCmd('.autotiktok off');
+  assert.equal(prefs.autoTiktok, false);
+  assert.equal(shouldAutoDownloadTikTok(botDb.getSessionFeaturePrefs(testPhone), dmJid), false);
+  assert.equal(shouldAutoDownloadTikTok(botDb.getSessionFeaturePrefs(testPhone), groupJid), false);
+
+  // 3) .autotiktok on -> re-enables for previous scope (all)
+  prefs = runCmd('.autotiktok on');
+  assert.equal(prefs.autoTiktok, true);
+  assert.equal(prefs.autoTiktokScope, 'all');
+  assert.equal(shouldAutoDownloadTikTok(prefs, dmJid), true);
+  assert.equal(shouldAutoDownloadTikTok(prefs, groupJid), true);
+
+  // 4) .autotiktok dm -> allows DM ONLY, blocks Groups
+  prefs = runCmd('.autotiktok dm');
+  assert.equal(prefs.autoTiktok, true);
+  assert.equal(prefs.autoTiktokScope, 'dm');
+  assert.equal(shouldAutoDownloadTikTok(prefs, dmJid), true);
+  assert.equal(shouldAutoDownloadTikTok(prefs, groupJid), false);
+
+  // 5) .autotiktok group / .autotiktok groups -> allows Groups ONLY, blocks DM
+  prefs = runCmd('.autotiktok group');
+  assert.equal(prefs.autoTiktok, true);
+  assert.equal(prefs.autoTiktokScope, 'group');
+  assert.equal(shouldAutoDownloadTikTok(prefs, dmJid), false);
+  assert.equal(shouldAutoDownloadTikTok(prefs, groupJid), true);
+
+  prefs = runCmd('.autotiktok groups');
+  assert.equal(prefs.autoTiktokScope, 'group');
+
+  // 6) .autotiktok all -> allows BOTH DM and Groups
+  prefs = runCmd('.autotiktok all');
+  assert.equal(prefs.autoTiktok, true);
+  assert.equal(prefs.autoTiktokScope, 'all');
+  assert.equal(shouldAutoDownloadTikTok(prefs, dmJid), true);
+  assert.equal(shouldAutoDownloadTikTok(prefs, groupJid), true);
+
+  // 7) .autotiktok dm off (while all) -> disables DM, keeps Groups ON
+  prefs = runCmd('.autotiktok dm off');
+  assert.equal(prefs.autoTiktok, true);
+  assert.equal(prefs.autoTiktokScope, 'group');
+  assert.equal(shouldAutoDownloadTikTok(prefs, dmJid), false);
+  assert.equal(shouldAutoDownloadTikTok(prefs, groupJid), true);
+
+  // 8) .autotiktok group off (while group-only) -> turns completely OFF
+  prefs = runCmd('.autotiktok group off');
+  assert.equal(prefs.autoTiktok, false);
+  assert.equal(shouldAutoDownloadTikTok(prefs, dmJid), false);
+  assert.equal(shouldAutoDownloadTikTok(prefs, groupJid), false);
+
+  // 9) Short alias .att with custom prefix '!' works identically
+  prefs = runCmd('!att all', '!');
+  assert.equal(prefs.autoTiktok, true);
+  assert.equal(prefs.autoTiktokScope, 'all');
+  prefs = runCmd('!att off', '!');
+  assert.equal(prefs.autoTiktok, false);
+
+  // 10) Channel forward contextInfo carries official newsletter badge
+  const fwdCtx = buildChannelForwardContext({
+    newsletterJid: '120363403978278535@newsletter',
+    newsletterName: 'MR ALI MD Official',
+  });
+  assert.equal(fwdCtx.isForwarded, true);
+  assert.equal(fwdCtx.forwardingScore, 999);
+  assert.equal(fwdCtx.forwardedNewsletterMessageInfo.newsletterJid, '120363403978278535@newsletter');
+  assert.equal(fwdCtx.forwardedNewsletterMessageInfo.newsletterName, 'MR ALI MD Official');
+});
