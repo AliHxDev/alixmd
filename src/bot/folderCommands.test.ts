@@ -51,10 +51,10 @@ function createMockSock(botNum = '923000000001') {
   return { sock, sentMessages, participantActions };
 }
 
-test('loadAllFolderCommands loads all 462 plugin files cleanly with 0 errors', () => {
+test('loadAllFolderCommands loads all 466 plugin files cleanly with 0 errors', () => {
   const stats = getLoadedFolderStats();
   assert.equal(stats.errors.length, 0, `Load errors: ${JSON.stringify(stats.errors)}`);
-  assert.equal(stats.totalFiles, 462);
+  assert.equal(stats.totalFiles, 466);
   assert.ok(stats.uniqueCount >= 1195, `Expected >= 1195 unique commands, got ${stats.uniqueCount}`);
 
   for (const name of [
@@ -988,7 +988,7 @@ test('group commands (.tagall, .kick, .antilink) and group participant hooks (.w
     sock,
     update: { id: groupJid, participants: ['333333333333@lid'], action: 'add' },
   });
-  assert.ok(sentMessages.slice(beforeJoin).some((m) => String(m.content?.text || '').includes('@923002222222')));
+  assert.ok(sentMessages.slice(beforeJoin).some((m) => String(m.content?.caption || m.content?.text || '').includes('@923002222222')));
 });
 
 test('folder command permission guards enforce groupOnly, adminOnly, and ownerOnly', async () => {

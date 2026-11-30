@@ -73,6 +73,9 @@ import {
   validateCustomBotName,
   formatMyBotDashboard,
   pickAutoReactEmoji,
+  AUTO_REACT_RANDOM_EMOJIS,
+  shouldAutoReactToMessage,
+  applyAutoReactCommandAction,
   formatAfkDuration,
   DEFAULT_AFK_REASON,
   applyAutoSocialDlCommandAction,
@@ -524,6 +527,7 @@ class WhatsAppService {
   private preparedMediaCache = new WeakMap<WASocket, { cacheKey: string; imageMessage: any; cachedAt: number }>();
   private sessionBackupTimer: NodeJS.Timeout | null = null;
   private cloudSyncTimer: NodeJS.Timeout | null = null;
+  private cloudSyncTargetAt = 0;
   private cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
   private phoneNumber: string | null = null;
   private userJid: string | null = null;
@@ -663,10 +667,17 @@ class WhatsAppService {
         const vault = await sessionCloudSync.pullVault();
         if (vault?.botSettings && typeof vault.botSettings === 'object') {
           try {
+            const localSettings = botDb.getSettings();
             for (const [k, v] of Object.entries(vault.botSettings)) {
-              if (k && typeof v === 'string') {
-                botDb.updateSetting(k, v);
+              if (!k || typeof v !== 'string') continue;
+              const isDynamicSessionKey =
+                k.startsWith('session_prefs_') ||
+                k.startsWith('bot_mode_session_') ||
+                k === 'group_time_schedules_v1';
+              if (isDynamicSessionKey && localSettings[k]) {
+                continue;
               }
+              botDb.updateSetting(k, v);
             }
           } catch {}
         }
@@ -1341,11 +1352,19 @@ class WhatsAppService {
 
   public scheduleCloudVaultSync(delayMs = 4500): void {
     if (!sessionCloudSync.isConfigured() || this.isShuttingDown) return;
+    const requestedAt = Date.now() + Math.max(50, delayMs);
+    // Do not push back an already-scheduled sooner flush (e.g. a 350ms settings write
+    // must never be starved or delayed to 4500ms by routine creds.update syncs).
+    if (this.cloudSyncTimer && this.cloudSyncTargetAt > 0 && this.cloudSyncTargetAt <= requestedAt) {
+      return;
+    }
     if (this.cloudSyncTimer) clearTimeout(this.cloudSyncTimer);
+    this.cloudSyncTargetAt = requestedAt;
     this.cloudSyncTimer = setTimeout(() => {
       this.cloudSyncTimer = null;
+      this.cloudSyncTargetAt = 0;
       void this.flushCloudVaultNow();
-    }, delayMs);
+    }, Math.max(50, delayMs));
     if (this.cloudSyncTimer.unref) this.cloudSyncTimer.unref();
   }
 
@@ -1411,6 +1430,7 @@ class WhatsAppService {
     if (this.cloudSyncTimer) {
       clearTimeout(this.cloudSyncTimer);
       this.cloudSyncTimer = null;
+      this.cloudSyncTargetAt = 0;
     }
     for (const timer of this.secondaryReconnectTimers.values()) {
       clearTimeout(timer);
@@ -2164,9 +2184,15 @@ class WhatsAppService {
           // Send automatic connection message once per session (non-blocking so commands are never queued behind it)
           if (!this.welcomeMessageSent && this.userJid) {
             this.welcomeMessageSent = true;
-            // Every newly connected user starts in PUBLIC mode with Auto TikTok HD (ALL: DM + Groups) enabled by default
-            botDb.setSessionBotMode(this.phoneNumber, 'public', true);
-            botDb.updateSessionFeaturePrefs(this.phoneNumber, { autoTiktok: true, autoTiktokScope: 'all' });
+            // Every newly connected user starts in PUBLIC mode with Auto TikTok HD (ALL: DM + Groups) enabled by default,
+            // without overwriting any already-saved preferences restored from SQLite / Cloud Vault.
+            const existingSettings = botDb.getSettings();
+            if (!this.phoneNumber || !existingSettings[`bot_mode_session_${this.phoneNumber}`]) {
+              botDb.setSessionBotMode(this.phoneNumber, 'public', true);
+            }
+            if (!this.phoneNumber || !existingSettings[`session_prefs_${this.phoneNumber}`]) {
+              botDb.updateSessionFeaturePrefs(this.phoneNumber, { autoTiktok: true, autoTiktokScope: 'all' });
+            }
             const targetWelcomeJid = this.userJid;
             void (async () => {
               try {
@@ -3324,6 +3350,14 @@ class WhatsAppService {
     } = params;
 
     const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
+    const savePrefs = (patch: Partial<SessionFeaturePrefs>): SessionFeaturePrefs => {
+      const updated = botDb.updateSessionFeaturePrefs(activeSessionPhone, patch);
+      if (isPrimarySession && activeSessionPhone) {
+        botDb.updateSessionFeaturePrefs('primary', patch);
+      }
+      this.scheduleCloudVaultSync(350);
+      return updated;
+    };
     const reply = async (text: string) => {
       try {
         const sent = await sock.sendMessage(
@@ -3333,7 +3367,7 @@ class WhatsAppService {
         );
         if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
         this.executedCommandsCount++;
-        this.scheduleCloudVaultSync(2500);
+        this.scheduleCloudVaultSync(600);
       } catch {}
     };
 
@@ -3388,12 +3422,12 @@ class WhatsAppService {
           return;
         }
         if (sub === 'on') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoStatusView: true, autoStatusReact: true });
+          savePrefs({ autoStatusView: true, autoStatusReact: true });
           await reply(`✅ *Auto Status Enabled!*\n👁️ Auto View: *ON*\n💖 Auto Like: *ON* (${sessionPrefs.autoStatusEmoji})`);
           return;
         }
         if (sub === 'off') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoStatusView: false, autoStatusReact: false });
+          savePrefs({ autoStatusView: false, autoStatusReact: false });
           await reply('❌ *Auto Status Disabled!* (Auto View & Auto Like are now OFF)');
           return;
         }
@@ -3403,7 +3437,7 @@ class WhatsAppService {
             await reply(`Usage: *${p}autostatus view on* or *${p}autostatus view off*`);
             return;
           }
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoStatusView: val === 'on' });
+          savePrefs({ autoStatusView: val === 'on' });
           await reply(`👁️ *Auto Status View* turned *${val.toUpperCase()}* ${val === 'on' ? '✅' : '❌'}`);
           return;
         }
@@ -3413,7 +3447,7 @@ class WhatsAppService {
             await reply(`Usage: *${p}autostatus like on* or *${p}autostatus like off*`);
             return;
           }
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoStatusReact: val === 'on' });
+          savePrefs({ autoStatusReact: val === 'on' });
           await reply(`💖 *Auto Status Like* turned *${val.toUpperCase()}* ${val === 'on' ? `✅ (${sessionPrefs.autoStatusEmoji})` : '❌'}`);
           return;
         }
@@ -3423,7 +3457,7 @@ class WhatsAppService {
             await reply(`Current emoji: ${sessionPrefs.autoStatusEmoji}\nUsage: *${p}autostatus emoji ❤️*`);
             return;
           }
-          const updated = botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoStatusEmoji: emoji });
+          const updated = savePrefs({ autoStatusEmoji: emoji });
           await reply(`💖 *Auto Status Emoji* updated to ${updated.autoStatusEmoji}`);
           return;
         }
@@ -3446,7 +3480,7 @@ class WhatsAppService {
           return;
         }
         if (sub === 'on') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiDelete: true });
+          savePrefs({ antiDelete: true });
           await reply(
             `✅ *Anti-Delete Enabled!*\nDeleted messages, photos, videos & voice notes will be recovered to *${
               sessionPrefs.antiDeleteTarget === 'dm' ? 'your Private DM' : 'the same chat'
@@ -3455,17 +3489,17 @@ class WhatsAppService {
           return;
         }
         if (sub === 'off') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiDelete: false });
+          savePrefs({ antiDelete: false });
           await reply('❌ *Anti-Delete Disabled.*');
           return;
         }
         if (['dm', 'pm', 'self', 'inbox'].includes(sub)) {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiDelete: true, antiDeleteTarget: 'dm' });
+          savePrefs({ antiDelete: true, antiDeleteTarget: 'dm' });
           await reply('✅ *Anti-Delete ON* — Deleted messages & media will be sent privately to *your DM*.');
           return;
         }
         if (['chat', 'here', 'same', 'group'].includes(sub)) {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiDelete: true, antiDeleteTarget: 'chat' });
+          savePrefs({ antiDelete: true, antiDeleteTarget: 'chat' });
           await reply('✅ *Anti-Delete ON* — Deleted messages & media will be recovered *in the same chat*.');
           return;
         }
@@ -3488,7 +3522,7 @@ class WhatsAppService {
           return;
         }
         if (sub === 'on') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiCall: true });
+          savePrefs({ antiCall: true });
           await reply(
             `✅ *Anti-Call Enabled!*\nIncoming voice & video calls will be automatically rejected (${
               sessionPrefs.antiCallAction === 'block' ? 'and caller blocked' : 'with warning message'
@@ -3497,17 +3531,17 @@ class WhatsAppService {
           return;
         }
         if (sub === 'off') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiCall: false });
+          savePrefs({ antiCall: false });
           await reply('❌ *Anti-Call Disabled.* Incoming calls are allowed normally.');
           return;
         }
         if (sub === 'block') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiCall: true, antiCallAction: 'block' });
+          savePrefs({ antiCall: true, antiCallAction: 'block' });
           await reply('🚫 *Anti-Call Enabled (REJECT + BLOCK)* — Incoming callers will be rejected, warned, and blocked.');
           return;
         }
         if (sub === 'warn' || sub === 'reject') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiCall: true, antiCallAction: 'reject' });
+          savePrefs({ antiCall: true, antiCallAction: 'reject' });
           await reply('⚠️ *Anti-Call Enabled (REJECT + WARN)* — Incoming calls will be rejected with a warning message.');
           return;
         }
@@ -3523,7 +3557,7 @@ class WhatsAppService {
           return;
         }
         const enabled = sub === 'on';
-        botDb.updateSessionFeaturePrefs(activeSessionPhone, { alwaysOnline: enabled });
+        savePrefs({ alwaysOnline: enabled });
         this.syncAlwaysOnlinePresence(sock, sessionKey, enabled);
         await reply(`🟢 *Always Online* turned *${enabled ? 'ON ✅' : 'OFF ❌'}*`);
         return;
@@ -3537,7 +3571,7 @@ class WhatsAppService {
           return;
         }
         const enabled = sub === 'on';
-        botDb.updateSessionFeaturePrefs(activeSessionPhone, {
+        savePrefs({
           autoTyping: enabled,
           ...(enabled ? { autoRecord: false } : {}),
         });
@@ -3553,7 +3587,7 @@ class WhatsAppService {
           return;
         }
         const enabled = sub === 'on';
-        botDb.updateSessionFeaturePrefs(activeSessionPhone, {
+        savePrefs({
           autoRecord: enabled,
           ...(enabled ? { autoTyping: false } : {}),
         });
@@ -3589,7 +3623,7 @@ class WhatsAppService {
 
         const transition = applyAutoTikTokCommandAction(sessionPrefs, sub, args[1]);
         if (transition.handled && transition.patch) {
-          const updated = botDb.updateSessionFeaturePrefs(activeSessionPhone, transition.patch);
+          const updated = savePrefs(transition.patch);
           if (!updated.autoTiktok) {
             this.addLog(`🎵 Auto-TikTok HD disabled for +${sessionKey}`, 'info');
             await reply(
@@ -3648,7 +3682,7 @@ class WhatsAppService {
 
         const transition = applyAutoSocialDlCommandAction(sessionPrefs, sub, args[1]);
         if (transition.handled && transition.patch) {
-          const updated = botDb.updateSessionFeaturePrefs(activeSessionPhone, transition.patch);
+          const updated = savePrefs(transition.patch);
           if (!updated.autoDl) {
             this.addLog(`🎬 Auto-DL (IG/FB/YT) disabled for +${sessionKey}`, 'info');
             await reply(
@@ -3696,7 +3730,7 @@ class WhatsAppService {
           return;
         }
         if (sub === 'on') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoVv: true });
+          savePrefs({ autoVv: true });
           await reply(
             `✅ *Auto View-Once Saver Enabled!*\n` +
               `Any incoming view-once photo, video, or voice note will be automatically revealed and sent to *${
@@ -3706,17 +3740,17 @@ class WhatsAppService {
           return;
         }
         if (sub === 'off') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoVv: false });
+          savePrefs({ autoVv: false });
           await reply('❌ *Auto View-Once Saver Disabled.*');
           return;
         }
         if (['dm', 'pm', 'self', 'inbox', 'private'].includes(sub)) {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoVv: true, autoVvTarget: 'dm' });
+          savePrefs({ autoVv: true, autoVvTarget: 'dm' });
           await reply('✅ *Auto View-Once ON (Private DM)* — Incoming view-once media will be secretly forwarded to *your DM*.');
           return;
         }
         if (['chat', 'here', 'same', 'group'].includes(sub)) {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoVv: true, autoVvTarget: 'chat' });
+          savePrefs({ autoVv: true, autoVvTarget: 'chat' });
           await reply('✅ *Auto View-Once ON (Same Chat)* — Incoming view-once media will be revealed *in the same chat*.');
           return;
         }
@@ -3734,55 +3768,53 @@ class WhatsAppService {
           return;
         }
         const enabled = sub === 'on';
-        botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoRead: enabled });
+        savePrefs({ autoRead: enabled });
         await reply(`☑️ *Auto-Read Messages* turned *${enabled ? 'ON ✅ (Auto Blue Tick active)' : 'OFF ❌'}*`);
         return;
       }
 
       case 'autoreact': {
-        if (!sub) {
+        const scopeLabel = (s: 'all' | 'dm' | 'group') =>
+          s === 'dm' ? 'DM Only' : s === 'group' ? 'Groups Only' : 'DM + Groups';
+        const targetLabel = (t: 'all' | 'bot') =>
+          t === 'bot' ? 'Bot Commands Only' : 'All Incoming Messages';
+        const reactAction = applyAutoReactCommandAction(sessionPrefs, parsed.rawArgs || '');
+
+        if (reactAction.action === 'status') {
           await reply(
             `╭━━━〔 😍 *AUTO-REACT EMOJI (${effectiveBotName.toUpperCase()})* 〕━━━┈⊷\n` +
               `┃ 📡 *Status:* ${sessionPrefs.autoReact ? '✅ ON' : '❌ OFF'}\n` +
-              `┃ 🎨 *Mode:* ${sessionPrefs.autoReactMode === 'fixed' ? `Fixed (${sessionPrefs.autoReactEmoji})` : 'Random Emojis (❤️🔥⚡✨👑💎)'}\n` +
+              `┃ 🎨 *Mode:* ${sessionPrefs.autoReactMode === 'fixed' ? `Fixed (${sessionPrefs.autoReactEmoji})` : `Random (${AUTO_REACT_RANDOM_EMOJIS.length} Emojis ❤️🔥😍👑💎)`}\n` +
+              `┃ 🎯 *Scope:* ${scopeLabel(sessionPrefs.autoReactScope)} • ${targetLabel(sessionPrefs.autoReactTarget)}\n` +
               `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
               `📌 *Commands:*\n` +
               `• *${p}autoreact on* — Enable auto-reaction on incoming messages\n` +
               `• *${p}autoreact off* — Disable auto-reaction\n` +
-              `• *${p}autoreact random* — React with random VIP emojis\n` +
-              `• *${p}autoreact ❤️* (or *${p}autoreact emoji 🔥*) — Set a fixed reaction emoji`
+              `• *${p}autoreact random* — React with ${AUTO_REACT_RANDOM_EMOJIS.length} random VIP emojis\n` +
+              `• *${p}autoreact ❤️* (or *${p}autoreact emoji 🔥*) — Set a fixed reaction emoji\n` +
+              `• *${p}autoreact dm* / *${p}autoreact group* / *${p}autoreact all*\n` +
+              `• *${p}autoreact set bot* / *${p}autoreact set all*`
           );
           return;
         }
-        if (sub === 'on') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoReact: true });
+
+        if (reactAction.action === 'update' && reactAction.patch) {
+          const updated = savePrefs(reactAction.patch);
+          if (!updated.autoReact) {
+            await reply('❌ *Auto-React Disabled.*');
+            return;
+          }
           await reply(
             `✅ *Auto-React Enabled!*\n` +
-              `Mode: *${sessionPrefs.autoReactMode === 'fixed' ? `Fixed (${sessionPrefs.autoReactEmoji})` : 'Random VIP Emojis'}*`
+              `• *Mode:* ${updated.autoReactMode === 'fixed' ? `Fixed (${updated.autoReactEmoji})` : `Random VIP (${AUTO_REACT_RANDOM_EMOJIS.length} Emojis)`}\n` +
+              `• *Scope:* ${scopeLabel(updated.autoReactScope)} • ${targetLabel(updated.autoReactTarget)}`
           );
           return;
         }
-        if (sub === 'off') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoReact: false });
-          await reply('❌ *Auto-React Disabled.*');
-          return;
-        }
-        if (sub === 'random') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoReact: true, autoReactMode: 'random' });
-          await reply('✅ *Auto-React Enabled (Random Emojis)!* Incoming messages will get random VIP reactions.');
-          return;
-        }
-        const rawEmoji = sub === 'emoji' || sub === 'set' ? (args[1] || '').trim() : (args[0] || '').trim();
-        if (rawEmoji && !/^[a-z0-9]+$/i.test(rawEmoji)) {
-          const updated = botDb.updateSessionFeaturePrefs(activeSessionPhone, {
-            autoReact: true,
-            autoReactMode: 'fixed',
-            autoReactEmoji: rawEmoji,
-          });
-          await reply(`✅ *Auto-React Enabled (Fixed Emoji: ${updated.autoReactEmoji})!*`);
-          return;
-        }
-        await reply(`Usage: *${p}autoreact on*, *${p}autoreact off*, *${p}autoreact random*, or *${p}autoreact ❤️*`);
+
+        await reply(
+          `Usage: *${p}autoreact on*, *${p}autoreact off*, *${p}autoreact random*, *${p}autoreact ❤️*, *${p}autoreact dm/group/all*, or *${p}autoreact set bot*`
+        );
         return;
       }
 
@@ -3816,7 +3848,7 @@ class WhatsAppService {
               : ['both', 'all'].includes(arg2)
                 ? 'both'
                 : 'chat';
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, {
+          savePrefs({
             antiEdit: true,
             antiEditTarget: nextTarget,
           });
@@ -3834,22 +3866,22 @@ class WhatsAppService {
           return;
         }
         if (sub === 'off' || sub === 'disable' || sub === '0') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiEdit: false });
+          savePrefs({ antiEdit: false });
           await reply('❌ *Anti-Edit Disabled.*');
           return;
         }
         if (['dm', 'pm', 'self', 'inbox', 'private'].includes(sub)) {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiEdit: true, antiEditTarget: 'dm' });
+          savePrefs({ antiEdit: true, antiEditTarget: 'dm' });
           await reply('✅ *Anti-Edit ON (Private DM)* — Original & Edited messages will be sent to *your DM*.');
           return;
         }
         if (['chat', 'here', 'same', 'group'].includes(sub)) {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiEdit: true, antiEditTarget: 'chat' });
+          savePrefs({ antiEdit: true, antiEditTarget: 'chat' });
           await reply('✅ *Anti-Edit ON (Same Chat)* — Original & Edited messages will be shown *in the same chat*.');
           return;
         }
         if (['both', 'all', 'everywhere'].includes(sub)) {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiEdit: true, antiEditTarget: 'both' });
+          savePrefs({ antiEdit: true, antiEditTarget: 'both' });
           await reply('✅ *Anti-Edit ON (Chat + DM)* — Original & Edited messages will be sent in *both the same chat and your DM*.');
           return;
         }
@@ -3864,7 +3896,7 @@ class WhatsAppService {
         if (sub === 'off' || sub === 'disable' || sub === 'back' || sub === '0') {
           const wasAfk = sessionPrefs.afkEnabled;
           const awayDuration = formatAfkDuration(sessionPrefs.afkSince);
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { afkEnabled: false, afkSince: 0 });
+          savePrefs({ afkEnabled: false, afkSince: 0 });
           this.afkReplyCooldowns.clear();
           await reply(
             `👋 *Welcome Back, ${effectiveOwnerName}!*\n` +
@@ -3893,7 +3925,7 @@ class WhatsAppService {
         }
         const finalReason = customReason || sessionPrefs.afkReason || DEFAULT_AFK_REASON;
         const now = Date.now();
-        botDb.updateSessionFeaturePrefs(activeSessionPhone, {
+        savePrefs({
           afkEnabled: true,
           afkReason: finalReason,
           afkSince: now,
@@ -4070,10 +4102,7 @@ class WhatsAppService {
           return;
         }
         if (rawVal.toLowerCase() === 'reset' || rawVal.toLowerCase() === 'default') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { customPrefix: '' });
-          if (isPrimarySession) {
-            botDb.updateSessionFeaturePrefs('primary', { customPrefix: '' });
-          }
+          savePrefs({ customPrefix: '' });
           const defaultP = botDb.getSettings().prefix || '.';
           await reply(
             `✅ *Personal Prefix Reset!*\n\n` +
@@ -4088,10 +4117,7 @@ class WhatsAppService {
           await reply(`❌ ${check.error}`);
           return;
         }
-        botDb.updateSessionFeaturePrefs(activeSessionPhone, { customPrefix: check.value });
-        if (isPrimarySession) {
-          botDb.updateSessionFeaturePrefs('primary', { customPrefix: check.value });
-        }
+        savePrefs({ customPrefix: check.value });
         this.addLog(`Personal prefix for +${sessionKey} updated to "${check.value}" by ${senderName}`, 'success');
         await reply(
           `✅ *Personal Prefix Updated!*\n\n` +
@@ -4117,7 +4143,7 @@ class WhatsAppService {
           return;
         }
         if (rawVal.toLowerCase() === 'reset' || rawVal.toLowerCase() === 'default') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { customBotName: '' });
+          savePrefs({ customBotName: '' });
           const defName = botDb.getSettings().bot_name || 'MR ALI MD';
           await reply(`✅ Your bot name has been reset to default: *${defName}*`);
           return;
@@ -4127,7 +4153,7 @@ class WhatsAppService {
           await reply(`❌ ${check.error}`);
           return;
         }
-        botDb.updateSessionFeaturePrefs(activeSessionPhone, { customBotName: check.value });
+        savePrefs({ customBotName: check.value });
         this.addLog(`Personal bot name for +${sessionKey} updated to "${check.value}" by ${senderName}`, 'success');
         await reply(
           `✅ *Personal Bot Name Updated!*\n\n` +
@@ -4146,7 +4172,7 @@ class WhatsAppService {
           return;
         }
         if (rawVal.toLowerCase() === 'reset' || rawVal.toLowerCase() === 'default') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { customOwnerName: '' });
+          savePrefs({ customOwnerName: '' });
           await reply(`✅ Your owner name has been reset to default.`);
           return;
         }
@@ -4155,7 +4181,7 @@ class WhatsAppService {
           await reply(`❌ ${check.error}`);
           return;
         }
-        botDb.updateSessionFeaturePrefs(activeSessionPhone, { customOwnerName: check.value });
+        savePrefs({ customOwnerName: check.value });
         await reply(`✅ *Personal Owner Name Updated* to *${check.value}*!`);
         return;
       }
@@ -4640,20 +4666,47 @@ class WhatsAppService {
               triggerGeneralMediaPreDownload(msgId, remoteJid, msg.message);
             }
 
+            // Extract message content including unwrapping ephemeral messages
+            const rawText = extractMessageContentText(msg.message) || '';
+
             // 3. Auto-Read (Blue Tick) & Auto-React Emoji + Auto Typing / Auto Recording presence pulse
             if (!msg.key?.fromMe) {
               if (sessionPrefs.autoRead) {
                 void sock.readMessages([msg.key]).catch(() => {});
               }
+              const isCmdForReact = Boolean(
+                rawText &&
+                  (parseSessionFeatureCommand(rawText, configuredPrefix).matched ||
+                    isBotCommand(rawText, configuredPrefix))
+              );
               if (
-                sessionPrefs.autoReact &&
+                shouldAutoReactToMessage(sessionPrefs, remoteJid, isCmdForReact) &&
                 !msg.message?.protocolMessage &&
-                !msg.message?.reactionMessage
+                !msg.message?.reactionMessage &&
+                !msg.message?.encReactionMessage &&
+                !msg.message?.secretEncryptedMessage
               ) {
                 const reactEmoji = pickAutoReactEmoji(sessionPrefs);
-                void sock
-                  .sendMessage(remoteJid, { react: { text: reactEmoji, key: msg.key } })
-                  .catch(() => {});
+                const reactKey: any = {
+                  remoteJid: msg.key?.remoteJid || remoteJid,
+                  fromMe: Boolean(msg.key?.fromMe),
+                  id: msg.key?.id,
+                };
+                if (msg.key?.participant) {
+                  reactKey.participant = msg.key.participant;
+                }
+                if (reactKey.id) {
+                  void sock
+                    .sendMessage(remoteJid, { react: { text: reactEmoji, key: reactKey } })
+                    .then((sentReact: any) => {
+                      if (sentReact?.key?.id) {
+                        this.botSentMessageIds.add(sentReact.key.id);
+                      }
+                    })
+                    .catch((reactErr: any) => {
+                      console.warn(`[AutoReact] Failed reacting in ${remoteJid}: ${reactErr?.message || reactErr}`);
+                    });
+                }
               }
               if (sessionPrefs.autoRecord || sessionPrefs.autoTyping) {
                 const presenceKind = sessionPrefs.autoRecord ? 'recording' : 'composing';
@@ -4663,9 +4716,6 @@ class WhatsAppService {
                 }, 3500);
               }
             }
-
-            // Extract message content including unwrapping ephemeral messages
-            const rawText = extractMessageContentText(msg.message) || '';
             const senderName = msg.pushName || (msg.key?.fromMe ? 'Owner' : 'User');
             const senderJid =
               msg.key?.participantAlt ||
@@ -5158,7 +5208,7 @@ class WhatsAppService {
                   sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
                 }
               } else if (isSwipeCarousel) {
-                // User clicked the "🎠 Swipe Card Menu" button: show ONLY the 14-card swipeable Carousel!
+                // User clicked the "🎠 Swipe Card Menu" button: show ONLY the 10-card swipeable Carousel!
                 const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
                 hasImageAttachment = Boolean(imageBuffer && imageBuffer.length > 0);
                 const carouselSent = await this.sendMenuCarouselMessage(sock, remoteJid, {
@@ -5196,8 +5246,8 @@ class WhatsAppService {
                 const categoryRows = FEI_MENU_SECTIONS.map((sec, idx) => {
                   const count = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey === sec.key).length;
                   return {
-                    header: `${sec.icon} ${sec.key} (${count})`,
-                    title: `Open ${sec.key} Commands`,
+                    header: `${sec.icon} ${sec.key} — ${sec.title} (${count})`,
+                    title: `Open ${sec.key} (${count} Cmds)`,
                     description: sec.description,
                     id: `${configuredPrefix}menu ${idx + 1}`,
                   };
@@ -5208,13 +5258,13 @@ class WhatsAppService {
                   highlight_label?: string;
                   rows: typeof categoryRows;
                 }> = [];
-                for (let i = 0; i < categoryRows.length; i += 8) {
-                  const chunkIndex = Math.floor(i / 8) + 1;
-                  const totalChunks = Math.ceil(categoryRows.length / 8);
+                for (let i = 0; i < categoryRows.length; i += 10) {
+                  const chunkIndex = Math.floor(i / 10) + 1;
+                  const totalChunks = Math.ceil(categoryRows.length / 10);
                   listSections.push({
-                    title: totalChunks > 1 ? `📂 Categories (${chunkIndex}/${totalChunks})` : '📂 Categories',
-                    ...(i === 0 ? { highlight_label: 'Popular' } : {}),
-                    rows: categoryRows.slice(i, i + 8),
+                    title: totalChunks > 1 ? `📂 Categories (${chunkIndex}/${totalChunks})` : '📂 All 10 VIP Categories',
+                    ...(i === 0 ? { highlight_label: 'VIP Menu' } : {}),
+                    rows: categoryRows.slice(i, i + 10),
                   });
                 }
 
@@ -5296,6 +5346,34 @@ class WhatsAppService {
                   );
                 } else {
                   sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
+                }
+              } else if (isMenu && responseText.includes('\n\n---\n\n')) {
+                const chunks = responseText.split('\n\n---\n\n').map((c) => c.trim()).filter(Boolean);
+                const firstImg = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
+                hasImageAttachment = Boolean(firstImg && firstImg.length > 0);
+                for (let ci = 0; ci < chunks.length; ci++) {
+                  const chunkText = chunks[ci];
+                  if (ci === 0 && firstImg && firstImg.length > 0 && chunkText.length <= 3500) {
+                    const firstSent = await sock.sendMessage(
+                      remoteJid,
+                      { image: firstImg, caption: chunkText, ...(contextInfo ? { contextInfo } : {}) },
+                      { quoted: msg }
+                    );
+                    if (firstSent?.key?.id) {
+                      sent = firstSent;
+                      this.botSentMessageIds.add(firstSent.key.id);
+                    }
+                  } else {
+                    const partSent = await sock.sendMessage(
+                      remoteJid,
+                      { text: chunkText, ...(ci === 0 && contextInfo ? { contextInfo } : {}) },
+                      ci === 0 ? { quoted: msg } : undefined
+                    );
+                    if (partSent?.key?.id) {
+                      if (!sent) sent = partSent;
+                      this.botSentMessageIds.add(partSent.key.id);
+                    }
+                  }
                 }
               } else {
                 // All other commands (.ping, .runtime, .owner, .info, .support, custom commands, etc.):
@@ -6215,9 +6293,15 @@ class WhatsAppService {
    * WhatsApp channels/groups on a newly linked ephemeral socket.
    */
   private async runPostConnectForSocket(targetSock: WASocket, targetJid: string, phone: string): Promise<void> {
-    // Every newly connected user starts in PUBLIC mode with Auto TikTok HD (ALL: DM + Groups) enabled by default
-    botDb.setSessionBotMode(phone, 'public', false);
-    botDb.updateSessionFeaturePrefs(phone, { autoTiktok: true, autoTiktokScope: 'all' });
+    const existingSettings = botDb.getSettings();
+    const cleanPhone = String(phone || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (!cleanPhone || !existingSettings[`bot_mode_session_${cleanPhone}`]) {
+      botDb.setSessionBotMode(phone, 'public', false);
+    }
+    if (!cleanPhone || !existingSettings[`session_prefs_${cleanPhone}`]) {
+      botDb.updateSessionFeaturePrefs(phone, { autoTiktok: true, autoTiktokScope: 'all' });
+    }
+    this.scheduleCloudVaultSync(500);
     try {
       const configuredWelcomeImg = (botDb.getSettings().menu_image_url || CONNECTION_WELCOME_IMAGE_URL).trim();
       const welcomeImgBuffer = await resolveImageBuffer(configuredWelcomeImg);

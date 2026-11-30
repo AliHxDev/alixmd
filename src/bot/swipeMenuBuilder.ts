@@ -1,15 +1,15 @@
 /**
  * Uniform Swipe Menu Builder for MR ALI MD
  *
- * Groups all 28 command categories (1,180+ commands) plus any custom Admin Panel
- * commands into 10 uniform-height WhatsApp Carousel cards (strictly <= 10 cards
- * per WhatsApp's CarouselMessage protocol limit) so cards look identical, never lag,
- * and let users open any section cleanly.
+ * Maps 1-to-1 onto all 10 unified VIP categories (1,215+ commands) plus any custom
+ * Admin Panel commands as 10 uniform-height WhatsApp Carousel cards (within WhatsApp's
+ * 10-card CarouselMessage limit) so .menu and .swipemenu stay 100% synchronized.
  */
 
 import {
   FEI_COMMANDS_CATALOG,
   FEI_MENU_SECTIONS,
+  normalizeSectionKey,
   type FeiCommandSpec,
 } from './commandCatalog.ts';
 
@@ -36,27 +36,6 @@ export interface SwipeMenuCard {
   bodyText: string;
   footerText: string;
 }
-
-interface CardGroupSpec {
-  primarySectionKey: string;
-  sectionKeys: string[];
-  icon: string;
-  title: string;
-  badge: string;
-}
-
-const CARD_GROUPS: CardGroupSpec[] = [
-  { primarySectionKey: 'General', sectionKeys: ['General', 'Utility'], icon: '🧭', title: 'CORE & UTILITY', badge: 'Core' },
-  { primarySectionKey: 'AI', sectionKeys: ['AI', 'Dev'], icon: '🤖', title: 'AI & DEVELOPER', badge: 'AI' },
-  { primarySectionKey: 'Download', sectionKeys: ['Download', 'Media', 'Audio'], icon: '📥', title: 'DOWNLOAD & AUDIO', badge: 'Media' },
-  { primarySectionKey: 'Group', sectionKeys: ['Group', 'Admin', 'Schedule'], icon: '🛡️', title: 'GROUP & ADMIN', badge: 'Group' },
-  { primarySectionKey: 'Fun', sectionKeys: ['Fun', 'Games', 'Quotes'], icon: '🎭', title: 'FUN & GAMES', badge: 'Fun' },
-  { primarySectionKey: 'Anime', sectionKeys: ['Anime', 'Islamic', 'Random'], icon: '👾', title: 'ANIME & ISLAMIC', badge: 'Explore' },
-  { primarySectionKey: 'Textmaker', sectionKeys: ['Textmaker', 'Imagefx', 'Videofx'], icon: '🎨', title: 'LOGO & MEDIA FX', badge: 'GFX/FX' },
-  { primarySectionKey: 'Convert', sectionKeys: ['Convert', 'Math', 'Timetools'], icon: '🔄', title: 'CONVERT & MATH', badge: 'Tools' },
-  { primarySectionKey: 'Texttools', sectionKeys: ['Texttools', 'Encode', 'Health', 'Finance'], icon: '🔐', title: 'TEXT & FINANCE', badge: 'Smart' },
-  { primarySectionKey: 'Channel', sectionKeys: ['Channel', 'Owner'], icon: '👑', title: 'CHANNEL & OWNER', badge: 'Admin' },
-];
 
 export function packCommandsIntoCompactLines(
   commandNames: string[],
@@ -89,7 +68,7 @@ export function packCommandsIntoCompactLines(
 }
 
 /**
- * Builds uniform-height WhatsApp carousel cards covering ALL categories & commands (<= 10 cards).
+ * Builds 10 uniform-height WhatsApp carousel cards matching FEI_MENU_SECTIONS 1-to-1.
  */
 export function buildUniformSwipeMenuCards(options: {
   prefix?: string;
@@ -107,45 +86,37 @@ export function buildUniformSwipeMenuCards(options: {
     catalogBySection.set(key, list);
   }
 
-  // Merge any enabled custom DB plugins into matching section or Custom
   const catalogNames = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name.toLowerCase()));
   const customExtras: FeiCommandSpec[] = (options.customCommands || [])
     .filter((c) => c.enabled !== 0 && c.name && !catalogNames.has(c.name.toLowerCase()))
-    .map((c) => ({
-      name: c.name.toLowerCase().replace(/^[\.\u06d4]/, ''),
-      aliases: [],
-      sectionKey: c.category ? c.category.trim() : 'General',
-      usage: `${prefix}${c.name.toLowerCase().replace(/^[\.\u06d4]/, '')}`,
-      description: c.description || 'Custom plugin command',
-      badge: 'Custom',
-    }));
+    .map((c) => {
+      const cleanName = c.name.toLowerCase().replace(/^[\.\u06d4]/, '');
+      const secKey = c.category ? normalizeSectionKey(c.category.trim()) : 'General';
+      return {
+        name: cleanName,
+        aliases: [],
+        sectionKey: secKey === 'Custom' || secKey === 'All' ? 'General' : secKey,
+        usage: `${prefix}${cleanName}`,
+        description: c.description || 'Custom plugin command',
+        badge: 'Custom',
+      };
+    });
 
-  const drafts = CARD_GROUPS.map((group) => {
-    const cmds: FeiCommandSpec[] = [];
-    for (const secKey of group.sectionKeys) {
-      const secCmds = catalogBySection.get(secKey.toLowerCase()) || [];
-      cmds.push(...secCmds);
-    }
+  const knownKeys = new Set(FEI_MENU_SECTIONS.map((s) => s.key.toLowerCase()));
+
+  const drafts = FEI_MENU_SECTIONS.map((sec, idx) => {
+    const cmds: FeiCommandSpec[] = [...(catalogBySection.get(sec.key.toLowerCase()) || [])];
     for (const c of customExtras) {
-      if (group.sectionKeys.some((k) => k.toLowerCase() === c.sectionKey.toLowerCase())) {
+      if (c.sectionKey.toLowerCase() === sec.key.toLowerCase()) {
+        cmds.push(c);
+      } else if (sec.key === 'General' && !knownKeys.has(c.sectionKey.toLowerCase())) {
         cmds.push(c);
       }
     }
-    if (group.primarySectionKey === 'General') {
-      const unmappedCustom = customExtras.filter(
-        (c) => !CARD_GROUPS.some((g) => g.sectionKeys.some((k) => k.toLowerCase() === c.sectionKey.toLowerCase()))
-      );
-      cmds.push(...unmappedCustom);
-    }
-
-    const secIndex = Math.max(
-      1,
-      FEI_MENU_SECTIONS.findIndex((s) => s.key.toLowerCase() === group.primarySectionKey.toLowerCase()) + 1
-    );
 
     return {
-      group,
-      secIndex,
+      section: sec,
+      secIndex: idx + 1,
       commands: cmds,
     };
   }).filter((d) => d.commands.length > 0);
@@ -161,7 +132,7 @@ export function buildUniformSwipeMenuCards(options: {
 
   const maxLines = Math.max(FIXED_PREVIEW_ROWS + 1, ...rawGroups.map((g) => g.packed.length + 1));
 
-  return rawGroups.map(({ group, secIndex, commands, cardNumber, packed }) => {
+  return rawGroups.map(({ section, secIndex, commands, cardNumber, packed }) => {
     const shownCount = packed.reduce((acc, line) => acc + (line.match(/•/g) || []).length, 0);
     const remaining = Math.max(0, commands.length - shownCount);
 
@@ -175,23 +146,23 @@ export function buildUniformSwipeMenuCards(options: {
       paddedLines.push('│ \u200B');
     }
 
-    const title = `${group.icon} ${group.title} (${cardNumber}/${totalCards})`;
-    const subtitle = `✦ ${commands.length} Commands • ${group.sectionKeys.join(' / ')}`;
-    const buttonLabel = `⚡ Open ${group.primarySectionKey}`;
+    const title = `${section.icon} ${section.title.toUpperCase()} (${cardNumber}/${totalCards})`;
+    const subtitle = `✦ ${commands.length} Commands • ${section.key}`;
+    const buttonLabel = `⚡ Open ${section.key}`;
     const bodyText =
-      `╭───〔 ${group.icon} *${group.title}* 〕\n` +
+      `╭───〔 ${section.icon} *${section.title.toUpperCase()}* 〕\n` +
       `${paddedLines.map((l) => l.replace(/^┃/, '│')).join('\n')}\n` +
       `╰─────────────────\n` +
-      `📂 _${group.sectionKeys.join(' • ')}_`;
+      `📂 _${section.key} • ${prefix}menu ${secIndex}_`;
     const footerText = `✦ ${ownerName} • ${commands.length} Cmds • ${cardNumber}/${totalCards}`;
 
     return {
       cardNumber,
       totalCards,
-      primarySectionKey: group.primarySectionKey,
+      primarySectionKey: section.key,
       menuNumber: secIndex,
-      icon: group.icon,
-      badge: group.badge,
+      icon: section.icon,
+      badge: section.badge,
       title,
       subtitle,
       buttonLabel,

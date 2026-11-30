@@ -38,6 +38,8 @@ export interface SessionFeaturePrefs {
   autoReact: boolean;
   autoReactMode: 'random' | 'fixed';
   autoReactEmoji: string;
+  autoReactScope: 'all' | 'dm' | 'group';
+  autoReactTarget: 'all' | 'bot';
   antiEdit: boolean;
   antiEditTarget: 'dm' | 'chat' | 'both';
   afkEnabled: boolean;
@@ -52,18 +54,16 @@ export const DEFAULT_AFK_REASON =
   'I am currently busy / away from WhatsApp. I will reply as soon as I am back!';
 
 export const AUTO_REACT_RANDOM_EMOJIS = [
-  '❤️',
-  '🔥',
-  '⚡',
-  '✨',
-  '👑',
-  '💎',
-  '🚀',
-  '💯',
-  '🌟',
-  '💚',
-  '👍',
-  '🎯',
+  // Hearts & Love
+  '❤️', '🧡', '💛', '💚', '💙', '💜', '🖤', '🤍', '🤎', '💖', '💗', '💓', '💞', '💕', '💘', '💝', '❤️‍🔥',
+  // Cool, VIP & Vibes
+  '🔥', '⚡', '✨', '👑', '💎', '🚀', '💯', '🌟', '⭐', '💫', '🎯', '🏆', '🥇', '🎖️', '🎉', '🎊', '🎈', '🪩',
+  // Expressions & Faces
+  '😍', '🥰', '🤩', '😎', '🥳', '😂', '🤣', '😊', '😁', '😉', '😇', '🤗', '🫶', '🥹', '😜', '🤪', '🤫', '🫡', '🤯', '😱',
+  // Gestures & Support
+  '👍', '👌', '✌️', '🤞', '🤟', '🤘', '🤙', '👏', '🙌', '🙏', '💪', '🤝',
+  // Nature, Sparkle & Energy
+  '🌹', '🌸', '🌺', '🌻', '🦋', '🍀', '🌙', '🌈', '🌊', '💥', '🎵', '🎶', '✅',
 ];
 
 export const DEFAULT_SESSION_FEATURE_PREFS: SessionFeaturePrefs = {
@@ -87,6 +87,8 @@ export const DEFAULT_SESSION_FEATURE_PREFS: SessionFeaturePrefs = {
   autoReact: false,
   autoReactMode: 'random',
   autoReactEmoji: '❤️',
+  autoReactScope: 'all',
+  autoReactTarget: 'all',
   antiEdit: true,
   antiEditTarget: 'chat',
   afkEnabled: false,
@@ -126,6 +128,13 @@ export function normalizeSessionFeaturePrefs(
       ? src.afkReason.trim().slice(0, 220)
       : DEFAULT_AFK_REASON;
 
+  const reactScope =
+    src.autoReactScope === 'dm' || src.autoReactScope === 'group'
+      ? src.autoReactScope
+      : 'all';
+
+  const reactTarget = src.autoReactTarget === 'bot' ? 'bot' : 'all';
+
   return {
     autoStatusView: Boolean(src.autoStatusView),
     autoStatusReact: Boolean(src.autoStatusReact),
@@ -147,6 +156,8 @@ export function normalizeSessionFeaturePrefs(
     autoReact: Boolean(src.autoReact),
     autoReactMode: src.autoReactMode === 'fixed' ? 'fixed' : 'random',
     autoReactEmoji: reactEmoji,
+    autoReactScope: reactScope,
+    autoReactTarget: reactTarget,
     antiEdit: src.antiEdit === undefined ? DEFAULT_SESSION_FEATURE_PREFS.antiEdit : Boolean(src.antiEdit),
     antiEditTarget:
       src.antiEditTarget === 'dm'
@@ -169,6 +180,137 @@ export function pickAutoReactEmoji(prefs: Pick<SessionFeaturePrefs, 'autoReactMo
   }
   const idx = Math.floor(Math.random() * AUTO_REACT_RANDOM_EMOJIS.length);
   return AUTO_REACT_RANDOM_EMOJIS[idx] || '❤️';
+}
+
+export function shouldAutoReactToMessage(
+  prefs: Pick<SessionFeaturePrefs, 'autoReact' | 'autoReactScope' | 'autoReactTarget'>,
+  remoteJid: string,
+  isCommand: boolean = false
+): boolean {
+  if (!prefs.autoReact) return false;
+  const isGroup = Boolean(remoteJid && remoteJid.endsWith('@g.us'));
+  if (prefs.autoReactScope === 'dm' && isGroup) return false;
+  if (prefs.autoReactScope === 'group' && !isGroup) return false;
+  if (prefs.autoReactTarget === 'bot' && !isCommand) return false;
+  return true;
+}
+
+export function applyAutoReactCommandAction(
+  current: Pick<SessionFeaturePrefs, 'autoReact' | 'autoReactMode' | 'autoReactEmoji' | 'autoReactScope' | 'autoReactTarget'>,
+  rawArgs: string
+): {
+  action: 'status' | 'update' | 'invalid';
+  patch?: Partial<Pick<SessionFeaturePrefs, 'autoReact' | 'autoReactMode' | 'autoReactEmoji' | 'autoReactScope' | 'autoReactTarget'>>;
+} {
+  const clean = String(rawArgs || '').trim();
+  if (!clean) {
+    return { action: 'status' };
+  }
+
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  const sub = (tokens[0] || '').toLowerCase();
+  const arg2 = (tokens[1] || '').trim();
+  const arg2Lower = arg2.toLowerCase();
+
+  if (['status', 'info', 'check', 'get'].includes(sub)) {
+    return { action: 'status' };
+  }
+
+  if (['off', 'disable', '0', 'false', 'stop'].includes(sub)) {
+    return { action: 'update', patch: { autoReact: false } };
+  }
+
+  if (['on', 'enable', '1', 'true', 'start'].includes(sub)) {
+    const patch: Partial<SessionFeaturePrefs> = { autoReact: true };
+    if (['dm', 'dms', 'private', 'inbox', 'pm'].includes(arg2Lower)) {
+      patch.autoReactScope = 'dm';
+    } else if (['group', 'groups', 'gc'].includes(arg2Lower)) {
+      patch.autoReactScope = 'group';
+    } else if (['all', 'both', 'everywhere'].includes(arg2Lower)) {
+      patch.autoReactScope = 'all';
+      patch.autoReactTarget = 'all';
+    } else if (['bot', 'cmd', 'commands'].includes(arg2Lower)) {
+      patch.autoReactTarget = 'bot';
+    } else if (arg2Lower === 'random') {
+      patch.autoReactMode = 'random';
+    } else if (arg2 && !/^[a-z0-9]+$/i.test(arg2)) {
+      patch.autoReactMode = 'fixed';
+      patch.autoReactEmoji = Array.from(arg2).slice(0, 4).join('');
+    }
+    return { action: 'update', patch };
+  }
+
+  if (sub === 'random') {
+    return { action: 'update', patch: { autoReact: true, autoReactMode: 'random' } };
+  }
+
+  if (['dm', 'dms', 'private', 'inbox', 'pm'].includes(sub)) {
+    return { action: 'update', patch: { autoReact: true, autoReactScope: 'dm' } };
+  }
+
+  if (['group', 'groups', 'gc'].includes(sub)) {
+    return { action: 'update', patch: { autoReact: true, autoReactScope: 'group' } };
+  }
+
+  if (['all', 'both', 'everywhere'].includes(sub)) {
+    return {
+      action: 'update',
+      patch: { autoReact: true, autoReactScope: 'all', autoReactTarget: 'all' },
+    };
+  }
+
+  if (['bot', 'cmd', 'commands'].includes(sub)) {
+    return { action: 'update', patch: { autoReact: true, autoReactTarget: 'bot' } };
+  }
+
+  if (sub === 'emoji' || sub === 'set') {
+    if (!arg2) {
+      return { action: 'invalid' };
+    }
+    if (arg2Lower === 'random') {
+      return { action: 'update', patch: { autoReact: true, autoReactMode: 'random' } };
+    }
+    if (['all', 'everywhere', 'both'].includes(arg2Lower)) {
+      return {
+        action: 'update',
+        patch: { autoReact: true, autoReactScope: 'all', autoReactTarget: 'all' },
+      };
+    }
+    if (['bot', 'cmd', 'commands'].includes(arg2Lower)) {
+      return { action: 'update', patch: { autoReact: true, autoReactTarget: 'bot' } };
+    }
+    if (['dm', 'dms', 'private', 'inbox', 'pm'].includes(arg2Lower)) {
+      return { action: 'update', patch: { autoReact: true, autoReactScope: 'dm' } };
+    }
+    if (['group', 'groups', 'gc'].includes(arg2Lower)) {
+      return { action: 'update', patch: { autoReact: true, autoReactScope: 'group' } };
+    }
+    if (!/^[a-z0-9]+$/i.test(arg2)) {
+      return {
+        action: 'update',
+        patch: {
+          autoReact: true,
+          autoReactMode: 'fixed',
+          autoReactEmoji: Array.from(arg2).slice(0, 4).join(''),
+        },
+      };
+    }
+    return { action: 'invalid' };
+  }
+
+  // Direct emoji argument: e.g. `.autoreact ❤️` or `.autoreact 🔥`
+  if (!/^[a-z0-9]+$/i.test(tokens[0])) {
+    return {
+      action: 'update',
+      patch: {
+        autoReact: true,
+        autoReactMode: 'fixed',
+        autoReactEmoji: Array.from(tokens[0]).slice(0, 4).join(''),
+      },
+    };
+  }
+
+  return { action: 'invalid' };
 }
 
 export function formatAfkDuration(sinceMs: number, nowMs: number = Date.now()): string {

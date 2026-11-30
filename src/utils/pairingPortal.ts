@@ -1,6 +1,7 @@
 import {
   FEI_COMMANDS_CATALOG,
   FEI_MENU_SECTIONS,
+  normalizeSectionKey,
   type FeiCommandSpec,
   type FeiMenuSection,
 } from '../bot/commandCatalog.ts';
@@ -8,6 +9,7 @@ import {
 export {
   FEI_COMMANDS_CATALOG,
   FEI_MENU_SECTIONS,
+  normalizeSectionKey,
   type FeiCommandSpec,
   type FeiMenuSection,
 };
@@ -55,7 +57,7 @@ export interface PortalCommandShortcut {
 }
 
 export const PORTAL_COMMAND_SHORTCUTS: PortalCommandShortcut[] = [
-  { cmd: '.menu', desc: 'Open interactive menu across all 28 modules', cat: 'Greetings', icon: '📋' },
+  { cmd: '.menu', desc: 'Open interactive menu across all 10 VIP categories', cat: 'Greetings', icon: '📋' },
   { cmd: '.swipemenu', desc: 'Open the 10-card uniform swipe carousel menu', cat: 'Greetings', icon: '🎠' },
   { cmd: '.pair <countrycode+number>', desc: 'Get an 8-digit WhatsApp pairing code in chat', cat: 'Greetings', icon: '🔗' },
   { cmd: '.ai <prompt>', desc: 'Ask AI assistants, GPT, Claude, or Gemini', cat: 'AI', icon: '🤖' },
@@ -166,7 +168,7 @@ export function filterAndSearchFeiCommands(
   sectionKey: string = 'All',
   searchQuery: string = ''
 ): FeiCommandSpec[] {
-  const cleanSection = String(sectionKey || 'All').trim().toLowerCase();
+  const cleanSection = normalizeSectionKey(sectionKey).toLowerCase();
   const cleanSearch = String(searchQuery || '')
     .trim()
     .toLowerCase()

@@ -10,10 +10,12 @@ import { executeJsCommand } from '../server/commandRunner.ts';
 import {
   FEI_COMMANDS_CATALOG,
   FEI_MENU_SECTIONS,
+  LEGACY_SECTION_TO_UNIFIED,
   findFeiCommand,
+  normalizeSectionKey,
 } from './commandCatalog.ts';
 
-export { formatUptime, FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS };
+export { formatUptime, FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS, normalizeSectionKey };
 
 export const CONNECTION_WELCOME_IMAGE_URL =
   '/assets/aistudio/media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp';
@@ -36,6 +38,11 @@ const CATEGORY_ICONS: Record<string, string> = (() => {
   const map: Record<string, string> = { custom: '📦' };
   for (const sec of FEI_MENU_SECTIONS) {
     map[sec.key.toLowerCase()] = sec.icon;
+  }
+  for (const [legacy, unified] of Object.entries(LEGACY_SECTION_TO_UNIFIED)) {
+    if (!map[legacy] && map[unified.toLowerCase()]) {
+      map[legacy] = map[unified.toLowerCase()];
+    }
   }
   return map;
 })();
@@ -77,7 +84,7 @@ export function renderTemplate(
 }
 
 /**
- * Generates the WhatsApp Bot Menu overview showing all 28 categories & 1,180+ commands.
+ * Generates the WhatsApp Bot Menu overview showing all 10 unified VIP categories & 1,215+ commands.
  */
 export function getMenuMessage(
   userName: string = 'User',
@@ -114,7 +121,8 @@ export function getMenuMessage(
   const activeCustom = (rawCustom || []).filter((c) => c.enabled !== 0);
 
   for (const cmd of activeCustom) {
-    const cat = cmd.category ? cmd.category.trim() : 'Custom';
+    const rawCat = cmd.category ? cmd.category.trim() : 'Custom';
+    const cat = LEGACY_SECTION_TO_UNIFIED[rawCat.toLowerCase()] || rawCat;
     if (!categoriesMap[cat]) {
       categoriesMap[cat] = [];
     }
@@ -133,12 +141,12 @@ export function getMenuMessage(
   }
 
   const totalCommands = Object.values(categoriesMap).reduce((acc, list) => acc + list.length, 0);
-  const totalCategories = Object.keys(categoriesMap).length;
 
   const sectionEntries = FEI_MENU_SECTIONS.map((sec, idx) => ({
     num: String(idx + 1).padStart(2, '0'),
     icon: sec.icon,
     key: sec.key,
+    title: sec.title,
     count: (categoriesMap[sec.key] || []).length,
   }));
   if (categoriesMap.Custom?.length) {
@@ -146,9 +154,12 @@ export function getMenuMessage(
       num: String(FEI_MENU_SECTIONS.length + 1).padStart(2, '0'),
       icon: '📦',
       key: 'Custom',
+      title: 'Custom Plugins',
       count: categoriesMap.Custom.length,
     });
   }
+
+  const totalCategories = sectionEntries.length;
 
   let menu = `╭───〔 ✦ *${botName.toUpperCase()}* ✦ 〕───⊷\n`;
   menu += `│ 👋 Hello, *${userName}*!\n`;
@@ -160,22 +171,22 @@ export function getMenuMessage(
   menu += `╰─────────────────────────⊷\n\n`;
 
   menu += `╭───〔 🔥 *FAST SHORTCUTS* 〕───⊷\n`;
-  menu += `│ 🎵 *${prefix}song*   🎬 *${prefix}video*   🍿 *${prefix}movie*\n`;
+  menu += `│ 🎵 *${prefix}song*   🎬 *${prefix}video*   ⚙️ *${prefix}mybot*\n`;
   menu += `│ 🤖 *${prefix}ai*     🖼️ *${prefix}img*     👁️ *${prefix}vv*\n`;
   menu += `│ 🎠 *${prefix}swipemenu*      🔗 *${prefix}pair*\n`;
   menu += `╰─────────────────────────⊷\n\n`;
 
   menu += `╭───〔 📚 *COMMAND CATEGORIES* 〕───⊷\n`;
   for (const entry of sectionEntries) {
-    menu += `│ *${entry.num}.* ${entry.icon} *${entry.key}*  _(${entry.count} cmds)_\n`;
+    menu += `│ *${entry.num}.* ${entry.icon} *${entry.key}* — _${entry.title}_ (${entry.count})\n`;
   }
   menu += `╰─────────────────────────⊷\n\n`;
 
   menu += `╭───〔 💡 *QUICK GUIDE* 〕───⊷\n`;
   menu += `│ ▸ *${prefix}menu <no|name>* — Open category _(e.g. ${prefix}menu 1)_\n`;
-  menu += `│ ▸ *${prefix}swipemenu* — Interactive swipe cards\n`;
+  menu += `│ ▸ *${prefix}swipemenu* — 10-card swipe menu\n`;
   menu += `│ ▸ *${prefix}menu all* — View all ${totalCommands} commands\n`;
-  menu += `│ ▸ *${prefix}pair <num>* — Link WhatsApp device\n`;
+  menu += `│ ▸ *${prefix}mybot* — View active automation settings\n`;
   menu += `╰─────────────────────────⊷\n\n`;
   const cleanFooter = footer.replace(/^(?:⚡\s*)?(?:Powered\s+by\s+)?/i, '').trim() || botName;
   menu += `> ⚡ *Powered by ${cleanFooter}*`;
@@ -225,6 +236,9 @@ export function resolveSectionFromMenuQuery(
     if (cleanArg === 'custom' || cleanArg === 'custom commands') {
       return 'Custom';
     }
+    if (LEGACY_SECTION_TO_UNIFIED[cleanArg]) {
+      return LEGACY_SECTION_TO_UNIFIED[cleanArg];
+    }
     const exactOrPartial =
       FEI_MENU_SECTIONS.find((s) => s.key.toLowerCase() === cleanArg || s.title.toLowerCase().includes(cleanArg)) ||
       FEI_MENU_SECTIONS.find((s) => s.key.toLowerCase().includes(cleanArg) || cleanArg.includes(s.key.toLowerCase()));
@@ -237,7 +251,7 @@ export function resolveSectionFromMenuQuery(
 }
 
 /**
- * Generates an interactive Category Submenu message showing commands in that section.
+ * Generates an interactive Category Submenu message showing all commands in that section.
  */
 export function getCategorySubmenuMessage(
   category: string,
@@ -253,9 +267,12 @@ export function getCategorySubmenuMessage(
   const prefix = options.prefix || '.';
   const botName = options.botName || 'ALI-MD BOT';
   const uptime = options.uptime || 'Active';
-  const icon = getCategoryIcon(category);
-  const catLower = category.toLowerCase();
-  const catUpper = category.toUpperCase();
+  const resolvedCat =
+    category.trim().toLowerCase() === 'custom' ? 'Custom' : normalizeSectionKey(category);
+  const secMeta = FEI_MENU_SECTIONS.find((s) => s.key.toLowerCase() === resolvedCat.toLowerCase());
+  const icon = secMeta?.icon || getCategoryIcon(resolvedCat);
+  const catLower = resolvedCat.toLowerCase();
+  const catUpper = resolvedCat.toUpperCase();
 
   const catalogCommands = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey.toLowerCase() === catLower);
 
@@ -263,13 +280,15 @@ export function getCategorySubmenuMessage(
   const customInCat = (allCustom || []).filter((c) => {
     if (c.enabled === 0) return false;
     if (catLower === 'custom') return true;
-    const cCat = (c.category || 'General').toLowerCase();
-    return cCat === catLower;
+    const rawCCat = (c.category || 'General').trim();
+    const normCCat = LEGACY_SECTION_TO_UNIFIED[rawCCat.toLowerCase()] || rawCCat;
+    return normCCat.toLowerCase() === catLower;
   });
 
   const ownerName = options.ownerName || 'MR ALI MD';
+  const titleLabel = secMeta ? `${catUpper} (${secMeta.title.toUpperCase()})` : `${catUpper} COMMANDS`;
 
-  let msg = `╭───〔 ${icon} *${catUpper} COMMANDS* 〕───⊷\n`;
+  let msg = `╭───〔 ${icon} *${titleLabel}* 〕───⊷\n`;
   msg += `│ 👋 Hello, *${userName}*!\n`;
   msg += `│ 🤖 *Bot:* ${botName}  •  *Prefix:* [ ${prefix} ]\n`;
   msg += `│ ⏱️ *Uptime:* ${uptime}  •  *Total:* ${catalogCommands.length}\n`;
@@ -284,11 +303,17 @@ export function getCategorySubmenuMessage(
           ? `│ ▸ *${prefix}${c.name}* — _${shortDesc}_\n`
           : `│ ▸ *${prefix}${c.name}*\n`;
       }
-    } else {
+    } else if (catalogCommands.length <= 90) {
       const names = catalogCommands.map((c) => `*${prefix}${c.name}*`);
-      const perLine = names.length > 60 ? 3 : 2;
+      const perLine = names.length > 50 ? 3 : 2;
       for (let i = 0; i < names.length; i += perLine) {
         msg += `│ • ${names.slice(i, i + perLine).join('  •  ')}\n`;
+      }
+    } else {
+      const names = catalogCommands.map((c) => `${prefix}${c.name}`);
+      const perLine = names.length > 180 ? 4 : 3;
+      for (let i = 0; i < names.length; i += perLine) {
+        msg += `│ • ${names.slice(i, i + perLine).join('  ')}\n`;
       }
     }
     msg += `╰─────────────────────────⊷\n`;
@@ -307,6 +332,61 @@ export function getCategorySubmenuMessage(
   msg += `\n💡 _Type *${prefix}menu* for categories or *${prefix}swipemenu* for cards_\n`;
   msg += `> ⚡ *Powered by ${ownerName}*`;
   return msg.trim();
+}
+
+/**
+ * Formats ALL 10 unified categories & all commands into WhatsApp-safe message chunks for `.menu all`.
+ */
+export function buildAllMenuChunks(
+  userName: string = 'User',
+  options: {
+    prefix?: string;
+    botName?: string;
+    ownerName?: string;
+    uptime?: string;
+  } = {}
+): string[] {
+  const prefix = options.prefix || '.';
+  const botName = options.botName || 'ALI-MD BOT';
+  const ownerName = options.ownerName || 'MR ALI MD';
+  const uptime = options.uptime || 'Active';
+
+  const header =
+    `╭───〔 ✦ *${botName.toUpperCase()} — FULL MENU* ✦ 〕───⊷\n` +
+    `│ 👋 Hello, *${userName}*!\n` +
+    `│ 📦 *Total:* ${FEI_COMMANDS_CATALOG.length} Commands (${FEI_MENU_SECTIONS.length} Categories)\n` +
+    `│ ⚡ *Prefix:* [ ${prefix} ]  •  ⏱️ *Uptime:* ${uptime}\n` +
+    `╰─────────────────────────⊷\n\n`;
+
+  const blocks = FEI_MENU_SECTIONS.map((sec, idx) => {
+    const cmds = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey.toLowerCase() === sec.key.toLowerCase());
+    const lines: string[] = [];
+    const names = cmds.map((c) => `${prefix}${c.name}`);
+    const perLine = names.length > 60 ? 4 : 3;
+    for (let i = 0; i < names.length; i += perLine) {
+      lines.push(`│ • ${names.slice(i, i + perLine).join('  ')}`);
+    }
+    return (
+      `╭───〔 *${String(idx + 1).padStart(2, '0')}.* ${sec.icon} *${sec.key.toUpperCase()}* — ${sec.title} (${cmds.length}) 〕───⊷\n` +
+      `${lines.join('\n')}\n` +
+      `╰─────────────────────────⊷`
+    );
+  });
+
+  const chunks: string[] = [];
+  let current = header;
+  for (const block of blocks) {
+    if ((current + '\n\n' + block).length > 3500 && current.trim()) {
+      chunks.push(current.trim());
+      current = block;
+    } else {
+      current += (current.endsWith('\n\n') || !current ? '' : '\n\n') + block;
+    }
+  }
+  if (current.trim()) {
+    chunks.push(`${current.trim()}\n\n> ⚡ *Powered by ${ownerName}*`);
+  }
+  return chunks;
 }
 
 export const BUTTON_LABEL_ALIASES: Record<string, string> = {
@@ -911,7 +991,8 @@ export function handleCommand(
       });
     }
     if (argString && argString.toLowerCase() !== 'all') {
-      if (argString.toLowerCase().trim() === 'custom') {
+      const cleanMenuArg = argString.toLowerCase().trim();
+      if (cleanMenuArg === 'custom') {
         return getCategorySubmenuMessage('Custom', userName, options.customCommands, {
           prefix: configuredPrefix,
           botName,
@@ -919,8 +1000,19 @@ export function handleCommand(
           uptime: formattedUptime,
         });
       }
+      if (LEGACY_SECTION_TO_UNIFIED[cleanMenuArg]) {
+        return getCategorySubmenuMessage(LEGACY_SECTION_TO_UNIFIED[cleanMenuArg], userName, options.customCommands, {
+          prefix: configuredPrefix,
+          botName,
+          ownerName,
+          uptime: formattedUptime,
+        });
+      }
       const found = FEI_MENU_SECTIONS.find(
-        (s) => s.key.toLowerCase() === argString.toLowerCase() || s.key.toLowerCase().includes(argString.toLowerCase())
+        (s) =>
+          s.key.toLowerCase() === cleanMenuArg ||
+          s.title.toLowerCase().includes(cleanMenuArg) ||
+          s.key.toLowerCase().includes(cleanMenuArg)
       );
       if (found) {
         return getCategorySubmenuMessage(found.key, userName, options.customCommands, {
@@ -944,14 +1036,14 @@ export function handleCommand(
         uptime: formattedUptime,
       });
     }
-    // `.menu all` -> execute folder menu.js when sock is live, or return full menu text synchronously
-    if (!options.sock) {
-      return getMenuMessage(userName, options.customCommands, {
+    // `.menu all` -> returns combined chunks string (and whatsapp.ts relays clean chunks so ALL 1,215+ commands show!)
+    if (argString.toLowerCase() === 'all') {
+      return buildAllMenuChunks(userName, {
         prefix: configuredPrefix,
         botName,
         ownerName,
         uptime: formattedUptime,
-      });
+      }).join('\n\n---\n\n');
     }
   }
 

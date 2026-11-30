@@ -391,7 +391,6 @@ export class BotDatabase {
       VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?)
     `);
 
-    // Seed only .menu, .swipemenu, and .pair
     for (const spec of FEI_COMMANDS_CATALOG) {
       insert.run(
         spec.name,
@@ -403,6 +402,33 @@ export class BotDatabase {
         now
       );
     }
+
+    // Migrate pre-existing built-in (is_js = 0) rows to the 10 unified categories once
+    try {
+      const unifiedFlag = this.db
+        .prepare("SELECT value FROM bot_settings WHERE key = 'unified_10_categories_v1'")
+        .get() as { value?: string } | undefined;
+      if (unifiedFlag?.value !== 'true') {
+        const updateBuiltIn = this.db.prepare(
+          'UPDATE dynamic_commands SET category = ?, description = ?, aliases = ?, updated_at = ? WHERE name = ? AND is_js = 0'
+        );
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+          for (const spec of FEI_COMMANDS_CATALOG) {
+            updateBuiltIn.run(spec.sectionKey, spec.description, spec.aliases.join(','), now, spec.name);
+          }
+          this.db.exec('COMMIT');
+        } catch (txErr) {
+          try {
+            this.db.exec('ROLLBACK');
+          } catch {}
+          throw txErr;
+        }
+        this.db
+          .prepare("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('unified_10_categories_v1', 'true')")
+          .run();
+      }
+    } catch {}
   }
 
   private seedDefaultSettings() {

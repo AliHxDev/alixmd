@@ -77,7 +77,7 @@ interface DeviceTelemetry {
   batterySub: string;
 }
 
-const POPULAR_FILTER_TABS = ['All', 'General', 'AI', 'Download', 'Media', 'Group', 'Fun'] as const;
+const POPULAR_FILTER_TABS = ['All', 'General', 'AI', 'Download', 'Group', 'Fun', 'Owner'] as const;
 type PopularFilterTab = (typeof POPULAR_FILTER_TABS)[number];
 
 export const PairingPortal: React.FC<PairingPortalProps> = ({

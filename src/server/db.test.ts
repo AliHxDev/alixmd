@@ -201,6 +201,27 @@ test('BotDatabase initializes schema, seeds defaults, and performs command CRUD'
   assert.equal(savedUser2.antiDelete, false);
   assert.equal(savedUser2.antiCall, false);
 
+  // Verify autoReact persistence survives subsequent unrelated updates and DB reload
+  db.updateSessionFeaturePrefs('923001111111', {
+    autoReact: true,
+    autoReactMode: 'fixed',
+    autoReactEmoji: '🔥',
+    autoReactScope: 'group',
+    autoReactTarget: 'bot',
+  });
+  db.updateSessionFeaturePrefs('923001111111', {
+    autoTiktok: true,
+    autoTiktokScope: 'all',
+  });
   db.close();
+
+  const reloadedDb = new BotDatabase(tempDbPath);
+  const reloadedUser1 = reloadedDb.getSessionFeaturePrefs('923001111111');
+  assert.equal(reloadedUser1.autoReact, true);
+  assert.equal(reloadedUser1.autoReactMode, 'fixed');
+  assert.equal(reloadedUser1.autoReactEmoji, '🔥');
+  assert.equal(reloadedUser1.autoReactScope, 'group');
+  assert.equal(reloadedUser1.autoReactTarget, 'bot');
+  reloadedDb.close();
   if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
 });

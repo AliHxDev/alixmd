@@ -18,15 +18,19 @@ import {
 import { FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS } from './commandCatalog.ts';
 import { buildUniformSwipeMenuCards, packCommandsIntoCompactLines } from './swipeMenuBuilder.ts';
 
-test('FEI_COMMANDS_CATALOG contains all 28 modules and 1,203 active commands (.menu, .swipemenu, .pair + folder plugins + new live tools)', () => {
-  assert.equal(FEI_MENU_SECTIONS.length, 28);
-  assert.equal(FEI_COMMANDS_CATALOG.length, 1203);
+test('FEI_COMMANDS_CATALOG unifies into 10 VIP categories covering all 1,215 active commands (.menu, .swipemenu, .pair + folder plugins + VIP automation)', () => {
+  assert.equal(FEI_MENU_SECTIONS.length, 10);
+  assert.equal(FEI_COMMANDS_CATALOG.length, 1215);
 
   const names = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name));
   for (const name of [
     'menu', 'swipemenu', 'pair', 'calc', 'b64enc', 'kick', 'audio',
     'hadith', 'ayah', 'namaz', 'crypto', 'fx', 'imdb', 'tvshow', 'recipe', 'gnews', 'wordinfo', 'askai', 'flux',
     'mindfact', 'nasa', 'country', 'wisdom', 'tinylink', 'pun', 'dns', 'createqr',
+    'autoreact', 'antiedit', 'afk', 'autoread', 'autovv', 'autodl', 'autotiktok',
+    'autostatus', 'antidelete', 'anticall', 'alwaysonline', 'autotyping', 'autorecord',
+    'gctime', 'antibadword', 'antisticker', 'setprefix', 'resetprefix', 'setbotname', 'setownername',
+    'mybot', 'public', 'private', 'mode', 'ss',
   ]) {
     assert.ok(names.has(name), `Expected catalog command "${name}"`);
   }
@@ -157,7 +161,7 @@ test('handleCommand responds to .menu, .swipemenu, .pair, .menu <section|cmd>, f
   const menuRes = handleCommand('.menu', { senderName: 'Ali', customCommands: [] });
   assert.ok(menuRes?.includes('Hello, *Ali*!'));
   assert.ok(menuRes?.includes('General'));
-  assert.ok(menuRes?.includes('28'));
+  assert.ok(menuRes?.includes('10 Categories'));
   assert.equal(menuRes?.includes('google.com/search?q=mr+ali+md'), false);
   assert.ok(menuRes?.includes('╭───〔'));
 
@@ -174,7 +178,7 @@ test('handleCommand responds to .menu, .swipemenu, .pair, .menu <section|cmd>, f
 
   const menuKickHelp = handleCommand('.menu kick', { senderName: 'Ali', customCommands: [] });
   assert.ok(menuKickHelp?.includes('.kick'));
-  assert.ok(menuKickHelp?.includes('Admin'));
+  assert.ok(menuKickHelp?.includes('Group'));
 
   // Without a live socket, recognized folder commands describe their usage; unknown commands report not recognized
   const calcDesc = handleCommand('.calc 2+2', { customCommands: [] });
@@ -229,25 +233,35 @@ test('handleCommand supports dynamic custom commands and disabled overrides', ()
   assert.ok(resDisabled?.includes('disabled'));
 });
 
-test('getCategorySubmenuMessage renders General commands and huge Fun category cleanly', () => {
+test('getCategorySubmenuMessage renders all 10 categories cleanly under WhatsApp character limit with VIP commands included', () => {
   const rendered = getCategorySubmenuMessage('General', 'Ali', [], {
     prefix: '.',
     botName: 'ALI-MD BOT',
     uptime: '5h',
   });
-  assert.ok(rendered.includes('GENERAL COMMANDS'));
+  assert.ok(rendered.includes('GENERAL'));
   assert.ok(rendered.includes('Hello, *Ali*!'));
   assert.ok(rendered.includes('.menu'));
   assert.ok(rendered.includes('.swipemenu'));
   assert.ok(rendered.includes('.ping'));
 
-  const funRendered = getCategorySubmenuMessage('Fun', 'Ali', [], {
+  const ownerRendered = getCategorySubmenuMessage('Owner', 'Ali', [], {
     prefix: '.',
     botName: 'ALI-MD BOT',
     uptime: '5h',
   });
-  assert.ok(funRendered.includes('FUN COMMANDS'));
-  assert.ok(funRendered.length < 3800, `Expected compact Fun submenu under 3800 chars, got ${funRendered.length}`);
+  for (const vip of ['.autoreact', '.antiedit', '.afk', '.autovv', '.autoread', '.mybot', '.public', '.private']) {
+    assert.ok(ownerRendered.includes(vip), `Expected ${vip} in Owner menu`);
+  }
+
+  for (const sec of FEI_MENU_SECTIONS) {
+    const out = getCategorySubmenuMessage(sec.key, 'Ali', [], {
+      prefix: '.',
+      botName: 'ALI-MD BOT',
+      uptime: '5h',
+    });
+    assert.ok(out.length < 3800, `Expected compact ${sec.key} submenu under 3800 chars, got ${out.length}`);
+  }
 });
 
 test('resolveIncomingCommand resolves menu, swipemenu, pair, mnu_* buttons, and folder commands', () => {
@@ -319,7 +333,7 @@ test('Strict custom prefix: changing . -> , -> ! immediately disables old prefix
   assert.equal(resolveIncomingCommand('⚡ Open AI', ','), ',menu ai');
 });
 
-test('buildUniformSwipeMenuCards renders 10 uniform-height cards covering all 28 modules', () => {
+test('buildUniformSwipeMenuCards renders 10 uniform-height cards matching all 10 categories 1-to-1 and covering all 1,215 commands', () => {
   const cards = buildUniformSwipeMenuCards({
     prefix: '.',
     ownerName: 'MR ALI MD',
@@ -339,10 +353,25 @@ test('buildUniformSwipeMenuCards renders 10 uniform-height cards covering all 28
   }
 
   const totalCommandsInCards = cards.reduce((acc, c) => acc + c.commands.length, 0);
-  assert.equal(totalCommandsInCards, 1203);
-  assert.ok(resolveSectionFromMenuQuery('.menu 1', '.') === 'General');
-  assert.ok(resolveSectionFromMenuQuery('mnu_ai', '.') === 'AI');
+  assert.equal(totalCommandsInCards, 1215);
+  assert.equal(resolveSectionFromMenuQuery('.menu 1', '.'), 'General');
+  assert.equal(resolveSectionFromMenuQuery('.menu admin', '.'), 'Group');
+  assert.equal(resolveSectionFromMenuQuery('.menu utility', '.'), 'General');
+  assert.equal(resolveSectionFromMenuQuery('mnu_ai', '.'), 'AI');
 
   const packed = packCommandsIntoCompactLines(['menu', 'swipemenu', 'pair'], '.');
   assert.ok(packed.length >= 1);
+
+  const allMenuText = String(handleCommand('.menu all', { senderName: 'Ali', customCommands: [] }) || '');
+  const chunks = allMenuText.split('\n\n---\n\n');
+  assert.ok(chunks.length >= 3, `Expected .menu all to split into safe chunks, got ${chunks.length}`);
+  for (const chunk of chunks) {
+    assert.ok(chunk.length <= 3700, `Expected .menu all chunk <= 3700 chars, got ${chunk.length}`);
+  }
+  for (const sec of FEI_MENU_SECTIONS) {
+    assert.ok(allMenuText.includes(sec.key.toUpperCase()), `Expected ${sec.key} in .menu all`);
+  }
+  for (const vip of ['.autoreact', '.antiedit', '.afk', '.autovv', '.autodl', '.autotiktok', '.mybot', '.gctime', '.antibadword', '.antisticker']) {
+    assert.ok(allMenuText.includes(vip), `Expected ${vip} in .menu all`);
+  }
 });

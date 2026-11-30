@@ -218,6 +218,12 @@ test('applyAutoSocialDlCommandAction, pickAutoReactEmoji, formatAfkDuration, and
   assert.deepEqual(t2.patch, { autoDl: false });
 
   assert.equal(pickAutoReactEmoji({ autoReactMode: 'fixed', autoReactEmoji: '🔥' }), '🔥');
+  assert.ok(AUTO_REACT_RANDOM_EMOJIS.length >= 60, 'Random emoji pool should contain plenty of emojis');
+  assert.equal(
+    new Set(AUTO_REACT_RANDOM_EMOJIS).size,
+    AUTO_REACT_RANDOM_EMOJIS.length,
+    'Random emoji pool should not contain duplicate emojis'
+  );
   assert.ok(AUTO_REACT_RANDOM_EMOJIS.includes(pickAutoReactEmoji({ autoReactMode: 'random', autoReactEmoji: '❤️' })));
 
   assert.equal(formatAfkDuration(1000, 1000 + 65_000), '1m 5s');
@@ -463,4 +469,125 @@ test('Anti-Edit decrypts modern WhatsApp secretEncryptedMessage (MESSAGE_EDIT) i
     'First encrypted edit text!'
   );
 });
+
+import {
+  applyAutoReactCommandAction,
+  shouldAutoReactToMessage,
+} from './sessionFeatures.ts';
+
+test('applyAutoReactCommandAction supports all subcommands cleanly and never turns autoReact off on typos', () => {
+  const base = normalizeSessionFeaturePrefs({ autoReact: false });
+
+  // Status check when empty or explicit status keyword
+  assert.equal(applyAutoReactCommandAction(base, '').action, 'status');
+  assert.equal(applyAutoReactCommandAction(base, 'status').action, 'status');
+
+  // Enable variations
+  assert.deepEqual(applyAutoReactCommandAction(base, 'on'), {
+    action: 'update',
+    patch: { autoReact: true },
+  });
+  assert.deepEqual(applyAutoReactCommandAction(base, 'enable dm'), {
+    action: 'update',
+    patch: { autoReact: true, autoReactScope: 'dm' },
+  });
+  assert.deepEqual(applyAutoReactCommandAction(base, 'on group'), {
+    action: 'update',
+    patch: { autoReact: true, autoReactScope: 'group' },
+  });
+  assert.deepEqual(applyAutoReactCommandAction(base, 'on 🔥'), {
+    action: 'update',
+    patch: { autoReact: true, autoReactMode: 'fixed', autoReactEmoji: '🔥' },
+  });
+
+  // Scope and target shortcuts
+  assert.deepEqual(applyAutoReactCommandAction(base, 'dm'), {
+    action: 'update',
+    patch: { autoReact: true, autoReactScope: 'dm' },
+  });
+  assert.deepEqual(applyAutoReactCommandAction(base, 'group'), {
+    action: 'update',
+    patch: { autoReact: true, autoReactScope: 'group' },
+  });
+  assert.deepEqual(applyAutoReactCommandAction(base, 'set all'), {
+    action: 'update',
+    patch: { autoReact: true, autoReactScope: 'all', autoReactTarget: 'all' },
+  });
+  assert.deepEqual(applyAutoReactCommandAction(base, 'set bot'), {
+    action: 'update',
+    patch: { autoReact: true, autoReactTarget: 'bot' },
+  });
+
+  // Fixed emoji & random mode
+  assert.deepEqual(applyAutoReactCommandAction(base, '❤️'), {
+    action: 'update',
+    patch: { autoReact: true, autoReactMode: 'fixed', autoReactEmoji: '❤️' },
+  });
+  assert.deepEqual(applyAutoReactCommandAction(base, 'emoji 🚀'), {
+    action: 'update',
+    patch: { autoReact: true, autoReactMode: 'fixed', autoReactEmoji: '🚀' },
+  });
+  assert.deepEqual(applyAutoReactCommandAction(base, 'random'), {
+    action: 'update',
+    patch: { autoReact: true, autoReactMode: 'random' },
+  });
+
+  // Disable variations
+  assert.deepEqual(applyAutoReactCommandAction({ ...base, autoReact: true }, 'off'), {
+    action: 'update',
+    patch: { autoReact: false },
+  });
+  assert.deepEqual(applyAutoReactCommandAction({ ...base, autoReact: true }, 'disable'), {
+    action: 'update',
+    patch: { autoReact: false },
+  });
+
+  // Unknown alphanumeric args must return invalid (never disable autoReact)
+  assert.deepEqual(applyAutoReactCommandAction({ ...base, autoReact: true }, 'typoarg'), {
+    action: 'invalid',
+  });
+  assert.deepEqual(applyAutoReactCommandAction({ ...base, autoReact: true }, 'set unknown'), {
+    action: 'invalid',
+  });
+});
+
+test('shouldAutoReactToMessage enforces enabled flag, DM/group scope, and all/bot target filters', () => {
+  const dmJid = '923001234567@s.whatsapp.net';
+  const lidJid = '208353930309813@lid';
+  const groupJid = '120363025999999999@g.us';
+
+  assert.equal(
+    shouldAutoReactToMessage({ autoReact: false, autoReactScope: 'all', autoReactTarget: 'all' }, dmJid, true),
+    false
+  );
+  assert.equal(
+    shouldAutoReactToMessage({ autoReact: true, autoReactScope: 'all', autoReactTarget: 'all' }, lidJid, false),
+    true
+  );
+  assert.equal(
+    shouldAutoReactToMessage({ autoReact: true, autoReactScope: 'dm', autoReactTarget: 'all' }, groupJid, false),
+    false
+  );
+  assert.equal(
+    shouldAutoReactToMessage({ autoReact: true, autoReactScope: 'dm', autoReactTarget: 'all' }, lidJid, false),
+    true
+  );
+  assert.equal(
+    shouldAutoReactToMessage({ autoReact: true, autoReactScope: 'group', autoReactTarget: 'all' }, dmJid, false),
+    false
+  );
+  assert.equal(
+    shouldAutoReactToMessage({ autoReact: true, autoReactScope: 'group', autoReactTarget: 'all' }, groupJid, false),
+    true
+  );
+  assert.equal(
+    shouldAutoReactToMessage({ autoReact: true, autoReactScope: 'all', autoReactTarget: 'bot' }, dmJid, false),
+    false
+  );
+  assert.equal(
+    shouldAutoReactToMessage({ autoReact: true, autoReactScope: 'all', autoReactTarget: 'bot' }, dmJid, true),
+    true
+  );
+});
+
 
