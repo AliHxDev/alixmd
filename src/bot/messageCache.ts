@@ -425,49 +425,188 @@ export interface EditedMessageDetails {
 }
 
 const editedMessageHistoryStore = new Map<string, string>();
-const MAX_EDIT_HISTORY = 600;
+const initialMessageTextStore = new Map<string, string>();
+const MAX_EDIT_HISTORY = 800;
 
 function extractPlainTextFromProto(m: any): string {
   if (!m || typeof m !== 'object') return '';
-  const { inner } = unwrapDeep(m);
-  const target = inner && typeof inner === 'object' ? inner : m;
-  return String(
-    target.conversation ||
-      target.extendedTextMessage?.text ||
-      target.imageMessage?.caption ||
-      target.videoMessage?.caption ||
-      target.documentMessage?.caption ||
-      ''
-  ).trim();
+  let curr = m;
+  for (let depth = 0; depth < 8 && curr && typeof curr === 'object'; depth++) {
+    const { inner } = unwrapDeep(curr);
+    const target = inner && typeof inner === 'object' ? inner : curr;
+    if (
+      target.protocolMessage?.editedMessage &&
+      typeof target.protocolMessage.editedMessage === 'object'
+    ) {
+      curr = target.protocolMessage.editedMessage;
+      continue;
+    }
+    const txt = String(
+      target.conversation ||
+        target.extendedTextMessage?.text ||
+        target.imageMessage?.caption ||
+        target.videoMessage?.caption ||
+        target.documentMessage?.caption ||
+        ''
+    ).trim();
+    if (txt) return txt;
+    break;
+  }
+  return '';
+}
+
+const EDIT_UNWRAP_CONTAINERS = [
+  'ephemeralMessage',
+  'deviceSentMessage',
+  'futureProofMessage',
+  'botInvokeMessage',
+  'documentWithCaptionMessage',
+  'associatedChildMessage',
+  'viewOnceMessageV2Extension',
+  'viewOnceMessageV2',
+  'viewOnceMessage',
+] as const;
+
+function tryDecryptSecretEncryptedEdit(msg: any, secNode: any): { originalMsgId: string; decodedProto: any } | null {
+  try {
+    const targetKey = secNode?.targetMessageKey;
+    const parentMsgId = String(targetKey?.id || '').trim();
+    if (!parentMsgId) return null;
+
+    const remoteJid = String(msg?.key?.remoteJid || targetKey?.remoteJid || '').trim();
+    const cachedOrig = getCachedMessage(parentMsgId, remoteJid);
+    const secretRaw =
+      cachedOrig?.messageContextInfo?.messageSecret ||
+      cachedOrig?.message?.messageContextInfo?.messageSecret ||
+      cachedOrig?.messageSecret;
+    const messageSecret = toBufferMaybe(secretRaw);
+    const encPayload = toBufferMaybe(secNode?.encPayload);
+    const encIv = toBufferMaybe(secNode?.encIv);
+    if (!messageSecret || messageSecret.length !== 32 || !encPayload || !encIv) return null;
+
+    const hkdfFn = (baileysModule as any).hkdf || (baileysModule as any).default?.hkdf;
+    const aesDecryptGCMFn =
+      (baileysModule as any).aesDecryptGCM || (baileysModule as any).default?.aesDecryptGCM;
+    const protoMsg =
+      (baileysModule as any).proto?.Message || (baileysModule as any).default?.proto?.Message;
+    if (typeof hkdfFn !== 'function' || typeof aesDecryptGCMFn !== 'function' || !protoMsg) {
+      return null;
+    }
+
+    const candidateJids = Array.from(
+      new Set(
+        [
+          msg?.key?.participant,
+          msg?.key?.participantAlt,
+          targetKey?.participant,
+          msg?.key?.remoteJid,
+          msg?.key?.remoteJidAlt,
+          targetKey?.remoteJid,
+          cachedOrig?.key?.participant,
+          cachedOrig?.key?.remoteJid,
+        ]
+          .map((j) => String(j || '').trim())
+          .filter(Boolean)
+      )
+    );
+
+    const jidNormalizedUser =
+      (baileysModule as any).jidNormalizedUser || (baileysModule as any).default?.jidNormalizedUser;
+    for (const rawJid of candidateJids) {
+      const normJid = typeof jidNormalizedUser === 'function' ? jidNormalizedUser(rawJid) : rawJid;
+      for (const jidCandidate of Array.from(new Set([normJid, rawJid]))) {
+        try {
+          const sign = Buffer.concat([
+            Buffer.from(parentMsgId, 'utf8'),
+            Buffer.from('Message Edit', 'utf8'),
+            Buffer.from(jidCandidate, 'utf8'),
+            Buffer.from([0]),
+          ]);
+          // Use hkdf synchronously if possible or skip
+          const keyMaybe = hkdfFn(messageSecret, 32, { info: sign.toString('latin1') });
+          if (Buffer.isBuffer(keyMaybe) || keyMaybe instanceof Uint8Array) {
+            const decrypted = aesDecryptGCMFn(encPayload, Buffer.from(keyMaybe), encIv, Buffer.from(sign));
+            const decoded = protoMsg.decode(decrypted);
+            if (decoded) {
+              return { originalMsgId: parentMsgId, decodedProto: decoded };
+            }
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+  return null;
 }
 
 export function extractEditedMessageDetails(msg: any): EditedMessageDetails | null {
   if (!msg || !msg.message || typeof msg.message !== 'object') return null;
 
-  let m = msg.message;
-  for (let i = 0; i < 6 && m && typeof m === 'object'; i++) {
-    if (m.ephemeralMessage?.message) m = m.ephemeralMessage.message;
-    else if (m.deviceSentMessage?.message) m = m.deviceSentMessage.message;
-    else if (m.futureProofMessage?.message) m = m.futureProofMessage.message;
-    else if (m.botInvokeMessage?.message) m = m.botInvokeMessage.message;
-    else break;
-  }
-
+  let curr = msg.message;
   let protoMsg: any = null;
   let innerEdited: any = null;
   let fallbackKeyId = '';
+  let sawEditedWrapper: any = null;
 
-  if (m?.editedMessage?.message?.protocolMessage) {
-    protoMsg = m.editedMessage.message.protocolMessage;
-    innerEdited = protoMsg.editedMessage;
-    fallbackKeyId = String(protoMsg.key?.id || m.editedMessage?.key?.id || '').trim();
-  } else if (m?.protocolMessage && (m.protocolMessage.type === 14 || m.protocolMessage.editedMessage)) {
-    protoMsg = m.protocolMessage;
-    innerEdited = protoMsg.editedMessage;
-    fallbackKeyId = String(protoMsg.key?.id || '').trim();
-  } else if (m?.editedMessage?.message) {
-    innerEdited = m.editedMessage.message;
-    fallbackKeyId = String(m.editedMessage?.key?.id || msg?.key?.id || '').trim();
+  for (let depth = 0; depth < 10 && curr && typeof curr === 'object'; depth++) {
+    // 1. Direct protocolMessage (type 14 / MESSAGE_EDIT / has editedMessage)
+    if (
+      curr.protocolMessage &&
+      typeof curr.protocolMessage === 'object' &&
+      (curr.protocolMessage.type === 14 ||
+        curr.protocolMessage.type === 'MESSAGE_EDIT' ||
+        curr.protocolMessage.editedMessage)
+    ) {
+      protoMsg = curr.protocolMessage;
+      innerEdited = protoMsg.editedMessage;
+      fallbackKeyId = String(protoMsg.key?.id || sawEditedWrapper?.key?.id || '').trim();
+      break;
+    }
+
+    // 2. secretEncryptedMessage edit (secretEncType === 2 or MESSAGE_EDIT)
+    if (
+      curr.secretEncryptedMessage &&
+      typeof curr.secretEncryptedMessage === 'object' &&
+      (curr.secretEncryptedMessage.secretEncType === 2 ||
+        curr.secretEncryptedMessage.secretEncType === 'MESSAGE_EDIT' ||
+        curr.secretEncryptedMessage.targetMessageKey?.id)
+    ) {
+      const dec = tryDecryptSecretEncryptedEdit(msg, curr.secretEncryptedMessage);
+      if (dec?.decodedProto) {
+        innerEdited = dec.decodedProto;
+        fallbackKeyId = dec.originalMsgId;
+        break;
+      }
+    }
+
+    // 3. editedMessage container: unwrap and keep searching inside in case protocolMessage or ephemeralMessage is nested inside
+    if (curr.editedMessage && typeof curr.editedMessage === 'object') {
+      sawEditedWrapper = curr.editedMessage;
+      if (curr.editedMessage.key?.id && !fallbackKeyId) {
+        fallbackKeyId = String(curr.editedMessage.key.id).trim();
+      }
+      if (curr.editedMessage.message && typeof curr.editedMessage.message === 'object') {
+        curr = curr.editedMessage.message;
+        continue;
+      }
+    }
+
+    // 4. Standard outer containers (ephemeralMessage, deviceSentMessage, futureProofMessage, etc.)
+    let unwrapped = false;
+    for (const k of EDIT_UNWRAP_CONTAINERS) {
+      if (curr[k]?.message && typeof curr[k].message === 'object') {
+        curr = curr[k].message;
+        unwrapped = true;
+        break;
+      }
+    }
+    if (unwrapped) continue;
+
+    break;
+  }
+
+  // If we unwrapped an editedMessage container that held a direct message proto (like in Baileys messages.update)
+  if (!innerEdited && sawEditedWrapper && curr && typeof curr === 'object') {
+    innerEdited = curr;
   }
 
   if (!innerEdited || typeof innerEdited !== 'object') {
@@ -509,7 +648,7 @@ export function getPreviousTextForEditedMessage(
   const cleanNew = String(newText || '').trim();
   if (cleanNew) {
     const exactHistory = editedMessageHistoryStore.get(`${cleanId}::${cleanNew}`);
-    if (exactHistory) return exactHistory;
+    if (exactHistory && exactHistory !== cleanNew) return exactHistory;
   }
   const latestHistory = editedMessageHistoryStore.get(cleanId);
   if (latestHistory && (!cleanNew || latestHistory !== cleanNew)) {
@@ -521,6 +660,14 @@ export function getPreviousTextForEditedMessage(
     if (cachedText && (!cleanNew || cachedText !== cleanNew)) {
       return cachedText;
     }
+  }
+  const initialText = initialMessageTextStore.get(cleanId);
+  if (initialText && (!cleanNew || initialText !== cleanNew)) {
+    return initialText;
+  }
+  const dbText = botDb.getInboxMessageTextById(cleanId);
+  if (dbText && (!cleanNew || dbText !== cleanNew)) {
+    return dbText;
   }
   return null;
 }
@@ -544,8 +691,18 @@ export function cacheIncomingMessage(msg: any): void {
   const editDetails = extractEditedMessageDetails(msg);
   if (editDetails && editDetails.isEdit && editDetails.originalMsgId) {
     const targetId = editDetails.originalMsgId;
-    const prevCached = (remoteJid ? memoryStore.get(`${remoteJid}:${targetId}`) : null) || memoryStore.get(targetId);
-    const prevText = prevCached?.message ? extractPlainTextFromProto(prevCached.message) : '';
+    const prevCached =
+      (remoteJid ? memoryStore.get(`${remoteJid}:${targetId}`) : null) ||
+      (remoteJidAlt ? memoryStore.get(`${remoteJidAlt}:${targetId}`) : null) ||
+      memoryStore.get(targetId);
+    let prevText = prevCached?.message ? extractPlainTextFromProto(prevCached.message) : '';
+    if (!prevText || prevText === editDetails.newText) {
+      prevText =
+        editedMessageHistoryStore.get(targetId) ||
+        initialMessageTextStore.get(targetId) ||
+        botDb.getInboxMessageTextById(targetId) ||
+        '';
+    }
     if (prevText && prevText !== editDetails.newText) {
       editedMessageHistoryStore.set(`${targetId}::${editDetails.newText}`, prevText);
       editedMessageHistoryStore.set(targetId, prevText);
@@ -568,6 +725,17 @@ export function cacheIncomingMessage(msg: any): void {
     }
     setMemoryEntry(targetId, updatedContainer);
     return;
+  }
+
+  // Record the initial plain text for this message ID (never overwritten by subsequent edits)
+  const plainInitial = extractPlainTextFromProto(msg.message);
+  if (plainInitial && !initialMessageTextStore.has(msgId)) {
+    initialMessageTextStore.set(msgId, plainInitial);
+    while (initialMessageTextStore.size > MAX_EDIT_HISTORY) {
+      const oldestKey = initialMessageTextStore.keys().next().value;
+      if (!oldestKey) break;
+      initialMessageTextStore.delete(oldestKey);
+    }
   }
 
   const { isViewOnce: wrapperIsViewOnce } = unwrapDeep(msg.message);

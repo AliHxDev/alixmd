@@ -788,6 +788,18 @@ export class BotDatabase {
     );
   }
 
+  public getInboxMessageTextById(id: string): string | null {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return null;
+    try {
+      const stmt = this.db.prepare('SELECT text FROM inbox_messages WHERE id = ? LIMIT 1');
+      const row = stmt.get(cleanId) as { text?: string } | undefined;
+      return row?.text ? String(row.text).trim() : null;
+    } catch {
+      return null;
+    }
+  }
+
   public getInbox(options: {
     search?: string;
     direction?: string;

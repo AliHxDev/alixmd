@@ -2880,12 +2880,15 @@ class WhatsAppService {
   }): Promise<void> {
     const { sock, msg, remoteJid, activeSessionPhone, sessionPrefs, effectiveBotName, editDetails } = params;
     if (!sessionPrefs.antiEdit) return;
-    if (msg?.key?.fromMe || this.botSentMessageIds.has(editDetails.originalMsgId)) return;
+    const incomingId = String(msg?.key?.id || '').trim();
+    if (
+      this.botSentMessageIds.has(editDetails.originalMsgId) ||
+      (incomingId && this.botSentMessageIds.has(incomingId))
+    ) {
+      return;
+    }
 
-    const editScopeKey =
-      sessionPrefs.antiEditTarget === 'chat'
-        ? `chat:${remoteJid}:${editDetails.originalMsgId}:${editDetails.newText}`
-        : `${activeSessionPhone || 'primary'}:${editDetails.originalMsgId}:${editDetails.newText}`;
+    const editScopeKey = `${activeSessionPhone || 'primary'}:${remoteJid}:${editDetails.originalMsgId}:${editDetails.newText}`;
     if (this.handledEditKeys.has(editScopeKey)) return;
     this.handledEditKeys.add(editScopeKey);
     if (this.handledEditKeys.size > 600) {
@@ -2904,12 +2907,24 @@ class WhatsAppService {
       this.phoneNumber ||
       '';
     const ownerSelfJid = ownerPhone ? `${ownerPhone}@s.whatsapp.net` : remoteJid;
-    const targetJid = sessionPrefs.antiEditTarget === 'chat' ? remoteJid : ownerSelfJid;
+
+    const targetJids: string[] = [];
+    if (sessionPrefs.antiEditTarget === 'both') {
+      targetJids.push(remoteJid);
+      if (ownerSelfJid && ownerSelfJid !== remoteJid) {
+        targetJids.push(ownerSelfJid);
+      }
+    } else if (sessionPrefs.antiEditTarget === 'dm') {
+      targetJids.push(ownerSelfJid);
+    } else {
+      targetJids.push(remoteJid);
+    }
 
     const editorRaw =
       editDetails.editorJid ||
       msg?.key?.participantAlt ||
       msg?.key?.participant ||
+      (msg?.key?.fromMe && ownerSelfJid ? ownerSelfJid : '') ||
       (!remoteJid.endsWith('@g.us') ? msg?.key?.remoteJidAlt || remoteJid : remoteJid);
     const editorNum = String(editorRaw || '').split('@')[0].split(':')[0].replace(/\D/g, '');
     const editorTag = editorNum ? `@${editorNum}` : msg?.pushName || 'User';
@@ -2937,24 +2952,35 @@ class WhatsAppService {
       `📜 *Original Message:*\n${previousText}\n\n` +
       `📝 *Edited Message:*\n${editDetails.newText}`;
 
-    try {
-      const sent = await sock.sendMessage(targetJid, {
-        text: reportText,
-        mentions,
-        ...(channelContextInfo
-          ? {
-              contextInfo: {
-                ...channelContextInfo,
-                ...(mentions.length ? { mentionedJid: mentions } : {}),
-              },
-            }
-          : {}),
-      });
-      if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
-      this.addLog(`✏️ Anti-Edit logged edited message from ${editorTag} in ${chatLabel}`, 'info');
-    } catch (err: any) {
-      this.addLog(`Anti-Edit logger warning: ${err?.message || err}`, 'warn');
+    const payload = {
+      text: reportText,
+      mentions,
+      ...(channelContextInfo
+        ? {
+            contextInfo: {
+              ...channelContextInfo,
+              ...(mentions.length ? { mentionedJid: mentions } : {}),
+            },
+          }
+        : {}),
+    };
+
+    for (const targetJid of targetJids) {
+      try {
+        let sent: any = null;
+        if (targetJid === remoteJid && msg?.key?.id && msg?.message) {
+          sent = await sock
+            .sendMessage(targetJid, payload, { quoted: msg } as any)
+            .catch(() => sock.sendMessage(targetJid, payload));
+        } else {
+          sent = await sock.sendMessage(targetJid, payload);
+        }
+        if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+      } catch (err: any) {
+        this.addLog(`Anti-Edit logger warning (${targetJid}): ${err?.message || err}`, 'warn');
+      }
     }
+    this.addLog(`✏️ Anti-Edit logged edited message from ${editorTag} in ${chatLabel}`, 'info');
   }
 
   private async handleAutoViewOnceSave(params: {
@@ -3684,31 +3710,53 @@ class WhatsAppService {
       }
 
       case 'antiedit': {
+        const targetLabel =
+          sessionPrefs.antiEditTarget === 'dm'
+            ? '📩 Your Private DM'
+            : sessionPrefs.antiEditTarget === 'both'
+              ? '💬 Same Chat + 📩 Private DM'
+              : '💬 Same Chat/Group';
         if (!sub) {
           await reply(
             `╭━━━〔 ✏️ *ANTI-EDIT MESSAGE LOGGER (${effectiveBotName.toUpperCase()})* 〕━━━┈⊷\n` +
               `┃ 📡 *Status:* ${sessionPrefs.antiEdit ? '✅ ON' : '❌ OFF'}\n` +
-              `┃ 🎯 *Target:* ${sessionPrefs.antiEditTarget === 'dm' ? '📩 Your Private DM' : '💬 Same Chat/Group'}\n` +
+              `┃ 🎯 *Target:* ${targetLabel}\n` +
               `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
               `📌 *Commands:*\n` +
-              `• *${p}antiedit on* — Reveal original & edited message when someone edits a chat\n` +
+              `• *${p}antiedit on* — Reveal original & edited message in the same chat\n` +
               `• *${p}antiedit off* — Disable anti-edit logger\n` +
+              `• *${p}antiedit chat* — Show original + edited message in the same chat\n` +
               `• *${p}antiedit dm* — Send original + edited message privately to your DM\n` +
-              `• *${p}antiedit chat* — Show original + edited message in the same chat`
+              `• *${p}antiedit both* — Send in both the same chat and your DM`
           );
           return;
         }
-        if (sub === 'on') {
-          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiEdit: true });
+        if (sub === 'on' || sub === 'enable' || sub === '1') {
+          const arg2 = String(parsed.args?.[1] || '').toLowerCase();
+          const nextTarget: 'chat' | 'dm' | 'both' =
+            ['dm', 'pm', 'private', 'inbox'].includes(arg2)
+              ? 'dm'
+              : ['both', 'all'].includes(arg2)
+                ? 'both'
+                : 'chat';
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, {
+            antiEdit: true,
+            antiEditTarget: nextTarget,
+          });
           await reply(
             `✅ *Anti-Edit Enabled!*\n` +
-              `Edited messages will be logged with both *Original* and *Edited* text to *${
-                sessionPrefs.antiEditTarget === 'dm' ? 'your Private DM' : 'the same chat'
-              }*.`
+              `Whenever anyone edits a message, both the *Original* and *Edited* text will be shown in *${
+                nextTarget === 'dm'
+                  ? 'your Private DM'
+                  : nextTarget === 'both'
+                    ? 'both the Same Chat and your Private DM'
+                    : 'the same chat'
+              }*.\n\n` +
+              `💡 _Tip: Use *${p}antiedit chat*, *${p}antiedit dm*, or *${p}antiedit both* anytime to switch delivery mode._`
           );
           return;
         }
-        if (sub === 'off') {
+        if (sub === 'off' || sub === 'disable' || sub === '0') {
           botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiEdit: false });
           await reply('❌ *Anti-Edit Disabled.*');
           return;
@@ -3723,7 +3771,14 @@ class WhatsAppService {
           await reply('✅ *Anti-Edit ON (Same Chat)* — Original & Edited messages will be shown *in the same chat*.');
           return;
         }
-        await reply(`Usage: *${p}antiedit on*, *${p}antiedit off*, *${p}antiedit dm*, or *${p}antiedit chat*`);
+        if (['both', 'all', 'everywhere'].includes(sub)) {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiEdit: true, antiEditTarget: 'both' });
+          await reply('✅ *Anti-Edit ON (Chat + DM)* — Original & Edited messages will be sent in *both the same chat and your DM*.');
+          return;
+        }
+        await reply(
+          `Usage: *${p}antiedit on*, *${p}antiedit off*, *${p}antiedit chat*, *${p}antiedit dm*, or *${p}antiedit both*`
+        );
         return;
       }
 
@@ -4213,7 +4268,36 @@ class WhatsAppService {
           if (!Array.isArray(updates)) return;
           for (const u of updates) {
             if (u?.key && u?.update?.message) {
-              cacheIncomingMessage({ key: u.key, message: u.update.message });
+              const syntheticMsg = {
+                key: u.key,
+                message: u.update.message,
+                messageTimestamp: u.update.messageTimestamp,
+                pushName: (u as any).pushName || (u.update as any).pushName,
+                participant: u.key.participant || (u.update as any).participant,
+              };
+              cacheIncomingMessage(syntheticMsg);
+              const editDetails = extractEditedMessageDetails(syntheticMsg);
+              if (editDetails && editDetails.isEdit && u.key.remoteJid) {
+                const cleanOverridePhone = (sessionPhoneOverride || '').replace(/\D/g, '');
+                const sockPhone = sock?.user?.id
+                  ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '')
+                  : '';
+                const primaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
+                const activeSessionPhone = cleanOverridePhone || sockPhone || primaryPhone || '';
+                const globalSettings = botDb.getSettings();
+                const sessionPrefs = botDb.getSessionFeaturePrefs(activeSessionPhone);
+                const effectiveBotName =
+                  sessionPrefs.customBotName || globalSettings.bot_name || 'MR ALI MD';
+                void this.handleIncomingMessageEdit({
+                  sock,
+                  msg: syntheticMsg,
+                  remoteJid: String(u.key.remoteJid),
+                  activeSessionPhone,
+                  sessionPrefs,
+                  effectiveBotName,
+                  editDetails,
+                });
+              }
             }
           }
         });
@@ -4311,13 +4395,21 @@ class WhatsAppService {
           }
         }
 
-        // Ignore historical/offline 'append' batches for command execution so initial sync never floods
-        // or delays live commands.
-        if (type && type !== 'notify') {
+        // Ignore historical/offline 'append' batches for normal command execution so initial sync never floods
+        // live commands, EXCEPT allow live message edits through (multi-device self-edits often arrive as 'append').
+        const listToProcess =
+          type && type !== 'notify'
+            ? (Array.isArray(messages) ? messages : []).filter((m) =>
+                Boolean(m?.message && extractEditedMessageDetails(m)?.isEdit)
+              )
+            : Array.isArray(messages)
+              ? messages
+              : [];
+        if (listToProcess.length === 0) {
           return;
         }
 
-        for (const msg of messages) {
+        for (const msg of listToProcess) {
           void (async () => {
           try {
             if (!msg || !msg.message) return;
@@ -4349,10 +4441,18 @@ class WhatsAppService {
               (sock?.user as any)?.lid || (sock as any)?.authState?.creds?.me?.lid || '';
             const sessionKey = activeSessionPhone || (isPrimarySession ? 'primary' : 'secondary');
 
+            // Pre-check if this message is an edit so deduplication uses originalMsgId:newText
+            // instead of dropping edits whose outer msg.key.id equals originalMsgId!
+            const preParsedEdit = extractEditedMessageDetails(msg);
+
             // Per-session duplicate message protection (CRITICAL: keyed by sessionKey:msgId so when two
             // connected users chat with each other, one session can NEVER block the other's delivery
             // of the same WhatsApp msgId — especially when one user is in Private mode!)
-            const sessionDedupKey = msgId ? `${sessionKey}:${msgId}` : '';
+            const sessionDedupKey = preParsedEdit?.isEdit
+              ? `${sessionKey}:edit:${preParsedEdit.originalMsgId}:${preParsedEdit.newText}`
+              : msgId
+                ? `${sessionKey}:${msgId}`
+                : '';
             if (sessionDedupKey && this.processedMessageIds.has(sessionDedupKey)) return;
             if (sessionDedupKey) {
               this.processedMessageIds.add(sessionDedupKey);

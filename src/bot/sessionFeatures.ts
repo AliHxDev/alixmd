@@ -39,7 +39,7 @@ export interface SessionFeaturePrefs {
   autoReactMode: 'random' | 'fixed';
   autoReactEmoji: string;
   antiEdit: boolean;
-  antiEditTarget: 'dm' | 'chat';
+  antiEditTarget: 'dm' | 'chat' | 'both';
   afkEnabled: boolean;
   afkReason: string;
   afkSince: number;
@@ -88,7 +88,7 @@ export const DEFAULT_SESSION_FEATURE_PREFS: SessionFeaturePrefs = {
   autoReactMode: 'random',
   autoReactEmoji: '❤️',
   antiEdit: false,
-  antiEditTarget: 'dm',
+  antiEditTarget: 'chat',
   afkEnabled: false,
   afkReason: DEFAULT_AFK_REASON,
   afkSince: 0,
@@ -148,7 +148,12 @@ export function normalizeSessionFeaturePrefs(
     autoReactMode: src.autoReactMode === 'fixed' ? 'fixed' : 'random',
     autoReactEmoji: reactEmoji,
     antiEdit: Boolean(src.antiEdit),
-    antiEditTarget: src.antiEditTarget === 'chat' ? 'chat' : 'dm',
+    antiEditTarget:
+      src.antiEditTarget === 'dm'
+        ? 'dm'
+        : src.antiEditTarget === 'both'
+          ? 'both'
+          : 'chat',
     afkEnabled: Boolean(src.afkEnabled),
     afkReason: afkReasonClean,
     afkSince: Number.isFinite(Number(src.afkSince)) && Number(src.afkSince) > 0 ? Number(src.afkSince) : 0,
@@ -621,7 +626,7 @@ export function formatMyBotDashboard(params: {
 ┃ ☑️ *Auto-Read (.autoread):* ${onOff(prefs.autoRead)}
 ┃ 😍 *Auto-React (.autoreact):* ${onOff(prefs.autoReact)} (${reactDesc})
 ┃ 🗑️ *Anti-Delete:* ${onOff(prefs.antiDelete)} (${prefs.antiDeleteTarget === 'dm' ? 'Your DM' : 'Same Chat'})
-┃ ✏️ *Anti-Edit (.antiedit):* ${onOff(prefs.antiEdit)} (${prefs.antiEditTarget === 'dm' ? 'Your DM' : 'Same Chat'})
+┃ ✏️ *Anti-Edit (.antiedit):* ${onOff(prefs.antiEdit)} (${prefs.antiEditTarget === 'dm' ? 'Your DM' : prefs.antiEditTarget === 'both' ? 'Chat + DM' : 'Same Chat'})
 ┃ 📵 *Anti-Call:* ${onOff(prefs.antiCall)} (${prefs.antiCallAction === 'block' ? 'Reject + Block' : 'Reject + Warn'})
 ┃ 🟢 *Always Online:* ${onOff(prefs.alwaysOnline)}
 ┃ ✍️ *Auto Typing:* ${onOff(prefs.autoTyping)}

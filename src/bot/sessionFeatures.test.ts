@@ -246,7 +246,7 @@ test('applyAutoSocialDlCommandAction, pickAutoReactEmoji, formatAfkDuration, and
   assert.equal(parseGcTimeCommandArgs('').action, 'status');
 });
 
-test('Anti-Edit cache preserves original text when an editedMessage / protocolMessage edit arrives', () => {
+test('Anti-Edit cache preserves original text across protocolMessage, ephemeral nested edits, messages.update, and consecutive edits', () => {
   const remoteJid = '120363025999999999@g.us';
   const origMsgId = 'MSG_EDIT_TEST_101';
 
@@ -275,6 +275,17 @@ test('Anti-Edit cache preserves original text when an editedMessage / protocolMe
   };
 
   cacheIncomingMessage(editPacket);
+  // Simulate messages.update also calling cacheIncomingMessage with key.id === origMsgId
+  cacheIncomingMessage({
+    key: { id: origMsgId, remoteJid, fromMe: false },
+    message: {
+      editedMessage: {
+        message: {
+          extendedTextMessage: { text: 'Meeting is at 8 PM tomorrow' },
+        },
+      },
+    },
+  });
 
   const parsedEdit = extractEditedMessageDetails(editPacket);
   assert.ok(parsedEdit);
@@ -284,4 +295,62 @@ test('Anti-Edit cache preserves original text when an editedMessage / protocolMe
 
   const recoveredOriginal = getPreviousTextForEditedMessage(origMsgId, remoteJid, parsedEdit.newText);
   assert.equal(recoveredOriginal, 'Meeting is at 5 PM today');
+
+  // 3. Nested ephemeral edit: editedMessage -> ephemeralMessage -> protocolMessage -> ephemeralMessage -> extendedTextMessage
+  const ephemOrigId = 'MSG_EPHEM_EDIT_303';
+  cacheIncomingMessage({
+    key: { id: ephemOrigId, remoteJid, fromMe: true },
+    message: {
+      ephemeralMessage: {
+        message: {
+          extendedTextMessage: { text: 'Original ephemeral self message' },
+        },
+      },
+    },
+  });
+
+  const ephemEditPacket = {
+    key: { id: ephemOrigId, remoteJid, fromMe: true },
+    message: {
+      ephemeralMessage: {
+        message: {
+          editedMessage: {
+            message: {
+              ephemeralMessage: {
+                message: {
+                  protocolMessage: {
+                    key: { id: ephemOrigId, remoteJid, fromMe: true },
+                    type: 14,
+                    editedMessage: {
+                      ephemeralMessage: {
+                        message: {
+                          extendedTextMessage: { text: 'Edited ephemeral self message' },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+
+  cacheIncomingMessage(ephemEditPacket);
+  const parsedEphem = extractEditedMessageDetails(ephemEditPacket);
+  assert.ok(parsedEphem);
+  assert.equal(parsedEphem.isEdit, true);
+  assert.equal(parsedEphem.originalMsgId, ephemOrigId);
+  assert.equal(parsedEphem.newText, 'Edited ephemeral self message');
+  assert.equal(
+    getPreviousTextForEditedMessage(ephemOrigId, remoteJid, parsedEphem.newText),
+    'Original ephemeral self message'
+  );
+
+  // 4. Default antiEditTarget is 'chat' and supports 'dm' and 'both'
+  assert.equal(normalizeSessionFeaturePrefs({}).antiEditTarget, 'chat');
+  assert.equal(normalizeSessionFeaturePrefs({ antiEditTarget: 'dm' }).antiEditTarget, 'dm');
+  assert.equal(normalizeSessionFeaturePrefs({ antiEditTarget: 'both' }).antiEditTarget, 'both');
 });
