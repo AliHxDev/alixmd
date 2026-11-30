@@ -1,15 +1,18 @@
 /**
  * VIP Auto TikTok HD (No-Watermark) Downloader & Detector.
  *
- * - Detects all TikTok video/photo/short links in any DM or Group message.
- * - Resolves true HD (1080p) without watermark via multi-provider fallback chain:
- *   1. TikWM (www + api mirrors, hd=1) — HD no-watermark + SD fallback + Photo Slideshows
- *   2. Tiklydown v3 API — HD no-watermark + slideshows
- *   3. Siputzx API — fast no-watermark mirror
- *   4. DavidCyril API — reliable no-watermark mirror
- *   5. ruhend-scraper (ttdl) — local scraper safety net
- * - Validates binary video buffers (rejects HTML/JSON error pages, enforces RAM-safe size limits)
- *   and automatically falls back from HD to SD no-watermark if HD exceeds WhatsApp limits.
+ * Architecture:
+ * - Detects ALL TikTok video, photo slideshow, and mobile short links (vt/vm/lite/m/www).
+ * - Expands mobile short links (vt.tiktok.com / vm.tiktok.com / tiktok.com/t/...) to canonical URLs.
+ * - Uses a unified 5-provider resolve + verified-download pipeline so if ANY provider rate-limits,
+ *   returns a dead proxy, or serves a 403/oversized CDN stream, it seamlessly tries the next provider:
+ *   1. JerryCoder Cloudflare Worker (fast ~700ms HD + SD + Slideshows, no Render IP rate-limit)
+ *   2. Siputzx API (fastdl.muscdn.app HD + SD + Slideshows)
+ *   3. TikWM Official (POST hd=1 with 1.2s rate-limit retry)
+ *   4. SSSTik Direct (tikcdn.io clean no-watermark streams)
+ *   5. ruhend-scraper (local ttdl fallback)
+ * - Enforces WhatsApp-safe size cap (24 MB) on HD streams with automatic SD no-watermark fallback
+ *   so videos NEVER fail upload or OOM on 512MB RAM servers.
  */
 
 import axios from 'axios';
@@ -20,7 +23,7 @@ const require = createRequire(import.meta.url);
 export const TIKTOK_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-export const MAX_TIKTOK_VIDEO_BYTES = 45 * 1024 * 1024; // 45 MB (WhatsApp + 512MB RAM safe)
+export const MAX_TIKTOK_VIDEO_BYTES = 24 * 1024 * 1024; // 24 MB (WhatsApp upload + 512MB RAM safe)
 export const MIN_TIKTOK_VIDEO_BYTES = 8 * 1024; // 8 KB minimum valid video payload
 export const MAX_SLIDESHOW_IMAGES = 8;
 
@@ -34,7 +37,11 @@ export interface AutoTikTokPrefsLike {
 export interface TikTokResolvedMedia {
   url: string;
   hdUrl?: string;
+  hdFallbackUrls?: string[];
   sdUrl?: string;
+  sdFallbackUrls?: string[];
+  hdSizeBytes?: number;
+  sdSizeBytes?: number;
   images?: string[];
   musicUrl?: string;
   title?: string;
@@ -53,6 +60,13 @@ export interface DownloadedTikTokVideo {
   isHd: boolean;
   sourceUrl: string;
   sizeBytes: number;
+}
+
+export interface AutoTikTokDownloadResult {
+  kind: 'video' | 'slideshow';
+  media: TikTokResolvedMedia;
+  video?: DownloadedTikTokVideo;
+  images?: Buffer[];
 }
 
 /**
@@ -81,7 +95,6 @@ export function extractTikTokUrl(text: string | null | undefined): string | null
     const host = parsed.hostname.toLowerCase();
     if (!host.endsWith('tiktok.com')) return null;
     const cleanPath = parsed.pathname.replace(/\/+$/, '');
-    // Reject bare homepage or generic non-video routes
     if (
       !cleanPath ||
       cleanPath === '/' ||
@@ -194,7 +207,6 @@ export function isValidVideoBuffer(
     return false;
   }
 
-  // Inspect opening bytes for accidental HTML / JSON error pages
   const head = buf.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
   if (
     head.startsWith('<!doctype') ||
@@ -219,181 +231,249 @@ function normalizeUrl(raw: unknown, baseHost?: string): string | undefined {
   return undefined;
 }
 
-async function resolveViaTikWM(url: string): Promise<TikTokResolvedMedia | null> {
-  for (const host of ['https://www.tikwm.com', 'https://api.tikwm.com']) {
-    try {
-      const { data } = await axios.get(`${host}/api/`, {
-        params: { url, hd: 1 },
-        timeout: 15000,
-        headers: {
-          'User-Agent': TIKTOK_USER_AGENT,
-          Accept: 'application/json',
-        },
-      });
-
-      const d = data?.data;
-      if (data?.code !== 0 || !d) continue;
-
-      const hdUrl = normalizeUrl(d.hdplay, host);
-      const sdUrl = normalizeUrl(d.play, host);
-      const images = Array.isArray(d.images)
-        ? d.images
-            .map((img: unknown) => normalizeUrl(img, host))
-            .filter((x: string | undefined): x is string => Boolean(x))
-            .slice(0, MAX_SLIDESHOW_IMAGES)
-        : [];
-      const musicUrl = normalizeUrl(d.music || d.music_info?.play, host);
-
-      if (!hdUrl && !sdUrl && images.length === 0) continue;
-
-      return {
-        url,
-        hdUrl,
-        sdUrl,
-        images: images.length > 0 ? images : undefined,
-        musicUrl,
-        title: typeof d.title === 'string' ? d.title : undefined,
-        authorName: typeof d.author?.nickname === 'string' ? d.author.nickname : undefined,
-        authorHandle: typeof d.author?.unique_id === 'string' ? d.author.unique_id : undefined,
-        durationSec: typeof d.duration === 'number' ? d.duration : undefined,
-        views: typeof d.play_count === 'number' ? d.play_count : undefined,
-        likes: typeof d.digg_count === 'number' ? d.digg_count : undefined,
-        comments: typeof d.comment_count === 'number' ? d.comment_count : undefined,
-        shares: typeof d.share_count === 'number' ? d.share_count : undefined,
-        provider: 'tikwm',
-      };
-    } catch {
-      // Try next mirror
+function parseOptionalNumber(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string') {
+    const cleaned = raw.replace(/[.,\s]/g, '');
+    if (/^\d+$/.test(cleaned)) {
+      const n = Number(cleaned);
+      if (Number.isFinite(n)) return n;
     }
   }
-  return null;
+  return undefined;
 }
 
-async function resolveViaTiklydown(url: string): Promise<TikTokResolvedMedia | null> {
+/**
+ * Expands mobile TikTok short links (vt.tiktok.com, vm.tiktok.com, lite.tiktok.com, /t/...)
+ * to the canonical tiktok.com/@user/video/<id> URL so every downstream API handles them reliably.
+ */
+export async function expandTikTokShortUrl(url: string): Promise<string> {
   try {
-    const { data } = await axios.get('https://api.tiklydown.eu.org/api/download/v3', {
-      params: { url },
-      timeout: 14000,
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    const needsExpand =
+      host.startsWith('vt.') ||
+      host.startsWith('vm.') ||
+      host.startsWith('lite.') ||
+      host.startsWith('m.') ||
+      parsed.pathname.startsWith('/t/') ||
+      !/\/(video|photo)\/\d+/i.test(parsed.pathname);
+
+    if (!needsExpand) return url;
+
+    const resp = await axios.get(url, {
+      maxRedirects: 8,
+      timeout: 7000,
+      validateStatus: (s) => s >= 200 && s < 400,
       headers: {
         'User-Agent': TIKTOK_USER_AGENT,
-        Accept: 'application/json',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       },
     });
-    const res = data?.result;
-    if (!res) return null;
 
-    const hdUrl = normalizeUrl(res.videoHD || res.video_hd);
-    const sdUrl = normalizeUrl(res.video || res.video1 || res.video2);
-    const images = Array.isArray(res.images)
-      ? res.images
-          .map((item: any) => normalizeUrl(typeof item === 'string' ? item : item?.url))
-          .filter((x: string | undefined): x is string => Boolean(x))
-          .slice(0, MAX_SLIDESHOW_IMAGES)
-      : [];
+    const finalUrl: string | undefined =
+      (resp.request as any)?.res?.responseUrl ||
+      (typeof resp.headers?.location === 'string' ? resp.headers.location : undefined);
 
-    if (!hdUrl && !sdUrl && images.length === 0) return null;
+    if (finalUrl && /tiktok\.com\/.*(?:video|photo)\/\d+/i.test(finalUrl)) {
+      // Strip noisy tracking query params from canonical video URL
+      const clean = new URL(finalUrl);
+      clean.search = '';
+      return clean.toString();
+    }
+  } catch {
+    // Keep original short URL; APIs also accept short URLs directly
+  }
+  return url;
+}
 
-    return {
-      url,
-      hdUrl,
-      sdUrl,
-      images: images.length > 0 ? images : undefined,
-      musicUrl: normalizeUrl(res.music),
-      title: typeof res.desc === 'string' ? res.desc : typeof res.title === 'string' ? res.title : undefined,
-      authorName: typeof res.author?.nickname === 'string' ? res.author.nickname : undefined,
-      authorHandle: typeof res.author?.unique_id === 'string' ? res.author.unique_id : undefined,
-      provider: 'tiklydown',
-    };
+function parseTikWMData(d: any, url: string, provider: string, baseHost?: string): TikTokResolvedMedia | null {
+  if (!d || typeof d !== 'object') return null;
+
+  const hdUrl = normalizeUrl(d.hdplay, baseHost);
+  const sdUrl = normalizeUrl(d.play, baseHost);
+  const images = Array.isArray(d.images)
+    ? d.images
+        .map((img: unknown) => normalizeUrl(img, baseHost))
+        .filter((x: string | undefined): x is string => Boolean(x))
+        .slice(0, MAX_SLIDESHOW_IMAGES)
+    : [];
+  const musicUrl = normalizeUrl(d.music || d.music_info?.play, baseHost);
+
+  if (!hdUrl && !sdUrl && images.length === 0) return null;
+
+  return {
+    url,
+    hdUrl,
+    sdUrl,
+    hdSizeBytes: parseOptionalNumber(d.hd_size),
+    sdSizeBytes: parseOptionalNumber(d.size),
+    images: images.length > 0 ? images : undefined,
+    musicUrl,
+    title: typeof d.title === 'string' ? d.title : undefined,
+    authorName: typeof d.author?.nickname === 'string' ? d.author.nickname : undefined,
+    authorHandle: typeof d.author?.unique_id === 'string' ? d.author.unique_id : undefined,
+    durationSec: parseOptionalNumber(d.duration),
+    views: parseOptionalNumber(d.play_count),
+    likes: parseOptionalNumber(d.digg_count),
+    comments: parseOptionalNumber(d.comment_count),
+    shares: parseOptionalNumber(d.share_count),
+    provider,
+  };
+}
+
+/**
+ * Provider 1: JerryCoder Cloudflare Worker (fast ~700ms, immune to Render shared-IP rate-limits)
+ */
+async function resolveViaJerryCoder(url: string): Promise<TikTokResolvedMedia | null> {
+  try {
+    const { data } = await axios.get('https://jerrycoder.oggyapi.workers.dev/down/tiktok', {
+      params: { url },
+      timeout: 14000,
+      headers: { 'User-Agent': TIKTOK_USER_AGENT, Accept: 'application/json' },
+    });
+    const payload = data?.result?.data || data?.data;
+    return parseTikWMData(payload, url, 'jerrycoder', 'https://www.tikwm.com');
   } catch {
     return null;
   }
+}
+
+/**
+ * Provider 2: Siputzx API (returns proxied fastdl.muscdn.app HD + SD streams + slideshows)
+ */
+export function parseSiputzxResponse(data: any, url: string): TikTokResolvedMedia | null {
+  const d = data?.data;
+  if (!d || typeof d !== 'object') return null;
+
+  const hdCandidates = [
+    normalizeUrl(d.video?.hd?.url),
+    normalizeUrl(d.video?.hd?.source),
+    normalizeUrl(d.hdplay),
+  ].filter((x: string | undefined): x is string => Boolean(x));
+
+  const sdCandidates = [
+    normalizeUrl(d.video?.sd?.url),
+    normalizeUrl(d.video?.sd?.source),
+    normalizeUrl(d.play),
+    ...(Array.isArray(d.urls) ? d.urls.map((u: unknown) => normalizeUrl(u)).filter((x: string | undefined): x is string => Boolean(x)) : []),
+  ].filter((x: string | undefined): x is string => Boolean(x));
+
+  const images = Array.isArray(d.images)
+    ? d.images
+        .map((item: any) => normalizeUrl(typeof item === 'string' ? item : item?.url || item?.source))
+        .filter((x: string | undefined): x is string => Boolean(x))
+        .slice(0, MAX_SLIDESHOW_IMAGES)
+    : [];
+
+  if (hdCandidates.length === 0 && sdCandidates.length === 0 && images.length === 0) {
+    return null;
+  }
+
+  return {
+    url,
+    hdUrl: hdCandidates[0],
+    hdFallbackUrls: hdCandidates.slice(1),
+    sdUrl: sdCandidates[0],
+    sdFallbackUrls: sdCandidates.slice(1),
+    images: images.length > 0 ? images : undefined,
+    musicUrl: normalizeUrl(d.music?.url || d.music?.source || d.music),
+    title:
+      typeof d.description === 'string'
+        ? d.description
+        : typeof d.metadata?.title === 'string'
+        ? d.metadata.title
+        : undefined,
+    authorName:
+      typeof d.author === 'string'
+        ? d.author
+        : typeof d.metadata?.creator === 'string'
+        ? d.metadata.creator
+        : undefined,
+    authorHandle: typeof d.username === 'string' ? d.username : undefined,
+    provider: 'siputzx',
+  };
 }
 
 async function resolveViaSiputzx(url: string): Promise<TikTokResolvedMedia | null> {
   try {
     const { data } = await axios.get('https://api.siputzx.my.id/api/d/tiktok', {
       params: { url },
-      timeout: 14000,
-      headers: {
-        'User-Agent': TIKTOK_USER_AGENT,
-        Accept: 'application/json',
-      },
+      timeout: 15000,
+      headers: { 'User-Agent': TIKTOK_USER_AGENT, Accept: 'application/json' },
     });
-    const d = data?.data;
-    if (!d) return null;
-
-    const urls: string[] = Array.isArray(d.urls)
-      ? d.urls.map((u: unknown) => normalizeUrl(u)).filter((x: string | undefined): x is string => Boolean(x))
-      : [];
-    const hdUrl = normalizeUrl(d.hdplay) || urls[0];
-    const sdUrl = normalizeUrl(d.play) || urls[1] || urls[0];
-    if (!hdUrl && !sdUrl) return null;
-
-    return {
-      url,
-      hdUrl,
-      sdUrl,
-      title: typeof d.metadata?.title === 'string' ? d.metadata.title : undefined,
-      authorName: typeof d.metadata?.creator === 'string' ? d.metadata.creator : undefined,
-      provider: 'siputzx',
-    };
+    return parseSiputzxResponse(data, url);
   } catch {
     return null;
   }
 }
 
-async function resolveViaDavidCyril(url: string): Promise<TikTokResolvedMedia | null> {
+/**
+ * Provider 3: TikWM Official (POST hd=1, with 1.2s retry if 1-req/sec rate-limit hits)
+ */
+async function resolveViaTikWM(url: string): Promise<TikTokResolvedMedia | null> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const body = new URLSearchParams({ url, hd: '1' });
+      const { data } = await axios.post('https://www.tikwm.com/api/', body.toString(), {
+        timeout: 15000,
+        headers: {
+          'User-Agent': TIKTOK_USER_AGENT,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+      });
+      if (data?.code === 0 && data?.data) {
+        return parseTikWMData(data.data, url, 'tikwm', 'https://www.tikwm.com');
+      }
+      // Free API 1 req/sec rate limit — pause briefly once and retry
+      if (attempt === 0 && String(data?.msg || '').toLowerCase().includes('limit')) {
+        await new Promise((r) => setTimeout(r, 1200));
+        continue;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Provider 4: SSSTik Direct (tikcdn.io no-watermark streams)
+ */
+async function resolveViaSSSTik(url: string): Promise<TikTokResolvedMedia | null> {
   try {
-    const { data } = await axios.get('https://apis.davidcyriltech.my.id/download/tiktok', {
-      params: { url },
+    const body = new URLSearchParams({ id: url, locale: 'en', tt: 'RFBiZ3Bi' });
+    const { data } = await axios.post('https://ssstik.io/abc?url=dl', body.toString(), {
       timeout: 14000,
       headers: {
         'User-Agent': TIKTOK_USER_AGENT,
-        Accept: 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        Origin: 'https://ssstik.io',
+        Referer: 'https://ssstik.io/en',
       },
     });
-    const r = data?.result;
-    if (!r) return null;
+    const html = String(data || '');
+    const allLinks = html.match(/https:\/\/[^\s"'<>]+/g) || [];
+    const videoLinks = Array.from(
+      new Set(
+        allLinks.filter(
+          (l) =>
+            /https:\/\/tikcdn\.io\/ssstik\/(?:v\/)?\d+/i.test(l) &&
+            !/\/(p|a|m)\//i.test(l)
+        )
+      )
+    );
+    if (videoLinks.length === 0) return null;
 
-    const hdUrl = normalizeUrl(r.video_hd || r.hd || r.video);
-    const sdUrl = normalizeUrl(r.video || r.video_sd);
-    if (!hdUrl && !sdUrl) return null;
-
+    const hdLink = videoLinks.find((l) => /\/ssstik\/v\//i.test(l));
+    const sdLink = videoLinks.find((l) => !/\/ssstik\/v\//i.test(l)) || videoLinks[0];
     return {
       url,
-      hdUrl,
-      sdUrl,
-      musicUrl: normalizeUrl(r.music),
-      title: typeof r.desc === 'string' ? r.desc : typeof r.title === 'string' ? r.title : undefined,
-      authorName: typeof r.author?.nickname === 'string' ? r.author.nickname : undefined,
-      provider: 'davidcyril',
-    };
-  } catch {
-    return null;
-  }
-}
-
-async function resolveViaRuhendScraper(url: string): Promise<TikTokResolvedMedia | null> {
-  try {
-    const mod = require('ruhend-scraper');
-    const ttdl = mod?.ttdl;
-    if (typeof ttdl !== 'function') return null;
-
-    const res = await ttdl(url);
-    const list = Array.isArray(res?.data) ? res.data : [];
-    const videoEntry =
-      list.find((m: any) => m?.type === 'video' || /\.(mp4|mov|webm)/i.test(String(m?.url || ''))) ||
-      list[0];
-
-    const dlUrl = normalizeUrl(videoEntry?.url || res?.video || res?.wm);
-    if (!dlUrl) return null;
-
-    return {
-      url,
-      sdUrl: dlUrl,
-      title: typeof res?.title === 'string' ? res.title : undefined,
-      authorName: typeof res?.author === 'string' ? res.author : undefined,
-      provider: 'ruhend-scraper',
+      hdUrl: hdLink,
+      sdUrl: sdLink,
+      provider: 'ssstik',
     };
   } catch {
     return null;
@@ -401,15 +481,164 @@ async function resolveViaRuhendScraper(url: string): Promise<TikTokResolvedMedia
 }
 
 /**
- * Resolves a TikTok URL to HD no-watermark video (or photo slideshow) using a 5-provider chain.
+ * Provider 5: ruhend-scraper (local ttdl fallback — handles top-level video_hd / video fields)
  */
-export async function resolveTikTokMedia(url: string): Promise<TikTokResolvedMedia> {
+export function parseRuhendResponse(res: any, url: string): TikTokResolvedMedia | null {
+  if (!res || typeof res !== 'object') return null;
+  const list = Array.isArray(res.data) ? res.data : [];
+  const videoEntry =
+    list.find((m: any) => m?.type === 'video' || /\.(mp4|mov|webm)/i.test(String(m?.url || ''))) ||
+    list[0];
+
+  const hdUrl = normalizeUrl(res.video_hd);
+  const sdUrl = normalizeUrl(res.video || videoEntry?.url);
+  if (!hdUrl && !sdUrl) return null;
+
+  return {
+    url,
+    hdUrl,
+    sdUrl,
+    musicUrl: normalizeUrl(res.music),
+    title: typeof res.title === 'string' ? res.title : undefined,
+    authorName: typeof res.author === 'string' ? res.author : undefined,
+    authorHandle: typeof res.username === 'string' ? res.username : undefined,
+    views: parseOptionalNumber(res.views),
+    likes: parseOptionalNumber(res.like),
+    provider: 'ruhend-scraper',
+  };
+}
+
+async function resolveViaRuhendScraper(url: string): Promise<TikTokResolvedMedia | null> {
+  try {
+    const mod = require('ruhend-scraper');
+    const ttdl = mod?.ttdl;
+    if (typeof ttdl !== 'function') return null;
+    const res = await ttdl(url);
+    return parseRuhendResponse(res, url);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchMediaBuffer(
+  mediaUrl: string,
+  maxBytes: number,
+  includeReferer: boolean = false
+): Promise<{ buffer: Buffer; contentType: string }> {
+  const headers: Record<string, string> = {
+    'User-Agent': TIKTOK_USER_AGENT,
+    Accept: '*/*',
+  };
+  if (includeReferer) {
+    headers.Referer = 'https://www.tiktok.com/';
+  }
+
+  const response = await axios.get<ArrayBuffer>(mediaUrl, {
+    responseType: 'arraybuffer',
+    timeout: 30000,
+    maxContentLength: maxBytes,
+    maxBodyLength: maxBytes,
+    headers,
+  });
+
+  const buffer = Buffer.from(response.data);
+  const contentType = String(response.headers?.['content-type'] || '');
+  return { buffer, contentType };
+}
+
+/**
+ * Downloads the video buffer preferring true HD no-watermark (when <= 24 MB),
+ * with automatic seamless fallback to SD no-watermark AND referer-less/with-referer retry.
+ */
+export async function downloadTikTokVideoWithFallback(
+  media: TikTokResolvedMedia
+): Promise<DownloadedTikTokVideo> {
+  const candidates: Array<{ url: string; isHd: boolean }> = [];
+  const seen = new Set<string>();
+
+  const pushCandidate = (u: string | undefined, isHd: boolean) => {
+    if (!u || seen.has(u)) return;
+    seen.add(u);
+    candidates.push({ url: u, isHd });
+  };
+
+  // Skip HD upfront if provider already reports HD size > WhatsApp 24 MB safe limit
+  const skipHdForSize =
+    typeof media.hdSizeBytes === 'number' &&
+    media.hdSizeBytes > MAX_TIKTOK_VIDEO_BYTES &&
+    Boolean(media.sdUrl);
+
+  if (!skipHdForSize) {
+    pushCandidate(media.hdUrl, true);
+    for (const u of media.hdFallbackUrls || []) pushCandidate(u, true);
+  }
+  pushCandidate(media.sdUrl, false);
+  for (const u of media.sdFallbackUrls || []) pushCandidate(u, false);
+
+  let lastError: Error | null = null;
+  for (const candidate of candidates) {
+    for (const withReferer of [false, true]) {
+      try {
+        const { buffer, contentType } = await fetchMediaBuffer(
+          candidate.url,
+          MAX_TIKTOK_VIDEO_BYTES,
+          withReferer
+        );
+        if (isValidVideoBuffer(buffer, contentType)) {
+          return {
+            buffer,
+            isHd: candidate.isHd,
+            sourceUrl: candidate.url,
+            sizeBytes: buffer.length,
+          };
+        }
+        lastError = new Error(
+          `Invalid video payload from ${media.provider} (${contentType || 'unknown'}, ${buffer.length} bytes)`
+        );
+        // No need to retry with referer if response was 200 OK non-video payload
+        break;
+      } catch (err: any) {
+        const status = err?.response?.status;
+        lastError = err instanceof Error ? err : new Error(String(err));
+        // Only retry with Referer on 403/401; for size limit / 404 / timeout move to next candidate immediately
+        if (status !== 403 && status !== 401) {
+          break;
+        }
+      }
+    }
+  }
+
+  throw lastError || new Error(`Failed to download TikTok video stream from ${media.provider}.`);
+}
+
+/**
+ * Downloads a single TikTok photo slideshow image safely (max 10 MB).
+ */
+export async function downloadTikTokImageBuffer(imageUrl: string): Promise<Buffer | null> {
+  for (const withReferer of [false, true]) {
+    try {
+      const { buffer, contentType } = await fetchMediaBuffer(imageUrl, 10 * 1024 * 1024, withReferer);
+      if (!buffer || buffer.length < 1024) continue;
+      if (contentType.toLowerCase().includes('text/html')) continue;
+      return buffer;
+    } catch {
+      // try next header mode
+    }
+  }
+  return null;
+}
+
+/**
+ * Legacy helper returning first resolved metadata (kept exported for compatibility).
+ */
+export async function resolveTikTokMedia(rawUrl: string): Promise<TikTokResolvedMedia> {
+  const expandedUrl = await expandTikTokShortUrl(rawUrl);
   const providers: Array<() => Promise<TikTokResolvedMedia | null>> = [
-    () => resolveViaTikWM(url),
-    () => resolveViaTiklydown(url),
-    () => resolveViaSiputzx(url),
-    () => resolveViaDavidCyril(url),
-    () => resolveViaRuhendScraper(url),
+    () => resolveViaJerryCoder(expandedUrl),
+    () => resolveViaSiputzx(expandedUrl),
+    () => resolveViaTikWM(expandedUrl),
+    () => resolveViaSSSTik(expandedUrl),
+    () => resolveViaRuhendScraper(expandedUrl),
   ];
 
   for (const runProvider of providers) {
@@ -419,75 +648,64 @@ export async function resolveTikTokMedia(url: string): Promise<TikTokResolvedMed
         return result;
       }
     } catch {
-      // Continue to next fallback provider
+      // Continue to next provider
     }
   }
 
   throw new Error('All TikTok HD download providers failed to resolve this link.');
 }
 
-async function fetchMediaBuffer(mediaUrl: string, maxBytes: number): Promise<{ buffer: Buffer; contentType: string }> {
-  const response = await axios.get<ArrayBuffer>(mediaUrl, {
-    responseType: 'arraybuffer',
-    timeout: 35000,
-    maxContentLength: maxBytes,
-    maxBodyLength: maxBytes,
-    headers: {
-      'User-Agent': TIKTOK_USER_AGENT,
-      Accept: '*/*',
-      Referer: 'https://www.tiktok.com/',
-    },
-  });
-
-  const buffer = Buffer.from(response.data);
-  const contentType = String(response.headers?.['content-type'] || '');
-  return { buffer, contentType };
-}
-
 /**
- * Downloads the video buffer preferring true HD no-watermark, with automatic seamless fallback
- * to SD no-watermark if the HD stream fails or exceeds WhatsApp/RAM size limits.
+ * Unified VIP Resolve + Verified Download pipeline:
+ * Expands short links and tries each provider end-to-end (resolve metadata + actually download
+ * and verify the MP4/photo bytes). If Provider 1's CDN stream returns 403, 515 bytes, or exceeds
+ * WhatsApp limits, it seamlessly continues to Provider 2, 3, 4, 5 until verified media is obtained!
  */
-export async function downloadTikTokVideoWithFallback(
-  media: TikTokResolvedMedia
-): Promise<DownloadedTikTokVideo> {
-  const candidates: Array<{ url: string; isHd: boolean }> = [];
-  if (media.hdUrl) candidates.push({ url: media.hdUrl, isHd: true });
-  if (media.sdUrl && media.sdUrl !== media.hdUrl) {
-    candidates.push({ url: media.sdUrl, isHd: false });
-  }
+export async function resolveAndDownloadTikTok(rawUrl: string): Promise<AutoTikTokDownloadResult> {
+  const expandedUrl = await expandTikTokShortUrl(rawUrl);
 
-  let lastError: Error | null = null;
-  for (const candidate of candidates) {
+  const providers: Array<{ name: string; fn: (u: string) => Promise<TikTokResolvedMedia | null> }> = [
+    { name: 'jerrycoder', fn: resolveViaJerryCoder },
+    { name: 'siputzx', fn: resolveViaSiputzx },
+    { name: 'tikwm', fn: resolveViaTikWM },
+    { name: 'ssstik', fn: resolveViaSSSTik },
+    { name: 'ruhend-scraper', fn: resolveViaRuhendScraper },
+  ];
+
+  const errors: string[] = [];
+
+  for (const provider of providers) {
     try {
-      const { buffer, contentType } = await fetchMediaBuffer(candidate.url, MAX_TIKTOK_VIDEO_BYTES);
-      if (isValidVideoBuffer(buffer, contentType)) {
-        return {
-          buffer,
-          isHd: candidate.isHd,
-          sourceUrl: candidate.url,
-          sizeBytes: buffer.length,
-        };
+      let media = await provider.fn(expandedUrl);
+      if (!media && expandedUrl !== rawUrl) {
+        media = await provider.fn(rawUrl);
       }
-      lastError = new Error(`Invalid video payload (${contentType || 'unknown'}, ${buffer.length} bytes)`);
+      if (!media) {
+        errors.push(`${provider.name}: no media`);
+        continue;
+      }
+
+      // Photo slideshow post
+      if (media.images && media.images.length > 0 && !media.hdUrl && !media.sdUrl) {
+        const downloadedImages: Buffer[] = [];
+        for (const imgUrl of media.images) {
+          const buf = await downloadTikTokImageBuffer(imgUrl);
+          if (buf) downloadedImages.push(buf);
+        }
+        if (downloadedImages.length > 0) {
+          return { kind: 'slideshow', media, images: downloadedImages };
+        }
+        errors.push(`${provider.name}: slideshow images failed`);
+        continue;
+      }
+
+      // Video post — verify actual downloadable MP4 bytes before accepting this provider!
+      const video = await downloadTikTokVideoWithFallback(media);
+      return { kind: 'video', media, video };
     } catch (err: any) {
-      lastError = err instanceof Error ? err : new Error(String(err));
+      errors.push(`${provider.name}: ${String(err?.message || err).slice(0, 90)}`);
     }
   }
 
-  throw lastError || new Error('Failed to download TikTok video stream.');
-}
-
-/**
- * Downloads a single TikTok photo slideshow image safely (max 10 MB).
- */
-export async function downloadTikTokImageBuffer(imageUrl: string): Promise<Buffer | null> {
-  try {
-    const { buffer, contentType } = await fetchMediaBuffer(imageUrl, 10 * 1024 * 1024);
-    if (!buffer || buffer.length < 1024) return null;
-    if (contentType.toLowerCase().includes('text/html')) return null;
-    return buffer;
-  } catch {
-    return null;
-  }
+  throw new Error(`All 5 TikTok HD providers failed (${errors.join(' | ')})`);
 }

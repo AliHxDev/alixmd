@@ -74,9 +74,8 @@ import {
 import {
   extractTikTokUrl,
   shouldAutoDownloadTikTok,
-  resolveTikTokMedia,
+  resolveAndDownloadTikTok,
   downloadTikTokVideoWithFallback,
-  downloadTikTokImageBuffer,
   formatAutoTikTokCaption,
 } from '../bot/autoTiktok.ts';
 import { Readable } from 'stream';
@@ -2516,71 +2515,85 @@ class WhatsAppService {
     try {
       await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
-      const media = await resolveTikTokMedia(tiktokUrl);
+      const result = await resolveAndDownloadTikTok(tiktokUrl);
+      const { media } = result;
 
-      // Handle TikTok Photo Slideshow posts cleanly when no video stream exists
-      if (media.images && media.images.length > 0 && !media.hdUrl && !media.sdUrl) {
-        const downloadedImages: Buffer[] = [];
-        for (const imgUrl of media.images) {
-          const buf = await downloadTikTokImageBuffer(imgUrl);
-          if (buf) downloadedImages.push(buf);
-        }
-        if (downloadedImages.length === 0) {
-          throw new Error('Failed to download TikTok slideshow photos.');
-        }
-
+      // Handle TikTok Photo Slideshow posts cleanly
+      if (result.kind === 'slideshow' && result.images && result.images.length > 0) {
         const caption = formatAutoTikTokCaption(media, {
           botName: effectiveBotName,
           prefix: configuredPrefix,
           isSlideshow: true,
-          slideCount: downloadedImages.length,
+          slideCount: result.images.length,
         });
 
-        for (let i = 0; i < downloadedImages.length; i++) {
-          const sent = await sock.sendMessage(
-            remoteJid,
-            {
-              image: downloadedImages[i],
-              caption: i === 0 ? caption : `📸 Slide ${i + 1}/${downloadedImages.length}`,
-            },
-            i === 0 ? { quoted: msg } : undefined
-          );
+        for (let i = 0; i < result.images.length; i++) {
+          const payload = {
+            image: result.images[i],
+            caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
+          };
+          const sent = await sock
+            .sendMessage(remoteJid, payload, i === 0 ? { quoted: msg } : undefined)
+            .catch(() => sock.sendMessage(remoteJid, payload));
           if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
         }
 
         this.executedCommandsCount++;
         await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
         this.addLog(
-          `🎵 Auto-TikTok slideshow (${downloadedImages.length} photos via ${media.provider}) sent for ${senderName}`,
+          `🎵 Auto-TikTok slideshow (${result.images.length} photos via ${media.provider}) sent for ${senderName}`,
           'success'
         );
         return;
       }
 
-      // Standard TikTok HD No-Watermark Video (with seamless SD no-watermark fallback)
-      const downloaded = await downloadTikTokVideoWithFallback(media);
-      const caption = formatAutoTikTokCaption(media, {
-        botName: effectiveBotName,
-        prefix: configuredPrefix,
-        isHd: downloaded.isHd,
-      });
+      if (!result.video) {
+        throw new Error('No downloadable TikTok video buffer returned.');
+      }
 
-      const sent = await sock.sendMessage(
-        remoteJid,
-        {
-          video: downloaded.buffer,
+      // Standard TikTok HD No-Watermark Video (with upload-retry + SD fallback if WhatsApp rejects large HD upload)
+      let activeVideo = result.video;
+      const sendVideoPayload = async (vid: typeof activeVideo) => {
+        const caption = formatAutoTikTokCaption(media, {
+          botName: effectiveBotName,
+          prefix: configuredPrefix,
+          isHd: vid.isHd,
+        });
+        const payload = {
+          video: vid.buffer,
           mimetype: 'video/mp4',
           caption,
-        },
-        { quoted: msg }
-      );
+        };
+        try {
+          return await sock.sendMessage(remoteJid, payload, { quoted: msg });
+        } catch {
+          return await sock.sendMessage(remoteJid, payload);
+        }
+      };
+
+      let sent: any;
+      try {
+        sent = await sendVideoPayload(activeVideo);
+      } catch (uploadErr) {
+        if (activeVideo.isHd && media.sdUrl) {
+          activeVideo = await downloadTikTokVideoWithFallback({
+            ...media,
+            hdUrl: undefined,
+            hdFallbackUrls: undefined,
+          });
+          sent = await sendVideoPayload(activeVideo);
+        } else {
+          throw uploadErr;
+        }
+      }
+
       if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
 
       this.executedCommandsCount++;
       await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
-      const sizeMb = (downloaded.sizeBytes / (1024 * 1024)).toFixed(1);
+      const sizeMb = (activeVideo.sizeBytes / (1024 * 1024)).toFixed(1);
       this.addLog(
-        `🎵 Auto-TikTok ${downloaded.isHd ? 'HD' : 'SD'} (${sizeMb} MB via ${media.provider}) sent for ${senderName}`,
+        `🎵 Auto-TikTok ${activeVideo.isHd ? 'HD' : 'SD'} (${sizeMb} MB via ${media.provider}) sent for ${senderName}`,
         'success'
       );
     } catch (err: any) {

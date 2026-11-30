@@ -109,3 +109,48 @@ test('formatAutoTikTokCaption, formatCompactCount, and formatDurationSeconds ren
   assert.ok(caption.includes('1.3M'));
   assert.ok(caption.includes('!autotiktok off'));
 });
+
+test('parseSiputzxResponse and parseRuhendResponse extract real HD and SD no-watermark URLs accurately', async () => {
+  const { parseSiputzxResponse, parseRuhendResponse } = await import('./autoTiktok.ts');
+
+  const sipParsed = parseSiputzxResponse(
+    {
+      status: true,
+      data: {
+        type: 'video',
+        username: 'creator1',
+        author: 'Creator One',
+        description: 'Cool clip',
+        video: {
+          hd: { url: 'https://fastdl.muscdn.app/hd.mp4', source: 'https://v16.tokcdn.com/hd.mp4' },
+          sd: { url: 'https://fastdl.muscdn.app/sd.mp4', source: 'https://v16m.tiktokcdn-us.com/sd.mp4' },
+        },
+        images: [],
+      },
+    },
+    'https://vt.tiktok.com/ZSY9xAbCd/'
+  );
+  assert.ok(sipParsed);
+  assert.equal(sipParsed?.hdUrl, 'https://fastdl.muscdn.app/hd.mp4');
+  assert.equal(sipParsed?.sdUrl, 'https://fastdl.muscdn.app/sd.mp4');
+  assert.equal(sipParsed?.authorHandle, 'creator1');
+  assert.equal(sipParsed?.provider, 'siputzx');
+
+  const ruhendParsed = parseRuhendResponse(
+    {
+      title: 'Test TikTok',
+      author: 'TikTok',
+      username: 'tiktok',
+      views: '598.732',
+      like: '98.923',
+      video: 'https://www.tikwm.com/video/media/play/123.mp4',
+      video_hd: 'https://www.tikwm.com/video/media/hdplay/123.mp4',
+    },
+    'https://www.tiktok.com/@tiktok/video/123'
+  );
+  assert.ok(ruhendParsed);
+  assert.equal(ruhendParsed?.hdUrl, 'https://www.tikwm.com/video/media/hdplay/123.mp4');
+  assert.equal(ruhendParsed?.sdUrl, 'https://www.tikwm.com/video/media/play/123.mp4');
+  assert.equal(ruhendParsed?.views, 598732);
+  assert.equal(ruhendParsed?.likes, 98923);
+});
