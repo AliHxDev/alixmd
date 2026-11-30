@@ -21,6 +21,8 @@ export interface SessionFeaturePrefs {
   alwaysOnline: boolean;
   autoTyping: boolean;
   autoRecord: boolean;
+  autoTiktok: boolean;
+  autoTiktokScope: 'all' | 'dm' | 'group';
   customPrefix: string;
   customBotName: string;
   customOwnerName: string;
@@ -37,6 +39,8 @@ export const DEFAULT_SESSION_FEATURE_PREFS: SessionFeaturePrefs = {
   alwaysOnline: false,
   autoTyping: false,
   autoRecord: false,
+  autoTiktok: true,
+  autoTiktokScope: 'all',
   customPrefix: '',
   customBotName: '',
   customOwnerName: '',
@@ -50,6 +54,11 @@ export function normalizeSessionFeaturePrefs(
     ? Array.from(src.autoStatusEmoji.trim()).slice(0, 4).join('')
     : DEFAULT_SESSION_FEATURE_PREFS.autoStatusEmoji;
 
+  const scope =
+    src.autoTiktokScope === 'dm' || src.autoTiktokScope === 'group'
+      ? src.autoTiktokScope
+      : 'all';
+
   return {
     autoStatusView: Boolean(src.autoStatusView),
     autoStatusReact: Boolean(src.autoStatusReact),
@@ -61,6 +70,8 @@ export function normalizeSessionFeaturePrefs(
     alwaysOnline: Boolean(src.alwaysOnline),
     autoTyping: Boolean(src.autoTyping),
     autoRecord: Boolean(src.autoRecord),
+    autoTiktok: src.autoTiktok === undefined ? DEFAULT_SESSION_FEATURE_PREFS.autoTiktok : Boolean(src.autoTiktok),
+    autoTiktokScope: scope,
     customPrefix: typeof src.customPrefix === 'string' ? src.customPrefix.trim().slice(0, 3) : '',
     customBotName: typeof src.customBotName === 'string' ? src.customBotName.trim().slice(0, 36) : '',
     customOwnerName: typeof src.customOwnerName === 'string' ? src.customOwnerName.trim().slice(0, 36) : '',
@@ -114,6 +125,7 @@ export type SessionFeatureCommandType =
   | 'alwaysonline'
   | 'autotyping'
   | 'autorecord'
+  | 'autotiktok'
   | 'setprefix'
   | 'setbotname'
   | 'setownername'
@@ -200,6 +212,10 @@ export function parseSessionFeatureCommand(
     return { matched: true, type: 'autorecord', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
   }
 
+  if (cmd === 'autotiktok' || cmd === 'att' || cmd === 'autott' || cmd === 'tiktokauto' || cmd === 'ttauto') {
+    return { matched: true, type: 'autotiktok', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
+  }
+
   if (cmd === 'setprefix' || cmd === 'myprefix') {
     return { matched: true, type: 'setprefix', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
   }
@@ -239,12 +255,20 @@ export function formatMyBotDashboard(params: {
   const { prefs, mode, effectivePrefix: p, effectiveBotName, effectiveOwnerName } = params;
   const onOff = (b: boolean) => (b ? '✅ ON' : '❌ OFF');
 
+  const ttScopeLabel =
+    prefs.autoTiktokScope === 'dm'
+      ? 'DM Only'
+      : prefs.autoTiktokScope === 'group'
+      ? 'Groups Only'
+      : 'DM + Groups';
+
   return `╭━━━〔 ⚙️ *${effectiveBotName.toUpperCase()} SETTINGS* 〕━━━┈⊷
 ┃ 📡 *Mode:* ${mode === 'private' ? '🔒 PRIVATE' : '🌐 PUBLIC'}
 ┃ ⌨️ *Prefix:* \`${p}\` ${prefs.customPrefix ? '(Custom)' : '(Default)'}
 ┃ 🤖 *Bot Name:* ${effectiveBotName}
 ┃ 👑 *Owner Name:* ${effectiveOwnerName}
 ┣━━━〔 ⚡ *AUTOMATION & PROTECTION* 〕━━━┈⊷
+┃ 🎵 *Auto TikTok HD:* ${onOff(prefs.autoTiktok)} (${ttScopeLabel})
 ┃ 👁️ *Auto Status View:* ${onOff(prefs.autoStatusView)}
 ┃ 💖 *Auto Status Like:* ${onOff(prefs.autoStatusReact)} (${prefs.autoStatusEmoji})
 ┃ 🗑️ *Anti-Delete:* ${onOff(prefs.antiDelete)} (${prefs.antiDeleteTarget === 'dm' ? 'Your DM' : 'Same Chat'})
@@ -255,6 +279,7 @@ export function formatMyBotDashboard(params: {
 ╰━━━━━━━━━━━━━━━━━━┈⊷
 
 📌 *Quick Commands:*
+• *${p}autotiktok on/off/dm/group* (or *${p}att on/off*)
 • *${p}autostatus on/off* | *${p}autostatus emoji ❤️* | *${p}ss*
 • *${p}antidelete on/off/dm/chat*
 • *${p}anticall on/off/warn/block*

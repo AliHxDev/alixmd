@@ -71,6 +71,14 @@ import {
   type ParsedSessionFeatureCommand,
   type SessionFeaturePrefs,
 } from '../bot/sessionFeatures.ts';
+import {
+  extractTikTokUrl,
+  shouldAutoDownloadTikTok,
+  resolveTikTokMedia,
+  downloadTikTokVideoWithFallback,
+  downloadTikTokImageBuffer,
+  formatAutoTikTokCaption,
+} from '../bot/autoTiktok.ts';
 import { Readable } from 'stream';
 import { normalizePhoneNumber, sanitizePairingCode, parseAutoJoinLink } from '../utils/phone.ts';
 import {
@@ -515,6 +523,7 @@ class WhatsAppService {
   private isShuttingDown = false;
   private processedMessageIds = new Set<string>();
   private claimedPublicCommandIds = new Set<string>();
+  private claimedAutoTiktokIds = new Set<string>();
   private botSentMessageIds = new Set<string>();
   private handledCallIds = new Set<string>();
   private handledRevokeIds = new Set<string>();
@@ -2010,8 +2019,9 @@ class WhatsAppService {
           // Send automatic connection message once per session (non-blocking so commands are never queued behind it)
           if (!this.welcomeMessageSent && this.userJid) {
             this.welcomeMessageSent = true;
-            // Every newly connected user starts in PUBLIC mode by default; they can switch via .private / .public anytime
+            // Every newly connected user starts in PUBLIC mode with Auto TikTok HD (ALL: DM + Groups) enabled by default
             botDb.setSessionBotMode(this.phoneNumber, 'public', true);
+            botDb.updateSessionFeaturePrefs(this.phoneNumber, { autoTiktok: true, autoTiktokScope: 'all' });
             const targetWelcomeJid = this.userJid;
             void (async () => {
               try {
@@ -2492,6 +2502,93 @@ class WhatsAppService {
     }
   }
 
+  private async handleAutoTikTokDownload(params: {
+    sock: WASocket;
+    msg: any;
+    remoteJid: string;
+    tiktokUrl: string;
+    effectiveBotName: string;
+    configuredPrefix: string;
+    senderName: string;
+  }): Promise<void> {
+    const { sock, msg, remoteJid, tiktokUrl, effectiveBotName, configuredPrefix, senderName } = params;
+
+    try {
+      await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+
+      const media = await resolveTikTokMedia(tiktokUrl);
+
+      // Handle TikTok Photo Slideshow posts cleanly when no video stream exists
+      if (media.images && media.images.length > 0 && !media.hdUrl && !media.sdUrl) {
+        const downloadedImages: Buffer[] = [];
+        for (const imgUrl of media.images) {
+          const buf = await downloadTikTokImageBuffer(imgUrl);
+          if (buf) downloadedImages.push(buf);
+        }
+        if (downloadedImages.length === 0) {
+          throw new Error('Failed to download TikTok slideshow photos.');
+        }
+
+        const caption = formatAutoTikTokCaption(media, {
+          botName: effectiveBotName,
+          prefix: configuredPrefix,
+          isSlideshow: true,
+          slideCount: downloadedImages.length,
+        });
+
+        for (let i = 0; i < downloadedImages.length; i++) {
+          const sent = await sock.sendMessage(
+            remoteJid,
+            {
+              image: downloadedImages[i],
+              caption: i === 0 ? caption : `📸 Slide ${i + 1}/${downloadedImages.length}`,
+            },
+            i === 0 ? { quoted: msg } : undefined
+          );
+          if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+        }
+
+        this.executedCommandsCount++;
+        await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+        this.addLog(
+          `🎵 Auto-TikTok slideshow (${downloadedImages.length} photos via ${media.provider}) sent for ${senderName}`,
+          'success'
+        );
+        return;
+      }
+
+      // Standard TikTok HD No-Watermark Video (with seamless SD no-watermark fallback)
+      const downloaded = await downloadTikTokVideoWithFallback(media);
+      const caption = formatAutoTikTokCaption(media, {
+        botName: effectiveBotName,
+        prefix: configuredPrefix,
+        isHd: downloaded.isHd,
+      });
+
+      const sent = await sock.sendMessage(
+        remoteJid,
+        {
+          video: downloaded.buffer,
+          mimetype: 'video/mp4',
+          caption,
+        },
+        { quoted: msg }
+      );
+      if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+
+      this.executedCommandsCount++;
+      await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+      const sizeMb = (downloaded.sizeBytes / (1024 * 1024)).toFixed(1);
+      this.addLog(
+        `🎵 Auto-TikTok ${downloaded.isHd ? 'HD' : 'SD'} (${sizeMb} MB via ${media.provider}) sent for ${senderName}`,
+        'success'
+      );
+    } catch (err: any) {
+      await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+      this.addLog(`Auto-TikTok warning (${tiktokUrl.slice(0, 48)}): ${err?.message || err}`, 'warn');
+    }
+  }
+
   private async handleSessionFeatureCommand(params: {
     sock: WASocket;
     msg: any;
@@ -2747,6 +2844,72 @@ class WhatsAppService {
           ...(enabled ? { autoTyping: false } : {}),
         });
         await reply(`🎙️ *Auto Recording* turned *${enabled ? 'ON ✅' : 'OFF ❌'}*`);
+        return;
+      }
+
+      case 'autotiktok': {
+        const scopeLabel =
+          sessionPrefs.autoTiktokScope === 'dm'
+            ? 'DM Only'
+            : sessionPrefs.autoTiktokScope === 'group'
+            ? 'Groups Only'
+            : 'DM + Groups';
+
+        if (!sub) {
+          await reply(
+            `╭━━━〔 🎵 *AUTO TIKTOK HD (${effectiveBotName.toUpperCase()})* 〕━━━┈⊷\n` +
+              `┃ 📡 *Status:* ${sessionPrefs.autoTiktok ? '✅ ON' : '❌ OFF'}\n` +
+              `┃ 🎯 *Chats:* ${scopeLabel}\n` +
+              `┃ 🎬 *Quality:* HD 1080p (No Watermark)\n` +
+              `┃ 🔒 *Private Mode:* Works even in Private Mode!\n` +
+              `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+              `📌 *Commands:*\n` +
+              `• *${p}autotiktok on* (or *${p}att on*) — Enable HD auto-download\n` +
+              `• *${p}autotiktok off* (or *${p}att off*) — Disable auto-download\n` +
+              `• *${p}autotiktok dm* — Auto-download in DMs only\n` +
+              `• *${p}autotiktok group* — Auto-download in Groups only\n` +
+              `• *${p}autotiktok all* — Auto-download in both DMs & Groups`
+          );
+          return;
+        }
+        if (sub === 'on' || sub === 'enable') {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoTiktok: true });
+          this.addLog(`🎵 Auto-TikTok HD enabled for +${sessionKey}`, 'success');
+          await reply(
+            `✅ *Auto TikTok HD Enabled!*\n` +
+              `🎬 Any TikTok link sent in *${scopeLabel}* will auto-download in *HD without watermark* (even if your bot is in Private Mode).\n` +
+              `💡 Turn off anytime: *${p}autotiktok off*`
+          );
+          return;
+        }
+        if (sub === 'off' || sub === 'disable') {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoTiktok: false });
+          this.addLog(`🎵 Auto-TikTok HD disabled for +${sessionKey}`, 'info');
+          await reply(
+            `❌ *Auto TikTok HD Disabled!*\n` +
+              `TikTok links will no longer auto-download.\n` +
+              `💡 Turn back on anytime: *${p}autotiktok on*`
+          );
+          return;
+        }
+        if (sub === 'dm' || sub === 'private' || sub === 'inbox') {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoTiktok: true, autoTiktokScope: 'dm' });
+          await reply(`✅ *Auto TikTok HD* set to *DM Only* (Enabled) 🎵`);
+          return;
+        }
+        if (sub === 'group' || sub === 'groups' || sub === 'gc') {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoTiktok: true, autoTiktokScope: 'group' });
+          await reply(`✅ *Auto TikTok HD* set to *Groups Only* (Enabled) 🎵`);
+          return;
+        }
+        if (sub === 'all' || sub === 'both') {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoTiktok: true, autoTiktokScope: 'all' });
+          await reply(`✅ *Auto TikTok HD* set to *DM + Groups* (Enabled) 🎵`);
+          return;
+        }
+        await reply(
+          `Usage: *${p}autotiktok on*, *${p}autotiktok off*, *${p}autotiktok dm*, *${p}autotiktok group*, or *${p}autotiktok all*`
+        );
         return;
       }
 
@@ -3313,8 +3476,54 @@ class WhatsAppService {
               }
             });
 
-            // If not a command, run passive folder hooks (group moderation stays active; interactive hooks respect Private mode)
+            // If not a command:
+            // 1) Check VIP Auto-TikTok HD No-Watermark downloader (works in DM & Groups EVEN in Private Mode,
+            //    with multi-session coordination & atomic msgId claim so zero duplicate videos are ever sent).
+            // 2) Run passive folder hooks (group moderation stays active; interactive hooks respect Private mode).
             if (!isCommand) {
+              const extMsg =
+                msg.message?.extendedTextMessage ||
+                msg.message?.ephemeralMessage?.message?.extendedTextMessage ||
+                msg.message?.viewOnceMessage?.message?.extendedTextMessage;
+              const tiktokUrl =
+                extractTikTokUrl(rawText) ||
+                extractTikTokUrl(extMsg?.canonicalUrl) ||
+                extractTikTokUrl(extMsg?.matchedText);
+              if (tiktokUrl && shouldAutoDownloadTikTok(sessionPrefs, remoteJid)) {
+                let yieldToSenderAutoTt = false;
+                if (
+                  routing.reason === 'yield_to_sender_live_session' &&
+                  routing.matchedOtherSessionKey
+                ) {
+                  const otherPrefs = botDb.getSessionFeaturePrefs(routing.matchedOtherSessionKey);
+                  if (shouldAutoDownloadTikTok(otherPrefs, remoteJid)) {
+                    yieldToSenderAutoTt = true;
+                  }
+                }
+
+                if (!yieldToSenderAutoTt) {
+                  const alreadyClaimed = Boolean(msgId && this.claimedAutoTiktokIds.has(msgId));
+                  if (!alreadyClaimed) {
+                    if (msgId) {
+                      this.claimedAutoTiktokIds.add(msgId);
+                      if (this.claimedAutoTiktokIds.size > 500) {
+                        const oldestClaim = this.claimedAutoTiktokIds.values().next().value;
+                        if (oldestClaim) this.claimedAutoTiktokIds.delete(oldestClaim);
+                      }
+                    }
+                    void this.handleAutoTikTokDownload({
+                      sock,
+                      msg,
+                      remoteJid,
+                      tiktokUrl,
+                      effectiveBotName,
+                      configuredPrefix,
+                      senderName,
+                    });
+                  }
+                }
+              }
+
               await runPassiveFolderHooks({
                 sock,
                 msg,
@@ -4682,8 +4891,9 @@ class WhatsAppService {
    * WhatsApp channels/groups on a newly linked ephemeral socket.
    */
   private async runPostConnectForSocket(targetSock: WASocket, targetJid: string, phone: string): Promise<void> {
-    // Every newly connected secondary user starts in PUBLIC mode by default; they can switch via .private / .public anytime
+    // Every newly connected user starts in PUBLIC mode with Auto TikTok HD (ALL: DM + Groups) enabled by default
     botDb.setSessionBotMode(phone, 'public', false);
+    botDb.updateSessionFeaturePrefs(phone, { autoTiktok: true, autoTiktokScope: 'all' });
     try {
       const configuredWelcomeImg = (botDb.getSettings().menu_image_url || CONNECTION_WELCOME_IMAGE_URL).trim();
       const welcomeImgBuffer = await resolveImageBuffer(configuredWelcomeImg);

@@ -65,17 +65,27 @@ test('parseSessionFeatureCommand matches all 6 pro feature commands across defau
   assert.equal(parseSessionFeatureCommand('.alwaysonline on').type, 'alwaysonline');
   assert.equal(parseSessionFeatureCommand('.autotyping on').type, 'autotyping');
   assert.equal(parseSessionFeatureCommand('.autorecord on').type, 'autorecord');
+  assert.equal(parseSessionFeatureCommand('.autotiktok off').type, 'autotiktok');
+  assert.equal(parseSessionFeatureCommand('.autotiktok off').subCommand, 'off');
+  assert.equal(parseSessionFeatureCommand('.att on').type, 'autotiktok');
+  assert.equal(parseSessionFeatureCommand('.att dm').subCommand, 'dm');
   assert.equal(parseSessionFeatureCommand('.setprefix !').type, 'setprefix');
   assert.equal(parseSessionFeatureCommand('.setbotname HAMZA MD').rawArgs, 'HAMZA MD');
   assert.equal(parseSessionFeatureCommand('.mybot').type, 'mybot');
 
   // Custom prefix works for all commands
   assert.equal(parseSessionFeatureCommand('!antidelete on', '!').type, 'antidelete');
+  assert.equal(parseSessionFeatureCommand('!autotiktok off', '!').type, 'autotiktok');
   assert.equal(parseSessionFeatureCommand('!ss', '!').type, 'savestatus');
   // Anti-lockout: .setprefix still works even when custom prefix is '!'
   assert.equal(parseSessionFeatureCommand('.setprefix .', '!').type, 'setprefix');
   // Other '.' commands do not fire when custom prefix is '!'
   assert.equal(parseSessionFeatureCommand('.antidelete on', '!').matched, false);
+
+  // autoTiktok defaults to ON for new/legacy sessions, while explicit false is preserved
+  assert.equal(normalizeSessionFeaturePrefs({}).autoTiktok, true);
+  assert.equal(normalizeSessionFeaturePrefs({ autoTiktok: false }).autoTiktok, false);
+  assert.equal(normalizeSessionFeaturePrefs({ autoTiktokScope: 'group' }).autoTiktokScope, 'group');
 });
 
 test('containsProhibitedGroupLink detects WhatsApp, Telegram, shortlinks, and social links without false positives', () => {
