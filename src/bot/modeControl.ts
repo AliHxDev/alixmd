@@ -90,6 +90,30 @@ export function isConnectedSessionOwner(input: Omit<CommandAccessInput, 'mode'>)
   return matchesSession(input.remoteJidAlt) || matchesSession(input.remoteJid);
 }
 
+export interface LiveSessionIdentity {
+  sessionKey: string;
+  phone?: string | null;
+  lid?: string | null;
+}
+
+export interface MultiSessionRoutingInput extends CommandAccessInput {
+  currentSessionKey?: string | null;
+  liveSessions?: LiveSessionIdentity[];
+}
+
+export type MultiSessionRoutingReason =
+  | 'owner_self_session'
+  | 'yield_to_sender_live_session'
+  | 'blocked_by_private_mode'
+  | 'public_third_party_allowed';
+
+export interface MultiSessionRoutingDecision {
+  shouldHandle: boolean;
+  isOwner: boolean;
+  reason: MultiSessionRoutingReason;
+  matchedOtherSessionKey?: string;
+}
+
 /**
  * Returns true if the bot should execute commands for this message under the active mode.
  */
@@ -98,6 +122,94 @@ export function shouldExecuteIncomingCommand(input: CommandAccessInput): boolean
     return true;
   }
   return isConnectedSessionOwner(input);
+}
+
+/**
+ * Deterministic multi-session routing when multiple WhatsApp accounts are connected
+ * to the same bot server and chat with each other (in DM or shared groups).
+ *
+ * Rules:
+ * 1. If the message was sent by THIS session's own connected user (owner), THIS session
+ *    ALWAYS handles it (in both Public and Private mode) using this user's own prefix & settings.
+ * 2. If the message was sent by ANOTHER user who ALSO has a live connected session on this
+ *    server, THIS session MUST YIELD (ignore) so the sender's own session handles it cleanly
+ *    without confusion, double replies, or Private-mode interference.
+ * 3. If the sender is a third-party user (not connected to this server):
+ *    - Private mode -> ignore.
+ *    - Public mode -> allowed (caller deduplicates shared-group public replies after this check).
+ */
+export function resolveMultiSessionCommandOwnership(
+  input: MultiSessionRoutingInput
+): MultiSessionRoutingDecision {
+  if (isConnectedSessionOwner(input)) {
+    return {
+      shouldHandle: true,
+      isOwner: true,
+      reason: 'owner_self_session',
+    };
+  }
+
+  const liveSessions = Array.isArray(input.liveSessions) ? input.liveSessions : [];
+  if (liveSessions.length > 0) {
+    const currentKey = String(input.currentSessionKey || '').trim();
+    const currentPhone = extractNumericId(input.sessionPhone);
+    const currentLid = extractNumericId(input.sessionLid);
+
+    const isGroup = Boolean(input.remoteJid && input.remoteJid.endsWith('@g.us'));
+    const senderCandidates = isGroup
+      ? [input.participantAlt, input.participant, input.senderJid]
+      : [input.remoteJidAlt, input.remoteJid, input.senderJid];
+
+    for (const candidate of senderCandidates) {
+      if (!candidate) continue;
+      const candNum = extractNumericId(candidate);
+      if (!candNum) continue;
+      const isLid = String(candidate).toLowerCase().includes('@lid');
+
+      for (const other of liveSessions) {
+        if (!other) continue;
+        const otherKey = String(other.sessionKey || '').trim();
+        const otherPhone = extractNumericId(other.phone);
+        const otherLid = extractNumericId(other.lid);
+
+        // Never yield to our own session
+        if (
+          (currentKey && otherKey && currentKey === otherKey) ||
+          (currentPhone && otherPhone && currentPhone === otherPhone) ||
+          (currentLid && otherLid && currentLid === otherLid)
+        ) {
+          continue;
+        }
+
+        const matched = isLid
+          ? Boolean(otherLid && candNum === otherLid)
+          : Boolean(otherPhone && candNum === otherPhone);
+
+        if (matched) {
+          return {
+            shouldHandle: false,
+            isOwner: false,
+            reason: 'yield_to_sender_live_session',
+            matchedOtherSessionKey: otherKey || otherPhone || otherLid,
+          };
+        }
+      }
+    }
+  }
+
+  if (input.mode === 'private') {
+    return {
+      shouldHandle: false,
+      isOwner: false,
+      reason: 'blocked_by_private_mode',
+    };
+  }
+
+  return {
+    shouldHandle: true,
+    isOwner: false,
+    reason: 'public_third_party_allowed',
+  };
 }
 
 /**

@@ -2,6 +2,10 @@ import fs from 'fs';
 import path from 'path';
 import { DatabaseSync } from 'node:sqlite';
 import { FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS } from '../bot/commandCatalog.ts';
+import {
+  normalizeSessionFeaturePrefs,
+  type SessionFeaturePrefs,
+} from '../bot/sessionFeatures.ts';
 
 export interface DynamicCommandRecord {
   id: number;
@@ -1022,6 +1026,39 @@ export class BotDatabase {
       this.updateSetting('bot_mode', normalized);
     }
     return normalized;
+  }
+
+  public getSessionFeaturePrefs(sessionPhone?: string | null): SessionFeaturePrefs {
+    const settings = this.getSettings();
+    const cleanPhone = String(sessionPhone || '')
+      .split('@')[0]
+      .split(':')[0]
+      .replace(/\D/g, '');
+    const key = cleanPhone ? `session_prefs_${cleanPhone}` : 'session_prefs_primary';
+    const rawJson = settings[key];
+    if (rawJson) {
+      try {
+        return normalizeSessionFeaturePrefs(JSON.parse(rawJson));
+      } catch {
+        // fall through to defaults
+      }
+    }
+    return normalizeSessionFeaturePrefs(null);
+  }
+
+  public updateSessionFeaturePrefs(
+    sessionPhone: string | null | undefined,
+    patch: Partial<SessionFeaturePrefs>
+  ): SessionFeaturePrefs {
+    const current = this.getSessionFeaturePrefs(sessionPhone);
+    const merged = normalizeSessionFeaturePrefs({ ...current, ...patch });
+    const cleanPhone = String(sessionPhone || '')
+      .split('@')[0]
+      .split(':')[0]
+      .replace(/\D/g, '');
+    const key = cleanPhone ? `session_prefs_${cleanPhone}` : 'session_prefs_primary';
+    this.updateSetting(key, JSON.stringify(merged));
+    return merged;
   }
 
   // --- Session Backups (Persistent Auth Recovery) ---

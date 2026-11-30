@@ -576,11 +576,190 @@ export function enrichQuotedMessageFromCache(
   return quotedMsg;
 }
 
+export interface CachedMediaBuffer {
+  msgId: string;
+  remoteJid: string;
+  buffer: Buffer;
+  kind: 'image' | 'video' | 'audio' | 'document' | 'sticker';
+  mimetype: string;
+  caption: string;
+  ptt?: boolean;
+  fileName?: string;
+  timestamp: number;
+}
+
+const MAX_GENERAL_MEDIA_ENTRIES = 35;
+const MAX_GENERAL_MEDIA_BYTES = 24 * 1024 * 1024;
+const generalMediaBufferStore = new Map<string, CachedMediaBuffer>();
+let generalMediaTotalBytes = 0;
+
+const MAX_STATUS_ENTRIES = 60;
+const statusCacheBySession = new Map<string, Array<{ msgId: string; participant: string; pushName: string; msg: any; timestamp: number }>>();
+
+export function cacheStatusMessage(sessionKey: string, msg: any): void {
+  const msgId = String(msg?.key?.id || '').trim();
+  if (!msgId || !msg?.message) return;
+  const key = String(sessionKey || 'primary').trim() || 'primary';
+  const participant = String(msg.key?.participant || msg.key?.remoteJid || '').trim();
+  const pushName = String(msg.pushName || '').trim();
+
+  setMemoryEntry(msgId, msg);
+  setMemoryEntry(`status@broadcast:${msgId}`, msg);
+
+  const list = (statusCacheBySession.get(key) || []).filter((item) => item.msgId !== msgId);
+  list.unshift({ msgId, participant, pushName, msg, timestamp: Date.now() });
+  if (list.length > MAX_STATUS_ENTRIES) list.length = MAX_STATUS_ENTRIES;
+  statusCacheBySession.set(key, list);
+}
+
+export function getCachedStatusMessage(
+  sessionKey: string,
+  msgId?: string | null
+): { msgId: string; participant: string; pushName: string; msg: any; timestamp: number } | null {
+  const key = String(sessionKey || 'primary').trim() || 'primary';
+  const list = statusCacheBySession.get(key) || [];
+  if (msgId) {
+    const cleanId = String(msgId).trim();
+    const found = list.find((item) => item.msgId === cleanId);
+    if (found) return found;
+    // Also search across all sessions just in case
+    for (const items of statusCacheBySession.values()) {
+      const match = items.find((item) => item.msgId === cleanId);
+      if (match) return match;
+    }
+    const rawCached = getCachedMessage(cleanId, 'status@broadcast');
+    if (rawCached?.message) {
+      return {
+        msgId: cleanId,
+        participant: String(rawCached.key?.participant || ''),
+        pushName: String(rawCached.pushName || ''),
+        msg: rawCached,
+        timestamp: Date.now(),
+      };
+    }
+    return null;
+  }
+  return list[0] || null;
+}
+
+export async function downloadMediaBufferFromMessage(
+  msgObj: any,
+  maxBytes: number = 12 * 1024 * 1024
+): Promise<Omit<CachedMediaBuffer, 'msgId' | 'remoteJid' | 'timestamp'> | null> {
+  try {
+    const entry = findMediaEntry(msgObj);
+    if (!entry) return null;
+    const spec = MEDIA_SPEC_MAP[entry.key];
+    if (!spec) return null;
+    const node = entry.node;
+    const fileLen = Number(node.fileLength || node.file_length || 0);
+    if (fileLen > maxBytes) return null;
+    const hasPath = Boolean(node.url || node.staticUrl || node.directPath || node.direct_path);
+    const hasKey = Boolean(node.mediaKey || node.media_key);
+    if (!hasPath || !hasKey) return null;
+
+    const dlFn = (baileysModule as any).downloadContentFromMessage;
+    if (typeof dlFn !== 'function') return null;
+
+    const normalizedNode = {
+      ...node,
+      mediaKey: toBufferMaybe(node.mediaKey || node.media_key),
+      fileEncSha256: toBufferMaybe(node.fileEncSha256),
+      fileSha256: toBufferMaybe(node.fileSha256),
+      directPath: node.directPath || node.direct_path,
+      url: node.url || node.staticUrl,
+    };
+
+    const stream = await dlFn(normalizedNode, spec.dlType);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of stream) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        return null;
+      }
+      chunks.push(buf);
+    }
+    const buffer = Buffer.concat(chunks);
+    if (buffer.length === 0) return null;
+
+    return {
+      buffer,
+      kind: spec.kind,
+      mimetype: String(node.mimetype || spec.defaultMime),
+      caption: String(node.caption || ''),
+      ptt: Boolean(node.ptt),
+      fileName: typeof node.fileName === 'string' ? node.fileName : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function getCachedGeneralMediaBuffer(msgId?: string | null): CachedMediaBuffer | null {
+  const cleanId = String(msgId || '').trim();
+  if (!cleanId) return null;
+  return generalMediaBufferStore.get(cleanId) || null;
+}
+
+export function triggerGeneralMediaPreDownload(msgId: string, remoteJid: string, msgObj: any): void {
+  const cleanId = String(msgId || '').trim();
+  if (!cleanId || !msgObj || generalMediaBufferStore.has(cleanId) || inFlightPreDownloads.has(`gen:${cleanId}`)) {
+    return;
+  }
+  const entry = findMediaEntry(msgObj);
+  if (!entry) return;
+  const fileLen = Number(entry.node?.fileLength || entry.node?.file_length || 0);
+  if (fileLen > 8 * 1024 * 1024) return;
+
+  inFlightPreDownloads.add(`gen:${cleanId}`);
+  void (async () => {
+    try {
+      const downloaded = await downloadMediaBufferFromMessage(msgObj, 8 * 1024 * 1024);
+      if (!downloaded) return;
+
+      const existing = generalMediaBufferStore.get(cleanId);
+      if (existing) {
+        generalMediaTotalBytes -= existing.buffer.length;
+        generalMediaBufferStore.delete(cleanId);
+      }
+
+      generalMediaBufferStore.set(cleanId, {
+        msgId: cleanId,
+        remoteJid: String(remoteJid || ''),
+        ...downloaded,
+        timestamp: Date.now(),
+      });
+      generalMediaTotalBytes += downloaded.buffer.length;
+
+      while (
+        generalMediaBufferStore.size > MAX_GENERAL_MEDIA_ENTRIES ||
+        (generalMediaTotalBytes > MAX_GENERAL_MEDIA_BYTES && generalMediaBufferStore.size > 1)
+      ) {
+        const oldestKey = generalMediaBufferStore.keys().next().value;
+        if (!oldestKey) break;
+        const oldEntry = generalMediaBufferStore.get(oldestKey);
+        if (oldEntry) generalMediaTotalBytes -= oldEntry.buffer.length;
+        generalMediaBufferStore.delete(oldestKey);
+      }
+    } catch {
+      // ignore background media cache errors
+    } finally {
+      inFlightPreDownloads.delete(`gen:${cleanId}`);
+    }
+  })();
+}
+
 export function clearMemoryMessageCache(): void {
   memoryStore.clear();
   viewOnceBufferStore.clear();
   viewOnceBufferTotalBytes = 0;
+  generalMediaBufferStore.clear();
+  generalMediaTotalBytes = 0;
+  statusCacheBySession.clear();
   knownViewOnceIds.clear();
   recentViewOnceByChat.clear();
 }
+
 

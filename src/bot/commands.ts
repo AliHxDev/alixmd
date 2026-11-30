@@ -786,6 +786,9 @@ export function handleCommand(
     remoteJid?: string;
     senderJid?: string;
     ownerPhone?: string;
+    prefixOverride?: string;
+    botNameOverride?: string;
+    ownerNameOverride?: string;
     onMessageSent?: (sentId: string, text: string) => void;
   }
 ): string | null;
@@ -802,6 +805,9 @@ export function handleCommand(
     remoteJid?: string;
     senderJid?: string;
     ownerPhone?: string;
+    prefixOverride?: string;
+    botNameOverride?: string;
+    ownerNameOverride?: string;
     onMessageSent?: (sentId: string, text: string) => void;
   }
 ): Promise<string | null>;
@@ -818,13 +824,16 @@ export function handleCommand(
     remoteJid?: string;
     senderJid?: string;
     ownerPhone?: string;
+    prefixOverride?: string;
+    botNameOverride?: string;
+    ownerNameOverride?: string;
     onMessageSent?: (sentId: string, text: string) => void;
   } = {}
 ): string | null | Promise<string | null> {
   if (!rawText || typeof rawText !== 'string') return null;
 
   const settings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
-  const configuredPrefix = settings.prefix || '.';
+  const configuredPrefix = options.prefixOverride || settings.prefix || '.';
   const trimmed = rawText.trim();
   const resolved = resolveIncomingCommand(trimmed, configuredPrefix);
   if (!resolved) {
@@ -866,8 +875,8 @@ export function handleCommand(
     ? (Date.now() - options.startTime) / 1000
     : process.uptime();
   const formattedUptime = formatUptime(uptimeSec);
-  const botName = settings.bot_name || 'ALI-MD BOT';
-  const ownerName = settings.owner_name || 'ALI-MD Owner';
+  const botName = options.botNameOverride || settings.bot_name || 'ALI-MD BOT';
+  const ownerName = options.ownerNameOverride || settings.owner_name || 'ALI-MD Owner';
   const isGroup = options.remoteJid ? options.remoteJid.endsWith('@g.us') : false;
 
   // 1. Live Pairing command (.pair)

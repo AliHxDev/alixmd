@@ -27,7 +27,8 @@ module.exports = {
           `Usage:\n` +
           `  .antilink on\n` +
           `  .antilink off\n` +
-          `  .antilink set delete | kick\n` +
+          `  .antilink set delete | warn | kick\n` +
+          `  .antilink warn | kick | delete\n` +
           `  .antilink get`
         );
       }
@@ -46,22 +47,30 @@ module.exports = {
         database.updateGroupSettings(extra.from, { antilink: false });
         return extra.reply('*Antilink has been turned OFF*');
       }
+
+      if (['delete', 'warn', 'kick'].includes(opt)) {
+        database.updateGroupSettings(extra.from, {
+          antilinkAction: opt,
+          antilink: true,
+        });
+        return extra.reply(`✅ *Antilink enabled* with action: *${opt.toUpperCase()}*`);
+      }
       
       if (opt === 'set') {
         if (args.length < 2) {
-          return extra.reply('*Please specify an action: .antilink set delete | kick*');
+          return extra.reply('*Please specify an action: .antilink set delete | warn | kick*');
         }
         
         const setAction = args[1].toLowerCase();
-        if (!['delete', 'kick'].includes(setAction)) {
-          return extra.reply('*Invalid action. Choose delete or kick.*');
+        if (!['delete', 'warn', 'kick'].includes(setAction)) {
+          return extra.reply('*Invalid action. Choose delete, warn, or kick.*');
         }
         
         database.updateGroupSettings(extra.from, { 
           antilinkAction: setAction,
           antilink: true // Auto-enable when setting action
         });
-        return extra.reply(`*Antilink action set to ${setAction}*`);
+        return extra.reply(`✅ *Antilink action set to ${setAction.toUpperCase()}*`);
       }
       
       if (opt === 'get') {

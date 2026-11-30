@@ -167,6 +167,40 @@ test('BotDatabase initializes schema, seeds defaults, and performs command CRUD'
   assert.equal(db.getSessionBotMode('923002222222', false), 'public');
   assert.equal(db.getSessionBotMode('923001111111', true), 'private');
 
+  // Test per-session feature preferences (isolated per user)
+  const defaultPrefs = db.getSessionFeaturePrefs('923001111111');
+  assert.equal(defaultPrefs.autoStatusView, false);
+  assert.equal(defaultPrefs.antiDelete, false);
+  assert.equal(defaultPrefs.antiCall, false);
+  assert.equal(defaultPrefs.customPrefix, '');
+
+  db.updateSessionFeaturePrefs('923001111111', {
+    autoStatusView: true,
+    autoStatusReact: true,
+    autoStatusEmoji: '🔥',
+    antiDelete: true,
+    antiDeleteTarget: 'dm',
+    antiCall: true,
+    antiCallAction: 'block',
+    alwaysOnline: true,
+    customPrefix: '!',
+    customBotName: 'HAMZA MD',
+  });
+  const savedUser1 = db.getSessionFeaturePrefs('923001111111');
+  assert.equal(savedUser1.autoStatusView, true);
+  assert.equal(savedUser1.autoStatusEmoji, '🔥');
+  assert.equal(savedUser1.antiDelete, true);
+  assert.equal(savedUser1.antiCallAction, 'block');
+  assert.equal(savedUser1.customPrefix, '!');
+  assert.equal(savedUser1.customBotName, 'HAMZA MD');
+
+  // User 2 remains completely unaffected by User 1's custom prefix, bot name, and toggles
+  const savedUser2 = db.getSessionFeaturePrefs('923002222222');
+  assert.equal(savedUser2.customPrefix, '');
+  assert.equal(savedUser2.customBotName, '');
+  assert.equal(savedUser2.antiDelete, false);
+  assert.equal(savedUser2.antiCall, false);
+
   db.close();
   if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
 });

@@ -4,6 +4,8 @@ import {
   normalizeBotMode,
   isConnectedSessionOwner,
   shouldExecuteIncomingCommand,
+  resolveMultiSessionCommandOwnership,
+  type LiveSessionIdentity,
   parseModeCommand,
   formatModeStatusMessage,
   formatModeChangedMessage,
@@ -172,4 +174,162 @@ test('formatModeStatusMessage and formatModeChangedMessage produce clear user fe
   const privChanged = formatModeChangedMessage('private', false, '.', 'ALI-MD');
   assert.ok(privChanged.includes('PRIVATE'));
   assert.ok(privChanged.includes('.public'));
+});
+
+test('Multi-session DM: two connected users (Public+Public, Public+Private, Private+Private) never conflict or drop commands', () => {
+  const liveSessions: LiveSessionIdentity[] = [
+    { sessionKey: '923001111111', phone: '923001111111', lid: '111111111111:4@lid' },
+    { sessionKey: '923002222222', phone: '923002222222', lid: '222222222222:7@lid' },
+  ];
+
+  // User A sends `.menu` in DM to User B.
+  // Case 1: Both Public -> Socket A handles, Socket B yields.
+  const aSeesOwn = resolveMultiSessionCommandOwnership({
+    mode: 'public',
+    fromMe: true,
+    remoteJid: '923002222222@s.whatsapp.net',
+    senderJid: '923002222222@s.whatsapp.net',
+    sessionPhone: '923001111111',
+    sessionLid: '111111111111:4@lid',
+    currentSessionKey: '923001111111',
+    liveSessions,
+  });
+  assert.deepEqual(aSeesOwn, {
+    shouldHandle: true,
+    isOwner: true,
+    reason: 'owner_self_session',
+  });
+
+  const bSeesA = resolveMultiSessionCommandOwnership({
+    mode: 'public',
+    fromMe: false,
+    remoteJid: '923001111111@s.whatsapp.net',
+    senderJid: '923001111111@s.whatsapp.net',
+    sessionPhone: '923002222222',
+    sessionLid: '222222222222:7@lid',
+    currentSessionKey: '923002222222',
+    liveSessions,
+  });
+  assert.equal(bSeesA.shouldHandle, false);
+  assert.equal(bSeesA.reason, 'yield_to_sender_live_session');
+  assert.equal(bSeesA.matchedOtherSessionKey, '923001111111');
+
+  // Case 2: User A is Public, User B is Private -> A sends `.menu` -> B yields, A executes cleanly!
+  const bPrivateSeesA = resolveMultiSessionCommandOwnership({
+    mode: 'private',
+    fromMe: false,
+    remoteJid: '923001111111@s.whatsapp.net',
+    senderJid: '923001111111@s.whatsapp.net',
+    sessionPhone: '923002222222',
+    currentSessionKey: '923002222222',
+    liveSessions,
+  });
+  assert.equal(bPrivateSeesA.shouldHandle, false);
+  assert.equal(bPrivateSeesA.reason, 'yield_to_sender_live_session');
+
+  // Case 3: Both Private -> User B sends `.menu` in DM with User A -> B handles, A yields!
+  const bPrivateOwn = resolveMultiSessionCommandOwnership({
+    mode: 'private',
+    fromMe: true,
+    remoteJid: '923001111111@s.whatsapp.net',
+    senderJid: '923001111111@s.whatsapp.net',
+    sessionPhone: '923002222222',
+    currentSessionKey: '923002222222',
+    liveSessions,
+  });
+  assert.equal(bPrivateOwn.shouldHandle, true);
+  assert.equal(bPrivateOwn.isOwner, true);
+  assert.equal(bPrivateOwn.reason, 'owner_self_session');
+
+  const aPrivateSeesB = resolveMultiSessionCommandOwnership({
+    mode: 'private',
+    fromMe: false,
+    remoteJid: '923002222222@s.whatsapp.net',
+    senderJid: '923002222222@s.whatsapp.net',
+    sessionPhone: '923001111111',
+    currentSessionKey: '923001111111',
+    liveSessions,
+  });
+  assert.equal(aPrivateSeesB.shouldHandle, false);
+  assert.equal(aPrivateSeesB.reason, 'yield_to_sender_live_session');
+});
+
+test('Multi-session LID matching and shared group third-party routing work accurately', () => {
+  const liveSessions: LiveSessionIdentity[] = [
+    { sessionKey: '923001111111', phone: '923001111111', lid: '555111222@lid' },
+    { sessionKey: '923002222222', phone: '923002222222', lid: '666333444@lid' },
+  ];
+
+  // Shared group: User A sends via LID only -> Socket B matches A's LID and yields
+  const bSeesALidInGroup = resolveMultiSessionCommandOwnership({
+    mode: 'public',
+    fromMe: false,
+    remoteJid: '120363012345678901@g.us',
+    participant: '555111222@lid',
+    senderJid: '555111222@lid',
+    sessionPhone: '923002222222',
+    sessionLid: '666333444@lid',
+    currentSessionKey: '923002222222',
+    liveSessions,
+  });
+  assert.equal(bSeesALidInGroup.shouldHandle, false);
+  assert.equal(bSeesALidInGroup.reason, 'yield_to_sender_live_session');
+
+  // Shared group: Third-party User C (not connected) sends `.menu`
+  // User A is Private -> blocked; User B is Public -> allowed
+  const aPrivateSeesC = resolveMultiSessionCommandOwnership({
+    mode: 'private',
+    fromMe: false,
+    remoteJid: '120363012345678901@g.us',
+    participant: '923459998877@s.whatsapp.net',
+    senderJid: '923459998877@s.whatsapp.net',
+    sessionPhone: '923001111111',
+    currentSessionKey: '923001111111',
+    liveSessions,
+  });
+  assert.equal(aPrivateSeesC.shouldHandle, false);
+  assert.equal(aPrivateSeesC.reason, 'blocked_by_private_mode');
+
+  const bPublicSeesC = resolveMultiSessionCommandOwnership({
+    mode: 'public',
+    fromMe: false,
+    remoteJid: '120363012345678901@g.us',
+    participant: '923459998877@s.whatsapp.net',
+    senderJid: '923459998877@s.whatsapp.net',
+    sessionPhone: '923002222222',
+    currentSessionKey: '923002222222',
+    liveSessions,
+  });
+  assert.equal(bPublicSeesC.shouldHandle, true);
+  assert.equal(bPublicSeesC.isOwner, false);
+  assert.equal(bPublicSeesC.reason, 'public_third_party_allowed');
+
+  // When User A disconnects (no longer in liveSessions), User B in Public handles User A normally
+  const onlyBLive: LiveSessionIdentity[] = [
+    { sessionKey: '923002222222', phone: '923002222222', lid: '666333444@lid' },
+  ];
+  const bPublicSeesOfflineA = resolveMultiSessionCommandOwnership({
+    mode: 'public',
+    fromMe: false,
+    remoteJid: '923001111111@s.whatsapp.net',
+    senderJid: '923001111111@s.whatsapp.net',
+    sessionPhone: '923002222222',
+    currentSessionKey: '923002222222',
+    liveSessions: onlyBLive,
+  });
+  assert.equal(bPublicSeesOfflineA.shouldHandle, true);
+  assert.equal(bPublicSeesOfflineA.reason, 'public_third_party_allowed');
+
+  // And User B in Private blocks offline User A
+  const bPrivateSeesOfflineA = resolveMultiSessionCommandOwnership({
+    mode: 'private',
+    fromMe: false,
+    remoteJid: '923001111111@s.whatsapp.net',
+    senderJid: '923001111111@s.whatsapp.net',
+    sessionPhone: '923002222222',
+    currentSessionKey: '923002222222',
+    liveSessions: onlyBLive,
+  });
+  assert.equal(bPrivateSeesOfflineA.shouldHandle, false);
+  assert.equal(bPrivateSeesOfflineA.reason, 'blocked_by_private_mode');
 });

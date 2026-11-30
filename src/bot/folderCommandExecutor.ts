@@ -1,9 +1,12 @@
 import { createRequire } from 'module';
 import path from 'path';
+import axios from 'axios';
 import * as baileysModule from '@whiskeysockets/baileys';
 import { botDb } from '../server/db.ts';
 import { formatUptime } from '../utils/format.ts';
 import { buildBrandConfig, sanitizeOutgoingPayload, sanitizeOutgoingMessageProto } from './brandingSanitizer.ts';
+import { containsProhibitedGroupLink } from './sessionFeatures.ts';
+import { generateMemberCard } from './welcomeCard.ts';
 import {
   enrichQuotedMessageFromCache,
   getCachedMessage,
@@ -705,6 +708,7 @@ export async function runPassiveFolderHooks(options: {
   botName: string;
   ownerName: string;
   rawText?: string;
+  allowInteractiveHooks?: boolean;
   onMessageSent?: (sentId: string, text: string) => void;
 }): Promise<boolean> {
   try {
@@ -720,6 +724,7 @@ export async function runPassiveFolderHooks(options: {
       botName,
       ownerName,
       rawText,
+      allowInteractiveHooks = true,
       onMessageSent,
     } = options;
     const msg = normalizeMessageForPlugin(rawMsg);
@@ -759,7 +764,7 @@ export async function runPassiveFolderHooks(options: {
         const commandsMap = rt.loader.loadAllFolderCommands().commandsMap;
 
         // 1. TicTacToe in-game moves (1-9 or surrender)
-        if (/^[1-9]$/.test(cleanTrim) || /^(surrender|give up)$/i.test(cleanTrim)) {
+        if (allowInteractiveHooks && (/^[1-9]$/.test(cleanTrim) || /^(surrender|give up)$/i.test(cleanTrim))) {
           const ttt = commandsMap.get('tictactoe');
           if (ttt && typeof ttt.handleTicTacToeMove === 'function') {
             const moved = await ttt.handleTicTacToeMove(proxiedSock, msg, extra);
@@ -828,8 +833,8 @@ export async function runPassiveFolderHooks(options: {
               return enforceGroupAction(proxiedSock, remoteJid, msg, senderJid, gs.antistickerAction || 'delete', 'Stickers are not allowed');
             }
 
-            // Antilink
-            if (gs.antilink && cleanTrim && /(?:https?:\/\/|chat\.whatsapp\.com\/|whatsapp\.com\/channel\/|wa\.me\/)/i.test(cleanTrim)) {
+            // Antilink (catches WhatsApp invites, Telegram, Discord, shortlinks, HTTP/WWW URLs)
+            if (gs.antilink && cleanTrim && containsProhibitedGroupLink(cleanTrim)) {
               return enforceGroupAction(proxiedSock, remoteJid, msg, senderJid, gs.antilinkAction || 'delete', 'Links are not allowed');
             }
 
@@ -880,7 +885,7 @@ export async function runPassiveFolderHooks(options: {
           }
 
           // Chatbot (reply or @mention of bot)
-          if (gs.chatbot && cleanTrim) {
+          if (allowInteractiveHooks && gs.chatbot && cleanTrim) {
             const cb = commandsMap.get('chatbot');
             const ctx = msg?.message?.extendedTextMessage?.contextInfo;
             const mentioned = ctx?.mentionedJid || [];
@@ -893,19 +898,21 @@ export async function runPassiveFolderHooks(options: {
           }
         }
 
-        // 3. Auto-reply triggers (only if triggers exist)
-        const triggers = rt.database.getGlobalSetting('autoreply_triggers');
-        if (triggers && Object.keys(triggers).length > 0) {
-          const ar = commandsMap.get('autoreply');
-          if (ar && typeof ar.handleMessage === 'function') {
-            await ar.handleMessage(proxiedSock, msg, extra);
+        // 3. Auto-reply triggers (only if triggers exist and interactive hooks allowed)
+        if (allowInteractiveHooks) {
+          const triggers = rt.database.getGlobalSetting('autoreply_triggers');
+          if (triggers && Object.keys(triggers).length > 0) {
+            const ar = commandsMap.get('autoreply');
+            if (ar && typeof ar.handleMessage === 'function') {
+              await ar.handleMessage(proxiedSock, msg, extra);
+            }
           }
-        }
 
-        // 4. First-message auto-responder (private chat when configured)
-        const fm = commandsMap.get('firstmessage');
-        if (!isGroup && fm && typeof fm.handleMessage === 'function' && rt.database.getGlobalSetting('firstmessage_enabled')) {
-          await fm.handleMessage(proxiedSock, msg, extra);
+          // 4. First-message auto-responder (private chat when configured)
+          const fm = commandsMap.get('firstmessage');
+          if (!isGroup && fm && typeof fm.handleMessage === 'function' && rt.database.getGlobalSetting('firstmessage_enabled')) {
+            await fm.handleMessage(proxiedSock, msg, extra);
+          }
         }
 
         // 5. Anti-viewonce auto-forward
@@ -974,27 +981,82 @@ export async function runGroupParticipantsHooks(options: {
 
         if (!participantList.length) return;
 
+        const fetchAvatarBuffer = async (targetJid: string): Promise<Buffer | null> => {
+          try {
+            if (typeof proxiedSock?.profilePictureUrl !== 'function') return null;
+            const url = await proxiedSock.profilePictureUrl(targetJid, 'image').catch(() => null);
+            if (!url || typeof url !== 'string') return null;
+            const resp = await axios.get(url, { responseType: 'arraybuffer', timeout: 4500 });
+            const buf = Buffer.from(resp.data);
+            return buf.length > 0 ? buf : null;
+          } catch {
+            return null;
+          }
+        };
+
+        const sessionPrefs = botDb.getSessionFeaturePrefs(ownerPhone || botNum);
+        const effectiveBotName = sessionPrefs.customBotName || botDb.getSettings().bot_name || 'MR ALI MD';
+        const memberCount = Array.isArray(groupMetadata?.participants) ? groupMetadata.participants.length : 0;
+
         if (update.action === 'add' && gs.welcome) {
           const groupName = groupMetadata?.subject || 'this group';
           const template = gs.welcomeMessage?.trim() || '👋 Welcome @user to *@group*!';
           for (const memberJid of participantList) {
             const pnJid = await resolvePnJid(proxiedSock, memberJid, groupMetadata?.participants || []);
-            const tag = `@${pnJid.split('@')[0]}`;
+            const memberPhone = pnJid.split('@')[0];
+            const tag = `@${memberPhone}`;
             const text = template
               .replace(/@user|\{user\}/gi, tag)
               .replace(/@group|\{group\}/gi, groupName);
-            await proxiedSock.sendMessage(groupId, { text, mentions: [pnJid] });
+            try {
+              const avatarBuf = await fetchAvatarBuffer(pnJid);
+              const cardBuf = await generateMemberCard({
+                type: 'welcome',
+                memberName: tag,
+                memberPhone,
+                groupName,
+                memberCount,
+                botName: effectiveBotName,
+                avatarBuffer: avatarBuf,
+              });
+              await proxiedSock.sendMessage(groupId, {
+                image: cardBuf,
+                caption: text,
+                mentions: [pnJid],
+              });
+            } catch {
+              await proxiedSock.sendMessage(groupId, { text, mentions: [pnJid] });
+            }
           }
         } else if (update.action === 'remove' && gs.goodbye) {
           const groupName = groupMetadata?.subject || 'this group';
           const template = gs.goodbyeMessage?.trim() || '👋 Goodbye @user from *@group*.';
           for (const memberJid of participantList) {
             const pnJid = await resolvePnJid(proxiedSock, memberJid, groupMetadata?.participants || []);
-            const tag = `@${pnJid.split('@')[0]}`;
+            const memberPhone = pnJid.split('@')[0];
+            const tag = `@${memberPhone}`;
             const text = template
               .replace(/@user|\{user\}/gi, tag)
               .replace(/@group|\{group\}/gi, groupName);
-            await proxiedSock.sendMessage(groupId, { text, mentions: [pnJid] });
+            try {
+              const avatarBuf = await fetchAvatarBuffer(pnJid);
+              const cardBuf = await generateMemberCard({
+                type: 'goodbye',
+                memberName: tag,
+                memberPhone,
+                groupName,
+                memberCount,
+                botName: effectiveBotName,
+                avatarBuffer: avatarBuf,
+              });
+              await proxiedSock.sendMessage(groupId, {
+                image: cardBuf,
+                caption: text,
+                mentions: [pnJid],
+              });
+            } catch {
+              await proxiedSock.sendMessage(groupId, { text, mentions: [pnJid] });
+            }
           }
         }
       }
