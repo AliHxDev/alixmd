@@ -23,6 +23,8 @@ import {
   handleCommand,
   isMenuCommand,
   isMenuOverviewQuery,
+  shouldSendMenuGooglePromo,
+  buildMenuGooglePromoMessage,
   isSwipeCarouselCommand,
   isPairCommand,
   parsePairCommandArgs,
@@ -5447,6 +5449,7 @@ class WhatsAppService {
             }
 
             // Reply to the same chat
+            let deliveredReply = false;
             try {
               let sent: any = null;
 
@@ -5756,6 +5759,7 @@ class WhatsAppService {
               }
 
               if (sent?.key?.id) {
+                deliveredReply = true;
                 this.botSentMessageIds.add(sent.key.id);
                 // Save outgoing command response into database asynchronously
                 setImmediate(() => {
@@ -5799,6 +5803,7 @@ class WhatsAppService {
                 }
 
                 if (sent?.key?.id) {
+                  deliveredReply = true;
                   this.botSentMessageIds.add(sent.key.id);
                   setImmediate(() => {
                     try {
@@ -5820,6 +5825,23 @@ class WhatsAppService {
                 }
               } catch (innerErr: any) {
                 this.addLog(`Failed to send command response: ${innerErr.message}`, 'error');
+              }
+            }
+
+            // Send stylish VIP Google Search follow-up message immediately after .menu delivery
+            if (deliveredReply && shouldSendMenuGooglePromo(rawText, configuredPrefix)) {
+              try {
+                const promoText = buildMenuGooglePromoMessage(effectiveBotName);
+                const promoSent = await withTimeout(
+                  sock.sendMessage(remoteJid, { text: promoText }),
+                  10_000,
+                  'Menu Google promo send timed out'
+                );
+                if (promoSent?.key?.id) {
+                  this.botSentMessageIds.add(promoSent.key.id);
+                }
+              } catch (promoErr: any) {
+                console.warn(`[menu-google-promo] ${promoErr?.message || promoErr}`);
               }
             }
           } catch (err: any) {

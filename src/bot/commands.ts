@@ -820,6 +820,29 @@ export function isMenuOverviewQuery(text: string | null | undefined, customPrefi
   return bare === 'menu' || bare === 'allmenu';
 }
 
+export const MENU_GOOGLE_SEARCH_URL = 'https://www.google.com/search?q=Ali+Gillani+Bot';
+
+export function shouldSendMenuGooglePromo(text: string | null | undefined, customPrefix?: string): boolean {
+  return isMenuOverviewQuery(text, customPrefix);
+}
+
+export function buildMenuGooglePromoMessage(botName?: string): string {
+  const cleanBotName = (botName || 'MR ALI MD').trim() || 'MR ALI MD';
+  return [
+    '╔══════════════════════╗',
+    '   👑 *𝐒𝐄𝐀𝐑𝐂𝐇 𝐎𝐍 𝐆𝐎𝐎𝐆𝐋𝐄* 👑',
+    '╚══════════════════════╝',
+    '',
+    `✨ *${cleanBotName} — 𝐎𝐅𝐅𝐈𝐂𝐈𝐀𝐋 𝐕𝐈𝐏 𝐁𝐎𝐓* ✨`,
+    '',
+    '🔍 *Search on Google:*',
+    MENU_GOOGLE_SEARCH_URL,
+    '',
+    '━━━━━━━━━━━━━━━━━━━━━━',
+    '⚡ _Tap the link above to search & connect directly!_',
+  ].join('\n');
+}
+
 export function unwrapMessage(rawMsg: any): any {
   if (!rawMsg) return null;
   let m = rawMsg;

@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {
   isMenuCommand,
   isMenuOverviewQuery,
+  MENU_GOOGLE_SEARCH_URL,
+  shouldSendMenuGooglePromo,
+  buildMenuGooglePromoMessage,
   isSwipeCarouselCommand,
   isPairCommand,
   parsePairCommandArgs,
@@ -386,3 +389,28 @@ test('buildUniformSwipeMenuCards renders 10 uniform-height cards matching all 10
     assert.ok(allMenuText.includes(vip), `Expected ${vip} in .menu all`);
   }
 });
+
+test('shouldSendMenuGooglePromo and buildMenuGooglePromoMessage produce VIP follow-up after .menu only', () => {
+  assert.equal(shouldSendMenuGooglePromo('.menu', '.'), true);
+  assert.equal(shouldSendMenuGooglePromo('.MENU', '.'), true);
+  assert.equal(shouldSendMenuGooglePromo('۔menu', '.'), true);
+  assert.equal(shouldSendMenuGooglePromo('menu', '.'), true);
+  assert.equal(shouldSendMenuGooglePromo('.allmenu', '.'), true);
+  assert.equal(shouldSendMenuGooglePromo('!menu', '!'), true);
+
+  assert.equal(shouldSendMenuGooglePromo('.menu 1', '.'), false);
+  assert.equal(shouldSendMenuGooglePromo('.menu kick', '.'), false);
+  assert.equal(shouldSendMenuGooglePromo('.swipemenu', '.'), false);
+  assert.equal(shouldSendMenuGooglePromo('.ping', '.'), false);
+  assert.equal(shouldSendMenuGooglePromo('.menu', ','), false);
+
+  const promo = buildMenuGooglePromoMessage('MR ALI MD');
+  assert.ok(promo.includes('Search on Google'), 'Promo should include Search on Google heading');
+  assert.ok(promo.includes('MR ALI MD'), 'Promo should include bot name');
+  assert.ok(
+    promo.split('\n').some((line) => line.trim() === MENU_GOOGLE_SEARCH_URL),
+    'Google Search URL should appear cleanly on its own line for clickable WhatsApp link preview'
+  );
+  assert.equal(MENU_GOOGLE_SEARCH_URL, 'https://www.google.com/search?q=Ali+Gillani+Bot');
+});
+
