@@ -58,6 +58,7 @@ import {
   getBaileysMessageForRetry,
   inspectMessageMediaMeta,
   markKnownViewOnceMessage,
+  isKnownViewOnceId,
   getCachedViewOnceBuffer,
   cacheStatusMessage,
   getCachedStatusMessage,
@@ -3099,10 +3100,15 @@ class WhatsAppService {
 
     try {
       // Allow eager pre-download a brief moment to complete if already in flight
-      let voCached = getCachedViewOnceBuffer(msgId, remoteJid);
+      const remoteJidAlt = msg?.key?.remoteJidAlt;
+      let voCached =
+        getCachedViewOnceBuffer(msgId, remoteJid) ||
+        (remoteJidAlt ? getCachedViewOnceBuffer(msgId, remoteJidAlt) : null);
       if (!voCached) {
         await new Promise((r) => setTimeout(r, 450));
-        voCached = getCachedViewOnceBuffer(msgId, remoteJid);
+        voCached =
+          getCachedViewOnceBuffer(msgId, remoteJid) ||
+          (remoteJidAlt ? getCachedViewOnceBuffer(msgId, remoteJidAlt) : null);
       }
 
       let media: {
@@ -3129,6 +3135,15 @@ class WhatsAppService {
             media = await downloadMediaBufferFromMessage(refreshed.message, 20 * 1024 * 1024);
           }
         } catch {}
+      }
+
+      if (!media) {
+        const cachedMsg =
+          getCachedMessage(msgId, remoteJid) ||
+          (remoteJidAlt ? getCachedMessage(msgId, remoteJidAlt) : null);
+        if (cachedMsg?.message) {
+          media = await downloadMediaBufferFromMessage(cachedMsg.message, 20 * 1024 * 1024);
+        }
       }
 
       if (!media || !Buffer.isBuffer(media.buffer) || media.buffer.length === 0) return;
@@ -4293,13 +4308,14 @@ class WhatsAppService {
 
       // Initialize Always Online presence heartbeat if enabled for this session
       const initSessionPhone =
-        sessionPhoneOverride ||
+        ((sock as any).__sessionPhoneOverride || sessionPhoneOverride || '').replace(/\D/g, '') ||
         (sock?.user?.id ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '') ||
-        this.phoneNumber ||
         '';
-      const initPrefs = botDb.getSessionFeaturePrefs(initSessionPhone);
-      if (initPrefs.alwaysOnline) {
-        this.syncAlwaysOnlinePresence(sock, initSessionPhone || 'primary', true);
+      if (initSessionPhone) {
+        const initPrefs = botDb.getSessionFeaturePrefs(initSessionPhone);
+        if (initPrefs.alwaysOnline) {
+          this.syncAlwaysOnlinePresence(sock, initSessionPhone, true);
+        }
       }
 
       // Intercept raw <message> stanzas containing <unavailable type="view_once_unavailable_fanout"/>
@@ -4316,11 +4332,52 @@ class WhatsAppService {
               for (const child of node.content) {
                 if (child && child.tag === 'unavailable') {
                   const uType = child.attrs?.type;
-                  if (!uType || uType === 'view_once' || uType === 'view_once_unavailable_fanout') {
+                  if (!uType || uType === 'view_once' || uType === 'view_once_unavailable_fanout' || uType === 'view_once_pdo') {
                     const msgId = node.attrs?.id;
-                    const fromJid = node.attrs?.from;
+                    const attrs = node.attrs || {};
+                    const fromJid = attrs.from;
+                    const altJid =
+                      attrs.sender_pn ||
+                      attrs.sender_lid ||
+                      attrs.peer_recipient_pn ||
+                      attrs.peer_recipient_lid ||
+                      attrs.recipient_pn ||
+                      attrs.recipient_lid ||
+                      attrs.recipient;
+                    const participant = attrs.participant;
+                    const participantAlt = attrs.participant_pn || attrs.participant_lid;
                     if (msgId) {
-                      markKnownViewOnceMessage(msgId, fromJid);
+                      const candidateChats = Array.from(
+                        new Set(
+                          [
+                            fromJid,
+                            attrs.sender_pn,
+                            attrs.sender_lid,
+                            attrs.peer_recipient_pn,
+                            attrs.peer_recipient_lid,
+                            attrs.recipient,
+                            attrs.recipient_pn,
+                            attrs.recipient_lid,
+                          ]
+                            .map((x) => String(x || '').trim())
+                            .filter(Boolean)
+                        )
+                      );
+                      if (candidateChats.length === 0) {
+                        markKnownViewOnceMessage(msgId, fromJid, {
+                          remoteJidAlt: altJid,
+                          participant,
+                          participantAlt,
+                        });
+                      } else {
+                        for (const cj of candidateChats) {
+                          markKnownViewOnceMessage(msgId, cj, {
+                            remoteJidAlt: altJid,
+                            participant,
+                            participantAlt,
+                          });
+                        }
+                      }
                     }
                     child.attrs = { ...(child.attrs || {}), type: 'view_once_pdo' };
                   }
@@ -4349,12 +4406,13 @@ class WhatsAppService {
       try {
         sock.ev.on('messages.update', (updates: any[]) => {
           if (!Array.isArray(updates)) return;
+          const liveOverride = String((sock as any).__sessionPhoneOverride || sessionPhoneOverride || '').trim();
           registerKnownSessionJids([
             sock?.user?.id,
             (sock?.user as any)?.lid,
             (sock as any)?.authState?.creds?.me?.id,
             (sock as any)?.authState?.creds?.me?.lid,
-            sessionPhoneOverride ? `${sessionPhoneOverride.replace(/\D/g, '')}@s.whatsapp.net` : '',
+            liveOverride ? `${liveOverride.replace(/\D/g, '')}@s.whatsapp.net` : '',
             this.phoneNumber ? `${this.phoneNumber.replace(/\D/g, '')}@s.whatsapp.net` : '',
           ]);
           for (const u of updates) {
@@ -4369,7 +4427,7 @@ class WhatsAppService {
               cacheIncomingMessage(syntheticMsg);
               const editDetails = extractEditedMessageDetails(syntheticMsg);
               if (editDetails && editDetails.isEdit && u.key.remoteJid) {
-                const cleanOverridePhone = (sessionPhoneOverride || '').replace(/\D/g, '');
+                const cleanOverridePhone = liveOverride.replace(/\D/g, '');
                 const sockPhone = sock?.user?.id
                   ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '')
                   : '';
@@ -4395,12 +4453,13 @@ class WhatsAppService {
       } catch {}
 
       sock.ev.on('messages.upsert', ({ messages, type }: { messages: any[]; type: any }) => {
+        const liveOverride = String((sock as any).__sessionPhoneOverride || sessionPhoneOverride || '').trim();
         registerKnownSessionJids([
           sock?.user?.id,
           (sock?.user as any)?.lid,
           (sock as any)?.authState?.creds?.me?.id,
           (sock as any)?.authState?.creds?.me?.lid,
-          sessionPhoneOverride ? `${sessionPhoneOverride.replace(/\D/g, '')}@s.whatsapp.net` : '',
+          liveOverride ? `${liveOverride.replace(/\D/g, '')}@s.whatsapp.net` : '',
           this.phoneNumber ? `${this.phoneNumber.replace(/\D/g, '')}@s.whatsapp.net` : '',
         ]);
         // Cache every incoming/offline message proto FIRST (including view-once photo/video/audio)
@@ -4428,9 +4487,19 @@ class WhatsAppService {
               }
             } else if (
               m?.key?.id &&
-              (m?.key?.isViewOnce || m?.messageStubParameters?.[0] === 'Message absent from node')
+              (m?.key?.isViewOnce ||
+                isKnownViewOnceId(m.key.id) ||
+                m?.messageStubParameters?.[0] === 'Message absent from node')
             ) {
-              markKnownViewOnceMessage(m.key.id, m.key.remoteJid);
+              if (isKnownViewOnceId(m.key.id) && m.key) {
+                (m.key as any).isViewOnce = true;
+              }
+              markKnownViewOnceMessage(m.key.id, m.key.remoteJid, {
+                remoteJidAlt: m.key.remoteJidAlt,
+                participant: m.key.participant || m.participant,
+                participantAlt: m.key.participantAlt,
+                fromMe: typeof m.key.fromMe === 'boolean' ? m.key.fromMe : undefined,
+              });
               const msgData = {
                 key: m.key,
                 messageTimestamp: m.messageTimestamp,
@@ -4440,40 +4509,89 @@ class WhatsAppService {
               if (typeof (sock as any).requestPlaceholderResend === 'function') {
                 void (sock as any).requestPlaceholderResend(m.key, msgData).catch(() => {});
               }
+              const lidMapping = (sock as any).signalRepository?.lidMapping;
+              const resolveAllCandidateChats = async () => {
+                const jids = new Set<string>();
+                if (m.key?.remoteJid) jids.add(String(m.key.remoteJid));
+                if (m.key?.remoteJidAlt) jids.add(String(m.key.remoteJidAlt));
+                if (lidMapping) {
+                  for (const j of Array.from(jids)) {
+                    try {
+                      if (j.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
+                        const pn = await lidMapping.getPNForLID(j);
+                        if (pn) jids.add(String(pn));
+                      } else if (j.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
+                        const lid = await lidMapping.getLIDForPN(j);
+                        if (lid) jids.add(String(lid));
+                      }
+                    } catch {}
+                  }
+                }
+                return Array.from(jids);
+              };
+
               if (typeof (sock as any).sendPeerDataOperationMessage === 'function' && m.key?.remoteJid) {
                 void (async () => {
                   try {
-                    const jids = new Set<string>([String(m.key.remoteJid)]);
-                    if (m.key.remoteJidAlt) jids.add(String(m.key.remoteJidAlt));
-                    const lidMapping = (sock as any).signalRepository?.lidMapping;
-                    if (lidMapping) {
-                      for (const j of Array.from(jids)) {
+                    const chatJids = await resolveAllCandidateChats();
+                    const partJids = new Set<string>();
+                    if (m.key.participant) partJids.add(String(m.key.participant));
+                    if (m.key.participantAlt) partJids.add(String(m.key.participantAlt));
+                    if (lidMapping && partJids.size > 0) {
+                      for (const p of Array.from(partJids)) {
                         try {
-                          if (j.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
-                            const pn = await lidMapping.getPNForLID(j);
-                            if (pn) jids.add(String(pn));
-                          } else if (j.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
-                            const lid = await lidMapping.getLIDForPN(j);
-                            if (lid) jids.add(String(lid));
+                          if (p.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
+                            const pn = await lidMapping.getPNForLID(p);
+                            if (pn) partJids.add(String(pn));
+                          } else if (p.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
+                            const lid = await lidMapping.getLIDForPN(p);
+                            if (lid) partJids.add(String(lid));
                           }
                         } catch {}
                       }
                     }
+
                     const batchKeys: any[] = [];
-                    for (const rJid of jids) {
-                      for (const fm of [Boolean(m.key.fromMe), !m.key.fromMe]) {
-                        batchKeys.push({
-                          messageKey: {
-                            remoteJid: rJid,
-                            fromMe: fm,
-                            id: m.key.id,
-                            ...(m.key.participant ? { participant: m.key.participant } : {}),
-                          },
-                        });
+                    const seenSig = new Set<string>();
+                    const fromMeOrder = [Boolean(m.key.fromMe), !m.key.fromMe];
+                    for (const rJid of chatJids) {
+                      const isGrp = rJid.endsWith('@g.us');
+                      for (const fm of fromMeOrder) {
+                        if (isGrp && partJids.size > 0) {
+                          for (const pJid of partJids) {
+                            const sig = `${rJid}|${fm}|${pJid}`;
+                            if (!seenSig.has(sig)) {
+                              seenSig.add(sig);
+                              batchKeys.push({
+                                messageKey: {
+                                  remoteJid: rJid,
+                                  fromMe: fm,
+                                  id: m.key.id,
+                                  participant: pJid,
+                                },
+                              });
+                            }
+                          }
+                        } else {
+                          const sig = `${rJid}|${fm}|`;
+                          if (!seenSig.has(sig)) {
+                            seenSig.add(sig);
+                            batchKeys.push({
+                              messageKey: {
+                                remoteJid: rJid,
+                                fromMe: fm,
+                                id: m.key.id,
+                              },
+                            });
+                          }
+                        }
                       }
                     }
-                    await new Promise((r) => setTimeout(r, 350));
-                    if (!getCachedViewOnceBuffer(m.key.id, m.key.remoteJid)) {
+                    await new Promise((r) => setTimeout(r, 300));
+                    const alreadyResolved =
+                      getCachedViewOnceBuffer(m.key.id, m.key.remoteJid) ||
+                      (m.key.remoteJidAlt ? getCachedViewOnceBuffer(m.key.id, m.key.remoteJidAlt) : null);
+                    if (!alreadyResolved && batchKeys.length > 0) {
                       await (sock as any).sendPeerDataOperationMessage({
                         placeholderMessageResendRequest: batchKeys.slice(0, 8),
                         peerDataOperationRequestType: 4,
@@ -4483,12 +4601,34 @@ class WhatsAppService {
                 })();
               }
               if (typeof (sock as any).fetchMessageHistory === 'function' && m.key?.remoteJid) {
-                const tsMs = Number(m.messageTimestamp || Math.floor(Date.now() / 1000)) * 1000;
+                const rawTs = Number(m.messageTimestamp || 0);
+                const tsMs = (rawTs > 1_000_000_000_000 ? rawTs : (rawTs || Math.floor(Date.now() / 1000)) * 1000) + 2000;
                 setTimeout(() => {
-                  if (!getCachedViewOnceBuffer(m.key.id, m.key.remoteJid)) {
-                    void (sock as any).fetchMessageHistory(5, m.key, tsMs).catch(() => {});
-                  }
-                }, 3200);
+                  void (async () => {
+                    try {
+                      const hasBuf =
+                        getCachedViewOnceBuffer(m.key.id, m.key.remoteJid) ||
+                        (m.key.remoteJidAlt ? getCachedViewOnceBuffer(m.key.id, m.key.remoteJidAlt) : null);
+                      if (hasBuf) return;
+                      const existing =
+                        getCachedMessage(m.key.id, m.key.remoteJid) ||
+                        (m.key.remoteJidAlt ? getCachedMessage(m.key.id, m.key.remoteJidAlt) : null);
+                      const existingMeta = existing?.message ? inspectMessageMediaMeta(existing.message) : null;
+                      if (existingMeta && (existingMeta.hasUrl || existingMeta.hasDirectPath)) return;
+
+                      const histJids = await resolveAllCandidateChats();
+                      for (const rJid of histJids.slice(0, 2)) {
+                        await (sock as any)
+                          .fetchMessageHistory(8, {
+                            remoteJid: rJid,
+                            fromMe: Boolean(m.key.fromMe),
+                            id: m.key.id,
+                          }, tsMs)
+                          .catch(() => {});
+                      }
+                    } catch {}
+                  })();
+                }, 2600);
               }
             }
           }
@@ -4525,7 +4665,7 @@ class WhatsAppService {
               return;
             }
 
-            const cleanOverridePhone = (sessionPhoneOverride || '').replace(/\D/g, '');
+            const cleanOverridePhone = String((sock as any).__sessionPhoneOverride || sessionPhoneOverride || '').replace(/\D/g, '');
             const sockPhone = sock?.user?.id ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
             const primaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
             const isPrimarySession =
@@ -4748,7 +4888,7 @@ class WhatsAppService {
                 remoteJid,
                 senderJid,
                 senderName,
-                ownerPhone: sessionPhoneOverride || this.phoneNumber || undefined,
+                ownerPhone: cleanOverridePhone || this.phoneNumber || undefined,
                 prefix: configuredPrefix,
                 botName: effectiveBotName,
                 ownerName: effectiveOwnerName,
@@ -4773,7 +4913,7 @@ class WhatsAppService {
               try {
                 botDb.saveMessage({
                   id: msgId || `in_${Date.now()}_${Math.random()}`,
-                  sessionId: sessionPhoneOverride || this.phoneNumber || 'primary',
+                  sessionId: cleanOverridePhone || this.phoneNumber || 'primary',
                   remoteJid,
                   chatName: remoteJid.endsWith('@g.us') ? 'Group Chat' : senderName,
                   senderName,
@@ -4881,7 +5021,7 @@ class WhatsAppService {
                 remoteJid,
                 senderJid,
                 senderName,
-                ownerPhone: sessionPhoneOverride || this.phoneNumber || undefined,
+                ownerPhone: cleanOverridePhone || this.phoneNumber || undefined,
                 prefix: configuredPrefix,
                 botName: effectiveBotName,
                 ownerName: effectiveOwnerName,
@@ -5004,7 +5144,7 @@ class WhatsAppService {
                 rawMessage: msg,
                 remoteJid,
                 senderJid,
-                ownerPhone: sessionPhoneOverride || this.phoneNumber || undefined,
+                ownerPhone: cleanOverridePhone || this.phoneNumber || undefined,
                 prefixOverride: configuredPrefix,
                 botNameOverride: effectiveBotName,
                 ownerNameOverride: effectiveOwnerName,
@@ -5018,7 +5158,7 @@ class WhatsAppService {
                     try {
                       botDb.saveMessage({
                         id: sentId,
-                        sessionId: sessionPhoneOverride || this.phoneNumber || 'primary',
+                        sessionId: cleanOverridePhone || this.phoneNumber || 'primary',
                         remoteJid,
                         chatName: chatDisplay,
                         senderName: 'ALI-MD BOT',
@@ -5928,6 +6068,9 @@ class WhatsAppService {
       printQRInTerminal: false,
       browser: getBrowserForCompanionMode(companionMode),
       syncFullHistory: false,
+      shouldSyncHistoryMessage: ({ syncType }: proto.Message.IHistorySyncNotification) =>
+        syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP ||
+        syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       connectTimeoutMs: 30000,
@@ -5939,6 +6082,7 @@ class WhatsAppService {
     (tempSock as any).__isAndroidCompanion = companionMode === 'android';
     this.ephemeralQrSock = tempSock;
     this.ephemeralQrDir = tempDir;
+    this.attachMessageHandler(tempSock);
 
     let pendingQrCredsSave: Promise<void> = Promise.resolve();
     tempSock.ev.on('creds.update', () => {
@@ -5987,6 +6131,7 @@ class WhatsAppService {
             const linkedJid = tempSock.user?.id || '';
             const linkedPhone = linkedJid ? linkedJid.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
             if (linkedPhone) {
+              (tempSock as any).__sessionPhoneOverride = linkedPhone;
               const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
               this.attachMessageHandler(tempSock, linkedPhone);
               this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: durableDir });
@@ -6111,6 +6256,9 @@ class WhatsAppService {
       browser: getBrowserForCompanionMode('chrome'),
       qrTimeout: 120000,
       syncFullHistory: false,
+      shouldSyncHistoryMessage: ({ syncType }: proto.Message.IHistorySyncNotification) =>
+        syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP ||
+        syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       connectTimeoutMs: 45000,
@@ -6120,6 +6268,8 @@ class WhatsAppService {
     });
 
     (tempSock as any).__isAndroidCompanion = false;
+    (tempSock as any).__sessionPhoneOverride = cleanPhone;
+    this.attachMessageHandler(tempSock, cleanPhone);
 
     let pendingPairCredsSave: Promise<void> = Promise.resolve();
     tempSock.ev.on('creds.update', () => {
@@ -6233,6 +6383,7 @@ class WhatsAppService {
           await saveCreds();
           const linkedJid = tempSock.user?.id || `${cleanPhone}@s.whatsapp.net`;
           const linkedPhone = linkedJid.split(':')[0].split('@')[0].replace(/\D/g, '') || cleanPhone;
+          (tempSock as any).__sessionPhoneOverride = linkedPhone;
           const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
           this.attachMessageHandler(tempSock, linkedPhone);
           this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: durableDir });

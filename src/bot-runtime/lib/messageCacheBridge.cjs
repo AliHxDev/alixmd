@@ -13,10 +13,10 @@ function getCachedMessage(msgId, remoteJid) {
   return null;
 }
 
-function enrichQuotedMessageFromCache(quotedMsg, stanzaId, remoteJid) {
+function enrichQuotedMessageFromCache(quotedMsg, stanzaId, remoteJid, remoteJidAlt) {
   try {
     if (cacheApi && typeof cacheApi.enrichQuotedMessageFromCache === 'function') {
-      return cacheApi.enrichQuotedMessageFromCache(quotedMsg, stanzaId, remoteJid);
+      return cacheApi.enrichQuotedMessageFromCache(quotedMsg, stanzaId, remoteJid, remoteJidAlt);
     }
   } catch {}
   return quotedMsg;
@@ -57,10 +57,10 @@ function isKnownViewOnceId(msgId) {
   return false;
 }
 
-function markKnownViewOnceMessage(msgId, remoteJid) {
+function markKnownViewOnceMessage(msgId, remoteJid, meta) {
   try {
     if (cacheApi && typeof cacheApi.markKnownViewOnceMessage === 'function') {
-      cacheApi.markKnownViewOnceMessage(msgId, remoteJid);
+      cacheApi.markKnownViewOnceMessage(msgId, remoteJid, meta);
     }
   } catch {}
 }

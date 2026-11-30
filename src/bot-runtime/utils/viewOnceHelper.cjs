@@ -188,11 +188,13 @@ async function buildCandidateMessageKeys(sock, ctx) {
   const stanzaId = ctx?.stanzaId;
   const remoteJid = ctx?.remoteJid;
   const remoteJidAlt = ctx?.remoteJidAlt;
+  const quotedRemoteJid = ctx?.quotedRemoteJid;
   if (!stanzaId) return [];
 
   const jidSet = new Set();
   if (remoteJid) jidSet.add(String(remoteJid));
   if (remoteJidAlt) jidSet.add(String(remoteJidAlt));
+  if (quotedRemoteJid) jidSet.add(String(quotedRemoteJid));
 
   const lidMapping = sock?.signalRepository?.lidMapping;
   if (lidMapping) {
@@ -211,30 +213,37 @@ async function buildCandidateMessageKeys(sock, ctx) {
 
   const partSet = new Set();
   if (ctx?.participant) partSet.add(String(ctx.participant));
-  if (lidMapping && ctx?.participant) {
-    try {
-      const p = String(ctx.participant);
-      if (p.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
-        const pn = await lidMapping.getPNForLID(p);
-        if (pn) partSet.add(String(pn));
-      } else if (p.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
-        const lid = await lidMapping.getLIDForPN(p);
-        if (lid) partSet.add(String(lid));
-      }
-    } catch {}
+  if (ctx?.participantAlt) partSet.add(String(ctx.participantAlt));
+  if (ctx?.msgParticipantAlt) partSet.add(String(ctx.msgParticipantAlt));
+  if (lidMapping && partSet.size > 0) {
+    for (const p of Array.from(partSet)) {
+      try {
+        if (p.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
+          const pn = await lidMapping.getPNForLID(p);
+          if (pn) partSet.add(String(pn));
+        } else if (p.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
+          const lid = await lidMapping.getLIDForPN(p);
+          if (lid) partSet.add(String(lid));
+        }
+      } catch {}
+    }
   }
 
   const botNum = normDigits(sock?.user?.id || sock?.authState?.creds?.me?.id);
   const botLidNum = normDigits(sock?.user?.lid || sock?.authState?.creds?.me?.lid);
   const partNums = Array.from(partSet).map((p) => normDigits(p)).filter(Boolean);
-  const isLikelyOwnSent = partNums.some(
-    (pn) => (botNum && pn === botNum) || (botLidNum && pn === botLidNum)
-  );
+  const isLikelyOwnSent =
+    typeof ctx?.fromMe === 'boolean'
+      ? ctx.fromMe
+      : partNums.some((pn) => (botNum && pn === botNum) || (botLidNum && pn === botLidNum));
   const fromMeOrder = isLikelyOwnSent ? [true, false] : [false, true];
 
   const candidateKeys = [];
   const seen = new Set();
 
+  // First pass: for 1:1 DMs, add ALL non-participant keys (across all LID/PN JIDs and fromMe flags)
+  // BEFORE any participant-bearing variants so pnChat/lidChat keys are never pushed past slice caps!
+  // For groups, add participant keys covering both LID & PN participant identities first.
   for (const rJid of jidSet) {
     const isGroup = rJid.endsWith('@g.us');
     for (const fromMe of fromMeOrder) {
@@ -261,7 +270,15 @@ async function buildCandidateMessageKeys(sock, ctx) {
             id: stanzaId,
           });
         }
-        // In 1:1 @lid or DM chats, also include participant variant if provided in contextInfo
+      }
+    }
+  }
+
+  // Second pass: add participant-bearing variants for 1:1 DMs (and bare group fallback if partSet was non-empty)
+  for (const rJid of jidSet) {
+    const isGroup = rJid.endsWith('@g.us');
+    for (const fromMe of fromMeOrder) {
+      if (!isGroup && partSet.size > 0) {
         for (const part of partSet) {
           const sigP = `${rJid}|${fromMe}|${part}|${stanzaId}`;
           if (!seen.has(sigP)) {
@@ -274,6 +291,16 @@ async function buildCandidateMessageKeys(sock, ctx) {
             });
           }
         }
+      } else if (isGroup) {
+        const sig = `${rJid}|${fromMe}||${stanzaId}`;
+        if (!seen.has(sig)) {
+          seen.add(sig);
+          candidateKeys.push({
+            remoteJid: rJid,
+            fromMe,
+            id: stanzaId,
+          });
+        }
       }
     }
   }
@@ -281,50 +308,77 @@ async function buildCandidateMessageKeys(sock, ctx) {
   return candidateKeys;
 }
 
+function hasValidThumb(node) {
+  const thumb = toBufferMaybe(node?.jpegThumbnail || node?.jpeg_thumbnail);
+  return Boolean(Buffer.isBuffer(thumb) && thumb.length >= 32);
+}
+
 async function tryRecoverMediaFromCacheOrPhone(sock, ctx) {
   const stanzaId = ctx?.stanzaId;
   const remoteJid = ctx?.remoteJid;
   const remoteJidAlt = ctx?.remoteJidAlt;
+  const quotedRemoteJid = ctx?.quotedRemoteJid;
   if (!stanzaId) return null;
 
-  const checkCache = () => {
+  let bestPartial = null;
+  const inspectCacheState = () => {
     const preBuf =
       messageCacheBridge.getCachedViewOnceBuffer(stanzaId, remoteJid) ||
-      (remoteJidAlt ? messageCacheBridge.getCachedViewOnceBuffer(stanzaId, remoteJidAlt) : null);
+      (remoteJidAlt ? messageCacheBridge.getCachedViewOnceBuffer(stanzaId, remoteJidAlt) : null) ||
+      (quotedRemoteJid ? messageCacheBridge.getCachedViewOnceBuffer(stanzaId, quotedRemoteJid) : null);
     if (preBuf) {
-      return inspectFromPreDownloaded(preBuf);
+      return { ready: inspectFromPreDownloaded(preBuf), partial: null };
     }
 
     const cached =
       messageCacheBridge.getCachedMessage(stanzaId, remoteJid) ||
-      (remoteJidAlt ? messageCacheBridge.getCachedMessage(stanzaId, remoteJidAlt) : null);
+      (remoteJidAlt ? messageCacheBridge.getCachedMessage(stanzaId, remoteJidAlt) : null) ||
+      (quotedRemoteJid ? messageCacheBridge.getCachedMessage(stanzaId, quotedRemoteJid) : null);
     if (cached?.message) {
       const info = inspectViewOnceQuoted(cached.message);
-      if (info?.mediaNode && (info.mediaNode.url || info.mediaNode.directPath)) {
-        return {
-          ...info,
-          isViewOnce: true,
-        };
+      if (info?.mediaNode) {
+        const normalized = { ...info, isViewOnce: true };
+        if (info.mediaNode.url || info.mediaNode.directPath) {
+          return { ready: normalized, partial: null };
+        }
+        if (info.mediaNode.mediaKey || hasValidThumb(info.mediaNode)) {
+          return { ready: null, partial: normalized };
+        }
       }
     }
-    return null;
+    return { ready: null, partial: null };
   };
 
-  const immediate = checkCache();
-  if (immediate) return immediate;
+  const immediate = inspectCacheState();
+  if (immediate.ready) return immediate.ready;
+  if (immediate.partial) bestPartial = immediate.partial;
 
   if (ctx.__pdoTried) {
-    return null;
+    return bestPartial;
   }
   ctx.__pdoTried = true;
 
-  if (sock && (remoteJid || remoteJidAlt)) {
+  if (sock && (remoteJid || remoteJidAlt || quotedRemoteJid)) {
     const candidateKeys = await buildCandidateMessageKeys(sock, ctx);
     const primaryKey = candidateKeys[0] || {
-      remoteJid: remoteJid || remoteJidAlt,
+      remoteJid: remoteJid || remoteJidAlt || quotedRemoteJid,
       fromMe: false,
       id: stanzaId,
     };
+
+    // If a cached/partial entry already has a mediaKey, attempt mediaretry recovery first before blocking on full PDO timeout
+    if (bestPartial?.mediaNode?.mediaKey) {
+      const retried = await tryMediaRetryRecovery(
+        sock,
+        ctx,
+        bestPartial,
+        bestPartial.mediaNode,
+        bestPartial.mediaKeyName
+      );
+      if (retried && (retried.url || retried.directPath)) {
+        return { ...bestPartial, mediaNode: retried };
+      }
+    }
 
     const hasDirectPdo = typeof sock.sendPeerDataOperationMessage === 'function';
     const hasPdo =
@@ -349,18 +403,37 @@ async function tryRecoverMediaFromCacheOrPhone(sock, ctx) {
         }
         if (typeof sock.fetchMessageHistory === 'function') {
           for (const k of candidateKeys.slice(0, 2)) {
-            void sock.fetchMessageHistory(8, k, Date.now()).catch(() => {});
+            void sock.fetchMessageHistory(8, k, Date.now() + 2000).catch(() => {});
           }
         }
       } catch {}
 
-      const deadline = Date.now() + 6500;
-      let retriedDirectPdo = false;
       const startTime = Date.now();
+      const deadline = startTime + 6500;
+      let retriedDirectPdo = false;
+      let triedMediaRetryOnPartial = false;
       while (Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 220));
-        const recovered = checkCache();
-        if (recovered) return recovered;
+        const state = inspectCacheState();
+        if (state.ready) return state.ready;
+        if (state.partial) {
+          if (!bestPartial || (state.partial.mediaNode?.mediaKey && !bestPartial.mediaNode?.mediaKey)) {
+            bestPartial = state.partial;
+          }
+          if (!triedMediaRetryOnPartial && bestPartial?.mediaNode?.mediaKey) {
+            triedMediaRetryOnPartial = true;
+            const retried = await tryMediaRetryRecovery(
+              sock,
+              ctx,
+              bestPartial,
+              bestPartial.mediaNode,
+              bestPartial.mediaKeyName
+            );
+            if (retried && (retried.url || retried.directPath)) {
+              return { ...bestPartial, mediaNode: retried };
+            }
+          }
+        }
 
         if (!retriedDirectPdo && hasDirectPdo && Date.now() - startTime > 2400 && candidateKeys.length > 0) {
           retriedDirectPdo = true;
@@ -377,7 +450,7 @@ async function tryRecoverMediaFromCacheOrPhone(sock, ctx) {
     }
   }
 
-  return null;
+  return bestPartial;
 }
 
 function isAndroidCompanionSocket(sock) {
@@ -394,8 +467,15 @@ function isAndroidCompanionSocket(sock) {
 
 function resolveContextOrLatestViewOnce(msg, chatId, remoteJidAlt) {
   const ctx = extractContextInfo(msg);
+  const msgParticipantAlt = msg?.key?.participantAlt;
   if (ctx?.stanzaId) {
-    return { ...ctx, remoteJid: chatId, remoteJidAlt };
+    return {
+      ...ctx,
+      quotedRemoteJid: ctx.remoteJid,
+      remoteJid: chatId,
+      remoteJidAlt,
+      ...(msgParticipantAlt ? { msgParticipantAlt } : {}),
+    };
   }
   // If user typed .vv without quoting a message, check if there is a recent view-once in this chat
   const latest =
@@ -405,18 +485,32 @@ function resolveContextOrLatestViewOnce(msg, chatId, remoteJidAlt) {
     return {
       stanzaId: latest.msgId,
       quotedMessage: latest.message || { viewOnceMessageV2: { message: {} } },
+      quotedRemoteJid: latest.remoteJid,
       remoteJid: chatId,
-      remoteJidAlt,
+      remoteJidAlt: remoteJidAlt || latest.remoteJidAlt,
+      ...(latest.participant ? { participant: latest.participant } : {}),
+      ...(latest.participantAlt ? { participantAlt: latest.participantAlt } : {}),
+      ...(msgParticipantAlt ? { msgParticipantAlt } : {}),
+      ...(typeof latest.fromMe === 'boolean' ? { fromMe: latest.fromMe } : {}),
     };
   }
-  return ctx ? { ...ctx, remoteJid: chatId, remoteJidAlt } : null;
+  return ctx
+    ? {
+        ...ctx,
+        quotedRemoteJid: ctx.remoteJid,
+        remoteJid: chatId,
+        remoteJidAlt,
+        ...(msgParticipantAlt ? { msgParticipantAlt } : {}),
+      }
+    : null;
 }
 
 async function resolveInspectedViewOnce(sock, ctx) {
   if (ctx?.stanzaId) {
     const preBuf =
       messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.remoteJid) ||
-      (ctx.remoteJidAlt ? messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.remoteJidAlt) : null);
+      (ctx.remoteJidAlt ? messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.remoteJidAlt) : null) ||
+      (ctx.quotedRemoteJid ? messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.quotedRemoteJid) : null);
     if (preBuf) {
       return inspectFromPreDownloaded(preBuf);
     }
@@ -439,7 +533,8 @@ async function resolveInspectedViewOnce(sock, ctx) {
   ) {
     const cached =
       messageCacheBridge.getCachedMessage(ctx.stanzaId, ctx.remoteJid) ||
-      (ctx.remoteJidAlt ? messageCacheBridge.getCachedMessage(ctx.stanzaId, ctx.remoteJidAlt) : null);
+      (ctx.remoteJidAlt ? messageCacheBridge.getCachedMessage(ctx.stanzaId, ctx.remoteJidAlt) : null) ||
+      (ctx.quotedRemoteJid ? messageCacheBridge.getCachedMessage(ctx.stanzaId, ctx.quotedRemoteJid) : null);
     if (cached?.message) {
       const fromCache = inspectViewOnceQuoted(cached.message);
       if (fromCache?.mediaNode || fromCache?.isViewOnce) {
@@ -497,7 +592,7 @@ async function tryMediaRetryRecovery(sock, ctx, activeInspected, mediaNode, medi
   const candidateKeys = await buildCandidateMessageKeys(sock, ctx);
   const keysToTry =
     candidateKeys.length > 0
-      ? candidateKeys.slice(0, 4)
+      ? candidateKeys.slice(0, 8)
       : [
           {
             id: ctx.stanzaId,
@@ -579,7 +674,8 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
   if (ctx?.stanzaId) {
     const preBuf =
       messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.remoteJid) ||
-      (ctx.remoteJidAlt ? messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.remoteJidAlt) : null);
+      (ctx.remoteJidAlt ? messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.remoteJidAlt) : null) ||
+      (ctx.quotedRemoteJid ? messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.quotedRemoteJid) : null);
     if (preBuf && Buffer.isBuffer(preBuf.buffer) && preBuf.buffer.length > 0) {
       const fromPre = inspectFromPreDownloaded(preBuf);
       return { buffer: preBuf.buffer, inspected: fromPre };

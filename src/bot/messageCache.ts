@@ -27,7 +27,16 @@ const viewOnceBufferStore = new Map<string, CachedViewOnceBufferEntry>();
 let viewOnceBufferTotalBytes = 0;
 const inFlightPreDownloads = new Set<string>();
 const knownViewOnceIds = new Set<string>();
-const recentViewOnceByChat = new Map<string, Array<{ msgId: string; timestamp: number }>>();
+interface RecentViewOnceRecord {
+  msgId: string;
+  timestamp: number;
+  remoteJid?: string;
+  remoteJidAlt?: string;
+  participant?: string;
+  participantAlt?: string;
+  fromMe?: boolean;
+}
+const recentViewOnceByChat = new Map<string, RecentViewOnceRecord[]>();
 
 const VO_DISK_CACHE_DIR = path.join('/tmp', 'ali_md_viewonce_cache');
 try {
@@ -177,7 +186,16 @@ function setMemoryEntry(cacheKey: string, val: any): void {
   }
 }
 
-function recordChatViewOnce(msgId: string, remoteJid?: string | null): void {
+function recordChatViewOnce(
+  msgId: string,
+  remoteJid?: string | null,
+  meta?: {
+    remoteJidAlt?: string | null;
+    participant?: string | null;
+    participantAlt?: string | null;
+    fromMe?: boolean;
+  }
+): void {
   const cleanId = String(msgId || '').trim();
   if (!cleanId) return;
   knownViewOnceIds.add(cleanId);
@@ -186,23 +204,48 @@ function recordChatViewOnce(msgId: string, remoteJid?: string | null): void {
     if (oldest) knownViewOnceIds.delete(oldest);
   }
 
-  const keys = ['__global__'];
   const cleanJid = String(remoteJid || '').trim();
+  const cleanAlt = String(meta?.remoteJidAlt || '').trim();
+  const cleanPart = String(meta?.participant || '').trim();
+  const cleanPartAlt = String(meta?.participantAlt || '').trim();
+
+  const keys = ['__global__'];
+  if (cleanAlt && cleanAlt !== cleanJid) keys.unshift(cleanAlt);
   if (cleanJid) keys.unshift(cleanJid);
 
   const now = Date.now();
   for (const k of keys) {
-    const list = (recentViewOnceByChat.get(k) || []).filter((item) => item.msgId !== cleanId);
-    list.unshift({ msgId: cleanId, timestamp: now });
+    const existingList = recentViewOnceByChat.get(k) || [];
+    const prev = existingList.find((item) => item.msgId === cleanId);
+    const merged: RecentViewOnceRecord = {
+      msgId: cleanId,
+      timestamp: prev?.timestamp || now,
+      remoteJid: cleanJid || prev?.remoteJid,
+      remoteJidAlt: cleanAlt || prev?.remoteJidAlt,
+      participant: cleanPart || prev?.participant,
+      participantAlt: cleanPartAlt || prev?.participantAlt,
+      fromMe: typeof meta?.fromMe === 'boolean' ? meta.fromMe : prev?.fromMe,
+    };
+    const list = existingList.filter((item) => item.msgId !== cleanId);
+    list.unshift(merged);
     if (list.length > 15) list.length = 15;
     recentViewOnceByChat.set(k, list);
   }
 }
 
-export function markKnownViewOnceMessage(msgId?: string | null, remoteJid?: string | null): void {
+export function markKnownViewOnceMessage(
+  msgId?: string | null,
+  remoteJid?: string | null,
+  meta?: {
+    remoteJidAlt?: string | null;
+    participant?: string | null;
+    participantAlt?: string | null;
+    fromMe?: boolean;
+  }
+): void {
   const cleanId = String(msgId || '').trim();
   if (!cleanId) return;
-  recordChatViewOnce(cleanId, remoteJid);
+  recordChatViewOnce(cleanId, remoteJid, meta);
 }
 
 export function isKnownViewOnceId(msgId?: string | null): boolean {
@@ -311,18 +354,41 @@ export function getCachedViewOnceBuffer(
 export function getLatestViewOnceForChat(
   remoteJid?: string | null,
   maxAgeMs = 30 * 60 * 1000
-): { msgId: string; message?: any; bufferEntry?: CachedViewOnceBufferEntry | null } | null {
+): {
+  msgId: string;
+  message?: any;
+  bufferEntry?: CachedViewOnceBufferEntry | null;
+  isPlaceholder?: boolean;
+  remoteJid?: string;
+  remoteJidAlt?: string;
+  participant?: string;
+  participantAlt?: string;
+  fromMe?: boolean;
+} | null {
   const cleanJid = String(remoteJid || '').trim();
   const now = Date.now();
-  const listsToCheck: Array<{ msgId: string; timestamp: number }> = [];
-  if (cleanJid && recentViewOnceByChat.has(cleanJid)) {
-    listsToCheck.push(...(recentViewOnceByChat.get(cleanJid) || []));
-  }
-  if (recentViewOnceByChat.has('__global__')) {
-    listsToCheck.push(...(recentViewOnceByChat.get('__global__') || []));
+  const chatList = cleanJid ? recentViewOnceByChat.get(cleanJid) || [] : [];
+  const globalList = recentViewOnceByChat.get('__global__') || [];
+
+  for (const item of chatList) {
+    if (now - item.timestamp > maxAgeMs) continue;
+    const bufEntry = getCachedViewOnceBuffer(item.msgId, cleanJid);
+    const cachedMsg = getCachedMessage(item.msgId, cleanJid) || (item.remoteJidAlt ? getCachedMessage(item.msgId, item.remoteJidAlt) : null);
+    if (bufEntry || cachedMsg?.message) {
+      return {
+        msgId: item.msgId,
+        message: cachedMsg?.message,
+        bufferEntry: bufEntry,
+        remoteJid: item.remoteJid,
+        remoteJidAlt: item.remoteJidAlt,
+        participant: item.participant || cachedMsg?.key?.participant,
+        participantAlt: item.participantAlt || cachedMsg?.key?.participantAlt,
+        fromMe: typeof item.fromMe === 'boolean' ? item.fromMe : cachedMsg?.key?.fromMe,
+      };
+    }
   }
 
-  for (const item of listsToCheck) {
+  for (const item of globalList) {
     if (now - item.timestamp > maxAgeMs) continue;
     const bufEntry = getCachedViewOnceBuffer(item.msgId, cleanJid);
     const cachedMsg = getCachedMessage(item.msgId, cleanJid);
@@ -331,8 +397,30 @@ export function getLatestViewOnceForChat(
         msgId: item.msgId,
         message: cachedMsg?.message,
         bufferEntry: bufEntry,
+        remoteJid: item.remoteJid,
+        remoteJidAlt: item.remoteJidAlt,
+        participant: item.participant || cachedMsg?.key?.participant,
+        participantAlt: item.participantAlt || cachedMsg?.key?.participantAlt,
+        fromMe: typeof item.fromMe === 'boolean' ? item.fromMe : cachedMsg?.key?.fromMe,
       };
     }
+  }
+
+  // If the exact chat recently received a known view-once placeholder stub whose PDO/history
+  // payload hasn't finished arriving yet, return its placeholder metadata so unquoted .vv can trigger PDO recovery.
+  for (const item of chatList) {
+    if (now - item.timestamp > maxAgeMs) continue;
+    return {
+      msgId: item.msgId,
+      message: { viewOnceMessageV2: { message: {} } },
+      bufferEntry: null,
+      isPlaceholder: true,
+      remoteJid: item.remoteJid,
+      remoteJidAlt: item.remoteJidAlt,
+      participant: item.participant,
+      participantAlt: item.participantAlt,
+      fromMe: item.fromMe,
+    };
   }
   return null;
 }
@@ -876,9 +964,13 @@ export function cacheIncomingMessage(msg: any): void {
   const remoteJidAlt = String(msg.key.remoteJidAlt || '').trim();
   if (!msgId) return;
 
-  if (msg.key?.isViewOnce) {
-    recordChatViewOnce(msgId, remoteJid);
-    if (remoteJidAlt) recordChatViewOnce(msgId, remoteJidAlt);
+  if (msg.key?.isViewOnce || knownViewOnceIds.has(msgId)) {
+    recordChatViewOnce(msgId, remoteJid, {
+      remoteJidAlt,
+      participant: msg.key?.participant,
+      participantAlt: msg.key?.participantAlt,
+      fromMe: typeof msg.key?.fromMe === 'boolean' ? msg.key.fromMe : undefined,
+    });
   }
 
   if (!msg.message) return;
@@ -1052,9 +1144,12 @@ export function getBaileysMessageForRetry(key: { id?: string | null; remoteJid?:
 export function enrichQuotedMessageFromCache(
   quotedMsg: any,
   stanzaId?: string | null,
-  remoteJid?: string | null
+  remoteJid?: string | null,
+  remoteJidAlt?: string | null
 ): any {
-  const cached = getCachedMessage(stanzaId, remoteJid);
+  const cached =
+    getCachedMessage(stanzaId, remoteJid) ||
+    (remoteJidAlt ? getCachedMessage(stanzaId, remoteJidAlt) : null);
   if (!cached?.message) return quotedMsg;
 
   if (!quotedMsg || typeof quotedMsg !== 'object') {
@@ -1074,20 +1169,42 @@ export function enrichQuotedMessageFromCache(
     return quotedMsg;
   }
 
-  // If cached message has url/directPath, restore the complete media message!
-  if (cEntry && (cEntry.node.url || cEntry.node.staticUrl || cEntry.node.directPath || cEntry.node.direct_path)) {
+  const cHasPath = Boolean(
+    cEntry?.node?.url || cEntry?.node?.staticUrl || cEntry?.node?.directPath || cEntry?.node?.direct_path
+  );
+  const cHasKey = Boolean(cEntry?.node?.mediaKey || cEntry?.node?.media_key);
+  const cHasThumb = Boolean(cEntry?.node?.jpegThumbnail || cEntry?.node?.jpeg_thumbnail);
+
+  // Restore full or partial media payload (url/directPath, mediaKey for mediaretry, or jpegThumbnail fallback)
+  if (cEntry && (cHasPath || (cHasKey && !qHasKey) || (cHasThumb && !qEntry))) {
     const preserveViewOnce = Boolean(
       qUnwrapped.isViewOnce ||
         qEntry?.isViewOnce ||
         cEntry.isViewOnce ||
         isKnownViewOnceId(stanzaId)
     );
+    const mergedNode =
+      qEntry?.node && qEntry.key === cEntry.key
+        ? { ...qEntry.node, ...cEntry.node }
+        : cEntry.node;
     if (preserveViewOnce && !cEntry.isViewOnce) {
       return {
         viewOnceMessageV2: {
           message: {
             [cEntry.key]: {
-              ...cEntry.node,
+              ...mergedNode,
+              viewOnce: true,
+            },
+          },
+        },
+      };
+    }
+    if (qEntry?.node && qEntry.key === cEntry.key && preserveViewOnce) {
+      return {
+        viewOnceMessageV2: {
+          message: {
+            [cEntry.key]: {
+              ...mergedNode,
               viewOnce: true,
             },
           },

@@ -237,7 +237,8 @@ function normalizeMessageForPlugin(msg: any): any {
       const qEnriched = enrichQuotedMessageFromCache(
         qUnwrapped,
         node.contextInfo.stanzaId,
-        msg?.key?.remoteJid
+        msg?.key?.remoteJid,
+        msg?.key?.remoteJidAlt
       );
       if (qEnriched && qEnriched !== node.contextInfo.quotedMessage) {
         clonedMsgObj[k] = {

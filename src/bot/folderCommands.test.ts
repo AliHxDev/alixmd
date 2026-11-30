@@ -903,6 +903,186 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
       /rate-limited/i,
       'Expected 429 rate-overlimit IQ error to surface clear retry message'
     );
+
+    // 17) Pairing Code 1:1 @lid DM with participant present: non-participant PN key must NOT be pushed past slice cap during mediaretry
+    const retryLidDmId = `vo_lid_dm_part_${Date.now()}`;
+    const triedMediaRetryKeys: any[] = [];
+    sock.sendPeerDataOperationMessage = undefined;
+    sock.requestPlaceholderResend = undefined;
+    sock.updateMediaMessage = async (msgObj: any) => {
+      triedMediaRetryKeys.push(msgObj?.key);
+      if (msgObj?.key?.remoteJid === pnChat && !msgObj?.key?.participant) {
+        return { ...msgObj, message: voQuoted };
+      }
+      throw new Error('not on this key');
+    };
+    const beforeLidRetry = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Ali Hx',
+      remoteJid: lidChat,
+      senderJid: lidChat,
+      rawMessage: {
+        key: { id: 'vv_lid_part_1', remoteJid: lidChat, fromMe: true },
+        message: {
+          extendedTextMessage: {
+            text: '.vv',
+            contextInfo: {
+              stanzaId: retryLidDmId,
+              participant: lidChat,
+              quotedMessage: {
+                viewOnceMessageV2: {
+                  message: {
+                    imageMessage: {
+                      viewOnce: true,
+                      mimetype: 'image/jpeg',
+                      mediaKey: Buffer.alloc(32, 9),
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    assert.ok(
+      triedMediaRetryKeys.some((k) => k?.remoteJid === pnChat && !k?.participant),
+      'Expected non-participant @s.whatsapp.net key to remain in top priority slots for mediaretry even when contextInfo.participant is set'
+    );
+    assert.ok(
+      sentMessages.slice(beforeLidRetry).some((m) => m.jid === lidChat && Buffer.isBuffer(m.content?.image)),
+      'Expected .vv to reveal view-once image in @lid DM via prioritized @s.whatsapp.net mediaretry key'
+    );
+
+    // 18) PDO recovers message containing only mediaKey (no url/directPath) -> viewOnceHelper upgrades it via updateMediaMessage
+    const pdoKeyOnlyId = `vo_pdo_key_only_${Date.now()}`;
+    sock.sendPeerDataOperationMessage = async () => {
+      setTimeout(() => {
+        cacheIncomingMessage({
+          key: { id: pdoKeyOnlyId, remoteJid: lidChat, fromMe: false },
+          message: {
+            viewOnceMessageV2: {
+              message: {
+                imageMessage: {
+                  viewOnce: true,
+                  mimetype: 'image/jpeg',
+                  mediaKey: Buffer.alloc(32, 11),
+                },
+              },
+            },
+          },
+        });
+      }, 90);
+      return 'pdo_key_only_ok';
+    };
+    const beforePdoKeyOnly = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Ali Hx',
+      remoteJid: lidChat,
+      senderJid: lidChat,
+      rawMessage: {
+        key: { id: 'vv_pdo_key_only_1', remoteJid: lidChat, fromMe: true },
+        message: {
+          extendedTextMessage: {
+            text: '.vv',
+            contextInfo: {
+              stanzaId: pdoKeyOnlyId,
+              quotedMessage: { viewOnceMessageV2: { message: {} } },
+            },
+          },
+        },
+      },
+    });
+    assert.ok(
+      sentMessages.slice(beforePdoKeyOnly).some((m) => m.jid === lidChat && Buffer.isBuffer(m.content?.image)),
+      'Expected .vv to chain PDO mediaKey recovery -> updateMediaMessage CDN refresh when PDO omits url/directPath'
+    );
+
+    // 19) Group View-Once PDO resolves participant @lid -> @s.whatsapp.net when group sender uses LID
+    const grpPartLid = '777888999000@lid';
+    const grpPartPn = '923009998887@s.whatsapp.net';
+    const grpVoId = `vo_grp_lid_${Date.now()}`;
+    let grpPdoKeys: any[] = [];
+    sock.signalRepository = {
+      lidMapping: {
+        getPNForLID: async (lid: string) => (lid === grpPartLid ? grpPartPn : lid === lidChat ? pnChat : null),
+      },
+    };
+    sock.updateMediaMessage = undefined;
+    sock.sendPeerDataOperationMessage = async (req: any) => {
+      grpPdoKeys = req?.placeholderMessageResendRequest || [];
+      setTimeout(() => {
+        cacheIncomingMessage({
+          key: { id: grpVoId, remoteJid: groupJid, participant: grpPartPn, fromMe: false },
+          message: voQuoted,
+        });
+      }, 100);
+      return 'grp_pdo_ok';
+    };
+    const beforeGrpPdo = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Group User',
+      remoteJid: groupJid,
+      senderJid: grpPartPn,
+      rawMessage: {
+        key: { id: 'vv_grp_lid_1', remoteJid: groupJid, participant: grpPartPn, fromMe: false },
+        message: {
+          extendedTextMessage: {
+            text: '.vv',
+            contextInfo: {
+              stanzaId: grpVoId,
+              participant: grpPartLid,
+              quotedMessage: { viewOnceMessageV2: { message: {} } },
+            },
+          },
+        },
+      },
+    });
+    assert.ok(
+      grpPdoKeys.some((r) => r?.messageKey?.remoteJid === groupJid && r?.messageKey?.participant === grpPartPn),
+      'Expected group PDO batch keys to include resolved PN participant JID alongside LID participant'
+    );
+    assert.ok(
+      sentMessages.slice(beforeGrpPdo).some((m) => m.jid === groupJid && Buffer.isBuffer(m.content?.image)),
+      'Expected group .vv to reveal view-once via resolved participant PN PDO'
+    );
+
+    // 20) Unquoted .vv detects recent <unavailable type="view_once_unavailable_fanout"/> placeholder recorded via markKnownViewOnceMessage
+    const { markKnownViewOnceMessage } = await import('./messageCache.ts');
+    const unquotedPlaceholderId = `vo_unquoted_ph_${Date.now()}`;
+    const unquotedLidChat = '444555666777@lid';
+    const unquotedPnChat = '923112223334@s.whatsapp.net';
+    markKnownViewOnceMessage(unquotedPlaceholderId, unquotedLidChat, {
+      remoteJidAlt: unquotedPnChat,
+      fromMe: false,
+    });
+    sock.sendPeerDataOperationMessage = async () => {
+      setTimeout(() => {
+        cacheIncomingMessage({
+          key: { id: unquotedPlaceholderId, remoteJid: unquotedPnChat, fromMe: false },
+          message: voQuoted,
+        });
+      }, 90);
+      return 'unquoted_ph_ok';
+    };
+    const beforeUnquotedPh = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Contact',
+      remoteJid: unquotedPnChat,
+      senderJid: unquotedPnChat,
+      rawMessage: {
+        key: { id: 'vv_unquoted_ph_cmd', remoteJid: unquotedPnChat, remoteJidAlt: unquotedLidChat, fromMe: false },
+        message: { conversation: '.vv' },
+      },
+    });
+    assert.ok(
+      sentMessages.slice(beforeUnquotedPh).some((m) => m.jid === unquotedPnChat && Buffer.isBuffer(m.content?.image)),
+      'Expected unquoted .vv to trigger PDO recovery from recent known unavailable view-once placeholder'
+    );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
