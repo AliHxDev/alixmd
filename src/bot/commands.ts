@@ -843,6 +843,43 @@ export function buildMenuGooglePromoMessage(botName?: string): string {
   ].join('\n');
 }
 
+export function buildMenuGooglePromoPayload(params?: {
+  botName?: string;
+  channelJid?: string | null;
+  channelName?: string | null;
+  serverMessageId?: number;
+}): {
+  text: string;
+  contextInfo: {
+    forwardingScore: number;
+    isForwarded: boolean;
+    forwardedNewsletterMessageInfo: {
+      newsletterJid: string;
+      newsletterName: string;
+      serverMessageId: number;
+    };
+  };
+} {
+  const botName = (params?.botName || 'MR ALI MD').trim() || 'MR ALI MD';
+  const rawJid = (params?.channelJid || '').trim();
+  const newsletterJid = rawJid.endsWith('@newsletter')
+    ? rawJid
+    : '120363403978278535@newsletter';
+  const newsletterName = (params?.channelName || botName || 'Official WhatsApp Channel').trim();
+  return {
+    text: buildMenuGooglePromoMessage(botName),
+    contextInfo: {
+      forwardingScore: 999,
+      isForwarded: true,
+      forwardedNewsletterMessageInfo: {
+        newsletterJid,
+        newsletterName,
+        serverMessageId: params?.serverMessageId ?? 100,
+      },
+    },
+  };
+}
+
 export function unwrapMessage(rawMsg: any): any {
   if (!rawMsg) return null;
   let m = rawMsg;

@@ -220,21 +220,6 @@ export default function App() {
             </button>
           </div>
 
-          {/* Download Unified /bot Folder (Includes aligillani.dev/bot & aligillani.dev/bot/admin) */}
-          <div className="space-y-2.5 pt-1">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              📦 Unified <code className="text-emerald-400 font-mono">bot/</code> Folder for{' '}
-              <code className="text-white font-mono">aligillani.dev/bot</code> &{' '}
-              <code className="text-cyan-400 font-mono">aligillani.dev/bot/admin</code>
-            </div>
-            <a
-              href="/api/download/bot-folder"
-              className="w-full py-3 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs sm:text-sm transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20"
-            >
-              <span>📥 Download /bot Folder (Includes /bot & /bot/admin)</span>
-            </a>
-          </div>
-
           {/* Optional Preview Switchers for Testing */}
           <div className="pt-4 border-t border-slate-800/90 flex flex-wrap items-center justify-center gap-3 text-xs text-slate-400">
             <button

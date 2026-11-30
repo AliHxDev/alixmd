@@ -24,7 +24,7 @@ import {
   isMenuCommand,
   isMenuOverviewQuery,
   shouldSendMenuGooglePromo,
-  buildMenuGooglePromoMessage,
+  buildMenuGooglePromoPayload,
   isSwipeCarouselCommand,
   isPairCommand,
   parsePairCommandArgs,
@@ -5828,12 +5828,28 @@ class WhatsAppService {
               }
             }
 
-            // Send stylish VIP Google Search follow-up message immediately after .menu delivery
+            // Send stylish VIP Google Search follow-up message (forwarded from official WhatsApp Channel) immediately after .menu delivery
             if (deliveredReply && shouldSendMenuGooglePromo(rawText, configuredPrefix)) {
               try {
-                const promoText = buildMenuGooglePromoMessage(effectiveBotName);
+                let promoChannelJid = channelJid;
+                if (!promoChannelJid || !promoChannelJid.endsWith('@newsletter')) {
+                  try {
+                    const autoJoins = botDb.getAutoJoins();
+                    const firstChannel = autoJoins.find(
+                      (j) => j.type === 'channel' && j.resolved_jid?.endsWith('@newsletter')
+                    );
+                    promoChannelJid = firstChannel?.resolved_jid || '120363403978278535@newsletter';
+                  } catch {
+                    promoChannelJid = '120363403978278535@newsletter';
+                  }
+                }
+                const promoPayload = buildMenuGooglePromoPayload({
+                  botName: effectiveBotName,
+                  channelJid: promoChannelJid,
+                  channelName,
+                });
                 const promoSent = await withTimeout(
-                  sock.sendMessage(remoteJid, { text: promoText }),
+                  sock.sendMessage(remoteJid, promoPayload),
                   10_000,
                   'Menu Google promo send timed out'
                 );

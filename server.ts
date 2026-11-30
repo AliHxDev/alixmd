@@ -232,8 +232,7 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
     </div>
     <div class="url-box">Render API Base URL: ${originUrl}</div>
     <div class="btns">
-      <a class="btn btn-primary" href="/api/download/bot-folder">📥 Download /bot Folder (Includes /bot & /bot/admin)</a>
-      <a class="btn" href="/health">🩺 /health JSON</a>
+      <a class="btn btn-primary" href="/health">🩺 /health JSON</a>
     </div>
   </div>
 </body>

@@ -6,6 +6,7 @@ import {
   MENU_GOOGLE_SEARCH_URL,
   shouldSendMenuGooglePromo,
   buildMenuGooglePromoMessage,
+  buildMenuGooglePromoPayload,
   isSwipeCarouselCommand,
   isPairCommand,
   parsePairCommandArgs,
@@ -412,5 +413,22 @@ test('shouldSendMenuGooglePromo and buildMenuGooglePromoMessage produce VIP foll
     'Google Search URL should appear cleanly on its own line for clickable WhatsApp link preview'
   );
   assert.equal(MENU_GOOGLE_SEARCH_URL, 'https://www.google.com/search?q=Ali+Gillani+Bot');
+
+  const payload = buildMenuGooglePromoPayload({
+    botName: 'MR ALI MD',
+    channelJid: '120363403978278535@newsletter',
+    channelName: 'MR ALI MD Channel',
+  });
+  assert.equal(payload.text, promo);
+  assert.equal(payload.contextInfo.isForwarded, true);
+  assert.equal(payload.contextInfo.forwardingScore, 999);
+  assert.equal(payload.contextInfo.forwardedNewsletterMessageInfo.newsletterJid, '120363403978278535@newsletter');
+  assert.equal(payload.contextInfo.forwardedNewsletterMessageInfo.newsletterName, 'MR ALI MD Channel');
+
+  const fallbackPayload = buildMenuGooglePromoPayload({ botName: 'MR ALI MD', channelJid: 'invalid-jid' });
+  assert.equal(
+    fallbackPayload.contextInfo.forwardedNewsletterMessageInfo.newsletterJid,
+    '120363403978278535@newsletter'
+  );
 });
 
