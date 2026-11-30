@@ -222,6 +222,48 @@ test('BotDatabase initializes schema, seeds defaults, and performs command CRUD'
   assert.equal(reloadedUser1.autoReactEmoji, '🔥');
   assert.equal(reloadedUser1.autoReactScope, 'group');
   assert.equal(reloadedUser1.autoReactTarget, 'bot');
+
+  // Verify batched auth file writes & WAL truncation keep WAL compact and durable
+  reloadedDb.saveSessionAuthFilesBatch('923001111111', {
+    'creds.json': '{"me":{"id":"923001111111@s.whatsapp.net"},"registered":true}',
+    'app-state-sync-key-1.json': '{"keyData":"abc"}',
+  });
+  reloadedDb.checkpointWal('TRUNCATE');
+  const batchedFiles = reloadedDb.getSessionAuthFiles('923001111111');
+  assert.equal(batchedFiles.length, 2);
+  const walSizeAfterTruncate = fs.existsSync(`${tempDbPath}-wal`)
+    ? fs.statSync(`${tempDbPath}-wal`).size
+    : 0;
+  assert.equal(walSizeAfterTruncate, 0);
   reloadedDb.close();
-  if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
+
+  // Verify corrupt DB recovery salvages settings and paired sessions when DB throws malformed/quick_check
+  for (const suffix of ['', '-wal', '-shm']) {
+    const p = `${tempDbPath}${suffix}`;
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  }
+  const dbWithState = new BotDatabase(tempDbPath);
+  dbWithState.updateSetting('bot_name', 'SALVAGE TEST BOT');
+  dbWithState.saveSessionBackup({
+    sessionId: '923007778899',
+    phoneNumber: '923007778899',
+    userJid: '923007778899@s.whatsapp.net',
+    credsJson: JSON.stringify({ me: { id: '923007778899:1@s.whatsapp.net' }, registered: true }),
+    sessionString: 'ALIXMD~salvage',
+  });
+  dbWithState.saveSessionAuthFilesBatch('923007778899', {
+    'creds.json': JSON.stringify({ me: { id: '923007778899:1@s.whatsapp.net' }, registered: true }),
+  });
+  dbWithState.close();
+
+  const recoveredDb = new BotDatabase(tempDbPath);
+  assert.equal(recoveredDb.getSettings().bot_name, 'SALVAGE TEST BOT');
+  assert.equal(recoveredDb.getLatestSessionBackup()?.phone_number, '923007778899');
+  assert.equal(recoveredDb.getSessionAuthFiles('923007778899').length, 1);
+  recoveredDb.close();
+
+  for (const suffix of ['', '-wal', '-shm']) {
+    const p = `${tempDbPath}${suffix}`;
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  }
 });

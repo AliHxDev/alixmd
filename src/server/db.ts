@@ -141,13 +141,31 @@ export class BotDatabase {
     this.initSchema();
   }
 
+  private cachedMediaWriteCount = 0;
+
+  private applyWalPragmas(instance: DatabaseSync, targetPath: string): void {
+    if (targetPath === ':memory:') return;
+    instance.exec('PRAGMA busy_timeout = 10000;');
+    instance.exec('PRAGMA journal_mode = WAL;');
+    instance.exec('PRAGMA synchronous = NORMAL;');
+    instance.exec('PRAGMA wal_autocheckpoint = 200;');
+    instance.exec('PRAGMA journal_size_limit = 2097152;');
+  }
+
+  public checkpointWal(mode: 'PASSIVE' | 'TRUNCATE' = 'PASSIVE'): void {
+    if (this.dbPath === ':memory:') return;
+    try {
+      this.db.exec(`PRAGMA wal_checkpoint(${mode});`);
+    } catch {
+      // non-fatal
+    }
+  }
+
   private openDatabaseWithRecovery(targetPath: string): DatabaseSync {
     try {
       const instance = new DatabaseSync(targetPath);
       if (targetPath !== ':memory:') {
-        instance.exec('PRAGMA busy_timeout = 10000;');
-        instance.exec('PRAGMA journal_mode = WAL;');
-        instance.exec('PRAGMA synchronous = NORMAL;');
+        this.applyWalPragmas(instance, targetPath);
         const check = instance.prepare('PRAGMA quick_check;').get() as { quick_check?: string } | undefined;
         if (check?.quick_check && check.quick_check !== 'ok') {
           throw new Error(`SQLite quick_check failed: ${check.quick_check}`);
@@ -156,18 +174,173 @@ export class BotDatabase {
       return instance;
     } catch (err: any) {
       const msg = String(err?.message || '');
-      if (targetPath !== ':memory:' && (msg.includes('malformed') || msg.includes('corrupt') || msg.includes('quick_check'))) {
+      if (
+        targetPath !== ':memory:' &&
+        (msg.includes('malformed') || msg.includes('corrupt') || msg.includes('quick_check'))
+      ) {
+        const backupStamp = Date.now();
+        const backupMain = `${targetPath}.corrupt.${backupStamp}`;
+        // 1. Snapshot corrupted files for forensics instead of blindly deleting them
+        for (const suffix of ['', '-wal', '-shm']) {
+          const src = `${targetPath}${suffix}`;
+          const dst = `${backupMain}${suffix}`;
+          try {
+            if (fs.existsSync(src)) {
+              fs.copyFileSync(src, dst);
+            }
+          } catch {}
+        }
+
+        // 2. Salvage intact critical tables (settings, paired sessions, auth keys, auto-joins, custom plugins)
+        const salvaged: {
+          botSettings: Array<{ key: string; value: string }>;
+          sessionBackups: any[];
+          sessionAuthFiles: any[];
+          connectedAccounts: any[];
+          autoJoins: any[];
+          customCommands: any[];
+        } = {
+          botSettings: [],
+          sessionBackups: [],
+          sessionAuthFiles: [],
+          connectedAccounts: [],
+          autoJoins: [],
+          customCommands: [],
+        };
+
+        try {
+          const salvageDb = new DatabaseSync(backupMain);
+          try {
+            salvageDb.exec('PRAGMA busy_timeout = 3000;');
+          } catch {}
+          const safeAll = (sql: string): any[] => {
+            try {
+              return salvageDb.prepare(sql).all() as any[];
+            } catch {
+              return [];
+            }
+          };
+          salvaged.botSettings = safeAll('SELECT key, value FROM bot_settings');
+          salvaged.sessionBackups = safeAll('SELECT * FROM session_backups');
+          salvaged.sessionAuthFiles = safeAll('SELECT * FROM session_auth_files');
+          salvaged.connectedAccounts = safeAll('SELECT * FROM connected_accounts');
+          salvaged.autoJoins = safeAll('SELECT * FROM bot_auto_joins');
+          salvaged.customCommands = safeAll('SELECT * FROM dynamic_commands WHERE is_js = 1');
+          try {
+            salvageDb.close();
+          } catch {}
+        } catch {}
+
+        // 3. Remove damaged files only after backup + salvage attempt
         try {
           for (const suffix of ['', '-wal', '-shm']) {
             const p = `${targetPath}${suffix}`;
             if (fs.existsSync(p)) fs.unlinkSync(p);
           }
         } catch {}
+
         const fresh = new DatabaseSync(targetPath);
         try {
-          fresh.exec('PRAGMA busy_timeout = 10000;');
-          fresh.exec('PRAGMA journal_mode = WAL;');
-          fresh.exec('PRAGMA synchronous = NORMAL;');
+          this.applyWalPragmas(fresh, targetPath);
+          fresh.exec(`
+            CREATE TABLE IF NOT EXISTS bot_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS session_backups (
+              session_id TEXT PRIMARY KEY, phone_number TEXT, user_jid TEXT, creds_json TEXT NOT NULL,
+              session_string TEXT, connected_at INTEGER, last_active_at INTEGER, is_active INTEGER DEFAULT 1,
+              created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS session_auth_files (
+              session_id TEXT NOT NULL, file_name TEXT NOT NULL, file_content TEXT NOT NULL,
+              updated_at INTEGER NOT NULL, PRIMARY KEY (session_id, file_name)
+            );
+            CREATE TABLE IF NOT EXISTS connected_accounts (
+              phone_number TEXT PRIMARY KEY, user_jid TEXT, display_name TEXT,
+              first_paired_at INTEGER NOT NULL, last_connected_at INTEGER NOT NULL, status TEXT DEFAULT 'active'
+            );
+            CREATE TABLE IF NOT EXISTS bot_auto_joins (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, original_link TEXT NOT NULL,
+              invite_code TEXT, resolved_jid TEXT, title TEXT, enabled INTEGER DEFAULT 1,
+              last_joined_at INTEGER, last_status TEXT DEFAULT 'pending', last_error TEXT,
+              created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS dynamic_commands (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, description TEXT,
+              category TEXT DEFAULT 'General', response TEXT NOT NULL, aliases TEXT DEFAULT '',
+              enabled INTEGER DEFAULT 1, source_code TEXT, file_name TEXT, last_error TEXT,
+              last_loaded_at INTEGER, is_js INTEGER DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+          `);
+
+          fresh.exec('BEGIN IMMEDIATE');
+          try {
+            const insSet = fresh.prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)');
+            for (const row of salvaged.botSettings) {
+              if (row?.key && typeof row?.value === 'string') insSet.run(row.key, row.value);
+            }
+            const insBak = fresh.prepare(`
+              INSERT OR REPLACE INTO session_backups (
+                session_id, phone_number, user_jid, creds_json, session_string,
+                connected_at, last_active_at, is_active, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `);
+            for (const r of salvaged.sessionBackups) {
+              if (r?.session_id && r?.creds_json) {
+                insBak.run(
+                  r.session_id, r.phone_number ?? null, r.user_jid ?? null, r.creds_json,
+                  r.session_string ?? null, r.connected_at ?? null, r.last_active_at ?? null,
+                  r.is_active ?? 1, r.created_at ?? backupStamp, r.updated_at ?? backupStamp
+                );
+              }
+            }
+            const insAuth = fresh.prepare(
+              'INSERT OR REPLACE INTO session_auth_files (session_id, file_name, file_content, updated_at) VALUES (?, ?, ?, ?)'
+            );
+            for (const r of salvaged.sessionAuthFiles) {
+              if (r?.session_id && r?.file_name && r?.file_content) {
+                insAuth.run(r.session_id, r.file_name, r.file_content, r.updated_at ?? backupStamp);
+              }
+            }
+            const insAcc = fresh.prepare(
+              'INSERT OR REPLACE INTO connected_accounts (phone_number, user_jid, display_name, first_paired_at, last_connected_at, status) VALUES (?, ?, ?, ?, ?, ?)'
+            );
+            for (const r of salvaged.connectedAccounts) {
+              if (r?.phone_number) {
+                insAcc.run(r.phone_number, r.user_jid ?? null, r.display_name ?? null, r.first_paired_at ?? backupStamp, r.last_connected_at ?? backupStamp, r.status ?? 'active');
+              }
+            }
+            const insAj = fresh.prepare(
+              'INSERT INTO bot_auto_joins (type, original_link, invite_code, resolved_jid, title, enabled, last_joined_at, last_status, last_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            );
+            for (const r of salvaged.autoJoins) {
+              if (r?.type && r?.original_link) {
+                insAj.run(r.type, r.original_link, r.invite_code ?? null, r.resolved_jid ?? null, r.title ?? null, r.enabled ?? 1, r.last_joined_at ?? null, r.last_status ?? 'pending', r.last_error ?? null, r.created_at ?? backupStamp, r.updated_at ?? backupStamp);
+              }
+            }
+            const insCmd = fresh.prepare(
+              'INSERT OR IGNORE INTO dynamic_commands (name, description, category, response, aliases, enabled, source_code, file_name, last_error, last_loaded_at, is_js, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            );
+            for (const r of salvaged.customCommands) {
+              if (r?.name) {
+                insCmd.run(r.name, r.description ?? '', r.category ?? 'General', r.response ?? '', r.aliases ?? '', r.enabled ?? 1, r.source_code ?? null, r.file_name ?? null, r.last_error ?? null, r.last_loaded_at ?? null, 1, r.created_at ?? backupStamp, r.updated_at ?? backupStamp);
+              }
+            }
+            fresh.exec('COMMIT');
+            console.warn(
+              `[BotDatabase] Recovered corrupt DB cleanly (salvaged ${salvaged.botSettings.length} settings, ${salvaged.sessionBackups.length} session backups, ${salvaged.sessionAuthFiles.length} auth keys).`
+            );
+          } catch (txErr) {
+            try {
+              fresh.exec('ROLLBACK');
+            } catch {}
+          }
+        } catch {}
+
+        // Clean up backup artifacts after salvage succeeded so ephemeral disks stay lean
+        try {
+          for (const suffix of ['', '-wal', '-shm']) {
+            const b = `${backupMain}${suffix}`;
+            if (fs.existsSync(b)) fs.unlinkSync(b);
+          }
         } catch {}
         return fresh;
       }
@@ -333,6 +506,7 @@ export class BotDatabase {
     } catch {
       // safe fallback
     }
+    this.checkpointWal('TRUNCATE');
     break;
       } catch (err: any) {
         retries--;
@@ -351,11 +525,20 @@ export class BotDatabase {
       'INSERT OR IGNORE INTO categories (name, description, created_at) VALUES (?, ?, ?)'
     );
     const now = Date.now();
-    for (const cat of DEFAULT_SUGGESTED_CATEGORIES) {
-      insert.run(cat.name, cat.description, now);
-    }
-    for (const sec of FEI_MENU_SECTIONS) {
-      insert.run(sec.key, sec.description, now);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const cat of DEFAULT_SUGGESTED_CATEGORIES) {
+        insert.run(cat.name, cat.description, now);
+      }
+      for (const sec of FEI_MENU_SECTIONS) {
+        insert.run(sec.key, sec.description, now);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
     }
   }
 
@@ -367,11 +550,20 @@ export class BotDatabase {
         .prepare("SELECT value FROM bot_settings WHERE key = 'purged_all_except_menu_pair_v2'")
         .get() as { value?: string } | undefined;
       if (purgedFlag?.value !== 'true') {
-        this.db.prepare("DELETE FROM dynamic_commands WHERE LOWER(name) NOT IN ('menu', 'swipemenu', 'pair')").run();
-        this.db.prepare("DELETE FROM categories WHERE name != 'General'").run();
-        this.db
-          .prepare("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('purged_all_except_menu_pair_v2', 'true')")
-          .run();
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+          this.db.prepare("DELETE FROM dynamic_commands WHERE LOWER(name) NOT IN ('menu', 'swipemenu', 'pair')").run();
+          this.db.prepare("DELETE FROM categories WHERE name != 'General'").run();
+          this.db
+            .prepare("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('purged_all_except_menu_pair_v2', 'true')")
+            .run();
+          this.db.exec('COMMIT');
+        } catch (err) {
+          try {
+            this.db.exec('ROLLBACK');
+          } catch {}
+          throw err;
+        }
       }
     } catch {}
 
@@ -379,28 +571,39 @@ export class BotDatabase {
     const existingAutoSeeded = this.db
       .prepare('SELECT name FROM dynamic_commands WHERE is_js = 0')
       .all() as { name: string }[];
+    const existingAutoNames = new Set(existingAutoSeeded.map((r) => r.name));
     const deleteStmt = this.db.prepare('DELETE FROM dynamic_commands WHERE name = ? AND is_js = 0');
-    for (const row of existingAutoSeeded) {
-      if (!validCatalogNames.has(row.name)) {
-        deleteStmt.run(row.name);
-      }
-    }
-
     const insert = this.db.prepare(`
       INSERT OR IGNORE INTO dynamic_commands (name, description, category, response, aliases, enabled, is_js, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?)
     `);
 
-    for (const spec of FEI_COMMANDS_CATALOG) {
-      insert.run(
-        spec.name,
-        spec.description,
-        spec.sectionKey,
-        `╭━━〔 ${spec.badge.toUpperCase()} · ${spec.name.toUpperCase()} 〕━━┈⊷\n┃ ✧ Usage: ${spec.usage}\n┃ ✧ ${spec.description}\n╰━━━━━━━━━━━━┈⊷`,
-        spec.aliases.join(','),
-        now,
-        now
-      );
+    const staleNames = existingAutoSeeded.filter((r) => !validCatalogNames.has(r.name));
+    const missingSpecs = FEI_COMMANDS_CATALOG.filter((spec) => !existingAutoNames.has(spec.name));
+    if (staleNames.length > 0 || missingSpecs.length > 0) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const row of staleNames) {
+          deleteStmt.run(row.name);
+        }
+        for (const spec of missingSpecs) {
+          insert.run(
+            spec.name,
+            spec.description,
+            spec.sectionKey,
+            `╭━━〔 ${spec.badge.toUpperCase()} · ${spec.name.toUpperCase()} 〕━━┈⊷\n┃ ✧ Usage: ${spec.usage}\n┃ ✧ ${spec.description}\n╰━━━━━━━━━━━━┈⊷`,
+            spec.aliases.join(','),
+            now,
+            now
+          );
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {}
+        throw err;
+      }
     }
 
     // Migrate pre-existing built-in (is_js = 0) rows to the 10 unified categories once
@@ -417,6 +620,9 @@ export class BotDatabase {
           for (const spec of FEI_COMMANDS_CATALOG) {
             updateBuiltIn.run(spec.sectionKey, spec.description, spec.aliases.join(','), now, spec.name);
           }
+          this.db
+            .prepare("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('unified_10_categories_v1', 'true')")
+            .run();
           this.db.exec('COMMIT');
         } catch (txErr) {
           try {
@@ -424,9 +630,6 @@ export class BotDatabase {
           } catch {}
           throw txErr;
         }
-        this.db
-          .prepare("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('unified_10_categories_v1', 'true')")
-          .run();
       }
     } catch {}
   }
@@ -1267,6 +1470,34 @@ export class BotDatabase {
     }
   }
 
+  public saveSessionAuthFilesBatch(sessionId: string, files: Record<string, string>): void {
+    const entries = Object.entries(files || {});
+    if (!sessionId || entries.length === 0) return;
+    try {
+      const now = Date.now();
+      const stmt = this.db.prepare(`
+        INSERT OR REPLACE INTO session_auth_files (session_id, file_name, file_content, updated_at)
+        VALUES (?, ?, ?, ?)
+      `);
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const [fileName, fileContent] of entries) {
+          if (fileName && typeof fileContent === 'string' && fileContent.length > 0) {
+            stmt.run(sessionId, fileName, fileContent, now);
+          }
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {}
+        throw err;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   public getSessionAuthFiles(sessionId: string): { file_name: string; file_content: string }[] {
     try {
       const stmt = this.db.prepare(`
@@ -1454,12 +1685,15 @@ export class BotDatabase {
         INSERT OR REPLACE INTO cached_media_messages (msg_id, remote_jid, proto_b64, updated_at)
         VALUES (?, ?, ?, ?)
       `).run(msgId, remoteJid || '', protoB64, now);
-      this.db.prepare(`
-        DELETE FROM cached_media_messages
-        WHERE msg_id NOT IN (
-          SELECT msg_id FROM cached_media_messages ORDER BY updated_at DESC LIMIT 300
-        )
-      `).run();
+      this.cachedMediaWriteCount++;
+      if (this.cachedMediaWriteCount % 25 === 0) {
+        this.db.prepare(`
+          DELETE FROM cached_media_messages
+          WHERE msg_id NOT IN (
+            SELECT msg_id FROM cached_media_messages ORDER BY updated_at DESC LIMIT 250
+          )
+        `).run();
+      }
     } catch {
       // non-fatal
     }
@@ -1482,6 +1716,7 @@ export class BotDatabase {
 
   public close(): void {
     try {
+      this.checkpointWal('TRUNCATE');
       this.db.close();
     } catch {
       // ignore

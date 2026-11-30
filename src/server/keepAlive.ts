@@ -196,7 +196,7 @@ export class KeepAliveService {
     // 1. Keep WhatsApp socket connection warm with presence update
     try {
       if (whatsappServiceRef && typeof whatsappServiceRef.sendPresenceKeepAlive === 'function') {
-        whatsappServiceRef.sendPresenceKeepAlive().catch(() => {});
+        Promise.resolve(whatsappServiceRef.sendPresenceKeepAlive()).catch(() => {});
       }
     } catch {
       // safe ignore

@@ -4,11 +4,11 @@ import path from 'path';
 import * as baileysModule from '@whiskeysockets/baileys';
 import { botDb } from '../server/db.ts';
 
-const MAX_MEMORY_CACHE = 2500;
+const MAX_MEMORY_CACHE = 1200;
 const memoryStore = new Map<string, any>();
 
-const MAX_VO_BUFFER_ENTRIES = 40;
-const MAX_VO_BUFFER_BYTES = 25 * 1024 * 1024; // 25 MB cap
+const MAX_VO_BUFFER_ENTRIES = 24;
+const MAX_VO_BUFFER_BYTES = 10 * 1024 * 1024; // 10 MB RAM cap (VO up to 10 MB also cached to /tmp)
 export interface CachedViewOnceBufferEntry {
   msgId: string;
   remoteJid: string;
@@ -1229,12 +1229,12 @@ export interface CachedMediaBuffer {
   timestamp: number;
 }
 
-const MAX_GENERAL_MEDIA_ENTRIES = 35;
-const MAX_GENERAL_MEDIA_BYTES = 24 * 1024 * 1024;
+const MAX_GENERAL_MEDIA_ENTRIES = 16;
+const MAX_GENERAL_MEDIA_BYTES = 8 * 1024 * 1024;
 const generalMediaBufferStore = new Map<string, CachedMediaBuffer>();
 let generalMediaTotalBytes = 0;
 
-const MAX_STATUS_ENTRIES = 60;
+const MAX_STATUS_ENTRIES = 30;
 const statusCacheBySession = new Map<string, Array<{ msgId: string; participant: string; pushName: string; msg: any; timestamp: number }>>();
 
 export function cacheStatusMessage(sessionKey: string, msg: any): void {
@@ -1352,12 +1352,12 @@ export function triggerGeneralMediaPreDownload(msgId: string, remoteJid: string,
   const entry = findMediaEntry(msgObj);
   if (!entry) return;
   const fileLen = Number(entry.node?.fileLength || entry.node?.file_length || 0);
-  if (fileLen > 8 * 1024 * 1024) return;
+  if (fileLen > 4 * 1024 * 1024) return;
 
   inFlightPreDownloads.add(`gen:${cleanId}`);
   void (async () => {
     try {
-      const downloaded = await downloadMediaBufferFromMessage(msgObj, 8 * 1024 * 1024);
+      const downloaded = await downloadMediaBufferFromMessage(msgObj, 4 * 1024 * 1024);
       if (!downloaded) return;
 
       const existing = generalMediaBufferStore.get(cleanId);

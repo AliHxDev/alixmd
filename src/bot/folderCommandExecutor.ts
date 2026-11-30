@@ -21,6 +21,7 @@ import {
   isKnownViewOnceId,
   markKnownViewOnceMessage,
 } from './messageCache.ts';
+import { withTimeout } from './runtimeResilience.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -70,6 +71,7 @@ let cachedRuntime: RuntimeBundle | null = null;
 const spamTracker = new Map<string, { timestamps: number[]; lastText: string; repeatCount: number }>();
 const stickerSpamTracker = new Map<string, number[]>();
 const GROUP_METADATA_TTL_MS = 30_000;
+const MAX_GROUP_METADATA_CACHE = 100;
 const groupMetadataCache = new Map<string, { data: any; expiresAt: number }>();
 
 export function invalidateGroupMetadataCache(groupId?: string): void {
@@ -87,8 +89,16 @@ async function getCachedGroupMetadata(sock: any, groupId: string): Promise<any> 
   if (cached && cached.expiresAt > now) {
     return cached.data;
   }
-  const fresh = await sock.groupMetadata(groupId);
+  const fresh = await withTimeout(
+    Promise.resolve(sock.groupMetadata(groupId)),
+    8000,
+    'Group metadata lookup timed out'
+  );
   if (fresh && typeof fresh === 'object') {
+    if (groupMetadataCache.size >= MAX_GROUP_METADATA_CACHE) {
+      const oldest = groupMetadataCache.keys().next().value;
+      if (oldest) groupMetadataCache.delete(oldest);
+    }
     groupMetadataCache.set(groupId, { data: fresh, expiresAt: now + GROUP_METADATA_TTL_MS });
   }
   return fresh;
@@ -643,13 +653,17 @@ export async function executeFolderCommand(
 
   const sessionNumber = normalizeNum(ownerPhone || botNum) || 'primary';
 
-  const result = await rt.sessionContext.runWithSession(
-    {
-      number: sessionNumber,
-      sock: proxiedSock,
-      getSock: () => proxiedSock,
-    },
-    async () => cmd.execute(proxiedSock, msg, args, extra)
+  const result = await withTimeout(
+    rt.sessionContext.runWithSession(
+      {
+        number: sessionNumber,
+        sock: proxiedSock,
+        getSock: () => proxiedSock,
+      },
+      async () => cmd.execute(proxiedSock, msg, args, extra)
+    ),
+    45_000,
+    `Command "${commandName || cmd.name}" timed out after 45s. Please try again.`
   );
 
   if (typeof result === 'string' && result.trim() && capturedText === null && !proxiedSock?.sendMessage) {
@@ -901,6 +915,10 @@ export async function runPassiveFolderHooks(options: {
                 rec.lastText = cleanTrim;
                 rec.repeatCount = 1;
               }
+              if (spamTracker.size > 500) {
+                const oldest = spamTracker.keys().next().value;
+                if (oldest) spamTracker.delete(oldest);
+              }
               spamTracker.set(key, rec);
               if (rec.timestamps.length >= 5 || rec.repeatCount >= 3) {
                 rec.timestamps = [];
@@ -918,7 +936,7 @@ export async function runPassiveFolderHooks(options: {
             const botMentioned = mentioned.some((j: string) => normalizeNum(j) === botNum || j === sock?.user?.lid);
             const repliedToBot = ctx?.participant && (normalizeNum(ctx.participant) === botNum || ctx.participant === sock?.user?.lid);
             if ((botMentioned || repliedToBot) && cb && typeof cb.handleChat === 'function') {
-              await cb.handleChat(proxiedSock, msg, cleanTrim, senderJid);
+              await withTimeout(Promise.resolve(cb.handleChat(proxiedSock, msg, cleanTrim, senderJid)), 15_000, 'Chatbot hook timeout');
               return true;
             }
           }
@@ -930,14 +948,14 @@ export async function runPassiveFolderHooks(options: {
           if (triggers && Object.keys(triggers).length > 0) {
             const ar = commandsMap.get('autoreply');
             if (ar && typeof ar.handleMessage === 'function') {
-              await ar.handleMessage(proxiedSock, msg, extra);
+              await withTimeout(Promise.resolve(ar.handleMessage(proxiedSock, msg, extra)), 12_000, 'Autoreply hook timeout');
             }
           }
 
           // 4. First-message auto-responder (private chat when configured)
           const fm = commandsMap.get('firstmessage');
           if (!isGroup && fm && typeof fm.handleMessage === 'function' && rt.database.getGlobalSetting('firstmessage_enabled')) {
-            await fm.handleMessage(proxiedSock, msg, extra);
+            await withTimeout(Promise.resolve(fm.handleMessage(proxiedSock, msg, extra)), 12_000, 'Firstmessage hook timeout');
           }
         }
 
@@ -952,7 +970,7 @@ export async function runPassiveFolderHooks(options: {
             msg?.message?.audioMessage?.viewOnce
         );
         if (avo && typeof avo.handleMessage === 'function' && hasVo) {
-          await avo.handleMessage(proxiedSock, msg, extra);
+          await withTimeout(Promise.resolve(avo.handleMessage(proxiedSock, msg, extra)), 15_000, 'Anti-viewonce hook timeout');
         }
 
         return false;

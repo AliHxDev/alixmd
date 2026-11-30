@@ -115,6 +115,11 @@ import {
   type MultiSessionVault,
   type VaultSessionEntry,
 } from './sessionCloudSync.ts';
+import {
+  AbsentRecoveryLimiter,
+  withTimeout,
+  buildCachedImageProtoPayload,
+} from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 
 // Optimize libvips (Sharp) native memory footprint for 512MB Render containers
@@ -560,6 +565,9 @@ class WhatsAppService {
   private groupScheduleTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
   private watchdogInterval: NodeJS.Timeout | null = null;
+  private absentRecoveryLimiter = new AbsentRecoveryLimiter();
+  private primaryWatchdogProbeFailures = 0;
+  private secondaryWatchdogProbeFailures = new Map<string, number>();
 
   // Metrics for admin monitoring
   private processedMessagesCount = 0;
@@ -874,23 +882,55 @@ class WhatsAppService {
           }
         }
 
-        // 2. If connected, verify socket WebSocket readiness and send keepalive probe
+        // 2. If connected, verify socket WebSocket readiness and actively probe for zombie sockets
         if (this.connectionState === 'open' && this.sock) {
-          const wsState = (this.sock as any).ws?.readyState;
-          // WebSocket readyState: 0=CONNECTING, 1=OPEN, 2=CLOSING, 3=CLOSED
-          if (wsState === 2 || wsState === 3) {
+          const ws = (this.sock as any).ws;
+          const wsState = ws?.readyState;
+          const wsClosed = wsState === 2 || wsState === 3 || ws?.isOpen === false;
+          if (wsClosed) {
+            this.primaryWatchdogProbeFailures = 0;
             this.addLog('Watchdog detected dead WebSocket channel. Triggering instant reconnect...', 'warn');
             this.connectionState = 'close';
             this.initWhatsApp().catch((err) => {
               this.addLog(`Watchdog socket revive error: ${err.message}`, 'error');
             });
+          } else if (typeof (this.sock as any).sendPresenceUpdate === 'function') {
+            const activeSock = this.sock;
+            void withTimeout(
+              Promise.resolve((activeSock as any).sendPresenceUpdate('available')),
+              8000,
+              'Watchdog presence probe timeout'
+            )
+              .then(() => {
+                if (this.sock === activeSock) {
+                  this.primaryWatchdogProbeFailures = 0;
+                }
+              })
+              .catch(() => {
+                if (this.sock !== activeSock || this.isShuttingDown) return;
+                this.primaryWatchdogProbeFailures++;
+                if (this.primaryWatchdogProbeFailures >= 3 && !this.isInitializing) {
+                  this.primaryWatchdogProbeFailures = 0;
+                  this.addLog('Watchdog detected unresponsive zombie socket after 3 failed probes. Reviving...', 'warn');
+                  try {
+                    activeSock.end(undefined);
+                  } catch {}
+                  this.connectionState = 'close';
+                  this.initWhatsApp().catch((err) => {
+                    this.addLog(`Watchdog zombie revive error: ${err.message}`, 'error');
+                  });
+                }
+              });
           }
         }
 
         // 3. Monitor all connected secondary user sockets so none silently go stale
         for (const [secPhone, info] of Array.from(this.secondarySessions.entries())) {
-          const wsState = (info.sock as any)?.ws?.readyState;
-          if ((wsState === 2 || wsState === 3) && !this.secondaryReconnectTimers.has(secPhone)) {
+          const ws = (info.sock as any)?.ws;
+          const wsState = ws?.readyState;
+          const wsClosed = wsState === 2 || wsState === 3 || ws?.isOpen === false;
+          if (wsClosed && !this.secondaryReconnectTimers.has(secPhone)) {
+            this.secondaryWatchdogProbeFailures.delete(secPhone);
             this.addLog(`Watchdog detected dead channel for secondary user +${secPhone}. Reviving...`, 'warn');
             try {
               info.sock.end(undefined);
@@ -899,6 +939,34 @@ class WhatsAppService {
             this.finalizeSecondarySessionAfterPairing(info.dir, secPhone, 'Pairing Code', {
               isRestore: true,
             }).catch(() => {});
+          } else if (!wsClosed && typeof (info.sock as any)?.sendPresenceUpdate === 'function') {
+            const secSock = info.sock;
+            void withTimeout(
+              Promise.resolve((secSock as any).sendPresenceUpdate('available')),
+              8000,
+              'Secondary probe timeout'
+            )
+              .then(() => {
+                if (this.secondarySessions.get(secPhone)?.sock === secSock) {
+                  this.secondaryWatchdogProbeFailures.delete(secPhone);
+                }
+              })
+              .catch(() => {
+                if (this.secondarySessions.get(secPhone)?.sock !== secSock || this.isShuttingDown) return;
+                const nextFailures = (this.secondaryWatchdogProbeFailures.get(secPhone) || 0) + 1;
+                this.secondaryWatchdogProbeFailures.set(secPhone, nextFailures);
+                if (nextFailures >= 3 && !this.secondaryReconnectTimers.has(secPhone)) {
+                  this.secondaryWatchdogProbeFailures.delete(secPhone);
+                  this.addLog(`Watchdog detected zombie channel for +${secPhone}. Reviving...`, 'warn');
+                  try {
+                    secSock.end(undefined);
+                  } catch {}
+                  this.secondarySessions.delete(secPhone);
+                  this.finalizeSecondarySessionAfterPairing(info.dir, secPhone, 'Pairing Code', {
+                    isRestore: true,
+                  }).catch(() => {});
+                }
+              });
           }
         }
       } catch (err: any) {
@@ -1222,9 +1290,7 @@ class WhatsAppService {
       }
 
       const essential = selectEssentialAuthFiles(rawFiles);
-      for (const [f, content] of Object.entries(essential)) {
-        botDb.saveSessionAuthFile(cleanPhone, f, content);
-      }
+      botDb.saveSessionAuthFilesBatch(cleanPhone, essential);
 
       if (essential['creds.json']) {
         try {
@@ -1258,6 +1324,7 @@ class WhatsAppService {
         );
       }
 
+      botDb.checkpointWal('PASSIVE');
       this.scheduleCloudVaultSync();
     } catch (err: any) {
       console.warn(`[syncSessionDirToDatabase:${cleanPhone}] ${err.message}`);
@@ -1366,10 +1433,13 @@ class WhatsAppService {
     if (this.cloudSyncTimer.unref) this.cloudSyncTimer.unref();
   }
 
-  public async flushCloudVaultNow(): Promise<boolean> {
+  public async flushCloudVaultNow(allowEmptySessions = false): Promise<boolean> {
     if (!sessionCloudSync.isConfigured()) return false;
     try {
       const vault = this.buildMultiSessionVault();
+      if (!allowEmptySessions && Object.keys(vault.sessions || {}).length === 0) {
+        return false;
+      }
       return await sessionCloudSync.pushVault(vault);
     } catch {
       return false;
@@ -1443,13 +1513,14 @@ class WhatsAppService {
       for (const [secPhone, info] of this.secondarySessions.entries()) {
         this.syncSessionDirToDatabase(secPhone, info.dir, false);
       }
+      botDb.checkpointWal('TRUNCATE');
     } catch {}
 
     // Push encrypted Cloud Vault with a 4.5s hard ceiling so Render never SIGKILLs mid-flush
     if (sessionCloudSync.isConfigured()) {
       try {
         await Promise.race([
-          this.flushCloudVaultNow(),
+          this.flushCloudVaultNow(false),
           new Promise((resolve) => setTimeout(resolve, 4500)),
         ]);
       } catch {}
@@ -1638,17 +1709,27 @@ class WhatsAppService {
     return this.sock !== null && this.connectionState === 'open';
   }
 
-  public sendPresenceKeepAlive(): void {
+  public async sendPresenceKeepAlive(): Promise<void> {
     if (this.isShuttingDown) return;
+    const tasks: Promise<any>[] = [];
     if (this.sock && this.connectionState === 'open') {
       try {
-        (this.sock as any).sendPresenceUpdate?.('available').catch(() => {});
+        const p = (this.sock as any).sendPresenceUpdate?.('available');
+        if (p && typeof p.then === 'function') {
+          tasks.push(withTimeout(p, 8000, 'Presence update timeout').catch(() => {}));
+        }
       } catch {}
     }
     for (const info of this.secondarySessions.values()) {
       try {
-        (info.sock as any).sendPresenceUpdate?.('available').catch(() => {});
+        const p = (info.sock as any).sendPresenceUpdate?.('available');
+        if (p && typeof p.then === 'function') {
+          tasks.push(withTimeout(p, 8000, 'Secondary presence timeout').catch(() => {}));
+        }
       } catch {}
+    }
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
     }
   }
 
@@ -1691,6 +1772,64 @@ class WhatsAppService {
       console.warn(`[prepareImageMessage] Media prep warning: ${mediaErr?.message}`);
     }
     return null;
+  }
+
+  private async sendCachedBannerReply(
+    sock: WASocket,
+    remoteJid: string,
+    options: {
+      imageBuffer: Buffer;
+      cacheKey?: string;
+      caption: string;
+      contextInfo?: any;
+      mentions?: string[];
+      quoted?: any;
+    }
+  ): Promise<any> {
+    const preparedImg = await this.getOrPrepareImageMessage(sock, options.imageBuffer, options.cacheKey);
+    if (preparedImg) {
+      const msgContent = buildCachedImageProtoPayload({
+        preparedImageMessage: preparedImg,
+        caption: options.caption,
+        contextInfo: options.contextInfo,
+        mentions: options.mentions,
+      });
+      if (msgContent) {
+        try {
+          const waMsg = generateWAMessageFromContent(remoteJid, msgContent as any, {
+            quoted: options.quoted,
+            userJid: sock.user?.id || this.userJid || '123456789@s.whatsapp.net',
+          } as any);
+          if (waMsg?.key?.id) {
+            this.botSentMessageIds.add(waMsg.key.id);
+          }
+          await withTimeout(
+            Promise.resolve(
+              sock.relayMessage(remoteJid, waMsg.message!, {
+                messageId: waMsg.key.id!,
+              })
+            ),
+            15_000,
+            'Cached banner relay timed out'
+          );
+          return waMsg;
+        } catch {
+          this.preparedMediaCache.delete(sock);
+        }
+      }
+    }
+
+    const fallbackPayload: any = {
+      image: options.imageBuffer,
+      caption: options.caption,
+      ...(options.contextInfo ? { contextInfo: options.contextInfo } : {}),
+      ...(options.mentions && options.mentions.length > 0 ? { mentions: options.mentions } : {}),
+    };
+    return await withTimeout(
+      sock.sendMessage(remoteJid, fallbackPayload, options.quoted ? { quoted: options.quoted } : undefined),
+      20_000,
+      'Image reply timed out'
+    );
   }
 
   private warmUpSocketForInstantMenu(sock: WASocket): void {
@@ -2253,9 +2392,9 @@ class WhatsAppService {
               });
             }
             try {
-              const b1 = path.resolve(process.cwd(), 'data', 'session_backup.json');
+              const b1 = path.join(this.dataRoot, 'session_backup.json');
               if (fs.existsSync(b1)) fs.unlinkSync(b1);
-              const b2 = path.resolve(process.cwd(), 'data', 'session_full_backup.json');
+              const b2 = path.join(this.dataRoot, 'session_full_backup.json');
               if (fs.existsSync(b2)) fs.unlinkSync(b2);
             } catch {}
             botDb.logAudit('SESSION_LOGOUT', `WhatsApp session for ${loggedOutPhone ? `+${loggedOutPhone}` : 'active account'} logged out and cleaned`);
@@ -4494,6 +4633,15 @@ class WhatsAppService {
                 m?.messageStubParameters?.[0] === 'Message absent from node')
             ) {
               const isConfirmedViewOnce = Boolean(m?.key?.isViewOnce || isKnownViewOnceId(m.key.id));
+              const recoveryGate = this.absentRecoveryLimiter.evaluate({
+                msgId: m.key.id,
+                isConfirmedViewOnce,
+                upsertType: type,
+                batchSize: messages.length,
+              });
+              if (!recoveryGate.allowed) {
+                continue;
+              }
               if (isConfirmedViewOnce) {
                 if (m.key) {
                   (m.key as any).isViewOnce = true;
@@ -4600,7 +4748,7 @@ class WhatsAppService {
                       (m.key.remoteJidAlt ? getCachedViewOnceBuffer(m.key.id, m.key.remoteJidAlt) : null);
                     if (!alreadyResolved && batchKeys.length > 0) {
                       await (sock as any).sendPeerDataOperationMessage({
-                        placeholderMessageResendRequest: batchKeys.slice(0, 8),
+                        placeholderMessageResendRequest: batchKeys.slice(0, 4),
                         peerDataOperationRequestType: 4,
                       });
                     }
@@ -4626,7 +4774,7 @@ class WhatsAppService {
                       if (existingMeta && (existingMeta.hasUrl || existingMeta.hasDirectPath)) return;
 
                       const histJids = await resolveAllCandidateChats();
-                      for (const rJid of histJids.slice(0, 3)) {
+                      for (const rJid of histJids.slice(0, 2)) {
                         await (sock as any)
                           .fetchMessageHistory(8, {
                             remoteJid: rJid,
@@ -5148,50 +5296,54 @@ class WhatsAppService {
             }
 
             // Route command through the command parser (.menu / .swipemenu + dynamic plugins)
-            const responseText = await Promise.resolve(
-              handleCommand(rawText, {
-                senderName,
-                isWhatsappConnected: true,
-                startTime: this.processStartTime,
-                sock,
-                rawMessage: msg,
-                remoteJid,
-                senderJid,
-                ownerPhone: cleanOverridePhone || this.phoneNumber || undefined,
-                prefixOverride: configuredPrefix,
-                botNameOverride: effectiveBotName,
-                ownerNameOverride: effectiveOwnerName,
-                onMessageSent: (sentId: string, text: string) => {
-                  this.botSentMessageIds.add(sentId);
-                  if (this.botSentMessageIds.size > 500) {
-                    const oldest = this.botSentMessageIds.values().next().value;
-                    if (oldest) this.botSentMessageIds.delete(oldest);
-                  }
-                  setImmediate(() => {
-                    try {
-                      botDb.saveMessage({
-                        id: sentId,
-                        sessionId: cleanOverridePhone || this.phoneNumber || 'primary',
-                        remoteJid,
-                        chatName: chatDisplay,
-                        senderName: 'ALI-MD BOT',
-                        text,
-                        direction: 'out',
-                        isCommand: true,
-                        timestamp: Date.now(),
-                      });
-                    } catch (err: any) {
-                      console.warn(`[saveMessage:onSent] ${err?.message}`);
+            const responseText = await withTimeout(
+              Promise.resolve(
+                handleCommand(rawText, {
+                  senderName,
+                  isWhatsappConnected: true,
+                  startTime: this.processStartTime,
+                  sock,
+                  rawMessage: msg,
+                  remoteJid,
+                  senderJid,
+                  ownerPhone: cleanOverridePhone || this.phoneNumber || undefined,
+                  prefixOverride: configuredPrefix,
+                  botNameOverride: effectiveBotName,
+                  ownerNameOverride: effectiveOwnerName,
+                  onMessageSent: (sentId: string, text: string) => {
+                    this.botSentMessageIds.add(sentId);
+                    if (this.botSentMessageIds.size > 500) {
+                      const oldest = this.botSentMessageIds.values().next().value;
+                      if (oldest) this.botSentMessageIds.delete(oldest);
                     }
-                  });
-                  this.executedCommandsCount++;
-                  this.addLog(
-                    `⚡ Executed "${cmdName}" for ${senderName} in ${chatDisplay}`,
-                    'success'
-                  );
-                },
-              })
-            );
+                    setImmediate(() => {
+                      try {
+                        botDb.saveMessage({
+                          id: sentId,
+                          sessionId: cleanOverridePhone || this.phoneNumber || 'primary',
+                          remoteJid,
+                          chatName: chatDisplay,
+                          senderName: 'ALI-MD BOT',
+                          text,
+                          direction: 'out',
+                          isCommand: true,
+                          timestamp: Date.now(),
+                        });
+                      } catch (err: any) {
+                        console.warn(`[saveMessage:onSent] ${err?.message}`);
+                      }
+                    });
+                    this.executedCommandsCount++;
+                    this.addLog(
+                      `⚡ Executed "${cmdName}" for ${senderName} in ${chatDisplay}`,
+                      'success'
+                    );
+                  },
+                })
+              ),
+              50_000,
+              `⏱️ Command *${cmdName}* timed out. Please try again.`
+            ).catch((err: any) => `⚠️ ${err?.message || 'Command timed out.'}`);
 
             if (!responseText) return;
 
@@ -5371,15 +5523,13 @@ class WhatsAppService {
                 if (interactiveSectionMsg?.key?.id) {
                   sent = interactiveSectionMsg;
                 } else if (imageBuffer && imageBuffer.length > 0 && responseText.length <= 3600) {
-                  sent = await sock.sendMessage(
-                    remoteJid,
-                    {
-                      image: imageBuffer,
-                      caption: responseText,
-                      ...(contextInfo ? { contextInfo } : {}),
-                    },
-                    { quoted: msg }
-                  );
+                  sent = await this.sendCachedBannerReply(sock, remoteJid, {
+                    imageBuffer,
+                    cacheKey: menuImageUrl,
+                    caption: responseText,
+                    contextInfo,
+                    quoted: msg,
+                  });
                 } else {
                   sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
                 }
@@ -5400,15 +5550,13 @@ class WhatsAppService {
                 if (carouselSent?.key?.id) {
                   sent = carouselSent;
                 } else if (imageBuffer && imageBuffer.length > 0) {
-                  sent = await sock.sendMessage(
-                    remoteJid,
-                    {
-                      image: imageBuffer,
-                      caption: responseText,
-                      ...(contextInfo ? { contextInfo } : {}),
-                    },
-                    { quoted: msg }
-                  );
+                  sent = await this.sendCachedBannerReply(sock, remoteJid, {
+                    imageBuffer,
+                    cacheKey: menuImageUrl,
+                    caption: responseText,
+                    contextInfo,
+                    quoted: msg,
+                  });
                 } else {
                   sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
                 }
@@ -5511,15 +5659,13 @@ class WhatsAppService {
                 if (interactiveGreetingSent?.key?.id) {
                   sent = interactiveGreetingSent;
                 } else if (imageBuffer && imageBuffer.length > 0) {
-                  sent = await sock.sendMessage(
-                    remoteJid,
-                    {
-                      image: imageBuffer,
-                      caption: responseText,
-                      ...(contextInfo ? { contextInfo } : {}),
-                    },
-                    { quoted: msg }
-                  );
+                  sent = await this.sendCachedBannerReply(sock, remoteJid, {
+                    imageBuffer,
+                    cacheKey: menuImageUrl,
+                    caption: responseText,
+                    contextInfo,
+                    quoted: msg,
+                  });
                 } else {
                   sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
                 }
@@ -5530,11 +5676,13 @@ class WhatsAppService {
                 for (let ci = 0; ci < chunks.length; ci++) {
                   const chunkText = chunks[ci];
                   if (ci === 0 && firstImg && firstImg.length > 0 && chunkText.length <= 3500) {
-                    const firstSent = await sock.sendMessage(
-                      remoteJid,
-                      { image: firstImg, caption: chunkText, ...(contextInfo ? { contextInfo } : {}) },
-                      { quoted: msg }
-                    );
+                    const firstSent = await this.sendCachedBannerReply(sock, remoteJid, {
+                      imageBuffer: firstImg,
+                      cacheKey: menuImageUrl,
+                      caption: chunkText,
+                      contextInfo,
+                      quoted: msg,
+                    });
                     if (firstSent?.key?.id) {
                       sent = firstSent;
                       this.botSentMessageIds.add(firstSent.key.id);
@@ -5553,7 +5701,7 @@ class WhatsAppService {
                 }
               } else {
                 // All other commands (.ping, .runtime, .owner, .info, .support, custom commands, etc.):
-                // Attach the user's configured picture whenever menu_image_enabled is active!
+                // Reuse cached CDN banner image (zero re-upload delay!) whenever menu_image_enabled is active!
                 const cmdImageBuffer =
                   menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
                 hasImageAttachment = Boolean(cmdImageBuffer && cmdImageBuffer.length > 0);
@@ -5561,20 +5709,17 @@ class WhatsAppService {
                 if (cmdImageBuffer && cmdImageBuffer.length > 0) {
                   const isLongCaption = responseText.length > 3500;
                   if (!isLongCaption) {
-                    const imgPayload: any = {
-                      image: cmdImageBuffer,
-                      caption: responseText,
-                      ...(contextInfo ? { contextInfo } : {}),
-                      ...(mentionMatches.length > 0 ? { mentions: mentionMatches } : {}),
-                    };
                     try {
-                      sent = await sock.sendMessage(remoteJid, imgPayload, { quoted: msg });
+                      sent = await this.sendCachedBannerReply(sock, remoteJid, {
+                        imageBuffer: cmdImageBuffer,
+                        cacheKey: menuImageUrl,
+                        caption: responseText,
+                        contextInfo,
+                        mentions: mentionMatches,
+                        quoted: msg,
+                      });
                     } catch {
-                      try {
-                        sent = await sock.sendMessage(remoteJid, imgPayload);
-                      } catch {
-                        sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
-                      }
+                      sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
                     }
                   } else {
                     const richTextPayload: any = {
@@ -6790,9 +6935,9 @@ class WhatsAppService {
       botDb.deleteSessionBackup(cleanPhone);
       botDb.deleteSessionAuthFiles(cleanPhone);
       try {
-        const backupFile = path.resolve(process.cwd(), 'data', 'session_backup.json');
+        const backupFile = path.join(this.dataRoot, 'session_backup.json');
         if (fs.existsSync(backupFile)) fs.unlinkSync(backupFile);
-        const fullBackupFile = path.resolve(process.cwd(), 'data', 'session_full_backup.json');
+        const fullBackupFile = path.join(this.dataRoot, 'session_full_backup.json');
         if (fs.existsSync(fullBackupFile)) fs.unlinkSync(fullBackupFile);
       } catch {}
 
@@ -7314,11 +7459,11 @@ class WhatsAppService {
     this.cleanSessionFolder();
 
     try {
-      const backupFile = path.resolve(process.cwd(), 'data', 'session_backup.json');
+      const backupFile = path.join(this.dataRoot, 'session_backup.json');
       if (fs.existsSync(backupFile)) {
         fs.unlinkSync(backupFile);
       }
-      const fullBackupFile = path.resolve(process.cwd(), 'data', 'session_full_backup.json');
+      const fullBackupFile = path.join(this.dataRoot, 'session_full_backup.json');
       if (fs.existsSync(fullBackupFile)) {
         fs.unlinkSync(fullBackupFile);
       }
