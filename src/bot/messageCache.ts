@@ -416,6 +416,115 @@ export function inspectMessageMediaMeta(message: any): {
   };
 }
 
+export interface EditedMessageDetails {
+  isEdit: boolean;
+  originalMsgId: string;
+  newText: string;
+  editedMessageProto: any;
+  editorJid?: string;
+}
+
+const editedMessageHistoryStore = new Map<string, string>();
+const MAX_EDIT_HISTORY = 600;
+
+function extractPlainTextFromProto(m: any): string {
+  if (!m || typeof m !== 'object') return '';
+  const { inner } = unwrapDeep(m);
+  const target = inner && typeof inner === 'object' ? inner : m;
+  return String(
+    target.conversation ||
+      target.extendedTextMessage?.text ||
+      target.imageMessage?.caption ||
+      target.videoMessage?.caption ||
+      target.documentMessage?.caption ||
+      ''
+  ).trim();
+}
+
+export function extractEditedMessageDetails(msg: any): EditedMessageDetails | null {
+  if (!msg || !msg.message || typeof msg.message !== 'object') return null;
+
+  let m = msg.message;
+  for (let i = 0; i < 6 && m && typeof m === 'object'; i++) {
+    if (m.ephemeralMessage?.message) m = m.ephemeralMessage.message;
+    else if (m.deviceSentMessage?.message) m = m.deviceSentMessage.message;
+    else if (m.futureProofMessage?.message) m = m.futureProofMessage.message;
+    else if (m.botInvokeMessage?.message) m = m.botInvokeMessage.message;
+    else break;
+  }
+
+  let protoMsg: any = null;
+  let innerEdited: any = null;
+  let fallbackKeyId = '';
+
+  if (m?.editedMessage?.message?.protocolMessage) {
+    protoMsg = m.editedMessage.message.protocolMessage;
+    innerEdited = protoMsg.editedMessage;
+    fallbackKeyId = String(protoMsg.key?.id || m.editedMessage?.key?.id || '').trim();
+  } else if (m?.protocolMessage && (m.protocolMessage.type === 14 || m.protocolMessage.editedMessage)) {
+    protoMsg = m.protocolMessage;
+    innerEdited = protoMsg.editedMessage;
+    fallbackKeyId = String(protoMsg.key?.id || '').trim();
+  } else if (m?.editedMessage?.message) {
+    innerEdited = m.editedMessage.message;
+    fallbackKeyId = String(m.editedMessage?.key?.id || msg?.key?.id || '').trim();
+  }
+
+  if (!innerEdited || typeof innerEdited !== 'object') {
+    return null;
+  }
+
+  const originalMsgId = String(protoMsg?.key?.id || fallbackKeyId || msg?.key?.id || '').trim();
+  if (!originalMsgId) return null;
+
+  const newText = extractPlainTextFromProto(innerEdited);
+  if (!newText) return null;
+
+  const editorJid = String(
+    msg?.key?.participantAlt ||
+      msg?.key?.participant ||
+      protoMsg?.key?.participant ||
+      (!String(msg?.key?.remoteJid || '').endsWith('@g.us')
+        ? msg?.key?.remoteJidAlt || msg?.key?.remoteJid
+        : '') ||
+      ''
+  ).trim();
+
+  return {
+    isEdit: true,
+    originalMsgId,
+    newText,
+    editedMessageProto: innerEdited,
+    editorJid: editorJid || undefined,
+  };
+}
+
+export function getPreviousTextForEditedMessage(
+  originalMsgId: string,
+  remoteJid?: string | null,
+  newText?: string | null
+): string | null {
+  const cleanId = String(originalMsgId || '').trim();
+  if (!cleanId) return null;
+  const cleanNew = String(newText || '').trim();
+  if (cleanNew) {
+    const exactHistory = editedMessageHistoryStore.get(`${cleanId}::${cleanNew}`);
+    if (exactHistory) return exactHistory;
+  }
+  const latestHistory = editedMessageHistoryStore.get(cleanId);
+  if (latestHistory && (!cleanNew || latestHistory !== cleanNew)) {
+    return latestHistory;
+  }
+  const cached = getCachedMessage(cleanId, remoteJid);
+  if (cached?.message) {
+    const cachedText = extractPlainTextFromProto(cached.message);
+    if (cachedText && (!cleanNew || cachedText !== cleanNew)) {
+      return cachedText;
+    }
+  }
+  return null;
+}
+
 export function cacheIncomingMessage(msg: any): void {
   if (!msg || !msg.key?.id) return;
   const msgId = String(msg.key.id).trim();
@@ -429,6 +538,37 @@ export function cacheIncomingMessage(msg: any): void {
   }
 
   if (!msg.message) return;
+
+  // Check if this incoming message is an EDIT of a previously cached message.
+  // If so, preserve the previous text in editedMessageHistoryStore BEFORE updating the cached message!
+  const editDetails = extractEditedMessageDetails(msg);
+  if (editDetails && editDetails.isEdit && editDetails.originalMsgId) {
+    const targetId = editDetails.originalMsgId;
+    const prevCached = (remoteJid ? memoryStore.get(`${remoteJid}:${targetId}`) : null) || memoryStore.get(targetId);
+    const prevText = prevCached?.message ? extractPlainTextFromProto(prevCached.message) : '';
+    if (prevText && prevText !== editDetails.newText) {
+      editedMessageHistoryStore.set(`${targetId}::${editDetails.newText}`, prevText);
+      editedMessageHistoryStore.set(targetId, prevText);
+      while (editedMessageHistoryStore.size > MAX_EDIT_HISTORY) {
+        const oldestKey = editedMessageHistoryStore.keys().next().value;
+        if (!oldestKey) break;
+        editedMessageHistoryStore.delete(oldestKey);
+      }
+    }
+    const updatedContainer = {
+      ...(prevCached || msg),
+      key: prevCached?.key || { ...msg.key, id: targetId },
+      message: editDetails.editedMessageProto,
+    };
+    if (remoteJid) {
+      setMemoryEntry(`${remoteJid}:${targetId}`, updatedContainer);
+    }
+    if (remoteJidAlt) {
+      setMemoryEntry(`${remoteJidAlt}:${targetId}`, updatedContainer);
+    }
+    setMemoryEntry(targetId, updatedContainer);
+    return;
+  }
 
   const { isViewOnce: wrapperIsViewOnce } = unwrapDeep(msg.message);
   const mediaEntry = findMediaEntry(msg.message);

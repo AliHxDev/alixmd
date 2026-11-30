@@ -270,6 +270,55 @@ test('resolveIncomingCommand resolves menu, swipemenu, pair, mnu_* buttons, and 
   assert.equal(resolveIncomingCommand('not a command at all'), null);
 });
 
+test('Strict custom prefix: changing . -> , -> ! immediately disables old prefixes across all command matchers', () => {
+  // When active prefix is ',' -> ',' works, '.' and '!' MUST NOT work
+  assert.equal(isBotCommand(',menu', ','), true);
+  assert.equal(isBotCommand(',ping', ','), true);
+  assert.equal(isBotCommand(',calc 2+2', ','), true);
+  assert.equal(isMenuCommand(',menu', ','), true);
+  assert.equal(isMenuOverviewQuery(',menu', ','), true);
+  assert.equal(isSwipeCarouselCommand(',swipemenu', ','), true);
+  assert.equal(isSwipeCarouselCommand(',swipe menu', ','), true);
+  assert.equal(isPairCommand(',pair 923001234567', ','), true);
+  assert.equal(resolveIncomingCommand(',calc 2+2', ','), ',calc 2+2');
+  assert.ok(handleCommand(',calc 2+2', { prefixOverride: ',', customCommands: [] })?.includes(',calc'));
+
+  assert.equal(isBotCommand('.menu', ','), false);
+  assert.equal(isBotCommand('۔menu', ','), false);
+  assert.equal(isBotCommand('.ping', ','), false);
+  assert.equal(isBotCommand('.calc 2+2', ','), false);
+  assert.equal(isMenuCommand('.menu', ','), false);
+  assert.equal(isMenuOverviewQuery('.menu', ','), false);
+  assert.equal(isSwipeCarouselCommand('.swipemenu', ','), false);
+  assert.equal(isSwipeCarouselCommand('.swipe menu', ','), false);
+  assert.equal(isPairCommand('.pair 923001234567', ','), false);
+  assert.equal(resolveIncomingCommand('.menu', ','), null);
+  assert.equal(resolveIncomingCommand('.calc 2+2', ','), null);
+  assert.equal(handleCommand('.menu', { prefixOverride: ',', customCommands: [] }), null);
+  assert.equal(handleCommand('.calc 2+2', { prefixOverride: ',', customCommands: [] }), null);
+
+  // When active prefix changes again to '!' -> ONLY '!' works; BOTH '.' AND ',' MUST NOT work
+  assert.equal(isBotCommand('!menu', '!'), true);
+  assert.equal(isBotCommand('!calc 2+2', '!'), true);
+  assert.equal(isMenuCommand('!menu', '!'), true);
+  assert.equal(isPairCommand('!pair 923001234567', '!'), true);
+  assert.ok(handleCommand('!calc 2+2', { prefixOverride: '!', customCommands: [] })?.includes('!calc'));
+
+  for (const rejected of ['.menu', '.ping', '.pair 923001234567', '.swipemenu', ',menu', ',ping', ',pair 923001234567', ',swipemenu', ',calc 2+2']) {
+    assert.equal(isBotCommand(rejected, '!'), false, `Expected "${rejected}" to be rejected under prefix "!"`);
+    assert.equal(isMenuCommand(rejected, '!'), false, `Expected "${rejected}" not to match menu under prefix "!"`);
+    assert.equal(isPairCommand(rejected, '!'), false, `Expected "${rejected}" not to match pair under prefix "!"`);
+    assert.equal(isSwipeCarouselCommand(rejected, '!'), false, `Expected "${rejected}" not to match swipemenu under prefix "!"`);
+    assert.equal(handleCommand(rejected, { prefixOverride: '!', customCommands: [] }), null, `Expected handleCommand("${rejected}") to return null under prefix "!"`);
+  }
+
+  // Interactive WhatsApp buttons still work cleanly and map onto the active prefix
+  assert.equal(resolveIncomingCommand('📋 Main Menu', '!'), '!menu');
+  assert.equal(resolveIncomingCommand('mnu_ai', '!'), '!menu ai');
+  assert.equal(resolveIncomingCommand('⚡ Open General', ','), ',menu 1');
+  assert.equal(resolveIncomingCommand('⚡ Open AI', ','), ',menu ai');
+});
+
 test('buildUniformSwipeMenuCards renders 10 uniform-height cards covering all 28 modules', () => {
   const cards = buildUniformSwipeMenuCards({
     prefix: '.',

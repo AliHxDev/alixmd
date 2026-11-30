@@ -62,12 +62,20 @@ import {
   getCachedGeneralMediaBuffer,
   downloadMediaBufferFromMessage,
   triggerGeneralMediaPreDownload,
+  extractEditedMessageDetails,
+  getPreviousTextForEditedMessage,
+  type EditedMessageDetails,
 } from '../bot/messageCache.ts';
 import {
   parseSessionFeatureCommand,
   validateCustomPrefix,
   validateCustomBotName,
   formatMyBotDashboard,
+  pickAutoReactEmoji,
+  formatAfkDuration,
+  DEFAULT_AFK_REASON,
+  applyAutoSocialDlCommandAction,
+  parseGcTimeCommandArgs,
   type ParsedSessionFeatureCommand,
   type SessionFeaturePrefs,
 } from '../bot/sessionFeatures.ts';
@@ -80,6 +88,13 @@ import {
   downloadTikTokVideoWithFallback,
   formatAutoTikTokCaption,
 } from '../bot/autoTiktok.ts';
+import {
+  extractSocialMediaUrl,
+  shouldAutoDownloadSocial,
+  resolveAndDownloadSocialMedia,
+  formatAutoSocialCaption,
+  type SocialMediaLinkMatch,
+} from '../bot/autoSocialDl.ts';
 import { Readable } from 'stream';
 import { normalizePhoneNumber, sanitizePairingCode, parseAutoJoinLink } from '../utils/phone.ts';
 import {
@@ -525,11 +540,16 @@ class WhatsAppService {
   private processedMessageIds = new Set<string>();
   private claimedPublicCommandIds = new Set<string>();
   private claimedAutoTiktokIds = new Set<string>();
+  private claimedAutoDlIds = new Set<string>();
   private botSentMessageIds = new Set<string>();
   private handledCallIds = new Set<string>();
   private handledRevokeIds = new Set<string>();
+  private handledEditKeys = new Set<string>();
+  private handledAutoVvIds = new Set<string>();
+  private afkReplyCooldowns = new Map<string, number>();
   private handledGroupEventKeys = new Map<string, number>();
   private alwaysOnlineTimers = new Map<string, NodeJS.Timeout>();
+  private groupScheduleTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
   private watchdogInterval: NodeJS.Timeout | null = null;
 
@@ -551,8 +571,9 @@ class WhatsAppService {
     // and Render redeploys NEVER force users to disconnect and re-pair!
     void this.bootstrapAllSessionsOnStartup();
 
-    // Start 24/7 continuous connection watchdog
+    // Start 24/7 continuous connection watchdog + Group Time Scheduler (.gctime)
     this.startWatchdog();
+    this.startGroupScheduleWatcher();
 
     // Warm up default & configured menu banners in RAM cache for instantaneous 0ms response
     resolveImageBuffer(DEFAULT_MENU_IMAGE_URL).catch(() => {});
@@ -864,6 +885,118 @@ class WhatsAppService {
     if (this.watchdogInterval.unref) {
       this.watchdogInterval.unref();
     }
+  }
+
+  private startGroupScheduleWatcher(): void {
+    if (this.groupScheduleTimer) {
+      clearInterval(this.groupScheduleTimer);
+    }
+    this.groupScheduleTimer = setInterval(() => {
+      if (this.isShuttingDown) return;
+      void this.checkGroupTimeSchedules();
+    }, 20000);
+    if (this.groupScheduleTimer.unref) {
+      this.groupScheduleTimer.unref();
+    }
+  }
+
+  private async checkGroupTimeSchedules(): Promise<void> {
+    try {
+      const schedules = botDb.getGroupTimeSchedules();
+      const groupIds = Object.keys(schedules);
+      if (!groupIds.length) return;
+
+      const now = new Date();
+      const nowMs = now.getTime();
+      const currentHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      const currentYYYYMMDD = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+      for (const groupId of groupIds) {
+        const sched = schedules[groupId];
+        if (!sched || !groupId.endsWith('@g.us')) continue;
+
+        const cleanPhone = String(sched.sessionPhone || '').replace(/\D/g, '');
+        const secSock = cleanPhone ? this.secondarySessions.get(cleanPhone)?.sock : undefined;
+        const activeSock = secSock || (this.connectionState === 'open' ? this.sock : null);
+        if (!activeSock || typeof (activeSock as any).groupSettingUpdate !== 'function') continue;
+
+        const prefs = botDb.getSessionFeaturePrefs(cleanPhone);
+        const effectiveBotName = prefs.customBotName || botDb.getSettings().bot_name || 'MR ALI MD';
+        const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
+
+        // 1. Countdown Timer Auto-Close
+        if (sched.timerCloseAt && nowMs >= sched.timerCloseAt) {
+          botDb.updateGroupTimeSchedule(groupId, { timerCloseAt: null });
+          try {
+            await activeSock.groupSettingUpdate(groupId, 'announcement');
+            const sent = await activeSock.sendMessage(groupId, {
+              text:
+                `╭━━━〔 🔒 *GROUP AUTO-CLOSED* 〕━━━┈⊷\n` +
+                `┃ ⏰ *Scheduled Timer Completed*\n` +
+                `┃ 🛡️ *Mode:* Only Admins Can Send Messages\n` +
+                `┃ 🤖 *Bot:* ${effectiveBotName}\n` +
+                `╰━━━━━━━━━━━━━━━━━━┈⊷`,
+              ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
+            });
+            if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+          } catch {}
+        }
+
+        // 2. Countdown Timer Auto-Open
+        if (sched.timerOpenAt && nowMs >= sched.timerOpenAt) {
+          botDb.updateGroupTimeSchedule(groupId, { timerOpenAt: null });
+          try {
+            await activeSock.groupSettingUpdate(groupId, 'not_announcement');
+            const sent = await activeSock.sendMessage(groupId, {
+              text:
+                `╭━━━〔 🔓 *GROUP AUTO-OPENED* 〕━━━┈⊷\n` +
+                `┃ ⏰ *Scheduled Timer Completed*\n` +
+                `┃ 💬 *Mode:* All Participants Can Send Messages\n` +
+                `┃ 🤖 *Bot:* ${effectiveBotName}\n` +
+                `╰━━━━━━━━━━━━━━━━━━┈⊷`,
+              ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
+            });
+            if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+          } catch {}
+        }
+
+        // 3. Daily Scheduled Auto-Close
+        if (sched.closeTime && sched.closeTime === currentHHMM && sched.lastClosedDate !== currentYYYYMMDD) {
+          botDb.updateGroupTimeSchedule(groupId, { lastClosedDate: currentYYYYMMDD });
+          try {
+            await activeSock.groupSettingUpdate(groupId, 'announcement');
+            const sent = await activeSock.sendMessage(groupId, {
+              text:
+                `╭━━━〔 🔒 *SCHEDULED GROUP CLOSE* 〕━━━┈⊷\n` +
+                `┃ 🕒 *Time:* ${sched.closeTime}\n` +
+                `┃ 🛡️ *Status:* Group Closed (Admins Only)\n` +
+                (sched.openTime ? `┃ 🔓 *Re-opens At:* ${sched.openTime}\n` : '') +
+                `╰━━━━━━━━━━━━━━━━━━┈⊷`,
+              ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
+            });
+            if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+          } catch {}
+        }
+
+        // 4. Daily Scheduled Auto-Open
+        if (sched.openTime && sched.openTime === currentHHMM && sched.lastOpenedDate !== currentYYYYMMDD) {
+          botDb.updateGroupTimeSchedule(groupId, { lastOpenedDate: currentYYYYMMDD });
+          try {
+            await activeSock.groupSettingUpdate(groupId, 'not_announcement');
+            const sent = await activeSock.sendMessage(groupId, {
+              text:
+                `╭━━━〔 🔓 *SCHEDULED GROUP OPEN* 〕━━━┈⊷\n` +
+                `┃ 🕒 *Time:* ${sched.openTime}\n` +
+                `┃ 💬 *Status:* Group Opened (All Members)\n` +
+                (sched.closeTime ? `┃ 🔒 *Closes At:* ${sched.closeTime}\n` : '') +
+                `╰━━━━━━━━━━━━━━━━━━┈⊷`,
+              ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
+            });
+            if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+          } catch {}
+        }
+      }
+    } catch {}
   }
 
   /**
@@ -2656,6 +2789,411 @@ class WhatsAppService {
     }
   }
 
+  private async handleAutoSocialDownload(params: {
+    sock: WASocket;
+    msg: any;
+    remoteJid: string;
+    socialMatch: SocialMediaLinkMatch;
+    effectiveBotName: string;
+    configuredPrefix: string;
+    senderName: string;
+  }): Promise<void> {
+    const { sock, msg, remoteJid, socialMatch, effectiveBotName, configuredPrefix, senderName } = params;
+    try {
+      await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+
+      const result = await resolveAndDownloadSocialMedia(socialMatch);
+      const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
+      const caption = formatAutoSocialCaption({
+        platform: result.platform,
+        media: result.media,
+        botName: effectiveBotName,
+        prefix: configuredPrefix,
+        isHd: result.video?.isHd ?? true,
+        sizeBytes: result.video?.sizeBytes,
+      });
+
+      if (result.kind === 'images' && result.images && result.images.length > 0) {
+        for (let i = 0; i < result.images.length; i++) {
+          const payload: any = {
+            image: result.images[i],
+            caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
+            ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
+          };
+          const sent = await sock
+            .sendMessage(remoteJid, payload, i === 0 ? { quoted: msg } : undefined)
+            .catch(() => sock.sendMessage(remoteJid, payload));
+          if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+        }
+        this.executedCommandsCount++;
+        await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+        this.addLog(
+          `🎬 Auto-DL [${socialMatch.platform.toUpperCase()}] (${result.images.length} images via ${result.media.provider}) sent for ${senderName}`,
+          'success'
+        );
+        return;
+      }
+
+      if (!result.video) {
+        throw new Error('No downloadable video buffer returned.');
+      }
+
+      const payload: any = {
+        video: result.video.buffer,
+        mimetype: 'video/mp4',
+        caption,
+        ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
+      };
+
+      let sent: any;
+      try {
+        sent = await sock.sendMessage(remoteJid, payload, { quoted: msg });
+      } catch {
+        sent = await sock.sendMessage(remoteJid, payload);
+      }
+
+      if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+      this.executedCommandsCount++;
+      await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+      const sizeMb = (result.video.sizeBytes / (1024 * 1024)).toFixed(1);
+      this.addLog(
+        `🎬 Auto-DL [${socialMatch.platform.toUpperCase()}] (${sizeMb} MB via ${result.media.provider}) sent for ${senderName}`,
+        'success'
+      );
+    } catch (err: any) {
+      await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+      this.addLog(
+        `Auto-DL warning (${socialMatch.platform} ${socialMatch.url.slice(0, 45)}): ${err?.message || err}`,
+        'warn'
+      );
+    }
+  }
+
+  private async handleIncomingMessageEdit(params: {
+    sock: WASocket;
+    msg: any;
+    remoteJid: string;
+    activeSessionPhone: string;
+    sessionPrefs: SessionFeaturePrefs;
+    effectiveBotName: string;
+    editDetails: EditedMessageDetails;
+  }): Promise<void> {
+    const { sock, msg, remoteJid, activeSessionPhone, sessionPrefs, effectiveBotName, editDetails } = params;
+    if (!sessionPrefs.antiEdit) return;
+    if (msg?.key?.fromMe || this.botSentMessageIds.has(editDetails.originalMsgId)) return;
+
+    const editScopeKey =
+      sessionPrefs.antiEditTarget === 'chat'
+        ? `chat:${remoteJid}:${editDetails.originalMsgId}:${editDetails.newText}`
+        : `${activeSessionPhone || 'primary'}:${editDetails.originalMsgId}:${editDetails.newText}`;
+    if (this.handledEditKeys.has(editScopeKey)) return;
+    this.handledEditKeys.add(editScopeKey);
+    if (this.handledEditKeys.size > 600) {
+      const oldest = this.handledEditKeys.values().next().value;
+      if (oldest) this.handledEditKeys.delete(oldest);
+    }
+
+    const previousText =
+      getPreviousTextForEditedMessage(editDetails.originalMsgId, remoteJid, editDetails.newText) ||
+      '(Original message was sent before bot connected)';
+    if (previousText === editDetails.newText) return;
+
+    const ownerPhone =
+      activeSessionPhone ||
+      (sock?.user?.id ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '') ||
+      this.phoneNumber ||
+      '';
+    const ownerSelfJid = ownerPhone ? `${ownerPhone}@s.whatsapp.net` : remoteJid;
+    const targetJid = sessionPrefs.antiEditTarget === 'chat' ? remoteJid : ownerSelfJid;
+
+    const editorRaw =
+      editDetails.editorJid ||
+      msg?.key?.participantAlt ||
+      msg?.key?.participant ||
+      (!remoteJid.endsWith('@g.us') ? msg?.key?.remoteJidAlt || remoteJid : remoteJid);
+    const editorNum = String(editorRaw || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+    const editorTag = editorNum ? `@${editorNum}` : msg?.pushName || 'User';
+    const editorMentionJid = editorNum ? `${editorNum}@s.whatsapp.net` : undefined;
+
+    let chatLabel = remoteJid.endsWith('@g.us') ? 'Group Chat' : `DM (+${editorNum || 'User'})`;
+    if (remoteJid.endsWith('@g.us')) {
+      try {
+        const meta = await sock.groupMetadata(remoteJid).catch(() => null);
+        if (meta?.subject) chatLabel = meta.subject;
+      } catch {}
+    }
+
+    const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
+    const mentions = editorMentionJid ? [editorMentionJid] : [];
+
+    const reportText =
+      `╭━━━〔 ✏️ *ANTI-EDIT DETECTED* 〕━━━┈⊷\n` +
+      `┃ 🤖 *Bot:* ${effectiveBotName}\n` +
+      `┃ 👤 *Sender:* ${editorTag}\n` +
+      `┃ 💬 *Chat:* ${chatLabel}\n` +
+      `┃ 🕒 *Edited At:* ${timeStr}\n` +
+      `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+      `📜 *Original Message:*\n${previousText}\n\n` +
+      `📝 *Edited Message:*\n${editDetails.newText}`;
+
+    try {
+      const sent = await sock.sendMessage(targetJid, {
+        text: reportText,
+        mentions,
+        ...(channelContextInfo
+          ? {
+              contextInfo: {
+                ...channelContextInfo,
+                ...(mentions.length ? { mentionedJid: mentions } : {}),
+              },
+            }
+          : {}),
+      });
+      if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+      this.addLog(`✏️ Anti-Edit logged edited message from ${editorTag} in ${chatLabel}`, 'info');
+    } catch (err: any) {
+      this.addLog(`Anti-Edit logger warning: ${err?.message || err}`, 'warn');
+    }
+  }
+
+  private async handleAutoViewOnceSave(params: {
+    sock: WASocket;
+    msg: any;
+    remoteJid: string;
+    activeSessionPhone: string;
+    sessionPrefs: SessionFeaturePrefs;
+    effectiveBotName: string;
+  }): Promise<void> {
+    const { sock, msg, remoteJid, activeSessionPhone, sessionPrefs, effectiveBotName } = params;
+    if (!sessionPrefs.autoVv || msg?.key?.fromMe) return;
+    const msgId = String(msg?.key?.id || '').trim();
+    if (!msgId || !msg?.message) return;
+
+    const meta = inspectMessageMediaMeta(msg.message);
+    if (!meta.isViewOnce && !msg?.key?.isViewOnce) return;
+
+    const scopeKey =
+      sessionPrefs.autoVvTarget === 'chat'
+        ? `chat:${remoteJid}:${msgId}`
+        : `${activeSessionPhone || 'primary'}:${msgId}`;
+    if (this.handledAutoVvIds.has(scopeKey)) return;
+    this.handledAutoVvIds.add(scopeKey);
+    if (this.handledAutoVvIds.size > 500) {
+      const oldest = this.handledAutoVvIds.values().next().value;
+      if (oldest) this.handledAutoVvIds.delete(oldest);
+    }
+
+    try {
+      // Allow eager pre-download a brief moment to complete if already in flight
+      let voCached = getCachedViewOnceBuffer(msgId, remoteJid);
+      if (!voCached) {
+        await new Promise((r) => setTimeout(r, 450));
+        voCached = getCachedViewOnceBuffer(msgId, remoteJid);
+      }
+
+      let media: {
+        buffer: Buffer;
+        kind: 'image' | 'video' | 'audio' | 'document' | 'sticker';
+        mimetype: string;
+        caption: string;
+        ptt?: boolean;
+      } | null = voCached
+        ? {
+            buffer: voCached.buffer,
+            kind: voCached.kind,
+            mimetype: voCached.mimetype,
+            caption: voCached.caption,
+            ptt: voCached.ptt,
+          }
+        : await downloadMediaBufferFromMessage(msg.message, 20 * 1024 * 1024);
+
+      if (!media && typeof (sock as any).updateMediaMessage === 'function') {
+        try {
+          const refreshed = await (sock as any).updateMediaMessage(msg);
+          if (refreshed?.message) {
+            cacheIncomingMessage({ key: msg.key, message: refreshed.message });
+            media = await downloadMediaBufferFromMessage(refreshed.message, 20 * 1024 * 1024);
+          }
+        } catch {}
+      }
+
+      if (!media || !Buffer.isBuffer(media.buffer) || media.buffer.length === 0) return;
+
+      const ownerPhone =
+        activeSessionPhone ||
+        (sock?.user?.id ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '') ||
+        this.phoneNumber ||
+        '';
+      const ownerSelfJid = ownerPhone ? `${ownerPhone}@s.whatsapp.net` : remoteJid;
+      const targetJid = sessionPrefs.autoVvTarget === 'chat' ? remoteJid : ownerSelfJid;
+
+      const senderRaw =
+        msg?.key?.participantAlt ||
+        msg?.key?.participant ||
+        (!remoteJid.endsWith('@g.us') ? msg?.key?.remoteJidAlt || remoteJid : remoteJid);
+      const senderNum = String(senderRaw || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+      const senderTag = senderNum ? `@${senderNum}` : msg?.pushName || 'User';
+      const senderMentionJid = senderNum ? `${senderNum}@s.whatsapp.net` : undefined;
+      const mentions = senderMentionJid ? [senderMentionJid] : [];
+
+      let chatLabel = remoteJid.endsWith('@g.us') ? 'Group Chat' : `DM (+${senderNum || 'User'})`;
+      if (remoteJid.endsWith('@g.us')) {
+        try {
+          const metaGroup = await sock.groupMetadata(remoteJid).catch(() => null);
+          if (metaGroup?.subject) chatLabel = metaGroup.subject;
+        } catch {}
+      }
+
+      const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
+      const mergedContextInfo = channelContextInfo
+        ? {
+            ...channelContextInfo,
+            ...(mentions.length ? { mentionedJid: mentions } : {}),
+          }
+        : undefined;
+
+      const header =
+        `╭━━━〔 🔓 *AUTO VIEW-ONCE SAVED* 〕━━━┈⊷\n` +
+        `┃ 🤖 *Bot:* ${effectiveBotName}\n` +
+        `┃ 👤 *Sender:* ${senderTag}\n` +
+        `┃ 💬 *Chat:* ${chatLabel}\n` +
+        `┃ 🕒 *Time:* ${timeStr}\n` +
+        `╰━━━━━━━━━━━━━━━━━━┈⊷` +
+        (media.caption ? `\n\n📝 *Caption:* ${media.caption}` : '');
+
+      if (media.kind === 'image') {
+        const sent = await sock.sendMessage(targetJid, {
+          image: media.buffer,
+          caption: header,
+          mentions,
+          ...(mergedContextInfo ? { contextInfo: mergedContextInfo } : {}),
+        });
+        if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+      } else if (media.kind === 'video') {
+        const sent = await sock.sendMessage(targetJid, {
+          video: media.buffer,
+          caption: header,
+          mentions,
+          ...(mergedContextInfo ? { contextInfo: mergedContextInfo } : {}),
+        });
+        if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+      } else if (media.kind === 'audio') {
+        const infoSent = await sock.sendMessage(targetJid, {
+          text: `${header}\n🎙️ *Recovered View-Once Voice Note below:*`,
+          mentions,
+          ...(mergedContextInfo ? { contextInfo: mergedContextInfo } : {}),
+        });
+        if (infoSent?.key?.id) this.botSentMessageIds.add(infoSent.key.id);
+        const audioSent = await sock.sendMessage(targetJid, {
+          audio: media.buffer,
+          mimetype: media.mimetype || 'audio/ogg; codecs=opus',
+          ptt: true,
+        });
+        if (audioSent?.key?.id) this.botSentMessageIds.add(audioSent.key.id);
+      }
+
+      this.addLog(`🔓 Auto View-Once saved ${media.kind} from ${senderTag} in ${chatLabel}`, 'success');
+    } catch (err: any) {
+      this.addLog(`Auto View-Once warning: ${err?.message || err}`, 'warn');
+    }
+  }
+
+  private async handleAfkAutoReply(params: {
+    sock: WASocket;
+    msg: any;
+    remoteJid: string;
+    senderJid: string;
+    activeSessionPhone: string;
+    activeSessionLid: string;
+    sessionPrefs: SessionFeaturePrefs;
+    effectiveBotName: string;
+    effectiveOwnerName: string;
+  }): Promise<void> {
+    const {
+      sock,
+      msg,
+      remoteJid,
+      senderJid,
+      activeSessionPhone,
+      activeSessionLid,
+      sessionPrefs,
+      effectiveBotName,
+      effectiveOwnerName,
+    } = params;
+
+    if (!sessionPrefs.afkEnabled || msg?.key?.fromMe) return;
+    if (msg.message?.protocolMessage || msg.message?.reactionMessage) return;
+
+    const ownerPhoneClean = String(activeSessionPhone || '').replace(/\D/g, '');
+    const ownerLidClean = String(activeSessionLid || '').split('@')[0].split(':')[0].trim();
+    const senderNum = String(senderJid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (ownerPhoneClean && senderNum === ownerPhoneClean) return;
+
+    const isGroup = remoteJid.endsWith('@g.us');
+    if (isGroup) {
+      const m = msg.message || {};
+      const ctx =
+        m.extendedTextMessage?.contextInfo ||
+        m.imageMessage?.contextInfo ||
+        m.videoMessage?.contextInfo ||
+        m.ephemeralMessage?.message?.extendedTextMessage?.contextInfo;
+      const mentioned: string[] = Array.isArray(ctx?.mentionedJid) ? ctx.mentionedJid : [];
+      const quotedParticipant = String(ctx?.participant || '');
+
+      const matchesOwner = (jid: string) => {
+        if (!jid) return false;
+        const cleanNum = jid.split('@')[0].split(':')[0].replace(/\D/g, '');
+        const cleanId = jid.split('@')[0].split(':')[0].trim();
+        return Boolean(
+          (ownerPhoneClean && cleanNum === ownerPhoneClean) ||
+            (ownerLidClean && cleanId === ownerLidClean)
+        );
+      };
+
+      const isOwnerMentioned = mentioned.some(matchesOwner);
+      const isReplyToOwner = matchesOwner(quotedParticipant);
+      if (!isOwnerMentioned && !isReplyToOwner) {
+        return;
+      }
+    }
+
+    const cooldownKey = `${ownerPhoneClean || 'primary'}:${remoteJid}:${senderNum || senderJid}`;
+    const now = Date.now();
+    const lastRepliedAt = this.afkReplyCooldowns.get(cooldownKey) || 0;
+    if (now - lastRepliedAt < 180_000) {
+      return;
+    }
+    this.afkReplyCooldowns.set(cooldownKey, now);
+    if (this.afkReplyCooldowns.size > 600) {
+      const oldest = this.afkReplyCooldowns.keys().next().value;
+      if (oldest) this.afkReplyCooldowns.delete(oldest);
+    }
+
+    const durationLabel = formatAfkDuration(sessionPrefs.afkSince, now);
+    const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
+    const afkCard =
+      `╭━━━〔 💤 *AFK / AUTO-BUSY MODE* 〕━━━┈⊷\n` +
+      `┃ 👑 *Owner:* ${effectiveOwnerName}\n` +
+      `┃ ⏳ *Away For:* ${durationLabel}\n` +
+      `┃ 📝 *Reason:* ${sessionPrefs.afkReason || DEFAULT_AFK_REASON}\n` +
+      `╰━━━━━━━━━━━━━━━━━━┈⊷\n` +
+      `_🤖 Automated reply by *${effectiveBotName}* — Owner will reply as soon as they are back._`;
+
+    try {
+      const sent = await sock.sendMessage(
+        remoteJid,
+        {
+          text: afkCard,
+          ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
+        },
+        { quoted: msg }
+      );
+      if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+    } catch {}
+  }
+
   private async handleSessionFeatureCommand(params: {
     sock: WASocket;
     msg: any;
@@ -2677,6 +3215,7 @@ class WhatsAppService {
       remoteJid,
       senderName,
       activeSessionPhone,
+      isPrimarySession,
       isSessionOwner,
       activeBotMode,
       sessionPrefs,
@@ -2978,6 +3517,413 @@ class WhatsAppService {
         return;
       }
 
+      case 'autodl': {
+        const scopeLabel =
+          sessionPrefs.autoDlScope === 'dm'
+            ? 'DM Only'
+            : sessionPrefs.autoDlScope === 'group'
+            ? 'Groups Only'
+            : 'DM + Groups';
+
+        if (!sub) {
+          await reply(
+            `╭━━━〔 🎬 *AUTO IG / FB / YT HD (${effectiveBotName.toUpperCase()})* 〕━━━┈⊷\n` +
+              `┃ 📡 *Status:* ${sessionPrefs.autoDl ? '✅ ON' : '❌ OFF'}\n` +
+              `┃ 🎯 *Chats:* ${scopeLabel}\n` +
+              `┃ 🌐 *Platforms:* Instagram Reels • Facebook • YouTube Shorts\n` +
+              `┃ 🔒 *Private Mode:* Works even in Private Mode!\n` +
+              `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+              `📌 *Commands:*\n` +
+              `• *${p}autodl on* — Enable HD auto-downloader\n` +
+              `• *${p}autodl off* — Disable auto-downloader\n` +
+              `• *${p}autodl dm* — Auto-download in DMs only\n` +
+              `• *${p}autodl group* — Auto-download in Groups only\n` +
+              `• *${p}autodl all* — Auto-download in both DMs & Groups`
+          );
+          return;
+        }
+
+        const transition = applyAutoSocialDlCommandAction(sessionPrefs, sub, args[1]);
+        if (transition.handled && transition.patch) {
+          const updated = botDb.updateSessionFeaturePrefs(activeSessionPhone, transition.patch);
+          if (!updated.autoDl) {
+            this.addLog(`🎬 Auto-DL (IG/FB/YT) disabled for +${sessionKey}`, 'info');
+            await reply(
+              `❌ *Auto IG / FB / YT Downloader Disabled!*\n` +
+                `Instagram, Facebook & YouTube links will no longer auto-download.\n` +
+                `💡 Turn back on anytime: *${p}autodl on*`
+            );
+            return;
+          }
+          const activeLabel =
+            updated.autoDlScope === 'dm'
+              ? 'DM Only'
+              : updated.autoDlScope === 'group'
+              ? 'Groups Only'
+              : 'DM + Groups';
+          this.addLog(`🎬 Auto-DL (IG/FB/YT) enabled (${activeLabel}) for +${sessionKey}`, 'success');
+          await reply(
+            `✅ *Auto IG / FB / YT Downloader Enabled (${activeLabel})!*\n` +
+              `🎬 Any Instagram Reel, Facebook Video, or YouTube Short sent in *${activeLabel}* will auto-download in *HD with official Channel badge*.\n` +
+              `💡 Turn off anytime: *${p}autodl off*`
+          );
+          return;
+        }
+
+        await reply(
+          `Usage: *${p}autodl on*, *${p}autodl off*, *${p}autodl dm*, *${p}autodl group*, or *${p}autodl all*`
+        );
+        return;
+      }
+
+      case 'autovv': {
+        if (!sub) {
+          await reply(
+            `╭━━━〔 🔓 *AUTO VIEW-ONCE SAVER (${effectiveBotName.toUpperCase()})* 〕━━━┈⊷\n` +
+              `┃ 📡 *Status:* ${sessionPrefs.autoVv ? '✅ ON' : '❌ OFF'}\n` +
+              `┃ 🎯 *Target:* ${sessionPrefs.autoVvTarget === 'dm' ? '📩 Secretly to Your DM' : '💬 Same Chat/Group'}\n` +
+              `┃ 🖼️ *Media:* Photos • Videos • Voice Notes\n` +
+              `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+              `📌 *Commands:*\n` +
+              `• *${p}autovv on* — Secretly save incoming view-once media to your DM\n` +
+              `• *${p}autovv off* — Disable auto view-once saver\n` +
+              `• *${p}autovv dm* — Send saved view-once media to your private DM\n` +
+              `• *${p}autovv chat* — Reveal view-once media directly in the same chat`
+          );
+          return;
+        }
+        if (sub === 'on') {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoVv: true });
+          await reply(
+            `✅ *Auto View-Once Saver Enabled!*\n` +
+              `Any incoming view-once photo, video, or voice note will be automatically revealed and sent to *${
+                sessionPrefs.autoVvTarget === 'dm' ? 'your Private DM' : 'the same chat'
+              }* without typing *${p}vv*.`
+          );
+          return;
+        }
+        if (sub === 'off') {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoVv: false });
+          await reply('❌ *Auto View-Once Saver Disabled.*');
+          return;
+        }
+        if (['dm', 'pm', 'self', 'inbox', 'private'].includes(sub)) {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoVv: true, autoVvTarget: 'dm' });
+          await reply('✅ *Auto View-Once ON (Private DM)* — Incoming view-once media will be secretly forwarded to *your DM*.');
+          return;
+        }
+        if (['chat', 'here', 'same', 'group'].includes(sub)) {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoVv: true, autoVvTarget: 'chat' });
+          await reply('✅ *Auto View-Once ON (Same Chat)* — Incoming view-once media will be revealed *in the same chat*.');
+          return;
+        }
+        await reply(`Usage: *${p}autovv on*, *${p}autovv off*, *${p}autovv dm*, or *${p}autovv chat*`);
+        return;
+      }
+
+      case 'autoread': {
+        if (sub !== 'on' && sub !== 'off') {
+          await reply(
+            `☑️ *Auto-Read Messages (Blue Tick)*\n` +
+              `• *Status:* *${sessionPrefs.autoRead ? '✅ ON' : '❌ OFF'}*\n\n` +
+              `Usage: *${p}autoread on* or *${p}autoread off*`
+          );
+          return;
+        }
+        const enabled = sub === 'on';
+        botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoRead: enabled });
+        await reply(`☑️ *Auto-Read Messages* turned *${enabled ? 'ON ✅ (Auto Blue Tick active)' : 'OFF ❌'}*`);
+        return;
+      }
+
+      case 'autoreact': {
+        if (!sub) {
+          await reply(
+            `╭━━━〔 😍 *AUTO-REACT EMOJI (${effectiveBotName.toUpperCase()})* 〕━━━┈⊷\n` +
+              `┃ 📡 *Status:* ${sessionPrefs.autoReact ? '✅ ON' : '❌ OFF'}\n` +
+              `┃ 🎨 *Mode:* ${sessionPrefs.autoReactMode === 'fixed' ? `Fixed (${sessionPrefs.autoReactEmoji})` : 'Random Emojis (❤️🔥⚡✨👑💎)'}\n` +
+              `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+              `📌 *Commands:*\n` +
+              `• *${p}autoreact on* — Enable auto-reaction on incoming messages\n` +
+              `• *${p}autoreact off* — Disable auto-reaction\n` +
+              `• *${p}autoreact random* — React with random VIP emojis\n` +
+              `• *${p}autoreact ❤️* (or *${p}autoreact emoji 🔥*) — Set a fixed reaction emoji`
+          );
+          return;
+        }
+        if (sub === 'on') {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoReact: true });
+          await reply(
+            `✅ *Auto-React Enabled!*\n` +
+              `Mode: *${sessionPrefs.autoReactMode === 'fixed' ? `Fixed (${sessionPrefs.autoReactEmoji})` : 'Random VIP Emojis'}*`
+          );
+          return;
+        }
+        if (sub === 'off') {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoReact: false });
+          await reply('❌ *Auto-React Disabled.*');
+          return;
+        }
+        if (sub === 'random') {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { autoReact: true, autoReactMode: 'random' });
+          await reply('✅ *Auto-React Enabled (Random Emojis)!* Incoming messages will get random VIP reactions.');
+          return;
+        }
+        const rawEmoji = sub === 'emoji' || sub === 'set' ? (args[1] || '').trim() : (args[0] || '').trim();
+        if (rawEmoji && !/^[a-z0-9]+$/i.test(rawEmoji)) {
+          const updated = botDb.updateSessionFeaturePrefs(activeSessionPhone, {
+            autoReact: true,
+            autoReactMode: 'fixed',
+            autoReactEmoji: rawEmoji,
+          });
+          await reply(`✅ *Auto-React Enabled (Fixed Emoji: ${updated.autoReactEmoji})!*`);
+          return;
+        }
+        await reply(`Usage: *${p}autoreact on*, *${p}autoreact off*, *${p}autoreact random*, or *${p}autoreact ❤️*`);
+        return;
+      }
+
+      case 'antiedit': {
+        if (!sub) {
+          await reply(
+            `╭━━━〔 ✏️ *ANTI-EDIT MESSAGE LOGGER (${effectiveBotName.toUpperCase()})* 〕━━━┈⊷\n` +
+              `┃ 📡 *Status:* ${sessionPrefs.antiEdit ? '✅ ON' : '❌ OFF'}\n` +
+              `┃ 🎯 *Target:* ${sessionPrefs.antiEditTarget === 'dm' ? '📩 Your Private DM' : '💬 Same Chat/Group'}\n` +
+              `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+              `📌 *Commands:*\n` +
+              `• *${p}antiedit on* — Reveal original & edited message when someone edits a chat\n` +
+              `• *${p}antiedit off* — Disable anti-edit logger\n` +
+              `• *${p}antiedit dm* — Send original + edited message privately to your DM\n` +
+              `• *${p}antiedit chat* — Show original + edited message in the same chat`
+          );
+          return;
+        }
+        if (sub === 'on') {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiEdit: true });
+          await reply(
+            `✅ *Anti-Edit Enabled!*\n` +
+              `Edited messages will be logged with both *Original* and *Edited* text to *${
+                sessionPrefs.antiEditTarget === 'dm' ? 'your Private DM' : 'the same chat'
+              }*.`
+          );
+          return;
+        }
+        if (sub === 'off') {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiEdit: false });
+          await reply('❌ *Anti-Edit Disabled.*');
+          return;
+        }
+        if (['dm', 'pm', 'self', 'inbox', 'private'].includes(sub)) {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiEdit: true, antiEditTarget: 'dm' });
+          await reply('✅ *Anti-Edit ON (Private DM)* — Original & Edited messages will be sent to *your DM*.');
+          return;
+        }
+        if (['chat', 'here', 'same', 'group'].includes(sub)) {
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { antiEdit: true, antiEditTarget: 'chat' });
+          await reply('✅ *Anti-Edit ON (Same Chat)* — Original & Edited messages will be shown *in the same chat*.');
+          return;
+        }
+        await reply(`Usage: *${p}antiedit on*, *${p}antiedit off*, *${p}antiedit dm*, or *${p}antiedit chat*`);
+        return;
+      }
+
+      case 'afk': {
+        const rawAfkArgs = (parsed.rawArgs || '').trim();
+        if (sub === 'off' || sub === 'disable' || sub === 'back' || sub === '0') {
+          const wasAfk = sessionPrefs.afkEnabled;
+          const awayDuration = formatAfkDuration(sessionPrefs.afkSince);
+          botDb.updateSessionFeaturePrefs(activeSessionPhone, { afkEnabled: false, afkSince: 0 });
+          this.afkReplyCooldowns.clear();
+          await reply(
+            `👋 *Welcome Back, ${effectiveOwnerName}!*\n` +
+              `💤 *AFK Mode:* ❌ OFF` +
+              (wasAfk ? `\n⏳ *You were away for:* ${awayDuration}` : '')
+          );
+          return;
+        }
+
+        if (sub === 'status' || sub === 'info') {
+          await reply(
+            `💤 *AFK / Auto-Busy Status (${effectiveBotName})*\n\n` +
+              `• *Status:* ${sessionPrefs.afkEnabled ? '✅ ON' : '❌ OFF'}\n` +
+              (sessionPrefs.afkEnabled ? `• *Away For:* ${formatAfkDuration(sessionPrefs.afkSince)}\n` : '') +
+              `• *Reason:* ${sessionPrefs.afkReason || DEFAULT_AFK_REASON}\n\n` +
+              `📌 *Commands:*\n` +
+              `• *${p}afk <reason>* — Turn on AFK with custom reason\n` +
+              `• *${p}afk off* — Turn off AFK mode`
+          );
+          return;
+        }
+
+        let customReason = rawAfkArgs;
+        if (sub === 'on' || sub === 'enable') {
+          customReason = rawAfkArgs.slice(args[0].length).trim();
+        }
+        const finalReason = customReason || sessionPrefs.afkReason || DEFAULT_AFK_REASON;
+        const now = Date.now();
+        botDb.updateSessionFeaturePrefs(activeSessionPhone, {
+          afkEnabled: true,
+          afkReason: finalReason,
+          afkSince: now,
+        });
+        this.afkReplyCooldowns.clear();
+        await reply(
+          `╭━━━〔 💤 *AFK MODE ACTIVATED* 〕━━━┈⊷\n` +
+            `┃ 👑 *Owner:* ${effectiveOwnerName}\n` +
+            `┃ 📝 *Reason:* ${finalReason}\n` +
+            `┃ 🎯 *Auto-Reply:* DMs & Group @Mentions/Replies\n` +
+            `╰━━━━━━━━━━━━━━━━━━┈⊷\n` +
+            `💡 Type *${p}afk off* anytime when you are back!`
+        );
+        return;
+      }
+
+      case 'gctime': {
+        if (!remoteJid.endsWith('@g.us')) {
+          await reply(`👥 *Group Command Only!* Use *${p}gctime* inside a group chat.`);
+          return;
+        }
+
+        let isCallerGroupAdmin = isSessionOwner;
+        let isBotGroupAdmin = false;
+        try {
+          const meta = await sock.groupMetadata(remoteJid);
+          const participants = Array.isArray(meta?.participants) ? meta.participants : [];
+          const botNum = (sock?.user?.id || activeSessionPhone || '').split(':')[0].split('@')[0].replace(/\D/g, '');
+          const botLid = String((sock?.user as any)?.lid || '').split(':')[0].split('@')[0].trim();
+          const callerRaw = msg?.key?.participantAlt || msg?.key?.participant || '';
+          const callerNum = String(callerRaw).split(':')[0].split('@')[0].replace(/\D/g, '');
+          const callerLid = String(msg?.key?.participant || '').split(':')[0].split('@')[0].trim();
+
+          for (const pt of participants) {
+            if (pt.admin !== 'admin' && pt.admin !== 'superadmin') continue;
+            const pIdNum = String(pt.id || '').split(':')[0].split('@')[0].replace(/\D/g, '');
+            const pPhoneNum = String(pt.phoneNumber || '').split(':')[0].split('@')[0].replace(/\D/g, '');
+            const pLid = String(pt.lid || pt.id || '').split(':')[0].split('@')[0].trim();
+
+            if (
+              (botNum && (pIdNum === botNum || pPhoneNum === botNum)) ||
+              (botLid && pLid === botLid)
+            ) {
+              isBotGroupAdmin = true;
+            }
+            if (
+              (callerNum && (pIdNum === callerNum || pPhoneNum === callerNum)) ||
+              (callerLid && pLid === callerLid)
+            ) {
+              isCallerGroupAdmin = true;
+            }
+          }
+        } catch {}
+
+        if (!isCallerGroupAdmin) {
+          await reply('🛡️ *Admin Only!* Only group admins or the bot owner can configure group schedules.');
+          return;
+        }
+
+        const gcCmd = parseGcTimeCommandArgs(parsed.rawArgs || '');
+        const existingSched = botDb.getGroupTimeSchedules()[remoteJid];
+
+        if (gcCmd.action === 'status') {
+          const dailyClose = existingSched?.closeTime || 'Not Set';
+          const dailyOpen = existingSched?.openTime || 'Not Set';
+          const timerClose =
+            existingSched?.timerCloseAt && existingSched.timerCloseAt > Date.now()
+              ? `In ${formatAfkDuration(Date.now(), existingSched.timerCloseAt)}`
+              : 'None';
+          const timerOpen =
+            existingSched?.timerOpenAt && existingSched.timerOpenAt > Date.now()
+              ? `In ${formatAfkDuration(Date.now(), existingSched.timerOpenAt)}`
+              : 'None';
+
+          await reply(
+            `╭━━━〔 ⏰ *VIP GROUP TIME SCHEDULER* 〕━━━┈⊷\n` +
+              `┃ 🔒 *Daily Auto-Close:* ${dailyClose}\n` +
+              `┃ 🔓 *Daily Auto-Open:* ${dailyOpen}\n` +
+              `┃ ⏳ *Close Countdown:* ${timerClose}\n` +
+              `┃ ⏳ *Open Countdown:* ${timerOpen}\n` +
+              `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+              `📌 *Commands:*\n` +
+              `• *${p}gctime close 23:00 open 07:00* — Daily auto-close & open\n` +
+              `• *${p}gctime close 30m* — Auto-close group in 30 minutes\n` +
+              `• *${p}gctime open 1h* — Auto-open group in 1 hour\n` +
+              `• *${p}gctime close now* / *${p}gctime open now*\n` +
+              `• *${p}gctime off* — Clear all schedules for this group`
+          );
+          return;
+        }
+
+        if (gcCmd.action === 'off') {
+          botDb.removeGroupTimeSchedule(remoteJid);
+          await reply('✅ *Group Time Schedule Cleared!* Auto-open and auto-close timers for this group are now OFF.');
+          return;
+        }
+
+        if (!isBotGroupAdmin) {
+          await reply('🤖 *Bot Admin Needed!* Please make the bot a Group Admin first so it can open and close the group.');
+          return;
+        }
+
+        if (gcCmd.action === 'close_now') {
+          await sock.groupSettingUpdate(remoteJid, 'announcement');
+          await reply('🔒 *Group Closed (Admins Only)!* Only admins can send messages now.');
+          return;
+        }
+
+        if (gcCmd.action === 'open_now') {
+          await sock.groupSettingUpdate(remoteJid, 'not_announcement');
+          await reply('🔓 *Group Opened (All Members)!* All participants can send messages now.');
+          return;
+        }
+
+        if (gcCmd.action === 'timer_close' && gcCmd.durationMs) {
+          const targetAt = Date.now() + gcCmd.durationMs;
+          botDb.updateGroupTimeSchedule(remoteJid, {
+            sessionPhone: activeSessionPhone,
+            timerCloseAt: targetAt,
+          });
+          await reply(
+            `⏰ *Auto-Close Timer Scheduled!*\n` +
+              `🔒 This group will automatically close in *${gcCmd.durationLabel}*.\n` +
+              `💡 Cancel anytime with *${p}gctime off*`
+          );
+          return;
+        }
+
+        if (gcCmd.action === 'timer_open' && gcCmd.durationMs) {
+          const targetAt = Date.now() + gcCmd.durationMs;
+          botDb.updateGroupTimeSchedule(remoteJid, {
+            sessionPhone: activeSessionPhone,
+            timerOpenAt: targetAt,
+          });
+          await reply(
+            `⏰ *Auto-Open Timer Scheduled!*\n` +
+              `🔓 This group will automatically open in *${gcCmd.durationLabel}*.\n` +
+              `💡 Cancel anytime with *${p}gctime off*`
+          );
+          return;
+        }
+
+        if (gcCmd.action === 'daily_schedule') {
+          const updated = botDb.updateGroupTimeSchedule(remoteJid, {
+            sessionPhone: activeSessionPhone,
+            ...(gcCmd.closeTime ? { closeTime: gcCmd.closeTime } : {}),
+            ...(gcCmd.openTime ? { openTime: gcCmd.openTime } : {}),
+          });
+          await reply(
+            `╭━━━〔 ✅ *GROUP SCHEDULE SAVED* 〕━━━┈⊷\n` +
+              `┃ 🔒 *Daily Auto-Close:* ${updated?.closeTime || 'Not Set'}\n` +
+              `┃ 🔓 *Daily Auto-Open:* ${updated?.openTime || 'Not Set'}\n` +
+              `╰━━━━━━━━━━━━━━━━━━┈⊷\n` +
+              `💡 Use *${p}gctime off* anytime to disable.`
+          );
+          return;
+        }
+
+        await reply(`❌ ${gcCmd.error || `Use *${p}gctime* to view usage options.`}`);
+        return;
+      }
+
       case 'setprefix': {
         const rawVal = (parsed.rawArgs || '').trim();
         if (!rawVal) {
@@ -2993,8 +3939,16 @@ class WhatsAppService {
         }
         if (rawVal.toLowerCase() === 'reset' || rawVal.toLowerCase() === 'default') {
           botDb.updateSessionFeaturePrefs(activeSessionPhone, { customPrefix: '' });
+          if (isPrimarySession) {
+            botDb.updateSessionFeaturePrefs('primary', { customPrefix: '' });
+          }
           const defaultP = botDb.getSettings().prefix || '.';
-          await reply(`✅ Your personal prefix has been reset to default: \`${defaultP}\``);
+          await reply(
+            `✅ *Personal Prefix Reset!*\n\n` +
+              `• *Active Prefix:* \`${defaultP}\` (Default)\n` +
+              (p !== defaultP ? `• *Old Prefix:* \`${p}\` (Disabled ❌)\n` : '') +
+              `• *Example:* *${defaultP}menu*, *${defaultP}mybot*`
+          );
           return;
         }
         const check = validateCustomPrefix(rawVal);
@@ -3003,12 +3957,17 @@ class WhatsAppService {
           return;
         }
         botDb.updateSessionFeaturePrefs(activeSessionPhone, { customPrefix: check.value });
+        if (isPrimarySession) {
+          botDb.updateSessionFeaturePrefs('primary', { customPrefix: check.value });
+        }
         this.addLog(`Personal prefix for +${sessionKey} updated to "${check.value}" by ${senderName}`, 'success');
         await reply(
           `✅ *Personal Prefix Updated!*\n\n` +
-            `• *New Prefix:* \`${check.value}\`\n` +
+            `• *Active Prefix:* \`${check.value}\`\n` +
+            (p !== check.value ? `• *Old Prefix:* \`${p}\` (Disabled ❌)\n` : '') +
             `• *Example:* *${check.value}menu*, *${check.value}private*, *${check.value}mybot*\n` +
-            `_(Only applies to your connected number — other users & admin are unaffected.)_`
+            `• *Change Again:* *${check.value}setprefix !* or *${check.value}setprefix reset*\n` +
+            `_(Only \`${check.value}\` works now for your connected number — other users & admin are unaffected.)_`
         );
         return;
       }
@@ -3072,6 +4031,10 @@ class WhatsAppService {
   }
 
   private attachMessageHandler(sock: WASocket, sessionPhoneOverride?: string): void {
+      if ((sock as any).__messageHandlerAttached) {
+        return;
+      }
+      (sock as any).__messageHandlerAttached = true;
       if (!(sock as any).__groupHooksAttached) {
         (sock as any).__groupHooksAttached = true;
         sock.ev.on('group-participants.update', (update: any) => {
@@ -3371,13 +4334,16 @@ class WhatsAppService {
               return;
             }
 
+            const cleanOverridePhone = (sessionPhoneOverride || '').replace(/\D/g, '');
+            const sockPhone = sock?.user?.id ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
+            const primaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
             const isPrimarySession =
-              !sessionPhoneOverride ||
-              (Boolean(this.phoneNumber) && sessionPhoneOverride === this.phoneNumber);
+              !cleanOverridePhone ||
+              (Boolean(primaryPhone) && cleanOverridePhone === primaryPhone);
             const activeSessionPhone =
-              sessionPhoneOverride ||
-              (sock?.user?.id ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '') ||
-              this.phoneNumber ||
+              cleanOverridePhone ||
+              sockPhone ||
+              primaryPhone ||
               '';
             const activeSessionLid =
               (sock?.user as any)?.lid || (sock as any)?.authState?.creds?.me?.lid || '';
@@ -3449,18 +4415,60 @@ class WhatsAppService {
               return;
             }
 
+            // 2b. Intercept WhatsApp Edited Messages for Anti-Edit Logger (.antiedit)
+            const editDetails = extractEditedMessageDetails(msg);
+            if (editDetails && editDetails.isEdit) {
+              await this.handleIncomingMessageEdit({
+                sock,
+                msg,
+                remoteJid,
+                activeSessionPhone,
+                sessionPrefs,
+                effectiveBotName,
+                editDetails,
+              });
+              return;
+            }
+
+            // 2c. Auto View-Once Secret Saver (.autovv) for incoming view-once photos, videos & voice notes
+            if (sessionPrefs.autoVv && !msg.key?.fromMe) {
+              void this.handleAutoViewOnceSave({
+                sock,
+                msg,
+                remoteJid,
+                activeSessionPhone,
+                sessionPrefs,
+                effectiveBotName,
+              });
+            }
+
             // Pre-cache incoming media in background when Anti-Delete is enabled (recovers deleted photos/voice notes/videos)
             if (sessionPrefs.antiDelete && !msg.key?.fromMe && msgId) {
               triggerGeneralMediaPreDownload(msgId, remoteJid, msg.message);
             }
 
-            // 3. Auto Typing / Auto Recording presence pulse for incoming messages
-            if (!msg.key?.fromMe && (sessionPrefs.autoRecord || sessionPrefs.autoTyping)) {
-              const presenceKind = sessionPrefs.autoRecord ? 'recording' : 'composing';
-              void sock.sendPresenceUpdate(presenceKind, remoteJid).catch(() => {});
-              setTimeout(() => {
-                void sock.sendPresenceUpdate('paused', remoteJid).catch(() => {});
-              }, 3500);
+            // 3. Auto-Read (Blue Tick) & Auto-React Emoji + Auto Typing / Auto Recording presence pulse
+            if (!msg.key?.fromMe) {
+              if (sessionPrefs.autoRead) {
+                void sock.readMessages([msg.key]).catch(() => {});
+              }
+              if (
+                sessionPrefs.autoReact &&
+                !msg.message?.protocolMessage &&
+                !msg.message?.reactionMessage
+              ) {
+                const reactEmoji = pickAutoReactEmoji(sessionPrefs);
+                void sock
+                  .sendMessage(remoteJid, { react: { text: reactEmoji, key: msg.key } })
+                  .catch(() => {});
+              }
+              if (sessionPrefs.autoRecord || sessionPrefs.autoTyping) {
+                const presenceKind = sessionPrefs.autoRecord ? 'recording' : 'composing';
+                void sock.sendPresenceUpdate(presenceKind, remoteJid).catch(() => {});
+                setTimeout(() => {
+                  void sock.sendPresenceUpdate('paused', remoteJid).catch(() => {});
+                }, 3500);
+              }
             }
 
             // Extract message content including unwrapping ephemeral messages
@@ -3490,6 +4498,21 @@ class WhatsAppService {
             });
             const isSessionOwner = routing.isOwner;
             const allowInteractiveHooks = routing.shouldHandle;
+
+            // 4. AFK / Auto-Busy Mode Auto-Responder (triggers on incoming DMs or Group @mentions/replies to owner)
+            if (sessionPrefs.afkEnabled && !msg.key?.fromMe) {
+              void this.handleAfkAutoReply({
+                sock,
+                msg,
+                remoteJid,
+                senderJid,
+                activeSessionPhone,
+                activeSessionLid,
+                sessionPrefs,
+                effectiveBotName,
+                effectiveOwnerName,
+              });
+            }
 
             if (remoteJid.endsWith('@g.us')) {
               recordGroupActivity(remoteJid, senderJid);
@@ -3585,6 +4608,46 @@ class WhatsAppService {
                       configuredPrefix,
                       senderName,
                     });
+                  }
+                }
+              } else {
+                // Check VIP Auto-Social Downloader (.autodl) for Instagram Reels/Posts, Facebook Videos & YouTube Shorts
+                const socialMatch =
+                  extractSocialMediaUrl(rawText) ||
+                  extractSocialMediaUrl(extMsg?.canonicalUrl) ||
+                  extractSocialMediaUrl(extMsg?.matchedText);
+                if (socialMatch && shouldAutoDownloadSocial(sessionPrefs, remoteJid)) {
+                  let yieldToSenderAutoDl = false;
+                  if (
+                    routing.reason === 'yield_to_sender_live_session' &&
+                    routing.matchedOtherSessionKey
+                  ) {
+                    const otherPrefs = botDb.getSessionFeaturePrefs(routing.matchedOtherSessionKey);
+                    if (shouldAutoDownloadSocial(otherPrefs, remoteJid)) {
+                      yieldToSenderAutoDl = true;
+                    }
+                  }
+
+                  if (!yieldToSenderAutoDl) {
+                    const alreadyClaimed = Boolean(msgId && this.claimedAutoDlIds.has(msgId));
+                    if (!alreadyClaimed) {
+                      if (msgId) {
+                        this.claimedAutoDlIds.add(msgId);
+                        if (this.claimedAutoDlIds.size > 500) {
+                          const oldestClaim = this.claimedAutoDlIds.values().next().value;
+                          if (oldestClaim) this.claimedAutoDlIds.delete(oldestClaim);
+                        }
+                      }
+                      void this.handleAutoSocialDownload({
+                        sock,
+                        msg,
+                        remoteJid,
+                        socialMatch,
+                        effectiveBotName,
+                        configuredPrefix,
+                        senderName,
+                      });
+                    }
                   }
                 }
               }
@@ -4287,7 +5350,10 @@ class WhatsAppService {
       const { state, saveCreds } = await useMultiFileAuthState(activeDir);
       const waVersion = await this.getLatestWaVersion();
 
-      let activePhone = cleanFallback;
+      const credsPhone = state.creds?.me?.id
+        ? state.creds.me.id.split(':')[0].split('@')[0].replace(/\D/g, '')
+        : '';
+      let activePhone = credsPhone || (cleanFallback || '').replace(/\D/g, '') || cleanFallback;
       let secCredsSyncTimer: ReturnType<typeof setTimeout> | null = null;
       const scheduleSecDbSync = () => {
         if (this.isShuttingDown) return;
@@ -5027,16 +6093,15 @@ class WhatsAppService {
     const botName = pairSessionPrefs.customBotName || settings.bot_name || 'MR ALI MD';
     const ownerName = pairSessionPrefs.customOwnerName || settings.owner_name || 'MR ALI MD';
 
-    const cleaned = rawText.trim().replace(/^[\u06d4\u3002\uff0e]/, '.');
+    const cleaned =
+      configuredPrefix === '.'
+        ? rawText.trim().replace(/^[\u06d4\u3002\uff0e]/, '.')
+        : rawText.trim();
     const lower = cleaned.toLowerCase();
 
     let argString = '';
     if (lower !== '🔗 pair usage' && lower !== '🔗 pair new number' && lower !== 'pair usage') {
-      const prefixUsed = lower.startsWith(configuredPrefix.toLowerCase())
-        ? configuredPrefix
-        : lower.startsWith('.')
-        ? '.'
-        : '';
+      const prefixUsed = lower.startsWith(configuredPrefix.toLowerCase()) ? configuredPrefix : '';
       const afterPrefix = prefixUsed ? cleaned.slice(prefixUsed.length).trim() : cleaned;
       const firstSpace = afterPrefix.search(/\s+/);
       argString = firstSpace >= 0 ? afterPrefix.slice(firstSpace).trim() : '';

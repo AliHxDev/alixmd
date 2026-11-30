@@ -63,6 +63,7 @@ interface RuntimeBundle {
 
 let cachedRuntime: RuntimeBundle | null = null;
 const spamTracker = new Map<string, { timestamps: number[]; lastText: string; repeatCount: number }>();
+const stickerSpamTracker = new Map<string, number[]>();
 const GROUP_METADATA_TTL_MS = 30_000;
 const groupMetadataCache = new Map<string, { data: any; expiresAt: number }>();
 
@@ -828,9 +829,25 @@ export async function runPassiveFolderHooks(options: {
               return enforceGroupAction(proxiedSock, remoteJid, msg, senderJid, gs.antigroupstatusAction || 'delete', 'Group status not allowed');
             }
 
-            // Antisticker
+            // Antisticker & Anti-Sticker Spam
             if (gs.antisticker && msg?.message?.stickerMessage) {
-              return enforceGroupAction(proxiedSock, remoteJid, msg, senderJid, gs.antistickerAction || 'delete', 'Stickers are not allowed');
+              const stAction: 'delete' | 'kick' | 'warn' =
+                gs.antistickerAction === 'kick' || gs.antistickerAction === 'warn'
+                  ? gs.antistickerAction
+                  : 'delete';
+              if (gs.antistickerMode === 'spam') {
+                const stKey = `${remoteJid}::${sNum || senderJid}`;
+                const now = Date.now();
+                const recent = (stickerSpamTracker.get(stKey) || []).filter((t) => now - t < 10_000);
+                recent.push(now);
+                stickerSpamTracker.set(stKey, recent);
+                if (recent.length >= 3) {
+                  stickerSpamTracker.set(stKey, []);
+                  return enforceGroupAction(proxiedSock, remoteJid, msg, senderJid, stAction, 'Sticker spam is not allowed');
+                }
+              } else {
+                return enforceGroupAction(proxiedSock, remoteJid, msg, senderJid, stAction, 'Stickers are not allowed');
+              }
             }
 
             // Antilink (catches WhatsApp invites, Telegram, Discord, shortlinks, HTTP/WWW URLs)
@@ -841,8 +858,9 @@ export async function runPassiveFolderHooks(options: {
             // Antibadword / Antitoxic
             if ((gs.antibadword || gs.antitoxic) && cleanTrim) {
               const lower = cleanTrim.toLowerCase();
-              const customList: string[] = Array.isArray(gs.badWords) && gs.badWords.length ? gs.badWords : DEFAULT_BAD_WORDS;
-              if (customList.some((w) => new RegExp(`\\b${String(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lower))) {
+              const customWords: string[] = Array.isArray(gs.badWords) ? gs.badWords : [];
+              const mergedList = Array.from(new Set([...DEFAULT_BAD_WORDS, ...customWords]));
+              if (mergedList.some((w) => new RegExp(`\\b${String(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lower))) {
                 return enforceGroupAction(proxiedSock, remoteJid, msg, senderJid, gs.antibadwordAction || 'delete', 'Inappropriate language');
               }
             }

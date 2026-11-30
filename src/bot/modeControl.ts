@@ -223,18 +223,17 @@ export function parseModeCommand(
     return { matched: false, action: 'none' };
   }
 
-  const normalized = rawText.trim().replace(/^[\u06d4\u3002\uff0e]/, '.');
-  const lower = normalized.toLowerCase();
   const prefix = (configuredPrefix || '.').toLowerCase();
+  const normalized =
+    prefix === '.'
+      ? rawText.trim().replace(/^[\u06d4\u3002\uff0e]/, '.')
+      : rawText.trim();
+  const lower = normalized.toLowerCase();
 
-  let body = '';
-  if (lower.startsWith(prefix)) {
-    body = normalized.slice(prefix.length).trim();
-  } else if (prefix !== '.' && lower.startsWith('.')) {
-    body = normalized.slice(1).trim();
-  } else {
+  if (!lower.startsWith(prefix)) {
     return { matched: false, action: 'none' };
   }
+  const body = normalized.slice(prefix.length).trim();
 
   if (!body) {
     return { matched: false, action: 'none' };

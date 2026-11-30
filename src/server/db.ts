@@ -1061,6 +1061,77 @@ export class BotDatabase {
     return merged;
   }
 
+  public getGroupTimeSchedules(): Record<
+    string,
+    {
+      groupId: string;
+      sessionPhone: string;
+      closeTime?: string;
+      openTime?: string;
+      lastClosedDate?: string;
+      lastOpenedDate?: string;
+      timerCloseAt?: number;
+      timerOpenAt?: number;
+      updatedAt: number;
+    }
+  > {
+    const raw = this.getSettings()['group_time_schedules_v1'];
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  public updateGroupTimeSchedule(
+    groupId: string,
+    patch: {
+      sessionPhone?: string;
+      closeTime?: string | null;
+      openTime?: string | null;
+      lastClosedDate?: string;
+      lastOpenedDate?: string;
+      timerCloseAt?: number | null;
+      timerOpenAt?: number | null;
+    }
+  ) {
+    const all = this.getGroupTimeSchedules();
+    const prev = all[groupId] || {
+      groupId,
+      sessionPhone: patch.sessionPhone || 'primary',
+      updatedAt: Date.now(),
+    };
+    const next = {
+      ...prev,
+      groupId,
+      sessionPhone: patch.sessionPhone ?? prev.sessionPhone,
+      closeTime: patch.closeTime === null ? undefined : (patch.closeTime ?? prev.closeTime),
+      openTime: patch.openTime === null ? undefined : (patch.openTime ?? prev.openTime),
+      lastClosedDate: patch.lastClosedDate ?? prev.lastClosedDate,
+      lastOpenedDate: patch.lastOpenedDate ?? prev.lastOpenedDate,
+      timerCloseAt: patch.timerCloseAt === null ? undefined : (patch.timerCloseAt ?? prev.timerCloseAt),
+      timerOpenAt: patch.timerOpenAt === null ? undefined : (patch.timerOpenAt ?? prev.timerOpenAt),
+      updatedAt: Date.now(),
+    };
+    if (!next.closeTime && !next.openTime && !next.timerCloseAt && !next.timerOpenAt) {
+      delete all[groupId];
+    } else {
+      all[groupId] = next;
+    }
+    this.updateSetting('group_time_schedules_v1', JSON.stringify(all));
+    return all[groupId] || null;
+  }
+
+  public removeGroupTimeSchedule(groupId: string): void {
+    const all = this.getGroupTimeSchedules();
+    if (all[groupId]) {
+      delete all[groupId];
+      this.updateSetting('group_time_schedules_v1', JSON.stringify(all));
+    }
+  }
+
   // --- Session Backups (Persistent Auth Recovery) ---
   public saveSessionBackup(data: {
     sessionId: string;

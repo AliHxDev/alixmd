@@ -8,6 +8,13 @@
  * 4. Always Online / Auto Typing / Auto Recording (.alwaysonline, .autotyping, .autorecord)
  * 5. Enhanced Anti-Link URL detection for groups
  * 6. Per-User Custom Prefix & Bot Branding (.setprefix, .setbotname, .setownername, .mybot)
+ * 7. Auto TikTok HD No-Watermark (.autotiktok on/off/dm/group/all)
+ * 8. Auto Instagram / Facebook / YouTube Reels & Shorts Downloader (.autodl on/off/dm/group/all)
+ * 9. Anti-ViewOnce Auto-Saver (.autovv on/off/dm/chat)
+ * 10. Auto-Read Blue Tick & Auto-React Emoji (.autoread on/off, .autoreact on/off/random/<emoji>)
+ * 11. Anti-Edit Message Logger (.antiedit on/off/dm/chat)
+ * 12. AFK / Auto-Busy Mode (.afk <reason> / .afk off)
+ * 13. VIP Group Mute/Schedule (.gctime close 23:00 open 07:00 / .gctime close 30m / .gctime off)
  */
 
 export interface SessionFeaturePrefs {
@@ -23,10 +30,41 @@ export interface SessionFeaturePrefs {
   autoRecord: boolean;
   autoTiktok: boolean;
   autoTiktokScope: 'all' | 'dm' | 'group';
+  autoDl: boolean;
+  autoDlScope: 'all' | 'dm' | 'group';
+  autoVv: boolean;
+  autoVvTarget: 'dm' | 'chat';
+  autoRead: boolean;
+  autoReact: boolean;
+  autoReactMode: 'random' | 'fixed';
+  autoReactEmoji: string;
+  antiEdit: boolean;
+  antiEditTarget: 'dm' | 'chat';
+  afkEnabled: boolean;
+  afkReason: string;
+  afkSince: number;
   customPrefix: string;
   customBotName: string;
   customOwnerName: string;
 }
+
+export const DEFAULT_AFK_REASON =
+  'I am currently busy / away from WhatsApp. I will reply as soon as I am back!';
+
+export const AUTO_REACT_RANDOM_EMOJIS = [
+  '❤️',
+  '🔥',
+  '⚡',
+  '✨',
+  '👑',
+  '💎',
+  '🚀',
+  '💯',
+  '🌟',
+  '💚',
+  '👍',
+  '🎯',
+];
 
 export const DEFAULT_SESSION_FEATURE_PREFS: SessionFeaturePrefs = {
   autoStatusView: false,
@@ -41,6 +79,19 @@ export const DEFAULT_SESSION_FEATURE_PREFS: SessionFeaturePrefs = {
   autoRecord: false,
   autoTiktok: true,
   autoTiktokScope: 'all',
+  autoDl: true,
+  autoDlScope: 'all',
+  autoVv: false,
+  autoVvTarget: 'dm',
+  autoRead: false,
+  autoReact: false,
+  autoReactMode: 'random',
+  autoReactEmoji: '❤️',
+  antiEdit: false,
+  antiEditTarget: 'dm',
+  afkEnabled: false,
+  afkReason: DEFAULT_AFK_REASON,
+  afkSince: 0,
   customPrefix: '',
   customBotName: '',
   customOwnerName: '',
@@ -50,14 +101,30 @@ export function normalizeSessionFeaturePrefs(
   raw?: Partial<SessionFeaturePrefs> | Record<string, any> | null
 ): SessionFeaturePrefs {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const emoji = typeof src.autoStatusEmoji === 'string' && src.autoStatusEmoji.trim()
-    ? Array.from(src.autoStatusEmoji.trim()).slice(0, 4).join('')
-    : DEFAULT_SESSION_FEATURE_PREFS.autoStatusEmoji;
+  const emoji =
+    typeof src.autoStatusEmoji === 'string' && src.autoStatusEmoji.trim()
+      ? Array.from(src.autoStatusEmoji.trim()).slice(0, 4).join('')
+      : DEFAULT_SESSION_FEATURE_PREFS.autoStatusEmoji;
 
-  const scope =
+  const reactEmoji =
+    typeof src.autoReactEmoji === 'string' && src.autoReactEmoji.trim()
+      ? Array.from(src.autoReactEmoji.trim()).slice(0, 4).join('')
+      : DEFAULT_SESSION_FEATURE_PREFS.autoReactEmoji;
+
+  const ttScope =
     src.autoTiktokScope === 'dm' || src.autoTiktokScope === 'group'
       ? src.autoTiktokScope
       : 'all';
+
+  const dlScope =
+    src.autoDlScope === 'dm' || src.autoDlScope === 'group'
+      ? src.autoDlScope
+      : 'all';
+
+  const afkReasonClean =
+    typeof src.afkReason === 'string' && src.afkReason.trim()
+      ? src.afkReason.trim().slice(0, 220)
+      : DEFAULT_AFK_REASON;
 
   return {
     autoStatusView: Boolean(src.autoStatusView),
@@ -71,10 +138,235 @@ export function normalizeSessionFeaturePrefs(
     autoTyping: Boolean(src.autoTyping),
     autoRecord: Boolean(src.autoRecord),
     autoTiktok: src.autoTiktok === undefined ? DEFAULT_SESSION_FEATURE_PREFS.autoTiktok : Boolean(src.autoTiktok),
-    autoTiktokScope: scope,
+    autoTiktokScope: ttScope,
+    autoDl: src.autoDl === undefined ? DEFAULT_SESSION_FEATURE_PREFS.autoDl : Boolean(src.autoDl),
+    autoDlScope: dlScope,
+    autoVv: Boolean(src.autoVv),
+    autoVvTarget: src.autoVvTarget === 'chat' ? 'chat' : 'dm',
+    autoRead: Boolean(src.autoRead),
+    autoReact: Boolean(src.autoReact),
+    autoReactMode: src.autoReactMode === 'fixed' ? 'fixed' : 'random',
+    autoReactEmoji: reactEmoji,
+    antiEdit: Boolean(src.antiEdit),
+    antiEditTarget: src.antiEditTarget === 'chat' ? 'chat' : 'dm',
+    afkEnabled: Boolean(src.afkEnabled),
+    afkReason: afkReasonClean,
+    afkSince: Number.isFinite(Number(src.afkSince)) && Number(src.afkSince) > 0 ? Number(src.afkSince) : 0,
     customPrefix: typeof src.customPrefix === 'string' ? src.customPrefix.trim().slice(0, 3) : '',
     customBotName: typeof src.customBotName === 'string' ? src.customBotName.trim().slice(0, 36) : '',
     customOwnerName: typeof src.customOwnerName === 'string' ? src.customOwnerName.trim().slice(0, 36) : '',
+  };
+}
+
+export function pickAutoReactEmoji(prefs: Pick<SessionFeaturePrefs, 'autoReactMode' | 'autoReactEmoji'>): string {
+  if (prefs.autoReactMode === 'fixed' && prefs.autoReactEmoji && prefs.autoReactEmoji.trim()) {
+    return prefs.autoReactEmoji.trim();
+  }
+  const idx = Math.floor(Math.random() * AUTO_REACT_RANDOM_EMOJIS.length);
+  return AUTO_REACT_RANDOM_EMOJIS[idx] || '❤️';
+}
+
+export function formatAfkDuration(sinceMs: number, nowMs: number = Date.now()): string {
+  if (!sinceMs || sinceMs <= 0 || nowMs <= sinceMs) return 'just now';
+  const totalSec = Math.max(1, Math.floor((nowMs - sinceMs) / 1000));
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hours > 0) parts.push(`${hours}h`);
+  if (minutes > 0) parts.push(`${minutes}m`);
+  if (parts.length === 0 || (days === 0 && hours === 0 && minutes < 5 && seconds > 0)) {
+    parts.push(`${seconds}s`);
+  }
+  return parts.join(' ');
+}
+
+export function applyAutoSocialDlCommandAction(
+  current: Pick<SessionFeaturePrefs, 'autoDl' | 'autoDlScope'>,
+  subCommand: string,
+  secondArg?: string
+): {
+  handled: boolean;
+  patch?: Partial<Pick<SessionFeaturePrefs, 'autoDl' | 'autoDlScope'>>;
+} {
+  const sub = String(subCommand || '').trim().toLowerCase();
+  const arg2 = String(secondArg || '').trim().toLowerCase();
+
+  if (sub === 'off' || sub === 'disable' || sub === '0' || sub === 'false') {
+    return { handled: true, patch: { autoDl: false } };
+  }
+
+  if (sub === 'on' || sub === 'enable' || sub === '1' || sub === 'true') {
+    if (['dm', 'dms', 'private', 'inbox', 'pm'].includes(arg2)) {
+      return { handled: true, patch: { autoDl: true, autoDlScope: 'dm' } };
+    }
+    if (['group', 'groups', 'gc'].includes(arg2)) {
+      return { handled: true, patch: { autoDl: true, autoDlScope: 'group' } };
+    }
+    if (['all', 'both', 'everywhere'].includes(arg2)) {
+      return { handled: true, patch: { autoDl: true, autoDlScope: 'all' } };
+    }
+    return {
+      handled: true,
+      patch: { autoDl: true, autoDlScope: current.autoDlScope || 'all' },
+    };
+  }
+
+  if (['all', 'both', 'everywhere'].includes(sub)) {
+    return { handled: true, patch: { autoDl: true, autoDlScope: 'all' } };
+  }
+  if (['dm', 'dms', 'private', 'inbox', 'pm'].includes(sub)) {
+    return { handled: true, patch: { autoDl: true, autoDlScope: 'dm' } };
+  }
+  if (['group', 'groups', 'gc'].includes(sub)) {
+    return { handled: true, patch: { autoDl: true, autoDlScope: 'group' } };
+  }
+
+  return { handled: false };
+}
+
+export interface ParsedGcTimeCommand {
+  action: 'status' | 'off' | 'close_now' | 'open_now' | 'timer_close' | 'timer_open' | 'daily_schedule' | 'invalid';
+  durationMs?: number;
+  durationLabel?: string;
+  closeTime?: string; // HH:MM (24h)
+  openTime?: string;  // HH:MM (24h)
+  error?: string;
+}
+
+function normalizeTime24h(raw: string): string | null {
+  const m = String(raw || '').trim().match(/^(\d{1,2}):(\d{2})(?:\s*(am|pm))?$/i);
+  if (!m) return null;
+  let hh = parseInt(m[1], 10);
+  const mm = parseInt(m[2], 10);
+  const mer = (m[3] || '').toLowerCase();
+  if (mm < 0 || mm > 59) return null;
+  if (mer) {
+    if (hh < 1 || hh > 12) return null;
+    if (mer === 'pm' && hh < 12) hh += 12;
+    if (mer === 'am' && hh === 12) hh = 0;
+  } else if (hh < 0 || hh > 23) {
+    return null;
+  }
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+function parseDurationToken(raw: string): { ms: number; label: string } | null {
+  const m = String(raw || '').trim().match(/^(\d+)\s*(s|sec|secs|m|min|mins|h|hr|hrs|d|day|days)$/i);
+  if (!m) return null;
+  const val = parseInt(m[1], 10);
+  if (!val || val <= 0) return null;
+  const unit = m[2].toLowerCase();
+  if (unit.startsWith('s')) return { ms: val * 1000, label: `${val}s` };
+  if (unit.startsWith('m')) return { ms: val * 60 * 1000, label: `${val}m` };
+  if (unit.startsWith('h')) return { ms: val * 3600 * 1000, label: `${val}h` };
+  if (unit.startsWith('d')) return { ms: val * 86400 * 1000, label: `${val}d` };
+  return null;
+}
+
+/**
+ * Parses .gctime command arguments:
+ * - `.gctime` or `.gctime status` -> status
+ * - `.gctime off` / `.gctime clear` / `.gctime stop` -> off
+ * - `.gctime close now` / `.gctime mute now` -> close_now
+ * - `.gctime open now` / `.gctime unmute now` -> open_now
+ * - `.gctime close 30m` / `.gctime mute 1h` -> timer_close (closes group after duration, or closes now and re-opens? Wait: `.gctime close 30m` closes in 30m OR closes for 30m, and `.gctime open 30m` opens in 30m)
+ * - `.gctime close 23:00 open 07:00` or `.gctime 23:00 07:00` -> daily_schedule
+ */
+export function parseGcTimeCommandArgs(rawArgs: string): ParsedGcTimeCommand {
+  const clean = String(rawArgs || '').trim();
+  if (!clean) return { action: 'status' };
+
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  const first = (tokens[0] || '').toLowerCase();
+  const second = (tokens[1] || '').toLowerCase();
+
+  if (['status', 'info', 'get', 'check'].includes(first)) {
+    return { action: 'status' };
+  }
+
+  if (['off', 'clear', 'disable', 'stop', 'reset'].includes(first)) {
+    return { action: 'off' };
+  }
+
+  // Check `.gctime close 23:00 open 07:00` or `.gctime open 07:00 close 23:00`
+  if (tokens.length >= 4) {
+    let closeT: string | null = null;
+    let openT: string | null = null;
+    for (let i = 0; i < tokens.length - 1; i++) {
+      const k = tokens[i].toLowerCase();
+      if (k === 'close' || k === 'mute' || k === 'lock') {
+        const t = normalizeTime24h(tokens[i + 1]);
+        if (t) closeT = t;
+      } else if (k === 'open' || k === 'unmute' || k === 'unlock') {
+        const t = normalizeTime24h(tokens[i + 1]);
+        if (t) openT = t;
+      }
+    }
+    if (closeT || openT) {
+      return {
+        action: 'daily_schedule',
+        closeTime: closeT || undefined,
+        openTime: openT || undefined,
+      };
+    }
+  }
+
+  // Check `.gctime 23:00 07:00` (shorthand: closeTime openTime)
+  if (tokens.length === 2) {
+    const t1 = normalizeTime24h(tokens[0]);
+    const t2 = normalizeTime24h(tokens[1]);
+    if (t1 && t2) {
+      return {
+        action: 'daily_schedule',
+        closeTime: t1,
+        openTime: t2,
+      };
+    }
+  }
+
+  if (['close', 'mute', 'lock'].includes(first)) {
+    if (!second || second === 'now') {
+      return { action: 'close_now' };
+    }
+    const dur = parseDurationToken(second);
+    if (dur) {
+      return { action: 'timer_close', durationMs: dur.ms, durationLabel: dur.label };
+    }
+    const time24 = normalizeTime24h(tokens.slice(1).join(' '));
+    if (time24) {
+      return { action: 'daily_schedule', closeTime: time24 };
+    }
+    return {
+      action: 'invalid',
+      error: 'Invalid close time/duration. Examples: .gctime close 30m | .gctime close 23:00 open 07:00',
+    };
+  }
+
+  if (['open', 'unmute', 'unlock'].includes(first)) {
+    if (!second || second === 'now') {
+      return { action: 'open_now' };
+    }
+    const dur = parseDurationToken(second);
+    if (dur) {
+      return { action: 'timer_open', durationMs: dur.ms, durationLabel: dur.label };
+    }
+    const time24 = normalizeTime24h(tokens.slice(1).join(' '));
+    if (time24) {
+      return { action: 'daily_schedule', openTime: time24 };
+    }
+    return {
+      action: 'invalid',
+      error: 'Invalid open time/duration. Examples: .gctime open 1h | .gctime close 23:00 open 07:00',
+    };
+  }
+
+  return {
+    action: 'invalid',
+    error: 'Invalid syntax. Use: .gctime close 23:00 open 07:00 | .gctime close 30m | .gctime open 1h | .gctime off',
   };
 }
 
@@ -126,6 +418,13 @@ export type SessionFeatureCommandType =
   | 'autotyping'
   | 'autorecord'
   | 'autotiktok'
+  | 'autodl'
+  | 'autovv'
+  | 'autoread'
+  | 'autoreact'
+  | 'antiedit'
+  | 'afk'
+  | 'gctime'
   | 'setprefix'
   | 'setbotname'
   | 'setownername'
@@ -141,7 +440,7 @@ export interface ParsedSessionFeatureCommand {
 }
 
 /**
- * Matches all 6 pro-feature commands using the user's effective prefix (plus '.' fallback for setprefix/mybot).
+ * Matches all pro-feature commands strictly using the user's active prefix.
  */
 export function parseSessionFeatureCommand(
   rawText: string | null | undefined,
@@ -151,32 +450,24 @@ export function parseSessionFeatureCommand(
     return { matched: false };
   }
 
-  const normalized = rawText.trim().replace(/^[\u06d4\u3002\uff0e]/, '.');
-  const lower = normalized.toLowerCase();
   const prefix = (configuredPrefix || '.').toLowerCase();
+  const normalized =
+    prefix === '.'
+      ? rawText.trim().replace(/^[\u06d4\u3002\uff0e]/, '.')
+      : rawText.trim();
+  const lower = normalized.toLowerCase();
 
-  let body = '';
-  let usedFallbackDot = false;
-  if (lower.startsWith(prefix)) {
-    body = normalized.slice(prefix.length).trim();
-  } else if (prefix !== '.' && lower.startsWith('.')) {
-    body = normalized.slice(1).trim();
-    usedFallbackDot = true;
-  } else {
+  if (!lower.startsWith(prefix)) {
     return { matched: false };
   }
 
+  const body = normalized.slice(prefix.length).trim();
   if (!body) return { matched: false };
 
   const firstSpace = body.search(/\s+/);
   const cmd = (firstSpace >= 0 ? body.slice(0, firstSpace) : body).toLowerCase();
   const rawArgs = firstSpace >= 0 ? body.slice(firstSpace).trim() : '';
   const args = rawArgs ? rawArgs.split(/\s+/).filter(Boolean) : [];
-
-  // When a user has a custom prefix (e.g. '!'), still allow '.setprefix' and '.mybot' as an anti-lockout hatch
-  if (usedFallbackDot && !['setprefix', 'mybot', 'botsettings'].includes(cmd)) {
-    return { matched: false };
-  }
 
   if (cmd === 'autostatus' || cmd === 'astatus') {
     return { matched: true, type: 'autostatus', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
@@ -216,8 +507,48 @@ export function parseSessionFeatureCommand(
     return { matched: true, type: 'autotiktok', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
   }
 
-  if (cmd === 'setprefix' || cmd === 'myprefix') {
+  if (
+    cmd === 'autodl' ||
+    cmd === 'adl' ||
+    cmd === 'autoreels' ||
+    cmd === 'autoig' ||
+    cmd === 'autofb' ||
+    cmd === 'autoyt' ||
+    cmd === 'autosocial'
+  ) {
+    return { matched: true, type: 'autodl', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
+  }
+
+  if (cmd === 'autovv' || cmd === 'autoviewonce' || cmd === 'antiviewonce' || cmd === 'avo') {
+    return { matched: true, type: 'autovv', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
+  }
+
+  if (cmd === 'autoread' || cmd === 'aread' || cmd === 'autoblue' || cmd === 'bluetick') {
+    return { matched: true, type: 'autoread', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
+  }
+
+  if (cmd === 'autoreact' || cmd === 'areact' || cmd === 'ar') {
+    return { matched: true, type: 'autoreact', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
+  }
+
+  if (cmd === 'antiedit' || cmd === 'aedit') {
+    return { matched: true, type: 'antiedit', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
+  }
+
+  if (cmd === 'afk' || cmd === 'away' || cmd === 'busy') {
+    return { matched: true, type: 'afk', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
+  }
+
+  if (cmd === 'gctime' || cmd === 'gcmute' || cmd === 'gcschedule' || cmd === 'autotime') {
+    return { matched: true, type: 'gctime', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: false };
+  }
+
+  if (cmd === 'setprefix' || cmd === 'prefix' || cmd === 'myprefix' || cmd === 'changeprefix') {
     return { matched: true, type: 'setprefix', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
+  }
+
+  if (cmd === 'resetprefix') {
+    return { matched: true, type: 'setprefix', subCommand: 'reset', rawArgs: 'reset', args: ['reset'], ownerOnly: true };
   }
 
   if (cmd === 'setbotname' || cmd === 'mybotname') {
@@ -226,6 +557,20 @@ export function parseSessionFeatureCommand(
 
   if (cmd === 'setownername' || cmd === 'myownername') {
     return { matched: true, type: 'setownername', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
+  }
+
+  if ((cmd === 'customize' || cmd === 'custom') && args.length >= 2) {
+    const subOpt = (args[0] || '').toLowerCase();
+    const restVal = rawArgs.slice(args[0].length).trim();
+    if (subOpt === 'prefix' && restVal) {
+      return { matched: true, type: 'setprefix', subCommand: restVal.toLowerCase(), rawArgs: restVal, args: [restVal], ownerOnly: true };
+    }
+    if (subOpt === 'name' && restVal) {
+      return { matched: true, type: 'setbotname', subCommand: restVal.toLowerCase(), rawArgs: restVal, args: [restVal], ownerOnly: true };
+    }
+    if (subOpt === 'owner' && restVal) {
+      return { matched: true, type: 'setownername', subCommand: restVal.toLowerCase(), rawArgs: restVal, args: [restVal], ownerOnly: true };
+    }
   }
 
   if (cmd === 'mybot' || cmd === 'botsettings' || cmd === 'myconfig') {
@@ -255,23 +600,28 @@ export function formatMyBotDashboard(params: {
   const { prefs, mode, effectivePrefix: p, effectiveBotName, effectiveOwnerName } = params;
   const onOff = (b: boolean) => (b ? '✅ ON' : '❌ OFF');
 
-  const ttScopeLabel =
-    prefs.autoTiktokScope === 'dm'
-      ? 'DM Only'
-      : prefs.autoTiktokScope === 'group'
-      ? 'Groups Only'
-      : 'DM + Groups';
+  const scopeLabel = (s: 'all' | 'dm' | 'group') =>
+    s === 'dm' ? 'DM Only' : s === 'group' ? 'Groups Only' : 'DM + Groups';
+
+  const reactDesc =
+    prefs.autoReactMode === 'fixed' ? `Fixed ${prefs.autoReactEmoji}` : 'Random Emojis';
 
   return `╭━━━〔 ⚙️ *${effectiveBotName.toUpperCase()} SETTINGS* 〕━━━┈⊷
 ┃ 📡 *Mode:* ${mode === 'private' ? '🔒 PRIVATE' : '🌐 PUBLIC'}
 ┃ ⌨️ *Prefix:* \`${p}\` ${prefs.customPrefix ? '(Custom)' : '(Default)'}
 ┃ 🤖 *Bot Name:* ${effectiveBotName}
 ┃ 👑 *Owner Name:* ${effectiveOwnerName}
+┃ 💤 *AFK Mode:* ${prefs.afkEnabled ? `✅ ON (${formatAfkDuration(prefs.afkSince)})` : '❌ OFF'}
 ┣━━━〔 ⚡ *AUTOMATION & PROTECTION* 〕━━━┈⊷
-┃ 🎵 *Auto TikTok HD:* ${onOff(prefs.autoTiktok)} (${ttScopeLabel})
+┃ 🎵 *Auto TikTok HD:* ${onOff(prefs.autoTiktok)} (${scopeLabel(prefs.autoTiktokScope)})
+┃ 🎬 *Auto IG/FB/YT (.autodl):* ${onOff(prefs.autoDl)} (${scopeLabel(prefs.autoDlScope)})
+┃ 🔓 *Auto View-Once (.autovv):* ${onOff(prefs.autoVv)} (${prefs.autoVvTarget === 'dm' ? 'Your DM' : 'Same Chat'})
 ┃ 👁️ *Auto Status View:* ${onOff(prefs.autoStatusView)}
 ┃ 💖 *Auto Status Like:* ${onOff(prefs.autoStatusReact)} (${prefs.autoStatusEmoji})
+┃ ☑️ *Auto-Read (.autoread):* ${onOff(prefs.autoRead)}
+┃ 😍 *Auto-React (.autoreact):* ${onOff(prefs.autoReact)} (${reactDesc})
 ┃ 🗑️ *Anti-Delete:* ${onOff(prefs.antiDelete)} (${prefs.antiDeleteTarget === 'dm' ? 'Your DM' : 'Same Chat'})
+┃ ✏️ *Anti-Edit (.antiedit):* ${onOff(prefs.antiEdit)} (${prefs.antiEditTarget === 'dm' ? 'Your DM' : 'Same Chat'})
 ┃ 📵 *Anti-Call:* ${onOff(prefs.antiCall)} (${prefs.antiCallAction === 'block' ? 'Reject + Block' : 'Reject + Warn'})
 ┃ 🟢 *Always Online:* ${onOff(prefs.alwaysOnline)}
 ┃ ✍️ *Auto Typing:* ${onOff(prefs.autoTyping)}
@@ -279,11 +629,11 @@ export function formatMyBotDashboard(params: {
 ╰━━━━━━━━━━━━━━━━━━┈⊷
 
 📌 *Quick Commands:*
-• *${p}autotiktok on/off/dm/group* (or *${p}att on/off*)
-• *${p}autostatus on/off* | *${p}autostatus emoji ❤️* | *${p}ss*
-• *${p}antidelete on/off/dm/chat*
-• *${p}anticall on/off/warn/block*
-• *${p}alwaysonline on/off* | *${p}autotyping on/off* | *${p}autorecord on/off*
-• *${p}setprefix !* | *${p}setbotname MyBot*
-• *${p}private* | *${p}public*`;
+• *${p}autodl on/off/dm/group* | *${p}autotiktok on/off/dm/group*
+• *${p}autovv on/off/dm/chat* | *${p}antiedit on/off/dm/chat*
+• *${p}autoread on/off* | *${p}autoreact on/off/random/❤️*
+• *${p}afk <reason>* | *${p}afk off* | *${p}gctime close 23:00 open 07:00*
+• *${p}antibadword on/warn/kick* | *${p}antisticker on/warn/kick*
+• *${p}autostatus on/off* | *${p}antidelete on/off/dm/chat*
+• *${p}anticall on/off/warn/block* | *${p}setprefix !*`;
 }

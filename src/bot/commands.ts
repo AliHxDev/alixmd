@@ -196,10 +196,8 @@ export function resolveSectionFromMenuQuery(
   const resolved = resolveIncomingCommand(rawText.trim(), prefix);
   if (!resolved) return null;
 
-  let activePrefix = '';
-  if (resolved.startsWith(prefix)) activePrefix = prefix;
-  else if (resolved.startsWith('.')) activePrefix = '.';
-  else return null;
+  if (!resolved.toLowerCase().startsWith(prefix.toLowerCase())) return null;
+  const activePrefix = prefix;
 
   const afterPrefix = resolved.substring(activePrefix.length).trim();
   if (!afterPrefix) return null;
@@ -322,21 +320,27 @@ export const BUTTON_LABEL_ALIASES: Record<string, string> = {
   '📋 all menu (.menu)': '.menu',
   '📋 all menu': '.menu',
   '📚 all menu': '.menu',
-  '🎠 swipe card menu': '.swipemenu',
-  'swipe card menu': '.swipemenu',
-  '🎠 swipe menu': '.swipemenu',
-  'swipe menu': '.swipemenu',
-  '.swipe menu': '.swipemenu',
-  '.cards menu': '.swipemenu',
-  'cards menu': '.swipemenu',
-  '✨ swipe cards menu': '.swipemenu',
-  'swipemenu': '.swipemenu',
-  '🔗 pair usage': '.pair',
-  '🔗 pair new number': '.pair',
-  'pair usage': '.pair',
-  '⚡ open general': '.menu 1',
-  '⚡ open custom': '.menu custom',
+  '🎠 swipe card menu': 'swipemenu',
+  'swipe card menu': 'swipemenu',
+  '🎠 swipe menu': 'swipemenu',
+  'swipe menu': 'swipemenu',
+  'cards menu': 'swipemenu',
+  '✨ swipe cards menu': 'swipemenu',
+  'swipemenu': 'swipemenu',
+  '🔗 pair usage': 'pair',
+  '🔗 pair new number': 'pair',
+  'pair usage': 'pair',
+  '⚡ open general': 'menu 1',
+  '⚡ open custom': 'menu custom',
 };
+
+function normalizeLeadingDotIfActive(text: string, prefix: string): string {
+  const trimmed = text.trim();
+  if (prefix === '.') {
+    return trimmed.replace(/^[\u06d4\u3002\uff0e]/, '.');
+  }
+  return trimmed;
+}
 
 export function isButtonAlias(text: string | null | undefined): boolean {
   if (!text || typeof text !== 'string') return false;
@@ -348,45 +352,46 @@ export function isButtonAlias(text: string | null | undefined): boolean {
 }
 
 /**
- * Resolves incoming command text (with prefix, menu/swipemenu/pair keywords, or button clicks).
+ * Resolves incoming command text strictly using the active configured prefix
+ * (plus interactive WhatsApp button labels/IDs and prefixless menu triggers).
+ * When the active prefix is changed (e.g. to ',' or '!'), '.' and any previous prefix are strictly ignored.
  */
 export function resolveIncomingCommand(text: string | null | undefined, customPrefix?: string): string | null {
   if (!text || typeof text !== 'string') return null;
-  const trimmed = text.trim().replace(/^[\u06d4\u3002\uff0e]/, '.');
+  const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
+  const trimmed = normalizeLeadingDotIfActive(text, prefix);
   if (!trimmed) return null;
 
-  const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
   const lower = trimmed.toLowerCase();
+  const prefixLower = prefix.toLowerCase();
 
-  // 1. Direct match in button label aliases
+  // 1. Direct match in button label aliases (mapped onto active prefix)
   if (BUTTON_LABEL_ALIASES[lower]) {
-    return BUTTON_LABEL_ALIASES[lower];
+    const mapped = BUTTON_LABEL_ALIASES[lower].replace(/^\./, '');
+    return `${prefix}${mapped}`;
   }
 
   // 1a. Category button clicks from commands/general/menu.js (`mnu_ai`, `mnu_general`, ...)
   if (lower.startsWith('mnu_')) {
     const key = lower.slice(4).trim();
-    if (!key || key === 'home') return '.menu';
-    return `.menu ${key}`;
+    if (!key || key === 'home') return `${prefix}menu`;
+    return `${prefix}menu ${key}`;
   }
 
-  // 1b. Normalize spaced swipe menu variations
-  const withoutPrefix = lower.startsWith(prefix.toLowerCase())
-    ? lower.slice(prefix.length).trim()
-    : lower.startsWith('.')
-    ? lower.slice(1).trim()
-    : lower;
+  // 1b. Normalize spaced swipe menu variations (STRICTLY active prefix or prefixless button label)
+  const hasActivePrefix = lower.startsWith(prefixLower);
+  const swipeCandidate = hasActivePrefix ? lower.slice(prefix.length).trim() : lower;
   if (
-    withoutPrefix === 'swipe menu' ||
-    withoutPrefix === 'swipemenu' ||
-    withoutPrefix === 'swipe card menu' ||
-    withoutPrefix === 'swipe cards menu' ||
-    withoutPrefix === 'cards menu' ||
-    withoutPrefix === 'cardsmenu' ||
-    withoutPrefix === 'carousel' ||
-    withoutPrefix === 'carousel menu'
+    swipeCandidate === 'swipe menu' ||
+    swipeCandidate === 'swipemenu' ||
+    swipeCandidate === 'swipe card menu' ||
+    swipeCandidate === 'swipe cards menu' ||
+    swipeCandidate === 'cards menu' ||
+    swipeCandidate === 'cardsmenu' ||
+    swipeCandidate === 'carousel' ||
+    swipeCandidate === 'carousel menu'
   ) {
-    return '.swipemenu';
+    return `${prefix}swipemenu`;
   }
 
   // 1c. Carousel card button click: "⚡ Open <Category>" or "Open <Category> Commands"
@@ -394,31 +399,28 @@ export function resolveIncomingCommand(text: string | null | undefined, customPr
   if (openMatch && openMatch[1]) {
     const catTarget = openMatch[1].trim();
     if (catTarget === 'all menu' || catTarget === 'menu') {
-      return '.menu';
+      return `${prefix}menu`;
     }
-    return `.menu ${catTarget}`;
+    return `${prefix}menu ${catTarget}`;
   }
 
-  // 2. Starts with configured prefix
-  if (trimmed.startsWith(prefix)) {
-    return trimmed;
+  // 2. STRICT active prefix match ONLY (no hardcoded '.' fallback when prefix !== '.')
+  if (hasActivePrefix) {
+    const body = trimmed.slice(prefix.length).trim();
+    if (!body) return null;
+    return `${prefix}${body}`;
   }
 
-  // 3. Starts with dot prefix '.'
-  if (trimmed.startsWith('.')) {
-    return trimmed;
-  }
-
-  // 4. Prefixless menu/swipemenu triggers ONLY (never trigger random chat sentences!)
+  // 3. Prefixless menu/swipemenu triggers ONLY (never trigger wrong-prefix commands like '.menu' when prefix is ',')
   const firstToken = lower.split(/\s+/)[0];
   const restOfText = trimmed.substring(firstToken.length).trim();
   const restArg = restOfText ? ` ${restOfText}` : '';
 
   if (firstToken === 'swipemenu' || firstToken === 'cardsmenu' || firstToken === 'carousel') {
-    return '.swipemenu';
+    return `${prefix}swipemenu`;
   }
   if (firstToken === 'menu' || firstToken === 'allmenu' || /^menu\d+$/.test(firstToken) || /^allmenu\d+$/.test(firstToken)) {
-    return `.${firstToken}${restArg}`;
+    return `${prefix}${firstToken}${restArg}`;
   }
 
   return null;
@@ -431,19 +433,17 @@ export function isBotCommand(text: string | null | undefined, customPrefix?: str
 
 export function isPairCommand(text: string | null | undefined, customPrefix?: string): boolean {
   if (!text || typeof text !== 'string') return false;
-  const clean = text.trim().replace(/^[\u06d4\u3002\uff0e]/, '.').toLowerCase();
+  const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
+  const clean = normalizeLeadingDotIfActive(text, prefix).toLowerCase();
   if (clean === '🔗 pair usage' || clean === '🔗 pair new number' || clean === 'pair usage') {
     return true;
   }
-  const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
-  const prefixes = prefix !== '.' ? [prefix, '.'] : ['.'];
+  const p = prefix.toLowerCase();
   const keywords = ['pair', 'paircode', 'getcode', 'linkbot', 'linkdevice', 'getpair'];
 
-  for (const p of prefixes) {
-    for (const kw of keywords) {
-      if (clean === `${p}${kw}` || clean.startsWith(`${p}${kw} `)) {
-        return true;
-      }
+  for (const kw of keywords) {
+    if (clean === `${p}${kw}` || clean.startsWith(`${p}${kw} `)) {
+      return true;
     }
   }
   return false;
@@ -640,12 +640,10 @@ ${adjustNote}
 
 export function isSwipeCarouselCommand(text: string | null | undefined, customPrefix?: string): boolean {
   if (!text || typeof text !== 'string') return false;
-  const clean = text.trim().replace(/^[\u06d4\u3002\uff0e]/, '.').toLowerCase();
   const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
+  const clean = normalizeLeadingDotIfActive(text, prefix).toLowerCase();
   const stripped = clean.startsWith(prefix.toLowerCase())
     ? clean.slice(prefix.length).trim()
-    : clean.startsWith('.')
-    ? clean.slice(1).trim()
     : clean;
 
   return (
@@ -666,19 +664,32 @@ export function isSwipeCarouselCommand(text: string | null | undefined, customPr
 export function isMenuCommand(text: string | null | undefined, customPrefix?: string): boolean {
   if (!text || typeof text !== 'string') return false;
   if (isSwipeCarouselCommand(text, customPrefix)) return false;
-  const clean = text.trim().replace(/^[\u06d4\u3002\uff0e]/, '.').toLowerCase();
   const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
+  const p = prefix.toLowerCase();
+  const clean = normalizeLeadingDotIfActive(text, prefix).toLowerCase();
+
+  const matchesActivePrefixMenu =
+    clean.startsWith(p) &&
+    (() => {
+      const rest = clean.slice(p.length).trim();
+      return (
+        rest === 'menu' ||
+        rest.startsWith('menu ') ||
+        /^menu\d+$/.test(rest) ||
+        rest === 'allmenu' ||
+        rest.startsWith('allmenu ') ||
+        /^allmenu\d+$/.test(rest)
+      );
+    })();
 
   return (
-    clean === '.menu' ||
-    clean.startsWith('.menu ') ||
-    /^[\.\u06d4]?menu\d*$/.test(clean) ||
-    clean === '.allmenu' ||
-    clean.startsWith('.allmenu ') ||
+    matchesActivePrefixMenu ||
     clean === 'menu' ||
     clean.startsWith('menu ') ||
+    /^menu\d+$/.test(clean) ||
     clean === 'allmenu' ||
     clean.startsWith('allmenu ') ||
+    /^allmenu\d+$/.test(clean) ||
     clean.startsWith('mnu_') ||
     clean === '📋 main menu' ||
     clean === 'main menu' ||
@@ -686,12 +697,7 @@ export function isMenuCommand(text: string | null | undefined, customPrefix?: st
     clean === '🔗 send .menu' ||
     clean === '📋 all menu (.menu)' ||
     clean === '📋 all menu' ||
-    clean === '📚 all menu' ||
-    (prefix !== '.' &&
-      (clean === `${prefix}menu` ||
-        clean.startsWith(`${prefix}menu `) ||
-        clean === `${prefix}allmenu` ||
-        clean.startsWith(`${prefix}allmenu `)))
+    clean === '📚 all menu'
   );
 }
 
@@ -706,8 +712,6 @@ export function isMenuOverviewQuery(text: string | null | undefined, customPrefi
   const clean = resolved.trim().toLowerCase();
   const bare = clean.startsWith(prefix.toLowerCase())
     ? clean.slice(prefix.length).trim()
-    : clean.startsWith('.')
-    ? clean.slice(1).trim()
     : clean;
   return bare === 'menu' || bare === 'allmenu';
 }
@@ -841,16 +845,11 @@ export function handleCommand(
   }
   const commandText = resolved;
 
-  let activePrefixUsed = '';
-  if (commandText.startsWith(configuredPrefix)) {
-    activePrefixUsed = configuredPrefix;
-  } else if (commandText.startsWith('.')) {
-    activePrefixUsed = '.';
-  } else {
+  if (!commandText.toLowerCase().startsWith(configuredPrefix.toLowerCase())) {
     return null;
   }
 
-  const afterPrefix = commandText.substring(activePrefixUsed.length).trim();
+  const afterPrefix = commandText.substring(configuredPrefix.length).trim();
   if (!afterPrefix) return null;
 
   const tokens = afterPrefix.split(/\s+/);
@@ -968,7 +967,7 @@ export function handleCommand(
   const dynamicCmd = resolvedCustomCmd || dbCmd;
 
   if (dynamicCmd && dynamicCmd.enabled === 0) {
-    return `⚠️ Command *${activePrefixUsed}${cmd}* is disabled.`;
+    return `⚠️ Command *${configuredPrefix}${cmd}* is disabled.`;
   }
 
   // Custom Admin JS plugin takes priority over built-in folder plugins
@@ -1007,7 +1006,7 @@ export function handleCommand(
         if (typeof botDb !== 'undefined') {
           botDb.updateCommandError(dynamicCmd.id, errMsg);
         }
-        return `⚠️ Error executing command *${activePrefixUsed}${dynamicCmd.name}*:\n_${errMsg}_`;
+        return `⚠️ Error executing command *${configuredPrefix}${dynamicCmd.name}*:\n_${errMsg}_`;
       }
     })();
   }
@@ -1058,7 +1057,7 @@ export function handleCommand(
       } catch (err: any) {
         const errMsg = err?.message || 'Command execution failed';
         console.error(`[FolderCommand:${cmd}]`, errMsg, err?.stack || '');
-        return `⚠️ Error running *${activePrefixUsed}${cmd}*:\n_${errMsg}_`;
+        return `⚠️ Error running *${configuredPrefix}${cmd}*:\n_${errMsg}_`;
       }
       if (dynamicCmd) {
         return renderTemplate(dynamicCmd.response, {
@@ -1069,7 +1068,7 @@ export function handleCommand(
           ownerName,
         });
       }
-      return `⚠️ Command *${activePrefixUsed}${cmd}* not recognized.\nType *${configuredPrefix}menu* or *${configuredPrefix}swipemenu* to view available commands.`;
+      return `⚠️ Command *${configuredPrefix}${cmd}* not recognized.\nType *${configuredPrefix}menu* or *${configuredPrefix}swipemenu* to view available commands.`;
     })();
   }
 
@@ -1087,5 +1086,5 @@ export function handleCommand(
     });
   }
 
-  return `⚠️ Command *${activePrefixUsed}${cmd}* not recognized.\nType *${configuredPrefix}menu*, *${configuredPrefix}swipemenu*, or *${configuredPrefix}pair* to view available commands.`;
+  return `⚠️ Command *${configuredPrefix}${cmd}* not recognized.\nType *${configuredPrefix}menu*, *${configuredPrefix}swipemenu*, or *${configuredPrefix}pair* to view available commands.`;
 }

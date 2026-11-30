@@ -73,13 +73,28 @@ test('parseSessionFeatureCommand matches all 6 pro feature commands across defau
   assert.equal(parseSessionFeatureCommand('.setbotname HAMZA MD').rawArgs, 'HAMZA MD');
   assert.equal(parseSessionFeatureCommand('.mybot').type, 'mybot');
 
-  // Custom prefix works for all commands
+  // Strict custom prefix: changing '.' -> ',' immediately disables '.' for ALL feature commands (including setprefix)
+  assert.equal(validateCustomPrefix(',').valid, true);
+  assert.equal(parseSessionFeatureCommand(',antidelete on', ',').type, 'antidelete');
+  assert.equal(parseSessionFeatureCommand(',autotiktok off', ',').type, 'autotiktok');
+  assert.equal(parseSessionFeatureCommand(',ss', ',').type, 'savestatus');
+  assert.equal(parseSessionFeatureCommand(',setprefix !', ',').type, 'setprefix');
+  assert.equal(parseSessionFeatureCommand(',prefix !', ',').type, 'setprefix');
+  assert.equal(parseSessionFeatureCommand(',prefix !', ',').rawArgs, '!');
+  assert.equal(parseSessionFeatureCommand('.antidelete on', ',').matched, false);
+  assert.equal(parseSessionFeatureCommand('.setprefix !', ',').matched, false);
+  assert.equal(parseSessionFeatureCommand('.mybot', ',').matched, false);
+  assert.equal(parseSessionFeatureCommand('.autotiktok off', ',').matched, false);
+
+  // Changing prefix again ',' -> '!' immediately disables BOTH '.' AND ','
+  assert.equal(parseSessionFeatureCommand('!setprefix #', '!').type, 'setprefix');
+  assert.equal(parseSessionFeatureCommand('!resetprefix', '!').type, 'setprefix');
+  assert.equal(parseSessionFeatureCommand('!resetprefix', '!').subCommand, 'reset');
   assert.equal(parseSessionFeatureCommand('!antidelete on', '!').type, 'antidelete');
-  assert.equal(parseSessionFeatureCommand('!autotiktok off', '!').type, 'autotiktok');
-  assert.equal(parseSessionFeatureCommand('!ss', '!').type, 'savestatus');
-  // Anti-lockout: .setprefix still works even when custom prefix is '!'
-  assert.equal(parseSessionFeatureCommand('.setprefix .', '!').type, 'setprefix');
-  // Other '.' commands do not fire when custom prefix is '!'
+  assert.equal(parseSessionFeatureCommand(',antidelete on', '!').matched, false);
+  assert.equal(parseSessionFeatureCommand(',setprefix #', '!').matched, false);
+  assert.equal(parseSessionFeatureCommand(',prefix #', '!').matched, false);
+  assert.equal(parseSessionFeatureCommand('.setprefix .', '!').matched, false);
   assert.equal(parseSessionFeatureCommand('.antidelete on', '!').matched, false);
 
   // autoTiktok defaults to ON for new/legacy sessions, while explicit false is preserved
@@ -156,4 +171,117 @@ test('generateMemberCard outputs valid 960x420 PNG for welcome and goodbye with 
   assert.equal(meta2.format, 'png');
   assert.equal(meta2.width, 960);
   assert.equal(meta2.height, 420);
+});
+
+import {
+  pickAutoReactEmoji,
+  formatAfkDuration,
+  applyAutoSocialDlCommandAction,
+  parseGcTimeCommandArgs,
+  AUTO_REACT_RANDOM_EMOJIS,
+} from './sessionFeatures.ts';
+import {
+  cacheIncomingMessage,
+  extractEditedMessageDetails,
+  getPreviousTextForEditedMessage,
+} from './messageCache.ts';
+
+test('parseSessionFeatureCommand matches autodl, autovv, autoread, autoreact, antiedit, afk, and gctime', () => {
+  assert.equal(parseSessionFeatureCommand('.autodl on').type, 'autodl');
+  assert.equal(parseSessionFeatureCommand('.adl dm').type, 'autodl');
+  assert.equal(parseSessionFeatureCommand('.adl dm').subCommand, 'dm');
+  assert.equal(parseSessionFeatureCommand('.autovv on').type, 'autovv');
+  assert.equal(parseSessionFeatureCommand('.antiviewonce chat').type, 'autovv');
+  assert.equal(parseSessionFeatureCommand('.antiviewonce chat').subCommand, 'chat');
+  assert.equal(parseSessionFeatureCommand('.autoread on').type, 'autoread');
+  assert.equal(parseSessionFeatureCommand('.autoreact ❤️').type, 'autoreact');
+  assert.equal(parseSessionFeatureCommand('.antiedit dm').type, 'antiedit');
+  assert.equal(parseSessionFeatureCommand('.afk Eating dinner').type, 'afk');
+  assert.equal(parseSessionFeatureCommand('.afk Eating dinner').rawArgs, 'Eating dinner');
+  assert.equal(parseSessionFeatureCommand('.gctime close 23:00 open 07:00').type, 'gctime');
+  assert.equal(parseSessionFeatureCommand('.gctime close 23:00 open 07:00').ownerOnly, false);
+
+  // Respects custom prefix strictly
+  assert.equal(parseSessionFeatureCommand(',autodl group', ',').type, 'autodl');
+  assert.equal(parseSessionFeatureCommand('.autodl group', ',').matched, false);
+  assert.equal(parseSessionFeatureCommand(',afk Busy now', ',').type, 'afk');
+  assert.equal(parseSessionFeatureCommand('.afk Busy now', ',').matched, false);
+});
+
+test('applyAutoSocialDlCommandAction, pickAutoReactEmoji, formatAfkDuration, and parseGcTimeCommandArgs work accurately', () => {
+  const t1 = applyAutoSocialDlCommandAction({ autoDl: true, autoDlScope: 'all' }, 'dm');
+  assert.equal(t1.handled, true);
+  assert.deepEqual(t1.patch, { autoDl: true, autoDlScope: 'dm' });
+
+  const t2 = applyAutoSocialDlCommandAction({ autoDl: true, autoDlScope: 'dm' }, 'off');
+  assert.equal(t2.handled, true);
+  assert.deepEqual(t2.patch, { autoDl: false });
+
+  assert.equal(pickAutoReactEmoji({ autoReactMode: 'fixed', autoReactEmoji: '🔥' }), '🔥');
+  assert.ok(AUTO_REACT_RANDOM_EMOJIS.includes(pickAutoReactEmoji({ autoReactMode: 'random', autoReactEmoji: '❤️' })));
+
+  assert.equal(formatAfkDuration(1000, 1000 + 65_000), '1m 5s');
+  assert.equal(formatAfkDuration(1000, 1000 + 3660_000), '1h 1m');
+
+  const gcDaily = parseGcTimeCommandArgs('close 23:00 open 07:00');
+  assert.equal(gcDaily.action, 'daily_schedule');
+  assert.equal(gcDaily.closeTime, '23:00');
+  assert.equal(gcDaily.openTime, '07:00');
+
+  const gcShort = parseGcTimeCommandArgs('22:30 06:30');
+  assert.equal(gcShort.action, 'daily_schedule');
+  assert.equal(gcShort.closeTime, '22:30');
+  assert.equal(gcShort.openTime, '06:30');
+
+  const gcTimerClose = parseGcTimeCommandArgs('close 30m');
+  assert.equal(gcTimerClose.action, 'timer_close');
+  assert.equal(gcTimerClose.durationMs, 30 * 60 * 1000);
+  assert.equal(gcTimerClose.durationLabel, '30m');
+
+  const gcTimerOpen = parseGcTimeCommandArgs('open 2h');
+  assert.equal(gcTimerOpen.action, 'timer_open');
+  assert.equal(gcTimerOpen.durationMs, 2 * 3600 * 1000);
+
+  assert.equal(parseGcTimeCommandArgs('off').action, 'off');
+  assert.equal(parseGcTimeCommandArgs('').action, 'status');
+});
+
+test('Anti-Edit cache preserves original text when an editedMessage / protocolMessage edit arrives', () => {
+  const remoteJid = '120363025999999999@g.us';
+  const origMsgId = 'MSG_EDIT_TEST_101';
+
+  // 1. Original message arrives
+  cacheIncomingMessage({
+    key: { id: origMsgId, remoteJid, fromMe: false, participant: '923001112233@s.whatsapp.net' },
+    message: { conversation: 'Meeting is at 5 PM today' },
+  });
+
+  // 2. Edited message arrives via editedMessage.message.protocolMessage
+  const editPacket = {
+    key: { id: 'EDIT_PACKET_202', remoteJid, fromMe: false, participant: '923001112233@s.whatsapp.net' },
+    message: {
+      editedMessage: {
+        message: {
+          protocolMessage: {
+            key: { id: origMsgId, remoteJid, fromMe: false },
+            type: 14,
+            editedMessage: {
+              extendedTextMessage: { text: 'Meeting is at 8 PM tomorrow' },
+            },
+          },
+        },
+      },
+    },
+  };
+
+  cacheIncomingMessage(editPacket);
+
+  const parsedEdit = extractEditedMessageDetails(editPacket);
+  assert.ok(parsedEdit);
+  assert.equal(parsedEdit.isEdit, true);
+  assert.equal(parsedEdit.originalMsgId, origMsgId);
+  assert.equal(parsedEdit.newText, 'Meeting is at 8 PM tomorrow');
+
+  const recoveredOriginal = getPreviousTextForEditedMessage(origMsgId, remoteJid, parsedEdit.newText);
+  assert.equal(recoveredOriginal, 'Meeting is at 5 PM today');
 });

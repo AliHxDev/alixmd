@@ -161,6 +161,12 @@ test('parseModeCommand handles .private, .public, .self, .mode, Urdu dot, and cu
   assert.deepEqual(parseModeCommand('.self'), { matched: true, action: 'set', targetMode: 'private' });
   assert.deepEqual(parseModeCommand('!private', '!'), { matched: true, action: 'set', targetMode: 'private' });
   assert.deepEqual(parseModeCommand('!mode public', '!'), { matched: true, action: 'set', targetMode: 'public' });
+  assert.deepEqual(parseModeCommand('.private', ','), { matched: false, action: 'none' });
+  assert.deepEqual(parseModeCommand('.public', ','), { matched: false, action: 'none' });
+  assert.deepEqual(parseModeCommand('۔private', ','), { matched: false, action: 'none' });
+  assert.deepEqual(parseModeCommand(',private', ','), { matched: true, action: 'set', targetMode: 'private' });
+  assert.deepEqual(parseModeCommand(',private', '!'), { matched: false, action: 'none' });
+  assert.deepEqual(parseModeCommand('.private', '!'), { matched: false, action: 'none' });
   assert.deepEqual(parseModeCommand('.mode xyz'), { matched: true, action: 'invalid', invalidArg: 'xyz' });
   assert.deepEqual(parseModeCommand('.menu'), { matched: false, action: 'none' });
   assert.deepEqual(parseModeCommand('private'), { matched: false, action: 'none' });
