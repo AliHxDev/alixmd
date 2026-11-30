@@ -12,7 +12,12 @@ import {
   runGroupParticipantsHooks,
 } from './folderCommandExecutor.ts';
 import { handleCommand } from './commands.ts';
-import { buildBrandConfig, sanitizeBrandText, sanitizeOutgoingPayload } from './brandingSanitizer.ts';
+import {
+  buildBrandConfig,
+  sanitizeBrandText,
+  sanitizeOutgoingPayload,
+  shouldForwardCommandReply,
+} from './brandingSanitizer.ts';
 import { cacheIncomingMessage, clearMemoryMessageCache } from './messageCache.ts';
 
 function createMockSock(botNum = '923000000001') {
@@ -168,9 +173,14 @@ test('.getpp and .gettpp fetch profile picture in DM (fromMe + @lid) and ephemer
     assert.ok(String(ppSent1?.content?.caption || '').includes('923002222222'));
     assert.equal(/mishu|queen|🌸\s*bot/i.test(String(ppSent1?.content?.caption || '')), false, 'Outgoing caption must not leak foreign branding');
     assert.equal(
-      ppSent1?.content?.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid,
-      '120363403978278535@newsletter',
-      'Outgoing command response must forward from the user official channel'
+      ppSent1?.content?.contextInfo?.forwardedNewsletterMessageInfo,
+      undefined,
+      'Realistic personal utility (.gettpp) must send natively without forced channel forwarding'
+    );
+    assert.equal(
+      ppSent1?.content?.contextInfo?.isForwarded,
+      undefined,
+      'Realistic personal utility (.gettpp) must not force isForwarded: true'
     );
 
     // 2) Ephemeral-wrapped reply in group to @lid participant -> must look up replied user, NOT admin sender
@@ -1225,6 +1235,12 @@ test('ytFallbackAxios normalizes YouTube URLs and routes dead third-party APIs c
       sentMessages.some((m) => m.content?.video?.url === 'https://cdn.example/pasoori.mp4'),
       'Expected .yt to send video stream URL returned by fallback'
     );
+    const ytMediaMsg = sentMessages.find((m) => m.content?.video?.url === 'https://cdn.example/pasoori.mp4');
+    assert.equal(
+      ytMediaMsg?.content?.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid,
+      '120363403978278535@newsletter',
+      'Media downloader (.yt) must keep official channel forwarding badge'
+    );
   } finally {
     axios.get = origGet;
   }
@@ -2049,4 +2065,137 @@ test('ytFallbackAxios rescues PrinceTech fun/img/wallpaper/ttstalk/apk, Shizo me
     axios.post = origPost;
   }
 });
+
+test('Selective channel forwarding forwards showcase/media/islamic/FX commands and keeps realistic commands direct', async () => {
+  // Showcase, menus, media downloaders, islamic/news/quotes, and logos keep channel forwarding
+  for (const [cmd, cat] of [
+    ['menu', 'General'],
+    ['swipemenu', 'General'],
+    ['allmenu', 'General'],
+    ['tiktok', 'Download'],
+    ['song', 'Download'],
+    ['video', 'Download'],
+    ['autodl', 'Owner'],
+    ['autotiktok', 'Owner'],
+    ['hadith', 'Islamic'],
+    ['ayah', 'Islamic'],
+    ['prayertime', 'General'],
+    ['yts', 'General'],
+    ['shazam', 'General'],
+    ['gnews', 'General'],
+    ['quote', 'Fun'],
+    ['neon', 'Textmaker'],
+    ['chcast', 'Owner'],
+  ] as const) {
+    assert.equal(
+      shouldForwardCommandReply(cmd, cat),
+      true,
+      `Expected .${cmd} (${cat}) to forward from official channel`
+    );
+  }
+
+  // Personal, privacy, admin, moderation, AI chat, utilities, stickers & fun games stay realistic & direct
+  for (const [cmd, cat] of [
+    ['ping', 'General'],
+    ['uptime', 'General'],
+    ['weather', 'General'],
+    ['translate', 'General'],
+    ['sticker', 'General'],
+    ['take', 'General'],
+    ['getpp', 'General'],
+    ['gettpp', 'General'],
+    ['tempmail', 'General'],
+    ['ocr', 'AI'],
+    ['ai', 'AI'],
+    ['gpt', 'AI'],
+    ['gemini', 'AI'],
+    ['kick', 'Group'],
+    ['promote', 'Group'],
+    ['antilink', 'Group'],
+    ['antibadword', 'Group'],
+    ['antisticker', 'Group'],
+    ['gctime', 'Group'],
+    ['linkgroup', 'Group'],
+    ['groupinfo', 'Group'],
+    ['calc', 'Convert'],
+    ['currency', 'Texttools'],
+    ['mybot', 'Owner'],
+    ['antiedit', 'Owner'],
+    ['antidelete', 'Owner'],
+    ['autovv', 'Owner'],
+    ['vv', 'Owner'],
+    ['vv2', 'Owner'],
+    ['afk', 'Owner'],
+    ['autoreact', 'Owner'],
+    ['autoread', 'Owner'],
+    ['public', 'Owner'],
+    ['private', 'Owner'],
+    ['pair', 'Owner'],
+    ['ttt', 'Fun'],
+    ['joke', 'Fun'],
+    ['truth', 'Fun'],
+  ] as const) {
+    assert.equal(
+      shouldForwardCommandReply(cmd, cat),
+      false,
+      `Expected .${cmd} (${cat}) NOT to forward from channel (must stay realistic)`
+    );
+  }
+
+  const brand = buildBrandConfig({
+    bot_name: 'MR ALI MD',
+    owner_name: 'MR ALI MD',
+    menu_forward_channel_jid: '120363403978278535@newsletter',
+    menu_forward_channel_name: 'MR ALI MD Official',
+    menu_forward_channel_enabled: 'true',
+  });
+
+  // Plugin-hardcoded channel forward headers must be stripped when allowChannelForward is false
+  const stripped = sanitizeOutgoingPayload(
+    {
+      text: 'Group link: https://chat.whatsapp.com/ABC123',
+      contextInfo: {
+        mentionedJid: ['923001111111@s.whatsapp.net'],
+        forwardingScore: 999,
+        isForwarded: true,
+        forwardedNewsletterMessageInfo: {
+          newsletterJid: '120363403978278535@newsletter',
+          newsletterName: 'MR ALI MD Official',
+          serverMessageId: 143,
+        },
+      },
+    },
+    brand,
+    { allowChannelForward: false }
+  );
+  assert.equal(stripped.contextInfo?.forwardedNewsletterMessageInfo, undefined);
+  assert.equal(stripped.contextInfo?.forwardingScore, undefined);
+  assert.equal(stripped.contextInfo?.isForwarded, undefined);
+  assert.deepEqual(stripped.contextInfo?.mentionedJid, ['923001111111@s.whatsapp.net']);
+
+  // End-to-end realistic folder command execution (.groupinfo) sends without channel forwarding
+  const { sock } = createMockSock('923000000001');
+  const sentRealistic: any[] = [];
+  const origSend = sock.sendMessage;
+  sock.sendMessage = async (jid: string, content: any, opts: any) => {
+    sentRealistic.push(content);
+    return origSend(jid, content, opts);
+  };
+  await handleCommand('.ping', {
+    sock,
+    senderName: 'Ali',
+    remoteJid: '923002222222@s.whatsapp.net',
+    senderJid: '923002222222@s.whatsapp.net',
+    rawMessage: {
+      key: { id: 'ping_chk_1', remoteJid: '923002222222@s.whatsapp.net', fromMe: false },
+      message: { conversation: '.ping' },
+    },
+  });
+  assert.ok(sentRealistic.length >= 1, 'Expected .ping to send response');
+  for (const out of sentRealistic) {
+    assert.equal(out?.contextInfo?.forwardedNewsletterMessageInfo, undefined, '.ping must not forward from channel');
+    assert.equal(out?.contextInfo?.isForwarded, undefined, '.ping must not set isForwarded');
+  }
+});
+
 

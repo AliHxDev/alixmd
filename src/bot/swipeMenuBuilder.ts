@@ -40,8 +40,8 @@ export interface SwipeMenuCard {
 export function packCommandsIntoCompactLines(
   commandNames: string[],
   prefix: string,
-  maxVisualLineChars = 29,
-  maxRows = 10
+  maxVisualLineChars = 28,
+  maxRows = 9
 ): string[] {
   const lines: string[] = [];
   let i = 0;
@@ -54,17 +54,28 @@ export function packCommandsIntoCompactLines(
       const second = `${prefix}${nextName}`;
       const combinedVisualLen = 4 + first.length + 4 + second.length;
       if (combinedVisualLen <= maxVisualLineChars) {
-        lines.push(`┃ • *${first}*  • *${second}*`);
+        lines.push(`│ • *${first}*  • *${second}*`);
         i += 2;
         continue;
       }
     }
 
-    lines.push(`┃ • *${first}*`);
+    lines.push(`│ • *${first}*`);
     i += 1;
   }
 
   return lines;
+}
+
+function sortCategoryCommandsForMenu(list: FeiCommandSpec[]): FeiCommandSpec[] {
+  return [...list].sort((a, b) => {
+    const featDiff = (b.featured ? 1 : 0) - (a.featured ? 1 : 0);
+    if (featDiff !== 0) return featDiff;
+    const subA = String(a.subGroup || '');
+    const subB = String(b.subGroup || '');
+    if (subA !== subB) return subA.localeCompare(subB);
+    return a.name.localeCompare(b.name);
+  });
 }
 
 /**
@@ -96,9 +107,12 @@ export function buildUniformSwipeMenuCards(options: {
         name: cleanName,
         aliases: [],
         sectionKey: secKey === 'Custom' || secKey === 'All' ? 'General' : secKey,
+        subGroup: 'Custom Plugins',
+        subGroupIcon: '📦',
         usage: `${prefix}${cleanName}`,
         description: c.description || 'Custom plugin command',
         badge: 'Custom',
+        featured: true,
       };
     });
 
@@ -117,7 +131,7 @@ export function buildUniformSwipeMenuCards(options: {
     return {
       section: sec,
       secIndex: idx + 1,
-      commands: cmds,
+      commands: sortCategoryCommandsForMenu(cmds),
     };
   }).filter((d) => d.commands.length > 0);
 
@@ -126,7 +140,7 @@ export function buildUniformSwipeMenuCards(options: {
 
   const rawGroups = drafts.map((draft, idx) => {
     const previewNames = draft.commands.map((c) => c.name);
-    const packed = packCommandsIntoCompactLines(previewNames, prefix, 29, FIXED_PREVIEW_ROWS);
+    const packed = packCommandsIntoCompactLines(previewNames, prefix, 28, FIXED_PREVIEW_ROWS);
     return { ...draft, cardNumber: idx + 1, packed };
   });
 
@@ -139,7 +153,7 @@ export function buildUniformSwipeMenuCards(options: {
     const paddedLines = [...packed];
     paddedLines.push(
       remaining > 0
-        ? `│ ➕ *+${remaining} more* — _${prefix}menu ${secIndex}_`
+        ? `│ ➕ *+${remaining} more* — _Tap button below_`
         : `│ 💡 _Tap button below to explore_`
     );
     while (paddedLines.length < maxLines) {
@@ -150,10 +164,12 @@ export function buildUniformSwipeMenuCards(options: {
     const subtitle = `✦ ${commands.length} Commands • ${section.key}`;
     const buttonLabel = `⚡ Open ${section.key}`;
     const bodyText =
-      `╭───〔 ${section.icon} *${section.title.toUpperCase()}* 〕\n` +
-      `${paddedLines.map((l) => l.replace(/^┃/, '│')).join('\n')}\n` +
-      `╰─────────────────\n` +
-      `📂 _${section.key} • ${prefix}menu ${secIndex}_`;
+      `╭──〔 ${section.icon} *${section.title.toUpperCase()}* 〕\n` +
+      `│ _${section.description.slice(0, 44)}_\n` +
+      `│\n` +
+      `${paddedLines.join('\n')}\n` +
+      `╰──────────────────\n` +
+      `📂 *${section.key}* • Type *${prefix}menu ${secIndex}*`;
     const footerText = `✦ ${ownerName} • ${commands.length} Cmds • ${cardNumber}/${totalCards}`;
 
     return {

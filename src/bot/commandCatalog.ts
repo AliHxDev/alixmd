@@ -17,6 +17,8 @@ export interface FeiCommandSpec {
   name: string;
   aliases: string[];
   sectionKey: string;
+  subGroup?: string;
+  subGroupIcon?: string;
   usage: string;
   description: string;
   badge: string;
@@ -127,6 +129,37 @@ export const LEGACY_SECTION_TO_UNIFIED: Record<string, string> = {
   channel: 'Owner',
 };
 
+const SUBGROUP_BY_RAW_SECTION: Record<string, { label: string; icon: string }> = {
+  general: { label: 'Core & Stickers', icon: '🧭' },
+  utility: { label: 'Daily Utilities', icon: '🛠️' },
+  ai: { label: 'AI Chat & Art', icon: '🤖' },
+  dev: { label: 'Developer & DNS', icon: '💻' },
+  download: { label: 'Social & Video DL', icon: '📥' },
+  media: { label: 'Movies & Media', icon: '🎬' },
+  audio: { label: 'Audio & Effects', icon: '🎧' },
+  admin: { label: 'Anti-Spam & Security', icon: '🛡️' },
+  group: { label: 'Admin & Group Tools', icon: '👥' },
+  schedule: { label: 'Group Schedule', icon: '⏰' },
+  fun: { label: 'Fun & Jokes', icon: '🎭' },
+  games: { label: 'Mini-Games', icon: '🎮' },
+  quotes: { label: 'Quotes & Wisdom', icon: '💬' },
+  islamic: { label: 'Quran, Hadith & Namaz', icon: '☪️' },
+  anime: { label: 'Anime & Waifu', icon: '👾' },
+  random: { label: 'Facts & Explore', icon: '🎲' },
+  textmaker: { label: '3D Text & Logos', icon: '🎨' },
+  imagefx: { label: 'Image Filters & FX', icon: '🖼️' },
+  videofx: { label: 'Video Effects', icon: '🎞️' },
+  convert: { label: 'Media Converters', icon: '🔄' },
+  math: { label: 'Math & Calculators', icon: '🧮' },
+  timetools: { label: 'Date & Time', icon: '🕒' },
+  texttools: { label: 'Text Styling', icon: '✍️' },
+  encode: { label: 'Encode & Hash', icon: '🔐' },
+  health: { label: 'Health & Fitness', icon: '❤️' },
+  finance: { label: 'Crypto & Finance', icon: '💹' },
+  owner: { label: 'Owner Controls', icon: '👑' },
+  channel: { label: 'Channel & Broadcast', icon: '📢' },
+};
+
 const SECTION_BY_KEY = new Map<string, FeiMenuSection>(
   UNIFIED_MENU_SECTIONS.map((s) => [s.key.toLowerCase(), s])
 );
@@ -166,11 +199,73 @@ function normalizeCommandUsage(name: string, aliases: string[] = [], rawUsage?: 
 
 const CATALOG_METADATA_OVERRIDES: Record<
   string,
-  Partial<Pick<FeiCommandSpec, 'usage' | 'description' | 'aliases' | 'sectionKey' | 'featured'>>
+  Partial<Pick<FeiCommandSpec, 'usage' | 'description' | 'aliases' | 'sectionKey' | 'subGroup' | 'subGroupIcon' | 'featured'>>
 > = {
+  // General key highlights
+  menu: { featured: true, description: 'Open main interactive bot menu or specific category' },
+  swipemenu: { featured: true, description: 'Open 10-card swipeable carousel menu' },
+  ping: { featured: true, description: 'Check live bot speed & response latency' },
+  sticker: { featured: true, description: 'Convert image or video to WhatsApp sticker' },
+  vv: { featured: true, description: 'Reveal replied view-once photo, video or audio' },
+  vv2: { featured: true, description: 'Reveal view-once media privately into your DM' },
+  save: { featured: true, description: 'Save replied WhatsApp status photo or video' },
+  weather: { featured: true, description: 'Live weather forecast for any city' },
+  translate: { featured: true, description: 'Translate text into any language' },
+
+  // AI key highlights
+  ai: { featured: true },
+  gpt: { featured: true },
+  gemini: { featured: true },
+
+  // Download key highlights
+  song: { featured: true },
+  video: { featured: true },
+  play: { featured: true },
+  tiktok: { featured: true },
+  ig: { featured: true },
+  fb: { featured: true },
+  yt: { featured: true },
+
+  // Group key highlights
+  kick: { featured: true },
+  promote: { featured: true },
+  demote: { featured: true },
+  tagall: { featured: true },
+  antilink: { featured: true },
+  antibadword: { featured: true },
+  antisticker: { featured: true },
+  welcome: { featured: true },
+  mute: { featured: true },
+  unmute: { featured: true },
+
+  // Fun & Games key highlights
+  joke: { featured: true },
+  meme: { featured: true },
+  quote: { featured: true },
+  tictactoe: { featured: true },
+  truth: { featured: true },
+  dare: { featured: true },
+
+  // Textmaker / Convert / Texttools key highlights
+  attp: { featured: true },
+  neon: { featured: true },
+  blur: { featured: true },
+  toimg: { featured: true },
+  tomp3: { featured: true },
+  calc: { featured: true },
+  fancy: { featured: true },
+  b64enc: { featured: true },
+
+  // Islamic key highlights
+  quran: { featured: true },
+  anime: { featured: true },
+
+  // Owner & Automation
   autoreact: {
     aliases: ['areact', 'ar'],
     sectionKey: 'Owner',
+    subGroup: 'VIP Automation & Privacy',
+    subGroupIcon: '⚡',
     usage: '.autoreact <on/off/random/❤️/dm/group/set bot>',
     description: 'Auto-react to incoming messages with random VIP or fixed emoji',
     featured: true,
@@ -178,6 +273,8 @@ const CATALOG_METADATA_OVERRIDES: Record<
   antidelete: {
     aliases: ['ad', 'antidel', 'antirevoke'],
     sectionKey: 'Owner',
+    subGroup: 'VIP Automation & Privacy',
+    subGroupIcon: '⚡',
     usage: '.antidelete <on/off/dm/chat>',
     description: 'Recover deleted text, photos, videos & voice notes',
     featured: true,
@@ -185,6 +282,8 @@ const CATALOG_METADATA_OVERRIDES: Record<
   autostatus: {
     aliases: ['autoview', 'autolike', 'astatus', 'asv'],
     sectionKey: 'Owner',
+    subGroup: 'VIP Automation & Privacy',
+    subGroupIcon: '⚡',
     usage: '.autostatus <on/off/view/like/emoji ❤️>',
     description: 'Auto-view and auto-like WhatsApp status updates',
     featured: true,
@@ -192,24 +291,33 @@ const CATALOG_METADATA_OVERRIDES: Record<
   anticall: {
     aliases: ['ac'],
     sectionKey: 'Owner',
+    subGroup: 'VIP Automation & Privacy',
+    subGroupIcon: '⚡',
     usage: '.anticall <on/off/warn/block>',
     description: 'Auto-reject & warn/block incoming voice and video calls',
   },
   autoread: {
     aliases: ['aread', 'autoblue', 'bluetick'],
     sectionKey: 'Owner',
+    subGroup: 'VIP Automation & Privacy',
+    subGroupIcon: '⚡',
     usage: '.autoread <on/off>',
     description: 'Automatic blue-tick read receipts on incoming messages',
+    featured: true,
   },
   autotyping: {
     aliases: ['atyping'],
     sectionKey: 'Owner',
+    subGroup: 'VIP Automation & Privacy',
+    subGroupIcon: '⚡',
     usage: '.autotyping <on/off>',
     description: 'Show typing indicator before answering messages',
   },
   afk: {
     aliases: ['away', 'busy'],
     sectionKey: 'Owner',
+    subGroup: 'VIP Automation & Privacy',
+    subGroupIcon: '⚡',
     usage: '.afk <reason|off>',
     description: 'Auto-reply with away reason & offline duration when busy',
     featured: true,
@@ -217,6 +325,8 @@ const CATALOG_METADATA_OVERRIDES: Record<
   gctime: {
     aliases: ['gcmute', 'gcschedule', 'autotime'],
     sectionKey: 'Group',
+    subGroup: 'Group Schedule',
+    subGroupIcon: '⏰',
     usage: '.gctime <close 23:00 open 07:00 | close 30m | off>',
     description: 'Schedule daily or countdown auto-close & auto-open for groups',
     featured: true,
@@ -224,24 +334,34 @@ const CATALOG_METADATA_OVERRIDES: Record<
   setprefix: {
     aliases: ['prefix', 'myprefix', 'changeprefix'],
     sectionKey: 'Owner',
+    subGroup: 'Bot Mode & Setup',
+    subGroupIcon: '⚙️',
     usage: '.setprefix <symbol|reset>',
     description: 'Set your personal bot command prefix (strictly enforced)',
+    featured: true,
   },
   setbotname: {
     aliases: ['mybotname', 'botname'],
     sectionKey: 'Owner',
+    subGroup: 'Bot Mode & Setup',
+    subGroupIcon: '⚙️',
     usage: '.setbotname <name|reset>',
     description: 'Customize your personal bot branding display name',
   },
   mode: {
     aliases: ['botmode', 'privatemode', 'publicmode'],
     sectionKey: 'Owner',
+    subGroup: 'Bot Mode & Setup',
+    subGroupIcon: '⚙️',
     usage: '.mode <public/private>',
     description: 'View or switch bot access mode (Public / Private)',
+    featured: true,
   },
   savestatus: {
     aliases: ['savesm', 'savest'],
     sectionKey: 'Owner',
+    subGroup: 'VIP Automation & Privacy',
+    subGroupIcon: '⚡',
     usage: '.savestatus (reply to status)',
     description: 'Save viewed WhatsApp status photos or videos directly to chat',
   },
@@ -270,18 +390,18 @@ const ADDED_PRO_COMMANDS: FeiCommandSpec[] = [
   { name: 'createqr', aliases: ['qr2', 'makeqr'], sectionKey: 'General', usage: '.createqr <text|link>', description: 'Generate a clean QR Code image', badge: 'Core', featured: true },
 
   // Complete VIP Automation, Mode & Downloader commands (ensuring every command is inside Menu & SwipeMenu)
-  { name: 'autotiktok', aliases: ['att', 'autott', 'tiktokauto', 'ttauto'], sectionKey: 'Download', usage: '.autotiktok <on/off/dm/group/all>', description: 'Auto-download TikTok links in HD without watermark', badge: 'Media', featured: true },
-  { name: 'autodl', aliases: ['adl', 'autoreels', 'autoig', 'autofb', 'autoyt', 'autosocial'], sectionKey: 'Download', usage: '.autodl <on/off/dm/group/all>', description: 'Auto-download Instagram Reels, Facebook videos & YouTube Shorts', badge: 'Media', featured: true },
-  { name: 'mybot', aliases: ['botsettings', 'myconfig'], sectionKey: 'Owner', usage: '.mybot', description: 'View personal automation dashboard, mode, prefix & active features', badge: 'Owner', featured: true },
-  { name: 'public', aliases: ['publicmode'], sectionKey: 'Owner', usage: '.public', description: 'Switch bot to Public Mode (allow commands in all chats)', badge: 'Owner' },
-  { name: 'private', aliases: ['self', 'privatemode', 'selfmode'], sectionKey: 'Owner', usage: '.private', description: 'Switch bot to Private Mode (connected owner only)', badge: 'Owner' },
-  { name: 'antiedit', aliases: ['aedit', 'antiedir', 'antiedits', 'editlog'], sectionKey: 'Owner', usage: '.antiedit <on/off/chat/dm/both>', description: 'Reveal original & edited messages whenever someone edits a message', badge: 'Owner', featured: true },
-  { name: 'autovv', aliases: ['autoviewonce', 'antiviewonce', 'avo'], sectionKey: 'Owner', usage: '.autovv <on/off/dm/chat>', description: 'Auto-save incoming view-once photos, videos & voice notes', badge: 'Owner', featured: true },
-  { name: 'alwaysonline', aliases: ['autoonline'], sectionKey: 'Owner', usage: '.alwaysonline <on/off>', description: 'Keep WhatsApp presence Always Online 24/7', badge: 'Owner' },
-  { name: 'autorecord', aliases: ['autorecording', 'arecord', 'arecording'], sectionKey: 'Owner', usage: '.autorecord <on/off>', description: 'Show recording voice indicator when receiving messages', badge: 'Owner' },
-  { name: 'ss', aliases: ['getstatus'], sectionKey: 'Owner', usage: '.ss (reply to status)', description: 'Quick shortcut to save any viewed WhatsApp status photo or video', badge: 'Owner' },
-  { name: 'resetprefix', aliases: [], sectionKey: 'Owner', usage: '.resetprefix', description: 'Reset personal custom command prefix back to default', badge: 'Owner' },
-  { name: 'setownername', aliases: ['myownername'], sectionKey: 'Owner', usage: '.setownername <name|reset>', description: 'Customize personal owner display name in menus & cards', badge: 'Owner' },
+  { name: 'autotiktok', aliases: ['att', 'autott', 'tiktokauto', 'ttauto'], sectionKey: 'Download', subGroup: 'Auto-Downloaders', subGroupIcon: '⚡', usage: '.autotiktok <on/off/dm/group/all>', description: 'Auto-download TikTok links in HD without watermark', badge: 'Media', featured: true },
+  { name: 'autodl', aliases: ['adl', 'autoreels', 'autoig', 'autofb', 'autoyt', 'autosocial'], sectionKey: 'Download', subGroup: 'Auto-Downloaders', subGroupIcon: '⚡', usage: '.autodl <on/off/dm/group/all>', description: 'Auto-download Instagram Reels, Facebook videos & YouTube Shorts', badge: 'Media', featured: true },
+  { name: 'mybot', aliases: ['botsettings', 'myconfig'], sectionKey: 'Owner', subGroup: 'Bot Mode & Setup', subGroupIcon: '⚙️', usage: '.mybot', description: 'View personal automation dashboard, mode, prefix & active features', badge: 'Owner', featured: true },
+  { name: 'public', aliases: ['publicmode'], sectionKey: 'Owner', subGroup: 'Bot Mode & Setup', subGroupIcon: '⚙️', usage: '.public', description: 'Switch bot to Public Mode (allow commands in all chats)', badge: 'Owner', featured: true },
+  { name: 'private', aliases: ['self', 'privatemode', 'selfmode'], sectionKey: 'Owner', subGroup: 'Bot Mode & Setup', subGroupIcon: '⚙️', usage: '.private', description: 'Switch bot to Private Mode (connected owner only)', badge: 'Owner', featured: true },
+  { name: 'antiedit', aliases: ['aedit', 'antiedir', 'antiedits', 'editlog'], sectionKey: 'Owner', subGroup: 'VIP Automation & Privacy', subGroupIcon: '⚡', usage: '.antiedit <on/off/chat/dm/both>', description: 'Reveal original & edited messages whenever someone edits a message', badge: 'Owner', featured: true },
+  { name: 'autovv', aliases: ['autoviewonce', 'antiviewonce', 'avo'], sectionKey: 'Owner', subGroup: 'VIP Automation & Privacy', subGroupIcon: '⚡', usage: '.autovv <on/off/dm/chat>', description: 'Auto-save incoming view-once photos, videos & voice notes', badge: 'Owner', featured: true },
+  { name: 'alwaysonline', aliases: ['autoonline'], sectionKey: 'Owner', subGroup: 'VIP Automation & Privacy', subGroupIcon: '⚡', usage: '.alwaysonline <on/off>', description: 'Keep WhatsApp presence Always Online 24/7', badge: 'Owner' },
+  { name: 'autorecord', aliases: ['autorecording', 'arecord', 'arecording'], sectionKey: 'Owner', subGroup: 'VIP Automation & Privacy', subGroupIcon: '⚡', usage: '.autorecord <on/off>', description: 'Show recording voice indicator when receiving messages', badge: 'Owner' },
+  { name: 'ss', aliases: ['getstatus'], sectionKey: 'Owner', subGroup: 'VIP Automation & Privacy', subGroupIcon: '⚡', usage: '.ss (reply to status)', description: 'Quick shortcut to save any viewed WhatsApp status photo or video', badge: 'Owner' },
+  { name: 'resetprefix', aliases: [], sectionKey: 'Owner', subGroup: 'Bot Mode & Setup', subGroupIcon: '⚙️', usage: '.resetprefix', description: 'Reset personal custom command prefix back to default', badge: 'Owner' },
+  { name: 'setownername', aliases: ['myownername'], sectionKey: 'Owner', subGroup: 'Bot Mode & Setup', subGroupIcon: '⚙️', usage: '.setownername <name|reset>', description: 'Customize personal owner display name in menus & cards', badge: 'Owner' },
 ];
 
 export const FEI_MENU_SECTIONS: FeiMenuSection[] = UNIFIED_MENU_SECTIONS;
@@ -289,8 +409,10 @@ export const FEI_MENU_SECTIONS: FeiMenuSection[] = UNIFIED_MENU_SECTIONS;
 export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = (() => {
   const base = (catalogData.commands as FeiCommandSpec[]).map((cmd) => {
     const ov = CATALOG_METADATA_OVERRIDES[cmd.name.toLowerCase()];
+    const rawSecLower = String(cmd.sectionKey || '').trim().toLowerCase();
     const unifiedSection = normalizeSectionKey(ov?.sectionKey || cmd.sectionKey);
     const secMeta = SECTION_BY_KEY.get(unifiedSection.toLowerCase());
+    const subMeta = SUBGROUP_BY_RAW_SECTION[rawSecLower];
     const aliases = ov?.aliases ? Array.from(new Set([...cmd.aliases, ...ov.aliases])) : cmd.aliases;
     const rawUsage = ov?.usage || cmd.usage;
     return {
@@ -298,6 +420,8 @@ export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = (() => {
       ...(ov || {}),
       aliases,
       sectionKey: unifiedSection,
+      subGroup: ov?.subGroup || subMeta?.label || secMeta?.title || unifiedSection,
+      subGroupIcon: ov?.subGroupIcon || subMeta?.icon || secMeta?.icon || '📂',
       badge: secMeta?.badge || cmd.badge,
       usage: normalizeCommandUsage(cmd.name, aliases, rawUsage),
     };
@@ -307,11 +431,15 @@ export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = (() => {
   for (const extra of ADDED_PRO_COMMANDS) {
     if (!seen.has(extra.name.toLowerCase())) {
       seen.add(extra.name.toLowerCase());
+      const rawSecLower = String(extra.sectionKey || '').trim().toLowerCase();
       const unifiedSection = normalizeSectionKey(extra.sectionKey);
       const secMeta = SECTION_BY_KEY.get(unifiedSection.toLowerCase());
+      const subMeta = SUBGROUP_BY_RAW_SECTION[rawSecLower];
       base.push({
         ...extra,
         sectionKey: unifiedSection,
+        subGroup: extra.subGroup || subMeta?.label || secMeta?.title || unifiedSection,
+        subGroupIcon: extra.subGroupIcon || subMeta?.icon || secMeta?.icon || '📂',
         badge: secMeta?.badge || extra.badge,
         usage: normalizeCommandUsage(extra.name, extra.aliases, extra.usage),
       });

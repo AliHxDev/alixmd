@@ -4,7 +4,12 @@ import axios from 'axios';
 import * as baileysModule from '@whiskeysockets/baileys';
 import { botDb } from '../server/db.ts';
 import { formatUptime } from '../utils/format.ts';
-import { buildBrandConfig, sanitizeOutgoingPayload, sanitizeOutgoingMessageProto } from './brandingSanitizer.ts';
+import {
+  buildBrandConfig,
+  sanitizeOutgoingPayload,
+  sanitizeOutgoingMessageProto,
+  shouldForwardCommandReply,
+} from './brandingSanitizer.ts';
 import { containsProhibitedGroupLink } from './sessionFeatures.ts';
 import { generateMemberCard } from './welcomeCard.ts';
 import {
@@ -312,7 +317,8 @@ function wrapSocketForTracking(
   sock: any,
   onMessageSent?: (sentId: string, text: string) => void,
   participants: any[] = [],
-  msgKey?: any
+  msgKey?: any,
+  allowChannelForward: boolean = true
 ) {
   if (!sock) return sock;
   return new Proxy(sock, {
@@ -332,7 +338,7 @@ function wrapSocketForTracking(
           try {
             const liveSettings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
             const brand = buildBrandConfig(liveSettings);
-            finalContent = sanitizeOutgoingPayload(content, brand);
+            finalContent = sanitizeOutgoingPayload(content, brand, { allowChannelForward });
           } catch {}
           const sent = await target.sendMessage(jid, finalContent, sendOpts);
           if (sent?.key?.id && onMessageSent) {
@@ -353,7 +359,7 @@ function wrapSocketForTracking(
           try {
             const liveSettings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
             const brand = buildBrandConfig(liveSettings);
-            finalMessage = sanitizeOutgoingMessageProto(message, brand);
+            finalMessage = sanitizeOutgoingMessageProto(message, brand, { allowChannelForward });
           } catch {}
           return await target.relayMessage(jid, finalMessage, sendOpts);
         };
@@ -526,7 +532,8 @@ export async function executeFolderCommand(
     }
   }
 
-  const proxiedSock = wrapSocketForTracking(sock, onMessageSent, participants, msg?.key);
+  const allowChannelForward = shouldForwardCommandReply(commandName || cmd.name, cmd.category);
+  const proxiedSock = wrapSocketForTracking(sock, onMessageSent, participants, msg?.key, allowChannelForward);
 
   let capturedText: string | null = null;
 
@@ -729,7 +736,7 @@ export async function runPassiveFolderHooks(options: {
       onMessageSent,
     } = options;
     const msg = normalizeMessageForPlugin(rawMsg);
-    const proxiedSock = wrapSocketForTracking(sock, onMessageSent, [], msg?.key);
+    const proxiedSock = wrapSocketForTracking(sock, onMessageSent, [], msg?.key, false);
     const botNum = normalizeNum(sock?.user?.id || ownerPhone);
     const sessionNumber = normalizeNum(ownerPhone || botNum) || 'primary';
     const isGroup = Boolean(remoteJid && remoteJid.endsWith('@g.us'));
@@ -972,7 +979,7 @@ export async function runGroupParticipantsHooks(options: {
     const gs = rt.database.getGroupSettings(groupId);
     if (!gs.antifake && !gs.welcome && !gs.goodbye) return;
 
-    const proxiedSock = wrapSocketForTracking(sock, onMessageSent);
+    const proxiedSock = wrapSocketForTracking(sock, onMessageSent, [], undefined, false);
     const botNum = normalizeNum(sock?.user?.id || ownerPhone);
     const sessionNumber = normalizeNum(ownerPhone || botNum) || 'primary';
 

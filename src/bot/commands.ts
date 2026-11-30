@@ -251,7 +251,10 @@ export function resolveSectionFromMenuQuery(
 }
 
 /**
- * Generates an interactive Category Submenu message showing all commands in that section.
+ * Generates a clean, readable, WhatsApp-mobile-safe Category Submenu showing:
+ * 1) Compact narrow header (never wraps on mobile),
+ * 2) ⭐ Key Commands with syntax & description so users understand how to use them,
+ * 3) Clean thematic sub-groups containing 100% of commands in that category sorted A–Z.
  */
 export function getCategorySubmenuMessage(
   category: string,
@@ -286,50 +289,69 @@ export function getCategorySubmenuMessage(
   });
 
   const ownerName = options.ownerName || 'MR ALI MD';
-  const titleLabel = secMeta ? `${catUpper} (${secMeta.title.toUpperCase()})` : `${catUpper} COMMANDS`;
-
-  let msg = `╭───〔 ${icon} *${titleLabel}* 〕───⊷\n`;
-  msg += `│ 👋 Hello, *${userName}*!\n`;
-  msg += `│ 🤖 *Bot:* ${botName}  •  *Prefix:* [ ${prefix} ]\n`;
-  msg += `│ ⏱️ *Uptime:* ${uptime}  •  *Total:* ${catalogCommands.length}\n`;
-  msg += `╰─────────────────────────⊷\n\n`;
-
-  if (catalogCommands.length > 0) {
-    msg += `╭───〔 ✦ *COMMANDS LIST* ✦ 〕───⊷\n`;
-    if (catalogCommands.length <= 18) {
-      for (const c of catalogCommands) {
-        const shortDesc = String(c.description || '').replace(/^[^\w\s]+\s*/, '').slice(0, 38);
-        msg += shortDesc
-          ? `│ ▸ *${prefix}${c.name}* — _${shortDesc}_\n`
-          : `│ ▸ *${prefix}${c.name}*\n`;
-      }
-    } else if (catalogCommands.length <= 90) {
-      const names = catalogCommands.map((c) => `*${prefix}${c.name}*`);
-      const perLine = names.length > 50 ? 3 : 2;
-      for (let i = 0; i < names.length; i += perLine) {
-        msg += `│ • ${names.slice(i, i + perLine).join('  •  ')}\n`;
-      }
-    } else {
-      const names = catalogCommands.map((c) => `${prefix}${c.name}`);
-      const perLine = names.length > 180 ? 4 : 3;
-      for (let i = 0; i < names.length; i += perLine) {
-        msg += `│ • ${names.slice(i, i + perLine).join('  ')}\n`;
-      }
-    }
-    msg += `╰─────────────────────────⊷\n`;
-  }
+  const titleLabel = secMeta ? `${catUpper} — ${secMeta.title.toUpperCase()}` : `${catUpper} COMMANDS`;
 
   const catalogNames = new Set(catalogCommands.map((c) => c.name.toLowerCase()));
   const extraCustom = customInCat.filter((c) => !catalogNames.has(c.name.toLowerCase()));
-  if (extraCustom.length > 0) {
-    msg += `\n╭───〔 📦 *CUSTOM (${extraCustom.length})* 〕───⊷\n`;
-    for (const c of extraCustom) {
-      msg += `│ ▸ *${prefix}${c.name}*\n`;
+  const totalCount = catalogCommands.length + extraCustom.length;
+
+  let msg = `╭──〔 ${icon} *${titleLabel}* 〕\n`;
+  msg += `│ 👋 Hello, *${userName}*!\n`;
+  msg += `│ 🤖 *${botName}*  •  ⚡ Prefix: *[ ${prefix} ]*\n`;
+  msg += `│ 📦 *${totalCount} Commands*  •  ⏱️ ${uptime}\n`;
+  msg += `╰──────────────────\n\n`;
+
+  if (catalogCommands.length > 0) {
+    // 1. Highlight top featured / key commands with clear syntax & explanation
+    const featured = catalogCommands.filter((c) => c.featured).slice(0, 6);
+    const keyList = featured.length > 0 ? featured : catalogCommands.slice(0, 5);
+    if (keyList.length > 0) {
+      msg += `*⭐ KEY COMMANDS & USAGE*\n`;
+      for (const c of keyList) {
+        const cleanUsage = String(c.usage || `${prefix}${c.name}`)
+          .replace(/^\.+/, prefix)
+          .slice(0, 34);
+        const shortDesc = String(c.description || '')
+          .replace(/^[^\w\s]+\s*/, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 44);
+        msg += shortDesc
+          ? `▸ *${cleanUsage}*\n   _${shortDesc}_\n`
+          : `▸ *${cleanUsage}*\n`;
+      }
+      msg += `\n`;
     }
-    msg += `╰─────────────────────────⊷\n`;
+
+    // 2. Group ALL commands by thematic sub-group and sort alphabetically inside each sub-group
+    const subGroupsMap = new Map<string, { icon: string; names: string[] }>();
+    for (const c of catalogCommands) {
+      const label = c.subGroup || secMeta?.title || resolvedCat;
+      const gIcon = c.subGroupIcon || icon;
+      let bucket = subGroupsMap.get(label);
+      if (!bucket) {
+        bucket = { icon: gIcon, names: [] };
+        subGroupsMap.set(label, bucket);
+      }
+      bucket.names.push(`${prefix}${c.name}`);
+    }
+
+    for (const [groupLabel, bucket] of subGroupsMap.entries()) {
+      const sortedNames = [...bucket.names].sort((a, b) => a.localeCompare(b));
+      msg += `*${bucket.icon} ${groupLabel.toUpperCase()} (${sortedNames.length})*\n`;
+      msg += `${sortedNames.join('  •  ')}\n\n`;
+    }
   }
 
-  msg += `\n💡 _Type *${prefix}menu* for categories or *${prefix}swipemenu* for cards_\n`;
+  if (extraCustom.length > 0) {
+    const customSorted = extraCustom
+      .map((c) => `${prefix}${c.name}`)
+      .sort((a, b) => a.localeCompare(b));
+    msg += `*📦 CUSTOM PLUGINS (${customSorted.length})*\n`;
+    msg += `${customSorted.join('  •  ')}\n\n`;
+  }
+
+  msg += `💡 _Type *${prefix}menu <command>* for exact syntax (e.g. *${prefix}menu ${catalogCommands[0]?.name || 'ping'}*)_\n`;
   msg += `> ⚡ *Powered by ${ownerName}*`;
   return msg.trim();
 }

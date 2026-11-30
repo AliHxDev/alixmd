@@ -43,6 +43,8 @@ import {
   runPassiveFolderHooks,
   runGroupParticipantsHooks,
 } from '../bot/folderCommandExecutor.ts';
+import { shouldForwardCommandReply } from '../bot/brandingSanitizer.ts';
+import { findFeiCommand } from '../bot/commandCatalog.ts';
 import {
   resolveMultiSessionCommandOwnership,
   type LiveSessionIdentity,
@@ -943,7 +945,6 @@ class WhatsAppService {
 
         const prefs = botDb.getSessionFeaturePrefs(cleanPhone);
         const effectiveBotName = prefs.customBotName || botDb.getSettings().bot_name || 'MR ALI MD';
-        const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
 
         // 1. Countdown Timer Auto-Close
         if (sched.timerCloseAt && nowMs >= sched.timerCloseAt) {
@@ -957,7 +958,6 @@ class WhatsAppService {
                 `┃ 🛡️ *Mode:* Only Admins Can Send Messages\n` +
                 `┃ 🤖 *Bot:* ${effectiveBotName}\n` +
                 `╰━━━━━━━━━━━━━━━━━━┈⊷`,
-              ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
             });
             if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
           } catch {}
@@ -975,7 +975,6 @@ class WhatsAppService {
                 `┃ 💬 *Mode:* All Participants Can Send Messages\n` +
                 `┃ 🤖 *Bot:* ${effectiveBotName}\n` +
                 `╰━━━━━━━━━━━━━━━━━━┈⊷`,
-              ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
             });
             if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
           } catch {}
@@ -993,7 +992,6 @@ class WhatsAppService {
                 `┃ 🛡️ *Status:* Group Closed (Admins Only)\n` +
                 (sched.openTime ? `┃ 🔓 *Re-opens At:* ${sched.openTime}\n` : '') +
                 `╰━━━━━━━━━━━━━━━━━━┈⊷`,
-              ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
             });
             if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
           } catch {}
@@ -1011,7 +1009,6 @@ class WhatsAppService {
                 `┃ 💬 *Status:* Group Opened (All Members)\n` +
                 (sched.closeTime ? `┃ 🔒 *Closes At:* ${sched.closeTime}\n` : '') +
                 `╰━━━━━━━━━━━━━━━━━━┈⊷`,
-              ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
             });
             if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
           } catch {}
@@ -3037,7 +3034,6 @@ class WhatsAppService {
     }
 
     const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
     const mentions = editorMentionJid ? [editorMentionJid] : [];
 
     const reportText =
@@ -3053,14 +3049,7 @@ class WhatsAppService {
     const payload = {
       text: reportText,
       mentions,
-      ...(channelContextInfo
-        ? {
-            contextInfo: {
-              ...channelContextInfo,
-              ...(mentions.length ? { mentionedJid: mentions } : {}),
-            },
-          }
-        : {}),
+      ...(mentions.length ? { contextInfo: { mentionedJid: mentions } } : {}),
     };
 
     for (const targetJid of targetJids) {
@@ -3170,13 +3159,7 @@ class WhatsAppService {
       }
 
       const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
-      const mergedContextInfo = channelContextInfo
-        ? {
-            ...channelContextInfo,
-            ...(mentions.length ? { mentionedJid: mentions } : {}),
-          }
-        : undefined;
+      const mergedContextInfo = mentions.length ? { mentionedJid: mentions } : undefined;
 
       const header =
         `╭━━━〔 🔓 *AUTO VIEW-ONCE SAVED* 〕━━━┈⊷\n` +
@@ -3296,7 +3279,6 @@ class WhatsAppService {
     }
 
     const durationLabel = formatAfkDuration(sessionPrefs.afkSince, now);
-    const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
     const afkCard =
       `╭━━━〔 💤 *AFK / AUTO-BUSY MODE* 〕━━━┈⊷\n` +
       `┃ 👑 *Owner:* ${effectiveOwnerName}\n` +
@@ -3310,7 +3292,6 @@ class WhatsAppService {
         remoteJid,
         {
           text: afkCard,
-          ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
         },
         { quoted: msg }
       );
@@ -3349,7 +3330,6 @@ class WhatsAppService {
       parsed,
     } = params;
 
-    const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
     const savePrefs = (patch: Partial<SessionFeaturePrefs>): SessionFeaturePrefs => {
       const updated = botDb.updateSessionFeaturePrefs(activeSessionPhone, patch);
       if (isPrimarySession && activeSessionPhone) {
@@ -3362,7 +3342,7 @@ class WhatsAppService {
       try {
         const sent = await sock.sendMessage(
           remoteJid,
-          { text, ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}) },
+          { text },
           { quoted: msg }
         );
         if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
@@ -5072,17 +5052,28 @@ class WhatsAppService {
             const isMenu = isMenuCommand(rawText, configuredPrefix);
             const isSwipeCarousel = isSwipeCarouselCommand(rawText, configuredPrefix);
             const matchedSubmenuSection = resolveSectionFromMenuQuery(rawText, configuredPrefix);
+            const bareCommandName = cmdName.toLowerCase().startsWith(configuredPrefix.toLowerCase())
+              ? cmdName.slice(configuredPrefix.length).toLowerCase()
+              : cmdName.toLowerCase();
+            const matchedCatalogSpec = findFeiCommand(bareCommandName);
             const currentSettings = botDb.getSettings();
             const menuImageEnabled = currentSettings.menu_image_enabled !== 'false';
             const menuImageUrl = (currentSettings.menu_image_url || DEFAULT_MENU_IMAGE_URL).trim();
 
-            // Official Channel / Newsletter Forwarding context (never block first .menu awaiting network metadata!)
+            // Official Channel / Newsletter Forwarding context (selective: showcase/menus/media/feeds only!)
             const forwardChannelEnabled = currentSettings.menu_forward_channel_enabled !== 'false';
+            const allowChannelForwardForReply =
+              forwardChannelEnabled &&
+              (isMenu ||
+                isSwipeCarousel ||
+                Boolean(matchedSubmenuSection) ||
+                shouldForwardCommandReply(bareCommandName, matchedCatalogSpec?.sectionKey));
+
             let channelJid = (currentSettings.menu_forward_channel_jid || '').trim();
             const channelLink = (currentSettings.menu_forward_channel_link || '').trim();
             const channelName = (currentSettings.menu_forward_channel_name || currentSettings.bot_name || 'Official WhatsApp Channel').trim();
 
-            if (forwardChannelEnabled && channelLink && (!channelJid || !channelJid.endsWith('@newsletter'))) {
+            if (allowChannelForwardForReply && channelLink && (!channelJid || !channelJid.endsWith('@newsletter'))) {
               try {
                 const parsedLink = parseAutoJoinLink(channelLink);
                 if (parsedLink.valid && parsedLink.resolvedJid?.endsWith('@newsletter')) {
@@ -5104,7 +5095,7 @@ class WhatsAppService {
               }
             }
 
-            if (!channelJid || !channelJid.endsWith('@newsletter')) {
+            if (allowChannelForwardForReply && (!channelJid || !channelJid.endsWith('@newsletter'))) {
               try {
                 const autoJoins = botDb.getAutoJoins();
                 const firstChannel = autoJoins.find((j) => j.type === 'channel' && j.resolved_jid?.endsWith('@newsletter'));
@@ -5126,9 +5117,9 @@ class WhatsAppService {
               (m) => `${m[1]}@s.whatsapp.net`
             );
 
-            // Construct contextInfo with official WhatsApp newsletter forwarding headers on ALL command replies
+            // Attach official channel forwarding ONLY on showcase/media/feed commands; keep realistic commands direct
             let contextInfo: any = undefined;
-            if (forwardChannelEnabled && channelJid) {
+            if (allowChannelForwardForReply && channelJid) {
               contextInfo = {
                 forwardingScore: 999,
                 isForwarded: true,
@@ -5155,19 +5146,51 @@ class WhatsAppService {
               let sent: any = null;
 
               if (matchedSubmenuSection) {
-                // User clicked a specific section card button (e.g. "⚡ Open MAIN & SYSTEM" / ".menu 1"):
-                // Show that section's menu directly with "📚 ALL MENU" and "🟢 WA Channel" buttons below it!
+                // User clicked a category card button ("⚡ Open <Category>") or sent ".menu <1..10|name>":
+                // Show clean structured category menu with Switch Category selector, Swipe Menu, All Menu & WA Channel buttons!
                 const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
                 hasImageAttachment = Boolean(imageBuffer && imageBuffer.length > 0);
                 const waChannelUrl = this.getPrimaryChannelUrl();
+                const { FEI_MENU_SECTIONS, FEI_COMMANDS_CATALOG } = await import('../bot/commandCatalog.ts');
+
+                const switchRows = FEI_MENU_SECTIONS.map((sec, idx) => {
+                  const count = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey === sec.key).length;
+                  return {
+                    header: `${sec.icon} ${sec.key} — ${sec.title} (${count})`,
+                    title: `Open ${sec.key} (${count} Cmds)`,
+                    description: sec.description,
+                    id: `${configuredPrefix}menu ${idx + 1}`,
+                  };
+                });
+
                 const sectionButtons: Array<{
                   name: 'quick_reply' | 'cta_url' | 'single_select';
                   buttonParamsJson: string;
                 }> = [
                   {
+                    name: 'single_select',
+                    buttonParamsJson: JSON.stringify({
+                      title: '📂 Switch Category',
+                      sections: [
+                        {
+                          title: '📂 All 10 VIP Categories',
+                          highlight_label: 'Categories',
+                          rows: switchRows,
+                        },
+                      ],
+                    }),
+                  },
+                  {
                     name: 'quick_reply',
                     buttonParamsJson: JSON.stringify({
-                      display_text: '📚 ALL MENU',
+                      display_text: '🎠 Swipe Menu',
+                      id: `${configuredPrefix}swipemenu`,
+                    }),
+                  },
+                  {
+                    name: 'quick_reply',
+                    buttonParamsJson: JSON.stringify({
+                      display_text: '📚 All Menu',
                       id: `${configuredPrefix}menu`,
                     }),
                   },
@@ -5184,8 +5207,8 @@ class WhatsAppService {
                 const interactiveSectionMsg = await this.sendInteractiveMessage(sock, remoteJid, {
                   bodyText: responseText,
                   title: `📂 ${matchedSubmenuSection.toUpperCase()} MENU`,
-                  footer: `🔥 Powered by ${currentSettings.owner_name || 'MR ALI MD'} • Tap ALL MENU to return`,
-                  imageBuffer,
+                  footer: `✦ ${effectiveBotName} • ${configuredPrefix}menu <cmd> for help`,
+                  imageBuffer: responseText.length <= 3600 ? imageBuffer : null,
                   imageCacheKey: menuImageUrl,
                   buttons: sectionButtons,
                   contextInfo,
@@ -5194,7 +5217,7 @@ class WhatsAppService {
 
                 if (interactiveSectionMsg?.key?.id) {
                   sent = interactiveSectionMsg;
-                } else if (imageBuffer && imageBuffer.length > 0) {
+                } else if (imageBuffer && imageBuffer.length > 0 && responseText.length <= 3600) {
                   sent = await sock.sendMessage(
                     remoteJid,
                     {

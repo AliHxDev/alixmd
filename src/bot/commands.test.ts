@@ -233,7 +233,7 @@ test('handleCommand supports dynamic custom commands and disabled overrides', ()
   assert.ok(resDisabled?.includes('disabled'));
 });
 
-test('getCategorySubmenuMessage renders all 10 categories cleanly under WhatsApp character limit with VIP commands included', () => {
+test('getCategorySubmenuMessage renders all 10 categories cleanly with Key Commands, thematic sub-groups, and VIP commands under WhatsApp limits', () => {
   const rendered = getCategorySubmenuMessage('General', 'Ali', [], {
     prefix: '.',
     botName: 'ALI-MD BOT',
@@ -241,6 +241,8 @@ test('getCategorySubmenuMessage renders all 10 categories cleanly under WhatsApp
   });
   assert.ok(rendered.includes('GENERAL'));
   assert.ok(rendered.includes('Hello, *Ali*!'));
+  assert.ok(rendered.includes('⭐ KEY COMMANDS & USAGE'));
+  assert.ok(rendered.includes('CORE & STICKERS'));
   assert.ok(rendered.includes('.menu'));
   assert.ok(rendered.includes('.swipemenu'));
   assert.ok(rendered.includes('.ping'));
@@ -250,6 +252,8 @@ test('getCategorySubmenuMessage renders all 10 categories cleanly under WhatsApp
     botName: 'ALI-MD BOT',
     uptime: '5h',
   });
+  assert.ok(ownerRendered.includes('VIP AUTOMATION & PRIVACY'));
+  assert.ok(ownerRendered.includes('BOT MODE & SETUP'));
   for (const vip of ['.autoreact', '.antiedit', '.afk', '.autovv', '.autoread', '.mybot', '.public', '.private']) {
     assert.ok(ownerRendered.includes(vip), `Expected ${vip} in Owner menu`);
   }
@@ -260,8 +264,15 @@ test('getCategorySubmenuMessage renders all 10 categories cleanly under WhatsApp
       botName: 'ALI-MD BOT',
       uptime: '5h',
     });
+    assert.ok(out.includes('⭐ KEY COMMANDS & USAGE'), `Expected Key Commands section in ${sec.key}`);
     assert.ok(out.length < 3800, `Expected compact ${sec.key} submenu under 3800 chars, got ${out.length}`);
   }
+
+  const swipeCards = buildUniformSwipeMenuCards({ prefix: '.', ownerName: 'MR ALI MD', customCommands: [] });
+  const ownerCard = swipeCards.find((c) => c.primarySectionKey === 'Owner')!;
+  const dlCard = swipeCards.find((c) => c.primarySectionKey === 'Download')!;
+  assert.ok(ownerCard.bodyText.includes('.autoreact') || ownerCard.bodyText.includes('.mybot'));
+  assert.ok(dlCard.bodyText.includes('.autodl') || dlCard.bodyText.includes('.autotiktok') || dlCard.bodyText.includes('.song'));
 });
 
 test('resolveIncomingCommand resolves menu, swipemenu, pair, mnu_* buttons, and folder commands', () => {

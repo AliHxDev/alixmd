@@ -124,13 +124,115 @@ export function sanitizeBrandText(raw: string, brand: BrandConfig): string {
   return out;
 }
 
+export interface SanitizeOutgoingOptions {
+  /**
+   * When false, channel/newsletter forwarding headers (`forwardedNewsletterMessageInfo`,
+   * `forwardingScore`, `isForwarded`) are stripped so realistic commands send natively.
+   * When true or omitted, command responses carry official channel forwarding if enabled.
+   */
+  allowChannelForward?: boolean;
+}
+
+const NEVER_FORWARD_COMMANDS = new Set([
+  // Stickers & media conversion (must look native in chat)
+  'sticker', 's', 'take', 'takepack', 'steal', 'crop', 'attp', 'ttp', 'toimg', 'simage',
+  'stickermaker', 'wm', 'tomp3', 'toptt', 'toaudio', 'tovideo',
+  // Privacy, view-once, status, profile pictures, automation & owner controls
+  'getpp', 'gettpp', 'dp', 'allpp', 'savepp', 'setpp',
+  'vv', 'vv2', 'viewonce', 'viewonce2', 'autovv', 'antiviewonce',
+  'save', 'ss', 'savestatus',
+  'antidelete', 'antiedit', 'afk', 'mybot', 'pair', 'paircode', 'getcode', 'linkbot', 'linkdevice', 'getpair',
+  'mode', 'public', 'private', 'self', 'setprefix', 'resetprefix', 'setbotname', 'setownername',
+  'autoreact', 'autoread', 'autotyping', 'autorecord', 'alwaysonline', 'autostatus', 'autoview', 'autolike',
+  'anticall', 'pmblocker', 'owner', 'sudo', 'block', 'unblock', 'restart', 'update', 'eval', 'exec',
+  'cleartmp', 'join', 'leave', 'broadcast',
+  // Core status & realistic daily utilities
+  'ping', 'ping2', 'alive', 'uptime', 'runtime', 'server', 'speed', 'bot', 'info', 'weather', 'forecast',
+  'translate', 'tr', 'tts', 'qr', 'createqr', 'readqr', 'ssweb', 'webshot', 'checknum', 'jid',
+  'inbox', 'tempmail', 'wiki', 'recipe', 'firstmessage', 'ocr', 'fetch', 'tool-fetch', 'pastebin',
+  'shorturl', 'tinylink', 'github', 'gitstalk', 'ttstalk', 'igstalk', 'pubgstalk', 'wstalk', 'npm',
+  'calc', 'math', 'currency', 'fx', 'crypto', 'btc', 'bmi',
+  // Group admin & moderation
+  'kick', 'ban', 'add', 'promote', 'demote', 'mute', 'unmute', 'open', 'close',
+  'warn', 'warnings', 'resetwarn', 'tagall', 'hidetag', 'tag', 'totag',
+  'delete', 'del', 'clean', 'gctime', 'linkgroup', 'grouplink', 'revoke', 'invite',
+  'pending', 'requests', 'approve', 'reject', 'groupinfo', 'groupstats',
+  'antilink', 'antibadword', 'antisticker', 'antitoxic', 'antitag', 'antimention', 'antigroupmention',
+  'antigroupstatus', 'antispam', 'antibot', 'antifake', 'welcome', 'goodbye', 'setwelcome', 'setgoodbye',
+  'chatbot', 'setname', 'setdesc', 'poll', 'vote',
+  // Conversational AI
+  'ai', 'gpt', 'gpt4', 'gpt5', 'gemini', 'claude', 'claudeai', 'deepseek', 'llama', 'copilot', 'bard',
+  'metaai', 'perplexity', 'blackbox', 'askai',
+]);
+
+const ALWAYS_FORWARD_COMMANDS = new Set([
+  // Menus & Showcase
+  'menu', 'allmenu', 'swipemenu', 'cardsmenu', 'list', 'menuinfo', 'help', 'commands',
+  // Channel & Broadcast
+  'chcast', 'chemojis', 'wachannel', 'newsletter', 'cforward', 'channel',
+  // Auto & Featured Media / Music / Movies / Prayer / News / Quotes
+  'autotiktok', 'autodl',
+  'yts', 'ytsearch', 'shazam', 'whatmusic', 'findmusic', 'musicfind', 'movieinfo', 'imdb',
+  'prayertime', 'prayer', 'namaz', 'ayah', 'quran', 'hadith', 'dua', 'azkar', 'tasbeeh', 'hijri',
+  'gnews', 'news', 'technews', 'cricketnews', 'worldnews',
+  'quote', 'quotes', 'wisdom', 'shayari', 'poetry', 'motivation', 'dailyquote',
+]);
+
+const FORWARD_CATEGORIES = new Set([
+  'download',
+  'media',
+  'audio',
+  'islamic',
+  'anime',
+  'random',
+  'quotes',
+  'textmaker',
+  'imagefx',
+  'videofx',
+  'channel',
+]);
+
+/**
+ * Decides whether a command's reply should carry the official WhatsApp Channel forward badge
+ * (`forwardedNewsletterMessageInfo`) vs. being sent cleanly as a direct, realistic message.
+ */
+export function shouldForwardCommandReply(
+  commandName?: string,
+  categoryOrSection?: string
+): boolean {
+  const cmd = String(commandName || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^[\.\!\#\/\u06d4]+/, '');
+  const cat = String(categoryOrSection || '').trim().toLowerCase();
+
+  if (cmd && NEVER_FORWARD_COMMANDS.has(cmd)) {
+    return false;
+  }
+
+  if (cmd && (ALWAYS_FORWARD_COMMANDS.has(cmd) || /^(?:menu|allmenu)\d+$/.test(cmd))) {
+    return true;
+  }
+
+  if (cat && FORWARD_CATEGORIES.has(cat)) {
+    return true;
+  }
+
+  return false;
+}
+
 /**
  * Sanitizes an outgoing Baileys sendMessage content payload:
  * - Scrubs foreign branding from text, caption, footer, and externalAdReply.
  * - Replaces any foreign newsletter JID with the user's own newsletterJid & channelName.
- * - Attaches the user's official channel forwarding header to command responses.
+ * - Attaches official channel forwarding ONLY when allowed (menus, downloaders, islamic, FX, quotes),
+ *   and strips channel/forced-forward metadata for realistic direct commands.
  */
-export function sanitizeOutgoingPayload(content: any, brand: BrandConfig): any {
+export function sanitizeOutgoingPayload(
+  content: any,
+  brand: BrandConfig,
+  options: SanitizeOutgoingOptions = {}
+): any {
   if (!content || typeof content !== 'object') return content;
 
   // Never mutate protocol control frames (reactions, deletes, pins, edits, polls)
@@ -138,6 +240,7 @@ export function sanitizeOutgoingPayload(content: any, brand: BrandConfig): any {
     return content;
   }
 
+  const allowChannelForward = options.allowChannelForward !== false;
   const next: Record<string, any> = { ...content };
 
   if (typeof next.text === 'string') {
@@ -173,7 +276,12 @@ export function sanitizeOutgoingPayload(content: any, brand: BrandConfig): any {
       existingCtx.externalAdReply = ad;
     }
 
-    if (brand.forwardEnabled && brand.newsletterJid && brand.newsletterJid.endsWith('@newsletter')) {
+    if (
+      allowChannelForward &&
+      brand.forwardEnabled &&
+      brand.newsletterJid &&
+      brand.newsletterJid.endsWith('@newsletter')
+    ) {
       existingCtx.forwardingScore = 999;
       existingCtx.isForwarded = true;
       existingCtx.forwardedNewsletterMessageInfo = {
@@ -181,8 +289,17 @@ export function sanitizeOutgoingPayload(content: any, brand: BrandConfig): any {
         newsletterName: brand.channelName || brand.botName,
         serverMessageId: 143,
       };
+    } else if (!allowChannelForward || !brand.forwardEnabled) {
+      // Realistic mode or forwarding globally disabled: strip any plugin-hardcoded channel badge
+      const hadChannelForward = Boolean(
+        existingCtx.forwardedNewsletterMessageInfo || existingCtx.forwardingScore === 999
+      );
+      delete existingCtx.forwardedNewsletterMessageInfo;
+      if (hadChannelForward || existingCtx.forwardingScore === 999 || existingCtx.forwardingScore === 1) {
+        delete existingCtx.forwardingScore;
+        delete existingCtx.isForwarded;
+      }
     } else if (existingCtx.forwardedNewsletterMessageInfo) {
-      // Even if auto-inject is disabled, never leak a foreign newsletter JID
       existingCtx.forwardedNewsletterMessageInfo = {
         ...existingCtx.forwardedNewsletterMessageInfo,
         newsletterJid: brand.newsletterJid,
@@ -190,7 +307,11 @@ export function sanitizeOutgoingPayload(content: any, brand: BrandConfig): any {
       };
     }
 
-    next.contextInfo = existingCtx;
+    if (Object.keys(existingCtx).length > 0) {
+      next.contextInfo = existingCtx;
+    } else {
+      delete next.contextInfo;
+    }
   }
 
   return next;
@@ -199,8 +320,13 @@ export function sanitizeOutgoingPayload(content: any, brand: BrandConfig): any {
 /**
  * Sanitizes proto messages passed to sock.relayMessage (interactive messages, buttons, etc.)
  */
-export function sanitizeOutgoingMessageProto(message: any, brand: BrandConfig): any {
+export function sanitizeOutgoingMessageProto(
+  message: any,
+  brand: BrandConfig,
+  options: SanitizeOutgoingOptions = {}
+): any {
   if (!message || typeof message !== 'object') return message;
+  const allowChannelForward = options.allowChannelForward !== false;
   const clone = JSON.parse(JSON.stringify(message));
 
   const sanitizeSub = (node: any) => {
@@ -212,7 +338,13 @@ export function sanitizeOutgoingMessageProto(message: any, brand: BrandConfig): 
         sanitizeSub(node[k]);
       }
     }
-    if (node.forwardedNewsletterMessageInfo) {
+    if (!allowChannelForward || !brand.forwardEnabled) {
+      if (node.forwardedNewsletterMessageInfo || node.forwardingScore === 999) {
+        delete node.forwardedNewsletterMessageInfo;
+        delete node.forwardingScore;
+        delete node.isForwarded;
+      }
+    } else if (node.forwardedNewsletterMessageInfo) {
       node.forwardedNewsletterMessageInfo.newsletterJid = brand.newsletterJid;
       node.forwardedNewsletterMessageInfo.newsletterName = brand.channelName || brand.botName;
     }
