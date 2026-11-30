@@ -20,6 +20,7 @@ if (!jsFile || !cssFile) {
 
 const jsContent = fs.readFileSync(path.join(distAssetsDir, jsFile), 'utf8');
 const cssContent = fs.readFileSync(path.join(distAssetsDir, cssFile), 'utf8');
+const bundleVersion = jsFile.replace(/^index-/, '').replace(/\.js$/, '') || String(Date.now());
 
 function buildHtml({ title, viewMode, isSubdirAdmin }) {
   const defaultAssetBase = isSubdirAdmin ? '../assets' : './assets';
@@ -54,11 +55,12 @@ function buildHtml({ title, viewMode, isSubdirAdmin }) {
   <script>
     (function() {
       var p = window.location.pathname || '';
-      var src = '${defaultAssetBase}/app.js';
+      var v = '?v=${bundleVersion}';
+      var src = '${defaultAssetBase}/app.js' + v;
       if (p.indexOf('/bot-static') === 0) {
-        src = '/bot-static/assets/app.js';
+        src = '/bot-static/assets/app.js' + v;
       } else if (p.indexOf('/bot') === 0) {
-        src = '/bot/assets/app.js';
+        src = '/bot/assets/app.js' + v;
       }
       var s = document.createElement('script');
       s.type = 'module';
@@ -66,7 +68,7 @@ function buildHtml({ title, viewMode, isSubdirAdmin }) {
       s.onerror = function() {
         var fallback = document.createElement('script');
         fallback.type = 'module';
-        fallback.src = '/bot/assets/app.js';
+        fallback.src = '/bot/assets/app.js' + v;
         document.body.appendChild(fallback);
       };
       document.body.appendChild(s);
