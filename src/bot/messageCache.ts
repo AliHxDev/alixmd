@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import * as baileysModule from '@whiskeysockets/baileys';
@@ -422,11 +423,35 @@ export interface EditedMessageDetails {
   newText: string;
   editedMessageProto: any;
   editorJid?: string;
+  needsPlaceholderResend?: boolean;
 }
 
 const editedMessageHistoryStore = new Map<string, string>();
 const initialMessageTextStore = new Map<string, string>();
-const MAX_EDIT_HISTORY = 800;
+const messageSecretStore = new Map<string, Buffer>();
+const knownSessionJids = new Set<string>();
+const MAX_EDIT_HISTORY = 1200;
+
+export function registerKnownSessionJids(jids: Array<string | null | undefined>): void {
+  const jidNormalizedUser =
+    (baileysModule as any).jidNormalizedUser || (baileysModule as any).default?.jidNormalizedUser;
+  for (const raw of jids) {
+    const clean = String(raw || '').trim();
+    if (!clean) continue;
+    knownSessionJids.add(clean);
+    if (typeof jidNormalizedUser === 'function') {
+      try {
+        const norm = jidNormalizedUser(clean);
+        if (norm) knownSessionJids.add(norm);
+      } catch {}
+    }
+    const bare = clean.split(':')[0].split('@')[0].trim();
+    const domain = clean.includes('@') ? clean.split('@')[1] : '';
+    if (bare && domain) {
+      knownSessionJids.add(`${bare}@${domain}`);
+    }
+  }
+}
 
 function extractPlainTextFromProto(m: any): string {
   if (!m || typeof m !== 'object') return '';
@@ -439,6 +464,13 @@ function extractPlainTextFromProto(m: any): string {
       typeof target.protocolMessage.editedMessage === 'object'
     ) {
       curr = target.protocolMessage.editedMessage;
+      continue;
+    }
+    if (
+      target.editedMessage?.message &&
+      typeof target.editedMessage.message === 'object'
+    ) {
+      curr = target.editedMessage.message;
       continue;
     }
     const txt = String(
@@ -462,76 +494,205 @@ const EDIT_UNWRAP_CONTAINERS = [
   'botInvokeMessage',
   'documentWithCaptionMessage',
   'associatedChildMessage',
+  'groupMentionedMessage',
   'viewOnceMessageV2Extension',
   'viewOnceMessageV2',
   'viewOnceMessage',
 ] as const;
 
-function tryDecryptSecretEncryptedEdit(msg: any, secNode: any): { originalMsgId: string; decodedProto: any } | null {
+function extractMessageSecretDeep(msgOrProto: any): Buffer | null {
+  if (!msgOrProto || typeof msgOrProto !== 'object') return null;
+  const directCandidates = [
+    msgOrProto.messageSecret,
+    msgOrProto.messageContextInfo?.messageSecret,
+    msgOrProto.message?.messageSecret,
+    msgOrProto.message?.messageContextInfo?.messageSecret,
+  ];
+  for (const c of directCandidates) {
+    const buf = toBufferMaybe(c);
+    if (buf && buf.length === 32) return buf;
+  }
+  let curr =
+    msgOrProto.message && typeof msgOrProto.message === 'object' ? msgOrProto.message : msgOrProto;
+  for (let depth = 0; depth < 8 && curr && typeof curr === 'object'; depth++) {
+    const buf = toBufferMaybe(curr.messageContextInfo?.messageSecret || curr.messageSecret);
+    if (buf && buf.length === 32) return buf;
+    let next: any = null;
+    for (const k of EDIT_UNWRAP_CONTAINERS) {
+      if (curr[k]?.message && typeof curr[k].message === 'object') {
+        next = curr[k].message;
+        break;
+      }
+    }
+    if (!next && curr.editedMessage?.message && typeof curr.editedMessage.message === 'object') {
+      next = curr.editedMessage.message;
+    }
+    if (!next) break;
+    curr = next;
+  }
+  return null;
+}
+
+function tryDecryptSecretEncryptedEdit(
+  msg: any,
+  secNode: any
+): { originalMsgId: string; decodedProto: any } | null {
   try {
     const targetKey = secNode?.targetMessageKey;
-    const parentMsgId = String(targetKey?.id || '').trim();
+    const parentMsgId = String(targetKey?.id || msg?.key?.id || '').trim();
     if (!parentMsgId) return null;
 
     const remoteJid = String(msg?.key?.remoteJid || targetKey?.remoteJid || '').trim();
     const cachedOrig = getCachedMessage(parentMsgId, remoteJid);
-    const secretRaw =
-      cachedOrig?.messageContextInfo?.messageSecret ||
-      cachedOrig?.message?.messageContextInfo?.messageSecret ||
-      cachedOrig?.messageSecret;
-    const messageSecret = toBufferMaybe(secretRaw);
+    const messageSecret =
+      messageSecretStore.get(parentMsgId) ||
+      extractMessageSecretDeep(cachedOrig) ||
+      extractMessageSecretDeep(msg);
+
     const encPayload = toBufferMaybe(secNode?.encPayload);
     const encIv = toBufferMaybe(secNode?.encIv);
-    if (!messageSecret || messageSecret.length !== 32 || !encPayload || !encIv) return null;
-
-    const hkdfFn = (baileysModule as any).hkdf || (baileysModule as any).default?.hkdf;
-    const aesDecryptGCMFn =
-      (baileysModule as any).aesDecryptGCM || (baileysModule as any).default?.aesDecryptGCM;
-    const protoMsg =
-      (baileysModule as any).proto?.Message || (baileysModule as any).default?.proto?.Message;
-    if (typeof hkdfFn !== 'function' || typeof aesDecryptGCMFn !== 'function' || !protoMsg) {
+    if (
+      !messageSecret ||
+      messageSecret.length !== 32 ||
+      !encPayload ||
+      encPayload.length <= 16 ||
+      !encIv ||
+      encIv.length !== 12
+    ) {
       return null;
     }
 
-    const candidateJids = Array.from(
-      new Set(
-        [
-          msg?.key?.participant,
-          msg?.key?.participantAlt,
-          targetKey?.participant,
-          msg?.key?.remoteJid,
-          msg?.key?.remoteJidAlt,
-          targetKey?.remoteJid,
-          cachedOrig?.key?.participant,
-          cachedOrig?.key?.remoteJid,
-        ]
-          .map((j) => String(j || '').trim())
-          .filter(Boolean)
-      )
-    );
+    const protoMsg =
+      (baileysModule as any).proto?.Message || (baileysModule as any).default?.proto?.Message;
+    if (!protoMsg || typeof protoMsg.decode !== 'function') {
+      return null;
+    }
 
     const jidNormalizedUser =
       (baileysModule as any).jidNormalizedUser || (baileysModule as any).default?.jidNormalizedUser;
-    for (const rawJid of candidateJids) {
-      const normJid = typeof jidNormalizedUser === 'function' ? jidNormalizedUser(rawJid) : rawJid;
-      for (const jidCandidate of Array.from(new Set([normJid, rawJid]))) {
+
+    const rawCandidates = [
+      msg?.key?.participant,
+      msg?.key?.participantAlt,
+      (msg as any)?.participant,
+      targetKey?.participant,
+      (targetKey as any)?.participantAlt,
+      msg?.key?.remoteJid,
+      msg?.key?.remoteJidAlt,
+      targetKey?.remoteJid,
+      (targetKey as any)?.remoteJidAlt,
+      cachedOrig?.key?.participant,
+      cachedOrig?.key?.participantAlt,
+      cachedOrig?.key?.remoteJid,
+      cachedOrig?.key?.remoteJidAlt,
+      ...Array.from(knownSessionJids),
+    ];
+
+    const jidPool: string[] = [];
+    const addJidCandidate = (val: any) => {
+      const s = String(val || '').trim();
+      if (!s) return;
+      if (typeof jidNormalizedUser === 'function') {
         try {
-          const sign = Buffer.concat([
-            Buffer.from(parentMsgId, 'utf8'),
-            Buffer.from('Message Edit', 'utf8'),
-            Buffer.from(jidCandidate, 'utf8'),
-            Buffer.from([0]),
-          ]);
-          // Use hkdf synchronously if possible or skip
-          const keyMaybe = hkdfFn(messageSecret, 32, { info: sign.toString('latin1') });
-          if (Buffer.isBuffer(keyMaybe) || keyMaybe instanceof Uint8Array) {
-            const decrypted = aesDecryptGCMFn(encPayload, Buffer.from(keyMaybe), encIv, Buffer.from(sign));
-            const decoded = protoMsg.decode(decrypted);
-            if (decoded) {
-              return { originalMsgId: parentMsgId, decodedProto: decoded };
-            }
+          const norm = jidNormalizedUser(s);
+          if (norm && !jidPool.includes(norm)) jidPool.push(norm);
+        } catch {}
+      }
+      const bare = s.split(':')[0].split('@')[0].trim();
+      const domain = s.includes('@') ? s.split('@')[1] : '';
+      if (bare && domain) {
+        const cleanBare = `${bare}@${domain}`;
+        if (!jidPool.includes(cleanBare)) jidPool.push(cleanBare);
+      }
+      if (!jidPool.includes(s)) jidPool.push(s);
+    };
+
+    for (const c of rawCandidates) {
+      addJidCandidate(c);
+    }
+
+    const key0 = crypto.createHmac('sha256', Buffer.alloc(32)).update(messageSecret).digest();
+    const ciphertext = encPayload.subarray(0, encPayload.length - 16);
+    const authTag = encPayload.subarray(encPayload.length - 16);
+    const useCaseBuf = Buffer.from('Message Edit', 'utf8');
+    const parentIdBuf = Buffer.from(parentMsgId, 'utf8');
+    const oneByte = Buffer.from([1]);
+
+    const trySignAndAad = (sign: Buffer, aadList: Buffer[]): any | null => {
+      const decKey = crypto.createHmac('sha256', key0).update(sign).digest();
+      for (const aad of aadList) {
+        try {
+          const decipher = crypto.createDecipheriv('aes-256-gcm', decKey, encIv);
+          if (aad.length > 0) {
+            decipher.setAAD(aad);
+          }
+          decipher.setAuthTag(authTag);
+          const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+          const decoded = protoMsg.decode(decrypted);
+          if (decoded && typeof decoded === 'object') {
+            return decoded;
           }
         } catch {}
+      }
+      return null;
+    };
+
+    // Build pairs to test: first (j, j) where originalSender === modificationSender, then cross-pairs (j1, j2)
+    const pairs: Array<[string, string]> = [];
+    for (const j of jidPool) {
+      pairs.push([j, j]);
+    }
+    for (const j1 of jidPool) {
+      for (const j2 of jidPool) {
+        if (j1 !== j2) pairs.push([j1, j2]);
+      }
+    }
+
+    // 1. Standard WhatsApp HKDF-Expand info layout: [parentMsgId, creatorJid, senderJid, 'Message Edit', 0x01]
+    for (const [creatorJid, senderJid] of pairs) {
+      const sign = Buffer.concat([
+        parentIdBuf,
+        Buffer.from(creatorJid, 'utf8'),
+        Buffer.from(senderJid, 'utf8'),
+        useCaseBuf,
+        oneByte,
+      ]);
+      const decoded = trySignAndAad(sign, [
+        Buffer.alloc(0),
+        Buffer.from(`${parentMsgId}\u0000${senderJid}`, 'utf8'),
+        sign,
+      ]);
+      if (decoded) {
+        return { originalMsgId: parentMsgId, decodedProto: decoded };
+      }
+    }
+
+    // 2. Single-JID & JID-less HKDF-Expand fallback layouts
+    for (const senderJid of jidPool) {
+      const senderBuf = Buffer.from(senderJid, 'utf8');
+      const altSigns = [
+        Buffer.concat([parentIdBuf, senderBuf, useCaseBuf, oneByte]),
+        Buffer.concat([parentIdBuf, useCaseBuf, senderBuf, oneByte]),
+      ];
+      for (const sign of altSigns) {
+        const decoded = trySignAndAad(sign, [
+          Buffer.alloc(0),
+          Buffer.from(`${parentMsgId}\u0000${senderJid}`, 'utf8'),
+          sign,
+        ]);
+        if (decoded) {
+          return { originalMsgId: parentMsgId, decodedProto: decoded };
+        }
+      }
+    }
+
+    for (const sign of [
+      Buffer.concat([parentIdBuf, useCaseBuf, oneByte]),
+      Buffer.concat([useCaseBuf, oneByte]),
+    ]) {
+      const decoded = trySignAndAad(sign, [Buffer.alloc(0), sign]);
+      if (decoded) {
+        return { originalMsgId: parentMsgId, decodedProto: decoded };
       }
     }
   } catch {}
@@ -546,6 +707,8 @@ export function extractEditedMessageDetails(msg: any): EditedMessageDetails | nu
   let innerEdited: any = null;
   let fallbackKeyId = '';
   let sawEditedWrapper: any = null;
+  let unresolvableSecretEditParentId = '';
+  let unresolvableSecretEditParticipant = '';
 
   for (let depth = 0; depth < 10 && curr && typeof curr === 'object'; depth++) {
     // 1. Direct protocolMessage (type 14 / MESSAGE_EDIT / has editedMessage)
@@ -575,6 +738,17 @@ export function extractEditedMessageDetails(msg: any): EditedMessageDetails | nu
         innerEdited = dec.decodedProto;
         fallbackKeyId = dec.originalMsgId;
         break;
+      }
+      if (
+        curr.secretEncryptedMessage.secretEncType === 2 ||
+        curr.secretEncryptedMessage.secretEncType === 'MESSAGE_EDIT'
+      ) {
+        unresolvableSecretEditParentId = String(
+          curr.secretEncryptedMessage.targetMessageKey?.id || fallbackKeyId || msg?.key?.id || ''
+        ).trim();
+        unresolvableSecretEditParticipant = String(
+          curr.secretEncryptedMessage.targetMessageKey?.participant || ''
+        ).trim();
       }
     }
 
@@ -609,7 +783,28 @@ export function extractEditedMessageDetails(msg: any): EditedMessageDetails | nu
     innerEdited = curr;
   }
 
+  const editorJid = String(
+    msg?.key?.participantAlt ||
+      msg?.key?.participant ||
+      protoMsg?.key?.participant ||
+      unresolvableSecretEditParticipant ||
+      (!String(msg?.key?.remoteJid || '').endsWith('@g.us')
+        ? msg?.key?.remoteJidAlt || msg?.key?.remoteJid
+        : '') ||
+      ''
+  ).trim();
+
   if (!innerEdited || typeof innerEdited !== 'object') {
+    if (unresolvableSecretEditParentId) {
+      return {
+        isEdit: true,
+        originalMsgId: unresolvableSecretEditParentId,
+        newText: '',
+        editedMessageProto: null,
+        editorJid: editorJid || undefined,
+        needsPlaceholderResend: true,
+      };
+    }
     return null;
   }
 
@@ -617,17 +812,19 @@ export function extractEditedMessageDetails(msg: any): EditedMessageDetails | nu
   if (!originalMsgId) return null;
 
   const newText = extractPlainTextFromProto(innerEdited);
-  if (!newText) return null;
-
-  const editorJid = String(
-    msg?.key?.participantAlt ||
-      msg?.key?.participant ||
-      protoMsg?.key?.participant ||
-      (!String(msg?.key?.remoteJid || '').endsWith('@g.us')
-        ? msg?.key?.remoteJidAlt || msg?.key?.remoteJid
-        : '') ||
-      ''
-  ).trim();
+  if (!newText) {
+    if (unresolvableSecretEditParentId) {
+      return {
+        isEdit: true,
+        originalMsgId: unresolvableSecretEditParentId,
+        newText: '',
+        editedMessageProto: null,
+        editorJid: editorJid || undefined,
+        needsPlaceholderResend: true,
+      };
+    }
+    return null;
+  }
 
   return {
     isEdit: true,
@@ -686,10 +883,24 @@ export function cacheIncomingMessage(msg: any): void {
 
   if (!msg.message) return;
 
+  // Preserve 32-byte messageSecret for future SecretEncryptedMessage edit / reaction decryption
+  const extractedSecret = extractMessageSecretDeep(msg);
+  if (extractedSecret && extractedSecret.length === 32 && !messageSecretStore.has(msgId)) {
+    messageSecretStore.set(msgId, extractedSecret);
+    while (messageSecretStore.size > MAX_EDIT_HISTORY) {
+      const oldestKey = messageSecretStore.keys().next().value;
+      if (!oldestKey) break;
+      messageSecretStore.delete(oldestKey);
+    }
+  }
+
   // Check if this incoming message is an EDIT of a previously cached message.
   // If so, preserve the previous text in editedMessageHistoryStore BEFORE updating the cached message!
   const editDetails = extractEditedMessageDetails(msg);
   if (editDetails && editDetails.isEdit && editDetails.originalMsgId) {
+    if (editDetails.needsPlaceholderResend || !editDetails.newText || !editDetails.editedMessageProto) {
+      return;
+    }
     const targetId = editDetails.originalMsgId;
     const prevCached =
       (remoteJid ? memoryStore.get(`${remoteJid}:${targetId}`) : null) ||
@@ -714,7 +925,7 @@ export function cacheIncomingMessage(msg: any): void {
     }
     const updatedContainer = {
       ...(prevCached || msg),
-      key: prevCached?.key || { ...msg.key, id: targetId },
+      key: prevCached?.key ? { ...prevCached.key } : { ...msg.key, id: targetId },
       message: editDetails.editedMessageProto,
     };
     if (remoteJid) {
@@ -774,13 +985,18 @@ export function cacheIncomingMessage(msg: any): void {
     }
   }
 
+  const clonedEntry = {
+    ...msg,
+    key: msg.key ? { ...msg.key } : msg.key,
+    message: msg.message,
+  };
   if (remoteJid) {
-    setMemoryEntry(`${remoteJid}:${msgId}`, msg);
+    setMemoryEntry(`${remoteJid}:${msgId}`, clonedEntry);
   }
   if (remoteJidAlt) {
-    setMemoryEntry(`${remoteJidAlt}:${msgId}`, msg);
+    setMemoryEntry(`${remoteJidAlt}:${msgId}`, clonedEntry);
   }
-  setMemoryEntry(msgId, msg);
+  setMemoryEntry(msgId, clonedEntry);
 
   if (mediaEntry && (incomingHasPath || isVO)) {
     const b64 = encodeMessageToBase64(msg.message);

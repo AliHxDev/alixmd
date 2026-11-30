@@ -87,7 +87,7 @@ export const DEFAULT_SESSION_FEATURE_PREFS: SessionFeaturePrefs = {
   autoReact: false,
   autoReactMode: 'random',
   autoReactEmoji: '❤️',
-  antiEdit: false,
+  antiEdit: true,
   antiEditTarget: 'chat',
   afkEnabled: false,
   afkReason: DEFAULT_AFK_REASON,
@@ -147,7 +147,7 @@ export function normalizeSessionFeaturePrefs(
     autoReact: Boolean(src.autoReact),
     autoReactMode: src.autoReactMode === 'fixed' ? 'fixed' : 'random',
     autoReactEmoji: reactEmoji,
-    antiEdit: Boolean(src.antiEdit),
+    antiEdit: src.antiEdit === undefined ? DEFAULT_SESSION_FEATURE_PREFS.antiEdit : Boolean(src.antiEdit),
     antiEditTarget:
       src.antiEditTarget === 'dm'
         ? 'dm'
@@ -536,7 +536,14 @@ export function parseSessionFeatureCommand(
     return { matched: true, type: 'autoreact', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
   }
 
-  if (cmd === 'antiedit' || cmd === 'aedit') {
+  if (
+    cmd === 'antiedit' ||
+    cmd === 'aedit' ||
+    cmd === 'antiedir' ||
+    cmd === 'antiedits' ||
+    cmd === 'anti-edit' ||
+    cmd === 'editlog'
+  ) {
     return { matched: true, type: 'antiedit', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
   }
 

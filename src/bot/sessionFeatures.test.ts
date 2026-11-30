@@ -349,8 +349,118 @@ test('Anti-Edit cache preserves original text across protocolMessage, ephemeral 
     'Original ephemeral self message'
   );
 
-  // 4. Default antiEditTarget is 'chat' and supports 'dm' and 'both'
+  // 4. Default antiEdit is true, antiEditTarget is 'chat', and supports 'dm', 'both', and explicit false
+  assert.equal(normalizeSessionFeaturePrefs({}).antiEdit, true);
+  assert.equal(normalizeSessionFeaturePrefs({ antiEdit: false }).antiEdit, false);
   assert.equal(normalizeSessionFeaturePrefs({}).antiEditTarget, 'chat');
   assert.equal(normalizeSessionFeaturePrefs({ antiEditTarget: 'dm' }).antiEditTarget, 'dm');
   assert.equal(normalizeSessionFeaturePrefs({ antiEditTarget: 'both' }).antiEditTarget, 'both');
+  assert.equal(parseSessionFeatureCommand('.antiedir on').type, 'antiedit');
+  assert.equal(parseSessionFeatureCommand('.antiedir on').subCommand, 'on');
 });
+
+import crypto from 'node:crypto';
+import * as baileysModule from '@whiskeysockets/baileys';
+import { registerKnownSessionJids } from './messageCache.ts';
+
+test('Anti-Edit decrypts modern WhatsApp secretEncryptedMessage (MESSAGE_EDIT) in @lid and @s.whatsapp.net chats across consecutive edits', () => {
+  const lidRemoteJid = '208353930309813@lid';
+  const ownerPnJid = '923402748529@s.whatsapp.net';
+  const origMsgId = '3EB0SECRETEDIT991';
+  const messageSecret = crypto.randomBytes(32);
+
+  registerKnownSessionJids([ownerPnJid, lidRemoteJid]);
+
+  // 1. Original message arrives with 32-byte messageSecret inside messageContextInfo
+  cacheIncomingMessage({
+    key: { id: origMsgId, remoteJid: lidRemoteJid, fromMe: true },
+    message: {
+      extendedTextMessage: { text: 'Original secret message before edit' },
+      messageContextInfo: { messageSecret },
+    },
+  });
+
+  // Helper to encrypt a protobuf edit message using WhatsApp's SecretEncryptedMessage algorithm
+  const protoMsg =
+    (baileysModule as any).proto?.Message || (baileysModule as any).default?.proto?.Message;
+  const encryptEditPayload = (newText: string, creatorJid: string, senderJid: string, useAad: boolean) => {
+    const encoded = Buffer.from(
+      protoMsg.encode(protoMsg.fromObject({ extendedTextMessage: { text: newText } })).finish()
+    );
+    const key0 = crypto.createHmac('sha256', Buffer.alloc(32)).update(messageSecret).digest();
+    const sign = Buffer.concat([
+      Buffer.from(origMsgId, 'utf8'),
+      Buffer.from(creatorJid, 'utf8'),
+      Buffer.from(senderJid, 'utf8'),
+      Buffer.from('Message Edit', 'utf8'),
+      Buffer.from([1]),
+    ]);
+    const encKey = crypto.createHmac('sha256', key0).update(sign).digest();
+    const encIv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', encKey, encIv);
+    if (useAad) {
+      cipher.setAAD(Buffer.from(`${origMsgId}\u0000${senderJid}`, 'utf8'));
+    }
+    const encrypted = Buffer.concat([cipher.update(encoded), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return {
+      encPayload: Buffer.concat([encrypted, tag]),
+      encIv,
+    };
+  };
+
+  // 2. First edit arrives wrapped in secretEncryptedMessage (signed with ownerPnJid while chat is lidRemoteJid)
+  const firstEnc = encryptEditPayload('First encrypted edit text!', ownerPnJid, ownerPnJid, false);
+  const firstEditMsg = {
+    key: { id: '3EB0SECRETEDIT992', remoteJid: lidRemoteJid, fromMe: true },
+    message: {
+      secretEncryptedMessage: {
+        targetMessageKey: { id: origMsgId, remoteJid: lidRemoteJid, fromMe: true },
+        encPayload: firstEnc.encPayload,
+        encIv: firstEnc.encIv,
+        secretEncType: 2, // MESSAGE_EDIT
+      },
+    },
+  };
+
+  cacheIncomingMessage(firstEditMsg);
+  const parsedFirst = extractEditedMessageDetails(firstEditMsg);
+  assert.ok(parsedFirst);
+  assert.equal(parsedFirst.isEdit, true);
+  assert.equal(parsedFirst.originalMsgId, origMsgId);
+  assert.equal(parsedFirst.newText, 'First encrypted edit text!');
+  assert.equal(
+    getPreviousTextForEditedMessage(origMsgId, lidRemoteJid, parsedFirst.newText),
+    'Original secret message before edit'
+  );
+
+  // 3. Second edit of the same message arrives (signed with lidRemoteJid and non-empty AAD)
+  const secondEnc = encryptEditPayload('Second encrypted edit text!', lidRemoteJid, lidRemoteJid, true);
+  const secondEditMsg = {
+    key: { id: '3EB0SECRETEDIT993', remoteJid: lidRemoteJid, fromMe: true },
+    message: {
+      editedMessage: {
+        message: {
+          secretEncryptedMessage: {
+            targetMessageKey: { id: origMsgId, remoteJid: lidRemoteJid, fromMe: true },
+            encPayload: secondEnc.encPayload,
+            encIv: secondEnc.encIv,
+            secretEncType: 2,
+          },
+        },
+      },
+    },
+  };
+
+  cacheIncomingMessage(secondEditMsg);
+  const parsedSecond = extractEditedMessageDetails(secondEditMsg);
+  assert.ok(parsedSecond);
+  assert.equal(parsedSecond.isEdit, true);
+  assert.equal(parsedSecond.originalMsgId, origMsgId);
+  assert.equal(parsedSecond.newText, 'Second encrypted edit text!');
+  assert.equal(
+    getPreviousTextForEditedMessage(origMsgId, lidRemoteJid, parsedSecond.newText),
+    'First encrypted edit text!'
+  );
+});
+

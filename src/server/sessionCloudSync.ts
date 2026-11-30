@@ -25,6 +25,7 @@ export interface MultiSessionVault {
   updatedAt: number;
   primaryPhone: string | null;
   sessions: Record<string, VaultSessionEntry>;
+  botSettings?: Record<string, string>;
 }
 
 export interface EncryptedVaultEnvelope {

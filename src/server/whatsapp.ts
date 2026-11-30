@@ -64,6 +64,7 @@ import {
   triggerGeneralMediaPreDownload,
   extractEditedMessageDetails,
   getPreviousTextForEditedMessage,
+  registerKnownSessionJids,
   type EditedMessageDetails,
 } from '../bot/messageCache.ts';
 import {
@@ -660,6 +661,15 @@ class WhatsAppService {
       //    pull the encrypted multi-session vault to recover ALL users after an ephemeral Render redeploy!
       if (sessionCloudSync.isConfigured()) {
         const vault = await sessionCloudSync.pullVault();
+        if (vault?.botSettings && typeof vault.botSettings === 'object') {
+          try {
+            for (const [k, v] of Object.entries(vault.botSettings)) {
+              if (k && typeof v === 'string') {
+                botDb.updateSetting(k, v);
+              }
+            }
+          } catch {}
+        }
         if (vault && vault.sessions && Object.keys(vault.sessions).length > 0) {
           let restoredCount = 0;
           for (const [phoneKey, entry] of Object.entries(vault.sessions)) {
@@ -1325,6 +1335,7 @@ class WhatsAppService {
       updatedAt: Date.now(),
       primaryPhone: primaryPhoneClean,
       sessions,
+      botSettings: botDb.getSettings(),
     };
   }
 
@@ -2888,7 +2899,31 @@ class WhatsAppService {
       return;
     }
 
-    const editScopeKey = `${activeSessionPhone || 'primary'}:${remoteJid}:${editDetails.originalMsgId}:${editDetails.newText}`;
+    // If an encrypted edit arrived for a message whose 32-byte messageSecret was not in RAM
+    // (e.g. sent before bot connected), ask the primary phone for a placeholder resend (PDO) first.
+    if (editDetails.needsPlaceholderResend || !editDetails.newText) {
+      if (typeof (sock as any).requestPlaceholderResend === 'function' && msg?.key) {
+        void (sock as any)
+          .requestPlaceholderResend(msg.key, {
+            key: msg.key,
+            messageTimestamp: msg.messageTimestamp,
+            pushName: msg.pushName,
+            participant: msg.participant,
+          })
+          .catch(() => {});
+      }
+      await new Promise((r) => setTimeout(r, 2200));
+      const resolvedPrefix = `${activeSessionPhone || 'primary'}:${remoteJid}:${editDetails.originalMsgId}:`;
+      for (const k of this.handledEditKeys) {
+        if (k.startsWith(resolvedPrefix)) {
+          return;
+        }
+      }
+    }
+
+    const effectiveNewText =
+      editDetails.newText || '(Edited message — open chat to view updated content)';
+    const editScopeKey = `${activeSessionPhone || 'primary'}:${remoteJid}:${editDetails.originalMsgId}:${effectiveNewText}`;
     if (this.handledEditKeys.has(editScopeKey)) return;
     this.handledEditKeys.add(editScopeKey);
     if (this.handledEditKeys.size > 600) {
@@ -2899,7 +2934,7 @@ class WhatsAppService {
     const previousText =
       getPreviousTextForEditedMessage(editDetails.originalMsgId, remoteJid, editDetails.newText) ||
       '(Original message was sent before bot connected)';
-    if (previousText === editDetails.newText) return;
+    if (editDetails.newText && previousText === editDetails.newText) return;
 
     const ownerPhone =
       activeSessionPhone ||
@@ -2920,17 +2955,54 @@ class WhatsAppService {
       targetJids.push(remoteJid);
     }
 
-    const editorRaw =
+    let editorRaw = String(
       editDetails.editorJid ||
-      msg?.key?.participantAlt ||
-      msg?.key?.participant ||
-      (msg?.key?.fromMe && ownerSelfJid ? ownerSelfJid : '') ||
-      (!remoteJid.endsWith('@g.us') ? msg?.key?.remoteJidAlt || remoteJid : remoteJid);
-    const editorNum = String(editorRaw || '').split('@')[0].split(':')[0].replace(/\D/g, '');
-    const editorTag = editorNum ? `@${editorNum}` : msg?.pushName || 'User';
-    const editorMentionJid = editorNum ? `${editorNum}@s.whatsapp.net` : undefined;
+        msg?.key?.participantAlt ||
+        msg?.key?.participant ||
+        (msg?.key?.fromMe && ownerSelfJid ? ownerSelfJid : '') ||
+        (!remoteJid.endsWith('@g.us') ? msg?.key?.remoteJidAlt || remoteJid : remoteJid) ||
+        ''
+    ).trim();
 
-    let chatLabel = remoteJid.endsWith('@g.us') ? 'Group Chat' : `DM (+${editorNum || 'User'})`;
+    if (editorRaw.endsWith('@lid')) {
+      if (msg?.key?.fromMe && ownerSelfJid) {
+        editorRaw = ownerSelfJid;
+      } else {
+        try {
+          const getPN = (sock as any).signalRepository?.lidMapping?.getPNForLID;
+          if (typeof getPN === 'function') {
+            const mappedPn = await getPN(editorRaw);
+            if (mappedPn) editorRaw = String(mappedPn);
+          }
+        } catch {}
+      }
+    }
+
+    const isLidEditor = editorRaw.endsWith('@lid');
+    const editorNum = isLidEditor
+      ? ''
+      : String(editorRaw || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+    const editorBareId = String(editorRaw || '').split('@')[0].split(':')[0].trim();
+    const editorTag = editorNum
+      ? `@${editorNum}`
+      : msg?.pushName
+        ? `${msg.pushName}${editorBareId ? ` (@${editorBareId})` : ''}`
+        : editorBareId
+          ? `@${editorBareId}`
+          : 'User';
+    const editorMentionJid = editorNum
+      ? `${editorNum}@s.whatsapp.net`
+      : isLidEditor && editorBareId
+        ? `${editorBareId}@lid`
+        : undefined;
+
+    let chatLabel = remoteJid.endsWith('@g.us')
+      ? 'Group Chat'
+      : editorNum
+        ? `DM (+${editorNum})`
+        : msg?.pushName
+          ? `DM (${msg.pushName})`
+          : 'Private Chat';
     if (remoteJid.endsWith('@g.us')) {
       try {
         const meta = await sock.groupMetadata(remoteJid).catch(() => null);
@@ -2950,7 +3022,7 @@ class WhatsAppService {
       `┃ 🕒 *Edited At:* ${timeStr}\n` +
       `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
       `📜 *Original Message:*\n${previousText}\n\n` +
-      `📝 *Edited Message:*\n${editDetails.newText}`;
+      `📝 *Edited Message:*\n${effectiveNewText}`;
 
     const payload = {
       text: reportText,
@@ -3261,6 +3333,7 @@ class WhatsAppService {
         );
         if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
         this.executedCommandsCount++;
+        this.scheduleCloudVaultSync(2500);
       } catch {}
     };
 
@@ -3272,6 +3345,10 @@ class WhatsAppService {
     const args = parsed.args || [];
     const sub = (parsed.subCommand || '').toLowerCase();
     const sessionKey = activeSessionPhone || 'primary';
+    this.addLog(
+      `⚙️ Executed "${p}${parsed.type}${sub ? ' ' + sub : ''}" for ${senderName} in ${remoteJid}`,
+      'info'
+    );
 
     switch (parsed.type) {
       case 'savestatus': {
@@ -4266,6 +4343,14 @@ class WhatsAppService {
       try {
         sock.ev.on('messages.update', (updates: any[]) => {
           if (!Array.isArray(updates)) return;
+          registerKnownSessionJids([
+            sock?.user?.id,
+            (sock?.user as any)?.lid,
+            (sock as any)?.authState?.creds?.me?.id,
+            (sock as any)?.authState?.creds?.me?.lid,
+            sessionPhoneOverride ? `${sessionPhoneOverride.replace(/\D/g, '')}@s.whatsapp.net` : '',
+            this.phoneNumber ? `${this.phoneNumber.replace(/\D/g, '')}@s.whatsapp.net` : '',
+          ]);
           for (const u of updates) {
             if (u?.key && u?.update?.message) {
               const syntheticMsg = {
@@ -4304,6 +4389,14 @@ class WhatsAppService {
       } catch {}
 
       sock.ev.on('messages.upsert', ({ messages, type }: { messages: any[]; type: any }) => {
+        registerKnownSessionJids([
+          sock?.user?.id,
+          (sock?.user as any)?.lid,
+          (sock as any)?.authState?.creds?.me?.id,
+          (sock as any)?.authState?.creds?.me?.lid,
+          sessionPhoneOverride ? `${sessionPhoneOverride.replace(/\D/g, '')}@s.whatsapp.net` : '',
+          this.phoneNumber ? `${this.phoneNumber.replace(/\D/g, '')}@s.whatsapp.net` : '',
+        ]);
         // Cache every incoming/offline message proto FIRST (including view-once photo/video/audio)
         // so .vv/.vv2/.take recover url, directPath & mediaKey even if WhatsApp strips them from quotes!
         if (Array.isArray(messages)) {
@@ -4449,7 +4542,7 @@ class WhatsAppService {
             // connected users chat with each other, one session can NEVER block the other's delivery
             // of the same WhatsApp msgId — especially when one user is in Private mode!)
             const sessionDedupKey = preParsedEdit?.isEdit
-              ? `${sessionKey}:edit:${preParsedEdit.originalMsgId}:${preParsedEdit.newText}`
+              ? `${sessionKey}:edit:${preParsedEdit.originalMsgId}:${preParsedEdit.newText || msgId || 'pdo'}`
               : msgId
                 ? `${sessionKey}:${msgId}`
                 : '';
