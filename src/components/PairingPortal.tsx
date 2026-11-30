@@ -1201,6 +1201,18 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                       <span>{isRequestingCode ? 'Generating Code…' : 'Generate 8-Digit Code'}</span>
                     </button>
 
+                    <p className="text-[11px] text-slate-500 text-center">
+                      Links in Chrome Web mode — use{' '}
+                      <button
+                        type="button"
+                        onClick={() => setActiveMode('qr')}
+                        className="font-semibold text-blue-700 hover:underline cursor-pointer"
+                      >
+                        Live QR Scan
+                      </button>{' '}
+                      for Android Companion (.vv View-Once reveal).
+                    </p>
+
                     {/* Live Code Output Box */}
                     {showPairResult && (
                       <div

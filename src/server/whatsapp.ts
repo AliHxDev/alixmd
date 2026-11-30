@@ -4332,7 +4332,7 @@ class WhatsAppService {
               for (const child of node.content) {
                 if (child && child.tag === 'unavailable') {
                   const uType = child.attrs?.type;
-                  if (!uType || uType === 'view_once' || uType === 'view_once_unavailable_fanout' || uType === 'view_once_pdo') {
+                  if (uType === 'view_once' || uType === 'view_once_unavailable_fanout' || uType === 'view_once_pdo') {
                     const msgId = node.attrs?.id;
                     const attrs = node.attrs || {};
                     const fromJid = attrs.from;
@@ -4481,7 +4481,9 @@ class WhatsAppService {
                       if (refreshed?.message) {
                         cacheIncomingMessage({ key: m.key, message: refreshed.message });
                       }
-                    } catch {}
+                    } catch (err: any) {
+                      console.warn('[ViewOnceCache] updateMediaMessage error:', err?.message || err);
+                    }
                   })();
                 }
               }
@@ -4491,15 +4493,18 @@ class WhatsAppService {
                 isKnownViewOnceId(m.key.id) ||
                 m?.messageStubParameters?.[0] === 'Message absent from node')
             ) {
-              if (isKnownViewOnceId(m.key.id) && m.key) {
-                (m.key as any).isViewOnce = true;
+              const isConfirmedViewOnce = Boolean(m?.key?.isViewOnce || isKnownViewOnceId(m.key.id));
+              if (isConfirmedViewOnce) {
+                if (m.key) {
+                  (m.key as any).isViewOnce = true;
+                }
+                markKnownViewOnceMessage(m.key.id, m.key.remoteJid, {
+                  remoteJidAlt: m.key.remoteJidAlt,
+                  participant: m.key.participant || m.participant,
+                  participantAlt: m.key.participantAlt,
+                  fromMe: typeof m.key.fromMe === 'boolean' ? m.key.fromMe : undefined,
+                });
               }
-              markKnownViewOnceMessage(m.key.id, m.key.remoteJid, {
-                remoteJidAlt: m.key.remoteJidAlt,
-                participant: m.key.participant || m.participant,
-                participantAlt: m.key.participantAlt,
-                fromMe: typeof m.key.fromMe === 'boolean' ? m.key.fromMe : undefined,
-              });
               const msgData = {
                 key: m.key,
                 messageTimestamp: m.messageTimestamp,
@@ -4507,7 +4512,9 @@ class WhatsAppService {
                 participant: m.participant,
               };
               if (typeof (sock as any).requestPlaceholderResend === 'function') {
-                void (sock as any).requestPlaceholderResend(m.key, msgData).catch(() => {});
+                void (sock as any).requestPlaceholderResend(m.key, msgData).catch((err: any) => {
+                  console.warn('[ViewOnceRecovery] requestPlaceholderResend error:', err?.message || err);
+                });
               }
               const lidMapping = (sock as any).signalRepository?.lidMapping;
               const resolveAllCandidateChats = async () => {
@@ -4597,7 +4604,9 @@ class WhatsAppService {
                         peerDataOperationRequestType: 4,
                       });
                     }
-                  } catch {}
+                  } catch (err: any) {
+                    console.warn('[ViewOnceRecovery] sendPeerDataOperationMessage error:', err?.message || err);
+                  }
                 })();
               }
               if (typeof (sock as any).fetchMessageHistory === 'function' && m.key?.remoteJid) {
@@ -4617,16 +4626,20 @@ class WhatsAppService {
                       if (existingMeta && (existingMeta.hasUrl || existingMeta.hasDirectPath)) return;
 
                       const histJids = await resolveAllCandidateChats();
-                      for (const rJid of histJids.slice(0, 2)) {
+                      for (const rJid of histJids.slice(0, 3)) {
                         await (sock as any)
                           .fetchMessageHistory(8, {
                             remoteJid: rJid,
                             fromMe: Boolean(m.key.fromMe),
                             id: m.key.id,
                           }, tsMs)
-                          .catch(() => {});
+                          .catch((err: any) => {
+                            console.warn('[ViewOnceRecovery] fetchMessageHistory error:', err?.message || err);
+                          });
                       }
-                    } catch {}
+                    } catch (err: any) {
+                      console.warn('[ViewOnceRecovery] history recovery error:', err?.message || err);
+                    }
                   })();
                 }, 2600);
               }

@@ -737,6 +737,8 @@ ${adjustNote}
 3️⃣ Tap *Link a Device → Link with phone number instead*
 4️⃣ Enter *${formatted}* & wait 5 seconds ✅
 
+ℹ️ _Pairing Code connects in Chrome Web mode — use QR Code scan if you need native .vv View-Once reveal._
+
 👑 Powered by *${ownerName}*`;
 }
 

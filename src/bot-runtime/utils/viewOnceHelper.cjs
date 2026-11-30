@@ -396,17 +396,34 @@ async function tryRecoverMediaFromCacheOrPhone(sock, ctx) {
               placeholderMessageResendRequest: candidateKeys.slice(0, 8).map((k) => ({ messageKey: k })),
               peerDataOperationRequestType: 4, // PLACEHOLDER_MESSAGE_RESEND
             })
-            .catch(() => {});
+            .catch((err) => {
+              console.warn('[ViewOncePDO] sendPeerDataOperationMessage error:', err?.message || err);
+            });
         }
         if (typeof sock.requestPlaceholderResend === 'function') {
-          void sock.requestPlaceholderResend(primaryKey, { key: primaryKey }).catch(() => {});
+          void sock.requestPlaceholderResend(primaryKey, { key: primaryKey }).catch((err) => {
+            console.warn('[ViewOncePDO] requestPlaceholderResend error:', err?.message || err);
+          });
         }
         if (typeof sock.fetchMessageHistory === 'function') {
-          for (const k of candidateKeys.slice(0, 2)) {
-            void sock.fetchMessageHistory(8, k, Date.now() + 2000).catch(() => {});
+          const seenHistJids = new Set();
+          const histKeys = [];
+          for (const k of candidateKeys) {
+            if (k?.remoteJid && !seenHistJids.has(k.remoteJid)) {
+              seenHistJids.add(k.remoteJid);
+              histKeys.push(k);
+              if (histKeys.length >= 3) break;
+            }
+          }
+          for (const k of histKeys) {
+            void sock.fetchMessageHistory(8, k, Date.now() + 2000).catch((err) => {
+              console.warn('[ViewOnceHistory] fetchMessageHistory error:', err?.message || err);
+            });
           }
         }
-      } catch {}
+      } catch (err) {
+        console.warn('[ViewOncePDO] dispatch error:', err?.message || err);
+      }
 
       const startTime = Date.now();
       const deadline = startTime + 6500;
@@ -469,12 +486,39 @@ function resolveContextOrLatestViewOnce(msg, chatId, remoteJidAlt) {
   const ctx = extractContextInfo(msg);
   const msgParticipantAlt = msg?.key?.participantAlt;
   if (ctx?.stanzaId) {
+    const cached =
+      messageCacheBridge.getCachedMessage(ctx.stanzaId, chatId) ||
+      (remoteJidAlt ? messageCacheBridge.getCachedMessage(ctx.stanzaId, remoteJidAlt) : null) ||
+      (ctx.remoteJid ? messageCacheBridge.getCachedMessage(ctx.stanzaId, ctx.remoteJid) : null);
+    const latest =
+      messageCacheBridge.getLatestViewOnceForChat(chatId) ||
+      (remoteJidAlt ? messageCacheBridge.getLatestViewOnceForChat(remoteJidAlt) : null);
+    const matchingLatest = latest?.msgId === ctx.stanzaId ? latest : null;
+    const cachedKey = cached?.key || {};
+    const effectiveFromMe =
+      typeof ctx.fromMe === 'boolean'
+        ? ctx.fromMe
+        : typeof cachedKey.fromMe === 'boolean'
+        ? cachedKey.fromMe
+        : typeof matchingLatest?.fromMe === 'boolean'
+        ? matchingLatest.fromMe
+        : undefined;
+    const effectiveRemoteAlt =
+      remoteJidAlt || cachedKey.remoteJidAlt || matchingLatest?.remoteJidAlt || undefined;
+    const effectiveParticipant =
+      ctx.participant || cachedKey.participant || matchingLatest?.participant || undefined;
+    const effectiveParticipantAlt =
+      ctx.participantAlt || cachedKey.participantAlt || matchingLatest?.participantAlt || undefined;
+
     return {
       ...ctx,
-      quotedRemoteJid: ctx.remoteJid,
+      quotedRemoteJid: ctx.remoteJid || cachedKey.remoteJid || matchingLatest?.remoteJid,
       remoteJid: chatId,
-      remoteJidAlt,
+      ...(effectiveRemoteAlt ? { remoteJidAlt: effectiveRemoteAlt } : {}),
+      ...(effectiveParticipant ? { participant: effectiveParticipant } : {}),
+      ...(effectiveParticipantAlt ? { participantAlt: effectiveParticipantAlt } : {}),
       ...(msgParticipantAlt ? { msgParticipantAlt } : {}),
+      ...(typeof effectiveFromMe === 'boolean' ? { fromMe: effectiveFromMe } : {}),
     };
   }
   // If user typed .vv without quoting a message, check if there is a recent view-once in this chat
@@ -753,7 +797,7 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
       throw new Error(
         isAndroid
           ? 'WhatsApp did not deliver the media payload for this view-once message (it may have already been opened or sent before the bot connected).'
-          : 'WhatsApp withheld this view-once media because this old session is linked as a Web device. Re-pair your number once (Pairing Code or QR Code) to upgrade to Android Companion mode for full .vv / View-Once reveal.'
+          : 'WhatsApp withheld this view-once media because Pairing Code links in Chrome Web mode (WhatsApp restricts view-once delivery to Web devices). Link via QR Code (Android Companion mode) for native .vv / View-Once reveal.'
       );
     }
     throw new Error('Unsupported view-once message type.');
@@ -782,7 +826,7 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
     throw new Error(
       isAndroid
         ? 'WhatsApp stripped the view-once media link (it may have expired or been opened before delivery). Ask the sender to resend it.'
-        : 'WhatsApp withheld this view-once media because this old session is linked as a Web device. Re-pair your number once (Pairing Code or QR Code) to upgrade to Android Companion mode for full .vv / View-Once reveal.'
+        : 'WhatsApp withheld this view-once media because Pairing Code links in Chrome Web mode (WhatsApp restricts view-once delivery to Web devices). Link via QR Code (Android Companion mode) for native .vv / View-Once reveal.'
     );
   }
 

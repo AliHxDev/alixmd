@@ -642,9 +642,12 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
       },
     });
     const missingReply = sentMessages.slice(beforeMissing).find((m) => typeof m.content?.text === 'string');
+    const missingReplyText = String(missingReply?.content?.text || '');
     assert.ok(
-      String(missingReply?.content?.text || '').includes('QR Code'),
-      `Expected Web-device failure message to advise QR Code Android companion linking, got: ${missingReply?.content?.text}`
+      missingReplyText.includes('QR Code') &&
+        missingReplyText.includes('Chrome Web') &&
+        !missingReplyText.includes('Re-pair your number once (Pairing Code'),
+      `Expected honest Chrome Web / QR Code guidance without misleading Pairing Code upgrade claim, got: ${missingReplyText}`
     );
 
     // 10) Verify companion mode helpers return Android browser for QR and Ubuntu Chrome for pairing-code/legacy
@@ -1082,6 +1085,80 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
     assert.ok(
       sentMessages.slice(beforeUnquotedPh).some((m) => m.jid === unquotedPnChat && Buffer.isBuffer(m.content?.image)),
       'Expected unquoted .vv to trigger PDO recovery from recent known unavailable view-once placeholder'
+    );
+
+    // 21) fetchMessageHistory queries distinct @lid & @s.whatsapp.net JIDs and quoted ctx enriches cached key metadata
+    const histLidChat = '111222333444@lid';
+    const histPnChat = '923221110009@s.whatsapp.net';
+    const histId = `vo_hist_multi_jid_${Date.now()}`;
+    cacheIncomingMessage({
+      key: {
+        id: histId,
+        remoteJid: histLidChat,
+        remoteJidAlt: histPnChat,
+        fromMe: true,
+      },
+      message: {
+        viewOnceMessageV2: {
+          message: {
+            imageMessage: { viewOnce: true, mimetype: 'image/jpeg' },
+          },
+        },
+      },
+    });
+    const histCalledKeys: any[] = [];
+    sock.sendPeerDataOperationMessage = undefined;
+    sock.requestPlaceholderResend = undefined;
+    sock.signalRepository = {
+      lidMapping: {
+        getPNForLID: async (lid: string) => (lid === histLidChat ? histPnChat : null),
+      },
+    };
+    sock.fetchMessageHistory = async (_count: number, key: any) => {
+      histCalledKeys.push(key);
+      if (key?.remoteJid === histPnChat) {
+        setTimeout(() => {
+          cacheIncomingMessage({
+            key: { id: histId, remoteJid: histPnChat, fromMe: true },
+            message: voQuoted,
+          });
+        }, 120);
+      }
+      return 'hist_ok';
+    };
+    const beforeHist = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Owner',
+      remoteJid: histLidChat,
+      senderJid: histLidChat,
+      rawMessage: {
+        key: { id: 'vv_hist_cmd_1', remoteJid: histLidChat, fromMe: true },
+        message: {
+          extendedTextMessage: {
+            text: '.vv',
+            contextInfo: {
+              stanzaId: histId,
+              quotedMessage: {
+                viewOnceMessageV2: { message: { imageMessage: { viewOnce: true, mimetype: 'image/jpeg' } } },
+              },
+            },
+          },
+        },
+      },
+    });
+    const queriedJids = new Set(histCalledKeys.map((k) => k?.remoteJid).filter(Boolean));
+    assert.ok(
+      queriedJids.has(histLidChat) && queriedJids.has(histPnChat),
+      `Expected fetchMessageHistory to query both distinct @lid and @s.whatsapp.net JIDs, got: ${Array.from(queriedJids).join(', ')}`
+    );
+    assert.ok(
+      histCalledKeys.every((k) => k?.fromMe === true),
+      'Expected quoted ctx to inherit cached fromMe:true metadata for history lookup'
+    );
+    assert.ok(
+      sentMessages.slice(beforeHist).some((m) => m.jid === histLidChat && Buffer.isBuffer(m.content?.image)),
+      'Expected .vv to reveal view-once image recovered via multi-JID fetchMessageHistory'
     );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
