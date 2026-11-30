@@ -37,6 +37,7 @@ import {
   resolveSectionFromMenuQuery,
   getCategorySubmenuMessage,
   formatUptime,
+  formatBotLocalTime,
   DEFAULT_MENU_IMAGE_URL,
 } from '../bot/commands.ts';
 import {
@@ -2621,7 +2622,7 @@ class WhatsAppService {
       } catch {}
     }
 
-    const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const timeStr = formatBotLocalTime(new Date());
     const header =
       `🗑️ *ANTI-DELETE RECOVERED* — *${effectiveBotName}*\n` +
       `👤 *Sender:* ${deleterTag}\n` +
@@ -3175,7 +3176,7 @@ class WhatsAppService {
       } catch {}
     }
 
-    const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const timeStr = formatBotLocalTime(new Date());
     const mentions = editorMentionJid ? [editorMentionJid] : [];
 
     const reportText =
@@ -3314,7 +3315,7 @@ class WhatsAppService {
         } catch {}
       }
 
-      const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const timeStr = formatBotLocalTime(new Date());
       const mergedContextInfo = mentions.length ? { mentionedJid: mentions } : undefined;
 
       const header =

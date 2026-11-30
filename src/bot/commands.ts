@@ -52,6 +52,98 @@ export function getCategoryIcon(cat: string): string {
   return CATEGORY_ICONS[key] || '📂';
 }
 
+export const DEFAULT_BOT_TIMEZONE = 'Asia/Karachi';
+
+function resolveBotTimeZone(customTimeZone?: string): string {
+  const candidate = String(customTimeZone || process.env.BOT_TIMEZONE || DEFAULT_BOT_TIMEZONE).trim();
+  if (!candidate) return DEFAULT_BOT_TIMEZONE;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: candidate }).format(new Date(0));
+    return candidate;
+  } catch {
+    return DEFAULT_BOT_TIMEZONE;
+  }
+}
+
+function normalizeDateInput(input?: Date | number | { low?: number; toNumber?: () => number } | null): Date {
+  if (input instanceof Date) {
+    return Number.isFinite(input.getTime()) ? input : new Date();
+  }
+  if (typeof input === 'number' && Number.isFinite(input) && input > 0) {
+    // WhatsApp timestamps are often in Unix seconds (< 1e12); convert to milliseconds cleanly
+    const ms = input < 1e12 ? input * 1000 : input;
+    return new Date(ms);
+  }
+  if (input && typeof input === 'object') {
+    const raw =
+      typeof input.toNumber === 'function'
+        ? input.toNumber()
+        : typeof input.low === 'number'
+          ? input.low
+          : NaN;
+    if (Number.isFinite(raw) && raw > 0) {
+      const ms = raw < 1e12 ? raw * 1000 : raw;
+      return new Date(ms);
+    }
+  }
+  return new Date();
+}
+
+/**
+ * Formats a timestamp in Pakistan Standard Time (Asia/Karachi, UTC+5) by default
+ * using clean 12-hour AM/PM format so Render UTC servers never display shifted times.
+ */
+export function formatBotLocalTime(
+  input?: Date | number | { low?: number; toNumber?: () => number } | null,
+  options: {
+    timeZone?: string;
+    includeSeconds?: boolean;
+    includeZoneLabel?: boolean;
+  } = {}
+): string {
+  const date = normalizeDateInput(input);
+  const timeZone = resolveBotTimeZone(options.timeZone);
+  const includeSeconds = Boolean(options.includeSeconds);
+  const includeZoneLabel = options.includeZoneLabel !== false;
+
+  const formatted = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    ...(includeSeconds ? { second: '2-digit' } : {}),
+    hour12: true,
+  }).format(date);
+
+  if (!includeZoneLabel) return formatted;
+  if (timeZone === 'Asia/Karachi') {
+    return `${formatted} PKT`;
+  }
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      timeZoneName: 'short',
+    }).formatToParts(date);
+    const tzPart = parts.find((p) => p.type === 'timeZoneName')?.value;
+    return tzPart ? `${formatted} ${tzPart}` : formatted;
+  } catch {
+    return formatted;
+  }
+}
+
+export function formatBotLocalDate(
+  input?: Date | number | { low?: number; toNumber?: () => number } | null,
+  options: { timeZone?: string } = {}
+): string {
+  const date = normalizeDateInput(input);
+  const timeZone = resolveBotTimeZone(options.timeZone);
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  }).format(date);
+}
+
 export function renderTemplate(
   template: string,
   variables: {
@@ -67,8 +159,9 @@ export function renderTemplate(
   const botName = variables.botName || 'ALI-MD BOT';
   const prefix = variables.prefix || '.';
   const ownerName = variables.ownerName || 'ALI-MD Owner';
-  const time = new Date().toLocaleTimeString();
-  const date = new Date().toLocaleDateString();
+  const now = new Date();
+  const time = formatBotLocalTime(now, { includeSeconds: true });
+  const date = formatBotLocalDate(now);
 
   return template
     .replace(/{sender}/gi, sender)
@@ -105,8 +198,8 @@ export function getMenuMessage(
   const uptime = options.uptime || '0s';
   const footer = options.footer || settings.response_footer || '⚡ Powered by ALI-MD BOT';
   const now = new Date();
-  const dateStr = now.toLocaleDateString('en-GB');
-  const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const dateStr = formatBotLocalDate(now);
+  const timeStr = formatBotLocalTime(now, { includeSeconds: true });
 
   const categoriesMap: Record<string, Array<{ name: string; desc: string }>> = {};
 

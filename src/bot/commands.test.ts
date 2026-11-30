@@ -17,6 +17,8 @@ import {
   extractMessageContentText,
   handleCommand,
   formatUptime,
+  formatBotLocalTime,
+  formatBotLocalDate,
   getCategorySubmenuMessage,
 } from './commands.ts';
 import { FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS } from './commandCatalog.ts';
@@ -431,4 +433,25 @@ test('shouldSendMenuGooglePromo and buildMenuGooglePromoMessage produce VIP foll
     '120363403978278535@newsletter'
   );
 });
+
+test('formatBotLocalTime and formatBotLocalDate render accurate Pakistan Standard Time (Asia/Karachi, UTC+5) regardless of UTC server clock', () => {
+  // 2026-11-30T16:25:00Z is exactly 09:25 PM PKT on 30/11/2026
+  const sampleUtc = new Date('2026-11-30T16:25:09Z');
+  assert.equal(formatBotLocalTime(sampleUtc), '09:25 PM PKT');
+  assert.equal(formatBotLocalTime(sampleUtc, { includeSeconds: true }), '09:25:09 PM PKT');
+  assert.equal(formatBotLocalDate(sampleUtc), '30/11/2026');
+
+  // Midnight rollover check: 2026-11-30T19:15:00Z is 12:15 AM PKT on 01/12/2026
+  const rolloverUtc = new Date('2026-11-30T19:15:00Z');
+  assert.equal(formatBotLocalTime(rolloverUtc), '12:15 AM PKT');
+  assert.equal(formatBotLocalDate(rolloverUtc), '01/12/2026');
+
+  // Unix seconds timestamp (WhatsApp messageTimestamp format) converts cleanly
+  const unixSeconds = Math.floor(sampleUtc.getTime() / 1000);
+  assert.equal(formatBotLocalTime(unixSeconds), '09:25 PM PKT');
+
+  // Invalid timezone falls back gracefully to Asia/Karachi without throwing
+  assert.equal(formatBotLocalTime(sampleUtc, { timeZone: 'Invalid/Timezone' }), '09:25 PM PKT');
+});
+
 
