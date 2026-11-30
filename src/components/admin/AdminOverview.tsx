@@ -63,7 +63,7 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
           <p className="text-xs text-slate-400 max-w-xl">
             Live real-time Baileys v7 instance linked to{' '}
             <strong className="text-cyan-300 font-mono">
-              {data?.bot.phoneNumber ? `+${data.bot.phoneNumber}` : 'No Session Linked'}
+              +923402748529
             </strong>
             .
           </p>

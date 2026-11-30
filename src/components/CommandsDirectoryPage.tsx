@@ -80,15 +80,6 @@ export const CommandsDirectoryPage: React.FC<CommandsDirectoryPageProps> = ({
               <span className="sm:hidden">Back</span>
               <span className="hidden sm:inline">Back to Pairing Portal</span>
             </button>
-            <button
-              type="button"
-              onClick={onOpenAdmin}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-xs font-semibold text-slate-700 hover:border-blue-300 hover:text-blue-700 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <ShieldCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-              <span className="sm:hidden">Admin</span>
-              <span className="hidden sm:inline">{isAdminAuthenticated ? 'Admin' : 'Admin Portal'}</span>
-            </button>
           </div>
         </div>
       </header>

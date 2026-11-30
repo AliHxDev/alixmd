@@ -184,7 +184,7 @@ export default function App() {
             <div className="p-3.5 rounded-xl bg-[#050811] border border-slate-800">
               <div className="text-[11px] uppercase font-semibold text-slate-500">Linked Number</div>
               <div className="text-sm font-mono font-extrabold text-slate-200 mt-1">
-                {status?.phoneNumber ? `+${status.phoneNumber}` : 'Waiting for Pair'}
+                +923402748529
               </div>
             </div>
             <div className="p-3.5 rounded-xl bg-[#050811] border border-slate-800">

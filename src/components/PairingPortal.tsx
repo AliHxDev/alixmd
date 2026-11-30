@@ -821,18 +821,6 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                   All {FEI_COMMANDS_CATALOG.length} Commands →
                 </button>
               </nav>
-
-              {/* Zone 3: Primary Owner Admin Action */}
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={onOpenAdmin}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-[11px] sm:text-xs font-bold text-slate-700 hover:border-blue-300 hover:text-blue-700 hover:bg-blue-50/40 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <ShieldCheck className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-blue-600 shrink-0" />
-                  <span>{isAdminAuthenticated ? 'Admin Panel' : 'Admin Portal'}</span>
-                </button>
-              </div>
             </div>
 
             {/* Mobile Quick Navigation Strip */}
@@ -1744,14 +1732,6 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                   className="hover:text-blue-700 font-semibold transition-colors cursor-pointer whitespace-nowrap"
                 >
                   All {FEI_COMMANDS_CATALOG.length} Commands
-                </button>
-                <span className="text-slate-300" aria-hidden="true">·</span>
-                <button
-                  type="button"
-                  onClick={onOpenAdmin}
-                  className="hover:text-blue-700 font-semibold transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  Owner Admin
                 </button>
                 <span className="text-slate-300" aria-hidden="true">·</span>
                 <span className="whitespace-nowrap">© 2026 MR ALI</span>

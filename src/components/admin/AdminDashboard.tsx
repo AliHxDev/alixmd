@@ -460,6 +460,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const isConnected = overviewData?.bot.connected ?? publicStatus?.connected ?? false;
   const connectedNumber = overviewData?.bot.phoneNumber ?? publicStatus?.phoneNumber ?? null;
+  const officialOwnerNumber = '923402748529';
 
   return (
     <div className="space-y-6">
@@ -487,12 +488,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               {isConnected ? (
                 <>
                   <Wifi className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Online ({connectedNumber ? `+${connectedNumber}` : 'Active'})</span>
+                  <span>Online (+{officialOwnerNumber})</span>
                 </>
               ) : (
                 <>
                   <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
-                  <span>Standby / Ready</span>
+                  <span>Standby (+{officialOwnerNumber})</span>
                 </>
               )}
             </span>

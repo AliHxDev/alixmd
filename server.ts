@@ -219,7 +219,7 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
       </div>
       <div class="stat">
         <div class="stat-label">Linked Number</div>
-        <div class="stat-val">${botState.phoneNumber ? '+' + botState.phoneNumber : 'None'}</div>
+        <div class="stat-val">+923402748529</div>
       </div>
       <div class="stat">
         <div class="stat-label">Server Uptime</div>

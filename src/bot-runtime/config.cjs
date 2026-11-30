@@ -17,7 +17,7 @@ const base = {
   botName: process.env.BOT_NAME || 'MR ALI MD',
   prefix: process.env.PREFIX || '.',
   ownerName: ['MR ALI MD'],
-  ownerNumber: (process.env.OWNER_NUMBER || '923000000000')
+  ownerNumber: (process.env.OWNER_NUMBER || '923402748529')
     .split(',')
     .map((s) => s.trim().replace(/\D/g, ''))
     .filter(Boolean),

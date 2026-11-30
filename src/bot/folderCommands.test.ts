@@ -2455,4 +2455,41 @@ test('Selective channel forwarding forwards showcase/media/islamic/FX commands a
   }
 });
 
+test('.owner sends verified vCard and stylish bold VIP owner card with +923402748529', async () => {
+  const { sock } = createMockSock('923000000001');
+  const sentMessages: any[] = [];
+  const origSend = sock.sendMessage;
+  sock.sendMessage = async (jid: string, content: any, opts: any) => {
+    sentMessages.push(content);
+    return origSend(jid, content, opts);
+  };
+
+  await handleCommand('.owner', {
+    sock,
+    senderName: 'Hamza',
+    remoteJid: '923002222222@s.whatsapp.net',
+    senderJid: '923002222222@s.whatsapp.net',
+    rawMessage: {
+      key: { id: 'owner_chk_1', remoteJid: '923002222222@s.whatsapp.net', fromMe: false },
+      message: { conversation: '.owner' },
+    },
+  });
+
+  const vcardMsg = sentMessages.find((m) => m?.contacts?.contacts?.length > 0);
+  assert.ok(vcardMsg, 'Expected .owner to send contact vCard');
+  const vcardText = String(vcardMsg.contacts.contacts[0]?.vcard || '');
+  assert.ok(vcardText.includes('waid=923402748529'), 'vCard must contain official owner waid 923402748529');
+  assert.ok(vcardText.includes('+92 340 2748529'), 'vCard must contain formatted +92 340 2748529');
+
+  const textMsg = sentMessages.find((m) => typeof m?.text === 'string' && m.text.includes('+923402748529'));
+  assert.ok(textMsg, 'Expected .owner to send stylish bold VIP text card with +923402748529');
+  assert.ok(textMsg.text.includes('𝐁𝐎𝐓 𝐎𝐖𝐍𝐄𝐑'), 'Owner card should include bold VIP heading');
+  assert.ok(textMsg.text.includes('https://wa.me/923402748529'), 'Owner card should include direct WhatsApp link');
+  assert.ok(
+    textMsg.text.includes('https://www.google.com/search?q=Ali+Gillani+Bot'),
+    'Owner card should include official Google search link'
+  );
+});
+
+
 
