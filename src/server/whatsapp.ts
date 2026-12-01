@@ -543,6 +543,7 @@ class WhatsAppService {
   private secondaryReconnectTimers = new Map<string, NodeJS.Timeout>();
   private secondaryReconnectAttempts = new Map<string, number>();
   private preparedMediaCache = new WeakMap<WASocket, { cacheKey: string; imageMessage: any; cachedAt: number }>();
+  private preparedMediaInFlight = new WeakMap<WASocket, { cacheKey: string; promise: Promise<any | null> }>();
   private sessionBackupTimer: NodeJS.Timeout | null = null;
   private cloudSyncTimer: NodeJS.Timeout | null = null;
   private cloudSyncTargetAt = 0;
@@ -604,7 +605,8 @@ class WhatsAppService {
     this.startWatchdog();
     this.startGroupScheduleWatcher();
 
-    // Warm up default & configured menu banners in RAM cache for instantaneous 0ms response
+    // Warm up live WA Web protocol version & default/configured menu banners in RAM cache for 0ms connect & menu response
+    void this.getLatestWaVersion().catch(() => {});
     resolveImageBuffer(DEFAULT_MENU_IMAGE_URL).catch(() => {});
     try {
       const configuredImg = (botDb.getSettings().menu_image_url || '').trim();
@@ -1934,30 +1936,44 @@ class WhatsAppService {
       if (existing && existing.cacheKey === cacheKey && Date.now() - existing.cachedAt < 5 * 60 * 1000) {
         return existing.imageMessage;
       }
-    }
-    try {
-      const media = await Promise.race([
-        prepareWAMessageMedia(
-          { image: imageBuffer, mimetype: 'image/jpeg' },
-          { upload: (sock as any).waUploadToServer }
-        ),
-        new Promise<any>((_, reject) =>
-          setTimeout(() => reject(new Error('prepareWAMessageMedia timeout')), 8000)
-        ),
-      ]);
-      if (media?.imageMessage) {
-        this.preparedMediaCache.set(sock, {
-          cacheKey,
-          imageMessage: media.imageMessage,
-          cachedAt: Date.now(),
-        });
-        return media.imageMessage;
+      const inFlight = this.preparedMediaInFlight.get(sock);
+      if (inFlight && inFlight.cacheKey === cacheKey) {
+        return await inFlight.promise;
       }
-    } catch (mediaErr: any) {
-      this.preparedMediaCache.delete(sock);
-      console.warn(`[prepareImageMessage] Media prep warning: ${mediaErr?.message}`);
     }
-    return null;
+
+    const uploadPromise = (async (): Promise<any | null> => {
+      try {
+        const media = await Promise.race([
+          prepareWAMessageMedia(
+            { image: imageBuffer, mimetype: 'image/jpeg' },
+            { upload: (sock as any).waUploadToServer }
+          ),
+          new Promise<any>((_, reject) =>
+            setTimeout(() => reject(new Error('prepareWAMessageMedia timeout')), 6500)
+          ),
+        ]);
+        if (media?.imageMessage) {
+          this.preparedMediaCache.set(sock, {
+            cacheKey,
+            imageMessage: media.imageMessage,
+            cachedAt: Date.now(),
+          });
+          return media.imageMessage;
+        }
+      } catch (mediaErr: any) {
+        this.preparedMediaCache.delete(sock);
+        console.warn(`[prepareImageMessage] Media prep warning: ${mediaErr?.message}`);
+      } finally {
+        if (this.preparedMediaInFlight.get(sock)?.cacheKey === cacheKey) {
+          this.preparedMediaInFlight.delete(sock);
+        }
+      }
+      return null;
+    })();
+
+    this.preparedMediaInFlight.set(sock, { cacheKey, promise: uploadPromise });
+    return await uploadPromise;
   }
 
   private async sendCachedBannerReply(
@@ -2018,16 +2034,62 @@ class WhatsAppService {
     );
   }
 
-  private warmUpSocketForInstantMenu(sock: WASocket): void {
-    // 1. Flush Baileys initial event buffer quickly so first live commands aren't held waiting for offline sync
-    setTimeout(() => {
-      try {
-        (sock.ev as any).flush?.();
-      } catch {}
-    }, 800);
+  private async sendInstantWelcomeMessage(sock: WASocket, targetJid: string): Promise<void> {
+    const configuredWelcomeImg = (botDb.getSettings().menu_image_url || CONNECTION_WELCOME_IMAGE_URL).trim();
+    let welcomeImgBuffer: Buffer | null = null;
+    try {
+      welcomeImgBuffer = await withTimeout(
+        resolveImageBuffer(configuredWelcomeImg),
+        2000,
+        'Welcome image resolve timeout'
+      );
+    } catch {
+      welcomeImgBuffer = null;
+    }
 
-    // 2. Pre-warm configured menu banner & WhatsApp CDN imageMessage upload in background
-    setTimeout(async () => {
+    if (welcomeImgBuffer && welcomeImgBuffer.length > 0) {
+      try {
+        const sentWelcome = await withTimeout(
+          this.sendCachedBannerReply(sock, targetJid, {
+            imageBuffer: welcomeImgBuffer,
+            cacheKey: configuredWelcomeImg,
+            caption: CONNECTION_WELCOME_MESSAGE,
+          }),
+          7500,
+          'Welcome image send timeout'
+        );
+        if (sentWelcome?.key?.id) {
+          this.botSentMessageIds.add(sentWelcome.key.id);
+        }
+        return;
+      } catch {
+        // Fall through immediately to lightweight text so user sees connected confirmation right away
+      }
+    }
+
+    const sentText = await withTimeout(
+      sock.sendMessage(targetJid, { text: CONNECTION_WELCOME_MESSAGE }),
+      8000,
+      'Welcome text send timeout'
+    );
+    if (sentText?.key?.id) {
+      this.botSentMessageIds.add(sentText.key.id);
+    }
+  }
+
+  private warmUpSocketForInstantMenu(sock: WASocket): void {
+    // 1. Immediately flush Baileys initial event buffer so live commands & welcomes are never held back
+    for (const delay of [50, 450]) {
+      const flushTimer = setTimeout(() => {
+        try {
+          (sock.ev as any).flush?.();
+        } catch {}
+      }, delay);
+      if (flushTimer.unref) flushTimer.unref();
+    }
+
+    // 2. Pre-warm configured menu banner after welcome send (reuses preparedMediaCache if already uploaded)
+    const warmTimer = setTimeout(async () => {
       try {
         const settings = botDb.getSettings();
         if (settings.menu_image_enabled === 'false') return;
@@ -2037,7 +2099,8 @@ class WhatsAppService {
           await this.getOrPrepareImageMessage(sock, buf, menuUrl);
         }
       } catch {}
-    }, 600);
+    }, 2500);
+    if (warmTimer.unref) warmTimer.unref();
   }
 
   /**
@@ -2381,9 +2444,7 @@ class WhatsAppService {
         qrTimeout: forPairingNumber ? 120000 : 60000,
         fireInitQueries: false,
         syncFullHistory: false,
-        shouldSyncHistoryMessage: ({ syncType }: proto.Message.IHistorySyncNotification) =>
-          syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP ||
-          syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
+        shouldSyncHistoryMessage: () => false,
         markOnlineOnConnect: true,
         generateHighQualityLinkPreview: false,
         connectTimeoutMs: 60000,
@@ -2534,22 +2595,7 @@ class WhatsAppService {
             const targetWelcomeJid = this.userJid;
             void (async () => {
               try {
-                const configuredWelcomeImg = (botDb.getSettings().menu_image_url || CONNECTION_WELCOME_IMAGE_URL).trim();
-                const welcomeImgBuffer = await resolveImageBuffer(configuredWelcomeImg);
-                if (welcomeImgBuffer && welcomeImgBuffer.length > 0) {
-                  const sentWelcome = await sock.sendMessage(targetWelcomeJid, {
-                    image: welcomeImgBuffer,
-                    caption: CONNECTION_WELCOME_MESSAGE,
-                  });
-                  if (sentWelcome?.key?.id) {
-                    this.botSentMessageIds.add(sentWelcome.key.id);
-                  }
-                } else {
-                  const sentWelcome = await sock.sendMessage(targetWelcomeJid, { text: CONNECTION_WELCOME_MESSAGE });
-                  if (sentWelcome?.key?.id) {
-                    this.botSentMessageIds.add(sentWelcome.key.id);
-                  }
-                }
+                await this.sendInstantWelcomeMessage(sock, targetWelcomeJid);
                 this.addLog('Automatic welcome message with portrait image sent to paired WhatsApp account.', 'success');
               } catch (err: any) {
                 this.addLog(`Welcome message notice: ${err.message}`, 'warn');
@@ -2607,11 +2653,17 @@ class WhatsAppService {
       const liveWaWeb = await Promise.race([
         fetchLatestWaWebVersion({}),
         new Promise<{ version: [number, number, number]; isLatest: boolean }>((_, reject) =>
-          setTimeout(() => reject(new Error('wa web version fetch timeout')), 6000)
+          setTimeout(() => reject(new Error('wa web version fetch timeout')), 4000)
         ),
       ]);
       if (liveWaWeb?.version) {
         candidates.push(liveWaWeb.version);
+        // Fast-path: live WA Web succeeded — return immediately without waiting on GitHub!
+        if (liveWaWeb.isLatest !== false) {
+          const fastChosen = pickHighestWaVersion(candidates, DEFAULT_FALLBACK_WA_VERSION);
+          this.cachedWaVersion = { version: fastChosen, fetchedAt: Date.now() };
+          return fastChosen;
+        }
       }
     } catch {
       // Continue to secondary live sources
@@ -2621,7 +2673,7 @@ class WhatsAppService {
     if (candidates.length === 0) {
       try {
         const swResp = await axios.get<string>('https://web.whatsapp.com/sw.js', {
-          timeout: 5000,
+          timeout: 3500,
           responseType: 'text',
           headers: {
             'User-Agent':
@@ -2631,18 +2683,21 @@ class WhatsAppService {
         const parsed = parseWaClientRevisionFromText(String(swResp.data || ''));
         if (parsed) {
           candidates.push(parsed);
+          const fastChosen = pickHighestWaVersion(candidates, DEFAULT_FALLBACK_WA_VERSION);
+          this.cachedWaVersion = { version: fastChosen, fetchedAt: Date.now() };
+          return fastChosen;
         }
       } catch {
         // Continue to tertiary source
       }
     }
 
-    // 3. Tertiary fallback: Baileys GitHub manifest (only wins if higher than floor & live)
+    // 3. Tertiary fallback: Baileys GitHub manifest (only queried if live web.whatsapp.com failed)
     try {
       const { version } = await Promise.race([
         fetchLatestBaileysVersion(),
         new Promise<{ version: [number, number, number] }>((_, reject) =>
-          setTimeout(() => reject(new Error('baileys version fetch timeout')), 3500)
+          setTimeout(() => reject(new Error('baileys version fetch timeout')), 2500)
         ),
       ]);
       if (version) {
@@ -5039,14 +5094,11 @@ class WhatsAppService {
             const effectiveBotName = sessionPrefs.customBotName || globalSettings.bot_name || 'MR ALI MD';
             const effectiveOwnerName = sessionPrefs.customOwnerName || globalSettings.owner_name || 'ALI-MD Owner';
 
-            // 1. Handle WhatsApp Status Broadcasts (Auto View + Auto Like + Status Saver Cache)
+            // 1. Handle WhatsApp Status Broadcasts (Auto View + Auto Like + lightweight Status Saver Cache)
             if (remoteJid === 'status@broadcast') {
               const isProtocolOnly = Boolean(msg.message?.protocolMessage && !msg.message?.imageMessage && !msg.message?.videoMessage && !msg.message?.extendedTextMessage && !msg.message?.conversation);
               if (!isProtocolOnly) {
                 cacheStatusMessage(activeSessionPhone || 'primary', msg);
-                if (msgId) {
-                  triggerGeneralMediaPreDownload(msgId, 'status@broadcast', msg.message);
-                }
                 if (!msg.key?.fromMe) {
                   if (sessionPrefs.autoStatusView) {
                     try {
@@ -6185,9 +6237,7 @@ class WhatsAppService {
         browser: getBrowserForCompanionMode(secCompanionMode),
         fireInitQueries: false,
         syncFullHistory: false,
-        shouldSyncHistoryMessage: ({ syncType }: proto.Message.IHistorySyncNotification) =>
-          syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP ||
-          syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
+        shouldSyncHistoryMessage: () => false,
         markOnlineOnConnect: true,
         generateHighQualityLinkPreview: false,
         connectTimeoutMs: 45000,
@@ -6278,7 +6328,10 @@ class WhatsAppService {
                 this.secondaryReconnectTimers.delete(linkedPhone);
               }
               this.secondaryReconnectAttempts.delete(linkedPhone);
-              this.syncSessionFilesToDatabase(linkedPhone);
+              const deferPrimarySync = setTimeout(() => {
+                this.syncSessionFilesToDatabase(linkedPhone);
+              }, 3500);
+              if (deferPrimarySync.unref) deferPrimarySync.unref();
               this.lastPairedEvent = {
                 phoneNumber: linkedPhone,
                 displayName: liveSock.user?.name || 'Android Companion Account',
@@ -6493,9 +6546,7 @@ class WhatsAppService {
       printQRInTerminal: false,
       browser: getBrowserForCompanionMode(companionMode),
       syncFullHistory: false,
-      shouldSyncHistoryMessage: ({ syncType }: proto.Message.IHistorySyncNotification) =>
-        syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP ||
-        syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
+      shouldSyncHistoryMessage: () => false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       connectTimeoutMs: 30000,
@@ -6560,7 +6611,10 @@ class WhatsAppService {
               const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
               this.attachMessageHandler(tempSock, linkedPhone);
               this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: durableDir });
-              this.syncSessionDirToDatabase(linkedPhone, durableDir, false);
+              const deferQrSync = setTimeout(() => {
+                this.syncSessionDirToDatabase(linkedPhone, durableDir, false);
+              }, 3500);
+              if (deferQrSync.unref) deferQrSync.unref();
               const displayName = tempSock.user?.name || 'QR Paired Account';
               botDb.upsertConnectedAccount({
                 phoneNumber: linkedPhone,
@@ -6682,9 +6736,7 @@ class WhatsAppService {
       browser: getBrowserForCompanionMode('chrome'),
       qrTimeout: 120000,
       syncFullHistory: false,
-      shouldSyncHistoryMessage: ({ syncType }: proto.Message.IHistorySyncNotification) =>
-        syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP ||
-        syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
+      shouldSyncHistoryMessage: () => false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       connectTimeoutMs: 45000,
@@ -6830,7 +6882,10 @@ class WhatsAppService {
           const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
           this.attachMessageHandler(tempSock, linkedPhone);
           this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: durableDir });
-          this.syncSessionDirToDatabase(linkedPhone, durableDir, false);
+          const deferPairSync = setTimeout(() => {
+            this.syncSessionDirToDatabase(linkedPhone, durableDir, false);
+          }, 3500);
+          if (deferPairSync.unref) deferPairSync.unref();
           const displayName = tempSock.user?.name || 'Paired WhatsApp Account';
           botDb.upsertConnectedAccount({
             phoneNumber: linkedPhone,
@@ -6918,18 +6973,9 @@ class WhatsAppService {
     if (!cleanPhone || !existingSettings[`session_prefs_${cleanPhone}`]) {
       botDb.updateSessionFeaturePrefs(phone, { autoTiktok: true, autoTiktokScope: 'all' });
     }
-    this.scheduleCloudVaultSync(500);
+    this.scheduleCloudVaultSync(8000);
     try {
-      const configuredWelcomeImg = (botDb.getSettings().menu_image_url || CONNECTION_WELCOME_IMAGE_URL).trim();
-      const welcomeImgBuffer = await resolveImageBuffer(configuredWelcomeImg);
-      if (welcomeImgBuffer && welcomeImgBuffer.length > 0) {
-        await targetSock.sendMessage(targetJid, {
-          image: welcomeImgBuffer,
-          caption: CONNECTION_WELCOME_MESSAGE,
-        });
-      } else {
-        await targetSock.sendMessage(targetJid, { text: CONNECTION_WELCOME_MESSAGE });
-      }
+      await this.sendInstantWelcomeMessage(targetSock, targetJid);
       this.addLog(`Welcome message with image sent to newly linked +${phone}.`, 'success');
     } catch (err: any) {
       this.addLog(`Ephemeral welcome message notice: ${err?.message}`, 'warn');
