@@ -130,3 +130,114 @@ export function buildCachedImageProtoPayload(options: {
     },
   };
 }
+
+export type PrimaryWatchdogAction =
+  | 'noop'
+  | 'recover_idle_disconnected'
+  | 'recover_stuck_connecting'
+  | 'revive_dead_ws'
+  | 'probe_open_socket';
+
+export interface PrimaryWatchdogInput {
+  isShuttingDown: boolean;
+  isPairingInProgress: boolean;
+  isResetting: boolean;
+  hasRegisteredSession: boolean;
+  connectionState: 'idle' | 'connecting' | 'open' | 'close' | 'pairing';
+  isInitializing: boolean;
+  initStartedAt: number | null;
+  connectingStartedAt: number | null;
+  hasPendingReconnectTimer: boolean;
+  hasSocket: boolean;
+  wsClosed: boolean;
+  now?: number;
+  stuckConnectingTimeoutMs?: number;
+  stuckInitTimeoutMs?: number;
+}
+
+/**
+ * Pure 24/7 watchdog decision engine for the primary WhatsApp socket.
+ * Critically catches sockets stuck indefinitely in `connecting` (or a hung `initWhatsApp`)
+ * so the bot never freezes overnight waiting for a close event that never arrives.
+ */
+export function evaluatePrimaryWatchdogAction(input: PrimaryWatchdogInput): PrimaryWatchdogAction {
+  if (input.isShuttingDown || input.isPairingInProgress || input.isResetting) {
+    return 'noop';
+  }
+
+  const now = input.now ?? Date.now();
+  const stuckConnectingMs = input.stuckConnectingTimeoutMs ?? 65_000;
+  const stuckInitMs = input.stuckInitTimeoutMs ?? 75_000;
+
+  if (input.connectionState === 'open' && input.hasSocket) {
+    return input.wsClosed ? 'revive_dead_ws' : 'probe_open_socket';
+  }
+
+  if (!input.hasRegisteredSession || input.connectionState === 'pairing') {
+    return 'noop';
+  }
+
+  if (input.hasPendingReconnectTimer) {
+    return 'noop';
+  }
+
+  const initStuck =
+    input.isInitializing &&
+    input.initStartedAt !== null &&
+    now - input.initStartedAt >= stuckInitMs;
+
+  if (input.isInitializing && !initStuck) {
+    return 'noop';
+  }
+
+  if (input.connectionState === 'connecting') {
+    const connectingAge =
+      input.connectingStartedAt !== null ? now - input.connectingStartedAt : stuckConnectingMs;
+    if (connectingAge >= stuckConnectingMs || initStuck) {
+      return 'recover_stuck_connecting';
+    }
+    return 'noop';
+  }
+
+  // connectionState is 'idle' or 'close' with a valid registered session and no pending retry
+  return 'recover_idle_disconnected';
+}
+
+export interface SecondaryConnectingEntry {
+  phone: string;
+  startedAt: number;
+  dir: string;
+  sourceLabel: string;
+}
+
+export function evaluateSecondaryStuckConnecting(
+  connectingEntries: SecondaryConnectingEntry[],
+  activePhones: Set<string>,
+  pendingTimerPhones: Set<string>,
+  now = Date.now(),
+  timeoutMs = 75_000
+): SecondaryConnectingEntry[] {
+  return connectingEntries.filter((entry) => {
+    if (!entry.phone) return false;
+    if (activePhones.has(entry.phone)) return false;
+    if (pendingTimerPhones.has(entry.phone)) return false;
+    return now - entry.startedAt >= timeoutMs;
+  });
+}
+
+export function computeReconnectDelayMs(params: {
+  statusCode?: number;
+  attempts: number;
+  jitterMs?: number;
+}): number {
+  const attempts = Math.max(1, Math.floor(params.attempts || 1));
+  const jitter = Math.max(0, Math.floor(params.jitterMs ?? 0));
+  if (params.statusCode === 515) {
+    return 350;
+  }
+  if (params.statusCode === 440) {
+    return Math.min(8000 + attempts * 2000 + jitter, 30000);
+  }
+  return Math.min(Math.round(2500 * Math.pow(1.3, Math.min(attempts, 8))) + jitter, 45000);
+}
+

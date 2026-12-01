@@ -4,16 +4,27 @@ import {
   AbsentRecoveryLimiter,
   withTimeout,
   buildCachedImageProtoPayload,
+  evaluatePrimaryWatchdogAction,
+  evaluateSecondaryStuckConnecting,
+  computeReconnectDelayMs,
 } from './runtimeResilience.ts';
 
 test('withTimeout resolves fast promises and rejects stalled promises cleanly', async () => {
   const fastResult = await withTimeout(Promise.resolve('ok'), 250, 'should not timeout');
   assert.equal(fastResult, 'ok');
 
-  await assert.rejects(
-    () => withTimeout(new Promise(() => {}), 40, 'Command timed out'),
-    /Command timed out/
-  );
+  let slowTimer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const slowPromise = new Promise<string>((resolve) => {
+      slowTimer = setTimeout(() => resolve('late'), 300);
+    });
+    await assert.rejects(
+      () => withTimeout(slowPromise, 40, 'Command timed out'),
+      /Command timed out/
+    );
+  } finally {
+    if (slowTimer) clearTimeout(slowTimer);
+  }
 });
 
 test('AbsentRecoveryLimiter deduplicates repeat IDs and suppresses offline non-VO storms', () => {
@@ -109,3 +120,144 @@ test('buildCachedImageProtoPayload attaches caption, contextInfo, and mentions c
   assert.equal(payload.imageMessage.contextInfo.isForwarded, true);
   assert.deepEqual(payload.imageMessage.contextInfo.mentionedJid, ['923001112233@s.whatsapp.net']);
 });
+
+test('evaluatePrimaryWatchdogAction recovers sockets stuck indefinitely in connecting or hung init', () => {
+  const now = 1_000_000;
+
+  // Stuck in connecting for 70s -> MUST trigger recover_stuck_connecting (previously skipped forever!)
+  assert.equal(
+    evaluatePrimaryWatchdogAction({
+      isShuttingDown: false,
+      isPairingInProgress: false,
+      isResetting: false,
+      hasRegisteredSession: true,
+      connectionState: 'connecting',
+      isInitializing: false,
+      initStartedAt: null,
+      connectingStartedAt: now - 70_000,
+      hasPendingReconnectTimer: false,
+      hasSocket: true,
+      wsClosed: false,
+      now,
+    }),
+    'recover_stuck_connecting'
+  );
+
+  // Connecting for only 20s -> allow handshake to finish
+  assert.equal(
+    evaluatePrimaryWatchdogAction({
+      isShuttingDown: false,
+      isPairingInProgress: false,
+      isResetting: false,
+      hasRegisteredSession: true,
+      connectionState: 'connecting',
+      isInitializing: false,
+      initStartedAt: null,
+      connectingStartedAt: now - 20_000,
+      hasPendingReconnectTimer: false,
+      hasSocket: true,
+      wsClosed: false,
+      now,
+    }),
+    'noop'
+  );
+
+  // Hung inside initWhatsApp for 85s -> force recover_stuck_connecting
+  assert.equal(
+    evaluatePrimaryWatchdogAction({
+      isShuttingDown: false,
+      isPairingInProgress: false,
+      isResetting: false,
+      hasRegisteredSession: true,
+      connectionState: 'connecting',
+      isInitializing: true,
+      initStartedAt: now - 85_000,
+      connectingStartedAt: now - 85_000,
+      hasPendingReconnectTimer: false,
+      hasSocket: false,
+      wsClosed: true,
+      now,
+    }),
+    'recover_stuck_connecting'
+  );
+
+  // Open socket with closed underlying WebSocket -> revive_dead_ws
+  assert.equal(
+    evaluatePrimaryWatchdogAction({
+      isShuttingDown: false,
+      isPairingInProgress: false,
+      isResetting: false,
+      hasRegisteredSession: true,
+      connectionState: 'open',
+      isInitializing: false,
+      initStartedAt: null,
+      connectingStartedAt: null,
+      hasPendingReconnectTimer: false,
+      hasSocket: true,
+      wsClosed: true,
+      now,
+    }),
+    'revive_dead_ws'
+  );
+
+  // Healthy open socket -> probe_open_socket
+  assert.equal(
+    evaluatePrimaryWatchdogAction({
+      isShuttingDown: false,
+      isPairingInProgress: false,
+      isResetting: false,
+      hasRegisteredSession: true,
+      connectionState: 'open',
+      isInitializing: false,
+      initStartedAt: null,
+      connectingStartedAt: null,
+      hasPendingReconnectTimer: false,
+      hasSocket: true,
+      wsClosed: false,
+      now,
+    }),
+    'probe_open_socket'
+  );
+
+  // Actively pairing -> never interrupt
+  assert.equal(
+    evaluatePrimaryWatchdogAction({
+      isShuttingDown: false,
+      isPairingInProgress: true,
+      isResetting: false,
+      hasRegisteredSession: true,
+      connectionState: 'connecting',
+      isInitializing: false,
+      initStartedAt: null,
+      connectingStartedAt: now - 120_000,
+      hasPendingReconnectTimer: false,
+      hasSocket: true,
+      wsClosed: false,
+      now,
+    }),
+    'noop'
+  );
+});
+
+test('evaluateSecondaryStuckConnecting & computeReconnectDelayMs handle stale secondary sockets and backoff', () => {
+  const now = 500_000;
+  const stuck = evaluateSecondaryStuckConnecting(
+    [
+      { phone: '923001111111', startedAt: now - 90_000, dir: '/tmp/a', sourceLabel: 'QR' },
+      { phone: '923002222222', startedAt: now - 90_000, dir: '/tmp/b', sourceLabel: 'Pairing Code' },
+      { phone: '923003333333', startedAt: now - 20_000, dir: '/tmp/c', sourceLabel: 'Pairing Code' },
+      { phone: '923004444444', startedAt: now - 90_000, dir: '/tmp/d', sourceLabel: 'QR' },
+    ],
+    new Set(['923002222222']),
+    new Set(['923004444444']),
+    now,
+    75_000
+  );
+  assert.equal(stuck.length, 1);
+  assert.equal(stuck[0].phone, '923001111111');
+
+  assert.equal(computeReconnectDelayMs({ statusCode: 515, attempts: 1 }), 350);
+  assert.ok(computeReconnectDelayMs({ statusCode: 440, attempts: 1 }) >= 10_000);
+  assert.ok(computeReconnectDelayMs({ statusCode: 428, attempts: 10 }) <= 45_000);
+});
+

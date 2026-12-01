@@ -122,6 +122,9 @@ import {
   AbsentRecoveryLimiter,
   withTimeout,
   buildCachedImageProtoPayload,
+  evaluatePrimaryWatchdogAction,
+  evaluateSecondaryStuckConnecting,
+  computeReconnectDelayMs,
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 
@@ -567,6 +570,9 @@ class WhatsAppService {
   private alwaysOnlineTimers = new Map<string, NodeJS.Timeout>();
   private groupScheduleTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
+  private connectingStartedAt: number | null = null;
+  private initStartedAt: number | null = null;
+  private secondaryConnectingSince = new Map<string, { startedAt: number; dir: string; sourceLabel: string }>();
   private watchdogInterval: NodeJS.Timeout | null = null;
   private absentRecoveryLimiter = new AbsentRecoveryLimiter();
   private primaryWatchdogProbeFailures = 0;
@@ -855,9 +861,120 @@ class WhatsAppService {
     }
   }
 
+  private setConnectionState(next: 'idle' | 'connecting' | 'open' | 'close' | 'pairing'): void {
+    this.connectionState = next;
+    if (next === 'connecting') {
+      if (this.connectingStartedAt === null) {
+        this.connectingStartedAt = Date.now();
+      }
+    } else if (next === 'open' || next === 'idle') {
+      this.connectingStartedAt = null;
+    }
+  }
+
+  private schedulePrimaryReconnect(delayMs: number, reasonLog: string, beforeInit?: () => Promise<void>): void {
+    if (this.isShuttingDown || this.isResetting) return;
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+    this.addLog(reasonLog, 'info');
+    this.setConnectionState('connecting');
+    this.connectingStartedAt = Date.now();
+    this.reconnectTimeout = setTimeout(async () => {
+      this.reconnectTimeout = null;
+      if (this.isShuttingDown || this.isResetting) return;
+      if (beforeInit) {
+        try {
+          await beforeInit();
+        } catch {}
+      }
+      this.initWhatsApp().catch((err) => {
+        this.addLog(`Reconnection attempt #${this.reconnectAttempts} failed: ${err?.message || err}`, 'error');
+        this.setConnectionState('close');
+        if (!this.isShuttingDown && !this.isResetting && this.hasRegisteredSession()) {
+          this.reconnectAttempts++;
+          const retryDelay = computeReconnectDelayMs({
+            attempts: this.reconnectAttempts,
+            jitterMs: Math.floor(Math.random() * 1500),
+          });
+          this.schedulePrimaryReconnect(
+            retryDelay,
+            `Retrying WhatsApp reconnect in ${(retryDelay / 1000).toFixed(1)}s (attempt #${this.reconnectAttempts})...`
+          );
+        }
+      });
+    }, delayMs);
+    if (this.reconnectTimeout.unref) {
+      this.reconnectTimeout.unref();
+    }
+  }
+
+  private handlePrimaryDisconnect(statusCode: number | undefined, flushCreds?: () => Promise<void>): void {
+    this.setConnectionState('close');
+    this.connectedAt = null;
+    this.primaryWatchdogProbeFailures = 0;
+
+    this.addLog(`Connection closed (code: ${statusCode || 'unknown'})`, 'warn');
+
+    if (statusCode === DisconnectReason.loggedOut) {
+      const loggedOutPhone = this.phoneNumber;
+      this.addLog('WhatsApp session was logged out or unlinked. Resetting session credentials...', 'warn');
+      this.setConnectionState('idle');
+      this.pairingCode = null;
+      this.userJid = null;
+      this.phoneNumber = null;
+      this.connectedAt = null;
+      this.welcomeMessageSent = false;
+      this.cleanSessionFolder();
+      if (loggedOutPhone) {
+        botDb.deleteSessionBackup(loggedOutPhone);
+        botDb.deleteSessionAuthFiles(loggedOutPhone);
+        botDb.upsertConnectedAccount({
+          phoneNumber: loggedOutPhone,
+          status: 'disconnected',
+        });
+      }
+      try {
+        const b1 = path.join(this.dataRoot, 'session_backup.json');
+        if (fs.existsSync(b1)) fs.unlinkSync(b1);
+        const b2 = path.join(this.dataRoot, 'session_full_backup.json');
+        if (fs.existsSync(b2)) fs.unlinkSync(b2);
+      } catch {}
+      botDb.logAudit('SESSION_LOGOUT', `WhatsApp session for ${loggedOutPhone ? `+${loggedOutPhone}` : 'active account'} logged out and cleaned`);
+      this.addLog('Session reset cleanly. Ready for re-linking anytime.', 'info');
+    } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+      this.schedulePrimaryReconnect(
+        350,
+        'Pairing accepted by WhatsApp! Flushing credentials & finalizing connection...',
+        flushCreds
+      );
+    } else if (this.isShuttingDown) {
+      return;
+    } else if (!this.isResetting && this.hasRegisteredSession()) {
+      this.reconnectAttempts++;
+      const isDeployConflict =
+        statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
+      const backoffDelay = computeReconnectDelayMs({
+        statusCode,
+        attempts: this.reconnectAttempts,
+        jitterMs: Math.floor(Math.random() * 1500),
+      });
+      this.schedulePrimaryReconnect(
+        backoffDelay,
+        isDeployConflict
+          ? `Deploy overlap (440) detected — waiting ${(backoffDelay / 1000).toFixed(1)}s for clean handoff before reconnecting...`
+          : `Auto-reconnecting to WhatsApp in ${(backoffDelay / 1000).toFixed(1)}s (recovery attempt #${this.reconnectAttempts})...`
+      );
+    } else {
+      this.setConnectionState('idle');
+      this.pairingCode = null;
+    }
+  }
+
   /**
-   * Continuous 24/7 watchdog: verifies socket liveness, recovers from silent drops,
-   * and prevents bot from remaining offline when idle.
+   * Continuous 24/7 watchdog: verifies socket liveness, rescues sockets stuck in `connecting`,
+   * recovers from silent drops / zombie channels, and keeps both primary & secondary sessions online.
    */
   private startWatchdog(): void {
     if (this.watchdogInterval) {
@@ -867,72 +984,104 @@ class WhatsAppService {
     this.watchdogInterval = setInterval(() => {
       if (this.isShuttingDown) return;
       try {
-        // 1. If has genuinely registered/paired session (NOT mid-pairing!) and connection dropped
-        if (
-          this.hasRegisteredSession() &&
-          this.connectionState !== 'open' &&
-          this.connectionState !== 'pairing' &&
-          this.connectionState !== 'connecting' &&
-          !this.isInitializing &&
-          !this.isPairingInProgress &&
-          !this.isResetting
-        ) {
-          if (!this.reconnectTimeout) {
-            this.addLog('Watchdog detected idle disconnected state. Auto-recovering session...', 'info');
-            this.initWhatsApp().catch((err) => {
-              this.addLog(`Watchdog recovery notice: ${err.message}`, 'warn');
-            });
-          }
-        }
+        const now = Date.now();
+        const ws = (this.sock as any)?.ws;
+        const wsState = ws?.readyState;
+        const wsClosed = !this.sock || wsState === 2 || wsState === 3 || ws?.isOpen === false;
 
-        // 2. If connected, verify socket WebSocket readiness and actively probe for zombie sockets
-        if (this.connectionState === 'open' && this.sock) {
-          const ws = (this.sock as any).ws;
-          const wsState = ws?.readyState;
-          const wsClosed = wsState === 2 || wsState === 3 || ws?.isOpen === false;
-          if (wsClosed) {
-            this.primaryWatchdogProbeFailures = 0;
-            this.addLog('Watchdog detected dead WebSocket channel. Triggering instant reconnect...', 'warn');
-            this.connectionState = 'close';
-            this.initWhatsApp().catch((err) => {
-              this.addLog(`Watchdog socket revive error: ${err.message}`, 'error');
-            });
-          } else if (typeof (this.sock as any).sendPresenceUpdate === 'function') {
-            const activeSock = this.sock;
-            void withTimeout(
-              Promise.resolve((activeSock as any).sendPresenceUpdate('available')),
-              8000,
-              'Watchdog presence probe timeout'
-            )
-              .then(() => {
-                if (this.sock === activeSock) {
-                  this.primaryWatchdogProbeFailures = 0;
-                }
-              })
-              .catch(() => {
-                if (this.sock !== activeSock || this.isShuttingDown) return;
-                this.primaryWatchdogProbeFailures++;
-                if (this.primaryWatchdogProbeFailures >= 3 && !this.isInitializing) {
-                  this.primaryWatchdogProbeFailures = 0;
-                  this.addLog('Watchdog detected unresponsive zombie socket after 3 failed probes. Reviving...', 'warn');
-                  try {
-                    activeSock.end(undefined);
-                  } catch {}
-                  this.connectionState = 'close';
-                  this.initWhatsApp().catch((err) => {
-                    this.addLog(`Watchdog zombie revive error: ${err.message}`, 'error');
-                  });
-                }
-              });
+        const action = evaluatePrimaryWatchdogAction({
+          isShuttingDown: this.isShuttingDown,
+          isPairingInProgress: this.isPairingInProgress,
+          isResetting: this.isResetting,
+          hasRegisteredSession: this.hasRegisteredSession(),
+          connectionState: this.connectionState,
+          isInitializing: this.isInitializing,
+          initStartedAt: this.initStartedAt,
+          connectingStartedAt: this.connectingStartedAt,
+          hasPendingReconnectTimer: Boolean(this.reconnectTimeout),
+          hasSocket: Boolean(this.sock),
+          wsClosed,
+          now,
+        });
+
+        if (action === 'recover_idle_disconnected') {
+          this.addLog('Watchdog detected idle disconnected state. Auto-recovering session...', 'info');
+          this.initWhatsApp().catch((err) => {
+            this.addLog(`Watchdog recovery notice: ${err.message}`, 'warn');
+            this.setConnectionState('close');
+          });
+        } else if (action === 'recover_stuck_connecting') {
+          const stuckSecs = this.connectingStartedAt
+            ? Math.round((now - this.connectingStartedAt) / 1000)
+            : 65;
+          this.addLog(
+            `Watchdog detected WhatsApp socket stuck in "Connecting..." for ${stuckSecs}s. Force-reviving fresh socket...`,
+            'warn'
+          );
+          this.isInitializing = false;
+          this.initStartedAt = null;
+          this.connectingStartedAt = null;
+          this.primaryWatchdogProbeFailures = 0;
+          if (this.sock) {
+            try {
+              this.sock.ev.removeAllListeners('connection.update');
+              this.sock.ev.removeAllListeners('creds.update');
+              this.sock.ev.removeAllListeners('messages.upsert');
+              this.sock.end(undefined);
+            } catch {}
+            this.sock = null;
           }
+          this.setConnectionState('close');
+          this.initWhatsApp().catch((err) => {
+            this.addLog(`Watchdog stuck-connecting revive error: ${err.message}`, 'error');
+            this.setConnectionState('close');
+          });
+        } else if (action === 'revive_dead_ws') {
+          this.primaryWatchdogProbeFailures = 0;
+          this.addLog('Watchdog detected dead WebSocket channel. Triggering instant reconnect...', 'warn');
+          this.setConnectionState('close');
+          this.initWhatsApp().catch((err) => {
+            this.addLog(`Watchdog socket revive error: ${err.message}`, 'error');
+            this.setConnectionState('close');
+          });
+        } else if (action === 'probe_open_socket' && this.sock && typeof (this.sock as any).sendPresenceUpdate === 'function') {
+          const activeSock = this.sock;
+          void withTimeout(
+            Promise.resolve((activeSock as any).sendPresenceUpdate('available')),
+            8000,
+            'Watchdog presence probe timeout'
+          )
+            .then(() => {
+              if (this.sock === activeSock) {
+                this.primaryWatchdogProbeFailures = 0;
+              }
+            })
+            .catch(() => {
+              if (this.sock !== activeSock || this.isShuttingDown) return;
+              this.primaryWatchdogProbeFailures++;
+              if (this.primaryWatchdogProbeFailures >= 3 && !this.isInitializing) {
+                this.primaryWatchdogProbeFailures = 0;
+                this.addLog('Watchdog detected unresponsive zombie socket after 3 failed probes. Reviving...', 'warn');
+                try {
+                  activeSock.ev.removeAllListeners('connection.update');
+                  activeSock.end(undefined);
+                } catch {}
+                this.sock = null;
+                this.setConnectionState('close');
+                this.initWhatsApp().catch((err) => {
+                  this.addLog(`Watchdog zombie revive error: ${err.message}`, 'error');
+                  this.setConnectionState('close');
+                });
+              }
+            });
         }
 
         // 3. Monitor all connected secondary user sockets so none silently go stale
         for (const [secPhone, info] of Array.from(this.secondarySessions.entries())) {
-          const ws = (info.sock as any)?.ws;
-          const wsState = ws?.readyState;
-          const wsClosed = wsState === 2 || wsState === 3 || ws?.isOpen === false;
-          if (wsClosed && !this.secondaryReconnectTimers.has(secPhone)) {
+          const secWs = (info.sock as any)?.ws;
+          const secWsState = secWs?.readyState;
+          const secWsClosed = secWsState === 2 || secWsState === 3 || secWs?.isOpen === false;
+          if (secWsClosed && !this.secondaryReconnectTimers.has(secPhone)) {
             this.secondaryWatchdogProbeFailures.delete(secPhone);
             this.addLog(`Watchdog detected dead channel for secondary user +${secPhone}. Reviving...`, 'warn');
             try {
@@ -942,7 +1091,7 @@ class WhatsAppService {
             this.finalizeSecondarySessionAfterPairing(info.dir, secPhone, 'Pairing Code', {
               isRestore: true,
             }).catch(() => {});
-          } else if (!wsClosed && typeof (info.sock as any)?.sendPresenceUpdate === 'function') {
+          } else if (!secWsClosed && typeof (info.sock as any)?.sendPresenceUpdate === 'function') {
             const secSock = info.sock;
             void withTimeout(
               Promise.resolve((secSock as any).sendPresenceUpdate('available')),
@@ -970,6 +1119,30 @@ class WhatsAppService {
                   }).catch(() => {});
                 }
               });
+          }
+        }
+
+        // 4. Rescue any secondary user session stuck in connecting > 75s without emitting open/close
+        const stuckSecondaries = evaluateSecondaryStuckConnecting(
+          Array.from(this.secondaryConnectingSince.entries()).map(([phone, meta]) => ({
+            phone,
+            startedAt: meta.startedAt,
+            dir: meta.dir,
+            sourceLabel: meta.sourceLabel,
+          })),
+          new Set(this.secondarySessions.keys()),
+          new Set(this.secondaryReconnectTimers.keys()),
+          now,
+          75_000
+        );
+        for (const stuck of stuckSecondaries) {
+          this.secondaryConnectingSince.delete(stuck.phone);
+          if (fs.existsSync(path.join(stuck.dir, 'creds.json'))) {
+            this.addLog(`Watchdog detected secondary user +${stuck.phone} stuck in connecting. Reviving...`, 'warn');
+            const normalizedSource: 'QR' | 'Pairing Code' = stuck.sourceLabel === 'QR' ? 'QR' : 'Pairing Code';
+            this.finalizeSecondarySessionAfterPairing(stuck.dir, stuck.phone, normalizedSource, {
+              isRestore: true,
+            }).catch(() => {});
           }
         }
       } catch (err: any) {
@@ -2126,10 +2299,21 @@ class WhatsAppService {
   }
 
   public async initWhatsApp(forPairingNumber?: string): Promise<WASocket> {
-    if (this.isInitializing) {
-      await new Promise((r) => setTimeout(r, 600));
+    if (
+      this.isInitializing &&
+      !forPairingNumber &&
+      this.initStartedAt &&
+      Date.now() - this.initStartedAt < 45_000 &&
+      this.sock
+    ) {
+      return this.sock;
+    }
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
     }
     this.isInitializing = true;
+    this.initStartedAt = Date.now();
 
     try {
       if (!fs.existsSync(this.sessionDir)) {
@@ -2152,7 +2336,8 @@ class WhatsAppService {
         this.sock = null;
       }
 
-      this.connectionState = forPairingNumber ? 'pairing' : 'connecting';
+      this.connectingStartedAt = forPairingNumber ? null : Date.now();
+      this.setConnectionState(forPairingNumber ? 'pairing' : 'connecting');
       const companionMode: CompanionMode = forPairingNumber
         ? 'chrome'
         : this.pendingPrimaryPairMethod === 'qr'
@@ -2283,16 +2468,19 @@ class WhatsAppService {
       });
 
       sock.ev.on('connection.update', async (update: Partial<ConnectionState>) => {
+        // Ignore stale events from any superseded socket instance so old closes never kill a fresh socket
+        if (this.sock !== sock) return;
         const { connection, lastDisconnect } = update;
 
         if (connection === 'open') {
-          this.connectionState = 'open';
+          this.setConnectionState('open');
           this.workerStatus = 'operational';
           this.connectedAt = Date.now();
           this.lastActivityAt = Date.now();
           this.pairingCode = null; // Clear code upon connect
           this.isPairingInProgress = false;
           this.reconnectAttempts = 0; // Reset backoff counter on successful connection
+          this.primaryWatchdogProbeFailures = 0;
 
           const meId = sock.user?.id || '';
           this.userJid = meId ? meId.split(':')[0] + '@s.whatsapp.net' : null;
@@ -2369,91 +2557,14 @@ class WhatsAppService {
             }, 6000);
           }
         } else if (connection === 'close') {
-          this.connectionState = 'close';
-          this.connectedAt = null;
-
           const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
-          this.addLog(`Connection closed (code: ${statusCode || 'unknown'})`, 'warn');
-
-          // Check reason for disconnection
-          if (statusCode === DisconnectReason.loggedOut) {
-            const loggedOutPhone = this.phoneNumber;
-            this.addLog('WhatsApp session was logged out or unlinked. Resetting session credentials...', 'warn');
-            this.connectionState = 'idle';
-            this.pairingCode = null;
-            this.userJid = null;
-            this.phoneNumber = null;
-            this.connectedAt = null;
-            this.welcomeMessageSent = false;
-            this.cleanSessionFolder();
-            if (loggedOutPhone) {
-              botDb.deleteSessionBackup(loggedOutPhone);
-              botDb.deleteSessionAuthFiles(loggedOutPhone);
-              botDb.upsertConnectedAccount({
-                phoneNumber: loggedOutPhone,
-                status: 'disconnected',
-              });
-            }
-            try {
-              const b1 = path.join(this.dataRoot, 'session_backup.json');
-              if (fs.existsSync(b1)) fs.unlinkSync(b1);
-              const b2 = path.join(this.dataRoot, 'session_full_backup.json');
-              if (fs.existsSync(b2)) fs.unlinkSync(b2);
-            } catch {}
-            botDb.logAudit('SESSION_LOGOUT', `WhatsApp session for ${loggedOutPhone ? `+${loggedOutPhone}` : 'active account'} logged out and cleaned`);
-            this.addLog('Session reset cleanly. Ready for re-linking anytime.', 'info');
-          } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
-            // CRITICAL: Status code 515 (restartRequired) is sent by WhatsApp server immediately after
-            // the user enters the pairing code into their phone. Flush saveCreds() to disk BEFORE
-            // reconnecting so the new socket loads the signed account credentials immediately!
-            this.addLog('Pairing accepted by WhatsApp! Flushing credentials & finalizing connection...', 'info');
-            this.connectionState = 'connecting';
-            if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
-            this.reconnectTimeout = setTimeout(async () => {
-              this.reconnectTimeout = null;
-              try {
-                await pendingCredsSave;
-                await saveCreds();
-              } catch {}
-              this.initWhatsApp().catch((err) => {
-                this.addLog(`Finalize connection error: ${err.message}`, 'error');
-              });
-            }, 350);
-          } else if (this.isShuttingDown) {
-            // Graceful deploy shutdown in progress — do not reconnect
-            return;
-          } else if (!this.isResetting && this.hasRegisteredSession()) {
-            // Exponential backoff automatic recovery ONLY for already-paired sessions.
-            // On 440 (connectionReplaced during Render zero-downtime deploy overlap), wait 8s
-            // so the old container finishes closing cleanly instead of fighting it!
-            this.reconnectAttempts++;
-            const isDeployConflict =
-              statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
-            const backoffDelay = isDeployConflict
-              ? Math.min(8000 + this.reconnectAttempts * 2000, 25000)
-              : Math.min(2500 * Math.pow(1.3, Math.min(this.reconnectAttempts, 8)), 45000);
-            this.addLog(
-              isDeployConflict
-                ? `Deploy overlap (440) detected — waiting ${(backoffDelay / 1000).toFixed(1)}s for clean handoff before reconnecting...`
-                : `Auto-reconnecting to WhatsApp in ${(backoffDelay / 1000).toFixed(1)}s (recovery attempt #${this.reconnectAttempts})...`,
-              'info'
-            );
-            this.connectionState = 'connecting';
-            if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
-            this.reconnectTimeout = setTimeout(() => {
-              this.reconnectTimeout = null;
-              if (this.isShuttingDown) return;
-              this.initWhatsApp().catch((err) => {
-                this.addLog(`Reconnection attempt #${this.reconnectAttempts} failed: ${err.message}`, 'error');
-              });
-            }, backoffDelay);
-          } else {
-            this.connectionState = 'idle';
-            this.pairingCode = null;
-          }
+          this.handlePrimaryDisconnect(statusCode, async () => {
+            await pendingCredsSave;
+            await saveCreds();
+          });
         } else if (connection === 'connecting') {
           if (this.connectionState !== 'pairing') {
-            this.connectionState = 'connecting';
+            this.setConnectionState('connecting');
           }
         }
       });
@@ -2462,8 +2573,14 @@ class WhatsAppService {
       this.attachMessageHandler(sock);
 
       return sock;
+    } catch (initErr: any) {
+      if (!forPairingNumber) {
+        this.setConnectionState('close');
+      }
+      throw initErr;
     } finally {
       this.isInitializing = false;
+      this.initStartedAt = null;
     }
   }
 
@@ -5957,10 +6074,10 @@ class WhatsAppService {
     options: { isRestore?: boolean } = {}
   ): Promise<void> {
     if (this.isShuttingDown) return;
+    const cleanFallback = (fallbackPhone || '').replace(/\D/g, '') || fallbackPhone;
+    let activeDir = tempDir;
     try {
-      const cleanFallback = (fallbackPhone || '').replace(/\D/g, '') || fallbackPhone;
       // Promote temporary pairing folder into durable data/sessions/<phone> when phone is known
-      let activeDir = tempDir;
       if (cleanFallback && /^\d{7,16}$/.test(cleanFallback)) {
         const promoted = this.promoteSecondaryDir(tempDir, cleanFallback);
         if (promoted !== tempDir) {
@@ -5985,6 +6102,13 @@ class WhatsAppService {
         ? state.creds.me.id.split(':')[0].split('@')[0].replace(/\D/g, '')
         : '';
       let activePhone = credsPhone || (cleanFallback || '').replace(/\D/g, '') || cleanFallback;
+      if (activePhone) {
+        this.secondaryConnectingSince.set(activePhone, {
+          startedAt: Date.now(),
+          dir: activeDir,
+          sourceLabel,
+        });
+      }
       let secCredsSyncTimer: ReturnType<typeof setTimeout> | null = null;
       const scheduleSecDbSync = () => {
         if (this.isShuttingDown) return;
@@ -6033,11 +6157,14 @@ class WhatsAppService {
       this.attachMessageHandler(liveSock, activePhone);
 
       let postConnectDone = false;
+      let promotedToPrimary = false;
       liveSock.ev.on('connection.update', async (u: Partial<ConnectionState>) => {
         if (u.connection === 'open' && !postConnectDone) {
           postConnectDone = true;
           const linkedJid = liveSock.user?.id || `${activePhone}@s.whatsapp.net`;
           const linkedPhone = linkedJid.split(':')[0].split('@')[0].replace(/\D/g, '') || activePhone;
+          this.secondaryConnectingSince.delete(activePhone);
+          this.secondaryConnectingSince.delete(linkedPhone);
           activePhone = linkedPhone;
 
           // Ensure QR-paired users whose phone was only known after connect are also promoted to durable dir
@@ -6077,14 +6204,29 @@ class WhatsAppService {
                     fs.copyFileSync(path.join(activeDir, f), path.join(this.sessionDir, f));
                   }
                 }
+                // Remove duplicate secondary directory so primary & secondary never compete with 440 loops
+                if (path.resolve(activeDir) !== path.resolve(this.sessionDir)) {
+                  try {
+                    fs.rmSync(activeDir, { recursive: true, force: true });
+                  } catch {}
+                }
               }
               writeCompanionMode(this.sessionDir, 'android');
+              promotedToPrimary = true;
               this.sock = liveSock;
-              this.connectionState = 'open';
+              this.setConnectionState('open');
               this.connectedAt = Date.now();
+              this.reconnectAttempts = 0;
+              this.primaryWatchdogProbeFailures = 0;
               this.phoneNumber = linkedPhone;
               this.userJid = `${linkedPhone}@s.whatsapp.net`;
               this.secondarySessions.delete(linkedPhone);
+              const oldSecTimer = this.secondaryReconnectTimers.get(linkedPhone);
+              if (oldSecTimer) {
+                clearTimeout(oldSecTimer);
+                this.secondaryReconnectTimers.delete(linkedPhone);
+              }
+              this.secondaryReconnectAttempts.delete(linkedPhone);
               this.syncSessionFilesToDatabase(linkedPhone);
               this.lastPairedEvent = {
                 phoneNumber: linkedPhone,
@@ -6163,7 +6305,19 @@ class WhatsAppService {
           if (this.isShuttingDown) return;
 
           const statusCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
+
+          // If this socket was promoted to primary (Android QR upgrade), route its disconnect
+          // cleanly through the primary reconnect state machine — never spawn a competing secondary socket!
+          if (promotedToPrimary) {
+            if (this.sock !== liveSock) return;
+            this.handlePrimaryDisconnect(statusCode, async () => {
+              await saveCreds();
+            });
+            return;
+          }
+
           const targetPhone = activePhone || cleanFallback;
+          this.secondaryConnectingSince.delete(targetPhone);
 
           if (statusCode === DisconnectReason.loggedOut) {
             this.secondarySessions.delete(targetPhone);
@@ -6206,10 +6360,11 @@ class WhatsAppService {
             const nextAttempts = prevAttempts + 1;
             this.secondaryReconnectAttempts.set(targetPhone, nextAttempts);
 
-            const isConflict440 = statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
-            const delayMs = isConflict440
-              ? Math.min(6500 + Math.floor(Math.random() * 2500) + prevAttempts * 3000, 30000)
-              : Math.min(2500 * Math.pow(1.6, Math.min(prevAttempts, 6)), 45000);
+            const delayMs = computeReconnectDelayMs({
+              statusCode,
+              attempts: nextAttempts,
+              jitterMs: Math.floor(Math.random() * 2000),
+            });
 
             if (this.secondaryReconnectTimers.has(targetPhone)) {
               clearTimeout(this.secondaryReconnectTimers.get(targetPhone)!);
@@ -6231,6 +6386,25 @@ class WhatsAppService {
       });
     } catch (err: any) {
       this.addLog(`Secondary session finalize notice: ${err?.message}`, 'warn');
+      const retryPhone = (cleanFallback || '').replace(/\D/g, '') || cleanFallback;
+      if (retryPhone) {
+        this.secondaryConnectingSince.delete(retryPhone);
+      }
+      if (
+        !this.isShuttingDown &&
+        retryPhone &&
+        fs.existsSync(path.join(activeDir, 'creds.json')) &&
+        !this.secondaryReconnectTimers.has(retryPhone)
+      ) {
+        const timer = setTimeout(() => {
+          this.secondaryReconnectTimers.delete(retryPhone);
+          this.finalizeSecondarySessionAfterPairing(activeDir, retryPhone, sourceLabel, {
+            isRestore: true,
+          }).catch(() => {});
+        }, 12_000);
+        if (timer.unref) timer.unref();
+        this.secondaryReconnectTimers.set(retryPhone, timer);
+      }
     }
   }
 

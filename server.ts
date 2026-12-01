@@ -215,7 +215,7 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
     <div class="grid">
       <div class="stat">
         <div class="stat-label">WhatsApp Socket</div>
-        <div class="stat-val">${botState.connected ? '🟢 Connected' : '🟡 Ready to Pair'}</div>
+        <div class="stat-val">${botState.connected ? '🟢 Connected' : botState.connectionState === 'connecting' ? '🔄 Reconnecting...' : '🟡 Ready to Pair'}</div>
       </div>
       <div class="stat">
         <div class="stat-label">Linked Number</div>
