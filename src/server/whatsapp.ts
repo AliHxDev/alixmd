@@ -9,6 +9,7 @@ import baileysPkg, {
   useMultiFileAuthState,
   makeCacheableSignalKeyStore,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
   generateWAMessageFromContent,
   prepareWAMessageMedia,
@@ -125,6 +126,9 @@ import {
   evaluatePrimaryWatchdogAction,
   evaluateSecondaryStuckConnecting,
   computeReconnectDelayMs,
+  DEFAULT_FALLBACK_WA_VERSION,
+  pickHighestWaVersion,
+  parseWaClientRevisionFromText,
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 
@@ -916,6 +920,12 @@ class WhatsAppService {
     this.primaryWatchdogProbeFailures = 0;
 
     this.addLog(`Connection closed (code: ${statusCode || 'unknown'})`, 'warn');
+
+    if (statusCode === 405) {
+      // HTTP 405 means WhatsApp rotated its minimum required WA Web revision — flush cached version immediately
+      this.cachedWaVersion = null;
+      this.addLog('WhatsApp rejected protocol revision (405). Refreshing live WA Web version for next reconnect...', 'warn');
+    }
 
     if (statusCode === DisconnectReason.loggedOut) {
       const loggedOutPhone = this.phoneNumber;
@@ -2584,26 +2594,67 @@ class WhatsAppService {
     }
   }
 
-  private async getLatestWaVersion(): Promise<[number, number, number]> {
-    const SIX_HOURS = 6 * 60 * 60 * 1000;
-    if (this.cachedWaVersion && Date.now() - this.cachedWaVersion.fetchedAt < SIX_HOURS) {
+  private async getLatestWaVersion(forceRefresh = false): Promise<[number, number, number]> {
+    const TWO_HOURS = 2 * 60 * 60 * 1000;
+    if (!forceRefresh && this.cachedWaVersion && Date.now() - this.cachedWaVersion.fetchedAt < TWO_HOURS) {
       return this.cachedWaVersion.version;
     }
+
+    const candidates: Array<unknown> = [];
+
+    // 1. Primary source: fetch live directly from web.whatsapp.com (avoids stale GitHub Baileys JSON 405 rejections)
+    try {
+      const liveWaWeb = await Promise.race([
+        fetchLatestWaWebVersion({}),
+        new Promise<{ version: [number, number, number]; isLatest: boolean }>((_, reject) =>
+          setTimeout(() => reject(new Error('wa web version fetch timeout')), 6000)
+        ),
+      ]);
+      if (liveWaWeb?.version) {
+        candidates.push(liveWaWeb.version);
+      }
+    } catch {
+      // Continue to secondary live sources
+    }
+
+    // 2. Direct sw.js revision scrape fallback if Baileys helper missed
+    if (candidates.length === 0) {
+      try {
+        const swResp = await axios.get<string>('https://web.whatsapp.com/sw.js', {
+          timeout: 5000,
+          responseType: 'text',
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
+          },
+        });
+        const parsed = parseWaClientRevisionFromText(String(swResp.data || ''));
+        if (parsed) {
+          candidates.push(parsed);
+        }
+      } catch {
+        // Continue to tertiary source
+      }
+    }
+
+    // 3. Tertiary fallback: Baileys GitHub manifest (only wins if higher than floor & live)
     try {
       const { version } = await Promise.race([
         fetchLatestBaileysVersion(),
         new Promise<{ version: [number, number, number] }>((_, reject) =>
-          setTimeout(() => reject(new Error('version fetch timeout')), 4000)
+          setTimeout(() => reject(new Error('baileys version fetch timeout')), 3500)
         ),
       ]);
-      if (Array.isArray(version) && version.length === 3) {
-        this.cachedWaVersion = { version, fetchedAt: Date.now() };
-        return version;
+      if (version) {
+        candidates.push(version);
       }
     } catch {
-      // Fallback to stable WA Web version
+      // Fall through to modern floor
     }
-    return [2, 3000, 1027934701];
+
+    const chosen = pickHighestWaVersion(candidates, DEFAULT_FALLBACK_WA_VERSION);
+    this.cachedWaVersion = { version: chosen, fetchedAt: Date.now() };
+    return chosen;
   }
 
   private syncAlwaysOnlinePresence(sock: WASocket, sessionKey: string, enabled: boolean): void {
@@ -6351,6 +6402,9 @@ class WhatsAppService {
             if (timer.unref) timer.unref();
             this.secondaryReconnectTimers.set(targetPhone, timer);
           } else {
+            if (statusCode === 405) {
+              this.cachedWaVersion = null;
+            }
             // Auto-reconnect on ALL transient disconnects (408, 428, 440 deploy overlap, 500, network drop)
             const current = this.secondarySessions.get(targetPhone);
             if (current && current.sock === liveSock) {
@@ -6575,7 +6629,8 @@ class WhatsAppService {
    */
   private async createEphemeralPairingCodeSession(
     cleanPhone: string,
-    targetCode?: string
+    targetCode?: string,
+    allowVersionRetry = true
   ): Promise<string> {
     // Reuse an already-live pairing socket for this exact phone number (within 55s)
     // so accidental double-clicks never kill the open socket while the user is typing the code!
@@ -6609,7 +6664,7 @@ class WhatsAppService {
 
     const logger = pino({ level: 'silent' });
     const { state, saveCreds } = await useMultiFileAuthState(tempDir);
-    const waVersion = await this.getLatestWaVersion();
+    const waVersion = await this.getLatestWaVersion(!allowVersionRetry);
 
     this.addLog(
       `Initiating isolated pairing handshake for +${cleanPhone}${targetCode ? ` [${targetCode}]` : ''} (v${waVersion.join('.')})...`,
@@ -6659,6 +6714,7 @@ class WhatsAppService {
 
     // CRITICAL FIX: Wait for `u.qr` (which guarantees WebSocket + Noise handshake completed
     // and WhatsApp server is explicitly in the `pair-device` stage), NOT `u.connection === 'connecting'`!
+    let handshakeCloseCode: number | undefined;
     try {
       await new Promise<void>((resolve, reject) => {
         let isDone = false;
@@ -6686,7 +6742,15 @@ class WhatsAppService {
             isDone = true;
             clearTimeout(timeout);
             tempSock.ev.off('connection.update', onUpdate);
-            reject(new Error('WhatsApp connection closed before pairing code request.'));
+            handshakeCloseCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
+            if (handshakeCloseCode === 405) {
+              this.cachedWaVersion = null;
+            }
+            reject(
+              new Error(
+                `WhatsApp connection closed before pairing code request${handshakeCloseCode ? ` (code ${handshakeCloseCode})` : ''}.`
+              )
+            );
           }
         };
 
@@ -6700,6 +6764,14 @@ class WhatsAppService {
       try {
         fs.rmSync(tempDir, { recursive: true, force: true });
       } catch {}
+      if (allowVersionRetry && (handshakeCloseCode === 405 || handshakeCloseCode === 408 || handshakeCloseCode === 515)) {
+        this.cachedWaVersion = null;
+        this.addLog(
+          `Isolated pairing handshake closed (code ${handshakeCloseCode}). Retrying once with fresh live WA Web version...`,
+          'warn'
+        );
+        return await this.createEphemeralPairingCodeSession(cleanPhone, targetCode, false);
+      }
       throw handshakeErr;
     }
 
@@ -7154,44 +7226,74 @@ class WhatsAppService {
         if (fs.existsSync(fullBackupFile)) fs.unlinkSync(fullBackupFile);
       } catch {}
 
-      // Initialize socket
-      const sock = await this.initWhatsApp(cleanPhone);
+      // Initialize socket & wait for `u.qr` (with 1 automatic live-version retry if WhatsApp drops with 405/408/515)
+      let sock!: WASocket;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        if (attempt === 2) {
+          this.cachedWaVersion = null;
+          this.cleanSessionFolder();
+        }
+        sock = await this.initWhatsApp(cleanPhone);
 
-      // CRITICAL FIX: Wait for `u.qr` (proves WebSocket + Noise handshake completed and WhatsApp is ready for pairing!)
-      await new Promise<void>((resolve, reject) => {
-        let isDone = false;
-        const timeout = setTimeout(() => {
-          if (!isDone) {
-            isDone = true;
-            sock.ev.off('connection.update', onUpdate);
-            if ((sock as any).ws?.isOpen) {
-              resolve();
-            } else {
-              reject(new Error('WhatsApp server handshake timed out. Please retry in a few seconds.'));
-            }
+        let handshakeCloseCode: number | undefined;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            let isDone = false;
+            const timeout = setTimeout(() => {
+              if (!isDone) {
+                isDone = true;
+                sock.ev.off('connection.update', onUpdate);
+                if ((sock as any).ws?.isOpen) {
+                  resolve();
+                } else {
+                  reject(new Error('WhatsApp server handshake timed out. Please retry in a few seconds.'));
+                }
+              }
+            }, 12000);
+
+            const onUpdate = (u: Partial<ConnectionState> & { qr?: string }) => {
+              if (u.qr || u.connection === 'open') {
+                if (!isDone) {
+                  isDone = true;
+                  clearTimeout(timeout);
+                  sock.ev.off('connection.update', onUpdate);
+                  setTimeout(resolve, 450);
+                }
+              } else if (u.connection === 'close') {
+                if (!isDone) {
+                  isDone = true;
+                  clearTimeout(timeout);
+                  sock.ev.off('connection.update', onUpdate);
+                  handshakeCloseCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
+                  if (handshakeCloseCode === 405) {
+                    this.cachedWaVersion = null;
+                  }
+                  reject(
+                    new Error(
+                      `WhatsApp connection dropped before pairing code could be established${handshakeCloseCode ? ` (code ${handshakeCloseCode})` : ''}.`
+                    )
+                  );
+                }
+              }
+            };
+
+            sock.ev.on('connection.update', onUpdate);
+          });
+          break;
+        } catch (handshakeErr) {
+          if (
+            attempt === 1 &&
+            (handshakeCloseCode === 405 || handshakeCloseCode === 408 || handshakeCloseCode === 515)
+          ) {
+            this.addLog(
+              `Primary pairing handshake dropped (code ${handshakeCloseCode}). Retrying with refreshed live WA Web version...`,
+              'warn'
+            );
+            continue;
           }
-        }, 12000);
-
-        const onUpdate = (u: Partial<ConnectionState> & { qr?: string }) => {
-          if (u.qr || u.connection === 'open') {
-            if (!isDone) {
-              isDone = true;
-              clearTimeout(timeout);
-              sock.ev.off('connection.update', onUpdate);
-              setTimeout(resolve, 450);
-            }
-          } else if (u.connection === 'close') {
-            if (!isDone) {
-              isDone = true;
-              clearTimeout(timeout);
-              sock.ev.off('connection.update', onUpdate);
-              reject(new Error('WhatsApp connection dropped before pairing code could be established.'));
-            }
-          }
-        };
-
-        sock.ev.on('connection.update', onUpdate);
-      });
+          throw handshakeErr;
+        }
+      }
 
       if (sock.authState?.creds?.registered) {
         this.addLog('Account is already registered in this session.', 'info');

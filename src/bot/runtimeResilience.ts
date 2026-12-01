@@ -241,3 +241,55 @@ export function computeReconnectDelayMs(params: {
   return Math.min(Math.round(2500 * Math.pow(1.3, Math.min(attempts, 8))) + jitter, 45000);
 }
 
+export type WaVersionTuple = [number, number, number];
+
+export const DEFAULT_FALLBACK_WA_VERSION: WaVersionTuple = [2, 3000, 1056616254];
+
+export function isValidWaVersionTuple(candidate: unknown): candidate is WaVersionTuple {
+  return (
+    Array.isArray(candidate) &&
+    candidate.length === 3 &&
+    candidate.every((part) => typeof part === 'number' && Number.isInteger(part) && part > 0) &&
+    candidate[0] >= 2
+  );
+}
+
+export function compareWaVersions(a: WaVersionTuple, b: WaVersionTuple): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return a[1] - b[1];
+  return a[2] - b[2];
+}
+
+/**
+ * Picks the highest valid WhatsApp Web protocol version tuple among live candidates
+ * and the built-in modern floor, preventing stale GitHub Baileys versions (HTTP 405).
+ */
+export function pickHighestWaVersion(
+  candidates: Array<unknown>,
+  fallback: WaVersionTuple = DEFAULT_FALLBACK_WA_VERSION
+): WaVersionTuple {
+  let best: WaVersionTuple = isValidWaVersionTuple(fallback)
+    ? [fallback[0], fallback[1], fallback[2]]
+    : [...DEFAULT_FALLBACK_WA_VERSION];
+
+  for (const item of candidates) {
+    if (!isValidWaVersionTuple(item)) continue;
+    if (compareWaVersions(item, best) > 0) {
+      best = [item[0], item[1], item[2]];
+    }
+  }
+  return best;
+}
+
+export function parseWaClientRevisionFromText(body: string): WaVersionTuple | null {
+  if (!body || typeof body !== 'string') return null;
+  const match =
+    body.match(/"client_revision"\s*:\s*(\d{7,12})/) ||
+    body.match(/client_revision\\?"?\s*[:=]\s*(\d{7,12})/);
+  if (!match) return null;
+  const revision = Number(match[1]);
+  if (!Number.isInteger(revision) || revision <= 0) return null;
+  return [2, 3000, revision];
+}
+
+

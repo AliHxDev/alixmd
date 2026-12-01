@@ -7,6 +7,9 @@ import {
   evaluatePrimaryWatchdogAction,
   evaluateSecondaryStuckConnecting,
   computeReconnectDelayMs,
+  DEFAULT_FALLBACK_WA_VERSION,
+  pickHighestWaVersion,
+  parseWaClientRevisionFromText,
 } from './runtimeResilience.ts';
 
 test('withTimeout resolves fast promises and rejects stalled promises cleanly', async () => {
@@ -260,4 +263,32 @@ test('evaluateSecondaryStuckConnecting & computeReconnectDelayMs handle stale se
   assert.ok(computeReconnectDelayMs({ statusCode: 440, attempts: 1 }) >= 10_000);
   assert.ok(computeReconnectDelayMs({ statusCode: 428, attempts: 10 }) <= 45_000);
 });
+
+test('pickHighestWaVersion never regresses to stale 405 versions and parses sw.js revisions', () => {
+  // Stale GitHub Baileys version (1043857760) must lose to live WA Web version (1056616254)
+  assert.deepEqual(
+    pickHighestWaVersion([[2, 3000, 1043857760], [2, 3000, 1056616254]]),
+    [2, 3000, 1056616254]
+  );
+
+  // Newer future live revision beats built-in fallback
+  assert.deepEqual(
+    pickHighestWaVersion([[2, 3000, 1043857760], [2, 3000, 1099999999]]),
+    [2, 3000, 1099999999]
+  );
+
+  // Only stale or invalid candidates -> stays on modern floor fallback
+  assert.deepEqual(
+    pickHighestWaVersion([null, undefined, [1, 0, 0], [2, 3000, 1027934701]]),
+    DEFAULT_FALLBACK_WA_VERSION
+  );
+
+  // Extracts revision from web.whatsapp.com/sw.js payload
+  assert.deepEqual(
+    parseWaClientRevisionFromText('self.__sw={"client_revision":1056616254,"foo":"bar"}'),
+    [2, 3000, 1056616254]
+  );
+  assert.equal(parseWaClientRevisionFromText('<html>no revision here</html>'), null);
+});
+
 
