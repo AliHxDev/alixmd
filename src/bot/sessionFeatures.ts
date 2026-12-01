@@ -619,7 +619,15 @@ export function parseSessionFeatureCommand(
   if (cmd === 'autostatus' || cmd === 'astatus') {
     return { matched: true, type: 'autostatus', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
   }
-  if (cmd === 'autoview' || cmd === 'autoviewstatus' || cmd === 'autostatusview') {
+  if (
+    cmd === 'autoview' ||
+    cmd === 'autoviewstatus' ||
+    cmd === 'autostatusview' ||
+    cmd === 'autoseen' ||
+    cmd === 'autoseenstatus' ||
+    cmd === 'autostatusseen' ||
+    cmd === 'seenstatus'
+  ) {
     return { matched: true, type: 'autostatus', subCommand: 'view', rawArgs, args: ['view', ...args], ownerOnly: true };
   }
   if (cmd === 'autolike' || cmd === 'autostatusreact' || cmd === 'autolikestatus' || cmd === 'autostatuslike') {
@@ -642,7 +650,7 @@ export function parseSessionFeatureCommand(
     return { matched: true, type: 'alwaysonline', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
   }
 
-  if (cmd === 'autotyping' || cmd === 'atyping') {
+  if (cmd === 'autotyping' || cmd === 'atyping' || cmd === 'autotype') {
     return { matched: true, type: 'autotyping', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
   }
 
@@ -788,6 +796,237 @@ export function formatMyBotDashboard(params: {
 • *${p}autoread on/off* | *${p}autoreact on/off/random/❤️*
 • *${p}afk <reason>* | *${p}afk off* | *${p}gctime close 23:00 open 07:00*
 • *${p}antibadword on/warn/kick* | *${p}antisticker on/warn/kick*
-• *${p}autostatus on/off* | *${p}antidelete on/off/dm/chat*
+• *${p}autostatus on/off* | *${p}autoseen on/off* | *${p}antidelete on/off/dm/chat*
 • *${p}anticall on/off/warn/block* | *${p}setprefix !*`;
 }
+
+export function parseToggleBooleanArg(value: string | null | undefined): boolean | null {
+  const clean = String(value || '').trim().toLowerCase();
+  if (clean === 'on' || clean === 'enable' || clean === 'enabled' || clean === 'true' || clean === '1' || clean === 'yes') {
+    return true;
+  }
+  if (clean === 'off' || clean === 'disable' || clean === 'disabled' || clean === 'false' || clean === '0' || clean === 'no') {
+    return false;
+  }
+  return null;
+}
+
+/**
+ * Unwraps ephemeral/viewOnce wrappers to inspect the real inner WhatsApp message object.
+ */
+function unwrapInnerMessage(message: any): any {
+  let cur = message;
+  for (let i = 0; i < 4 && cur && typeof cur === 'object'; i++) {
+    if (cur.ephemeralMessage?.message) {
+      cur = cur.ephemeralMessage.message;
+      continue;
+    }
+    if (cur.viewOnceMessage?.message) {
+      cur = cur.viewOnceMessage.message;
+      continue;
+    }
+    if (cur.viewOnceMessageV2?.message) {
+      cur = cur.viewOnceMessageV2.message;
+      continue;
+    }
+    if (cur.viewOnceMessageV2Extension?.message) {
+      cur = cur.viewOnceMessageV2Extension.message;
+      continue;
+    }
+    if (cur.documentWithCaptionMessage?.message) {
+      cur = cur.documentWithCaptionMessage.message;
+      continue;
+    }
+    break;
+  }
+  return cur;
+}
+
+/**
+ * Returns true if a `status@broadcast` message is a genuine viewable status update
+ * (photo, video, text, audio, etc.) rather than a delete/revoke, reaction, or key-distribution stub.
+ */
+export function isViewableStatusMessage(msg: any): boolean {
+  if (!msg || !msg.message || msg.key?.remoteJid !== 'status@broadcast') {
+    return false;
+  }
+  const inner = unwrapInnerMessage(msg.message);
+  if (!inner || typeof inner !== 'object') return false;
+
+  const hasVisibleContent = Boolean(
+    inner.imageMessage ||
+      inner.videoMessage ||
+      inner.audioMessage ||
+      inner.extendedTextMessage ||
+      inner.conversation ||
+      inner.ptvMessage ||
+      inner.stickerMessage ||
+      inner.buttonsMessage ||
+      inner.templateMessage ||
+      inner.interactiveMessage
+  );
+  if (hasVisibleContent) return true;
+
+  if (
+    inner.protocolMessage ||
+    inner.reactionMessage ||
+    inner.encReactionMessage ||
+    inner.senderKeyDistributionMessage
+  ) {
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Builds deduplicated read receipt keys for `status@broadcast`, supporting modern `@lid` + `participantAlt`
+ * so the poster reliably sees the status as viewed across both Linked Devices and phone clients.
+ */
+export function buildStatusReadKeys(key: any): any[] {
+  if (!key || !key.id || key.remoteJid !== 'status@broadcast') {
+    return [];
+  }
+  const out: any[] = [];
+  const seenParticipants = new Set<string>();
+
+  const pushKey = (participant: string | undefined) => {
+    const p = typeof participant === 'string' ? participant.trim() : '';
+    const dedup = p || '__none__';
+    if (seenParticipants.has(dedup)) return;
+    seenParticipants.add(dedup);
+    out.push({
+      remoteJid: 'status@broadcast',
+      id: key.id,
+      fromMe: false,
+      ...(p ? { participant: p } : {}),
+    });
+  };
+
+  // Prefer canonical phone JID (`participantAlt`) when present alongside `@lid`, and also include original `participant`
+  if (key.participantAlt && String(key.participantAlt).includes('@s.whatsapp.net')) {
+    pushKey(key.participantAlt);
+  }
+  pushKey(key.participant);
+  if (key.participantAlt) {
+    pushKey(key.participantAlt);
+  }
+  return out;
+}
+
+/**
+ * Resolves the best WhatsApp JID(s) to receive `composing`/`recording`/`paused` presence updates.
+ * For modern `@lid` DMs, prefers `@s.whatsapp.net` (`remoteJidAlt`) while preserving the primary JID.
+ */
+export function resolvePresenceTargetJids(key: any): string[] {
+  const remoteJid = typeof key?.remoteJid === 'string' ? key.remoteJid.trim() : '';
+  if (
+    !remoteJid ||
+    remoteJid === 'status@broadcast' ||
+    remoteJid.endsWith('@broadcast') ||
+    remoteJid.endsWith('@newsletter')
+  ) {
+    return [];
+  }
+  if (remoteJid.endsWith('@g.us')) {
+    return [remoteJid];
+  }
+
+  const alt = typeof key?.remoteJidAlt === 'string' ? key.remoteJidAlt.trim() : '';
+  const targets: string[] = [];
+  if (alt && alt.endsWith('@s.whatsapp.net') && alt !== remoteJid) {
+    targets.push(alt);
+  }
+  targets.push(remoteJid);
+  return Array.from(new Set(targets));
+}
+
+/**
+ * Returns true only for real incoming human chat messages (text/media/etc.), excluding
+ * protocol/reaction/secretEncrypted stubs and channels/broadcasts so Auto Typing / Auto Recording
+ * never misfires or triggers colliding `paused` timers.
+ */
+export function shouldTriggerPresenceForMessage(msg: any): boolean {
+  if (!msg || !msg.message || !msg.key || msg.key.fromMe) {
+    return false;
+  }
+  const targets = resolvePresenceTargetJids(msg.key);
+  if (targets.length === 0) {
+    return false;
+  }
+  const inner = unwrapInnerMessage(msg.message);
+  if (!inner || typeof inner !== 'object') {
+    return false;
+  }
+  if (
+    inner.protocolMessage ||
+    inner.reactionMessage ||
+    inner.encReactionMessage ||
+    inner.secretEncryptedMessage ||
+    inner.pollUpdateMessage
+  ) {
+    return false;
+  }
+  return Boolean(
+    inner.conversation ||
+      inner.extendedTextMessage ||
+      inner.imageMessage ||
+      inner.videoMessage ||
+      inner.audioMessage ||
+      inner.documentMessage ||
+      inner.stickerMessage ||
+      inner.contactMessage ||
+      inner.contactsArrayMessage ||
+      inner.locationMessage ||
+      inner.liveLocationMessage ||
+      inner.buttonsResponseMessage ||
+      inner.listResponseMessage ||
+      inner.templateButtonReplyMessage ||
+      inner.interactiveResponseMessage ||
+      inner.pollCreationMessage ||
+      inner.pollCreationMessageV3 ||
+      inner.ptvMessage
+  );
+}
+
+export interface PresencePulseStep {
+  delayMs: number;
+  state: 'composing' | 'recording' | 'paused';
+}
+
+/**
+ * Builds the deterministic WhatsApp presence timeline for an incoming message:
+ * - Both Auto Typing & Auto Recording ON: typing first (~3.2s), then switches smoothly to recording (~3.6s), then paused.
+ * - Auto Typing only: typing (~6s), then paused.
+ * - Auto Recording only: recording (~6s), then paused.
+ */
+export function buildPresencePulseSequence(
+  autoTyping: boolean,
+  autoRecord: boolean
+): PresencePulseStep[] {
+  if (autoTyping && autoRecord) {
+    return [
+      { delayMs: 0, state: 'composing' },
+      { delayMs: 1800, state: 'composing' },
+      { delayMs: 3200, state: 'recording' },
+      { delayMs: 5200, state: 'recording' },
+      { delayMs: 6800, state: 'paused' },
+    ];
+  }
+  if (autoTyping) {
+    return [
+      { delayMs: 0, state: 'composing' },
+      { delayMs: 2400, state: 'composing' },
+      { delayMs: 6000, state: 'paused' },
+    ];
+  }
+  if (autoRecord) {
+    return [
+      { delayMs: 0, state: 'recording' },
+      { delayMs: 2400, state: 'recording' },
+      { delayMs: 6000, state: 'paused' },
+    ];
+  }
+  return [];
+}
+
+

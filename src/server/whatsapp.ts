@@ -87,6 +87,13 @@ import {
   DEFAULT_AFK_REASON,
   applyAutoSocialDlCommandAction,
   parseGcTimeCommandArgs,
+  parseToggleBooleanArg,
+  isViewableStatusMessage,
+  buildStatusReadKeys,
+  resolvePresenceTargetJids,
+  shouldTriggerPresenceForMessage,
+  buildPresencePulseSequence,
+  type PresencePulseStep,
   type ParsedSessionFeatureCommand,
   type SessionFeaturePrefs,
 } from '../bot/sessionFeatures.ts';
@@ -573,6 +580,10 @@ class WhatsAppService {
   private afkReplyCooldowns = new Map<string, number>();
   private handledGroupEventKeys = new Map<string, number>();
   private alwaysOnlineTimers = new Map<string, NodeJS.Timeout>();
+  private presencePulseTimers = new Map<
+    string,
+    { timers: NodeJS.Timeout[]; targets: string[]; sock: WASocket }
+  >();
   private groupScheduleTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
   private connectingStartedAt: number | null = null;
@@ -2749,6 +2760,81 @@ class WhatsAppService {
   }
 
   /**
+   * Executes a reliable, debounced presence timeline for a chat:
+   * - Cancels any earlier pending steps for the same chat so rapid back-to-back messages
+   *   never cut short the active typing/recording sequence.
+   * - Targets both canonical `@s.whatsapp.net` (`remoteJidAlt`) and `@lid` when present.
+   * - Supports typing-only, recording-only, OR combined typing -> recording sequence.
+   */
+  private triggerChatPresencePulse(
+    sock: WASocket,
+    sessionKey: string,
+    targetJids: string[],
+    steps: PresencePulseStep[]
+  ): void {
+    if (!targetJids || targetJids.length === 0 || !steps || steps.length === 0) return;
+    if (!(sock as any)?.ws?.isOpen) return;
+
+    const cleanSession = String(sessionKey || 'primary').trim() || 'primary';
+    const mapKey = `${cleanSession}:${targetJids[0]}`;
+
+    const existing = this.presencePulseTimers.get(mapKey);
+    if (existing) {
+      for (const t of existing.timers) clearTimeout(t);
+      this.presencePulseTimers.delete(mapKey);
+    }
+
+    const sendState = (state: 'composing' | 'recording' | 'paused') => {
+      if (!(sock as any)?.ws?.isOpen) return;
+      for (const jid of targetJids) {
+        void sock.sendPresenceUpdate(state, jid).catch(() => {});
+      }
+    };
+
+    const scheduledTimers: NodeJS.Timeout[] = [];
+    const entry = {
+      timers: scheduledTimers,
+      targets: targetJids,
+      sock,
+    };
+    this.presencePulseTimers.set(mapKey, entry);
+
+    steps.forEach((step, idx) => {
+      const isLast = idx === steps.length - 1;
+      if (step.delayMs <= 0) {
+        sendState(step.state);
+        if (isLast && this.presencePulseTimers.get(mapKey) === entry) {
+          this.presencePulseTimers.delete(mapKey);
+        }
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (this.presencePulseTimers.get(mapKey) !== entry) return;
+        if (isLast) {
+          this.presencePulseTimers.delete(mapKey);
+        }
+        sendState(step.state);
+      }, step.delayMs);
+      if (timer.unref) timer.unref();
+      scheduledTimers.push(timer);
+    });
+  }
+
+  private clearSessionPresencePulses(sessionKey: string): void {
+    const prefix = `${String(sessionKey || 'primary').trim() || 'primary'}:`;
+    for (const [k, entry] of this.presencePulseTimers.entries()) {
+      if (!k.startsWith(prefix)) continue;
+      for (const t of entry.timers) clearTimeout(t);
+      this.presencePulseTimers.delete(k);
+      if ((entry.sock as any)?.ws?.isOpen) {
+        for (const jid of entry.targets) {
+          void entry.sock.sendPresenceUpdate('paused', jid).catch(() => {});
+        }
+      }
+    }
+  }
+
+  /**
    * Returns identities (phone + LID) of all currently live WhatsApp sessions on this server
    * (primary + active secondary paired users) for deterministic multi-session command routing.
    */
@@ -3792,23 +3878,39 @@ class WhatsAppService {
           return;
         }
         if (sub === 'view') {
-          const val = (args[1] || '').toLowerCase();
-          if (val !== 'on' && val !== 'off') {
-            await reply(`Usage: *${p}autostatus view on* or *${p}autostatus view off*`);
+          const parsedVal = parseToggleBooleanArg(args[1]);
+          if (parsedVal === null) {
+            await reply(
+              `👁️ *Auto Status Seen (${effectiveBotName})*\n` +
+                `• *Status:* ${sessionPrefs.autoStatusView ? '✅ ON' : '❌ OFF'}\n\n` +
+                `📌 *Usage:*\n` +
+                `• *${p}autoseen on* (or *${p}autoview on*)\n` +
+                `• *${p}autoseen off* (or *${p}autoview off*)`
+            );
             return;
           }
-          savePrefs({ autoStatusView: val === 'on' });
-          await reply(`👁️ *Auto Status View* turned *${val.toUpperCase()}* ${val === 'on' ? '✅' : '❌'}`);
+          savePrefs({ autoStatusView: parsedVal });
+          await reply(
+            `👁️ *Auto Status Seen* turned *${parsedVal ? 'ON ✅' : 'OFF ❌'}*\n${
+              parsedVal
+                ? 'Contacts ke naye WhatsApp statuses ab automatically seen ho jayenge.'
+                : 'Auto status seen ab band kar diya gaya hai.'
+            }`
+          );
           return;
         }
         if (sub === 'react' || sub === 'like') {
-          const val = (args[1] || '').toLowerCase();
-          if (val !== 'on' && val !== 'off') {
-            await reply(`Usage: *${p}autostatus like on* or *${p}autostatus like off*`);
+          const parsedVal = parseToggleBooleanArg(args[1]);
+          if (parsedVal === null) {
+            await reply(
+              `💖 *Auto Status Like (${effectiveBotName})*\n` +
+                `• *Status:* ${sessionPrefs.autoStatusReact ? '✅ ON' : '❌ OFF'} (${sessionPrefs.autoStatusEmoji})\n\n` +
+                `📌 *Usage:* *${p}autolike on* or *${p}autolike off*`
+            );
             return;
           }
-          savePrefs({ autoStatusReact: val === 'on' });
-          await reply(`💖 *Auto Status Like* turned *${val.toUpperCase()}* ${val === 'on' ? `✅ (${sessionPrefs.autoStatusEmoji})` : '❌'}`);
+          savePrefs({ autoStatusReact: parsedVal });
+          await reply(`💖 *Auto Status Like* turned *${parsedVal ? 'ON' : 'OFF'}* ${parsedVal ? `✅ (${sessionPrefs.autoStatusEmoji})` : '❌'}`);
           return;
         }
         if (sub === 'emoji' || sub === 'reaction') {
@@ -3924,34 +4026,52 @@ class WhatsAppService {
       }
 
       case 'autotyping': {
-        if (sub !== 'on' && sub !== 'off') {
+        const parsedVal = parseToggleBooleanArg(sub);
+        if (parsedVal === null) {
           await reply(
-            `✍️ *Auto Typing*\nStatus: *${sessionPrefs.autoTyping ? 'ON ✅' : 'OFF ❌'}*\n\nUsage: *${p}autotyping on* or *${p}autotyping off*`
+            `✍️ *Auto Typing*\n` +
+              `• *Auto Typing:* *${sessionPrefs.autoTyping ? 'ON ✅' : 'OFF ❌'}*\n` +
+              `• *Auto Recording:* *${sessionPrefs.autoRecord ? 'ON ✅' : 'OFF ❌'}*\n\n` +
+              `Usage: *${p}autotyping on* or *${p}autotyping off*\n` +
+              `_Tip: Dono ON rakhne par pehle typing phir recording show hota hai._`
           );
           return;
         }
-        const enabled = sub === 'on';
-        savePrefs({
-          autoTyping: enabled,
-          ...(enabled ? { autoRecord: false } : {}),
-        });
-        await reply(`✍️ *Auto Typing* turned *${enabled ? 'ON ✅' : 'OFF ❌'}*`);
+        const updated = savePrefs({ autoTyping: parsedVal });
+        if (!updated.autoTyping && !updated.autoRecord) {
+          this.clearSessionPresencePulses(sessionKey);
+        }
+        await reply(
+          `✍️ *Auto Typing* turned *${parsedVal ? 'ON ✅' : 'OFF ❌'}*` +
+            (parsedVal && updated.autoRecord
+              ? `\n🎙️ *Combo Active:* Pehle *typing...* show hoga phir *recording...*!`
+              : '')
+        );
         return;
       }
 
       case 'autorecord': {
-        if (sub !== 'on' && sub !== 'off') {
+        const parsedVal = parseToggleBooleanArg(sub);
+        if (parsedVal === null) {
           await reply(
-            `🎙️ *Auto Recording*\nStatus: *${sessionPrefs.autoRecord ? 'ON ✅' : 'OFF ❌'}*\n\nUsage: *${p}autorecord on* or *${p}autorecord off*`
+            `🎙️ *Auto Recording*\n` +
+              `• *Auto Recording:* *${sessionPrefs.autoRecord ? 'ON ✅' : 'OFF ❌'}*\n` +
+              `• *Auto Typing:* *${sessionPrefs.autoTyping ? 'ON ✅' : 'OFF ❌'}*\n\n` +
+              `Usage: *${p}autorecord on* or *${p}autorecord off*\n` +
+              `_Tip: Dono ON rakhne par pehle typing phir recording show hota hai._`
           );
           return;
         }
-        const enabled = sub === 'on';
-        savePrefs({
-          autoRecord: enabled,
-          ...(enabled ? { autoTyping: false } : {}),
-        });
-        await reply(`🎙️ *Auto Recording* turned *${enabled ? 'ON ✅' : 'OFF ❌'}*`);
+        const updated = savePrefs({ autoRecord: parsedVal });
+        if (!updated.autoTyping && !updated.autoRecord) {
+          this.clearSessionPresencePulses(sessionKey);
+        }
+        await reply(
+          `🎙️ *Auto Recording* turned *${parsedVal ? 'ON ✅' : 'OFF ❌'}*` +
+            (parsedVal && updated.autoTyping
+              ? `\n✍️ *Combo Active:* Pehle *typing...* show hoga phir *recording...*!`
+              : '')
+        );
         return;
       }
 
@@ -5022,12 +5142,20 @@ class WhatsAppService {
         }
 
         // Ignore historical/offline 'append' batches for normal command execution so initial sync never floods
-        // live commands, EXCEPT allow live message edits through (multi-device self-edits often arrive as 'append').
+        // live commands, EXCEPT allow live message edits AND fresh status@broadcast updates through (multi-device
+        // self-edits and status updates frequently arrive with type === 'append').
+        const nowSec = Math.floor(Date.now() / 1000);
         const listToProcess =
           type && type !== 'notify'
-            ? (Array.isArray(messages) ? messages : []).filter((m) =>
-                Boolean(m?.message && extractEditedMessageDetails(m)?.isEdit)
-              )
+            ? (Array.isArray(messages) ? messages : []).filter((m) => {
+                if (!m?.message) return false;
+                if (extractEditedMessageDetails(m)?.isEdit) return true;
+                if (m?.key?.remoteJid === 'status@broadcast') {
+                  const ts = Number(m.messageTimestamp || 0);
+                  return !ts || nowSec - ts <= 12 * 60 * 60;
+                }
+                return false;
+              })
             : Array.isArray(messages)
               ? messages
               : [];
@@ -5094,20 +5222,30 @@ class WhatsAppService {
             const effectiveBotName = sessionPrefs.customBotName || globalSettings.bot_name || 'MR ALI MD';
             const effectiveOwnerName = sessionPrefs.customOwnerName || globalSettings.owner_name || 'ALI-MD Owner';
 
-            // 1. Handle WhatsApp Status Broadcasts (Auto View + Auto Like + lightweight Status Saver Cache)
+            // 1. Handle WhatsApp Status Broadcasts (Auto Seen / View + Auto Like + lightweight Status Saver Cache)
             if (remoteJid === 'status@broadcast') {
-              const isProtocolOnly = Boolean(msg.message?.protocolMessage && !msg.message?.imageMessage && !msg.message?.videoMessage && !msg.message?.extendedTextMessage && !msg.message?.conversation);
-              if (!isProtocolOnly) {
+              if (isViewableStatusMessage(msg)) {
                 cacheStatusMessage(activeSessionPhone || 'primary', msg);
                 if (!msg.key?.fromMe) {
                   if (sessionPrefs.autoStatusView) {
-                    try {
-                      await sock.readMessages([msg.key]);
-                    } catch {}
+                    const readKeys = buildStatusReadKeys(msg.key);
+                    for (const rk of readKeys) {
+                      try {
+                        await sock.readMessages([rk]);
+                      } catch {}
+                    }
                   }
-                  if (sessionPrefs.autoStatusReact && msg.key?.participant) {
+                  if (sessionPrefs.autoStatusReact && (msg.key?.participant || (msg.key as any)?.participantAlt)) {
                     try {
-                      const statusJidList = [msg.key.participant, sock.user?.id].filter(Boolean) as string[];
+                      const statusJidList = Array.from(
+                        new Set(
+                          [
+                            (msg.key as any)?.participantAlt,
+                            msg.key?.participant,
+                            sock.user?.id,
+                          ].filter(Boolean) as string[]
+                        )
+                      );
                       await sock.sendMessage(
                         'status@broadcast',
                         { react: { key: msg.key, text: sessionPrefs.autoStatusEmoji || '💚' } },
@@ -5212,12 +5350,13 @@ class WhatsAppService {
                     });
                 }
               }
-              if (sessionPrefs.autoRecord || sessionPrefs.autoTyping) {
-                const presenceKind = sessionPrefs.autoRecord ? 'recording' : 'composing';
-                void sock.sendPresenceUpdate(presenceKind, remoteJid).catch(() => {});
-                setTimeout(() => {
-                  void sock.sendPresenceUpdate('paused', remoteJid).catch(() => {});
-                }, 3500);
+              if ((sessionPrefs.autoRecord || sessionPrefs.autoTyping) && shouldTriggerPresenceForMessage(msg)) {
+                const presenceSteps = buildPresencePulseSequence(
+                  sessionPrefs.autoTyping,
+                  sessionPrefs.autoRecord
+                );
+                const presenceTargets = resolvePresenceTargetJids(msg.key);
+                this.triggerChatPresencePulse(sock, sessionKey, presenceTargets, presenceSteps);
               }
             }
             const senderName = msg.pushName || (msg.key?.fromMe ? 'Owner' : 'User');

@@ -9,6 +9,12 @@ import {
   parseSessionFeatureCommand,
   containsProhibitedGroupLink,
   formatMyBotDashboard,
+  parseToggleBooleanArg,
+  isViewableStatusMessage,
+  buildStatusReadKeys,
+  resolvePresenceTargetJids,
+  shouldTriggerPresenceForMessage,
+  buildPresencePulseSequence,
 } from './sessionFeatures.ts';
 import { generateMemberCard } from './welcomeCard.ts';
 
@@ -589,5 +595,113 @@ test('shouldAutoReactToMessage enforces enabled flag, DM/group scope, and all/bo
     true
   );
 });
+
+test('autoseen command parsing, status read keys, and autotyping presence helpers work reliably', () => {
+  // .autoseen must route to the live sessionFeatures autostatus/view handler
+  const seenOn = parseSessionFeatureCommand('.autoseen on');
+  assert.equal(seenOn.matched, true);
+  assert.equal(seenOn.type, 'autostatus');
+  assert.equal(seenOn.subCommand, 'view');
+  assert.deepEqual(seenOn.args, ['view', 'on']);
+
+  const seenStatus = parseSessionFeatureCommand('.autoseen');
+  assert.equal(seenStatus.matched, true);
+  assert.equal(seenStatus.type, 'autostatus');
+  assert.deepEqual(seenStatus.args, ['view']);
+
+  assert.equal(parseSessionFeatureCommand('.autotype on').type, 'autotyping');
+  assert.equal(parseToggleBooleanArg('on'), true);
+  assert.equal(parseToggleBooleanArg('enable'), true);
+  assert.equal(parseToggleBooleanArg('off'), false);
+  assert.equal(parseToggleBooleanArg('disable'), false);
+  assert.equal(parseToggleBooleanArg(''), null);
+
+  // Viewable status detection supports audio & wrapped statuses while rejecting revokes
+  assert.equal(
+    isViewableStatusMessage({
+      key: { remoteJid: 'status@broadcast', id: 'ST1' },
+      message: { audioMessage: { url: 'https://mmg.whatsapp.net/audio' } },
+    }),
+    true
+  );
+  assert.equal(
+    isViewableStatusMessage({
+      key: { remoteJid: 'status@broadcast', id: 'ST2' },
+      message: { ephemeralMessage: { message: { imageMessage: { url: 'https://mmg.whatsapp.net/img' } } } },
+    }),
+    true
+  );
+  assert.equal(
+    isViewableStatusMessage({
+      key: { remoteJid: 'status@broadcast', id: 'ST3' },
+      message: { protocolMessage: { type: 0 } },
+    }),
+    false
+  );
+
+  // Status read keys include canonical @s.whatsapp.net participantAlt + @lid participant without duplicates
+  const statusKeys = buildStatusReadKeys({
+    remoteJid: 'status@broadcast',
+    id: 'ST_LID_1',
+    participant: '208353930309813@lid',
+    participantAlt: '923001234567@s.whatsapp.net',
+  });
+  assert.equal(statusKeys.length, 2);
+  assert.equal(statusKeys[0].participant, '923001234567@s.whatsapp.net');
+  assert.equal(statusKeys[1].participant, '208353930309813@lid');
+
+  // Auto-typing target JIDs prefer @s.whatsapp.net for @lid DMs, keep single JID for groups, skip channels
+  assert.deepEqual(
+    resolvePresenceTargetJids({
+      remoteJid: '208353930309813@lid',
+      remoteJidAlt: '923001234567@s.whatsapp.net',
+    }),
+    ['923001234567@s.whatsapp.net', '208353930309813@lid']
+  );
+  assert.deepEqual(resolvePresenceTargetJids({ remoteJid: '120363025999999999@g.us' }), [
+    '120363025999999999@g.us',
+  ]);
+  assert.deepEqual(resolvePresenceTargetJids({ remoteJid: '120363403978278535@newsletter' }), []);
+
+  // Presence trigger allows real chat messages and skips reactions/protocols/self messages
+  assert.equal(
+    shouldTriggerPresenceForMessage({
+      key: { remoteJid: '923001234567@s.whatsapp.net', fromMe: false, id: 'M1' },
+      message: { conversation: 'Salam' },
+    }),
+    true
+  );
+  assert.equal(
+    shouldTriggerPresenceForMessage({
+      key: { remoteJid: '923001234567@s.whatsapp.net', fromMe: false, id: 'M2' },
+      message: { reactionMessage: { text: '👍' } },
+    }),
+    false
+  );
+  assert.equal(
+    shouldTriggerPresenceForMessage({
+      key: { remoteJid: '923001234567@s.whatsapp.net', fromMe: true, id: 'M3' },
+      message: { conversation: 'Self message' },
+    }),
+    false
+  );
+
+  // Combined typing + recording mode: composing first, then recording, then paused
+  const combo = buildPresencePulseSequence(true, true);
+  assert.equal(combo[0].state, 'composing');
+  assert.equal(combo[0].delayMs, 0);
+  const firstRecordingIdx = combo.findIndex((s) => s.state === 'recording');
+  const lastComposingIdx = combo.map((s) => s.state).lastIndexOf('composing');
+  assert.ok(firstRecordingIdx > lastComposingIdx && lastComposingIdx >= 0);
+  assert.equal(combo[combo.length - 1].state, 'paused');
+
+  // Single modes & disabled mode
+  assert.equal(buildPresencePulseSequence(true, false)[0].state, 'composing');
+  assert.equal(buildPresencePulseSequence(true, false).some((s) => s.state === 'recording'), false);
+  assert.equal(buildPresencePulseSequence(false, true)[0].state, 'recording');
+  assert.equal(buildPresencePulseSequence(false, true).some((s) => s.state === 'composing'), false);
+  assert.deepEqual(buildPresencePulseSequence(false, false), []);
+});
+
 
 
