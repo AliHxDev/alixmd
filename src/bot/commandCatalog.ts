@@ -297,12 +297,12 @@ const CATALOG_METADATA_OVERRIDES: Record<
     description: 'Auto-reject & warn/block incoming voice and video calls',
   },
   autoread: {
-    aliases: ['aread', 'autoblue', 'bluetick'],
+    aliases: ['aread', 'autoblue', 'bluetick', 'msgseen', 'autoseenmsg', 'seenmsg', 'readall'],
     sectionKey: 'Owner',
     subGroup: 'VIP Automation & Privacy',
     subGroupIcon: '⚡',
-    usage: '.autoread <on/off>',
-    description: 'Automatic blue-tick read receipts on incoming messages',
+    usage: '.msgseen <on/off>',
+    description: 'Auto-seen / blue-tick all incoming DM & group messages',
     featured: true,
   },
   autotyping: {

@@ -678,7 +678,17 @@ export function parseSessionFeatureCommand(
     return { matched: true, type: 'autovv', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
   }
 
-  if (cmd === 'autoread' || cmd === 'aread' || cmd === 'autoblue' || cmd === 'bluetick') {
+  if (
+    cmd === 'autoread' ||
+    cmd === 'aread' ||
+    cmd === 'autoblue' ||
+    cmd === 'bluetick' ||
+    cmd === 'msgseen' ||
+    cmd === 'autoseenmsg' ||
+    cmd === 'automsgseen' ||
+    cmd === 'seenmsg' ||
+    cmd === 'readall'
+  ) {
     return { matched: true, type: 'autoread', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
   }
 
@@ -1028,5 +1038,60 @@ export function buildPresencePulseSequence(
   }
   return [];
 }
+
+/**
+ * Builds deduplicated read-receipt keys for incoming chat messages (DMs & Groups),
+ * handling modern WhatsApp `@lid` + `remoteJidAlt` / `participantAlt` pairs so blue ticks
+ * ("seen") register reliably across mobile & linked devices.
+ */
+export function buildMessageReadKeys(key: any): any[] {
+  if (!key || !key.id || key.fromMe) {
+    return [];
+  }
+  const remoteJid = typeof key.remoteJid === 'string' ? key.remoteJid.trim() : '';
+  if (
+    !remoteJid ||
+    remoteJid === 'status@broadcast' ||
+    remoteJid.endsWith('@broadcast') ||
+    remoteJid.endsWith('@newsletter')
+  ) {
+    return [];
+  }
+
+  const out: any[] = [];
+  const seen = new Set<string>();
+  const pushKey = (rj: string, participant?: string) => {
+    const cleanRj = String(rj || '').trim();
+    if (!cleanRj) return;
+    const cleanP = typeof participant === 'string' ? participant.trim() : '';
+    const sig = `${cleanRj}|${cleanP}`;
+    if (seen.has(sig)) return;
+    seen.add(sig);
+    out.push({
+      remoteJid: cleanRj,
+      id: key.id,
+      fromMe: false,
+      ...(cleanP ? { participant: cleanP } : {}),
+    });
+  };
+
+  if (remoteJid.endsWith('@g.us')) {
+    const p = typeof key.participant === 'string' ? key.participant.trim() : '';
+    const pAlt = typeof key.participantAlt === 'string' ? key.participantAlt.trim() : '';
+    if (p) pushKey(remoteJid, p);
+    if (pAlt && pAlt !== p) pushKey(remoteJid, pAlt);
+    if (!p && !pAlt) pushKey(remoteJid);
+    return out;
+  }
+
+  // DM chat: include primary JID and canonical `@s.whatsapp.net` alt if different
+  pushKey(remoteJid);
+  const rAlt = typeof key.remoteJidAlt === 'string' ? key.remoteJidAlt.trim() : '';
+  if (rAlt && rAlt.endsWith('@s.whatsapp.net') && rAlt !== remoteJid) {
+    pushKey(rAlt);
+  }
+  return out;
+}
+
 
 

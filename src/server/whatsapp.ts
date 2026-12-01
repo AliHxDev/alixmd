@@ -93,6 +93,7 @@ import {
   resolvePresenceTargetJids,
   shouldTriggerPresenceForMessage,
   buildPresencePulseSequence,
+  buildMessageReadKeys,
   type PresencePulseStep,
   type ParsedSessionFeatureCommand,
   type SessionFeaturePrefs,
@@ -4239,17 +4240,25 @@ class WhatsAppService {
       }
 
       case 'autoread': {
-        if (sub !== 'on' && sub !== 'off') {
+        const parsedVal = parseToggleBooleanArg(sub);
+        if (parsedVal === null) {
           await reply(
-            `☑️ *Auto-Read Messages (Blue Tick)*\n` +
+            `☑️ *Auto-Seen All Messages (${effectiveBotName})*\n` +
               `• *Status:* *${sessionPrefs.autoRead ? '✅ ON' : '❌ OFF'}*\n\n` +
-              `Usage: *${p}autoread on* or *${p}autoread off*`
+              `📌 *Commands:*\n` +
+              `• *${p}msgseen on* (or *${p}autoread on*) — Saare DM & Group messages auto-seen (Blue Tick)\n` +
+              `• *${p}msgseen off* (or *${p}autoread off*) — Auto-seen band karein`
           );
           return;
         }
-        const enabled = sub === 'on';
-        savePrefs({ autoRead: enabled });
-        await reply(`☑️ *Auto-Read Messages* turned *${enabled ? 'ON ✅ (Auto Blue Tick active)' : 'OFF ❌'}*`);
+        savePrefs({ autoRead: parsedVal });
+        await reply(
+          `☑️ *Auto-Seen All Messages* turned *${parsedVal ? 'ON ✅' : 'OFF ❌'}*\n${
+            parsedVal
+              ? 'Ab DM aur Groups ke saare aane wale messages automatically seen (Blue Tick) ho jayenge.'
+              : 'Messages auto-seen band kar diya gaya hai.'
+          }`
+        );
         return;
       }
 
@@ -5311,10 +5320,19 @@ class WhatsAppService {
             // Extract message content including unwrapping ephemeral messages
             const rawText = extractMessageContentText(msg.message) || '';
 
-            // 3. Auto-Read (Blue Tick) & Auto-React Emoji + Auto Typing / Auto Recording presence pulse
+            // 3. Auto-Read / Auto-Seen Messages (Blue Tick) & Auto-React Emoji + Auto Typing / Auto Recording presence pulse
             if (!msg.key?.fromMe) {
               if (sessionPrefs.autoRead) {
-                void sock.readMessages([msg.key]).catch(() => {});
+                const msgReadKeys = buildMessageReadKeys(msg.key);
+                if (msgReadKeys.length > 0) {
+                  void (async () => {
+                    for (const rk of msgReadKeys) {
+                      try {
+                        await sock.readMessages([rk]);
+                      } catch {}
+                    }
+                  })();
+                }
               }
               const isCmdForReact = Boolean(
                 rawText &&

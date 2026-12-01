@@ -15,6 +15,7 @@ import {
   resolvePresenceTargetJids,
   shouldTriggerPresenceForMessage,
   buildPresencePulseSequence,
+  buildMessageReadKeys,
 } from './sessionFeatures.ts';
 import { generateMemberCard } from './welcomeCard.ts';
 
@@ -701,6 +702,42 @@ test('autoseen command parsing, status read keys, and autotyping presence helper
   assert.equal(buildPresencePulseSequence(false, true)[0].state, 'recording');
   assert.equal(buildPresencePulseSequence(false, true).some((s) => s.state === 'composing'), false);
   assert.deepEqual(buildPresencePulseSequence(false, false), []);
+
+  // .msgseen / .autoseenmsg / .readall aliases map cleanly to autoread
+  assert.equal(parseSessionFeatureCommand('.msgseen on').type, 'autoread');
+  assert.equal(parseSessionFeatureCommand('.autoseenmsg on').type, 'autoread');
+  assert.equal(parseSessionFeatureCommand('.readall off').type, 'autoread');
+
+  // buildMessageReadKeys covers @lid DM + remoteJidAlt, group participant + participantAlt, and skips self/channels
+  const dmReadKeys = buildMessageReadKeys({
+    remoteJid: '208353930309813@lid',
+    remoteJidAlt: '923001234567@s.whatsapp.net',
+    id: 'DM_1',
+    fromMe: false,
+  });
+  assert.equal(dmReadKeys.length, 2);
+  assert.equal(dmReadKeys[0].remoteJid, '208353930309813@lid');
+  assert.equal(dmReadKeys[1].remoteJid, '923001234567@s.whatsapp.net');
+
+  const gcReadKeys = buildMessageReadKeys({
+    remoteJid: '120363025999999999@g.us',
+    participant: '208353930309813@lid',
+    participantAlt: '923001234567@s.whatsapp.net',
+    id: 'GC_1',
+    fromMe: false,
+  });
+  assert.equal(gcReadKeys.length, 2);
+  assert.equal(gcReadKeys[0].participant, '208353930309813@lid');
+  assert.equal(gcReadKeys[1].participant, '923001234567@s.whatsapp.net');
+
+  assert.deepEqual(
+    buildMessageReadKeys({ remoteJid: '923001234567@s.whatsapp.net', id: 'SELF_1', fromMe: true }),
+    []
+  );
+  assert.deepEqual(
+    buildMessageReadKeys({ remoteJid: '120363403978278535@newsletter', id: 'NL_1', fromMe: false }),
+    []
+  );
 });
 
 
