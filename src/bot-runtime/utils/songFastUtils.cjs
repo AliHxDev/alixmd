@@ -1,0 +1,258 @@
+const STOP_WORDS = new Set([
+  'song',
+  'songs',
+  'mp3',
+  'audio',
+  'music',
+  'full',
+  'hd',
+  'hq',
+  'official',
+  'video',
+  'lyric',
+  'lyrics',
+  'new',
+  'latest',
+  'download',
+  'by',
+  'feat',
+  'ft',
+  'the',
+  'a',
+  'an',
+  'of',
+]);
+
+const COVER_PENALTY_RE = /\b(8-?bit|karaoke|instrumental|ringtone|lofi|lo-fi|slowed|reverb|sped\s*up|female\s*cover|male\s*cover|mashup|remix|acoustic|reprise|unplugged|different\s*version)\b/i;
+
+function cleanSongQuery(raw) {
+  return (
+    String(raw || '')
+      .replace(/\([^)]*(?:official|video|audio|lyrics?|mv|hd|4k|full song|feat\.?|ft\.?)[^)]*\)/gi, ' ')
+      .replace(/\[[^\]]*(?:official|video|audio|lyrics?|mv|hd|4k)[^\]]*\]/gi, ' ')
+      .replace(/\|.*$/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || String(raw || '').trim()
+  );
+}
+
+function tokenizeNormalized(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/&amp;|&quot;|&#0?39;/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
+}
+
+/**
+ * Selects optimal JioSaavn bitrate for WhatsApp delivery:
+ * 160kbps AAC-LC (~3.5MB) sounds studio-clear while downloading and uploading 2x faster
+ * than 320kbps (~7.5MB) and cutting RAM pressure in half on 512MB hosts.
+ */
+function pickOptimalSaavnDownloadUrl(downloadUrls) {
+  const list = Array.isArray(downloadUrls) ? downloadUrls.filter((d) => d && typeof d.url === 'string' && d.url) : [];
+  if (!list.length) return '';
+
+  const preferredQualities = ['160kbps', '128kbps', '96kbps', '320kbps'];
+  for (const q of preferredQualities) {
+    const match = list.find((item) => String(item.quality || '').toLowerCase() === q);
+    if (match?.url) return match.url;
+  }
+  return list[list.length - 1]?.url || list[0]?.url || '';
+}
+
+function scoreSaavnMatch(query, song) {
+  const queryTokens = tokenizeNormalized(cleanSongQuery(query));
+  if (!queryTokens.length || !song) {
+    return { score: 0, isStrongMatch: false };
+  }
+
+  const title = String(song.name || song.title || '');
+  const artists = Array.isArray(song?.artists?.primary)
+    ? song.artists.primary.map((a) => a?.name).filter(Boolean).join(' ')
+    : String(song.artist || '');
+  const titleTokenList = tokenizeNormalized(title);
+  const titleTokens = new Set(titleTokenList);
+  const combinedTokens = new Set([...titleTokens, ...tokenizeNormalized(artists)]);
+
+  let exactTitleHits = 0;
+  let titleHits = 0;
+  let combinedHits = 0;
+  for (const qt of queryTokens) {
+    const exactTitle = titleTokens.has(qt);
+    const partialTitle = !exactTitle && [...titleTokens].some((t) => t.startsWith(qt) || qt.startsWith(t));
+    if (exactTitle) {
+      exactTitleHits++;
+      titleHits++;
+    } else if (partialTitle) {
+      titleHits += 0.45;
+    }
+
+    const exactComb = combinedTokens.has(qt);
+    const partialComb = !exactComb && [...combinedTokens].some((t) => t.startsWith(qt) || qt.startsWith(t));
+    if (exactComb) combinedHits++;
+    else if (partialComb) combinedHits += 0.5;
+  }
+
+  const coverage = combinedHits / queryTokens.length;
+  const titleCoverage = titleHits / queryTokens.length;
+  const exactTitleCoverage = exactTitleHits / queryTokens.length;
+
+  let score = coverage * 90 + titleCoverage * 40 + exactTitleCoverage * 45;
+
+  // Exact normalized title match bonus (e.g. query "pasoori" vs title "Pasoori" over "Pasoorian")
+  if (titleTokenList.join(' ') === queryTokens.join(' ')) {
+    score += 35;
+  }
+
+  // Prefer higher playCount (originals usually have far more plays than obscure covers)
+  const plays = Number(song.playCount || 0);
+  if (plays > 0) {
+    score += Math.min(25, Math.log10(plays + 1) * 4);
+  }
+
+  // Penalize remixes/covers/karaoke unless the user explicitly asked for them
+  const queryLower = String(query || '').toLowerCase();
+  if (COVER_PENALTY_RE.test(title) && !COVER_PENALTY_RE.test(queryLower)) {
+    score -= 22;
+  }
+
+  // Strong match requires exact title hits for short queries (preventing "pasoori" -> "Pasoorian")
+  const isStrongMatch =
+    exactTitleHits > 0 &&
+    (queryTokens.length <= 2 ? coverage >= 0.95 : coverage >= 0.7);
+
+  return { score, isStrongMatch };
+}
+
+function selectBestSaavnSong(query, results, options = {}) {
+  const list = Array.isArray(results) ? results : [];
+  let best = null;
+  let bestScore = -Infinity;
+  let bestStrong = false;
+
+  for (const song of list) {
+    const dlUrl = pickOptimalSaavnDownloadUrl(song?.downloadUrl);
+    if (!dlUrl) continue;
+
+    const { score, isStrongMatch } = scoreSaavnMatch(query, song);
+    if (score > bestScore) {
+      bestScore = score;
+      bestStrong = isStrongMatch;
+      best = { song, downloadUrl: dlUrl, score, isStrongMatch };
+    }
+  }
+
+  if (!best) return null;
+  if (options.requireStrongMatch && !bestStrong) return null;
+
+  const { song, downloadUrl } = best;
+  const imgs = Array.isArray(song?.image) ? song.image : [];
+  const thumb = imgs[imgs.length - 1]?.url || imgs[0]?.url || null;
+  const artists = Array.isArray(song?.artists?.primary)
+    ? song.artists.primary.map((a) => a.name).filter(Boolean).join(', ')
+    : '';
+  const durSec = Number(song?.duration || 0);
+  const durStr = durSec > 0 ? `${Math.floor(durSec / 60)}:${String(durSec % 60).padStart(2, '0')}` : '';
+
+  return {
+    title: song.name || cleanSongQuery(query),
+    artist: artists || 'Unknown Artist',
+    duration: durStr,
+    thumbnail: thumb,
+    views: '',
+    downloadUrl,
+    source: 'saavn',
+    isStrongMatch: bestStrong,
+    score: bestScore,
+  };
+}
+
+function isLikelyHtmlBuffer(buf, contentType) {
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('text/html')) return true;
+  if (!Buffer.isBuffer(buf) || buf.length < 16) return true;
+  const head = buf.slice(0, 64).toString('utf8').trim().toLowerCase();
+  return head.startsWith('<!doctype') || head.startsWith('<html');
+}
+
+/**
+ * Determines whether a downloaded audio buffer can be sent natively to WhatsApp
+ * with zero FFmpeg CPU overhead.
+ * - MP3 (ID3 / MPEG frame sync) -> audio/mpeg (.mp3)
+ * - Pure AAC in MP4/M4A container (audio/mp4, saavncdn, .m4a) -> audio/mp4 (.m4a)
+ * - OGG/Opus -> audio/ogg; codecs=opus (.ogg)
+ * - Video MP4 or WebM -> needsTranscode: true
+ */
+function detectNativeWhatsAppAudio(buf, contentType = '', sourceUrl = '') {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) {
+    return { valid: false, needsTranscode: false, mimetype: 'audio/mpeg', ext: 'mp3' };
+  }
+
+  const ct = String(contentType || '').toLowerCase();
+  const urlStr = String(sourceUrl || '').toLowerCase();
+
+  // MP3 (ID3 tag or MPEG audio sync word)
+  if (
+    buf.toString('ascii', 0, 3) === 'ID3' ||
+    (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)
+  ) {
+    return { valid: true, needsTranscode: false, mimetype: 'audio/mpeg', ext: 'mp3' };
+  }
+
+  // OGG / Opus
+  if (buf.toString('ascii', 0, 4) === 'OggS') {
+    return { valid: true, needsTranscode: false, mimetype: 'audio/ogg; codecs=opus', ext: 'ogg' };
+  }
+
+  // ISO BMFF / MP4 / M4A container (ftyp)
+  if (buf.toString('ascii', 4, 8) === 'ftyp') {
+    const majorBrand = buf.toString('ascii', 8, 12);
+    const isExplicitVideo = ct.startsWith('video/');
+    const isKnownAudioMp4 =
+      !isExplicitVideo &&
+      (ct.includes('audio/mp4') ||
+        ct.includes('audio/x-m4a') ||
+        ct.includes('audio/aac') ||
+        majorBrand === 'M4A ' ||
+        majorBrand === 'dash' ||
+        urlStr.includes('saavncdn.com') ||
+        urlStr.endsWith('.m4a') ||
+        !ct.includes('video'));
+
+    if (isKnownAudioMp4) {
+      return { valid: true, needsTranscode: false, mimetype: 'audio/mp4', ext: 'm4a' };
+    }
+    return { valid: true, needsTranscode: true, inputExt: 'mp4', mimetype: 'audio/mpeg', ext: 'mp3' };
+  }
+
+  // WebM / Matroska (must transcode for WhatsApp iOS/Android audio player compatibility)
+  if (buf.readUInt32BE(0) === 0x1a45dfa3) {
+    return { valid: true, needsTranscode: true, inputExt: 'webm', mimetype: 'audio/mpeg', ext: 'mp3' };
+  }
+
+  // WAV
+  if (buf.toString('ascii', 0, 4) === 'RIFF') {
+    return { valid: true, needsTranscode: true, inputExt: 'wav', mimetype: 'audio/mpeg', ext: 'mp3' };
+  }
+
+  // Fallback by Content-Type if magic bytes were offset
+  if (ct.includes('audio/mpeg') || ct.includes('audio/mp3')) {
+    return { valid: true, needsTranscode: false, mimetype: 'audio/mpeg', ext: 'mp3' };
+  }
+  if (ct.includes('audio/mp4') || ct.includes('audio/m4a') || ct.includes('audio/aac')) {
+    return { valid: true, needsTranscode: false, mimetype: 'audio/mp4', ext: 'm4a' };
+  }
+
+  return { valid: false, needsTranscode: false, mimetype: 'audio/mpeg', ext: 'mp3' };
+}
+
+module.exports = {
+  cleanSongQuery,
+  pickOptimalSaavnDownloadUrl,
+  scoreSaavnMatch,
+  selectBestSaavnSong,
+  isLikelyHtmlBuffer,
+  detectNativeWhatsAppAudio,
+};

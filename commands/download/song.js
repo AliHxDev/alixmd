@@ -4,6 +4,12 @@ const yts = require('yt-search');
 const { toAudio } = require('../../utils/converter');
 const config = require('../../utils/adapterSettings');
 const { fakevCard } = require('../../utils/fakeCard');
+const {
+    cleanSongQuery,
+    selectBestSaavnSong,
+    isLikelyHtmlBuffer,
+    detectNativeWhatsAppAudio,
+} = require('../../utils/songFastUtils');
 
 const BASE = 'https://apis.davidcyriltech.my.id';
 const TIOO_YTS = 'https://backend1.tioo.eu.org/yts';
@@ -12,64 +18,65 @@ const AUDIUS_SEARCH = 'https://discoveryprovider.audius.co/v1/tracks/search';
 const YT_OEMBED = 'https://www.youtube.com/oembed';
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36';
 
-function cleanQuery(q) {
-    return String(q || '')
-        .replace(/\([^)]*(?:official|video|audio|lyrics?|mv|hd|4k|full song|feat\.?|ft\.?)[^)]*\)/gi, ' ')
-        .replace(/\[[^\]]*(?:official|video|audio|lyrics?|mv|hd|4k)[^\]]*\]/gi, ' ')
-        .replace(/\|.*$/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim() || String(q || '').trim();
+// Lightweight 15-minute LRU cache for resolved song metadata + direct CDN URLs
+const SONG_CACHE_TTL_MS = 15 * 60 * 1000;
+const SONG_CACHE_MAX = 60;
+const resolvedSongCache = new Map();
+
+function getCachedSong(key) {
+    const entry = resolvedSongCache.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.cachedAt > SONG_CACHE_TTL_MS) {
+        resolvedSongCache.delete(key);
+        return null;
+    }
+    // Refresh LRU order
+    resolvedSongCache.delete(key);
+    resolvedSongCache.set(key, entry);
+    return entry.value;
 }
 
-function isMp4Container(buf) {
-    return Buffer.isBuffer(buf) && buf.length >= 12 && buf.toString('ascii', 4, 8) === 'ftyp';
+function setCachedSong(key, value) {
+    if (!key || !value?.directAudioUrl) return;
+    if (resolvedSongCache.size >= SONG_CACHE_MAX) {
+        const oldest = resolvedSongCache.keys().next().value;
+        if (oldest) resolvedSongCache.delete(oldest);
+    }
+    resolvedSongCache.set(key, { cachedAt: Date.now(), value });
 }
 
-function isLikelyHtml(buf, contentType) {
-    const ct = String(contentType || '').toLowerCase();
-    if (ct.includes('text/html')) return true;
-    if (!Buffer.isBuffer(buf) || buf.length < 16) return true;
-    const head = buf.slice(0, 64).toString('utf8').trim().toLowerCase();
-    return head.startsWith('<!doctype') || head.startsWith('<html');
+function raceWithTimeout(promise, ms) {
+    return Promise.race([
+        promise,
+        new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+    ]);
 }
 
-async function searchFallbackDirectAudio(query) {
-    const q = cleanQuery(query);
+async function searchSaavnDirect(query, options = {}) {
+    const q = cleanSongQuery(query);
     if (!q) return null;
-
-    // 1. Try JioSaavn
     try {
-        const r = await axios.get(SAAVN_SEARCH, { params: { query: q, limit: 5 }, timeout: 12000 });
+        const r = await axios.get(SAAVN_SEARCH, {
+            params: { query: q, limit: 8 },
+            timeout: 6500,
+            headers: { 'User-Agent': USER_AGENT },
+        });
         const list = r.data?.data?.results;
-        if (Array.isArray(list)) {
-            for (const s of list) {
-                const dls = Array.isArray(s?.downloadUrl) ? s.downloadUrl : [];
-                const dlUrl = dls[dls.length - 1]?.url || dls[0]?.url;
-                if (dlUrl) {
-                    const imgs = Array.isArray(s?.image) ? s.image : [];
-                    const thumb = imgs[imgs.length - 1]?.url || imgs[0]?.url || null;
-                    const artists = Array.isArray(s?.artists?.primary)
-                        ? s.artists.primary.map((a) => a.name).filter(Boolean).join(', ')
-                        : '';
-                    const durSec = Number(s?.duration || 0);
-                    const durStr = durSec > 0 ? `${Math.floor(durSec / 60)}:${String(durSec % 60).padStart(2, '0')}` : '';
-                    return {
-                        title: s.name || q,
-                        artist: artists || 'Unknown Artist',
-                        duration: durStr,
-                        thumbnail: thumb,
-                        views: '',
-                        downloadUrl: dlUrl,
-                        source: 'saavn',
-                    };
-                }
-            }
-        }
-    } catch {}
+        return selectBestSaavnSong(q, list, options);
+    } catch {
+        return null;
+    }
+}
 
-    // 2. Try Audius
+async function searchAudiusDirect(query) {
+    const q = cleanSongQuery(query);
+    if (!q) return null;
     try {
-        const r = await axios.get(AUDIUS_SEARCH, { params: { query: q, limit: 5 }, timeout: 12000 });
+        const r = await axios.get(AUDIUS_SEARCH, {
+            params: { query: q, limit: 5 },
+            timeout: 6500,
+            headers: { 'User-Agent': USER_AGENT },
+        });
         const list = r.data?.data;
         const track = Array.isArray(list) ? list.find((t) => t?.id) : null;
         if (track) {
@@ -86,24 +93,35 @@ async function searchFallbackDirectAudio(query) {
             };
         }
     } catch {}
-
     return null;
+}
+
+async function searchFallbackDirectAudio(query) {
+    const q = cleanSongQuery(query);
+    if (!q) return null;
+
+    // Fire JioSaavn and Audius in parallel; prefer JioSaavn if available
+    const [saavn, audius] = await Promise.all([
+        searchSaavnDirect(q),
+        searchAudiusDirect(q),
+    ]);
+    return saavn || audius || null;
 }
 
 async function downloadVerifiedAudioBuffer(url) {
     const res = await axios.get(url, {
         responseType: 'arraybuffer',
-        timeout: 90000,
+        timeout: 35000,
         maxContentLength: Infinity,
         maxBodyLength: Infinity,
         headers: { 'User-Agent': USER_AGENT },
     });
     const buf = Buffer.from(res.data);
     const ct = res.headers?.['content-type'] || '';
-    if (buf.length < 4096 || isLikelyHtml(buf, ct)) {
+    if (buf.length < 4096 || isLikelyHtmlBuffer(buf, ct)) {
         throw new Error('Upstream returned invalid or empty audio stream');
     }
-    return { buf, ct };
+    return { buf, ct, url };
 }
 
 define({
@@ -135,21 +153,28 @@ async (sock, mek, m, { from, reply, text }) => {
         }
 
         const botName = config.botName || 'ALI-MD BOT';
-        let videoUrl = '';
-        let title = '';
-        let artist = 'Unknown Artist';
-        let duration = '';
-        let thumbnail = '';
-        let views = '';
-        let directAudioUrl = '';
+        const cacheKey = queryText.toLowerCase();
+        const cached = getCachedSong(cacheKey);
+
+        let videoUrl = cached?.videoUrl || '';
+        let title = cached?.title || '';
+        let artist = cached?.artist || 'Unknown Artist';
+        let duration = cached?.duration || '';
+        let thumbnail = cached?.thumbnail || '';
+        let views = cached?.views || '';
+        let directAudioUrl = cached?.directAudioUrl || '';
 
         const isUrl = /^https?:\/\/(www\.|music\.)?(youtube\.com|youtu\.be)/i.test(queryText);
 
-        if (isUrl) {
-            videoUrl = queryText;
-            try {
-                const search = await yts(videoUrl);
-                const vid = search?.videos?.[0];
+        if (!directAudioUrl) {
+            if (isUrl) {
+                videoUrl = queryText;
+                // Fetch fast YouTube oEmbed (~200ms) in parallel with yt-search (soft-capped at 2.5s)
+                const [oeRes, ytsRes] = await Promise.all([
+                    axios.get(YT_OEMBED, { params: { url: videoUrl, format: 'json' }, timeout: 4500 }).catch(() => null),
+                    raceWithTimeout(yts(videoUrl).catch(() => null), 2500),
+                ]);
+                const vid = ytsRes?.videos?.[0];
                 if (vid) {
                     title = String(vid.title || '').trim();
                     artist = vid.author?.name || artist;
@@ -157,54 +182,63 @@ async (sock, mek, m, { from, reply, text }) => {
                     thumbnail = vid.thumbnail || '';
                     views = vid.views || '';
                 }
-            } catch {}
-
-            if (!title) {
-                try {
-                    const oe = await axios.get(YT_OEMBED, { params: { url: videoUrl, format: 'json' }, timeout: 7000 });
-                    title = String(oe.data?.title || '').trim();
-                    artist = oe.data?.author_name || artist;
-                    thumbnail = oe.data?.thumbnail_url || thumbnail;
-                } catch {}
-            }
-            if (!title) title = '🎵 Audio';
-        } else {
-            let vid = null;
-            try {
-                const search = await yts(queryText);
-                if (search?.videos?.length) vid = search.videos[0];
-            } catch {}
-
-            if (!vid) {
-                try {
-                    const tiooSearch = await axios.get(TIOO_YTS, { params: { q: queryText }, timeout: 12000 });
-                    if (tiooSearch.data?.videos?.length) vid = tiooSearch.data.videos[0];
-                } catch {}
-            }
-
-            if (vid && vid.url) {
-                videoUrl = String(vid.url);
-                title = String(vid.title || queryText || '🎵 Audio');
-                artist = vid.author?.name || artist;
-                duration = vid.timestamp || '';
-                thumbnail = vid.thumbnail || '';
-                views = vid.views || '';
-            } else {
-                const direct = await searchFallbackDirectAudio(queryText);
-                if (!direct) {
-                    return await safeReply("❌ No audio found. Please try another song name!");
+                if (oeRes?.data) {
+                    if (!title) title = String(oeRes.data.title || '').trim();
+                    if (artist === 'Unknown Artist' && oeRes.data.author_name) artist = oeRes.data.author_name;
+                    if (!thumbnail && oeRes.data.thumbnail_url) thumbnail = oeRes.data.thumbnail_url;
                 }
-                title = String(direct.title || queryText || '🎵 Audio');
-                artist = direct.artist || artist;
-                duration = direct.duration || '';
-                thumbnail = direct.thumbnail || '';
-                directAudioUrl = direct.downloadUrl;
+                if (!title) title = '🎵 Audio';
+            } else {
+                // ULTRA-FAST PATH: Race JioSaavn direct search (~350ms) against yt-search in parallel!
+                // If JioSaavn returns a strong match, we get studio metadata + direct 160kbps CDN URL
+                // in ~350ms without waiting for YouTube search or slow/dead YouTube extractors!
+                const saavnPromise = searchSaavnDirect(queryText, { requireStrongMatch: true });
+                const ytsPromise = yts(queryText).catch(() => null);
+
+                const fastSaavn = await saavnPromise;
+                if (fastSaavn?.downloadUrl) {
+                    title = String(fastSaavn.title || queryText || '🎵 Audio');
+                    artist = fastSaavn.artist || artist;
+                    duration = fastSaavn.duration || '';
+                    thumbnail = fastSaavn.thumbnail || '';
+                    views = 'HD Audio';
+                    directAudioUrl = fastSaavn.downloadUrl;
+                } else {
+                    const search = await raceWithTimeout(ytsPromise, 4500);
+                    let vid = search?.videos?.[0] || null;
+
+                    if (!vid) {
+                        try {
+                            const tiooSearch = await axios.get(TIOO_YTS, { params: { q: queryText }, timeout: 6000 });
+                            if (tiooSearch.data?.videos?.length) vid = tiooSearch.data.videos[0];
+                        } catch {}
+                    }
+
+                    if (vid && vid.url) {
+                        videoUrl = String(vid.url);
+                        title = String(vid.title || queryText || '🎵 Audio');
+                        artist = vid.author?.name || artist;
+                        duration = vid.timestamp || '';
+                        thumbnail = vid.thumbnail || '';
+                        views = vid.views || '';
+                    } else {
+                        const direct = await searchFallbackDirectAudio(queryText);
+                        if (!direct) {
+                            return await safeReply("❌ No audio found. Please try another song name!");
+                        }
+                        title = String(direct.title || queryText || '🎵 Audio');
+                        artist = direct.artist || artist;
+                        duration = direct.duration || '';
+                        thumbnail = direct.thumbnail || '';
+                        directAudioUrl = direct.downloadUrl;
+                    }
+                }
             }
         }
 
         const safeTitle = String(title || queryText || '🎵 Audio');
 
-        // STEP 1: Send Thumbnail Card
+        // STEP 1: Fire Thumbnail Card CONCURRENTLY so WhatsApp image upload NEVER blocks audio download!
         const caption = `╭────────────────────◇
 │ 🎵 *${botName}*
 │ ✿━━━━━━━━━━━━━━━✿
@@ -212,19 +246,19 @@ async (sock, mek, m, { from, reply, text }) => {
 │ ♡⪼ 🎤 ${artist}
 │ ♡⪼ ⏱️ ${duration || 'Unknown'}
 │ ♡⪼ 👁️ ${views || 'HD Audio'}
-│ ♡⪼ 📥 Downloading MP3...
+│ ♡⪼ 📥 Downloading Audio...
 ╰────────────────────○`;
 
-        await sock.sendMessage(from, {
+        const cardPromise = sock.sendMessage(from, {
             image: { url: thumbnail || 'https://files.catbox.moe/6a48t4.png' },
             caption
         }, { quoted: fakevCard }).catch(() => {});
 
-        // STEP 2: Resolve Audio Stream URL (YouTube -> Tioo Retry -> JioSaavn -> Audius)
+        // STEP 2: Resolve Audio Stream URL (if not already resolved on fast path)
         if (!directAudioUrl && videoUrl) {
             try {
                 const apiUrl = `${BASE}/download/ytmp3?url=${encodeURIComponent(videoUrl)}&q=${encodeURIComponent(safeTitle !== '🎵 Audio' ? safeTitle : queryText)}`;
-                const { data } = await axios.get(apiUrl, { timeout: 60000 });
+                const { data } = await axios.get(apiUrl, { timeout: 20000 });
                 directAudioUrl =
                     data?.result?.download_url ||
                     data?.result?.downloadUrl ||
@@ -258,20 +292,36 @@ async (sock, mek, m, { from, reply, text }) => {
         try {
             audioInfo = await downloadVerifiedAudioBuffer(directAudioUrl);
         } catch (primaryDlErr) {
+            resolvedSongCache.delete(cacheKey);
             const fallback = await searchFallbackDirectAudio(title && title !== '🎵 Audio' ? title : queryText);
             if (!fallback || fallback.downloadUrl === directAudioUrl) {
                 throw primaryDlErr;
             }
+            directAudioUrl = fallback.downloadUrl;
             audioInfo = await downloadVerifiedAudioBuffer(fallback.downloadUrl);
         }
 
-        let finalBuffer = audioInfo.buf;
-        let finalMime = 'audio/mpeg';
-        let ext = 'mp3';
+        // Cache successful resolution for instant repeat lookups
+        setCachedSong(cacheKey, {
+            videoUrl,
+            title,
+            artist,
+            duration,
+            thumbnail,
+            views,
+            directAudioUrl,
+        });
 
-        if (isMp4Container(finalBuffer) || String(audioInfo.ct || '').includes('mp4')) {
+        // STEP 3.5: Zero-FFmpeg native WhatsApp delivery for MP3, AAC-LC MP4/M4A, and OGG!
+        // Only invoke FFmpeg when container/codec is unsupported (e.g. WebM or video-only MP4).
+        let finalBuffer = audioInfo.buf;
+        const detected = detectNativeWhatsAppAudio(finalBuffer, audioInfo.ct, audioInfo.url);
+        let finalMime = detected.mimetype || 'audio/mpeg';
+        let ext = detected.ext || 'mp3';
+
+        if (detected.needsTranscode) {
             try {
-                finalBuffer = await toAudio(finalBuffer, 'mp4');
+                finalBuffer = await toAudio(finalBuffer, detected.inputExt || 'mp4');
                 finalMime = 'audio/mpeg';
                 ext = 'mp3';
             } catch {
@@ -281,6 +331,9 @@ async (sock, mek, m, { from, reply, text }) => {
         }
 
         const safeFileName = String(title || 'song').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
+
+        // Wait briefly for thumbnail card so card appears above audio cleanly without stalling delivery
+        await raceWithTimeout(cardPromise, 3500);
 
         // STEP 4: Send Audio (retry without fakevCard quote if quoted payload fails)
         const audioPayload = {

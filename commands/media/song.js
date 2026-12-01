@@ -12,7 +12,7 @@ const config = require('../../config');
 const { knightDownload, getMediaApiConfig, maskKey, UA } = require('../../utils/mediaApi');
 
 const AXIOS_DEFAULTS = {
-  timeout: 60000,
+  timeout: 18000,
   headers: {
     'User-Agent': UA,
     Accept: 'application/json, text/plain, */*',
@@ -110,7 +110,7 @@ function toYouTubeWatchUrl(input) {
   return id ? `https://youtu.be/${id}` : String(input || '').trim();
 }
 
-async function princeSongDownload(url, attempts = 2) {
+async function princeSongDownload(url, attempts = 1) {
   const watchUrl = toYouTubeWatchUrl(url);
   const { base: PRINCE_API, key: PRINCE_API_KEY } = princeApiCreds();
   let lastError;
@@ -120,7 +120,7 @@ async function princeSongDownload(url, attempts = 2) {
       endpoint.searchParams.set('apikey', PRINCE_API_KEY);
       endpoint.searchParams.set('url', watchUrl);
       const { data, status } = await axios.get(endpoint.toString(), {
-        timeout: 120000,
+        timeout: 15000,
         validateStatus: () => true,
         headers: { Accept: 'application/json', 'User-Agent': UA },
       });
@@ -141,7 +141,7 @@ async function princeSongDownload(url, attempts = 2) {
     } catch (err) {
       lastError = err;
       console.log(`[song] Prince attempt ${attempt}/${attempts}:`, err.message, watchUrl);
-      if (attempt < attempts) await sleep(1200 * attempt);
+      if (attempt < attempts) await sleep(500 * attempt);
     }
   }
   throw lastError || new Error('Prince API failed');
@@ -149,13 +149,13 @@ async function princeSongDownload(url, attempts = 2) {
 
 const HECTOR_API = 'https://yt-dl.officialhectormanuel.workers.dev';
 
-async function hectorSongDownload(url, attempts = 2) {
+async function hectorSongDownload(url, attempts = 1) {
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
       const { data, status } = await axios.get(HECTOR_API, {
         params: { url },
-        timeout: 90000,
+        timeout: 15000,
         validateStatus: () => true,
         headers: { Accept: 'application/json', 'User-Agent': UA },
       });
@@ -177,7 +177,7 @@ async function hectorSongDownload(url, attempts = 2) {
     } catch (err) {
       lastError = err;
       console.log(`[song] Hector attempt ${attempt}/${attempts}:`, err.message);
-      if (attempt < attempts) await sleep(1200 * attempt);
+      if (attempt < attempts) await sleep(500 * attempt);
     }
   }
   throw lastError || new Error('Hector API failed');
@@ -189,14 +189,14 @@ async function knightSongDownload(url) {
   return knightDownload(
     '/api/download/ytaudio',
     { format: '128kbps', url },
-    { timeout: 180000, attemptsPerBase: 2 }
+    { timeout: 15000, attemptsPerBase: 1 }
   );
 }
 
 async function prexzySongDownload(url) {
   const { data } = await axios.get('https://prexzyapis.com/download/ytmp3', {
     params: { url },
-    timeout: 90000,
+    timeout: 15000,
     headers: AXIOS_DEFAULTS.headers,
   });
 
@@ -218,13 +218,13 @@ async function prexzySongDownload(url) {
   };
 }
 
-async function fetchAudioBuffer(audioUrl, headers, attempts = 3) {
+async function fetchAudioBuffer(audioUrl, headers, attempts = 2) {
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
       const audioResponse = await axios.get(audioUrl, {
         responseType: 'arraybuffer',
-        timeout: 120000,
+        timeout: 35000,
         maxContentLength: Infinity,
         maxBodyLength: Infinity,
         decompress: true,
@@ -240,7 +240,7 @@ async function fetchAudioBuffer(audioUrl, headers, attempts = 3) {
       // IP-locked / forbidden — no point retrying
       if (status === 403 || status === 451) throw err;
       console.log(`[song] file fetch attempt ${attempt}/${attempts}:`, status || err.code || err.message);
-      if (attempt < attempts) await sleep(1200 * attempt);
+      if (attempt < attempts) await sleep(600 * attempt);
     }
   }
   throw lastError || new Error('Failed to fetch audio file');
@@ -284,11 +284,10 @@ module.exports = {
       }
 
       const caption = `🎵 Downloading: *${video.title || 'YouTube Audio'}*\n⏱ Duration: ${video.timestamp || '—'}`;
-      if (video.thumbnail && /^https?:\/\//i.test(video.thumbnail)) {
-        await sock.sendMessage(chatId, { image: { url: video.thumbnail }, caption }, { quoted: msg });
-      } else {
-        await sock.sendMessage(chatId, { text: caption }, { quoted: msg });
-      }
+      const cardPromise = (video.thumbnail && /^https?:\/\//i.test(video.thumbnail)
+        ? sock.sendMessage(chatId, { image: { url: video.thumbnail }, caption }, { quoted: msg })
+        : sock.sendMessage(chatId, { text: caption }, { quoted: msg })
+      ).catch(() => {});
 
       let audioData;
       let audioBuffer;
@@ -384,7 +383,13 @@ module.exports = {
       let finalMimetype = 'audio/mpeg';
       let finalExtension = 'mp3';
 
-      if (fileExtension !== 'mp3') {
+      if (fileExtension === 'm4a') {
+        finalMimetype = 'audio/mp4';
+        finalExtension = 'm4a';
+      } else if (fileExtension === 'ogg') {
+        finalMimetype = 'audio/ogg; codecs=opus';
+        finalExtension = 'ogg';
+      } else if (fileExtension !== 'mp3') {
         try {
           finalBuffer = await toAudio(audioBuffer, fileExtension);
           if (!finalBuffer || finalBuffer.length === 0) {
@@ -396,6 +401,8 @@ module.exports = {
           throw new Error(`Failed to convert ${detectedFormat} to MP3: ${convErr?.message || convErr}`);
         }
       }
+
+      await Promise.race([cardPromise, sleep(3500)]);
 
       await sock.sendMessage(
         chatId,
