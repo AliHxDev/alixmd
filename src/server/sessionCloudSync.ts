@@ -105,7 +105,36 @@ function deriveAesKey(secret: string): Buffer {
 export function encryptVaultPayload(vault: MultiSessionVault, secret: string): EncryptedVaultEnvelope {
   const key = deriveAesKey(secret);
   const iv = crypto.randomBytes(12);
-  const compressed = zlib.gzipSync(Buffer.from(JSON.stringify(vault), 'utf8'), { level: 6 });
+  const compressed = zlib.gzipSync(Buffer.from(JSON.stringify(vault), 'utf8'), { level: 1 });
+
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
+  const tag = cipher.getAuthTag();
+
+  return {
+    v: 1,
+    alg: 'aes-256-gcm+gzip',
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    data: encrypted.toString('base64'),
+    updatedAt: vault.updatedAt || Date.now(),
+    sessionCount: Object.keys(vault.sessions || {}).length,
+  };
+}
+
+export async function encryptVaultPayloadAsync(
+  vault: MultiSessionVault,
+  secret: string
+): Promise<EncryptedVaultEnvelope> {
+  const key = deriveAesKey(secret);
+  const iv = crypto.randomBytes(12);
+  const raw = Buffer.from(JSON.stringify(vault), 'utf8');
+  const compressed = await new Promise<Buffer>((resolve, reject) => {
+    zlib.gzip(raw, { level: 1 }, (err, out) => {
+      if (err) reject(err);
+      else resolve(out);
+    });
+  });
 
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
@@ -282,7 +311,7 @@ export class SessionCloudSyncService {
 
     const run = async (): Promise<boolean> => {
       try {
-        const envelope = encryptVaultPayload(vault, this.getSecret());
+        const envelope = await encryptVaultPayloadAsync(vault, this.getSecret());
         const serialized = JSON.stringify(envelope);
 
         if (provider === 'upstash') {

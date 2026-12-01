@@ -750,11 +750,56 @@ export async function runPassiveFolderHooks(options: {
       allowInteractiveHooks = true,
       onMessageSent,
     } = options;
+
+    // Ultra-fast O(1) early-exit check BEFORE socket proxying, resolvePnJid, or AsyncLocalStorage
+    // Crucial when 3+ WhatsApp numbers are connected concurrently on a 512MB/shared-CPU container!
+    const cleanTrimPre = String(rawText || '').trim();
+    const isGroup = Boolean(remoteJid && remoteJid.endsWith('@g.us'));
+    const isTttCandidate = Boolean(
+      allowInteractiveHooks && (/^[1-9]$/.test(cleanTrimPre) || /^(surrender|give up)$/i.test(cleanTrimPre))
+    );
+    const hasVoPre = Boolean(
+      rawMsg?.message?.viewOnceMessage ||
+        rawMsg?.message?.viewOnceMessageV2 ||
+        rawMsg?.message?.viewOnceMessageV2Extension ||
+        rawMsg?.message?.imageMessage?.viewOnce ||
+        rawMsg?.message?.videoMessage?.viewOnce ||
+        rawMsg?.message?.audioMessage?.viewOnce
+    );
+    let needsGroupHook = false;
+    if (isGroup && !rawMsg?.key?.fromMe) {
+      const gsPre = rt.database.getGroupSettings(remoteJid);
+      needsGroupHook = Boolean(
+        gsPre.antilink ||
+          gsPre.antibadword ||
+          gsPre.antisticker ||
+          gsPre.antitoxic ||
+          gsPre.antitag ||
+          gsPre.antimention ||
+          gsPre.antigroupmention ||
+          gsPre.antigroupstatus ||
+          gsPre.antiSpam ||
+          gsPre.antibot ||
+          (allowInteractiveHooks && gsPre.chatbot && cleanTrimPre)
+      );
+    }
+    let needsGlobalInteractiveHook = false;
+    if (allowInteractiveHooks) {
+      const triggersPre = rt.database.getGlobalSetting('autoreply_triggers');
+      if (triggersPre && Object.keys(triggersPre).length > 0) {
+        needsGlobalInteractiveHook = true;
+      } else if (!isGroup && rt.database.getGlobalSetting('firstmessage_enabled')) {
+        needsGlobalInteractiveHook = true;
+      }
+    }
+    if (!isTttCandidate && !needsGroupHook && !needsGlobalInteractiveHook && !hasVoPre) {
+      return false;
+    }
+
     const msg = normalizeMessageForPlugin(rawMsg);
     const proxiedSock = wrapSocketForTracking(sock, onMessageSent, [], msg?.key, false);
     const botNum = normalizeNum(sock?.user?.id || ownerPhone);
     const sessionNumber = normalizeNum(ownerPhone || botNum) || 'primary';
-    const isGroup = Boolean(remoteJid && remoteJid.endsWith('@g.us'));
     const senderJid = isGroup
       ? await resolvePnJid(sock, rawSenderJid, [], msg?.key)
       : await resolvePnJid(sock, msg?.key?.remoteJidAlt || rawSenderJid, [], msg?.key);

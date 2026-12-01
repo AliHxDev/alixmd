@@ -10,6 +10,7 @@ import {
   DEFAULT_FALLBACK_WA_VERSION,
   pickHighestWaVersion,
   parseWaClientRevisionFromText,
+  SessionSyncThrottle,
 } from './runtimeResilience.ts';
 
 test('withTimeout resolves fast promises and rejects stalled promises cleanly', async () => {
@@ -290,5 +291,22 @@ test('pickHighestWaVersion never regresses to stale 405 versions and parses sw.j
   );
   assert.equal(parseWaClientRevisionFromText('<html>no revision here</html>'), null);
 });
+
+test('SessionSyncThrottle prevents multi-session backup storms while allowing forced syncs', () => {
+  const throttle = new SessionSyncThrottle(45_000);
+  assert.equal(throttle.shouldSync('923001111111', 10_000), true);
+  throttle.markSynced('923001111111', 10_000);
+
+  // Within 45s cooldown -> blocked for routine sync, allowed for force sync
+  assert.equal(throttle.shouldSync('923001111111', 25_000, false), false);
+  assert.equal(throttle.shouldSync('923001111111', 25_000, true), true);
+
+  // Separate session phone is independent
+  assert.equal(throttle.shouldSync('923002222222', 25_000, false), true);
+
+  // After 45s cooldown -> allowed again
+  assert.equal(throttle.shouldSync('923001111111', 56_000, false), true);
+});
+
 
 

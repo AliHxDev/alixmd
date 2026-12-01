@@ -1285,7 +1285,7 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
         (settings as any).menu_forward_channel_jid
       );
     }
-    whatsappService.scheduleCloudVaultSync(500);
+    whatsappService.scheduleCloudVaultSync(1500, true);
     botDb.logAudit('UPDATE_SETTINGS_BATCH', `Updated ${count} bot settings in batch`, ip);
     return res.json({ success: true, message: `${count} settings updated successfully.` });
   }
@@ -1312,7 +1312,7 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
   if (key === 'menu_image_url' || key === 'menu_image_enabled') {
     invalidateMenuImageCache();
   }
-  whatsappService.scheduleCloudVaultSync(500);
+  whatsappService.scheduleCloudVaultSync(1500, true);
   botDb.logAudit('UPDATE_SETTING', `Updated setting ${key} = ${finalValue}`, ip);
 
   res.json({ success: true, message: 'Setting updated successfully.' });

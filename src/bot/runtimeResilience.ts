@@ -292,4 +292,46 @@ export function parseWaClientRevisionFromText(body: string): WaVersionTuple | nu
   return [2, 3000, revision];
 }
 
+/**
+ * Deterministic per-key cooldown gate used to stop N active WhatsApp sessions from
+ * flooding SQLite/disk/Cloud Vault on every routine `creds.update` burst while still
+ * permitting immediate forced syncs on brand-new pairing, logout, or shutdown.
+ */
+export class SessionSyncThrottle {
+  private readonly lastSyncedAt = new Map<string, number>();
+  private readonly minIntervalMs: number;
+
+  constructor(minIntervalMs = 45_000) {
+    this.minIntervalMs = Math.max(1000, minIntervalMs);
+  }
+
+  public shouldSync(key: string, now = Date.now(), force = false): boolean {
+    const cleanKey = String(key || '').trim();
+    if (!cleanKey) return false;
+    if (force) return true;
+    const prev = this.lastSyncedAt.get(cleanKey);
+    if (prev === undefined) return true;
+    return now - prev >= this.minIntervalMs;
+  }
+
+  public markSynced(key: string, now = Date.now()): void {
+    const cleanKey = String(key || '').trim();
+    if (!cleanKey) return;
+    this.lastSyncedAt.set(cleanKey, now);
+    if (this.lastSyncedAt.size > 200) {
+      const oldest = this.lastSyncedAt.keys().next().value;
+      if (oldest) this.lastSyncedAt.delete(oldest);
+    }
+  }
+
+  public clear(key?: string): void {
+    if (key) {
+      this.lastSyncedAt.delete(key);
+    } else {
+      this.lastSyncedAt.clear();
+    }
+  }
+}
+
+
 

@@ -110,12 +110,14 @@ export class BotDatabase {
   private db: DatabaseSync;
   private dbPath: string;
   private settingsCache: Record<string, string> | null = null;
+  private sessionPrefsCache = new Map<string, SessionFeaturePrefs>();
   private commandsCache: DynamicCommandRecord[] | null = null;
   private enabledCommandsCache: DynamicCommandRecord[] | null = null;
   private commandNameLookup: Map<string, DynamicCommandRecord> | null = null;
 
   public invalidateSettingsCache(): void {
     this.settingsCache = null;
+    this.sessionPrefsCache.clear();
   }
 
   public invalidateCommandCache(): void {
@@ -1229,6 +1231,9 @@ export class BotDatabase {
     if (this.settingsCache) {
       this.settingsCache[key] = value;
     }
+    if (key.startsWith('session_prefs_')) {
+      this.sessionPrefsCache.delete(key);
+    }
   }
 
   public getSessionBotMode(sessionPhone?: string | null, isPrimary: boolean = false): 'public' | 'private' {
@@ -1270,21 +1275,29 @@ export class BotDatabase {
   }
 
   public getSessionFeaturePrefs(sessionPhone?: string | null): SessionFeaturePrefs {
-    const settings = this.getSettings();
     const cleanPhone = String(sessionPhone || '')
       .split('@')[0]
       .split(':')[0]
       .replace(/\D/g, '');
     const key = cleanPhone ? `session_prefs_${cleanPhone}` : 'session_prefs_primary';
+    const cached = this.sessionPrefsCache.get(key);
+    if (cached) {
+      return { ...cached };
+    }
+    const settings = this.getSettings();
     const rawJson = settings[key];
+    let resolved: SessionFeaturePrefs;
     if (rawJson) {
       try {
-        return normalizeSessionFeaturePrefs(JSON.parse(rawJson));
+        resolved = normalizeSessionFeaturePrefs(JSON.parse(rawJson));
       } catch {
-        // fall through to defaults
+        resolved = normalizeSessionFeaturePrefs(null);
       }
+    } else {
+      resolved = normalizeSessionFeaturePrefs(null);
     }
-    return normalizeSessionFeaturePrefs(null);
+    this.sessionPrefsCache.set(key, resolved);
+    return { ...resolved };
   }
 
   public updateSessionFeaturePrefs(
