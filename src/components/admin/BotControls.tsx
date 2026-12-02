@@ -10,6 +10,7 @@ import {
   Loader2,
   Terminal,
   ShieldAlert,
+  Download,
 } from 'lucide-react';
 import type { RestartEvent, LogEntry } from '../../types.ts';
 
@@ -20,6 +21,8 @@ interface BotControlsProps {
   recentLogs: LogEntry[];
   workerStatus?: string;
   isWhatsappConnected: boolean;
+  onDownloadAllCommandsZip?: () => void;
+  isDownloadingCommandsZip?: boolean;
 }
 
 export const BotControls: React.FC<BotControlsProps> = ({
@@ -29,6 +32,8 @@ export const BotControls: React.FC<BotControlsProps> = ({
   recentLogs,
   workerStatus = 'operational',
   isWhatsappConnected,
+  onDownloadAllCommandsZip,
+  isDownloadingCommandsZip = false,
 }) => {
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [restartReason, setRestartReason] = useState('Manual supervisor restart from admin dashboard');
@@ -65,13 +70,36 @@ export const BotControls: React.FC<BotControlsProps> = ({
   return (
     <div className="space-y-6">
       {/* Top Header */}
-      <div>
-        <h2 className="text-xl sm:text-2xl font-extrabold text-white">
-          Bot Controls & Process Management
-        </h2>
-        <p className="text-xs text-slate-400">
-          Controlled supervisor operations for bot workers and session connectivity.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <h2 className="text-xl sm:text-2xl font-extrabold text-white">
+            Bot Controls &amp; Process Management
+          </h2>
+          <p className="text-xs text-slate-400">
+            Controlled supervisor operations for bot workers, command archives and session connectivity.
+          </p>
+        </div>
+
+        {onDownloadAllCommandsZip && (
+          <button
+            type="button"
+            onClick={onDownloadAllCommandsZip}
+            disabled={isDownloadingCommandsZip}
+            className="px-4 py-2.5 rounded-xl font-extrabold text-xs text-slate-950 bg-gradient-to-r from-emerald-400 to-teal-300 hover:from-emerald-300 hover:to-teal-200 disabled:opacity-60 transition-all flex items-center justify-center space-x-2 shadow-lg shadow-emerald-500/20 cursor-pointer shrink-0"
+          >
+            {isDownloadingCommandsZip ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Packing A–Z Commands (.ZIP)...</span>
+              </>
+            ) : (
+              <>
+                <Download className="w-4 h-4" />
+                <span>Download All Commands A–Z (.ZIP)</span>
+              </>
+            )}
+          </button>
+        )}
       </div>
 
       {actionStatus && (
@@ -92,7 +120,7 @@ export const BotControls: React.FC<BotControlsProps> = ({
       )}
 
       {/* Control Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         {/* Card 1: Restart Bot Worker */}
         <div className="glass-panel-glow rounded-2xl p-6 border-slate-800 space-y-4">
           <div className="flex items-center space-x-3">
@@ -167,6 +195,46 @@ export const BotControls: React.FC<BotControlsProps> = ({
               </>
             )}
           </button>
+        </div>
+
+        {/* Card 3: Download All Commands A-to-Z (.ZIP) */}
+        <div className="glass-panel-glow rounded-2xl p-6 border-emerald-500/30 space-y-4">
+          <div className="flex items-center space-x-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 flex items-center justify-center">
+              <Download className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-white">All Commands Archive (.ZIP)</h3>
+              <p className="text-xs text-slate-400">
+                Export all 1,220+ bot commands from A to Z in one ZIP.
+              </p>
+            </div>
+          </div>
+
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Includes <code className="text-emerald-300 font-mono">commands-a-to-z/</code>, all 28 category plugin folders, custom DB commands, core engines &amp; A–Z master documentation.
+          </p>
+
+          {onDownloadAllCommandsZip && (
+            <button
+              type="button"
+              onClick={onDownloadAllCommandsZip}
+              disabled={isDownloadingCommandsZip}
+              className="w-full py-2.5 px-4 rounded-xl font-extrabold text-xs text-slate-950 bg-gradient-to-r from-emerald-400 to-teal-300 hover:from-emerald-300 hover:to-teal-200 active:scale-[0.98] transition-all flex items-center justify-center space-x-2 cursor-pointer disabled:opacity-50"
+            >
+              {isDownloadingCommandsZip ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Packing A–Z ZIP...</span>
+                </>
+              ) : (
+                <>
+                  <Download className="w-4 h-4" />
+                  <span>Download All Commands A–Z (.ZIP)</span>
+                </>
+              )}
+            </button>
+          )}
         </div>
       </div>
 

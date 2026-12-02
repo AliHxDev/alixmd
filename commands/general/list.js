@@ -78,7 +78,7 @@ module.exports = {
             name: 'cta_url',
             buttonParamsJson: JSON.stringify({
               display_text: 'Join Channel',
-              url: 'https://whatsapp.com/channel/120363403978278535@newsletter'
+              url: config.channelLink || 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m'
             })
           }
         ]

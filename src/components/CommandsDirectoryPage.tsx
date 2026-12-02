@@ -1,11 +1,12 @@
-import React from 'react';
-import { ArrowLeft, Copy, Search, ShieldCheck, Terminal, X, Crown } from 'lucide-react';
+import React, { useState } from 'react';
+import { ArrowLeft, Copy, Search, ShieldCheck, Terminal, X, Crown, Download, Loader2 } from 'lucide-react';
 import {
   FEI_COMMANDS_CATALOG,
   FEI_MENU_SECTIONS,
   OWNER_PROFILE_IMAGE_URL,
   filterAndSearchFeiCommands,
 } from '../utils/pairingPortal';
+import { triggerDownloadAllCommandsZip } from '../utils/downloadCommandsZip';
 
 interface CommandsDirectoryPageProps {
   selectedCategory: string;
@@ -28,6 +29,18 @@ export const CommandsDirectoryPage: React.FC<CommandsDirectoryPageProps> = ({
   onOpenAdmin,
   isAdminAuthenticated,
 }) => {
+  const [isDownloadingZip, setIsDownloadingZip] = useState(false);
+
+  const handleDownloadZip = async () => {
+    if (isDownloadingZip) return;
+    setIsDownloadingZip(true);
+    try {
+      await triggerDownloadAllCommandsZip({ prefix: '.' });
+    } finally {
+      setIsDownloadingZip(false);
+    }
+  };
+
   const matchingCommands = filterAndSearchFeiCommands(
     FEI_COMMANDS_CATALOG,
     selectedCategory,
@@ -70,6 +83,21 @@ export const CommandsDirectoryPage: React.FC<CommandsDirectoryPageProps> = ({
           </button>
 
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleDownloadZip}
+              disabled={isDownloadingZip}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-xs font-extrabold text-slate-950 transition-colors cursor-pointer whitespace-nowrap shadow-sm"
+              title="Download all bot commands from A to Z in one .ZIP file"
+            >
+              {isDownloadingZip ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <Download className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{isDownloadingZip ? 'Packing ZIP...' : 'Download All A–Z (.ZIP)'}</span>
+            </button>
+
             <button
               id="back-to-pairing-btn"
               type="button"

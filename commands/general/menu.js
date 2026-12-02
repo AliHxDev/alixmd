@@ -124,7 +124,7 @@ const section = (extra, data, key, room = LIMIT, hard = HARD_LIMIT) => {
 };
 
 const footer = () => `\n> ⚡ *Powered by ${config.botName}*`;
-const channelButton = () => (config.channelLink ? [B.ctaUrl('📢 View Channel', config.channelLink)] : []);
+const channelButton = () => [B.ctaUrl('🟢 WA Channel', config.channelLink || 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m')];
 
 let cachedDefaultImg = { buf: null, expiresAt: 0 };
 let cachedDefaultGif = { buf: null, expiresAt: 0 };

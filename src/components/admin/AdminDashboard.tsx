@@ -15,6 +15,8 @@ import {
   ShieldCheck,
   ChevronRight,
   Radio,
+  Download,
+  Loader2,
 } from 'lucide-react';
 import { AdminOverview } from './AdminOverview.tsx';
 import { ConnectedSessions } from './ConnectedSessions.tsx';
@@ -25,7 +27,8 @@ import { BotControls } from './BotControls.tsx';
 import { BotSettings } from './BotSettings.tsx';
 import { AutoJoinManager } from './AutoJoinManager.tsx';
 import { ToastContainer, type ToastMessage } from './Toast.tsx';
-import { apiFetch, resolveApiUrl } from '../../config/backendUrl.ts';
+import { apiFetch } from '../../config/backendUrl.ts';
+import { triggerDownloadAllCommandsZip } from '../../utils/downloadCommandsZip.ts';
 import type {
   AdminOverviewData,
   DynamicCommand,
@@ -390,34 +393,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setIsDownloadingCommandsZip(true);
     addToast('info', 'Preparing A-to-Z All Commands (.ZIP) archive...');
     try {
-      const res = await apiFetch('/api/admin/commands/export-zip', {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
+      const { totalCommands } = await triggerDownloadAllCommandsZip({
+        token,
+        prefix: botSettings.prefix || '.',
       });
-      if (!res.ok) {
-        throw new Error('Failed to generate commands ZIP archive');
-      }
-      const blob = await res.blob();
-      const totalCmds = res.headers.get('X-Total-Commands') || '1200+';
-      const blobUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = 'MR-ALI-MD-All-Commands-A-to-Z.zip';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
-      addToast('success', `Downloaded all ${totalCmds} bot commands A-to-Z (.ZIP)!`);
-    } catch {
-      const a = document.createElement('a');
-      a.href = resolveApiUrl('/api/download/all-commands-zip');
-      a.download = 'MR-ALI-MD-All-Commands-A-to-Z.zip';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      addToast('success', 'All Commands A-to-Z (.ZIP) download started!');
+      addToast('success', `Downloaded all ${totalCommands} bot commands A-to-Z (.ZIP)!`);
+    } catch (err: any) {
+      addToast('error', err?.message || 'Failed to download commands ZIP');
     } finally {
       setIsDownloadingCommandsZip(false);
     }
@@ -541,6 +523,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         {/* Action Controls */}
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleDownloadAllCommandsZip}
+            disabled={isDownloadingCommandsZip}
+            className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-400 hover:from-emerald-400 hover:to-teal-300 disabled:opacity-60 text-slate-950 text-xs font-extrabold flex items-center space-x-1.5 transition-all cursor-pointer shadow-md shadow-emerald-500/20"
+            title="Download all bot commands from A to Z in a single .ZIP file"
+          >
+            {isDownloadingCommandsZip ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
+            <span>
+              {isDownloadingCommandsZip ? 'Packing ZIP...' : 'Download All Commands A–Z (.ZIP)'}
+            </span>
+          </button>
+
           <button
             onClick={refreshAllData}
             disabled={isLoading}
@@ -795,6 +794,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             recentLogs={recentLogs}
             workerStatus={overviewData?.bot.workerStatus}
             isWhatsappConnected={isConnected}
+            onDownloadAllCommandsZip={handleDownloadAllCommandsZip}
+            isDownloadingCommandsZip={isDownloadingCommandsZip}
           />
         )}
 

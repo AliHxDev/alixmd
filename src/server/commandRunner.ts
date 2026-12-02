@@ -35,7 +35,6 @@ const FORBIDDEN_PATTERNS = [
   { pattern: /\bexecSync\s*\(/, reason: 'Synchronous shell execution is prohibited' },
   { pattern: /\bspawn\s*\(/, reason: 'Process spawning is prohibited' },
   { pattern: /\bprocess\.exit\b/, reason: 'Process termination is prohibited' },
-  { pattern: /\bprocess\.env\b/, reason: 'Environment variables access is restricted' },
   { pattern: /\bprocess\.kill\b/, reason: 'Process signalling is prohibited' },
   { pattern: /\bfs\.unlink\b/, reason: 'File deletion is prohibited' },
   { pattern: /\bfs\.rm\b/, reason: 'File removal is prohibited' },
@@ -44,6 +43,8 @@ const FORBIDDEN_PATTERNS = [
   { pattern: /\beval\s*\(/, reason: 'Dynamic eval execution is prohibited' },
   { pattern: /\bFunction\s*\(/, reason: 'Dynamic Function constructor is prohibited' },
 ];
+
+const OFFICIAL_CHANNEL_LINK = 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m';
 
 const baileysModule: any = {
   ...baileysPkg,
@@ -81,9 +82,71 @@ const ALLOWED_MODULES: Record<string, any> = {
 };
 
 /**
+ * Builds a strictly isolated, read-only process shim for sandboxed plugins.
+ * Never exposes real host environment secrets; only exposes safe public bot metadata.
+ */
+function createSandboxProcess(botContext?: {
+  prefix?: string;
+  botName?: string;
+  ownerName?: string;
+  uptimeSec?: number;
+}) {
+  const safeEnv: Record<string, string | undefined> = Object.freeze({
+    NODE_ENV: process.env.NODE_ENV || 'production',
+    TZ: process.env.TZ || 'Asia/Karachi',
+    BOT_NAME: botContext?.botName || 'MR ALI MD',
+    PREFIX: botContext?.prefix || '.',
+    OWNER_NAME: botContext?.ownerName || 'MR ALI MD',
+    CHANNEL_LINK: OFFICIAL_CHANNEL_LINK,
+  });
+
+  return Object.freeze({
+    env: safeEnv,
+    version: process.version,
+    platform: process.platform,
+    arch: process.arch,
+    uptime: () =>
+      typeof botContext?.uptimeSec === 'number'
+        ? botContext.uptimeSec
+        : Math.floor(process.uptime()),
+    cwd: () => '/sandbox',
+    memoryUsage: () => process.memoryUsage(),
+  });
+}
+
+function createSandboxConfigModule(botContext?: {
+  prefix?: string;
+  botName?: string;
+  ownerName?: string;
+}) {
+  const botName = botContext?.botName || 'MR ALI MD';
+  const prefix = botContext?.prefix || '.';
+  const ownerName = botContext?.ownerName || 'MR ALI MD';
+  return Object.freeze({
+    botName,
+    BOT_NAME: botName,
+    prefix,
+    PREFIX: prefix,
+    ownerName: [ownerName],
+    OWNER_NAME: ownerName,
+    packname: botName,
+    channelLink: OFFICIAL_CHANNEL_LINK,
+    CHANNEL_LINK: OFFICIAL_CHANNEL_LINK,
+    channelName: `${botName} OFFICIAL`,
+    newsletterName: `${botName} OFFICIAL`,
+    version: '3.0.0',
+  });
+}
+
+/**
  * Creates a safe require function for command sandbox execution
  */
-export function createSandboxRequire() {
+export function createSandboxRequire(botContext?: {
+  prefix?: string;
+  botName?: string;
+  ownerName?: string;
+}) {
+  const safeConfig = createSandboxConfigModule(botContext);
   return function sandboxRequire(moduleName: string) {
     if (!moduleName || typeof moduleName !== 'string') {
       throw new Error('Module name must be a non-empty string.');
@@ -92,8 +155,11 @@ export function createSandboxRequire() {
     if (ALLOWED_MODULES[cleanName]) {
       return ALLOWED_MODULES[cleanName];
     }
+    if (/^(?:\.\.?\/)*config(?:\.(?:js|cjs))?$/i.test(cleanName)) {
+      return safeConfig;
+    }
     throw new Error(
-      `Module "${cleanName}" cannot be loaded. Allowed modules: @whiskeysockets/baileys, axios, crypto, buffer, stream, util, path, url, events, os, pino.`
+      `Module "${cleanName}" cannot be loaded. Allowed modules: @whiskeysockets/baileys, axios, crypto, buffer, stream, util, path, url, events, os, pino, config.`
     );
   };
 }
@@ -211,20 +277,29 @@ function testCompileSandbox(code: string): any {
     module: { exports: {} },
     exports: {},
     require: createSandboxRequire(),
+    process: createSandboxProcess(),
     console: {
       log: () => {},
       error: () => {},
       warn: () => {},
       info: () => {},
     },
+    fetch: async () => ({ ok: false, status: 503, text: async () => '', json: async () => ({}) }),
     setTimeout: () => {},
     clearTimeout: () => {},
+    setInterval: () => {},
+    clearInterval: () => {},
     URL,
     URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    atob,
+    btoa,
     JSON,
     Math,
     Date,
     Buffer,
+    Uint8Array,
     RegExp,
     Array,
     Object,
@@ -232,6 +307,12 @@ function testCompileSandbox(code: string): any {
     Number,
     Boolean,
     Promise,
+    Map,
+    Set,
+    Error,
+    TypeError,
+    encodeURIComponent,
+    decodeURIComponent,
   };
 
   const context = vm.createContext(sandbox);
@@ -408,7 +489,8 @@ export async function executeJsCommand(
   const sandbox: any = {
     module: { exports: {} },
     exports: {},
-    require: createSandboxRequire(),
+    require: createSandboxRequire(botContext),
+    process: createSandboxProcess(botContext),
     console: {
       log: (...msg: any[]) => console.log(`[CMD LOG]`, ...msg),
       error: (...msg: any[]) => console.error(`[CMD ERR]`, ...msg),
@@ -417,12 +499,19 @@ export async function executeJsCommand(
     fetch: safeFetch,
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
     URL,
     URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    atob,
+    btoa,
     JSON,
     Math,
     Date,
     Buffer,
+    Uint8Array,
     RegExp,
     Array,
     Object,
@@ -430,6 +519,10 @@ export async function executeJsCommand(
     Number,
     Boolean,
     Promise,
+    Map,
+    Set,
+    Error,
+    TypeError,
     encodeURIComponent,
     decodeURIComponent,
   };

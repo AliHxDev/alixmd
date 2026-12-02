@@ -234,7 +234,7 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
           </button>
 
           <a
-            href="https://whatsapp.com"
+            href="https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m"
             target="_blank"
             rel="noopener noreferrer"
             className="rounded-xl bg-[#172630] hover:bg-slate-800 border border-slate-700 text-emerald-400 font-bold px-3 py-2.5 text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
@@ -392,7 +392,7 @@ export const WhatsAppMenuCarousel: React.FC<WhatsAppMenuCarouselProps> = ({
             </button>
 
             <a
-              href="https://whatsapp.com"
+              href="https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m"
               target="_blank"
               rel="noopener noreferrer"
               className="rounded-xl bg-[#111b21] hover:bg-slate-800 border border-emerald-500/40 text-emerald-400 font-bold px-3.5 py-2.5 text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"

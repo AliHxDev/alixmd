@@ -1,5 +1,5 @@
 import React from 'react';
-import { Bot, Wifi, RefreshCw, Shield, Key } from 'lucide-react';
+import { Bot, Wifi, RefreshCw, Shield, Download, Loader2 } from 'lucide-react';
 import type { BotStatus } from '../types';
 
 interface NavbarProps {
@@ -7,6 +7,8 @@ interface NavbarProps {
   onRefresh: () => void;
   isLoading: boolean;
   isAdminAuthenticated?: boolean;
+  onDownloadAllCommandsZip?: () => void;
+  isDownloadingCommandsZip?: boolean;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -14,6 +16,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   onRefresh,
   isLoading,
   isAdminAuthenticated = false,
+  onDownloadAllCommandsZip,
+  isDownloadingCommandsZip = false,
 }) => {
   const isConnected = status?.connected ?? false;
   const connectionState = status?.connectionState ?? 'idle';
@@ -52,7 +56,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         </div>
 
         {/* Center / Admin Badge */}
-        <div className="hidden md:flex items-center space-x-2 px-3 py-1 rounded-xl bg-slate-900/80 border border-slate-800 text-xs text-slate-300">
+        <div className="hidden lg:flex items-center space-x-2 px-3 py-1 rounded-xl bg-slate-900/80 border border-slate-800 text-xs text-slate-300">
           <Shield className="w-3.5 h-3.5 text-cyan-400" />
           <span className="font-semibold">Master Admin Console</span>
           {isAdminAuthenticated && (
@@ -60,8 +64,27 @@ export const Navbar: React.FC<NavbarProps> = ({
           )}
         </div>
 
-        {/* Right Status Badge & Refresh */}
-        <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+        {/* Right Download ZIP Button, Status Badge & Refresh */}
+        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          {onDownloadAllCommandsZip && (
+            <button
+              type="button"
+              onClick={onDownloadAllCommandsZip}
+              disabled={isDownloadingCommandsZip}
+              className="px-2.5 sm:px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-400 hover:from-emerald-400 hover:to-teal-300 disabled:opacity-60 text-slate-950 font-extrabold text-[11px] sm:text-xs flex items-center gap-1.5 shadow-md shadow-emerald-500/20 cursor-pointer whitespace-nowrap"
+              title="Download all bot commands from A to Z in a single .ZIP file"
+            >
+              {isDownloadingCommandsZip ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <Download className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>
+                {isDownloadingCommandsZip ? 'Packing ZIP...' : 'Download All Commands (.ZIP)'}
+              </span>
+            </button>
+          )}
+
           <div
             className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-semibold border whitespace-nowrap ${
               isConnected

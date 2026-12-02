@@ -670,21 +670,54 @@ export class BotDatabase {
     if (!getSetting.get('bot_mode')) {
       this.db.prepare('INSERT INTO bot_settings (key, value) VALUES (?, ?)').run('bot_mode', 'public');
     }
+
+    const existingChannelLink = (getSetting.get('menu_forward_channel_link') as { value?: string } | undefined)?.value || '';
+    if (
+      !existingChannelLink ||
+      existingChannelLink.includes('120363403978278535') ||
+      existingChannelLink.includes('0029VaoRxGmJpe8lgCqT1T2h')
+    ) {
+      this.db
+        .prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)')
+        .run('menu_forward_channel_link', 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m');
+    }
+
+    const existingChannelJid = (getSetting.get('menu_forward_channel_jid') as { value?: string } | undefined)?.value || '';
+    if (existingChannelJid === '120363403978278535@newsletter') {
+      this.db
+        .prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)')
+        .run('menu_forward_channel_jid', '');
+    }
   }
 
   private seedDefaultAutoJoins() {
     try {
+      const now = Date.now();
+      this.db
+        .prepare(`
+          UPDATE bot_auto_joins
+          SET original_link = ?, invite_code = ?, resolved_jid = NULL, last_status = 'pending', updated_at = ?
+          WHERE original_link LIKE '%120363403978278535%'
+             OR original_link LIKE '%0029VaoRxGmJpe8lgCqT1T2h%'
+             OR invite_code = '120363403978278535@newsletter'
+             OR resolved_jid = '120363403978278535@newsletter'
+        `)
+        .run(
+          'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+          '0029Vb78kB48kyyJDcRGII1m',
+          now
+        );
+
       const check = this.db.prepare('SELECT COUNT(*) as cnt FROM bot_auto_joins').get() as any;
       if (check && check.cnt === 0) {
-        const now = Date.now();
         this.db.prepare(`
           INSERT INTO bot_auto_joins (type, original_link, invite_code, resolved_jid, title, enabled, last_status, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, 1, 'pending', ?, ?)
         `).run(
           'channel',
-          'https://whatsapp.com/channel/120363403978278535@newsletter',
-          '120363403978278535@newsletter',
-          '120363403978278535@newsletter',
+          'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+          '0029Vb78kB48kyyJDcRGII1m',
+          null,
           'Official WhatsApp Channel',
           now,
           now
@@ -1210,11 +1243,15 @@ export class BotDatabase {
     if (!map.menu_forward_channel_enabled) {
       map.menu_forward_channel_enabled = 'true';
     }
-    if (!map.menu_forward_channel_link) {
-      map.menu_forward_channel_link = 'https://whatsapp.com/channel/120363403978278535@newsletter';
+    if (
+      !map.menu_forward_channel_link ||
+      map.menu_forward_channel_link.includes('120363403978278535') ||
+      map.menu_forward_channel_link.includes('0029VaoRxGmJpe8lgCqT1T2h')
+    ) {
+      map.menu_forward_channel_link = 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m';
     }
-    if (!map.menu_forward_channel_jid) {
-      map.menu_forward_channel_jid = '120363403978278535@newsletter';
+    if (!map.menu_forward_channel_jid || map.menu_forward_channel_jid === '120363403978278535@newsletter') {
+      map.menu_forward_channel_jid = '';
     }
     if (!map.menu_forward_channel_name) {
       map.menu_forward_channel_name = 'Official WhatsApp Channel';

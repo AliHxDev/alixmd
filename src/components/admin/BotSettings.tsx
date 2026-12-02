@@ -59,8 +59,8 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
     custom_pairing_code_enabled: 'false',
     custom_pairing_code: 'AL1XMD24',
     menu_forward_channel_enabled: 'true',
-    menu_forward_channel_link: 'https://whatsapp.com/channel/120363403978278535@newsletter',
-    menu_forward_channel_jid: '120363403978278535@newsletter',
+    menu_forward_channel_link: 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+    menu_forward_channel_jid: '',
     menu_forward_channel_name: 'Official WhatsApp Channel',
     bot_mode: 'public',
   });
@@ -1137,8 +1137,8 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      handleChange('menu_forward_channel_link', 'https://whatsapp.com/channel/120363403978278535@newsletter');
-                      handleChange('menu_forward_channel_jid', '120363403978278535@newsletter');
+                      handleChange('menu_forward_channel_link', 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m');
+                      handleChange('menu_forward_channel_jid', '');
                       handleChange('menu_forward_channel_name', 'ALI-MD Official Updates');
                     }}
                     className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] text-emerald-300 transition-colors cursor-pointer"
@@ -1148,8 +1148,8 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      handleChange('menu_forward_channel_link', 'https://whatsapp.com/channel/120363403978278535@newsletter');
-                      handleChange('menu_forward_channel_jid', '120363403978278535@newsletter');
+                      handleChange('menu_forward_channel_link', 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m');
+                      handleChange('menu_forward_channel_jid', '');
                       handleChange('menu_forward_channel_name', 'Ali-X MD Community');
                     }}
                     className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 transition-colors cursor-pointer"

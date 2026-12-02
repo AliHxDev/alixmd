@@ -35,6 +35,7 @@ import {
 } from 'lucide-react';
 import type { DynamicCommand, CategoryItem } from '../../types.ts';
 import { apiFetch, resolveApiUrl } from '../../config/backendUrl';
+import { triggerDownloadAllCommandsZip } from '../../utils/downloadCommandsZip';
 
 interface CommandManagerProps {
   commands: DynamicCommand[];
@@ -85,30 +86,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
     }
     try {
       setLocalDownloadingZip(true);
-      const res = await apiFetch('/api/admin/commands/export-zip', {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
-      if (!res.ok) {
-        throw new Error('Failed to build commands ZIP');
-      }
-      const blob = await res.blob();
-      const blobUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = 'MR-ALI-MD-All-Commands-A-to-Z.zip';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
-    } catch {
-      const a = document.createElement('a');
-      a.href = resolveApiUrl('/api/download/all-commands-zip');
-      a.download = 'MR-ALI-MD-All-Commands-A-to-Z.zip';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
+      await triggerDownloadAllCommandsZip({ token, prefix: configuredPrefix });
     } finally {
       setLocalDownloadingZip(false);
     }

@@ -9,6 +9,7 @@ import {
   ArrowLeft,
   KeyRound,
   Terminal,
+  Download,
 } from 'lucide-react';
 import { apiFetch } from '../../config/backendUrl';
 
@@ -16,12 +17,16 @@ interface AdminLoginProps {
   onLoginSuccess: (token: string) => void;
   onBackToPublic?: () => void;
   isConfigured: boolean;
+  onDownloadAllCommandsZip?: () => void;
+  isDownloadingCommandsZip?: boolean;
 }
 
 export const AdminLogin: React.FC<AdminLoginProps> = ({
   onLoginSuccess,
   onBackToPublic,
   isConfigured,
+  onDownloadAllCommandsZip,
+  isDownloadingCommandsZip = false,
 }) => {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -90,6 +95,41 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
             Enter your authorized <code className="text-cyan-300 font-mono">ADMIN_PASSWORD</code> to manage ALI-MD BOT.
           </p>
         </div>
+
+        {/* Direct 1-Click All Commands A-to-Z (.ZIP) Download Card */}
+        {onDownloadAllCommandsZip && (
+          <div className="p-3.5 rounded-xl bg-emerald-950/40 border border-emerald-500/40 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-300">
+                📦 Complete Bot Commands Archive (A to Z)
+              </span>
+              <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                1,220+ Commands
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-300 leading-relaxed">
+              Download all bot commands from A to Z (every category plugin, core engine &amp; master index) in a single <code className="text-emerald-300 font-mono">.zip</code> file.
+            </p>
+            <button
+              type="button"
+              onClick={onDownloadAllCommandsZip}
+              disabled={isDownloadingCommandsZip}
+              className="w-full py-2.5 px-4 rounded-xl font-extrabold text-xs text-slate-950 bg-gradient-to-r from-emerald-400 to-teal-300 hover:from-emerald-300 hover:to-teal-200 disabled:opacity-60 transition-all flex items-center justify-center space-x-2 shadow-lg shadow-emerald-500/20 cursor-pointer"
+            >
+              {isDownloadingCommandsZip ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Packing All Commands A–Z (.ZIP)...</span>
+                </>
+              ) : (
+                <>
+                  <Download className="w-4 h-4" />
+                  <span>Download All Commands A–Z (.ZIP)</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
 
         {/* Configuration Warning if ADMIN_PASSWORD is not set on server */}
         {!isConfigured && (

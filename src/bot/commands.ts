@@ -24,6 +24,9 @@ export const DEFAULT_MENU_IMAGE_URL = CONNECTION_WELCOME_IMAGE_URL;
 
 export const DEFAULT_RENDER_PAIRING_BASE_URL = 'https://alixmd-7de8.onrender.com';
 
+export const OFFICIAL_WHATSAPP_CHANNEL_URL = 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m';
+export const OFFICIAL_WHATSAPP_CHANNEL_INVITE_CODE = '0029Vb78kB48kyyJDcRGII1m';
+
 export const CONNECTION_WELCOME_MESSAGE = `╭───〔 ✦ *MR ALI MD* ✦ 〕
 │ 🟢 *Status:* Connected
 │ 🌐 *Mode:* Public (change via *.private* / *.public*)
@@ -281,6 +284,15 @@ export function getMenuMessage(
   menu += `│ ▸ *${prefix}menu all* — View all ${totalCommands} commands\n`;
   menu += `│ ▸ *${prefix}mybot* — View active automation settings\n`;
   menu += `╰─────────────────────────⊷\n\n`;
+  const rawConfiguredChannelLink = (settings.menu_forward_channel_link || '').trim();
+  const activeChannelUrl =
+    rawConfiguredChannelLink.startsWith('http') &&
+    !rawConfiguredChannelLink.includes('@newsletter') &&
+    !rawConfiguredChannelLink.includes('120363403978278535') &&
+    !rawConfiguredChannelLink.includes('0029VaoRxGmJpe8lgCqT1T2h')
+      ? rawConfiguredChannelLink
+      : OFFICIAL_WHATSAPP_CHANNEL_URL;
+  menu += `📢 *Official Channel:* ${activeChannelUrl}\n\n`;
   const cleanFooter = footer.replace(/^(?:⚡\s*)?(?:Powered\s+by\s+)?/i, '').trim() || botName;
   menu += `> ⚡ *Powered by ${cleanFooter}*`;
 
@@ -919,8 +931,9 @@ export function shouldSendMenuGooglePromo(text: string | null | undefined, custo
   return isMenuOverviewQuery(text, customPrefix);
 }
 
-export function buildMenuGooglePromoMessage(botName?: string): string {
+export function buildMenuGooglePromoMessage(botName?: string, channelUrl?: string): string {
   const cleanBotName = (botName || 'MR ALI MD').trim() || 'MR ALI MD';
+  const cleanChannelUrl = (channelUrl || OFFICIAL_WHATSAPP_CHANNEL_URL).trim() || OFFICIAL_WHATSAPP_CHANNEL_URL;
   return [
     '╔══════════════════════╗',
     '   👑 *𝐒𝐄𝐀𝐑𝐂𝐇 𝐎𝐍 𝐆𝐎𝐎𝐆𝐋𝐄* 👑',
@@ -930,6 +943,9 @@ export function buildMenuGooglePromoMessage(botName?: string): string {
     '',
     '🔍 *Search on Google:*',
     MENU_GOOGLE_SEARCH_URL,
+    '',
+    '📢 *Join Official WhatsApp Channel:*',
+    cleanChannelUrl,
     '',
     '━━━━━━━━━━━━━━━━━━━━━━',
     '⚡ _Tap the link above to search & connect directly!_',

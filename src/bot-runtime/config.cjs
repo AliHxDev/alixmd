@@ -27,8 +27,8 @@ const base = {
     .filter(Boolean),
   packname: process.env.PACKNAME || 'MR ALI MD',
   version: '3.0.0',
-  newsletterJid: process.env.NEWSLETTER_JID || '120363403978278535@newsletter',
-  channelLink: process.env.CHANNEL_LINK || 'https://whatsapp.com/channel/120363403978278535@newsletter',
+  newsletterJid: process.env.NEWSLETTER_JID || '',
+  channelLink: process.env.CHANNEL_LINK || 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
   channelName: process.env.CHANNEL_NAME || 'MR ALI MD OFFICIAL',
   newsletterName: process.env.NEWSLETTER_NAME || 'MR ALI MD OFFICIAL',
   groupLink: process.env.GROUP_LINK || 'https://chat.whatsapp.com',
@@ -148,14 +148,23 @@ const config = {
   },
   get newsletterJid() {
     const s = getLiveSettings();
-    return s.menu_forward_channel_jid || s.newsletter_jid || base.newsletterJid;
+    const candidate = s.menu_forward_channel_jid || s.newsletter_jid || base.newsletterJid || '';
+    return candidate === '120363403978278535@newsletter' ? '' : candidate;
   },
   set newsletterJid(v) {
     base.newsletterJid = v;
   },
   get channelLink() {
     const s = getLiveSettings();
-    return s.menu_forward_channel_link || s.channel_link || base.channelLink;
+    const candidate = s.menu_forward_channel_link || s.channel_link || base.channelLink || '';
+    if (
+      !candidate ||
+      candidate.includes('120363403978278535') ||
+      candidate.includes('0029VaoRxGmJpe8lgCqT1T2h')
+    ) {
+      return 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m';
+    }
+    return candidate;
   },
   set channelLink(v) {
     base.channelLink = v;

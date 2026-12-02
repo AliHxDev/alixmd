@@ -9,6 +9,7 @@ import {
   getBackendBaseUrl,
   setSavedBackendBaseUrl,
 } from './config/backendUrl';
+import { triggerDownloadAllCommandsZip } from './utils/downloadCommandsZip';
 import type { BotStatus } from './types';
 
 const ADMIN_TOKEN_KEY = 'ali_md_admin_token';
@@ -43,6 +44,7 @@ function formatUptime(seconds?: number): string {
 export default function App() {
   const [status, setStatus] = useState<BotStatus | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [isDownloadingCommandsZip, setIsDownloadingCommandsZip] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>(getInitialViewMode);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
@@ -252,6 +254,16 @@ export default function App() {
     );
   }
 
+  const handleGlobalDownloadCommandsZip = async () => {
+    if (isDownloadingCommandsZip) return;
+    setIsDownloadingCommandsZip(true);
+    try {
+      await triggerDownloadAllCommandsZip({ token: adminToken, prefix: '.' });
+    } finally {
+      setIsDownloadingCommandsZip(false);
+    }
+  };
+
   const isStandaloneVercelPortal =
     typeof window !== 'undefined' &&
     Boolean((window as any).__HIDE_DEPLOY_BAR__);
@@ -293,6 +305,17 @@ export default function App() {
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            onClick={handleGlobalDownloadCommandsZip}
+            disabled={isDownloadingCommandsZip}
+            className="px-2.5 py-1 rounded-lg bg-cyan-400 hover:bg-cyan-300 disabled:opacity-60 text-slate-950 font-extrabold text-[11px] transition cursor-pointer shadow-sm shadow-cyan-500/20"
+            title="Download all bot commands from A to Z in one .ZIP file"
+          >
+            {isDownloadingCommandsZip
+              ? '⏳ Packing Commands ZIP...'
+              : '📦 Download All Commands A–Z (.ZIP)'}
+          </button>
           <a
             href="/api/download/bot-folder"
             className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-[11px] transition"
@@ -396,6 +419,8 @@ export default function App() {
         }}
         isLoading={isLoading}
         isAdminAuthenticated={isAdminAuthenticated}
+        onDownloadAllCommandsZip={handleGlobalDownloadCommandsZip}
+        isDownloadingCommandsZip={isDownloadingCommandsZip}
       />
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-10 flex flex-col justify-start">
@@ -412,6 +437,8 @@ export default function App() {
               onLoginSuccess={handleAdminLoginSuccess}
               isConfigured={isAdminConfigured}
               onBackToPublic={() => setViewMode('portal')}
+              onDownloadAllCommandsZip={handleGlobalDownloadCommandsZip}
+              isDownloadingCommandsZip={isDownloadingCommandsZip}
             />
           </div>
         )}

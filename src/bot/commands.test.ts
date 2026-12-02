@@ -19,6 +19,7 @@ import {
   formatUptime,
   formatBotLocalTime,
   formatBotLocalDate,
+  getMenuMessage,
   getCategorySubmenuMessage,
 } from './commands.ts';
 import { FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS } from './commandCatalog.ts';
@@ -410,6 +411,15 @@ test('shouldSendMenuGooglePromo and buildMenuGooglePromoMessage produce VIP foll
   const promo = buildMenuGooglePromoMessage('MR ALI MD');
   assert.ok(promo.includes('Search on Google'), 'Promo should include Search on Google heading');
   assert.ok(promo.includes('MR ALI MD'), 'Promo should include bot name');
+  assert.ok(
+    promo.includes('https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m'),
+    'Promo should include the official WhatsApp channel link'
+  );
+  const menuText = getMenuMessage('Ali');
+  assert.ok(
+    menuText.includes('https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m'),
+    'Menu message should include the official WhatsApp channel link'
+  );
   assert.ok(
     promo.split('\n').some((line) => line.trim() === MENU_GOOGLE_SEARCH_URL),
     'Google Search URL should appear cleanly on its own line for clickable WhatsApp link preview'
