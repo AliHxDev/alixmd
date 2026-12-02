@@ -72,6 +72,7 @@ import {
   extractEditedMessageDetails,
   getPreviousTextForEditedMessage,
   registerKnownSessionJids,
+  trimMemoryCachesForPressure,
   type EditedMessageDetails,
 } from '../bot/messageCache.ts';
 import {
@@ -138,6 +139,8 @@ import {
   pickHighestWaVersion,
   parseWaClientRevisionFromText,
   SessionSyncThrottle,
+  AsyncConcurrencyLimiter,
+  evaluateMemoryPressureLevel,
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 
@@ -598,8 +601,53 @@ class WhatsAppService {
   private secondaryConnectingSince = new Map<string, { startedAt: number; dir: string; sourceLabel: string }>();
   private watchdogInterval: NodeJS.Timeout | null = null;
   private absentRecoveryLimiter = new AbsentRecoveryLimiter();
+  private mediaDownloadLimiter = new AsyncConcurrencyLimiter(2);
   private primaryWatchdogProbeFailures = 0;
   private secondaryWatchdogProbeFailures = new Map<string, number>();
+
+  private recordBotSentId(sentId?: string | null): void {
+    const clean = String(sentId || '').trim();
+    if (!clean) return;
+    this.botSentMessageIds.add(clean);
+    while (this.botSentMessageIds.size > 800) {
+      const oldest = this.botSentMessageIds.values().next().value;
+      if (!oldest) break;
+      this.botSentMessageIds.delete(oldest);
+    }
+  }
+
+  private checkAndRelieveMemoryPressure(): void {
+    try {
+      const mem = process.memoryUsage();
+      const level = evaluateMemoryPressureLevel({
+        rssBytes: mem.rss,
+        heapUsedBytes: mem.heapUsed,
+      });
+      if (level === 'normal') return;
+
+      trimMemoryCachesForPressure(level);
+      if (level === 'critical') {
+        menuImageCache.invalidate();
+      } else {
+        menuImageCache.pruneExpired();
+      }
+      while (this.processedMessageIds.size > (level === 'critical' ? 800 : 2000)) {
+        const first = this.processedMessageIds.values().next().value;
+        if (!first) break;
+        this.processedMessageIds.delete(first);
+      }
+      while (this.botSentMessageIds.size > 400) {
+        const first = this.botSentMessageIds.values().next().value;
+        if (!first) break;
+        this.botSentMessageIds.delete(first);
+      }
+      if (typeof (globalThis as any).gc === 'function') {
+        try {
+          (globalThis as any).gc();
+        } catch {}
+      }
+    } catch {}
+  }
 
   // Metrics for admin monitoring
   private processedMessagesCount = 0;
@@ -1175,6 +1223,9 @@ class WhatsAppService {
             }).catch(() => {});
           }
         }
+
+        // 5. Proactive Render 512MB RAM Guardian: trim volatile buffers & run GC before OOM
+        this.checkAndRelieveMemoryPressure();
       } catch (err: any) {
         console.warn(`[Watchdog Error] ${err.message}`);
       }
@@ -3308,7 +3359,7 @@ class WhatsAppService {
     try {
       await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
-      const result = await resolveAndDownloadTikTok(tiktokUrl);
+      const result = await this.mediaDownloadLimiter.run(() => resolveAndDownloadTikTok(tiktokUrl));
       const { media } = result;
       const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
 
@@ -3383,7 +3434,7 @@ class WhatsAppService {
         }
       }
 
-      if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+      if (sent?.key?.id) this.recordBotSentId(sent.key.id);
 
       this.executedCommandsCount++;
       await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
@@ -3392,6 +3443,7 @@ class WhatsAppService {
         `🎵 Auto-TikTok ${activeVideo.isHd ? 'HD' : 'SD'} (${sizeMb} MB via ${media.provider}) sent for ${senderName}`,
         'success'
       );
+      this.checkAndRelieveMemoryPressure();
     } catch (err: any) {
       await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
       this.addLog(`Auto-TikTok warning (${tiktokUrl.slice(0, 48)}): ${err?.message || err}`, 'warn');
@@ -3411,7 +3463,7 @@ class WhatsAppService {
     try {
       await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
-      const result = await resolveAndDownloadSocialMedia(socialMatch);
+      const result = await this.mediaDownloadLimiter.run(() => resolveAndDownloadSocialMedia(socialMatch));
       const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
       const caption = formatAutoSocialCaption({
         platform: result.platform,
@@ -3461,7 +3513,7 @@ class WhatsAppService {
         sent = await sock.sendMessage(remoteJid, payload);
       }
 
-      if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+      if (sent?.key?.id) this.recordBotSentId(sent.key.id);
       this.executedCommandsCount++;
       await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
       const sizeMb = (result.video.sizeBytes / (1024 * 1024)).toFixed(1);
@@ -3469,6 +3521,7 @@ class WhatsAppService {
         `🎬 Auto-DL [${socialMatch.platform.toUpperCase()}] (${sizeMb} MB via ${result.media.provider}) sent for ${senderName}`,
         'success'
       );
+      this.checkAndRelieveMemoryPressure();
     } catch (err: any) {
       await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
       this.addLog(

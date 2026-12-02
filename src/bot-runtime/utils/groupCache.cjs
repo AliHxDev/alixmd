@@ -1,5 +1,19 @@
 const cache = new Map();
 const TTL_MS = 60000;
+const MAX_CACHED_GROUPS = 80;
+
+function evictStaleOrExcess(now = Date.now()) {
+  for (const [k, v] of cache.entries()) {
+    if (!v || now - v.at >= TTL_MS) {
+      cache.delete(k);
+    }
+  }
+  while (cache.size > MAX_CACHED_GROUPS) {
+    const oldest = cache.keys().next().value;
+    if (!oldest) break;
+    cache.delete(oldest);
+  }
+}
 
 async function getCachedGroupMetadata(sock, groupId, force = false) {
   if (!groupId || !sock?.groupMetadata) return null;
@@ -7,7 +21,13 @@ async function getCachedGroupMetadata(sock, groupId, force = false) {
   const hit = cache.get(groupId);
   if (!force && hit && now - hit.at < TTL_MS) return hit.meta;
   const meta = await sock.groupMetadata(groupId);
-  cache.set(groupId, { meta, at: now });
+  if (meta) {
+    cache.delete(groupId);
+    cache.set(groupId, { meta, at: now });
+    if (cache.size > MAX_CACHED_GROUPS) {
+      evictStaleOrExcess(now);
+    }
+  }
   return meta;
 }
 

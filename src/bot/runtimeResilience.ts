@@ -333,5 +333,75 @@ export class SessionSyncThrottle {
   }
 }
 
+/**
+ * Lightweight FIFO concurrency semaphore to prevent parallel heavy media downloads
+ * (e.g. multiple simultaneous 15-24 MB TikTok/Instagram/YouTube buffers across 3+ sessions)
+ * from spiking RSS above Render's 512 MB hard limit.
+ */
+export class AsyncConcurrencyLimiter {
+  private readonly maxConcurrent: number;
+  private activeCount = 0;
+  private readonly waitQueue: Array<() => void> = [];
 
+  constructor(maxConcurrent = 2) {
+    this.maxConcurrent = Math.max(1, Math.floor(maxConcurrent));
+  }
 
+  public getActiveCount(): number {
+    return this.activeCount;
+  }
+
+  public getQueuedCount(): number {
+    return this.waitQueue.length;
+  }
+
+  public async run<T>(task: () => Promise<T>): Promise<T> {
+    if (this.activeCount >= this.maxConcurrent) {
+      await new Promise<void>((resolve) => {
+        this.waitQueue.push(resolve);
+      });
+    }
+    this.activeCount++;
+    try {
+      return await task();
+    } finally {
+      this.activeCount = Math.max(0, this.activeCount - 1);
+      const next = this.waitQueue.shift();
+      if (next) {
+        next();
+      }
+    }
+  }
+}
+
+export type MemoryPressureLevel = 'normal' | 'elevated' | 'critical';
+
+/**
+ * Evaluates Node.js container RSS / heap usage against 512 MB Render limits:
+ * - 'normal': < 340 MB RSS and < 260 MB heapUsed
+ * - 'elevated': >= 340 MB RSS or >= 260 MB heapUsed -> trim volatile media caches + run GC
+ * - 'critical': >= 410 MB RSS or >= 320 MB heapUsed -> purge all non-essential RAM buffers + run GC
+ */
+export function evaluateMemoryPressureLevel(params: {
+  rssBytes: number;
+  heapUsedBytes: number;
+  elevatedRssMb?: number;
+  criticalRssMb?: number;
+  elevatedHeapMb?: number;
+  criticalHeapMb?: number;
+}): MemoryPressureLevel {
+  const rssMb = params.rssBytes / (1024 * 1024);
+  const heapMb = params.heapUsedBytes / (1024 * 1024);
+  const criticalRss = params.criticalRssMb ?? 410;
+  const criticalHeap = params.criticalHeapMb ?? 320;
+  const elevatedRss = params.elevatedRssMb ?? 340;
+  const elevatedHeap = params.elevatedHeapMb ?? 260;
+
+  if (rssMb >= criticalRss || heapMb >= criticalHeap) {
+    return 'critical';
+  }
+  if (rssMb >= elevatedRss || heapMb >= elevatedHeap) {
+    return 'elevated';
+  }
+  return 'normal';
+}

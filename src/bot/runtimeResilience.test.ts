@@ -11,6 +11,8 @@ import {
   pickHighestWaVersion,
   parseWaClientRevisionFromText,
   SessionSyncThrottle,
+  AsyncConcurrencyLimiter,
+  evaluateMemoryPressureLevel,
 } from './runtimeResilience.ts';
 
 test('withTimeout resolves fast promises and rejects stalled promises cleanly', async () => {
@@ -308,5 +310,40 @@ test('SessionSyncThrottle prevents multi-session backup storms while allowing fo
   assert.equal(throttle.shouldSync('923001111111', 56_000, false), true);
 });
 
+test('AsyncConcurrencyLimiter enforces maxConcurrency and drains queued tasks in FIFO order', async () => {
+  const limiter = new AsyncConcurrencyLimiter(2);
+  let active = 0;
+  let maxObservedActive = 0;
+  const finishOrder: number[] = [];
 
+  const createTask = (id: number, delayMs: number) =>
+    limiter.run(async () => {
+      active++;
+      if (active > maxObservedActive) maxObservedActive = active;
+      await new Promise((r) => setTimeout(r, delayMs));
+      active--;
+      finishOrder.push(id);
+      return id;
+    });
 
+  const results = await Promise.all([
+    createTask(1, 25),
+    createTask(2, 25),
+    createTask(3, 10),
+    createTask(4, 10),
+  ]);
+
+  assert.deepEqual(results, [1, 2, 3, 4]);
+  assert.equal(maxObservedActive, 2);
+  assert.equal(limiter.getActiveCount(), 0);
+  assert.equal(limiter.getQueuedCount(), 0);
+});
+
+test('evaluateMemoryPressureLevel detects normal, elevated, and critical RAM thresholds for 512MB containers', () => {
+  const mb = (n: number) => n * 1024 * 1024;
+  assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(210), heapUsedBytes: mb(130) }), 'normal');
+  assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(350), heapUsedBytes: mb(200) }), 'elevated');
+  assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(290), heapUsedBytes: mb(270) }), 'elevated');
+  assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(425), heapUsedBytes: mb(250) }), 'critical');
+  assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(360), heapUsedBytes: mb(330) }), 'critical');
+});

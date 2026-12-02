@@ -4,11 +4,11 @@ import path from 'path';
 import * as baileysModule from '@whiskeysockets/baileys';
 import { botDb } from '../server/db.ts';
 
-const MAX_MEMORY_CACHE = 1200;
+const MAX_MEMORY_CACHE = 450;
 const memoryStore = new Map<string, any>();
 
-const MAX_VO_BUFFER_ENTRIES = 24;
-const MAX_VO_BUFFER_BYTES = 10 * 1024 * 1024; // 10 MB RAM cap (VO up to 10 MB also cached to /tmp)
+const MAX_VO_BUFFER_ENTRIES = 10;
+const MAX_VO_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MB RAM cap (VO up to 10 MB also cached to /tmp disk)
 export interface CachedViewOnceBufferEntry {
   msgId: string;
   remoteJid: string;
@@ -228,8 +228,13 @@ function recordChatViewOnce(
     };
     const list = existingList.filter((item) => item.msgId !== cleanId);
     list.unshift(merged);
-    if (list.length > 15) list.length = 15;
+    if (list.length > 10) list.length = 10;
     recentViewOnceByChat.set(k, list);
+  }
+  while (recentViewOnceByChat.size > 120) {
+    const oldestChat = recentViewOnceByChat.keys().next().value;
+    if (!oldestChat || oldestChat === '__global__') break;
+    recentViewOnceByChat.delete(oldestChat);
   }
 }
 
@@ -518,7 +523,7 @@ const editedMessageHistoryStore = new Map<string, string>();
 const initialMessageTextStore = new Map<string, string>();
 const messageSecretStore = new Map<string, Buffer>();
 const knownSessionJids = new Set<string>();
-const MAX_EDIT_HISTORY = 1200;
+const MAX_EDIT_HISTORY = 400;
 
 export function registerKnownSessionJids(jids: Array<string | null | undefined>): void {
   const jidNormalizedUser =
@@ -538,6 +543,11 @@ export function registerKnownSessionJids(jids: Array<string | null | undefined>)
     if (bare && domain) {
       knownSessionJids.add(`${bare}@${domain}`);
     }
+  }
+  while (knownSessionJids.size > 200) {
+    const oldest = knownSessionJids.values().next().value;
+    if (!oldest) break;
+    knownSessionJids.delete(oldest);
   }
 }
 
@@ -1229,12 +1239,12 @@ export interface CachedMediaBuffer {
   timestamp: number;
 }
 
-const MAX_GENERAL_MEDIA_ENTRIES = 16;
-const MAX_GENERAL_MEDIA_BYTES = 8 * 1024 * 1024;
+const MAX_GENERAL_MEDIA_ENTRIES = 6;
+const MAX_GENERAL_MEDIA_BYTES = 3 * 1024 * 1024;
 const generalMediaBufferStore = new Map<string, CachedMediaBuffer>();
 let generalMediaTotalBytes = 0;
 
-const MAX_STATUS_ENTRIES = 30;
+const MAX_STATUS_ENTRIES = 12;
 const statusCacheBySession = new Map<string, Array<{ msgId: string; participant: string; pushName: string; msg: any; timestamp: number }>>();
 
 export function cacheStatusMessage(sessionKey: string, msg: any): void {
@@ -1352,12 +1362,13 @@ export function triggerGeneralMediaPreDownload(msgId: string, remoteJid: string,
   const entry = findMediaEntry(msgObj);
   if (!entry) return;
   const fileLen = Number(entry.node?.fileLength || entry.node?.file_length || 0);
-  if (fileLen > 4 * 1024 * 1024) return;
+  // Cap eager Anti-Delete RAM pre-download to 1.5 MB (images, stickers, voice notes)
+  if (fileLen > 1536 * 1024) return;
 
   inFlightPreDownloads.add(`gen:${cleanId}`);
   void (async () => {
     try {
-      const downloaded = await downloadMediaBufferFromMessage(msgObj, 4 * 1024 * 1024);
+      const downloaded = await downloadMediaBufferFromMessage(msgObj, 1536 * 1024);
       if (!downloaded) return;
 
       const existing = generalMediaBufferStore.get(cleanId);
@@ -1392,6 +1403,46 @@ export function triggerGeneralMediaPreDownload(msgId: string, remoteJid: string,
   })();
 }
 
+/**
+ * Proactively trims or purges volatile in-memory media buffers when container RSS
+ * approaches Render's 512 MB limit. View-Once buffers remain recoverable from `/tmp`
+ * disk cache and media protos remain recoverable from SQLite.
+ */
+export function trimMemoryCachesForPressure(level: 'elevated' | 'critical'): void {
+  // Always clear general media RAM buffers first (view-once is backed by /tmp disk & SQLite)
+  generalMediaBufferStore.clear();
+  generalMediaTotalBytes = 0;
+
+  if (level === 'critical') {
+    viewOnceBufferStore.clear();
+    viewOnceBufferTotalBytes = 0;
+    memoryStore.clear();
+    statusCacheBySession.clear();
+    editedMessageHistoryStore.clear();
+    initialMessageTextStore.clear();
+  } else {
+    // Elevated: trim viewOnceBufferStore & memoryStore to 50% capacity
+    while (viewOnceBufferStore.size > 3) {
+      const oldestKey = viewOnceBufferStore.keys().next().value;
+      if (!oldestKey) break;
+      const oldEntry = viewOnceBufferStore.get(oldestKey);
+      if (oldEntry) viewOnceBufferTotalBytes -= oldEntry.buffer.length;
+      viewOnceBufferStore.delete(oldestKey);
+    }
+    while (memoryStore.size > 180) {
+      const oldestKey = memoryStore.keys().next().value;
+      if (!oldestKey) break;
+      memoryStore.delete(oldestKey);
+    }
+    for (const [k, list] of statusCacheBySession.entries()) {
+      if (list.length > 5) {
+        list.length = 5;
+        statusCacheBySession.set(k, list);
+      }
+    }
+  }
+}
+
 export function clearMemoryMessageCache(): void {
   memoryStore.clear();
   viewOnceBufferStore.clear();
@@ -1402,5 +1453,3 @@ export function clearMemoryMessageCache(): void {
   knownViewOnceIds.clear();
   recentViewOnceByChat.clear();
 }
-
-
