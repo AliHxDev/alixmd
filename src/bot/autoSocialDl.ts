@@ -426,31 +426,11 @@ async function resolveYouTubeCandidates(targetUrl: string): Promise<SocialResolv
     }
   } catch {}
 
-  // Provider 2: Siputzx YTMP4
-  try {
-    const res = await axios.get('https://api.siputzx.my.id/api/d/ytmp4', {
-      params: { url: watchUrl },
-      timeout: 18000,
-      headers: { 'User-Agent': SOCIAL_DL_USER_AGENT },
-    });
-    const d = res.data?.data || res.data?.result;
-    const dlUrl = d?.dl || d?.url || d?.download_url || d?.video;
-    if (typeof dlUrl === 'string' && /^https?:\/\//i.test(dlUrl)) {
-      candidates.push({
-        platform: 'youtube',
-        sourceUrl: targetUrl,
-        hdUrl: dlUrl,
-        title: d?.title || 'YouTube Short / Video',
-        provider: 'siputzx-yt',
-      });
-    }
-  } catch {}
-
-  // Provider 3: Aswin Sparky YTV
+  // Provider 2: Aswin Sparky YTV
   try {
     const res = await axios.get('https://api-aswin-sparky.koyeb.app/api/downloader/ytv', {
       params: { url: watchUrl },
-      timeout: 18000,
+      timeout: 25000,
       headers: { 'User-Agent': SOCIAL_DL_USER_AGENT },
     });
     const d = res.data?.data;
@@ -463,6 +443,24 @@ async function resolveYouTubeCandidates(targetUrl: string): Promise<SocialResolv
         title: d?.title || 'YouTube Short / Video',
         provider: 'aswin-yt',
       });
+    }
+  } catch {}
+
+  // Provider 3: Direct ytdownloader.tech /api/resolve (IPv4)
+  try {
+    const { resolveDirectYtDownloaderVideo } = require('../bot-runtime/utils/ytFallbackAxios.cjs');
+    if (typeof resolveDirectYtDownloaderVideo === 'function') {
+      const direct = await resolveDirectYtDownloaderVideo(watchUrl);
+      if (direct?.mp4 && /^https?:\/\//i.test(direct.mp4)) {
+        candidates.push({
+          platform: 'youtube',
+          sourceUrl: targetUrl,
+          hdUrl: direct.mp4,
+          title: direct.title || 'YouTube Short / Video',
+          author: direct.author || undefined,
+          provider: 'ytdownloader-direct',
+        });
+      }
     }
   } catch {}
 

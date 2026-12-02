@@ -1,7 +1,10 @@
 const axios = require('axios');
+const https = require('https');
 const yts = require('yt-search');
 const { translate: gTranslate } = require('@vitalets/google-translate-api');
 const { cleanSongQuery, selectBestSaavnSong } = require('./songFastUtils.cjs');
+
+const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
 
 let tiooAudioCircuitOpenUntil = 0;
 function resetTiooCircuitBreaker() {
@@ -12,6 +15,8 @@ const YT_WATCH_BASE = 'https://www.youtube.com/watch?v=';
 const TIOO_YT_ENDPOINT = 'https://backend1.tioo.eu.org/YouTube';
 const TIOO_YTS_ENDPOINT = 'https://backend1.tioo.eu.org/yts';
 const TIOO_PIN_ENDPOINT = 'https://backend1.tioo.eu.org/pinterest';
+const ASWIN_YTV_ENDPOINT = 'https://api-aswin-sparky.koyeb.app/api/downloader/ytv';
+const YTDOWNLOADER_RESOLVE_ENDPOINT = 'https://ytdownloader.tech/api/resolve';
 const SAAVN_SEARCH_ENDPOINT = 'https://saavn.sumit.co/api/search/songs';
 const AUDIUS_SEARCH_ENDPOINT = 'https://discoveryprovider.audius.co/v1/tracks/search';
 const YT_OEMBED_ENDPOINT = 'https://www.youtube.com/oembed';
@@ -420,6 +425,83 @@ async function resolveAudiusAudio(query) {
   };
 }
 
+async function resolveAswinYoutubeVideo(targetUrl, metaFromSearch = null, hintQuery = '') {
+  const vidId = extractYouTubeId(targetUrl);
+  const res = await axios.get(ASWIN_YTV_ENDPOINT, {
+    params: { url: targetUrl },
+    timeout: 25000,
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
+    },
+  });
+  const d = res.data?.data || res.data?.result;
+  const dlUrl = d?.url || d?.dl_link || d?.download;
+  if (typeof dlUrl === 'string' && /^https?:\/\//i.test(dlUrl)) {
+    return {
+      status: true,
+      title: d?.title || metaFromSearch?.title || hintQuery || 'YouTube Video',
+      author: d?.author || metaFromSearch?.author?.name || 'Unknown',
+      thumbnail:
+        d?.thumbnail ||
+        metaFromSearch?.thumbnail ||
+        (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : null),
+      duration: metaFromSearch?.timestamp || '',
+      views: metaFromSearch?.views || '',
+      mp3: null,
+      mp4: dlUrl,
+      sourceUrl: targetUrl,
+      provider: 'aswin-ytv',
+    };
+  }
+  return null;
+}
+
+async function resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch = null, hintQuery = '') {
+  const vidId = extractYouTubeId(targetUrl);
+  const res = await axios.post(
+    YTDOWNLOADER_RESOLVE_ENDPOINT,
+    { url: targetUrl },
+    {
+      httpsAgent: ipv4HttpsAgent,
+      timeout: 26000,
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://ytdownloader.tech',
+        Referer: 'https://ytdownloader.tech/',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
+      },
+    }
+  );
+  const data = res.data;
+  const views = data?.prepared?.views || {};
+  const videoView =
+    views['video:360'] ||
+    views['video:480'] ||
+    views['video:720'] ||
+    Object.entries(views).find(([k, v]) => k.startsWith('video:') && (v?.url || v?.saveUrl))?.[1];
+  let rawVideoUrl = videoView?.url || videoView?.saveUrl || null;
+  if (typeof rawVideoUrl === 'string' && rawVideoUrl.startsWith('/')) {
+    rawVideoUrl = `https://ytdownloader.tech${rawVideoUrl}`;
+  }
+  if (typeof rawVideoUrl === 'string' && /^https?:\/\//i.test(rawVideoUrl)) {
+    return {
+      status: true,
+      title: data?.title || metaFromSearch?.title || hintQuery || 'YouTube Video',
+      author: data?.channel || metaFromSearch?.author?.name || 'Unknown',
+      thumbnail:
+        metaFromSearch?.thumbnail ||
+        (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : null),
+      duration: metaFromSearch?.timestamp || '',
+      views: metaFromSearch?.views || '',
+      mp3: null,
+      mp4: rawVideoUrl,
+      sourceUrl: targetUrl,
+      provider: 'ytdownloader-direct',
+    };
+  }
+  return null;
+}
+
 async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
   let targetUrl = String(rawUrlOrQuery || '').trim();
   let metaFromSearch = null;
@@ -466,7 +548,7 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
   let lastData = null;
 
   if (!skipTiooForAudio) {
-    const tiooTimeout = options.videoOnly ? 20000 : 6000;
+    const tiooTimeout = options.videoOnly ? 25000 : 6000;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const res = await axios.get(TIOO_YT_ENDPOINT, {
@@ -478,8 +560,13 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
         });
         const data = res.data;
         lastData = data;
-        if (data?.status && (data?.mp3 || data?.mp4)) {
-          tiooAudioCircuitOpenUntil = 0;
+        const hasRequiredStream = options.videoOnly
+          ? Boolean(data?.mp4)
+          : Boolean(data?.mp3 || data?.mp4);
+        if (data?.status && hasRequiredStream) {
+          if (!options.videoOnly) {
+            tiooAudioCircuitOpenUntil = 0;
+          }
           return {
             status: true,
             title: data.title || metaFromSearch?.title || hintQuery || 'YouTube Media',
@@ -502,6 +589,14 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
       // Avoid wasting 3-12s per .song call while tioo is returning empty audio streams
       tiooAudioCircuitOpenUntil = Date.now() + 60_000;
     }
+  }
+
+  if (options.videoOnly) {
+    const aswinVideo = await resolveAswinYoutubeVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
+    if (aswinVideo?.mp4) return aswinVideo;
+
+    const directVideo = await resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
+    if (directVideo?.mp4) return directVideo;
   }
 
   // Fallback for audio requests when YouTube extractor returns empty stream (e.g. { status: true } with no mp3/mp4)
@@ -671,9 +766,10 @@ async function handleApiIntercept(urlStr, config = {}) {
     };
   }
 
-  // 2. tioo /YouTube — normalize youtu.be -> watch?v= and give sufficient timeout
+  // 2. tioo /YouTube — normalize youtu.be -> watch?v= and give sufficient timeout + video fallback chain
   if (host === 'backend1.tioo.eu.org' && pathname === '/youtube') {
-    const yt = await resolveTiooYoutube(targetUrlParam);
+    const wantAudioOnly = formatParam === 'mp3' || formatParam === 'audio';
+    const yt = await resolveTiooYoutube(targetUrlParam, { videoOnly: !wantAudioOnly });
     return {
       status: 200,
       headers: { 'content-type': 'application/json' },
@@ -1629,6 +1725,8 @@ function createPluginAxios() {
 module.exports = {
   createPluginAxios,
   resolveTiooYoutube,
+  resolveAswinYoutubeVideo,
+  resolveDirectYtDownloaderVideo,
   resetTiooCircuitBreaker,
   resolveSaavnAudio,
   resolveAudiusAudio,
@@ -1642,6 +1740,8 @@ module.exports = {
   extractYouTubeId,
   TIOO_YT_ENDPOINT,
   TIOO_YTS_ENDPOINT,
+  ASWIN_YTV_ENDPOINT,
+  YTDOWNLOADER_RESOLVE_ENDPOINT,
   SAAVN_SEARCH_ENDPOINT,
   AUDIUS_SEARCH_ENDPOINT,
   POLLINATIONS_OPENAI_ENDPOINT,

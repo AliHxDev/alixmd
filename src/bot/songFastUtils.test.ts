@@ -113,3 +113,77 @@ test('detectNativeWhatsAppAudio skips FFmpeg for native MP3, AAC MP4/M4A, and OG
   assert.equal(webmRes.needsTranscode, true);
   assert.equal(webmRes.inputExt, 'webm');
 });
+
+test('ytFallbackAxios routes tioo /YouTube as videoOnly and falls back to Aswin YTV & direct ytdownloader when tioo omits mp4', async () => {
+  const ytProxy = req('../bot-runtime/utils/ytFallbackAxios.cjs');
+  const axios = req('axios');
+  const origGet = axios.get;
+  const origPost = axios.post;
+
+  let aswinCalled = false;
+  let directResolveCalled = false;
+
+  try {
+    // 1. Even if tioo returns only mp3 (no mp4) and aswin fails, direct ytdownloader.tech resolve provides mp4
+    axios.get = async (url: string) => {
+      const u = String(url);
+      if (u.startsWith(ytProxy.TIOO_YT_ENDPOINT)) {
+        return { status: 200, data: { status: true, title: 'Cold Video', mp3: 'https://cdn.example/only-audio.mp3', mp4: null } };
+      }
+      if (u.startsWith(ytProxy.ASWIN_YTV_ENDPOINT)) {
+        aswinCalled = true;
+        return { status: 200, data: { status: true, data: { title: 'Cold Video (Aswin)', url: 'https://ytdownloader.tech/api/file?token=aswin_mp4_tok' } } };
+      }
+      throw new Error(`Unexpected GET URL: ${u}`);
+    };
+
+    const pluginAxios = ytProxy.createPluginAxios();
+    const res1 = await pluginAxios.get('https://backend1.tioo.eu.org/YouTube?url=https://www.youtube.com/watch?v=JGwWNGJdvx8');
+    assert.equal(aswinCalled, true);
+    assert.equal(res1.data.status, true);
+    assert.equal(res1.data.mp4, 'https://ytdownloader.tech/api/file?token=aswin_mp4_tok');
+    assert.equal(res1.data.provider, 'aswin-ytv');
+
+    // 2. When both tioo and aswin fail, direct POST https://ytdownloader.tech/api/resolve supplies the ready video:360 MP4 URL
+    axios.get = async (url: string) => {
+      const u = String(url);
+      if (u.startsWith(ytProxy.TIOO_YT_ENDPOINT) || u.startsWith(ytProxy.ASWIN_YTV_ENDPOINT)) {
+        throw new Error('Upstream timeout');
+      }
+      throw new Error(`Unexpected GET URL: ${u}`);
+    };
+    axios.post = async (url: string) => {
+      if (String(url) === ytProxy.YTDOWNLOADER_RESOLVE_ENDPOINT) {
+        directResolveCalled = true;
+        return {
+          status: 200,
+          data: {
+            videoId: 'JGwWNGJdvx8',
+            title: 'Shape of You',
+            channel: 'Ed Sheeran',
+            prepared: {
+              views: {
+                'video:360': {
+                  status: 'ready',
+                  saveUrl: '/api/file?token=direct_360_mp4',
+                },
+              },
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected POST URL: ${url}`);
+    };
+
+    const res2 = await pluginAxios.get('https://backend1.tioo.eu.org/YouTube?url=https://www.youtube.com/watch?v=JGwWNGJdvx8');
+    assert.equal(directResolveCalled, true);
+    assert.equal(res2.data.status, true);
+    assert.equal(res2.data.mp4, 'https://ytdownloader.tech/api/file?token=direct_360_mp4');
+    assert.equal(res2.data.provider, 'ytdownloader-direct');
+  } finally {
+    axios.get = origGet;
+    axios.post = origPost;
+    ytProxy.resetTiooCircuitBreaker();
+  }
+});
+

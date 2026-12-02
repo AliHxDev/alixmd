@@ -34,22 +34,29 @@ async function fetchWithRetry(url, maxRetries = 3, timeout = 15000) {
   throw lastError;
 }
 
-// Helper: Check if text is a YouTube URL
+// Helper: Check if text contains a YouTube URL
 function isYoutubeUrl(text) {
   const patterns = [
-    /youtube\.com\/watch\?v=/,
-    /youtu\.be\//,
-    /youtube\.com\/shorts\//,
-    /youtube\.com\/embed\//,
-    /m\.youtube\.com\/watch\?v=/
+    /youtube\.com\/watch\?.*v=/i,
+    /youtu\.be\//i,
+    /youtube\.com\/shorts\//i,
+    /youtube\.com\/embed\//i,
+    /youtube\.com\/live\//i,
+    /m\.youtube\.com\/watch\?.*v=/i,
+    /music\.youtube\.com\/watch\?.*v=/i
   ];
   return patterns.some(pattern => pattern.test(text));
+}
+
+function extractCleanYoutubeUrl(text) {
+  const m = String(text || '').match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/i);
+  return m ? m[0] : String(text || '').trim();
 }
 
 // Helper: Search YouTube and get top video info
 async function searchYoutube(query) {
   const apiUrl = `https://backend1.tioo.eu.org/yts?q=${encodeURIComponent(query)}`;
-  const response = await fetchWithRetry(apiUrl, 3, 15000);
+  const response = await fetchWithRetry(apiUrl, 3, 20000);
   const data = response.data;
 
   if (!data?.status || !data?.videos || data.videos.length === 0) {
@@ -66,20 +73,32 @@ async function searchYoutube(query) {
 
 // Helper: Download video info from URL
 async function downloadYoutube(url) {
-  const apiUrl = `https://backend1.tioo.eu.org/YouTube?url=${encodeURIComponent(url)}`;
-  const response = await fetchWithRetry(apiUrl, 3, 20000);
-  const data = response.data;
+  const cleanUrl = extractCleanYoutubeUrl(url);
+  const apiUrl = `https://backend1.tioo.eu.org/YouTube?url=${encodeURIComponent(cleanUrl)}`;
+  let lastError;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const response = await fetchWithRetry(apiUrl, 2, 30000);
+      const data = response.data;
 
-  if (!data?.status || !data?.mp4) {
-    throw new Error('Could not extract video URL.');
+      if (!data?.status || !data?.mp4) {
+        throw new Error('Could not extract video URL.');
+      }
+
+      return {
+        mp4: data.mp4,
+        title: data.title || 'YouTube Video',
+        author: data.author || 'Unknown',
+        thumbnail: data.thumbnail || null
+      };
+    } catch (err) {
+      lastError = err;
+      if (attempt < 2) {
+        await new Promise(resolve => setTimeout(resolve, 600));
+      }
+    }
   }
-
-  return {
-    mp4: data.mp4,
-    title: data.title || 'YouTube Video',
-    author: data.author || 'Unknown',
-    thumbnail: data.thumbnail || null
-  };
+  throw lastError || new Error('Could not extract video URL.');
 }
 
 module.exports = {
@@ -133,13 +152,18 @@ module.exports = {
         }
       } : undefined;
 
-      // Send video
-      await sock.sendMessage(from, {
+      // Send video with quote fallback
+      const payload = {
         video: { url: videoInfo.mp4 },
         mimetype: 'video/mp4',
         caption: caption,
         contextInfo
-      }, { quoted: msg });
+      };
+      try {
+        await sock.sendMessage(from, payload, { quoted: msg });
+      } catch {
+        await sock.sendMessage(from, payload);
+      }
 
       await react('✅');
     } catch (error) {
@@ -152,3 +176,4 @@ module.exports = {
     }
   }
 };
+
