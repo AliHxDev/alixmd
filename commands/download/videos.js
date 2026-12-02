@@ -27,18 +27,11 @@ const YT_OEMBED_ENDPOINT = 'https://www.youtube.com/oembed';
 const STD_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36';
 
 function girlBox(title, rows) {
+    const botName = config.botName || 'MR ALI MD';
     const body = rows.map(([emoji, label, value]) =>
-        `│  ✿ ${emoji} ${label}: ${value || ''}`
+        `┃ ${emoji} *${label}:* ${value || ''}`
     ).join('\n');
-    return `
-╭────────────────────◇
-│  ✿ ${title} ✿
-│  ✌︎㋡━━━━━━━━━✌︎㋡
-${body}
-╰────────────────────○
-
-> 🦋⃟ Bot 🦋⃟‌💙࿐
-`;
+    return `╭━━━〔 *${title}* 〕━━━┈⊷\n${body}\n┃ 🤖 *Bot:* ${botName}\n╰━━━━━━━━━━━━━━━━━━┈⊷\n\n> ⚡ *Powered by ${botName}*`;
 }
 
 function extractYouTubeId(input) {
@@ -295,18 +288,17 @@ define({
             : String(text || m?.q || '').trim().split(/\s+/).filter(Boolean);
 
         if (!safeArgs.length) {
-            const helpMsg = `
-╭═══✿══════════════╗
-│  ✿ 🎬 𝗩𝗜𝗗𝗘𝗢 𝗗𝗢𝗪𝗡𝗟𝗢𝗔𝗗𝗘𝗥 ✿
-│  ✿━━━━━━━━━━━━━━━✿
-│  ✿ 📝 Usage: .video <name or link>
-│  ✿ 🎬 Example: .video jutt gang
-│  ✿ 🔗 By Link: .video https://youtu.be/xxxxx
-│  ✿ ✂️ Trim: .video <link> trim 00:00:10 00:00:30
-╰═══✿══════════════╝
-
-🌸 𝗣𝗼𝘄𝗲𝗿𝗲𝗱 𝗯𝘆 𝗠𝗜𝗦𝗛𝗨 𝗤𝗨𝗘𝗘𝗡 💖
-            `;
+            const botName = config.botName || 'MR ALI MD';
+            const helpMsg = [
+                `╭━━━〔 🎬 *VIDEO DOWNLOADER* 〕━━━┈⊷`,
+                `┃ 📝 *Usage:* .video <name or link>`,
+                `┃ 🎬 *Example:* .video pasoori`,
+                `┃ 🔗 *By Link:* .video https://youtu.be/xxxxx`,
+                `┃ ✂️ *Trim:* .video <link> trim 00:00:10 00:00:30`,
+                `╰━━━━━━━━━━━━━━━━━━┈⊷`,
+                ``,
+                `> ⚡ *Powered by ${botName}*`,
+            ].join('\n');
             return await safeReply(helpMsg);
         }
 

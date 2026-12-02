@@ -134,30 +134,26 @@ module.exports = {
         }
       }
 
-      // Build caption
-      let caption = `🎬 *${videoInfo.title}*`;
-      if (videoInfo.author && videoInfo.author !== 'Unknown') {
-        caption += `\n👤 *Author:* ${videoInfo.author}`;
-      }
-      caption += `\n\n${config.botName}`;
+      const botName = config.botName || 'MR ALI MD';
+      const cleanTitle = String(videoInfo.title || 'YouTube Video').replace(/\s+/g, ' ').trim();
 
-      // Prepare context info for thumbnail (if available)
-      const contextInfo = videoInfo.thumbnail ? {
-        externalAdReply: {
-          title: videoInfo.title,
-          body: 'YouTube Video',
-          thumbnailUrl: videoInfo.thumbnail,
-          mediaType: 1,
-          renderLargerThumbnail: true
-        }
-      } : undefined;
+      // Build professional VIP caption (no third-party Author credit)
+      const caption = [
+        `╭━━━〔 ▶️ *YOUTUBE VIDEO HD* 〕━━━┈⊷`,
+        `┃ 🎬 *Title:* ${cleanTitle}`,
+        `┃ 🎞️ *Quality:* HD MP4 ✨`,
+        `┃ ✅ *Status:* Downloaded`,
+        `┃ 🤖 *Bot:* ${botName}`,
+        `╰━━━━━━━━━━━━━━━━━━┈⊷`,
+        ``,
+        `> ⚡ *Powered by ${botName}*`,
+      ].join('\n');
 
-      // Send video with quote fallback
+      // Send clean native video (official channel forwarding badge is attached automatically by sanitizer)
       const payload = {
         video: { url: videoInfo.mp4 },
         mimetype: 'video/mp4',
         caption: caption,
-        contextInfo
       };
       try {
         await sock.sendMessage(from, payload, { quoted: msg });
@@ -176,4 +172,5 @@ module.exports = {
     }
   }
 };
+
 
