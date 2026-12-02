@@ -1546,7 +1546,7 @@ async function handleApiIntercept(urlStr, config = {}) {
     }
   }
 
-  // 19. Dead Arslan Facebook Downloader (arslan-apis-v2.vercel.app/download/fbdown) -> Live Aswin / DavidCyril FB API
+  // 19. Dead Arslan Facebook Downloader (arslan-apis-v2.vercel.app/download/fbdown) -> Live DavidCyril / Aswin FB API
   if (host === 'arslan-apis-v2.vercel.app' && pathname.includes('fbdown')) {
     const fbUrl = targetUrlParam;
     let hdUrl = null;
@@ -1554,27 +1554,27 @@ async function handleApiIntercept(urlStr, config = {}) {
     let title = 'Facebook Video';
     let thumb = null;
     try {
-      const aswin = await axios.get('https://api-aswin-sparky.koyeb.app/api/downloader/fbdl', {
+      const dc = await axios.get('https://apis.davidcyriltech.my.id/facebook', {
         params: { url: fbUrl },
-        timeout: 18000,
+        timeout: 14000,
       });
-      if (aswin.data?.status && aswin.data?.data) {
-        hdUrl = aswin.data.data.high || aswin.data.data.hd || aswin.data.data.low;
-        sdUrl = aswin.data.data.low || aswin.data.data.sd || hdUrl;
-        title = aswin.data.data.title || title;
-        thumb = aswin.data.data.thumbnail || null;
-      }
+      const dl = dc.data?.result?.downloads;
+      hdUrl = dl?.hd?.url || dl?.sd?.url || null;
+      sdUrl = dl?.sd?.url || hdUrl;
+      title = dc.data?.result?.title || title;
     } catch {}
     if (!hdUrl && !sdUrl) {
       try {
-        const dc = await axios.get('https://apis.davidcyriltech.my.id/facebook', {
+        const aswin = await axios.get('https://api-aswin-sparky.koyeb.app/api/downloader/fbdl', {
           params: { url: fbUrl },
-          timeout: 18000,
+          timeout: 12000,
         });
-        const dl = dc.data?.result?.downloads;
-        hdUrl = dl?.hd?.url || dl?.sd?.url || null;
-        sdUrl = dl?.sd?.url || hdUrl;
-        title = dc.data?.result?.title || title;
+        if (aswin.data?.status && aswin.data?.data) {
+          hdUrl = aswin.data.data.high || aswin.data.data.hd || aswin.data.data.low;
+          sdUrl = aswin.data.data.low || aswin.data.data.sd || hdUrl;
+          title = aswin.data.data.title || title;
+          thumb = aswin.data.data.thumbnail || null;
+        }
       } catch {}
     }
     return {

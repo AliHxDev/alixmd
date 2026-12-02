@@ -2,7 +2,8 @@
  * Instagram Downloader - Using ruhend-scraper
  */
 
-const { igdl } = require('ruhend-scraper');
+const { igdl2, igdl } = require('ruhend-scraper');
+const axios = require('axios');
 const config = require('../../config');
 
 // Store processed message IDs to prevent duplicates
@@ -86,8 +87,32 @@ module.exports = {
       await sock.sendMessage(chatId, {
         react: { text: '📥', key: msg.key }
       });
-      
-      const downloadData = await igdl(text);
+
+      const urlMatch = text.match(/https?:\/\/(?:www\.|m\.)?(?:instagram\.com|instagr\.am)\/[^\s]+/i);
+      const targetUrl = urlMatch ? urlMatch[0] : text.trim();
+
+      let downloadData = null;
+      if (typeof igdl2 === 'function') {
+        try {
+          downloadData = await igdl2(targetUrl);
+        } catch {}
+      }
+      if (!downloadData?.data?.length) {
+        try {
+          const aswin = await axios.get('https://api-aswin-sparky.koyeb.app/api/downloader/igdl', {
+            params: { url: targetUrl },
+            timeout: 14000,
+          });
+          if (Array.isArray(aswin.data?.data) && aswin.data.data.length > 0) {
+            downloadData = { data: aswin.data.data };
+          }
+        } catch {}
+      }
+      if (!downloadData?.data?.length && typeof igdl === 'function') {
+        try {
+          downloadData = await igdl(targetUrl);
+        } catch {}
+      }
       
       if (!downloadData || !downloadData.data || downloadData.data.length === 0) {
         return extra.reply('❌ No media found at the provided link. The post might be private or the link is invalid.');
@@ -98,8 +123,8 @@ module.exports = {
       // Simple deduplication - just remove exact URL duplicates
       const uniqueMedia = extractUniqueMedia(mediaData);
       
-      // Limit to maximum 20 unique media items
-      const mediaToDownload = uniqueMedia.slice(0, 20);
+      // Limit to maximum 6 unique media items
+      const mediaToDownload = uniqueMedia.slice(0, 6);
       
       if (mediaToDownload.length === 0) {
         return extra.reply('❌ No valid media found to download. This might be a private post or the scraper failed.');

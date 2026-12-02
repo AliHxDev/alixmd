@@ -3458,8 +3458,18 @@ class WhatsAppService {
     effectiveBotName: string;
     configuredPrefix: string;
     senderName: string;
+    notifyOnError?: boolean;
   }): Promise<void> {
-    const { sock, msg, remoteJid, socialMatch, effectiveBotName, configuredPrefix, senderName } = params;
+    const {
+      sock,
+      msg,
+      remoteJid,
+      socialMatch,
+      effectiveBotName,
+      configuredPrefix,
+      senderName,
+      notifyOnError = false,
+    } = params;
     try {
       await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
@@ -3476,15 +3486,17 @@ class WhatsAppService {
 
       if (result.kind === 'images' && result.images && result.images.length > 0) {
         for (let i = 0; i < result.images.length; i++) {
-          const payload: any = {
+          const basePayload: any = {
             image: result.images[i],
             caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
-            ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
           };
+          const payloadWithCtx: any = channelContextInfo
+            ? { ...basePayload, contextInfo: channelContextInfo }
+            : basePayload;
           const sent = await sock
-            .sendMessage(remoteJid, payload, i === 0 ? { quoted: msg } : undefined)
-            .catch(() => sock.sendMessage(remoteJid, payload));
-          if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+            .sendMessage(remoteJid, payloadWithCtx, i === 0 ? { quoted: msg } : undefined)
+            .catch(() => sock.sendMessage(remoteJid, basePayload));
+          if (sent?.key?.id) this.recordBotSentId(sent.key.id);
         }
         this.executedCommandsCount++;
         await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
@@ -3492,25 +3504,32 @@ class WhatsAppService {
           `🎬 Auto-DL [${socialMatch.platform.toUpperCase()}] (${result.images.length} images via ${result.media.provider}) sent for ${senderName}`,
           'success'
         );
+        this.checkAndRelieveMemoryPressure();
         return;
       }
 
-      if (!result.video) {
-        throw new Error('No downloadable video buffer returned.');
+      if (!result.video || (!result.video.buffer && !result.video.streamUrl)) {
+        throw new Error('No downloadable video buffer or stream URL returned.');
       }
 
-      const payload: any = {
-        video: result.video.buffer,
+      const videoSource: any = result.video.buffer
+        ? result.video.buffer
+        : { url: result.video.streamUrl };
+
+      const basePayload: any = {
+        video: videoSource,
         mimetype: 'video/mp4',
         caption,
-        ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
       };
+      const payloadWithCtx: any = channelContextInfo
+        ? { ...basePayload, contextInfo: channelContextInfo }
+        : basePayload;
 
       let sent: any;
       try {
-        sent = await sock.sendMessage(remoteJid, payload, { quoted: msg });
+        sent = await sock.sendMessage(remoteJid, payloadWithCtx, { quoted: msg });
       } catch {
-        sent = await sock.sendMessage(remoteJid, payload);
+        sent = await sock.sendMessage(remoteJid, basePayload);
       }
 
       if (sent?.key?.id) this.recordBotSentId(sent.key.id);
@@ -3528,6 +3547,18 @@ class WhatsAppService {
         `Auto-DL warning (${socialMatch.platform} ${socialMatch.url.slice(0, 45)}): ${err?.message || err}`,
         'warn'
       );
+      if (notifyOnError) {
+        const sentErr = await sock
+          .sendMessage(
+            remoteJid,
+            {
+              text: `❌ *Auto-DL Failed:* Could not download this ${socialMatch.platform.toUpperCase()} link (post may be private or unavailable).`,
+            },
+            { quoted: msg }
+          )
+          .catch(() => null);
+        if (sentErr?.key?.id) this.recordBotSentId(sentErr.key.id);
+      }
     }
   }
 
@@ -3992,14 +4023,71 @@ class WhatsAppService {
       } catch {}
     };
 
+    const args = parsed.args || [];
+    const sub = (parsed.subCommand || '').toLowerCase();
+    const sessionKey = activeSessionPhone || 'primary';
+
+    // Direct URL or Reply-to-Link support for .autodl / .autotiktok:
+    // If the user runs `.autodl <link>` or replies `.autodl` to a message containing an IG/FB/YT/TikTok link,
+    // immediately download the media instead of showing a settings usage error.
+    if (parsed.type === 'autodl' || parsed.type === 'autotiktok') {
+      const mInner = msg?.message || {};
+      const ctxInfo =
+        mInner.extendedTextMessage?.contextInfo ||
+        mInner.imageMessage?.contextInfo ||
+        mInner.videoMessage?.contextInfo ||
+        mInner.ephemeralMessage?.message?.extendedTextMessage?.contextInfo ||
+        mInner.viewOnceMessage?.message?.extendedTextMessage?.contextInfo;
+      const quotedText = extractMessageContentText(ctxInfo?.quotedMessage) || '';
+      const candidateLinkText = `${parsed.rawArgs || ''} ${quotedText}`.trim();
+      const isToggleKeyword = [
+        'on', 'off', 'enable', 'disable', '1', '0', 'true', 'false',
+        'dm', 'dms', 'private', 'inbox', 'pm',
+        'group', 'groups', 'gc',
+        'all', 'both', 'everywhere', 'status',
+      ].includes(sub);
+
+      if (!isToggleKeyword && candidateLinkText) {
+        const directSocialMatch = extractSocialMediaUrl(candidateLinkText);
+        if (directSocialMatch) {
+          this.addLog(
+            `🎬 Direct "${p}${parsed.type}" download [${directSocialMatch.platform.toUpperCase()}] for ${senderName}`,
+            'info'
+          );
+          await this.handleAutoSocialDownload({
+            sock,
+            msg,
+            remoteJid,
+            socialMatch: directSocialMatch,
+            effectiveBotName,
+            configuredPrefix: p,
+            senderName,
+            notifyOnError: true,
+          });
+          return;
+        }
+        const directTiktokUrl = extractTikTokUrl(candidateLinkText);
+        if (directTiktokUrl) {
+          this.addLog(`🎵 Direct "${p}${parsed.type}" TikTok download for ${senderName}`, 'info');
+          await this.handleAutoTikTokDownload({
+            sock,
+            msg,
+            remoteJid,
+            tiktokUrl: directTiktokUrl,
+            effectiveBotName,
+            configuredPrefix: p,
+            senderName,
+          });
+          return;
+        }
+      }
+    }
+
     if (parsed.ownerOnly && !isSessionOwner) {
       await reply('⛔ Only the connected bot owner can change bot settings and automation controls.');
       return;
     }
 
-    const args = parsed.args || [];
-    const sub = (parsed.subCommand || '').toLowerCase();
-    const sessionKey = activeSessionPhone || 'primary';
     this.addLog(
       `⚙️ Executed "${p}${parsed.type}${sub ? ' ' + sub : ''}" for ${senderName} in ${remoteJid}`,
       'info'
@@ -4330,7 +4418,8 @@ class WhatsAppService {
               `• *${p}autodl off* — Disable auto-downloader\n` +
               `• *${p}autodl dm* — Auto-download in DMs only\n` +
               `• *${p}autodl group* — Auto-download in Groups only\n` +
-              `• *${p}autodl all* — Auto-download in both DMs & Groups`
+              `• *${p}autodl all* — Auto-download in both DMs & Groups\n` +
+              `• *${p}autodl <link>* — Directly download any IG/FB/YT/TikTok link`
           );
           return;
         }
@@ -4363,7 +4452,7 @@ class WhatsAppService {
         }
 
         await reply(
-          `Usage: *${p}autodl on*, *${p}autodl off*, *${p}autodl dm*, *${p}autodl group*, or *${p}autodl all*`
+          `Usage: *${p}autodl on*, *${p}autodl off*, *${p}autodl dm*, *${p}autodl group*, *${p}autodl all*, or *${p}autodl <link>*`
         );
         return;
       }
