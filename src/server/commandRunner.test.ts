@@ -9,7 +9,8 @@ test('validateCommandCode and executeJsCommand support process.env safely withou
   try {
     const pluginCode = `
       const config = require('../../config');
-      const botLabel = process.env.BOT_NAME || config.botName || 'Fallback';
+      const settings = require('../settings');
+      const botLabel = process.env.BOT_NAME || settings.botName || config.botName || 'Fallback';
       const customKey = process.env.MY_CUSTOM_API_KEY || 'default-fallback';
       const leaked = process.env.SUPER_PRIVATE_ADMIN_SECRET || 'BLOCKED';
 
@@ -17,10 +18,10 @@ test('validateCommandCode and executeJsCommand support process.env safely withou
         name: 'envtest',
         aliases: ['envcheck'],
         category: 'Utility',
-        description: 'Test command using process.env',
+        description: 'Test command using process.env and settings',
         usage: '.envtest',
         async execute(sock, msg, args, ctx) {
-          return \`\${botLabel}|\${customKey}|\${leaked}|\${config.channelLink}\`;
+          return \`\${botLabel}|\${customKey}|\${leaked}|\${settings.channelLink}\`;
         },
       };
     `;

@@ -129,6 +129,8 @@ function createSandboxConfigModule(botContext?: {
     PREFIX: prefix,
     ownerName: [ownerName],
     OWNER_NAME: ownerName,
+    botOwner: ownerName,
+    author: ownerName,
     packname: botName,
     channelLink: OFFICIAL_CHANNEL_LINK,
     CHANNEL_LINK: OFFICIAL_CHANNEL_LINK,
@@ -155,11 +157,11 @@ export function createSandboxRequire(botContext?: {
     if (ALLOWED_MODULES[cleanName]) {
       return ALLOWED_MODULES[cleanName];
     }
-    if (/^(?:\.\.?\/)*config(?:\.(?:js|cjs))?$/i.test(cleanName)) {
+    if (/^(?:\.\.?\/)*(?:config|settings)(?:\.(?:js|cjs))?$/i.test(cleanName)) {
       return safeConfig;
     }
     throw new Error(
-      `Module "${cleanName}" cannot be loaded. Allowed modules: @whiskeysockets/baileys, axios, crypto, buffer, stream, util, path, url, events, os, pino, config.`
+      `Module "${cleanName}" cannot be loaded. Allowed modules: @whiskeysockets/baileys, axios, crypto, buffer, stream, util, path, url, events, os, pino, config, settings.`
     );
   };
 }

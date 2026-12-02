@@ -15,8 +15,6 @@ import {
   ShieldCheck,
   ChevronRight,
   Radio,
-  Download,
-  Loader2,
 } from 'lucide-react';
 import { AdminOverview } from './AdminOverview.tsx';
 import { ConnectedSessions } from './ConnectedSessions.tsx';
@@ -524,23 +522,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {/* Action Controls */}
         <div className="flex flex-wrap items-center gap-2">
           <button
-            type="button"
-            onClick={handleDownloadAllCommandsZip}
-            disabled={isDownloadingCommandsZip}
-            className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-400 hover:from-emerald-400 hover:to-teal-300 disabled:opacity-60 text-slate-950 text-xs font-extrabold flex items-center space-x-1.5 transition-all cursor-pointer shadow-md shadow-emerald-500/20"
-            title="Download all bot commands from A to Z in a single .ZIP file"
-          >
-            {isDownloadingCommandsZip ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Download className="w-3.5 h-3.5" />
-            )}
-            <span>
-              {isDownloadingCommandsZip ? 'Packing ZIP...' : 'Download All Commands A–Z (.ZIP)'}
-            </span>
-          </button>
-
-          <button
             onClick={refreshAllData}
             disabled={isLoading}
             className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-cyan-500 text-slate-300 hover:text-cyan-400 text-xs font-semibold flex items-center space-x-1.5 transition-all cursor-pointer"
@@ -709,8 +690,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             data={overviewData}
             onNavigateTab={(tab) => setActiveTab(tab as AdminTab)}
             onQuickRestart={() => handleRestartWorker('Quick restart from Overview Dashboard')}
-            onDownloadAllCommandsZip={handleDownloadAllCommandsZip}
-            isDownloadingCommandsZip={isDownloadingCommandsZip}
           />
         )}
 
@@ -794,8 +773,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             recentLogs={recentLogs}
             workerStatus={overviewData?.bot.workerStatus}
             isWhatsappConnected={isConnected}
-            onDownloadAllCommandsZip={handleDownloadAllCommandsZip}
-            isDownloadingCommandsZip={isDownloadingCommandsZip}
           />
         )}
 

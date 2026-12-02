@@ -11,8 +11,6 @@ import {
   Zap,
   Server,
   ArrowUpRight,
-  Download,
-  Loader2,
 } from 'lucide-react';
 import type { AdminOverviewData } from '../../types.ts';
 import { formatUptime } from '../../utils/format.ts';
@@ -21,16 +19,12 @@ interface AdminOverviewProps {
   data: AdminOverviewData | null;
   onNavigateTab: (tab: string) => void;
   onQuickRestart: () => void;
-  onDownloadAllCommandsZip?: () => void;
-  isDownloadingCommandsZip?: boolean;
 }
 
 export const AdminOverview: React.FC<AdminOverviewProps> = ({
   data,
   onNavigateTab,
   onQuickRestart,
-  onDownloadAllCommandsZip,
-  isDownloadingCommandsZip = false,
 }) => {
   const isConnected = data?.bot.connected ?? false;
   const connectionState = data?.bot.connectionState ?? 'idle';
@@ -76,21 +70,6 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-stretch sm:self-auto">
-          {onDownloadAllCommandsZip && (
-            <button
-              onClick={onDownloadAllCommandsZip}
-              disabled={isDownloadingCommandsZip}
-              className="flex-1 sm:flex-none px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 transition-all flex items-center justify-center space-x-1.5 shadow-md shadow-emerald-500/20 cursor-pointer"
-              title="Download all bot commands (A to Z) in one .ZIP file"
-            >
-              {isDownloadingCommandsZip ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Download className="w-3.5 h-3.5" />
-              )}
-              <span>{isDownloadingCommandsZip ? 'Preparing ZIP...' : 'Download All Commands (.ZIP)'}</span>
-            </button>
-          )}
           <button
             onClick={() => onNavigateTab('send')}
             className="flex-1 sm:flex-none px-3.5 py-2 rounded-xl text-xs font-bold bg-cyan-500 hover:bg-cyan-400 text-slate-950 transition-all flex items-center justify-center space-x-1.5 shadow-md shadow-cyan-500/20 cursor-pointer"
@@ -154,26 +133,13 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
             {data?.enabledCommands ?? 0}{' '}
             <span className="text-xs text-slate-500 font-normal">/ {data?.totalCommands ?? 0}</span>
           </div>
-          <div className="flex items-center justify-between gap-2 pt-0.5">
-            <button
-              onClick={() => onNavigateTab('commands')}
-              className="text-[11px] text-indigo-300 hover:text-indigo-200 flex items-center space-x-1 cursor-pointer font-medium"
-            >
-              <span>Manage registry</span>
-              <ArrowUpRight className="w-3 h-3" />
-            </button>
-            {onDownloadAllCommandsZip && (
-              <button
-                onClick={onDownloadAllCommandsZip}
-                disabled={isDownloadingCommandsZip}
-                className="text-[11px] text-emerald-400 hover:text-emerald-300 flex items-center space-x-1 cursor-pointer font-bold"
-                title="Download all commands A to Z as ZIP"
-              >
-                <Download className="w-3 h-3" />
-                <span>A–Z .ZIP</span>
-              </button>
-            )}
-          </div>
+          <button
+            onClick={() => onNavigateTab('commands')}
+            className="text-[11px] text-indigo-300 hover:text-indigo-200 flex items-center space-x-1 cursor-pointer font-medium pt-0.5"
+          >
+            <span>Manage registry</span>
+            <ArrowUpRight className="w-3 h-3" />
+          </button>
         </div>
 
         {/* Card 4: System Uptime */}
