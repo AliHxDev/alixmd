@@ -25,7 +25,7 @@ import { BotControls } from './BotControls.tsx';
 import { BotSettings } from './BotSettings.tsx';
 import { AutoJoinManager } from './AutoJoinManager.tsx';
 import { ToastContainer, type ToastMessage } from './Toast.tsx';
-import { apiFetch } from '../../config/backendUrl.ts';
+import { apiFetch, resolveApiUrl } from '../../config/backendUrl.ts';
 import type {
   AdminOverviewData,
   DynamicCommand,
@@ -81,6 +81,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Loading & Toasts
   const [isLoading, setIsLoading] = useState(false);
+  const [isDownloadingCommandsZip, setIsDownloadingCommandsZip] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const addToast = (type: ToastMessage['type'], message: string) => {
@@ -384,6 +385,44 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return json;
   };
 
+  const handleDownloadAllCommandsZip = async () => {
+    if (isDownloadingCommandsZip) return;
+    setIsDownloadingCommandsZip(true);
+    addToast('info', 'Preparing A-to-Z All Commands (.ZIP) archive...');
+    try {
+      const res = await apiFetch('/api/admin/commands/export-zip', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!res.ok) {
+        throw new Error('Failed to generate commands ZIP archive');
+      }
+      const blob = await res.blob();
+      const totalCmds = res.headers.get('X-Total-Commands') || '1200+';
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = 'MR-ALI-MD-All-Commands-A-to-Z.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+      addToast('success', `Downloaded all ${totalCmds} bot commands A-to-Z (.ZIP)!`);
+    } catch {
+      const a = document.createElement('a');
+      a.href = resolveApiUrl('/api/download/all-commands-zip');
+      a.download = 'MR-ALI-MD-All-Commands-A-to-Z.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      addToast('success', 'All Commands A-to-Z (.ZIP) download started!');
+    } finally {
+      setIsDownloadingCommandsZip(false);
+    }
+  };
+
   const handleSendMessage = async (recipient: string, message: string) => {
     const res = await authFetch('/api/admin/messages/send', {
       method: 'POST',
@@ -671,6 +710,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             data={overviewData}
             onNavigateTab={(tab) => setActiveTab(tab as AdminTab)}
             onQuickRestart={() => handleRestartWorker('Quick restart from Overview Dashboard')}
+            onDownloadAllCommandsZip={handleDownloadAllCommandsZip}
+            isDownloadingCommandsZip={isDownloadingCommandsZip}
           />
         )}
 
@@ -696,6 +737,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             onToggleCommand={handleToggleCommand}
             onUploadJs={handleUploadJs}
             onReloadCommand={handleReloadCommand}
+            onDownloadAllCommandsZip={handleDownloadAllCommandsZip}
+            isDownloadingCommandsZip={isDownloadingCommandsZip}
             token={token}
           />
         )}

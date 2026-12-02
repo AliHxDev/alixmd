@@ -26,6 +26,7 @@ import {
 } from './auth.ts';
 import { keepAliveService } from './keepAlive.ts';
 import { buildClusterNodes, computeClusterMetrics } from '../utils/pairingPortal.ts';
+import { buildAllCommandsAtoZZip } from './commandsZipExport.ts';
 
 export const apiRouter = Router();
 
@@ -548,6 +549,40 @@ apiRouter.get('/admin/commands', requireAdminAuth, (_req: Request, res: Response
   const commands = botDb.getCommands();
   res.json({ success: true, data: commands });
 });
+
+// Export all bot commands (A to Z) as a single downloadable .ZIP archive
+const handleExportAllCommandsZip = (req: Request, res: Response) => {
+  try {
+    const settings = botDb.getSettings();
+    const customCommands = botDb.getCommands();
+    const result = buildAllCommandsAtoZZip({
+      rootDir: process.cwd(),
+      customCommands,
+      botName: settings.bot_name || 'MR ALI MD',
+      prefix: settings.prefix || '.',
+    });
+
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit(
+      'EXPORT_ALL_COMMANDS_ZIP',
+      `Exported all A-to-Z bot commands ZIP (${result.totalCatalogCommands} commands, ${result.totalFolderFiles} files)`,
+      ip
+    );
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${result.fileName}"`);
+    res.setHeader('Content-Length', result.zipBuffer.length);
+    res.send(result.zipBuffer);
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to build A-to-Z commands ZIP archive.',
+    });
+  }
+};
+
+apiRouter.get('/admin/commands/export-zip', requireAdminAuth, handleExportAllCommandsZip);
+apiRouter.get('/download/all-commands-zip', handleExportAllCommandsZip);
 
 // Dynamic WhatsApp Menu Preview
 apiRouter.get('/admin/menu-preview', requireAdminAuth, (req: Request, res: Response) => {

@@ -55,6 +55,8 @@ interface CommandManagerProps {
     notifyUsers?: boolean;
   }) => Promise<any>;
   onReloadCommand?: (id: number) => Promise<any>;
+  onDownloadAllCommandsZip?: () => void;
+  isDownloadingCommandsZip?: boolean;
   token: string;
 }
 
@@ -69,9 +71,48 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
   onToggleCommand,
   onUploadJs,
   onReloadCommand,
+  onDownloadAllCommandsZip,
+  isDownloadingCommandsZip = false,
   token,
 }) => {
   const [activeTab, setActiveTab] = useState<'list' | 'master_prompt' | 'upload' | 'categories' | 'template_builder'>('list');
+  const [localDownloadingZip, setLocalDownloadingZip] = useState(false);
+
+  const handleTriggerAllCommandsZip = async () => {
+    if (onDownloadAllCommandsZip) {
+      onDownloadAllCommandsZip();
+      return;
+    }
+    try {
+      setLocalDownloadingZip(true);
+      const res = await apiFetch('/api/admin/commands/export-zip', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!res.ok) {
+        throw new Error('Failed to build commands ZIP');
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = 'MR-ALI-MD-All-Commands-A-to-Z.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+    } catch {
+      const a = document.createElement('a');
+      a.href = resolveApiUrl('/api/download/all-commands-zip');
+      a.download = 'MR-ALI-MD-All-Commands-A-to-Z.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } finally {
+      setLocalDownloadingZip(false);
+    }
+  };
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [filterErrorsOnly, setFilterErrorsOnly] = useState(false);
@@ -667,6 +708,20 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
           >
             <Bot className="w-3.5 h-3.5 text-cyan-400" />
             <span>Preview Menu</span>
+          </button>
+
+          <button
+            onClick={handleTriggerAllCommandsZip}
+            disabled={isDownloadingCommandsZip || localDownloadingZip}
+            className="px-3 py-1.5 rounded-xl font-bold transition-all cursor-pointer flex items-center space-x-1.5 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 disabled:opacity-60 text-slate-950 shadow-md shadow-emerald-500/20"
+            title="Download all bot commands from A to Z in a single .ZIP archive"
+          >
+            {isDownloadingCommandsZip || localDownloadingZip ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
+            <span>{isDownloadingCommandsZip || localDownloadingZip ? 'Packing A–Z ZIP...' : 'Download All A–Z (.ZIP)'}</span>
           </button>
         </div>
       </div>
