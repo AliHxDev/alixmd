@@ -1494,9 +1494,17 @@ test('ytFallbackAxios normalizes YouTube URLs and routes dead third-party APIs c
     );
     const ytMediaMsg = sentMessages.find((m) => m.content?.video?.url === 'https://cdn.example/pasoori.mp4');
     assert.equal(
-      ytMediaMsg?.content?.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid,
-      '120363403978278535@newsletter',
+      ytMediaMsg?.content?.contextInfo?.isForwarded,
+      true,
       'Media downloader (.yt) must keep official channel forwarding badge'
+    );
+    assert.equal(ytMediaMsg?.content?.contextInfo?.forwardingScore, 999);
+    const ytNewsletterJid = ytMediaMsg?.content?.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid;
+    const ytAdUrl = ytMediaMsg?.content?.contextInfo?.externalAdReply?.sourceUrl;
+    assert.ok(
+      (ytNewsletterJid && ytNewsletterJid.endsWith('@newsletter') && ytNewsletterJid !== '120363403978278535@newsletter') ||
+        ytAdUrl === 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+      `Expected official channel JID or channel URL fallback, got jid=${ytNewsletterJid}, url=${ytAdUrl}`
     );
   } finally {
     axios.get = origGet;

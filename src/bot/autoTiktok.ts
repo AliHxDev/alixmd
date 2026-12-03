@@ -220,6 +220,17 @@ export function applyAutoTikTokCommandAction(
   return { handled: false };
 }
 
+export const LEGACY_REMOVED_CHANNEL_JID = '120363403978278535@newsletter';
+export const DEFAULT_OFFICIAL_CHANNEL_URL = 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m';
+
+export function normalizeNewsletterJid(raw?: string | null): string {
+  const cleaned = String(raw || '').trim();
+  if (!cleaned) return '';
+  if (cleaned.endsWith('@newsletter')) return cleaned;
+  if (/^\d{12,}$/.test(cleaned)) return `${cleaned}@newsletter`;
+  return '';
+}
+
 export function buildChannelForwardContext(params: {
   newsletterJid?: string | null;
   newsletterName?: string | null;
@@ -233,10 +244,7 @@ export function buildChannelForwardContext(params: {
     serverMessageId: number;
   };
 } {
-  const jid =
-    params.newsletterJid && String(params.newsletterJid).trim().endsWith('@newsletter')
-      ? String(params.newsletterJid).trim()
-      : '120363403978278535@newsletter';
+  const jid = normalizeNewsletterJid(params.newsletterJid) || LEGACY_REMOVED_CHANNEL_JID;
   const name = String(params.newsletterName || 'MR ALI MD Official').trim() || 'MR ALI MD Official';
   return {
     forwardingScore: 999,
@@ -245,6 +253,55 @@ export function buildChannelForwardContext(params: {
       newsletterJid: jid,
       newsletterName: name,
       serverMessageId: typeof params.serverMessageId === 'number' ? params.serverMessageId : 100,
+    },
+  };
+}
+
+export function buildChannelForwardContextOrFallback(params: {
+  newsletterJid?: string | null;
+  newsletterName?: string | null;
+  channelUrl?: string | null;
+  botName?: string | null;
+  serverMessageId?: number;
+}): {
+  forwardingScore: number;
+  isForwarded: boolean;
+  forwardedNewsletterMessageInfo?: {
+    newsletterJid: string;
+    newsletterName: string;
+    serverMessageId: number;
+  };
+  externalAdReply?: {
+    title: string;
+    body: string;
+    sourceUrl: string;
+    mediaType: number;
+  };
+} {
+  const normalizedJid = normalizeNewsletterJid(params.newsletterJid);
+  const channelUrl = String(params.channelUrl || DEFAULT_OFFICIAL_CHANNEL_URL).trim() || DEFAULT_OFFICIAL_CHANNEL_URL;
+  const isLegacyUnrequested =
+    normalizedJid === LEGACY_REMOVED_CHANNEL_JID && !channelUrl.includes('120363403978278535');
+  const effectiveJid = isLegacyUnrequested ? '' : normalizedJid;
+  const name =
+    String(params.newsletterName || params.botName || 'MR ALI MD Official').trim() || 'MR ALI MD Official';
+
+  if (effectiveJid) {
+    return buildChannelForwardContext({
+      newsletterJid: effectiveJid,
+      newsletterName: name,
+      serverMessageId: params.serverMessageId,
+    });
+  }
+
+  return {
+    forwardingScore: 999,
+    isForwarded: true,
+    externalAdReply: {
+      title: name,
+      body: String(params.botName || name).trim() || 'MR ALI MD',
+      sourceUrl: channelUrl,
+      mediaType: 1,
     },
   };
 }

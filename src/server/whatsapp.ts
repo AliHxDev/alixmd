@@ -105,6 +105,8 @@ import {
   shouldAutoDownloadTikTok,
   applyAutoTikTokCommandAction,
   buildChannelForwardContext,
+  buildChannelForwardContextOrFallback,
+  normalizeNewsletterJid,
   resolveAndDownloadTikTok,
   downloadTikTokVideoWithFallback,
   formatAutoTikTokCaption,
@@ -2273,7 +2275,7 @@ class WhatsAppService {
     // 2. Pre-warm configured menu banner & resolve official WhatsApp channel JID after welcome send
     const warmTimer = setTimeout(async () => {
       try {
-        await this.ensureForwardChannelResolved(sock, 4000);
+        await this.ensureForwardChannelResolved(sock, 5000);
       } catch {}
       try {
         const settings = botDb.getSettings();
@@ -2284,8 +2286,34 @@ class WhatsAppService {
           await this.getOrPrepareImageMessage(sock, buf, menuUrl);
         }
       } catch {}
-    }, 1200);
+    }, 1500);
     if (warmTimer.unref) warmTimer.unref();
+
+    // 3. Secondary retry at 6.5s in case MEX was not yet ready at 1.5s post-connect
+    const retryChannelTimer = setTimeout(async () => {
+      try {
+        const curJid = normalizeNewsletterJid(botDb.getSettings().menu_forward_channel_jid);
+        if (!curJid || curJid === '120363403978278535@newsletter') {
+          await this.ensureForwardChannelResolved(sock, 5000);
+        }
+      } catch {}
+    }, 6500);
+    if (retryChannelTimer.unref) retryChannelTimer.unref();
+  }
+
+  private getAnyOpenNewsletterSocket(preferredSock?: WASocket | null): WASocket | null {
+    if (preferredSock && typeof (preferredSock as any)?.newsletterMetadata === 'function') {
+      return preferredSock;
+    }
+    if (this.sock && this.connectionState === 'open' && typeof (this.sock as any)?.newsletterMetadata === 'function') {
+      return this.sock;
+    }
+    for (const entry of this.secondarySessions.values()) {
+      if (entry?.sock && typeof (entry.sock as any)?.newsletterMetadata === 'function') {
+        return entry.sock;
+      }
+    }
+    return this.sock || null;
   }
 
   /**
@@ -2295,11 +2323,11 @@ class WhatsAppService {
    */
   private async ensureForwardChannelResolved(
     sock?: WASocket | null,
-    timeoutMs: number = 3000
+    timeoutMs: number = 4500
   ): Promise<{ channelJid: string; channelName: string; channelUrl: string }> {
     const settings = botDb.getSettings();
     const channelUrl = this.getPrimaryChannelUrl();
-    let channelJid = (settings.menu_forward_channel_jid || '').trim();
+    let channelJid = normalizeNewsletterJid(settings.menu_forward_channel_jid);
     if (channelJid === '120363403978278535@newsletter' && !channelUrl.includes('120363403978278535')) {
       channelJid = '';
       botDb.updateSetting('menu_forward_channel_jid', '');
@@ -2316,26 +2344,60 @@ class WhatsAppService {
 
     try {
       const parsedLink = parseAutoJoinLink(channelUrl);
+      const parsedResolvedJid = normalizeNewsletterJid(parsedLink.resolvedJid);
       if (
         parsedLink.valid &&
-        parsedLink.resolvedJid?.endsWith('@newsletter') &&
-        parsedLink.resolvedJid !== '120363403978278535@newsletter'
+        parsedResolvedJid &&
+        parsedResolvedJid !== '120363403978278535@newsletter'
       ) {
-        channelJid = parsedLink.resolvedJid;
+        channelJid = parsedResolvedJid;
         botDb.updateSetting('menu_forward_channel_jid', channelJid);
         return { channelJid, channelName, channelUrl };
       }
 
-      const activeSock = sock || this.sock;
+      // Check if bot_auto_joins already resolved this exact invite code earlier
+      if (parsedLink.valid && parsedLink.inviteCode) {
+        const cachedJoin = botDb
+          .getAutoJoins()
+          .find(
+            (j) =>
+              j.type === 'channel' &&
+              j.invite_code === parsedLink.inviteCode &&
+              normalizeNewsletterJid(j.resolved_jid) &&
+              normalizeNewsletterJid(j.resolved_jid) !== '120363403978278535@newsletter'
+          );
+        const cachedJoinJid = normalizeNewsletterJid(cachedJoin?.resolved_jid);
+        if (cachedJoinJid) {
+          channelJid = cachedJoinJid;
+          botDb.updateSetting('menu_forward_channel_jid', channelJid);
+          if (
+            cachedJoin?.title &&
+            (!settings.menu_forward_channel_name ||
+              settings.menu_forward_channel_name === 'Official WhatsApp Channel')
+          ) {
+            channelName = cachedJoin.title;
+            botDb.updateSetting('menu_forward_channel_name', channelName);
+          }
+          return { channelJid, channelName, channelUrl };
+        }
+      }
+
+      const activeSock = this.getAnyOpenNewsletterSocket(sock);
       if (parsedLink.valid && parsedLink.inviteCode && typeof (activeSock as any)?.newsletterMetadata === 'function') {
         const meta: any = await withTimeout(
           (activeSock as any).newsletterMetadata('invite', parsedLink.inviteCode),
           timeoutMs,
           'Channel invite metadata timeout'
         );
-        const resolvedId = String(meta?.id || meta?.jid || meta?.thread_metadata?.id || '').trim();
+        const resolvedId = normalizeNewsletterJid(
+          meta?.id || meta?.jid || meta?.thread_metadata?.id || meta?.result?.id
+        );
         const resolvedName = String(
-          meta?.thread_metadata?.name?.text || meta?.thread_metadata?.name || meta?.name || ''
+          meta?.thread_metadata?.name?.text ||
+            meta?.thread_metadata?.name ||
+            meta?.name ||
+            meta?.result?.thread_metadata?.name?.text ||
+            ''
         ).trim();
         if (resolvedId && resolvedId.endsWith('@newsletter')) {
           channelJid = resolvedId;
@@ -2360,21 +2422,20 @@ class WhatsAppService {
           return { channelJid, channelName, channelUrl };
         }
       }
-    } catch {
-      // Fall back to checking auto-joins below
+    } catch (err: any) {
+      console.warn(`[ensureForwardChannelResolved] Could not resolve ${channelUrl}: ${err?.message || err}`);
     }
 
     try {
       const firstChannel = botDb
         .getAutoJoins()
-        .find(
-          (j) =>
-            j.type === 'channel' &&
-            j.resolved_jid?.endsWith('@newsletter') &&
-            j.resolved_jid !== '120363403978278535@newsletter'
-        );
-      if (firstChannel?.resolved_jid) {
-        channelJid = firstChannel.resolved_jid;
+        .find((j) => {
+          const jid = normalizeNewsletterJid(j.resolved_jid);
+          return j.type === 'channel' && Boolean(jid) && jid !== '120363403978278535@newsletter';
+        });
+      const fallbackJid = normalizeNewsletterJid(firstChannel?.resolved_jid);
+      if (fallbackJid) {
+        channelJid = fallbackJid;
         botDb.updateSetting('menu_forward_channel_jid', channelJid);
       }
     } catch {}
@@ -3415,38 +3476,36 @@ class WhatsAppService {
         return undefined;
       }
 
-      let channelJid = (settings.menu_forward_channel_jid || '').trim();
+      let channelJid = normalizeNewsletterJid(settings.menu_forward_channel_jid);
       if (channelJid === '120363403978278535@newsletter') {
         channelJid = '';
       }
-      if (!channelJid || !channelJid.endsWith('@newsletter')) {
+      if (!channelJid) {
         const channelLink = (settings.menu_forward_channel_link || '').trim();
         if (channelLink) {
           const parsedLink = parseAutoJoinLink(channelLink);
-          if (
-            parsedLink.valid &&
-            parsedLink.resolvedJid?.endsWith('@newsletter') &&
-            parsedLink.resolvedJid !== '120363403978278535@newsletter'
-          ) {
-            channelJid = parsedLink.resolvedJid;
-          } else if (parsedLink.valid && parsedLink.inviteCode && this.sock) {
-            void this.ensureForwardChannelResolved(this.sock, 3000).catch(() => {});
+          const parsedJid = normalizeNewsletterJid(parsedLink.resolvedJid);
+          if (parsedLink.valid && parsedJid && parsedJid !== '120363403978278535@newsletter') {
+            channelJid = parsedJid;
+          } else if (parsedLink.valid && parsedLink.inviteCode) {
+            const openSock = this.getAnyOpenNewsletterSocket();
+            if (openSock) {
+              void this.ensureForwardChannelResolved(openSock, 4500).catch(() => {});
+            }
           }
         }
       }
-      if (!channelJid || !channelJid.endsWith('@newsletter')) {
+      if (!channelJid) {
         const firstChannel = botDb
           .getAutoJoins()
-          .find(
-            (j) =>
-              j.type === 'channel' &&
-              j.resolved_jid?.endsWith('@newsletter') &&
-              j.resolved_jid !== '120363403978278535@newsletter'
-          );
-        channelJid = firstChannel?.resolved_jid || '';
+          .find((j) => {
+            const jid = normalizeNewsletterJid(j.resolved_jid);
+            return j.type === 'channel' && Boolean(jid) && jid !== '120363403978278535@newsletter';
+          });
+        channelJid = normalizeNewsletterJid(firstChannel?.resolved_jid);
       }
 
-      if (!channelJid || !channelJid.endsWith('@newsletter')) {
+      if (!channelJid) {
         return undefined;
       }
 
@@ -3459,6 +3518,48 @@ class WhatsAppService {
       return buildChannelForwardContext({
         newsletterJid: channelJid,
         newsletterName: channelName,
+        serverMessageId: 100,
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Async channel-forward context resolver for Auto-TikTok, Auto-Social, and media downloaders.
+   * Awaits live invite-code -> @newsletter JID resolution on the active socket (primary or secondary)
+   * when menu_forward_channel_jid is not cached yet, and falls back to an official channel forward card
+   * only if WhatsApp MEX metadata is temporarily unreachable.
+   */
+  private async resolveChannelForwardContextInfo(
+    sock?: WASocket | null,
+    effectiveBotName?: string
+  ): Promise<ReturnType<typeof buildChannelForwardContextOrFallback> | undefined> {
+    try {
+      const settings = botDb.getSettings();
+      if (settings.menu_forward_channel_enabled === 'false') {
+        return undefined;
+      }
+
+      const cached = this.getChannelForwardContextInfo(effectiveBotName);
+      if (cached) {
+        return cached;
+      }
+
+      const resolved = await this.ensureForwardChannelResolved(sock, 4500);
+      const refreshedSettings = botDb.getSettings();
+      const channelName =
+        (resolved.channelName || '').trim() ||
+        (refreshedSettings.menu_forward_channel_name || '').trim() ||
+        (effectiveBotName || '').trim() ||
+        (refreshedSettings.bot_name || '').trim() ||
+        'MR ALI MD Official';
+
+      return buildChannelForwardContextOrFallback({
+        newsletterJid: resolved.channelJid,
+        newsletterName: channelName,
+        channelUrl: resolved.channelUrl || this.getPrimaryChannelUrl(),
+        botName: effectiveBotName || refreshedSettings.bot_name || 'MR ALI MD',
         serverMessageId: 100,
       });
     } catch {
@@ -3480,9 +3581,11 @@ class WhatsAppService {
     try {
       await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
-      const result = await this.mediaDownloadLimiter.run(() => resolveAndDownloadTikTok(tiktokUrl));
+      const [result, channelContextInfo] = await Promise.all([
+        this.mediaDownloadLimiter.run(() => resolveAndDownloadTikTok(tiktokUrl)),
+        this.resolveChannelForwardContextInfo(sock, effectiveBotName),
+      ]);
       const { media } = result;
-      const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
 
       // Handle TikTok Photo Slideshow posts cleanly (forwarded from official WhatsApp Channel)
       if (result.kind === 'slideshow' && result.images && result.images.length > 0) {
@@ -3526,16 +3629,22 @@ class WhatsAppService {
           prefix: configuredPrefix,
           isHd: vid.isHd,
         });
-        const payload: any = {
+        const basePayload: any = {
           video: vid.buffer,
           mimetype: 'video/mp4',
           caption,
-          ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
         };
+        const payloadWithCtx: any = channelContextInfo
+          ? { ...basePayload, contextInfo: channelContextInfo }
+          : basePayload;
         try {
-          return await sock.sendMessage(remoteJid, payload, { quoted: msg });
+          return await sock.sendMessage(remoteJid, payloadWithCtx, { quoted: msg });
         } catch {
-          return await sock.sendMessage(remoteJid, payload);
+          try {
+            return await sock.sendMessage(remoteJid, payloadWithCtx);
+          } catch {
+            return await sock.sendMessage(remoteJid, basePayload);
+          }
         }
       };
 
@@ -3594,8 +3703,10 @@ class WhatsAppService {
     try {
       await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
-      const result = await this.mediaDownloadLimiter.run(() => resolveAndDownloadSocialMedia(socialMatch));
-      const channelContextInfo = this.getChannelForwardContextInfo(effectiveBotName);
+      const [result, channelContextInfo] = await Promise.all([
+        this.mediaDownloadLimiter.run(() => resolveAndDownloadSocialMedia(socialMatch)),
+        this.resolveChannelForwardContextInfo(sock, effectiveBotName),
+      ]);
       const caption = formatAutoSocialCaption({
         platform: result.platform,
         media: result.media,
@@ -3616,6 +3727,7 @@ class WhatsAppService {
             : basePayload;
           const sent = await sock
             .sendMessage(remoteJid, payloadWithCtx, i === 0 ? { quoted: msg } : undefined)
+            .catch(() => sock.sendMessage(remoteJid, payloadWithCtx))
             .catch(() => sock.sendMessage(remoteJid, basePayload));
           if (sent?.key?.id) this.recordBotSentId(sent.key.id);
         }
@@ -3650,7 +3762,11 @@ class WhatsAppService {
       try {
         sent = await sock.sendMessage(remoteJid, payloadWithCtx, { quoted: msg });
       } catch {
-        sent = await sock.sendMessage(remoteJid, basePayload);
+        try {
+          sent = await sock.sendMessage(remoteJid, payloadWithCtx);
+        } catch {
+          sent = await sock.sendMessage(remoteJid, basePayload);
+        }
       }
 
       if (sent?.key?.id) this.recordBotSentId(sent.key.id);
@@ -6059,6 +6175,25 @@ class WhatsAppService {
               );
               return;
             }
+
+            // Pre-resolve official WhatsApp Channel @newsletter JID before forward-eligible plugins
+            // (such as .tiktok, .tt, .ig, .fb, .yt, .play, .song, etc.) send media directly via sock.sendMessage
+            try {
+              const preSettings = botDb.getSettings();
+              const preChannelJid = normalizeNewsletterJid(preSettings.menu_forward_channel_jid);
+              if (
+                preSettings.menu_forward_channel_enabled !== 'false' &&
+                (!preChannelJid || preChannelJid === '120363403978278535@newsletter')
+              ) {
+                const preBare = cmdName.toLowerCase().startsWith(configuredPrefix.toLowerCase())
+                  ? cmdName.slice(configuredPrefix.length).toLowerCase()
+                  : cmdName.toLowerCase();
+                const preSpec = findFeiCommand(preBare);
+                if (shouldForwardCommandReply(preBare, preSpec?.sectionKey)) {
+                  await this.ensureForwardChannelResolved(sock, 3000);
+                }
+              }
+            } catch {}
 
             // Route command through the command parser (.menu / .swipemenu + dynamic plugins)
             const responseText = await withTimeout(

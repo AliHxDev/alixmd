@@ -15,8 +15,8 @@ export interface BrandConfig {
   forwardEnabled: boolean;
 }
 
-const DEFAULT_CHANNEL_JID = '120363403978278535@newsletter';
-const DEFAULT_CHANNEL_LINK = 'https://whatsapp.com/channel/120363403978278535@newsletter';
+const DEFAULT_CHANNEL_JID = '';
+const DEFAULT_CHANNEL_LINK = 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m';
 
 export function buildBrandConfig(settings: Record<string, string | undefined> = {}): BrandConfig {
   const botName = (settings.bot_name || 'MR ALI MD').trim();
@@ -118,11 +118,13 @@ export function sanitizeBrandText(raw: string, brand: BrandConfig): string {
     return chLink;
   });
 
-  // Replace foreign hardcoded newsletter JIDs in raw text if any
-  out = out.replace(/\b\d{12,}@newsletter\b/gi, (match) => {
-    if (match === brand.newsletterJid) return match;
-    return brand.newsletterJid;
-  });
+  // Replace foreign hardcoded newsletter JIDs in raw text if any (only when a valid replacement JID is known)
+  if (brand.newsletterJid && brand.newsletterJid.endsWith('@newsletter')) {
+    out = out.replace(/\b\d{12,}@newsletter\b/gi, (match) => {
+      if (match === brand.newsletterJid) return match;
+      return brand.newsletterJid;
+    });
+  }
 
   return out;
 }
@@ -292,6 +294,19 @@ export function sanitizeOutgoingPayload(
         newsletterName: brand.channelName || brand.botName,
         serverMessageId: 143,
       };
+    } else if (allowChannelForward && brand.forwardEnabled && brand.channelLink) {
+      // JID not resolved yet: keep forwarded status + channel link card instead of leaking foreign/empty newsletter JID
+      delete existingCtx.forwardedNewsletterMessageInfo;
+      existingCtx.forwardingScore = 999;
+      existingCtx.isForwarded = true;
+      if (!existingCtx.externalAdReply) {
+        existingCtx.externalAdReply = {
+          title: brand.channelName || brand.botName,
+          body: brand.botName,
+          sourceUrl: brand.channelLink,
+          mediaType: 1,
+        };
+      }
     } else if (!allowChannelForward || !brand.forwardEnabled) {
       // Realistic mode or forwarding globally disabled: strip any plugin-hardcoded channel badge
       const hadChannelForward = Boolean(
@@ -303,11 +318,15 @@ export function sanitizeOutgoingPayload(
         delete existingCtx.isForwarded;
       }
     } else if (existingCtx.forwardedNewsletterMessageInfo) {
-      existingCtx.forwardedNewsletterMessageInfo = {
-        ...existingCtx.forwardedNewsletterMessageInfo,
-        newsletterJid: brand.newsletterJid,
-        newsletterName: brand.channelName || brand.botName,
-      };
+      if (brand.newsletterJid && brand.newsletterJid.endsWith('@newsletter')) {
+        existingCtx.forwardedNewsletterMessageInfo = {
+          ...existingCtx.forwardedNewsletterMessageInfo,
+          newsletterJid: brand.newsletterJid,
+          newsletterName: brand.channelName || brand.botName,
+        };
+      } else {
+        delete existingCtx.forwardedNewsletterMessageInfo;
+      }
     }
 
     if (Object.keys(existingCtx).length > 0) {

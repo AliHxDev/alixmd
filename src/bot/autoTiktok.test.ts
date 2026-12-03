@@ -248,3 +248,80 @@ test('All Auto TikTok controls (on, off, dm, dm off, group, groups, group off, a
   assert.equal(fwdCtx.forwardedNewsletterMessageInfo.newsletterJid, '120363403978278535@newsletter');
   assert.equal(fwdCtx.forwardedNewsletterMessageInfo.newsletterName, 'MR ALI MD Official');
 });
+
+test('normalizeNewsletterJid and buildChannelForwardContextOrFallback guarantee official channel forwarding on TikTok videos', async () => {
+  const {
+    normalizeNewsletterJid,
+    buildChannelForwardContextOrFallback,
+    DEFAULT_OFFICIAL_CHANNEL_URL,
+  } = await import('./autoTiktok.ts');
+  const { buildBrandConfig, sanitizeOutgoingPayload } = await import('./brandingSanitizer.ts');
+
+  assert.equal(normalizeNewsletterJid('120363999888777666@newsletter'), '120363999888777666@newsletter');
+  assert.equal(normalizeNewsletterJid('120363999888777666'), '120363999888777666@newsletter');
+  assert.equal(normalizeNewsletterJid(''), '');
+  assert.equal(normalizeNewsletterJid('not-a-jid'), '');
+
+  // 1) Resolved newsletter JID produces real forwardedNewsletterMessageInfo
+  const resolvedCtx = buildChannelForwardContextOrFallback({
+    newsletterJid: '120363999888777666@newsletter',
+    newsletterName: 'ALI-MD Official',
+    channelUrl: DEFAULT_OFFICIAL_CHANNEL_URL,
+    botName: 'ALI-MD BOT',
+  });
+  assert.equal(resolvedCtx.isForwarded, true);
+  assert.equal(resolvedCtx.forwardingScore, 999);
+  assert.equal(resolvedCtx.forwardedNewsletterMessageInfo?.newsletterJid, '120363999888777666@newsletter');
+  assert.equal(resolvedCtx.forwardedNewsletterMessageInfo?.newsletterName, 'ALI-MD Official');
+  assert.equal(resolvedCtx.externalAdReply, undefined);
+
+  // 2) Unresolved / legacy JID falls back to official channel card without leaking legacy JID
+  const fallbackCtx = buildChannelForwardContextOrFallback({
+    newsletterJid: '120363403978278535@newsletter',
+    newsletterName: 'ALI-MD Official',
+    channelUrl: DEFAULT_OFFICIAL_CHANNEL_URL,
+    botName: 'ALI-MD BOT',
+  });
+  assert.equal(fallbackCtx.isForwarded, true);
+  assert.equal(fallbackCtx.forwardingScore, 999);
+  assert.equal(fallbackCtx.forwardedNewsletterMessageInfo, undefined);
+  assert.equal(fallbackCtx.externalAdReply?.sourceUrl, DEFAULT_OFFICIAL_CHANNEL_URL);
+
+  // 3) brandingSanitizer attaches official channel forward on .tiktok video payloads
+  const brandResolved = buildBrandConfig({
+    bot_name: 'ALI-MD BOT',
+    menu_forward_channel_enabled: 'true',
+    menu_forward_channel_jid: '120363999888777666@newsletter',
+    menu_forward_channel_name: 'ALI-MD Official',
+    menu_forward_channel_link: DEFAULT_OFFICIAL_CHANNEL_URL,
+  });
+  const sanitizedVideo = sanitizeOutgoingPayload(
+    { video: Buffer.from('mp4'), mimetype: 'video/mp4', caption: 'TikTok HD' },
+    brandResolved,
+    { allowChannelForward: true }
+  );
+  assert.equal(sanitizedVideo.contextInfo?.isForwarded, true);
+  assert.equal(sanitizedVideo.contextInfo?.forwardingScore, 999);
+  assert.equal(
+    sanitizedVideo.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid,
+    '120363999888777666@newsletter'
+  );
+
+  // 4) brandingSanitizer with unresolved JID uses official channel URL fallback (never legacy foreign JID)
+  const brandPending = buildBrandConfig({
+    bot_name: 'ALI-MD BOT',
+    menu_forward_channel_enabled: 'true',
+    menu_forward_channel_jid: '',
+    menu_forward_channel_name: 'ALI-MD Official',
+    menu_forward_channel_link: DEFAULT_OFFICIAL_CHANNEL_URL,
+  });
+  const sanitizedPending = sanitizeOutgoingPayload(
+    { video: Buffer.from('mp4'), mimetype: 'video/mp4', caption: 'TikTok HD' },
+    brandPending,
+    { allowChannelForward: true }
+  );
+  assert.equal(sanitizedPending.contextInfo?.isForwarded, true);
+  assert.equal(sanitizedPending.contextInfo?.forwardedNewsletterMessageInfo, undefined);
+  assert.equal(sanitizedPending.contextInfo?.externalAdReply?.sourceUrl, DEFAULT_OFFICIAL_CHANNEL_URL);
+});
+
