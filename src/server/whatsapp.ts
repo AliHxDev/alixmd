@@ -29,6 +29,7 @@ import {
   isSwipeCarouselCommand,
   isPairCommand,
   parsePairCommandArgs,
+  extractSenderPhoneForPair,
   resolveRenderPairingApiUrl,
   formatPairUsageMessage,
   formatPairCodeMessage,
@@ -6053,7 +6054,8 @@ class WhatsAppService {
                 configuredPrefix,
                 senderName,
                 chatDisplay,
-                sessionPhoneOverride || this.phoneNumber || 'primary'
+                sessionPhoneOverride || this.phoneNumber || 'primary',
+                senderJid
               );
               return;
             }
@@ -7589,7 +7591,8 @@ class WhatsAppService {
     configuredPrefix: string,
     senderName: string,
     chatDisplay: string,
-    sessionId: string
+    sessionId: string,
+    senderJid?: string
   ): Promise<void> {
     const settings = botDb.getSettings();
     const pairSessionPrefs = botDb.getSessionFeaturePrefs(sessionId);
@@ -7601,16 +7604,61 @@ class WhatsAppService {
         ? rawText.trim().replace(/^[\u06d4\u3002\uff0e]/, '.')
         : rawText.trim();
     const lower = cleaned.toLowerCase();
+    const isExplicitUsageButton = lower === '🔗 pair usage' || lower === 'pair usage';
 
     let argString = '';
-    if (lower !== '🔗 pair usage' && lower !== '🔗 pair new number' && lower !== 'pair usage') {
+    if (!isExplicitUsageButton && lower !== '🔗 pair new number') {
       const prefixUsed = lower.startsWith(configuredPrefix.toLowerCase()) ? configuredPrefix : '';
       const afterPrefix = prefixUsed ? cleaned.slice(prefixUsed.length).trim() : cleaned;
       const firstSpace = afterPrefix.search(/\s+/);
       argString = firstSpace >= 0 ? afterPrefix.slice(firstSpace).trim() : '';
     }
 
-    const parsed = parsePairCommandArgs(argString);
+    let parsed = parsePairCommandArgs(argString);
+
+    // If the user sent `.pair` without specifying any phone number, automatically pair the sender's own WhatsApp number
+    if (!isExplicitUsageButton && !argString.trim()) {
+      const activeSockPhone =
+        String((sock as any)?.user?.id || '').split(':')[0].split('@')[0].replace(/\D/g, '') ||
+        (sessionId !== 'primary' ? String(sessionId).replace(/\D/g, '') : '') ||
+        this.phoneNumber ||
+        '';
+
+      let resolvedSenderPhone = extractSenderPhoneForPair({
+        fromMe: Boolean(quotedMsg?.key?.fromMe),
+        remoteJid,
+        senderJid,
+        participant: quotedMsg?.key?.participant,
+        participantAlt: quotedMsg?.key?.participantAlt,
+        remoteJidAlt: quotedMsg?.key?.remoteJidAlt,
+        sessionPhone: activeSockPhone,
+      });
+
+      // Baileys v7 LID-to-PN fallback when message arrived with an @lid JID and no *Alt phone JID
+      if (!resolvedSenderPhone && !quotedMsg?.key?.fromMe) {
+        const lidCandidate = [quotedMsg?.key?.participant, senderJid, remoteJid].find((j) =>
+          typeof j === 'string' && j.endsWith('@lid')
+        );
+        if (lidCandidate) {
+          try {
+            const lidMapping = (sock as any)?.signalRepository?.lidMapping;
+            if (lidMapping && typeof lidMapping.getPNForLID === 'function') {
+              const pn = await lidMapping.getPNForLID(lidCandidate);
+              resolvedSenderPhone = extractSenderPhoneForPair({
+                senderJid: typeof pn === 'string' ? pn : '',
+              });
+            }
+          } catch {
+            // fall through to usage prompt if LID cannot be mapped
+          }
+        }
+      }
+
+      if (resolvedSenderPhone) {
+        parsed = { valid: true, phone: resolvedSenderPhone };
+      }
+    }
+
     if (!parsed.valid || !parsed.phone) {
       const usageMsg = formatPairUsageMessage(configuredPrefix, botName);
       const replyText =
@@ -8179,7 +8227,8 @@ class WhatsAppService {
   }
 
   /**
-   * Send WhatsApp notification to all connected numbers and users when a new command is added
+   * Send WhatsApp notification directly inside each connected number's own Self-DM ("You")
+   * using that user's own live WhatsApp session socket (never sent from the host number to other users).
    */
   public async notifyNewCommand(command: {
     name: string;
@@ -8187,122 +8236,130 @@ class WhatsAppService {
     category: string;
     aliases?: string;
   }): Promise<{ total: number; sent: number; failed: number; recipients: string[] }> {
-    if (!this.sock || this.connectionState !== 'open') {
-      this.addLog(`Command notification skipped for .${command.name}: Bot is not connected.`, 'info');
-      return { total: 0, sent: 0, failed: 0, recipients: [] };
-    }
-
     const settings = botDb.getSettings();
-    const prefix = settings.prefix || '.';
-    const botName = settings.bot_name || 'ALI-MD BOT';
+    const defaultPrefix = settings.prefix || '.';
+    const defaultBotName = settings.bot_name || 'ALI-MD BOT';
 
-    const msgLines = [
-      `╭━━━〔 📢 *NEW COMMAND ADDED* 〕━━━╮`,
-      ``,
-      `✨ *Command:* ${prefix}${command.name}`,
-      `📂 *Category:* ${command.category || 'General'}`,
-      `📝 *Description:* ${command.description || 'New feature available'}`,
-    ];
+    // Collect every live connected session so each user receives the alert in their own "You" DM
+    const liveSelfSessions = new Map<
+      string,
+      { phone: string; selfJid: string; sock: WASocket; sessionId: string }
+    >();
 
-    if (command.aliases && command.aliases.trim()) {
-      const aliasFormatted = command.aliases
-        .split(',')
-        .filter(Boolean)
-        .map((a: string) => `${prefix}${a.trim()}`)
-        .join(', ');
-      if (aliasFormatted) {
-        msgLines.push(`🏷️ *Aliases:* ${aliasFormatted}`);
+    const isSocketOpen = (candidateSock: any): boolean => {
+      if (!candidateSock || typeof candidateSock.sendMessage !== 'function') return false;
+      const ws = candidateSock.ws;
+      const wsState = ws?.readyState;
+      if (wsState === 2 || wsState === 3 || ws?.isOpen === false) return false;
+      return true;
+    };
+
+    // 1. Primary connected session -> delivers to primary's own "You" DM
+    if (this.sock && this.connectionState === 'open' && isSocketOpen(this.sock)) {
+      const sockPhone = String((this.sock as any)?.user?.id || '')
+        .split(':')[0]
+        .split('@')[0]
+        .replace(/\D/g, '');
+      const cleanPhone = sockPhone || String(this.phoneNumber || '').replace(/\D/g, '');
+      const selfJid = cleanPhone ? `${cleanPhone}@s.whatsapp.net` : this.userJid || '';
+      if (selfJid) {
+        const key = cleanPhone || selfJid;
+        liveSelfSessions.set(key, {
+          phone: cleanPhone || 'primary',
+          selfJid,
+          sock: this.sock,
+          sessionId: cleanPhone || 'primary',
+        });
       }
     }
 
-    msgLines.push(
-      `💡 *Usage:* ${prefix}${command.name}`,
-      ``,
-      `Type *${prefix}menu* to explore all commands!`,
-      `🤖 *${botName}*`,
-      `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯`
-    );
+    // 2. Every live secondary/paired user session -> delivers from their OWN socket into their OWN "You" DM
+    for (const [phoneKey, info] of this.secondarySessions.entries()) {
+      if (!info?.sock || !isSocketOpen(info.sock)) continue;
+      const sockPhone = String((info.sock as any)?.user?.id || '')
+        .split(':')[0]
+        .split('@')[0]
+        .replace(/\D/g, '');
+      const cleanPhone = sockPhone || String(phoneKey || '').replace(/\D/g, '');
+      if (!cleanPhone) continue;
+      if (liveSelfSessions.has(cleanPhone)) continue;
 
-    const announcementText = msgLines.join('\n');
-    const targets = new Set<string>();
-
-    // 1. Paired bot owner / host account
-    if (this.userJid) {
-      targets.add(this.userJid);
-    }
-    if (this.phoneNumber) {
-      targets.add(`${this.phoneNumber}@s.whatsapp.net`);
-    }
-
-    // 2. All connected accounts registered in database
-    try {
-      const accounts = botDb.getConnectedAccounts();
-      for (const acc of accounts) {
-        if (acc.phone_number) {
-          const clean = acc.phone_number.replace(/[^0-9]/g, '');
-          if (clean) targets.add(`${clean}@s.whatsapp.net`);
-        }
-      }
-    } catch {
-      // ignore
+      liveSelfSessions.set(cleanPhone, {
+        phone: cleanPhone,
+        selfJid: `${cleanPhone}@s.whatsapp.net`,
+        sock: info.sock,
+        sessionId: cleanPhone,
+      });
     }
 
-    // 3. All previously paired session backups in database
-    try {
-      const backups = botDb.getAllSessionBackups();
-      for (const b of backups) {
-        if (b.phone_number) {
-          const clean = b.phone_number.replace(/[^0-9]/g, '');
-          if (clean) targets.add(`${clean}@s.whatsapp.net`);
-        }
-      }
-    } catch {
-      // ignore
-    }
-
-    // 4. All individual contacts who have interacted with the bot
-    try {
-      const contacts = botDb.getDistinctContacts();
-      for (const c of contacts) {
-        if (
-          c.remoteJid &&
-          c.remoteJid.endsWith('@s.whatsapp.net') &&
-          !c.remoteJid.includes('status') &&
-          !c.remoteJid.includes('broadcast')
-        ) {
-          targets.add(c.remoteJid);
-        }
-      }
-    } catch {
-      // ignore
-    }
-
-    const recipientList = Array.from(targets);
-    if (recipientList.length === 0) {
-      this.addLog(`Command notification for .${command.name}: No connected recipients found.`, 'info');
+    const targets = Array.from(liveSelfSessions.values());
+    if (targets.length === 0) {
+      this.addLog(
+        `Command notification skipped for .${command.name}: No live connected WhatsApp sessions found.`,
+        'info'
+      );
       return { total: 0, sent: 0, failed: 0, recipients: [] };
     }
 
     let sent = 0;
     let failed = 0;
+    const recipientList: string[] = [];
 
     this.addLog(
-      `📢 Dispatching new command .${command.name} notification to ${recipientList.length} connected numbers...`,
+      `📢 Dispatching new command .${command.name} notification to ${targets.length} connected session(s) in their own "You" DM...`,
       'info'
     );
 
-    for (const jid of recipientList) {
+    for (const target of targets) {
+      const sessionPrefs = botDb.getSessionFeaturePrefs(target.phone);
+      const prefix = sessionPrefs.customPrefix || defaultPrefix;
+      const botName = sessionPrefs.customBotName || defaultBotName;
+
+      const msgLines = [
+        `╭━━━〔 📢 *NEW COMMAND ADDED* 〕━━━╮`,
+        ``,
+        `✨ *Command:* ${prefix}${command.name}`,
+        `📂 *Category:* ${command.category || 'General'}`,
+        `📝 *Description:* ${command.description || 'New feature available'}`,
+      ];
+
+      if (command.aliases && command.aliases.trim()) {
+        const aliasFormatted = command.aliases
+          .split(',')
+          .filter(Boolean)
+          .map((a: string) => `${prefix}${a.trim()}`)
+          .join(', ');
+        if (aliasFormatted) {
+          msgLines.push(`🏷️ *Aliases:* ${aliasFormatted}`);
+        }
+      }
+
+      msgLines.push(
+        `💡 *Usage:* ${prefix}${command.name}`,
+        ``,
+        `Type *${prefix}menu* to explore all commands!`,
+        `🤖 *${botName}*`,
+        `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯`
+      );
+
+      const announcementText = msgLines.join('\n');
+      recipientList.push(target.selfJid);
+
       try {
-        const sentResult = await this.sock.sendMessage(jid, { text: announcementText });
+        const sentResult = await withTimeout(
+          target.sock.sendMessage(target.selfJid, { text: announcementText }),
+          15_000,
+          `Self-DM command notification timed out for +${target.phone}`
+        );
         if (sentResult?.key?.id) {
           this.botSentMessageIds.add(sentResult.key.id);
         }
 
         botDb.saveMessage({
           id: sentResult?.key?.id || `cmd_notify_${Date.now()}_${Math.random()}`,
-          sessionId: this.phoneNumber || 'primary',
-          remoteJid: jid,
-          chatName: 'Connected User',
+          sessionId: target.sessionId,
+          remoteJid: target.selfJid,
+          chatName: 'You (Self DM)',
           senderName: botName,
           text: announcementText,
           direction: 'out',
@@ -8312,20 +8369,24 @@ class WhatsAppService {
 
         sent++;
         this.lastActivityAt = Date.now();
-        // safe delay to avoid rate limiting
-        await new Promise((r) => setTimeout(r, 400));
+        // safe delay between sessions
+        await new Promise((r) => setTimeout(r, 250));
       } catch (err: any) {
         failed++;
+        this.addLog(
+          `⚠️ Self-DM notification failed for +${target.phone}: ${err?.message || 'Socket error'}`,
+          'warn'
+        );
       }
     }
 
     this.addLog(
-      `📢 New command .${command.name} notification finished: ${sent} sent, ${failed} failed (out of ${recipientList.length})`,
+      `📢 New command .${command.name} Self-DM notification finished: ${sent} sent, ${failed} failed (out of ${targets.length})`,
       'success'
     );
 
     return {
-      total: recipientList.length,
+      total: targets.length,
       sent,
       failed,
       recipients: recipientList,

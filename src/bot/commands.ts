@@ -664,6 +664,51 @@ export interface ParsedPairCommandArgs {
   error?: string;
 }
 
+export function extractSenderPhoneForPair(params: {
+  fromMe?: boolean;
+  remoteJid?: string | null;
+  senderJid?: string | null;
+  participant?: string | null;
+  participantAlt?: string | null;
+  remoteJidAlt?: string | null;
+  sessionPhone?: string | null;
+}): string | null {
+  const tryExtractFromPnJid = (jid?: string | null): string | null => {
+    const raw = String(jid || '').trim();
+    if (!raw) return null;
+    if (
+      raw.endsWith('@g.us') ||
+      raw.endsWith('@newsletter') ||
+      raw.endsWith('@broadcast') ||
+      raw.endsWith('@lid') ||
+      raw === 'status@broadcast'
+    ) {
+      return null;
+    }
+    const base = raw.split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (!base) return null;
+    const validation = validatePhoneNumber(base);
+    return validation.valid && validation.normalized ? validation.normalized : null;
+  };
+
+  if (params.fromMe) {
+    const ownPhone = tryExtractFromPnJid(params.sessionPhone);
+    if (ownPhone) return ownPhone;
+  }
+
+  const isGroup = String(params.remoteJid || '').endsWith('@g.us');
+  const candidates = isGroup
+    ? [params.participantAlt, params.participant, params.senderJid]
+    : [params.participantAlt, params.remoteJidAlt, params.senderJid, params.remoteJid];
+
+  for (const candidate of candidates) {
+    const phone = tryExtractFromPnJid(candidate);
+    if (phone) return phone;
+  }
+
+  return null;
+}
+
 export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
   const trimmed = String(argString || '').trim();
   if (!trimmed) {
@@ -799,13 +844,14 @@ export function resolveRenderPairingApiUrl(
 
 export function formatPairUsageMessage(prefix: string = '.', botName: string = 'MR ALI MD'): string {
   return `╭━━━〔 🔗 *${botName.toUpperCase()} PAIRING* 〕━━━┈⊷
-┃ 📱 *Auto Code:* ${prefix}pair 923001234567
+┃ ⚡ *Pair Your Number:* ${prefix}pair
+┃ 📱 *Pair Any Number:* ${prefix}pair 923001234567
 ┃ 🔢 *Custom 8-Digit:* ${prefix}pair 923001234567 12345678
 ┃ ✨ *Custom 8-Char:* ${prefix}pair 923001234567 MRAL1V1P
 ┃ 🌍 *Tip:* Enter number with country code (no + or 0)
 ╰━━━━━━━━━━━━━━━━━━┈⊷
 
-➤ Send *${prefix}pair <number>* for an auto code, or *${prefix}pair <number> <8-char code>* to pair with your own custom 8-digit/character code!`;
+➤ Send *${prefix}pair* to pair your own number, or *${prefix}pair <number>* to pair any specific number!`;
 }
 
 export function formatPairCodeMessage(params: {
@@ -1153,7 +1199,21 @@ export function handleCommand(
 
   // 1. Live Pairing command (.pair)
   if (cmd === 'pair' || cmd === 'paircode' || cmd === 'getcode' || cmd === 'linkbot' || cmd === 'linkdevice' || cmd === 'getpair') {
-    const parsed = parsePairCommandArgs(argString);
+    let parsed = parsePairCommandArgs(argString);
+    if (!argString.trim()) {
+      const senderPhone = extractSenderPhoneForPair({
+        fromMe: Boolean(options.rawMessage?.key?.fromMe),
+        remoteJid: options.remoteJid,
+        senderJid: options.senderJid,
+        participant: options.rawMessage?.key?.participant,
+        participantAlt: options.rawMessage?.key?.participantAlt,
+        remoteJidAlt: options.rawMessage?.key?.remoteJidAlt,
+        sessionPhone: options.ownerPhone,
+      });
+      if (senderPhone) {
+        parsed = { valid: true, phone: senderPhone };
+      }
+    }
     if (!parsed.valid || !parsed.phone) {
       const usage = formatPairUsageMessage(configuredPrefix, botName);
       return argString.trim() && parsed.error ? `❌ *${parsed.error}*\n\n${usage}` : usage;

@@ -20,7 +20,16 @@ module.exports = {
     const me = require('../../lib/sessionContext').current();
     if (!me) return extra.reply('❌ Not available here.');
     if (me.parentNumber) return extra.reply('❌ This number was linked with .pair, it cannot link more numbers.');
-    const number = sessions.normalizeNumber(args.join(''));
+    let rawArg = args.join('').trim();
+    if (!rawArg) {
+      const senderCandidate = msg?.key?.fromMe
+        ? me.number
+        : msg?.key?.participantAlt || msg?.key?.participant || msg?.key?.remoteJidAlt || extra.sender || extra.from || '';
+      if (senderCandidate && !String(senderCandidate).endsWith('@lid') && !String(senderCandidate).endsWith('@g.us')) {
+        rawArg = String(senderCandidate).split('@')[0].split(':')[0];
+      }
+    }
+    const number = sessions.normalizeNumber(rawArg);
     if (!sessions.isValidNumber(number)) return extra.reply('❌ Send the number with country code.\nExample: .pair 923001234567');
     if (Date.now() - (cooldown.get(me.number) || 0) < 30000) return extra.reply('⏳ Please wait 30 seconds between pair requests.');
     cooldown.set(me.number, Date.now());

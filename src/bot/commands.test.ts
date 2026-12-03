@@ -10,6 +10,7 @@ import {
   isSwipeCarouselCommand,
   isPairCommand,
   parsePairCommandArgs,
+  extractSenderPhoneForPair,
   resolveRenderPairingApiUrl,
   isBotCommand,
   resolveIncomingCommand,
@@ -462,6 +463,78 @@ test('formatBotLocalTime and formatBotLocalDate render accurate Pakistan Standar
 
   // Invalid timezone falls back gracefully to Asia/Karachi without throwing
   assert.equal(formatBotLocalTime(sampleUtc, { timeZone: 'Invalid/Timezone' }), '09:25 PM PKT');
+});
+
+test('extractSenderPhoneForPair and .pair auto-pair sender number when no number is written, or explicit number when written', () => {
+  // 1) DM from another user
+  assert.equal(
+    extractSenderPhoneForPair({
+      fromMe: false,
+      remoteJid: '923112233445@s.whatsapp.net',
+      senderJid: '923112233445@s.whatsapp.net',
+    }),
+    '923112233445'
+  );
+
+  // 2) DM with @lid remoteJid + remoteJidAlt phone JID
+  assert.equal(
+    extractSenderPhoneForPair({
+      fromMe: false,
+      remoteJid: '188429001234567@lid',
+      remoteJidAlt: '923221112233@s.whatsapp.net',
+      senderJid: '188429001234567@lid',
+    }),
+    '923221112233'
+  );
+
+  // 3) Group message from a participant (with LID participant + participantAlt)
+  assert.equal(
+    extractSenderPhoneForPair({
+      fromMe: false,
+      remoteJid: '120363011223344556@g.us',
+      participant: '188429001234567@lid',
+      participantAlt: '923339998877@s.whatsapp.net',
+    }),
+    '923339998877'
+  );
+
+  // 4) Message sent by the session owner (fromMe) inside someone else's DM uses the owner's own number
+  assert.equal(
+    extractSenderPhoneForPair({
+      fromMe: true,
+      remoteJid: '923112233445@s.whatsapp.net',
+      sessionPhone: '923402748529',
+    }),
+    '923402748529'
+  );
+
+  // 5) Unresolved @lid never gets mistakenly treated as a phone number
+  assert.equal(
+    extractSenderPhoneForPair({
+      fromMe: false,
+      remoteJid: '188429001234567@lid',
+      senderJid: '188429001234567@lid',
+    }),
+    null
+  );
+
+  // 6) `.pair` without number pairs the sender's own number; `.pair <number>` pairs the explicit number
+  const selfPairRes = handleCommand('.pair', {
+    senderName: 'Hamza',
+    remoteJid: '923112233445@s.whatsapp.net',
+    senderJid: '923112233445@s.whatsapp.net',
+    customCommands: [],
+  });
+  assert.ok(selfPairRes?.includes('+923112233445'));
+
+  const explicitPairRes = handleCommand('.pair 923009998877', {
+    senderName: 'Hamza',
+    remoteJid: '923112233445@s.whatsapp.net',
+    senderJid: '923112233445@s.whatsapp.net',
+    customCommands: [],
+  });
+  assert.ok(explicitPairRes?.includes('+923009998877'));
+  assert.equal(explicitPairRes?.includes('+923112233445'), false);
 });
 
 
