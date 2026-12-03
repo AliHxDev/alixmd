@@ -249,10 +249,12 @@ test('All Auto TikTok controls (on, off, dm, dm off, group, groups, group off, a
   assert.equal(fwdCtx.forwardedNewsletterMessageInfo.newsletterName, 'MR ALI MD Official');
 });
 
-test('normalizeNewsletterJid and buildChannelForwardContextOrFallback guarantee official channel forwarding on TikTok videos', async () => {
+test('normalizeNewsletterJid, buildChannelForwardContextOrFallback, and buildViewChannelInteractiveButton guarantee official channel forwarding + View channel button on TikTok videos', async () => {
   const {
     normalizeNewsletterJid,
     buildChannelForwardContextOrFallback,
+    buildViewChannelInteractiveButton,
+    formatAutoTikTokCaption,
     DEFAULT_OFFICIAL_CHANNEL_URL,
   } = await import('./autoTiktok.ts');
   const { buildBrandConfig, sanitizeOutgoingPayload } = await import('./brandingSanitizer.ts');
@@ -262,7 +264,7 @@ test('normalizeNewsletterJid and buildChannelForwardContextOrFallback guarantee 
   assert.equal(normalizeNewsletterJid(''), '');
   assert.equal(normalizeNewsletterJid('not-a-jid'), '');
 
-  // 1) Resolved newsletter JID produces real forwardedNewsletterMessageInfo
+  // 1) Resolved newsletter JID produces real forwardedNewsletterMessageInfo with contentType=1 (UPDATE)
   const resolvedCtx = buildChannelForwardContextOrFallback({
     newsletterJid: '120363999888777666@newsletter',
     newsletterName: 'ALI-MD Official',
@@ -273,9 +275,25 @@ test('normalizeNewsletterJid and buildChannelForwardContextOrFallback guarantee 
   assert.equal(resolvedCtx.forwardingScore, 999);
   assert.equal(resolvedCtx.forwardedNewsletterMessageInfo?.newsletterJid, '120363999888777666@newsletter');
   assert.equal(resolvedCtx.forwardedNewsletterMessageInfo?.newsletterName, 'ALI-MD Official');
+  assert.equal(resolvedCtx.forwardedNewsletterMessageInfo?.contentType, 1);
   assert.equal(resolvedCtx.externalAdReply, undefined);
 
-  // 2) Unresolved / legacy JID falls back to official channel card without leaking legacy JID
+  // 2) View channel interactive CTA URL button builds clean payload targeting official channel
+  const viewBtn = buildViewChannelInteractiveButton(DEFAULT_OFFICIAL_CHANNEL_URL);
+  assert.equal(viewBtn.name, 'cta_url');
+  const parsedBtn = JSON.parse(viewBtn.buttonParamsJson);
+  assert.equal(parsedBtn.display_text, 'View channel');
+  assert.equal(parsedBtn.url, DEFAULT_OFFICIAL_CHANNEL_URL);
+  assert.equal(parsedBtn.merchant_url, DEFAULT_OFFICIAL_CHANNEL_URL);
+
+  // 2b) omitFooter strips duplicate footer line for interactive video messages
+  const bodyNoFooter = formatAutoTikTokCaption(
+    { url: 'https://vt.tiktok.com/abc/', title: 'Test', provider: 'tikwm' },
+    { botName: 'ALI-MD BOT', prefix: '.', isHd: true, omitFooter: true }
+  );
+  assert.equal(bodyNoFooter.includes('autotiktok off'), false);
+
+  // 3) Unresolved / legacy JID falls back to official channel card without leaking legacy JID
   const fallbackCtx = buildChannelForwardContextOrFallback({
     newsletterJid: '120363403978278535@newsletter',
     newsletterName: 'ALI-MD Official',
@@ -287,7 +305,7 @@ test('normalizeNewsletterJid and buildChannelForwardContextOrFallback guarantee 
   assert.equal(fallbackCtx.forwardedNewsletterMessageInfo, undefined);
   assert.equal(fallbackCtx.externalAdReply?.sourceUrl, DEFAULT_OFFICIAL_CHANNEL_URL);
 
-  // 3) brandingSanitizer attaches official channel forward on .tiktok video payloads
+  // 4) brandingSanitizer attaches official channel forward (with contentType=1) on .tiktok video payloads
   const brandResolved = buildBrandConfig({
     bot_name: 'ALI-MD BOT',
     menu_forward_channel_enabled: 'true',
@@ -306,8 +324,9 @@ test('normalizeNewsletterJid and buildChannelForwardContextOrFallback guarantee 
     sanitizedVideo.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid,
     '120363999888777666@newsletter'
   );
+  assert.equal(sanitizedVideo.contextInfo?.forwardedNewsletterMessageInfo?.contentType, 1);
 
-  // 4) brandingSanitizer with unresolved JID uses official channel URL fallback (never legacy foreign JID)
+  // 5) brandingSanitizer with unresolved JID uses official channel URL fallback (never legacy foreign JID)
   const brandPending = buildBrandConfig({
     bot_name: 'ALI-MD BOT',
     menu_forward_channel_enabled: 'true',

@@ -417,6 +417,16 @@ export async function executeJsCommand(
           return sent;
         };
       }
+      if (prop === 'relayMessage') {
+        return async (jid: string, msgProto: any, relayOpts: any = {}) => {
+          alreadySent = true;
+          const sentId = relayOpts?.messageId || `relay_${Date.now()}`;
+          if (botContext.onMessageSent) {
+            botContext.onMessageSent(sentId, sentText || '[Interactive Buttons]');
+          }
+          return await target.relayMessage(jid, msgProto, relayOpts);
+        };
+      }
       if (prop === 'user') {
         return target.user || {
           id: '',
@@ -431,9 +441,133 @@ export async function executeJsCommand(
     },
   });
 
+  // Built-in interactive buttons + copy box helper (`context.sendButtons({ text, title, footer, buttons })`)
+  const sendButtonsHelper = async (opts: {
+    text: string;
+    title?: string;
+    footer?: string;
+    buttons: Array<
+      | { type?: 'reply' | 'quick_reply'; displayText?: string; text?: string; id: string }
+      | { type: 'copy' | 'cta_copy'; displayText?: string; text?: string; copyCode: string; id?: string }
+      | { type: 'url' | 'cta_url'; displayText?: string; text?: string; url: string }
+      | { name: 'quick_reply' | 'cta_copy' | 'cta_url' | 'single_select'; buttonParamsJson: string }
+    >;
+    quoted?: any;
+  }) => {
+    const bodyText = String(opts?.text || '').trim();
+    const titleText = String(opts?.title || '').trim();
+    const footerText = String(opts?.footer || `⚡ Powered by ${botContext.botName}`).trim();
+    sentText = bodyText;
+    alreadySent = true;
+
+    const nativeButtons = (opts?.buttons || [])
+      .map((btn: any, idx: number) => {
+        if (btn && typeof btn.name === 'string' && typeof btn.buttonParamsJson === 'string') {
+          return { name: btn.name, buttonParamsJson: btn.buttonParamsJson };
+        }
+        const kind = String(btn?.type || 'quick_reply').toLowerCase();
+        const label = String(btn?.displayText || btn?.text || btn?.label || 'Tap Here').trim();
+        if (kind === 'copy' || kind === 'cta_copy') {
+          const codeToCopy = String(btn?.copyCode ?? btn?.code ?? btn?.copy_code ?? '').trim();
+          return {
+            name: 'cta_copy',
+            buttonParamsJson: JSON.stringify({
+              display_text: label,
+              id: String(btn?.id || `copy_${idx}_${Date.now()}`),
+              copy_code: codeToCopy,
+            }),
+          };
+        }
+        if (kind === 'url' || kind === 'cta_url') {
+          const targetUrl = String(btn?.url || '').trim();
+          return {
+            name: 'cta_url',
+            buttonParamsJson: JSON.stringify({
+              display_text: label,
+              url: targetUrl,
+              merchant_url: targetUrl,
+            }),
+          };
+        }
+        return {
+          name: 'quick_reply',
+          buttonParamsJson: JSON.stringify({
+            display_text: label,
+            id: String(btn?.id || label),
+          }),
+        };
+      })
+      .filter(Boolean);
+
+    if (nativeButtons.length === 0 || typeof safeSock?.relayMessage !== 'function') {
+      return await replyHelper(bodyText);
+    }
+
+    try {
+      const { proto, generateWAMessageFromContent } = baileysModule;
+      const interactiveMessage = proto.Message.InteractiveMessage.create({
+        body: proto.Message.InteractiveMessage.Body.create({ text: bodyText }),
+        footer: proto.Message.InteractiveMessage.Footer.create({ text: footerText }),
+        header: proto.Message.InteractiveMessage.Header.create({
+          title: titleText,
+          subtitle: titleText,
+          hasMediaAttachment: false,
+        }),
+        nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
+          buttons: nativeButtons,
+          messageParamsJson: JSON.stringify({
+            from: 'api',
+            templateId: `alimd_${Date.now()}`,
+          }),
+        }),
+      });
+
+      const waMsg = generateWAMessageFromContent(
+        message.remoteJid,
+        {
+          viewOnceMessage: {
+            message: {
+              messageContextInfo: {
+                deviceListMetadata: {},
+                deviceListMetadataVersion: 2,
+              },
+              interactiveMessage,
+            },
+          },
+        },
+        {
+          quoted: opts?.quoted?.raw || opts?.quoted || message.raw,
+          userJid: safeSock.user?.id || '123456789@s.whatsapp.net',
+        }
+      );
+
+      await safeSock.relayMessage(message.remoteJid, waMsg.message, {
+        messageId: waMsg.key.id,
+        additionalNodes: [
+          {
+            tag: 'biz',
+            attrs: {},
+            content: [
+              {
+                tag: 'interactive',
+                attrs: { type: 'native_flow', v: '1' },
+                content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }],
+              },
+            ],
+          },
+        ],
+      });
+      return waMsg;
+    } catch {
+      return await replyHelper(bodyText);
+    }
+  };
+
   const commandContext = {
     ...botContext,
     reply: replyHelper,
+    sendButtons: sendButtonsHelper,
+    sendInteractive: sendButtonsHelper,
     sender: message.senderName,
     senderJid: message.senderJid,
     remoteJid: message.remoteJid,

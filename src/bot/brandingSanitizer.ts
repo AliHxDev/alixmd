@@ -293,6 +293,7 @@ export function sanitizeOutgoingPayload(
         newsletterJid: brand.newsletterJid,
         newsletterName: brand.channelName || brand.botName,
         serverMessageId: 143,
+        contentType: 1,
       };
     } else if (allowChannelForward && brand.forwardEnabled && brand.channelLink) {
       // JID not resolved yet: keep forwarded status + channel link card instead of leaking foreign/empty newsletter JID

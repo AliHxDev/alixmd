@@ -1012,6 +1012,7 @@ export function buildMenuGooglePromoPayload(params?: {
       newsletterJid: string;
       newsletterName: string;
       serverMessageId: number;
+      contentType: number;
     };
   };
 } {
@@ -1030,6 +1031,7 @@ export function buildMenuGooglePromoPayload(params?: {
         newsletterJid,
         newsletterName,
         serverMessageId: params?.serverMessageId ?? 100,
+        contentType: 1,
       },
     },
   };

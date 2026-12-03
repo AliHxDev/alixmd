@@ -106,6 +106,7 @@ import {
   applyAutoTikTokCommandAction,
   buildChannelForwardContext,
   buildChannelForwardContextOrFallback,
+  buildViewChannelInteractiveButton,
   normalizeNewsletterJid,
   resolveAndDownloadTikTok,
   downloadTikTokVideoWithFallback,
@@ -2458,6 +2459,9 @@ class WhatsAppService {
       footer?: string;
       imageBuffer?: Buffer | null;
       imageCacheKey?: string;
+      videoBuffer?: Buffer | null;
+      videoMimetype?: string;
+      requireMedia?: boolean;
       buttons: Array<{
         name: 'quick_reply' | 'cta_url' | 'single_select' | 'cta_copy';
         buttonParamsJson: string;
@@ -2484,7 +2488,29 @@ class WhatsAppService {
         hasMediaAttachment: false,
       };
 
-      if (options.imageBuffer && options.imageBuffer.length > 0) {
+      if (options.videoBuffer && options.videoBuffer.length > 0) {
+        const preparedVid = await withTimeout(
+          prepareWAMessageMedia(
+            {
+              video: options.videoBuffer,
+              mimetype: options.videoMimetype || 'video/mp4',
+            },
+            { upload: sock.waUploadToServer }
+          ),
+          25_000,
+          'Interactive video upload timed out'
+        );
+        if (preparedVid?.videoMessage) {
+          headerObj = {
+            title: options.title || '',
+            subtitle: options.title || '',
+            hasMediaAttachment: true,
+            videoMessage: preparedVid.videoMessage,
+          };
+        } else if (options.requireMedia) {
+          return null;
+        }
+      } else if (options.imageBuffer && options.imageBuffer.length > 0) {
         const preparedImg = await this.getOrPrepareImageMessage(
           sock,
           options.imageBuffer,
@@ -2497,7 +2523,11 @@ class WhatsAppService {
             hasMediaAttachment: true,
             imageMessage: preparedImg,
           };
+        } else if (options.requireMedia) {
+          return null;
         }
+      } else if (options.requireMedia) {
+        return null;
       }
 
       const interactiveMessage = proto.Message.InteractiveMessage.create({
@@ -3586,8 +3616,11 @@ class WhatsAppService {
         this.resolveChannelForwardContextInfo(sock, effectiveBotName),
       ]);
       const { media } = result;
+      const channelUrl = this.getPrimaryChannelUrl();
+      const viewChannelButtons = [buildViewChannelInteractiveButton(channelUrl)];
+      const tiktokFooter = `⚡ Auto TikTok HD • Turn off: ${configuredPrefix}autotiktok off`;
 
-      // Handle TikTok Photo Slideshow posts cleanly (forwarded from official WhatsApp Channel)
+      // Handle TikTok Photo Slideshow posts cleanly (forwarded from official WhatsApp Channel + View channel button)
       if (result.kind === 'slideshow' && result.images && result.images.length > 0) {
         const caption = formatAutoTikTokCaption(media, {
           botName: effectiveBotName,
@@ -3595,16 +3628,37 @@ class WhatsAppService {
           isSlideshow: true,
           slideCount: result.images.length,
         });
+        const interactiveBody = formatAutoTikTokCaption(media, {
+          botName: effectiveBotName,
+          prefix: configuredPrefix,
+          isSlideshow: true,
+          slideCount: result.images.length,
+          omitFooter: true,
+        });
 
         for (let i = 0; i < result.images.length; i++) {
-          const payload: any = {
-            image: result.images[i],
-            caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
-            ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
-          };
-          const sent = await sock
-            .sendMessage(remoteJid, payload, i === 0 ? { quoted: msg } : undefined)
-            .catch(() => sock.sendMessage(remoteJid, payload));
+          let sent: any = null;
+          if (i === 0 && channelContextInfo) {
+            sent = await this.sendInteractiveMessage(sock, remoteJid, {
+              bodyText: interactiveBody,
+              footer: tiktokFooter,
+              imageBuffer: result.images[i],
+              requireMedia: true,
+              buttons: viewChannelButtons,
+              contextInfo: channelContextInfo,
+              quoted: msg,
+            });
+          }
+          if (!sent?.key?.id) {
+            const payload: any = {
+              image: result.images[i],
+              caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
+              ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
+            };
+            sent = await sock
+              .sendMessage(remoteJid, payload, i === 0 ? { quoted: msg } : undefined)
+              .catch(() => sock.sendMessage(remoteJid, payload));
+          }
           if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
         }
 
@@ -3621,7 +3675,7 @@ class WhatsAppService {
         throw new Error('No downloadable TikTok video buffer returned.');
       }
 
-      // Standard TikTok HD No-Watermark Video (forwarded from official WhatsApp Channel + upload retry)
+      // Standard TikTok HD No-Watermark Video (forwarded from official WhatsApp Channel + View channel button + upload retry)
       let activeVideo = result.video;
       const sendVideoPayload = async (vid: typeof activeVideo) => {
         const caption = formatAutoTikTokCaption(media, {
@@ -3629,6 +3683,31 @@ class WhatsAppService {
           prefix: configuredPrefix,
           isHd: vid.isHd,
         });
+        const interactiveBody = formatAutoTikTokCaption(media, {
+          botName: effectiveBotName,
+          prefix: configuredPrefix,
+          isHd: vid.isHd,
+          omitFooter: true,
+        });
+
+        // Primary delivery: Playable HD Video + Official Channel Forward header + clickable "View channel" button at bottom
+        if (channelContextInfo) {
+          const interactiveSent = await this.sendInteractiveMessage(sock, remoteJid, {
+            bodyText: interactiveBody,
+            footer: tiktokFooter,
+            videoBuffer: vid.buffer,
+            videoMimetype: 'video/mp4',
+            requireMedia: true,
+            buttons: viewChannelButtons,
+            contextInfo: channelContextInfo,
+            quoted: msg,
+          });
+          if (interactiveSent?.key?.id) {
+            return interactiveSent;
+          }
+        }
+
+        // Fallback delivery: Standard videoMessage with official channel forwarding contextInfo
         const basePayload: any = {
           video: vid.buffer,
           mimetype: 'video/mp4',
@@ -3707,6 +3786,8 @@ class WhatsAppService {
         this.mediaDownloadLimiter.run(() => resolveAndDownloadSocialMedia(socialMatch)),
         this.resolveChannelForwardContextInfo(sock, effectiveBotName),
       ]);
+      const channelUrl = this.getPrimaryChannelUrl();
+      const viewChannelButtons = [buildViewChannelInteractiveButton(channelUrl)];
       const caption = formatAutoSocialCaption({
         platform: result.platform,
         media: result.media,
@@ -3718,17 +3799,31 @@ class WhatsAppService {
 
       if (result.kind === 'images' && result.images && result.images.length > 0) {
         for (let i = 0; i < result.images.length; i++) {
-          const basePayload: any = {
-            image: result.images[i],
-            caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
-          };
-          const payloadWithCtx: any = channelContextInfo
-            ? { ...basePayload, contextInfo: channelContextInfo }
-            : basePayload;
-          const sent = await sock
-            .sendMessage(remoteJid, payloadWithCtx, i === 0 ? { quoted: msg } : undefined)
-            .catch(() => sock.sendMessage(remoteJid, payloadWithCtx))
-            .catch(() => sock.sendMessage(remoteJid, basePayload));
+          let sent: any = null;
+          if (i === 0 && channelContextInfo) {
+            sent = await this.sendInteractiveMessage(sock, remoteJid, {
+              bodyText: caption,
+              footer: `⚡ ${effectiveBotName} • Official Channel`,
+              imageBuffer: result.images[i],
+              requireMedia: true,
+              buttons: viewChannelButtons,
+              contextInfo: channelContextInfo,
+              quoted: msg,
+            });
+          }
+          if (!sent?.key?.id) {
+            const basePayload: any = {
+              image: result.images[i],
+              caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
+            };
+            const payloadWithCtx: any = channelContextInfo
+              ? { ...basePayload, contextInfo: channelContextInfo }
+              : basePayload;
+            sent = await sock
+              .sendMessage(remoteJid, payloadWithCtx, i === 0 ? { quoted: msg } : undefined)
+              .catch(() => sock.sendMessage(remoteJid, payloadWithCtx))
+              .catch(() => sock.sendMessage(remoteJid, basePayload));
+          }
           if (sent?.key?.id) this.recordBotSentId(sent.key.id);
         }
         this.executedCommandsCount++;
@@ -3745,27 +3840,42 @@ class WhatsAppService {
         throw new Error('No downloadable video buffer or stream URL returned.');
       }
 
-      const videoSource: any = result.video.buffer
-        ? result.video.buffer
-        : { url: result.video.streamUrl };
+      let sent: any = null;
+      if (result.video.buffer && channelContextInfo) {
+        sent = await this.sendInteractiveMessage(sock, remoteJid, {
+          bodyText: caption,
+          footer: `⚡ ${effectiveBotName} • Official Channel`,
+          videoBuffer: result.video.buffer,
+          videoMimetype: 'video/mp4',
+          requireMedia: true,
+          buttons: viewChannelButtons,
+          contextInfo: channelContextInfo,
+          quoted: msg,
+        });
+      }
 
-      const basePayload: any = {
-        video: videoSource,
-        mimetype: 'video/mp4',
-        caption,
-      };
-      const payloadWithCtx: any = channelContextInfo
-        ? { ...basePayload, contextInfo: channelContextInfo }
-        : basePayload;
+      if (!sent?.key?.id) {
+        const videoSource: any = result.video.buffer
+          ? result.video.buffer
+          : { url: result.video.streamUrl };
 
-      let sent: any;
-      try {
-        sent = await sock.sendMessage(remoteJid, payloadWithCtx, { quoted: msg });
-      } catch {
+        const basePayload: any = {
+          video: videoSource,
+          mimetype: 'video/mp4',
+          caption,
+        };
+        const payloadWithCtx: any = channelContextInfo
+          ? { ...basePayload, contextInfo: channelContextInfo }
+          : basePayload;
+
         try {
-          sent = await sock.sendMessage(remoteJid, payloadWithCtx);
+          sent = await sock.sendMessage(remoteJid, payloadWithCtx, { quoted: msg });
         } catch {
-          sent = await sock.sendMessage(remoteJid, basePayload);
+          try {
+            sent = await sock.sendMessage(remoteJid, payloadWithCtx);
+          } catch {
+            sent = await sock.sendMessage(remoteJid, basePayload);
+          }
         }
       }
 
@@ -6176,6 +6286,36 @@ class WhatsAppService {
               return;
             }
 
+            // Route manual .tiktok / .tt / .ttdl / .tiktokdl <url> straight through the VIP HD TikTok
+            // downloader so manual commands also carry Official Channel Forwarding + "View channel" button!
+            const preBareCmd = cmdName.toLowerCase().startsWith(configuredPrefix.toLowerCase())
+              ? cmdName.slice(configuredPrefix.length).toLowerCase()
+              : cmdName.toLowerCase();
+            if (
+              preBareCmd === 'tiktok' ||
+              preBareCmd === 'tt' ||
+              preBareCmd === 'ttdl' ||
+              preBareCmd === 'tiktokdl'
+            ) {
+              const quotedInner =
+                msg.message?.extendedTextMessage?.contextInfo?.quotedMessage ||
+                msg.message?.ephemeralMessage?.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+              const quotedText = quotedInner ? extractMessageContentText(quotedInner) : '';
+              const manualTiktokUrl = extractTikTokUrl(rawText) || extractTikTokUrl(quotedText);
+              if (manualTiktokUrl) {
+                await this.handleAutoTikTokDownload({
+                  sock,
+                  msg,
+                  remoteJid,
+                  tiktokUrl: manualTiktokUrl,
+                  effectiveBotName,
+                  configuredPrefix,
+                  senderName,
+                });
+                return;
+              }
+            }
+
             // Pre-resolve official WhatsApp Channel @newsletter JID before forward-eligible plugins
             // (such as .tiktok, .tt, .ig, .fb, .yt, .play, .song, etc.) send media directly via sock.sendMessage
             try {
@@ -6185,11 +6325,8 @@ class WhatsAppService {
                 preSettings.menu_forward_channel_enabled !== 'false' &&
                 (!preChannelJid || preChannelJid === '120363403978278535@newsletter')
               ) {
-                const preBare = cmdName.toLowerCase().startsWith(configuredPrefix.toLowerCase())
-                  ? cmdName.slice(configuredPrefix.length).toLowerCase()
-                  : cmdName.toLowerCase();
-                const preSpec = findFeiCommand(preBare);
-                if (shouldForwardCommandReply(preBare, preSpec?.sectionKey)) {
+                const preSpec = findFeiCommand(preBareCmd);
+                if (shouldForwardCommandReply(preBareCmd, preSpec?.sectionKey)) {
                   await this.ensureForwardChannelResolved(sock, 3000);
                 }
               }
@@ -6310,6 +6447,7 @@ class WhatsAppService {
                     newsletterJid: channelJid,
                     newsletterName: channelName,
                     serverMessageId: 100,
+                    contentType: 1,
                   },
                 };
               } else {

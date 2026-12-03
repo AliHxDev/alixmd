@@ -84,3 +84,76 @@ test('validateCommandCode still blocks dangerous patterns like child_process, pr
     assert.match(res.error || '', /Security Violation/);
   }
 });
+
+test('executeJsCommand supports context.sendButtons for Copy Box (cta_copy), Quick Reply (quick_reply), and URL (cta_url) buttons', async () => {
+  const btnPluginCode = `
+    module.exports = {
+      name: 'btntest',
+      category: 'Utility',
+      description: 'Test buttons and copy box',
+      usage: '.btntest',
+      async execute(sock, msg, args, context) {
+        const code = args[0] || 'ABC123XYZ';
+        await context.sendButtons({
+          title: '✦ CODE GENERATED ✦',
+          text: 'Aapka code ready hai: ' + code,
+          footer: 'Tap button below',
+          buttons: [
+            { type: 'copy', displayText: '📋 Copy Code', copyCode: code },
+            { type: 'reply', displayText: '🔍 Check Status', id: '.check ' + code },
+            { type: 'url', displayText: '🟢 WA Channel', url: 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m' }
+          ]
+        });
+      }
+    };
+  `;
+
+  const validation = validateCommandCode(btnPluginCode);
+  assert.equal(validation.valid, true, validation.error);
+
+  const relayed: any[] = [];
+  const mockSock = {
+    user: { id: '923001234567@s.whatsapp.net', name: 'MR ALI MD' },
+    sendMessage: async () => ({ key: { id: 'fallback-1' } }),
+    relayMessage: async (jid: string, message: any, opts: any) => {
+      relayed.push({ jid, message, opts });
+      return { key: { id: opts?.messageId || 'relay-1' } };
+    },
+  };
+
+  const out = await executeJsCommand(
+    btnPluginCode,
+    mockSock,
+    {
+      id: 'in-btn-1',
+      raw: { key: { remoteJid: '923001234567@s.whatsapp.net', id: 'in-btn-1', fromMe: false }, message: { conversation: '.btntest 778899' } },
+      remoteJid: '923001234567@s.whatsapp.net',
+      senderJid: '923001234567@s.whatsapp.net',
+      senderName: 'Ali',
+      text: '.btntest 778899',
+      isGroup: false,
+    },
+    ['778899'],
+    {
+      prefix: '.',
+      botName: 'MR ALI MD',
+      ownerName: 'Ali',
+      uptimeSec: 60,
+      formattedUptime: '1m',
+    }
+  );
+
+  assert.equal(out, null); // alreadySent=true prevents duplicate plain text reply
+  assert.equal(relayed.length, 1);
+  const interactive = relayed[0].message?.viewOnceMessage?.message?.interactiveMessage;
+  assert.ok(interactive, 'Expected interactiveMessage inside viewOnceMessage');
+  assert.equal(interactive.body?.text, 'Aapka code ready hai: 778899');
+  const btns = interactive.nativeFlowMessage?.buttons || [];
+  assert.equal(btns.length, 3);
+  assert.equal(btns[0].name, 'cta_copy');
+  assert.equal(JSON.parse(btns[0].buttonParamsJson).copy_code, '778899');
+  assert.equal(btns[1].name, 'quick_reply');
+  assert.equal(JSON.parse(btns[1].buttonParamsJson).id, '.check 778899');
+  assert.equal(btns[2].name, 'cta_url');
+});
+

@@ -242,6 +242,7 @@ export function buildChannelForwardContext(params: {
     newsletterJid: string;
     newsletterName: string;
     serverMessageId: number;
+    contentType: number;
   };
 } {
   const jid = normalizeNewsletterJid(params.newsletterJid) || LEGACY_REMOVED_CHANNEL_JID;
@@ -253,7 +254,27 @@ export function buildChannelForwardContext(params: {
       newsletterJid: jid,
       newsletterName: name,
       serverMessageId: typeof params.serverMessageId === 'number' ? params.serverMessageId : 100,
+      contentType: 1,
     },
+  };
+}
+
+export function buildViewChannelInteractiveButton(channelUrl?: string | null): {
+  name: 'cta_url';
+  buttonParamsJson: string;
+} {
+  const rawUrl = String(channelUrl || '').trim();
+  const safeUrl =
+    rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
+      ? rawUrl
+      : DEFAULT_OFFICIAL_CHANNEL_URL;
+  return {
+    name: 'cta_url',
+    buttonParamsJson: JSON.stringify({
+      display_text: 'View channel',
+      url: safeUrl,
+      merchant_url: safeUrl,
+    }),
   };
 }
 
@@ -270,6 +291,7 @@ export function buildChannelForwardContextOrFallback(params: {
     newsletterJid: string;
     newsletterName: string;
     serverMessageId: number;
+    contentType: number;
   };
   externalAdReply?: {
     title: string;
@@ -330,6 +352,7 @@ export function formatAutoTikTokCaption(
     isHd?: boolean;
     isSlideshow?: boolean;
     slideCount?: number;
+    omitFooter?: boolean;
   } = {}
 ): string {
   const botName = (options.botName || 'MR ALI MD').toUpperCase();
@@ -364,7 +387,9 @@ export function formatAutoTikTokCaption(
   if (shortTitle) {
     lines.push(`\n📝 ${shortTitle}`);
   }
-  lines.push(`\n_⚡ Auto TikTok HD • Turn off: ${prefix}autotiktok off_`);
+  if (!options.omitFooter) {
+    lines.push(`\n_⚡ Auto TikTok HD • Turn off: ${prefix}autotiktok off_`);
+  }
   return lines.join('\n');
 }
 
