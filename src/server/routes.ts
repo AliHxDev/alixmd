@@ -650,6 +650,7 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
     });
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('CREATE_COMMAND', `Created custom command .${cmd.name} (${isJsFlag ? 'JS Plugin' : 'Template'})`, ip);
+    whatsappService.scheduleCloudVaultSync(1500, true);
 
     // If user selected the option to notify connected numbers, send WhatsApp announcement
     let notificationResult: any = null;
@@ -745,6 +746,7 @@ apiRouter.put('/admin/commands/:id', requireAdminAuth, (req: Request, res: Respo
     const updated = botDb.updateCommand(id, req.body || {});
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('UPDATE_COMMAND', `Updated command .${updated.name}`, ip);
+    whatsappService.scheduleCloudVaultSync(1500, true);
     res.json({ success: true, data: updated });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -766,6 +768,7 @@ apiRouter.delete('/admin/commands/:id', requireAdminAuth, (req: Request, res: Re
 
   const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
   botDb.logAudit('DELETE_COMMAND', `Deleted command #${id} (${cmd ? cmd.name : ''})`, ip);
+  whatsappService.scheduleCloudVaultSync(1500, true);
   res.json({ success: true, message: 'Command deleted successfully.' });
 });
 
@@ -781,6 +784,7 @@ apiRouter.post('/admin/commands/:id/toggle', requireAdminAuth, (req: Request, re
     const cmd = botDb.toggleCommand(id, enabled);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('TOGGLE_COMMAND', `${enabled ? 'Enabled' : 'Disabled'} command .${cmd.name}`, ip);
+    whatsappService.scheduleCloudVaultSync(1500, true);
     res.json({ success: true, data: cmd });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -892,6 +896,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('OVERWRITE_JS_COMMAND', `Updated JS command .${updated.name}`, ip);
+    whatsappService.scheduleCloudVaultSync(1500, true);
 
     let notificationResult: any = null;
     if (notifyUsers === true) {
@@ -935,6 +940,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('INSTALL_JS_COMMAND', `Validated and installed JS command .${cmd.name}`, ip);
+    whatsappService.scheduleCloudVaultSync(1500, true);
 
     let notificationResult: any = null;
     if (notifyUsers === true) {
@@ -984,6 +990,7 @@ apiRouter.post('/admin/categories', requireAdminAuth, (req: Request, res: Respon
     const cat = botDb.createCategory(name, description || '');
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('CREATE_CATEGORY', `Created category "${cat.name}"`, ip);
+    whatsappService.scheduleCloudVaultSync(1500, true);
     res.json({ success: true, data: cat });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -1002,6 +1009,7 @@ apiRouter.put('/admin/categories/:name', requireAdminAuth, (req: Request, res: R
     botDb.renameCategory(oldName, newName);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('RENAME_CATEGORY', `Renamed category "${oldName}" to "${newName}"`, ip);
+    whatsappService.scheduleCloudVaultSync(1500, true);
     res.json({ success: true, message: `Category renamed to "${newName}".` });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -1015,6 +1023,7 @@ apiRouter.delete('/admin/categories/:name', requireAdminAuth, (req: Request, res
     botDb.deleteCategory(name);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('DELETE_CATEGORY', `Deleted category "${name}"`, ip);
+    whatsappService.scheduleCloudVaultSync(1500, true);
     res.json({ success: true, message: `Category "${name}" deleted successfully.` });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });

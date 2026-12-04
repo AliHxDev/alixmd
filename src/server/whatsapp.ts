@@ -777,6 +777,22 @@ class WhatsAppService {
             }
           } catch {}
         }
+        if (
+          vault &&
+          (Array.isArray(vault.customCommands) ||
+            Array.isArray(vault.deletedBuiltInCommands) ||
+            Array.isArray(vault.customCategories))
+        ) {
+          try {
+            botDb.restoreCommandPersistenceSnapshot({
+              customCommands: vault.customCommands,
+              deletedBuiltInCommands: vault.deletedBuiltInCommands,
+              customCategories: vault.customCategories,
+            });
+          } catch (cmdRestoreErr: any) {
+            console.warn('[CloudVault:restoreCommands]', cmdRestoreErr?.message || cmdRestoreErr);
+          }
+        }
         if (vault && vault.sessions && Object.keys(vault.sessions).length > 0) {
           let restoredCount = 0;
           for (const [phoneKey, entry] of Object.entries(vault.sessions)) {
@@ -1747,12 +1763,17 @@ class WhatsAppService {
       };
     }
 
+    const cmdSnapshot = botDb.getCommandPersistenceSnapshot();
+
     return {
       version: 1,
       updatedAt: Date.now(),
       primaryPhone: primaryPhoneClean,
       sessions,
       botSettings: botDb.getSettings(),
+      customCommands: cmdSnapshot.customCommands,
+      deletedBuiltInCommands: cmdSnapshot.deletedBuiltInCommands,
+      customCategories: cmdSnapshot.customCategories,
     };
   }
 
@@ -1801,7 +1822,14 @@ class WhatsAppService {
     this.cloudVaultDirtyUrgent = false;
     try {
       const vault = await this.buildMultiSessionVaultAsync();
-      if (!allowEmptySessions && Object.keys(vault.sessions || {}).length === 0) {
+      const hasCommandsOrDeletions =
+        (vault.customCommands && vault.customCommands.length > 0) ||
+        (vault.deletedBuiltInCommands && vault.deletedBuiltInCommands.length > 0);
+      if (
+        !allowEmptySessions &&
+        !hasCommandsOrDeletions &&
+        Object.keys(vault.sessions || {}).length === 0
+      ) {
         return false;
       }
       this.cloudVaultSyncThrottle.markSynced('vault');

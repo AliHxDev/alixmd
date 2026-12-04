@@ -206,7 +206,13 @@ export function getMenuMessage(
 
   const categoriesMap: Record<string, Array<{ name: string; desc: string }>> = {};
 
+  const deletedSet =
+    typeof botDb !== 'undefined' && typeof (botDb as any).getDeletedCommandNamesSet === 'function'
+      ? (botDb as any).getDeletedCommandNamesSet()
+      : new Set<string>();
+
   for (const core of FEI_COMMANDS_CATALOG) {
+    if (deletedSet.has(core.name.toLowerCase())) continue;
     if (!categoriesMap[core.sectionKey]) {
       categoriesMap[core.sectionKey] = [];
     }
@@ -214,7 +220,9 @@ export function getMenuMessage(
   }
 
   const rawCustom = dynamicCommands ?? (typeof botDb !== 'undefined' ? botDb.getEnabledCommands() : []);
-  const activeCustom = (rawCustom || []).filter((c) => c.enabled !== 0);
+  const activeCustom = (rawCustom || []).filter(
+    (c) => c.enabled !== 0 && !deletedSet.has(String(c.name || '').toLowerCase())
+  );
 
   for (const cmd of activeCustom) {
     const rawCat = cmd.category ? cmd.category.trim() : 'Custom';
@@ -382,11 +390,19 @@ export function getCategorySubmenuMessage(
   const catLower = resolvedCat.toLowerCase();
   const catUpper = resolvedCat.toUpperCase();
 
-  const catalogCommands = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey.toLowerCase() === catLower);
+  const deletedSet =
+    typeof botDb !== 'undefined' && typeof (botDb as any).getDeletedCommandNamesSet === 'function'
+      ? (botDb as any).getDeletedCommandNamesSet()
+      : new Set<string>();
+
+  const catalogCommands = FEI_COMMANDS_CATALOG.filter(
+    (c) => c.sectionKey.toLowerCase() === catLower && !deletedSet.has(c.name.toLowerCase())
+  );
 
   const allCustom = dynamicCommands ?? (typeof botDb !== 'undefined' ? botDb.getEnabledCommands() : []);
   const customInCat = (allCustom || []).filter((c) => {
     if (c.enabled === 0) return false;
+    if (deletedSet.has(String(c.name || '').toLowerCase())) return false;
     if (catLower === 'custom') return true;
     const rawCCat = (c.category || 'General').trim();
     const normCCat = LEGACY_SECTION_TO_UNIFIED[rawCCat.toLowerCase()] || rawCCat;
@@ -478,15 +494,21 @@ export function buildAllMenuChunks(
   const ownerName = options.ownerName || 'MR ALI MD';
   const uptime = options.uptime || 'Active';
 
+  const deletedSet =
+    typeof botDb !== 'undefined' && typeof (botDb as any).getDeletedCommandNamesSet === 'function'
+      ? (botDb as any).getDeletedCommandNamesSet()
+      : new Set<string>();
+  const activeCatalog = FEI_COMMANDS_CATALOG.filter((c) => !deletedSet.has(c.name.toLowerCase()));
+
   const header =
     `╭───〔 ✦ *${botName.toUpperCase()} — FULL MENU* ✦ 〕───⊷\n` +
     `│ 👋 Hello, *${userName}*!\n` +
-    `│ 📦 *Total:* ${FEI_COMMANDS_CATALOG.length} Commands (${FEI_MENU_SECTIONS.length} Categories)\n` +
+    `│ 📦 *Total:* ${activeCatalog.length} Commands (${FEI_MENU_SECTIONS.length} Categories)\n` +
     `│ ⚡ *Prefix:* [ ${prefix} ]  •  ⏱️ *Uptime:* ${uptime}\n` +
     `╰─────────────────────────⊷\n\n`;
 
   const blocks = FEI_MENU_SECTIONS.map((sec, idx) => {
-    const cmds = FEI_COMMANDS_CATALOG.filter((c) => c.sectionKey.toLowerCase() === sec.key.toLowerCase());
+    const cmds = activeCatalog.filter((c) => c.sectionKey.toLowerCase() === sec.key.toLowerCase());
     const lines: string[] = [];
     const names = cmds.map((c) => `${prefix}${c.name}`);
     const perLine = names.length > 60 ? 4 : 3;
@@ -1317,6 +1339,19 @@ export function handleCommand(
     return `⚠️ Command *${configuredPrefix}${cmd}* is disabled.`;
   }
 
+  // 3a. Block execution if this command was explicitly deleted from the Admin Panel
+  const catalogMatch = findFeiCommand(cmd);
+  const isDeletedBuiltIn =
+    !dynamicCmd &&
+    typeof botDb !== 'undefined' &&
+    typeof (botDb as any).isCommandDeleted === 'function' &&
+    ((botDb as any).isCommandDeleted(cmd) ||
+      (catalogMatch ? (botDb as any).isCommandDeleted(catalogMatch.name) : false));
+
+  if (isDeletedBuiltIn) {
+    return `⚠️ Command *${configuredPrefix}${cmd}* not recognized.\nType *${configuredPrefix}menu* or *${configuredPrefix}swipemenu* to view available commands.`;
+  }
+
   // Custom Admin JS plugin takes priority over built-in folder plugins
   if (dynamicCmd && dynamicCmd.is_js === 1 && dynamicCmd.source_code && options.sock) {
     return (async () => {
@@ -1377,12 +1412,20 @@ export function handleCommand(
   }
 
   // 4. ALL 1,180+ Folder Commands in /commands/**
-  const catalogMatch = findFeiCommand(cmd);
   if (options.sock) {
     return (async () => {
       try {
         const { findFolderCommand, executeFolderCommand } = await import('./folderCommandExecutor.ts');
         const folderCmd = findFolderCommand(cmd);
+        if (
+          folderCmd &&
+          !dynamicCmd &&
+          typeof botDb !== 'undefined' &&
+          typeof (botDb as any).isCommandDeleted === 'function' &&
+          (botDb as any).isCommandDeleted(folderCmd.name)
+        ) {
+          return `⚠️ Command *${configuredPrefix}${cmd}* not recognized.\nType *${configuredPrefix}menu* or *${configuredPrefix}swipemenu* to view available commands.`;
+        }
         if (folderCmd) {
           return await executeFolderCommand(folderCmd, {
             sock: options.sock,

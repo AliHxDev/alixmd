@@ -267,3 +267,108 @@ test('BotDatabase initializes schema, seeds defaults, and performs command CRUD'
     if (fs.existsSync(p)) fs.unlinkSync(p);
   }
 });
+
+test('Deleted built-in commands never auto-return on restart, and custom commands survive ephemeral container wipes via Cloud Vault snapshot', () => {
+  const dbPath1 = path.resolve(process.cwd(), 'temp_test_cmd_persist_1.sqlite');
+  const dbPath2 = path.resolve(process.cwd(), 'temp_test_cmd_persist_2.sqlite');
+  for (const base of [dbPath1, dbPath2]) {
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(`${base}${suffix}`)) fs.unlinkSync(`${base}${suffix}`);
+    }
+  }
+
+  // 1. Initialize DB #1, delete a built-in command ('calc'), and add a custom JS plugin + custom template command
+  const db1 = new BotDatabase(dbPath1);
+  const calcCmd = db1.getCommandByName('calc');
+  assert.ok(calcCmd, 'Built-in command calc should exist initially');
+
+  const deletedCalc = db1.deleteCommand(calcCmd.id);
+  assert.equal(deletedCalc, true);
+  assert.equal(db1.getCommandByName('calc'), null);
+  assert.equal(db1.isCommandDeleted('calc'), true);
+
+  const customJs = db1.createCommand({
+    name: 'vipweather',
+    description: 'VIP weather plugin',
+    category: 'VIPTools',
+    response: 'Command .vipweather executed.',
+    aliases: 'vw,weathervip',
+    enabled: true,
+    is_js: true,
+    source_code: 'module.exports = { name: "vipweather", execute: async () => {} };',
+    file_name: 'vipweather.js',
+  });
+  assert.equal(customJs.name, 'vipweather');
+
+  const customTpl = db1.createCommand({
+    name: 'mygreeting',
+    description: 'Custom greeting',
+    category: 'General',
+    response: 'Assalamu Alaikum from custom template!',
+    enabled: true,
+    is_js: false,
+  });
+  assert.equal(customTpl.name, 'mygreeting');
+
+  const snapshot = db1.getCommandPersistenceSnapshot();
+  assert.ok(snapshot.deletedBuiltInCommands.includes('calc'));
+  assert.ok(snapshot.customCommands.some((c) => c.name === 'vipweather' && c.is_js === 1));
+  assert.ok(snapshot.customCommands.some((c) => c.name === 'mygreeting' && c.is_js === 0));
+  db1.close();
+
+  // 2. Restart on same SQLite file: 'calc' must NOT be re-seeded by seedDefaultCommands()!
+  const db1Restarted = new BotDatabase(dbPath1);
+  assert.equal(
+    db1Restarted.getCommandByName('calc'),
+    null,
+    'Deleted built-in command calc must not come back after server restart'
+  );
+  assert.equal(db1Restarted.isCommandDeleted('calc'), true);
+  assert.ok(db1Restarted.getCommandByName('vipweather'), 'Custom JS command should remain present');
+  assert.ok(db1Restarted.getCommandByName('mygreeting'), 'Custom template command should remain present');
+
+  // Re-adding 'calc' manually should unmark it from deleted list
+  const recreatedCalc = db1Restarted.createCommand({
+    name: 'calc',
+    description: 'Re-added custom calc',
+    category: 'Utility',
+    response: 'Custom calc response',
+    enabled: true,
+  });
+  assert.equal(recreatedCalc.name, 'calc');
+  assert.equal(db1Restarted.isCommandDeleted('calc'), false);
+  db1Restarted.close();
+
+  // 3. Simulate ephemeral Render container wipe (fresh DB #2) + Cloud Vault snapshot restore
+  const db2Fresh = new BotDatabase(dbPath2);
+  // Before vault restore, fresh DB has default 'calc' and lacks 'vipweather'
+  assert.ok(db2Fresh.getCommandByName('calc'));
+  assert.equal(db2Fresh.getCommandByName('vipweather'), null);
+
+  db2Fresh.restoreCommandPersistenceSnapshot(snapshot);
+
+  // After vault restore, 'calc' is deleted and both custom commands + custom category are restored!
+  assert.equal(
+    db2Fresh.getCommandByName('calc'),
+    null,
+    'Vault restore must remove deleted built-in command calc on fresh container'
+  );
+  assert.equal(db2Fresh.isCommandDeleted('calc'), true);
+  const restoredJs = db2Fresh.getCommandByName('vipweather');
+  assert.ok(restoredJs, 'Vault restore must recover custom JS command');
+  assert.equal(restoredJs?.is_js, 1);
+  assert.equal(restoredJs?.category, 'VIPTools');
+  assert.ok(restoredJs?.source_code?.includes('vipweather'));
+
+  const restoredTpl = db2Fresh.getCommandByName('mygreeting');
+  assert.ok(restoredTpl, 'Vault restore must recover custom template command');
+  assert.equal(restoredTpl?.response, 'Assalamu Alaikum from custom template!');
+  db2Fresh.close();
+
+  for (const base of [dbPath1, dbPath2]) {
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(`${base}${suffix}`)) fs.unlinkSync(`${base}${suffix}`);
+    }
+  }
+});
+

@@ -20,12 +20,35 @@ export interface VaultSessionEntry {
   files: Record<string, string>;
 }
 
+export interface VaultCommandEntry {
+  name: string;
+  description: string;
+  category: string;
+  response: string;
+  aliases: string;
+  enabled: number;
+  source_code: string | null;
+  file_name: string | null;
+  is_js: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface VaultCategoryEntry {
+  name: string;
+  description: string;
+  created_at: number;
+}
+
 export interface MultiSessionVault {
   version: 1;
   updatedAt: number;
   primaryPhone: string | null;
   sessions: Record<string, VaultSessionEntry>;
   botSettings?: Record<string, string>;
+  customCommands?: VaultCommandEntry[];
+  deletedBuiltInCommands?: string[];
+  customCategories?: VaultCategoryEntry[];
 }
 
 export interface EncryptedVaultEnvelope {

@@ -114,16 +114,19 @@ export class BotDatabase {
   private commandsCache: DynamicCommandRecord[] | null = null;
   private enabledCommandsCache: DynamicCommandRecord[] | null = null;
   private commandNameLookup: Map<string, DynamicCommandRecord> | null = null;
+  private deletedCommandsCache: Set<string> | null = null;
 
   public invalidateSettingsCache(): void {
     this.settingsCache = null;
     this.sessionPrefsCache.clear();
+    this.deletedCommandsCache = null;
   }
 
   public invalidateCommandCache(): void {
     this.commandsCache = null;
     this.enabledCommandsCache = null;
     this.commandNameLookup = null;
+    this.deletedCommandsCache = null;
   }
 
   constructor(customPath?: string) {
@@ -227,7 +230,9 @@ export class BotDatabase {
           salvaged.sessionAuthFiles = safeAll('SELECT * FROM session_auth_files');
           salvaged.connectedAccounts = safeAll('SELECT * FROM connected_accounts');
           salvaged.autoJoins = safeAll('SELECT * FROM bot_auto_joins');
-          salvaged.customCommands = safeAll('SELECT * FROM dynamic_commands WHERE is_js = 1');
+          salvaged.customCommands = safeAll(
+            "SELECT * FROM dynamic_commands WHERE is_js = 1 OR enabled = 0 OR response NOT LIKE '╭━━〔%'"
+          );
           try {
             salvageDb.close();
           } catch {}
@@ -323,7 +328,21 @@ export class BotDatabase {
             );
             for (const r of salvaged.customCommands) {
               if (r?.name) {
-                insCmd.run(r.name, r.description ?? '', r.category ?? 'General', r.response ?? '', r.aliases ?? '', r.enabled ?? 1, r.source_code ?? null, r.file_name ?? null, r.last_error ?? null, r.last_loaded_at ?? null, 1, r.created_at ?? backupStamp, r.updated_at ?? backupStamp);
+                insCmd.run(
+                  r.name,
+                  r.description ?? '',
+                  r.category ?? 'General',
+                  r.response ?? '',
+                  r.aliases ?? '',
+                  r.enabled ?? 1,
+                  r.source_code ?? null,
+                  r.file_name ?? null,
+                  r.last_error ?? null,
+                  r.last_loaded_at ?? null,
+                  r.is_js ? 1 : 0,
+                  r.created_at ?? backupStamp,
+                  r.updated_at ?? backupStamp
+                );
               }
             }
             fresh.exec('COMMIT');
@@ -569,23 +588,34 @@ export class BotDatabase {
       }
     } catch {}
 
-    const validCatalogNames = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name));
-    const existingAutoSeeded = this.db
-      .prepare('SELECT name FROM dynamic_commands WHERE is_js = 0')
-      .all() as { name: string }[];
-    const existingAutoNames = new Set(existingAutoSeeded.map((r) => r.name));
+    const deletedBuiltIns = this.getDeletedCommandNamesSet();
+    const existingAllRows = this.db
+      .prepare('SELECT name, is_js, response FROM dynamic_commands')
+      .all() as { name: string; is_js: number; response: string }[];
+    const existingAnyNames = new Set(existingAllRows.map((r) => r.name.toLowerCase()));
     const deleteStmt = this.db.prepare('DELETE FROM dynamic_commands WHERE name = ? AND is_js = 0');
     const insert = this.db.prepare(`
       INSERT OR IGNORE INTO dynamic_commands (name, description, category, response, aliases, enabled, is_js, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?)
     `);
 
-    const staleNames = existingAutoSeeded.filter((r) => !validCatalogNames.has(r.name));
-    const missingSpecs = FEI_COMMANDS_CATALOG.filter((spec) => !existingAutoNames.has(spec.name));
-    if (staleNames.length > 0 || missingSpecs.length > 0) {
+    // Delete any auto-seeded catalog stub whose command was explicitly deleted by the admin
+    const deletedStillPresent = existingAllRows.filter(
+      (r) =>
+        r.is_js === 0 &&
+        deletedBuiltIns.has(r.name.toLowerCase()) &&
+        /^╭━━〔 .*? 〕━━┈⊷/.test(String(r.response || '').trim())
+    );
+    // Only seed catalog commands that are NOT in the database AND were NOT deleted by the admin
+    const missingSpecs = FEI_COMMANDS_CATALOG.filter(
+      (spec) =>
+        !existingAnyNames.has(spec.name.toLowerCase()) &&
+        !deletedBuiltIns.has(spec.name.toLowerCase())
+    );
+    if (deletedStillPresent.length > 0 || missingSpecs.length > 0) {
       this.db.exec('BEGIN IMMEDIATE');
       try {
-        for (const row of staleNames) {
+        for (const row of deletedStillPresent) {
           deleteStmt.run(row.name);
         }
         for (const spec of missingSpecs) {
@@ -921,7 +951,9 @@ export class BotDatabase {
       now
     );
 
+    this.unmarkCommandDeleted(cleanName);
     this.invalidateCommandCache();
+    this.checkpointWal('PASSIVE');
     return this.getCommandByName(cleanName)!;
   }
 
@@ -998,7 +1030,9 @@ export class BotDatabase {
       id
     );
 
+    this.unmarkCommandDeleted(name);
     this.invalidateCommandCache();
+    this.checkpointWal('PASSIVE');
     return this.getCommandById(id)!;
   }
 
@@ -1008,18 +1042,294 @@ export class BotDatabase {
     this.invalidateCommandCache();
   }
 
+  public getDeletedCommandNamesSet(): Set<string> {
+    if (this.deletedCommandsCache) {
+      return this.deletedCommandsCache;
+    }
+    const set = new Set<string>();
+    try {
+      const row = this.db
+        .prepare("SELECT value FROM bot_settings WHERE key = 'deleted_builtin_commands_v1'")
+        .get() as { value?: string } | undefined;
+      if (row?.value) {
+        const parsed = JSON.parse(row.value);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            const clean = String(item || '').toLowerCase().trim().replace(/^\./, '');
+            if (clean) set.add(clean);
+          }
+        }
+      }
+    } catch {}
+    this.deletedCommandsCache = set;
+    return set;
+  }
+
+  public getDeletedCommandNames(): string[] {
+    return Array.from(this.getDeletedCommandNamesSet()).sort();
+  }
+
+  public isCommandDeleted(nameOrAlias: string): boolean {
+    const clean = String(nameOrAlias || '').toLowerCase().trim().replace(/^\./, '');
+    if (!clean) return false;
+    return this.getDeletedCommandNamesSet().has(clean);
+  }
+
+  private saveDeletedCommandNamesSet(set: Set<string>): void {
+    const arr = Array.from(set).sort();
+    this.db
+      .prepare("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('deleted_builtin_commands_v1', ?)")
+      .run(JSON.stringify(arr));
+    this.deletedCommandsCache = new Set(arr);
+    this.settingsCache = null;
+  }
+
+  private markCommandDeleted(name: string): void {
+    const clean = String(name || '').toLowerCase().trim().replace(/^\./, '');
+    if (!clean) return;
+    const set = new Set(this.getDeletedCommandNamesSet());
+    if (!set.has(clean)) {
+      set.add(clean);
+      this.saveDeletedCommandNamesSet(set);
+    }
+  }
+
+  private unmarkCommandDeleted(name: string): void {
+    const clean = String(name || '').toLowerCase().trim().replace(/^\./, '');
+    if (!clean) return;
+    const set = new Set(this.getDeletedCommandNamesSet());
+    if (set.has(clean)) {
+      set.delete(clean);
+      this.saveDeletedCommandNamesSet(set);
+    }
+  }
+
   public deleteCommand(id: number): boolean {
+    const existing = this.getCommandById(id);
     const stmt = this.db.prepare('DELETE FROM dynamic_commands WHERE id = ?');
     const result = stmt.run(id);
+    const deleted = (result.changes ?? 0) > 0;
+    if (deleted && existing?.name) {
+      // If this command is part of the built-in catalog, record its deletion permanently
+      // so seedDefaultCommands() and folderCommandExecutor never auto-restore or execute it.
+      const cleanName = existing.name.toLowerCase().trim().replace(/^\./, '');
+      const isCatalogBuiltIn = FEI_COMMANDS_CATALOG.some(
+        (c) => c.name.toLowerCase() === cleanName
+      );
+      if (isCatalogBuiltIn || existing.is_js === 0) {
+        this.markCommandDeleted(cleanName);
+      }
+    }
     this.invalidateCommandCache();
-    return (result.changes ?? 0) > 0;
+    this.checkpointWal('PASSIVE');
+    return deleted;
   }
 
   public toggleCommand(id: number, enabled: boolean): DynamicCommandRecord {
     const stmt = this.db.prepare('UPDATE dynamic_commands SET enabled = ?, updated_at = ? WHERE id = ?');
     stmt.run(enabled ? 1 : 0, Date.now(), id);
     this.invalidateCommandCache();
+    this.checkpointWal('PASSIVE');
     return this.getCommandById(id)!;
+  }
+
+  /**
+   * Exports all user-created / modified dynamic commands (JS plugins, custom template commands,
+   * disabled built-in commands, and customized built-in commands), custom categories, and deleted
+   * built-in command names so they can be mirrored to the encrypted Cloud Vault and survive
+   * ephemeral container restarts/redeploys permanently.
+   */
+  public getCommandPersistenceSnapshot(): {
+    customCommands: Array<{
+      name: string;
+      description: string;
+      category: string;
+      response: string;
+      aliases: string;
+      enabled: number;
+      source_code: string | null;
+      file_name: string | null;
+      is_js: number;
+      created_at: number;
+      updated_at: number;
+    }>;
+    deletedBuiltInCommands: string[];
+    customCategories: Array<{ name: string; description: string; created_at: number }>;
+  } {
+    const allCmds = this.getCommands();
+    const customCommands = allCmds
+      .filter((c) => {
+        if (c.is_js === 1) return true;
+        if (c.enabled === 0) return true;
+        const isUnmodifiedCatalogStub = /^╭━━〔 .*? 〕━━┈⊷/.test(String(c.response || '').trim());
+        return !isUnmodifiedCatalogStub;
+      })
+      .map((c) => ({
+        name: c.name,
+        description: c.description || '',
+        category: c.category || 'General',
+        response: c.response || '',
+        aliases: c.aliases || '',
+        enabled: c.enabled ? 1 : 0,
+        source_code: c.source_code || null,
+        file_name: c.file_name || null,
+        is_js: c.is_js ? 1 : 0,
+        created_at: c.created_at || Date.now(),
+        updated_at: c.updated_at || Date.now(),
+      }));
+
+    const customCategories = (
+      this.db.prepare('SELECT name, description, created_at FROM categories').all() as Array<{
+        name: string;
+        description: string;
+        created_at: number;
+      }>
+    ).map((cat) => ({
+      name: cat.name,
+      description: cat.description || '',
+      created_at: cat.created_at || Date.now(),
+    }));
+
+    return {
+      customCommands,
+      deletedBuiltInCommands: this.getDeletedCommandNames(),
+      customCategories,
+    };
+  }
+
+  /**
+   * Restores user-created/modified commands, custom categories, and deleted built-in commands
+   * from a Cloud Vault snapshot so commands added or deleted in the Admin Panel never vanish
+   * or come back after a container restart or redeploy.
+   */
+  public restoreCommandPersistenceSnapshot(snapshot: {
+    customCommands?: Array<{
+      name: string;
+      description?: string;
+      category?: string;
+      response?: string;
+      aliases?: string;
+      enabled?: number;
+      source_code?: string | null;
+      file_name?: string | null;
+      is_js?: number;
+      created_at?: number;
+      updated_at?: number;
+    }>;
+    deletedBuiltInCommands?: string[];
+    customCategories?: Array<{ name: string; description?: string; created_at?: number }>;
+  }): void {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    const now = Date.now();
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      // 1. Restore custom categories
+      if (Array.isArray(snapshot.customCategories)) {
+        const insCat = this.db.prepare(
+          'INSERT OR IGNORE INTO categories (name, description, created_at) VALUES (?, ?, ?)'
+        );
+        for (const cat of snapshot.customCategories) {
+          const clean = String(cat?.name || '').trim();
+          if (clean) {
+            insCat.run(clean, String(cat.description || `${clean} commands`), cat.created_at || now);
+          }
+        }
+      }
+
+      // 2. Merge & apply deleted built-in commands
+      if (Array.isArray(snapshot.deletedBuiltInCommands)) {
+        const mergedDeleted = new Set(this.getDeletedCommandNamesSet());
+        for (const rawName of snapshot.deletedBuiltInCommands) {
+          const clean = String(rawName || '').toLowerCase().trim().replace(/^\./, '');
+          if (clean) mergedDeleted.add(clean);
+        }
+        const delStmt = this.db.prepare('DELETE FROM dynamic_commands WHERE LOWER(name) = ?');
+        for (const delName of mergedDeleted) {
+          delStmt.run(delName);
+        }
+        this.saveDeletedCommandNamesSet(mergedDeleted);
+      }
+
+      // 3. Upsert custom / modified commands
+      if (Array.isArray(snapshot.customCommands)) {
+        const deletedSet = this.getDeletedCommandNamesSet();
+        const findStmt = this.db.prepare('SELECT id, updated_at, is_js, response FROM dynamic_commands WHERE LOWER(name) = ? LIMIT 1');
+        const insertStmt = this.db.prepare(`
+          INSERT INTO dynamic_commands (
+            name, description, category, response, aliases, enabled,
+            source_code, file_name, last_error, last_loaded_at, is_js,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+        `);
+        const updateStmt = this.db.prepare(`
+          UPDATE dynamic_commands
+          SET description = ?, category = ?, response = ?, aliases = ?, enabled = ?,
+              source_code = ?, file_name = ?, is_js = ?, updated_at = ?
+          WHERE id = ?
+        `);
+        const insCat = this.db.prepare(
+          'INSERT OR IGNORE INTO categories (name, description, created_at) VALUES (?, ?, ?)'
+        );
+
+        for (const cmd of snapshot.customCommands) {
+          const cleanName = String(cmd?.name || '').toLowerCase().trim().replace(/^\./, '');
+          if (!cleanName || deletedSet.has(cleanName)) continue;
+
+          const cat = String(cmd.category || 'General').trim() || 'General';
+          insCat.run(cat, `${cat} commands`, now);
+
+          const existing = findStmt.get(cleanName) as
+            | { id: number; updated_at: number; is_js: number; response: string }
+            | undefined;
+
+          if (!existing) {
+            insertStmt.run(
+              cleanName,
+              String(cmd.description || ''),
+              cat,
+              String(cmd.response || `Command .${cleanName} executed.`),
+              String(cmd.aliases || ''),
+              cmd.enabled === 0 ? 0 : 1,
+              cmd.source_code || null,
+              cmd.file_name || `${cleanName}.js`,
+              cmd.updated_at || now,
+              cmd.is_js ? 1 : 0,
+              cmd.created_at || now,
+              cmd.updated_at || now
+            );
+          } else {
+            const isExistingStub =
+              existing.is_js === 0 && /^╭━━〔 .*? 〕━━┈⊷/.test(String(existing.response || '').trim());
+            const incomingUpdated = Number(cmd.updated_at || 0);
+            if (isExistingStub || incomingUpdated >= Number(existing.updated_at || 0)) {
+              updateStmt.run(
+                String(cmd.description || ''),
+                cat,
+                String(cmd.response || `Command .${cleanName} executed.`),
+                String(cmd.aliases || ''),
+                cmd.enabled === 0 ? 0 : 1,
+                cmd.source_code || null,
+                cmd.file_name || `${cleanName}.js`,
+                cmd.is_js ? 1 : 0,
+                cmd.updated_at || now,
+                existing.id
+              );
+            }
+          }
+        }
+      }
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+
+    this.invalidateCommandCache();
+    this.checkpointWal('PASSIVE');
   }
 
   // --- Inbox Messages ---

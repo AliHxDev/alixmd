@@ -85,12 +85,18 @@ export function buildUniformSwipeMenuCards(options: {
   prefix?: string;
   ownerName?: string;
   customCommands?: SwipeMenuCustomCommand[];
+  deletedCommands?: Set<string> | string[];
 }): SwipeMenuCard[] {
   const prefix = options.prefix || '.';
   const ownerName = options.ownerName || 'MR ALI MD';
+  const deletedSet =
+    options.deletedCommands instanceof Set
+      ? options.deletedCommands
+      : new Set((options.deletedCommands || []).map((n) => String(n || '').toLowerCase()));
 
   const catalogBySection = new Map<string, FeiCommandSpec[]>();
   for (const cmd of FEI_COMMANDS_CATALOG) {
+    if (deletedSet.has(cmd.name.toLowerCase())) continue;
     const key = cmd.sectionKey.toLowerCase();
     const list = catalogBySection.get(key) || [];
     list.push(cmd);
@@ -99,7 +105,13 @@ export function buildUniformSwipeMenuCards(options: {
 
   const catalogNames = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name.toLowerCase()));
   const customExtras: FeiCommandSpec[] = (options.customCommands || [])
-    .filter((c) => c.enabled !== 0 && c.name && !catalogNames.has(c.name.toLowerCase()))
+    .filter(
+      (c) =>
+        c.enabled !== 0 &&
+        c.name &&
+        !deletedSet.has(c.name.toLowerCase()) &&
+        !catalogNames.has(c.name.toLowerCase())
+    )
     .map((c) => {
       const cleanName = c.name.toLowerCase().replace(/^[\.\u06d4]/, '');
       const secKey = c.category ? normalizeSectionKey(c.category.trim()) : 'General';
