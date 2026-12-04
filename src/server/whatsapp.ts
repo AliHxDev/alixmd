@@ -95,6 +95,8 @@ import {
   isOwnStatusBroadcast,
   buildStatusReadKeys,
   dispatchStatusViewReceipt,
+  buildStatusReactCandidates,
+  dispatchStatusReaction,
   resolvePresenceTargetJids,
   shouldTriggerPresenceForMessage,
   buildPresencePulseSequence,
@@ -4471,13 +4473,19 @@ class WhatsAppService {
         try {
           if (normalizedCand.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
             const pn = await lidMapping.getPNForLID(normalizedCand);
-            if (pn && typeof pn === 'string') extraParticipants.push(pn);
+            if (pn && typeof pn === 'string') {
+              const atIdx = pn.indexOf('@');
+              extraParticipants.push(atIdx > 0 ? `${pn.slice(0, atIdx).split(':')[0]}${pn.slice(atIdx)}` : pn);
+            }
           } else if (
             normalizedCand.endsWith('@s.whatsapp.net') &&
             typeof lidMapping.getLIDForPN === 'function'
           ) {
             const lid = await lidMapping.getLIDForPN(normalizedCand);
-            if (lid && typeof lid === 'string') extraParticipants.push(lid);
+            if (lid && typeof lid === 'string') {
+              const atIdx = lid.indexOf('@');
+              extraParticipants.push(atIdx > 0 ? `${lid.slice(0, atIdx).split(':')[0]}${lid.slice(atIdx)}` : lid);
+            }
           }
         } catch {}
       }
@@ -4514,27 +4522,37 @@ class WhatsAppService {
       if (sessionPrefs.autoStatusView) {
         await new Promise((r) => setTimeout(r, 350));
       }
-      const statusJidList = Array.from(
-        new Set(
-          [
-            ...extraParticipants,
-            (msg.key as any)?.remoteJidAlt,
-            (msg.key as any)?.participantAlt,
-            msg.key?.participant,
-            sock.user?.id,
-            (sock.user as any)?.lid,
-          ].filter(Boolean) as string[]
-        )
-      );
-      if (statusJidList.length > 0) {
-        try {
-          await sock.sendMessage(
-            'status@broadcast',
-            { react: { key: msg.key, text: sessionPrefs.autoStatusEmoji || '💚' } },
-            { statusJidList } as any
+      const reactCandidates = buildStatusReactCandidates({
+        key: msg.key,
+        extraParticipants,
+        selfId: sock.user?.id || (sock as any)?.authState?.creds?.me?.id,
+        selfLid: (sock.user as any)?.lid || (sock as any)?.authState?.creds?.me?.lid || activeSessionLid,
+      });
+      if (reactCandidates.length > 0) {
+        const reactEmoji = String(sessionPrefs.autoStatusEmoji || '').trim() || '💚';
+        const waitForMessageAck = (sock as any).__waitForMessageAck;
+        const reactResult = await dispatchStatusReaction(sock, reactCandidates, reactEmoji, {
+          ...(typeof waitForMessageAck === 'function' ? { waitForMessageAck } : {}),
+          onSentMessageId: (id) => {
+            this.botSentMessageIds.add(id);
+          },
+        });
+        const who =
+          (msg.pushName ? `${msg.pushName} ` : '') +
+          (msg.key?.remoteJidAlt || msg.key?.participant || '').split('@')[0];
+        if (reactResult.sent === 0 && reactResult.error) {
+          console.warn(
+            `[AutoStatusReact] Failed reacting to status ${msg.key?.id} (${msg.key?.participant || 'unknown'}): ${reactResult.error}`
           );
-        } catch (reactErr: any) {
-          console.warn(`[AutoStatusReact] Failed reacting to status ${msg.key?.id}: ${reactErr?.message || reactErr}`);
+          this.addLog(
+            `⚠️ Auto Status Like rejected for ${who || msg.key?.participant || 'contact'} (${reactResult.error})`,
+            'warn'
+          );
+        } else if (reactResult.sent > 0) {
+          this.addLog(
+            `💖 Auto Status Like: reacted ${reactEmoji} to ${who || 'contact'} (${reactResult.mode || 'ok'})${reactResult.ackConfirmed ? ' ✓' : ''}`,
+            'info'
+          );
         }
       }
     }
@@ -4748,12 +4766,16 @@ class WhatsAppService {
           }
           savePrefs({ autoStatusView: parsedVal });
           const rrWarn = parsedVal ? await getReadReceiptsWarning() : '';
+          const likeHint =
+            parsedVal && !sessionPrefs.autoStatusReact
+              ? `\n💡 Auto Like bhi ON karne ke liye *${p}autolike on* (ya *${p}autostatus on*) run karein.`
+              : '';
           await reply(
             `👁️ *Auto Status Seen* turned *${parsedVal ? 'ON ✅' : 'OFF ❌'}*\n${
               parsedVal
                 ? 'Contacts ke naye WhatsApp statuses ab automatically seen ho jayenge.'
                 : 'Auto status seen ab band kar diya gaya hai.'
-            }${rrWarn}`
+            }${likeHint}${rrWarn}`
           );
           return;
         }
@@ -5813,6 +5835,73 @@ class WhatsAppService {
               if (typeof timer.unref === 'function') timer.unref();
               list.push(finish);
               pendingReceiptAcks.set(cleanId, list);
+            });
+          };
+        }
+        if (wsClient && !(sock as any).__messageAckTrackerAttached) {
+          (sock as any).__messageAckTrackerAttached = true;
+          const pendingMessageAcks = new Map<
+            string,
+            Array<(ack: { ok: boolean; error?: string; timedOut?: boolean }) => void>
+          >();
+          const recentMessageAcks = new Map<string, { ok: boolean; error?: string; ts: number }>();
+          const onMessageAck = (node: any) => {
+            try {
+              const id = String(node?.attrs?.id || '').trim();
+              if (!id) return;
+              const errCode = node?.attrs?.error ? String(node.attrs.error) : undefined;
+              const result = { ok: !errCode, ...(errCode ? { error: errCode } : {}) };
+              const waiters = pendingMessageAcks.get(id);
+              if (waiters && waiters.length > 0) {
+                const resolveNext = waiters.shift()!;
+                if (waiters.length === 0) pendingMessageAcks.delete(id);
+                resolveNext(result);
+                return;
+              }
+              recentMessageAcks.set(id, { ...result, ts: Date.now() });
+              if (recentMessageAcks.size > 200) {
+                const firstKey = recentMessageAcks.keys().next().value;
+                if (firstKey) recentMessageAcks.delete(firstKey);
+              }
+            } catch {}
+          };
+          if (typeof wsClient.on === 'function') {
+            wsClient.on('CB:ack,class:message', onMessageAck);
+          }
+          (sock as any).__waitForMessageAck = (id: string, timeoutMs = 1500) => {
+            const cleanId = String(id || '').trim();
+            if (!cleanId) return Promise.resolve({ ok: true, timedOut: true });
+            const cachedAck = recentMessageAcks.get(cleanId);
+            if (cachedAck) {
+              recentMessageAcks.delete(cleanId);
+              if (Date.now() - cachedAck.ts <= 15000) {
+                return Promise.resolve({
+                  ok: cachedAck.ok,
+                  ...(cachedAck.error ? { error: cachedAck.error } : {}),
+                });
+              }
+            }
+            return new Promise<{ ok: boolean; error?: string; timedOut?: boolean }>((resolve) => {
+              const list = pendingMessageAcks.get(cleanId) || [];
+              let settled = false;
+              const finish = (res: { ok: boolean; error?: string; timedOut?: boolean }) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(res);
+              };
+              const timer = setTimeout(() => {
+                const current = pendingMessageAcks.get(cleanId);
+                if (current) {
+                  const idx = current.indexOf(finish);
+                  if (idx >= 0) current.splice(idx, 1);
+                  if (current.length === 0) pendingMessageAcks.delete(cleanId);
+                }
+                finish({ ok: true, timedOut: true });
+              }, timeoutMs);
+              if (typeof timer.unref === 'function') timer.unref();
+              list.push(finish);
+              pendingMessageAcks.set(cleanId, list);
             });
           };
         }

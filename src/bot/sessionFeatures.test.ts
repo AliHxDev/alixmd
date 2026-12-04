@@ -15,6 +15,8 @@ import {
   isOwnStatusBroadcast,
   buildStatusReadKeys,
   dispatchStatusViewReceipt,
+  buildStatusReactCandidates,
+  dispatchStatusReaction,
   resolvePresenceTargetJids,
   shouldTriggerPresenceForMessage,
   buildPresencePulseSequence,
@@ -930,6 +932,126 @@ test('unified auto-status menu, .autostatus seen parsing, and 479 ack fallback d
   assert.equal(fallbackRes.ackConfirmed, true);
   assert.equal(fallbackRes.error, undefined);
 });
+
+test('buildStatusReactCandidates separates PN/LID, strips device suffixes, and dispatchStatusReaction retries on 479', async () => {
+  // 1) LID-addressed status with device suffixes and resolved PN alt
+  const lidFirst = buildStatusReactCandidates({
+    key: {
+      remoteJid: 'status@broadcast',
+      id: 'ST_REACT_1',
+      fromMe: false,
+      participant: '1122334455:0@lid',
+      remoteJidAlt: '923001234567@s.whatsapp.net',
+      addressingMode: 'lid',
+    },
+    extraParticipants: ['923001234567:0@s.whatsapp.net', '1122334455@lid'],
+    selfId: '923286037243:14@s.whatsapp.net',
+    selfLid: '9988776655:14@lid',
+  });
+
+  assert.equal(lidFirst.length, 3);
+  assert.equal(lidFirst[0].mode, 'lid');
+  assert.deepEqual(lidFirst[0].statusJidList, ['1122334455@lid']);
+  assert.deepEqual(lidFirst[0].reactKey, {
+    remoteJid: 'status@broadcast',
+    id: 'ST_REACT_1',
+    fromMe: false,
+    participant: '1122334455@lid',
+  });
+
+  assert.equal(lidFirst[1].mode, 'pn');
+  assert.deepEqual(lidFirst[1].statusJidList, [
+    '923001234567@s.whatsapp.net',
+    '923286037243@s.whatsapp.net',
+  ]);
+  assert.equal(lidFirst[1].reactKey.participant, '923001234567@s.whatsapp.net');
+
+  assert.equal(lidFirst[2].mode, 'pn-poster-only');
+  assert.deepEqual(lidFirst[2].statusJidList, ['923001234567@s.whatsapp.net']);
+
+  // Verify zero mixed PN+LID and zero :device suffixes or selfLid in any candidate
+  for (const cand of lidFirst) {
+    const hasPn = cand.statusJidList.some((j) => j.endsWith('@s.whatsapp.net'));
+    const hasLid = cand.statusJidList.some((j) => j.endsWith('@lid'));
+    assert.ok(!(hasPn && hasLid), 'must never mix PN and LID in one statusJidList');
+    assert.ok(
+      cand.statusJidList.every((j) => !j.includes(':')),
+      'must strip :device suffixes from statusJidList'
+    );
+    assert.ok(
+      !cand.statusJidList.some((j) => j.startsWith('9988776655')),
+      'must not include selfLid in statusJidList'
+    );
+  }
+
+  // 2) PN-addressed status prefers PN first, then LID fallback
+  const pnFirst = buildStatusReactCandidates({
+    key: {
+      remoteJid: 'status@broadcast',
+      id: 'ST_REACT_2',
+      fromMe: false,
+      participant: '923001234567@s.whatsapp.net',
+      addressingMode: 'pn',
+    },
+    extraParticipants: ['1122334455@lid'],
+    selfId: '923286037243:14@s.whatsapp.net',
+    selfLid: '9988776655:14@lid',
+  });
+  assert.equal(pnFirst[0].mode, 'pn');
+  assert.equal(pnFirst[1].mode, 'lid');
+  assert.equal(pnFirst[2].mode, 'pn-poster-only');
+
+  // 3) dispatchStatusReaction retries cleanly when Attempt 1 returns ack error 479, and records sent IDs
+  const sentIds: string[] = [];
+  const calls: Array<{ jids: string[]; participant?: string; emoji: string }> = [];
+  let seq = 0;
+  const mockSock = {
+    sendMessage: async (_jid: string, content: any, opts: any) => {
+      seq++;
+      calls.push({
+        jids: opts?.statusJidList || [],
+        participant: content?.react?.key?.participant,
+        emoji: content?.react?.text,
+      });
+      return { key: { id: `OUT_${seq}` } };
+    },
+  };
+  const ackRes = await dispatchStatusReaction(mockSock, lidFirst, '', {
+    onSentMessageId: (id) => sentIds.push(id),
+    waitForMessageAck: async (id) => {
+      await Promise.resolve();
+      return id === 'OUT_1' ? { ok: false, error: '479' } : { ok: true };
+    },
+  });
+  assert.equal(seq, 2);
+  assert.deepEqual(sentIds, ['OUT_1', 'OUT_2']);
+  assert.equal(calls[0].emoji, '💚');
+  assert.deepEqual(calls[0].jids, ['1122334455@lid']);
+  assert.deepEqual(calls[1].jids, ['923001234567@s.whatsapp.net', '923286037243@s.whatsapp.net']);
+  assert.equal(ackRes.sent, 1);
+  assert.equal(ackRes.mode, 'pn');
+  assert.equal(ackRes.ackConfirmed, true);
+  assert.equal(ackRes.error, undefined);
+
+  // 4) dispatchStatusReaction also falls back when Attempt 1 throws locally
+  let throwSeq = 0;
+  const throwRes = await dispatchStatusReaction(
+    {
+      sendMessage: async () => {
+        throwSeq++;
+        if (throwSeq === 1) throw new Error('All encryptions failed');
+        return { key: { id: 'OUT_RECOVER' } };
+      },
+    },
+    lidFirst,
+    '❤️'
+  );
+  assert.equal(throwSeq, 2);
+  assert.equal(throwRes.sent, 1);
+  assert.equal(throwRes.mode, 'pn');
+  assert.equal(throwRes.messageId, 'OUT_RECOVER');
+});
+
 
 
 

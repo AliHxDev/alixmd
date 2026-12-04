@@ -1183,6 +1183,248 @@ export async function dispatchStatusViewReceipt(
   };
 }
 
+export interface StatusReactCandidate {
+  mode: 'lid' | 'pn' | 'pn-poster-only' | 'other';
+  statusJidList: string[];
+  reactKey: {
+    remoteJid: 'status@broadcast';
+    id: string;
+    fromMe: false;
+    participant?: string;
+  };
+}
+
+/**
+ * Builds homogeneous, device-stripped `statusJidList` + `reactKey` candidates for reacting to a
+ * `status@broadcast` update in Baileys v7:
+ * - Never mixes `@s.whatsapp.net` and `@lid` JIDs in the same `statusJidList` (prevents `479 smax-invalid`).
+ * - Always strips `:device` suffixes (so Baileys `getUSyncDevices` excludes the sending device and targets `:0`).
+ * - Avoids passing own `@lid` into `statusJidList` (prevents Baileys `extractDeviceJids` `myLid !== user` self-send bug).
+ */
+export function buildStatusReactCandidates(params: {
+  key: any;
+  extraParticipants?: string[];
+  selfId?: string | null;
+  selfLid?: string | null;
+}): StatusReactCandidate[] {
+  const { key, extraParticipants = [], selfId, selfLid } = params || ({} as any);
+  if (!key || !key.id || key.remoteJid !== 'status@broadcast') {
+    return [];
+  }
+
+  const normalizeUserJid = (raw: unknown): string => {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    if (!clean) return '';
+    if (
+      clean === 'status@broadcast' ||
+      clean.endsWith('@broadcast') ||
+      clean.endsWith('@newsletter') ||
+      clean.endsWith('@g.us')
+    ) {
+      return '';
+    }
+    return stripDeviceSuffix(clean);
+  };
+
+  const selfPn = normalizeUserJid(selfId);
+  const selfPnUser = selfPn.endsWith('@s.whatsapp.net') ? selfPn.split('@')[0] : '';
+  const selfLidNorm = normalizeUserJid(selfLid);
+  const selfLidUser = selfLidNorm.endsWith('@lid') ? selfLidNorm.split('@')[0] : '';
+
+  const isOwnJid = (jid: string): boolean => {
+    const user = jid.split('@')[0];
+    if (selfPnUser && jid.endsWith('@s.whatsapp.net') && user === selfPnUser) return true;
+    if (selfLidUser && jid.endsWith('@lid') && user === selfLidUser) return true;
+    return false;
+  };
+
+  const pnPosters: string[] = [];
+  const lidPosters: string[] = [];
+  const otherPosters: string[] = [];
+  const seen = new Set<string>();
+
+  const rawList = [
+    key.participantAlt,
+    key.remoteJidAlt,
+    key.participant,
+    ...(Array.isArray(extraParticipants) ? extraParticipants : []),
+  ];
+
+  for (const raw of rawList) {
+    const jid = normalizeUserJid(raw);
+    if (!jid || isOwnJid(jid) || seen.has(jid)) continue;
+    seen.add(jid);
+    if (jid.endsWith('@s.whatsapp.net')) {
+      pnPosters.push(jid);
+    } else if (jid.endsWith('@lid') || jid.endsWith('@hosted.lid')) {
+      lidPosters.push(jid);
+    } else {
+      otherPosters.push(jid);
+    }
+  }
+
+  const pnPoster = pnPosters[0];
+  const lidPoster = lidPosters[0];
+  const originalParticipant = normalizeUserJid(key.participant);
+  const isIncomingLid =
+    key.addressingMode === 'lid' ||
+    originalParticipant.endsWith('@lid') ||
+    originalParticipant.endsWith('@hosted.lid');
+
+  const candidates: StatusReactCandidate[] = [];
+  const addedSig = new Set<string>();
+  const pushCandidate = (cand: StatusReactCandidate) => {
+    if (cand.statusJidList.length === 0) return;
+    const sig = `${cand.mode}|${cand.statusJidList.join(',')}|${cand.reactKey.participant || ''}`;
+    if (addedSig.has(sig)) return;
+    addedSig.add(sig);
+    candidates.push(cand);
+  };
+
+  const addLidCandidate = () => {
+    if (!lidPoster) return;
+    pushCandidate({
+      mode: 'lid',
+      statusJidList: [lidPoster],
+      reactKey: {
+        remoteJid: 'status@broadcast',
+        id: String(key.id),
+        fromMe: false,
+        participant: lidPoster,
+      },
+    });
+  };
+
+  const addPnWithSelf = () => {
+    if (!pnPoster) return;
+    const withSelf = selfPn && selfPn.endsWith('@s.whatsapp.net') ? [pnPoster, selfPn] : [pnPoster];
+    pushCandidate({
+      mode: 'pn',
+      statusJidList: withSelf,
+      reactKey: {
+        remoteJid: 'status@broadcast',
+        id: String(key.id),
+        fromMe: false,
+        participant: pnPoster,
+      },
+    });
+  };
+
+  const addPnPosterOnly = () => {
+    if (!pnPoster || !(selfPn && selfPn.endsWith('@s.whatsapp.net'))) return;
+    pushCandidate({
+      mode: 'pn-poster-only',
+      statusJidList: [pnPoster],
+      reactKey: {
+        remoteJid: 'status@broadcast',
+        id: String(key.id),
+        fromMe: false,
+        participant: pnPoster,
+      },
+    });
+  };
+
+  if (isIncomingLid) {
+    addLidCandidate();
+    addPnWithSelf();
+  } else {
+    addPnWithSelf();
+    addLidCandidate();
+  }
+  addPnPosterOnly();
+
+  if (candidates.length === 0 && otherPosters[0]) {
+    pushCandidate({
+      mode: 'other',
+      statusJidList: [otherPosters[0]],
+      reactKey: {
+        remoteJid: 'status@broadcast',
+        id: String(key.id),
+        fromMe: false,
+        participant: otherPosters[0],
+      },
+    });
+  }
+
+  return candidates;
+}
+
+/**
+ * Dispatches a `status@broadcast` reaction across clean homogeneous `StatusReactCandidate`s,
+ * tracking server `CB:ack,class:message` responses so silent `479` (`smax-invalid`) rejections
+ * automatically fall back to the alternate addressing domain.
+ */
+export async function dispatchStatusReaction(
+  sock: any,
+  candidates: StatusReactCandidate[],
+  emoji: string,
+  options?: {
+    waitForMessageAck?: (
+      id: string,
+      timeoutMs?: number
+    ) => Promise<{ ok: boolean; error?: string; timedOut?: boolean } | null>;
+    onSentMessageId?: (id: string) => void;
+  }
+): Promise<{
+  sent: number;
+  ackConfirmed?: boolean;
+  mode?: StatusReactCandidate['mode'];
+  messageId?: string;
+  error?: string;
+}> {
+  if (!sock || typeof sock.sendMessage !== 'function' || !Array.isArray(candidates) || candidates.length === 0) {
+    return { sent: 0 };
+  }
+
+  const cleanEmoji = String(emoji || '').trim() || '💚';
+  const waitForAck = options?.waitForMessageAck;
+  let lastError: string | undefined;
+
+  for (const cand of candidates) {
+    if (!cand?.reactKey?.id || !Array.isArray(cand.statusJidList) || cand.statusJidList.length === 0) {
+      continue;
+    }
+    try {
+      const sentMsg = await sock.sendMessage(
+        'status@broadcast',
+        { react: { key: cand.reactKey, text: cleanEmoji } },
+        { statusJidList: cand.statusJidList } as any
+      );
+      const sentId = String(sentMsg?.key?.id || '').trim();
+      if (sentId) {
+        options?.onSentMessageId?.(sentId);
+      }
+
+      if (waitForAck && sentId) {
+        const ack = await waitForAck(sentId, 1500);
+        if (ack && !ack.ok) {
+          lastError = ack.error ? `ack_error_${ack.error}` : 'ack_rejected';
+          continue;
+        }
+        return {
+          sent: 1,
+          mode: cand.mode,
+          messageId: sentId,
+          ...(ack?.ok && !ack.timedOut ? { ackConfirmed: true } : {}),
+        };
+      }
+
+      return {
+        sent: 1,
+        mode: cand.mode,
+        ...(sentId ? { messageId: sentId } : {}),
+      };
+    } catch (err: any) {
+      lastError = err?.message || String(err || 'react_failed');
+    }
+  }
+
+  return {
+    sent: 0,
+    ...(lastError ? { error: lastError } : {}),
+  };
+}
+
 /**
  * Resolves the best WhatsApp JID(s) to receive `composing`/`recording`/`paused` presence updates.
  * For modern `@lid` DMs, prefers `@s.whatsapp.net` (`remoteJidAlt`) while preserving the primary JID.
