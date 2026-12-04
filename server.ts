@@ -97,8 +97,61 @@ app.get('/api', (_req, res) => res.json(healthResponse()));
 app.use('/api', apiRouter);
 
 // Serve standalone lightweight '/bot' folder (contains both /bot and /bot/admin for aligillani.dev)
-app.use('/bot', express.static(path.resolve(__dirname, 'bot')));
-app.use('/bot-static', express.static(path.resolve(__dirname, 'bot')));
+function resolveBotBundleDir(): string {
+  const rootBotDir = path.resolve(__dirname, 'bot');
+  const distBotDir = path.resolve(__dirname, 'dist', 'bot');
+  const rootAdminHtml = path.join(rootBotDir, 'admin', 'index.html');
+  const distAdminHtml = path.join(distBotDir, 'admin', 'index.html');
+  try {
+    if (fs.existsSync(distAdminHtml)) {
+      if (!fs.existsSync(rootAdminHtml)) return distBotDir;
+      const distMtime = fs.statSync(distAdminHtml).mtimeMs;
+      const rootMtime = fs.statSync(rootAdminHtml).mtimeMs;
+      if (distMtime >= rootMtime) return distBotDir;
+    }
+  } catch {
+    // Fallback to rootBotDir
+  }
+  return rootBotDir;
+}
+
+const sendNoCacheHtml = (res: express.Response, filePath: string) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.sendFile(filePath);
+};
+
+// Direct handlers for /bot/admin and /bot so Vercel/Cloudflare proxies never cache stale HTML or 301s
+for (const mountPath of ['/bot', '/bot-static']) {
+  app.get([`${mountPath}/admin`, `${mountPath}/admin/`], (_req, res, next) => {
+    const filePath = path.join(resolveBotBundleDir(), 'admin', 'index.html');
+    if (fs.existsSync(filePath)) return sendNoCacheHtml(res, filePath);
+    next();
+  });
+
+  app.get([mountPath, `${mountPath}/`], (_req, res, next) => {
+    const filePath = path.join(resolveBotBundleDir(), 'index.html');
+    if (fs.existsSync(filePath)) return sendNoCacheHtml(res, filePath);
+    next();
+  });
+
+  app.use(mountPath, (req, res, next) => {
+    express.static(resolveBotBundleDir(), {
+      etag: true,
+      lastModified: true,
+      setHeaders: (resp, filePath) => {
+        if (filePath.endsWith('.html')) {
+          resp.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          resp.setHeader('Pragma', 'no-cache');
+          resp.setHeader('Expires', '0');
+        } else if (filePath.endsWith('.js') || filePath.endsWith('.css')) {
+          resp.setHeader('Cache-Control', 'public, max-age=3600');
+        }
+      },
+    })(req, res, next);
+  });
+}
 
 // Ultra-lightweight Render API status page HTML
 function renderMinimalApiWorkingHtml(originUrl: string): string {

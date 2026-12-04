@@ -1700,15 +1700,39 @@ function syncStaticFolderConfigs(renderUrl: string) {
   }
 }
 
+function resolveFreshBotDir(): string {
+  const rootBotDir = path.resolve(process.cwd(), 'bot');
+  const distBotDir = path.resolve(process.cwd(), 'dist', 'bot');
+  const rootAdminHtml = path.join(rootBotDir, 'admin', 'index.html');
+  const distAdminHtml = path.join(distBotDir, 'admin', 'index.html');
+  try {
+    if (fs.existsSync(distAdminHtml)) {
+      if (!fs.existsSync(rootAdminHtml)) return distBotDir;
+      if (fs.statSync(distAdminHtml).mtimeMs >= fs.statSync(rootAdminHtml).mtimeMs) {
+        return distBotDir;
+      }
+    }
+  } catch {
+    // Fallback to rootBotDir
+  }
+  return rootBotDir;
+}
+
 function buildBotFolderZipBuffer(req: Request): Buffer {
-  const sourceDir = path.resolve(process.cwd(), 'bot');
+  const sourceDir = resolveFreshBotDir();
   const activeBackendUrl = getActiveRenderBackendUrl(req);
   const zip = new AdmZip();
 
   const addRecursive = (dirPath: string, zipFolderPrefix: string) => {
     const items = fs.readdirSync(dirPath);
     for (const item of items) {
-      if (item === 'node_modules' || item === 'dist' || item === '.git' || item === '.DS_Store') {
+      if (
+        item === 'node_modules' ||
+        item === 'dist' ||
+        item === '.git' ||
+        item === '.DS_Store' ||
+        item === '.source-hash'
+      ) {
         continue;
       }
       const fullPath = path.join(dirPath, item);
@@ -1758,7 +1782,7 @@ function buildBotFolderZipBuffer(req: Request): Buffer {
 // Download unified 'bot' folder containing both aligillani.dev/bot and aligillani.dev/bot/admin
 apiRouter.get('/download/bot-folder', (req: Request, res: Response) => {
   try {
-    const sourceDir = path.resolve(process.cwd(), 'bot');
+    const sourceDir = resolveFreshBotDir();
     if (!fs.existsSync(sourceDir)) {
       return res.status(404).json({ success: false, error: 'bot folder not found.' });
     }
@@ -1776,7 +1800,7 @@ apiRouter.get('/download/bot-folder', (req: Request, res: Response) => {
 // Alias route: also downloads the unified 'bot' folder (which now includes bot/admin)
 apiRouter.get('/download/admin-panel', (req: Request, res: Response) => {
   try {
-    const sourceDir = path.resolve(process.cwd(), 'bot');
+    const sourceDir = resolveFreshBotDir();
     if (!fs.existsSync(sourceDir)) {
       return res.status(404).json({ success: false, error: 'bot folder not found.' });
     }

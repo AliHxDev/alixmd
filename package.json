@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "tsx --max-old-space-size=384 --expose-gc server.ts",
     "build": "vite build && node scripts/sync-bot-bundle.mjs",
+    "postinstall": "node scripts/ensure-bot-bundle.mjs",
     "vercel-build": "cd vercel-pairing-site && npm install && npm run build",
     "start": "tsx --max-old-space-size=384 --expose-gc server.ts",
     "preview": "vite preview",

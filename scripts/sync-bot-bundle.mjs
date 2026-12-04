@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { computeFrontendSourceHash } from './bot-bundle-hash.mjs';
 
 const rootDir = process.cwd();
 const distAssetsDir = path.resolve(rootDir, 'dist', 'assets');
@@ -21,15 +22,19 @@ if (!jsFile || !cssFile) {
 const jsContent = fs.readFileSync(path.join(distAssetsDir, jsFile), 'utf8');
 const cssContent = fs.readFileSync(path.join(distAssetsDir, cssFile), 'utf8');
 const bundleVersion = jsFile.replace(/^index-/, '').replace(/\.js$/, '') || String(Date.now());
+const sourceHash = computeFrontendSourceHash(rootDir);
 
 function buildHtml({ title, viewMode, isSubdirAdmin }) {
   const defaultAssetBase = isSubdirAdmin ? '../assets' : './assets';
-  const configSrc = '/bot/config.js';
+  const configSrc = `/bot/config.js?v=${bundleVersion}`;
   return `<!DOCTYPE html>
 <html lang="en" class="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
   <title>${title}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -135,6 +140,9 @@ for (const target of targetRoots) {
   fs.writeFileSync(path.join(assetsDir, 'app.css'), cssContent, 'utf8');
   fs.writeFileSync(path.join(target, 'index.html'), portalHtml, 'utf8');
   fs.writeFileSync(path.join(adminDir, 'index.html'), adminHtml, 'utf8');
+  fs.writeFileSync(path.join(target, '.source-hash'), `${sourceHash}\n`, 'utf8');
 }
 
-console.log('[sync-bot-bundle] Synced exact React UI bundle to bot/, public/bot/, and dist/bot/');
+console.log(
+  `[sync-bot-bundle] Synced exact React UI bundle (v=${bundleVersion}, src=${sourceHash}) to bot/, public/bot/, and dist/bot/`
+);
