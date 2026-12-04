@@ -1,4 +1,5 @@
 import vm from 'node:vm';
+import { createRequire } from 'node:module';
 import * as baileysPkg from '@whiskeysockets/baileys';
 import axios from 'axios';
 import crypto from 'node:crypto';
@@ -12,7 +13,10 @@ import querystring from 'node:querystring';
 import string_decoder from 'node:string_decoder';
 import os from 'node:os';
 import assert from 'node:assert';
+import zlib from 'node:zlib';
 import pino from 'pino';
+
+const hostRequire = createRequire(import.meta.url);
 
 export interface CommandMetadata {
   name: string;
@@ -26,14 +30,22 @@ export interface ValidationResult {
   valid: boolean;
   error?: string;
   metadata?: CommandMetadata;
+  sanitizedCode?: string;
+  repairs?: string[];
+}
+
+export interface SanitizeResult {
+  code: string;
+  normalized: boolean;
+  repairs: string[];
 }
 
 // Prohibited security patterns for AST/Regex safety scan
 const FORBIDDEN_PATTERNS = [
   { pattern: /\bchild_process\b/, reason: 'Arbitrary system process creation is prohibited' },
-  { pattern: /\bexec\s*\(/, reason: 'Shell execution is prohibited' },
-  { pattern: /\bexecSync\s*\(/, reason: 'Synchronous shell execution is prohibited' },
-  { pattern: /\bspawn\s*\(/, reason: 'Process spawning is prohibited' },
+  { pattern: /(?:^|[^\w.$])exec\s*\(/, reason: 'Shell execution is prohibited' },
+  { pattern: /(?:^|[^\w.$])execSync\s*\(/, reason: 'Synchronous shell execution is prohibited' },
+  { pattern: /(?:^|[^\w.$])spawn\s*\(/, reason: 'Process spawning is prohibited' },
   { pattern: /\bprocess\.exit\b/, reason: 'Process termination is prohibited' },
   { pattern: /\bprocess\.kill\b/, reason: 'Process signalling is prohibited' },
   { pattern: /\bfs\.unlink\b/, reason: 'File deletion is prohibited' },
@@ -51,7 +63,7 @@ const baileysModule: any = {
   default: (baileysPkg as any).default || baileysPkg,
 };
 
-// Whitelisted modules for sandbox plugins
+// Whitelisted core modules for sandbox plugins
 const ALLOWED_MODULES: Record<string, any> = {
   '@whiskeysockets/baileys': baileysModule,
   baileys: baileysModule,
@@ -78,8 +90,819 @@ const ALLOWED_MODULES: Record<string, any> = {
   'node:os': os,
   assert,
   'node:assert': assert,
+  zlib,
+  'node:zlib': zlib,
   pino,
 };
+
+// Safe optional third-party modules loaded lazily to keep boot memory low
+const LAZY_SAFE_MODULES = new Set([
+  'cheerio',
+  'form-data',
+  'yt-search',
+  'moment-timezone',
+  'qrcode',
+  'gifted-btns',
+  '@vitalets/google-translate-api',
+  'node-fetch',
+]);
+
+function tryCompileSyntax(code: string): SyntaxError | null {
+  try {
+    new vm.Script(code, { filename: 'command-sandbox.js' });
+    return null;
+  } catch (err: any) {
+    if (err instanceof SyntaxError || err?.name === 'SyntaxError') {
+      return err;
+    }
+    return new SyntaxError(err?.message || 'Syntax error');
+  }
+}
+
+function unwrapMarkdownFences(src: string): { code: string; unwrapped: boolean } {
+  const trimmed = src.trim();
+  const singleFence = /^```(?:javascript|js|cjs|mjs|ts)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(trimmed);
+  if (singleFence) {
+    return { code: singleFence[1], unwrapped: true };
+  }
+
+  // Handle ChatGPT prose surrounding a ```js ... ``` block
+  const blockMatches = Array.from(
+    src.matchAll(/```(?:javascript|js|cjs|mjs|ts)?\s*\r?\n([\s\S]*?)\r?\n```/gi)
+  ).map((m) => m[1]);
+
+  if (blockMatches.length > 0) {
+    const preferred =
+      blockMatches.find((blk) => /\bmodule\.exports\b|\bexport\s+default\b|\bexecute\b/.test(blk)) ||
+      blockMatches.sort((a, b) => b.length - a.length)[0];
+    if (preferred && preferred.trim().length > 0) {
+      return { code: preferred, unwrapped: true };
+    }
+  }
+
+  return { code: src, unwrapped: false };
+}
+
+function convertSimpleEsmToCjs(src: string): { code: string; converted: boolean } {
+  let out = src;
+  let changed = false;
+
+  // import def, { a, b as c } from 'pkg'
+  out = out.replace(
+    /^\s*import\s+([A-Za-z_$][\w$]*)\s*,\s*\{([^}]+)\}\s+from\s+(['"][^'"]+['"])\s*;?/gm,
+    (_m, defName, named, mod) => {
+      changed = true;
+      const mapped = named.replace(/\b([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)\b/g, '$1: $2');
+      return `const ${defName} = require(${mod});\nconst {${mapped}} = require(${mod});`;
+    }
+  );
+
+  // import * as ns from 'pkg'
+  out = out.replace(
+    /^\s*import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+(['"][^'"]+['"])\s*;?/gm,
+    (_m, ns, mod) => {
+      changed = true;
+      return `const ${ns} = require(${mod});`;
+    }
+  );
+
+  // import { a, b as c } from 'pkg'
+  out = out.replace(
+    /^\s*import\s+\{([^}]+)\}\s+from\s+(['"][^'"]+['"])\s*;?/gm,
+    (_m, named, mod) => {
+      changed = true;
+      const mapped = named.replace(/\b([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)\b/g, '$1: $2');
+      return `const {${mapped}} = require(${mod});`;
+    }
+  );
+
+  // import def from 'pkg'
+  out = out.replace(
+    /^\s*import\s+([A-Za-z_$][\w$]*)\s+from\s+(['"][^'"]+['"])\s*;?/gm,
+    (_m, defName, mod) => {
+      changed = true;
+      return `const ${defName} = require(${mod});`;
+    }
+  );
+
+  // import 'pkg'
+  out = out.replace(/^\s*import\s+(['"][^'"]+['"])\s*;?/gm, (_m, mod) => {
+    changed = true;
+    return `require(${mod});`;
+  });
+
+  // export default ...
+  out = out.replace(/^\s*export\s+default\s+/gm, () => {
+    changed = true;
+    return 'module.exports = ';
+  });
+
+  return { code: out, converted: changed };
+}
+
+const FULLWIDTH_SYNTAX_MAP: Record<string, string> = {
+  '：': ':',
+  '，': ',',
+  '；': ';',
+  '（': '(',
+  '）': ')',
+  '｛': '{',
+  '｝': '}',
+  '［': '[',
+  '］': ']',
+  '＝': '=',
+  '＋': '+',
+  '！': '!',
+  '？': '?',
+  '＜': '<',
+  '＞': '>',
+  '｜': '|',
+  '＆': '&',
+  '–': '-',
+  '—': '-',
+};
+
+function isInvisibleCodeNoise(ch: string): boolean {
+  const cp = ch.charCodeAt(0);
+  if (cp === 0x0000 || cp === 0x00ad || cp === 0x200b || cp === 0x200c) return true;
+  if (cp === 0x200e || cp === 0x200f) return true;
+  if (cp >= 0x202a && cp <= 0x202e) return true;
+  if (cp >= 0x2060 && cp <= 0x2069) return true;
+  if (cp === 0xfeff || cp === 0xfffe || cp === 0xfffd) return true;
+  if (cp < 0x20 && cp !== 0x09 && cp !== 0x0a && cp !== 0x0d) return true;
+  if (cp === 0x7f) return true;
+  return false;
+}
+
+function isNonAsciiWhitespace(ch: string): boolean {
+  const cp = ch.charCodeAt(0);
+  return (
+    cp === 0x00a0 ||
+    cp === 0x1680 ||
+    cp === 0x180e ||
+    (cp >= 0x2000 && cp <= 0x200a) ||
+    cp === 0x202f ||
+    cp === 0x205f ||
+    cp === 0x3000
+  );
+}
+
+function canPrecedeRegex(prevNonSpace: string, prevWord: string): boolean {
+  if (!prevNonSpace) return true;
+  if ('=([{,:;!?&|^~+-*%<>'.includes(prevNonSpace)) return true;
+  if (prevNonSpace === '}') return false;
+  if (prevWord === 'return' || prevWord === 'throw' || prevWord === 'case' || prevWord === 'typeof' || prevWord === 'await' || prevWord === 'yield') {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Token-aware JS repair for mobile/WhatsApp/ChatGPT copy-paste corruption:
+ * - Strips invisible zero-width/bidi/control characters (preserving ZWJ \u200D inside strings for emojis)
+ * - Replaces non-ASCII whitespace (NBSP, thin space, etc.) with ASCII space
+ * - Converts smart quotes (“...” / ‘...’) acting as JS string delimiters to ASCII quotes
+ * - Converts leading #! shebang or standalone # comment lines to //
+ * - Replaces fullwidth punctuation & en/em dashes outside strings/comments
+ */
+function repairJsTokensAndPunctuation(src: string): { code: string; changes: string[] } {
+  let out = '';
+  const changes = new Set<string>();
+  const len = src.length;
+  let i = 0;
+  let prevNonSpace = '';
+  let currentWord = '';
+  let lastWord = '';
+
+  const flushWord = () => {
+    if (currentWord) {
+      lastWord = currentWord;
+      currentWord = '';
+    }
+  };
+
+  while (i < len) {
+    const ch = src[i];
+    const next = i + 1 < len ? src[i + 1] : '';
+
+    // Line comment
+    if (ch === '/' && next === '/') {
+      flushWord();
+      out += '//';
+      i += 2;
+      while (i < len && src[i] !== '\n') {
+        if (!isInvisibleCodeNoise(src[i])) out += src[i];
+        i++;
+      }
+      prevNonSpace = '\n';
+      continue;
+    }
+
+    // Block comment
+    if (ch === '/' && next === '*') {
+      flushWord();
+      out += '/*';
+      i += 2;
+      while (i < len) {
+        if (src[i] === '*' && i + 1 < len && src[i + 1] === '/') {
+          out += '*/';
+          i += 2;
+          break;
+        }
+        if (!isInvisibleCodeNoise(src[i])) out += src[i];
+        i++;
+      }
+      continue;
+    }
+
+    // Shebang (#!) or standalone shell-style # comment at start of line (not #privateField)
+    if (ch === '#' && (next === '!' || (prevNonSpace === '' || prevNonSpace === '\n'))) {
+      if (next === '!' || !/[A-Za-z_$]/.test(next)) {
+        flushWord();
+        changes.add('Converted # / #! comment line to //');
+        out += '//';
+        i += next === '!' ? 2 : 1;
+        while (i < len && src[i] !== '\n') {
+          if (!isInvisibleCodeNoise(src[i])) out += src[i];
+          i++;
+        }
+        prevNonSpace = '\n';
+        continue;
+      }
+    }
+
+    // Standard single or double quoted string
+    if (ch === "'" || ch === '"') {
+      flushWord();
+      const quote = ch;
+      out += quote;
+      i++;
+      while (i < len) {
+        const c = src[i];
+        if (c === '\\' && i + 1 < len) {
+          out += c + src[i + 1];
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          out += quote;
+          i++;
+          break;
+        }
+        if (isInvisibleCodeNoise(c)) {
+          changes.add('Removed invisible Unicode noise');
+          i++;
+          continue;
+        }
+        out += c;
+        i++;
+      }
+      prevNonSpace = quote;
+      continue;
+    }
+
+    // Smart double quotes (“...” or ”) used as JS string delimiters
+    if (ch === '“' || ch === '”') {
+      flushWord();
+      changes.add('Normalized smart double quotes (“ ”)');
+      out += '"';
+      i++;
+      while (i < len) {
+        const c = src[i];
+        if (c === '\\' && i + 1 < len) {
+          out += c + src[i + 1];
+          i += 2;
+          continue;
+        }
+        if (c === '”' || c === '“' || c === '"') {
+          // Only close if followed by typical delimiter/space/EOF or matching smart quote
+          out += '"';
+          i++;
+          break;
+        }
+        if (c === '\n') {
+          out += '\\n';
+          changes.add('Escaped raw newline inside string');
+          i++;
+          continue;
+        }
+        if (isInvisibleCodeNoise(c)) {
+          changes.add('Removed invisible Unicode noise');
+          i++;
+          continue;
+        }
+        out += c;
+        i++;
+      }
+      prevNonSpace = '"';
+      continue;
+    }
+
+    // Smart single quotes (‘...’ or ’) used as JS string delimiters
+    if (ch === '‘' || ch === '’') {
+      flushWord();
+      changes.add('Normalized smart single quotes (‘ ’)');
+      out += "'";
+      i++;
+      while (i < len) {
+        const c = src[i];
+        if (c === '\\' && i + 1 < len) {
+          out += c + src[i + 1];
+          i += 2;
+          continue;
+        }
+        if (c === '’' || c === '‘' || c === "'") {
+          out += "'";
+          i++;
+          break;
+        }
+        if (c === '\n') {
+          out += '\\n';
+          changes.add('Escaped raw newline inside string');
+          i++;
+          continue;
+        }
+        if (isInvisibleCodeNoise(c)) {
+          changes.add('Removed invisible Unicode noise');
+          i++;
+          continue;
+        }
+        out += c;
+        i++;
+      }
+      prevNonSpace = "'";
+      continue;
+    }
+
+    // Template literal (`...`)
+    if (ch === '`') {
+      flushWord();
+      out += '`';
+      i++;
+      let interpDepth = 0;
+      while (i < len) {
+        const c = src[i];
+        if (c === '\\' && i + 1 < len) {
+          out += c + src[i + 1];
+          i += 2;
+          continue;
+        }
+        if (c === '$' && i + 1 < len && src[i + 1] === '{') {
+          out += '${';
+          interpDepth++;
+          i += 2;
+          // Inside ${...}, walk nested expression up to matching '}'
+          let braceDepth = 1;
+          let nestedPrev = '{';
+          while (i < len && braceDepth > 0) {
+            const nc = src[i];
+            if (nc === '{') {
+              braceDepth++;
+              out += nc;
+              nestedPrev = '{';
+              i++;
+            } else if (nc === '}') {
+              braceDepth--;
+              out += nc;
+              nestedPrev = '}';
+              i++;
+            } else if (nc === '“' || nc === '”') {
+              changes.add('Normalized smart double quotes (“ ”)');
+              out += '"';
+              i++;
+              while (i < len && src[i] !== '”' && src[i] !== '“' && src[i] !== '"') {
+                if (src[i] === '\\' && i + 1 < len) {
+                  out += src[i] + src[i + 1];
+                  i += 2;
+                } else {
+                  out += isInvisibleCodeNoise(src[i]) ? '' : src[i];
+                  i++;
+                }
+              }
+              if (i < len) {
+                out += '"';
+                i++;
+              }
+            } else if (nc === '‘' || nc === '’') {
+              changes.add('Normalized smart single quotes (‘ ’)');
+              out += "'";
+              i++;
+              while (i < len && src[i] !== '’' && src[i] !== '‘' && src[i] !== "'") {
+                if (src[i] === '\\' && i + 1 < len) {
+                  out += src[i] + src[i + 1];
+                  i += 2;
+                } else {
+                  out += isInvisibleCodeNoise(src[i]) ? '' : src[i];
+                  i++;
+                }
+              }
+              if (i < len) {
+                out += "'";
+                i++;
+              }
+            } else if (nc === "'" || nc === '"') {
+              const nq = nc;
+              out += nq;
+              i++;
+              while (i < len) {
+                if (src[i] === '\\' && i + 1 < len) {
+                  out += src[i] + src[i + 1];
+                  i += 2;
+                  continue;
+                }
+                if (src[i] === nq) {
+                  out += nq;
+                  i++;
+                  break;
+                }
+                if (!isInvisibleCodeNoise(src[i])) out += src[i];
+                i++;
+              }
+            } else if (isInvisibleCodeNoise(nc)) {
+              changes.add('Removed invisible Unicode noise');
+              i++;
+            } else if (isNonAsciiWhitespace(nc)) {
+              changes.add('Normalized non-standard spaces');
+              out += ' ';
+              i++;
+            } else if (FULLWIDTH_SYNTAX_MAP[nc]) {
+              changes.add('Normalized fullwidth punctuation');
+              out += FULLWIDTH_SYNTAX_MAP[nc];
+              nestedPrev = FULLWIDTH_SYNTAX_MAP[nc];
+              i++;
+            } else {
+              out += nc;
+              if (!/\s/.test(nc)) nestedPrev = nc;
+              i++;
+            }
+          }
+          void interpDepth;
+          void nestedPrev;
+          continue;
+        }
+        if (c === '`') {
+          out += '`';
+          i++;
+          break;
+        }
+        if (isInvisibleCodeNoise(c)) {
+          changes.add('Removed invisible Unicode noise');
+          i++;
+          continue;
+        }
+        out += c;
+        i++;
+      }
+      prevNonSpace = '`';
+      continue;
+    }
+
+    // Regex literal check
+    if (ch === '/' && next !== '/' && next !== '*' && canPrecedeRegex(prevNonSpace, lastWord)) {
+      flushWord();
+      out += '/';
+      i++;
+      let inClass = false;
+      while (i < len) {
+        const c = src[i];
+        if (c === '\\' && i + 1 < len) {
+          out += c + src[i + 1];
+          i += 2;
+          continue;
+        }
+        if (c === '[') inClass = true;
+        else if (c === ']') inClass = false;
+        else if (c === '/' && !inClass) {
+          out += '/';
+          i++;
+          break;
+        } else if (c === '\n') {
+          // Not a single-line regex
+          break;
+        }
+        out += c;
+        i++;
+      }
+      prevNonSpace = '/';
+      continue;
+    }
+
+    if (isInvisibleCodeNoise(ch)) {
+      changes.add('Removed invisible Unicode noise');
+      i++;
+      continue;
+    }
+
+    if (isNonAsciiWhitespace(ch)) {
+      flushWord();
+      changes.add('Normalized non-standard spaces');
+      out += ' ';
+      i++;
+      continue;
+    }
+
+    if (FULLWIDTH_SYNTAX_MAP[ch]) {
+      flushWord();
+      const mapped = FULLWIDTH_SYNTAX_MAP[ch];
+      changes.add('Normalized fullwidth punctuation');
+      out += mapped;
+      prevNonSpace = mapped;
+      i++;
+      continue;
+    }
+
+    if (ch === '\n' || ch === ' ' || ch === '\t') {
+      flushWord();
+      if (ch === '\n' && prevNonSpace !== ';') {
+        prevNonSpace = '\n';
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      currentWord += ch;
+      prevNonSpace = ch;
+    } else {
+      flushWord();
+      prevNonSpace = ch;
+    }
+    out += ch;
+    i++;
+  }
+
+  return { code: out, changes: Array.from(changes) };
+}
+
+/**
+ * Escapes raw unescaped newlines inside '...' and "..." strings (common in mobile/AI copy-paste).
+ * Template literals (`...`) are preserved untouched.
+ */
+function escapeUnescapedNewlinesInStrings(src: string): { code: string; escapedCount: number } {
+  let out = '';
+  let escapedCount = 0;
+  const len = src.length;
+  let i = 0;
+  let prevNonSpace = '';
+  let currentWord = '';
+  let lastWord = '';
+
+  const flushWord = () => {
+    if (currentWord) {
+      lastWord = currentWord;
+      currentWord = '';
+    }
+  };
+
+  while (i < len) {
+    const ch = src[i];
+    const next = i + 1 < len ? src[i + 1] : '';
+
+    if (ch === '/' && next === '/') {
+      flushWord();
+      while (i < len && src[i] !== '\n') {
+        out += src[i++];
+      }
+      prevNonSpace = '\n';
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      flushWord();
+      out += '/*';
+      i += 2;
+      while (i < len) {
+        if (src[i] === '*' && i + 1 < len && src[i + 1] === '/') {
+          out += '*/';
+          i += 2;
+          break;
+        }
+        out += src[i++];
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      flushWord();
+      const q = ch;
+      out += q;
+      i++;
+      while (i < len) {
+        const c = src[i];
+        if (c === '\\' && i + 1 < len) {
+          if (src[i + 1] === '\n') {
+            // Line continuation backslash+newline is valid JS
+            out += '\\\n';
+            i += 2;
+          } else {
+            out += c + src[i + 1];
+            i += 2;
+          }
+          continue;
+        }
+        if (c === '\n') {
+          out += '\\n';
+          escapedCount++;
+          i++;
+          continue;
+        }
+        if (c === q) {
+          out += q;
+          i++;
+          break;
+        }
+        out += c;
+        i++;
+      }
+      prevNonSpace = q;
+      continue;
+    }
+
+    if (ch === '`') {
+      flushWord();
+      out += '`';
+      i++;
+      while (i < len) {
+        const c = src[i];
+        if (c === '\\' && i + 1 < len) {
+          out += c + src[i + 1];
+          i += 2;
+          continue;
+        }
+        if (c === '`') {
+          out += '`';
+          i++;
+          break;
+        }
+        out += c;
+        i++;
+      }
+      prevNonSpace = '`';
+      continue;
+    }
+
+    if (ch === '/' && next !== '/' && next !== '*' && canPrecedeRegex(prevNonSpace, lastWord)) {
+      flushWord();
+      out += '/';
+      i++;
+      let inClass = false;
+      while (i < len) {
+        const c = src[i];
+        if (c === '\\' && i + 1 < len) {
+          out += c + src[i + 1];
+          i += 2;
+          continue;
+        }
+        if (c === '[') inClass = true;
+        else if (c === ']') inClass = false;
+        else if ((c === '/' && !inClass) || c === '\n') {
+          out += c;
+          i++;
+          break;
+        }
+        out += c;
+        i++;
+      }
+      prevNonSpace = '/';
+      continue;
+    }
+
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      currentWord += ch;
+      prevNonSpace = ch;
+    } else if (!/\s/.test(ch)) {
+      flushWord();
+      prevNonSpace = ch;
+    } else {
+      flushWord();
+    }
+    out += ch;
+    i++;
+  }
+
+  return { code: out, escapedCount };
+}
+
+/**
+ * Normalizes and repairs common copy-paste/encoding artifacts in uploaded JS plugins
+ * while leaving already-valid JavaScript completely untouched.
+ */
+export function sanitizeCommandCode(rawCode: string): SanitizeResult {
+  if (!rawCode || typeof rawCode !== 'string') {
+    return { code: '', normalized: false, repairs: [] };
+  }
+
+  const repairs: string[] = [];
+  let current = rawCode;
+
+  // 1. Strip UTF-16 null bytes (e.g., UTF-16LE/BE files uploaded as text) & BOM / CRLF
+  if (current.includes('\u0000')) {
+    current = current.replace(/\u0000/g, '');
+    repairs.push('Removed UTF-16 null bytes');
+  }
+  if (current.charCodeAt(0) === 0xfeff || current.charCodeAt(0) === 0xfffe) {
+    current = current.slice(1);
+    repairs.push('Stripped UTF BOM header');
+  }
+  if (current.includes('\r')) {
+    current = current.replace(/\r\n?/g, '\n');
+  }
+
+  // Fast path: if already compiles cleanly, do NOT alter strings or characters
+  const initialErr = tryCompileSyntax(current);
+  if (!initialErr) {
+    return {
+      code: current,
+      normalized: current !== rawCode,
+      repairs,
+    };
+  }
+
+  // 2. Unwrap markdown code fences (```js ... ```) or ChatGPT explanatory prose
+  const fenced = unwrapMarkdownFences(current);
+  if (fenced.unwrapped) {
+    current = fenced.code;
+    repairs.push('Extracted code from Markdown code block');
+    if (!tryCompileSyntax(current)) {
+      return { code: current, normalized: true, repairs };
+    }
+  }
+
+  // 3. Convert simple top-level ESM import/export syntax to CommonJS if needed
+  const currentErrBeforeEsm = tryCompileSyntax(current);
+  if (
+    currentErrBeforeEsm &&
+    (/Cannot use import statement/i.test(currentErrBeforeEsm.message) ||
+      /Unexpected token ['"]?export['"]?/i.test(currentErrBeforeEsm.message) ||
+      /^\s*(?:import|export\s+default)\b/m.test(current))
+  ) {
+    const esmConv = convertSimpleEsmToCjs(current);
+    if (esmConv.converted) {
+      const errAfterEsm = tryCompileSyntax(esmConv.code);
+      if (!errAfterEsm || !/Cannot use import statement|Unexpected token ['"]?export['"]?/i.test(errAfterEsm.message)) {
+        current = esmConv.code;
+        repairs.push('Converted ES module import/export syntax to CommonJS');
+        if (!errAfterEsm) {
+          return { code: current, normalized: true, repairs };
+        }
+      }
+    }
+  }
+
+  // 4. Token-aware smart-quote / invisible-Unicode / fullwidth punctuation / # comment repair
+  const tokenRepair = repairJsTokensAndPunctuation(current);
+  if (tokenRepair.changes.length > 0) {
+    current = tokenRepair.code;
+    repairs.push(...tokenRepair.changes);
+    if (!tryCompileSyntax(current)) {
+      return { code: current, normalized: true, repairs };
+    }
+    // Retry ESM conversion in case invisible chars or smart quotes blocked it earlier
+    const postTokenEsm = convertSimpleEsmToCjs(current);
+    if (postTokenEsm.converted && !tryCompileSyntax(postTokenEsm.code)) {
+      current = postTokenEsm.code;
+      repairs.push('Converted ES module import/export syntax to CommonJS');
+      return { code: current, normalized: true, repairs };
+    }
+  }
+
+  // 5. Repair raw unescaped newlines inside '...' and "..." ONLY if it makes syntax valid
+  const multilineRepair = escapeUnescapedNewlinesInStrings(current);
+  if (multilineRepair.escapedCount > 0 && !tryCompileSyntax(multilineRepair.code)) {
+    current = multilineRepair.code;
+    repairs.push(`Escaped ${multilineRepair.escapedCount} raw newline(s) inside quoted string(s)`);
+    return { code: current, normalized: true, repairs };
+  }
+
+  return {
+    code: current,
+    normalized: current !== rawCode,
+    repairs,
+  };
+}
+
+function formatSandboxError(err: any, code: string): string {
+  const msg = String(err?.message || 'Failed to parse JavaScript module.');
+  const stack = String(err?.stack || '');
+  const lineMatch = stack.match(/command-sandbox\.js:(\d+)/);
+  if (!lineMatch) {
+    return `Syntax or Evaluation Error: ${msg}`;
+  }
+  const lineNum = parseInt(lineMatch[1], 10);
+  const lines = code.split('\n');
+  const offendingLine = lines[lineNum - 1];
+  if (typeof offendingLine !== 'string') {
+    return `Syntax or Evaluation Error (Line ${lineNum}): ${msg}`;
+  }
+  const snippet = offendingLine.trim().slice(0, 120);
+  // Check for suspicious non-ASCII character outside standard ASCII
+  const nonAsciiMatch = offendingLine.match(/[^\x20-\x7E\t]/);
+  const charHint = nonAsciiMatch
+    ? ` [Char: ${nonAsciiMatch[0]} U+${nonAsciiMatch[0].charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}]`
+    : '';
+  return `Syntax or Evaluation Error (Line ${lineNum}): ${msg}${charHint}${snippet ? ` — Near: ${snippet}` : ''}`;
+}
 
 /**
  * Builds a strictly isolated, read-only process shim for sandboxed plugins.
@@ -157,11 +980,14 @@ export function createSandboxRequire(botContext?: {
     if (ALLOWED_MODULES[cleanName]) {
       return ALLOWED_MODULES[cleanName];
     }
+    if (LAZY_SAFE_MODULES.has(cleanName)) {
+      return hostRequire(cleanName);
+    }
     if (/^(?:\.\.?\/)*(?:config|settings)(?:\.(?:js|cjs))?$/i.test(cleanName)) {
       return safeConfig;
     }
     throw new Error(
-      `Module "${cleanName}" cannot be loaded. Allowed modules: @whiskeysockets/baileys, axios, crypto, buffer, stream, util, path, url, events, os, pino, config, settings.`
+      `Module "${cleanName}" cannot be loaded. Allowed modules: @whiskeysockets/baileys, axios, cheerio, form-data, yt-search, moment-timezone, qrcode, gifted-btns, @vitalets/google-translate-api, node-fetch, crypto, buffer, stream, util, path, url, events, zlib, os, pino, config, settings.`
     );
   };
 }
@@ -169,13 +995,21 @@ export function createSandboxRequire(botContext?: {
 /**
  * Statically inspects JavaScript command code for safety compliance.
  */
-export function validateCommandCode(code: string): ValidationResult {
-  if (!code || typeof code !== 'string') {
+export function validateCommandCode(rawCode: string): ValidationResult {
+  if (!rawCode || typeof rawCode !== 'string') {
     return { valid: false, error: 'Source code cannot be empty.' };
   }
 
-  if (code.length > 65536) {
+  if (rawCode.length > 65536) {
     return { valid: false, error: 'Source code exceeds maximum allowed size of 64KB.' };
+  }
+
+  // Normalize copy-paste/encoding artifacts before security & sandbox checks
+  const sanitized = sanitizeCommandCode(rawCode);
+  const code = sanitized.code;
+
+  if (!code.trim()) {
+    return { valid: false, error: 'Source code cannot be empty.' };
   }
 
   // Security AST & pattern checks
@@ -188,17 +1022,29 @@ export function validateCommandCode(code: string): ValidationResult {
     }
   }
 
-  // Check required structure in code (module.exports or exports)
-  const hasModuleExports = code.includes('module.exports') || code.includes('exports =');
+  // Dry run compile inside a safe sandbox first so syntax errors give exact line feedback
+  // before checking exported structure (and support module.exports, exports =, or exports.name/execute)
+  const hasExportPattern =
+    code.includes('module.exports') ||
+    code.includes('exports =') ||
+    /\bexports\.[A-Za-z0-9_$]+\s*=/.test(code);
 
-  if (!hasModuleExports) {
+  const earlySyntaxErr = tryCompileSyntax(code);
+  if (earlySyntaxErr) {
+    return {
+      valid: false,
+      error: formatSandboxError(earlySyntaxErr, code),
+    };
+  }
+
+  if (!hasExportPattern) {
     return {
       valid: false,
       error: 'Invalid module interface. Command must export an object ({ name, execute }) or a handler function via module.exports.',
     };
   }
 
-  // Dry run compile inside a safe sandbox
+  // Dry run evaluation inside safe sandbox
   try {
     const sandboxModule = testCompileSandbox(code);
 
@@ -212,6 +1058,8 @@ export function validateCommandCode(code: string): ValidationResult {
       const cleanName = derivedName || 'customcmd';
       return {
         valid: true,
+        sanitizedCode: code,
+        repairs: sanitized.repairs,
         metadata: {
           name: cleanName,
           alias: [],
@@ -226,11 +1074,12 @@ export function validateCommandCode(code: string): ValidationResult {
       return { valid: false, error: 'Module must export an object or a handler function.' };
     }
 
-    if (!sandboxModule.name || typeof sandboxModule.name !== 'string') {
+    const rawExportName = sandboxModule.name || sandboxModule.pattern || sandboxModule.command;
+    if (!rawExportName || typeof rawExportName !== 'string') {
       return { valid: false, error: 'Command must export a valid string "name".' };
     }
 
-    const cleanName = sandboxModule.name.toLowerCase().trim().replace(/^\./, '');
+    const cleanName = rawExportName.toLowerCase().trim().replace(/^\./, '');
     if (!/^[a-z0-9_-]+$/.test(cleanName)) {
       return { valid: false, error: 'Command name can only contain letters, numbers, hyphens, and underscores.' };
     }
@@ -255,6 +1104,8 @@ export function validateCommandCode(code: string): ValidationResult {
 
     return {
       valid: true,
+      sanitizedCode: code,
+      repairs: sanitized.repairs,
       metadata: {
         name: cleanName,
         alias: aliasList,
@@ -266,7 +1117,7 @@ export function validateCommandCode(code: string): ValidationResult {
   } catch (err: any) {
     return {
       valid: false,
-      error: `Syntax or Evaluation Error: ${err.message || 'Failed to parse JavaScript module.'}`,
+      error: formatSandboxError(err, code),
     };
   }
 }
@@ -275,9 +1126,12 @@ export function validateCommandCode(code: string): ValidationResult {
  * Safely compiles and extracts the exported module object from code.
  */
 function testCompileSandbox(code: string): any {
+  const mod = { exports: {} as any };
   const sandbox: any = {
-    module: { exports: {} },
-    exports: {},
+    module: mod,
+    exports: mod.exports,
+    __dirname: '/sandbox',
+    __filename: '/sandbox/command.js',
     require: createSandboxRequire(),
     process: createSandboxProcess(),
     console: {
@@ -287,10 +1141,20 @@ function testCompileSandbox(code: string): any {
       info: () => {},
     },
     fetch: async () => ({ ok: false, status: 503, text: async () => '', json: async () => ({}) }),
-    setTimeout: () => {},
+    AbortController,
+    AbortSignal,
+    Headers,
+    Request,
+    Response,
+    FormData,
+    Blob,
+    structuredClone,
+    setTimeout: () => 0,
     clearTimeout: () => {},
-    setInterval: () => {},
+    setInterval: () => 0,
     clearInterval: () => {},
+    setImmediate: () => 0,
+    clearImmediate: () => {},
     URL,
     URLSearchParams,
     TextEncoder,
@@ -316,6 +1180,8 @@ function testCompileSandbox(code: string): any {
     encodeURIComponent,
     decodeURIComponent,
   };
+  sandbox.global = sandbox;
+  sandbox.globalThis = sandbox;
 
   const context = vm.createContext(sandbox);
   const script = new vm.Script(code, {
@@ -324,7 +1190,9 @@ function testCompileSandbox(code: string): any {
 
   // Run in context with 3000ms timeout for module load
   script.runInContext(context, { timeout: 3000 });
-  return sandbox.module.exports || sandbox.exports;
+  return sandbox.module.exports !== mod.exports || Object.keys(sandbox.module.exports || {}).length > 0
+    ? sandbox.module.exports
+    : sandbox.exports;
 }
 
 /**
@@ -622,21 +1490,35 @@ export async function executeJsCommand(
     raw: rawMsg,
   };
 
+  const mod = { exports: {} as any };
   const sandbox: any = {
-    module: { exports: {} },
-    exports: {},
+    module: mod,
+    exports: mod.exports,
+    __dirname: '/sandbox',
+    __filename: '/sandbox/command.js',
     require: createSandboxRequire(botContext),
     process: createSandboxProcess(botContext),
     console: {
       log: (...msg: any[]) => console.log(`[CMD LOG]`, ...msg),
       error: (...msg: any[]) => console.error(`[CMD ERR]`, ...msg),
       warn: (...msg: any[]) => console.warn(`[CMD WARN]`, ...msg),
+      info: (...msg: any[]) => console.log(`[CMD INFO]`, ...msg),
     },
     fetch: safeFetch,
+    AbortController,
+    AbortSignal,
+    Headers,
+    Request,
+    Response,
+    FormData,
+    Blob,
+    structuredClone,
     setTimeout,
     clearTimeout,
     setInterval,
     clearInterval,
+    setImmediate,
+    clearImmediate,
     URL,
     URLSearchParams,
     TextEncoder,
@@ -662,27 +1544,46 @@ export async function executeJsCommand(
     encodeURIComponent,
     decodeURIComponent,
   };
+  sandbox.global = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const normalized = sanitizeCommandCode(code);
+  const executableCode = normalized.code || code;
 
   const vmContext = vm.createContext(sandbox);
-  const script = new vm.Script(code, {
+  const script = new vm.Script(executableCode, {
     filename: `cmd_${Date.now()}.js`,
   });
 
   // 1. Evaluate module exports
   script.runInContext(vmContext, { timeout: 3000 });
-  const mod = sandbox.module.exports || sandbox.exports;
+  const exportedMod =
+    sandbox.module.exports !== mod.exports || Object.keys(sandbox.module.exports || {}).length > 0
+      ? sandbox.module.exports
+      : sandbox.exports;
 
   // 2. Execute command with 30s maximum timeout (allowing media download/stream operations)
   let timer: NodeJS.Timeout | null = null;
   let executionPromise: Promise<any>;
 
-  if (typeof mod === 'function') {
+  const handlerFn =
+    typeof exportedMod === 'function'
+      ? null
+      : exportedMod && typeof exportedMod.execute === 'function'
+        ? exportedMod.execute
+        : exportedMod && typeof exportedMod.run === 'function'
+          ? exportedMod.run
+          : exportedMod && typeof exportedMod.handler === 'function'
+            ? exportedMod.handler
+            : null;
+
+  if (typeof exportedMod === 'function') {
     // Support classic `(sock, from, msg, args, ctx)` function plugin exports
-    executionPromise = Promise.resolve(mod(safeSock, message.remoteJid, msgPayload, args, commandContext));
-  } else if (mod && typeof mod.execute === 'function') {
-    executionPromise = Promise.resolve(mod.execute(safeSock, msgPayload, args, commandContext));
-  } else if (mod && typeof mod.response === 'string') {
-    return mod.response;
+    executionPromise = Promise.resolve(exportedMod(safeSock, message.remoteJid, msgPayload, args, commandContext));
+  } else if (handlerFn) {
+    executionPromise = Promise.resolve(handlerFn.call(exportedMod, safeSock, msgPayload, args, commandContext));
+  } else if (exportedMod && typeof exportedMod.response === 'string') {
+    return exportedMod.response;
   } else {
     throw new Error('Command module has no executable execute() function or response.');
   }

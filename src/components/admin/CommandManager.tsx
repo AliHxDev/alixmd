@@ -438,22 +438,25 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
 
   // File Upload Handlers
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
     if (!file) return;
 
     if (!file.name.endsWith('.js')) {
       setUploadResult({ success: false, message: 'Only JavaScript (.js) files are supported.' });
+      inputEl.value = '';
       return;
     }
 
     setUploadFileName(file.name);
+    setOverwriteConfirm(null);
     const reader = new FileReader();
     reader.onload = (event) => {
       const content = event.target?.result as string;
       setUploadContent(content);
       setUploadResult(null);
       // Auto-extract name if possible
-      const nameMatch = content.match(/name\s*:\s*['"`]([a-zA-Z0-9_-]+)['"`]/);
+      const nameMatch = content.match(/(?:name|pattern|command)\s*:\s*['"`]([a-zA-Z0-9_-]+)['"`]/);
       if (nameMatch && nameMatch[1]) {
         setUploadCustomName(nameMatch[1]);
       }
@@ -461,6 +464,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
       if (descMatch && descMatch[1]) {
         setUploadDescription(descMatch[1]);
       }
+      inputEl.value = '';
     };
     reader.readAsText(file);
   };
@@ -1460,20 +1464,23 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
               </label>
             </div>
 
-            {uploadContent && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs font-bold text-slate-300 uppercase tracking-wider">
-                  <span>Source Code Preview</span>
-                  <span className="text-slate-500 font-mono text-[10px]">{uploadContent.length} bytes</span>
-                </div>
-                <textarea
-                  value={uploadContent}
-                  onChange={(e) => setUploadContent(e.target.value)}
-                  rows={8}
-                  className="w-full p-3 rounded-xl bg-slate-950 border border-slate-800 text-[11px] text-cyan-300 font-mono focus:outline-none focus:border-cyan-400"
-                />
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-300 uppercase tracking-wider">
+                <span>Source Code Preview / Paste JS</span>
+                <span className="text-slate-500 font-mono text-[10px]">{uploadContent.length} bytes</span>
               </div>
-            )}
+              <textarea
+                value={uploadContent}
+                onChange={(e) => {
+                  setUploadContent(e.target.value);
+                  setUploadResult(null);
+                  setOverwriteConfirm(null);
+                }}
+                rows={8}
+                placeholder="// Paste your .js command code directly here or choose a .js file above..."
+                className="w-full p-3 rounded-xl bg-slate-950 border border-slate-800 text-[11px] text-cyan-300 font-mono focus:outline-none focus:border-cyan-400"
+              />
+            </div>
 
             {/* WhatsApp Announcement Notification Toggle */}
             <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">

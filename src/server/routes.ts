@@ -633,6 +633,7 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
     if (!val.valid) {
       return res.status(400).json({ success: false, error: val.error || 'Invalid JavaScript command code.' });
     }
+    finalSource = val.sanitizedCode || source_code;
   }
 
   try {
@@ -738,6 +739,7 @@ apiRouter.put('/admin/commands/:id', requireAdminAuth, (req: Request, res: Respo
     if (!val.valid) {
       return res.status(400).json({ success: false, error: val.error || 'Invalid JavaScript command code.' });
     }
+    req.body.source_code = val.sanitizedCode || source_code;
     req.body.last_loaded_at = Date.now();
     req.body.last_error = null;
     req.body.is_js = true;
@@ -805,14 +807,19 @@ apiRouter.post('/admin/commands/:id/reload', requireAdminAuth, (req: Request, re
   }
 
   try {
+    let normalizedSource: string | undefined;
     if (cmd.is_js && cmd.source_code) {
       const val = validateCommandCode(cmd.source_code);
       if (!val.valid) {
         botDb.updateCommandError(id, val.error || 'Validation error');
         return res.status(400).json({ success: false, error: `Reload failed: ${val.error}` });
       }
+      if (val.sanitizedCode && val.sanitizedCode !== cmd.source_code) {
+        normalizedSource = val.sanitizedCode;
+      }
     }
     const updated = botDb.updateCommand(id, {
+      ...(normalizedSource ? { source_code: normalizedSource } : {}),
       last_error: null,
       last_loaded_at: Date.now(),
     });
@@ -863,6 +870,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
     });
   }
 
+  const normalizedContent = val.sanitizedCode || content;
   const meta = val.metadata;
   const name = (customName && typeof customName === 'string' ? customName.trim().toLowerCase().replace(/^\./, '') : meta.name);
   const category = (customCategory && typeof customCategory === 'string' ? customCategory.trim() : meta.category) || 'General';
@@ -887,7 +895,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
       description,
       category,
       aliases,
-      source_code: content,
+      source_code: normalizedContent,
       file_name: safeFileName,
       is_js: true,
       last_error: null,
@@ -932,7 +940,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
       response: `Command .${name} executed.`,
       aliases,
       enabled: true,
-      source_code: content,
+      source_code: normalizedContent,
       file_name: safeFileName,
       is_js: true,
       last_error: null,
