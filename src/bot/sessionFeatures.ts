@@ -581,6 +581,7 @@ export interface ParsedSessionFeatureCommand {
   matched: boolean;
   type?: SessionFeatureCommandType;
   subCommand?: string;
+  commandName?: string;
   rawArgs?: string;
   args?: string[];
   ownerOnly?: boolean;
@@ -617,7 +618,15 @@ export function parseSessionFeatureCommand(
   const args = rawArgs ? rawArgs.split(/\s+/).filter(Boolean) : [];
 
   if (cmd === 'autostatus' || cmd === 'astatus') {
-    return { matched: true, type: 'autostatus', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
+    return {
+      matched: true,
+      type: 'autostatus',
+      subCommand: (args[0] || '').toLowerCase(),
+      commandName: cmd,
+      rawArgs,
+      args,
+      ownerOnly: true,
+    };
   }
   if (
     cmd === 'autoview' ||
@@ -626,12 +635,51 @@ export function parseSessionFeatureCommand(
     cmd === 'autoseen' ||
     cmd === 'autoseenstatus' ||
     cmd === 'autostatusseen' ||
-    cmd === 'seenstatus'
+    cmd === 'autostatus_seen' ||
+    cmd === 'seenstatus' ||
+    cmd === 'statusseen'
   ) {
-    return { matched: true, type: 'autostatus', subCommand: 'view', rawArgs, args: ['view', ...args], ownerOnly: true };
+    const firstArgLower = (args[0] || '').toLowerCase();
+    // Handle `.autostatusseen view on` cleanly without duplicating 'view'
+    const normalizedArgs = firstArgLower === 'view' ? args.slice(1) : args;
+    if (
+      firstArgLower === 'react' ||
+      firstArgLower === 'like' ||
+      firstArgLower === 'emoji' ||
+      firstArgLower === 'reaction' ||
+      firstArgLower === 'readreceipts' ||
+      firstArgLower === 'receipts'
+    ) {
+      return {
+        matched: true,
+        type: 'autostatus',
+        subCommand: firstArgLower === 'receipts' ? 'readreceipts' : firstArgLower,
+        commandName: cmd,
+        rawArgs,
+        args: normalizedArgs,
+        ownerOnly: true,
+      };
+    }
+    return {
+      matched: true,
+      type: 'autostatus',
+      subCommand: 'view',
+      commandName: cmd,
+      rawArgs,
+      args: ['view', ...normalizedArgs],
+      ownerOnly: true,
+    };
   }
   if (cmd === 'autolike' || cmd === 'autostatusreact' || cmd === 'autolikestatus' || cmd === 'autostatuslike') {
-    return { matched: true, type: 'autostatus', subCommand: 'react', rawArgs, args: ['react', ...args], ownerOnly: true };
+    return {
+      matched: true,
+      type: 'autostatus',
+      subCommand: 'react',
+      commandName: cmd,
+      rawArgs,
+      args: ['react', ...args],
+      ownerOnly: true,
+    };
   }
 
   if (cmd === 'ss' || cmd === 'save' || cmd === 'savestatus' || cmd === 'getstatus' || cmd === 'statussave') {
@@ -826,7 +874,7 @@ export function parseToggleBooleanArg(value: string | null | undefined): boolean
  */
 function unwrapInnerMessage(message: any): any {
   let cur = message;
-  for (let i = 0; i < 4 && cur && typeof cur === 'object'; i++) {
+  for (let i = 0; i < 6 && cur && typeof cur === 'object'; i++) {
     if (cur.ephemeralMessage?.message) {
       cur = cur.ephemeralMessage.message;
       continue;
@@ -845,6 +893,22 @@ function unwrapInnerMessage(message: any): any {
     }
     if (cur.documentWithCaptionMessage?.message) {
       cur = cur.documentWithCaptionMessage.message;
+      continue;
+    }
+    if (cur.associatedChildMessage?.message) {
+      cur = cur.associatedChildMessage.message;
+      continue;
+    }
+    if (cur.groupStatusMessage?.message) {
+      cur = cur.groupStatusMessage.message;
+      continue;
+    }
+    if (cur.groupStatusMessageV2?.message) {
+      cur = cur.groupStatusMessageV2.message;
+      continue;
+    }
+    if (cur.botInvokeMessage?.message) {
+      cur = cur.botInvokeMessage.message;
       continue;
     }
     break;
@@ -871,6 +935,15 @@ export function isViewableStatusMessage(msg: any): boolean {
       inner.conversation ||
       inner.ptvMessage ||
       inner.stickerMessage ||
+      inner.lottieStickerMessage ||
+      inner.documentMessage ||
+      inner.albumMessage ||
+      inner.locationMessage ||
+      inner.liveLocationMessage ||
+      inner.contactMessage ||
+      inner.pollCreationMessage ||
+      inner.pollCreationMessageV3 ||
+      inner.eventMessage ||
       inner.buttonsMessage ||
       inner.templateMessage ||
       inner.interactiveMessage
@@ -888,11 +961,60 @@ export function isViewableStatusMessage(msg: any): boolean {
   return false;
 }
 
+function stripDeviceSuffix(jid: string): string {
+  const clean = String(jid || '').trim();
+  if (!clean) return '';
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 0) return clean;
+  const userPart = clean.slice(0, atIdx).split(':')[0];
+  const domainPart = clean.slice(atIdx);
+  return userPart ? `${userPart}${domainPart}` : clean;
+}
+
 /**
- * Builds deduplicated read receipt keys for `status@broadcast`, supporting modern `@lid` + `participantAlt`
- * so the poster reliably sees the status as viewed across both Linked Devices and phone clients.
+ * Returns true if a `status@broadcast` message belongs to the connected bot session itself
+ * (covers both PN `@s.whatsapp.net` and `@lid` statuses where Baileys `fromMe` can be false).
  */
-export function buildStatusReadKeys(key: any): any[] {
+export function isOwnStatusBroadcast(
+  key: any,
+  sessionPhone?: string | null,
+  sessionLid?: string | null
+): boolean {
+  if (!key) return false;
+  if (key.fromMe) return true;
+  const ownPhone = String(sessionPhone || '')
+    .split('@')[0]
+    .split(':')[0]
+    .replace(/\D/g, '');
+  const ownLid = String(sessionLid || '')
+    .split('@')[0]
+    .split(':')[0]
+    .trim();
+
+  const candidates = [key.participant, key.participantAlt, key.remoteJidAlt]
+    .map((x) => String(x || '').trim())
+    .filter(Boolean);
+
+  for (const cand of candidates) {
+    const bare = cand.split('@')[0].split(':')[0].trim();
+    const digits = bare.replace(/\D/g, '');
+    if (ownPhone && cand.includes('@s.whatsapp.net') && digits === ownPhone) {
+      return true;
+    }
+    if (ownLid && cand.includes('@lid') && bare === ownLid) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Builds deduplicated read receipt keys for `status@broadcast`.
+ * Covers Baileys v7 `remoteJidAlt` (where `decodeMessageNode` stores `participant_pn` / `participant_lid`
+ * for broadcast JIDs), legacy `participantAlt`, original `participant`, and optional `extraParticipants`
+ * resolved via `lidMapping`.
+ */
+export function buildStatusReadKeys(key: any, extraParticipants: string[] = []): any[] {
   if (!key || !key.id || key.remoteJid !== 'status@broadcast') {
     return [];
   }
@@ -900,7 +1022,11 @@ export function buildStatusReadKeys(key: any): any[] {
   const seenParticipants = new Set<string>();
 
   const pushKey = (participant: string | undefined) => {
-    const p = typeof participant === 'string' ? participant.trim() : '';
+    const raw = typeof participant === 'string' ? participant.trim() : '';
+    if (raw === 'status@broadcast' || raw.endsWith('@broadcast') || raw.endsWith('@newsletter') || raw.endsWith('@g.us')) {
+      return;
+    }
+    const p = raw ? stripDeviceSuffix(raw) : '';
     const dedup = p || '__none__';
     if (seenParticipants.has(dedup)) return;
     seenParticipants.add(dedup);
@@ -912,15 +1038,73 @@ export function buildStatusReadKeys(key: any): any[] {
     });
   };
 
-  // Prefer canonical phone JID (`participantAlt`) when present alongside `@lid`, and also include original `participant`
-  if (key.participantAlt && String(key.participantAlt).includes('@s.whatsapp.net')) {
-    pushKey(key.participantAlt);
+  const allCandidates = [
+    key.participantAlt,
+    key.remoteJidAlt,
+    key.participant,
+    ...(Array.isArray(extraParticipants) ? extraParticipants : []),
+  ]
+    .map((x) => (typeof x === 'string' ? x.trim() : ''))
+    .filter(Boolean);
+
+  // Prefer canonical phone JIDs (`@s.whatsapp.net`) first, then `@lid`, then original order
+  for (const cand of allCandidates) {
+    if (cand.includes('@s.whatsapp.net')) {
+      pushKey(cand);
+    }
   }
-  pushKey(key.participant);
-  if (key.participantAlt) {
-    pushKey(key.participantAlt);
+  for (const cand of allCandidates) {
+    if (cand.includes('@lid')) {
+      pushKey(cand);
+    }
+  }
+  for (const cand of allCandidates) {
+    pushKey(cand);
+  }
+  if (out.length === 0) {
+    pushKey(undefined);
   }
   return out;
+}
+
+/**
+ * Dispatches explicit `'read'` receipts for `status@broadcast` using `sock.sendReceipts` (or `sendReceipt`)
+ * first so Baileys' `readMessages()` never downgrades views to `'read-self'` when Read Receipts privacy
+ * isn't `'all'` or stalls on an uncached `fetchPrivacySettings()` IQ query.
+ */
+export async function dispatchStatusViewReceipt(
+  sock: any,
+  readKeys: any[]
+): Promise<{ sent: number; error?: string }> {
+  if (!sock || !Array.isArray(readKeys) || readKeys.length === 0) {
+    return { sent: 0 };
+  }
+  let sent = 0;
+  let lastError: string | undefined;
+
+  for (const rk of readKeys) {
+    if (!rk?.id || rk.remoteJid !== 'status@broadcast') continue;
+    try {
+      if (typeof sock.sendReceipts === 'function') {
+        await sock.sendReceipts([rk], 'read');
+        sent++;
+        continue;
+      }
+      if (typeof sock.sendReceipt === 'function') {
+        await sock.sendReceipt(rk.remoteJid, rk.participant, [rk.id], 'read');
+        sent++;
+        continue;
+      }
+      if (typeof sock.readMessages === 'function') {
+        await sock.readMessages([rk]);
+        sent++;
+      }
+    } catch (err: any) {
+      lastError = err?.message || String(err || 'receipt_failed');
+    }
+  }
+
+  return { sent, ...(sent === 0 && lastError ? { error: lastError } : {}) };
 }
 
 /**

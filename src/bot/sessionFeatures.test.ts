@@ -11,7 +11,9 @@ import {
   formatMyBotDashboard,
   parseToggleBooleanArg,
   isViewableStatusMessage,
+  isOwnStatusBroadcast,
   buildStatusReadKeys,
+  dispatchStatusViewReceipt,
   resolvePresenceTargetJids,
   shouldTriggerPresenceForMessage,
   buildPresencePulseSequence,
@@ -739,6 +741,122 @@ test('autoseen command parsing, status read keys, and autotyping presence helper
     []
   );
 });
+
+test('autostatusseen command parsing, Baileys v7 remoteJidAlt keys, own-status LID guard, and direct read receipt dispatch', async () => {
+  // .autostatusseen variants route cleanly to autostatus/view with preserved commandName
+  const seenCmdOn = parseSessionFeatureCommand('.autostatusseen on');
+  assert.equal(seenCmdOn.matched, true);
+  assert.equal(seenCmdOn.type, 'autostatus');
+  assert.equal(seenCmdOn.subCommand, 'view');
+  assert.equal(seenCmdOn.commandName, 'autostatusseen');
+  assert.deepEqual(seenCmdOn.args, ['view', 'on']);
+
+  const seenCmdNested = parseSessionFeatureCommand('.autostatusseen view off');
+  assert.equal(seenCmdNested.subCommand, 'view');
+  assert.deepEqual(seenCmdNested.args, ['view', 'off']);
+
+  const seenCmdReceipts = parseSessionFeatureCommand('.autostatusseen readreceipts on');
+  assert.equal(seenCmdReceipts.subCommand, 'readreceipts');
+  assert.deepEqual(seenCmdReceipts.args, ['readreceipts', 'on']);
+
+  assert.equal(parseSessionFeatureCommand('.statusseen on').subCommand, 'view');
+  assert.equal(parseSessionFeatureCommand('.autostatus_seen off').subCommand, 'view');
+
+  // Baileys v7 stores status participant_pn in key.remoteJidAlt (with participantAlt undefined!)
+  const baileysV7Keys = buildStatusReadKeys(
+    {
+      remoteJid: 'status@broadcast',
+      id: 'V7_ST_1',
+      participant: '208353930309813:0@lid',
+      remoteJidAlt: '923001234567@s.whatsapp.net',
+      fromMe: false,
+    },
+    ['923001234567@s.whatsapp.net', '208353930309813@lid']
+  );
+  assert.equal(baileysV7Keys.length, 2);
+  assert.equal(baileysV7Keys[0].participant, '923001234567@s.whatsapp.net');
+  assert.equal(baileysV7Keys[1].participant, '208353930309813@lid');
+
+  // Supports modern wrapped/document statuses while still skipping pure SKD stubs
+  assert.equal(
+    isViewableStatusMessage({
+      key: { remoteJid: 'status@broadcast', id: 'ST_WRAP' },
+      message: { associatedChildMessage: { message: { videoMessage: { url: 'https://mmg.whatsapp.net/vid' } } } },
+    }),
+    true
+  );
+  assert.equal(
+    isViewableStatusMessage({
+      key: { remoteJid: 'status@broadcast', id: 'ST_SKD' },
+      message: { senderKeyDistributionMessage: { groupId: 'status@broadcast' } },
+    }),
+    false
+  );
+
+  // Own status detection works even when Baileys leaves fromMe=false for our own LID
+  assert.equal(
+    isOwnStatusBroadcast(
+      { remoteJid: 'status@broadcast', id: 'OWN_1', fromMe: false, participant: '9988776655@lid' },
+      '923001234567',
+      '9988776655:0@lid'
+    ),
+    true
+  );
+  assert.equal(
+    isOwnStatusBroadcast(
+      { remoteJid: 'status@broadcast', id: 'OTHER_1', fromMe: false, participant: '1122334455@lid' },
+      '923001234567',
+      '9988776655:0@lid'
+    ),
+    false
+  );
+
+  // dispatchStatusViewReceipt prefers sendReceipts(keys, 'read') over readMessages() so read-self never hides views
+  const dispatched: Array<{ method: string; keys?: any; type?: string }> = [];
+  const res1 = await dispatchStatusViewReceipt(
+    {
+      sendReceipts: async (keys: any, type: string) => {
+        dispatched.push({ method: 'sendReceipts', keys, type });
+      },
+      readMessages: async (keys: any) => {
+        dispatched.push({ method: 'readMessages', keys });
+      },
+    },
+    baileysV7Keys
+  );
+  assert.equal(res1.sent, 2);
+  assert.equal(res1.error, undefined);
+  assert.equal(dispatched.length, 2);
+  assert.equal(dispatched[0].method, 'sendReceipts');
+  assert.equal(dispatched[0].type, 'read');
+
+  // If first participant throws and second succeeds, second still succeeds cleanly
+  let callNum = 0;
+  const resPartial = await dispatchStatusViewReceipt(
+    {
+      sendReceipts: async () => {
+        callNum++;
+        if (callNum === 1) throw new Error('lid_rejected');
+      },
+    },
+    baileysV7Keys
+  );
+  assert.equal(resPartial.sent, 1);
+  assert.equal(resPartial.error, undefined);
+
+  // If all fail, returns sent=0 with captured error message
+  const resFail = await dispatchStatusViewReceipt(
+    {
+      sendReceipts: async () => {
+        throw new Error('socket_closed');
+      },
+    },
+    baileysV7Keys
+  );
+  assert.equal(resFail.sent, 0);
+  assert.equal(resFail.error, 'socket_closed');
+});
+
 
 
 

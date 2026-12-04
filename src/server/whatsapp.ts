@@ -91,7 +91,9 @@ import {
   parseGcTimeCommandArgs,
   parseToggleBooleanArg,
   isViewableStatusMessage,
+  isOwnStatusBroadcast,
   buildStatusReadKeys,
+  dispatchStatusViewReceipt,
   resolvePresenceTargetJids,
   shouldTriggerPresenceForMessage,
   buildPresencePulseSequence,
@@ -4428,6 +4430,97 @@ class WhatsAppService {
     } catch {}
   }
 
+  private async handleIncomingStatusBroadcast(params: {
+    sock: WASocket;
+    msg: any;
+    activeSessionPhone: string;
+    activeSessionLid: string;
+    sessionPrefs: SessionFeaturePrefs;
+  }): Promise<boolean> {
+    const { sock, msg, activeSessionPhone, activeSessionLid, sessionPrefs } = params;
+    if (!isViewableStatusMessage(msg)) {
+      return false;
+    }
+
+    cacheStatusMessage(activeSessionPhone || 'primary', msg);
+
+    if (isOwnStatusBroadcast(msg.key, activeSessionPhone, activeSessionLid)) {
+      return true;
+    }
+
+    if (!sessionPrefs.autoStatusView && !sessionPrefs.autoStatusReact) {
+      return true;
+    }
+
+    const extraParticipants: string[] = [];
+    const lidMapping = (sock as any)?.signalRepository?.lidMapping;
+    const rawCandidates = [
+      msg.key?.participant,
+      (msg.key as any)?.participantAlt,
+      (msg.key as any)?.remoteJidAlt,
+    ]
+      .map((x) => (typeof x === 'string' ? x.trim() : ''))
+      .filter(Boolean);
+
+    if (lidMapping) {
+      for (const cand of rawCandidates) {
+        const bareAt = cand.indexOf('@');
+        const normalizedCand =
+          bareAt > 0 ? `${cand.slice(0, bareAt).split(':')[0]}${cand.slice(bareAt)}` : cand;
+        try {
+          if (normalizedCand.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
+            const pn = await lidMapping.getPNForLID(normalizedCand);
+            if (pn && typeof pn === 'string') extraParticipants.push(pn);
+          } else if (
+            normalizedCand.endsWith('@s.whatsapp.net') &&
+            typeof lidMapping.getLIDForPN === 'function'
+          ) {
+            const lid = await lidMapping.getLIDForPN(normalizedCand);
+            if (lid && typeof lid === 'string') extraParticipants.push(lid);
+          }
+        } catch {}
+      }
+    }
+
+    if (sessionPrefs.autoStatusView) {
+      const readKeys = buildStatusReadKeys(msg.key, extraParticipants);
+      const result = await dispatchStatusViewReceipt(sock, readKeys);
+      if (result.sent === 0 && result.error) {
+        console.warn(
+          `[AutoStatusSeen] Receipt error for ${msg.key?.id || 'status'} (${msg.key?.participant || 'unknown'}): ${result.error}`
+        );
+      }
+    }
+
+    if (sessionPrefs.autoStatusReact) {
+      const statusJidList = Array.from(
+        new Set(
+          [
+            ...extraParticipants,
+            (msg.key as any)?.remoteJidAlt,
+            (msg.key as any)?.participantAlt,
+            msg.key?.participant,
+            sock.user?.id,
+            (sock.user as any)?.lid,
+          ].filter(Boolean) as string[]
+        )
+      );
+      if (statusJidList.length > 0) {
+        try {
+          await sock.sendMessage(
+            'status@broadcast',
+            { react: { key: msg.key, text: sessionPrefs.autoStatusEmoji || '💚' } },
+            { statusJidList } as any
+          );
+        } catch (reactErr: any) {
+          console.warn(`[AutoStatusReact] Failed reacting to status ${msg.key?.id}: ${reactErr?.message || reactErr}`);
+        }
+      }
+    }
+
+    return true;
+  }
+
   private async handleSessionFeatureCommand(params: {
     sock: WASocket;
     msg: any;
@@ -4570,56 +4663,90 @@ class WhatsAppService {
       }
 
       case 'autostatus': {
+        const cmdLabel = parsed.commandName || 'autostatusseen';
+        const getReadReceiptsWarning = async (): Promise<string> => {
+          try {
+            if (typeof (sock as any).fetchPrivacySettings !== 'function') return '';
+            const privacy = await withTimeout(
+              Promise.resolve((sock as any).fetchPrivacySettings()),
+              2000,
+              'privacy_timeout'
+            ).catch(() => null);
+            const rr = privacy?.readreceipts;
+            if (rr && rr !== 'all') {
+              return (
+                `\n\n⚠️ *WhatsApp Read Receipts Privacy (${rr}):* Agar status poster ko seen show na ho to *${p}${cmdLabel} readreceipts on* run karein.`
+              );
+            }
+          } catch {}
+          return '';
+        };
+
         if (!args.length) {
+          const rrWarn = sessionPrefs.autoStatusView ? await getReadReceiptsWarning() : '';
           await reply(
             `👁️ *Auto Status Settings (${effectiveBotName})*\n\n` +
-              `• *Auto View:* ${sessionPrefs.autoStatusView ? '✅ ON' : '❌ OFF'}\n` +
+              `• *Auto Seen / View:* ${sessionPrefs.autoStatusView ? '✅ ON' : '❌ OFF'}\n` +
               `• *Auto Like / React:* ${sessionPrefs.autoStatusReact ? '✅ ON' : '❌ OFF'}\n` +
-              `• *Reaction Emoji:* ${sessionPrefs.autoStatusEmoji}\n\n` +
+              `• *Reaction Emoji:* ${sessionPrefs.autoStatusEmoji}${rrWarn}\n\n` +
               `📌 *Commands:*\n` +
-              `• *${p}autostatus on* — Enable View + Like\n` +
-              `• *${p}autostatus off* — Disable both\n` +
-              `• *${p}autostatus view on/off* (or *${p}autoview on/off*)\n` +
-              `• *${p}autostatus like on/off* (or *${p}autolike on/off*)\n` +
+              `• *${p}autostatusseen on* / *off* — Enable or disable Auto Status Seen\n` +
+              `• *${p}autostatus on* / *off* — Enable or disable View + Like\n` +
+              `• *${p}autolike on* / *off* — Enable or disable Auto Like\n` +
               `• *${p}autostatus emoji ❤️* — Change like emoji\n` +
+              `• *${p}autostatus readreceipts on* — Enable WhatsApp read receipts privacy\n` +
               `• *${p}ss* or *${p}save* — Save any status photo/video`
           );
           return;
         }
         if (sub === 'on') {
           savePrefs({ autoStatusView: true, autoStatusReact: true });
-          await reply(`✅ *Auto Status Enabled!*\n👁️ Auto View: *ON*\n💖 Auto Like: *ON* (${sessionPrefs.autoStatusEmoji})`);
+          const rrWarn = await getReadReceiptsWarning();
+          await reply(
+            `✅ *Auto Status Enabled!*\n👁️ Auto Seen: *ON*\n💖 Auto Like: *ON* (${sessionPrefs.autoStatusEmoji})${rrWarn}`
+          );
           return;
         }
         if (sub === 'off') {
           savePrefs({ autoStatusView: false, autoStatusReact: false });
-          await reply('❌ *Auto Status Disabled!* (Auto View & Auto Like are now OFF)');
+          await reply('❌ *Auto Status Disabled!* (Auto Seen & Auto Like are now OFF)');
           return;
         }
         if (sub === 'view') {
-          const parsedVal = parseToggleBooleanArg(args[1]);
+          const argVal = String(args[1] || '').trim().toLowerCase();
+          let parsedVal = parseToggleBooleanArg(argVal);
+          if (parsedVal === null && argVal === 'toggle') {
+            parsedVal = !sessionPrefs.autoStatusView;
+          }
           if (parsedVal === null) {
+            const rrWarn = sessionPrefs.autoStatusView ? await getReadReceiptsWarning() : '';
             await reply(
               `👁️ *Auto Status Seen (${effectiveBotName})*\n` +
-                `• *Status:* ${sessionPrefs.autoStatusView ? '✅ ON' : '❌ OFF'}\n\n` +
+                `• *Status:* ${sessionPrefs.autoStatusView ? '✅ ON' : '❌ OFF'}${rrWarn}\n\n` +
                 `📌 *Usage:*\n` +
-                `• *${p}autoseen on* (or *${p}autoview on*)\n` +
-                `• *${p}autoseen off* (or *${p}autoview off*)`
+                `• *${p}${cmdLabel} on* (or *${p}autoview on*)\n` +
+                `• *${p}${cmdLabel} off* (or *${p}autoview off*)\n` +
+                `• *${p}${cmdLabel} readreceipts on*`
             );
             return;
           }
           savePrefs({ autoStatusView: parsedVal });
+          const rrWarn = parsedVal ? await getReadReceiptsWarning() : '';
           await reply(
             `👁️ *Auto Status Seen* turned *${parsedVal ? 'ON ✅' : 'OFF ❌'}*\n${
               parsedVal
                 ? 'Contacts ke naye WhatsApp statuses ab automatically seen ho jayenge.'
                 : 'Auto status seen ab band kar diya gaya hai.'
-            }`
+            }${rrWarn}`
           );
           return;
         }
         if (sub === 'react' || sub === 'like') {
-          const parsedVal = parseToggleBooleanArg(args[1]);
+          const argVal = String(args[1] || '').trim().toLowerCase();
+          let parsedVal = parseToggleBooleanArg(argVal);
+          if (parsedVal === null && argVal === 'toggle') {
+            parsedVal = !sessionPrefs.autoStatusReact;
+          }
           if (parsedVal === null) {
             await reply(
               `💖 *Auto Status Like (${effectiveBotName})*\n` +
@@ -4642,7 +4769,31 @@ class WhatsAppService {
           await reply(`💖 *Auto Status Emoji* updated to ${updated.autoStatusEmoji}`);
           return;
         }
-        await reply(`❌ Unknown option. Use *${p}autostatus on/off*, *${p}autostatus view on/off*, *${p}autostatus like on/off*, or *${p}autostatus emoji ❤️*`);
+        if (sub === 'readreceipts' || sub === 'receipts') {
+          const parsedVal = parseToggleBooleanArg(args[1]);
+          if (parsedVal === null) {
+            await reply(`Usage: *${p}${cmdLabel} readreceipts on* or *${p}${cmdLabel} readreceipts off*`);
+            return;
+          }
+          if (typeof (sock as any).updateReadReceiptsPrivacy !== 'function') {
+            await reply('⚠️ Read receipts privacy update is not supported on this socket.');
+            return;
+          }
+          try {
+            await (sock as any).updateReadReceiptsPrivacy(parsedVal ? 'all' : 'none');
+            await reply(
+              parsedVal
+                ? '✅ *WhatsApp Read Receipts Enabled!* Ab status posters ko aapka view zaroor show hoga.'
+                : '❌ *WhatsApp Read Receipts Disabled.*'
+            );
+          } catch (rrErr: any) {
+            await reply(`⚠️ Read receipts privacy update failed: ${rrErr?.message || rrErr}`);
+          }
+          return;
+        }
+        await reply(
+          `❌ Unknown option. Use *${p}autostatusseen on/off*, *${p}autostatus on/off*, *${p}autostatus like on/off*, *${p}autostatus readreceipts on*, or *${p}autostatus emoji ❤️*`
+        );
         return;
       }
 
@@ -5638,14 +5789,33 @@ class WhatsAppService {
                 participant: u.key.participant || (u.update as any).participant,
               };
               cacheIncomingMessage(syntheticMsg);
+              const cleanOverridePhone = liveOverride.replace(/\D/g, '');
+              const sockPhone = sock?.user?.id
+                ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '')
+                : '';
+              const primaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
+              const activeSessionPhone = cleanOverridePhone || sockPhone || primaryPhone || '';
+              const activeSessionLid =
+                (sock?.user as any)?.lid || (sock as any)?.authState?.creds?.me?.lid || '';
+              const sessionKey = activeSessionPhone || 'primary';
+
+              if (u.key.remoteJid === 'status@broadcast' && isViewableStatusMessage(syntheticMsg)) {
+                const statusDedupKey = u.key.id ? `${sessionKey}:status:${u.key.id}` : '';
+                if (!statusDedupKey || !this.processedMessageIds.has(statusDedupKey)) {
+                  if (statusDedupKey) this.processedMessageIds.add(statusDedupKey);
+                  const sessionPrefs = botDb.getSessionFeaturePrefs(activeSessionPhone);
+                  void this.handleIncomingStatusBroadcast({
+                    sock,
+                    msg: syntheticMsg,
+                    activeSessionPhone,
+                    activeSessionLid,
+                    sessionPrefs,
+                  });
+                }
+              }
+
               const editDetails = extractEditedMessageDetails(syntheticMsg);
               if (editDetails && editDetails.isEdit && u.key.remoteJid) {
-                const cleanOverridePhone = liveOverride.replace(/\D/g, '');
-                const sockPhone = sock?.user?.id
-                  ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '')
-                  : '';
-                const primaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
-                const activeSessionPhone = cleanOverridePhone || sockPhone || primaryPhone || '';
                 const globalSettings = botDb.getSettings();
                 const sessionPrefs = botDb.getSessionFeaturePrefs(activeSessionPhone);
                 const effectiveBotName =
@@ -5923,6 +6093,38 @@ class WhatsAppService {
               (sock?.user as any)?.lid || (sock as any)?.authState?.creds?.me?.lid || '';
             const sessionKey = activeSessionPhone || (isPrimarySession ? 'primary' : 'secondary');
 
+            // 1. Handle WhatsApp Status Broadcasts BEFORE general dedup so non-viewable stubs
+            //    (e.g. senderKeyDistributionMessage before retry decryption) never poison processedMessageIds.
+            if (remoteJid === 'status@broadcast') {
+              if (!isViewableStatusMessage(msg)) {
+                return;
+              }
+              const statusDedupKey = msgId ? `${sessionKey}:status:${msgId}` : '';
+              if (statusDedupKey && this.processedMessageIds.has(statusDedupKey)) {
+                return;
+              }
+              if (statusDedupKey) {
+                this.processedMessageIds.add(statusDedupKey);
+                if (this.processedMessageIds.size > 4000) {
+                  const first = this.processedMessageIds.values().next().value;
+                  if (first) this.processedMessageIds.delete(first);
+                }
+              }
+              const sessionPrefs = botDb.getSessionFeaturePrefs(activeSessionPhone);
+              await this.handleIncomingStatusBroadcast({
+                sock,
+                msg,
+                activeSessionPhone,
+                activeSessionLid,
+                sessionPrefs,
+              });
+              return;
+            }
+
+            if (remoteJid.endsWith('@broadcast')) {
+              return;
+            }
+
             // Pre-check if this message is an edit so deduplication uses originalMsgId:newText
             // instead of dropping edits whose outer msg.key.id equals originalMsgId!
             const preParsedEdit = extractEditedMessageDetails(msg);
@@ -5949,46 +6151,6 @@ class WhatsAppService {
             const configuredPrefix = sessionPrefs.customPrefix || globalSettings.prefix || '.';
             const effectiveBotName = sessionPrefs.customBotName || globalSettings.bot_name || 'MR ALI MD';
             const effectiveOwnerName = sessionPrefs.customOwnerName || globalSettings.owner_name || 'ALI-MD Owner';
-
-            // 1. Handle WhatsApp Status Broadcasts (Auto Seen / View + Auto Like + lightweight Status Saver Cache)
-            if (remoteJid === 'status@broadcast') {
-              if (isViewableStatusMessage(msg)) {
-                cacheStatusMessage(activeSessionPhone || 'primary', msg);
-                if (!msg.key?.fromMe) {
-                  if (sessionPrefs.autoStatusView) {
-                    const readKeys = buildStatusReadKeys(msg.key);
-                    for (const rk of readKeys) {
-                      try {
-                        await sock.readMessages([rk]);
-                      } catch {}
-                    }
-                  }
-                  if (sessionPrefs.autoStatusReact && (msg.key?.participant || (msg.key as any)?.participantAlt)) {
-                    try {
-                      const statusJidList = Array.from(
-                        new Set(
-                          [
-                            (msg.key as any)?.participantAlt,
-                            msg.key?.participant,
-                            sock.user?.id,
-                          ].filter(Boolean) as string[]
-                        )
-                      );
-                      await sock.sendMessage(
-                        'status@broadcast',
-                        { react: { key: msg.key, text: sessionPrefs.autoStatusEmoji || '💚' } },
-                        { statusJidList } as any
-                      );
-                    } catch {}
-                  }
-                }
-              }
-              return;
-            }
-
-            if (remoteJid.endsWith('@broadcast')) {
-              return;
-            }
 
             // 2. Intercept WhatsApp "Delete for Everyone" (REVOKE) for Anti-Delete recovery
             const protoType = msg.message?.protocolMessage?.type;

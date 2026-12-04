@@ -280,12 +280,12 @@ const CATALOG_METADATA_OVERRIDES: Record<
     featured: true,
   },
   autostatus: {
-    aliases: ['autoview', 'autolike', 'astatus', 'asv'],
+    aliases: ['autostatusseen', 'autoseen', 'autoview', 'autoviewstatus', 'autolike', 'astatus', 'asv'],
     sectionKey: 'Owner',
     subGroup: 'VIP Automation & Privacy',
     subGroupIcon: '⚡',
-    usage: '.autostatus <on/off/view/like/emoji ❤️>',
-    description: 'Auto-view and auto-like WhatsApp status updates',
+    usage: '.autostatusseen <on/off> | .autostatus <on/off/view/like/emoji ❤️>',
+    description: 'Auto-seen and auto-like WhatsApp status updates',
     featured: true,
   },
   anticall: {
