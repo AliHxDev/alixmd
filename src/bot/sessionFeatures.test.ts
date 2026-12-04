@@ -28,6 +28,11 @@ import {
   applyAutoReplyCommandAction,
   findMatchingAutoReplyRule,
   formatAutoReplyMenuMessage,
+  applyAntiBugCommandAction,
+  inspectBugMessagePayload,
+  shouldInspectForAntiBug,
+  buildAntiBugTestPayload,
+  formatAntiBugMenuMessage,
 } from './sessionFeatures.ts';
 import { generateMemberCard } from './welcomeCard.ts';
 
@@ -1346,6 +1351,92 @@ test('Auto-Reply supports bulk keyword adding (comma triggers, multiline, semico
   assert.deepEqual(bulkDel.removedTriggers, ['hi', 'hello', 'bye']);
   assert.equal(bulkDel.patch?.autoReplyRules?.length, beforeCount - 3);
 });
+
+test('Anti-Bug (.antibug) and Test Bug (.bug) command parsing, detection engine, and scope rules', () => {
+  const def = normalizeSessionFeaturePrefs(null);
+  assert.equal(def.antiBug, false);
+  assert.equal(def.antiBugAction, 'warn');
+  assert.equal(def.antiBugScope, 'all');
+
+  // Command parsing for .antibug and .bug / .testbug / .virtex
+  const abCmd = parseSessionFeatureCommand('.antibug on');
+  assert.equal(abCmd.matched, true);
+  assert.equal(abCmd.type, 'antibug');
+  assert.equal(abCmd.ownerOnly, true);
+
+  const bugCmd = parseSessionFeatureCommand('.bug');
+  assert.equal(bugCmd.matched, true);
+  assert.equal(bugCmd.type, 'testbug');
+  assert.equal(bugCmd.ownerOnly, true);
+
+  const testBugAlias = parseSessionFeatureCommand('.testbug demo');
+  assert.equal(testBugAlias.type, 'testbug');
+
+  // applyAntiBugCommandAction transitions
+  let state = { ...def };
+  const turnOn = applyAntiBugCommandAction(state, 'on');
+  assert.equal(turnOn.action, 'update');
+  assert.equal(turnOn.patch?.antiBug, true);
+  state = { ...state, ...(turnOn.patch as any) };
+
+  const setKickGroup = applyAntiBugCommandAction(state, 'kick group');
+  assert.equal(setKickGroup.action, 'update');
+  assert.equal(setKickGroup.patch?.antiBugAction, 'kick');
+  assert.equal(setKickGroup.patch?.antiBugScope, 'group');
+  state = { ...state, ...(setKickGroup.patch as any) };
+
+  const dmJid = '923001234567@s.whatsapp.net';
+  const gcJid = '120363025999999999@g.us';
+  assert.equal(shouldInspectForAntiBug(state, dmJid), false);
+  assert.equal(shouldInspectForAntiBug(state, gcJid), true);
+
+  const setAll = applyAntiBugCommandAction(state, 'all block');
+  state = { ...state, ...(setAll.patch as any) };
+  assert.equal(state.antiBugScope, 'all');
+  assert.equal(state.antiBugAction, 'block');
+  assert.equal(shouldInspectForAntiBug(state, dmJid), true);
+
+  // Test payload builder & detector
+  const testPayload = buildAntiBugTestPayload('Owner Check');
+  const testInspect = inspectBugMessagePayload(testPayload);
+  assert.equal(testInspect.isBug, true);
+  assert.equal(testInspect.isTestPayload, true);
+  assert.ok(testInspect.zeroWidthCount >= 45);
+
+  // Zero-width flood detection
+  const zwFlood = 'Hello' + '\u200B\u200C\u200E'.repeat(25);
+  const zwInspect = inspectBugMessagePayload(zwFlood);
+  assert.equal(zwInspect.isBug, true);
+  assert.ok(zwInspect.reason?.includes('Zero-Width'));
+
+  // Zalgo diacritic bomb detection
+  const zalgoFlood = 'A' + '\u0300\u0301\u0302'.repeat(30);
+  const zalgoInspect = inspectBugMessagePayload(zalgoFlood);
+  assert.equal(zalgoInspect.isBug, true);
+  assert.ok(zalgoInspect.reason?.includes('Zalgo'));
+
+  // 10K+ lag flood detection
+  const longFlood = 'X'.repeat(10500);
+  const longInspect = inspectBugMessagePayload(longFlood);
+  assert.equal(longInspect.isBug, true);
+  assert.ok(longInspect.reason?.includes('Oversized'));
+
+  // Oversized vCard bomb detection
+  const vcardInspect = inspectBugMessagePayload('', {
+    contactMessage: { vcard: 'BEGIN:VCARD\n' + 'A'.repeat(26000) },
+  });
+  assert.equal(vcardInspect.isBug, true);
+  assert.ok(vcardInspect.reason?.includes('vCard'));
+
+  // Normal human chat & long normal articles do not false-positive
+  assert.equal(inspectBugMessagePayload('Assalam o Alaikum bhai kaise ho? ❤️🔥').isBug, false);
+  assert.equal(inspectBugMessagePayload('Normal paragraph. '.repeat(100)).isBug, false);
+
+  const menuText = formatAntiBugMenuMessage({ prefs: state, prefix: '.', botName: 'MR ALI MD' });
+  assert.ok(menuText.includes('ANTI-BUG & VIRTEX SHIELD'));
+  assert.ok(menuText.includes('.bug'));
+});
+
 
 
 

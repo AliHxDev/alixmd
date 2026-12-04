@@ -89,6 +89,11 @@ import {
   applyAutoReplyCommandAction,
   findMatchingAutoReplyRule,
   formatAutoReplyMenuMessage,
+  applyAntiBugCommandAction,
+  inspectBugMessagePayload,
+  shouldInspectForAntiBug,
+  buildAntiBugTestPayload,
+  formatAntiBugMenuMessage,
   formatAfkDuration,
   DEFAULT_AFK_REASON,
   applyAutoSocialDlCommandAction,
@@ -4440,6 +4445,119 @@ class WhatsAppService {
     } catch {}
   }
 
+  private async handleIncomingBugShield(params: {
+    sock: WASocket;
+    msg: any;
+    remoteJid: string;
+    senderJid: string;
+    senderName: string;
+    rawText: string;
+    activeSessionPhone: string;
+    isSessionOwner: boolean;
+    sessionPrefs: SessionFeaturePrefs;
+    effectiveBotName: string;
+    inspectionOverride?: ReturnType<typeof inspectBugMessagePayload>;
+  }): Promise<boolean> {
+    const {
+      sock,
+      msg,
+      remoteJid,
+      senderJid,
+      senderName,
+      rawText,
+      activeSessionPhone,
+      isSessionOwner,
+      sessionPrefs,
+      effectiveBotName,
+      inspectionOverride,
+    } = params;
+
+    if (!shouldInspectForAntiBug(sessionPrefs, remoteJid)) {
+      return false;
+    }
+
+    const inspection = inspectionOverride || inspectBugMessagePayload(rawText, msg.message);
+    if (!inspection.isBug) {
+      return false;
+    }
+
+    const isGroup = remoteJid.endsWith('@g.us');
+    const senderNum = String(senderJid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+    const senderLabel = senderNum ? `@${senderNum}` : senderName || 'User';
+    const mentionJid = senderNum ? `${senderNum}@s.whatsapp.net` : undefined;
+    const mentions = mentionJid ? [mentionJid] : [];
+
+    // 1. Delete the malicious / test bug message immediately
+    if (msg?.key?.id) {
+      try {
+        await sock.sendMessage(remoteJid, {
+          delete: {
+            remoteJid,
+            fromMe: Boolean(msg.key.fromMe),
+            id: msg.key.id,
+            ...(isGroup && msg.key.participant ? { participant: msg.key.participant } : {}),
+          },
+        });
+      } catch (delErr: any) {
+        console.warn(`[AntiBug] Delete warning in ${remoteJid}: ${delErr?.message || delErr}`);
+      }
+    }
+
+    let punishmentStatus = '🗑️ Bug Message Deleted';
+    const action = sessionPrefs.antiBugAction || 'warn';
+
+    // 2. Enforce Kick (Group) or Block (DM / Block mode) — never kick or block the connected bot owner themselves!
+    if (!isSessionOwner && !msg?.key?.fromMe) {
+      if (isGroup && action === 'kick') {
+        const kickTarget = msg?.key?.participant || senderJid;
+        if (kickTarget) {
+          try {
+            await sock.groupParticipantsUpdate(remoteJid, [kickTarget], 'remove');
+            punishmentStatus = '🚫 Deleted & Kicked Sender from Group';
+          } catch {
+            punishmentStatus = '🗑️ Deleted (Make bot Group Admin to kick)';
+          }
+        }
+      } else if (action === 'block' || (!isGroup && action === 'kick')) {
+        const blockTarget =
+          (!isGroup ? msg?.key?.remoteJidAlt || remoteJid : senderJid) || '';
+        if (blockTarget && typeof (sock as any).updateBlockStatus === 'function') {
+          try {
+            await (sock as any).updateBlockStatus(blockTarget, 'block');
+            punishmentStatus = '🔒 Deleted & Blocked Attacker';
+          } catch {}
+        }
+      }
+    } else if (inspection.isTestPayload) {
+      punishmentStatus = '🗑️ Test Bug Payload Intercepted & Deleted (Owner Exempt from Kick/Block)';
+    }
+
+    // 3. Send Anti-Bug Shield alert card (unless silent 'delete' mode on a real non-test attack)
+    if (action !== 'delete' || inspection.isTestPayload) {
+      const alertCard =
+        `╭━━━〔 🛡️ *ANTI-BUG SHIELD TRIGGERED* 〕━━━┈⊷\n` +
+        `┃ 🤖 *Bot:* ${effectiveBotName}\n` +
+        `┃ 👤 *Sender:* ${senderLabel}\n` +
+        `┃ ☣️ *Threat:* ${inspection.reason || 'Virtex / Lag Payload'}\n` +
+        `┃ 📊 *Stats:* ${inspection.charLength} chars • ${inspection.zeroWidthCount} hidden • ${inspection.combiningCount} marks\n` +
+        `┃ ⚡ *Action:* ${punishmentStatus}\n` +
+        `╰━━━━━━━━━━━━━━━━━━┈⊷`;
+      try {
+        const sentAlert = await sock.sendMessage(remoteJid, {
+          text: alertCard,
+          ...(mentions.length ? { mentions } : {}),
+        });
+        this.recordBotSentId(sentAlert?.key?.id);
+      } catch {}
+    }
+
+    this.addLog(
+      `🛡️ Anti-Bug neutralized ${inspection.reason || 'bug payload'} from ${senderNum || senderName} in ${remoteJid} (${punishmentStatus})`,
+      'success'
+    );
+    return true;
+  }
+
   private async handleIncomingStatusBroadcast(params: {
     sock: WASocket;
     msg: any;
@@ -5179,6 +5297,122 @@ class WhatsAppService {
           return;
         }
         await reply(`Usage: *${p}anticall on*, *${p}anticall off*, *${p}anticall warn*, or *${p}anticall block*`);
+        return;
+      }
+
+      case 'antibug': {
+        const abRes = applyAntiBugCommandAction(sessionPrefs, parsed.rawArgs || '');
+        if (abRes.action === 'status') {
+          await reply(
+            formatAntiBugMenuMessage({
+              prefs: sessionPrefs,
+              prefix: p,
+              botName: effectiveBotName,
+            })
+          );
+          return;
+        }
+        if (abRes.action === 'test') {
+          // Run live test right away
+          const payloadText = buildAntiBugTestPayload('Self Test');
+          const sentBug = await sock.sendMessage(remoteJid, { text: payloadText }, { quoted: msg });
+          this.recordBotSentId(sentBug?.key?.id);
+          if (sessionPrefs.antiBug && shouldInspectForAntiBug(sessionPrefs, remoteJid)) {
+            await new Promise((r) => setTimeout(r, 700));
+            const syntheticBugMsg = sentBug?.key?.id
+              ? {
+                  key: {
+                    remoteJid,
+                    fromMe: true,
+                    id: sentBug.key.id,
+                    ...(remoteJid.endsWith('@g.us') ? { participant: sock.user?.id } : {}),
+                  },
+                  message: { conversation: payloadText },
+                }
+              : msg;
+            await this.handleIncomingBugShield({
+              sock,
+              msg: syntheticBugMsg,
+              remoteJid,
+              senderJid: activeSessionPhone ? `${activeSessionPhone}@s.whatsapp.net` : remoteJid,
+              senderName,
+              rawText: payloadText,
+              activeSessionPhone,
+              isSessionOwner: true,
+              sessionPrefs,
+              effectiveBotName,
+            });
+          } else {
+            await reply(
+              `⚠️ *Anti-Bug is currently OFF* (ya is chat scope ke liye active nahi hai), is liye upar wala test bug message delete nahi kiya gaya.\n\n` +
+                `💡 Ab *${p}antibug on* likhein aur phir *${p}bug* lagayein — bot foran bug message ko pakar kar delete aur alert karega!`
+            );
+          }
+          return;
+        }
+        if (abRes.action === 'update' && abRes.patch) {
+          const updated = savePrefs(abRes.patch);
+          if (!updated.antiBug) {
+            await reply('❌ *Anti-Bug & Virtex Shield Disabled.*');
+            return;
+          }
+          const scopeLabel =
+            updated.antiBugScope === 'dm'
+              ? 'DM Only'
+              : updated.antiBugScope === 'group'
+                ? 'Groups Only'
+                : 'DM + Groups';
+          await reply(
+            `✅ *Anti-Bug & Virtex Shield Enabled!*\n` +
+              `• *Status:* ON 🛡️\n` +
+              `• *Action:* ${updated.antiBugAction.toUpperCase()}\n` +
+              `• *Scope:* ${scopeLabel}\n\n` +
+              `🧪 *Live Test Karein:* Ab इसी chat mein *${p}bug* (ya *${p}testbug*) likhein — bot test bug payload bhej kar usay live intercept aur delete kar ke dikhayega!`
+          );
+          return;
+        }
+        await reply(
+          `Usage: *${p}antibug on*, *${p}antibug off*, *${p}antibug warn*, *${p}antibug delete*, *${p}antibug kick*, *${p}antibug block*, *${p}antibug dm/group/all*, or *${p}bug*`
+        );
+        return;
+      }
+
+      case 'testbug': {
+        const payloadText = buildAntiBugTestPayload(parsed.rawArgs || 'Live Probe');
+        const sentBug = await sock.sendMessage(remoteJid, { text: payloadText }, { quoted: msg });
+        this.recordBotSentId(sentBug?.key?.id);
+
+        if (sessionPrefs.antiBug && shouldInspectForAntiBug(sessionPrefs, remoteJid)) {
+          await new Promise((r) => setTimeout(r, 700));
+          const syntheticBugMsg = sentBug?.key?.id
+            ? {
+                key: {
+                  remoteJid,
+                  fromMe: true,
+                  id: sentBug.key.id,
+                  ...(remoteJid.endsWith('@g.us') ? { participant: sock.user?.id } : {}),
+                },
+                message: { conversation: payloadText },
+              }
+            : msg;
+          await this.handleIncomingBugShield({
+            sock,
+            msg: syntheticBugMsg,
+            remoteJid,
+            senderJid: activeSessionPhone ? `${activeSessionPhone}@s.whatsapp.net` : remoteJid,
+            senderName,
+            rawText: payloadText,
+            activeSessionPhone,
+            isSessionOwner: true,
+            sessionPrefs,
+            effectiveBotName,
+          });
+        } else {
+          await reply(
+            `🧪 *Test Bug Sent!* Lekin abhi *Anti-Bug OFF* hai is liye message block/delete nahi hua.\n\n` +
+              `👉 Pehle *${p}antibug on* lagayein aur phir dobara *${p}bug* send karein!`
+          );
+        }
         return;
       }
 
@@ -6812,6 +7046,36 @@ class WhatsAppService {
             });
             const isSessionOwner = routing.isOwner;
             const allowInteractiveHooks = routing.shouldHandle;
+
+            // 3b. Anti-Bug / Anti-Virtex / Anti-Lag Shield (.antibug)
+            // Intercepts incoming Virtex, Zero-Width floods, Zalgo bombs, 10K+ char lag floods, vCard bombs,
+            // and pasted test bug payloads BEFORE they can lag or trigger downstream hooks.
+            if (
+              sessionPrefs.antiBug &&
+              !preParsedEdit?.isEdit &&
+              !msg.message?.protocolMessage &&
+              !msg.message?.reactionMessage
+            ) {
+              const bugCheck = inspectBugMessagePayload(rawText, msg.message);
+              if (bugCheck.isBug && (!msg.key?.fromMe || bugCheck.isTestPayload)) {
+                const blockedByShield = await this.handleIncomingBugShield({
+                  sock,
+                  msg,
+                  remoteJid,
+                  senderJid,
+                  senderName,
+                  rawText,
+                  activeSessionPhone,
+                  isSessionOwner,
+                  sessionPrefs,
+                  effectiveBotName,
+                  inspectionOverride: bugCheck,
+                });
+                if (blockedByShield) {
+                  return;
+                }
+              }
+            }
 
             // 4. AFK / Auto-Busy Mode Auto-Responder (triggers on incoming DMs or Group @mentions/replies to owner)
             if (sessionPrefs.afkEnabled && !msg.key?.fromMe) {

@@ -38,6 +38,9 @@ export interface SessionFeaturePrefs {
   antiDeleteTarget: 'dm' | 'chat';
   antiCall: boolean;
   antiCallAction: 'reject' | 'block';
+  antiBug: boolean;
+  antiBugAction: 'delete' | 'warn' | 'kick' | 'block';
+  antiBugScope: 'all' | 'dm' | 'group';
   alwaysOnline: boolean;
   autoTyping: boolean;
   autoRecord: boolean;
@@ -96,6 +99,9 @@ export const DEFAULT_SESSION_FEATURE_PREFS: SessionFeaturePrefs = {
   antiDeleteTarget: 'dm',
   antiCall: false,
   antiCallAction: 'reject',
+  antiBug: false,
+  antiBugAction: 'warn',
+  antiBugScope: 'all',
   alwaysOnline: false,
   autoTyping: false,
   autoRecord: false,
@@ -194,6 +200,18 @@ export function normalizeSessionFeaturePrefs(
     }
   }
 
+  const antiBugAction =
+    src.antiBugAction === 'delete' ||
+    src.antiBugAction === 'kick' ||
+    src.antiBugAction === 'block'
+      ? src.antiBugAction
+      : 'warn';
+
+  const antiBugScope =
+    src.antiBugScope === 'dm' || src.antiBugScope === 'group'
+      ? src.antiBugScope
+      : 'all';
+
   return {
     autoStatusView: Boolean(src.autoStatusView),
     autoStatusReact: Boolean(src.autoStatusReact),
@@ -209,6 +227,9 @@ export function normalizeSessionFeaturePrefs(
     antiDeleteTarget: src.antiDeleteTarget === 'chat' ? 'chat' : 'dm',
     antiCall: Boolean(src.antiCall),
     antiCallAction: src.antiCallAction === 'block' ? 'block' : 'reject',
+    antiBug: Boolean(src.antiBug),
+    antiBugAction,
+    antiBugScope,
     alwaysOnline: Boolean(src.alwaysOnline),
     autoTyping: Boolean(src.autoTyping),
     autoRecord: Boolean(src.autoRecord),
@@ -627,6 +648,8 @@ export type SessionFeatureCommandType =
   | 'savestatus'
   | 'antidelete'
   | 'anticall'
+  | 'antibug'
+  | 'testbug'
   | 'alwaysonline'
   | 'autotyping'
   | 'autorecord'
@@ -842,6 +865,42 @@ export function parseSessionFeatureCommand(
     return { matched: true, type: 'anticall', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
   }
 
+  if (
+    cmd === 'antibug' ||
+    cmd === 'anticrash' ||
+    cmd === 'antilag' ||
+    cmd === 'antivirtex' ||
+    cmd === 'antivirus'
+  ) {
+    return {
+      matched: true,
+      type: 'antibug',
+      subCommand: (args[0] || '').toLowerCase(),
+      commandName: cmd,
+      rawArgs,
+      args,
+      ownerOnly: true,
+    };
+  }
+
+  if (
+    cmd === 'bug' ||
+    cmd === 'testbug' ||
+    cmd === 'bugtest' ||
+    cmd === 'virtex' ||
+    cmd === 'lagtest'
+  ) {
+    return {
+      matched: true,
+      type: 'testbug',
+      subCommand: (args[0] || '').toLowerCase(),
+      commandName: cmd,
+      rawArgs,
+      args,
+      ownerOnly: true,
+    };
+  }
+
   if (cmd === 'alwaysonline' || cmd === 'autoonline') {
     return { matched: true, type: 'alwaysonline', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
   }
@@ -997,6 +1056,7 @@ export function formatMyBotDashboard(params: {
 ┃ 🤖 *Auto-Reply (.autoreply):* ${onOff(prefs.autoReply)} (${prefs.autoReplyRules.length} rules • ${scopeLabel(prefs.autoReplyScope)})
 ┃ 🗑️ *Anti-Delete:* ${onOff(prefs.antiDelete)} (${prefs.antiDeleteTarget === 'dm' ? 'Your DM' : 'Same Chat'})
 ┃ ✏️ *Anti-Edit (.antiedit):* ${onOff(prefs.antiEdit)} (${prefs.antiEditTarget === 'dm' ? 'Your DM' : prefs.antiEditTarget === 'both' ? 'Chat + DM' : 'Same Chat'})
+┃ 🛡️ *Anti-Bug (.antibug):* ${onOff(prefs.antiBug)} (${prefs.antiBugAction.toUpperCase()} • ${scopeLabel(prefs.antiBugScope)})
 ┃ 📵 *Anti-Call:* ${onOff(prefs.antiCall)} (${prefs.antiCallAction === 'block' ? 'Reject + Block' : 'Reject + Warn'})
 ┃ 🟢 *Always Online:* ${onOff(prefs.alwaysOnline)}
 ┃ ✍️ *Auto Typing:* ${onOff(prefs.autoTyping)}
@@ -1007,6 +1067,7 @@ export function formatMyBotDashboard(params: {
 • *${p}autodl on/off/dm/group* | *${p}autotiktok on/off/dm/group*
 • *${p}autovv on/off/dm/chat* | *${p}antiedit on/off/dm/chat*
 • *${p}autoread on/off* | *${p}autoreact on/off/random/❤️* | *${p}autoreply add hi | Salam!*
+• *${p}antibug on/off/warn/kick/block* | *${p}bug* (Test Anti-Bug)
 • *${p}afk <reason>* | *${p}afk off* | *${p}gctime close 23:00 open 07:00*
 • *${p}antibadword on/warn/kick* | *${p}antisticker on/warn/kick*
 • *${p}autostatus seen on/off* | *${p}autostatus save on/off* | *${p}autostatus reply on/off*
@@ -2303,6 +2364,270 @@ export function formatAutoReplyMenuMessage(params: {
     `• *${p}autoreply clear* — Delete all rules`
   );
 }
+
+export const ANTI_BUG_TEST_MARKER = '⟦ANTIBUG_VIRTEX_TEST_PAYLOAD⟧';
+
+export interface BugPayloadInspection {
+  isBug: boolean;
+  reason?: string;
+  score: number;
+  charLength: number;
+  zeroWidthCount: number;
+  combiningCount: number;
+  isTestPayload?: boolean;
+}
+
+/**
+ * Generates a realistic Virtex / Zero-Width / Combining-Diacritic test payload that triggers
+ * Anti-Bug immediately while staying completely safe for the user's own WhatsApp device.
+ */
+export function buildAntiBugTestPayload(customLabel?: string): string {
+  const invisibleFlood = '\u200B\u200C\u200D\u200E\u200F\u2060'.repeat(16); // 96 zero-width/bidi chars
+  const zalgoSample = 'V\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307I\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307R\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307T\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307E\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307X\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307';
+  const tag = customLabel ? ` (${customLabel.trim().slice(0, 40)})` : '';
+  return (
+    `☣️ *VIRTEX / LAG BUG TEST PAYLOAD*${tag}\n` +
+    `${ANTI_BUG_TEST_MARKER}\n` +
+    `${zalgoSample}${invisibleFlood}\n` +
+    `_If Anti-Bug is ON, the bot will intercept, delete, and block this bug payload immediately!_`
+  );
+}
+
+/**
+ * Inspects an incoming WhatsApp text or raw message object for Virtex, Lag, Crash,
+ * Zero-Width/Bidi floods, Zalgo diacritic bombs, oversized contact vCards, or test bug markers.
+ */
+export function inspectBugMessagePayload(
+  rawText: string | null | undefined,
+  rawMsgObj?: any
+): BugPayloadInspection {
+  const text = typeof rawText === 'string' ? rawText : '';
+  const charLength = text.length;
+
+  const zwMatches = text.match(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g);
+  const zeroWidthCount = zwMatches ? zwMatches.length : 0;
+
+  const combMatches = text.match(/[\u0300-\u036F\u0483-\u0489\u1AB0-\u1AFF\u1DC0-\u1DFF\u20D0-\u20FF\uFE20-\uFE2F]/g);
+  const combiningCount = combMatches ? combMatches.length : 0;
+
+  if (text.includes(ANTI_BUG_TEST_MARKER)) {
+    return {
+      isBug: true,
+      reason: 'Virtex / Zero-Width Bug Payload (Test Probe)',
+      score: 100,
+      charLength,
+      zeroWidthCount,
+      combiningCount,
+      isTestPayload: true,
+    };
+  }
+
+  if (zeroWidthCount >= 45) {
+    return {
+      isBug: true,
+      reason: `Zero-Width / Invisible Bidi Character Flood (${zeroWidthCount} hidden chars)`,
+      score: 95,
+      charLength,
+      zeroWidthCount,
+      combiningCount,
+    };
+  }
+
+  if (combiningCount >= 60) {
+    return {
+      isBug: true,
+      reason: `Zalgo / Combining Diacritic Crash Bomb (${combiningCount} stacked marks)`,
+      score: 90,
+      charLength,
+      zeroWidthCount,
+      combiningCount,
+    };
+  }
+
+  if (charLength >= 10000) {
+    return {
+      isBug: true,
+      reason: `Oversized Text Lag Flood (${charLength.toLocaleString()} characters)`,
+      score: 88,
+      charLength,
+      zeroWidthCount,
+      combiningCount,
+    };
+  }
+
+  // Repeated non-ASCII / special symbol run (>= 250 identical symbols or >= 600 blank lines)
+  if (/(.)\1{299,}/u.test(text) || /(?:\r?\n){350,}/.test(text)) {
+    return {
+      isBug: true,
+      reason: 'Repeated Character / Blank-Line Virtex Flood',
+      score: 85,
+      charLength,
+      zeroWidthCount,
+      combiningCount,
+    };
+  }
+
+  // Inspect raw message inner payload for vCard/Contact array bombs or huge list/button titles
+  const inner = unwrapInnerMessage(rawMsgObj);
+  if (inner && typeof inner === 'object') {
+    const vcard = String(inner.contactMessage?.vcard || '');
+    const contactsArr = Array.isArray(inner.contactsArrayMessage?.contacts)
+      ? inner.contactsArrayMessage.contacts
+      : [];
+    if (vcard.length >= 25000 || contactsArr.length >= 100) {
+      return {
+        isBug: true,
+        reason: 'Oversized Contact / vCard Crash Payload',
+        score: 92,
+        charLength: vcard.length,
+        zeroWidthCount,
+        combiningCount,
+      };
+    }
+  }
+
+  return {
+    isBug: false,
+    score: 0,
+    charLength,
+    zeroWidthCount,
+    combiningCount,
+  };
+}
+
+export function shouldInspectForAntiBug(
+  prefs: Pick<SessionFeaturePrefs, 'antiBug' | 'antiBugScope'>,
+  remoteJid: string | null | undefined
+): boolean {
+  if (!prefs.antiBug) return false;
+  const jid = String(remoteJid || '').trim();
+  if (!jid || jid === 'status@broadcast' || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) {
+    return false;
+  }
+  const isGroup = jid.endsWith('@g.us');
+  if (prefs.antiBugScope === 'dm' && isGroup) return false;
+  if (prefs.antiBugScope === 'group' && !isGroup) return false;
+  return true;
+}
+
+export function applyAntiBugCommandAction(
+  current: Pick<SessionFeaturePrefs, 'antiBug' | 'antiBugAction' | 'antiBugScope'>,
+  rawArgs: string
+): {
+  action: 'status' | 'update' | 'test' | 'invalid';
+  patch?: Partial<Pick<SessionFeaturePrefs, 'antiBug' | 'antiBugAction' | 'antiBugScope'>>;
+} {
+  const clean = String(rawArgs || '').trim();
+  if (!clean) {
+    return { action: 'status' };
+  }
+
+  const tokens = clean.split(/\s+/).filter(Boolean).map((t) => t.toLowerCase());
+  const sub = tokens[0] || '';
+  const arg2 = tokens[1] || '';
+
+  if (['status', 'info', 'check', 'get', 'help'].includes(sub)) {
+    return { action: 'status' };
+  }
+
+  if (['test', 'probe', 'demo', 'try'].includes(sub)) {
+    return { action: 'test' };
+  }
+
+  if (['off', 'disable', '0', 'false', 'stop'].includes(sub)) {
+    return { action: 'update', patch: { antiBug: false } };
+  }
+
+  const parseActionWord = (w: string): 'delete' | 'warn' | 'kick' | 'block' | null => {
+    if (w === 'delete' || w === 'del') return 'delete';
+    if (w === 'warn' || w === 'warning') return 'warn';
+    if (w === 'kick' || w === 'remove') return 'kick';
+    if (w === 'block' || w === 'ban') return 'block';
+    return null;
+  };
+
+  const parseScopeWord = (w: string): 'all' | 'dm' | 'group' | null => {
+    if (['dm', 'dms', 'private', 'inbox', 'pm'].includes(w)) return 'dm';
+    if (['group', 'groups', 'gc'].includes(w)) return 'group';
+    if (['all', 'both', 'everywhere'].includes(w)) return 'all';
+    return null;
+  };
+
+  if (['on', 'enable', '1', 'true', 'start'].includes(sub)) {
+    const patch: Partial<Pick<SessionFeaturePrefs, 'antiBug' | 'antiBugAction' | 'antiBugScope'>> = {
+      antiBug: true,
+    };
+    const act = parseActionWord(arg2);
+    const scp = parseScopeWord(arg2);
+    if (act) patch.antiBugAction = act;
+    if (scp) patch.antiBugScope = scp;
+    return { action: 'update', patch };
+  }
+
+  const directAct = parseActionWord(sub);
+  if (directAct) {
+    const patch: Partial<Pick<SessionFeaturePrefs, 'antiBug' | 'antiBugAction' | 'antiBugScope'>> = {
+      antiBug: true,
+      antiBugAction: directAct,
+    };
+    const scp = parseScopeWord(arg2);
+    if (scp) patch.antiBugScope = scp;
+    return { action: 'update', patch };
+  }
+
+  const directScp = parseScopeWord(sub);
+  if (directScp) {
+    const patch: Partial<Pick<SessionFeaturePrefs, 'antiBug' | 'antiBugAction' | 'antiBugScope'>> = {
+      antiBug: true,
+      antiBugScope: directScp,
+    };
+    const act = parseActionWord(arg2);
+    if (act) patch.antiBugAction = act;
+    return { action: 'update', patch };
+  }
+
+  return { action: 'invalid' };
+}
+
+export function formatAntiBugMenuMessage(params: {
+  prefs: SessionFeaturePrefs;
+  prefix: string;
+  botName: string;
+}): string {
+  const { prefs, prefix: p, botName } = params;
+  const scopeLabel =
+    prefs.antiBugScope === 'dm'
+      ? 'DM Only'
+      : prefs.antiBugScope === 'group'
+        ? 'Groups Only'
+        : 'DM + Groups';
+  const actionLabel =
+    prefs.antiBugAction === 'kick'
+      ? '🚫 Delete + Warn + Kick (Group) / Block (DM)'
+      : prefs.antiBugAction === 'block'
+        ? '🔒 Delete + Warn + Auto-Block Sender'
+        : prefs.antiBugAction === 'delete'
+          ? '🗑️ Delete Bug Message Only'
+          : '⚠️ Delete + Warning Alert';
+
+  return (
+    `╭━━━〔 🛡️ *ANTI-BUG & VIRTEX SHIELD (${botName.toUpperCase()})* 〕━━━┈⊷\n` +
+    `┃ 📡 *Status:* ${prefs.antiBug ? '✅ ON' : '❌ OFF'}\n` +
+    `┃ ⚡ *Action:* ${actionLabel}\n` +
+    `┃ 🎯 *Chats:* ${scopeLabel}\n` +
+    `┃ 🧬 *Detects:* Virtex • Zero-Width Floods • Zalgo • 10K+ Lag • vCard Bombs\n` +
+    `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+    `📌 *Commands:*\n` +
+    `• *${p}antibug on* / *off* — Turn Anti-Bug Protection ON/OFF\n` +
+    `• *${p}antibug warn* — Delete bug message + send warning alert\n` +
+    `• *${p}antibug delete* — Silently delete bug message\n` +
+    `• *${p}antibug kick* — Delete + kick attacker from group\n` +
+    `• *${p}antibug block* — Delete + block attacker in DM\n` +
+    `• *${p}antibug dm* / *group* / *all* — Choose chat scope\n` +
+    `• *${p}bug* (or *${p}testbug*) — Send a safe test bug payload to test Anti-Bug live!`
+  );
+}
+
 
 
 
