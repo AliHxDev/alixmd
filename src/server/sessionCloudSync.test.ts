@@ -102,3 +102,64 @@ test('detectCloudVaultProvider picks upstash, github-gist, custom-url, or none d
     'custom-url'
   );
 });
+
+test('encryptVaultPayload and decryptVaultPayload preserve autoJoins and all botSettings across redeploys', () => {
+  const vault: MultiSessionVault = {
+    version: 1,
+    updatedAt: 1730000099999,
+    primaryPhone: null,
+    sessions: {},
+    botSettings: {
+      bot_name: 'ALI GILLANI VIP',
+      prefix: '!',
+      owner_name: 'Mr Ali',
+      bot_mode: 'private',
+      auto_join_on_connect_enabled: 'false',
+      menu_forward_channel_link: 'https://whatsapp.com/channel/CUSTOM123456',
+      keep_alive_interval_minutes: '10',
+    },
+    autoJoins: [
+      {
+        type: 'channel',
+        original_link: 'https://whatsapp.com/channel/CUSTOM123456',
+        invite_code: 'CUSTOM123456',
+        resolved_jid: '120363999999999999@newsletter',
+        title: 'Custom VIP Channel',
+        enabled: 1,
+        last_joined_at: 1730000001000,
+        last_status: 'success',
+        last_error: null,
+        created_at: 1730000000000,
+        updated_at: 1730000001000,
+      },
+      {
+        type: 'group',
+        original_link: 'https://chat.whatsapp.com/ABC123DEF456',
+        invite_code: 'ABC123DEF456',
+        resolved_jid: null,
+        title: 'VIP Support Group',
+        enabled: 0,
+        last_joined_at: null,
+        last_status: 'pending',
+        last_error: null,
+        created_at: 1730000002000,
+        updated_at: 1730000002000,
+      },
+    ],
+  };
+
+  const envelope = encryptVaultPayload(vault, 'vault-secret-key');
+  const restored = decryptVaultPayload(JSON.stringify(envelope), 'vault-secret-key');
+  assert.ok(restored);
+  assert.equal(restored.botSettings?.bot_name, 'ALI GILLANI VIP');
+  assert.equal(restored.botSettings?.prefix, '!');
+  assert.equal(restored.botSettings?.auto_join_on_connect_enabled, 'false');
+  assert.equal(restored.botSettings?.keep_alive_interval_minutes, '10');
+  assert.ok(Array.isArray(restored.autoJoins));
+  assert.equal(restored.autoJoins?.length, 2);
+  assert.equal(restored.autoJoins?.[0].title, 'Custom VIP Channel');
+  assert.equal(restored.autoJoins?.[0].resolved_jid, '120363999999999999@newsletter');
+  assert.equal(restored.autoJoins?.[1].type, 'group');
+  assert.equal(restored.autoJoins?.[1].enabled, 0);
+});
+

@@ -1538,7 +1538,7 @@ export class BotDatabase {
     if (!map.keep_alive_enabled) {
       map.keep_alive_enabled = 'true';
     }
-    if (!map.keep_alive_interval_minutes || map.keep_alive_interval_minutes === '10') {
+    if (!map.keep_alive_interval_minutes) {
       map.keep_alive_interval_minutes = '4';
     }
     if (!map.custom_pairing_code_enabled) {
@@ -1581,6 +1581,80 @@ export class BotDatabase {
     if (key.startsWith('session_prefs_')) {
       this.sessionPrefsCache.delete(key);
     }
+  }
+
+  /**
+   * Restores all bot_settings keys from a Cloud Vault snapshot atomically so user-configured
+   * settings (bot name, prefix, owner name, forward channel, menu image, keep-alive, modes,
+   * and per-session prefs) survive ephemeral container wipes/redeploys without resetting.
+   */
+  public restoreSettingsSnapshot(
+    settings: Record<string, string>,
+    options: { uploadsDir?: string } = {}
+  ): number {
+    if (!settings || typeof settings !== 'object') return 0;
+    const localRows = this.db
+      .prepare('SELECT key, value FROM bot_settings')
+      .all() as unknown as Array<{ key: string; value: string }>;
+    const localRaw: Record<string, string> = {};
+    for (const r of localRows) {
+      localRaw[r.key] = r.value;
+    }
+
+    const upsertStmt = this.db.prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)');
+    let applied = 0;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [k, v] of Object.entries(settings)) {
+        if (!k || typeof v !== 'string') continue;
+        const isDynamicSessionKey =
+          k.startsWith('session_prefs_') ||
+          k.startsWith('bot_mode_session_') ||
+          k === 'group_time_schedules_v1';
+        if (isDynamicSessionKey && localRaw[k]) {
+          continue;
+        }
+        upsertStmt.run(k, v);
+        applied++;
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+
+    // Invalidate in-memory caches so every subsequent getSettings() call reflects restored values immediately
+    this.settingsCache = null;
+    this.sessionPrefsCache.clear();
+
+    // If a custom menu image was uploaded to /uploads/... and persisted as menu_image_data_uri,
+    // recreate the file on disk so both WhatsApp menu commands and Admin Panel previews work after redeploy
+    try {
+      const menuUrl = String(settings.menu_image_url || '').trim();
+      const dataUri = String(settings.menu_image_data_uri || '').trim();
+      if (menuUrl.startsWith('/uploads/') && dataUri.includes(';base64,')) {
+        const safeFileName = path.basename(menuUrl);
+        if (safeFileName && !safeFileName.includes('..')) {
+          const uploadsDir = options.uploadsDir || path.resolve(process.cwd(), 'data', 'uploads');
+          const targetFile = path.join(uploadsDir, safeFileName);
+          if (!fs.existsSync(targetFile)) {
+            fs.mkdirSync(uploadsDir, { recursive: true });
+            const base64Part = dataUri.split(';base64,')[1] || '';
+            const buf = Buffer.from(base64Part, 'base64');
+            if (buf.length >= 50) {
+              fs.writeFileSync(targetFile, buf);
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: resolveImageBuffer still falls back to menu_image_data_uri directly
+    }
+
+    return applied;
   }
 
   public getSessionBotMode(sessionPhone?: string | null, isPrimary: boolean = false): 'public' | 'private' {
@@ -2035,6 +2109,102 @@ export class BotDatabase {
   public deleteAutoJoin(id: number): boolean {
     const stmt = this.db.prepare('DELETE FROM bot_auto_joins WHERE id = ?');
     return Number(stmt.run(id).changes ?? 0) > 0;
+  }
+
+  /**
+   * Returns a clean portable snapshot of all configured auto-join channels & groups
+   * for persistence in the encrypted Cloud Vault across Render redeploys.
+   */
+  public getAutoJoinPersistenceSnapshot(): Array<{
+    type: 'channel' | 'group';
+    original_link: string;
+    invite_code: string | null;
+    resolved_jid: string | null;
+    title: string | null;
+    enabled: number;
+    last_joined_at: number | null;
+    last_status: string;
+    last_error: string | null;
+    created_at: number;
+    updated_at: number;
+  }> {
+    const now = Date.now();
+    return this.getAutoJoins().map((row) => ({
+      type: row.type === 'group' ? 'group' : 'channel',
+      original_link: String(row.original_link || '').trim(),
+      invite_code: row.invite_code || null,
+      resolved_jid: row.resolved_jid || null,
+      title: row.title || null,
+      enabled: row.enabled === 0 ? 0 : 1,
+      last_joined_at: row.last_joined_at ?? null,
+      last_status: row.last_status || 'pending',
+      last_error: row.last_error || null,
+      created_at: row.created_at || now,
+      updated_at: row.updated_at || now,
+    }));
+  }
+
+  /**
+   * Atomically replaces the default-seeded bot_auto_joins table with the saved Cloud Vault list.
+   * Respects empty arrays (`[]`) so if the admin deleted all channels, the default does not return.
+   */
+  public restoreAutoJoinPersistenceSnapshot(
+    items: Array<{
+      type?: string;
+      original_link?: string;
+      invite_code?: string | null;
+      resolved_jid?: string | null;
+      title?: string | null;
+      enabled?: number | boolean;
+      last_joined_at?: number | null;
+      last_status?: string | null;
+      last_error?: string | null;
+      created_at?: number;
+      updated_at?: number;
+    }>
+  ): number {
+    if (!Array.isArray(items)) return 0;
+    const now = Date.now();
+    const insertStmt = this.db.prepare(`
+      INSERT INTO bot_auto_joins (
+        type, original_link, invite_code, resolved_jid, title, enabled,
+        last_joined_at, last_status, last_error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    let restored = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec('DELETE FROM bot_auto_joins');
+      for (const item of items) {
+        const cleanLink = String(item?.original_link || '').trim();
+        if (!cleanLink) continue;
+        const type = item?.type === 'group' ? 'group' : 'channel';
+        const enabledVal = item?.enabled === 0 || item?.enabled === false ? 0 : 1;
+        insertStmt.run(
+          type,
+          cleanLink,
+          item?.invite_code || null,
+          item?.resolved_jid || null,
+          item?.title || null,
+          enabledVal,
+          item?.last_joined_at ?? null,
+          item?.last_status || 'pending',
+          item?.last_error || null,
+          item?.created_at || now,
+          item?.updated_at || now
+        );
+        restored++;
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+
+    return restored;
   }
 
   public saveCachedMediaProto(msgId: string, remoteJid: string, protoB64: string): void {

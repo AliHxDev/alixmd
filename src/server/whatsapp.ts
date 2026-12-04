@@ -147,6 +147,7 @@ import {
   evaluateMemoryPressureLevel,
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
+import { keepAliveService } from './keepAlive.ts';
 
 // Optimize libvips (Sharp) native memory footprint for 512MB Render containers
 sharp.cache(false);
@@ -568,6 +569,8 @@ class WhatsAppService {
   private isFlushingCloudVault = false;
   private cloudVaultDirtyAfterFlush = false;
   private cloudVaultDirtyUrgent = false;
+  private hasPendingAdminMutation = false;
+  private cloudVaultBootstrapPromise: Promise<void> = Promise.resolve();
   private cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
   private phoneNumber: string | null = null;
   private userJid: string | null = null;
@@ -667,9 +670,9 @@ class WhatsAppService {
       }
     } catch {}
 
-    // Restore local + cloud sessions (primary AND all secondary paired users) so bot updates
-    // and Render redeploys NEVER force users to disconnect and re-pair!
-    void this.bootstrapAllSessionsOnStartup();
+    // Restore local + cloud sessions, settings, commands, and auto-joins so bot updates
+    // and Render redeploys NEVER reset settings or force users to re-pair!
+    this.cloudVaultBootstrapPromise = this.bootstrapAllSessionsOnStartup();
 
     // Start 24/7 continuous connection watchdog + Group Time Scheduler (.gctime)
     this.startWatchdog();
@@ -763,19 +766,31 @@ class WhatsAppService {
         const vault = await sessionCloudSync.pullVault();
         if (vault?.botSettings && typeof vault.botSettings === 'object') {
           try {
-            const localSettings = botDb.getSettings();
-            for (const [k, v] of Object.entries(vault.botSettings)) {
-              if (!k || typeof v !== 'string') continue;
-              const isDynamicSessionKey =
-                k.startsWith('session_prefs_') ||
-                k.startsWith('bot_mode_session_') ||
-                k === 'group_time_schedules_v1';
-              if (isDynamicSessionKey && localSettings[k]) {
-                continue;
-              }
-              botDb.updateSetting(k, v);
+            const restoredSettingsCount = botDb.restoreSettingsSnapshot(vault.botSettings);
+            invalidateMenuImageCache();
+            try {
+              keepAliveService.reloadFromDb();
+            } catch {}
+            if (restoredSettingsCount > 0) {
+              this.addLog(
+                `☁️ Restored ${restoredSettingsCount} bot setting(s) automatically from Cloud Vault.`,
+                'success'
+              );
             }
-          } catch {}
+          } catch (settingsRestoreErr: any) {
+            console.warn('[CloudVault:restoreSettings]', settingsRestoreErr?.message || settingsRestoreErr);
+          }
+        }
+        if (vault && Array.isArray(vault.autoJoins)) {
+          try {
+            const restoredAutoJoins = botDb.restoreAutoJoinPersistenceSnapshot(vault.autoJoins);
+            this.addLog(
+              `☁️ Restored ${restoredAutoJoins} auto-join channel/group rule(s) automatically from Cloud Vault.`,
+              'success'
+            );
+          } catch (autoJoinRestoreErr: any) {
+            console.warn('[CloudVault:restoreAutoJoins]', autoJoinRestoreErr?.message || autoJoinRestoreErr);
+          }
         }
         if (
           vault &&
@@ -1764,6 +1779,7 @@ class WhatsAppService {
     }
 
     const cmdSnapshot = botDb.getCommandPersistenceSnapshot();
+    const autoJoinsSnapshot = botDb.getAutoJoinPersistenceSnapshot();
 
     return {
       version: 1,
@@ -1771,14 +1787,67 @@ class WhatsAppService {
       primaryPhone: primaryPhoneClean,
       sessions,
       botSettings: botDb.getSettings(),
+      autoJoins: autoJoinsSnapshot,
       customCommands: cmdSnapshot.customCommands,
       deletedBuiltInCommands: cmdSnapshot.deletedBuiltInCommands,
       customCategories: cmdSnapshot.customCategories,
     };
   }
 
+  /**
+   * Waits for the initial startup Cloud Vault pull/restore to settle (with a bounded timeout)
+   * so early admin reads or writes right after a Render redeploy never see or push factory defaults.
+   */
+  public async waitForCloudVaultBootstrap(timeoutMs = 5000): Promise<void> {
+    if (!sessionCloudSync.isConfigured()) return;
+    try {
+      await Promise.race([
+        this.cloudVaultBootstrapPromise,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, Math.max(200, timeoutMs));
+          if (t.unref) t.unref();
+        }),
+      ]);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  /**
+   * Immediately flushes admin mutations (settings, auto-join channels/groups, menu image, commands)
+   * to the Cloud Vault with a bounded wait so changes are durably saved before the HTTP response returns.
+   */
+  public async syncAdminStateToCloudVault(timeoutMs = 4000): Promise<boolean> {
+    if (!sessionCloudSync.isConfigured() || this.isShuttingDown) return false;
+    this.hasPendingAdminMutation = true;
+    if (this.cloudSyncTimer) {
+      clearTimeout(this.cloudSyncTimer);
+      this.cloudSyncTimer = null;
+      this.cloudSyncTargetAt = 0;
+    }
+    try {
+      const result = await Promise.race([
+        this.flushCloudVaultNow(true),
+        new Promise<boolean>((resolve) => {
+          const t = setTimeout(() => resolve(false), Math.max(500, timeoutMs));
+          if (t.unref) t.unref();
+        }),
+      ]);
+      if (!result) {
+        this.scheduleCloudVaultSync(1500, true);
+      }
+      return result;
+    } catch {
+      this.scheduleCloudVaultSync(1500, true);
+      return false;
+    }
+  }
+
   public scheduleCloudVaultSync(delayMs = 4500, urgent = false): void {
     if (!sessionCloudSync.isConfigured() || this.isShuttingDown) return;
+    if (urgent) {
+      this.hasPendingAdminMutation = true;
+    }
     if (this.isFlushingCloudVault) {
       this.cloudVaultDirtyAfterFlush = true;
       if (urgent) this.cloudVaultDirtyUrgent = true;
@@ -1806,15 +1875,19 @@ class WhatsAppService {
     this.cloudSyncTimer = setTimeout(() => {
       this.cloudSyncTimer = null;
       this.cloudSyncTargetAt = 0;
-      void this.flushCloudVaultNow();
+      void this.flushCloudVaultNow(this.hasPendingAdminMutation);
     }, effectiveDelay);
     if (this.cloudSyncTimer.unref) this.cloudSyncTimer.unref();
   }
 
   public async flushCloudVaultNow(allowEmptySessions = false): Promise<boolean> {
     if (!sessionCloudSync.isConfigured()) return false;
+    if (!this.isShuttingDown) {
+      await this.waitForCloudVaultBootstrap(6000);
+    }
     if (this.isFlushingCloudVault) {
       this.cloudVaultDirtyAfterFlush = true;
+      if (allowEmptySessions) this.cloudVaultDirtyUrgent = true;
       return false;
     }
     this.isFlushingCloudVault = true;
@@ -1822,18 +1895,26 @@ class WhatsAppService {
     this.cloudVaultDirtyUrgent = false;
     try {
       const vault = await this.buildMultiSessionVaultAsync();
+      const sessionCount = Object.keys(vault.sessions || {}).length;
       const hasCommandsOrDeletions =
         (vault.customCommands && vault.customCommands.length > 0) ||
         (vault.deletedBuiltInCommands && vault.deletedBuiltInCommands.length > 0);
-      if (
-        !allowEmptySessions &&
-        !hasCommandsOrDeletions &&
-        Object.keys(vault.sessions || {}).length === 0
-      ) {
+      const hasExplicitAdminChange = allowEmptySessions || this.hasPendingAdminMutation;
+
+      // Never overwrite a remote vault with a fresh empty DB if startup pull failed transiently
+      if (sessionCloudSync.didLastPullFail() && sessionCount === 0 && !this.hasPendingAdminMutation) {
+        return false;
+      }
+
+      if (!hasExplicitAdminChange && !hasCommandsOrDeletions && sessionCount === 0) {
         return false;
       }
       this.cloudVaultSyncThrottle.markSynced('vault');
-      return await sessionCloudSync.pushVault(vault);
+      const ok = await sessionCloudSync.pushVault(vault);
+      if (ok) {
+        this.hasPendingAdminMutation = false;
+      }
+      return ok;
     } catch {
       return false;
     } finally {
@@ -1842,7 +1923,7 @@ class WhatsAppService {
         const wasUrgent = this.cloudVaultDirtyUrgent;
         this.cloudVaultDirtyAfterFlush = false;
         this.cloudVaultDirtyUrgent = false;
-        this.scheduleCloudVaultSync(wasUrgent ? 2000 : 60_000, wasUrgent);
+        this.scheduleCloudVaultSync(wasUrgent ? 1500 : 60_000, wasUrgent);
       }
     }
   }
@@ -1921,7 +2002,7 @@ class WhatsAppService {
     if (sessionCloudSync.isConfigured()) {
       try {
         await Promise.race([
-          this.flushCloudVaultNow(false),
+          this.flushCloudVaultNow(true),
           new Promise((resolve) => setTimeout(resolve, 4500)),
         ]);
       } catch {}
@@ -6257,6 +6338,7 @@ class WhatsAppService {
               } else if (modeCmd.action === 'set' && modeCmd.targetMode) {
                 const alreadyActive = activeBotMode === modeCmd.targetMode;
                 botDb.setSessionBotMode(activeSessionPhone, modeCmd.targetMode, isPrimarySession);
+                this.scheduleCloudVaultSync(1500, true);
                 replyText = formatModeChangedMessage(
                   modeCmd.targetMode,
                   alreadyActive,

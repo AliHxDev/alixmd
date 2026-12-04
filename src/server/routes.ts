@@ -545,7 +545,8 @@ apiRouter.get('/admin/restart-history', requireAdminAuth, (_req: Request, res: R
 // ==========================================
 
 // Get all dynamic commands
-apiRouter.get('/admin/commands', requireAdminAuth, (_req: Request, res: Response) => {
+apiRouter.get('/admin/commands', requireAdminAuth, async (_req: Request, res: Response) => {
+  await whatsappService.waitForCloudVaultBootstrap(5000);
   const commands = botDb.getCommands();
   res.json({ success: true, data: commands });
 });
@@ -1243,13 +1244,15 @@ apiRouter.get('/admin/logs', requireAdminAuth, (_req: Request, res: Response) =>
 });
 
 // Retrieve bot settings
-apiRouter.get('/admin/settings', requireAdminAuth, (_req: Request, res: Response) => {
+apiRouter.get('/admin/settings', requireAdminAuth, async (_req: Request, res: Response) => {
+  await whatsappService.waitForCloudVaultBootstrap(5000);
   const settings = botDb.getSettings();
   res.json({ success: true, data: settings });
 });
 
 // Update bot settings (supports single key-value or batch dictionary)
 apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Response) => {
+  await whatsappService.waitForCloudVaultBootstrap(5000);
   const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
   const { key, value, settings } = req.body || {};
 
@@ -1329,7 +1332,7 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
         (settings as any).menu_forward_channel_jid
       );
     }
-    whatsappService.scheduleCloudVaultSync(1500, true);
+    await whatsappService.syncAdminStateToCloudVault(4000);
     botDb.logAudit('UPDATE_SETTINGS_BATCH', `Updated ${count} bot settings in batch`, ip);
     return res.json({ success: true, message: `${count} settings updated successfully.` });
   }
@@ -1356,7 +1359,7 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
   if (key === 'menu_image_url' || key === 'menu_image_enabled') {
     invalidateMenuImageCache();
   }
-  whatsappService.scheduleCloudVaultSync(1500, true);
+  await whatsappService.syncAdminStateToCloudVault(4000);
   botDb.logAudit('UPDATE_SETTING', `Updated setting ${key} = ${finalValue}`, ip);
 
   res.json({ success: true, message: 'Setting updated successfully.' });
@@ -1412,6 +1415,8 @@ apiRouter.post('/admin/menu-picture/upload', requireAdminAuth, async (req: Reque
       botDb.updateSetting('menu_image_data_uri', `data:image/jpeg;base64,${normalized.toString('base64')}`);
     }
 
+    await whatsappService.syncAdminStateToCloudVault(4000);
+
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('UPLOAD_MENU_PICTURE', `Uploaded custom menu picture banner (${(buffer.length / 1024).toFixed(1)} KB)`, ip);
 
@@ -1462,8 +1467,9 @@ apiRouter.post('/admin/menu-picture/test-url', requireAdminAuth, async (req: Req
 // ==========================================
 
 // Get all configured auto-join channels and groups
-apiRouter.get('/admin/auto-joins', requireAdminAuth, (_req: Request, res: Response) => {
+apiRouter.get('/admin/auto-joins', requireAdminAuth, async (_req: Request, res: Response) => {
   try {
+    await whatsappService.waitForCloudVaultBootstrap(5000);
     const items = botDb.getAutoJoins();
     const settings = botDb.getSettings();
     const autoJoinEnabled = settings.auto_join_on_connect_enabled !== 'false';
@@ -1576,6 +1582,8 @@ apiRouter.post('/admin/auto-joins', requireAdminAuth, async (req: Request, res: 
       });
     }
 
+    await whatsappService.syncAdminStateToCloudVault(4000);
+
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
       'ADD_AUTO_JOIN',
@@ -1594,7 +1602,7 @@ apiRouter.post('/admin/auto-joins', requireAdminAuth, async (req: Request, res: 
 });
 
 // Toggle auto-join item status
-apiRouter.put('/admin/auto-joins/:id/toggle', requireAdminAuth, (req: Request, res: Response) => {
+apiRouter.put('/admin/auto-joins/:id/toggle', requireAdminAuth, async (req: Request, res: Response) => {
   const id = parseInt(req.params.id, 10);
   const { enabled } = req.body || {};
   if (isNaN(id) || typeof enabled !== 'boolean') {
@@ -1602,6 +1610,7 @@ apiRouter.put('/admin/auto-joins/:id/toggle', requireAdminAuth, (req: Request, r
   }
 
   try {
+    await whatsappService.waitForCloudVaultBootstrap(5000);
     const item = botDb.toggleAutoJoin(id, enabled);
 
     // If toggled to enabled and bot is connected, immediately join
@@ -1610,6 +1619,8 @@ apiRouter.put('/admin/auto-joins/:id/toggle', requireAdminAuth, (req: Request, r
         console.warn(`[AutoJoin] Immediate processing error for toggled target #${id}:`, err?.message);
       });
     }
+
+    await whatsappService.syncAdminStateToCloudVault(4000);
 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('TOGGLE_AUTO_JOIN', `${enabled ? 'Enabled' : 'Disabled'} auto-join for ${item.title || item.original_link}`, ip);
@@ -1620,17 +1631,20 @@ apiRouter.put('/admin/auto-joins/:id/toggle', requireAdminAuth, (req: Request, r
 });
 
 // Delete auto-join item
-apiRouter.delete('/admin/auto-joins/:id', requireAdminAuth, (req: Request, res: Response) => {
+apiRouter.delete('/admin/auto-joins/:id', requireAdminAuth, async (req: Request, res: Response) => {
   const id = parseInt(req.params.id, 10);
   if (isNaN(id)) {
     return res.status(400).json({ success: false, error: 'Invalid ID' });
   }
 
+  await whatsappService.waitForCloudVaultBootstrap(5000);
   const item = botDb.getAutoJoinById(id);
   const deleted = botDb.deleteAutoJoin(id);
   if (!deleted) {
     return res.status(404).json({ success: false, error: 'Auto-join item not found' });
   }
+
+  await whatsappService.syncAdminStateToCloudVault(4000);
 
   const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
   botDb.logAudit('DELETE_AUTO_JOIN', `Deleted auto-join #${id} (${item ? item.title : ''})`, ip);
@@ -1884,6 +1898,8 @@ apiRouter.post('/admin/render-url', requireAdminAuth, async (req: Request, res: 
     if (result.data?.renderUrl) {
       syncStaticFolderConfigs(result.data.renderUrl);
     }
+
+    await whatsappService.syncAdminStateToCloudVault(4000);
 
     let testResult = null;
     if (testImmediately !== false) {

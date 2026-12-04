@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { BotDatabase } from './db.ts';
 
@@ -371,4 +372,99 @@ test('Deleted built-in commands never auto-return on restart, and custom command
     }
   }
 });
+
+test('Auto-join channels and all bot settings survive ephemeral Render container wipe via Cloud Vault snapshot', () => {
+  const dbPath1 = path.join(os.tmpdir(), `ali-md-settings-persist-1-${Date.now()}.sqlite`);
+  const dbPath2 = path.join(os.tmpdir(), `ali-md-settings-persist-2-${Date.now()}.sqlite`);
+  const dbPath3 = path.join(os.tmpdir(), `ali-md-settings-persist-3-${Date.now()}.sqlite`);
+  const tempUploadsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ali-md-uploads-restore-'));
+
+  try {
+    // 1. Original container before update: customize settings, menu banner, and auto-join list
+    const db1 = new BotDatabase(dbPath1);
+    db1.updateSetting('bot_name', 'GILLANI PRO MD');
+    db1.updateSetting('prefix', '#');
+    db1.updateSetting('owner_name', 'Ali Gillani');
+    db1.updateSetting('bot_mode', 'private');
+    db1.updateSetting('auto_join_on_connect_enabled', 'false');
+    db1.updateSetting('keep_alive_interval_minutes', '10');
+    db1.updateSetting('menu_forward_channel_link', 'https://whatsapp.com/channel/MYNEWCHAN99');
+    db1.updateSetting('menu_image_url', '/uploads/menu_banner_test_999.jpg');
+    const fakeJpegBytes = Buffer.alloc(128, 0x42);
+    db1.updateSetting('menu_image_data_uri', `data:image/jpeg;base64,${fakeJpegBytes.toString('base64')}`);
+
+    // Delete factory default channel and add 2 custom rules (1 enabled channel, 1 disabled group)
+    const initialAutoJoins = db1.getAutoJoins();
+    for (const row of initialAutoJoins) {
+      db1.deleteAutoJoin(row.id);
+    }
+    const ch = db1.createAutoJoin({
+      type: 'channel',
+      original_link: 'https://whatsapp.com/channel/MYNEWCHAN99',
+      invite_code: 'MYNEWCHAN99',
+      resolved_jid: '120363888888888888@newsletter',
+      title: 'Gillani Updates',
+      enabled: true,
+    });
+    db1.updateAutoJoinStatus(ch.id, 'success', null, '120363888888888888@newsletter');
+    db1.createAutoJoin({
+      type: 'group',
+      original_link: 'https://chat.whatsapp.com/TESTGROUP888',
+      invite_code: 'TESTGROUP888',
+      title: 'Beta Testers',
+      enabled: false,
+    });
+
+    const settingsSnapshot = db1.getSettings();
+    const autoJoinsSnapshot = db1.getAutoJoinPersistenceSnapshot();
+    db1.close();
+
+    // 2. Fresh Render container #2 (wiped disk, factory defaults seeded)
+    const db2 = new BotDatabase(dbPath2);
+    assert.equal(db2.getSettings().bot_name, 'ALI-MD BOT');
+    assert.equal(db2.getAutoJoins().length, 1);
+
+    db2.restoreSettingsSnapshot(settingsSnapshot, { uploadsDir: tempUploadsDir });
+    db2.restoreAutoJoinPersistenceSnapshot(autoJoinsSnapshot);
+
+    const restoredSettings = db2.getSettings();
+    assert.equal(restoredSettings.bot_name, 'GILLANI PRO MD');
+    assert.equal(restoredSettings.prefix, '#');
+    assert.equal(restoredSettings.owner_name, 'Ali Gillani');
+    assert.equal(restoredSettings.bot_mode, 'private');
+    assert.equal(restoredSettings.auto_join_on_connect_enabled, 'false');
+    assert.equal(restoredSettings.keep_alive_interval_minutes, '10');
+    assert.equal(restoredSettings.menu_forward_channel_link, 'https://whatsapp.com/channel/MYNEWCHAN99');
+
+    // Uploaded menu image file reconstructed on disk
+    const reconstructedFile = path.join(tempUploadsDir, 'menu_banner_test_999.jpg');
+    assert.equal(fs.existsSync(reconstructedFile), true);
+    assert.equal(fs.readFileSync(reconstructedFile).length, 128);
+
+    // Custom auto-join rules restored without resurrecting factory default channel
+    const restoredJoins = db2.getAutoJoins();
+    assert.equal(restoredJoins.length, 2);
+    assert.equal(restoredJoins[0].title, 'Gillani Updates');
+    assert.equal(restoredJoins[0].resolved_jid, '120363888888888888@newsletter');
+    assert.equal(restoredJoins[0].enabled, 1);
+    assert.equal(restoredJoins[1].title, 'Beta Testers');
+    assert.equal(restoredJoins[1].enabled, 0);
+    db2.close();
+
+    // 3. Fresh container #3 restoring an intentionally empty autoJoins array keeps list empty
+    const db3 = new BotDatabase(dbPath3);
+    assert.equal(db3.getAutoJoins().length, 1);
+    db3.restoreAutoJoinPersistenceSnapshot([]);
+    assert.equal(db3.getAutoJoins().length, 0);
+    db3.close();
+  } finally {
+    fs.rmSync(tempUploadsDir, { recursive: true, force: true });
+    for (const base of [dbPath1, dbPath2, dbPath3]) {
+      for (const suffix of ['', '-wal', '-shm']) {
+        if (fs.existsSync(`${base}${suffix}`)) fs.unlinkSync(`${base}${suffix}`);
+      }
+    }
+  }
+});
+
 

@@ -77,7 +77,31 @@ export class KeepAliveService {
     this.enabled = settings.keep_alive_enabled !== 'false';
     const parsedInterval = parseInt(settings.keep_alive_interval_minutes || '4', 10);
     // 4 minutes default ensures Render never hits 15-minute inactivity sleep
-    this.intervalMinutes = isNaN(parsedInterval) ? 4 : Math.max(2, Math.min(parsedInterval, 10));
+    this.intervalMinutes = isNaN(parsedInterval) ? 4 : Math.max(2, Math.min(parsedInterval, 14));
+  }
+
+  /**
+   * Reloads Render URL, keep-alive toggle, and ping interval from SQLite (e.g. after Cloud Vault restore)
+   */
+  public reloadFromDb(): void {
+    const settings = botDb.getSettings();
+    const envUrl =
+      process.env.RENDER_EXTERNAL_URL ||
+      (process.env.RENDER_EXTERNAL_HOSTNAME ? `https://${process.env.RENDER_EXTERNAL_HOSTNAME}` : null);
+    const savedUrl = (settings.render_url || '').trim();
+    if (savedUrl && !isPlaceholderUrl(savedUrl)) {
+      this.renderUrl = savedUrl;
+    } else if (envUrl && !isPlaceholderUrl(envUrl)) {
+      this.renderUrl = envUrl.trim();
+    }
+    this.enabled = settings.keep_alive_enabled !== 'false';
+    const parsedInterval = parseInt(settings.keep_alive_interval_minutes || '4', 10);
+    if (!isNaN(parsedInterval)) {
+      this.intervalMinutes = Math.max(2, Math.min(parsedInterval, 14));
+    }
+    if (this.timer) {
+      this.start();
+    }
   }
 
   /**

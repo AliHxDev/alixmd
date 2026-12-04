@@ -40,12 +40,27 @@ export interface VaultCategoryEntry {
   created_at: number;
 }
 
+export interface VaultAutoJoinEntry {
+  type: 'channel' | 'group';
+  original_link: string;
+  invite_code: string | null;
+  resolved_jid: string | null;
+  title: string | null;
+  enabled: number;
+  last_joined_at: number | null;
+  last_status: string;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface MultiSessionVault {
   version: 1;
   updatedAt: number;
   primaryPhone: string | null;
   sessions: Record<string, VaultSessionEntry>;
   botSettings?: Record<string, string>;
+  autoJoins?: VaultAutoJoinEntry[];
   customCommands?: VaultCommandEntry[];
   deletedBuiltInCommands?: string[];
   customCategories?: VaultCategoryEntry[];
@@ -225,8 +240,13 @@ export class SessionCloudSyncService {
   private lastPullAt: number | null = null;
   private lastRestoredCount = 0;
   private lastError: string | null = null;
+  private lastPullFailed = false;
   private discoveredGistId: string | null = null;
   private pushInFlight: Promise<boolean> | null = null;
+
+  public didLastPullFail(): boolean {
+    return this.lastPullFailed;
+  }
 
   private getSecret(): string {
     return (
@@ -463,6 +483,7 @@ export class SessionCloudSyncService {
       }
 
       this.lastPullAt = Date.now();
+      this.lastPullFailed = false;
       if (!rawEnvelope || rawEnvelope.trim() === '{}' || !rawEnvelope.trim()) {
         return null;
       }
@@ -474,6 +495,7 @@ export class SessionCloudSyncService {
       }
       return vault;
     } catch (err: any) {
+      this.lastPullFailed = true;
       this.lastError = err?.message || 'Cloud vault pull failed';
       console.warn(`[SessionCloudSync:pull:${provider}] ${this.lastError}`);
       return null;
