@@ -81,6 +81,7 @@ import {
   validateCustomPrefix,
   validateCustomBotName,
   formatMyBotDashboard,
+  formatAutoStatusMenuMessage,
   pickAutoReactEmoji,
   AUTO_REACT_RANDOM_EMOJIS,
   shouldAutoReactToMessage,
@@ -4484,15 +4485,35 @@ class WhatsAppService {
 
     if (sessionPrefs.autoStatusView) {
       const readKeys = buildStatusReadKeys(msg.key, extraParticipants);
-      const result = await dispatchStatusViewReceipt(sock, readKeys);
+      const waitForReceiptAck = (sock as any).__waitForReceiptAck;
+      const result = await dispatchStatusViewReceipt(
+        sock,
+        readKeys,
+        typeof waitForReceiptAck === 'function' ? { waitForReceiptAck } : undefined
+      );
       if (result.sent === 0 && result.error) {
         console.warn(
           `[AutoStatusSeen] Receipt error for ${msg.key?.id || 'status'} (${msg.key?.participant || 'unknown'}): ${result.error}`
+        );
+        this.addLog(
+          `⚠️ Auto Status Seen receipt rejected for ${msg.key?.participant || 'contact'} (${result.error})`,
+          'warn'
+        );
+      } else if (result.sent > 0) {
+        const who =
+          (msg.pushName ? `${msg.pushName} ` : '') +
+          (msg.key?.remoteJidAlt || msg.key?.participant || '').split('@')[0];
+        this.addLog(
+          `👁️ Auto Status Seen: viewed status from ${who || 'contact'}${result.ackConfirmed ? ' ✓' : ''}`,
+          'info'
         );
       }
     }
 
     if (sessionPrefs.autoStatusReact) {
+      if (sessionPrefs.autoStatusView) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
       const statusJidList = Array.from(
         new Set(
           [
@@ -4663,40 +4684,43 @@ class WhatsAppService {
       }
 
       case 'autostatus': {
-        const cmdLabel = parsed.commandName || 'autostatusseen';
-        const getReadReceiptsWarning = async (): Promise<string> => {
+        const cmdLabel = parsed.commandName || 'autoseen';
+        const getPrivacyReadReceipts = async (): Promise<string | null> => {
           try {
-            if (typeof (sock as any).fetchPrivacySettings !== 'function') return '';
+            if (typeof (sock as any).fetchPrivacySettings !== 'function') return null;
             const privacy = await withTimeout(
               Promise.resolve((sock as any).fetchPrivacySettings()),
               2000,
               'privacy_timeout'
             ).catch(() => null);
-            const rr = privacy?.readreceipts;
-            if (rr && rr !== 'all') {
-              return (
-                `\n\n⚠️ *WhatsApp Read Receipts Privacy (${rr}):* Agar status poster ko seen show na ho to *${p}${cmdLabel} readreceipts on* run karein.`
-              );
-            }
-          } catch {}
+            return privacy?.readreceipts ? String(privacy.readreceipts) : null;
+          } catch {
+            return null;
+          }
+        };
+        const getReadReceiptsWarning = async (): Promise<string> => {
+          const rr = await getPrivacyReadReceipts();
+          if (rr && rr !== 'all') {
+            return (
+              `\n\n⚠️ *WhatsApp Read Receipts Privacy (${rr}):* Agar status poster ko seen show na ho to *${p}autoseen receipts on* run karein.`
+            );
+          }
           return '';
+        };
+        const sendUnifiedMenu = async () => {
+          const rrPrivacy = await getPrivacyReadReceipts();
+          await reply(
+            formatAutoStatusMenuMessage({
+              prefs: sessionPrefs,
+              prefix: p,
+              botName: effectiveBotName,
+              readReceiptsPrivacy: rrPrivacy,
+            })
+          );
         };
 
         if (!args.length) {
-          const rrWarn = sessionPrefs.autoStatusView ? await getReadReceiptsWarning() : '';
-          await reply(
-            `👁️ *Auto Status Settings (${effectiveBotName})*\n\n` +
-              `• *Auto Seen / View:* ${sessionPrefs.autoStatusView ? '✅ ON' : '❌ OFF'}\n` +
-              `• *Auto Like / React:* ${sessionPrefs.autoStatusReact ? '✅ ON' : '❌ OFF'}\n` +
-              `• *Reaction Emoji:* ${sessionPrefs.autoStatusEmoji}${rrWarn}\n\n` +
-              `📌 *Commands:*\n` +
-              `• *${p}autostatusseen on* / *off* — Enable or disable Auto Status Seen\n` +
-              `• *${p}autostatus on* / *off* — Enable or disable View + Like\n` +
-              `• *${p}autolike on* / *off* — Enable or disable Auto Like\n` +
-              `• *${p}autostatus emoji ❤️* — Change like emoji\n` +
-              `• *${p}autostatus readreceipts on* — Enable WhatsApp read receipts privacy\n` +
-              `• *${p}ss* or *${p}save* — Save any status photo/video`
-          );
+          await sendUnifiedMenu();
           return;
         }
         if (sub === 'on') {
@@ -4712,22 +4736,14 @@ class WhatsAppService {
           await reply('❌ *Auto Status Disabled!* (Auto Seen & Auto Like are now OFF)');
           return;
         }
-        if (sub === 'view') {
+        if (sub === 'view' || sub === 'seen') {
           const argVal = String(args[1] || '').trim().toLowerCase();
           let parsedVal = parseToggleBooleanArg(argVal);
           if (parsedVal === null && argVal === 'toggle') {
             parsedVal = !sessionPrefs.autoStatusView;
           }
           if (parsedVal === null) {
-            const rrWarn = sessionPrefs.autoStatusView ? await getReadReceiptsWarning() : '';
-            await reply(
-              `👁️ *Auto Status Seen (${effectiveBotName})*\n` +
-                `• *Status:* ${sessionPrefs.autoStatusView ? '✅ ON' : '❌ OFF'}${rrWarn}\n\n` +
-                `📌 *Usage:*\n` +
-                `• *${p}${cmdLabel} on* (or *${p}autoview on*)\n` +
-                `• *${p}${cmdLabel} off* (or *${p}autoview off*)\n` +
-                `• *${p}${cmdLabel} readreceipts on*`
-            );
+            await sendUnifiedMenu();
             return;
           }
           savePrefs({ autoStatusView: parsedVal });
@@ -4748,11 +4764,7 @@ class WhatsAppService {
             parsedVal = !sessionPrefs.autoStatusReact;
           }
           if (parsedVal === null) {
-            await reply(
-              `💖 *Auto Status Like (${effectiveBotName})*\n` +
-                `• *Status:* ${sessionPrefs.autoStatusReact ? '✅ ON' : '❌ OFF'} (${sessionPrefs.autoStatusEmoji})\n\n` +
-                `📌 *Usage:* *${p}autolike on* or *${p}autolike off*`
-            );
+            await sendUnifiedMenu();
             return;
           }
           savePrefs({ autoStatusReact: parsedVal });
@@ -4772,7 +4784,7 @@ class WhatsAppService {
         if (sub === 'readreceipts' || sub === 'receipts') {
           const parsedVal = parseToggleBooleanArg(args[1]);
           if (parsedVal === null) {
-            await reply(`Usage: *${p}${cmdLabel} readreceipts on* or *${p}${cmdLabel} readreceipts off*`);
+            await reply(`Usage: *${p}${cmdLabel} receipts on* or *${p}${cmdLabel} receipts off*`);
             return;
           }
           if (typeof (sock as any).updateReadReceiptsPrivacy !== 'function') {
@@ -4792,7 +4804,7 @@ class WhatsAppService {
           return;
         }
         await reply(
-          `❌ Unknown option. Use *${p}autostatusseen on/off*, *${p}autostatus on/off*, *${p}autostatus like on/off*, *${p}autostatus readreceipts on*, or *${p}autostatus emoji ❤️*`
+          `❌ Unknown option. Use *${p}autoseen on/off*, *${p}autostatus seen on/off*, *${p}autolike on/off*, *${p}autoseen receipts on*, or *${p}autostatus emoji ❤️*`
         );
         return;
       }
@@ -5755,6 +5767,55 @@ class WhatsAppService {
             wsClient.on('CB:message', onRawMessageStanza);
           }
         }
+        if (wsClient && !(sock as any).__receiptAckTrackerAttached) {
+          (sock as any).__receiptAckTrackerAttached = true;
+          const pendingReceiptAcks = new Map<
+            string,
+            Array<(ack: { ok: boolean; error?: string; timedOut?: boolean }) => void>
+          >();
+          const onReceiptAck = (node: any) => {
+            try {
+              const id = String(node?.attrs?.id || '').trim();
+              if (!id) return;
+              const errCode = node?.attrs?.error ? String(node.attrs.error) : undefined;
+              const waiters = pendingReceiptAcks.get(id);
+              if (waiters && waiters.length > 0) {
+                const resolveNext = waiters.shift()!;
+                if (waiters.length === 0) pendingReceiptAcks.delete(id);
+                resolveNext({ ok: !errCode, ...(errCode ? { error: errCode } : {}) });
+              }
+            } catch {}
+          };
+          if (typeof wsClient.on === 'function') {
+            wsClient.on('CB:ack,class:receipt', onReceiptAck);
+          }
+          (sock as any).__waitForReceiptAck = (id: string, timeoutMs = 1200) => {
+            const cleanId = String(id || '').trim();
+            if (!cleanId) return Promise.resolve({ ok: true, timedOut: true });
+            return new Promise<{ ok: boolean; error?: string; timedOut?: boolean }>((resolve) => {
+              const list = pendingReceiptAcks.get(cleanId) || [];
+              let settled = false;
+              const finish = (res: { ok: boolean; error?: string; timedOut?: boolean }) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(res);
+              };
+              const timer = setTimeout(() => {
+                const current = pendingReceiptAcks.get(cleanId);
+                if (current) {
+                  const idx = current.indexOf(finish);
+                  if (idx >= 0) current.splice(idx, 1);
+                  if (current.length === 0) pendingReceiptAcks.delete(cleanId);
+                }
+                finish({ ok: true, timedOut: true });
+              }, timeoutMs);
+              if (typeof timer.unref === 'function') timer.unref();
+              list.push(finish);
+              pendingReceiptAcks.set(cleanId, list);
+            });
+          };
+        }
       } catch {}
 
       try {
@@ -6050,7 +6111,7 @@ class WhatsAppService {
                 if (extractEditedMessageDetails(m)?.isEdit) return true;
                 if (m?.key?.remoteJid === 'status@broadcast') {
                   const ts = Number(m.messageTimestamp || 0);
-                  return !ts || nowSec - ts <= 12 * 60 * 60;
+                  return !ts || nowSec - ts <= 24 * 60 * 60;
                 }
                 return false;
               })

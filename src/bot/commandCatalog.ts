@@ -284,8 +284,8 @@ const CATALOG_METADATA_OVERRIDES: Record<
     sectionKey: 'Owner',
     subGroup: 'VIP Automation & Privacy',
     subGroupIcon: '⚡',
-    usage: '.autostatusseen <on/off> | .autostatus <on/off/view/like/emoji ❤️>',
-    description: 'Auto-seen and auto-like WhatsApp status updates',
+    usage: '.autoseen <on/off> | .autostatus seen <on/off> | .autolike <on/off>',
+    description: 'Unified Auto Status Seen & Auto Like controls',
     featured: true,
   },
   anticall: {
@@ -407,25 +407,27 @@ const ADDED_PRO_COMMANDS: FeiCommandSpec[] = [
 export const FEI_MENU_SECTIONS: FeiMenuSection[] = UNIFIED_MENU_SECTIONS;
 
 export const FEI_COMMANDS_CATALOG: FeiCommandSpec[] = (() => {
-  const base = (catalogData.commands as FeiCommandSpec[]).map((cmd) => {
-    const ov = CATALOG_METADATA_OVERRIDES[cmd.name.toLowerCase()];
-    const rawSecLower = String(cmd.sectionKey || '').trim().toLowerCase();
-    const unifiedSection = normalizeSectionKey(ov?.sectionKey || cmd.sectionKey);
-    const secMeta = SECTION_BY_KEY.get(unifiedSection.toLowerCase());
-    const subMeta = SUBGROUP_BY_RAW_SECTION[rawSecLower];
-    const aliases = ov?.aliases ? Array.from(new Set([...cmd.aliases, ...ov.aliases])) : cmd.aliases;
-    const rawUsage = ov?.usage || cmd.usage;
-    return {
-      ...cmd,
-      ...(ov || {}),
-      aliases,
-      sectionKey: unifiedSection,
-      subGroup: ov?.subGroup || subMeta?.label || secMeta?.title || unifiedSection,
-      subGroupIcon: ov?.subGroupIcon || subMeta?.icon || secMeta?.icon || '📂',
-      badge: secMeta?.badge || cmd.badge,
-      usage: normalizeCommandUsage(cmd.name, aliases, rawUsage),
-    };
-  });
+  const base = (catalogData.commands as FeiCommandSpec[])
+    .filter((cmd) => cmd.name.toLowerCase() !== 'autoview')
+    .map((cmd) => {
+      const ov = CATALOG_METADATA_OVERRIDES[cmd.name.toLowerCase()];
+      const rawSecLower = String(cmd.sectionKey || '').trim().toLowerCase();
+      const unifiedSection = normalizeSectionKey(ov?.sectionKey || cmd.sectionKey);
+      const secMeta = SECTION_BY_KEY.get(unifiedSection.toLowerCase());
+      const subMeta = SUBGROUP_BY_RAW_SECTION[rawSecLower];
+      const aliases = ov?.aliases ? Array.from(new Set([...cmd.aliases, ...ov.aliases])) : cmd.aliases;
+      const rawUsage = ov?.usage || cmd.usage;
+      return {
+        ...cmd,
+        ...(ov || {}),
+        aliases,
+        sectionKey: unifiedSection,
+        subGroup: ov?.subGroup || subMeta?.label || secMeta?.title || unifiedSection,
+        subGroupIcon: ov?.subGroupIcon || subMeta?.icon || secMeta?.icon || '📂',
+        badge: secMeta?.badge || cmd.badge,
+        usage: normalizeCommandUsage(cmd.name, aliases, rawUsage),
+      };
+    });
 
   const seen = new Set(base.map((c) => c.name.toLowerCase()));
   for (const extra of ADDED_PRO_COMMANDS) {

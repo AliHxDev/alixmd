@@ -617,14 +617,23 @@ export function parseSessionFeatureCommand(
   const rawArgs = firstSpace >= 0 ? body.slice(firstSpace).trim() : '';
   const args = rawArgs ? rawArgs.split(/\s+/).filter(Boolean) : [];
 
-  if (cmd === 'autostatus' || cmd === 'astatus') {
+  if (cmd === 'autostatus' || cmd === 'astatus' || cmd === 'asv') {
+    const firstArgLower = (args[0] || '').toLowerCase();
+    const normalizedSub =
+      firstArgLower === 'seen'
+        ? 'view'
+        : firstArgLower === 'receipts'
+          ? 'readreceipts'
+          : firstArgLower;
+    const normalizedArgs =
+      firstArgLower === 'seen' ? ['view', ...args.slice(1)] : args;
     return {
       matched: true,
       type: 'autostatus',
-      subCommand: (args[0] || '').toLowerCase(),
+      subCommand: normalizedSub,
       commandName: cmd,
       rawArgs,
-      args,
+      args: normalizedArgs,
       ownerOnly: true,
     };
   }
@@ -640,8 +649,9 @@ export function parseSessionFeatureCommand(
     cmd === 'statusseen'
   ) {
     const firstArgLower = (args[0] || '').toLowerCase();
-    // Handle `.autostatusseen view on` cleanly without duplicating 'view'
-    const normalizedArgs = firstArgLower === 'view' ? args.slice(1) : args;
+    // Handle `.autostatusseen view on` / `.autoseen seen on` cleanly without duplicating subcommand
+    const normalizedArgs =
+      firstArgLower === 'view' || firstArgLower === 'seen' ? args.slice(1) : args;
     if (
       firstArgLower === 'react' ||
       firstArgLower === 'like' ||
@@ -854,8 +864,47 @@ export function formatMyBotDashboard(params: {
 • *${p}autoread on/off* | *${p}autoreact on/off/random/❤️*
 • *${p}afk <reason>* | *${p}afk off* | *${p}gctime close 23:00 open 07:00*
 • *${p}antibadword on/warn/kick* | *${p}antisticker on/warn/kick*
-• *${p}autostatus on/off* | *${p}autoseen on/off* | *${p}antidelete on/off/dm/chat*
+• *${p}autostatus seen on/off* (or *${p}autoseen on/off*) | *${p}antidelete on/off/dm/chat*
 • *${p}anticall on/off/warn/block* | *${p}setprefix !*`;
+}
+
+/**
+ * Single unified menu for all status automation aliases:
+ * `.autostatus`, `.autostatus seen`, `.autoseen`, `.autostatusseen`, `.autoview`.
+ */
+export function formatAutoStatusMenuMessage(params: {
+  prefs: SessionFeaturePrefs;
+  prefix: string;
+  botName: string;
+  readReceiptsPrivacy?: string | null;
+}): string {
+  const { prefs, prefix: p, botName, readReceiptsPrivacy } = params;
+  const rrLine = readReceiptsPrivacy
+    ? readReceiptsPrivacy === 'all'
+      ? `\n┃ 📩 *Read Receipts:* ✅ ALL`
+      : `\n┃ 📩 *Read Receipts:* ⚠️ ${readReceiptsPrivacy.toUpperCase()} (Seen hidden!)`
+    : '';
+  const rrTip =
+    readReceiptsPrivacy && readReceiptsPrivacy !== 'all'
+      ? `\n\n⚠️ *Note:* Contacts ko seen show karne ke liye *${p}autoseen receipts on* run karein.`
+      : '';
+
+  return (
+    `╭━━━〔 👁️ *AUTO STATUS (${botName})* 〕━━━┈⊷\n` +
+    `┃ 👁️ *Auto Seen:* ${prefs.autoStatusView ? '✅ ON' : '❌ OFF'}\n` +
+    `┃ 💖 *Auto Like:* ${prefs.autoStatusReact ? '✅ ON' : '❌ OFF'} (${prefs.autoStatusEmoji})` +
+    `${rrLine}\n` +
+    `╰━━━━━━━━━━━━━━━━━━┈⊷` +
+    `${rrTip}\n\n` +
+    `📌 *Commands:*\n` +
+    `• *${p}autoseen on* / *off* — Auto Status Seen ON/OFF\n` +
+    `• *${p}autostatus seen on* / *off* — Same (Auto Seen ON/OFF)\n` +
+    `• *${p}autolike on* / *off* — Auto Status Like ON/OFF\n` +
+    `• *${p}autostatus on* / *off* — Both Seen + Like ON/OFF\n` +
+    `• *${p}autostatus emoji ❤️* — Change Like emoji\n` +
+    `• *${p}autoseen receipts on* — Fix WhatsApp Read Receipts\n` +
+    `• *${p}ss* or *${p}save* — Save replied status`
+  );
 }
 
 export function parseToggleBooleanArg(value: string | null | undefined): boolean | null {
@@ -1074,29 +1123,52 @@ export function buildStatusReadKeys(key: any, extraParticipants: string[] = []):
  */
 export async function dispatchStatusViewReceipt(
   sock: any,
-  readKeys: any[]
-): Promise<{ sent: number; error?: string }> {
+  readKeys: any[],
+  options?: {
+    waitForReceiptAck?: (
+      id: string,
+      timeoutMs?: number
+    ) => Promise<{ ok: boolean; error?: string; timedOut?: boolean } | null>;
+  }
+): Promise<{ sent: number; ackConfirmed?: boolean; error?: string }> {
   if (!sock || !Array.isArray(readKeys) || readKeys.length === 0) {
     return { sent: 0 };
   }
   let sent = 0;
   let lastError: string | undefined;
+  let ackConfirmed = false;
+  const waitForAck = options?.waitForReceiptAck;
 
   for (const rk of readKeys) {
     if (!rk?.id || rk.remoteJid !== 'status@broadcast') continue;
     try {
+      const ackPromise = waitForAck ? waitForAck(String(rk.id), 1200) : null;
       if (typeof sock.sendReceipts === 'function') {
         await sock.sendReceipts([rk], 'read');
-        sent++;
-        continue;
-      }
-      if (typeof sock.sendReceipt === 'function') {
+      } else if (typeof sock.sendReceipt === 'function') {
         await sock.sendReceipt(rk.remoteJid, rk.participant, [rk.id], 'read');
-        sent++;
+      } else if (typeof sock.readMessages === 'function') {
+        await sock.readMessages([rk]);
+      } else {
         continue;
       }
-      if (typeof sock.readMessages === 'function') {
-        await sock.readMessages([rk]);
+
+      if (ackPromise) {
+        const ack = await ackPromise;
+        if (ack && !ack.ok) {
+          lastError = ack.error ? `ack_error_${ack.error}` : 'ack_rejected';
+          continue;
+        }
+        sent++;
+        if (ack?.ok && !ack.timedOut) {
+          ackConfirmed = true;
+          break;
+        }
+        // If ack timed out without an explicit rejection, stop after first send if no alt key is strictly needed
+        if (ack?.timedOut && sent >= 1) {
+          break;
+        }
+      } else {
         sent++;
       }
     } catch (err: any) {
@@ -1104,7 +1176,11 @@ export async function dispatchStatusViewReceipt(
     }
   }
 
-  return { sent, ...(sent === 0 && lastError ? { error: lastError } : {}) };
+  return {
+    sent,
+    ...(ackConfirmed ? { ackConfirmed: true } : {}),
+    ...(sent === 0 && lastError ? { error: lastError } : {}),
+  };
 }
 
 /**

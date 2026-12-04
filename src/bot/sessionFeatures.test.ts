@@ -9,6 +9,7 @@ import {
   parseSessionFeatureCommand,
   containsProhibitedGroupLink,
   formatMyBotDashboard,
+  formatAutoStatusMenuMessage,
   parseToggleBooleanArg,
   isViewableStatusMessage,
   isOwnStatusBroadcast,
@@ -856,6 +857,80 @@ test('autostatusseen command parsing, Baileys v7 remoteJidAlt keys, own-status L
   assert.equal(resFail.sent, 0);
   assert.equal(resFail.error, 'socket_closed');
 });
+
+test('unified auto-status menu, .autostatus seen parsing, and 479 ack fallback dispatch', async () => {
+  const seenOn = parseSessionFeatureCommand('.autostatus seen on');
+  assert.equal(seenOn.matched, true);
+  assert.equal(seenOn.type, 'autostatus');
+  assert.equal(seenOn.subCommand, 'view');
+  assert.deepEqual(seenOn.args, ['view', 'on']);
+
+  const seenMenu = parseSessionFeatureCommand('.autostatus seen');
+  assert.equal(seenMenu.subCommand, 'view');
+  assert.deepEqual(seenMenu.args, ['view']);
+
+  const receiptsOn = parseSessionFeatureCommand('.autostatus receipts on');
+  assert.equal(receiptsOn.subCommand, 'readreceipts');
+
+  const menuAll = formatAutoStatusMenuMessage({
+    prefs: normalizeSessionFeaturePrefs({ autoStatusView: true, autoStatusReact: false, autoStatusEmoji: '❤️' }),
+    prefix: '.',
+    botName: 'MR ALI MD',
+    readReceiptsPrivacy: 'none',
+  });
+  assert.ok(menuAll.includes('AUTO STATUS'));
+  assert.ok(menuAll.includes('Auto Seen'));
+  assert.ok(menuAll.includes('.autoseen receipts on'));
+
+  const readKeys = buildStatusReadKeys({
+    remoteJid: 'status@broadcast',
+    id: 'ACK_ST_1',
+    participant: '1122334455@lid',
+    remoteJidAlt: '923001234567@s.whatsapp.net',
+    fromMe: false,
+  });
+
+  // 1) Stops immediately after first confirmed ack (does not spam duplicate key)
+  let attemptsConfirmed = 0;
+  const confirmedRes = await dispatchStatusViewReceipt(
+    {
+      sendReceipts: async () => {
+        attemptsConfirmed++;
+      },
+    },
+    readKeys,
+    {
+      waitForReceiptAck: async () => ({ ok: true }),
+    }
+  );
+  assert.equal(attemptsConfirmed, 1);
+  assert.equal(confirmedRes.sent, 1);
+  assert.equal(confirmedRes.ackConfirmed, true);
+
+  // 2) Falls back to next candidate when WhatsApp returns error 479 on first candidate
+  let attempts479 = 0;
+  let ackChecks = 0;
+  const fallbackRes = await dispatchStatusViewReceipt(
+    {
+      sendReceipts: async () => {
+        attempts479++;
+      },
+    },
+    readKeys,
+    {
+      waitForReceiptAck: async () => {
+        ackChecks++;
+        await Promise.resolve();
+        return ackChecks === 1 ? { ok: false, error: '479' } : { ok: true };
+      },
+    }
+  );
+  assert.equal(attempts479, 2);
+  assert.equal(fallbackRes.sent, 1);
+  assert.equal(fallbackRes.ackConfirmed, true);
+  assert.equal(fallbackRes.error, undefined);
+});
+
 
 
 
