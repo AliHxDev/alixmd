@@ -252,4 +252,103 @@ test('validateCommandCode does not false-positive block RegExp.exec(), supports 
   assert.match(badRes.error || '', /Line 4/);
 });
 
+test('validateCommandCode and executeJsCommand support CommonJS top-level return, repair premature brace before return, and handle nested templates', async () => {
+  // 1. Valid Node.js CommonJS module using top-level return
+  const cjsTopReturn = `
+    'use strict';
+    if (false) return;
+    module.exports = {
+      name: 'cjsreturn',
+      async execute() {
+        return 'cjs-ok';
+      }
+    };
+    return;
+  `;
+  const cjsRes = validateCommandCode(cjsTopReturn);
+  assert.equal(cjsRes.valid, true, cjsRes.error || 'Expected valid CommonJS top-level return to pass');
+  assert.equal(cjsRes.metadata?.name, 'cjsreturn');
+
+  const mockSock = {
+    user: { id: '923001234567@s.whatsapp.net', name: 'MR ALI MD' },
+    sendMessage: async () => ({ key: { id: 'msg-cjs' } }),
+  };
+
+  const cjsOut = await executeJsCommand(
+    cjsRes.sanitizedCode || cjsTopReturn,
+    mockSock,
+    {
+      id: 'in-cjs',
+      raw: {},
+      remoteJid: '923001234567@s.whatsapp.net',
+      senderJid: '923001234567@s.whatsapp.net',
+      senderName: 'Ali',
+      text: '.cjsreturn',
+      isGroup: false,
+    },
+    [],
+    { prefix: '.', botName: 'MR ALI MD', ownerName: 'Ali', uptimeSec: 10, formattedUptime: '10s' }
+  );
+  assert.equal(cjsOut, 'cjs-ok');
+
+  // 2. Premature closing brace right before `return` (e.g. `};return handleDel(...);\n}`)
+  const prematureBrace = `
+    async function handleDel(sock, msg, rest, context) {
+      return 'deleted:' + rest.join(' ');
+    }
+    const mainCmd = async (sock, msg, args, context) => {
+      const rest = args.slice(1);
+      if (args[0] === 'list') {
+        return 'listed';
+      }
+    };return handleDel(sock, msg, rest, context);
+    };
+    module.exports = {
+      name: 'delwrap',
+      execute: mainCmd
+    };
+  `;
+  const braceRes = validateCommandCode(prematureBrace);
+  assert.equal(braceRes.valid, true, braceRes.error || 'Expected premature closing brace before return to be repaired');
+  assert.equal(braceRes.metadata?.name, 'delwrap');
+
+  const delOut = await executeJsCommand(
+    braceRes.sanitizedCode!,
+    mockSock,
+    {
+      id: 'in-del',
+      raw: {},
+      remoteJid: '923001234567@s.whatsapp.net',
+      senderJid: '923001234567@s.whatsapp.net',
+      senderName: 'Ali',
+      text: '.delwrap del 123',
+      isGroup: false,
+    },
+    ['del', '123'],
+    { prefix: '.', botName: 'MR ALI MD', ownerName: 'Ali', uptimeSec: 10, formattedUptime: '10s' }
+  );
+  assert.equal(delOut, 'deleted:123');
+
+  // 3. Nested template literal + smart quote + regex inside ${...}
+  const nestedTpl = `
+    module.exports = {
+      name: ‘tplcmd’,
+      async execute(sock, msg, args) {
+        return \`Items: \${args.map(x => \`[\${x.replace(/[{}]/g, '')}]\`).join(', ')}\`;
+      }
+    };
+  `;
+  const tplRes = validateCommandCode(nestedTpl);
+  assert.equal(tplRes.valid, true, tplRes.error);
+  assert.equal(tplRes.metadata?.name, 'tplcmd');
+
+  // 4. Unfixable illegal return with broken object syntax shows clear line hint
+  const unfixableIllegalReturn = `module.exports = {\n  name: 'badret',\n  execute() {\n    if (true) {}\n  }\n};return handleDel(sock, msg, rest, context);\n};`;
+  const badRetRes = validateCommandCode(unfixableIllegalReturn);
+  assert.equal(badRetRes.valid, false);
+  assert.match(badRetRes.error || '', /Line 6/);
+  assert.match(badRetRes.error || '', /Illegal return statement/);
+});
+
+
 

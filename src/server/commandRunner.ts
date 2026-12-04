@@ -107,7 +107,11 @@ const LAZY_SAFE_MODULES = new Set([
   'node-fetch',
 ]);
 
-function tryCompileSyntax(code: string): SyntaxError | null {
+function wrapAsCjsModule(code: string): string {
+  return `(function(exports, require, module, __filename, __dirname) { ${code}\n});`;
+}
+
+function tryCompileRawSyntax(code: string): SyntaxError | null {
   try {
     new vm.Script(code, { filename: 'command-sandbox.js' });
     return null;
@@ -117,6 +121,19 @@ function tryCompileSyntax(code: string): SyntaxError | null {
     }
     return new SyntaxError(err?.message || 'Syntax error');
   }
+}
+
+function tryCompileSyntax(code: string, allowCjsWrapper = true): SyntaxError | null {
+  const rawErr = tryCompileRawSyntax(code);
+  if (!rawErr) return null;
+
+  if (allowCjsWrapper && /Illegal return statement/i.test(rawErr.message || '')) {
+    const wrappedErr = tryCompileRawSyntax(wrapAsCjsModule(code));
+    if (!wrappedErr) return null;
+    // Return rawErr if wrapped only failed later, or wrappedErr if more specific
+    return rawErr;
+  }
+  return rawErr;
 }
 
 function unwrapMarkdownFences(src: string): { code: string; unwrapped: boolean } {
@@ -434,125 +451,203 @@ function repairJsTokensAndPunctuation(src: string): { code: string; changes: str
       continue;
     }
 
-    // Template literal (`...`)
+    // Template literal (`...`) with recursive nested ${...} brace tracking
     if (ch === '`') {
       flushWord();
-      out += '`';
-      i++;
-      let interpDepth = 0;
-      while (i < len) {
-        const c = src[i];
-        if (c === '\\' && i + 1 < len) {
-          out += c + src[i + 1];
-          i += 2;
-          continue;
-        }
-        if (c === '$' && i + 1 < len && src[i + 1] === '{') {
-          out += '${';
-          interpDepth++;
-          i += 2;
-          // Inside ${...}, walk nested expression up to matching '}'
-          let braceDepth = 1;
-          let nestedPrev = '{';
-          while (i < len && braceDepth > 0) {
-            const nc = src[i];
-            if (nc === '{') {
-              braceDepth++;
-              out += nc;
-              nestedPrev = '{';
-              i++;
-            } else if (nc === '}') {
-              braceDepth--;
-              out += nc;
-              nestedPrev = '}';
-              i++;
-            } else if (nc === '“' || nc === '”') {
-              changes.add('Normalized smart double quotes (“ ”)');
-              out += '"';
-              i++;
-              while (i < len && src[i] !== '”' && src[i] !== '“' && src[i] !== '"') {
-                if (src[i] === '\\' && i + 1 < len) {
-                  out += src[i] + src[i + 1];
-                  i += 2;
-                } else {
-                  out += isInvisibleCodeNoise(src[i]) ? '' : src[i];
+      const skipTemplate = (): void => {
+        out += '`';
+        i++;
+        while (i < len) {
+          const c = src[i];
+          if (c === '\\' && i + 1 < len) {
+            out += c + src[i + 1];
+            i += 2;
+            continue;
+          }
+          if (c === '$' && i + 1 < len && src[i + 1] === '{') {
+            out += '${';
+            i += 2;
+            let braceDepth = 1;
+            let nestedPrev = '{';
+            let nestedWord = '';
+            const flushNestedWord = () => {
+              if (nestedWord) nestedWord = '';
+            };
+            let lastNestedWord = '';
+            while (i < len && braceDepth > 0) {
+              const nc = src[i];
+              const nnext = i + 1 < len ? src[i + 1] : '';
+              if (nc === '/' && nnext === '/') {
+                flushNestedWord();
+                out += '//';
+                i += 2;
+                while (i < len && src[i] !== '\n') {
+                  if (!isInvisibleCodeNoise(src[i])) out += src[i];
                   i++;
                 }
-              }
-              if (i < len) {
+                nestedPrev = '\n';
+              } else if (nc === '/' && nnext === '*') {
+                flushNestedWord();
+                out += '/*';
+                i += 2;
+                while (i < len) {
+                  if (src[i] === '*' && i + 1 < len && src[i + 1] === '/') {
+                    out += '*/';
+                    i += 2;
+                    break;
+                  }
+                  if (!isInvisibleCodeNoise(src[i])) out += src[i];
+                  i++;
+                }
+              } else if (nc === '`') {
+                flushNestedWord();
+                skipTemplate();
+                nestedPrev = '`';
+              } else if (nc === '{') {
+                flushNestedWord();
+                braceDepth++;
+                out += nc;
+                nestedPrev = '{';
+                i++;
+              } else if (nc === '}') {
+                flushNestedWord();
+                braceDepth--;
+                out += nc;
+                nestedPrev = '}';
+                i++;
+              } else if (nc === '“' || nc === '”') {
+                flushNestedWord();
+                changes.add('Normalized smart double quotes (“ ”)');
                 out += '"';
                 i++;
-              }
-            } else if (nc === '‘' || nc === '’') {
-              changes.add('Normalized smart single quotes (‘ ’)');
-              out += "'";
-              i++;
-              while (i < len && src[i] !== '’' && src[i] !== '‘' && src[i] !== "'") {
-                if (src[i] === '\\' && i + 1 < len) {
-                  out += src[i] + src[i + 1];
-                  i += 2;
-                } else {
-                  out += isInvisibleCodeNoise(src[i]) ? '' : src[i];
+                while (i < len && src[i] !== '”' && src[i] !== '“' && src[i] !== '"') {
+                  if (src[i] === '\\' && i + 1 < len) {
+                    out += src[i] + src[i + 1];
+                    i += 2;
+                  } else {
+                    out += isInvisibleCodeNoise(src[i]) ? '' : src[i];
+                    i++;
+                  }
+                }
+                if (i < len) {
+                  out += '"';
                   i++;
                 }
-              }
-              if (i < len) {
+                nestedPrev = '"';
+              } else if (nc === '‘' || nc === '’') {
+                flushNestedWord();
+                changes.add('Normalized smart single quotes (‘ ’)');
                 out += "'";
                 i++;
-              }
-            } else if (nc === "'" || nc === '"') {
-              const nq = nc;
-              out += nq;
-              i++;
-              while (i < len) {
-                if (src[i] === '\\' && i + 1 < len) {
-                  out += src[i] + src[i + 1];
-                  i += 2;
-                  continue;
+                while (i < len && src[i] !== '’' && src[i] !== '‘' && src[i] !== "'") {
+                  if (src[i] === '\\' && i + 1 < len) {
+                    out += src[i] + src[i + 1];
+                    i += 2;
+                  } else {
+                    out += isInvisibleCodeNoise(src[i]) ? '' : src[i];
+                    i++;
+                  }
                 }
-                if (src[i] === nq) {
-                  out += nq;
+                if (i < len) {
+                  out += "'";
                   i++;
-                  break;
                 }
-                if (!isInvisibleCodeNoise(src[i])) out += src[i];
+                nestedPrev = "'";
+              } else if (nc === "'" || nc === '"') {
+                flushNestedWord();
+                const nq = nc;
+                out += nq;
+                i++;
+                while (i < len) {
+                  if (src[i] === '\\' && i + 1 < len) {
+                    out += src[i] + src[i + 1];
+                    i += 2;
+                    continue;
+                  }
+                  if (src[i] === nq) {
+                    out += nq;
+                    i++;
+                    break;
+                  }
+                  if (!isInvisibleCodeNoise(src[i])) out += src[i];
+                  i++;
+                }
+                nestedPrev = nq;
+              } else if (nc === '/' && nnext !== '/' && nnext !== '*' && canPrecedeRegex(nestedPrev, lastNestedWord)) {
+                flushNestedWord();
+                out += '/';
+                i++;
+                let inClass = false;
+                while (i < len) {
+                  const rc = src[i];
+                  if (rc === '\\' && i + 1 < len) {
+                    out += rc + src[i + 1];
+                    i += 2;
+                    continue;
+                  }
+                  if (rc === '[') inClass = true;
+                  else if (rc === ']') inClass = false;
+                  else if ((rc === '/' && !inClass) || rc === '\n') {
+                    out += rc;
+                    i++;
+                    break;
+                  }
+                  out += rc;
+                  i++;
+                }
+                nestedPrev = '/';
+              } else if (isInvisibleCodeNoise(nc)) {
+                changes.add('Removed invisible Unicode noise');
+                i++;
+              } else if (isNonAsciiWhitespace(nc)) {
+                if (nestedWord) {
+                  lastNestedWord = nestedWord;
+                  nestedWord = '';
+                }
+                changes.add('Normalized non-standard spaces');
+                out += ' ';
+                i++;
+              } else if (FULLWIDTH_SYNTAX_MAP[nc]) {
+                if (nestedWord) {
+                  lastNestedWord = nestedWord;
+                  nestedWord = '';
+                }
+                changes.add('Normalized fullwidth punctuation');
+                out += FULLWIDTH_SYNTAX_MAP[nc];
+                nestedPrev = FULLWIDTH_SYNTAX_MAP[nc];
+                i++;
+              } else {
+                if (/[A-Za-z0-9_$]/.test(nc)) {
+                  nestedWord += nc;
+                  nestedPrev = nc;
+                } else {
+                  if (nestedWord) {
+                    lastNestedWord = nestedWord;
+                    nestedWord = '';
+                  }
+                  if (!/\s/.test(nc)) nestedPrev = nc;
+                }
+                out += nc;
                 i++;
               }
-            } else if (isInvisibleCodeNoise(nc)) {
-              changes.add('Removed invisible Unicode noise');
-              i++;
-            } else if (isNonAsciiWhitespace(nc)) {
-              changes.add('Normalized non-standard spaces');
-              out += ' ';
-              i++;
-            } else if (FULLWIDTH_SYNTAX_MAP[nc]) {
-              changes.add('Normalized fullwidth punctuation');
-              out += FULLWIDTH_SYNTAX_MAP[nc];
-              nestedPrev = FULLWIDTH_SYNTAX_MAP[nc];
-              i++;
-            } else {
-              out += nc;
-              if (!/\s/.test(nc)) nestedPrev = nc;
-              i++;
             }
+            continue;
           }
-          void interpDepth;
-          void nestedPrev;
-          continue;
-        }
-        if (c === '`') {
-          out += '`';
+          if (c === '`') {
+            out += '`';
+            i++;
+            break;
+          }
+          if (isInvisibleCodeNoise(c)) {
+            changes.add('Removed invisible Unicode noise');
+            i++;
+            continue;
+          }
+          out += c;
           i++;
-          break;
         }
-        if (isInvisibleCodeNoise(c)) {
-          changes.add('Removed invisible Unicode noise');
-          i++;
-          continue;
-        }
-        out += c;
-        i++;
-      }
+      };
+      skipTemplate();
       prevNonSpace = '`';
       continue;
     }
@@ -721,23 +816,87 @@ function escapeUnescapedNewlinesInStrings(src: string): { code: string; escapedC
 
     if (ch === '`') {
       flushWord();
-      out += '`';
-      i++;
-      while (i < len) {
-        const c = src[i];
-        if (c === '\\' && i + 1 < len) {
-          out += c + src[i + 1];
-          i += 2;
-          continue;
-        }
-        if (c === '`') {
-          out += '`';
-          i++;
-          break;
-        }
-        out += c;
+      const skipTemplateNewlineScan = (): void => {
+        out += '`';
         i++;
-      }
+        while (i < len) {
+          const c = src[i];
+          if (c === '\\' && i + 1 < len) {
+            out += c + src[i + 1];
+            i += 2;
+            continue;
+          }
+          if (c === '$' && i + 1 < len && src[i + 1] === '{') {
+            out += '${';
+            i += 2;
+            let braceDepth = 1;
+            while (i < len && braceDepth > 0) {
+              const nc = src[i];
+              const nnext = i + 1 < len ? src[i + 1] : '';
+              if (nc === '/' && nnext === '/') {
+                while (i < len && src[i] !== '\n') out += src[i++];
+              } else if (nc === '/' && nnext === '*') {
+                out += '/*';
+                i += 2;
+                while (i < len) {
+                  if (src[i] === '*' && i + 1 < len && src[i + 1] === '/') {
+                    out += '*/';
+                    i += 2;
+                    break;
+                  }
+                  out += src[i++];
+                }
+              } else if (nc === "'" || nc === '"') {
+                const nq = nc;
+                out += nq;
+                i++;
+                while (i < len) {
+                  const sc = src[i];
+                  if (sc === '\\' && i + 1 < len) {
+                    if (src[i + 1] === '\n') {
+                      out += '\\\n';
+                      i += 2;
+                    } else {
+                      out += sc + src[i + 1];
+                      i += 2;
+                    }
+                    continue;
+                  }
+                  if (sc === '\n') {
+                    out += '\\n';
+                    escapedCount++;
+                    i++;
+                    continue;
+                  }
+                  if (sc === nq) {
+                    out += nq;
+                    i++;
+                    break;
+                  }
+                  out += sc;
+                  i++;
+                }
+              } else if (nc === '`') {
+                skipTemplateNewlineScan();
+              } else {
+                if (nc === '{') braceDepth++;
+                else if (nc === '}') braceDepth--;
+                out += nc;
+                i++;
+              }
+            }
+            continue;
+          }
+          if (c === '`') {
+            out += '`';
+            i++;
+            break;
+          }
+          out += c;
+          i++;
+        }
+      };
+      skipTemplateNewlineScan();
       prevNonSpace = '`';
       continue;
     }
@@ -784,6 +943,305 @@ function escapeUnescapedNewlinesInStrings(src: string): { code: string; escapedC
   return { code: out, escapedCount };
 }
 
+interface BraceReturnScan {
+  closeBraces: Array<{ index: number; line: number; depthBefore: number; depthAfter: number }>;
+  topLevelReturns: Array<{ index: number; line: number }>;
+  finalDepth: number;
+}
+
+function scanJsBracesAndReturns(src: string): BraceReturnScan {
+  const closeBraces: Array<{ index: number; line: number; depthBefore: number; depthAfter: number }> = [];
+  const topLevelReturns: Array<{ index: number; line: number }> = [];
+  const len = src.length;
+  let i = 0;
+  let line = 1;
+  let depth = 0;
+  let prevNonSpace = '';
+  let currentWord = '';
+  let wordStart = -1;
+  let wordLine = 1;
+  let lastWord = '';
+
+  const flushWord = () => {
+    if (currentWord) {
+      if (currentWord === 'return' && depth === 0) {
+        topLevelReturns.push({ index: wordStart, line: wordLine });
+      }
+      lastWord = currentWord;
+      currentWord = '';
+    }
+  };
+
+  const skipString = (quote: string) => {
+    i++;
+    while (i < len) {
+      const c = src[i];
+      if (c === '\\' && i + 1 < len) {
+        if (src[i + 1] === '\n') line++;
+        i += 2;
+        continue;
+      }
+      if (c === '\n') line++;
+      if (c === quote) {
+        i++;
+        break;
+      }
+      i++;
+    }
+  };
+
+  const skipTemplate = () => {
+    i++;
+    while (i < len) {
+      const c = src[i];
+      if (c === '\\' && i + 1 < len) {
+        if (src[i + 1] === '\n') line++;
+        i += 2;
+        continue;
+      }
+      if (c === '$' && i + 1 < len && src[i + 1] === '{') {
+        i += 2;
+        let tDepth = 1;
+        let tPrev = '{';
+        let tWord = '';
+        let tLastWord = '';
+        while (i < len && tDepth > 0) {
+          const tc = src[i];
+          const tn = i + 1 < len ? src[i + 1] : '';
+          if (tc === '/' && tn === '/') {
+            if (tWord) { tLastWord = tWord; tWord = ''; }
+            while (i < len && src[i] !== '\n') i++;
+          } else if (tc === '/' && tn === '*') {
+            if (tWord) { tLastWord = tWord; tWord = ''; }
+            i += 2;
+            while (i < len) {
+              if (src[i] === '\n') line++;
+              if (src[i] === '*' && i + 1 < len && src[i + 1] === '/') {
+                i += 2;
+                break;
+              }
+              i++;
+            }
+          } else if (tc === "'" || tc === '"') {
+            if (tWord) { tLastWord = tWord; tWord = ''; }
+            skipString(tc);
+            tPrev = tc;
+          } else if (tc === '`') {
+            if (tWord) { tLastWord = tWord; tWord = ''; }
+            skipTemplate();
+            tPrev = '`';
+          } else if (tc === '/' && tn !== '/' && tn !== '*' && canPrecedeRegex(tPrev, tLastWord)) {
+            if (tWord) { tLastWord = tWord; tWord = ''; }
+            i++;
+            let inClass = false;
+            while (i < len) {
+              const rc = src[i];
+              if (rc === '\\' && i + 1 < len) { i += 2; continue; }
+              if (rc === '[') inClass = true;
+              else if (rc === ']') inClass = false;
+              else if ((rc === '/' && !inClass) || rc === '\n') {
+                if (rc === '\n') line++;
+                i++;
+                break;
+              }
+              i++;
+            }
+            tPrev = '/';
+          } else {
+            if (tc === '\n') line++;
+            if (tc === '{') tDepth++;
+            else if (tc === '}') tDepth--;
+            if (/[A-Za-z0-9_$]/.test(tc)) {
+              tWord += tc;
+              tPrev = tc;
+            } else {
+              if (tWord) { tLastWord = tWord; tWord = ''; }
+              if (!/\s/.test(tc)) tPrev = tc;
+            }
+            i++;
+          }
+        }
+        continue;
+      }
+      if (c === '\n') line++;
+      if (c === '`') {
+        i++;
+        break;
+      }
+      i++;
+    }
+  };
+
+  while (i < len) {
+    const ch = src[i];
+    const next = i + 1 < len ? src[i + 1] : '';
+
+    if (ch === '/' && next === '/') {
+      flushWord();
+      i += 2;
+      while (i < len && src[i] !== '\n') i++;
+      prevNonSpace = '\n';
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      flushWord();
+      i += 2;
+      while (i < len) {
+        if (src[i] === '\n') line++;
+        if (src[i] === '*' && i + 1 < len && src[i + 1] === '/') {
+          i += 2;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      flushWord();
+      skipString(ch);
+      prevNonSpace = ch;
+      continue;
+    }
+
+    if (ch === '`') {
+      flushWord();
+      skipTemplate();
+      prevNonSpace = '`';
+      continue;
+    }
+
+    if (ch === '/' && next !== '/' && next !== '*' && canPrecedeRegex(prevNonSpace, lastWord)) {
+      flushWord();
+      i++;
+      let inClass = false;
+      while (i < len) {
+        const c = src[i];
+        if (c === '\\' && i + 1 < len) { i += 2; continue; }
+        if (c === '[') inClass = true;
+        else if (c === ']') inClass = false;
+        else if ((c === '/' && !inClass) || c === '\n') {
+          if (c === '\n') line++;
+          i++;
+          break;
+        }
+        i++;
+      }
+      prevNonSpace = '/';
+      continue;
+    }
+
+    if (ch === '{') {
+      flushWord();
+      depth++;
+      prevNonSpace = '{';
+      i++;
+      continue;
+    }
+
+    if (ch === '}') {
+      flushWord();
+      const before = depth;
+      depth = Math.max(0, depth - 1);
+      closeBraces.push({ index: i, line, depthBefore: before, depthAfter: depth });
+      prevNonSpace = '}';
+      i++;
+      continue;
+    }
+
+    if (ch === '\n') {
+      flushWord();
+      line++;
+      if (prevNonSpace !== ';') prevNonSpace = '\n';
+      i++;
+      continue;
+    }
+
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      if (!currentWord) {
+        wordStart = i;
+        wordLine = line;
+      }
+      currentWord += ch;
+      prevNonSpace = ch;
+    } else {
+      flushWord();
+      if (!/\s/.test(ch)) prevNonSpace = ch;
+    }
+    i++;
+  }
+  flushWord();
+
+  return { closeBraces, topLevelReturns, finalDepth: depth };
+}
+
+/**
+ * Attempts safe brace repair when a stray "}" closed an enclosing function right before "return"
+ * (e.g. "};return handleDel(...); \n }"), ONLY accepting a candidate that compiles cleanly.
+ */
+function repairIllegalReturnBrace(src: string): { code: string; repaired: boolean; detail?: string } {
+  const scan = scanJsBracesAndReturns(src);
+  if (scan.topLevelReturns.length === 0) {
+    return { code: src, repaired: false };
+  }
+
+  const firstRet = scan.topLevelReturns[0];
+  // 1. Check the closing brace immediately preceding the illegal `return` (e.g. `};return` or `}\nreturn`)
+  const priorCloses = scan.closeBraces.filter((b) => b.index < firstRet.index);
+  if (priorCloses.length > 0) {
+    const immediate = priorCloses[priorCloses.length - 1];
+    const between = src.slice(immediate.index + 1, firstRet.index);
+    if (/^[\s;]*$/.test(between)) {
+      // Remove the surplus `}` right before `return`
+      const cand1 = src.slice(0, immediate.index) + src.slice(immediate.index + 1);
+      if (!tryCompileSyntax(cand1)) {
+        return {
+          code: cand1,
+          repaired: true,
+          detail: `Removed premature closing brace before return on line ${firstRet.line}`,
+        };
+      }
+      // Also handle `}\n};return ... };` where two braces closed an object method prematurely
+      if (priorCloses.length >= 2) {
+        const prevBrace = priorCloses[priorCloses.length - 2];
+        const betweenTwo = src.slice(prevBrace.index + 1, immediate.index);
+        if (/^[\s;]*$/.test(betweenTwo)) {
+          const cand2 = src.slice(0, immediate.index) + src.slice(immediate.index + 1);
+          const cand3 =
+            cand2.slice(0, prevBrace.index) +
+            cand2.slice(prevBrace.index + 1).replace(/^(\s*;)/, '');
+          if (!tryCompileSyntax(cand3)) {
+            return {
+              code: cand3,
+              repaired: true,
+              detail: `Repaired premature closing braces before return on line ${firstRet.line}`,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Check if there is an unmatched `}` right after `firstRet` and a single depth-drop-to-0 brace nearby
+  const afterClose = scan.closeBraces.find((b) => b.index > firstRet.index && b.depthBefore === 0);
+  if (afterClose) {
+    const zeroDrops = priorCloses.filter((b) => b.depthAfter === 0).reverse().slice(0, 3);
+    for (const candidateClose of zeroDrops) {
+      const cand = src.slice(0, candidateClose.index) + src.slice(candidateClose.index + 1);
+      if (!tryCompileSyntax(cand)) {
+        return {
+          code: cand,
+          repaired: true,
+          detail: `Removed mismatched closing brace at line ${candidateClose.line} before return on line ${firstRet.line}`,
+        };
+      }
+    }
+  }
+
+  return { code: src, repaired: false };
+}
+
 /**
  * Normalizes and repairs common copy-paste/encoding artifacts in uploaded JS plugins
  * while leaving already-valid JavaScript completely untouched.
@@ -809,7 +1267,7 @@ export function sanitizeCommandCode(rawCode: string): SanitizeResult {
     current = current.replace(/\r\n?/g, '\n');
   }
 
-  // Fast path: if already compiles cleanly, do NOT alter strings or characters
+  // Fast path: if already compiles cleanly (raw or valid Node CommonJS module), do NOT alter strings or characters
   const initialErr = tryCompileSyntax(current);
   if (!initialErr) {
     return {
@@ -875,6 +1333,17 @@ export function sanitizeCommandCode(rawCode: string): SanitizeResult {
     return { code: current, normalized: true, repairs };
   }
 
+  // 6. Repair premature closing brace right before an Illegal return statement (e.g. `};return ... \n }`)
+  const postErr = tryCompileSyntax(current);
+  if (postErr && /Illegal return statement/i.test(postErr.message || '')) {
+    const braceRepair = repairIllegalReturnBrace(current);
+    if (braceRepair.repaired) {
+      current = braceRepair.code;
+      repairs.push(braceRepair.detail || 'Repaired premature closing brace before return statement');
+      return { code: current, normalized: true, repairs };
+    }
+  }
+
   return {
     code: current,
     normalized: current !== rawCode,
@@ -901,7 +1370,10 @@ function formatSandboxError(err: any, code: string): string {
   const charHint = nonAsciiMatch
     ? ` [Char: ${nonAsciiMatch[0]} U+${nonAsciiMatch[0].charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}]`
     : '';
-  return `Syntax or Evaluation Error (Line ${lineNum}): ${msg}${charHint}${snippet ? ` — Near: ${snippet}` : ''}`;
+  const illegalHint = /Illegal return statement/i.test(msg)
+    ? ' (Extra "}" closed the function early before "return")'
+    : '';
+  return `Syntax or Evaluation Error (Line ${lineNum}): ${msg}${illegalHint}${charHint}${snippet ? ` — Near: ${snippet}` : ''}`;
 }
 
 /**
@@ -1184,12 +1656,22 @@ function testCompileSandbox(code: string): any {
   sandbox.globalThis = sandbox;
 
   const context = vm.createContext(sandbox);
-  const script = new vm.Script(code, {
+  const script = new vm.Script(wrapAsCjsModule(code), {
     filename: 'command-sandbox.js',
   });
 
-  // Run in context with 3000ms timeout for module load
-  script.runInContext(context, { timeout: 3000 });
+  // Run inside standard Node.js CommonJS module wrapper with 3000ms timeout
+  const moduleFn = script.runInContext(context, { timeout: 3000 });
+  if (typeof moduleFn === 'function') {
+    moduleFn.call(
+      sandbox.exports,
+      sandbox.exports,
+      sandbox.require,
+      sandbox.module,
+      sandbox.__filename,
+      sandbox.__dirname
+    );
+  }
   return sandbox.module.exports !== mod.exports || Object.keys(sandbox.module.exports || {}).length > 0
     ? sandbox.module.exports
     : sandbox.exports;
@@ -1551,12 +2033,22 @@ export async function executeJsCommand(
   const executableCode = normalized.code || code;
 
   const vmContext = vm.createContext(sandbox);
-  const script = new vm.Script(executableCode, {
+  const script = new vm.Script(wrapAsCjsModule(executableCode), {
     filename: `cmd_${Date.now()}.js`,
   });
 
-  // 1. Evaluate module exports
-  script.runInContext(vmContext, { timeout: 3000 });
+  // 1. Evaluate module exports inside Node.js-compatible CommonJS wrapper
+  const moduleFn = script.runInContext(vmContext, { timeout: 3000 });
+  if (typeof moduleFn === 'function') {
+    moduleFn.call(
+      sandbox.exports,
+      sandbox.exports,
+      sandbox.require,
+      sandbox.module,
+      sandbox.__filename,
+      sandbox.__dirname
+    );
+  }
   const exportedMod =
     sandbox.module.exports !== mod.exports || Object.keys(sandbox.module.exports || {}).length > 0
       ? sandbox.module.exports
