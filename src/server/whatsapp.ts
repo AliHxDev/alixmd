@@ -91,12 +91,15 @@ import {
   applyAutoSocialDlCommandAction,
   parseGcTimeCommandArgs,
   parseToggleBooleanArg,
+  extractAutoStatusReplyArg,
   isViewableStatusMessage,
   isOwnStatusBroadcast,
   buildStatusReadKeys,
   dispatchStatusViewReceipt,
   buildStatusReactCandidates,
   dispatchStatusReaction,
+  buildStatusReplyTargets,
+  dispatchStatusReply,
   resolvePresenceTargetJids,
   shouldTriggerPresenceForMessage,
   buildPresencePulseSequence,
@@ -4451,7 +4454,7 @@ class WhatsAppService {
       return true;
     }
 
-    if (!sessionPrefs.autoStatusView && !sessionPrefs.autoStatusReact) {
+    if (!sessionPrefs.autoStatusView && !sessionPrefs.autoStatusReact && !sessionPrefs.autoStatusReply) {
       return true;
     }
 
@@ -4551,6 +4554,45 @@ class WhatsAppService {
         } else if (reactResult.sent > 0) {
           this.addLog(
             `💖 Auto Status Like: reacted ${reactEmoji} to ${who || 'contact'} (${reactResult.mode || 'ok'})${reactResult.ackConfirmed ? ' ✓' : ''}`,
+            'info'
+          );
+        }
+      }
+    }
+
+    if (sessionPrefs.autoStatusReply) {
+      if (sessionPrefs.autoStatusView || sessionPrefs.autoStatusReact) {
+        await new Promise((r) => setTimeout(r, 450));
+      }
+      const replyTargets = buildStatusReplyTargets({
+        msg,
+        extraParticipants,
+        selfId: sock.user?.id || (sock as any)?.authState?.creds?.me?.id,
+        selfLid: (sock.user as any)?.lid || (sock as any)?.authState?.creds?.me?.lid || activeSessionLid,
+      });
+      if (replyTargets.length > 0) {
+        const replyText = String(sessionPrefs.autoStatusReplyText || '').trim() || 'Nice status! 🔥';
+        const waitForMessageAck = (sock as any).__waitForMessageAck;
+        const replyResult = await dispatchStatusReply(sock, replyTargets, replyText, {
+          ...(typeof waitForMessageAck === 'function' ? { waitForMessageAck } : {}),
+          onSentMessageId: (id) => {
+            this.botSentMessageIds.add(id);
+          },
+        });
+        const who =
+          (msg.pushName ? `${msg.pushName} ` : '') +
+          (msg.key?.remoteJidAlt || msg.key?.participant || '').split('@')[0];
+        if (replyResult.sent === 0 && replyResult.error) {
+          console.warn(
+            `[AutoStatusReply] Failed replying to status ${msg.key?.id} (${msg.key?.participant || 'unknown'}): ${replyResult.error}`
+          );
+          this.addLog(
+            `⚠️ Auto Status Reply failed for ${who || msg.key?.participant || 'contact'} (${replyResult.error})`,
+            'warn'
+          );
+        } else if (replyResult.sent > 0) {
+          this.addLog(
+            `💬 Auto Status Reply: sent to ${who || 'contact'}${replyResult.ackConfirmed ? ' ✓' : ''}`,
             'info'
           );
         }
@@ -4750,8 +4792,8 @@ class WhatsAppService {
           return;
         }
         if (sub === 'off') {
-          savePrefs({ autoStatusView: false, autoStatusReact: false });
-          await reply('❌ *Auto Status Disabled!* (Auto Seen & Auto Like are now OFF)');
+          savePrefs({ autoStatusView: false, autoStatusReact: false, autoStatusReply: false });
+          await reply('❌ *Auto Status Disabled!* (Auto Seen, Auto Like & Auto Reply are now OFF)');
           return;
         }
         if (sub === 'view' || sub === 'seen') {
@@ -4803,6 +4845,55 @@ class WhatsAppService {
           await reply(`💖 *Auto Status Emoji* updated to ${updated.autoStatusEmoji}`);
           return;
         }
+        if (sub === 'reply') {
+          const restRaw = extractAutoStatusReplyArg(parsed.rawArgs);
+          const arg1 = String(args[1] || '').trim().toLowerCase();
+          if (!restRaw) {
+            await sendUnifiedMenu();
+            return;
+          }
+          let parsedVal = args.length === 2 ? parseToggleBooleanArg(arg1) : null;
+          if (parsedVal === null && args.length === 2 && arg1 === 'toggle') {
+            parsedVal = !sessionPrefs.autoStatusReply;
+          }
+          if (parsedVal !== null) {
+            const updated = savePrefs({ autoStatusReply: parsedVal });
+            await reply(
+              `💬 *Auto Status Reply* turned *${parsedVal ? 'ON ✅' : 'OFF ❌'}*\n` +
+                (parsedVal
+                  ? `📝 *Message:* "${updated.autoStatusReplyText}"\n💡 Change message anytime: *${p}autostatus reply <your message>*`
+                  : 'Contacts ke statuses par auto reply ab band kar diya gaya hai.')
+            );
+            return;
+          }
+          const updated = savePrefs({
+            autoStatusReply: true,
+            autoStatusReplyText: restRaw.slice(0, 280),
+          });
+          await reply(
+            `💬 *Auto Status Reply Enabled ✅*\n📝 *Reply Message:* "${updated.autoStatusReplyText}"\nAb contacts ke naye statuses par ye reply automatically jayega.`
+          );
+          return;
+        }
+        if (sub === 'replymsg') {
+          const restRaw = extractAutoStatusReplyArg(parsed.rawArgs);
+          if (!restRaw) {
+            await reply(
+              `💬 *Current Auto Status Reply:* "${sessionPrefs.autoStatusReplyText}"\n` +
+                `• Status: ${sessionPrefs.autoStatusReply ? '✅ ON' : '❌ OFF'}\n` +
+                `• Usage: *${p}autostatus replymsg <message>*`
+            );
+            return;
+          }
+          const updated = savePrefs({
+            autoStatusReply: true,
+            autoStatusReplyText: restRaw.slice(0, 280),
+          });
+          await reply(
+            `💬 *Auto Status Reply Updated & Enabled ✅*\n📝 *Reply Message:* "${updated.autoStatusReplyText}"`
+          );
+          return;
+        }
         if (sub === 'readreceipts' || sub === 'receipts') {
           const parsedVal = parseToggleBooleanArg(args[1]);
           if (parsedVal === null) {
@@ -4826,7 +4917,7 @@ class WhatsAppService {
           return;
         }
         await reply(
-          `❌ Unknown option. Use *${p}autoseen on/off*, *${p}autostatus seen on/off*, *${p}autolike on/off*, *${p}autoseen receipts on*, or *${p}autostatus emoji ❤️*`
+          `❌ Unknown option. Use *${p}autoseen on/off*, *${p}autolike on/off*, *${p}autostatus reply on/off*, *${p}autostatus reply <text>*, *${p}autoseen receipts on*, or *${p}autostatus emoji ❤️*`
         );
         return;
       }

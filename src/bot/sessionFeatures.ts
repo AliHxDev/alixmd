@@ -21,6 +21,8 @@ export interface SessionFeaturePrefs {
   autoStatusView: boolean;
   autoStatusReact: boolean;
   autoStatusEmoji: string;
+  autoStatusReply: boolean;
+  autoStatusReplyText: string;
   antiDelete: boolean;
   antiDeleteTarget: 'dm' | 'chat';
   antiCall: boolean;
@@ -66,10 +68,14 @@ export const AUTO_REACT_RANDOM_EMOJIS = [
   '🌹', '🌸', '🌺', '🌻', '🦋', '🍀', '🌙', '🌈', '🌊', '💥', '🎵', '🎶', '✅',
 ];
 
+export const DEFAULT_STATUS_REPLY_TEXT = 'Nice status! 🔥';
+
 export const DEFAULT_SESSION_FEATURE_PREFS: SessionFeaturePrefs = {
   autoStatusView: false,
   autoStatusReact: false,
   autoStatusEmoji: '💚',
+  autoStatusReply: false,
+  autoStatusReplyText: DEFAULT_STATUS_REPLY_TEXT,
   antiDelete: false,
   antiDeleteTarget: 'dm',
   antiCall: false,
@@ -135,10 +141,17 @@ export function normalizeSessionFeaturePrefs(
 
   const reactTarget = src.autoReactTarget === 'bot' ? 'bot' : 'all';
 
+  const statusReplyTextClean =
+    typeof src.autoStatusReplyText === 'string' && src.autoStatusReplyText.trim()
+      ? src.autoStatusReplyText.trim().slice(0, 280)
+      : DEFAULT_STATUS_REPLY_TEXT;
+
   return {
     autoStatusView: Boolean(src.autoStatusView),
     autoStatusReact: Boolean(src.autoStatusReact),
     autoStatusEmoji: emoji,
+    autoStatusReply: Boolean(src.autoStatusReply),
+    autoStatusReplyText: statusReplyTextClean,
     antiDelete: Boolean(src.antiDelete),
     antiDeleteTarget: src.antiDeleteTarget === 'chat' ? 'chat' : 'dm',
     antiCall: Boolean(src.antiCall),
@@ -624,7 +637,9 @@ export function parseSessionFeatureCommand(
         ? 'view'
         : firstArgLower === 'receipts'
           ? 'readreceipts'
-          : firstArgLower;
+          : firstArgLower === 'replytext' || firstArgLower === 'msg' || firstArgLower === 'text'
+            ? 'replymsg'
+            : firstArgLower;
     const normalizedArgs =
       firstArgLower === 'seen' ? ['view', ...args.slice(1)] : args;
     return {
@@ -657,13 +672,23 @@ export function parseSessionFeatureCommand(
       firstArgLower === 'like' ||
       firstArgLower === 'emoji' ||
       firstArgLower === 'reaction' ||
+      firstArgLower === 'reply' ||
+      firstArgLower === 'replymsg' ||
+      firstArgLower === 'replytext' ||
+      firstArgLower === 'msg' ||
+      firstArgLower === 'text' ||
       firstArgLower === 'readreceipts' ||
       firstArgLower === 'receipts'
     ) {
       return {
         matched: true,
         type: 'autostatus',
-        subCommand: firstArgLower === 'receipts' ? 'readreceipts' : firstArgLower,
+        subCommand:
+          firstArgLower === 'receipts'
+            ? 'readreceipts'
+            : firstArgLower === 'replytext' || firstArgLower === 'msg' || firstArgLower === 'text'
+              ? 'replymsg'
+              : firstArgLower,
         commandName: cmd,
         rawArgs,
         args: normalizedArgs,
@@ -688,6 +713,17 @@ export function parseSessionFeatureCommand(
       commandName: cmd,
       rawArgs,
       args: ['react', ...args],
+      ownerOnly: true,
+    };
+  }
+  if (cmd === 'autostatusreply' || cmd === 'autoreplystatus' || cmd === 'statusreply') {
+    return {
+      matched: true,
+      type: 'autostatus',
+      subCommand: 'reply',
+      commandName: cmd,
+      rawArgs: rawArgs ? `reply ${rawArgs}` : 'reply',
+      args: ['reply', ...args],
       ownerOnly: true,
     };
   }
@@ -848,6 +884,7 @@ export function formatMyBotDashboard(params: {
 ┃ 🔓 *Auto View-Once (.autovv):* ${onOff(prefs.autoVv)} (${prefs.autoVvTarget === 'dm' ? 'Your DM' : 'Same Chat'})
 ┃ 👁️ *Auto Status View:* ${onOff(prefs.autoStatusView)}
 ┃ 💖 *Auto Status Like:* ${onOff(prefs.autoStatusReact)} (${prefs.autoStatusEmoji})
+┃ 💬 *Auto Status Reply:* ${onOff(prefs.autoStatusReply)}
 ┃ ☑️ *Auto-Read (.autoread):* ${onOff(prefs.autoRead)}
 ┃ 😍 *Auto-React (.autoreact):* ${onOff(prefs.autoReact)} (${reactDesc})
 ┃ 🗑️ *Anti-Delete:* ${onOff(prefs.antiDelete)} (${prefs.antiDeleteTarget === 'dm' ? 'Your DM' : 'Same Chat'})
@@ -864,7 +901,7 @@ export function formatMyBotDashboard(params: {
 • *${p}autoread on/off* | *${p}autoreact on/off/random/❤️*
 • *${p}afk <reason>* | *${p}afk off* | *${p}gctime close 23:00 open 07:00*
 • *${p}antibadword on/warn/kick* | *${p}antisticker on/warn/kick*
-• *${p}autostatus seen on/off* (or *${p}autoseen on/off*) | *${p}antidelete on/off/dm/chat*
+• *${p}autostatus seen on/off* | *${p}autostatus reply on/off* | *${p}antidelete on/off/dm/chat*
 • *${p}anticall on/off/warn/block* | *${p}setprefix !*`;
 }
 
@@ -892,7 +929,8 @@ export function formatAutoStatusMenuMessage(params: {
   return (
     `╭━━━〔 👁️ *AUTO STATUS (${botName})* 〕━━━┈⊷\n` +
     `┃ 👁️ *Auto Seen:* ${prefs.autoStatusView ? '✅ ON' : '❌ OFF'}\n` +
-    `┃ 💖 *Auto Like:* ${prefs.autoStatusReact ? '✅ ON' : '❌ OFF'} (${prefs.autoStatusEmoji})` +
+    `┃ 💖 *Auto Like:* ${prefs.autoStatusReact ? '✅ ON' : '❌ OFF'} (${prefs.autoStatusEmoji})\n` +
+    `┃ 💬 *Auto Reply:* ${prefs.autoStatusReply ? '✅ ON' : '❌ OFF'} ("${prefs.autoStatusReplyText}")` +
     `${rrLine}\n` +
     `╰━━━━━━━━━━━━━━━━━━┈⊷` +
     `${rrTip}\n\n` +
@@ -900,7 +938,9 @@ export function formatAutoStatusMenuMessage(params: {
     `• *${p}autoseen on* / *off* — Auto Status Seen ON/OFF\n` +
     `• *${p}autostatus seen on* / *off* — Same (Auto Seen ON/OFF)\n` +
     `• *${p}autolike on* / *off* — Auto Status Like ON/OFF\n` +
-    `• *${p}autostatus on* / *off* — Both Seen + Like ON/OFF\n` +
+    `• *${p}autostatus reply on* / *off* — Auto Status Reply ON/OFF\n` +
+    `• *${p}autostatus reply <text>* — Set reply & turn ON\n` +
+    `• *${p}autostatus on* / *off* — Seen + Like ON/OFF\n` +
     `• *${p}autostatus emoji ❤️* — Change Like emoji\n` +
     `• *${p}autoseen receipts on* — Fix WhatsApp Read Receipts\n` +
     `• *${p}ss* or *${p}save* — Save replied status`
@@ -916,6 +956,13 @@ export function parseToggleBooleanArg(value: string | null | undefined): boolean
     return false;
   }
   return null;
+}
+
+export function extractAutoStatusReplyArg(rawArgs: string | null | undefined): string {
+  return String(rawArgs || '')
+    .trim()
+    .replace(/^(?:replymsg|replytext|reply|msg|text)(?:\s+|$)/i, '')
+    .trim();
 }
 
 /**
@@ -1416,6 +1463,175 @@ export async function dispatchStatusReaction(
       };
     } catch (err: any) {
       lastError = err?.message || String(err || 'react_failed');
+    }
+  }
+
+  return {
+    sent: 0,
+    ...(lastError ? { error: lastError } : {}),
+  };
+}
+
+export interface StatusReplyTargetCandidate {
+  targetJid: string;
+  quotedStatus: {
+    key: {
+      remoteJid: 'status@broadcast';
+      id: string;
+      fromMe: false;
+      participant?: string;
+    };
+    participant?: string;
+    message: any;
+  };
+}
+
+/**
+ * Builds deduplicated 1:1 DM reply candidates quoting the original `status@broadcast` update.
+ * Prefers canonical `@s.whatsapp.net` PN JIDs first, falling back to `@lid` on `479` or delivery error.
+ */
+export function buildStatusReplyTargets(params: {
+  msg: any;
+  extraParticipants?: string[];
+  selfId?: string | null;
+  selfLid?: string | null;
+}): StatusReplyTargetCandidate[] {
+  const { msg, extraParticipants = [], selfId, selfLid } = params || ({} as any);
+  const key = msg?.key;
+  if (!key || !key.id || key.remoteJid !== 'status@broadcast' || !msg?.message) {
+    return [];
+  }
+
+  const normalizeUserJid = (raw: unknown): string => {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    if (!clean) return '';
+    if (
+      clean === 'status@broadcast' ||
+      clean.endsWith('@broadcast') ||
+      clean.endsWith('@newsletter') ||
+      clean.endsWith('@g.us')
+    ) {
+      return '';
+    }
+    return stripDeviceSuffix(clean);
+  };
+
+  const selfPn = normalizeUserJid(selfId);
+  const selfPnUser = selfPn.endsWith('@s.whatsapp.net') ? selfPn.split('@')[0] : '';
+  const selfLidNorm = normalizeUserJid(selfLid);
+  const selfLidUser = selfLidNorm.endsWith('@lid') ? selfLidNorm.split('@')[0] : '';
+
+  const isOwnJid = (jid: string): boolean => {
+    const user = jid.split('@')[0];
+    if (selfPnUser && jid.endsWith('@s.whatsapp.net') && user === selfPnUser) return true;
+    if (selfLidUser && jid.endsWith('@lid') && user === selfLidUser) return true;
+    return false;
+  };
+
+  const pnList: string[] = [];
+  const lidList: string[] = [];
+  const otherList: string[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of [
+    key.participantAlt,
+    key.remoteJidAlt,
+    key.participant,
+    ...(Array.isArray(extraParticipants) ? extraParticipants : []),
+  ]) {
+    const jid = normalizeUserJid(raw);
+    if (!jid || isOwnJid(jid) || seen.has(jid)) continue;
+    seen.add(jid);
+    if (jid.endsWith('@s.whatsapp.net')) pnList.push(jid);
+    else if (jid.endsWith('@lid') || jid.endsWith('@hosted.lid')) lidList.push(jid);
+    else otherList.push(jid);
+  }
+
+  const orderedTargets = [...pnList, ...lidList, ...otherList];
+  const originalParticipant = normalizeUserJid(key.participant);
+
+  return orderedTargets.map((targetJid) => {
+    const quoteParticipant = originalParticipant || targetJid;
+    return {
+      targetJid,
+      quotedStatus: {
+        key: {
+          remoteJid: 'status@broadcast',
+          id: String(key.id),
+          fromMe: false,
+          ...(quoteParticipant ? { participant: quoteParticipant } : {}),
+        },
+        ...(quoteParticipant ? { participant: quoteParticipant } : {}),
+        message: msg.message,
+      },
+    };
+  });
+}
+
+/**
+ * Dispatches an automated DM reply quoting a contact's WhatsApp status, with ack tracking
+ * and automatic fallback across PN/LID addressing candidates.
+ */
+export async function dispatchStatusReply(
+  sock: any,
+  candidates: StatusReplyTargetCandidate[],
+  replyText: string,
+  options?: {
+    waitForMessageAck?: (
+      id: string,
+      timeoutMs?: number
+    ) => Promise<{ ok: boolean; error?: string; timedOut?: boolean } | null>;
+    onSentMessageId?: (id: string) => void;
+  }
+): Promise<{
+  sent: number;
+  ackConfirmed?: boolean;
+  targetJid?: string;
+  messageId?: string;
+  error?: string;
+}> {
+  const cleanText = String(replyText || '').trim() || DEFAULT_STATUS_REPLY_TEXT;
+  if (!sock || typeof sock.sendMessage !== 'function' || !Array.isArray(candidates) || candidates.length === 0) {
+    return { sent: 0 };
+  }
+
+  const waitForAck = options?.waitForMessageAck;
+  let lastError: string | undefined;
+
+  for (const cand of candidates) {
+    if (!cand?.targetJid || !cand?.quotedStatus?.key?.id) continue;
+    try {
+      const sentMsg = await sock.sendMessage(
+        cand.targetJid,
+        { text: cleanText },
+        { quoted: cand.quotedStatus } as any
+      );
+      const sentId = String(sentMsg?.key?.id || '').trim();
+      if (sentId) {
+        options?.onSentMessageId?.(sentId);
+      }
+
+      if (waitForAck && sentId) {
+        const ack = await waitForAck(sentId, 1500);
+        if (ack && !ack.ok) {
+          lastError = ack.error ? `ack_error_${ack.error}` : 'ack_rejected';
+          continue;
+        }
+        return {
+          sent: 1,
+          targetJid: cand.targetJid,
+          messageId: sentId,
+          ...(ack?.ok && !ack.timedOut ? { ackConfirmed: true } : {}),
+        };
+      }
+
+      return {
+        sent: 1,
+        targetJid: cand.targetJid,
+        ...(sentId ? { messageId: sentId } : {}),
+      };
+    } catch (err: any) {
+      lastError = err?.message || String(err || 'status_reply_failed');
     }
   }
 

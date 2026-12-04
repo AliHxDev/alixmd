@@ -11,12 +11,16 @@ import {
   formatMyBotDashboard,
   formatAutoStatusMenuMessage,
   parseToggleBooleanArg,
+  extractAutoStatusReplyArg,
   isViewableStatusMessage,
   isOwnStatusBroadcast,
   buildStatusReadKeys,
   dispatchStatusViewReceipt,
+  DEFAULT_STATUS_REPLY_TEXT,
   buildStatusReactCandidates,
   dispatchStatusReaction,
+  buildStatusReplyTargets,
+  dispatchStatusReply,
   resolvePresenceTargetJids,
   shouldTriggerPresenceForMessage,
   buildPresencePulseSequence,
@@ -1051,6 +1055,110 @@ test('buildStatusReactCandidates separates PN/LID, strips device suffixes, and d
   assert.equal(throwRes.mode, 'pn');
   assert.equal(throwRes.messageId, 'OUT_RECOVER');
 });
+
+test('Auto Status Reply command parsing, prefs normalization, target building, and 479 fallback dispatch', async () => {
+  const defPrefs = normalizeSessionFeaturePrefs(null);
+  assert.equal(defPrefs.autoStatusReply, false);
+  assert.equal(defPrefs.autoStatusReplyText, DEFAULT_STATUS_REPLY_TEXT);
+
+  const customPrefs = normalizeSessionFeaturePrefs({
+    autoStatusReply: true,
+    autoStatusReplyText: '  MashAllah bhai ❤️  ',
+  });
+  assert.equal(customPrefs.autoStatusReply, true);
+  assert.equal(customPrefs.autoStatusReplyText, 'MashAllah bhai ❤️');
+
+  const parsedOn = parseSessionFeatureCommand('.autostatus reply on');
+  assert.equal(parsedOn.matched, true);
+  assert.equal(parsedOn.type, 'autostatus');
+  assert.equal(parsedOn.subCommand, 'reply');
+  assert.deepEqual(parsedOn.args, ['reply', 'on']);
+
+  const parsedText = parseSessionFeatureCommand('.autostatus reply Zabardast status! 🔥');
+  assert.equal(parsedText.matched, true);
+  assert.equal(parsedText.subCommand, 'reply');
+  assert.equal(parsedText.rawArgs, 'reply Zabardast status! 🔥');
+
+  const parsedAlias = parseSessionFeatureCommand('.autostatusreply Awesome!');
+  assert.equal(parsedAlias.matched, true);
+  assert.equal(parsedAlias.subCommand, 'reply');
+  assert.equal(parsedAlias.rawArgs, 'reply Awesome!');
+
+  const parsedReplyMsg = parseSessionFeatureCommand('.autostatus msg Hello friend');
+  assert.equal(parsedReplyMsg.matched, true);
+  assert.equal(parsedReplyMsg.subCommand, 'replymsg');
+  assert.equal(extractAutoStatusReplyArg(parsedReplyMsg.rawArgs), 'Hello friend');
+  assert.equal(extractAutoStatusReplyArg(parseSessionFeatureCommand('.autostatus reply').rawArgs), '');
+  assert.equal(extractAutoStatusReplyArg(parseSessionFeatureCommand('.autostatus msg').rawArgs), '');
+  assert.equal(extractAutoStatusReplyArg(parsedAlias.rawArgs), 'Awesome!');
+
+  const menuText = formatAutoStatusMenuMessage({
+    prefs: customPrefs,
+    prefix: '.',
+    botName: 'MR ALI MD',
+  });
+  assert.ok(menuText.includes('Auto Reply:'));
+  assert.ok(menuText.includes('MashAllah bhai ❤️'));
+  assert.ok(menuText.includes('.autostatus reply on'));
+
+  const statusMsg = {
+    key: {
+      remoteJid: 'status@broadcast',
+      id: 'ST_REPLY_1',
+      fromMe: false,
+      participant: '1122334455:0@lid',
+      remoteJidAlt: '923001234567@s.whatsapp.net',
+    },
+    message: { imageMessage: { caption: 'Trip vibes' } },
+  };
+  const targets = buildStatusReplyTargets({
+    msg: statusMsg,
+    selfId: '923286037243:14@s.whatsapp.net',
+    selfLid: '9988776655:14@lid',
+  });
+  assert.equal(targets.length, 2);
+  assert.equal(targets[0].targetJid, '923001234567@s.whatsapp.net');
+  assert.equal(targets[1].targetJid, '1122334455@lid');
+  assert.equal(targets[0].quotedStatus.key.remoteJid, 'status@broadcast');
+  assert.equal(targets[0].quotedStatus.key.participant, '1122334455@lid');
+
+  const dispatched: Array<{ jid: string; text: string; quotedId?: string }> = [];
+  const sentIds: string[] = [];
+  let seq = 0;
+  const replyRes = await dispatchStatusReply(
+    {
+      sendMessage: async (jid: string, content: any, opts: any) => {
+        seq++;
+        dispatched.push({
+          jid,
+          text: content?.text,
+          quotedId: opts?.quoted?.key?.id,
+        });
+        return { key: { id: `REPLY_OUT_${seq}` } };
+      },
+    },
+    targets,
+    'MashAllah bhai ❤️',
+    {
+      onSentMessageId: (id) => sentIds.push(id),
+      waitForMessageAck: async (id) => {
+        await Promise.resolve();
+        return id === 'REPLY_OUT_1' ? { ok: false, error: '479' } : { ok: true };
+      },
+    }
+  );
+
+  assert.equal(seq, 2);
+  assert.deepEqual(sentIds, ['REPLY_OUT_1', 'REPLY_OUT_2']);
+  assert.equal(dispatched[0].jid, '923001234567@s.whatsapp.net');
+  assert.equal(dispatched[1].jid, '1122334455@lid');
+  assert.equal(dispatched[1].text, 'MashAllah bhai ❤️');
+  assert.equal(dispatched[1].quotedId, 'ST_REPLY_1');
+  assert.equal(replyRes.sent, 1);
+  assert.equal(replyRes.targetJid, '1122334455@lid');
+  assert.equal(replyRes.ackConfirmed, true);
+});
+
 
 
 

@@ -280,12 +280,12 @@ const CATALOG_METADATA_OVERRIDES: Record<
     featured: true,
   },
   autostatus: {
-    aliases: ['autostatusseen', 'autoseen', 'autoview', 'autoviewstatus', 'autolike', 'astatus', 'asv'],
+    aliases: ['autostatusseen', 'autoseen', 'autoview', 'autoviewstatus', 'autolike', 'autostatusreply', 'autoreplystatus', 'astatus', 'asv'],
     sectionKey: 'Owner',
     subGroup: 'VIP Automation & Privacy',
     subGroupIcon: '⚡',
-    usage: '.autoseen <on/off> | .autostatus seen <on/off> | .autolike <on/off>',
-    description: 'Unified Auto Status Seen & Auto Like controls',
+    usage: '.autoseen <on/off> | .autolike <on/off> | .autostatus reply <on/off/text>',
+    description: 'Unified Auto Status Seen, Like & Auto Reply controls',
     featured: true,
   },
   anticall: {
