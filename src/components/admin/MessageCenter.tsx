@@ -240,10 +240,10 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
     <div className="space-y-6 max-w-3xl mx-auto">
       {/* Top Header */}
       <div>
-        <h2 className="text-xl sm:text-2xl font-extrabold text-white">
+        <h2 className="text-xl font-extrabold text-slate-950 tracking-tight">
           Message Dispatch Center
         </h2>
-        <p className="text-xs text-slate-400">
+        <p className="text-xs font-medium text-slate-600 mt-0.5">
           Send direct single WhatsApp messages or broadcast announcements to all contacts and groups.
         </p>
       </div>
@@ -289,20 +289,20 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
       </div>
 
       {/* Mode Switcher Tabs */}
-      <div className="grid grid-cols-2 p-2 rounded-2xl clay-well gap-2">
+      <div className="exec-glass grid grid-cols-2 p-1.5 rounded-2xl gap-1.5">
         <button
           type="button"
           onClick={() => {
             setMode('single');
             setStatusResult(null);
           }}
-          className={`py-2.5 px-4 rounded-xl text-xs sm:text-sm font-extrabold flex items-center justify-center space-x-2 transition-all cursor-pointer ${
+          className={`py-2.5 px-4 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
             mode === 'single'
-              ? 'glass-orb glass-orb-blue'
-              : 'text-[#52525b] hover:text-[#09090b]'
+              ? 'bg-slate-900 text-white shadow-sm'
+              : 'text-slate-700 hover:text-slate-950 hover:bg-slate-100/80'
           }`}
         >
-          <User className="w-4 h-4" />
+          <User className={`w-4 h-4 ${mode === 'single' ? 'text-blue-400' : 'text-slate-500'}`} />
           <span>Single Number</span>
         </button>
 
@@ -313,18 +313,18 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
             setStatusResult(null);
             fetchRecipients();
           }}
-          className={`py-2.5 px-4 rounded-xl text-xs sm:text-sm font-extrabold flex items-center justify-center space-x-2 transition-all cursor-pointer ${
+          className={`py-2.5 px-4 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
             mode === 'broadcast'
-              ? 'glass-orb glass-orb-green'
-              : 'text-[#52525b] hover:text-[#09090b]'
+              ? 'bg-slate-900 text-white shadow-sm'
+              : 'text-slate-700 hover:text-slate-950 hover:bg-slate-100/80'
           }`}
         >
-          <Users className="w-4 h-4" />
+          <Users className={`w-4 h-4 ${mode === 'broadcast' ? 'text-emerald-400' : 'text-slate-500'}`} />
           <span>Broadcast to All</span>
           {recipientStats && recipientStats.total > 0 && (
             <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-extrabold ${
-                mode === 'broadcast' ? 'bg-white/25 text-white' : 'clay-well text-[#09090b]'
+              className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold tabular-nums ${
+                mode === 'broadcast' ? 'bg-white/15 text-white' : 'bg-slate-200/80 text-slate-700'
               }`}
             >
               {recipientStats.total}
@@ -437,7 +437,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
             <button
               type="submit"
               disabled={isSending || !isConnected || !recipient.trim() || !messageText.trim()}
-              className="w-full py-3.5 px-4 rounded-2xl font-extrabold text-xs sm:text-sm glass-orb glass-orb-blue disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center space-x-2 cursor-pointer"
+              className="exec-sapphire-btn w-full py-3.5 px-4 rounded-2xl font-bold text-xs sm:text-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer"
             >
               {isSending ? (
                 <>
@@ -621,7 +621,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
                 !confirmBroadcast ||
                 getTargetAudienceCount() === 0
               }
-              className="w-full py-3.5 px-4 rounded-2xl font-extrabold text-xs sm:text-sm glass-orb glass-orb-green disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center space-x-2 cursor-pointer"
+              className="exec-emerald-btn w-full py-3.5 px-4 rounded-2xl font-bold text-xs sm:text-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer"
             >
               {isSending ? (
                 <>

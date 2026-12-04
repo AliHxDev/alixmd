@@ -222,19 +222,19 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
   return (
     <div className="space-y-6">
       {/* Header Banner */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200/80 pb-4">
         <div>
-          <div className="flex items-center space-x-2.5">
-            <Radio className="w-5 h-5 text-cyan-400" />
-            <h2 className="text-lg font-bold text-white tracking-wide">
+          <div className="flex items-center gap-2.5">
+            <Radio className="w-5 h-5 text-blue-600" />
+            <h2 className="text-xl font-extrabold text-slate-950 tracking-tight">
               Auto-Join Channels &amp; Groups
             </h2>
-            <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-300 border border-cyan-500/30">
+            <span className="text-[11px] font-mono font-bold px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200/80 tabular-nums">
               {items.filter((x) => x.enabled === 1).length} Active
             </span>
           </div>
-          <p className="text-xs text-slate-400 mt-1">
-            Whenever a WhatsApp number pairs or connects to the bot, it will automatically join/follow these channels and groups. Any newly added channel or group will also be joined automatically by connected accounts without re-pairing!
+          <p className="text-xs font-medium text-slate-600 mt-1">
+            Whenever a WhatsApp number pairs or connects to the bot, it automatically joins/follows these channels and groups.
           </p>
         </div>
 
@@ -245,12 +245,12 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
             disabled={isRunningNow || !isBotConnected}
             onClick={handleRunNow}
             title={!isBotConnected ? 'Bot must be connected to run manual join' : 'Test joining all enabled items now'}
-            className="px-4 py-2 rounded-xl text-xs font-bold bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-800 flex items-center space-x-2 cursor-pointer disabled:opacity-50 transition-colors"
+            className="exec-util-btn px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
           >
             {isRunningNow ? (
-              <RefreshCw className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+              <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-600" />
             ) : (
-              <Zap className="w-3.5 h-3.5 text-amber-400" />
+              <Zap className="w-3.5 h-3.5 text-amber-500" />
             )}
             <span>Join Now</span>
           </button>
@@ -408,7 +408,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
             <button
               type="submit"
               disabled={isSubmitting || (parsedPreview !== null && !parsedPreview.valid)}
-              className="px-5 py-2.5 rounded-2xl font-extrabold text-xs glass-orb glass-orb-blue flex items-center space-x-2 cursor-pointer disabled:opacity-50"
+              className="exec-sapphire-btn px-5 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer disabled:opacity-50"
             >
               {isSubmitting ? (
                 <>

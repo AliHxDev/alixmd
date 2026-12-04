@@ -339,11 +339,11 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
       {/* Top Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl sm:text-2xl font-extrabold text-white flex items-center space-x-2">
-            <Settings className="w-6 h-6 text-cyan-400" />
-            <span>Bot Configuration & System Settings</span>
+          <h2 className="text-xl font-extrabold text-slate-950 tracking-tight flex items-center gap-2">
+            <Settings className="w-5 h-5 text-blue-600" />
+            <span>Bot Configuration &amp; System Settings</span>
           </h2>
-          <p className="text-xs text-slate-400">
+          <p className="text-xs font-medium text-slate-600 mt-0.5">
             Control bot identity, prefix triggers, behavior flags, and automated responses.
           </p>
         </div>
@@ -351,9 +351,9 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
         <button
           type="button"
           onClick={handleResetDefaults}
-          className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-400 hover:text-slate-200 text-xs font-semibold flex items-center space-x-1.5 transition-all cursor-pointer"
+          className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
         >
-          <RotateCcw className="w-3.5 h-3.5" />
+          <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
           <span>Reset Defaults</span>
         </button>
       </div>
@@ -1333,7 +1333,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
           <button
             type="submit"
             disabled={isSaving}
-            className="w-full sm:w-auto px-6 py-3 rounded-2xl font-extrabold text-xs sm:text-sm glass-orb glass-orb-blue flex items-center justify-center space-x-2 cursor-pointer disabled:opacity-50"
+            className="exec-sapphire-btn w-full sm:w-auto px-6 py-3 rounded-xl font-bold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
           >
             {isSaving ? (
               <>

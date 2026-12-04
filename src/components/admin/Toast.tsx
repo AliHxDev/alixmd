@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle2, AlertTriangle, AlertCircle, X } from 'lucide-react';
+import { CheckCircle2, AlertTriangle, AlertCircle, Info, X } from 'lucide-react';
 
 export interface ToastMessage {
   id: string;
@@ -20,33 +20,36 @@ export const ToastContainer: React.FC<ToastProps> = ({ toasts, onDismiss }) => {
       {toasts.map((t) => (
         <div
           key={t.id}
-          className="pointer-events-auto liquid-glass-box rounded-2xl p-3.5 flex items-start space-x-3 transition-all animate-in slide-in-from-right duration-200"
+          className="pointer-events-auto exec-glass rounded-2xl p-3.5 flex items-start gap-3 transition-all"
         >
           <div
-            className={`w-7 h-7 rounded-full glass-orb shrink-0 flex items-center justify-center ${
+            className={`w-7 h-7 rounded-xl shrink-0 flex items-center justify-center border ${
               t.type === 'success'
-                ? 'glass-orb-green'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-600'
                 : t.type === 'error'
-                ? 'glass-orb-red'
+                ? 'bg-rose-50 border-rose-200 text-rose-600'
                 : t.type === 'warn'
-                ? 'glass-orb-amber'
-                : 'glass-orb-blue'
+                ? 'bg-amber-50 border-amber-200 text-amber-600'
+                : 'bg-blue-50 border-blue-200 text-blue-600'
             }`}
           >
             {t.type === 'success' ? (
-              <CheckCircle2 className="w-4 h-4 text-white" />
+              <CheckCircle2 className="w-4 h-4" />
             ) : t.type === 'error' ? (
-              <AlertCircle className="w-4 h-4 text-white" />
+              <AlertCircle className="w-4 h-4" />
+            ) : t.type === 'warn' ? (
+              <AlertTriangle className="w-4 h-4" />
             ) : (
-              <AlertTriangle className="w-4 h-4 text-[#09090b]" />
+              <Info className="w-4 h-4" />
             )}
           </div>
-          <p className="text-xs flex-1 font-bold text-[#09090b] leading-relaxed pt-0.5">
+          <p className="text-xs flex-1 font-semibold text-slate-800 leading-relaxed pt-0.5">
             {t.message}
           </p>
           <button
+            type="button"
             onClick={() => onDismiss(t.id)}
-            className="w-6 h-6 rounded-full glass-orb text-[#52525b] hover:text-[#09090b] flex items-center justify-center cursor-pointer"
+            className="w-6 h-6 rounded-lg text-slate-400 hover:text-slate-800 hover:bg-slate-100 flex items-center justify-center cursor-pointer transition-colors"
             aria-label="Dismiss toast"
           >
             <X className="w-3.5 h-3.5" />

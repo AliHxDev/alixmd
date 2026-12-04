@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Navbar } from './components/Navbar';
 import { PairingPortal } from './components/PairingPortal';
 import { AdminLogin } from './components/admin/AdminLogin';
 import { AdminDashboard } from './components/admin/AdminDashboard';
@@ -382,60 +381,26 @@ export default function App() {
   }
 
   return (
-    <div className="admin-liquid-theme min-h-screen flex flex-col selection:bg-[#5b7fff] selection:text-white">
-      {/* Ambient Glow Blobs (Soft Blue #60a5fa, Teal #14b8a6, Indigo #818cf8, Rose #fb7185 with blur(28px)) */}
-      <div className="admin-ambient-stage" aria-hidden="true">
-        <div
-          className="admin-ambient-blob admin-blob-blue"
-          style={{ width: '340px', height: '340px', top: '8%', left: '6%' }}
-        />
-        <div
-          className="admin-ambient-blob admin-blob-teal"
-          style={{ width: '300px', height: '300px', top: '26%', right: '8%' }}
-        />
-        <div
-          className="admin-ambient-blob admin-blob-indigo"
-          style={{ width: '360px', height: '360px', bottom: '12%', left: '16%' }}
-        />
-        <div
-          className="admin-ambient-blob admin-blob-rose"
-          style={{ width: '290px', height: '290px', bottom: '8%', right: '14%' }}
-        />
-      </div>
-
+    <div className="admin-executive-theme min-h-screen flex flex-col selection:bg-blue-600 selection:text-white">
       {renderDeploySetupBar()}
       {renderDeployModal()}
 
-      <Navbar
-        status={status}
-        onRefresh={async () => {
-          setIsLoading(true);
-          await fetchStatus();
-          await checkAdminAuth();
-          setIsLoading(false);
-        }}
-        isLoading={isLoading}
-        isAdminAuthenticated={isAdminAuthenticated}
-      />
-
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-10 flex flex-col justify-start relative z-10">
-        {isAdminAuthenticated && adminToken ? (
-          <AdminDashboard
-            token={adminToken}
-            onLogout={handleAdminLogout}
-            publicStatus={status}
+      {isAdminAuthenticated && adminToken ? (
+        <AdminDashboard
+          token={adminToken}
+          onLogout={handleAdminLogout}
+          publicStatus={status}
+          onBackToPublic={() => setViewMode('portal')}
+        />
+      ) : (
+        <main className="flex-1 w-full flex items-center justify-center px-4 sm:px-6 py-10 relative z-10">
+          <AdminLogin
+            onLoginSuccess={handleAdminLoginSuccess}
+            isConfigured={isAdminConfigured}
             onBackToPublic={() => setViewMode('portal')}
           />
-        ) : (
-          <div className="my-auto">
-            <AdminLogin
-              onLoginSuccess={handleAdminLoginSuccess}
-              isConfigured={isAdminConfigured}
-              onBackToPublic={() => setViewMode('portal')}
-            />
-          </div>
-        )}
-      </main>
+        </main>
+      )}
     </div>
   );
 }

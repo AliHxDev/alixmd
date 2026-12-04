@@ -95,90 +95,95 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* Header & Controls */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl sm:text-2xl font-black text-[#09090b]">
-            Connected WhatsApp Sessions
+          <h2 className="text-xl font-extrabold text-slate-950 tracking-tight">
+            Linked WhatsApp Sessions
           </h2>
-          <p className="text-xs font-medium text-[#52525b]">
+          <p className="text-xs font-medium text-slate-600 mt-0.5">
             Real-time status of authenticated WhatsApp accounts and supervisor workers.
           </p>
         </div>
 
         <button
+          type="button"
           onClick={onRefresh}
           disabled={isLoading}
-          className="px-4 py-2 rounded-2xl glass-orb text-[#18181b] text-xs font-extrabold flex items-center space-x-1.5 cursor-pointer"
+          className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
         >
-          <RefreshCw className={`w-3.5 h-3.5 text-[#2b44b8] ${isLoading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-3.5 h-3.5 text-blue-600 ${isLoading ? 'animate-spin' : ''}`} />
           <span>Refresh List</span>
         </button>
       </div>
 
       {/* Persistent Key & Session Protection Banner */}
-      <div className="liquid-glass-box rounded-2xl p-4 flex items-center space-x-3.5 text-xs">
-        <div className="w-10 h-10 rounded-full glass-orb glass-orb-green flex items-center justify-center shrink-0">
-          <ShieldCheck className="w-5 h-5 text-white" />
+      <div className="exec-glass rounded-2xl p-4 flex items-center gap-3.5 text-xs">
+        <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200/80 text-emerald-600 flex items-center justify-center shrink-0">
+          <ShieldCheck className="w-5 h-5" />
         </div>
         <div>
-          <span className="font-black text-[#09090b] block">Persistent Session Vault Active</span>
-          <span className="text-[#52525b] font-medium text-[11px] leading-relaxed">
+          <span className="font-extrabold text-slate-950 block">Persistent Session Vault Active</span>
+          <span className="text-slate-600 font-medium text-[11px] leading-relaxed">
             All Baileys cryptographic keypairs, pre-keys, and credentials are automatically mirrored
-            to SQLite and disk backups. Bot updates, restarts, and redeployments will never lose
-            paired WhatsApp numbers.
+            to SQLite and encrypted cloud backups. Restarts and updates preserve paired numbers.
           </span>
         </div>
       </div>
 
       {/* Search and Filters Bar */}
-      <div className="liquid-glass-box rounded-2xl p-4 flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
+      <div className="exec-glass rounded-2xl p-4 flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
         <div className="relative flex-1">
-          <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-[#71717a]">
+          <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none z-10 text-slate-400">
             <Search className="w-4 h-4" />
           </div>
           <input
             type="text"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Search by WhatsApp phone number..."
-            className="w-full pl-10 pr-3.5 py-2 rounded-xl clay-well text-xs font-semibold text-[#09090b] placeholder-[#71717a]"
+            placeholder="Search by WhatsApp phone number or display name..."
+            className="exec-input w-full pl-10 pr-4 py-2.5 rounded-xl text-xs font-semibold"
           />
         </div>
 
-        <div className="flex items-center space-x-1.5 shrink-0 text-xs">
-          <span className="text-[#52525b] font-bold text-[11px] mr-1">Status:</span>
-          {[
-            { id: 'all', label: 'All' },
-            { id: 'connected', label: 'Connected' },
-            { id: 'disconnected', label: 'Standby' },
-          ].map((item) => (
-            <button
-              key={item.id}
-              onClick={() => setStatusFilter(item.id as any)}
-              className={`px-3.5 py-1.5 rounded-xl capitalize font-extrabold transition-all cursor-pointer ${
-                statusFilter === item.id
-                  ? 'glass-orb glass-orb-blue'
-                  : 'clay-well text-[#52525b] hover:text-[#09090b]'
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
+        <div className="flex items-center gap-2 shrink-0 text-xs">
+          <span className="text-[11px] font-semibold text-slate-500 tabular-nums hidden md:inline">
+            Showing {filteredSessions.length} of {sessions.length}
+          </span>
+          <div className="flex items-center gap-1 bg-slate-100/90 p-1 rounded-xl border border-slate-200/80">
+            {[
+              { id: 'all', label: 'All' },
+              { id: 'connected', label: 'Connected' },
+              { id: 'disconnected', label: 'Standby' },
+            ].map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setStatusFilter(item.id as any)}
+                className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
+                  statusFilter === item.id
+                    ? 'bg-slate-900 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-950'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
       {/* Sessions List */}
       {filteredSessions.length === 0 ? (
-        <div className="liquid-glass-box rounded-3xl p-12 text-center space-y-3">
-          <div className="w-12 h-12 rounded-full glass-orb flex items-center justify-center mx-auto text-[#52525b]">
+        <div className="exec-glass rounded-3xl p-12 text-center space-y-3">
+          <div className="w-12 h-12 rounded-2xl bg-slate-100 border border-slate-200 flex items-center justify-center mx-auto text-slate-500">
             <WifiOff className="w-6 h-6" />
           </div>
-          <h3 className="text-base font-black text-[#09090b]">No Active Sessions Found</h3>
-          <p className="text-xs font-medium text-[#52525b] max-w-sm mx-auto">
+          <h3 className="text-base font-extrabold text-slate-950">No Active Sessions Found</h3>
+          <p className="text-xs font-medium text-slate-600 max-w-sm mx-auto">
             There are currently no authenticated WhatsApp sessions matching your filter. Link an
-            account via your Vercel pairing portal.
+            account via the public pairing portal.
           </p>
         </div>
       ) : (
@@ -189,28 +194,35 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
             return (
               <div
                 key={s.id}
-                className="liquid-glass-box clay-board rounded-3xl p-5 sm:p-6 space-y-5"
+                className="exec-glass rounded-3xl p-5 sm:p-6 space-y-5"
               >
                 {/* Top session info */}
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-center space-x-3.5">
-                    <div className="w-12 h-12 rounded-full glass-orb glass-orb-blue flex items-center justify-center text-white shrink-0">
-                      <Smartphone className="w-6 h-6" />
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-center gap-3.5">
+                    <div className="w-12 h-12 rounded-2xl exec-navy flex items-center justify-center text-blue-400 shrink-0 shadow-sm">
+                      <Smartphone className="w-5 h-5" />
                     </div>
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="text-lg font-black text-[#09090b] font-mono">
+                        <h3 className="text-lg font-extrabold text-blue-700 font-mono tabular-nums">
                           +{s.phoneNumber}
                         </h3>
                         <span
-                          className={`px-2.5 py-0.5 rounded-full text-[10px] font-mono font-extrabold ${
-                            isConn ? 'glass-orb glass-orb-green' : 'glass-orb'
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                            isConn
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200/80'
+                              : 'bg-slate-100 text-slate-600 border-slate-200/80'
                           }`}
                         >
-                          {isConn ? 'WhatsApp Connected' : 'Unlinked / Offline'}
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              isConn ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                            }`}
+                          />
+                          <span>{isConn ? 'Active' : 'Standby / Offline'}</span>
                         </span>
                       </div>
-                      <p className="text-xs font-semibold text-[#52525b]">
+                      <p className="text-xs font-medium text-slate-600 mt-0.5">
                         {s.displayName ||
                           (s.isPrimary ? 'Primary Active Account' : 'WhatsApp Companion')}
                       </p>
@@ -220,9 +232,10 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                   {/* Actions */}
                   <div className="flex flex-wrap items-center gap-2">
                     <button
+                      type="button"
                       onClick={() => handleReconnectClick(s.id)}
                       disabled={actionLoading !== null}
-                      className="px-3.5 py-2 rounded-xl glass-orb glass-orb-blue text-xs font-extrabold flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+                      className="exec-sapphire-btn px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                       title="Reconnect WhatsApp socket"
                     >
                       <RotateCcw
@@ -234,13 +247,14 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                     </button>
 
                     <button
+                      type="button"
                       onClick={handleRestartWorkerClick}
                       disabled={actionLoading !== null}
-                      className="px-3.5 py-2 rounded-xl glass-orb glass-orb-amber text-xs font-extrabold flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+                      className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                       title="Restart background bot worker"
                     >
                       <Zap
-                        className={`w-3.5 h-3.5 ${
+                        className={`w-3.5 h-3.5 text-amber-600 ${
                           actionLoading === 'restart-worker' ? 'animate-spin' : ''
                         }`}
                       />
@@ -248,68 +262,69 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                     </button>
 
                     <button
+                      type="button"
                       onClick={() => handleDisconnectClick(s.id)}
                       disabled={actionLoading !== null}
-                      className="px-3.5 py-2 rounded-xl glass-orb glass-orb-red text-xs font-extrabold flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+                      className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/80 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
                       title="Unlink credentials and reset session"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span>Unlink Session</span>
+                      <span>Unlink</span>
                     </button>
                   </div>
                 </div>
 
                 {/* Metrics Breakdown Grid */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 text-xs">
-                  <div className="p-3 rounded-2xl clay-well">
-                    <span className="text-[#52525b] font-semibold text-[11px] block">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                  <div className="p-3 rounded-2xl bg-slate-50/90 border border-slate-200/70">
+                    <span className="text-slate-500 font-bold text-[10px] uppercase tracking-wider block">
                       Worker Status
                     </span>
-                    <span className="font-extrabold text-[#09090b] flex items-center space-x-1.5 mt-0.5">
-                      <span className="w-2 h-2 rounded-full bg-[#1d755d] animate-pulse" />
+                    <span className="font-bold text-slate-900 flex items-center gap-1.5 mt-1">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
                       <span className="capitalize">{s.botWorkerStatus || 'Operational'}</span>
                     </span>
                   </div>
 
-                  <div className="p-3 rounded-2xl clay-well">
-                    <span className="text-[#52525b] font-semibold text-[11px] block">
+                  <div className="p-3 rounded-2xl bg-slate-50/90 border border-slate-200/70">
+                    <span className="text-slate-500 font-bold text-[10px] uppercase tracking-wider block">
                       Session Health
                     </span>
-                    <span className="font-extrabold text-[#0f4737] font-mono mt-0.5 block">
-                      {s.sessionHealth || '100% (Optimal)'}
+                    <span className="font-bold text-emerald-700 font-mono mt-1 block">
+                      {s.sessionHealth || '100% Optimal'}
                     </span>
                   </div>
 
-                  <div className="p-3 rounded-2xl clay-well">
-                    <span className="text-[#52525b] font-semibold text-[11px] block">
+                  <div className="p-3 rounded-2xl bg-slate-50/90 border border-slate-200/70">
+                    <span className="text-slate-500 font-bold text-[10px] uppercase tracking-wider block">
                       Messages Processed
                     </span>
-                    <span className="font-extrabold text-[#2b44b8] font-mono mt-0.5 block">
+                    <span className="font-extrabold text-blue-700 font-mono tabular-nums mt-1 block">
                       {s.processedMessagesCount}
                     </span>
                   </div>
 
-                  <div className="p-3 rounded-2xl clay-well">
-                    <span className="text-[#52525b] font-semibold text-[11px] block">
+                  <div className="p-3 rounded-2xl bg-slate-50/90 border border-slate-200/70">
+                    <span className="text-slate-500 font-bold text-[10px] uppercase tracking-wider block">
                       Commands Executed
                     </span>
-                    <span className="font-extrabold text-[#4c1d95] font-mono mt-0.5 block">
+                    <span className="font-extrabold text-indigo-700 font-mono tabular-nums mt-1 block">
                       {s.executedCommandsCount}
                     </span>
                   </div>
                 </div>
 
                 {/* Timestamps */}
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-[#71717a] pt-1">
-                  <div className="flex items-center space-x-1.5 font-mono">
-                    <Clock className="w-3.5 h-3.5 text-[#2b44b8]" />
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-slate-500 pt-1 border-t border-slate-200/60">
+                  <div className="flex items-center gap-1.5 font-mono tabular-nums">
+                    <Clock className="w-3.5 h-3.5 text-blue-600" />
                     <span>
                       Connected:{' '}
                       {s.connectedAt ? new Date(s.connectedAt).toLocaleString() : 'N/A'}
                     </span>
                   </div>
-                  <div className="flex items-center space-x-1.5 font-mono">
-                    <Activity className="w-3.5 h-3.5 text-[#1d755d]" />
+                  <div className="flex items-center gap-1.5 font-mono tabular-nums">
+                    <Activity className="w-3.5 h-3.5 text-emerald-600" />
                     <span>
                       Last Activity:{' '}
                       {s.lastActivityAt ? new Date(s.lastActivityAt).toLocaleTimeString() : 'N/A'}

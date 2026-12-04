@@ -58,6 +58,7 @@ interface CommandManagerProps {
   onReloadCommand?: (id: number) => Promise<any>;
   onDownloadAllCommandsZip?: () => void;
   isDownloadingCommandsZip?: boolean;
+  openCreateSignal?: number;
   token: string;
 }
 
@@ -74,9 +75,16 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
   onReloadCommand,
   onDownloadAllCommandsZip,
   isDownloadingCommandsZip = false,
+  openCreateSignal = 0,
   token,
 }) => {
   const [activeTab, setActiveTab] = useState<'list' | 'master_prompt' | 'upload' | 'categories' | 'template_builder'>('list');
+
+  useEffect(() => {
+    if (openCreateSignal > 0) {
+      setActiveTab('upload');
+    }
+  }, [openCreateSignal]);
   const [localDownloadingZip, setLocalDownloadingZip] = useState(false);
 
   const handleTriggerAllCommandsZip = async () => {
@@ -604,202 +612,187 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
   };
 
   return (
-    <div className="space-y-6">
-      {/* Top Header & Metrics Banner */}
-      <div className="liquid-glass-box clay-board rounded-3xl p-5 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center space-x-2 text-xs font-extrabold text-[#2b44b8] mb-1">
-            <Terminal className="w-4 h-4" />
-            <span className="uppercase tracking-widest font-mono">Dynamic Command Registry</span>
-          </div>
-          <h2 className="text-xl sm:text-2xl font-black text-[#09090b] tracking-tight">
-            Advanced Command Management
-          </h2>
-          <p className="text-xs text-[#52525b] font-semibold">
-            Upload JavaScript plugins, configure prefix (<code className="text-[#1a297a] font-mono font-bold">{configuredPrefix}</code>), and manage categories with live registration.
-          </p>
-        </div>
-
-        {/* Tab Navigation Switcher */}
-        <div className="flex flex-wrap items-center gap-2 p-2 rounded-2xl clay-well text-xs">
+    <div className="space-y-4">
+      {/* Compact Command Workspace Toolbar */}
+      <div className="exec-glass rounded-2xl p-3 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+        {/* Sub-Tab Segmented Switcher */}
+        <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100/90 border border-slate-200/80 text-xs">
           <button
+            type="button"
             onClick={() => setActiveTab('list')}
-            className={`px-3.5 py-2 rounded-xl font-extrabold transition-all cursor-pointer flex items-center space-x-1.5 ${
+            className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
               activeTab === 'list'
-                ? 'glass-orb glass-orb-blue'
-                : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-950'
             }`}
           >
-            <Terminal className="w-3.5 h-3.5" />
-            <span>All Commands ({commands.length})</span>
+            <Terminal className={`w-3.5 h-3.5 ${activeTab === 'list' ? 'text-blue-400' : 'text-slate-500'}`} />
+            <span>All Commands</span>
+            <span className={`font-mono text-[10px] tabular-nums ${activeTab === 'list' ? 'text-slate-300' : 'text-slate-500'}`}>
+              ({totalInstalled})
+            </span>
           </button>
 
           <button
-            onClick={() => {
-              setActiveTab('master_prompt');
-              if (!masterPrompt) fetchMasterPrompt();
-            }}
-            className={`px-3.5 py-2 rounded-xl font-extrabold transition-all cursor-pointer flex items-center space-x-1.5 ${
-              activeTab === 'master_prompt'
-                ? 'glass-orb glass-orb-amber'
-                : 'text-[#92400e] hover:text-[#09090b] bg-amber-400/20 border border-amber-500/30'
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>Master Prompt</span>
-          </button>
-
-          <button
+            type="button"
             onClick={() => setActiveTab('upload')}
-            className={`px-3.5 py-2 rounded-xl font-extrabold transition-all cursor-pointer flex items-center space-x-1.5 ${
+            className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
               activeTab === 'upload'
-                ? 'glass-orb glass-orb-blue'
-                : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-950'
             }`}
           >
-            <Upload className="w-3.5 h-3.5" />
+            <Upload className={`w-3.5 h-3.5 ${activeTab === 'upload' ? 'text-emerald-400' : 'text-slate-500'}`} />
             <span>Upload .JS</span>
           </button>
 
           <button
-            onClick={() => setActiveTab('categories')}
-            className={`px-3.5 py-2 rounded-xl font-extrabold transition-all cursor-pointer flex items-center space-x-1.5 ${
-              activeTab === 'categories'
-                ? 'glass-orb glass-orb-blue'
-                : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
-            }`}
-          >
-            <Folder className="w-3.5 h-3.5" />
-            <span>Categories</span>
-          </button>
-
-          <button
+            type="button"
             onClick={() => {
               resetForm();
               setActiveTab('template_builder');
             }}
-            className={`px-3.5 py-2 rounded-xl font-extrabold transition-all cursor-pointer flex items-center space-x-1.5 ${
+            className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
               activeTab === 'template_builder'
-                ? 'glass-orb glass-orb-blue'
-                : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-950'
             }`}
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Template Command</span>
+            <Plus className={`w-3.5 h-3.5 ${activeTab === 'template_builder' ? 'text-blue-400' : 'text-slate-500'}`} />
+            <span>Template</span>
           </button>
 
           <button
+            type="button"
+            onClick={() => setActiveTab('categories')}
+            className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+              activeTab === 'categories'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-950'
+            }`}
+          >
+            <Folder className={`w-3.5 h-3.5 ${activeTab === 'categories' ? 'text-indigo-400' : 'text-slate-500'}`} />
+            <span>Categories</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('master_prompt');
+              if (!masterPrompt) fetchMasterPrompt();
+            }}
+            className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+              activeTab === 'master_prompt'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'text-amber-700 hover:text-amber-900'
+            }`}
+          >
+            <Sparkles className={`w-3.5 h-3.5 ${activeTab === 'master_prompt' ? 'text-amber-400' : 'text-amber-500'}`} />
+            <span>Master Prompt</span>
+          </button>
+        </div>
+
+        {/* Right Quick Tools & Inline Micro Stats */}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <span className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100/90 border border-slate-200/70 text-[11px] font-mono font-bold text-slate-600 tabular-nums">
+            <span>Prefix {configuredPrefix}</span>
+            <span className="text-slate-300">•</span>
+            <span className="text-indigo-700">{jsCount} JS</span>
+            <span className="text-slate-300">•</span>
+            <span className="text-emerald-700">{enabledCount} Active</span>
+          </span>
+
+          {errorCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setFilterErrorsOnly(!filterErrorsOnly);
+                setCmdPage(1);
+              }}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                filterErrorsOnly
+                  ? 'bg-rose-600 text-white border-rose-600'
+                  : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+              }`}
+            >
+              <AlertCircle className="w-3.5 h-3.5" />
+              <span className="tabular-nums">{errorCount} Errors</span>
+            </button>
+          )}
+
+          <button
+            type="button"
             onClick={handleOpenMenuPreview}
-            className="px-3.5 py-2 rounded-xl font-extrabold transition-all cursor-pointer flex items-center space-x-1.5 glass-orb glass-orb-green"
+            className="exec-util-btn px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
             title="Preview dynamic WhatsApp .menu output"
           >
-            <Bot className="w-3.5 h-3.5" />
+            <Bot className="w-3.5 h-3.5 text-emerald-600" />
             <span>Preview Menu</span>
           </button>
 
           <button
+            type="button"
             onClick={handleTriggerAllCommandsZip}
             disabled={isDownloadingCommandsZip || localDownloadingZip}
-            className="px-3.5 py-2 rounded-xl font-extrabold transition-all cursor-pointer flex items-center space-x-1.5 glass-orb glass-orb-purple disabled:opacity-60"
+            className="exec-util-btn px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             title="Download all bot commands from A to Z in a single .ZIP archive"
           >
             {isDownloadingCommandsZip || localDownloadingZip ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
             ) : (
-              <Download className="w-3.5 h-3.5" />
+              <Download className="w-3.5 h-3.5 text-blue-600" />
             )}
-            <span>{isDownloadingCommandsZip || localDownloadingZip ? 'Packing A–Z ZIP...' : 'Download All A–Z (.ZIP)'}</span>
+            <span>{isDownloadingCommandsZip || localDownloadingZip ? 'Packing...' : 'Export A–Z'}</span>
           </button>
         </div>
       </div>
 
-      {/* Metrics Counter Bar */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5 text-xs">
-        <div className="liquid-glass-box clay-board rounded-2xl p-4 flex items-center justify-between">
-          <div>
-            <span className="text-[11px] text-[#52525b] font-extrabold uppercase tracking-wider block">Total Installed</span>
-            <span className="text-2xl font-black text-[#09090b] font-mono tabular-nums">{totalInstalled}</span>
-          </div>
-          <div className="w-10 h-10 rounded-full glass-orb glass-orb-blue flex items-center justify-center">
-            <Terminal className="w-4 h-4 text-white" />
-          </div>
-        </div>
-
-        <div className="liquid-glass-box clay-board rounded-2xl p-4 flex items-center justify-between">
-          <div>
-            <span className="text-[11px] text-[#52525b] font-extrabold uppercase tracking-wider block">Active in Menu</span>
-            <span className="text-2xl font-black text-[#0f4737] font-mono tabular-nums">{enabledCount}</span>
-          </div>
-          <div className="w-10 h-10 rounded-full glass-orb glass-orb-green flex items-center justify-center">
-            <Check className="w-4 h-4 text-white" />
-          </div>
-        </div>
-
-        <div className="liquid-glass-box clay-board rounded-2xl p-4 flex items-center justify-between">
-          <div>
-            <span className="text-[11px] text-[#52525b] font-extrabold uppercase tracking-wider block">JS Sandboxed Plugins</span>
-            <span className="text-2xl font-black text-[#4c1d95] font-mono tabular-nums">{jsCount}</span>
-          </div>
-          <div className="w-10 h-10 rounded-full glass-orb glass-orb-purple flex items-center justify-center">
-            <Code2 className="w-4 h-4 text-white" />
-          </div>
-        </div>
-
-        <div
-          onClick={() => {
-            setFilterErrorsOnly(!filterErrorsOnly);
-            setCmdPage(1);
-          }}
-          className={`liquid-glass-box clay-board rounded-2xl p-4 flex items-center justify-between cursor-pointer transition-all ${
-            filterErrorsOnly ? 'ring-2 ring-[#d93d2a]' : ''
-          }`}
-        >
-          <div>
-            <span className="text-[11px] text-[#52525b] font-extrabold uppercase tracking-wider block">Runtime Errors</span>
-            <span className={`text-2xl font-black font-mono tabular-nums ${errorCount > 0 ? 'text-[#961f12]' : 'text-[#09090b]'}`}>
-              {errorCount}
-            </span>
-          </div>
-          <div className="w-10 h-10 rounded-full glass-orb glass-orb-red flex items-center justify-center">
-            <AlertCircle className={`w-4 h-4 text-white ${errorCount > 0 ? 'animate-pulse' : ''}`} />
-          </div>
-        </div>
-      </div>
-
       {/* ==================================================== */}
-      {/* TAB 1: ALL INSTALLED COMMANDS */}
+      {/* TAB 1: ALL INSTALLED COMMANDS (SECTION 6)            */}
       {/* ==================================================== */}
       {activeTab === 'list' && (
         <div className="space-y-4">
-          {/* Search, Category Filter, and Error Filter */}
-          <div className="liquid-glass-box clay-board rounded-3xl p-4 flex flex-col gap-3">
-            <div className="relative w-full">
-              <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-[#71717a]">
-                <Search className="w-4 h-4" />
+          {/* High-Contrast Search Bar + Record Counter + Category Filter */}
+          <div className="exec-glass rounded-3xl p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+              <div className="relative flex-1">
+                <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none z-10 text-slate-400">
+                  <Search className="w-4 h-4" />
+                </div>
+                <input
+                  type="text"
+                  value={searchTerm}
+                  onChange={(e) => {
+                    setSearchTerm(e.target.value);
+                    setCmdPage(1);
+                  }}
+                  placeholder="Search commands by identifier, alias, category, or description..."
+                  className="exec-input w-full pl-10 pr-4 py-2.5 rounded-2xl text-xs font-semibold"
+                />
               </div>
-              <input
-                type="text"
-                value={searchTerm}
-                onChange={(e) => {
-                  setSearchTerm(e.target.value);
-                  setCmdPage(1);
-                }}
-                placeholder="Search commands by name, description, alias, or category..."
-                className="w-full pl-10 pr-4 py-2.5 rounded-2xl clay-well text-xs font-semibold text-[#09090b] placeholder-[#71717a]"
-              />
+
+              <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+                <span className="text-xs font-semibold text-slate-500 tabular-nums px-3 py-2 rounded-xl bg-slate-100/80 border border-slate-200/70">
+                  Showing <strong className="text-slate-900 font-mono">{paginatedCommands.length}</strong> of{' '}
+                  <strong className="text-slate-900 font-mono">{filteredCommands.length}</strong> records
+                </span>
+              </div>
             </div>
 
-            <div className="flex items-center space-x-1.5 w-full text-xs overflow-x-auto pb-1 no-scrollbar">
-              <span className="text-[#52525b] font-extrabold text-[11px] mr-1 shrink-0">Category:</span>
+            <div className="flex items-center gap-1.5 w-full text-xs overflow-x-auto pb-0.5 no-scrollbar">
+              <span className="text-slate-500 font-bold text-[10px] uppercase tracking-widest mr-1 shrink-0">
+                Category:
+              </span>
               <button
+                type="button"
                 onClick={() => {
                   setSelectedCategory('all');
                   setCmdPage(1);
                 }}
-                className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer shrink-0 ${
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0 tabular-nums ${
                   selectedCategory === 'all'
-                    ? 'glass-orb glass-orb-blue'
-                    : 'clay-well text-[#52525b] hover:text-[#09090b]'
+                    ? 'bg-slate-900 text-white shadow-xs'
+                    : 'bg-white/90 border border-slate-200/80 text-slate-700 hover:text-slate-950 hover:bg-slate-100'
                 }`}
               >
                 All ({commands.length})
@@ -807,14 +800,15 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
               {categoryNames.map((cat) => (
                 <button
                   key={cat}
+                  type="button"
                   onClick={() => {
                     setSelectedCategory(cat);
                     setCmdPage(1);
                   }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0 ${
                     selectedCategory === cat
-                      ? 'glass-orb glass-orb-blue'
-                      : 'clay-well text-[#52525b] hover:text-[#09090b]'
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'bg-white/90 border border-slate-200/80 text-slate-700 hover:text-slate-950 hover:bg-slate-100'
                   }`}
                 >
                   {cat}
@@ -823,25 +817,25 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
             </div>
           </div>
 
-          {/* Commands Table */}
-          <div className="liquid-glass-box clay-board rounded-3xl overflow-hidden">
+          {/* DESKTOP DATA TABLE (hidden on mobile, visible md+) */}
+          <div className="hidden md:block exec-glass rounded-3xl overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
-                <thead className="clay-well text-[#18181b] uppercase tracking-wider font-extrabold text-[10px] border-b border-white/60">
+                <thead className="bg-slate-100/70 text-slate-600 uppercase tracking-wider font-black text-[10px] border-b border-slate-200/80">
                   <tr>
-                    <th className="py-3.5 px-4">Command</th>
+                    <th className="py-3.5 px-5">Command</th>
                     <th className="py-3.5 px-4">Category</th>
                     <th className="py-3.5 px-4">Description</th>
-                    <th className="py-3.5 px-4">Type & Source</th>
+                    <th className="py-3.5 px-4">Module</th>
                     <th className="py-3.5 px-4 text-center">Status</th>
-                    <th className="py-3.5 px-4 text-right">Actions</th>
+                    <th className="py-3.5 px-5 text-right">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-white/60">
+                <tbody className="divide-y divide-slate-200/60">
                   {filteredCommands.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-12 text-center text-[#52525b] font-semibold text-xs">
-                        No commands matching your filter. Use "Upload .JS" or "Template Command" to add commands.
+                      <td colSpan={6} className="py-12 text-center text-slate-500 font-semibold text-xs">
+                        No commands match your search filter. Click &ldquo;Create Command&rdquo; to add one.
                       </td>
                     </tr>
                   ) : (
@@ -849,113 +843,120 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
                       const isJs = c.is_js === 1;
 
                       return (
-                        <tr key={c.id} className="hover:bg-white/35 transition-colors">
-                          <td className="py-3.5 px-4">
-                            <div className="flex items-center space-x-2">
-                              <span className="font-mono font-extrabold text-sm text-[#1a297a]">
+                        <tr key={c.id} className="hover:bg-blue-50/50 transition-colors">
+                          <td className="py-3.5 px-5">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono font-bold text-sm text-blue-700">
                                 {configuredPrefix}{c.name}
                               </span>
                               {c.aliases && (
-                                <span className="text-[10px] text-[#71717a] font-mono font-semibold">
+                                <span className="text-[10px] text-slate-500 font-mono font-semibold truncate max-w-[140px]">
                                   ({c.aliases.split(',').map((a) => `${configuredPrefix}${a}`).join(', ')})
                                 </span>
                               )}
                             </div>
                             {c.last_error && (
                               <button
+                                type="button"
                                 onClick={() => setErrorModal({ name: c.name, error: c.last_error! })}
-                                className="inline-flex items-center space-x-1 mt-1 text-[10px] glass-orb glass-orb-red px-2 py-0.5 rounded-full cursor-pointer"
+                                className="inline-flex items-center gap-1 mt-1 text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200 px-2 py-0.5 rounded-full cursor-pointer hover:bg-rose-100"
                               >
                                 <AlertCircle className="w-3 h-3 shrink-0" />
-                                <span className="truncate max-w-[200px]">Runtime Error: {c.last_error}</span>
+                                <span className="truncate max-w-[200px]">Error: {c.last_error}</span>
                               </button>
                             )}
                           </td>
 
                           <td className="py-3.5 px-4">
-                            <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-full clay-well text-[#18181b] text-[11px] font-bold">
-                              <span>{c.category || 'General'}</span>
+                            <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 border border-slate-200/70 text-[11px] font-bold tabular-nums">
+                              {c.category || 'General'}
                             </span>
                           </td>
 
-                          <td className="py-3.5 px-4 max-w-xs truncate text-[#52525b] font-medium">
+                          <td className="py-3.5 px-4 max-w-xs truncate text-slate-600 font-medium">
                             {c.description || (isJs ? 'JavaScript plugin' : c.response)}
                           </td>
 
                           <td className="py-3.5 px-4 whitespace-nowrap">
-                            <div className="flex items-center space-x-1.5">
-                              {isJs ? (
-                                <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg clay-well text-[#4c1d95] text-[10px] font-mono font-extrabold">
-                                  <FileCode className="w-3 h-3" />
-                                  <span>{c.file_name || `${c.name}.js`}</span>
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg clay-well text-[#52525b] text-[10px] font-mono font-bold">
-                                  <span>Template</span>
-                                </span>
-                              )}
-                            </div>
+                            {isJs ? (
+                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 border border-slate-200/70 text-[11px] font-mono font-semibold tabular-nums">
+                                <FileCode className="w-3 h-3 text-indigo-600" />
+                                <span>{c.file_name || `${c.name}.js`}</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600 border border-slate-200/70 text-[11px] font-mono font-semibold">
+                                Template
+                              </span>
+                            )}
                           </td>
 
                           <td className="py-3.5 px-4 text-center">
                             <button
+                              type="button"
                               onClick={() => onToggleCommand(c.id, c.enabled !== 1)}
-                              className={`px-3 py-1 rounded-full text-[10px] font-extrabold transition-all cursor-pointer ${
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border transition-all cursor-pointer ${
                                 c.enabled === 1
-                                  ? 'glass-orb glass-orb-green'
-                                  : 'clay-well text-[#71717a]'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200/90 hover:bg-emerald-100'
+                                  : 'bg-slate-100 text-slate-500 border-slate-200/90 hover:bg-slate-200/70'
                               }`}
                             >
-                              {c.enabled === 1 ? 'Enabled' : 'Disabled'}
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full ${
+                                  c.enabled === 1 ? 'bg-emerald-500' : 'bg-slate-400'
+                                }`}
+                              />
+                              <span>{c.enabled === 1 ? 'Active' : 'Paused'}</span>
                             </button>
                           </td>
 
-                          <td className="py-3.5 px-4 text-right space-x-1.5 whitespace-nowrap">
-                            {/* Broadcast Announcement to Connected Numbers */}
-                            <button
-                              onClick={() => handleNotifyCommand(c)}
-                              disabled={isBroadcastingNotify === c.id}
-                              className="w-8 h-8 rounded-full glass-orb glass-orb-amber inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
-                              title="Broadcast WhatsApp announcement about this command to all connected numbers"
-                            >
-                              <Bell className={`w-3.5 h-3.5 ${isBroadcastingNotify === c.id ? 'animate-bounce' : ''}`} />
-                            </button>
+                          <td className="py-3.5 px-5 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleStartEdit(c)}
+                                className="w-8 h-8 rounded-xl bg-white border border-slate-200/90 text-slate-700 hover:text-blue-700 hover:border-blue-300 hover:bg-blue-50 inline-flex items-center justify-center transition-colors cursor-pointer"
+                                title="Edit Source Code"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
 
-                            {/* View / Edit Code Button */}
-                            <button
-                              onClick={() => handleStartEdit(c)}
-                              className="w-8 h-8 rounded-full glass-orb glass-orb-blue inline-flex items-center justify-center cursor-pointer"
-                              title="View & Edit Source Code"
-                            >
-                              <Code2 className="w-3.5 h-3.5" />
-                            </button>
+                              <button
+                                type="button"
+                                onClick={() => handleReload(c.id)}
+                                className="w-8 h-8 rounded-xl bg-white border border-slate-200/90 text-slate-700 hover:text-emerald-700 hover:border-emerald-300 hover:bg-emerald-50 inline-flex items-center justify-center transition-colors cursor-pointer"
+                                title="Reload & Test in Sandbox"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                              </button>
 
-                            {/* Reload Button */}
-                            <button
-                              onClick={() => handleReload(c.id)}
-                              className="w-8 h-8 rounded-full glass-orb glass-orb-green inline-flex items-center justify-center cursor-pointer"
-                              title="Reload & Test in Sandbox"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                            </button>
+                              <button
+                                type="button"
+                                onClick={() => handleNotifyCommand(c)}
+                                disabled={isBroadcastingNotify === c.id}
+                                className="w-8 h-8 rounded-xl bg-white border border-slate-200/90 text-slate-700 hover:text-amber-700 hover:border-amber-300 hover:bg-amber-50 inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50"
+                                title="Broadcast Announcement to Connected Numbers"
+                              >
+                                <Bell className={`w-3.5 h-3.5 ${isBroadcastingNotify === c.id ? 'animate-bounce' : ''}`} />
+                              </button>
 
-                            {/* Download Button */}
-                            <button
-                              onClick={() => handleDownload(c)}
-                              className="w-8 h-8 rounded-full glass-orb glass-orb-purple inline-flex items-center justify-center cursor-pointer"
-                              title="Download .js file"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                            </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDownload(c)}
+                                className="w-8 h-8 rounded-xl bg-white border border-slate-200/90 text-slate-700 hover:text-indigo-700 hover:border-indigo-300 hover:bg-indigo-50 inline-flex items-center justify-center transition-colors cursor-pointer"
+                                title="Download .js file"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                              </button>
 
-                            {/* Delete Button */}
-                            <button
-                              onClick={() => setDeleteConfirmCommand(c)}
-                              className="w-8 h-8 rounded-full glass-orb glass-orb-red inline-flex items-center justify-center cursor-pointer"
-                              title="Delete command"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteConfirmCommand(c)}
+                                className="w-8 h-8 rounded-xl bg-rose-50/90 border border-rose-200/80 text-rose-600 hover:text-rose-800 hover:bg-rose-100 inline-flex items-center justify-center transition-colors cursor-pointer"
+                                title="Delete command"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -965,31 +966,169 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
               </table>
             </div>
 
-            {/* Fast Pagination Bar */}
+            {/* Desktop Pagination Footer */}
             {filteredCommands.length > CMD_PAGE_SIZE && (
-              <div className="px-5 py-3.5 border-t border-white/60 clay-well flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
-                <span className="font-mono font-bold text-[#52525b]">
-                  Showing {(safeCmdPage - 1) * CMD_PAGE_SIZE + 1}–{Math.min(safeCmdPage * CMD_PAGE_SIZE, filteredCommands.length)} of {filteredCommands.length} commands
+              <div className="px-5 py-3.5 border-t border-slate-200/70 bg-slate-50/80 flex items-center justify-between gap-3 text-xs">
+                <span className="font-mono font-semibold text-slate-600 tabular-nums">
+                  Showing {(safeCmdPage - 1) * CMD_PAGE_SIZE + 1}–{Math.min(safeCmdPage * CMD_PAGE_SIZE, filteredCommands.length)} of {filteredCommands.length} records
                 </span>
-                <div className="flex items-center space-x-2">
+                <div className="flex items-center gap-2">
                   <button
+                    type="button"
                     onClick={() => setCmdPage((p) => Math.max(1, p - 1))}
                     disabled={safeCmdPage <= 1}
-                    className="px-3.5 py-1.5 rounded-xl font-extrabold glass-orb glass-orb-blue disabled:opacity-40 cursor-pointer"
+                    className="exec-util-btn px-3 py-1.5 rounded-xl font-bold disabled:opacity-40 cursor-pointer"
                   >
                     Previous
                   </button>
-                  <span className="px-3 py-1.5 rounded-xl clay-well font-mono font-extrabold text-[#09090b]">
-                    Page {safeCmdPage} / {totalCmdPages}
+                  <span className="px-3 py-1.5 rounded-xl bg-white border border-slate-200 font-mono font-bold text-slate-900 tabular-nums">
+                    {safeCmdPage} / {totalCmdPages}
                   </span>
                   <button
+                    type="button"
                     onClick={() => setCmdPage((p) => Math.min(totalCmdPages, p + 1))}
                     disabled={safeCmdPage >= totalCmdPages}
-                    className="px-3.5 py-1.5 rounded-xl font-extrabold glass-orb glass-orb-blue disabled:opacity-40 cursor-pointer"
+                    className="exec-util-btn px-3 py-1.5 rounded-xl font-bold disabled:opacity-40 cursor-pointer"
                   >
                     Next
                   </button>
                 </div>
+              </div>
+            )}
+          </div>
+
+          {/* MOBILE FROSTED GLASS SUMMARY CARDS (visible below md) */}
+          <div className="md:hidden space-y-3">
+            {filteredCommands.length === 0 ? (
+              <div className="exec-glass rounded-2xl p-8 text-center text-xs font-semibold text-slate-500">
+                No commands match your search filter.
+              </div>
+            ) : (
+              paginatedCommands.map((c) => {
+                const isJs = c.is_js === 1;
+                return (
+                  <div key={c.id} className="exec-glass rounded-2xl p-4 space-y-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-mono font-bold text-base text-blue-700 truncate">
+                          {configuredPrefix}{c.name}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                          <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200/70 text-[10px] font-bold">
+                            {c.category || 'General'}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-200/70 text-[10px] font-mono font-semibold">
+                            {isJs ? c.file_name || `${c.name}.js` : 'Template'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => onToggleCommand(c.id, c.enabled !== 1)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border shrink-0 cursor-pointer ${
+                          c.enabled === 1
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200/90'
+                            : 'bg-slate-100 text-slate-500 border-slate-200/90'
+                        }`}
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            c.enabled === 1 ? 'bg-emerald-500' : 'bg-slate-400'
+                          }`}
+                        />
+                        <span>{c.enabled === 1 ? 'Active' : 'Paused'}</span>
+                      </button>
+                    </div>
+
+                    <p className="text-xs text-slate-600 font-medium leading-relaxed line-clamp-2">
+                      {c.description || (isJs ? 'Sandboxed JavaScript command plugin' : c.response)}
+                    </p>
+
+                    {c.last_error && (
+                      <button
+                        type="button"
+                        onClick={() => setErrorModal({ name: c.name, error: c.last_error! })}
+                        className="w-full text-left inline-flex items-center gap-1.5 text-[11px] font-bold bg-rose-50 text-rose-700 border border-rose-200 px-3 py-1.5 rounded-xl cursor-pointer"
+                      >
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">Runtime Error: {c.last_error}</span>
+                      </button>
+                    )}
+
+                    <div className="pt-2 border-t border-slate-200/70 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleStartEdit(c)}
+                          className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:text-blue-700 hover:border-blue-300 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleReload(c.id)}
+                          className="h-9 w-9 rounded-xl bg-white border border-slate-200 text-slate-700 hover:text-emerald-700 inline-flex items-center justify-center cursor-pointer"
+                          title="Reload"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownload(c)}
+                          className="h-9 w-9 rounded-xl bg-white border border-slate-200 text-slate-700 hover:text-indigo-700 inline-flex items-center justify-center cursor-pointer"
+                          title="Download"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleNotifyCommand(c)}
+                          disabled={isBroadcastingNotify === c.id}
+                          className="h-9 w-9 rounded-xl bg-white border border-slate-200 text-slate-700 hover:text-amber-700 inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
+                          title="Notify Users"
+                        >
+                          <Bell className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setDeleteConfirmCommand(c)}
+                        className="h-9 px-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 hover:bg-rose-100 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+
+            {/* Mobile Pagination Footer */}
+            {filteredCommands.length > CMD_PAGE_SIZE && (
+              <div className="exec-glass rounded-2xl p-3.5 flex items-center justify-between gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setCmdPage((p) => Math.max(1, p - 1))}
+                  disabled={safeCmdPage <= 1}
+                  className="exec-util-btn px-3 py-2 rounded-xl font-bold disabled:opacity-40 cursor-pointer"
+                >
+                  Previous
+                </button>
+                <span className="font-mono font-bold text-slate-700 tabular-nums">
+                  Page {safeCmdPage} / {totalCmdPages}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCmdPage((p) => Math.min(totalCmdPages, p + 1))}
+                  disabled={safeCmdPage >= totalCmdPages}
+                  className="exec-util-btn px-3 py-2 rounded-xl font-bold disabled:opacity-40 cursor-pointer"
+                >
+                  Next
+                </button>
               </div>
             )}
           </div>
