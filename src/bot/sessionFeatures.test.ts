@@ -25,6 +25,9 @@ import {
   shouldTriggerPresenceForMessage,
   buildPresencePulseSequence,
   buildMessageReadKeys,
+  applyAutoReplyCommandAction,
+  findMatchingAutoReplyRule,
+  formatAutoReplyMenuMessage,
 } from './sessionFeatures.ts';
 import { generateMemberCard } from './welcomeCard.ts';
 
@@ -1157,6 +1160,137 @@ test('Auto Status Reply command parsing, prefs normalization, target building, a
   assert.equal(replyRes.sent, 1);
   assert.equal(replyRes.targetJid, '1122334455@lid');
   assert.equal(replyRes.ackConfirmed, true);
+});
+
+test('Auto Status Save command parsing, manual .ss/.save preservation, prefs, and menu formatting', () => {
+  const def = normalizeSessionFeaturePrefs(null);
+  assert.equal(def.autoStatusSave, false);
+
+  const enabledPrefs = normalizeSessionFeaturePrefs({ autoStatusSave: true });
+  assert.equal(enabledPrefs.autoStatusSave, true);
+
+  // `.status save on/off` & `.autostatus save on/off` & `.autosave on/off` & `.savestatus on/off`
+  const statusSaveOn = parseSessionFeatureCommand('.status save on');
+  assert.equal(statusSaveOn.matched, true);
+  assert.equal(statusSaveOn.type, 'autostatus');
+  assert.equal(statusSaveOn.subCommand, 'save');
+  assert.deepEqual(statusSaveOn.args, ['save', 'on']);
+
+  const autoStatusSaveOff = parseSessionFeatureCommand('.autostatus save off');
+  assert.equal(autoStatusSaveOff.type, 'autostatus');
+  assert.equal(autoStatusSaveOff.subCommand, 'save');
+  assert.deepEqual(autoStatusSaveOff.args, ['save', 'off']);
+
+  const autoSaveAlias = parseSessionFeatureCommand('.autosave on');
+  assert.equal(autoSaveAlias.type, 'autostatus');
+  assert.equal(autoSaveAlias.subCommand, 'save');
+  assert.deepEqual(autoSaveAlias.args, ['save', 'on']);
+
+  const saveStatusToggle = parseSessionFeatureCommand('.savestatus on');
+  assert.equal(saveStatusToggle.type, 'autostatus');
+  assert.equal(saveStatusToggle.subCommand, 'save');
+  assert.deepEqual(saveStatusToggle.args, ['save', 'on']);
+
+  // Plain manual `.ss`, `.save`, and `.savestatus` (no on/off arg) must still route to manual savestatus
+  assert.equal(parseSessionFeatureCommand('.ss').type, 'savestatus');
+  assert.equal(parseSessionFeatureCommand('.save').type, 'savestatus');
+  assert.equal(parseSessionFeatureCommand('.savestatus').type, 'savestatus');
+
+  const menuMsg = formatAutoStatusMenuMessage({
+    prefs: enabledPrefs,
+    prefix: '.',
+    botName: 'MR ALI MD',
+  });
+  assert.ok(menuMsg.includes('Auto Save:* ✅ ON'));
+  assert.ok(menuMsg.includes('.status save on'));
+});
+
+test('Custom Keyword Auto-Reply command parsing, normalization, scoping, and smart rule matching', () => {
+  const def = normalizeSessionFeaturePrefs(null);
+  assert.equal(def.autoReply, false);
+  assert.equal(def.autoReplyScope, 'all');
+  assert.equal(def.autoReplyMatchMode, 'contains');
+  assert.deepEqual(def.autoReplyRules, []);
+
+  // Normalization deduplicates case-insensitively keeping newest rule
+  const normalized = normalizeSessionFeaturePrefs({
+    autoReply: true,
+    autoReplyScope: 'dm',
+    autoReplyMatchMode: 'exact',
+    autoReplyRules: [
+      { trigger: 'hi', response: 'Old hi' },
+      { trigger: 'HI', response: 'Wa Alaikum Salam!' },
+      { trigger: 'price', response: 'Rs. 500' },
+      { trigger: '', response: 'invalid' },
+    ],
+  });
+  assert.equal(normalized.autoReplyRules.length, 2);
+  assert.equal(normalized.autoReplyRules[0].response, 'Wa Alaikum Salam!');
+  assert.equal(normalized.autoReplyScope, 'dm');
+  assert.equal(normalized.autoReplyMatchMode, 'exact');
+
+  // Command routing
+  const arCmd = parseSessionFeatureCommand('.autoreply add hi | Salam! Call +923001234567');
+  assert.equal(arCmd.matched, true);
+  assert.equal(arCmd.type, 'autoreply');
+  assert.equal(arCmd.ownerOnly, true);
+
+  let state = { ...def };
+
+  // Add with `|` containing `+` inside reply text (must split on `|`, not `+`)
+  const addPipe = applyAutoReplyCommandAction(state, 'add hi | Salam! Call +923001234567');
+  assert.equal(addPipe.action, 'update');
+  assert.equal(addPipe.addedRule?.trigger, 'hi');
+  assert.equal(addPipe.addedRule?.response, 'Salam! Call +923001234567');
+  assert.equal(addPipe.patch?.autoReply, true);
+  state = { ...state, ...(addPipe.patch as any) };
+
+  // Add with `+` legacy format
+  const addPlus = applyAutoReplyCommandAction(state, 'good morning+Subah Bakhair!');
+  assert.equal(addPlus.action, 'update');
+  assert.equal(addPlus.addedRule?.trigger, 'good morning');
+  assert.equal(addPlus.addedRule?.response, 'Subah Bakhair!');
+  state = { ...state, ...(addPlus.patch as any) };
+
+  // Scope & mode toggles
+  const setDm = applyAutoReplyCommandAction(state, 'dm');
+  assert.equal(setDm.patch?.autoReplyScope, 'dm');
+  state = { ...state, ...(setDm.patch as any) };
+
+  // Contains matching respects word boundaries & longest-first specificity
+  const dmJid = '923001234567@s.whatsapp.net';
+  const gcJid = '120363025999999999@g.us';
+
+  assert.equal(findMatchingAutoReplyRule(state, 'Hi bro!', dmJid, false)?.response, 'Salam! Call +923001234567');
+  assert.equal(findMatchingAutoReplyRule(state, 'this is cool', dmJid, false), null);
+  assert.equal(findMatchingAutoReplyRule(state, 'good morning everyone', dmJid, false)?.response, 'Subah Bakhair!');
+  // Blocked in group when scope = dm
+  assert.equal(findMatchingAutoReplyRule(state, 'hi', gcJid, false), null);
+  // Ignored when isCommand = true
+  assert.equal(findMatchingAutoReplyRule(state, '.hi', dmJid, true), null);
+
+  // Exact mode skips substring matches
+  const setExact = applyAutoReplyCommandAction(state, 'exact');
+  state = { ...state, ...(setExact.patch as any) };
+  assert.equal(findMatchingAutoReplyRule(state, 'hi bro!', dmJid, false), null);
+  assert.equal(findMatchingAutoReplyRule(state, 'HI', dmJid, false)?.trigger, 'hi');
+
+  // Menu formatting includes active rules & status
+  const arMenu = formatAutoReplyMenuMessage({ prefs: state, prefix: '.', botName: 'MR ALI MD' });
+  assert.ok(arMenu.includes('AUTO REPLY'));
+  assert.ok(arMenu.includes('DM Only'));
+  assert.ok(arMenu.includes('good morning'));
+
+  // Delete by 1-based index and clear
+  const delIdx = applyAutoReplyCommandAction(state, 'del 1');
+  assert.equal(delIdx.action, 'update');
+  assert.equal(delIdx.removedTrigger, 'hi');
+  state = { ...state, ...(delIdx.patch as any) };
+  assert.equal(state.autoReplyRules.length, 1);
+
+  const clr = applyAutoReplyCommandAction(state, 'clear');
+  assert.equal(clr.cleared, true);
+  assert.deepEqual(clr.patch?.autoReplyRules, []);
 });
 
 

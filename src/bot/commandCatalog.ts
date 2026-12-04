@@ -280,12 +280,21 @@ const CATALOG_METADATA_OVERRIDES: Record<
     featured: true,
   },
   autostatus: {
-    aliases: ['autostatusseen', 'autoseen', 'autoview', 'autoviewstatus', 'autolike', 'autostatusreply', 'autoreplystatus', 'astatus', 'asv'],
+    aliases: ['autostatusseen', 'autoseen', 'autoview', 'autoviewstatus', 'autolike', 'autostatusreply', 'autoreplystatus', 'autosave', 'autosavestatus', 'autostatussave', 'status', 'astatus', 'asv'],
     sectionKey: 'Owner',
     subGroup: 'VIP Automation & Privacy',
     subGroupIcon: '⚡',
-    usage: '.autoseen <on/off> | .autolike <on/off> | .autostatus reply <on/off/text>',
-    description: 'Unified Auto Status Seen, Like & Auto Reply controls',
+    usage: '.autoseen <on/off> | .autolike <on/off> | .status save <on/off> | .autostatus reply <on/off/text>',
+    description: 'Unified Auto Status Seen, Like, Reply & Auto Save controls',
+    featured: true,
+  },
+  autoreply: {
+    aliases: ['areply', 'replybot'],
+    sectionKey: 'Owner',
+    subGroup: 'VIP Automation & Privacy',
+    subGroupIcon: '⚡',
+    usage: '.autoreply <on/off/add trigger | reply/list/del/dm/group>',
+    description: 'Auto-reply automatically to custom keywords in DMs & Groups',
     featured: true,
   },
   anticall: {
@@ -362,8 +371,8 @@ const CATALOG_METADATA_OVERRIDES: Record<
     sectionKey: 'Owner',
     subGroup: 'VIP Automation & Privacy',
     subGroupIcon: '⚡',
-    usage: '.savestatus (reply to status)',
-    description: 'Save viewed WhatsApp status photos or videos directly to chat',
+    usage: '.savestatus [on/off] or reply .ss / .save',
+    description: 'Save viewed WhatsApp status or auto-save every new status to your DM',
   },
 };
 

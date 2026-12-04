@@ -17,12 +17,23 @@
  * 13. VIP Group Mute/Schedule (.gctime close 23:00 open 07:00 / .gctime close 30m / .gctime off)
  */
 
+export interface AutoReplyRule {
+  trigger: string;
+  response: string;
+  matchMode?: 'contains' | 'exact';
+}
+
 export interface SessionFeaturePrefs {
   autoStatusView: boolean;
   autoStatusReact: boolean;
   autoStatusEmoji: string;
   autoStatusReply: boolean;
   autoStatusReplyText: string;
+  autoStatusSave: boolean;
+  autoReply: boolean;
+  autoReplyScope: 'all' | 'dm' | 'group';
+  autoReplyMatchMode: 'contains' | 'exact';
+  autoReplyRules: AutoReplyRule[];
   antiDelete: boolean;
   antiDeleteTarget: 'dm' | 'chat';
   antiCall: boolean;
@@ -76,6 +87,11 @@ export const DEFAULT_SESSION_FEATURE_PREFS: SessionFeaturePrefs = {
   autoStatusEmoji: '💚',
   autoStatusReply: false,
   autoStatusReplyText: DEFAULT_STATUS_REPLY_TEXT,
+  autoStatusSave: false,
+  autoReply: false,
+  autoReplyScope: 'all',
+  autoReplyMatchMode: 'contains',
+  autoReplyRules: [],
   antiDelete: false,
   antiDeleteTarget: 'dm',
   antiCall: false,
@@ -146,12 +162,49 @@ export function normalizeSessionFeaturePrefs(
       ? src.autoStatusReplyText.trim().slice(0, 280)
       : DEFAULT_STATUS_REPLY_TEXT;
 
+  const autoReplyScope =
+    src.autoReplyScope === 'dm' || src.autoReplyScope === 'group'
+      ? src.autoReplyScope
+      : 'all';
+
+  const autoReplyMatchMode = src.autoReplyMatchMode === 'exact' ? 'exact' : 'contains';
+
+  const autoReplyRules: AutoReplyRule[] = [];
+  if (Array.isArray(src.autoReplyRules)) {
+    const seenTriggers = new Set<string>();
+    // Iterate in reverse so duplicate triggers keep the newest definition, then restore order
+    for (let i = src.autoReplyRules.length - 1; i >= 0; i--) {
+      const item = src.autoReplyRules[i];
+      if (!item || typeof item !== 'object') continue;
+      const trigger = typeof item.trigger === 'string' ? item.trigger.trim().slice(0, 80) : '';
+      const response = typeof item.response === 'string' ? item.response.trim().slice(0, 1000) : '';
+      if (!trigger || !response) continue;
+      const keyLower = trigger.toLowerCase();
+      if (seenTriggers.has(keyLower)) continue;
+      seenTriggers.add(keyLower);
+      const rule: AutoReplyRule = {
+        trigger,
+        response,
+        ...(item.matchMode === 'exact' || item.matchMode === 'contains'
+          ? { matchMode: item.matchMode }
+          : {}),
+      };
+      autoReplyRules.unshift(rule);
+      if (autoReplyRules.length >= 50) break;
+    }
+  }
+
   return {
     autoStatusView: Boolean(src.autoStatusView),
     autoStatusReact: Boolean(src.autoStatusReact),
     autoStatusEmoji: emoji,
     autoStatusReply: Boolean(src.autoStatusReply),
     autoStatusReplyText: statusReplyTextClean,
+    autoStatusSave: Boolean(src.autoStatusSave),
+    autoReply: Boolean(src.autoReply),
+    autoReplyScope,
+    autoReplyMatchMode,
+    autoReplyRules,
     antiDelete: Boolean(src.antiDelete),
     antiDeleteTarget: src.antiDeleteTarget === 'chat' ? 'chat' : 'dm',
     antiCall: Boolean(src.antiCall),
@@ -582,6 +635,7 @@ export type SessionFeatureCommandType =
   | 'autovv'
   | 'autoread'
   | 'autoreact'
+  | 'autoreply'
   | 'antiedit'
   | 'afk'
   | 'gctime'
@@ -630,18 +684,26 @@ export function parseSessionFeatureCommand(
   const rawArgs = firstSpace >= 0 ? body.slice(firstSpace).trim() : '';
   const args = rawArgs ? rawArgs.split(/\s+/).filter(Boolean) : [];
 
-  if (cmd === 'autostatus' || cmd === 'astatus' || cmd === 'asv') {
+  if (cmd === 'autostatus' || cmd === 'astatus' || cmd === 'asv' || cmd === 'status') {
     const firstArgLower = (args[0] || '').toLowerCase();
     const normalizedSub =
-      firstArgLower === 'seen'
+      firstArgLower === 'seen' || firstArgLower === 'view'
         ? 'view'
-        : firstArgLower === 'receipts'
-          ? 'readreceipts'
-          : firstArgLower === 'replytext' || firstArgLower === 'msg' || firstArgLower === 'text'
-            ? 'replymsg'
-            : firstArgLower;
+        : firstArgLower === 'like' || firstArgLower === 'react'
+          ? 'react'
+          : firstArgLower === 'receipts' || firstArgLower === 'readreceipts'
+            ? 'readreceipts'
+            : firstArgLower === 'replytext' || firstArgLower === 'msg' || firstArgLower === 'text'
+              ? 'replymsg'
+              : firstArgLower === 'save' || firstArgLower === 'autosave' || firstArgLower === 'savestatus'
+                ? 'save'
+                : firstArgLower;
     const normalizedArgs =
-      firstArgLower === 'seen' ? ['view', ...args.slice(1)] : args;
+      normalizedSub === 'view' && firstArgLower === 'seen'
+        ? ['view', ...args.slice(1)]
+        : normalizedSub === 'save'
+          ? ['save', ...args.slice(1)]
+          : args;
     return {
       matched: true,
       type: 'autostatus',
@@ -677,6 +739,9 @@ export function parseSessionFeatureCommand(
       firstArgLower === 'replytext' ||
       firstArgLower === 'msg' ||
       firstArgLower === 'text' ||
+      firstArgLower === 'save' ||
+      firstArgLower === 'autosave' ||
+      firstArgLower === 'savestatus' ||
       firstArgLower === 'readreceipts' ||
       firstArgLower === 'receipts'
     ) {
@@ -684,11 +749,13 @@ export function parseSessionFeatureCommand(
         matched: true,
         type: 'autostatus',
         subCommand:
-          firstArgLower === 'receipts'
+          firstArgLower === 'receipts' || firstArgLower === 'readreceipts'
             ? 'readreceipts'
             : firstArgLower === 'replytext' || firstArgLower === 'msg' || firstArgLower === 'text'
               ? 'replymsg'
-              : firstArgLower,
+              : firstArgLower === 'autosave' || firstArgLower === 'savestatus' || firstArgLower === 'save'
+                ? 'save'
+                : firstArgLower,
         commandName: cmd,
         rawArgs,
         args: normalizedArgs,
@@ -727,8 +794,43 @@ export function parseSessionFeatureCommand(
       ownerOnly: true,
     };
   }
+  if (
+    cmd === 'autosave' ||
+    cmd === 'autosavestatus' ||
+    cmd === 'autostatussave' ||
+    cmd === 'savestatusauto'
+  ) {
+    return {
+      matched: true,
+      type: 'autostatus',
+      subCommand: 'save',
+      commandName: cmd,
+      rawArgs: rawArgs ? `save ${rawArgs}` : 'save',
+      args: ['save', ...args],
+      ownerOnly: true,
+    };
+  }
 
   if (cmd === 'ss' || cmd === 'save' || cmd === 'savestatus' || cmd === 'getstatus' || cmd === 'statussave') {
+    const firstArgLower = (args[0] || '').toLowerCase();
+    if (
+      (cmd === 'savestatus' || cmd === 'statussave') &&
+      (firstArgLower === 'on' ||
+        firstArgLower === 'off' ||
+        firstArgLower === 'enable' ||
+        firstArgLower === 'disable' ||
+        firstArgLower === 'toggle')
+    ) {
+      return {
+        matched: true,
+        type: 'autostatus',
+        subCommand: 'save',
+        commandName: cmd,
+        rawArgs: `save ${args.join(' ')}`,
+        args: ['save', ...args],
+        ownerOnly: true,
+      };
+    }
     return { matched: true, type: 'savestatus', subCommand: '', rawArgs, args, ownerOnly: false };
   }
 
@@ -788,6 +890,10 @@ export function parseSessionFeatureCommand(
 
   if (cmd === 'autoreact' || cmd === 'areact' || cmd === 'ar') {
     return { matched: true, type: 'autoreact', subCommand: (args[0] || '').toLowerCase(), rawArgs, args, ownerOnly: true };
+  }
+
+  if (cmd === 'autoreply' || cmd === 'areply' || cmd === 'replybot') {
+    return { matched: true, type: 'autoreply', subCommand: (args[0] || '').toLowerCase(), commandName: cmd, rawArgs, args, ownerOnly: true };
   }
 
   if (
@@ -885,8 +991,10 @@ export function formatMyBotDashboard(params: {
 ┃ 👁️ *Auto Status View:* ${onOff(prefs.autoStatusView)}
 ┃ 💖 *Auto Status Like:* ${onOff(prefs.autoStatusReact)} (${prefs.autoStatusEmoji})
 ┃ 💬 *Auto Status Reply:* ${onOff(prefs.autoStatusReply)}
+┃ 💾 *Auto Status Save:* ${onOff(prefs.autoStatusSave)}
 ┃ ☑️ *Auto-Read (.autoread):* ${onOff(prefs.autoRead)}
 ┃ 😍 *Auto-React (.autoreact):* ${onOff(prefs.autoReact)} (${reactDesc})
+┃ 🤖 *Auto-Reply (.autoreply):* ${onOff(prefs.autoReply)} (${prefs.autoReplyRules.length} rules • ${scopeLabel(prefs.autoReplyScope)})
 ┃ 🗑️ *Anti-Delete:* ${onOff(prefs.antiDelete)} (${prefs.antiDeleteTarget === 'dm' ? 'Your DM' : 'Same Chat'})
 ┃ ✏️ *Anti-Edit (.antiedit):* ${onOff(prefs.antiEdit)} (${prefs.antiEditTarget === 'dm' ? 'Your DM' : prefs.antiEditTarget === 'both' ? 'Chat + DM' : 'Same Chat'})
 ┃ 📵 *Anti-Call:* ${onOff(prefs.antiCall)} (${prefs.antiCallAction === 'block' ? 'Reject + Block' : 'Reject + Warn'})
@@ -898,16 +1006,16 @@ export function formatMyBotDashboard(params: {
 📌 *Quick Commands:*
 • *${p}autodl on/off/dm/group* | *${p}autotiktok on/off/dm/group*
 • *${p}autovv on/off/dm/chat* | *${p}antiedit on/off/dm/chat*
-• *${p}autoread on/off* | *${p}autoreact on/off/random/❤️*
+• *${p}autoread on/off* | *${p}autoreact on/off/random/❤️* | *${p}autoreply add hi | Salam!*
 • *${p}afk <reason>* | *${p}afk off* | *${p}gctime close 23:00 open 07:00*
 • *${p}antibadword on/warn/kick* | *${p}antisticker on/warn/kick*
-• *${p}autostatus seen on/off* | *${p}autostatus reply on/off* | *${p}antidelete on/off/dm/chat*
-• *${p}anticall on/off/warn/block* | *${p}setprefix !*`;
+• *${p}autostatus seen on/off* | *${p}autostatus save on/off* | *${p}autostatus reply on/off*
+• *${p}antidelete on/off/dm/chat* | *${p}anticall on/off/warn/block* | *${p}setprefix !*`;
 }
 
 /**
  * Single unified menu for all status automation aliases:
- * `.autostatus`, `.autostatus seen`, `.autoseen`, `.autostatusseen`, `.autoview`.
+ * `.autostatus`, `.status`, `.autostatus seen`, `.autoseen`, `.autostatusseen`, `.autoview`.
  */
 export function formatAutoStatusMenuMessage(params: {
   prefs: SessionFeaturePrefs;
@@ -930,7 +1038,8 @@ export function formatAutoStatusMenuMessage(params: {
     `╭━━━〔 👁️ *AUTO STATUS (${botName})* 〕━━━┈⊷\n` +
     `┃ 👁️ *Auto Seen:* ${prefs.autoStatusView ? '✅ ON' : '❌ OFF'}\n` +
     `┃ 💖 *Auto Like:* ${prefs.autoStatusReact ? '✅ ON' : '❌ OFF'} (${prefs.autoStatusEmoji})\n` +
-    `┃ 💬 *Auto Reply:* ${prefs.autoStatusReply ? '✅ ON' : '❌ OFF'} ("${prefs.autoStatusReplyText}")` +
+    `┃ 💬 *Auto Reply:* ${prefs.autoStatusReply ? '✅ ON' : '❌ OFF'} ("${prefs.autoStatusReplyText}")\n` +
+    `┃ 💾 *Auto Save:* ${prefs.autoStatusSave ? '✅ ON' : '❌ OFF'} (DM Vault)` +
     `${rrLine}\n` +
     `╰━━━━━━━━━━━━━━━━━━┈⊷` +
     `${rrTip}\n\n` +
@@ -938,12 +1047,14 @@ export function formatAutoStatusMenuMessage(params: {
     `• *${p}autoseen on* / *off* — Auto Status Seen ON/OFF\n` +
     `• *${p}autostatus seen on* / *off* — Same (Auto Seen ON/OFF)\n` +
     `• *${p}autolike on* / *off* — Auto Status Like ON/OFF\n` +
+    `• *${p}status save on* / *off* — Auto Save all new statuses to DM\n` +
+    `• *${p}autostatus save on* / *off* — Same (Auto Save ON/OFF)\n` +
     `• *${p}autostatus reply on* / *off* — Auto Status Reply ON/OFF\n` +
     `• *${p}autostatus reply <text>* — Set reply & turn ON\n` +
     `• *${p}autostatus on* / *off* — Seen + Like ON/OFF\n` +
     `• *${p}autostatus emoji ❤️* — Change Like emoji\n` +
     `• *${p}autoseen receipts on* — Fix WhatsApp Read Receipts\n` +
-    `• *${p}ss* or *${p}save* — Save replied status`
+    `• *${p}ss* or *${p}save* — Save replied status manually`
   );
 }
 
@@ -1810,6 +1921,276 @@ export function buildMessageReadKeys(key: any): any[] {
   }
   return out;
 }
+
+export interface AutoReplyCommandActionResult {
+  action: 'status' | 'list' | 'update' | 'invalid';
+  patch?: Partial<Pick<SessionFeaturePrefs, 'autoReply' | 'autoReplyScope' | 'autoReplyMatchMode' | 'autoReplyRules'>>;
+  addedRule?: AutoReplyRule;
+  updatedExisting?: boolean;
+  removedTrigger?: string;
+  cleared?: boolean;
+  message?: string;
+}
+
+function escapeRegExpForAutoReply(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function applyAutoReplyCommandAction(
+  current: Pick<SessionFeaturePrefs, 'autoReply' | 'autoReplyScope' | 'autoReplyMatchMode' | 'autoReplyRules'>,
+  rawArgs: string
+): AutoReplyCommandActionResult {
+  const clean = String(rawArgs || '').trim();
+  if (!clean) {
+    return { action: 'status' };
+  }
+
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  const sub = (tokens[0] || '').toLowerCase();
+  const arg2Lower = (tokens[1] || '').toLowerCase();
+
+  if (tokens.length === 1 && ['status', 'info', 'help', 'check', 'get'].includes(sub)) {
+    return { action: 'status' };
+  }
+
+  if (tokens.length === 1 && ['list', 'rules', 'show', 'allrules'].includes(sub)) {
+    return { action: 'list' };
+  }
+
+  if (tokens.length === 1 && ['clear', 'reset', 'wipe'].includes(sub)) {
+    return {
+      action: 'update',
+      patch: { autoReplyRules: [] },
+      cleared: true,
+    };
+  }
+
+  if (['off', 'disable', '0', 'false', 'stop'].includes(sub) && tokens.length === 1) {
+    return { action: 'update', patch: { autoReply: false } };
+  }
+
+  if (['on', 'enable', '1', 'true', 'start'].includes(sub) && tokens.length <= 2) {
+    const patch: Partial<Pick<SessionFeaturePrefs, 'autoReply' | 'autoReplyScope' | 'autoReplyMatchMode'>> = {
+      autoReply: true,
+    };
+    if (['dm', 'dms', 'private', 'inbox', 'pm'].includes(arg2Lower)) {
+      patch.autoReplyScope = 'dm';
+    } else if (['group', 'groups', 'gc'].includes(arg2Lower)) {
+      patch.autoReplyScope = 'group';
+    } else if (['all', 'both', 'everywhere'].includes(arg2Lower)) {
+      patch.autoReplyScope = 'all';
+    } else if (arg2Lower === 'exact') {
+      patch.autoReplyMatchMode = 'exact';
+    } else if (arg2Lower === 'contains' || arg2Lower === 'partial') {
+      patch.autoReplyMatchMode = 'contains';
+    }
+    return { action: 'update', patch };
+  }
+
+  if (tokens.length === 1 && ['dm', 'dms', 'private', 'inbox', 'pm'].includes(sub)) {
+    return { action: 'update', patch: { autoReply: true, autoReplyScope: 'dm' } };
+  }
+
+  if (tokens.length === 1 && ['group', 'groups', 'gc'].includes(sub)) {
+    return { action: 'update', patch: { autoReply: true, autoReplyScope: 'group' } };
+  }
+
+  if (tokens.length === 1 && ['all', 'both', 'everywhere'].includes(sub)) {
+    return { action: 'update', patch: { autoReply: true, autoReplyScope: 'all' } };
+  }
+
+  if (tokens.length === 1 && sub === 'exact') {
+    return { action: 'update', patch: { autoReply: true, autoReplyMatchMode: 'exact' } };
+  }
+
+  if (tokens.length === 1 && (sub === 'contains' || sub === 'partial')) {
+    return { action: 'update', patch: { autoReply: true, autoReplyMatchMode: 'contains' } };
+  }
+
+  if (['del', 'delete', 'remove', 'rem', 'rm'].includes(sub)) {
+    const target = clean.slice(tokens[0].length).trim();
+    if (!target) {
+      return { action: 'invalid', message: 'Trigger keyword ya rule number likhein (e.g. .autoreply del hi).' };
+    }
+    const rules = Array.isArray(current.autoReplyRules) ? [...current.autoReplyRules] : [];
+    const targetLower = target.toLowerCase();
+    let removeIdx = rules.findIndex((r) => r.trigger.toLowerCase() === targetLower);
+    if (removeIdx === -1 && /^\d+$/.test(target)) {
+      const oneBased = parseInt(target, 10);
+      if (oneBased >= 1 && oneBased <= rules.length) {
+        removeIdx = oneBased - 1;
+      }
+    }
+    if (removeIdx === -1) {
+      return { action: 'invalid', message: `No auto-reply rule found for "${target}".` };
+    }
+    const [removed] = rules.splice(removeIdx, 1);
+    return {
+      action: 'update',
+      patch: { autoReplyRules: rules },
+      removedTrigger: removed.trigger,
+    };
+  }
+
+  // Add / update rule: supports `.autoreply add trigger | reply`, `.autoreply trigger | reply`, `=>`, or `+`
+  const ruleInput = /^(?:add|set|new)\b/i.test(clean)
+    ? clean.replace(/^(?:add|set|new)\s*/i, '').trim()
+    : clean;
+
+  let sepIdx = ruleInput.indexOf('|');
+  let sepLen = 1;
+  if (sepIdx === -1) {
+    sepIdx = ruleInput.indexOf('=>');
+    sepLen = 2;
+  }
+  if (sepIdx === -1) {
+    sepIdx = ruleInput.indexOf('+');
+    sepLen = 1;
+  }
+
+  if (sepIdx === -1) {
+    return {
+      action: 'invalid',
+      message: 'Format use karein: .autoreply add hi | Salam! Kaise hain?',
+    };
+  }
+
+  const trigger = ruleInput.slice(0, sepIdx).trim().slice(0, 80);
+  const response = ruleInput.slice(sepIdx + sepLen).trim().slice(0, 1000);
+  if (!trigger || !response) {
+    return {
+      action: 'invalid',
+      message: 'Trigger aur reply dono likhna zaroori hai. Example: .autoreply add hi | Assalam o Alaikum!',
+    };
+  }
+
+  const rules = Array.isArray(current.autoReplyRules) ? [...current.autoReplyRules] : [];
+  const existingIdx = rules.findIndex((r) => r.trigger.toLowerCase() === trigger.toLowerCase());
+  const newRule: AutoReplyRule = { trigger, response };
+
+  let updatedExisting = false;
+  if (existingIdx >= 0) {
+    rules[existingIdx] = newRule;
+    updatedExisting = true;
+  } else {
+    if (rules.length >= 50) {
+      return {
+        action: 'invalid',
+        message: 'Maximum 50 auto-reply rules allowed. Pehle kuch rules delete karein.',
+      };
+    }
+    rules.push(newRule);
+  }
+
+  return {
+    action: 'update',
+    patch: {
+      autoReply: true,
+      autoReplyRules: rules,
+    },
+    addedRule: newRule,
+    updatedExisting,
+  };
+}
+
+export function findMatchingAutoReplyRule(
+  prefs: Pick<SessionFeaturePrefs, 'autoReply' | 'autoReplyScope' | 'autoReplyMatchMode' | 'autoReplyRules'>,
+  rawText: string | null | undefined,
+  remoteJid: string | null | undefined,
+  isCommand: boolean = false
+): AutoReplyRule | null {
+  if (!prefs.autoReply || isCommand) return null;
+  const text = typeof rawText === 'string' ? rawText.trim() : '';
+  if (!text) return null;
+
+  const jid = typeof remoteJid === 'string' ? remoteJid.trim() : '';
+  if (!jid || jid === 'status@broadcast' || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) {
+    return null;
+  }
+
+  const isGroup = jid.endsWith('@g.us');
+  if (prefs.autoReplyScope === 'dm' && isGroup) return null;
+  if (prefs.autoReplyScope === 'group' && !isGroup) return null;
+
+  const rules = Array.isArray(prefs.autoReplyRules) ? prefs.autoReplyRules : [];
+  if (rules.length === 0) return null;
+
+  const lowerText = text.toLowerCase();
+
+  // Check exact matches first (longest trigger wins if multiple), then contains matches (longest trigger wins)
+  const sorted = [...rules].sort((a, b) => b.trigger.length - a.trigger.length);
+
+  for (const rule of sorted) {
+    const trigLower = String(rule.trigger || '').trim().toLowerCase();
+    if (!trigLower || !rule.response) continue;
+    if (lowerText === trigLower) {
+      return rule;
+    }
+  }
+
+  for (const rule of sorted) {
+    const trigLower = String(rule.trigger || '').trim().toLowerCase();
+    if (!trigLower || !rule.response) continue;
+    const mode = rule.matchMode || prefs.autoReplyMatchMode || 'contains';
+    if (mode === 'exact') continue;
+
+    const startsWord = /^[a-z0-9_]/.test(trigLower);
+    const endsWord = /[a-z0-9_]$/.test(trigLower);
+    const pattern =
+      (startsWord ? '(?:^|[^a-z0-9_])' : '') +
+      escapeRegExpForAutoReply(trigLower) +
+      (endsWord ? '(?:$|[^a-z0-9_])' : '');
+    if (new RegExp(pattern, 'i').test(lowerText)) {
+      return rule;
+    }
+  }
+
+  return null;
+}
+
+export function formatAutoReplyMenuMessage(params: {
+  prefs: SessionFeaturePrefs;
+  prefix: string;
+  botName: string;
+}): string {
+  const { prefs, prefix: p, botName } = params;
+  const scopeLabel =
+    prefs.autoReplyScope === 'dm'
+      ? 'DM Only'
+      : prefs.autoReplyScope === 'group'
+        ? 'Groups Only'
+        : 'DM + Groups';
+  const matchLabel = prefs.autoReplyMatchMode === 'exact' ? 'Exact Word/Phrase' : 'Contains Keyword';
+  const rules = Array.isArray(prefs.autoReplyRules) ? prefs.autoReplyRules : [];
+  const preview =
+    rules.length > 0
+      ? `\n\n📋 *Active Rules (${rules.length}):*\n` +
+        rules
+          .slice(0, 8)
+          .map((r, i) => `${i + 1}. *${r.trigger}* → ${r.response.slice(0, 45)}${r.response.length > 45 ? '…' : ''}`)
+          .join('\n') +
+        (rules.length > 8 ? `\n_...and ${rules.length - 8} more (*${p}autoreply list*)_` : '')
+      : '\n\n📭 *Abhi koi auto-reply rule add nahi hai.*';
+
+  return (
+    `╭━━━〔 🤖 *AUTO REPLY (${botName.toUpperCase()})* 〕━━━┈⊷\n` +
+    `┃ 📡 *Status:* ${prefs.autoReply ? '✅ ON' : '❌ OFF'}\n` +
+    `┃ 🎯 *Chats:* ${scopeLabel}\n` +
+    `┃ 🔎 *Match:* ${matchLabel}\n` +
+    `┃ 📚 *Rules:* ${rules.length}/50\n` +
+    `╰━━━━━━━━━━━━━━━━━━┈⊷` +
+    `${preview}\n\n` +
+    `📌 *Commands:*\n` +
+    `• *${p}autoreply add hi | Assalam o Alaikum!* — Add keyword reply\n` +
+    `• *${p}autoreply on* / *off* — Auto-Reply ON/OFF\n` +
+    `• *${p}autoreply dm* / *group* / *all* — Chat scope\n` +
+    `• *${p}autoreply contains* / *exact* — Match style\n` +
+    `• *${p}autoreply list* — View all saved rules\n` +
+    `• *${p}autoreply del <keyword|num>* — Remove one rule\n` +
+    `• *${p}autoreply clear* — Delete all rules`
+  );
+}
+
 
 
 

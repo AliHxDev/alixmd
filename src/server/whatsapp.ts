@@ -86,6 +86,9 @@ import {
   AUTO_REACT_RANDOM_EMOJIS,
   shouldAutoReactToMessage,
   applyAutoReactCommandAction,
+  applyAutoReplyCommandAction,
+  findMatchingAutoReplyRule,
+  formatAutoReplyMenuMessage,
   formatAfkDuration,
   DEFAULT_AFK_REASON,
   applyAutoSocialDlCommandAction,
@@ -603,6 +606,7 @@ class WhatsAppService {
   private handledEditKeys = new Set<string>();
   private handledAutoVvIds = new Set<string>();
   private afkReplyCooldowns = new Map<string, number>();
+  private autoReplyCooldowns = new Map<string, number>();
   private handledGroupEventKeys = new Map<string, number>();
   private alwaysOnlineTimers = new Map<string, NodeJS.Timeout>();
   private presencePulseTimers = new Map<
@@ -4454,7 +4458,12 @@ class WhatsAppService {
       return true;
     }
 
-    if (!sessionPrefs.autoStatusView && !sessionPrefs.autoStatusReact && !sessionPrefs.autoStatusReply) {
+    if (
+      !sessionPrefs.autoStatusView &&
+      !sessionPrefs.autoStatusReact &&
+      !sessionPrefs.autoStatusReply &&
+      !sessionPrefs.autoStatusSave
+    ) {
       return true;
     }
 
@@ -4596,6 +4605,149 @@ class WhatsAppService {
             'info'
           );
         }
+      }
+    }
+
+    if (sessionPrefs.autoStatusSave) {
+      try {
+        const ownerPhone =
+          activeSessionPhone ||
+          (sock?.user?.id ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '') ||
+          this.phoneNumber ||
+          '';
+        const ownerSelfJid = ownerPhone ? `${ownerPhone}@s.whatsapp.net` : '';
+        if (ownerSelfJid) {
+          const allPosterCandidates = [
+            (msg.key as any)?.remoteJidAlt,
+            (msg.key as any)?.participantAlt,
+            msg.key?.participant,
+            ...extraParticipants,
+          ]
+            .map((x) => (typeof x === 'string' ? x.trim() : ''))
+            .filter(Boolean);
+          const pnPoster = allPosterCandidates.find((j) => j.endsWith('@s.whatsapp.net'));
+          const fallbackPoster = allPosterCandidates[0] || '';
+          const posterDigits = (pnPoster || fallbackPoster)
+            .split('@')[0]
+            .split(':')[0]
+            .replace(/\D/g, '');
+          const posterLabel = pnPoster && posterDigits ? `+${posterDigits}` : posterDigits || 'Contact';
+          const posterDisplay = msg.pushName ? `${msg.pushName} (${posterLabel})` : posterLabel;
+          const posterMentionJid = pnPoster && posterDigits ? `${posterDigits}@s.whatsapp.net` : undefined;
+          const mentions = posterMentionJid ? [posterMentionJid] : [];
+          const botNameForCard =
+            sessionPrefs.customBotName || botDb.getSettings().bot_name || 'MR ALI MD';
+          const timeStr = formatBotLocalTime(new Date());
+
+          let media = msg.key?.id ? getCachedGeneralMediaBuffer(msg.key.id) : null;
+          if (!media) {
+            const dl = await downloadMediaBufferFromMessage(msg.message, 25 * 1024 * 1024);
+            if (dl) {
+              media = {
+                msgId: String(msg.key?.id || 'status'),
+                remoteJid: ownerSelfJid,
+                ...dl,
+                timestamp: Date.now(),
+              };
+            }
+          }
+          if (!media && typeof (sock as any).updateMediaMessage === 'function') {
+            try {
+              const refreshed = await (sock as any).updateMediaMessage(msg);
+              if (refreshed?.message) {
+                const dlRef = await downloadMediaBufferFromMessage(refreshed.message, 25 * 1024 * 1024);
+                if (dlRef) {
+                  media = {
+                    msgId: String(msg.key?.id || 'status'),
+                    remoteJid: ownerSelfJid,
+                    ...dlRef,
+                    timestamp: Date.now(),
+                  };
+                }
+              }
+            } catch {}
+          }
+
+          const header =
+            `╭━━━〔 💾 *AUTO STATUS SAVED* 〕━━━┈⊷\n` +
+            `┃ 🤖 *Bot:* ${botNameForCard}\n` +
+            `┃ 👤 *From:* ${posterDisplay}\n` +
+            `┃ 🕒 *Time:* ${timeStr}\n` +
+            `╰━━━━━━━━━━━━━━━━━━┈⊷`;
+
+          if (media && Buffer.isBuffer(media.buffer) && media.buffer.length > 0) {
+            const captionWithText = `${header}${media.caption ? `\n\n📝 *Caption:* ${media.caption}` : ''}`;
+            const ctxInfo = mentions.length ? { mentionedJid: mentions } : undefined;
+            if (media.kind === 'image') {
+              const sent = await sock.sendMessage(ownerSelfJid, {
+                image: media.buffer,
+                caption: captionWithText,
+                mentions,
+                ...(ctxInfo ? { contextInfo: ctxInfo } : {}),
+              });
+              this.recordBotSentId(sent?.key?.id);
+              this.addLog(`💾 Auto Status Save: saved image from ${posterDisplay} to DM`, 'info');
+            } else if (media.kind === 'video') {
+              const sent = await sock.sendMessage(ownerSelfJid, {
+                video: media.buffer,
+                caption: captionWithText,
+                mentions,
+                ...(ctxInfo ? { contextInfo: ctxInfo } : {}),
+              });
+              this.recordBotSentId(sent?.key?.id);
+              this.addLog(`💾 Auto Status Save: saved video from ${posterDisplay} to DM`, 'info');
+            } else if (media.kind === 'audio') {
+              const infoSent = await sock.sendMessage(ownerSelfJid, {
+                text: `${header}\n🎵 *Audio Status saved below:*`,
+                mentions,
+                ...(ctxInfo ? { contextInfo: ctxInfo } : {}),
+              });
+              this.recordBotSentId(infoSent?.key?.id);
+              const audioSent = await sock.sendMessage(ownerSelfJid, {
+                audio: media.buffer,
+                mimetype: media.mimetype || 'audio/ogg; codecs=opus',
+                ptt: Boolean(media.ptt),
+              });
+              this.recordBotSentId(audioSent?.key?.id);
+              this.addLog(`💾 Auto Status Save: saved audio from ${posterDisplay} to DM`, 'info');
+            } else if (media.kind === 'sticker') {
+              const infoSent = await sock.sendMessage(ownerSelfJid, {
+                text: `${header}\n🧩 *Sticker Status saved below:*`,
+                mentions,
+                ...(ctxInfo ? { contextInfo: ctxInfo } : {}),
+              });
+              this.recordBotSentId(infoSent?.key?.id);
+              const stSent = await sock.sendMessage(ownerSelfJid, { sticker: media.buffer });
+              this.recordBotSentId(stSent?.key?.id);
+              this.addLog(`💾 Auto Status Save: saved sticker from ${posterDisplay} to DM`, 'info');
+            } else if (media.kind === 'document') {
+              const docSent = await sock.sendMessage(ownerSelfJid, {
+                document: media.buffer,
+                mimetype: media.mimetype || 'application/octet-stream',
+                fileName: media.fileName || 'status-file',
+                caption: captionWithText,
+                mentions,
+                ...(ctxInfo ? { contextInfo: ctxInfo } : {}),
+              });
+              this.recordBotSentId(docSent?.key?.id);
+              this.addLog(`💾 Auto Status Save: saved document from ${posterDisplay} to DM`, 'info');
+            }
+          } else {
+            const statusText = extractMessageContentText(msg.message);
+            if (statusText && statusText.trim()) {
+              const ctxInfo = mentions.length ? { mentionedJid: mentions } : undefined;
+              const sent = await sock.sendMessage(ownerSelfJid, {
+                text: `${header}\n\n💬 ${statusText.trim()}`,
+                mentions,
+                ...(ctxInfo ? { contextInfo: ctxInfo } : {}),
+              });
+              this.recordBotSentId(sent?.key?.id);
+              this.addLog(`💾 Auto Status Save: saved text status from ${posterDisplay} to DM`, 'info');
+            }
+          }
+        }
+      } catch (saveErr: any) {
+        this.addLog(`Auto Status Save warning: ${saveErr?.message || saveErr}`, 'warn');
       }
     }
 
@@ -4792,8 +4944,32 @@ class WhatsAppService {
           return;
         }
         if (sub === 'off') {
-          savePrefs({ autoStatusView: false, autoStatusReact: false, autoStatusReply: false });
-          await reply('❌ *Auto Status Disabled!* (Auto Seen, Auto Like & Auto Reply are now OFF)');
+          savePrefs({
+            autoStatusView: false,
+            autoStatusReact: false,
+            autoStatusReply: false,
+            autoStatusSave: false,
+          });
+          await reply('❌ *Auto Status Disabled!* (Auto Seen, Like, Reply & Save are now OFF)');
+          return;
+        }
+        if (sub === 'save') {
+          const argVal = String(args[1] || '').trim().toLowerCase();
+          let parsedVal = parseToggleBooleanArg(argVal);
+          if (parsedVal === null && argVal === 'toggle') {
+            parsedVal = !sessionPrefs.autoStatusSave;
+          }
+          if (parsedVal === null) {
+            await sendUnifiedMenu();
+            return;
+          }
+          savePrefs({ autoStatusSave: parsedVal });
+          await reply(
+            `💾 *Auto Status Save* turned *${parsedVal ? 'ON ✅' : 'OFF ❌'}*\n` +
+              (parsedVal
+                ? 'Ab contacts ke saare naye statuses (photo, video, audio, text) automatically aapke DM mein save honge.'
+                : 'Auto status save ab band kar diya gaya hai. Manual *.ss* / *.save* abhi bhi work karega.')
+          );
           return;
         }
         if (sub === 'view' || sub === 'seen') {
@@ -4917,7 +5093,7 @@ class WhatsAppService {
           return;
         }
         await reply(
-          `❌ Unknown option. Use *${p}autoseen on/off*, *${p}autolike on/off*, *${p}autostatus reply on/off*, *${p}autostatus reply <text>*, *${p}autoseen receipts on*, or *${p}autostatus emoji ❤️*`
+          `❌ Unknown option. Use *${p}autoseen on/off*, *${p}autolike on/off*, *${p}status save on/off*, *${p}autostatus reply on/off*, *${p}autostatus reply <text>*, *${p}autoseen receipts on*, or *${p}autostatus emoji ❤️*`
         );
         return;
       }
@@ -5299,6 +5475,86 @@ class WhatsAppService {
         await reply(
           `Usage: *${p}autoreact on*, *${p}autoreact off*, *${p}autoreact random*, *${p}autoreact ❤️*, *${p}autoreact dm/group/all*, or *${p}autoreact set bot*`
         );
+        return;
+      }
+
+      case 'autoreply': {
+        const arRes = applyAutoReplyCommandAction(sessionPrefs, parsed.rawArgs || '');
+        if (arRes.action === 'status') {
+          await reply(
+            formatAutoReplyMenuMessage({
+              prefs: sessionPrefs,
+              prefix: p,
+              botName: effectiveBotName,
+            })
+          );
+          return;
+        }
+        if (arRes.action === 'list') {
+          const rules = sessionPrefs.autoReplyRules || [];
+          if (rules.length === 0) {
+            await reply(
+              `📭 *No Auto-Reply Rules Saved Yet.*\n\nAdd one now:\n• *${p}autoreply add hi | Assalam o Alaikum!*`
+            );
+            return;
+          }
+          const lines = rules.map(
+            (r, idx) => `${idx + 1}. *${r.trigger}* → ${r.response}`
+          );
+          await reply(
+            `📋 *Saved Auto-Replies (${rules.length})*\n` +
+              `• *Status:* ${sessionPrefs.autoReply ? '✅ ON' : '❌ OFF'} • *Scope:* ${sessionPrefs.autoReplyScope.toUpperCase()} • *Match:* ${sessionPrefs.autoReplyMatchMode}\n\n` +
+              lines.join('\n') +
+              `\n\n🗑️ Delete rule: *${p}autoreply del <keyword|num>*`
+          );
+          return;
+        }
+        if (arRes.action === 'invalid') {
+          await reply(
+            `❌ ${arRes.message || 'Invalid auto-reply syntax.'}\n` +
+              `Example: *${p}autoreply add hi | Assalam o Alaikum!*`
+          );
+          return;
+        }
+        if (arRes.action === 'update' && arRes.patch) {
+          const updated = savePrefs(arRes.patch);
+          this.autoReplyCooldowns.clear();
+          if (arRes.cleared) {
+            await reply('🗑️ *All Auto-Reply Rules Cleared!*');
+            return;
+          }
+          if (arRes.removedTrigger) {
+            await reply(
+              `🗑️ *Auto-Reply Rule Removed:* "${arRes.removedTrigger}"\n📚 Remaining rules: *${updated.autoReplyRules.length}*`
+            );
+            return;
+          }
+          if (arRes.addedRule) {
+            await reply(
+              `✅ *Auto-Reply Rule ${arRes.updatedExisting ? 'Updated' : 'Added'} & Enabled!*\n` +
+                `• *Trigger:* ${arRes.addedRule.trigger}\n` +
+                `• *Reply:* ${arRes.addedRule.response}\n` +
+                `• *Scope:* ${updated.autoReplyScope.toUpperCase()} (${updated.autoReplyMatchMode})\n` +
+                `📚 Total rules: *${updated.autoReplyRules.length}*`
+            );
+            return;
+          }
+          if (arRes.patch.autoReply === false) {
+            await reply('❌ *Auto-Reply Disabled.* Saved rules are preserved.');
+            return;
+          }
+          await reply(
+            `✅ *Auto-Reply Updated & Enabled!*\n` +
+              `• *Status:* ON\n` +
+              `• *Scope:* ${updated.autoReplyScope.toUpperCase()}\n` +
+              `• *Match:* ${updated.autoReplyMatchMode}\n` +
+              `• *Rules:* ${updated.autoReplyRules.length}` +
+              (updated.autoReplyRules.length === 0
+                ? `\n\n💡 Rule add karein: *${p}autoreply add hi | Salam!*`
+                : '')
+          );
+          return;
+        }
         return;
       }
 
@@ -6673,6 +6929,42 @@ class WhatsAppService {
                         configuredPrefix,
                         senderName,
                       });
+                    }
+                  }
+                }
+              }
+
+              if (
+                !msg.key?.fromMe &&
+                !preParsedEdit?.isEdit &&
+                !msg.message?.protocolMessage &&
+                !msg.message?.reactionMessage &&
+                !(msgId && this.botSentMessageIds.has(msgId))
+              ) {
+                const matchedRule = findMatchingAutoReplyRule(sessionPrefs, rawText, remoteJid, false);
+                if (matchedRule) {
+                  const arCooldownKey = `${sessionKey}:${remoteJid}:${matchedRule.trigger.toLowerCase()}`;
+                  const nowTs = Date.now();
+                  const lastSentAt = this.autoReplyCooldowns.get(arCooldownKey) || 0;
+                  if (nowTs - lastSentAt >= 8000) {
+                    this.autoReplyCooldowns.set(arCooldownKey, nowTs);
+                    if (this.autoReplyCooldowns.size > 600) {
+                      const oldest = this.autoReplyCooldowns.keys().next().value;
+                      if (oldest) this.autoReplyCooldowns.delete(oldest);
+                    }
+                    try {
+                      const sentAr = await sock.sendMessage(
+                        remoteJid,
+                        { text: matchedRule.response },
+                        { quoted: msg }
+                      );
+                      this.recordBotSentId(sentAr?.key?.id);
+                      this.addLog(
+                        `🤖 Auto-Reply matched "${matchedRule.trigger}" in ${remoteJid}`,
+                        'info'
+                      );
+                    } catch (arErr: any) {
+                      this.addLog(`Auto-Reply warning: ${arErr?.message || arErr}`, 'warn');
                     }
                   }
                 }
