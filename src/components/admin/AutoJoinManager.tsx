@@ -408,7 +408,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
             <button
               type="submit"
               disabled={isSubmitting || (parsedPreview !== null && !parsedPreview.valid)}
-              className="px-5 py-2.5 rounded-xl font-bold text-xs text-slate-950 bg-gradient-to-r from-cyan-400 to-cyan-300 hover:from-cyan-300 hover:to-cyan-200 active:scale-[0.98] transition-all flex items-center space-x-2 shadow-md shadow-cyan-500/20 cursor-pointer disabled:opacity-50"
+              className="px-5 py-2.5 rounded-2xl font-extrabold text-xs glass-orb glass-orb-blue flex items-center space-x-2 cursor-pointer disabled:opacity-50"
             >
               {isSubmitting ? (
                 <>

@@ -19,92 +19,92 @@ export const Navbar: React.FC<NavbarProps> = ({
   const connectionState = status?.connectionState ?? 'idle';
 
   return (
-    <header className="sticky top-0 z-50 backdrop-blur-xl bg-slate-950/90 border-b border-cyan-900/30 shadow-sm shadow-cyan-950/20">
-      <div className="max-w-6xl mx-auto px-3.5 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-3">
+    <header className="sticky top-0 z-40 px-3 sm:px-6 pt-3">
+      <div className="max-w-6xl mx-auto liquid-glass-box rounded-2xl px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-3">
         {/* Brand identity */}
-        <div className="flex items-center gap-2.5 sm:gap-3 group min-w-0">
+        <div className="flex items-center gap-3 group min-w-0">
           <div className="relative shrink-0">
-            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-tr from-cyan-600 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 border border-cyan-400/30 group-hover:border-cyan-400 transition-colors">
+            <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-full glass-orb glass-orb-blue flex items-center justify-center">
               <Bot className="w-4 h-4 sm:w-5 sm:h-5 text-white" />
             </div>
             <span
-              className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 sm:w-3 sm:h-3 rounded-full border-2 border-slate-950 ${
+              className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white ${
                 isConnected
-                  ? 'bg-emerald-500 shadow-sm shadow-emerald-500/50'
-                  : 'bg-cyan-400 animate-pulse'
+                  ? 'bg-[#1d755d] shadow-sm shadow-[#48b899]/60'
+                  : 'bg-[#5b7fff] animate-pulse'
               }`}
             />
           </div>
 
           <div className="min-w-0">
-            <div className="flex items-center gap-1.5 sm:gap-2">
-              <h1 className="text-sm sm:text-lg font-extrabold tracking-tight cyan-gradient-text leading-tight whitespace-nowrap">
+            <div className="flex items-center gap-2">
+              <h1 className="text-sm sm:text-lg font-black tracking-tight text-[#09090b] leading-tight whitespace-nowrap">
                 ALI-MD BOT
               </h1>
-              <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-cyan-950/80 border border-cyan-500/30 text-cyan-300 shrink-0">
-                ADMIN
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-extrabold glass-orb glass-orb-amber shrink-0">
+                ADMIN 3D
               </span>
             </div>
-            <p className="hidden sm:block text-[11px] text-slate-400 leading-none truncate">
+            <p className="hidden sm:block text-[11px] font-medium text-[#52525b] leading-none truncate mt-0.5">
               Render Host &amp; Supervisor Engine
             </p>
           </div>
         </div>
 
         {/* Center / Admin Badge */}
-        <div className="hidden lg:flex items-center space-x-2 px-3 py-1 rounded-xl bg-slate-900/80 border border-slate-800 text-xs text-slate-300">
-          <Shield className="w-3.5 h-3.5 text-cyan-400" />
-          <span className="font-semibold">Master Admin Console</span>
+        <div className="hidden lg:flex items-center space-x-2 px-3.5 py-1.5 rounded-xl clay-well text-xs text-[#18181b]">
+          <Shield className="w-3.5 h-3.5 text-[#2b44b8]" />
+          <span className="font-extrabold tracking-tight text-[#09090b]">Master Admin Console</span>
           {isAdminAuthenticated && (
-            <span className="w-2 h-2 rounded-full bg-emerald-400 ring-2 ring-slate-950 shrink-0" />
+            <span className="w-2 h-2 rounded-full bg-[#1d755d] ring-2 ring-white shrink-0" />
           )}
         </div>
 
         {/* Right Status Badge & Refresh */}
-        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
           <div
-            className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-semibold border whitespace-nowrap ${
+            className={`flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 rounded-full text-[11px] sm:text-xs font-extrabold whitespace-nowrap ${
               isConnected
-                ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-400'
+                ? 'glass-orb glass-orb-green'
                 : connectionState === 'pairing' || connectionState === 'connecting'
-                ? 'bg-amber-950/50 border-amber-500/40 text-amber-300 animate-pulse'
-                : 'bg-slate-900/90 border-cyan-500/30 text-cyan-300'
+                ? 'glass-orb glass-orb-amber animate-pulse'
+                : 'glass-orb glass-orb-blue'
             }`}
           >
             {isConnected ? (
               <>
-                <Wifi className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <Wifi className="w-3.5 h-3.5 text-white shrink-0" />
                 <span className="sm:hidden">Online</span>
                 <span className="hidden sm:inline">Online &amp; Active</span>
               </>
             ) : connectionState === 'pairing' ? (
               <>
-                <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0" />
+                <span className="w-2 h-2 rounded-full bg-[#09090b] animate-pulse shrink-0" />
                 <span>Pairing</span>
               </>
             ) : connectionState === 'connecting' ? (
               <>
-                <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0" />
+                <span className="w-2 h-2 rounded-full bg-[#09090b] animate-pulse shrink-0" />
                 <span>Connecting…</span>
               </>
             ) : (
               <>
-                <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse shrink-0" />
+                <span className="w-2 h-2 rounded-full bg-white animate-pulse shrink-0" />
                 <span className="sm:hidden">Ready</span>
                 <span className="hidden sm:inline">Standby / Ready</span>
               </>
             )}
           </div>
 
-          {/* Refresh button */}
+          {/* 3D Glossy Orb Refresh button */}
           <button
             onClick={onRefresh}
             disabled={isLoading}
-            className="p-2 rounded-xl bg-slate-900 border border-slate-800 hover:border-cyan-500 text-slate-300 hover:text-cyan-400 transition-colors disabled:opacity-50 cursor-pointer shadow-sm shrink-0"
+            className="w-9 h-9 rounded-full glass-orb text-[#18181b] hover:text-[#2b44b8] disabled:opacity-50 cursor-pointer shrink-0"
             title="Refresh status"
             aria-label="Refresh status"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin text-[#2b44b8]' : ''}`} />
           </button>
         </div>
       </div>

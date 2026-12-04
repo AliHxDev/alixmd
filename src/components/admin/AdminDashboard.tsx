@@ -487,31 +487,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       <ToastContainer toasts={toasts} onDismiss={removeToast} />
 
       {/* Admin Panel Header & Sub-Bar */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-cyan-900/30">
+      <div className="liquid-glass-box clay-board rounded-3xl p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <div className="flex items-center space-x-2 text-xs font-bold text-cyan-400 mb-1">
-            <ShieldCheck className="w-4 h-4 text-cyan-400" />
-            <span className="uppercase tracking-widest font-mono">ALI-MD BOT Admin Panel</span>
-            <span className="text-slate-600">•</span>
-            <span className="text-slate-400">Authenticated Owner Session</span>
+          <div className="flex flex-wrap items-center gap-2 text-xs font-extrabold text-[#2b44b8] mb-1.5">
+            <span className="w-6 h-6 rounded-full glass-orb glass-orb-blue inline-flex items-center justify-center">
+              <ShieldCheck className="w-3.5 h-3.5 text-white" />
+            </span>
+            <span className="uppercase tracking-widest font-mono text-[#1a297a]">
+              ALI-MD BOT Admin Panel
+            </span>
+            <span className="text-[#71717a]">•</span>
+            <span className="text-[#52525b] font-semibold">Authenticated Owner Session</span>
           </div>
-          <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight flex items-center space-x-3">
+          <h1 className="text-2xl sm:text-3xl font-black text-[#09090b] tracking-tight flex flex-wrap items-center gap-3">
             <span>Management Center</span>
             <span
-              className={`inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border ${
-                isConnected
-                  ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-400'
-                  : 'bg-slate-900 border-cyan-500/30 text-cyan-300'
+              className={`inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs font-mono font-extrabold ${
+                isConnected ? 'glass-orb glass-orb-green' : 'glass-orb glass-orb-blue'
               }`}
             >
               {isConnected ? (
                 <>
-                  <Wifi className="w-3.5 h-3.5 text-emerald-400" />
+                  <Wifi className="w-3.5 h-3.5 text-white" />
                   <span>Online (+{officialOwnerNumber})</span>
                 </>
               ) : (
                 <>
-                  <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
+                  <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
                   <span>Standby (+{officialOwnerNumber})</span>
                 </>
               )}
@@ -519,31 +521,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </h1>
         </div>
 
-        {/* Action Controls */}
-        <div className="flex flex-wrap items-center gap-2">
+        {/* Action Controls (3D Glossy Bubble Orbs) */}
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             onClick={refreshAllData}
             disabled={isLoading}
-            className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-cyan-500 text-slate-300 hover:text-cyan-400 text-xs font-semibold flex items-center space-x-1.5 transition-all cursor-pointer"
+            className="px-3.5 py-2 rounded-2xl glass-orb text-[#18181b] text-xs font-extrabold flex items-center space-x-1.5 cursor-pointer"
             title="Refresh All Admin Data"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 text-[#2b44b8] ${isLoading ? 'animate-spin' : ''}`} />
             <span>Refresh</span>
           </button>
 
           {onBackToPublic && (
             <button
               onClick={onBackToPublic}
-              className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-slate-600 text-slate-300 text-xs font-semibold flex items-center space-x-1.5 transition-all cursor-pointer"
+              className="px-3.5 py-2 rounded-2xl glass-orb text-[#18181b] text-xs font-extrabold flex items-center space-x-1.5 cursor-pointer"
             >
-              <ArrowLeft className="w-3.5 h-3.5" />
+              <ArrowLeft className="w-3.5 h-3.5 text-[#2b44b8]" />
               <span>Pairing View</span>
             </button>
           )}
 
           <button
             onClick={handleLogoutClick}
-            className="px-3.5 py-2 rounded-xl bg-rose-950/30 hover:bg-rose-950/80 border border-rose-500/40 hover:border-rose-500 text-rose-300 text-xs font-bold flex items-center space-x-1.5 transition-all cursor-pointer shadow-sm"
+            className="px-4 py-2 rounded-2xl glass-orb glass-orb-red text-xs font-extrabold flex items-center space-x-1.5 cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>Log Out</span>
@@ -551,14 +553,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       </div>
 
-      {/* Main Tab Navigation */}
-      <nav className="flex items-center space-x-1.5 overflow-x-auto p-1.5 rounded-2xl bg-slate-950/90 border border-cyan-900/30 text-xs scrollbar-none">
+      {/* Main Tab Navigation (Liquid Glass Bar + 3D Glossy Orbs) */}
+      <nav className="flex items-center space-x-2 overflow-x-auto p-2 rounded-2xl liquid-glass-box text-xs no-scrollbar">
         <button
           onClick={() => setActiveTab('overview')}
-          className={`px-3.5 py-2 rounded-xl font-bold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
+          className={`px-4 py-2.5 rounded-xl font-extrabold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
             activeTab === 'overview'
-              ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
-              : 'text-slate-400 hover:text-white hover:bg-slate-900/60'
+              ? 'glass-orb glass-orb-blue'
+              : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
           }`}
         >
           <LayoutDashboard className="w-4 h-4" />
@@ -567,20 +569,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         <button
           onClick={() => setActiveTab('sessions')}
-          className={`px-3.5 py-2 rounded-xl font-bold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
+          className={`px-4 py-2.5 rounded-xl font-extrabold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
             activeTab === 'sessions'
-              ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
-              : 'text-slate-400 hover:text-white hover:bg-slate-900/60'
+              ? 'glass-orb glass-orb-blue'
+              : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
           }`}
         >
           <Smartphone className="w-4 h-4" />
           <span>WhatsApp Sessions</span>
           {sessions.length > 0 && (
             <span
-              className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+              className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-extrabold ${
                 activeTab === 'sessions'
-                  ? 'bg-slate-950 text-cyan-300'
-                  : 'bg-slate-800 text-slate-300'
+                  ? 'bg-white/25 text-white'
+                  : 'clay-well text-[#18181b]'
               }`}
             >
               {sessions.length}
@@ -590,20 +592,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         <button
           onClick={() => setActiveTab('commands')}
-          className={`px-3.5 py-2 rounded-xl font-bold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
+          className={`px-4 py-2.5 rounded-xl font-extrabold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
             activeTab === 'commands'
-              ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
-              : 'text-slate-400 hover:text-white hover:bg-slate-900/60'
+              ? 'glass-orb glass-orb-blue'
+              : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
           }`}
         >
           <Terminal className="w-4 h-4" />
           <span>Commands</span>
           {commands.length > 0 && (
             <span
-              className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+              className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-extrabold ${
                 activeTab === 'commands'
-                  ? 'bg-slate-950 text-cyan-300'
-                  : 'bg-slate-800 text-slate-300'
+                  ? 'bg-white/25 text-white'
+                  : 'clay-well text-[#18181b]'
               }`}
             >
               {commands.length}
@@ -613,20 +615,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         <button
           onClick={() => setActiveTab('inbox')}
-          className={`px-3.5 py-2 rounded-xl font-bold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
+          className={`px-4 py-2.5 rounded-xl font-extrabold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
             activeTab === 'inbox'
-              ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
-              : 'text-slate-400 hover:text-white hover:bg-slate-900/60'
+              ? 'glass-orb glass-orb-blue'
+              : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
           }`}
         >
           <Inbox className="w-4 h-4" />
           <span>Inbox & Chats</span>
           {inboxTotal > 0 && (
             <span
-              className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+              className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-extrabold ${
                 activeTab === 'inbox'
-                  ? 'bg-slate-950 text-cyan-300'
-                  : 'bg-slate-800 text-slate-300'
+                  ? 'bg-white/25 text-white'
+                  : 'clay-well text-[#18181b]'
               }`}
             >
               {inboxTotal}
@@ -636,10 +638,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         <button
           onClick={() => setActiveTab('autojoin')}
-          className={`px-3.5 py-2 rounded-xl font-bold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
+          className={`px-4 py-2.5 rounded-xl font-extrabold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
             activeTab === 'autojoin'
-              ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
-              : 'text-slate-400 hover:text-white hover:bg-slate-900/60'
+              ? 'glass-orb glass-orb-blue'
+              : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
           }`}
         >
           <Radio className="w-4 h-4" />
@@ -648,10 +650,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         <button
           onClick={() => setActiveTab('send')}
-          className={`px-3.5 py-2 rounded-xl font-bold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
+          className={`px-4 py-2.5 rounded-xl font-extrabold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
             activeTab === 'send'
-              ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
-              : 'text-slate-400 hover:text-white hover:bg-slate-900/60'
+              ? 'glass-orb glass-orb-blue'
+              : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
           }`}
         >
           <Send className="w-4 h-4" />
@@ -660,10 +662,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         <button
           onClick={() => setActiveTab('controls')}
-          className={`px-3.5 py-2 rounded-xl font-bold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
+          className={`px-4 py-2.5 rounded-xl font-extrabold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
             activeTab === 'controls'
-              ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
-              : 'text-slate-400 hover:text-white hover:bg-slate-900/60'
+              ? 'glass-orb glass-orb-blue'
+              : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
           }`}
         >
           <Zap className="w-4 h-4" />
@@ -672,10 +674,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         <button
           onClick={() => setActiveTab('settings')}
-          className={`px-3.5 py-2 rounded-xl font-bold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
+          className={`px-4 py-2.5 rounded-xl font-extrabold flex items-center space-x-2 transition-all cursor-pointer shrink-0 ${
             activeTab === 'settings'
-              ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
-              : 'text-slate-400 hover:text-white hover:bg-slate-900/60'
+              ? 'glass-orb glass-orb-blue'
+              : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
           }`}
         >
           <Settings className="w-4 h-4" />

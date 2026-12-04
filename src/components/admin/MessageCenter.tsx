@@ -289,17 +289,17 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
       </div>
 
       {/* Mode Switcher Tabs */}
-      <div className="grid grid-cols-2 p-1.5 rounded-2xl bg-slate-950 border border-cyan-900/30 gap-1.5">
+      <div className="grid grid-cols-2 p-2 rounded-2xl clay-well gap-2">
         <button
           type="button"
           onClick={() => {
             setMode('single');
             setStatusResult(null);
           }}
-          className={`py-2.5 px-4 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center space-x-2 transition-all cursor-pointer ${
+          className={`py-2.5 px-4 rounded-xl text-xs sm:text-sm font-extrabold flex items-center justify-center space-x-2 transition-all cursor-pointer ${
             mode === 'single'
-              ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
-              : 'text-slate-400 hover:text-white hover:bg-slate-900/60'
+              ? 'glass-orb glass-orb-blue'
+              : 'text-[#52525b] hover:text-[#09090b]'
           }`}
         >
           <User className="w-4 h-4" />
@@ -313,18 +313,18 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
             setStatusResult(null);
             fetchRecipients();
           }}
-          className={`py-2.5 px-4 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center space-x-2 transition-all cursor-pointer ${
+          className={`py-2.5 px-4 rounded-xl text-xs sm:text-sm font-extrabold flex items-center justify-center space-x-2 transition-all cursor-pointer ${
             mode === 'broadcast'
-              ? 'bg-gradient-to-r from-cyan-400 to-emerald-400 text-slate-950 shadow-md shadow-cyan-500/20'
-              : 'text-slate-400 hover:text-white hover:bg-slate-900/60'
+              ? 'glass-orb glass-orb-green'
+              : 'text-[#52525b] hover:text-[#09090b]'
           }`}
         >
           <Users className="w-4 h-4" />
           <span>Broadcast to All</span>
           {recipientStats && recipientStats.total > 0 && (
             <span
-              className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                mode === 'broadcast' ? 'bg-slate-950 text-cyan-300' : 'bg-slate-800 text-slate-300'
+              className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-extrabold ${
+                mode === 'broadcast' ? 'bg-white/25 text-white' : 'clay-well text-[#09090b]'
               }`}
             >
               {recipientStats.total}
@@ -437,7 +437,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
             <button
               type="submit"
               disabled={isSending || !isConnected || !recipient.trim() || !messageText.trim()}
-              className="w-full py-3 px-4 rounded-xl font-bold text-xs sm:text-sm text-slate-950 bg-gradient-to-r from-cyan-400 to-cyan-300 hover:from-cyan-300 hover:to-cyan-200 active:scale-[0.98] transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center space-x-2 shadow-lg shadow-cyan-500/20 cursor-pointer"
+              className="w-full py-3.5 px-4 rounded-2xl font-extrabold text-xs sm:text-sm glass-orb glass-orb-blue disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center space-x-2 cursor-pointer"
             >
               {isSending ? (
                 <>
@@ -621,7 +621,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
                 !confirmBroadcast ||
                 getTargetAudienceCount() === 0
               }
-              className="w-full py-3.5 px-4 rounded-xl font-bold text-xs sm:text-sm text-slate-950 bg-gradient-to-r from-cyan-400 via-teal-300 to-emerald-400 hover:from-cyan-300 hover:to-emerald-300 active:scale-[0.98] transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center space-x-2 shadow-lg shadow-cyan-500/20 cursor-pointer"
+              className="w-full py-3.5 px-4 rounded-2xl font-extrabold text-xs sm:text-sm glass-orb glass-orb-green disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center space-x-2 cursor-pointer"
             >
               {isSending ? (
                 <>

@@ -9,6 +9,7 @@ import {
   ArrowLeft,
   KeyRound,
   Terminal,
+  Sparkles,
 } from 'lucide-react';
 import { apiFetch } from '../../config/backendUrl';
 
@@ -63,60 +64,74 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
   };
 
   return (
-    <div className="w-full max-w-md mx-auto px-4 py-8">
+    <div className="w-full max-w-md mx-auto px-4 py-8 relative">
       {/* Back button (only shown if provided) */}
       {onBackToPublic && (
-        <div className="mb-6">
+        <div className="mb-5">
           <button
             onClick={onBackToPublic}
-            className="inline-flex items-center space-x-1.5 text-xs font-semibold text-slate-400 hover:text-cyan-400 transition-colors cursor-pointer"
+            className="px-3.5 py-2 rounded-full glass-orb text-xs font-extrabold text-[#18181b] inline-flex items-center space-x-2 cursor-pointer"
           >
-            <ArrowLeft className="w-4 h-4" />
+            <ArrowLeft className="w-3.5 h-3.5 text-[#2b44b8]" />
             <span>Back to WhatsApp Pairing Site</span>
           </button>
         </div>
       )}
 
-      <div className="glass-panel-glow rounded-2xl p-6 sm:p-8 space-y-6 border-cyan-500/30">
+      <div className="liquid-glass-box clay-board rounded-3xl p-6 sm:p-8 space-y-6">
         {/* Header */}
-        <div className="text-center space-y-2">
-          <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-gradient-to-tr from-cyan-600 to-blue-600 text-white shadow-lg shadow-cyan-500/20 border border-cyan-400/40 mx-auto">
-            <ShieldCheck className="w-6 h-6" />
+        <div className="text-center flex flex-col items-center space-y-2.5">
+          <div className="w-14 h-14 rounded-full glass-orb glass-orb-blue flex items-center justify-center mx-auto">
+            <ShieldCheck className="w-7 h-7 text-white" />
           </div>
-          <h2 className="text-2xl font-extrabold text-white tracking-tight">
+          <div className="inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full glass-orb glass-orb-amber text-[10px] font-mono font-extrabold uppercase tracking-wider">
+            <Sparkles className="w-3 h-3" />
+            <span>OWNER CONTROL VAULT</span>
+          </div>
+          <h2 className="text-2xl sm:text-3xl font-black text-[#09090b] tracking-tight">
             Owner Admin Portal
           </h2>
-          <p className="text-slate-400 text-xs">
-            Enter your authorized <code className="text-cyan-300 font-mono">ADMIN_PASSWORD</code> to manage ALI-MD BOT.
+          <p className="text-[#52525b] text-xs font-medium leading-relaxed">
+            Enter your authorized{' '}
+            <code className="px-1.5 py-0.5 rounded-md clay-well text-[#2b44b8] font-mono font-bold">
+              ADMIN_PASSWORD
+            </code>{' '}
+            to manage ALI-MD BOT.
           </p>
         </div>
 
         {/* Configuration Warning if ADMIN_PASSWORD is not set on server */}
         {!isConfigured && (
-          <div className="p-3.5 rounded-xl bg-amber-950/70 border border-amber-500/40 text-amber-200 text-xs space-y-1.5">
-            <div className="flex items-center space-x-2 font-bold text-amber-300">
-              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+          <div className="p-4 rounded-2xl clay-well border border-[#f59e0b]/50 text-[#18181b] text-xs space-y-1.5">
+            <div className="flex items-center space-x-2 font-extrabold text-[#09090b]">
+              <AlertCircle className="w-4 h-4 text-[#d97706] shrink-0" />
               <span>Server Configuration Required</span>
             </div>
-            <p className="text-[11px] text-amber-200/90 leading-relaxed">
-              The <code className="text-amber-100 font-mono bg-amber-900/60 px-1 py-0.5 rounded">ADMIN_PASSWORD</code> environment variable is not configured on the server. Admin access is disabled until configured.
+            <p className="text-[11px] text-[#52525b] leading-relaxed">
+              The <code className="font-mono font-bold text-[#09090b]">ADMIN_PASSWORD</code>{' '}
+              environment variable is not configured on the server. Admin access is disabled until
+              configured.
             </p>
-            <div className="pt-1 flex items-center space-x-1 text-[10px] text-amber-300/80">
-              <Terminal className="w-3 h-3" />
-              <span>Add <strong className="font-mono">ADMIN_PASSWORD="..."</strong> in your server environment or .env file.</span>
+            <div className="pt-1 flex items-center space-x-1 text-[10px] text-[#52525b] font-mono">
+              <Terminal className="w-3 h-3 text-[#2b44b8]" />
+              <span>
+                Add <strong>ADMIN_PASSWORD="..."</strong> in your server environment or .env file.
+              </span>
             </div>
           </div>
         )}
 
         {/* Error Message */}
         {errorMessage && (
-          <div className="p-3.5 rounded-xl bg-rose-950/70 border border-rose-500/40 text-rose-200 text-xs flex items-start space-x-2.5">
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+          <div className="p-4 rounded-2xl clay-well border border-[#d93d2a]/40 text-xs flex items-start space-x-2.5">
+            <div className="w-7 h-7 rounded-full glass-orb glass-orb-red flex items-center justify-center shrink-0">
+              <AlertCircle className="w-4 h-4 text-white" />
+            </div>
             <div className="space-y-0.5">
-              <p className="font-bold text-rose-300">Authentication Failed</p>
-              <p className="text-[11px] text-rose-200/90 leading-relaxed">{errorMessage}</p>
+              <p className="font-extrabold text-[#961f12]">Authentication Failed</p>
+              <p className="text-[11px] text-[#52525b] leading-relaxed font-medium">{errorMessage}</p>
               {remainingAttempts !== null && remainingAttempts > 0 && (
-                <p className="text-[10px] text-rose-300/80 font-medium pt-0.5">
+                <p className="text-[10px] text-[#961f12] font-mono font-bold pt-0.5">
                   Remaining attempts before lockout: {remainingAttempts}
                 </p>
               )}
@@ -129,12 +144,12 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
           <div>
             <label
               htmlFor="admin-password-input"
-              className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-2"
+              className="block text-xs font-extrabold text-[#18181b] uppercase tracking-wider mb-2"
             >
               Master Admin Password
             </label>
             <div className="relative">
-              <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
+              <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-[#52525b]">
                 <Lock className="w-4 h-4" />
               </div>
               <input
@@ -145,12 +160,12 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
                 placeholder="Enter admin password..."
                 disabled={isLoading || !isConfigured}
                 required
-                className="w-full pl-9 pr-10 py-2.5 rounded-xl bg-slate-950 border border-slate-700/80 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-cyan-400 font-mono"
+                className="w-full pl-10 pr-11 py-3 rounded-2xl clay-well text-xs font-mono font-bold text-[#09090b] placeholder-[#71717a]"
               />
               <button
                 type="button"
                 onClick={() => setShowPassword(!showPassword)}
-                className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-200 cursor-pointer"
+                className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-[#52525b] hover:text-[#09090b] cursor-pointer"
                 aria-label={showPassword ? 'Hide password' : 'Show password'}
               >
                 {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -161,7 +176,7 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
           <button
             type="submit"
             disabled={isLoading || !password.trim() || !isConfigured}
-            className="w-full py-2.5 px-4 rounded-xl font-bold text-xs sm:text-sm text-slate-950 bg-gradient-to-r from-cyan-400 to-cyan-300 hover:from-cyan-300 hover:to-cyan-200 active:scale-[0.98] transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center space-x-2 shadow-lg shadow-cyan-500/20 cursor-pointer"
+            className="w-full py-3.5 px-5 rounded-2xl font-extrabold text-xs sm:text-sm glass-orb glass-orb-blue disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center space-x-2 cursor-pointer"
           >
             {isLoading ? (
               <>
@@ -178,9 +193,9 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
         </form>
 
         {/* Security Notice */}
-        <div className="pt-4 border-t border-slate-800 text-center">
-          <p className="text-[11px] text-slate-500 flex items-center justify-center space-x-1">
-            <Lock className="w-3 h-3 text-cyan-400" />
+        <div className="pt-4 border-t border-white/60 text-center">
+          <p className="text-[11px] font-semibold text-[#52525b] flex items-center justify-center space-x-1.5">
+            <Lock className="w-3.5 h-3.5 text-[#2b44b8]" />
             <span>End-to-End Server-Side Protection • Rate Limited</span>
           </p>
         </div>

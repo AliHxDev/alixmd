@@ -7,11 +7,9 @@ import {
   Terminal,
   Trash2,
   Clock,
-  User,
   RefreshCw,
   ChevronLeft,
   ChevronRight,
-  Filter,
 } from 'lucide-react';
 import type { InboxMessage } from '../../types.ts';
 
@@ -56,7 +54,11 @@ export const InboxView: React.FC<InboxViewProps> = ({
   };
 
   const handleClearClick = async () => {
-    if (confirm('Are you sure you want to clear stored messages from the inbox? This action cannot be undone.')) {
+    if (
+      confirm(
+        'Are you sure you want to clear stored messages from the inbox? This action cannot be undone.'
+      )
+    ) {
       await onClearInbox();
     }
   };
@@ -66,10 +68,10 @@ export const InboxView: React.FC<InboxViewProps> = ({
       {/* Top Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl sm:text-2xl font-extrabold text-white">
+          <h2 className="text-xl sm:text-2xl font-black text-[#09090b]">
             Messages Inbox ({total})
           </h2>
-          <p className="text-xs text-slate-400">
+          <p className="text-xs font-medium text-[#52525b]">
             Real incoming chats and outgoing bot messages logged from connected sessions.
           </p>
         </div>
@@ -78,15 +80,15 @@ export const InboxView: React.FC<InboxViewProps> = ({
           <button
             onClick={onRefresh}
             disabled={isLoading}
-            className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 hover:border-cyan-500 text-slate-300 hover:text-cyan-400 text-xs font-semibold flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+            className="px-3.5 py-2 rounded-2xl glass-orb text-[#18181b] text-xs font-extrabold flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 text-[#2b44b8] ${isLoading ? 'animate-spin' : ''}`} />
             <span>Refresh</span>
           </button>
           <button
             onClick={handleClearClick}
             disabled={messages.length === 0}
-            className="px-3 py-1.5 rounded-xl bg-rose-950/40 hover:bg-rose-950 border border-rose-500/30 text-rose-300 text-xs font-semibold flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+            className="px-3.5 py-2 rounded-2xl glass-orb glass-orb-red text-xs font-extrabold flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
           >
             <Trash2 className="w-3.5 h-3.5" />
             <span>Clear Inbox</span>
@@ -95,9 +97,9 @@ export const InboxView: React.FC<InboxViewProps> = ({
       </div>
 
       {/* Filter and Search Bar */}
-      <div className="glass-panel rounded-xl p-3.5 flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between border-slate-800">
+      <div className="liquid-glass-box rounded-2xl p-4 flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
         <form onSubmit={handleSearchSubmit} className="relative flex-1">
-          <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
+          <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-[#71717a]">
             <Search className="w-4 h-4" />
           </div>
           <input
@@ -105,26 +107,26 @@ export const InboxView: React.FC<InboxViewProps> = ({
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             placeholder="Search text, sender, or recipient number..."
-            className="w-full pl-9 pr-14 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400"
+            className="w-full pl-10 pr-16 py-2 rounded-xl clay-well text-xs font-semibold text-[#09090b] placeholder-[#71717a]"
           />
           <button
             type="submit"
-            className="absolute inset-y-1 right-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] font-semibold cursor-pointer"
+            className="absolute inset-y-1 right-1.5 px-3 glass-orb glass-orb-blue rounded-lg text-[11px] font-extrabold cursor-pointer"
           >
             Find
           </button>
         </form>
 
         <div className="flex items-center space-x-1.5 shrink-0 text-xs">
-          <span className="text-slate-400 text-[11px] mr-1">Direction:</span>
+          <span className="text-[#52525b] font-bold text-[11px] mr-1">Direction:</span>
           {(['all', 'in', 'out'] as const).map((dir) => (
             <button
               key={dir}
               onClick={() => handleDirectionChange(dir)}
-              className={`px-3 py-1.5 rounded-lg capitalize font-medium transition-colors cursor-pointer ${
+              className={`px-3.5 py-1.5 rounded-xl capitalize font-extrabold transition-all cursor-pointer ${
                 selectedDirection === dir
-                  ? 'bg-cyan-500 text-slate-950 font-bold'
-                  : 'bg-slate-900/80 text-slate-400 hover:text-slate-200'
+                  ? 'glass-orb glass-orb-blue'
+                  : 'clay-well text-[#52525b] hover:text-[#09090b]'
               }`}
             >
               {dir === 'all' ? 'All' : dir === 'in' ? 'Incoming' : 'Outgoing'}
@@ -136,12 +138,12 @@ export const InboxView: React.FC<InboxViewProps> = ({
       {/* Messages List */}
       <div className="space-y-3">
         {messages.length === 0 ? (
-          <div className="glass-panel rounded-2xl p-12 text-center border-slate-800 space-y-3">
-            <div className="w-12 h-12 rounded-full bg-slate-900 border border-slate-800 text-slate-500 flex items-center justify-center mx-auto">
+          <div className="liquid-glass-box rounded-3xl p-12 text-center space-y-3">
+            <div className="w-12 h-12 rounded-full glass-orb flex items-center justify-center mx-auto text-[#52525b]">
               <Inbox className="w-6 h-6" />
             </div>
-            <h3 className="text-base font-bold text-white">Inbox is Empty</h3>
-            <p className="text-xs text-slate-400 max-w-sm mx-auto">
+            <h3 className="text-base font-black text-[#09090b]">Inbox is Empty</h3>
+            <p className="text-xs font-medium text-[#52525b] max-w-sm mx-auto">
               Messages received or sent by the bot will be automatically cataloged here.
             </p>
           </div>
@@ -152,15 +154,13 @@ export const InboxView: React.FC<InboxViewProps> = ({
             return (
               <div
                 key={m.id}
-                className="glass-panel rounded-xl p-4 border-slate-800/80 hover:border-slate-700 transition-colors space-y-2.5"
+                className="liquid-glass-box rounded-2xl p-4 space-y-2.5"
               >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center space-x-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span
-                      className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                        isIncoming
-                          ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-400'
-                          : 'bg-blue-950/70 border-blue-500/40 text-blue-300'
+                      className={`inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold ${
+                        isIncoming ? 'glass-orb glass-orb-green' : 'glass-orb glass-orb-blue'
                       }`}
                     >
                       {isIncoming ? (
@@ -177,27 +177,32 @@ export const InboxView: React.FC<InboxViewProps> = ({
                     </span>
 
                     {m.is_command === 1 && (
-                      <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyan-950/70 border border-cyan-500/40 text-cyan-300">
+                      <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold glass-orb glass-orb-purple">
                         <Terminal className="w-2.5 h-2.5" />
                         <span>Bot Command</span>
                       </span>
                     )}
 
-                    <span className="text-xs font-bold text-white">
+                    <span className="text-xs font-black text-[#09090b]">
                       {m.sender_name || 'Unknown'}
                     </span>
-                    <span className="text-[11px] text-slate-500 font-mono">
+                    <span className="text-[11px] text-[#71717a] font-mono font-bold">
                       ({m.chat_name || m.remote_jid.replace('@s.whatsapp.net', '')})
                     </span>
                   </div>
 
-                  <span className="text-[10px] text-slate-500 font-mono flex items-center space-x-1">
-                    <Clock className="w-3 h-3" />
-                    <span>{new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                  <span className="text-[10px] text-[#71717a] font-mono font-bold flex items-center space-x-1">
+                    <Clock className="w-3 h-3 text-[#2b44b8]" />
+                    <span>
+                      {new Date(m.timestamp).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
                   </span>
                 </div>
 
-                <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800/60 text-xs text-slate-200 whitespace-pre-wrap font-mono leading-relaxed">
+                <div className="p-3.5 rounded-xl clay-well text-xs text-[#09090b] whitespace-pre-wrap font-mono leading-relaxed">
                   {m.text}
                 </div>
               </div>
@@ -209,23 +214,23 @@ export const InboxView: React.FC<InboxViewProps> = ({
       {/* Pagination Controls */}
       {totalPages > 1 && (
         <div className="flex items-center justify-between pt-2">
-          <span className="text-xs text-slate-400">
-            Page <strong className="text-white">{currentPage}</strong> of{' '}
-            <strong className="text-white">{totalPages}</strong>
+          <span className="text-xs font-semibold text-[#52525b]">
+            Page <strong className="text-[#09090b] font-mono">{currentPage}</strong> of{' '}
+            <strong className="text-[#09090b] font-mono">{totalPages}</strong>
           </span>
 
           <div className="flex items-center space-x-1.5">
             <button
               onClick={() => onPageChange(currentPage - 1)}
               disabled={currentPage <= 1}
-              className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+              className="w-9 h-9 rounded-full glass-orb text-[#18181b] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
             <button
               onClick={() => onPageChange(currentPage + 1)}
               disabled={currentPage >= totalPages}
-              className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+              className="w-9 h-9 rounded-full glass-orb text-[#18181b] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
             >
               <ChevronRight className="w-4 h-4" />
             </button>

@@ -1333,7 +1333,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
           <button
             type="submit"
             disabled={isSaving}
-            className="w-full sm:w-auto px-6 py-2.5 rounded-xl font-bold text-xs sm:text-sm text-slate-950 bg-gradient-to-r from-cyan-400 to-cyan-300 hover:from-cyan-300 hover:to-cyan-200 active:scale-[0.98] transition-all flex items-center justify-center space-x-2 shadow-lg shadow-cyan-500/20 cursor-pointer disabled:opacity-50"
+            className="w-full sm:w-auto px-6 py-3 rounded-2xl font-extrabold text-xs sm:text-sm glass-orb glass-orb-blue flex items-center justify-center space-x-2 cursor-pointer disabled:opacity-50"
           >
             {isSaving ? (
               <>

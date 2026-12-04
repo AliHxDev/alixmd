@@ -1,16 +1,15 @@
 import React from 'react';
 import {
-  Activity,
   Cpu,
   MessageSquare,
   Terminal,
   Clock,
   Shield,
   Wifi,
-  WifiOff,
   Zap,
   Server,
   ArrowUpRight,
+  Sparkles,
 } from 'lucide-react';
 import type { AdminOverviewData } from '../../types.ts';
 import { formatUptime } from '../../utils/format.ts';
@@ -32,19 +31,20 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
   return (
     <div className="space-y-6">
       {/* Top Banner / Hero Card */}
-      <div className="glass-panel-glow rounded-2xl p-6 sm:p-7 border-cyan-500/30 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-        <div className="space-y-1.5">
-          <div className="flex items-center space-x-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-cyan-400">
-              Bot Engine Status
+      <div className="liquid-glass-box clay-board rounded-3xl p-6 sm:p-7 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-5">
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full glass-orb glass-orb-amber text-[10px] font-extrabold uppercase tracking-wider">
+              <Sparkles className="w-3 h-3" />
+              <span>Bot Engine Status</span>
             </span>
             <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+              className={`px-3 py-1 rounded-full text-[10px] font-mono font-extrabold ${
                 isConnected
-                  ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-400'
+                  ? 'glass-orb glass-orb-green'
                   : connectionState === 'pairing' || connectionState === 'connecting'
-                  ? 'bg-amber-950/70 border-amber-500/40 text-amber-300 animate-pulse'
-                  : 'bg-slate-900 border-cyan-500/30 text-cyan-300'
+                  ? 'glass-orb glass-orb-amber animate-pulse'
+                  : 'glass-orb glass-orb-blue'
               }`}
             >
               {isConnected
@@ -57,31 +57,31 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
             </span>
           </div>
 
-          <h2 className="text-xl sm:text-2xl font-extrabold text-white">
+          <h2 className="text-xl sm:text-2xl font-black text-[#09090b] tracking-tight">
             ALI-MD Super Administrator Control
           </h2>
-          <p className="text-xs text-slate-400 max-w-xl">
-            Live real-time Baileys v7 instance linked to{' '}
-            <strong className="text-cyan-300 font-mono">
+          <p className="text-xs font-medium text-[#52525b] max-w-xl">
+            Live real-time Baileys v7 multi-device supervisor linked to{' '}
+            <strong className="px-2 py-0.5 rounded-lg clay-well text-[#1a297a] font-mono font-extrabold">
               +923402748529
             </strong>
             .
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 self-stretch sm:self-auto">
+        <div className="flex flex-wrap items-center gap-2.5 self-stretch sm:self-auto">
           <button
             onClick={() => onNavigateTab('send')}
-            className="flex-1 sm:flex-none px-3.5 py-2 rounded-xl text-xs font-bold bg-cyan-500 hover:bg-cyan-400 text-slate-950 transition-all flex items-center justify-center space-x-1.5 shadow-md shadow-cyan-500/20 cursor-pointer"
+            className="flex-1 sm:flex-none px-4 py-2.5 rounded-2xl text-xs font-extrabold glass-orb glass-orb-blue flex items-center justify-center space-x-2 cursor-pointer"
           >
             <MessageSquare className="w-3.5 h-3.5" />
             <span>Send Message</span>
           </button>
           <button
             onClick={onQuickRestart}
-            className="flex-1 sm:flex-none px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 hover:border-cyan-500 transition-all flex items-center justify-center space-x-1.5 cursor-pointer"
+            className="flex-1 sm:flex-none px-4 py-2.5 rounded-2xl text-xs font-extrabold glass-orb glass-orb-amber flex items-center justify-center space-x-2 cursor-pointer"
           >
-            <Zap className="w-3.5 h-3.5 text-amber-400" />
+            <Zap className="w-3.5 h-3.5" />
             <span>Restart Worker</span>
           </button>
         </div>
@@ -90,115 +90,131 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
       {/* Metric Cards Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Card 1: Connection */}
-        <div className="glass-panel rounded-xl p-4 space-y-2 border-slate-800 hover:border-cyan-500/40 transition-colors">
-          <div className="flex items-center justify-between text-slate-400 text-xs">
-            <span>WhatsApp Connection</span>
-            {isConnected ? (
-              <Wifi className="w-4 h-4 text-emerald-400" />
-            ) : (
-              <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse" />
-            )}
+        <div className="liquid-glass-box liquid-glass-box-interactive rounded-2xl p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-[#52525b]">WhatsApp Connection</span>
+            <div
+              className={`w-9 h-9 rounded-full glass-orb ${
+                isConnected ? 'glass-orb-green' : 'glass-orb-blue'
+              } flex items-center justify-center`}
+            >
+              <Wifi className="w-4 h-4 text-white" />
+            </div>
           </div>
-          <div className="text-xl font-extrabold text-white font-mono">
+          <div className="text-2xl font-black text-[#09090b] font-mono tracking-tight">
             {isConnected ? 'Connected' : 'Standby'}
           </div>
-          <p className="text-[11px] text-slate-400 flex items-center justify-between">
-            <span>Session Health:</span>
-            <span className="text-emerald-400 font-bold">{data?.bot.sessionHealth || 'Ready'}</span>
-          </p>
+          <div className="px-3 py-1.5 rounded-xl clay-well text-[11px] flex items-center justify-between">
+            <span className="text-[#52525b] font-semibold">Session Health:</span>
+            <span className="text-[#0f4737] font-mono font-extrabold">
+              {data?.bot.sessionHealth || 'Ready'}
+            </span>
+          </div>
         </div>
 
         {/* Card 2: Processed Messages */}
-        <div className="glass-panel rounded-xl p-4 space-y-2 border-slate-800 hover:border-cyan-500/40 transition-colors">
-          <div className="flex items-center justify-between text-slate-400 text-xs">
-            <span>Processed Messages</span>
-            <MessageSquare className="w-4 h-4 text-cyan-400" />
+        <div className="liquid-glass-box liquid-glass-box-interactive rounded-2xl p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-[#52525b]">Processed Messages</span>
+            <div className="w-9 h-9 rounded-full glass-orb glass-orb-blue flex items-center justify-center">
+              <MessageSquare className="w-4 h-4 text-white" />
+            </div>
           </div>
-          <div className="text-xl font-extrabold text-white font-mono">
+          <div className="text-2xl font-black text-[#09090b] font-mono tracking-tight">
             {data?.bot.processedMessagesCount ?? 0}
           </div>
-          <p className="text-[11px] text-slate-400 flex items-center justify-between">
-            <span>Commands Executed:</span>
-            <span className="text-cyan-400 font-bold">{data?.bot.executedCommandsCount ?? 0}</span>
-          </p>
+          <div className="px-3 py-1.5 rounded-xl clay-well text-[11px] flex items-center justify-between">
+            <span className="text-[#52525b] font-semibold">Commands Executed:</span>
+            <span className="text-[#2b44b8] font-mono font-extrabold">
+              {data?.bot.executedCommandsCount ?? 0}
+            </span>
+          </div>
         </div>
 
         {/* Card 3: Custom Commands */}
-        <div className="glass-panel rounded-xl p-4 space-y-2 border-slate-800 hover:border-cyan-500/40 transition-colors">
-          <div className="flex items-center justify-between text-slate-400 text-xs">
-            <span>Active Commands</span>
-            <Terminal className="w-4 h-4 text-indigo-400" />
+        <div className="liquid-glass-box liquid-glass-box-interactive rounded-2xl p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-[#52525b]">Active Commands</span>
+            <div className="w-9 h-9 rounded-full glass-orb glass-orb-purple flex items-center justify-center">
+              <Terminal className="w-4 h-4 text-white" />
+            </div>
           </div>
-          <div className="text-xl font-extrabold text-white font-mono">
+          <div className="text-2xl font-black text-[#09090b] font-mono tracking-tight">
             {data?.enabledCommands ?? 0}{' '}
-            <span className="text-xs text-slate-500 font-normal">/ {data?.totalCommands ?? 0}</span>
+            <span className="text-xs text-[#71717a] font-bold">/ {data?.totalCommands ?? 0}</span>
           </div>
           <button
             onClick={() => onNavigateTab('commands')}
-            className="text-[11px] text-indigo-300 hover:text-indigo-200 flex items-center space-x-1 cursor-pointer font-medium pt-0.5"
+            className="w-full px-3 py-1.5 rounded-xl clay-well text-[11px] text-[#4c1d95] hover:text-[#2b44b8] flex items-center justify-between cursor-pointer font-extrabold"
           >
             <span>Manage registry</span>
-            <ArrowUpRight className="w-3 h-3" />
+            <ArrowUpRight className="w-3.5 h-3.5" />
           </button>
         </div>
 
         {/* Card 4: System Uptime */}
-        <div className="glass-panel rounded-xl p-4 space-y-2 border-slate-800 hover:border-cyan-500/40 transition-colors">
-          <div className="flex items-center justify-between text-slate-400 text-xs">
-            <span>Process Uptime</span>
-            <Clock className="w-4 h-4 text-emerald-400" />
+        <div className="liquid-glass-box liquid-glass-box-interactive rounded-2xl p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-[#52525b]">Process Uptime</span>
+            <div className="w-9 h-9 rounded-full glass-orb glass-orb-green flex items-center justify-center">
+              <Clock className="w-4 h-4 text-white" />
+            </div>
           </div>
-          <div className="text-xl font-extrabold text-white font-mono">
+          <div className="text-2xl font-black text-[#09090b] font-mono tracking-tight">
             {formatUptime(data?.systemUptime ?? 0)}
           </div>
-          <p className="text-[11px] text-slate-400 flex items-center justify-between">
-            <span>Heap Memory:</span>
-            <span className="text-slate-300 font-mono">{data?.memory.heapUsedMb ?? 0} MB</span>
-          </p>
+          <div className="px-3 py-1.5 rounded-xl clay-well text-[11px] flex items-center justify-between">
+            <span className="text-[#52525b] font-semibold">Heap Memory:</span>
+            <span className="text-[#09090b] font-mono font-extrabold">
+              {data?.memory.heapUsedMb ?? 0} MB
+            </span>
+          </div>
         </div>
       </div>
 
-      {/* Two Column Layout: Quick Actions & Recent Audit Activity */}
+      {/* Two Column Layout: Recent Audit Activity & System Specifications */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Left 2 Cols: Recent Audit Activity */}
-        <div className="lg:col-span-2 glass-panel rounded-2xl p-5 sm:p-6 border-slate-800 space-y-4">
+        <div className="lg:col-span-2 liquid-glass-box rounded-3xl p-5 sm:p-6 space-y-4">
           <div className="flex items-center justify-between">
-            <div className="flex items-center space-x-2">
-              <Shield className="w-4 h-4 text-cyan-400" />
-              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+            <div className="flex items-center space-x-2.5">
+              <div className="w-8 h-8 rounded-full glass-orb glass-orb-blue flex items-center justify-center">
+                <Shield className="w-4 h-4 text-white" />
+              </div>
+              <h3 className="text-sm font-black text-[#09090b] uppercase tracking-wider">
                 Recent Owner Audit Trail
               </h3>
             </div>
             <button
-              onClick={() => onNavigateTab('logs')}
-              className="text-xs text-cyan-400 hover:text-cyan-300 flex items-center space-x-1 cursor-pointer"
+              onClick={() => onNavigateTab('controls')}
+              className="px-3 py-1.5 rounded-full glass-orb text-xs font-extrabold text-[#2b44b8] flex items-center space-x-1 cursor-pointer"
             >
               <span>View All Logs</span>
-              <ArrowUpRight className="w-3 h-3" />
+              <ArrowUpRight className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          <div className="space-y-2">
+          <div className="space-y-2.5">
             {!data?.recentAuditLogs || data.recentAuditLogs.length === 0 ? (
-              <div className="p-8 text-center text-xs text-slate-500">
+              <div className="p-8 rounded-2xl clay-well text-center text-xs font-semibold text-[#52525b]">
                 No recent admin activity recorded yet.
               </div>
             ) : (
               data.recentAuditLogs.slice(0, 6).map((log) => (
                 <div
                   key={log.id}
-                  className="flex items-center justify-between p-2.5 rounded-xl bg-slate-950/60 border border-slate-800/80 text-xs"
+                  className="flex items-center justify-between p-3 rounded-2xl clay-well text-xs"
                 >
                   <div className="flex items-center space-x-2.5 min-w-0">
-                    <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
-                    <span className="font-semibold text-slate-200 shrink-0 font-mono text-[11px]">
+                    <span className="w-2 h-2 rounded-full bg-[#2b44b8] shrink-0" />
+                    <span className="font-extrabold text-[#09090b] shrink-0 font-mono text-[11px]">
                       {log.action}
                     </span>
-                    <span className="text-slate-400 truncate text-[11px]">
+                    <span className="text-[#52525b] font-medium truncate text-[11px]">
                       {log.details}
                     </span>
                   </div>
-                  <span className="text-[10px] text-slate-500 shrink-0 ml-2 font-mono">
+                  <span className="text-[10px] text-[#71717a] font-bold shrink-0 ml-2 font-mono">
                     {new Date(log.timestamp).toLocaleTimeString()}
                   </span>
                 </div>
@@ -208,34 +224,36 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
         </div>
 
         {/* Right 1 Col: System Specifications */}
-        <div className="glass-panel rounded-2xl p-5 sm:p-6 border-slate-800 space-y-4">
-          <div className="flex items-center space-x-2">
-            <Server className="w-4 h-4 text-indigo-400" />
-            <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+        <div className="liquid-glass-box rounded-3xl p-5 sm:p-6 space-y-4">
+          <div className="flex items-center space-x-2.5">
+            <div className="w-8 h-8 rounded-full glass-orb glass-orb-purple flex items-center justify-center">
+              <Server className="w-4 h-4 text-white" />
+            </div>
+            <h3 className="text-sm font-black text-[#09090b] uppercase tracking-wider">
               System Specs
             </h3>
           </div>
 
-          <div className="space-y-3 text-xs">
-            <div className="flex items-center justify-between py-1.5 border-b border-slate-800/80">
-              <span className="text-slate-400">WhatsApp Engine</span>
-              <span className="text-slate-200 font-mono">@whiskeysockets/baileys</span>
+          <div className="space-y-2.5 text-xs">
+            <div className="flex items-center justify-between p-2.5 rounded-xl clay-well">
+              <span className="text-[#52525b] font-semibold">WhatsApp Engine</span>
+              <span className="text-[#09090b] font-mono font-bold">@whiskeysockets/baileys</span>
             </div>
-            <div className="flex items-center justify-between py-1.5 border-b border-slate-800/80">
-              <span className="text-slate-400">Database Engine</span>
-              <span className="text-cyan-300 font-mono">SQLite (node:sqlite)</span>
+            <div className="flex items-center justify-between p-2.5 rounded-xl clay-well">
+              <span className="text-[#52525b] font-semibold">Database Engine</span>
+              <span className="text-[#2b44b8] font-mono font-bold">SQLite (node:sqlite)</span>
             </div>
-            <div className="flex items-center justify-between py-1.5 border-b border-slate-800/80">
-              <span className="text-slate-400">Worker Supervisor</span>
-              <span className="text-emerald-400 font-mono">Internal Supervisor</span>
+            <div className="flex items-center justify-between p-2.5 rounded-xl clay-well">
+              <span className="text-[#52525b] font-semibold">Worker Supervisor</span>
+              <span className="text-[#0f4737] font-mono font-bold">Internal Supervisor</span>
             </div>
-            <div className="flex items-center justify-between py-1.5 border-b border-slate-800/80">
-              <span className="text-slate-400">Admin Authorization</span>
-              <span className="text-emerald-400 font-mono">Bearer Session Token</span>
+            <div className="flex items-center justify-between p-2.5 rounded-xl clay-well">
+              <span className="text-[#52525b] font-semibold">Admin Authorization</span>
+              <span className="text-[#0f4737] font-mono font-bold">Bearer Session Token</span>
             </div>
-            <div className="flex items-center justify-between py-1.5">
-              <span className="text-slate-400">Rate Limiter</span>
-              <span className="text-emerald-400 font-mono">Active (15m window)</span>
+            <div className="flex items-center justify-between p-2.5 rounded-xl clay-well">
+              <span className="text-[#52525b] font-semibold">Rate Limiter</span>
+              <span className="text-[#4c1d95] font-mono font-bold">Active (15m window)</span>
             </div>
           </div>
         </div>

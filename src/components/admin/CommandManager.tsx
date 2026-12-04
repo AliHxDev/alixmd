@@ -94,6 +94,8 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [filterErrorsOnly, setFilterErrorsOnly] = useState(false);
+  const [cmdPage, setCmdPage] = useState(1);
+  const CMD_PAGE_SIZE = 50;
 
   // Categories State
   const [categoriesList, setCategoriesList] = useState<CategoryItem[]>(propCategories || []);
@@ -306,6 +308,13 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
 
     return matchesSearch && matchesCategory && matchesError;
   });
+
+  const totalCmdPages = Math.max(1, Math.ceil(filteredCommands.length / CMD_PAGE_SIZE));
+  const safeCmdPage = Math.min(cmdPage, totalCmdPages);
+  const paginatedCommands = filteredCommands.slice(
+    (safeCmdPage - 1) * CMD_PAGE_SIZE,
+    safeCmdPage * CMD_PAGE_SIZE
+  );
 
   // Calculate metrics
   const totalInstalled = commands.length;
@@ -597,28 +606,28 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
   return (
     <div className="space-y-6">
       {/* Top Header & Metrics Banner */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+      <div className="liquid-glass-box clay-board rounded-3xl p-5 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
         <div>
-          <div className="flex items-center space-x-2 text-xs font-bold text-cyan-400 mb-1">
+          <div className="flex items-center space-x-2 text-xs font-extrabold text-[#2b44b8] mb-1">
             <Terminal className="w-4 h-4" />
             <span className="uppercase tracking-widest font-mono">Dynamic Command Registry</span>
           </div>
-          <h2 className="text-xl sm:text-2xl font-extrabold text-white">
+          <h2 className="text-xl sm:text-2xl font-black text-[#09090b] tracking-tight">
             Advanced Command Management
           </h2>
-          <p className="text-xs text-slate-400">
-            Upload JavaScript plugins, configure prefix (<code className="text-cyan-300 font-mono">{configuredPrefix}</code>), and manage categories with live registration.
+          <p className="text-xs text-[#52525b] font-semibold">
+            Upload JavaScript plugins, configure prefix (<code className="text-[#1a297a] font-mono font-bold">{configuredPrefix}</code>), and manage categories with live registration.
           </p>
         </div>
 
         {/* Tab Navigation Switcher */}
-        <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-2xl bg-slate-950 border border-slate-800 text-xs">
+        <div className="flex flex-wrap items-center gap-2 p-2 rounded-2xl clay-well text-xs">
           <button
             onClick={() => setActiveTab('list')}
-            className={`px-3 py-1.5 rounded-xl font-bold transition-all cursor-pointer flex items-center space-x-1.5 ${
+            className={`px-3.5 py-2 rounded-xl font-extrabold transition-all cursor-pointer flex items-center space-x-1.5 ${
               activeTab === 'list'
-                ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
-                : 'text-slate-400 hover:text-white'
+                ? 'glass-orb glass-orb-blue'
+                : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
             }`}
           >
             <Terminal className="w-3.5 h-3.5" />
@@ -630,10 +639,10 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
               setActiveTab('master_prompt');
               if (!masterPrompt) fetchMasterPrompt();
             }}
-            className={`px-3 py-1.5 rounded-xl font-bold transition-all cursor-pointer flex items-center space-x-1.5 ${
+            className={`px-3.5 py-2 rounded-xl font-extrabold transition-all cursor-pointer flex items-center space-x-1.5 ${
               activeTab === 'master_prompt'
-                ? 'bg-gradient-to-r from-amber-400 to-amber-500 text-slate-950 shadow-md shadow-amber-500/20'
-                : 'text-amber-400 hover:text-amber-300 bg-amber-950/30 border border-amber-500/30'
+                ? 'glass-orb glass-orb-amber'
+                : 'text-[#92400e] hover:text-[#09090b] bg-amber-400/20 border border-amber-500/30'
             }`}
           >
             <Sparkles className="w-3.5 h-3.5" />
@@ -642,10 +651,10 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
 
           <button
             onClick={() => setActiveTab('upload')}
-            className={`px-3 py-1.5 rounded-xl font-bold transition-all cursor-pointer flex items-center space-x-1.5 ${
+            className={`px-3.5 py-2 rounded-xl font-extrabold transition-all cursor-pointer flex items-center space-x-1.5 ${
               activeTab === 'upload'
-                ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
-                : 'text-slate-400 hover:text-white'
+                ? 'glass-orb glass-orb-blue'
+                : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
             }`}
           >
             <Upload className="w-3.5 h-3.5" />
@@ -654,10 +663,10 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
 
           <button
             onClick={() => setActiveTab('categories')}
-            className={`px-3 py-1.5 rounded-xl font-bold transition-all cursor-pointer flex items-center space-x-1.5 ${
+            className={`px-3.5 py-2 rounded-xl font-extrabold transition-all cursor-pointer flex items-center space-x-1.5 ${
               activeTab === 'categories'
-                ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
-                : 'text-slate-400 hover:text-white'
+                ? 'glass-orb glass-orb-blue'
+                : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
             }`}
           >
             <Folder className="w-3.5 h-3.5" />
@@ -669,10 +678,10 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
               resetForm();
               setActiveTab('template_builder');
             }}
-            className={`px-3 py-1.5 rounded-xl font-bold transition-all cursor-pointer flex items-center space-x-1.5 ${
+            className={`px-3.5 py-2 rounded-xl font-extrabold transition-all cursor-pointer flex items-center space-x-1.5 ${
               activeTab === 'template_builder'
-                ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
-                : 'text-slate-400 hover:text-white'
+                ? 'glass-orb glass-orb-blue'
+                : 'text-[#52525b] hover:text-[#09090b] hover:bg-white/40'
             }`}
           >
             <Plus className="w-3.5 h-3.5" />
@@ -681,17 +690,17 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
 
           <button
             onClick={handleOpenMenuPreview}
-            className="px-3 py-1.5 rounded-xl font-bold transition-all cursor-pointer flex items-center space-x-1.5 bg-slate-900/90 text-cyan-300 hover:text-white hover:bg-slate-800 border border-cyan-500/30"
+            className="px-3.5 py-2 rounded-xl font-extrabold transition-all cursor-pointer flex items-center space-x-1.5 glass-orb glass-orb-green"
             title="Preview dynamic WhatsApp .menu output"
           >
-            <Bot className="w-3.5 h-3.5 text-cyan-400" />
+            <Bot className="w-3.5 h-3.5" />
             <span>Preview Menu</span>
           </button>
 
           <button
             onClick={handleTriggerAllCommandsZip}
             disabled={isDownloadingCommandsZip || localDownloadingZip}
-            className="px-3 py-1.5 rounded-xl font-bold transition-all cursor-pointer flex items-center space-x-1.5 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 disabled:opacity-60 text-slate-950 shadow-md shadow-emerald-500/20"
+            className="px-3.5 py-2 rounded-xl font-extrabold transition-all cursor-pointer flex items-center space-x-1.5 glass-orb glass-orb-purple disabled:opacity-60"
             title="Download all bot commands from A to Z in a single .ZIP archive"
           >
             {isDownloadingCommandsZip || localDownloadingZip ? (
@@ -705,44 +714,55 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
       </div>
 
       {/* Metrics Counter Bar */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-        <div className="glass-panel rounded-xl p-3 border-slate-800 flex items-center justify-between">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5 text-xs">
+        <div className="liquid-glass-box clay-board rounded-2xl p-4 flex items-center justify-between">
           <div>
-            <span className="text-[11px] text-slate-400 block">Total Installed</span>
-            <span className="text-lg font-extrabold text-white font-mono">{totalInstalled}</span>
+            <span className="text-[11px] text-[#52525b] font-extrabold uppercase tracking-wider block">Total Installed</span>
+            <span className="text-2xl font-black text-[#09090b] font-mono tabular-nums">{totalInstalled}</span>
           </div>
-          <Terminal className="w-4 h-4 text-cyan-400" />
+          <div className="w-10 h-10 rounded-full glass-orb glass-orb-blue flex items-center justify-center">
+            <Terminal className="w-4 h-4 text-white" />
+          </div>
         </div>
 
-        <div className="glass-panel rounded-xl p-3 border-slate-800 flex items-center justify-between">
+        <div className="liquid-glass-box clay-board rounded-2xl p-4 flex items-center justify-between">
           <div>
-            <span className="text-[11px] text-slate-400 block">Active in Menu</span>
-            <span className="text-lg font-extrabold text-emerald-400 font-mono">{enabledCount}</span>
+            <span className="text-[11px] text-[#52525b] font-extrabold uppercase tracking-wider block">Active in Menu</span>
+            <span className="text-2xl font-black text-[#0f4737] font-mono tabular-nums">{enabledCount}</span>
           </div>
-          <Check className="w-4 h-4 text-emerald-400" />
+          <div className="w-10 h-10 rounded-full glass-orb glass-orb-green flex items-center justify-center">
+            <Check className="w-4 h-4 text-white" />
+          </div>
         </div>
 
-        <div className="glass-panel rounded-xl p-3 border-slate-800 flex items-center justify-between">
+        <div className="liquid-glass-box clay-board rounded-2xl p-4 flex items-center justify-between">
           <div>
-            <span className="text-[11px] text-slate-400 block">JS Sandboxed Plugins</span>
-            <span className="text-lg font-extrabold text-indigo-400 font-mono">{jsCount}</span>
+            <span className="text-[11px] text-[#52525b] font-extrabold uppercase tracking-wider block">JS Sandboxed Plugins</span>
+            <span className="text-2xl font-black text-[#4c1d95] font-mono tabular-nums">{jsCount}</span>
           </div>
-          <Code2 className="w-4 h-4 text-indigo-400" />
+          <div className="w-10 h-10 rounded-full glass-orb glass-orb-purple flex items-center justify-center">
+            <Code2 className="w-4 h-4 text-white" />
+          </div>
         </div>
 
         <div
-          onClick={() => setFilterErrorsOnly(!filterErrorsOnly)}
-          className={`glass-panel rounded-xl p-3 border-slate-800 flex items-center justify-between cursor-pointer transition-colors ${
-            filterErrorsOnly ? 'ring-2 ring-rose-500 bg-rose-950/30' : ''
+          onClick={() => {
+            setFilterErrorsOnly(!filterErrorsOnly);
+            setCmdPage(1);
+          }}
+          className={`liquid-glass-box clay-board rounded-2xl p-4 flex items-center justify-between cursor-pointer transition-all ${
+            filterErrorsOnly ? 'ring-2 ring-[#d93d2a]' : ''
           }`}
         >
           <div>
-            <span className="text-[11px] text-slate-400 block">Runtime Errors</span>
-            <span className={`text-lg font-extrabold font-mono ${errorCount > 0 ? 'text-rose-400' : 'text-slate-400'}`}>
+            <span className="text-[11px] text-[#52525b] font-extrabold uppercase tracking-wider block">Runtime Errors</span>
+            <span className={`text-2xl font-black font-mono tabular-nums ${errorCount > 0 ? 'text-[#961f12]' : 'text-[#09090b]'}`}>
               {errorCount}
             </span>
           </div>
-          <AlertCircle className={`w-4 h-4 ${errorCount > 0 ? 'text-rose-400 animate-pulse' : 'text-slate-500'}`} />
+          <div className="w-10 h-10 rounded-full glass-orb glass-orb-red flex items-center justify-center">
+            <AlertCircle className={`w-4 h-4 text-white ${errorCount > 0 ? 'animate-pulse' : ''}`} />
+          </div>
         </div>
       </div>
 
@@ -752,40 +772,49 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
       {activeTab === 'list' && (
         <div className="space-y-4">
           {/* Search, Category Filter, and Error Filter */}
-          <div className="glass-panel rounded-2xl p-4 flex flex-col md:flex-row gap-3 items-stretch md:items-center justify-between border-slate-800">
-            <div className="relative flex-1">
-              <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
+          <div className="liquid-glass-box clay-board rounded-3xl p-4 flex flex-col gap-3">
+            <div className="relative w-full">
+              <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-[#71717a]">
                 <Search className="w-4 h-4" />
               </div>
               <input
                 type="text"
                 value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
+                onChange={(e) => {
+                  setSearchTerm(e.target.value);
+                  setCmdPage(1);
+                }}
                 placeholder="Search commands by name, description, alias, or category..."
-                className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400"
+                className="w-full pl-10 pr-4 py-2.5 rounded-2xl clay-well text-xs font-semibold text-[#09090b] placeholder-[#71717a]"
               />
             </div>
 
-            <div className="flex items-center space-x-1.5 shrink-0 text-xs overflow-x-auto pb-1 md:pb-0 scrollbar-none">
-              <span className="text-slate-500 text-[11px] mr-1">Category:</span>
+            <div className="flex items-center space-x-1.5 w-full text-xs overflow-x-auto pb-1 no-scrollbar">
+              <span className="text-[#52525b] font-extrabold text-[11px] mr-1 shrink-0">Category:</span>
               <button
-                onClick={() => setSelectedCategory('all')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                onClick={() => {
+                  setSelectedCategory('all');
+                  setCmdPage(1);
+                }}
+                className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer shrink-0 ${
                   selectedCategory === 'all'
-                    ? 'bg-cyan-500 text-slate-950 font-bold'
-                    : 'bg-slate-900/80 text-slate-400 hover:text-slate-200'
+                    ? 'glass-orb glass-orb-blue'
+                    : 'clay-well text-[#52525b] hover:text-[#09090b]'
                 }`}
               >
-                All
+                All ({commands.length})
               </button>
               {categoryNames.map((cat) => (
                 <button
                   key={cat}
-                  onClick={() => setSelectedCategory(cat)}
-                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer shrink-0 ${
+                  onClick={() => {
+                    setSelectedCategory(cat);
+                    setCmdPage(1);
+                  }}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0 ${
                     selectedCategory === cat
-                      ? 'bg-cyan-500 text-slate-950 font-bold'
-                      : 'bg-slate-900/80 text-slate-400 hover:text-slate-200'
+                      ? 'glass-orb glass-orb-blue'
+                      : 'clay-well text-[#52525b] hover:text-[#09090b]'
                   }`}
                 >
                   {cat}
@@ -795,10 +824,10 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
           </div>
 
           {/* Commands Table */}
-          <div className="glass-panel rounded-2xl overflow-hidden border-slate-800 shadow-xl">
+          <div className="liquid-glass-box clay-board rounded-3xl overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
-                <thead className="bg-slate-950/90 text-slate-400 uppercase tracking-wider font-bold text-[10px] border-b border-slate-800">
+                <thead className="clay-well text-[#18181b] uppercase tracking-wider font-extrabold text-[10px] border-b border-white/60">
                   <tr>
                     <th className="py-3.5 px-4">Command</th>
                     <th className="py-3.5 px-4">Category</th>
@@ -808,26 +837,26 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
                     <th className="py-3.5 px-4 text-right">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/60">
+                <tbody className="divide-y divide-white/60">
                   {filteredCommands.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-12 text-center text-slate-500 text-xs">
+                      <td colSpan={6} className="py-12 text-center text-[#52525b] font-semibold text-xs">
                         No commands matching your filter. Use "Upload .JS" or "Template Command" to add commands.
                       </td>
                     </tr>
                   ) : (
-                    filteredCommands.map((c) => {
+                    paginatedCommands.map((c) => {
                       const isJs = c.is_js === 1;
 
                       return (
-                        <tr key={c.id} className="hover:bg-slate-900/40 transition-colors">
+                        <tr key={c.id} className="hover:bg-white/35 transition-colors">
                           <td className="py-3.5 px-4">
                             <div className="flex items-center space-x-2">
-                              <span className="font-mono font-bold text-sm text-cyan-300">
+                              <span className="font-mono font-extrabold text-sm text-[#1a297a]">
                                 {configuredPrefix}{c.name}
                               </span>
                               {c.aliases && (
-                                <span className="text-[10px] text-slate-500 font-mono">
+                                <span className="text-[10px] text-[#71717a] font-mono font-semibold">
                                   ({c.aliases.split(',').map((a) => `${configuredPrefix}${a}`).join(', ')})
                                 </span>
                               )}
@@ -835,7 +864,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
                             {c.last_error && (
                               <button
                                 onClick={() => setErrorModal({ name: c.name, error: c.last_error! })}
-                                className="inline-flex items-center space-x-1 mt-1 text-[10px] text-rose-400 hover:text-rose-300 bg-rose-950/60 border border-rose-500/40 px-1.5 py-0.5 rounded cursor-pointer"
+                                className="inline-flex items-center space-x-1 mt-1 text-[10px] glass-orb glass-orb-red px-2 py-0.5 rounded-full cursor-pointer"
                               >
                                 <AlertCircle className="w-3 h-3 shrink-0" />
                                 <span className="truncate max-w-[200px]">Runtime Error: {c.last_error}</span>
@@ -844,24 +873,24 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
                           </td>
 
                           <td className="py-3.5 px-4">
-                            <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full bg-slate-900 border border-slate-700/60 text-slate-300 text-[11px] font-medium">
+                            <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-full clay-well text-[#18181b] text-[11px] font-bold">
                               <span>{c.category || 'General'}</span>
                             </span>
                           </td>
 
-                          <td className="py-3.5 px-4 max-w-xs truncate text-slate-300">
+                          <td className="py-3.5 px-4 max-w-xs truncate text-[#52525b] font-medium">
                             {c.description || (isJs ? 'JavaScript plugin' : c.response)}
                           </td>
 
                           <td className="py-3.5 px-4 whitespace-nowrap">
                             <div className="flex items-center space-x-1.5">
                               {isJs ? (
-                                <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-indigo-950/80 border border-indigo-500/40 text-indigo-300 text-[10px] font-mono font-bold">
+                                <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg clay-well text-[#4c1d95] text-[10px] font-mono font-extrabold">
                                   <FileCode className="w-3 h-3" />
                                   <span>{c.file_name || `${c.name}.js`}</span>
                                 </span>
                               ) : (
-                                <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-400 text-[10px] font-mono">
+                                <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg clay-well text-[#52525b] text-[10px] font-mono font-bold">
                                   <span>Template</span>
                                 </span>
                               )}
@@ -871,10 +900,10 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
                           <td className="py-3.5 px-4 text-center">
                             <button
                               onClick={() => onToggleCommand(c.id, c.enabled !== 1)}
-                              className={`px-2.5 py-1 rounded-full text-[10px] font-bold border transition-colors cursor-pointer ${
+                              className={`px-3 py-1 rounded-full text-[10px] font-extrabold transition-all cursor-pointer ${
                                 c.enabled === 1
-                                  ? 'bg-emerald-950/80 border-emerald-500/50 text-emerald-400'
-                                  : 'bg-slate-900 border-slate-700 text-slate-500'
+                                  ? 'glass-orb glass-orb-green'
+                                  : 'clay-well text-[#71717a]'
                               }`}
                             >
                               {c.enabled === 1 ? 'Enabled' : 'Disabled'}
@@ -886,16 +915,16 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
                             <button
                               onClick={() => handleNotifyCommand(c)}
                               disabled={isBroadcastingNotify === c.id}
-                              className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-amber-400 border border-slate-800 transition-colors cursor-pointer disabled:opacity-50"
+                              className="w-8 h-8 rounded-full glass-orb glass-orb-amber inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
                               title="Broadcast WhatsApp announcement about this command to all connected numbers"
                             >
-                              <Bell className={`w-3.5 h-3.5 ${isBroadcastingNotify === c.id ? 'animate-bounce text-amber-400' : ''}`} />
+                              <Bell className={`w-3.5 h-3.5 ${isBroadcastingNotify === c.id ? 'animate-bounce' : ''}`} />
                             </button>
 
                             {/* View / Edit Code Button */}
                             <button
                               onClick={() => handleStartEdit(c)}
-                              className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-cyan-400 border border-slate-800 transition-colors cursor-pointer"
+                              className="w-8 h-8 rounded-full glass-orb glass-orb-blue inline-flex items-center justify-center cursor-pointer"
                               title="View & Edit Source Code"
                             >
                               <Code2 className="w-3.5 h-3.5" />
@@ -904,7 +933,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
                             {/* Reload Button */}
                             <button
                               onClick={() => handleReload(c.id)}
-                              className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-emerald-400 border border-slate-800 transition-colors cursor-pointer"
+                              className="w-8 h-8 rounded-full glass-orb glass-orb-green inline-flex items-center justify-center cursor-pointer"
                               title="Reload & Test in Sandbox"
                             >
                               <RotateCcw className="w-3.5 h-3.5" />
@@ -913,7 +942,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
                             {/* Download Button */}
                             <button
                               onClick={() => handleDownload(c)}
-                              className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-indigo-400 border border-slate-800 transition-colors cursor-pointer"
+                              className="w-8 h-8 rounded-full glass-orb glass-orb-purple inline-flex items-center justify-center cursor-pointer"
                               title="Download .js file"
                             >
                               <Download className="w-3.5 h-3.5" />
@@ -922,7 +951,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
                             {/* Delete Button */}
                             <button
                               onClick={() => setDeleteConfirmCommand(c)}
-                              className="p-1.5 rounded-lg bg-slate-900 hover:bg-rose-950 text-slate-400 hover:text-rose-400 border border-slate-800 transition-colors cursor-pointer"
+                              className="w-8 h-8 rounded-full glass-orb glass-orb-red inline-flex items-center justify-center cursor-pointer"
                               title="Delete command"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -935,6 +964,34 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
                 </tbody>
               </table>
             </div>
+
+            {/* Fast Pagination Bar */}
+            {filteredCommands.length > CMD_PAGE_SIZE && (
+              <div className="px-5 py-3.5 border-t border-white/60 clay-well flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+                <span className="font-mono font-bold text-[#52525b]">
+                  Showing {(safeCmdPage - 1) * CMD_PAGE_SIZE + 1}–{Math.min(safeCmdPage * CMD_PAGE_SIZE, filteredCommands.length)} of {filteredCommands.length} commands
+                </span>
+                <div className="flex items-center space-x-2">
+                  <button
+                    onClick={() => setCmdPage((p) => Math.max(1, p - 1))}
+                    disabled={safeCmdPage <= 1}
+                    className="px-3.5 py-1.5 rounded-xl font-extrabold glass-orb glass-orb-blue disabled:opacity-40 cursor-pointer"
+                  >
+                    Previous
+                  </button>
+                  <span className="px-3 py-1.5 rounded-xl clay-well font-mono font-extrabold text-[#09090b]">
+                    Page {safeCmdPage} / {totalCmdPages}
+                  </span>
+                  <button
+                    onClick={() => setCmdPage((p) => Math.min(totalCmdPages, p + 1))}
+                    disabled={safeCmdPage >= totalCmdPages}
+                    className="px-3.5 py-1.5 rounded-xl font-extrabold glass-orb glass-orb-blue disabled:opacity-40 cursor-pointer"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
