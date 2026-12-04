@@ -1293,6 +1293,61 @@ test('Custom Keyword Auto-Reply command parsing, normalization, scoping, and sma
   assert.deepEqual(clr.patch?.autoReplyRules, []);
 });
 
+test('Auto-Reply supports bulk keyword adding (comma triggers, multiline, semicolon) and bulk delete', () => {
+  let state = { ...normalizeSessionFeaturePrefs(null) };
+
+  // 1) Multi-line bulk with comma-separated triggers sharing one reply + `=>` separator
+  const bulkRes = applyAutoReplyCommandAction(
+    state,
+    `bulk\nhi, hello, salam | Wa Alaikum Salam!\nprice => Rs. 1500\ntiming | 9am - 10pm`
+  );
+  assert.equal(bulkRes.action, 'update');
+  assert.equal(bulkRes.addedCount, 5);
+  assert.equal(bulkRes.updatedCount, 0);
+  assert.equal(bulkRes.patch?.autoReply, true);
+  assert.equal(bulkRes.patch?.autoReplyRules?.length, 5);
+  state = { ...state, ...(bulkRes.patch as any) };
+
+  const dmJid = '923001234567@s.whatsapp.net';
+  assert.equal(findMatchingAutoReplyRule(state, 'salam bro', dmJid, false)?.response, 'Wa Alaikum Salam!');
+  assert.equal(findMatchingAutoReplyRule(state, 'hello there', dmJid, false)?.response, 'Wa Alaikum Salam!');
+  assert.equal(findMatchingAutoReplyRule(state, 'what is price?', dmJid, false)?.response, 'Rs. 1500');
+  assert.equal(findMatchingAutoReplyRule(state, 'timing please', dmJid, false)?.response, '9am - 10pm');
+
+  // 2) Semicolon-separated inline bulk + updating an existing trigger (`price`)
+  const semiRes = applyAutoReplyCommandAction(
+    state,
+    'add price | Rs. 1200 ;; owner | Hamza ;; bye+Allah Hafiz'
+  );
+  assert.equal(semiRes.action, 'update');
+  assert.equal(semiRes.addedCount, 2);
+  assert.equal(semiRes.updatedCount, 1);
+  state = { ...state, ...(semiRes.patch as any) };
+  assert.equal(findMatchingAutoReplyRule(state, 'price', dmJid, false)?.response, 'Rs. 1200');
+  assert.equal(findMatchingAutoReplyRule(state, 'bye', dmJid, false)?.response, 'Allah Hafiz');
+
+  // 3) Single multi-line response with phone number (+92...) must NOT split on `+`
+  const multiLineSingle = applyAutoReplyCommandAction(
+    state,
+    'add contact | Contact Hamza:\nCall +923001234567\nLahore, PK'
+  );
+  assert.equal(multiLineSingle.action, 'update');
+  assert.equal(multiLineSingle.addedCount, 1);
+  assert.equal(
+    multiLineSingle.addedRule?.response,
+    'Contact Hamza:\nCall +923001234567\nLahore, PK'
+  );
+  state = { ...state, ...(multiLineSingle.patch as any) };
+
+  // 4) Bulk delete by comma-separated triggers & 1-based rule indices
+  const beforeCount = state.autoReplyRules.length;
+  const bulkDel = applyAutoReplyCommandAction(state, 'del hi, hello, bye');
+  assert.equal(bulkDel.action, 'update');
+  assert.deepEqual(bulkDel.removedTriggers, ['hi', 'hello', 'bye']);
+  assert.equal(bulkDel.patch?.autoReplyRules?.length, beforeCount - 3);
+});
+
+
 
 
 

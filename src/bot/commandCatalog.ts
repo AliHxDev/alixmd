@@ -293,8 +293,8 @@ const CATALOG_METADATA_OVERRIDES: Record<
     sectionKey: 'Owner',
     subGroup: 'VIP Automation & Privacy',
     subGroupIcon: '⚡',
-    usage: '.autoreply <on/off/add trigger | reply/list/del/dm/group>',
-    description: 'Auto-reply automatically to custom keywords in DMs & Groups',
+    usage: '.autoreply <on/off/add k1, k2 | reply/bulk/list/del/dm/group>',
+    description: 'Auto-reply automatically to single or bulk custom keywords in DMs & Groups',
     featured: true,
   },
   anticall: {

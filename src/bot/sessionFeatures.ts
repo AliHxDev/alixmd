@@ -190,7 +190,7 @@ export function normalizeSessionFeaturePrefs(
           : {}),
       };
       autoReplyRules.unshift(rule);
-      if (autoReplyRules.length >= 50) break;
+      if (autoReplyRules.length >= 150) break;
     }
   }
 
@@ -1922,18 +1922,49 @@ export function buildMessageReadKeys(key: any): any[] {
   return out;
 }
 
+export const MAX_AUTO_REPLY_RULES = 150;
+
 export interface AutoReplyCommandActionResult {
   action: 'status' | 'list' | 'update' | 'invalid';
   patch?: Partial<Pick<SessionFeaturePrefs, 'autoReply' | 'autoReplyScope' | 'autoReplyMatchMode' | 'autoReplyRules'>>;
   addedRule?: AutoReplyRule;
+  addedRules?: AutoReplyRule[];
+  addedCount?: number;
+  updatedCount?: number;
+  skippedLimitCount?: number;
   updatedExisting?: boolean;
   removedTrigger?: string;
+  removedTriggers?: string[];
   cleared?: boolean;
   message?: string;
 }
 
 function escapeRegExpForAutoReply(input: string): string {
   return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function splitAutoReplyRuleLine(
+  line: string,
+  allowPlus: boolean = true
+): { triggerPart: string; response: string } | null {
+  let sepIdx = line.indexOf('|');
+  let sepLen = 1;
+  if (sepIdx === -1) {
+    sepIdx = line.indexOf('=>');
+    sepLen = 2;
+  }
+  if (sepIdx === -1 && allowPlus) {
+    const plusIdx = line.indexOf('+');
+    if (plusIdx > 0 && !(/\s\+\d{6,}/.test(line.slice(plusIdx - 1)))) {
+      sepIdx = plusIdx;
+      sepLen = 1;
+    }
+  }
+  if (sepIdx <= 0) return null;
+  const triggerPart = line.slice(0, sepIdx).trim();
+  const response = line.slice(sepIdx + sepLen).trim();
+  if (!triggerPart || !response) return null;
+  return { triggerPart, response };
 }
 
 export function applyAutoReplyCommandAction(
@@ -2010,76 +2041,152 @@ export function applyAutoReplyCommandAction(
   if (['del', 'delete', 'remove', 'rem', 'rm'].includes(sub)) {
     const target = clean.slice(tokens[0].length).trim();
     if (!target) {
-      return { action: 'invalid', message: 'Trigger keyword ya rule number likhein (e.g. .autoreply del hi).' };
+      return { action: 'invalid', message: 'Trigger keyword ya rule number likhein (e.g. .autoreply del hi ya .autoreply del hi, hello).' };
     }
     const rules = Array.isArray(current.autoReplyRules) ? [...current.autoReplyRules] : [];
     const targetLower = target.toLowerCase();
-    let removeIdx = rules.findIndex((r) => r.trigger.toLowerCase() === targetLower);
-    if (removeIdx === -1 && /^\d+$/.test(target)) {
-      const oneBased = parseInt(target, 10);
-      if (oneBased >= 1 && oneBased <= rules.length) {
-        removeIdx = oneBased - 1;
+    const directIdx = rules.findIndex((r) => r.trigger.toLowerCase() === targetLower);
+    if (directIdx >= 0) {
+      const [removed] = rules.splice(directIdx, 1);
+      return {
+        action: 'update',
+        patch: { autoReplyRules: rules },
+        removedTrigger: removed.trigger,
+        removedTriggers: [removed.trigger],
+      };
+    }
+
+    const parts = target.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
+    const indicesToRemove = new Set<number>();
+    for (const part of parts) {
+      const partLower = part.toLowerCase();
+      const idxByName = rules.findIndex((r) => r.trigger.toLowerCase() === partLower);
+      if (idxByName >= 0) {
+        indicesToRemove.add(idxByName);
+      } else if (/^\d+$/.test(part)) {
+        const oneBased = parseInt(part, 10);
+        if (oneBased >= 1 && oneBased <= rules.length) {
+          indicesToRemove.add(oneBased - 1);
+        }
       }
     }
-    if (removeIdx === -1) {
+
+    if (indicesToRemove.size === 0) {
       return { action: 'invalid', message: `No auto-reply rule found for "${target}".` };
     }
-    const [removed] = rules.splice(removeIdx, 1);
+
+    const removedTriggers: string[] = [];
+    const nextRules = rules.filter((r, idx) => {
+      if (indicesToRemove.has(idx)) {
+        removedTriggers.push(r.trigger);
+        return false;
+      }
+      return true;
+    });
+
     return {
       action: 'update',
-      patch: { autoReplyRules: rules },
-      removedTrigger: removed.trigger,
+      patch: { autoReplyRules: nextRules },
+      removedTrigger: removedTriggers[0],
+      removedTriggers,
     };
   }
 
-  // Add / update rule: supports `.autoreply add trigger | reply`, `.autoreply trigger | reply`, `=>`, or `+`
-  const ruleInput = /^(?:add|set|new)\b/i.test(clean)
-    ? clean.replace(/^(?:add|set|new)\s*/i, '').trim()
+  // Add / Bulk add rules:
+  // Supports:
+  // - Single: `.autoreply add hi | Salam!` or `.autoreply hi+Salam!`
+  // - Multi-keyword same reply: `.autoreply add hi, hello, salam | Wa Alaikum Salam!`
+  // - Multi-line / semicolon bulk:
+  //   `.autoreply bulk` + newline-separated `trigger | reply` lines or `a | 1 ;; b | 2`
+  const ruleInput = /^(?:bulkadd|addbulk|bulk|multi|add|set|new)\b/i.test(clean)
+    ? clean.replace(/^(?:bulkadd|addbulk|bulk|multi|add|set|new)(?:\s+|$)/i, '').trim()
     : clean;
 
-  let sepIdx = ruleInput.indexOf('|');
-  let sepLen = 1;
-  if (sepIdx === -1) {
-    sepIdx = ruleInput.indexOf('=>');
-    sepLen = 2;
-  }
-  if (sepIdx === -1) {
-    sepIdx = ruleInput.indexOf('+');
-    sepLen = 1;
-  }
-
-  if (sepIdx === -1) {
+  if (!ruleInput) {
     return {
       action: 'invalid',
-      message: 'Format use karein: .autoreply add hi | Salam! Kaise hain?',
+      message:
+        'Bulk format use karein:\n.autoreply add hi, hello, salam | Wa Alaikum Salam!\nya multiple lines mein:\n.autoreply bulk\nhi | Salam!\nprice | Rs. 500',
     };
   }
 
-  const trigger = ruleInput.slice(0, sepIdx).trim().slice(0, 80);
-  const response = ruleInput.slice(sepIdx + sepLen).trim().slice(0, 1000);
-  if (!trigger || !response) {
+  const parsedEntries: Array<{ triggerPart: string; response: string }> = [];
+  const rawSegments = ruleInput.split(';;');
+  for (const seg of rawSegments) {
+    const hasPrimarySep = seg.includes('|') || seg.includes('=>');
+    const lines = seg.split(/\r?\n/);
+    const segmentStartIdx = parsedEntries.length;
+    for (const rawLine of lines) {
+      const trimmedLine = rawLine.trim();
+      if (!trimmedLine) continue;
+      const splitRes = splitAutoReplyRuleLine(trimmedLine, !hasPrimarySep);
+      if (splitRes) {
+        parsedEntries.push(splitRes);
+      } else if (parsedEntries.length > segmentStartIdx) {
+        // Continuation line of a multi-line reply
+        const prev = parsedEntries[parsedEntries.length - 1];
+        prev.response = `${prev.response}\n${trimmedLine}`;
+      } else {
+        return {
+          action: 'invalid',
+          message:
+            'Format use karein: .autoreply add hi | Salam! (ya bulk: .autoreply add hi, hello | Salam!)',
+        };
+      }
+    }
+  }
+
+  if (parsedEntries.length === 0) {
     return {
       action: 'invalid',
-      message: 'Trigger aur reply dono likhna zaroori hai. Example: .autoreply add hi | Assalam o Alaikum!',
+      message: 'Trigger aur reply dono likhna zaroori hai. Example: .autoreply add hi, hello | Assalam o Alaikum!',
     };
   }
 
   const rules = Array.isArray(current.autoReplyRules) ? [...current.autoReplyRules] : [];
-  const existingIdx = rules.findIndex((r) => r.trigger.toLowerCase() === trigger.toLowerCase());
-  const newRule: AutoReplyRule = { trigger, response };
+  const addedRules: AutoReplyRule[] = [];
+  let addedCount = 0;
+  let updatedCount = 0;
+  let skippedLimitCount = 0;
 
-  let updatedExisting = false;
-  if (existingIdx >= 0) {
-    rules[existingIdx] = newRule;
-    updatedExisting = true;
-  } else {
-    if (rules.length >= 50) {
+  for (const entry of parsedEntries) {
+    const response = entry.response.trim().slice(0, 1000);
+    if (!response) continue;
+    const triggerList = entry.triggerPart.includes(',')
+      ? entry.triggerPart
+          .split(',')
+          .map((t) => t.trim().slice(0, 80))
+          .filter(Boolean)
+      : [entry.triggerPart.trim().slice(0, 80)].filter(Boolean);
+
+    for (const trigger of triggerList) {
+      const existingIdx = rules.findIndex((r) => r.trigger.toLowerCase() === trigger.toLowerCase());
+      const newRule: AutoReplyRule = { trigger, response };
+      if (existingIdx >= 0) {
+        rules[existingIdx] = newRule;
+        updatedCount++;
+        addedRules.push(newRule);
+      } else if (rules.length < MAX_AUTO_REPLY_RULES) {
+        rules.push(newRule);
+        addedCount++;
+        addedRules.push(newRule);
+      } else {
+        skippedLimitCount++;
+      }
+    }
+  }
+
+  if (addedRules.length === 0) {
+    if (skippedLimitCount > 0) {
       return {
         action: 'invalid',
-        message: 'Maximum 50 auto-reply rules allowed. Pehle kuch rules delete karein.',
+        message: `Maximum ${MAX_AUTO_REPLY_RULES} auto-reply rules allowed. Pehle kuch rules delete karein.`,
       };
     }
-    rules.push(newRule);
+    return {
+      action: 'invalid',
+      message: 'Trigger aur reply dono likhna zaroori hai. Example: .autoreply add hi, hello | Assalam o Alaikum!',
+    };
   }
 
   return {
@@ -2088,8 +2195,12 @@ export function applyAutoReplyCommandAction(
       autoReply: true,
       autoReplyRules: rules,
     },
-    addedRule: newRule,
-    updatedExisting,
+    addedRule: addedRules[0],
+    addedRules,
+    addedCount,
+    updatedCount,
+    skippedLimitCount,
+    updatedExisting: addedRules.length === 1 && updatedCount === 1,
   };
 }
 
@@ -2177,16 +2288,18 @@ export function formatAutoReplyMenuMessage(params: {
     `┃ 📡 *Status:* ${prefs.autoReply ? '✅ ON' : '❌ OFF'}\n` +
     `┃ 🎯 *Chats:* ${scopeLabel}\n` +
     `┃ 🔎 *Match:* ${matchLabel}\n` +
-    `┃ 📚 *Rules:* ${rules.length}/50\n` +
+    `┃ 📚 *Rules:* ${rules.length}/${MAX_AUTO_REPLY_RULES}\n` +
     `╰━━━━━━━━━━━━━━━━━━┈⊷` +
     `${preview}\n\n` +
     `📌 *Commands:*\n` +
     `• *${p}autoreply add hi | Assalam o Alaikum!* — Add keyword reply\n` +
+    `• *${p}autoreply add hi, hello, salam | Wa Alaikum Salam!* — Multiple keywords, 1 reply\n` +
+    `• *${p}autoreply bulk* + lines (\`hi | Salam!\` / \`price | 500\`) — Bulk add\n` +
     `• *${p}autoreply on* / *off* — Auto-Reply ON/OFF\n` +
     `• *${p}autoreply dm* / *group* / *all* — Chat scope\n` +
     `• *${p}autoreply contains* / *exact* — Match style\n` +
     `• *${p}autoreply list* — View all saved rules\n` +
-    `• *${p}autoreply del <keyword|num>* — Remove one rule\n` +
+    `• *${p}autoreply del <keyword|num>* — Remove one or comma-list\n` +
     `• *${p}autoreply clear* — Delete all rules`
   );
 }

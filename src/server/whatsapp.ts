@@ -5523,9 +5523,41 @@ class WhatsAppService {
             await reply('🗑️ *All Auto-Reply Rules Cleared!*');
             return;
           }
+          if (arRes.removedTriggers && arRes.removedTriggers.length > 1) {
+            await reply(
+              `🗑️ *Removed ${arRes.removedTriggers.length} Auto-Reply Rules:* ${arRes.removedTriggers.map((t) => `"${t}"`).join(', ')}\n📚 Remaining rules: *${updated.autoReplyRules.length}*`
+            );
+            return;
+          }
           if (arRes.removedTrigger) {
             await reply(
               `🗑️ *Auto-Reply Rule Removed:* "${arRes.removedTrigger}"\n📚 Remaining rules: *${updated.autoReplyRules.length}*`
+            );
+            return;
+          }
+          if (arRes.addedRules && arRes.addedRules.length > 1) {
+            const addedN = arRes.addedCount || 0;
+            const updatedN = arRes.updatedCount || 0;
+            const summaryParts: string[] = [];
+            if (addedN > 0) summaryParts.push(`${addedN} Added`);
+            if (updatedN > 0) summaryParts.push(`${updatedN} Updated`);
+            const previewList = arRes.addedRules
+              .slice(0, 8)
+              .map((r, i) => `${i + 1}. *${r.trigger}* → ${r.response.slice(0, 40)}${r.response.length > 40 ? '…' : ''}`)
+              .join('\n');
+            const moreNote =
+              arRes.addedRules.length > 8
+                ? `\n_...and ${arRes.addedRules.length - 8} more_`
+                : '';
+            const limitNote =
+              arRes.skippedLimitCount && arRes.skippedLimitCount > 0
+                ? `\n⚠️ _${arRes.skippedLimitCount} skipped (max rule limit reached)_`
+                : '';
+            await reply(
+              `✅ *Bulk Auto-Reply Saved & Enabled!* (${summaryParts.join(', ')})\n` +
+                `• *Scope:* ${updated.autoReplyScope.toUpperCase()} (${updated.autoReplyMatchMode})\n` +
+                `📚 *Total Rules:* ${updated.autoReplyRules.length}\n\n` +
+                `${previewList}${moreNote}${limitNote}`
             );
             return;
           }
