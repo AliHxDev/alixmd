@@ -235,10 +235,25 @@ export function parseClusterWorkerUrls(rawInput?: string | null, selfOrigin?: st
 export function normalizeWorkerBaseUrl(rawUrl: string): string {
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed) return '';
+
+  // Convert Hugging Face browser URLs: https://huggingface.co/spaces/USER/SPACE -> https://user-space.hf.space
+  const hfUrlMatch = trimmed.match(/^(?:https?:\/\/)?(?:www\.)?huggingface\.co\/spaces\/([^/\s]+)\/([^/\s?#]+)/i);
+  if (hfUrlMatch) {
+    const sub = `${hfUrlMatch[1]}-${hfUrlMatch[2]}`.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+    return `https://${sub}.hf.space`;
+  }
+
+  // Convert shorthand Hugging Face repo ID: USER/SPACE (no dots in first segment) -> https://user-space.hf.space
+  const hfRepoMatch = trimmed.match(/^([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_.-]+)$/);
+  if (hfRepoMatch && !hfRepoMatch[1].includes('.')) {
+    const sub = `${hfRepoMatch[1]}-${hfRepoMatch[2]}`.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+    return `https://${sub}.hf.space`;
+  }
+
   const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
     const u = new URL(withProto);
-    if (!u.hostname || u.hostname.includes(' ')) return '';
+    if (!u.hostname || u.hostname.includes(' ') || !u.hostname.includes('.')) return '';
     return `${u.protocol}//${u.host}`.replace(/\/+$/, '');
   } catch {
     return '';

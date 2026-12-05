@@ -1265,24 +1265,36 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
               </h3>
             </div>
             <div className="text-[11px] font-mono text-emerald-300">
-              <span>{clusterInfo?.hardware?.provider || 'Auto-Detecting'}</span>
+              <span>
+                {Array.isArray(clusterInfo?.workers) && clusterInfo.workers.some((w: any) => (w.detectedRamMb || 0) >= 12000 || String(w.url || '').includes('.hf.space'))
+                  ? `${clusterInfo?.hardware?.provider || 'Render'} + HuggingFace 16GB`
+                  : clusterInfo?.hardware?.provider || 'Auto-Detecting'}
+              </span>
               <span aria-hidden="true"> · </span>
-              <span>{clusterInfo?.hardware?.detectedRamMb ? `${clusterInfo.hardware.detectedRamMb} MB RAM` : '512 MB Shield'}</span>
+              <span>
+                {Array.isArray(clusterInfo?.workers) && clusterInfo.workers.some((w: any) => (w.detectedRamMb || 0) >= 12000 || String(w.url || '').includes('.hf.space'))
+                  ? '16,384 MB Cluster RAM'
+                  : clusterInfo?.hardware?.detectedRamMb
+                  ? `${clusterInfo.hardware.detectedRamMb} MB RAM`
+                  : '512 MB Shield'}
+              </span>
               <span aria-hidden="true"> · </span>
               <span>Total Cap: {clusterInfo?.totalClusterCapacity ?? 20} Users</span>
             </div>
           </div>
 
           <p className="text-xs text-slate-400">
-            Automatically detects whether this server is running on a 512MB Render container (350MB Ultra-Low RAM Shield, 20 local sessions) or a 16GB Free Server like HuggingFace Spaces Docker (450+ local sessions). Add additional Render, HuggingFace 16GB, or Koyeb worker URLs below to load-balance 1,000+ paired users automatically.
+            Automatically detects whether this server is running on a 512MB Render container (350MB Ultra-Low RAM Shield, 20 local sessions) or a 16GB Free Server like HuggingFace Spaces Docker (450+ local sessions). Add your HuggingFace Space (e.g. <code className="text-emerald-300">username/space-name</code> or <code className="text-emerald-300">https://...hf.space</code>) below and click <strong>Probe All Nodes</strong> to attach 16GB RAM instantly.
           </p>
 
-          {/* Auto-Detected Local Hardware Summary */}
+          {/* Auto-Detected Local & Cluster Hardware Summary */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800">
-              <div className="text-[10px] text-slate-400 uppercase">Local Server Tier</div>
+              <div className="text-[10px] text-slate-400 uppercase">Active Server Tier</div>
               <div className="text-xs font-bold text-white mt-0.5 font-mono">
-                {clusterInfo?.localNode?.provider || 'Render'} ({clusterInfo?.localNode?.detectedRamMb || 512} MB)
+                {Array.isArray(clusterInfo?.workers) && clusterInfo.workers.some((w: any) => (w.detectedRamMb || 0) >= 12000 || String(w.url || '').includes('.hf.space'))
+                  ? 'Render + HF (16 GB)'
+                  : `${clusterInfo?.localNode?.provider || 'Render'} (${clusterInfo?.localNode?.detectedRamMb || 512} MB)`}
               </div>
             </div>
             <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800">
@@ -1309,7 +1321,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
             <div>
               <div className="flex items-center justify-between mb-1.5">
                 <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
-                  Cluster Worker Server URLs (One per line or comma-separated)
+                  Cluster Worker Server URLs (Paste HuggingFace username/space or .hf.space link)
                 </label>
                 <button
                   type="button"
@@ -1318,18 +1330,18 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                   className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-emerald-300 border border-slate-800 text-[11px] font-bold flex items-center space-x-1.5 cursor-pointer disabled:opacity-50 transition-colors"
                 >
                   <RefreshCw className={`w-3 h-3 ${isProbingCluster ? 'animate-spin' : ''}`} />
-                  <span>Probe All Nodes</span>
+                  <span>Probe &amp; Attach Nodes</span>
                 </button>
               </div>
               <textarea
                 rows={3}
                 value={settings.cluster_worker_urls || ''}
                 onChange={(e) => handleChange('cluster_worker_urls', e.target.value)}
-                placeholder={'https://your-username-alimd-worker1.hf.space\nhttps://your-username-alimd-worker2.hf.space\nhttps://alixmd-node2.onrender.com'}
+                placeholder={'your-hf-username/your-space-name\nhttps://your-username-alimd-worker1.hf.space'}
                 className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-emerald-300 focus:outline-none focus:border-emerald-400 font-mono"
               />
               <p className="text-[11px] text-slate-400 mt-1">
-                Tip: 2 free HuggingFace 16GB Docker Spaces + 1 Render Free node gives you 920+ concurrent paired users with 24/7 auto keep-alive.
+                Tip: Just type your HuggingFace <code className="text-emerald-300">username/space-name</code> (or full HuggingFace URL) above and click <strong>Probe &amp; Attach Nodes</strong> — it will auto-convert to <code className="text-emerald-300">.hf.space</code> and attach 16GB RAM (450+ users).
               </p>
             </div>
 

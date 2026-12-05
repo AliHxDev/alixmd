@@ -17,9 +17,9 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_SPACE_REPO: ${{ secrets.HF_SPACE_REPO }}
         run: |
-          pip install --quiet --upgrade huggingface_hub
+          pip install --quiet --upgrade huggingface_hub requests
           python3 - << 'EOF'
-          import os, sys, re
+          import os, sys, re, json, urllib.request
           from huggingface_hub import HfApi
 
           token = (os.environ.get("HF_TOKEN") or "").strip()
@@ -82,5 +82,34 @@ jobs:
               sys.exit(1)
 
           subdomain = f"{hf_username}-{space_name}".lower().replace("_", "-").replace(".", "-")
-          print(f"::notice title=Hugging Face 16GB Space Deployed!::Space Page: https://huggingface.co/spaces/{repo_id} | Direct Bot URL: https://{subdomain}.hf.space")
+          hf_direct_url = f"https://{subdomain}.hf.space"
+          print(f"::notice title=Hugging Face 16GB Space Deployed!::Space Page: https://huggingface.co/spaces/{repo_id} | Direct Bot URL: {hf_direct_url}")
+
+          # Automatically register this 16GB Hugging Face Worker Node with the primary Render/Vercel instance
+          targets = ["https://test-bot-deploy.onrender.com/api/cluster/auto-register-hf", "https://aligillani.dev/api/cluster/auto-register-hf"]
+          try:
+              with open("vercel.json", "r", encoding="utf-8") as vf:
+                  vdata = json.load(vf)
+                  for rw in vdata.get("rewrites", []):
+                      dest = rw.get("destination", "")
+                      m = re.match(r"^(https?://[^/]+)", dest)
+                      if m:
+                          url_candidate = f"{m.group(1)}/api/cluster/auto-register-hf"
+                          if url_candidate not in targets:
+                              targets.insert(0, url_candidate)
+          except Exception:
+              pass
+
+          for target in targets:
+              try:
+                  req = urllib.request.Request(
+                      target,
+                      data=json.dumps({"workerUrl": hf_direct_url, "repoId": repo_id}).encode("utf-8"),
+                      headers={"Content-Type": "application/json", "User-Agent": "ALI-MD-HF-AutoRegister/1.0"},
+                      method="POST",
+                  )
+                  with urllib.request.urlopen(req, timeout=12) as resp:
+                      print(f"Auto-registered {hf_direct_url} with {target}: HTTP {resp.status}")
+              except Exception as err:
+                  print(f"Note: Could not auto-register with {target} ({err})")
           EOF

@@ -29,6 +29,8 @@ import { buildClusterNodes, computeClusterMetrics } from '../utils/pairingPortal
 import { buildAllCommandsAtoZZip } from './commandsZipExport.ts';
 import {
   clusterBalancer,
+  normalizeWorkerBaseUrl,
+  parseClusterWorkerUrls,
   selectClusterNodeForPairing,
 } from './clusterBalancer.ts';
 
@@ -368,10 +370,39 @@ apiRouter.get('/admin/cluster', requireAdminAuth, async (_req: Request, res: Res
 apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, res: Response) => {
   try {
     const workerUrls = typeof req.body?.workerUrls === 'string' ? req.body.workerUrls : undefined;
+    if (workerUrls !== undefined) {
+      botDb.updateSetting('cluster_worker_urls', workerUrls.trim());
+    }
     const data = await buildAdminClusterSnapshot(true, workerUrls);
     res.json({ success: true, data });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to probe cluster workers' });
+  }
+});
+
+// Auto-registration hook invoked by GitHub Actions after deploying a Hugging Face 16GB Docker Space
+apiRouter.post('/cluster/auto-register-hf', async (req: Request, res: Response) => {
+  try {
+    const rawWorker = String(req.body?.workerUrl || req.body?.repoId || '').trim();
+    const normalized = normalizeWorkerBaseUrl(rawWorker);
+    if (!normalized || !normalized.endsWith('.hf.space')) {
+      return res.status(400).json({ success: false, error: 'Invalid Hugging Face Space URL' });
+    }
+    const settings = botDb.getSettings();
+    const existingList = parseClusterWorkerUrls(settings.cluster_worker_urls || '', settings.render_url);
+    if (!existingList.some((u) => u.toLowerCase() === normalized.toLowerCase())) {
+      existingList.push(normalized);
+      botDb.updateSetting('cluster_worker_urls', existingList.join('\n'));
+    }
+    // If primary node is a 512MB Render container, ensure max_local_sessions is set to safe 'auto' (20) so extra users route to 16GB HF
+    const hw = clusterBalancer.getHardwareProfile();
+    if (hw.isLowRam512MbTier && settings.max_local_sessions === '450') {
+      botDb.updateSetting('max_local_sessions', 'auto');
+    }
+    const data = await buildAdminClusterSnapshot(true);
+    return res.json({ success: true, registeredWorkerUrl: normalized, data });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Auto-register failed' });
   }
 });
 
