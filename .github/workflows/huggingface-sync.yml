@@ -1,0 +1,26 @@
+name: Sync to Hugging Face 16GB Docker Space
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  sync-to-huggingface:
+    runs-on: ubuntu-latest
+    if: ${{ secrets.HF_TOKEN != '' && secrets.HF_SPACE_REPO != '' }}
+    steps:
+      - name: Checkout GitHub Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: true
+
+      - name: Push to Hugging Face Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE_REPO: ${{ secrets.HF_SPACE_REPO }}
+        run: |
+          git config user.name "GitHub Action Sync"
+          git config user.email "action@github.com"
+          git push --force https://user:${HF_TOKEN}@huggingface.co/spaces/${HF_SPACE_REPO} HEAD:main

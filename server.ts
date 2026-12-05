@@ -25,10 +25,14 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = parseInt(process.env.PORT || '3000', 10);
+const isHuggingFaceSpace = Boolean(
+  process.env.SPACE_ID || process.env.SPACE_AUTHOR_NAME || process.env.HF_SPACE === 'true'
+);
+const PORT = parseInt(process.env.PORT || (isHuggingFaceSpace ? '7860' : '3000'), 10);
 const isProd = process.env.NODE_ENV === 'production';
 const isRenderApiOnly =
   isProd ||
+  isHuggingFaceSpace ||
   process.env.RENDER === 'true' ||
   Boolean(process.env.RENDER_EXTERNAL_URL) ||
   process.env.RENDER_API_ONLY === 'true';
