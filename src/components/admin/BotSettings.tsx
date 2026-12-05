@@ -63,7 +63,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
     menu_forward_channel_jid: '',
     menu_forward_channel_name: 'Official WhatsApp Channel',
     bot_mode: 'public',
-    cluster_worker_urls: '',
+    cluster_worker_urls: 'https://aligillanidev-alimd-node1.hf.space',
     cluster_load_balancer_strategy: 'least_loaded',
     max_local_sessions: 'auto',
   });

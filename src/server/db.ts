@@ -731,6 +731,13 @@ export class BotDatabase {
         .prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)')
         .run('menu_forward_channel_jid', '');
     }
+
+    const existingWorkerUrls = (getSetting.get('cluster_worker_urls') as { value?: string } | undefined)?.value || '';
+    if (!existingWorkerUrls.trim()) {
+      this.db
+        .prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)')
+        .run('cluster_worker_urls', 'https://aligillanidev-alimd-node1.hf.space');
+    }
   }
 
   private seedDefaultAutoJoins() {
