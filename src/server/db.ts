@@ -155,9 +155,9 @@ export class BotDatabase {
     instance.exec('PRAGMA synchronous = NORMAL;');
     instance.exec('PRAGMA wal_autocheckpoint = 200;');
     instance.exec('PRAGMA journal_size_limit = 2097152;');
-    // Render 350MB Ultra-Low RAM Shield: cap SQLite page cache to 2MB & prevent mmap RSS inflation
-    instance.exec('PRAGMA cache_size = -2048;');
-    instance.exec('PRAGMA temp_store = FILE;');
+    // Keep SQLite page cache at 8MB in RAM for instant command & session reads while staying well within 350MB shield
+    instance.exec('PRAGMA cache_size = -8000;');
+    instance.exec('PRAGMA temp_store = MEMORY;');
     instance.exec('PRAGMA mmap_size = 0;');
   }
 
@@ -730,13 +730,6 @@ export class BotDatabase {
       this.db
         .prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)')
         .run('menu_forward_channel_jid', '');
-    }
-
-    const existingWorkerUrls = (getSetting.get('cluster_worker_urls') as { value?: string } | undefined)?.value || '';
-    if (!existingWorkerUrls.trim()) {
-      this.db
-        .prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)')
-        .run('cluster_worker_urls', 'https://aligillanidev-alimd-node1.hf.space');
     }
   }
 

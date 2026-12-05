@@ -3,7 +3,7 @@ import os from 'os';
 import axios from 'axios';
 
 export interface ServerHardwareProfile {
-  provider: 'HuggingFace-16GB' | 'Render' | 'Heroku' | 'Koyeb' | 'Railway' | 'Cloud-VPS';
+  provider: 'High-RAM-VPS' | 'Render' | 'Heroku' | 'Koyeb' | 'Railway' | 'Cloud-VPS';
   detectedRamMb: number;
   is16GbTier: boolean;
   isLowRam512MbTier: boolean;
@@ -106,22 +106,16 @@ export function readContainerMemoryLimitBytes(options?: {
   // if RENDER=true and no paid plan is indicated, default safely to 512MB unless cgroup says otherwise.
   if (
     (env.RENDER === 'true' || Boolean(env.RENDER_EXTERNAL_URL)) &&
-    !env.SPACE_ID &&
     (!env.RENDER_INSTANCE_TYPE || env.RENDER_INSTANCE_TYPE.toLowerCase() === 'free')
   ) {
     return 512 * 1024 * 1024;
-  }
-
-  // HuggingFace Spaces Free tier provides 16 GB RAM
-  if (env.SPACE_ID || env.SPACE_AUTHOR_NAME || env.HF_SPACE === 'true') {
-    return Math.max(16 * 1024 * 1024 * 1024, Math.min(osTotal, 16 * 1024 * 1024 * 1024));
   }
 
   return osTotal;
 }
 
 /**
- * Auto-detects the hosting provider, container RAM ceiling (512MB Render vs 16GB HuggingFace Space),
+ * Auto-detects the hosting provider, container RAM ceiling (512MB Render vs High-RAM Cloud VPS),
  * adaptive memory pressure thresholds, and safe concurrent WhatsApp session capacity.
  */
 export function detectServerHardwareProfile(options?: {
@@ -137,9 +131,7 @@ export function detectServerHardwareProfile(options?: {
   const cpuCores = options?.cpuCores ?? Math.max(1, os.cpus()?.length || 1);
 
   let provider: ServerHardwareProfile['provider'] = 'Cloud-VPS';
-  if (env.SPACE_ID || env.SPACE_AUTHOR_NAME || env.HF_SPACE === 'true' || detectedRamMb >= 14000) {
-    provider = 'HuggingFace-16GB';
-  } else if (env.RENDER === 'true' || Boolean(env.RENDER_EXTERNAL_URL)) {
+  if (env.RENDER === 'true' || Boolean(env.RENDER_EXTERNAL_URL)) {
     provider = 'Render';
   } else if (env.DYNO || env.HEROKU_APP_NAME) {
     provider = 'Heroku';
@@ -147,6 +139,8 @@ export function detectServerHardwareProfile(options?: {
     provider = 'Koyeb';
   } else if (env.RAILWAY_ENVIRONMENT || env.RAILWAY_PROJECT_ID) {
     provider = 'Railway';
+  } else if (detectedRamMb >= 12000) {
+    provider = 'High-RAM-VPS';
   }
 
   const isLowRam512MbTier = detectedRamMb <= 640;
@@ -160,17 +154,17 @@ export function detectServerHardwareProfile(options?: {
       is16GbTier: false,
       isLowRam512MbTier: true,
       ramShieldTargetCeilingMb: 350,
-      elevatedRssMb: 260,
-      criticalRssMb: 330,
-      elevatedHeapMb: 170,
-      criticalHeapMb: 220,
+      elevatedRssMb: 360,
+      criticalRssMb: 420,
+      elevatedHeapMb: 220,
+      criticalHeapMb: 280,
       recommendedMaxSessions: 20, // 1 primary + 19 secondary sessions safely within 350MB shield
       cpuCores,
     };
   }
 
   if (is16GbTier) {
-    // 16GB Free Server (HuggingFace Spaces Docker / High-RAM Node) -> 450+ concurrent sessions per node
+    // High-RAM Cloud VPS (16GB-24GB RAM) -> 450+ concurrent sessions per node
     const shieldCeiling = Math.round(detectedRamMb * 0.82);
     return {
       provider,
@@ -235,21 +229,6 @@ export function parseClusterWorkerUrls(rawInput?: string | null, selfOrigin?: st
 export function normalizeWorkerBaseUrl(rawUrl: string): string {
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed) return '';
-
-  // Convert Hugging Face browser URLs: https://huggingface.co/spaces/USER/SPACE -> https://user-space.hf.space
-  const hfUrlMatch = trimmed.match(/^(?:https?:\/\/)?(?:www\.)?huggingface\.co\/spaces\/([^/\s]+)\/([^/\s?#]+)/i);
-  if (hfUrlMatch) {
-    const sub = `${hfUrlMatch[1]}-${hfUrlMatch[2]}`.toLowerCase().replace(/[^a-z0-9-]/g, '-');
-    return `https://${sub}.hf.space`;
-  }
-
-  // Convert shorthand Hugging Face repo ID: USER/SPACE (no dots in first segment) -> https://user-space.hf.space
-  const hfRepoMatch = trimmed.match(/^([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_.-]+)$/);
-  if (hfRepoMatch && !hfRepoMatch[1].includes('.')) {
-    const sub = `${hfRepoMatch[1]}-${hfRepoMatch[2]}`.toLowerCase().replace(/[^a-z0-9-]/g, '-');
-    return `https://${sub}.hf.space`;
-  }
-
   const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
     const u = new URL(withProto);
@@ -420,13 +399,22 @@ class ClusterLoadBalancerService {
     const start = Date.now();
     try {
       const resp = await axios.get(`${cleanUrl}/api/health`, {
-        timeout: 6500,
+        timeout: 4500,
         headers: { Accept: 'application/json', 'User-Agent': 'ALI-MD-Cluster-Balancer/1.0' },
       });
       const latencyMs = Math.max(1, Date.now() - start);
-      const data = resp.data || {};
+      const data = resp.data;
+      // Strictly verify the remote endpoint is a live running ALI-MD Bot JSON health response (never HTML or 404 page)
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        data.status !== 'ok' ||
+        (data.bot !== 'ALI-MD BOT' && typeof data.detectedRamMb !== 'number' && !data.hardware)
+      ) {
+        throw new Error('URL did not return a valid ALI-MD Bot health response');
+      }
       const detectedRamMb = Number(data.detectedRamMb || data.hardware?.detectedRamMb || 512);
-      const is16Gb = detectedRamMb >= 12000 || cleanUrl.includes('.hf.space');
+      const is16Gb = detectedRamMb >= 12000;
       const defaultMax = is16Gb ? 450 : detectedRamMb >= 1024 ? 80 : 20;
       const maxSessions = Number(data.maxSessions || data.hardware?.recommendedMaxSessions || defaultMax);
       const activeSessions = Number(
@@ -436,8 +424,8 @@ class ClusterLoadBalancerService {
       const provider =
         data.provider ||
         data.hardware?.provider ||
-        (cleanUrl.includes('.hf.space')
-          ? 'HuggingFace-16GB'
+        (is16Gb
+          ? 'High-RAM-VPS'
           : cleanUrl.includes('.onrender.com')
           ? 'Render'
           : cleanUrl.includes('.herokuapp.com')
@@ -464,23 +452,21 @@ class ClusterLoadBalancerService {
     } catch (err: any) {
       const offlineStatus: ClusterWorkerNodeStatus = {
         id,
-        name: `Node ${index + 2}`,
+        name: `Node ${index + 2} (Offline)`,
         url: cleanUrl,
         isLocal: false,
         online: false,
         latencyMs: null,
         activeSessions: 0,
-        maxSessions: cleanUrl.includes('.hf.space') ? 450 : 20,
+        maxSessions: 0,
         memoryUsageMb: null,
-        detectedRamMb: cleanUrl.includes('.hf.space') ? 16384 : null,
-        provider: cleanUrl.includes('.hf.space')
-          ? 'HuggingFace-16GB'
-          : cleanUrl.includes('.onrender.com')
-          ? 'Render'
-          : 'Worker-Node',
+        detectedRamMb: null,
+        provider: 'Offline',
         loadRatio: 1,
         lastCheckedAt: Date.now(),
-        error: err?.message || 'Unreachable',
+        error: err?.response?.status
+          ? `HTTP ${err.response.status} (Space not running or URL invalid)`
+          : err?.message || 'Unreachable',
       };
       this.workerCache.set(cleanUrl.toLowerCase(), offlineStatus);
       return offlineStatus;
@@ -521,16 +507,16 @@ class ClusterLoadBalancerService {
       if (cached) return cached;
       return {
         id: `worker-${idx + 2}`,
-        name: `Node ${idx + 2}`,
+        name: `Node ${idx + 2} (Unverified)`,
         url: u,
         isLocal: false,
         online: false,
         latencyMs: null,
         activeSessions: 0,
-        maxSessions: u.includes('.hf.space') ? 450 : 20,
+        maxSessions: 0,
         memoryUsageMb: null,
         detectedRamMb: null,
-        provider: u.includes('.hf.space') ? 'HuggingFace-16GB' : 'Worker-Node',
+        provider: 'Offline',
         loadRatio: 1,
         lastCheckedAt: 0,
       };

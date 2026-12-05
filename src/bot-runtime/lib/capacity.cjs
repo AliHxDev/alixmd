@@ -34,7 +34,8 @@ function snapshot(devices = 1, connected = 1) {
   const processMB = Math.round(mem.rss / (1024 * 1024));
   const totalMemMB = Math.round(os.totalmem() / (1024 * 1024));
   const freeMemMB = Math.round(os.freemem() / (1024 * 1024));
-  const ramLimitMB = Number(process.env.RAM_LIMIT_MB || Math.min(totalMemMB, 512));
+  const defaultLimitMb = process.env.RENDER === 'true' ? 512 : totalMemMB;
+  const ramLimitMB = Number(process.env.RAM_LIMIT_MB || defaultLimitMb);
   const ramUsedMB = processMB;
 
   const now = Date.now();

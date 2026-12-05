@@ -63,7 +63,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
     menu_forward_channel_jid: '',
     menu_forward_channel_name: 'Official WhatsApp Channel',
     bot_mode: 'public',
-    cluster_worker_urls: 'https://aligillanidev-alimd-node1.hf.space',
+    cluster_worker_urls: '',
     cluster_load_balancer_strategy: 'least_loaded',
     max_local_sessions: 'auto',
   });
@@ -1266,14 +1266,14 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
             </div>
             <div className="text-[11px] font-mono text-emerald-300">
               <span>
-                {Array.isArray(clusterInfo?.workers) && clusterInfo.workers.some((w: any) => (w.detectedRamMb || 0) >= 12000 || String(w.url || '').includes('.hf.space'))
-                  ? `${clusterInfo?.hardware?.provider || 'Render'} + HuggingFace 16GB`
+                {Array.isArray(clusterInfo?.workers) && clusterInfo.workers.some((w: any) => w.online && (w.detectedRamMb || 0) >= 12000)
+                  ? `${clusterInfo?.hardware?.provider || 'Render'} + High-RAM VPS`
                   : clusterInfo?.hardware?.provider || 'Auto-Detecting'}
               </span>
               <span aria-hidden="true"> · </span>
               <span>
-                {Array.isArray(clusterInfo?.workers) && clusterInfo.workers.some((w: any) => (w.detectedRamMb || 0) >= 12000 || String(w.url || '').includes('.hf.space'))
-                  ? '16,384 MB Cluster RAM'
+                {Array.isArray(clusterInfo?.workers) && clusterInfo.workers.some((w: any) => w.online && (w.detectedRamMb || 0) >= 12000)
+                  ? 'High-RAM Cluster Active'
                   : clusterInfo?.hardware?.detectedRamMb
                   ? `${clusterInfo.hardware.detectedRamMb} MB RAM`
                   : '512 MB Shield'}
@@ -1284,7 +1284,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
           </div>
 
           <p className="text-xs text-slate-400">
-            Automatically detects whether this server is running on a 512MB Render container (350MB Ultra-Low RAM Shield, 20 local sessions) or a 16GB Free Server like HuggingFace Spaces Docker (450+ local sessions). Add your HuggingFace Space (e.g. <code className="text-emerald-300">username/space-name</code> or <code className="text-emerald-300">https://...hf.space</code>) below and click <strong>Probe All Nodes</strong> to attach 16GB RAM instantly.
+            Automatically detects whether this server is running on a 512MB Render container (350MB Ultra-Low RAM Shield, 20 local sessions) or a High-RAM Cloud VPS (450+ local sessions). Only genuinely <strong>ONLINE</strong> verified servers are added to cluster RAM &amp; capacity.
           </p>
 
           {/* Auto-Detected Local & Cluster Hardware Summary */}
@@ -1292,8 +1292,8 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
             <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800">
               <div className="text-[10px] text-slate-400 uppercase">Active Server Tier</div>
               <div className="text-xs font-bold text-white mt-0.5 font-mono">
-                {Array.isArray(clusterInfo?.workers) && clusterInfo.workers.some((w: any) => (w.detectedRamMb || 0) >= 12000 || String(w.url || '').includes('.hf.space'))
-                  ? 'Render + HF (16 GB)'
+                {Array.isArray(clusterInfo?.workers) && clusterInfo.workers.some((w: any) => w.online && (w.detectedRamMb || 0) >= 12000)
+                  ? 'Render + High-RAM VPS'
                   : `${clusterInfo?.localNode?.provider || 'Render'} (${clusterInfo?.localNode?.detectedRamMb || 512} MB)`}
               </div>
             </div>
@@ -1321,7 +1321,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
             <div>
               <div className="flex items-center justify-between mb-1.5">
                 <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
-                  Cluster Worker Server URLs (Paste HuggingFace username/space or .hf.space link)
+                  Cluster Worker Server URLs (One per line or comma-separated)
                 </label>
                 <button
                   type="button"
@@ -1337,11 +1337,11 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                 rows={3}
                 value={settings.cluster_worker_urls || ''}
                 onChange={(e) => handleChange('cluster_worker_urls', e.target.value)}
-                placeholder={'your-hf-username/your-space-name\nhttps://your-username-alimd-worker1.hf.space'}
+                placeholder={'https://node2.yourdomain.com\nhttps://alixmd-node2.onrender.com'}
                 className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-emerald-300 focus:outline-none focus:border-emerald-400 font-mono"
               />
               <p className="text-[11px] text-slate-400 mt-1">
-                Tip: Just type your HuggingFace <code className="text-emerald-300">username/space-name</code> (or full HuggingFace URL) above and click <strong>Probe &amp; Attach Nodes</strong> — it will auto-convert to <code className="text-emerald-300">.hf.space</code> and attach 16GB RAM (450+ users).
+                Tip: Add any secondary Render, Oracle Cloud VPS, or Linux server URL above and click <strong>Probe &amp; Attach Nodes</strong> to load-balance users across multiple servers.
               </p>
             </div>
 
@@ -1402,21 +1402,29 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                         <span className="text-slate-500 truncate">{w.url}</span>
                       </div>
                       <div className="text-[11px] text-slate-300 shrink-0">
-                        <span>{w.online ? 'ONLINE' : 'OFFLINE'}</span>
-                        <span aria-hidden="true"> · </span>
-                        <span>{w.activeSessions}/{w.maxSessions} Users</span>
-                        {w.detectedRamMb ? (
+                        {w.online ? (
                           <>
+                            <span className="text-emerald-400 font-bold">ONLINE</span>
                             <span aria-hidden="true"> · </span>
-                            <span>{w.detectedRamMb} MB RAM</span>
+                            <span>{w.activeSessions}/{w.maxSessions} Users</span>
+                            {w.detectedRamMb ? (
+                              <>
+                                <span aria-hidden="true"> · </span>
+                                <span>{w.detectedRamMb} MB RAM</span>
+                              </>
+                            ) : null}
+                            {typeof w.latencyMs === 'number' ? (
+                              <>
+                                <span aria-hidden="true"> · </span>
+                                <span>{w.latencyMs} ms</span>
+                              </>
+                            ) : null}
                           </>
-                        ) : null}
-                        {typeof w.latencyMs === 'number' ? (
-                          <>
-                            <span aria-hidden="true"> · </span>
-                            <span>{w.latencyMs} ms</span>
-                          </>
-                        ) : null}
+                        ) : (
+                          <span className="text-rose-400 font-bold">
+                            OFFLINE — Not Connected ({w.error || 'Server unreachable'})
+                          </span>
+                        )}
                       </div>
                     </div>
                   ))}

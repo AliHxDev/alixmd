@@ -675,7 +675,7 @@ class WhatsAppService {
     this.ramShieldInterval = setInterval(() => {
       if (this.isShuttingDown) return;
       this.checkAndRelieveMemoryPressure();
-    }, 10_000);
+    }, 60_000);
     if (this.ramShieldInterval.unref) {
       this.ramShieldInterval.unref();
     }
@@ -696,18 +696,11 @@ class WhatsAppService {
       if (level === 'normal') return;
 
       trimMemoryCachesForPressure(level);
-      pruneMediaStreamTempFiles(level === 'critical' ? 30_000 : 150_000);
-      botDb.shrinkMemory();
+      menuImageCache.pruneExpired();
 
-      if (level === 'critical') {
-        menuImageCache.invalidate();
-      } else {
-        menuImageCache.pruneExpired();
-      }
-
-      const cap = level === 'critical' ? 400 : 1000;
+      const cap = level === 'critical' ? 500 : 1200;
       this.trimSetToMax(this.processedMessageIds, cap);
-      this.trimSetToMax(this.botSentMessageIds, level === 'critical' ? 200 : 400);
+      this.trimSetToMax(this.botSentMessageIds, level === 'critical' ? 300 : 600);
       this.trimSetToMax(this.claimedPublicCommandIds, cap);
       this.trimSetToMax(this.claimedAutoTiktokIds, cap);
       this.trimSetToMax(this.claimedAutoDlIds, cap);
@@ -721,13 +714,14 @@ class WhatsAppService {
       this.trimMapToMax(this.bugAlertCooldowns, 200);
       this.trimMapToMax(this.handledGroupEventKeys, 200);
 
-      if (typeof (globalThis as any).gc === 'function') {
-        try {
-          (globalThis as any).gc();
-          if (level === 'critical') {
+      if (level === 'critical') {
+        pruneMediaStreamTempFiles(60_000);
+        botDb.shrinkMemory();
+        if (typeof (globalThis as any).gc === 'function') {
+          try {
             (globalThis as any).gc();
-          }
-        } catch {}
+          } catch {}
+        }
       }
     } catch {}
   }
@@ -7695,8 +7689,7 @@ class WhatsAppService {
               }
             }
 
-            // Pre-resolve official WhatsApp Channel @newsletter JID before forward-eligible plugins
-            // (such as .tiktok, .tt, .ig, .fb, .yt, .play, .song, etc.) send media directly via sock.sendMessage
+            // Warm official WhatsApp Channel @newsletter JID asynchronously in the background (0ms wait!)
             try {
               const preSettings = botDb.getSettings();
               const preChannelJid = normalizeNewsletterJid(preSettings.menu_forward_channel_jid);
@@ -7704,10 +7697,7 @@ class WhatsAppService {
                 preSettings.menu_forward_channel_enabled !== 'false' &&
                 (!preChannelJid || preChannelJid === '120363403978278535@newsletter')
               ) {
-                const preSpec = findFeiCommand(preBareCmd);
-                if (shouldForwardCommandReply(preBareCmd, preSpec?.sectionKey)) {
-                  await this.ensureForwardChannelResolved(sock, 3000);
-                }
+                void this.ensureForwardChannelResolved(sock, 2500).catch(() => {});
               }
             } catch {}
 
@@ -7801,9 +7791,7 @@ class WhatsAppService {
             ).trim();
 
             if (allowChannelForwardForReply && (!channelJid || !channelJid.endsWith('@newsletter'))) {
-              const resolved = await this.ensureForwardChannelResolved(sock, 2500);
-              channelJid = resolved.channelJid;
-              channelName = resolved.channelName || channelName;
+              void this.ensureForwardChannelResolved(sock, 2500).catch(() => {});
             }
 
             let messagePayload: any = { text: responseText };
@@ -8108,47 +8096,44 @@ class WhatsAppService {
                   }
                 }
               } else {
-                // All other commands (.ping, .runtime, .owner, .info, .support, custom commands, etc.):
-                // Reuse cached CDN banner image (zero re-upload delay!) whenever menu_image_enabled is active!
+                // All other commands (.ping, .ram, .runtime, .owner, .info, .support, custom commands, etc.):
+                // ONLY use cached CDN banner image if it is ALREADY warm in preparedMediaCache (0ms instant send!).
+                // If not warm yet, warm it in the background and send the text reply immediately with zero delay!
+                const warmEntry = this.preparedMediaCache.get(sock);
+                const isBannerAlreadyWarm = Boolean(
+                  menuImageEnabled &&
+                    menuImageUrl &&
+                    warmEntry &&
+                    warmEntry.cacheKey === menuImageUrl &&
+                    Date.now() - warmEntry.cachedAt < 25 * 60 * 1000
+                );
+
+                if (menuImageEnabled && menuImageUrl && !isBannerAlreadyWarm) {
+                  void resolveImageBuffer(menuImageUrl)
+                    .then((buf) => {
+                      if (buf && buf.length > 0) {
+                        return this.getOrPrepareImageMessage(sock, buf, menuImageUrl);
+                      }
+                    })
+                    .catch(() => {});
+                }
+
                 const cmdImageBuffer =
-                  menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
+                  isBannerAlreadyWarm && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
                 hasImageAttachment = Boolean(cmdImageBuffer && cmdImageBuffer.length > 0);
 
-                if (cmdImageBuffer && cmdImageBuffer.length > 0) {
-                  const isLongCaption = responseText.length > 3500;
-                  if (!isLongCaption) {
-                    try {
-                      sent = await this.sendCachedBannerReply(sock, remoteJid, {
-                        imageBuffer: cmdImageBuffer,
-                        cacheKey: menuImageUrl,
-                        caption: responseText,
-                        contextInfo,
-                        mentions: mentionMatches,
-                        quoted: msg,
-                      });
-                    } catch {
-                      sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
-                    }
-                  } else {
-                    const richTextPayload: any = {
-                      text: responseText,
-                      contextInfo: {
-                        ...(contextInfo || {}),
-                        externalAdReply: {
-                          title: effectiveBotName,
-                          body: effectiveOwnerName,
-                          thumbnail: cmdImageBuffer,
-                          mediaType: 1,
-                          renderLargerThumbnail: true,
-                        },
-                      },
-                      ...(mentionMatches.length > 0 ? { mentions: mentionMatches } : {}),
-                    };
-                    try {
-                      sent = await sock.sendMessage(remoteJid, richTextPayload, { quoted: msg });
-                    } catch {
-                      sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
-                    }
+                if (cmdImageBuffer && cmdImageBuffer.length > 0 && responseText.length <= 3500) {
+                  try {
+                    sent = await this.sendCachedBannerReply(sock, remoteJid, {
+                      imageBuffer: cmdImageBuffer,
+                      cacheKey: menuImageUrl,
+                      caption: responseText,
+                      contextInfo,
+                      mentions: mentionMatches,
+                      quoted: msg,
+                    });
+                  } catch {
+                    sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
                   }
                 } else {
                   try {
@@ -8157,7 +8142,7 @@ class WhatsAppService {
                       messagePayload,
                       { quoted: msg }
                     );
-                  } catch (textErr: any) {
+                  } catch {
                     sent = await sock.sendMessage(remoteJid, messagePayload);
                   }
                 }

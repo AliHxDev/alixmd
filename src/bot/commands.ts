@@ -3,10 +3,16 @@
  * Supports .menu, .swipemenu, .pair, ALL 1,180+ folder commands in /commands/**,
  * plus any custom plugins uploaded via Admin Panel.
  */
+import os from 'os';
 import { botDb, type DynamicCommandRecord } from '../server/db.ts';
 import { formatUptime } from '../utils/format.ts';
 import { validatePhoneNumber, sanitizePairingCode, formatPairingCode } from '../utils/phone.ts';
 import { executeJsCommand } from '../server/commandRunner.ts';
+import {
+  clusterBalancer,
+  resolveEffectiveLocalMaxSessions,
+} from '../server/clusterBalancer.ts';
+import { evaluateMemoryPressureLevel } from './runtimeResilience.ts';
 import {
   FEI_COMMANDS_CATALOG,
   FEI_MENU_SECTIONS,
@@ -1244,6 +1250,117 @@ export function handleCommand(
     }
     const customLabel = parsed.customCode ? ` with custom code *${formatPairingCode(parsed.customCode)}*` : '';
     return `⏳ Requesting live 8-digit WhatsApp pairing code for *+${parsed.phone}*${customLabel}...`;
+  }
+
+  // 1b. Real-Time Server RAM, Hardware & Multi-Server Cluster Status (.ram, .server, .serverinfo, .cluster, .sysinfo, .memory, .host)
+  if (
+    cmd === 'ram' ||
+    cmd === 'server' ||
+    cmd === 'serverinfo' ||
+    cmd === 'cluster' ||
+    cmd === 'sysinfo' ||
+    cmd === 'memory' ||
+    cmd === 'host'
+  ) {
+    const buildRamReport = (workers: Awaited<ReturnType<typeof clusterBalancer.getOrProbeWorkers>> = []) => {
+      const hw = clusterBalancer.getHardwareProfile();
+      const mem = process.memoryUsage();
+      const rssMb = Math.round((mem.rss / (1024 * 1024)) * 10) / 10;
+      const heapUsedMb = Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10;
+      const heapTotalMb = Math.round((mem.heapTotal / (1024 * 1024)) * 10) / 10;
+      const totalRamMb = hw.detectedRamMb;
+      const freeRamMb = Math.max(0, Math.round((totalRamMb - rssMb) * 10) / 10);
+      const usedPct = Math.min(100, Math.round((rssMb / Math.max(1, totalRamMb)) * 1000) / 10);
+      const pressure = evaluateMemoryPressureLevel({
+        rssBytes: mem.rss,
+        heapUsedBytes: mem.heapUsed,
+        elevatedRssMb: hw.elevatedRssMb,
+        criticalRssMb: hw.criticalRssMb,
+        elevatedHeapMb: hw.elevatedHeapMb,
+        criticalHeapMb: hw.criticalHeapMb,
+      });
+      const pressureBadge =
+        pressure === 'normal'
+          ? '🟢 Normal (Makkhan Speed)'
+          : pressure === 'elevated'
+          ? '🟡 Elevated (Auto-GC Active)'
+          : '🔴 High (RAM Shield Cleaning)';
+
+      const localMax = resolveEffectiveLocalMaxSessions(settings.max_local_sessions, hw);
+      let localActive = 1;
+      try {
+        const connectedAccounts = typeof botDb !== 'undefined' ? botDb.getConnectedAccounts() : [];
+        const activeCount = connectedAccounts.filter((a: any) => a.status === 'active').length;
+        if (activeCount > 0) localActive = activeCount;
+      } catch {}
+
+      const onlineWorkers = workers.filter((w) => w.online);
+      const workerRamTotalMb = onlineWorkers.reduce(
+        (sum, w) => sum + (w.detectedRamMb || 512),
+        0
+      );
+      const totalClusterRamMb = totalRamMb + workerRamTotalMb;
+      const totalClusterCap = localMax + onlineWorkers.reduce((sum, w) => sum + (w.maxSessions || 0), 0);
+      const totalClusterActive = localActive + onlineWorkers.reduce((sum, w) => sum + (w.activeSessions || 0), 0);
+
+      const has16GbWorker = onlineWorkers.some((w) => (w.detectedRamMb || 0) >= 12000);
+      const serverDisplayName = hw.is16GbTier
+        ? `High-RAM Cloud VPS (${Math.round(totalRamMb / 1024)} GB)`
+        : has16GbWorker
+        ? `${hw.provider} (${totalRamMb} MB) + High-RAM VPS`
+        : `${hw.provider} Server (${totalRamMb} MB)`;
+
+      const lines: string[] = [
+        `╭━━━〔 🖥️ *${botName.toUpperCase()} SERVER & RAM* 〕━━━┈⊷`,
+        `┃ 🏷️ *Server Name:* ${serverDisplayName}`,
+        `┃ 🌐 *Host / OS:* ${os.hostname()} (${os.platform()}/${os.arch()})`,
+        `┃ ⚙️ *CPU / Node:* ${hw.cpuCores} vCPU · Node ${process.version}`,
+        `┃ ⏱️ *Uptime:* ${formattedUptime}`,
+        `┣━━━〔 💾 *REAL-TIME RAM USAGE* 〕━━━┈⊷`,
+        `┃ 📊 *Used RAM:* *${rssMb} MB* / *${totalRamMb} MB* (${usedPct}%)`,
+        `┃ 🟢 *Free RAM:* *${freeRamMb} MB* Available`,
+        `┃ 🧠 *Heap Memory:* ${heapUsedMb} MB / ${heapTotalMb} MB`,
+        `┃ 🛡️ *RAM Shield:* ${hw.ramShieldTargetCeilingMb} MB Ceiling (${pressureBadge})`,
+        `┣━━━〔 🚀 *CLUSTER & CAPACITY* 〕━━━┈⊷`,
+        `┃ 📱 *Local Sessions:* *${localActive} / ${localMax}* Users`,
+        `┃ 💎 *Total Cluster RAM:* *${totalClusterRamMb.toLocaleString()} MB* (${(totalClusterRamMb / 1024).toFixed(1)} GB)`,
+        `┃ 👥 *Total Capacity:* *${totalClusterActive} / ${totalClusterCap}* Users`,
+      ];
+
+      if (workers.length > 0) {
+        lines.push(`┣━━━〔 🔗 *ATTACHED WORKER NODES (${workers.length})* 〕━━━┈⊷`);
+        for (const w of workers) {
+          const shortHost = w.url.replace(/^https?:\/\//i, '');
+          if (w.online) {
+            const wRam = w.detectedRamMb || 512;
+            const lat = typeof w.latencyMs === 'number' ? ` · ${w.latencyMs}ms` : '';
+            lines.push(
+              `┃ 🟢 *${w.name}:* ONLINE · ${wRam} MB RAM · ${w.activeSessions}/${w.maxSessions} Users${lat}\n┃    ↳ _${shortHost}_`
+            );
+          } else {
+            lines.push(
+              `┃ 🔴 *${w.name}:* OFFLINE (Not Connected)\n┃    ↳ _${shortHost}_ (${w.error || 'Unreachable'})`
+            );
+          }
+        }
+      }
+
+      lines.push(`╰━━━━━━━━━━━━━━━━━━━━━━━━━━┈⊷`);
+      return lines.join('\n');
+    };
+
+    const rawWorkers = (settings.cluster_worker_urls || '').trim();
+    if (options.sock && rawWorkers) {
+      return (async () => {
+        try {
+          const workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, true);
+          return buildRamReport(workers);
+        } catch {
+          return buildRamReport([]);
+        }
+      })();
+    }
+    return buildRamReport([]);
   }
 
   // 2. Carousel Swipe Menu (.swipemenu) & Main Overview / Category Submenus (.menu, .menu <1..28|cat>)

@@ -1,13 +1,3 @@
----
-title: ALI-MD BOT
-emoji: ⚡
-colorFrom: green
-colorTo: blue
-sdk: docker
-app_port: 7860
-pinned: false
----
-
 # ALI-MD BOT 🤖
 
 A clean, modern, and simple WhatsApp Bot platform built with **React**, **TypeScript**, **Node.js + Express**, and **@whiskeysockets/baileys**.

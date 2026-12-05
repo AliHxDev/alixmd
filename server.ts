@@ -25,14 +25,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const isHuggingFaceSpace = Boolean(
-  process.env.SPACE_ID || process.env.SPACE_AUTHOR_NAME || process.env.HF_SPACE === 'true'
-);
-const PORT = parseInt(process.env.PORT || (isHuggingFaceSpace ? '7860' : '3000'), 10);
+const PORT = parseInt(process.env.PORT || '3000', 10);
 const isProd = process.env.NODE_ENV === 'production';
 const isRenderApiOnly =
   isProd ||
-  isHuggingFaceSpace ||
   process.env.RENDER === 'true' ||
   Boolean(process.env.RENDER_EXTERNAL_URL) ||
   process.env.RENDER_API_ONLY === 'true';
@@ -60,17 +56,17 @@ app.use((req, res, next) => {
   next();
 });
 
-// Auto-detect public hosting domain (e.g. *.onrender.com or *.hf.space) from incoming requests for 24/7 self-ping
+// Auto-detect public Render domain (e.g. *.onrender.com) from incoming requests for 24/7 self-ping
 app.use((req, _res, next) => {
   const host = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
   const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
-  if (host && (host.includes('.onrender.com') || host.includes('.hf.space')) && !isPlaceholderUrl(host)) {
+  if (host && host.includes('.onrender.com') && !isPlaceholderUrl(host)) {
     keepAliveService.updateAutoDetectedUrl(`${proto}://${host}`);
   }
   next();
 });
 
-// Public health check and ping endpoints for Render.com / HuggingFace 16GB zero-downtime & cluster load-balancer
+// Public health check and ping endpoints for Render.com / Cloud VPS zero-downtime & cluster load-balancer
 const healthResponse = () => {
   const botState = whatsappService.getStatus();
   const mem = process.memoryUsage();
