@@ -8,7 +8,6 @@ on:
 jobs:
   sync-to-huggingface:
     runs-on: ubuntu-latest
-    if: ${{ secrets.HF_TOKEN != '' && secrets.HF_SPACE_REPO != '' }}
     steps:
       - name: Checkout GitHub Repository
         uses: actions/checkout@v4
@@ -21,6 +20,11 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_SPACE_REPO: ${{ secrets.HF_SPACE_REPO }}
         run: |
+          if [ -z "$HF_TOKEN" ] || [ -z "$HF_SPACE_REPO" ]; then
+            echo "HF_TOKEN or HF_SPACE_REPO secret is missing in GitHub Repository Secrets."
+            exit 1
+          fi
+          CLEAN_REPO=$(echo "$HF_SPACE_REPO" | sed -E 's#^https?://huggingface\.co/spaces/##' | sed -E 's#^spaces/##' | sed -E 's#/$##')
           git config user.name "GitHub Action Sync"
           git config user.email "action@github.com"
-          git push --force https://user:${HF_TOKEN}@huggingface.co/spaces/${HF_SPACE_REPO} HEAD:main
+          git push --force "https://user:${HF_TOKEN}@huggingface.co/spaces/${CLEAN_REPO}" HEAD:main
