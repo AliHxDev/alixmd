@@ -376,11 +376,19 @@ export class AsyncConcurrencyLimiter {
 
 export type MemoryPressureLevel = 'normal' | 'elevated' | 'critical';
 
+export const RENDER_350MB_RAM_SHIELD_CONFIG = {
+  targetCeilingMb: 350,
+  elevatedRssMb: 260,
+  criticalRssMb: 330,
+  elevatedHeapMb: 170,
+  criticalHeapMb: 220,
+} as const;
+
 /**
- * Evaluates Node.js container RSS / heap usage against 512 MB Render limits:
- * - 'normal': < 340 MB RSS and < 260 MB heapUsed
- * - 'elevated': >= 340 MB RSS or >= 260 MB heapUsed -> trim volatile media caches + run GC
- * - 'critical': >= 410 MB RSS or >= 320 MB heapUsed -> purge all non-essential RAM buffers + run GC
+ * Evaluates Node.js container RSS / heap usage under the Render 350MB Ultra-Low RAM Shield:
+ * - 'normal': < 260 MB RSS and < 170 MB heapUsed
+ * - 'elevated': >= 260 MB RSS or >= 170 MB heapUsed -> trim volatile media caches + shrink SQLite + run GC
+ * - 'critical': >= 330 MB RSS or >= 220 MB heapUsed -> purge all non-essential RAM buffers + shrink SQLite + double GC
  */
 export function evaluateMemoryPressureLevel(params: {
   rssBytes: number;
@@ -392,10 +400,10 @@ export function evaluateMemoryPressureLevel(params: {
 }): MemoryPressureLevel {
   const rssMb = params.rssBytes / (1024 * 1024);
   const heapMb = params.heapUsedBytes / (1024 * 1024);
-  const criticalRss = params.criticalRssMb ?? 410;
-  const criticalHeap = params.criticalHeapMb ?? 320;
-  const elevatedRss = params.elevatedRssMb ?? 340;
-  const elevatedHeap = params.elevatedHeapMb ?? 260;
+  const criticalRss = params.criticalRssMb ?? RENDER_350MB_RAM_SHIELD_CONFIG.criticalRssMb;
+  const criticalHeap = params.criticalHeapMb ?? RENDER_350MB_RAM_SHIELD_CONFIG.criticalHeapMb;
+  const elevatedRss = params.elevatedRssMb ?? RENDER_350MB_RAM_SHIELD_CONFIG.elevatedRssMb;
+  const elevatedHeap = params.elevatedHeapMb ?? RENDER_350MB_RAM_SHIELD_CONFIG.elevatedHeapMb;
 
   if (rssMb >= criticalRss || heapMb >= criticalHeap) {
     return 'critical';

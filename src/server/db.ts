@@ -155,6 +155,19 @@ export class BotDatabase {
     instance.exec('PRAGMA synchronous = NORMAL;');
     instance.exec('PRAGMA wal_autocheckpoint = 200;');
     instance.exec('PRAGMA journal_size_limit = 2097152;');
+    // Render 350MB Ultra-Low RAM Shield: cap SQLite page cache to 2MB & prevent mmap RSS inflation
+    instance.exec('PRAGMA cache_size = -2048;');
+    instance.exec('PRAGMA temp_store = FILE;');
+    instance.exec('PRAGMA mmap_size = 0;');
+  }
+
+  public shrinkMemory(): void {
+    try {
+      this.db.exec('PRAGMA shrink_memory;');
+      this.checkpointWal('PASSIVE');
+    } catch {
+      // non-fatal
+    }
   }
 
   public checkpointWal(mode: 'PASSIVE' | 'TRUNCATE' = 'PASSIVE'): void {

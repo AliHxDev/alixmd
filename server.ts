@@ -6,6 +6,7 @@ import dotenv from 'dotenv';
 import { apiRouter } from './src/server/routes.js';
 import { keepAliveService, registerWhatsAppService, isPlaceholderUrl } from './src/server/keepAlive.ts';
 import { whatsappService, getImageBufferCacheStats } from './src/server/whatsapp.ts';
+import { clusterBalancer } from './src/server/clusterBalancer.ts';
 
 dotenv.config({ override: true });
 
@@ -48,27 +49,28 @@ app.use('/assets', express.static(path.resolve(__dirname, 'public', 'assets')));
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Cluster-Forwarded');
   if (req.method === 'OPTIONS') {
     return res.sendStatus(200);
   }
   next();
 });
 
-// Auto-detect public hosting domain (e.g. *.onrender.com) from incoming requests for 24/7 self-ping
+// Auto-detect public hosting domain (e.g. *.onrender.com or *.hf.space) from incoming requests for 24/7 self-ping
 app.use((req, _res, next) => {
   const host = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
   const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
-  if (host && host.includes('.onrender.com') && !isPlaceholderUrl(host)) {
+  if (host && (host.includes('.onrender.com') || host.includes('.hf.space')) && !isPlaceholderUrl(host)) {
     keepAliveService.updateAutoDetectedUrl(`${proto}://${host}`);
   }
   next();
 });
 
-// Public health check and ping endpoints for Render.com zero-downtime & external monitors
+// Public health check and ping endpoints for Render.com / HuggingFace 16GB zero-downtime & cluster load-balancer
 const healthResponse = () => {
   const botState = whatsappService.getStatus();
   const mem = process.memoryUsage();
+  const hw = clusterBalancer.getHardwareProfile();
   return {
     status: 'ok',
     message: 'API Working',
@@ -76,6 +78,11 @@ const healthResponse = () => {
     connected: botState.connected,
     connectionState: botState.connectionState,
     phoneNumber: botState.phoneNumber,
+    activeSessions: whatsappService.getActiveSessionCount(),
+    maxSessions: whatsappService.getMaxLocalSessionCapacity(),
+    detectedRamMb: hw.detectedRamMb,
+    provider: hw.provider,
+    hardware: hw,
     timestamp: Date.now(),
     uptime: Math.floor(process.uptime()),
     memoryUsageMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,

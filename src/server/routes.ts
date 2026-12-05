@@ -27,6 +27,10 @@ import {
 import { keepAliveService } from './keepAlive.ts';
 import { buildClusterNodes, computeClusterMetrics } from '../utils/pairingPortal.ts';
 import { buildAllCommandsAtoZZip } from './commandsZipExport.ts';
+import {
+  clusterBalancer,
+  selectClusterNodeForPairing,
+} from './clusterBalancer.ts';
 
 export const apiRouter = Router();
 
@@ -35,27 +39,35 @@ export const apiRouter = Router();
 // ==========================================
 
 // Retrieve live WhatsApp bot status and recent activity logs
-// Public health check and ping endpoints
-apiRouter.get('/health', (_req: Request, res: Response) => {
-  res.json({
+// Public health check and ping endpoints (exposes 16GB/512MB hardware profile & live session capacity for cluster probing)
+const buildPublicHealthJson = () => {
+  const hw = clusterBalancer.getHardwareProfile();
+  const mem = process.memoryUsage();
+  const status = whatsappService.getStatus();
+  return {
     success: true,
     status: 'ok',
     bot: 'ALI-MD BOT',
+    connected: status.connected,
+    activeSessions: whatsappService.getActiveSessionCount(),
+    maxSessions: whatsappService.getMaxLocalSessionCapacity(),
+    detectedRamMb: hw.detectedRamMb,
+    provider: hw.provider,
+    hardware: hw,
+    memoryUsageMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+    heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
     timestamp: Date.now(),
     uptime: process.uptime(),
     keepAlive: keepAliveService.getStatus().enabled,
-  });
+  };
+};
+
+apiRouter.get('/health', (_req: Request, res: Response) => {
+  res.json(buildPublicHealthJson());
 });
 
 apiRouter.get('/ping', (_req: Request, res: Response) => {
-  res.json({
-    success: true,
-    status: 'ok',
-    bot: 'ALI-MD BOT',
-    timestamp: Date.now(),
-    uptime: process.uptime(),
-    keepAlive: keepAliveService.getStatus().enabled,
-  });
+  res.json(buildPublicHealthJson());
 });
 
 apiRouter.get('/status', (_req: Request, res: Response) => {
@@ -82,9 +94,9 @@ apiRouter.get('/pairing/status', (_req: Request, res: Response) => {
   });
 });
 
-// Request real Baileys pairing code (supports both /pair and /pairing/request)
+// Request real Baileys pairing code (supports both /pair and /pairing/request + Multi-Server Cluster Load Balancing)
 const handlePairingRequest = async (req: Request, res: Response) => {
-  const { phone, phoneNumber, customCode } = req.body || {};
+  const { phone, phoneNumber, customCode, forwardedByCluster } = req.body || {};
   const targetPhone = phone || phoneNumber;
 
   const validation = validatePhoneNumber(targetPhone);
@@ -101,8 +113,64 @@ const handlePairingRequest = async (req: Request, res: Response) => {
       customCode && typeof customCode === 'string' && customCode.trim()
         ? customCode.trim()
         : undefined;
+    const isCustom = Boolean(
+      requestedCode || (settings.custom_pairing_code_enabled === 'true' && settings.custom_pairing_code)
+    );
 
-    // Wait for genuine Baileys WhatsApp handshake (up to 25s) — never return a fake unapproved code
+    const isForwarded = Boolean(forwardedByCluster || req.headers['x-cluster-forwarded'] === '1');
+    const rawWorkers = (settings.cluster_worker_urls || '').trim();
+
+    // 1. Multi-Server Cluster Load Balancer check (routes across Render + 16GB HuggingFace nodes for 1,000+ users)
+    if (!isForwarded && rawWorkers) {
+      try {
+        const remoteWorkers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url);
+        const strategy =
+          settings.cluster_load_balancer_strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded';
+        const decision = selectClusterNodeForPairing({
+          phone: validation.normalized,
+          strategy,
+          localNode: {
+            activeSessions: whatsappService.getActiveSessionCount(),
+            maxSessions: whatsappService.getMaxLocalSessionCapacity(),
+            memoryPressure: whatsappService.getMemoryPressureLevel(),
+            hasPhonePairedLocally: whatsappService.isPhonePairedLocally(validation.normalized),
+          },
+          remoteWorkers,
+          stickyPhoneWorkerMap: clusterBalancer.getStickyPhoneMap(),
+        });
+
+        if (decision.target === 'remote' && decision.workerUrl) {
+          const forwarded = await clusterBalancer.forwardPairingRequestToWorker({
+            workerUrl: decision.workerUrl,
+            nodeName: decision.nodeName,
+            phone: validation.normalized,
+            customCode: requestedCode,
+          });
+          return res.json({
+            success: true,
+            code: forwarded.code,
+            expiresIn: forwarded.expiresIn,
+            node: forwarded.nodeName,
+            routedWorkerUrl: forwarded.workerUrl,
+            data: {
+              pairingCode: forwarded.code,
+              formattedCode: forwarded.formattedCode,
+              phone: validation.normalized,
+              isCustomCode: isCustom,
+              expiresInSeconds: 60,
+              node: forwarded.nodeName,
+              routedWorkerUrl: forwarded.workerUrl,
+              instructions:
+                'Open WhatsApp > Settings > Linked Devices > Link a Device > Link with phone number instead, then enter this code.',
+            },
+          });
+        }
+      } catch (clusterErr: any) {
+        console.warn(`[ClusterLoadBalancer] Remote worker forward fallback for +${validation.normalized}: ${clusterErr?.message}`);
+      }
+    }
+
+    // 2. Local Node Baileys WhatsApp handshake (up to 25s)
     const rawCode = await Promise.race([
       whatsappService.requestPairingCode(validation.normalized, requestedCode),
       new Promise<string>((_, reject) =>
@@ -123,12 +191,9 @@ const handlePairingRequest = async (req: Request, res: Response) => {
       ? `${cleanCode.slice(0, 4)}-${cleanCode.slice(4)}`
       : cleanCode;
 
-    const isCustom = Boolean(
-      requestedCode || (settings.custom_pairing_code_enabled === 'true' && settings.custom_pairing_code)
-    );
-
     const selectedNode = settings.cluster_route_node || 'auto';
-    const nodeLabel = selectedNode === 'auto' ? 'Node 1' : `Node ${selectedNode}`;
+    const hw = clusterBalancer.getHardwareProfile();
+    const nodeLabel = selectedNode === 'auto' ? `Node 1 (${hw.provider})` : `Node ${selectedNode}`;
 
     return res.json({
       success: true,
@@ -248,6 +313,66 @@ apiRouter.post('/cluster/route', (req: Request, res: Response) => {
     nodeId: 'auto',
     message: 'Smart auto routing enabled',
   });
+});
+
+// Admin Multi-Server Cluster Load Balancer & 16GB Hardware Auto-Detection status
+const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?: string) => {
+  const settings = botDb.getSettings();
+  const hw = clusterBalancer.getHardwareProfile();
+  const mem = process.memoryUsage();
+  const localActive = whatsappService.getActiveSessionCount();
+  const localMax = whatsappService.getMaxLocalSessionCapacity();
+  const rawWorkers =
+    overrideWorkerUrls !== undefined ? overrideWorkerUrls : settings.cluster_worker_urls || '';
+  const workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, forceProbe);
+
+  const onlineWorkers = workers.filter((w) => w.online);
+  const totalClusterCapacity =
+    localMax + workers.reduce((sum, w) => sum + (w.maxSessions || 0), 0);
+  const totalClusterActiveSessions =
+    localActive + onlineWorkers.reduce((sum, w) => sum + (w.activeSessions || 0), 0);
+
+  return {
+    hardware: hw,
+    localNode: {
+      id: 'local',
+      name: `Node 1 (Primary ${hw.provider})`,
+      provider: hw.provider,
+      detectedRamMb: hw.detectedRamMb,
+      is16GbTier: hw.is16GbTier,
+      ramShieldTargetCeilingMb: hw.ramShieldTargetCeilingMb,
+      memoryUsageMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+      heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+      memoryPressure: whatsappService.getMemoryPressureLevel(),
+      activeSessions: localActive,
+      maxSessions: localMax,
+    },
+    workers,
+    totalClusterCapacity,
+    totalClusterActiveSessions,
+    strategy: settings.cluster_load_balancer_strategy || 'least_loaded',
+    maxLocalSessionsSetting: settings.max_local_sessions || 'auto',
+    workerUrlsRaw: rawWorkers,
+  };
+};
+
+apiRouter.get('/admin/cluster', requireAdminAuth, async (_req: Request, res: Response) => {
+  try {
+    const data = await buildAdminClusterSnapshot(false);
+    res.json({ success: true, data });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to inspect cluster' });
+  }
+});
+
+apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const workerUrls = typeof req.body?.workerUrls === 'string' ? req.body.workerUrls : undefined;
+    const data = await buildAdminClusterSnapshot(true, workerUrls);
+    res.json({ success: true, data });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to probe cluster workers' });
+  }
 });
 
 // Reset session and delete credentials

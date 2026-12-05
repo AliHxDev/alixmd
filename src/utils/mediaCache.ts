@@ -5,6 +5,12 @@ import sharp from 'sharp';
 import { Readable, Transform, Writable } from 'stream';
 import { pipeline } from 'stream/promises';
 
+// Render 350MB Ultra-Low RAM Shield: disable libvips native C++ operation/file cache (saves ~50MB off-heap RSS)
+try {
+  sharp.cache(false);
+  sharp.concurrency(1);
+} catch {}
+
 export interface ImageCacheEntry {
   buffer: Buffer;
   createdAt: number;
@@ -59,12 +65,12 @@ export class BoundedImageBufferCache {
   private sweepTimer: NodeJS.Timeout | null = null;
 
   constructor(options: ImageBufferCacheOptions = {}) {
-    this.ttlMs = Math.max(1000, options.ttlMs ?? 15 * 60 * 1000); // 15 min default
-    this.maxEntries = Math.max(1, options.maxEntries ?? 12);
-    this.maxBytes = Math.max(64 * 1024, options.maxBytes ?? 4 * 1024 * 1024); // 4 MB default
+    this.ttlMs = Math.max(1000, options.ttlMs ?? 10 * 60 * 1000); // 10 min default
+    this.maxEntries = Math.max(1, options.maxEntries ?? 6);
+    this.maxBytes = Math.max(64 * 1024, options.maxBytes ?? 2 * 1024 * 1024); // 2 MB strict ceiling
     this.maxSingleEntryBytes = Math.max(
       32 * 1024,
-      options.maxSingleEntryBytes ?? 768 * 1024 // 768 KB max single cached image
+      options.maxSingleEntryBytes ?? 512 * 1024 // 512 KB max single cached image
     );
 
     const sweepIntervalMs = options.sweepIntervalMs ?? 2 * 60 * 1000;
@@ -254,6 +260,50 @@ export interface StreamedTempFileHandle {
  * with a strict byte ceiling, avoiding buffering large videos/audio in V8 RAM.
  * Always call `handle.cleanup()` in a `finally` block after sending.
  */
+function getDiskStreamCacheDir(): string {
+  const baseDataDir = process.env.DATA_DIR
+    ? path.resolve(process.env.DATA_DIR)
+    : path.resolve(process.cwd(), 'data');
+  return path.join(baseDataDir, '.tmp_stream_cache');
+}
+
+/**
+ * Purges stale media stream and runtime temp files from both disk and legacy /tmp (tmpfs)
+ * so temporary downloads never accumulate against Render's container memory limit.
+ */
+export function pruneMediaStreamTempFiles(maxAgeMs: number = 3 * 60 * 1000): number {
+  let removed = 0;
+  const now = Date.now();
+  const baseDataDir = process.env.DATA_DIR
+    ? path.resolve(process.env.DATA_DIR)
+    : path.resolve(process.cwd(), 'data');
+  const dirs = [
+    getDiskStreamCacheDir(),
+    path.join(baseDataDir, '.tmp_bot_runtime'),
+    path.join(os.tmpdir(), 'alimd_stream_cache'),
+    path.join(os.tmpdir(), 'alixmd-bot-tmp'),
+    path.join('/tmp', 'ali_md_viewonce_cache'),
+  ];
+
+  for (const dir of dirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      const entries = fs.readdirSync(dir);
+      for (const name of entries) {
+        const fullPath = path.join(dir, name);
+        try {
+          const stat = fs.statSync(fullPath);
+          if (stat.isFile() && now - stat.mtimeMs >= maxAgeMs) {
+            fs.unlinkSync(fullPath);
+            removed++;
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+  return removed;
+}
+
 export async function streamMediaToTempFile(
   sourceStream: Readable,
   options: {
@@ -264,9 +314,9 @@ export async function streamMediaToTempFile(
 ): Promise<StreamedTempFileHandle> {
   const prefix = options.prefix || 'alimd_media';
   const ext = (options.extension || 'bin').replace(/^\./, '');
-  const maxBytes = options.maxBytes ?? 25 * 1024 * 1024; // 25 MB default cap
+  const maxBytes = options.maxBytes ?? 20 * 1024 * 1024; // 20 MB default cap
 
-  const tempDir = path.join(os.tmpdir(), 'alimd_stream_cache');
+  const tempDir = getDiskStreamCacheDir();
   await fs.promises.mkdir(tempDir, { recursive: true });
 
   const uniqueName = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;

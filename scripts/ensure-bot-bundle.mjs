@@ -37,7 +37,7 @@ try {
     stdio: 'inherit',
     env: {
       ...process.env,
-      NODE_OPTIONS: process.env.NODE_OPTIONS || '--max-old-space-size=1024',
+      NODE_OPTIONS: process.env.NODE_OPTIONS || '--max-old-space-size=320',
     },
   });
   execFileSync(process.execPath, [syncScript], {

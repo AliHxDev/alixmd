@@ -7,11 +7,11 @@
     "node": ">=22.5.0"
   },
   "scripts": {
-    "dev": "tsx --max-old-space-size=384 --expose-gc server.ts",
+    "dev": "tsx --max-old-space-size=2048 --max-semi-space-size=16 --expose-gc server.ts",
     "build": "vite build && node scripts/sync-bot-bundle.mjs",
     "postinstall": "node scripts/ensure-bot-bundle.mjs",
     "vercel-build": "cd vercel-pairing-site && npm install && npm run build",
-    "start": "tsx --max-old-space-size=384 --expose-gc server.ts",
+    "start": "tsx --max-old-space-size=2048 --max-semi-space-size=16 --expose-gc server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist session",
     "lint": "tsc --noEmit",

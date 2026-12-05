@@ -4,11 +4,11 @@ import path from 'path';
 import * as baileysModule from '@whiskeysockets/baileys';
 import { botDb } from '../server/db.ts';
 
-const MAX_MEMORY_CACHE = 450;
+const MAX_MEMORY_CACHE = 220;
 const memoryStore = new Map<string, any>();
 
-const MAX_VO_BUFFER_ENTRIES = 10;
-const MAX_VO_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MB RAM cap (VO up to 10 MB also cached to /tmp disk)
+const MAX_VO_BUFFER_ENTRIES = 5;
+const MAX_VO_BUFFER_BYTES = 2 * 1024 * 1024; // 2 MB RAM cap under Render 350MB RAM Shield
 export interface CachedViewOnceBufferEntry {
   msgId: string;
   remoteJid: string;
@@ -38,12 +38,45 @@ interface RecentViewOnceRecord {
 }
 const recentViewOnceByChat = new Map<string, RecentViewOnceRecord[]>();
 
-const VO_DISK_CACHE_DIR = path.join('/tmp', 'ali_md_viewonce_cache');
+const BASE_DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
+const VO_DISK_CACHE_DIR = path.join(BASE_DATA_DIR, '.tmp_viewonce_cache');
+const MAX_VO_DISK_FILES = 10;
 try {
   if (!fs.existsSync(VO_DISK_CACHE_DIR)) {
     fs.mkdirSync(VO_DISK_CACHE_DIR, { recursive: true });
   }
 } catch {}
+
+function pruneViewOnceDiskCache(maxFiles: number = MAX_VO_DISK_FILES, maxAgeMs: number = 30 * 60 * 1000): void {
+  try {
+    if (!fs.existsSync(VO_DISK_CACHE_DIR)) return;
+    const now = Date.now();
+    const files: Array<{ fullPath: string; mtimeMs: number }> = [];
+    for (const name of fs.readdirSync(VO_DISK_CACHE_DIR)) {
+      const fullPath = path.join(VO_DISK_CACHE_DIR, name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (!st.isFile()) continue;
+        if (now - st.mtimeMs > maxAgeMs) {
+          fs.unlinkSync(fullPath);
+        } else {
+          files.push({ fullPath, mtimeMs: st.mtimeMs });
+        }
+      } catch {}
+    }
+    if (files.length > maxFiles) {
+      files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      const toRemove = files.slice(0, files.length - maxFiles);
+      for (const f of toRemove) {
+        try {
+          fs.unlinkSync(f.fullPath);
+        } catch {}
+      }
+    }
+  } catch {}
+}
 
 const MEDIA_KEYS = [
   'imageMessage',
@@ -291,8 +324,8 @@ export function cacheViewOnceBuffer(entry: CachedViewOnceBufferEntry): void {
     viewOnceBufferStore.delete(oldestKey);
   }
 
-  // Persist to /tmp disk cache if <= 10MB so it survives restarts
-  if (entry.buffer.length <= 10 * 1024 * 1024) {
+  // Persist to overlay disk cache (not /tmp tmpfs RAM) if <= 4MB so it survives restarts without eating RAM
+  if (entry.buffer.length <= 4 * 1024 * 1024) {
     try {
       const fpath = path.join(VO_DISK_CACHE_DIR, `${safeDiskFileName(cleanId)}.json`);
       const payload = {
@@ -309,6 +342,7 @@ export function cacheViewOnceBuffer(entry: CachedViewOnceBufferEntry): void {
         b64: entry.buffer.toString('base64'),
       };
       fs.writeFileSync(fpath, JSON.stringify(payload), 'utf-8');
+      pruneViewOnceDiskCache(MAX_VO_DISK_FILES);
     } catch {}
   }
 }
@@ -523,7 +557,7 @@ const editedMessageHistoryStore = new Map<string, string>();
 const initialMessageTextStore = new Map<string, string>();
 const messageSecretStore = new Map<string, Buffer>();
 const knownSessionJids = new Set<string>();
-const MAX_EDIT_HISTORY = 400;
+const MAX_EDIT_HISTORY = 200;
 
 export function registerKnownSessionJids(jids: Array<string | null | undefined>): void {
   const jidNormalizedUser =
@@ -1239,12 +1273,12 @@ export interface CachedMediaBuffer {
   timestamp: number;
 }
 
-const MAX_GENERAL_MEDIA_ENTRIES = 6;
-const MAX_GENERAL_MEDIA_BYTES = 3 * 1024 * 1024;
+const MAX_GENERAL_MEDIA_ENTRIES = 4;
+const MAX_GENERAL_MEDIA_BYTES = 1536 * 1024; // 1.5 MB strict cap
 const generalMediaBufferStore = new Map<string, CachedMediaBuffer>();
 let generalMediaTotalBytes = 0;
 
-const MAX_STATUS_ENTRIES = 12;
+const MAX_STATUS_ENTRIES = 8;
 const statusCacheBySession = new Map<string, Array<{ msgId: string; participant: string; pushName: string; msg: any; timestamp: number }>>();
 
 export function cacheStatusMessage(sessionKey: string, msg: any): void {
@@ -1409,7 +1443,7 @@ export function triggerGeneralMediaPreDownload(msgId: string, remoteJid: string,
  * disk cache and media protos remain recoverable from SQLite.
  */
 export function trimMemoryCachesForPressure(level: 'elevated' | 'critical'): void {
-  // Always clear general media RAM buffers first (view-once is backed by /tmp disk & SQLite)
+  // Always clear general media RAM buffers first (view-once is backed by disk & SQLite)
   generalMediaBufferStore.clear();
   generalMediaTotalBytes = 0;
 
@@ -1420,26 +1454,34 @@ export function trimMemoryCachesForPressure(level: 'elevated' | 'critical'): voi
     statusCacheBySession.clear();
     editedMessageHistoryStore.clear();
     initialMessageTextStore.clear();
+    messageSecretStore.clear();
+    pruneViewOnceDiskCache(3, 10 * 60 * 1000);
   } else {
-    // Elevated: trim viewOnceBufferStore & memoryStore to 50% capacity
-    while (viewOnceBufferStore.size > 3) {
+    // Elevated: trim viewOnceBufferStore & memoryStore tightly under 350MB shield
+    while (viewOnceBufferStore.size > 2) {
       const oldestKey = viewOnceBufferStore.keys().next().value;
       if (!oldestKey) break;
       const oldEntry = viewOnceBufferStore.get(oldestKey);
       if (oldEntry) viewOnceBufferTotalBytes -= oldEntry.buffer.length;
       viewOnceBufferStore.delete(oldestKey);
     }
-    while (memoryStore.size > 180) {
+    while (memoryStore.size > 100) {
       const oldestKey = memoryStore.keys().next().value;
       if (!oldestKey) break;
       memoryStore.delete(oldestKey);
     }
+    while (messageSecretStore.size > 100) {
+      const oldestKey = messageSecretStore.keys().next().value;
+      if (!oldestKey) break;
+      messageSecretStore.delete(oldestKey);
+    }
     for (const [k, list] of statusCacheBySession.entries()) {
-      if (list.length > 5) {
-        list.length = 5;
+      if (list.length > 4) {
+        list.length = 4;
         statusCacheBySession.set(k, list);
       }
     }
+    pruneViewOnceDiskCache(6, 20 * 60 * 1000);
   }
 }
 

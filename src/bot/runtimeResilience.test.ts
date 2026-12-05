@@ -339,11 +339,12 @@ test('AsyncConcurrencyLimiter enforces maxConcurrency and drains queued tasks in
   assert.equal(limiter.getQueuedCount(), 0);
 });
 
-test('evaluateMemoryPressureLevel detects normal, elevated, and critical RAM thresholds for 512MB containers', () => {
+test('evaluateMemoryPressureLevel detects normal, elevated, and critical RAM thresholds under Render 350MB Ultra-Low RAM Shield', () => {
   const mb = (n: number) => n * 1024 * 1024;
   assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(210), heapUsedBytes: mb(130) }), 'normal');
-  assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(350), heapUsedBytes: mb(200) }), 'elevated');
-  assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(290), heapUsedBytes: mb(270) }), 'elevated');
-  assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(425), heapUsedBytes: mb(250) }), 'critical');
-  assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(360), heapUsedBytes: mb(330) }), 'critical');
+  assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(265), heapUsedBytes: mb(150) }), 'elevated');
+  assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(240), heapUsedBytes: mb(175) }), 'elevated');
+  assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(335), heapUsedBytes: mb(190) }), 'critical');
+  assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(300), heapUsedBytes: mb(225) }), 'critical');
 });
+

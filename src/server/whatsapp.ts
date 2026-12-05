@@ -143,8 +143,14 @@ import { normalizePhoneNumber, sanitizePairingCode, parseAutoJoinLink, extractGr
 import {
   BoundedImageBufferCache,
   normalizeImageStreamToJpeg,
+  pruneMediaStreamTempFiles,
   type ImageBufferCacheStats,
 } from '../utils/mediaCache.ts';
+import {
+  clusterBalancer,
+  resolveEffectiveLocalMaxSessions,
+  selectClusterNodeForPairing,
+} from './clusterBalancer.ts';
 import {
   sessionCloudSync,
   selectEssentialAuthFiles,
@@ -629,8 +635,9 @@ class WhatsAppService {
   private initStartedAt: number | null = null;
   private secondaryConnectingSince = new Map<string, { startedAt: number; dir: string; sourceLabel: string }>();
   private watchdogInterval: NodeJS.Timeout | null = null;
+  private ramShieldInterval: NodeJS.Timeout | null = null;
   private absentRecoveryLimiter = new AbsentRecoveryLimiter();
-  private mediaDownloadLimiter = new AsyncConcurrencyLimiter(2);
+  private mediaDownloadLimiter = new AsyncConcurrencyLimiter(1);
   private primaryWatchdogProbeFailures = 0;
   private secondaryWatchdogProbeFailures = new Map<string, number>();
 
@@ -638,41 +645,88 @@ class WhatsAppService {
     const clean = String(sentId || '').trim();
     if (!clean) return;
     this.botSentMessageIds.add(clean);
-    while (this.botSentMessageIds.size > 800) {
+    while (this.botSentMessageIds.size > 500) {
       const oldest = this.botSentMessageIds.values().next().value;
       if (!oldest) break;
       this.botSentMessageIds.delete(oldest);
     }
   }
 
+  private trimSetToMax(set: Set<string>, maxEntries: number): void {
+    while (set.size > maxEntries) {
+      const first = set.values().next().value;
+      if (!first) break;
+      set.delete(first);
+    }
+  }
+
+  private trimMapToMax<K, V>(map: Map<K, V>, maxEntries: number): void {
+    while (map.size > maxEntries) {
+      const first = map.keys().next().value;
+      if (first === undefined) break;
+      map.delete(first);
+    }
+  }
+
+  private startRamShieldWatcher(): void {
+    if (this.ramShieldInterval) {
+      clearInterval(this.ramShieldInterval);
+    }
+    this.ramShieldInterval = setInterval(() => {
+      if (this.isShuttingDown) return;
+      this.checkAndRelieveMemoryPressure();
+    }, 10_000);
+    if (this.ramShieldInterval.unref) {
+      this.ramShieldInterval.unref();
+    }
+  }
+
   private checkAndRelieveMemoryPressure(): void {
     try {
       const mem = process.memoryUsage();
+      const hw = clusterBalancer.getHardwareProfile();
       const level = evaluateMemoryPressureLevel({
         rssBytes: mem.rss,
         heapUsedBytes: mem.heapUsed,
+        elevatedRssMb: hw.elevatedRssMb,
+        criticalRssMb: hw.criticalRssMb,
+        elevatedHeapMb: hw.elevatedHeapMb,
+        criticalHeapMb: hw.criticalHeapMb,
       });
       if (level === 'normal') return;
 
       trimMemoryCachesForPressure(level);
+      pruneMediaStreamTempFiles(level === 'critical' ? 30_000 : 150_000);
+      botDb.shrinkMemory();
+
       if (level === 'critical') {
         menuImageCache.invalidate();
       } else {
         menuImageCache.pruneExpired();
       }
-      while (this.processedMessageIds.size > (level === 'critical' ? 800 : 2000)) {
-        const first = this.processedMessageIds.values().next().value;
-        if (!first) break;
-        this.processedMessageIds.delete(first);
-      }
-      while (this.botSentMessageIds.size > 400) {
-        const first = this.botSentMessageIds.values().next().value;
-        if (!first) break;
-        this.botSentMessageIds.delete(first);
-      }
+
+      const cap = level === 'critical' ? 400 : 1000;
+      this.trimSetToMax(this.processedMessageIds, cap);
+      this.trimSetToMax(this.botSentMessageIds, level === 'critical' ? 200 : 400);
+      this.trimSetToMax(this.claimedPublicCommandIds, cap);
+      this.trimSetToMax(this.claimedAutoTiktokIds, cap);
+      this.trimSetToMax(this.claimedAutoDlIds, cap);
+      this.trimSetToMax(this.handledCallIds, 200);
+      this.trimSetToMax(this.handledRevokeIds, cap);
+      this.trimSetToMax(this.handledEditKeys, cap);
+      this.trimSetToMax(this.handledAutoVvIds, cap);
+      this.trimMapToMax(this.afkReplyCooldowns, 200);
+      this.trimMapToMax(this.autoReplyCooldowns, 200);
+      this.trimMapToMax(this.bugBurstTrackers, 200);
+      this.trimMapToMax(this.bugAlertCooldowns, 200);
+      this.trimMapToMax(this.handledGroupEventKeys, 200);
+
       if (typeof (globalThis as any).gc === 'function') {
         try {
           (globalThis as any).gc();
+          if (level === 'critical') {
+            (globalThis as any).gc();
+          }
         } catch {}
       }
     } catch {}
@@ -696,8 +750,9 @@ class WhatsAppService {
     // and Render redeploys NEVER reset settings or force users to re-pair!
     this.cloudVaultBootstrapPromise = this.bootstrapAllSessionsOnStartup();
 
-    // Start 24/7 continuous connection watchdog + Group Time Scheduler (.gctime)
+    // Start 24/7 continuous connection watchdog + 10s Render 350MB RAM Shield + Group Time Scheduler (.gctime)
     this.startWatchdog();
+    this.startRamShieldWatcher();
     this.startGroupScheduleWatcher();
 
     // Warm up live WA Web protocol version & default/configured menu banners in RAM cache for 0ms connect & menu response
@@ -970,9 +1025,10 @@ class WhatsAppService {
           `🔄 Auto-reconnecting ${secondaryMap.size} paired secondary WhatsApp user(s) seamlessly...`,
           'info'
         );
+        const maxSecondaryToRestore = Math.max(10, this.getMaxLocalSessionCapacity() - 1);
         let idx = 0;
         for (const [secPhone, secDir] of secondaryMap.entries()) {
-          if (idx >= 10) break; // Cap concurrent sockets for 512MB Render RAM safety
+          if (idx >= maxSecondaryToRestore) break; // Adaptive capacity per hardware profile (20 on 512MB Render, 450 on 16GB HF)
           const delayMs = 1200 * (idx + 1);
           idx++;
           const t = setTimeout(() => {
@@ -2235,6 +2291,41 @@ class WhatsAppService {
 
   public isConnected(): boolean {
     return this.getAllLiveConnectedSockets().length > 0;
+  }
+
+  public getActiveSessionCount(): number {
+    return this.getAllLiveConnectedSockets().length;
+  }
+
+  public getMaxLocalSessionCapacity(): number {
+    try {
+      const maxSetting = botDb.getSettings().max_local_sessions;
+      return resolveEffectiveLocalMaxSessions(maxSetting, clusterBalancer.getHardwareProfile());
+    } catch {
+      return clusterBalancer.getHardwareProfile().recommendedMaxSessions;
+    }
+  }
+
+  public isPhonePairedLocally(phone: string): boolean {
+    const clean = String(phone || '').replace(/\D/g, '');
+    if (!clean) return false;
+    if (this.phoneNumber && this.phoneNumber.replace(/\D/g, '') === clean && this.connectionState === 'open') {
+      return true;
+    }
+    return this.secondarySessions.has(clean);
+  }
+
+  public getMemoryPressureLevel(): 'normal' | 'elevated' | 'critical' {
+    const mem = process.memoryUsage();
+    const hw = clusterBalancer.getHardwareProfile();
+    return evaluateMemoryPressureLevel({
+      rssBytes: mem.rss,
+      heapUsedBytes: mem.heapUsed,
+      elevatedRssMb: hw.elevatedRssMb,
+      criticalRssMb: hw.criticalRssMb,
+      elevatedHeapMb: hw.elevatedHeapMb,
+      criticalHeapMb: hw.criticalHeapMb,
+    });
   }
 
   public async sendPresenceKeepAlive(): Promise<void> {
@@ -8468,14 +8559,15 @@ class WhatsAppService {
           }
           this.secondaryReconnectAttempts.set(linkedPhone, 0);
 
-          // Keep bounded secondary session map (up to 10 concurrent secondary users)
+          // Keep bounded secondary session map scaled to auto-detected server RAM (20 on 512MB, up to 450 on 16GB)
           const existing = this.secondarySessions.get(linkedPhone);
           if (existing && existing.sock !== liveSock) {
             try {
               existing.sock.end(undefined);
             } catch {}
           }
-          if (this.secondarySessions.size >= 10 && !this.secondarySessions.has(linkedPhone)) {
+          const maxSecondaryCap = Math.max(10, this.getMaxLocalSessionCapacity() - 1);
+          if (this.secondarySessions.size >= maxSecondaryCap && !this.secondarySessions.has(linkedPhone)) {
             const oldestKey = this.secondarySessions.keys().next().value;
             if (oldestKey) {
               const oldest = this.secondarySessions.get(oldestKey);
@@ -9243,38 +9335,83 @@ class WhatsAppService {
     let expiresIn = 120;
 
     try {
-      // Execute directly on this live WhatsApp backend FIRST so custom 8-char codes
-      // register immediately on the active bot instance without external HTTP loopback issues.
-      try {
-        rawCode = await this.requestPairingCode(parsed.phone, parsed.customCode);
-      } catch (localErr: any) {
-        const isRateLimit = /rate-limit|429|wait 2/i.test(String(localErr?.message || ''));
-        if (isRateLimit) {
-          throw localErr;
-        }
-        this.addLog(
-          `Local pair attempt failed for +${parsed.phone}: ${localErr?.message || 'Socket error'} — trying Render API fallback`,
-          'warn'
-        );
-        const apiUrl = resolveRenderPairingApiUrl(settings);
-        const resp = await axios.post(
-          apiUrl,
-          {
+      // 1. Consult Multi-Server Cluster Load Balancer first when worker nodes are configured
+      const rawWorkers = (settings.cluster_worker_urls || '').trim();
+      let routedRemotely = false;
+      if (rawWorkers) {
+        try {
+          const remoteWorkers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url);
+          const strategy =
+            settings.cluster_load_balancer_strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded';
+          const decision = selectClusterNodeForPairing({
             phone: parsed.phone,
-            ...(parsed.customCode ? { customCode: parsed.customCode } : {}),
-          },
-          { timeout: 35000 }
-        );
-        const candidate = String(resp.data?.code || resp.data?.data?.pairingCode || '')
-          .replace(/[^a-zA-Z0-9]/g, '')
-          .toUpperCase();
-        if (candidate.length >= 6) {
-          rawCode = candidate;
-          if (typeof resp.data?.expiresIn === 'number' && resp.data.expiresIn > 0) {
-            expiresIn = resp.data.expiresIn;
+            strategy,
+            localNode: {
+              activeSessions: this.getActiveSessionCount(),
+              maxSessions: this.getMaxLocalSessionCapacity(),
+              memoryPressure: this.getMemoryPressureLevel(),
+              hasPhonePairedLocally: this.isPhonePairedLocally(parsed.phone),
+            },
+            remoteWorkers,
+            stickyPhoneWorkerMap: clusterBalancer.getStickyPhoneMap(),
+          });
+
+          if (decision.target === 'remote' && decision.workerUrl) {
+            const forwarded = await clusterBalancer.forwardPairingRequestToWorker({
+              workerUrl: decision.workerUrl,
+              nodeName: decision.nodeName,
+              phone: parsed.phone,
+              customCode: parsed.customCode,
+            });
+            rawCode = forwarded.code;
+            expiresIn = forwarded.expiresIn;
+            routedRemotely = true;
+            this.addLog(
+              `🌐 Load-balanced .pair for +${parsed.phone} to ${decision.nodeName} (${decision.workerUrl})`,
+              'success'
+            );
           }
-        } else {
-          throw localErr;
+        } catch (clusterErr: any) {
+          this.addLog(
+            `Cluster worker pair forward notice for +${parsed.phone}: ${clusterErr?.message} — falling back to local node`,
+            'warn'
+          );
+        }
+      }
+
+      if (!routedRemotely) {
+        // Execute directly on this live WhatsApp backend
+        try {
+          rawCode = await this.requestPairingCode(parsed.phone, parsed.customCode);
+        } catch (localErr: any) {
+          const isRateLimit = /rate-limit|429|wait 2/i.test(String(localErr?.message || ''));
+          if (isRateLimit) {
+            throw localErr;
+          }
+          this.addLog(
+            `Local pair attempt failed for +${parsed.phone}: ${localErr?.message || 'Socket error'} — trying Render API fallback`,
+            'warn'
+          );
+          const apiUrl = resolveRenderPairingApiUrl(settings);
+          const resp = await axios.post(
+            apiUrl,
+            {
+              phone: parsed.phone,
+              ...(parsed.customCode ? { customCode: parsed.customCode } : {}),
+            },
+            { timeout: 35000 }
+          );
+          const candidate = String(resp.data?.code || resp.data?.data?.pairingCode || '')
+            .replace(/[^a-zA-Z0-9]/g, '')
+            .toUpperCase();
+          if (candidate.length >= 6) {
+            rawCode = candidate;
+            if (typeof resp.data?.expiresIn === 'number' && resp.data.expiresIn > 0) {
+              expiresIn = resp.data.expiresIn;
+            }
+          } else {
+            throw localErr;
+          }
         }
       }
 
