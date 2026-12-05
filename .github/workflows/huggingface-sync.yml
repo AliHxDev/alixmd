@@ -11,20 +11,76 @@ jobs:
     steps:
       - name: Checkout GitHub Repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          lfs: true
 
-      - name: Push to Hugging Face Space
+      - name: Upload & Auto-Create Hugging Face 16GB Docker Space
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_SPACE_REPO: ${{ secrets.HF_SPACE_REPO }}
         run: |
-          if [ -z "$HF_TOKEN" ] || [ -z "$HF_SPACE_REPO" ]; then
-            echo "HF_TOKEN or HF_SPACE_REPO secret is missing in GitHub Repository Secrets."
-            exit 1
-          fi
-          CLEAN_REPO=$(echo "$HF_SPACE_REPO" | sed -E 's#^https?://huggingface\.co/spaces/##' | sed -E 's#^spaces/##' | sed -E 's#/$##')
-          git config user.name "GitHub Action Sync"
-          git config user.email "action@github.com"
-          git push --force "https://user:${HF_TOKEN}@huggingface.co/spaces/${CLEAN_REPO}" HEAD:main
+          pip install --quiet --upgrade huggingface_hub
+          python3 - << 'EOF'
+          import os, sys, re
+          from huggingface_hub import HfApi
+
+          token = (os.environ.get("HF_TOKEN") or "").strip()
+          raw_repo = (os.environ.get("HF_SPACE_REPO") or "").strip()
+
+          if not token:
+              print("::error title=Missing HF_TOKEN::GitHub Secret HF_TOKEN is empty. Add your Hugging Face Write token (hf_...) in Settings -> Secrets -> Actions.")
+              sys.exit(1)
+
+          api = HfApi(token=token)
+          try:
+              user_info = api.whoami()
+              hf_username = user_info.get("name")
+          except Exception as e:
+              print(f"::error title=Invalid HF_TOKEN::Your HF_TOKEN was rejected by Hugging Face ({e}). Please generate a token with WRITE permissions at huggingface.co/settings/tokens.")
+              sys.exit(1)
+
+          # Extract clean space name regardless of whether user entered URL, user/space, or just space
+          cleaned = re.sub(r"^https?://huggingface\.co/spaces/", "", raw_repo).strip("/")
+          parts = [p for p in cleaned.split("/") if p]
+          space_name = parts[-1] if parts else "alixmd"
+          space_name = re.sub(r"[^a-zA-Z0-9._-]", "-", space_name)
+
+          repo_id = f"{hf_username}/{space_name}"
+          print(f"Target Hugging Face Space: {repo_id}")
+
+          try:
+              api.create_repo(
+                  repo_id=repo_id,
+                  repo_type="space",
+                  space_sdk="docker",
+                  exist_ok=True,
+                  private=False,
+              )
+          except Exception as e:
+              print(f"::warning title=Space Creation Note::Could not auto-create space ({e}), attempting upload to existing space...")
+
+          try:
+              api.upload_folder(
+                  folder_path=".",
+                  repo_id=repo_id,
+                  repo_type="space",
+                  commit_message="Sync ALI-MD Bot from GitHub",
+                  ignore_patterns=[
+                      ".git/*",
+                      ".git/**",
+                      ".github/*",
+                      ".github/**",
+                      "node_modules/*",
+                      "node_modules/**",
+                      "data/*",
+                      "data/**",
+                      "public/assets/aistudio/*",
+                      "public/assets/aistudio/**",
+                      "*.log",
+                  ],
+              )
+          except Exception as e:
+              print(f"::error title=Hugging Face Upload Failed::Make sure your HF_TOKEN has WRITE permissions (not Read-only). Error: {e}")
+              sys.exit(1)
+
+          subdomain = f"{hf_username}-{space_name}".lower().replace("_", "-").replace(".", "-")
+          print(f"::notice title=Hugging Face 16GB Space Deployed!::Space Page: https://huggingface.co/spaces/{repo_id} | Direct Bot URL: https://{subdomain}.hf.space")
+          EOF
