@@ -3,7 +3,7 @@ import os from 'os';
 import axios from 'axios';
 
 export interface ServerHardwareProfile {
-  provider: 'High-RAM-VPS' | 'Render' | 'Heroku' | 'Koyeb' | 'Railway' | 'Cloud-VPS';
+  provider: 'Oracle-Cloud' | 'High-RAM-VPS' | 'Render' | 'Heroku' | 'Koyeb' | 'Railway' | 'Cloud-VPS';
   detectedRamMb: number;
   is16GbTier: boolean;
   isLowRam512MbTier: boolean;
@@ -131,7 +131,9 @@ export function detectServerHardwareProfile(options?: {
   const cpuCores = options?.cpuCores ?? Math.max(1, os.cpus()?.length || 1);
 
   let provider: ServerHardwareProfile['provider'] = 'Cloud-VPS';
-  if (env.RENDER === 'true' || Boolean(env.RENDER_EXTERNAL_URL)) {
+  if (env.ORACLE_CLOUD === 'true' || env.OCI_REGION) {
+    provider = 'Oracle-Cloud';
+  } else if (env.RENDER === 'true' || Boolean(env.RENDER_EXTERNAL_URL)) {
     provider = 'Render';
   } else if (env.DYNO || env.HEROKU_APP_NAME) {
     provider = 'Heroku';
@@ -164,7 +166,8 @@ export function detectServerHardwareProfile(options?: {
   }
 
   if (is16GbTier) {
-    // High-RAM Cloud VPS (16GB-24GB RAM) -> 450+ concurrent sessions per node
+    // High-RAM Cloud VPS (16GB -> 450 sessions, 24GB Oracle Cloud ARM -> 800 sessions)
+    const is24GbPlus = detectedRamMb >= 20000;
     const shieldCeiling = Math.round(detectedRamMb * 0.82);
     return {
       provider,
@@ -174,9 +177,9 @@ export function detectServerHardwareProfile(options?: {
       ramShieldTargetCeilingMb: shieldCeiling,
       elevatedRssMb: Math.round(detectedRamMb * 0.65),
       criticalRssMb: Math.round(detectedRamMb * 0.8),
-      elevatedHeapMb: 1400,
-      criticalHeapMb: 1850,
-      recommendedMaxSessions: 450,
+      elevatedHeapMb: is24GbPlus ? 6000 : 1400,
+      criticalHeapMb: is24GbPlus ? 9000 : 1850,
+      recommendedMaxSessions: is24GbPlus ? 800 : 450,
       cpuCores,
     };
   }

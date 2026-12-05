@@ -238,7 +238,9 @@ export class KeepAliveService {
     }
 
     // 2. Loopback local ping to keep Node event loop and process active
-    const localPort = process.env.PORT || '3000';
+    const rawPort = process.env.PORT;
+    const isNginxPort = Boolean(rawPort && process.env.NGINX_PORT && rawPort === process.env.NGINX_PORT && process.env.NODE_ENV !== 'production');
+    const localPort = isNginxPort ? process.env.DEFAULT_APP_PORT || '3000' : rawPort || '3000';
     let localPingSuccess = false;
     let localLatencyMs = 0;
     try {

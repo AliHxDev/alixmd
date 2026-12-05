@@ -3,7 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
-import { apiRouter } from './src/server/routes.js';
+import { apiRouter } from './src/server/routes.ts';
 import { keepAliveService, registerWhatsAppService, isPlaceholderUrl } from './src/server/keepAlive.ts';
 import { whatsappService, getImageBufferCacheStats } from './src/server/whatsapp.ts';
 import { clusterBalancer } from './src/server/clusterBalancer.ts';
@@ -25,13 +25,31 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = parseInt(process.env.PORT || '3000', 10);
 const isProd = process.env.NODE_ENV === 'production';
 const isRenderApiOnly =
   isProd ||
   process.env.RENDER === 'true' ||
   Boolean(process.env.RENDER_EXTERNAL_URL) ||
   process.env.RENDER_API_ONLY === 'true';
+const cliPortIndex = process.argv.indexOf('--port');
+const cliPortArg =
+  cliPortIndex !== -1 && process.argv[cliPortIndex + 1] ? process.argv[cliPortIndex + 1] : undefined;
+const rawEnvPort = process.env.PORT;
+const isNginxCollision = Boolean(
+  !isRenderApiOnly &&
+    rawEnvPort &&
+    process.env.NGINX_PORT &&
+    rawEnvPort === process.env.NGINX_PORT
+);
+const PORT = parseInt(
+  cliPortArg ||
+    (isRenderApiOnly
+      ? rawEnvPort || '3000'
+      : isNginxCollision
+      ? process.env.DEFAULT_APP_PORT || '3000'
+      : rawEnvPort || '3000'),
+  10
+);
 
 // Support larger image uploads (up to 25MB)
 app.use(express.json({ limit: '25mb' }));
@@ -307,6 +325,7 @@ async function startServer() {
       server: {
         middlewareMode: true,
         allowedHosts: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
       },
       appType: 'spa',
     });
