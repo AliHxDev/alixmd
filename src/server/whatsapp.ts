@@ -91,9 +91,12 @@ import {
   formatAutoReplyMenuMessage,
   applyAntiBugCommandAction,
   inspectBugMessagePayload,
+  evaluateBugBotBurst,
+  parseBugTestCommandArgs,
   shouldInspectForAntiBug,
   buildAntiBugTestPayload,
   formatAntiBugMenuMessage,
+  type BugBurstState,
   formatAfkDuration,
   DEFAULT_AFK_REASON,
   applyAutoSocialDlCommandAction,
@@ -136,7 +139,7 @@ import {
   type SocialMediaLinkMatch,
 } from '../bot/autoSocialDl.ts';
 import { Readable } from 'stream';
-import { normalizePhoneNumber, sanitizePairingCode, parseAutoJoinLink } from '../utils/phone.ts';
+import { normalizePhoneNumber, sanitizePairingCode, parseAutoJoinLink, extractGroupInviteCode } from '../utils/phone.ts';
 import {
   BoundedImageBufferCache,
   normalizeImageStreamToJpeg,
@@ -612,6 +615,8 @@ class WhatsAppService {
   private handledAutoVvIds = new Set<string>();
   private afkReplyCooldowns = new Map<string, number>();
   private autoReplyCooldowns = new Map<string, number>();
+  private bugBurstTrackers = new Map<string, BugBurstState>();
+  private bugAlertCooldowns = new Map<string, number>();
   private handledGroupEventKeys = new Map<string, number>();
   private alwaysOnlineTimers = new Map<string, NodeJS.Timeout>();
   private presencePulseTimers = new Map<
@@ -2174,22 +2179,46 @@ class WhatsAppService {
     console.log(`[ALI-MD BOT] [${type.toUpperCase()}] ${message}`);
   }
 
+  private getAllLiveConnectedSockets(): Array<{ sock: WASocket; phone: string }> {
+    const list: Array<{ sock: WASocket; phone: string }> = [];
+    const seenPhones = new Set<string>();
+    if (this.sock && this.connectionState === 'open') {
+      const p = (this.phoneNumber || 'primary').replace(/\D/g, '') || 'primary';
+      seenPhones.add(p);
+      list.push({ sock: this.sock, phone: p });
+    }
+    for (const [phone, info] of this.secondarySessions.entries()) {
+      const clean = phone.replace(/\D/g, '') || phone;
+      if (seenPhones.has(clean) || !info?.sock) continue;
+      const ws = (info.sock as any)?.ws;
+      const wsState = ws?.readyState;
+      const wsClosed = wsState === 2 || wsState === 3 || ws?.isOpen === false;
+      if (!wsClosed) {
+        seenPhones.add(clean);
+        list.push({ sock: info.sock, phone: clean });
+      }
+    }
+    return list;
+  }
+
   public getStatus(): BotStatus {
-    const hasSession = this.hasRegisteredSession();
+    const hasSession = this.hasRegisteredSession() || this.secondarySessions.size > 0;
     const processUptimeSeconds = Math.floor((Date.now() - this.processStartTime) / 1000);
+    const liveSockets = this.getAllLiveConnectedSockets();
+    const isAnyConnected = this.connectionState === 'open' || liveSockets.length > 0;
 
     let sessionHealth: 'Optimal' | 'Degraded' | 'Offline' = 'Offline';
-    if (this.connectionState === 'open') {
+    if (isAnyConnected) {
       sessionHealth = 'Optimal';
     } else if (this.connectionState === 'connecting' || this.connectionState === 'pairing') {
       sessionHealth = 'Degraded';
     }
 
     return {
-      connected: this.connectionState === 'open',
-      connectionState: this.connectionState,
+      connected: isAnyConnected,
+      connectionState: isAnyConnected ? 'open' : this.connectionState,
       pairingCode: this.pairingCode,
-      phoneNumber: this.phoneNumber,
+      phoneNumber: this.phoneNumber || (liveSockets[0]?.phone !== 'primary' ? liveSockets[0]?.phone || null : null),
       userJid: this.userJid,
       connectedAt: this.connectedAt,
       lastPairedEvent: this.lastPairedEvent,
@@ -2205,7 +2234,7 @@ class WhatsAppService {
   }
 
   public isConnected(): boolean {
-    return this.sock !== null && this.connectionState === 'open';
+    return this.getAllLiveConnectedSockets().length > 0;
   }
 
   public async sendPresenceKeepAlive(): Promise<void> {
@@ -4486,8 +4515,66 @@ class WhatsAppService {
     const senderLabel = senderNum ? `@${senderNum}` : senderName || 'User';
     const mentionJid = senderNum ? `${senderNum}@s.whatsapp.net` : undefined;
     const mentions = mentionJid ? [mentionJid] : [];
+    const action = sessionPrefs.antiBugAction || 'warn';
 
-    // 1. Delete the malicious / test bug message immediately
+    let punishmentStatus = '🗑️ Bug Message Deleted & Purged from Phone';
+    let blockedAttacker = false;
+
+    // 1. Cut off external DM crash-bot attackers FIRST (before remaining .bug <number> loop packets arrive!)
+    if (!isSessionOwner && !msg?.key?.fromMe) {
+      const shouldBlockInDm =
+        !isGroup &&
+        (action === 'block' || action === 'kick' || (action !== 'delete' && inspection.score >= 85));
+      if (shouldBlockInDm || (isGroup && action === 'block')) {
+        const blockCandidates = Array.from(
+          new Set(
+            [
+              !isGroup ? msg?.key?.remoteJidAlt : '',
+              !isGroup ? remoteJid : '',
+              senderJid,
+              senderNum ? `${senderNum}@s.whatsapp.net` : '',
+            ]
+              .map((j) => String(j || '').trim())
+              .filter((j) => j && !j.endsWith('@g.us') && !j.endsWith('@broadcast'))
+          )
+        );
+        if (typeof (sock as any).updateBlockStatus === 'function') {
+          for (const targetBlockJid of blockCandidates) {
+            try {
+              await (sock as any).updateBlockStatus(targetBlockJid, 'block');
+              blockedAttacker = true;
+            } catch {}
+          }
+        }
+        if (blockedAttacker) {
+          punishmentStatus = '🔒 Purged from Phone & Auto-Blocked Crash Attacker';
+        }
+      }
+
+      if (isGroup && action === 'kick') {
+        const kickTarget = msg?.key?.participant || senderJid;
+        if (kickTarget) {
+          try {
+            await sock.groupParticipantsUpdate(remoteJid, [kickTarget], 'remove');
+            punishmentStatus = '🚫 Purged & Kicked Crash Attacker from Group';
+          } catch {
+            punishmentStatus = '🗑️ Purged Bug (Make bot Group Admin to kick)';
+          }
+        }
+      }
+    } else if (inspection.isTestPayload) {
+      punishmentStatus = '🗑️ Safe Crash Probe Intercepted & Purged (Owner Exempt from Block/Kick)';
+    }
+
+    // 2. Delete & Purge the malicious bug message from chat AND from the owner's linked mobile phone via App-State Sync
+    const rawTs = Number(msg?.messageTimestamp || Math.floor(Date.now() / 1000));
+    const msgTimestamp =
+      rawTs > 1_000_000_000_000
+        ? Math.floor(rawTs / 1000)
+        : rawTs > 0
+          ? rawTs
+          : Math.floor(Date.now() / 1000);
+
     if (msg?.key?.id) {
       try {
         await sock.sendMessage(remoteJid, {
@@ -4501,46 +4588,77 @@ class WhatsAppService {
       } catch (delErr: any) {
         console.warn(`[AntiBug] Delete warning in ${remoteJid}: ${delErr?.message || delErr}`);
       }
-    }
 
-    let punishmentStatus = '🗑️ Bug Message Deleted';
-    const action = sessionPrefs.antiBugAction || 'warn';
+      // CRITICAL for 1:1 DM Crash Protection: Issue App-State Sync deleteForMe (and clear on severe DM crash bombs)
+      // so the victim's linked mobile phone deletes the corrupted message locally and never freezes on open!
+      if (typeof (sock as any).chatModify === 'function') {
+        try {
+          await (sock as any).chatModify(
+            {
+              deleteForMe: {
+                deleteMedia: true,
+                key: {
+                  remoteJid,
+                  fromMe: Boolean(msg.key.fromMe),
+                  id: msg.key.id,
+                  ...(msg.key.participant ? { participant: msg.key.participant } : {}),
+                },
+                timestamp: msgTimestamp,
+              },
+            },
+            remoteJid
+          );
+        } catch {}
 
-    // 2. Enforce Kick (Group) or Block (DM / Block mode) — never kick or block the connected bot owner themselves!
-    if (!isSessionOwner && !msg?.key?.fromMe) {
-      if (isGroup && action === 'kick') {
-        const kickTarget = msg?.key?.participant || senderJid;
-        if (kickTarget) {
+        if (!isGroup && !isSessionOwner && !msg?.key?.fromMe && inspection.score >= 90) {
           try {
-            await sock.groupParticipantsUpdate(remoteJid, [kickTarget], 'remove');
-            punishmentStatus = '🚫 Deleted & Kicked Sender from Group';
-          } catch {
-            punishmentStatus = '🗑️ Deleted (Make bot Group Admin to kick)';
-          }
-        }
-      } else if (action === 'block' || (!isGroup && action === 'kick')) {
-        const blockTarget =
-          (!isGroup ? msg?.key?.remoteJidAlt || remoteJid : senderJid) || '';
-        if (blockTarget && typeof (sock as any).updateBlockStatus === 'function') {
-          try {
-            await (sock as any).updateBlockStatus(blockTarget, 'block');
-            punishmentStatus = '🔒 Deleted & Blocked Attacker';
+            await (sock as any).chatModify(
+              {
+                clear: true,
+                lastMessages: [
+                  {
+                    key: {
+                      remoteJid,
+                      fromMe: Boolean(msg.key.fromMe),
+                      id: msg.key.id,
+                    },
+                    messageTimestamp: msgTimestamp,
+                  },
+                ],
+              } as any,
+              remoteJid
+            );
+            punishmentStatus = blockedAttacker
+              ? '🔒 Chat Purged on Phone + Attacker Auto-Blocked'
+              : '🧹 Crash Node Purged from Phone via App-State Sync';
           } catch {}
         }
       }
-    } else if (inspection.isTestPayload) {
-      punishmentStatus = '🗑️ Test Bug Payload Intercepted & Deleted (Owner Exempt from Kick/Block)';
     }
 
-    // 3. Send Anti-Bug Shield alert card (unless silent 'delete' mode on a real non-test attack)
-    if (action !== 'delete' || inspection.isTestPayload) {
+    // 3. Send Anti-Bug Shield alert card (throttled per attacker for burst floods so bot never spams alerts)
+    const cooldownKey = `${activeSessionPhone || 'primary'}:${remoteJid}:${senderNum || 'anon'}`;
+    const nowMs = Date.now();
+    const lastAlertAt = this.bugAlertCooldowns.get(cooldownKey) || 0;
+    const shouldSendAlert =
+      inspection.isTestPayload ||
+      (action !== 'delete' && nowMs - lastAlertAt >= 8000);
+
+    if (shouldSendAlert) {
+      this.bugAlertCooldowns.set(cooldownKey, nowMs);
+      if (this.bugAlertCooldowns.size > 500) {
+        const oldest = this.bugAlertCooldowns.keys().next().value;
+        if (oldest) this.bugAlertCooldowns.delete(oldest);
+      }
+
       const alertCard =
-        `╭━━━〔 🛡️ *ANTI-BUG SHIELD TRIGGERED* 〕━━━┈⊷\n` +
+        `╭━━━〔 🛡️ *ANTI-CRASH & ANTI-BUG SHIELD* 〕━━━┈⊷\n` +
         `┃ 🤖 *Bot:* ${effectiveBotName}\n` +
-        `┃ 👤 *Sender:* ${senderLabel}\n` +
-        `┃ ☣️ *Threat:* ${inspection.reason || 'Virtex / Lag Payload'}\n` +
+        `┃ 👤 *Attacker:* ${senderLabel}\n` +
+        `┃ ☣️ *Threat:* ${inspection.reason || 'Targeted Crash / Virtex Payload'}\n` +
+        `┃ 🧬 *Category:* ${(inspection.category || 'crash_payload').toUpperCase()}\n` +
         `┃ 📊 *Stats:* ${inspection.charLength} chars • ${inspection.zeroWidthCount} hidden • ${inspection.combiningCount} marks\n` +
-        `┃ ⚡ *Action:* ${punishmentStatus}\n` +
+        `┃ ⚡ *Defense:* ${punishmentStatus}\n` +
         `╰━━━━━━━━━━━━━━━━━━┈⊷`;
       try {
         const sentAlert = await sock.sendMessage(remoteJid, {
@@ -4549,6 +4667,26 @@ class WhatsAppService {
         });
         this.recordBotSentId(sentAlert?.key?.id);
       } catch {}
+
+      // Also notify the owner's private Self-DM when an external DM crash attack is blocked & purged
+      const ownerSelfJid = activeSessionPhone ? `${activeSessionPhone}@s.whatsapp.net` : '';
+      if (
+        !isGroup &&
+        !isSessionOwner &&
+        !msg?.key?.fromMe &&
+        ownerSelfJid &&
+        ownerSelfJid !== remoteJid
+      ) {
+        try {
+          const sentOwnerAlert = await sock.sendMessage(ownerSelfJid, {
+            text:
+              `${alertCard}\n\n` +
+              `✅ *Apka WhatsApp Safe Hai:* Attacker (${senderLabel}) ne apke number par heavy crash bug bhejne ki koshish ki thi. Bot ne message ko phone se purge kar diya hai aur attacker ko block kar diya hai!`,
+            ...(mentions.length ? { mentions } : {}),
+          });
+          this.recordBotSentId(sentOwnerAlert?.key?.id);
+        } catch {}
+      }
     }
 
     this.addLog(
@@ -5313,12 +5451,11 @@ class WhatsAppService {
           return;
         }
         if (abRes.action === 'test') {
-          // Run live test right away
-          const payloadText = buildAntiBugTestPayload('Self Test');
+          const payloadText = buildAntiBugTestPayload('Self Crash-Shield Test', activeSessionPhone);
           const sentBug = await sock.sendMessage(remoteJid, { text: payloadText }, { quoted: msg });
           this.recordBotSentId(sentBug?.key?.id);
           if (sessionPrefs.antiBug && shouldInspectForAntiBug(sessionPrefs, remoteJid)) {
-            await new Promise((r) => setTimeout(r, 700));
+            await new Promise((r) => setTimeout(r, 650));
             const syntheticBugMsg = sentBug?.key?.id
               ? {
                   key: {
@@ -5345,7 +5482,7 @@ class WhatsAppService {
           } else {
             await reply(
               `⚠️ *Anti-Bug is currently OFF* (ya is chat scope ke liye active nahi hai), is liye upar wala test bug message delete nahi kiya gaya.\n\n` +
-                `💡 Ab *${p}antibug on* likhein aur phir *${p}bug* lagayein — bot foran bug message ko pakar kar delete aur alert karega!`
+                `💡 Ab *${p}antibug on* likhein aur phir *${p}bug* (ya *${p}bug ${activeSessionPhone || '923001234567'}*) lagayein — bot foran crash-bug probe ko pakar kar phone se purge aur alert karega!`
             );
           }
           return;
@@ -5353,7 +5490,7 @@ class WhatsAppService {
         if (abRes.action === 'update' && abRes.patch) {
           const updated = savePrefs(abRes.patch);
           if (!updated.antiBug) {
-            await reply('❌ *Anti-Bug & Virtex Shield Disabled.*');
+            await reply('❌ *Anti-Crash & Anti-Bug Shield Disabled.*');
             return;
           }
           const scopeLabel =
@@ -5363,27 +5500,32 @@ class WhatsAppService {
                 ? 'Groups Only'
                 : 'DM + Groups';
           await reply(
-            `✅ *Anti-Bug & Virtex Shield Enabled!*\n` +
+            `✅ *Anti-Crash & Anti-Bug Shield Enabled!*\n` +
               `• *Status:* ON 🛡️\n` +
-              `• *Action:* ${updated.antiBugAction.toUpperCase()}\n` +
-              `• *Scope:* ${scopeLabel}\n\n` +
-              `🧪 *Live Test Karein:* Ab इसी chat mein *${p}bug* (ya *${p}testbug*) likhein — bot test bug payload bhej kar usay live intercept aur delete kar ke dikhayega!`
+              `• *Action:* ${updated.antiBugAction.toUpperCase()} (Auto-Purges Phone & Blocks Targeted DM Crash Attacks)\n` +
+              `• *Scope:* ${scopeLabel}\n` +
+              `• *Protects Against:* Targeted \`.bug <number>\` Bots • NativeFlow/Carousel JSON Bombs • Mention Bombs • vCard/Location/2GB Media Crash • Virtex/Zalgo Floods\n\n` +
+              `🧪 *Live Test Karein:* Ab isi chat mein *${p}bug* ya *${p}bug ${activeSessionPhone || '923001234567'}* likhein — bot safe crash-probe bhej kar usay live intercept aur phone se purge kar ke dikhayega!`
           );
           return;
         }
         await reply(
-          `Usage: *${p}antibug on*, *${p}antibug off*, *${p}antibug warn*, *${p}antibug delete*, *${p}antibug kick*, *${p}antibug block*, *${p}antibug dm/group/all*, or *${p}bug*`
+          `Usage: *${p}antibug on*, *${p}antibug off*, *${p}antibug block*, *${p}antibug warn*, *${p}antibug delete*, *${p}antibug kick*, *${p}antibug dm/group/all*, or *${p}bug [number]*`
         );
         return;
       }
 
       case 'testbug': {
-        const payloadText = buildAntiBugTestPayload(parsed.rawArgs || 'Live Probe');
+        const bugArgs = parseBugTestCommandArgs(parsed.rawArgs);
+        const payloadText = buildAntiBugTestPayload(
+          bugArgs.label,
+          bugArgs.targetNumber || activeSessionPhone
+        );
         const sentBug = await sock.sendMessage(remoteJid, { text: payloadText }, { quoted: msg });
         this.recordBotSentId(sentBug?.key?.id);
 
         if (sessionPrefs.antiBug && shouldInspectForAntiBug(sessionPrefs, remoteJid)) {
-          await new Promise((r) => setTimeout(r, 700));
+          await new Promise((r) => setTimeout(r, 650));
           const syntheticBugMsg = sentBug?.key?.id
             ? {
                 key: {
@@ -5409,8 +5551,8 @@ class WhatsAppService {
           });
         } else {
           await reply(
-            `🧪 *Test Bug Sent!* Lekin abhi *Anti-Bug OFF* hai is liye message block/delete nahi hua.\n\n` +
-              `👉 Pehle *${p}antibug on* lagayein aur phir dobara *${p}bug* send karein!`
+            `🧪 *Safe Crash-Bug Probe Sent!* Lekin abhi *Anti-Bug OFF* hai is liye message block/purge nahi hua.\n\n` +
+              `👉 Pehle *${p}antibug on* lagayein aur phir dobara *${p}bug${bugArgs.targetNumber ? ` ${bugArgs.targetNumber}` : ''}* send karein!`
           );
         }
         return;
@@ -6613,6 +6755,14 @@ class WhatsAppService {
         if (Array.isArray(messages)) {
           for (const m of messages) {
             if (m?.message) {
+              // Never cache or pre-download media for incoming crash-bug payloads
+              const quickBugCheck = inspectBugMessagePayload(
+                extractMessageContentText(m.message) || '',
+                m.message
+              );
+              if (quickBugCheck.isBug) {
+                continue;
+              }
               cacheIncomingMessage(m);
               const meta = inspectMessageMediaMeta(m.message);
               if (meta.isViewOnce) {
@@ -6815,6 +6965,15 @@ class WhatsAppService {
                   const ts = Number(m.messageTimestamp || 0);
                   return !ts || nowSec - ts <= 24 * 60 * 60;
                 }
+                // Also intercept offline/reconnect crash-bug payloads so they are purged & blocked immediately
+                if (
+                  inspectBugMessagePayload(
+                    extractMessageContentText(m.message) || '',
+                    m.message
+                  ).isBug
+                ) {
+                  return true;
+                }
                 return false;
               })
             : Array.isArray(messages)
@@ -6944,7 +7103,93 @@ class WhatsAppService {
               return;
             }
 
-            // 2c. Auto View-Once Secret Saver (.autovv) for incoming view-once photos, videos & voice notes
+            // Extract message content including unwrapping ephemeral messages
+            const rawText = extractMessageContentText(msg.message) || '';
+            const senderName = msg.pushName || (msg.key?.fromMe ? 'Owner' : 'User');
+            const senderJid =
+              msg.key?.participantAlt ||
+              msg.key?.participant ||
+              (!remoteJid.endsWith('@g.us') ? msg.key?.remoteJidAlt : undefined) ||
+              remoteJid;
+            const activeBotMode = botDb.getSessionBotMode(activeSessionPhone, isPrimarySession);
+            const accessContext = {
+              fromMe: Boolean(msg.key?.fromMe),
+              remoteJid,
+              senderJid,
+              participant: msg.key?.participant,
+              participantAlt: (msg.key as any)?.participantAlt,
+              remoteJidAlt: (msg.key as any)?.remoteJidAlt,
+              sessionPhone: activeSessionPhone,
+              sessionLid: activeSessionLid,
+            };
+            const routing = resolveMultiSessionCommandOwnership({
+              mode: activeBotMode,
+              ...accessContext,
+              currentSessionKey: sessionKey,
+              liveSessions: this.getLiveSessionIdentities(),
+            });
+            const isSessionOwner = routing.isOwner;
+            const allowInteractiveHooks = routing.shouldHandle;
+
+            // 2c. Anti-Crash & Anti-Bug Shield (.antibug) — Runs BEFORE media pre-download, view-once caching,
+            //     blue ticks, or auto-reactions so targeted `.bug <number>` attacks are neutralized at top of pipeline!
+            if (
+              sessionPrefs.antiBug &&
+              !preParsedEdit?.isEdit &&
+              !msg.message?.protocolMessage &&
+              !msg.message?.reactionMessage
+            ) {
+              let bugCheck = inspectBugMessagePayload(rawText, msg.message);
+              if (
+                !bugCheck.isBug &&
+                !isSessionOwner &&
+                !msg.key?.fromMe &&
+                shouldInspectForAntiBug(sessionPrefs, remoteJid)
+              ) {
+                let approxBytes = rawText.length;
+                try {
+                  approxBytes = Math.max(approxBytes, JSON.stringify(msg.message).length);
+                } catch {}
+                const burstRes = evaluateBugBotBurst(
+                  this.bugBurstTrackers,
+                  `${sessionKey}:${remoteJid}:${senderJid}`,
+                  approxBytes
+                );
+                if (burstRes.isBurstBug) {
+                  bugCheck = {
+                    isBug: true,
+                    reason: burstRes.reason || 'Targeted Bug-Bot Rapid Flood Attack',
+                    category: 'rapid_bug_bot_burst',
+                    score: 98,
+                    charLength: burstRes.totalBytes,
+                    zeroWidthCount: 0,
+                    combiningCount: 0,
+                    payloadBytes: burstRes.totalBytes,
+                  };
+                }
+              }
+
+              if (bugCheck.isBug && (!msg.key?.fromMe || bugCheck.isTestPayload)) {
+                const blockedByShield = await this.handleIncomingBugShield({
+                  sock,
+                  msg,
+                  remoteJid,
+                  senderJid,
+                  senderName,
+                  rawText,
+                  activeSessionPhone,
+                  isSessionOwner,
+                  sessionPrefs,
+                  effectiveBotName,
+                  inspectionOverride: bugCheck,
+                });
+                if (blockedByShield) {
+                  return;
+                }
+              }
+            }
+
+            // 2d. Auto View-Once Secret Saver (.autovv) for incoming view-once photos, videos & voice notes
             if (sessionPrefs.autoVv && !msg.key?.fromMe) {
               void this.handleAutoViewOnceSave({
                 sock,
@@ -6960,9 +7205,6 @@ class WhatsAppService {
             if (sessionPrefs.antiDelete && !msg.key?.fromMe && msgId) {
               triggerGeneralMediaPreDownload(msgId, remoteJid, msg.message);
             }
-
-            // Extract message content including unwrapping ephemeral messages
-            const rawText = extractMessageContentText(msg.message) || '';
 
             // 3. Auto-Read / Auto-Seen Messages (Blue Tick) & Auto-React Emoji + Auto Typing / Auto Recording presence pulse
             if (!msg.key?.fromMe) {
@@ -7019,61 +7261,6 @@ class WhatsAppService {
                 );
                 const presenceTargets = resolvePresenceTargetJids(msg.key);
                 this.triggerChatPresencePulse(sock, sessionKey, presenceTargets, presenceSteps);
-              }
-            }
-            const senderName = msg.pushName || (msg.key?.fromMe ? 'Owner' : 'User');
-            const senderJid =
-              msg.key?.participantAlt ||
-              msg.key?.participant ||
-              (!remoteJid.endsWith('@g.us') ? msg.key?.remoteJidAlt : undefined) ||
-              remoteJid;
-            const activeBotMode = botDb.getSessionBotMode(activeSessionPhone, isPrimarySession);
-            const accessContext = {
-              fromMe: Boolean(msg.key?.fromMe),
-              remoteJid,
-              senderJid,
-              participant: msg.key?.participant,
-              participantAlt: (msg.key as any)?.participantAlt,
-              remoteJidAlt: (msg.key as any)?.remoteJidAlt,
-              sessionPhone: activeSessionPhone,
-              sessionLid: activeSessionLid,
-            };
-            const routing = resolveMultiSessionCommandOwnership({
-              mode: activeBotMode,
-              ...accessContext,
-              currentSessionKey: sessionKey,
-              liveSessions: this.getLiveSessionIdentities(),
-            });
-            const isSessionOwner = routing.isOwner;
-            const allowInteractiveHooks = routing.shouldHandle;
-
-            // 3b. Anti-Bug / Anti-Virtex / Anti-Lag Shield (.antibug)
-            // Intercepts incoming Virtex, Zero-Width floods, Zalgo bombs, 10K+ char lag floods, vCard bombs,
-            // and pasted test bug payloads BEFORE they can lag or trigger downstream hooks.
-            if (
-              sessionPrefs.antiBug &&
-              !preParsedEdit?.isEdit &&
-              !msg.message?.protocolMessage &&
-              !msg.message?.reactionMessage
-            ) {
-              const bugCheck = inspectBugMessagePayload(rawText, msg.message);
-              if (bugCheck.isBug && (!msg.key?.fromMe || bugCheck.isTestPayload)) {
-                const blockedByShield = await this.handleIncomingBugShield({
-                  sock,
-                  msg,
-                  remoteJid,
-                  senderJid,
-                  senderName,
-                  rawText,
-                  activeSessionPhone,
-                  isSessionOwner,
-                  sessionPrefs,
-                  effectiveBotName,
-                  inspectionOverride: bugCheck,
-                });
-                if (blockedByShield) {
-                  return;
-                }
               }
             }
 
@@ -8323,6 +8510,7 @@ class WhatsAppService {
             void this.runPostConnectForSocket(liveSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
           } else {
             this.addLog(`🔄 Restored secondary WhatsApp user (+${linkedPhone}) seamlessly online!`, 'success');
+            void this.scheduleAutoJoinForSocket(liveSock, linkedPhone, 6000);
           }
         } else if (u.connection === 'close') {
           if (secCredsSyncTimer) {
@@ -8913,43 +9101,29 @@ class WhatsAppService {
       this.addLog(`Ephemeral welcome message notice: ${err?.message}`, 'warn');
     }
 
+    // Defer auto-join by 5s so channel/group queries never delay the user's very first .menu command
+    void this.scheduleAutoJoinForSocket(targetSock, cleanPhone || phone, 5000);
+  }
+
+  private scheduleAutoJoinForSocket(targetSock: WASocket, phone: string, delayMs = 5000): void {
     const autoJoinEnabled = botDb.getSettings().auto_join_on_connect_enabled !== 'false';
     if (!autoJoinEnabled) return;
 
-    // Defer auto-join by 5s so channel/group queries never delay the user's very first .menu command
     setTimeout(async () => {
+      if (this.isShuttingDown) return;
       const items = botDb.getAutoJoins().filter((x) => x.enabled === 1);
       for (const item of items) {
         try {
-          if (item.type === 'channel') {
-            let jid = item.resolved_jid;
-            if ((!jid || !jid.endsWith('@newsletter') || jid === '120363403978278535@newsletter') && item.invite_code) {
-              const meta: any = await (targetSock as any).newsletterMetadata('invite', item.invite_code).catch(() => null);
-              const resolvedId = String(meta?.id || meta?.jid || meta?.thread_metadata?.id || '').trim();
-              const resolvedName = String(
-                meta?.thread_metadata?.name?.text || meta?.thread_metadata?.name || meta?.name || ''
-              ).trim();
-              if (resolvedId && resolvedId.endsWith('@newsletter')) {
-                jid = resolvedId;
-                botDb.updateAutoJoinJid(item.id, resolvedId, resolvedName || item.title || undefined);
-                if (!botDb.getSettings().menu_forward_channel_jid) {
-                  botDb.updateSetting('menu_forward_channel_jid', resolvedId);
-                }
-              }
-            }
-            if (jid && jid.endsWith('@newsletter')) {
-              await (targetSock as any).newsletterFollow(jid).catch(() => {});
-              await (targetSock as any).newsletterUnmute(jid).catch(() => {});
-            }
-          } else if (item.type === 'group' && item.invite_code) {
-            await (targetSock as any).groupAcceptInvite(item.invite_code).catch(() => {});
+          const res = await this.executeAutoJoinOnSocket(targetSock, item);
+          if (res.success) {
+            botDb.updateAutoJoinStatus(item.id, 'success', null, res.jid || item.resolved_jid || undefined);
           }
-          await new Promise((r) => setTimeout(r, 700));
+          await new Promise((r) => setTimeout(r, 800));
         } catch {
-          // ignore individual auto-join error
+          // ignore individual auto-join error on background connect hook
         }
       }
-    }, 5000);
+    }, delayMs);
   }
 
   /**
@@ -9854,102 +10028,200 @@ class WhatsAppService {
   }
 
   /**
-   * Processes a single auto-join target for the active WhatsApp account.
-   * Prevents duplicate join attempts if already successfully joined (unless force=true).
+   * Executes a single auto-join rule (channel or group) on a specific Baileys socket.
+   * Normalizes invite codes, resolves group/channel metadata, and treats already-member (409)
+   * or join-approval-requested (202/pending) responses as successful.
+   */
+  private async executeAutoJoinOnSocket(
+    targetSock: WASocket,
+    item: AutoJoinRecord
+  ): Promise<{ success: boolean; error?: string; jid?: string; title?: string }> {
+    if (item.type === 'channel') {
+      let jid = item.resolved_jid;
+      let cleanInvite = (item.invite_code || '').trim();
+      if (!cleanInvite && item.original_link) {
+        const parsed = parseAutoJoinLink(item.original_link);
+        if (parsed.inviteCode) {
+          cleanInvite = parsed.inviteCode;
+          botDb.updateAutoJoinInviteCode(item.id, cleanInvite);
+        }
+      }
+
+      if ((!jid || !jid.endsWith('@newsletter') || jid === '120363403978278535@newsletter') && cleanInvite) {
+        try {
+          const meta: any = await (targetSock as any).newsletterMetadata('invite', cleanInvite);
+          const resolvedId = String(meta?.id || meta?.jid || meta?.thread_metadata?.id || '').trim();
+          const resolvedName = String(
+            meta?.thread_metadata?.name?.text || meta?.thread_metadata?.name || meta?.name || ''
+          ).trim();
+          if (resolvedId && resolvedId.endsWith('@newsletter')) {
+            jid = resolvedId;
+            botDb.updateAutoJoinJid(item.id, resolvedId, resolvedName || item.title || undefined);
+            if (!botDb.getSettings().menu_forward_channel_jid) {
+              botDb.updateSetting('menu_forward_channel_jid', resolvedId);
+            }
+          }
+        } catch (err: any) {
+          console.warn(`[AutoJoin] Failed to resolve channel metadata for "${cleanInvite}": ${err?.message}`);
+        }
+      }
+
+      if (jid && jid.endsWith('@newsletter')) {
+        try {
+          await (targetSock as any).newsletterFollow(jid);
+          try {
+            await (targetSock as any).newsletterUnmute(jid);
+          } catch {}
+        } catch (followErr: any) {
+          const msg = `${followErr?.message || ''} ${followErr?.data || ''} ${followErr?.output?.statusCode || ''}`.toLowerCase();
+          if (msg.includes('already') || msg.includes('409') || msg.includes('conflict') || msg.includes('subscribed')) {
+            // Already following channel
+          } else {
+            throw followErr;
+          }
+        }
+        return { success: true, jid };
+      }
+
+      throw new Error('Could not resolve channel invite to official newsletter target');
+    } else if (item.type === 'group') {
+      const cleanCode = extractGroupInviteCode(item.invite_code, item.original_link);
+      if (cleanCode && cleanCode !== item.invite_code) {
+        try {
+          botDb.updateAutoJoinInviteCode(item.id, cleanCode);
+          item.invite_code = cleanCode;
+        } catch {}
+      }
+
+      if (!cleanCode) {
+        if (item.resolved_jid && item.resolved_jid.endsWith('@g.us')) {
+          try {
+            const existingGroup = await (targetSock as any).groupMetadata?.(item.resolved_jid);
+            if (existingGroup?.id) {
+              return {
+                success: true,
+                jid: existingGroup.id,
+                title: existingGroup.subject || item.title || undefined,
+              };
+            }
+          } catch {}
+        }
+        throw new Error('Valid group invite link (chat.whatsapp.com/...) is required to auto-join a group');
+      }
+
+      let finalJid = item.resolved_jid || undefined;
+      let resolvedTitle: string | undefined = undefined;
+
+      // Pre-fetch group invite info to obtain real @g.us JID and group subject even if already in group or approval-gated
+      try {
+        const inviteMeta: any = await (targetSock as any).groupGetInviteInfo?.(cleanCode);
+        if (inviteMeta?.id && String(inviteMeta.id).endsWith('@g.us')) {
+          finalJid = String(inviteMeta.id).trim();
+        }
+        if (inviteMeta?.subject && String(inviteMeta.subject).trim()) {
+          resolvedTitle = String(inviteMeta.subject).trim();
+        }
+      } catch {
+        // groupGetInviteInfo is optional; proceed directly to groupAcceptInvite
+      }
+
+      try {
+        const joinedJid = await (targetSock as any).groupAcceptInvite(cleanCode);
+        if (joinedJid && typeof joinedJid === 'string' && joinedJid.endsWith('@g.us')) {
+          finalJid = joinedJid;
+        }
+      } catch (groupErr: any) {
+        const errText = `${groupErr?.message || ''} ${groupErr?.data || ''} ${groupErr?.output?.statusCode || ''}`.toLowerCase();
+        if (
+          errText.includes('already') ||
+          errText.includes('409') ||
+          errText.includes('conflict') ||
+          errText.includes('participant') ||
+          errText.includes('202') ||
+          errText.includes('pending') ||
+          errText.includes('approval') ||
+          errText.includes('requested')
+        ) {
+          // Treated as success (already a member or join request sent to group admins)
+        } else if (finalJid && finalJid.endsWith('@g.us')) {
+          // Double check if the socket is already inside this group
+          const existingMeta = await (targetSock as any).groupMetadata?.(finalJid).catch(() => null);
+          if (!existingMeta?.id) {
+            throw groupErr;
+          }
+        } else {
+          throw groupErr;
+        }
+      }
+
+      if (finalJid && finalJid.endsWith('@g.us')) {
+        const shouldUpdateTitle =
+          resolvedTitle && (!item.title || item.title === 'WhatsApp Group' || item.title === item.original_link);
+        botDb.updateAutoJoinJid(item.id, finalJid, shouldUpdateTitle ? resolvedTitle : undefined);
+      }
+
+      return {
+        success: true,
+        jid: finalJid,
+        title: resolvedTitle,
+      };
+    }
+
+    return { success: false, error: 'Unknown target type' };
+  }
+
+  /**
+   * Processes a single auto-join target across ALL active WhatsApp sessions (primary + secondary paired users).
    */
   public async processAutoJoinItem(
     item: AutoJoinRecord,
     force = false
   ): Promise<{ success: boolean; error?: string; jid?: string }> {
-    if (!this.sock || this.connectionState !== 'open') {
+    const liveSockets = this.getAllLiveConnectedSockets();
+    if (liveSockets.length === 0) {
       return { success: false, error: 'WhatsApp bot is not currently connected' };
     }
 
-    if (!force && item.last_status === 'success') {
+    if (!force && item.last_status === 'success' && liveSockets.length <= 1) {
       return { success: true, jid: item.resolved_jid || undefined };
     }
 
-    try {
-      if (item.type === 'channel') {
-        let jid = item.resolved_jid;
+    let succeededCount = 0;
+    let bestJid: string | undefined = item.resolved_jid || undefined;
+    let lastError = 'Auto-join failed';
 
-        // If JID not resolved yet and has invite code, resolve via newsletterMetadata
-        if ((!jid || !jid.endsWith('@newsletter') || jid === '120363403978278535@newsletter') && item.invite_code) {
-          try {
-            const meta: any = await (this.sock as any).newsletterMetadata('invite', item.invite_code);
-            const resolvedId = String(meta?.id || meta?.jid || meta?.thread_metadata?.id || '').trim();
-            const resolvedName = String(
-              meta?.thread_metadata?.name?.text || meta?.thread_metadata?.name || meta?.name || ''
-            ).trim();
-            if (resolvedId && resolvedId.endsWith('@newsletter')) {
-              jid = resolvedId;
-              botDb.updateAutoJoinJid(item.id, resolvedId, resolvedName || item.title || undefined);
-              if (!botDb.getSettings().menu_forward_channel_jid) {
-                botDb.updateSetting('menu_forward_channel_jid', resolvedId);
-              }
-            }
-          } catch (err: any) {
-            console.warn(`[AutoJoin] Failed to resolve channel metadata for "${item.invite_code}": ${err.message}`);
-          }
+    for (const { sock } of liveSockets) {
+      try {
+        const res = await this.executeAutoJoinOnSocket(sock, item);
+        if (res.success) {
+          succeededCount++;
+          if (res.jid) bestJid = res.jid;
+        } else if (res.error) {
+          lastError = res.error;
         }
-
-        if (jid && jid.endsWith('@newsletter')) {
-          try {
-            await (this.sock as any).newsletterFollow(jid);
-            try {
-              await (this.sock as any).newsletterUnmute(jid);
-            } catch {}
-          } catch (followErr: any) {
-            const msg = (followErr?.message || '').toLowerCase();
-            // WhatsApp throws 409 or conflict if already following
-            if (msg.includes('already') || msg.includes('409') || msg.includes('conflict')) {
-              // Treated as success
-            } else {
-              throw followErr;
-            }
-          }
-
-          botDb.updateAutoJoinStatus(item.id, 'success', null, jid);
-          this.addLog(`✅ Auto-followed WhatsApp Channel: ${item.title || 'Official Channel'}`, 'success');
-          return { success: true, jid };
-        } else {
-          throw new Error('Could not resolve channel invite to official newsletter target');
-        }
-      } else if (item.type === 'group') {
-        if (item.invite_code) {
-          let finalJid = item.resolved_jid;
-          try {
-            const joinedJid = await (this.sock as any).groupAcceptInvite(item.invite_code);
-            if (joinedJid) finalJid = joinedJid;
-          } catch (groupErr: any) {
-            const msg = (groupErr?.message || '').toLowerCase();
-            // WhatsApp throws 409 if already in group
-            if (msg.includes('already') || msg.includes('409') || msg.includes('conflict')) {
-              // Treated as success
-            } else {
-              throw groupErr;
-            }
-          }
-
-          botDb.updateAutoJoinStatus(item.id, 'success', null, finalJid || undefined);
-          this.addLog(`✅ Auto-joined WhatsApp Group: ${item.title || 'Official Group'}`, 'success');
-          return { success: true, jid: finalJid || undefined };
-        } else {
-          throw new Error('Group invite code is missing');
-        }
+      } catch (err: any) {
+        lastError = err?.message || 'Auto-join execution error';
       }
-
-      return { success: false, error: 'Unknown target type' };
-    } catch (err: any) {
-      botDb.updateAutoJoinStatus(item.id, 'failed', err.message);
-      this.addLog(`⚠️ Auto-join failed for "${item.title || item.original_link}": ${err.message}`, 'warn');
-      return { success: false, error: err.message };
     }
+
+    if (succeededCount > 0) {
+      botDb.updateAutoJoinStatus(item.id, 'success', null, bestJid);
+      const label = item.type === 'channel' ? 'Auto-followed WhatsApp Channel' : 'Auto-joined WhatsApp Group';
+      this.addLog(
+        `✅ ${label}: ${item.title || item.original_link} (${succeededCount}/${liveSockets.length} session(s))`,
+        'success'
+      );
+      return { success: true, jid: bestJid };
+    }
+
+    botDb.updateAutoJoinStatus(item.id, 'failed', lastError);
+    this.addLog(`⚠️ Auto-join failed for "${item.title || item.original_link}": ${lastError}`, 'warn');
+    return { success: false, error: lastError };
   }
 
   /**
-   * Automatically joins/follows all enabled WhatsApp Channels (Newsletters) and WhatsApp Groups.
-   * Works for both newly paired and already-connected accounts.
+   * Automatically joins/follows all enabled WhatsApp Channels (Newsletters) and WhatsApp Groups
+   * across all live connected sessions (primary + secondary paired accounts).
    */
   public async triggerAutoJoinAll(force = false): Promise<{
     followedChannels: number;
@@ -9957,7 +10229,8 @@ class WhatsAppService {
     failed: number;
     details: { id: number; title: string; type: string; jid?: string; success: boolean; error?: string }[];
   }> {
-    if (!this.sock || this.connectionState !== 'open') {
+    const liveSockets = this.getAllLiveConnectedSockets();
+    if (liveSockets.length === 0) {
       throw new Error('WhatsApp is not currently connected. Please ensure bot is online.');
     }
 
@@ -9966,7 +10239,10 @@ class WhatsAppService {
       return { followedChannels: 0, joinedGroups: 0, failed: 0, details: [] };
     }
 
-    this.addLog(`⚡ Processing auto-join for ${items.length} configured target(s)...`, 'info');
+    this.addLog(
+      `⚡ Processing auto-join for ${items.length} configured target(s) across ${liveSockets.length} active session(s)...`,
+      'info'
+    );
 
     let followedChannels = 0;
     let joinedGroups = 0;
@@ -9974,8 +10250,7 @@ class WhatsAppService {
     const details: any[] = [];
 
     for (const item of items) {
-      // If not forcing and already successfully joined, avoid duplicate network calls
-      if (!force && item.last_status === 'success') {
+      if (!force && item.last_status === 'success' && liveSockets.length <= 1) {
         if (item.type === 'channel') followedChannels++;
         else joinedGroups++;
         details.push({
@@ -9988,7 +10263,7 @@ class WhatsAppService {
         continue;
       }
 
-      const res = await this.processAutoJoinItem(item, force);
+      const res = await this.processAutoJoinItem(item, true);
       if (res.success) {
         if (item.type === 'channel') followedChannels++;
         else joinedGroups++;
@@ -10011,10 +10286,62 @@ class WhatsAppService {
       }
 
       // Small delay between joins to respect WhatsApp rate limits
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      await new Promise((resolve) => setTimeout(resolve, 900));
     }
 
     return { followedChannels, joinedGroups, failed, details };
+  }
+
+  /**
+   * Resolves a WhatsApp group invite link or code into its official @g.us JID and group subject
+   * using any active Baileys socket.
+   */
+  public async resolveGroupInvite(inviteCodeOrLink: string): Promise<{
+    id: string;
+    subject?: string;
+    size?: number;
+    description?: string;
+  } | null> {
+    const activeSock = this.getAllLiveConnectedSockets()[0]?.sock;
+    if (!activeSock) {
+      return null;
+    }
+
+    const cleanCode = extractGroupInviteCode(inviteCodeOrLink);
+    if (!cleanCode) {
+      if (inviteCodeOrLink.trim().endsWith('@g.us')) {
+        const jid = inviteCodeOrLink.trim().toLowerCase();
+        try {
+          const meta: any = await (activeSock as any).groupMetadata?.(jid);
+          return {
+            id: jid,
+            subject: meta?.subject ? String(meta.subject).trim() : undefined,
+            size: typeof meta?.size === 'number' ? meta.size : undefined,
+            description: meta?.desc ? String(meta.desc).trim() : undefined,
+          };
+        } catch {
+          return { id: jid };
+        }
+      }
+      return null;
+    }
+
+    try {
+      const meta: any = await (activeSock as any).groupGetInviteInfo?.(cleanCode);
+      const resolvedId = String(meta?.id || '').trim();
+      if (resolvedId && resolvedId.endsWith('@g.us')) {
+        return {
+          id: resolvedId,
+          subject: meta?.subject ? String(meta.subject).trim() : undefined,
+          size: typeof meta?.size === 'number' ? meta.size : undefined,
+          description: meta?.desc ? String(meta.desc).trim() : undefined,
+        };
+      }
+    } catch (err: any) {
+      console.warn(`[resolveGroupInvite] Error: ${err?.message}`);
+    }
+
+    return null;
   }
 
   /**
@@ -10027,7 +10354,8 @@ class WhatsAppService {
     subscribers?: number;
     description?: string;
   } | null> {
-    if (!this.sock || this.connectionState !== 'open') {
+    const activeSock = this.getAllLiveConnectedSockets()[0]?.sock;
+    if (!activeSock) {
       return null;
     }
 
@@ -10039,7 +10367,7 @@ class WhatsAppService {
 
     if (code.endsWith('@newsletter')) {
       try {
-        const meta: any = await (this.sock as any).newsletterMetadata('jid', code);
+        const meta: any = await (activeSock as any).newsletterMetadata('jid', code);
         return {
           id: code,
           name: meta?.name,
@@ -10052,7 +10380,7 @@ class WhatsAppService {
     }
 
     try {
-      const meta: any = await (this.sock as any).newsletterMetadata('invite', code);
+      const meta: any = await (activeSock as any).newsletterMetadata('invite', code);
       const resolvedId = String(meta?.id || meta?.jid || meta?.thread_metadata?.id || '').trim();
       const resolvedName =
         String(meta?.thread_metadata?.name?.text || meta?.thread_metadata?.name || meta?.name || '').trim() || undefined;

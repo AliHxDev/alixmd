@@ -212,12 +212,47 @@ export interface ParsedAutoJoin {
 }
 
 /**
+ * Extracts a clean WhatsApp group invite code from any group link or raw code.
+ * Handles:
+ * - https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv
+ * - https://chat.whatsapp.com/invite/AbCdEfGhIjKlMnOpQrStUv?mode=gi_t
+ * - Bare 20-24 char invite codes
+ * - Recovering from previously misparsed "invite" code when fallback original_link is provided
+ */
+export function extractGroupInviteCode(linkOrCode?: string | null, fallbackLink?: string | null): string {
+  const candidates = [linkOrCode, fallbackLink].filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
+  for (const raw of candidates) {
+    const clean = raw.trim();
+    const urlMatch = clean.match(/chat\.whatsapp\.com\/(?:invite\/)?([a-zA-Z0-9_-]{10,32})/i);
+    if (urlMatch && urlMatch[1] && urlMatch[1].toLowerCase() !== 'invite') {
+      return urlMatch[1];
+    }
+    const stripped = clean
+      .replace(/^https?:\/\/(www\.)?chat\.whatsapp\.com\/(invite\/)?/i, '')
+      .replace(/^invite\//i, '')
+      .split(/[?#&\s/]/)[0]
+      .trim();
+    if (
+      /^[a-zA-Z0-9_-]{10,32}$/.test(stripped) &&
+      stripped.toLowerCase() !== 'invite' &&
+      !stripped.includes('@') &&
+      !/^[0-9]+$/.test(stripped)
+    ) {
+      return stripped;
+    }
+  }
+  return '';
+}
+
+/**
  * Parses and validates WhatsApp Channel and Group invite links or JIDs.
  * Automatically handles:
  * - Channel URLs: https://whatsapp.com/channel/0029Va...
- * - Group URLs: https://chat.whatsapp.com/...
+ * - Group URLs: https://chat.whatsapp.com/... and https://chat.whatsapp.com/invite/...
  * - Direct Newsletter JIDs: 120363403978278535@newsletter
+ * - Direct Group JIDs: 120363...@g.us
  * - Direct raw numbers: 120363403978278535 -> 120363403978278535@newsletter
+ * - Bare Channel & Group invite codes
  */
 export function parseAutoJoinLink(input: string): ParsedAutoJoin {
   if (!input || typeof input !== 'string') {
@@ -271,15 +306,17 @@ export function parseAutoJoinLink(input: string): ParsedAutoJoin {
     };
   }
 
-  // 4. WhatsApp Group invite link (e.g. https://chat.whatsapp.com/AbcDef123456)
-  const groupMatch = clean.match(/chat\.whatsapp\.com\/([a-zA-Z0-9_-]+)/i);
-  if (groupMatch) {
-    return {
-      valid: true,
-      type: 'group',
-      inviteCode: groupMatch[1],
-      displayHint: 'WhatsApp Group Invite Link',
-    };
+  // 4. WhatsApp Group invite link (e.g. https://chat.whatsapp.com/AbcDef123456 or https://chat.whatsapp.com/invite/AbcDef123456)
+  if (/chat\.whatsapp\.com\//i.test(clean)) {
+    const groupCode = extractGroupInviteCode(clean);
+    if (groupCode) {
+      return {
+        valid: true,
+        type: 'group',
+        inviteCode: groupCode,
+        displayHint: 'WhatsApp Group Invite Link',
+      };
+    }
   }
 
   // 5. Bare invite code for channel (starts with 0029V...)
@@ -299,6 +336,16 @@ export function parseAutoJoinLink(input: string): ParsedAutoJoin {
       type: 'channel',
       resolvedJid: `${clean}@newsletter`,
       displayHint: 'Converted to @newsletter JID',
+    };
+  }
+
+  // 7. Bare WhatsApp Group invite code (typically 20-24 alphanumeric characters, mixed case)
+  if (/^[a-zA-Z0-9_-]{20,24}$/.test(clean) && !/^0029/.test(clean) && !/^[0-9]+$/.test(clean)) {
+    return {
+      valid: true,
+      type: 'group',
+      inviteCode: clean,
+      displayHint: 'WhatsApp Group Invite Code',
     };
   }
 

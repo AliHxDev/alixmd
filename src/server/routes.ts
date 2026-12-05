@@ -1481,7 +1481,7 @@ apiRouter.get('/admin/auto-joins', requireAdminAuth, async (_req: Request, res: 
     const items = botDb.getAutoJoins();
     const settings = botDb.getSettings();
     const autoJoinEnabled = settings.auto_join_on_connect_enabled !== 'false';
-    const isBotConnected = whatsappService.getStatus().connected;
+    const isBotConnected = whatsappService.isConnected();
 
     res.json({
       success: true,
@@ -1496,7 +1496,7 @@ apiRouter.get('/admin/auto-joins', requireAdminAuth, async (_req: Request, res: 
   }
 });
 
-// Resolve a channel or group link to its JID (e.g. 120363403978278535@newsletter)
+// Resolve a channel or group link to its JID (e.g. 120363403978278535@newsletter or 120363...@g.us)
 apiRouter.post('/admin/auto-joins/resolve', requireAdminAuth, async (req: Request, res: Response) => {
   const { link } = req.body || {};
   if (!link || typeof link !== 'string') {
@@ -1520,6 +1520,17 @@ apiRouter.post('/admin/auto-joins/resolve', requireAdminAuth, async (req: Reques
         resolvedJid = meta.id;
         title = meta.name || '';
         subscribers = meta.subscribers;
+      }
+    } catch {
+      // ignore
+    }
+  } else if (parsed.type === 'group') {
+    try {
+      const meta = await whatsappService.resolveGroupInvite(parsed.inviteCode || resolvedJid || link);
+      if (meta?.id) {
+        resolvedJid = meta.id;
+        title = meta.subject || '';
+        subscribers = meta.size;
       }
     } catch {
       // ignore
@@ -1567,6 +1578,18 @@ apiRouter.post('/admin/auto-joins', requireAdminAuth, async (req: Request, res: 
     } catch {
       // will be resolved when bot connects
     }
+  } else if (parsed.type === 'group') {
+    try {
+      const meta = await whatsappService.resolveGroupInvite(parsed.inviteCode || resolvedJid || link);
+      if (meta?.id) {
+        resolvedJid = meta.id;
+        if (!channelTitle && meta.subject) {
+          channelTitle = meta.subject;
+        }
+      }
+    } catch {
+      // will be resolved when bot connects
+    }
   }
 
   if (!channelTitle) {
@@ -1574,7 +1597,7 @@ apiRouter.post('/admin/auto-joins', requireAdminAuth, async (req: Request, res: 
   }
 
   try {
-    const item = botDb.createAutoJoin({
+    let item = botDb.createAutoJoin({
       type: parsed.type,
       original_link: link.trim(),
       invite_code: parsed.inviteCode,
@@ -1585,9 +1608,13 @@ apiRouter.post('/admin/auto-joins', requireAdminAuth, async (req: Request, res: 
 
     // If WhatsApp is currently connected, process and join this new target immediately!
     if (item.enabled && whatsappService.isConnected()) {
-      whatsappService.processAutoJoinItem(item, true).catch((err) => {
+      await Promise.race([
+        whatsappService.processAutoJoinItem(item, true),
+        new Promise((resolve) => setTimeout(resolve, 6000)),
+      ]).catch((err) => {
         console.warn(`[AutoJoin] Immediate processing error for new target #${item.id}:`, err?.message);
       });
+      item = botDb.getAutoJoinById(item.id) || item;
     }
 
     await whatsappService.syncAdminStateToCloudVault(4000);
@@ -1595,13 +1622,13 @@ apiRouter.post('/admin/auto-joins', requireAdminAuth, async (req: Request, res: 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
       'ADD_AUTO_JOIN',
-      `Added auto-join ${parsed.type}: ${channelTitle}`,
+      `Added auto-join ${parsed.type}: ${item.title || channelTitle}`,
       ip
     );
 
     res.json({
       success: true,
-      message: `${parsed.type === 'channel' ? 'Channel' : 'Group'} added! ${whatsappService.isConnected() ? 'Connected bot is joining it automatically now.' : 'Will be joined upon connection.'}`,
+      message: `${parsed.type === 'channel' ? 'Channel' : 'Group'} added! ${whatsappService.isConnected() ? 'Connected bot joined it automatically.' : 'Will be joined upon connection.'}`,
       data: item,
     });
   } catch (err: any) {
@@ -1619,13 +1646,17 @@ apiRouter.put('/admin/auto-joins/:id/toggle', requireAdminAuth, async (req: Requ
 
   try {
     await whatsappService.waitForCloudVaultBootstrap(5000);
-    const item = botDb.toggleAutoJoin(id, enabled);
+    let item = botDb.toggleAutoJoin(id, enabled);
 
-    // If toggled to enabled and bot is connected, immediately join
+    // If toggled to enabled and bot is connected, immediately join across all active sessions
     if (enabled && whatsappService.isConnected()) {
-      whatsappService.processAutoJoinItem(item, false).catch((err) => {
+      await Promise.race([
+        whatsappService.processAutoJoinItem(item, true),
+        new Promise((resolve) => setTimeout(resolve, 6000)),
+      ]).catch((err) => {
         console.warn(`[AutoJoin] Immediate processing error for toggled target #${id}:`, err?.message);
       });
+      item = botDb.getAutoJoinById(id) || item;
     }
 
     await whatsappService.syncAdminStateToCloudVault(4000);

@@ -30,9 +30,12 @@ import {
   formatAutoReplyMenuMessage,
   applyAntiBugCommandAction,
   inspectBugMessagePayload,
+  evaluateBugBotBurst,
+  parseBugTestCommandArgs,
   shouldInspectForAntiBug,
   buildAntiBugTestPayload,
   formatAntiBugMenuMessage,
+  type BugBurstState,
 } from './sessionFeatures.ts';
 import { generateMemberCard } from './welcomeCard.ts';
 
@@ -1433,15 +1436,96 @@ test('Anti-Bug (.antibug) and Test Bug (.bug) command parsing, detection engine,
   assert.equal(inspectBugMessagePayload('Normal paragraph. '.repeat(100)).isBug, false);
 
   const menuText = formatAntiBugMenuMessage({ prefs: state, prefix: '.', botName: 'MR ALI MD' });
-  assert.ok(menuText.includes('ANTI-BUG & VIRTEX SHIELD'));
+  assert.ok(menuText.includes('ANTI-CRASH & ANTI-BUG SHIELD'));
   assert.ok(menuText.includes('.bug'));
+
+  // 1) Targeted `.bug <number>` / `.crash <number>` argument parser
+  const targetParsed = parseBugTestCommandArgs('923001234567 Heavy Test');
+  assert.equal(targetParsed.targetNumber, '923001234567');
+  assert.equal(targetParsed.label, 'Heavy Test');
+
+  const crashCmd = parseSessionFeatureCommand('.crash 923001234567');
+  assert.equal(crashCmd.matched, true);
+  assert.equal(crashCmd.type, 'testbug');
+
+  // 2) NativeFlow / Interactive JSON parameter crash bomb
+  const nfCrash = inspectBugMessagePayload('', {
+    interactiveMessage: {
+      body: { text: 'Click' },
+      nativeFlowMessage: {
+        buttons: [
+          {
+            name: 'galaxy_message',
+            buttonParamsJson: '{"flow_cta":"' + 'X'.repeat(4500) + '"}',
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(nfCrash.isBug, true);
+  assert.equal(nfCrash.category, 'interactive_crash');
+  assert.ok(nfCrash.score >= 95);
+
+  // 3) Mention-Bomb UI freeze exploit (120 fake mentioned JIDs)
+  const mentionBomb = inspectBugMessagePayload('Hi', {
+    extendedTextMessage: {
+      text: 'Hi',
+      contextInfo: {
+        mentionedJid: Array.from({ length: 120 }, (_, i) => `92300000${1000 + i}@s.whatsapp.net`),
+      },
+    },
+  });
+  assert.equal(mentionBomb.isBug, true);
+  assert.equal(mentionBomb.category, 'mention_bomb');
+
+  // 4) Location / LiveLocation metadata & thumbnail crash bomb
+  const locBomb = inspectBugMessagePayload('', {
+    locationMessage: {
+      degreesLatitude: 31.5204,
+      degreesLongitude: 74.3587,
+      name: 'L'.repeat(2600),
+      address: 'Crash Map',
+    },
+  });
+  assert.equal(locBomb.isBug, true);
+  assert.equal(locBomb.category, 'location_bomb');
+
+  // 5) Media / Document fake 2GB fileLength allocation crash bomb & 100K pageCount bomb
+  const docAllocBomb = inspectBugMessagePayload('', {
+    documentMessage: {
+      fileName: 'invoice.pdf',
+      mimetype: 'application/pdf',
+      fileLength: 2_500_000_000,
+      pageCount: 99999,
+    },
+  });
+  assert.equal(docAllocBomb.isBug, true);
+  assert.equal(docAllocBomb.category, 'media_alloc_bomb');
+
+  // 6) Quoted-message hidden crash bomb (short outer message quoting a massive crash vCard)
+  const quotedCrash = inspectBugMessagePayload('.', {
+    extendedTextMessage: {
+      text: '.',
+      contextInfo: {
+        quotedMessage: {
+          contactMessage: {
+            displayName: 'Crash',
+            vcard: 'BEGIN:VCARD\n' + 'V'.repeat(20000),
+          },
+        },
+      },
+    },
+  });
+  assert.equal(quotedCrash.isBug, true);
+  assert.ok(quotedCrash.reason?.includes('Quoted-Message Crash Exploit'));
+
+  // 7) Rapid Bug-Bot Burst detector (simulating `.bug <number>` sending multiple heavy packets in 3 seconds)
+  const tracker = new Map<string, BugBurstState>();
+  const now = 1_700_000_000_000;
+  assert.equal(evaluateBugBotBurst(tracker, 'attacker1', 2500, now).isBurstBug, false);
+  assert.equal(evaluateBugBotBurst(tracker, 'attacker1', 2500, now + 400).isBurstBug, false);
+  assert.equal(evaluateBugBotBurst(tracker, 'attacker1', 2500, now + 800).isBurstBug, false);
+  const fourthBurst = evaluateBugBotBurst(tracker, 'attacker1', 2500, now + 1200);
+  assert.equal(fourthBurst.isBurstBug, true);
+  assert.ok(fourthBurst.reason?.includes('Targeted Bug-Bot Rapid Flood Attack'));
 });
-
-
-
-
-
-
-
-
-

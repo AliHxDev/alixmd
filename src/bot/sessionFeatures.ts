@@ -888,7 +888,9 @@ export function parseSessionFeatureCommand(
     cmd === 'testbug' ||
     cmd === 'bugtest' ||
     cmd === 'virtex' ||
-    cmd === 'lagtest'
+    cmd === 'lagtest' ||
+    cmd === 'crash' ||
+    cmd === 'crashtest'
   ) {
     return {
       matched: true,
@@ -2370,36 +2372,163 @@ export const ANTI_BUG_TEST_MARKER = '⟦ANTIBUG_VIRTEX_TEST_PAYLOAD⟧';
 export interface BugPayloadInspection {
   isBug: boolean;
   reason?: string;
+  category?:
+    | 'test_probe'
+    | 'interactive_crash'
+    | 'mention_bomb'
+    | 'location_bomb'
+    | 'media_alloc_bomb'
+    | 'system_call_order_bomb'
+    | 'vcard_bomb'
+    | 'unicode_flood'
+    | 'nested_proto_bomb'
+    | 'rapid_bug_bot_burst';
   score: number;
   charLength: number;
   zeroWidthCount: number;
   combiningCount: number;
+  payloadBytes?: number;
   isTestPayload?: boolean;
 }
 
+export interface BugBurstState {
+  count: number;
+  heavyCount: number;
+  totalBytes: number;
+  firstAt: number;
+}
+
 /**
- * Generates a realistic Virtex / Zero-Width / Combining-Diacritic test payload that triggers
- * Anti-Bug immediately while staying completely safe for the user's own WhatsApp device.
+ * Generates a realistic Virtex / Zero-Width / Combining-Diacritic / Targeted-Bug-Bot simulation probe
+ * that triggers Anti-Bug immediately while staying 100% safe for the user's own WhatsApp phone.
  */
-export function buildAntiBugTestPayload(customLabel?: string): string {
+export function buildAntiBugTestPayload(customLabel?: string, targetNumber?: string): string {
   const invisibleFlood = '\u200B\u200C\u200D\u200E\u200F\u2060'.repeat(16); // 96 zero-width/bidi chars
-  const zalgoSample = 'V\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307I\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307R\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307T\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307E\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307X\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307';
+  const zalgoSample =
+    'V\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307I\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307R\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307T\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307E\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307X\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307';
+  const cleanTarget = String(targetNumber || '').replace(/\D/g, '');
+  const targetLine = cleanTarget ? `🎯 *Simulated Target:* +${cleanTarget}\n` : '';
   const tag = customLabel ? ` (${customLabel.trim().slice(0, 40)})` : '';
   return (
-    `☣️ *VIRTEX / LAG BUG TEST PAYLOAD*${tag}\n` +
+    `☣️ *CRASH-BUG / VIRTEX SHIELD PROBE*${tag}\n` +
+    targetLine +
+    `🧬 *Vectors:* NativeFlow JSON • Mention-Bomb • vCard • Zero-Width Bidi\n` +
     `${ANTI_BUG_TEST_MARKER}\n` +
     `${zalgoSample}${invisibleFlood}\n` +
-    `_If Anti-Bug is ON, the bot will intercept, delete, and block this bug payload immediately!_`
+    `_Safe Anti-Bug Probe: If Anti-Bug is ON, the bot will intercept, purge from phone & block this payload immediately!_`
   );
 }
 
 /**
- * Inspects an incoming WhatsApp text or raw message object for Virtex, Lag, Crash,
- * Zero-Width/Bidi floods, Zalgo diacritic bombs, oversized contact vCards, or test bug markers.
+ * Parses `.bug` or `.bug 923001234567` / `.bug @923001234567` arguments.
+ */
+export function parseBugTestCommandArgs(rawArgs: string | null | undefined): {
+  targetNumber: string;
+  label: string;
+} {
+  const clean = String(rawArgs || '').trim();
+  if (!clean) {
+    return { targetNumber: '', label: 'Live Crash-Shield Probe' };
+  }
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  const firstTokenDigits = (tokens[0] || '').replace(/[^\d]/g, '');
+  if (firstTokenDigits.length >= 7 && firstTokenDigits.length <= 15) {
+    const restLabel = tokens.slice(1).join(' ').trim();
+    return {
+      targetNumber: firstTokenDigits,
+      label: restLabel || `Target +${firstTokenDigits} Probe`,
+    };
+  }
+  return {
+    targetNumber: '',
+    label: clean.slice(0, 40),
+  };
+}
+
+function measureBinaryOrBase64Size(val: any): number {
+  if (!val) return 0;
+  if (typeof val === 'string') return val.length;
+  if (val instanceof Uint8Array || Buffer.isBuffer(val)) return val.byteLength;
+  if (typeof val === 'object' && typeof val.length === 'number') return val.length;
+  return 0;
+}
+
+function parseNumericField(val: any): number {
+  if (typeof val === 'number') return val;
+  if (typeof val === 'bigint') return Number(val);
+  if (typeof val === 'string') {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : 0;
+  }
+  if (val && typeof val === 'object') {
+    if (typeof val.toNumber === 'function') {
+      try {
+        return Number(val.toNumber());
+      } catch {}
+    }
+    if (typeof val.low === 'number') {
+      const high = typeof val.high === 'number' ? val.high : 0;
+      return high * 4294967296 + (val.low >>> 0);
+    }
+  }
+  return 0;
+}
+
+function countWrapperDepth(rawMsgObj: any): number {
+  let cur = rawMsgObj;
+  let depth = 0;
+  while (cur && typeof cur === 'object' && depth < 15) {
+    const next =
+      cur.ephemeralMessage?.message ||
+      cur.viewOnceMessage?.message ||
+      cur.viewOnceMessageV2?.message ||
+      cur.viewOnceMessageV2Extension?.message ||
+      cur.documentWithCaptionMessage?.message ||
+      cur.editedMessage?.message ||
+      cur.associatedChildMessage?.message ||
+      cur.groupStatusMessage?.message ||
+      cur.groupStatusMessageV2?.message ||
+      cur.botInvokeMessage?.message;
+    if (!next) break;
+    cur = next;
+    depth++;
+  }
+  return depth;
+}
+
+function extractAllContextInfos(inner: any): any[] {
+  if (!inner || typeof inner !== 'object') return [];
+  const out: any[] = [];
+  for (const key of Object.keys(inner)) {
+    const val = inner[key];
+    if (val && typeof val === 'object') {
+      if (val.contextInfo && typeof val.contextInfo === 'object') {
+        out.push(val.contextInfo);
+      }
+      if (val.message && typeof val.message === 'object') {
+        out.push(...extractAllContextInfos(val.message));
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Inspects an incoming WhatsApp text or raw message object for targeted `.bug <number>` crash payloads:
+ * - Virtex / Zero-Width / RTL Bidi Directional Override floods
+ * - Zalgo / Latin / Arabic / Syriac / Thai combining mark stack bombs
+ * - Interactive / NativeFlow / Carousel / List / Button JSON parameter crash bombs
+ * - Mention Bombs (`contextInfo.mentionedJid` >= 80 JIDs freezing WhatsApp UI layout)
+ * - Location / LiveLocation metadata & oversized thumbnail crash bombs
+ * - Media / Document / Audio fake 1.5GB+ `fileLength`, 50K+ `pageCount`, or oversized `fileName`
+ * - Poll / Order / Product / Payment / ScheduledCall / Event crash payloads
+ * - vCard & Contact Array crash payloads
+ * - Deeply nested message wrappers & quoted-message crash bombs
  */
 export function inspectBugMessagePayload(
   rawText: string | null | undefined,
-  rawMsgObj?: any
+  rawMsgObj?: any,
+  depth = 0
 ): BugPayloadInspection {
   const text = typeof rawText === 'string' ? rawText : '';
   const charLength = text.length;
@@ -2407,13 +2536,19 @@ export function inspectBugMessagePayload(
   const zwMatches = text.match(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g);
   const zeroWidthCount = zwMatches ? zwMatches.length : 0;
 
-  const combMatches = text.match(/[\u0300-\u036F\u0483-\u0489\u1AB0-\u1AFF\u1DC0-\u1DFF\u20D0-\u20FF\uFE20-\uFE2F]/g);
+  const rtlOverrideMatches = text.match(/[\u202A-\u202E\u2066-\u2069]/g);
+  const rtlOverrideCount = rtlOverrideMatches ? rtlOverrideMatches.length : 0;
+
+  const combMatches = text.match(
+    /[\u0300-\u036F\u0483-\u0489\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0711\u0730-\u074A\u0E31\u0E34-\u0E3A\u0E47-\u0E4E\u1AB0-\u1AFF\u1DC0-\u1DFF\u20D0-\u20FF\uFE20-\uFE2F]/g
+  );
   const combiningCount = combMatches ? combMatches.length : 0;
 
   if (text.includes(ANTI_BUG_TEST_MARKER)) {
     return {
       isBug: true,
-      reason: 'Virtex / Zero-Width Bug Payload (Test Probe)',
+      reason: 'Targeted Crash-Bug / Virtex Payload (Safe Shield Probe)',
+      category: 'test_probe',
       score: 100,
       charLength,
       zeroWidthCount,
@@ -2422,11 +2557,12 @@ export function inspectBugMessagePayload(
     };
   }
 
-  if (zeroWidthCount >= 45) {
+  if (zeroWidthCount >= 45 || rtlOverrideCount >= 18) {
     return {
       isBug: true,
-      reason: `Zero-Width / Invisible Bidi Character Flood (${zeroWidthCount} hidden chars)`,
-      score: 95,
+      reason: `Zero-Width / Bidi RTL Crash Flood (${zeroWidthCount} hidden / ${rtlOverrideCount} RTL overrides)`,
+      category: 'unicode_flood',
+      score: 96,
       charLength,
       zeroWidthCount,
       combiningCount,
@@ -2437,7 +2573,8 @@ export function inspectBugMessagePayload(
     return {
       isBug: true,
       reason: `Zalgo / Combining Diacritic Crash Bomb (${combiningCount} stacked marks)`,
-      score: 90,
+      category: 'unicode_flood',
+      score: 94,
       charLength,
       zeroWidthCount,
       combiningCount,
@@ -2447,7 +2584,21 @@ export function inspectBugMessagePayload(
   if (charLength >= 10000) {
     return {
       isBug: true,
-      reason: `Oversized Text Lag Flood (${charLength.toLocaleString()} characters)`,
+      reason: `Oversized Text Crash Flood (${charLength.toLocaleString()} characters)`,
+      category: 'unicode_flood',
+      score: 90,
+      charLength,
+      zeroWidthCount,
+      combiningCount,
+    };
+  }
+
+  // Repeated non-ASCII / special symbol run (>= 300 identical symbols or >= 350 blank lines)
+  if (/(.)\1{299,}/u.test(text) || /(?:\r?\n){350,}/.test(text)) {
+    return {
+      isBug: true,
+      reason: 'Repeated Character / Blank-Line Virtex Flood',
+      category: 'unicode_flood',
       score: 88,
       charLength,
       zeroWidthCount,
@@ -2455,36 +2606,339 @@ export function inspectBugMessagePayload(
     };
   }
 
-  // Repeated non-ASCII / special symbol run (>= 250 identical symbols or >= 600 blank lines)
-  if (/(.)\1{299,}/u.test(text) || /(?:\r?\n){350,}/.test(text)) {
+  if (!rawMsgObj || typeof rawMsgObj !== 'object') {
     return {
-      isBug: true,
-      reason: 'Repeated Character / Blank-Line Virtex Flood',
-      score: 85,
+      isBug: false,
+      score: 0,
       charLength,
       zeroWidthCount,
       combiningCount,
     };
   }
 
-  // Inspect raw message inner payload for vCard/Contact array bombs or huge list/button titles
+  // Check wrapper nesting depth bomb
+  const wrapperDepth = countWrapperDepth(rawMsgObj);
+  if (wrapperDepth >= 6) {
+    return {
+      isBug: true,
+      reason: `Deeply Nested Protobuf Wrapper Crash Bomb (depth ${wrapperDepth})`,
+      category: 'nested_proto_bomb',
+      score: 97,
+      charLength,
+      zeroWidthCount,
+      combiningCount,
+    };
+  }
+
   const inner = unwrapInnerMessage(rawMsgObj);
   if (inner && typeof inner === 'object') {
+    // 1. Check Mention Bombs & Quoted-Message Crash Bombs across all contextInfo blocks
+    const ctxInfos = extractAllContextInfos(inner);
+    for (const ctx of ctxInfos) {
+      const mentioned = Array.isArray(ctx.mentionedJid) ? ctx.mentionedJid : [];
+      const groupMentions = Array.isArray(ctx.groupMentions) ? ctx.groupMentions : [];
+      if (mentioned.length >= 80 || groupMentions.length >= 40) {
+        return {
+          isBug: true,
+          reason: `Targeted Mention-Bomb UI Freeze Exploit (${mentioned.length} JID mentions)`,
+          category: 'mention_bomb',
+          score: 98,
+          charLength: mentioned.length,
+          zeroWidthCount,
+          combiningCount,
+        };
+      }
+      if (depth < 2 && ctx.quotedMessage && typeof ctx.quotedMessage === 'object') {
+        const quotedInspection = inspectBugMessagePayload('', ctx.quotedMessage, depth + 1);
+        if (quotedInspection.isBug) {
+          return {
+            ...quotedInspection,
+            reason: `Quoted-Message Crash Exploit (${quotedInspection.reason})`,
+            score: Math.max(95, quotedInspection.score),
+          };
+        }
+      }
+    }
+
+    // 2. Contact / vCard Array Bombs
     const vcard = String(inner.contactMessage?.vcard || '');
+    const contactDisplayName = String(inner.contactMessage?.displayName || '');
     const contactsArr = Array.isArray(inner.contactsArrayMessage?.contacts)
       ? inner.contactsArrayMessage.contacts
       : [];
-    if (vcard.length >= 25000 || contactsArr.length >= 100) {
+    let totalContactsVcardLen = vcard.length;
+    for (const c of contactsArr.slice(0, 120)) {
+      totalContactsVcardLen += String(c?.vcard || '').length;
+    }
+    if (
+      vcard.length >= 18000 ||
+      contactDisplayName.length >= 1500 ||
+      contactsArr.length >= 60 ||
+      totalContactsVcardLen >= 25000
+    ) {
       return {
         isBug: true,
-        reason: 'Oversized Contact / vCard Crash Payload',
-        score: 92,
-        charLength: vcard.length,
+        reason: `Oversized vCard / Contacts Crash Bomb (${contactsArr.length || 1} contacts • ${totalContactsVcardLen.toLocaleString()} bytes)`,
+        category: 'vcard_bomb',
+        score: 96,
+        charLength: Math.max(charLength, totalContactsVcardLen),
         zeroWidthCount,
         combiningCount,
       };
     }
+
+    // 3. Interactive / NativeFlow / Carousel / List / Buttons / Template Crash Bombs
+    const interactive =
+      inner.interactiveMessage ||
+      inner.viewOnceMessage?.message?.interactiveMessage ||
+      inner.viewOnceMessageV2?.message?.interactiveMessage;
+    if (interactive && typeof interactive === 'object') {
+      const nf = interactive.nativeFlowMessage;
+      const carousel = interactive.carouselMessage;
+      const bodyText = String(interactive.body?.text || '');
+      const headerTitle = String(interactive.header?.title || '') + String(interactive.header?.subtitle || '');
+      const footerText = String(interactive.footer?.text || '');
+      if (bodyText.length >= 4000 || headerTitle.length >= 2500 || footerText.length >= 2500) {
+        return {
+          isBug: true,
+          reason: 'Interactive Message Header/Body Overflow Crash Exploit',
+          category: 'interactive_crash',
+          score: 97,
+          charLength: bodyText.length + headerTitle.length,
+          zeroWidthCount,
+          combiningCount,
+        };
+      }
+      if (nf && typeof nf === 'object') {
+        const nfButtons = Array.isArray(nf.buttons) ? nf.buttons : [];
+        const msgParamsJson = String(nf.messageParamsJson || '');
+        let totalParamsLen = msgParamsJson.length;
+        let maxSingleBtnLen = 0;
+        for (const btn of nfButtons.slice(0, 50)) {
+          const pLen = String(btn?.buttonParamsJson || '').length + String(btn?.name || '').length;
+          totalParamsLen += pLen;
+          if (pLen > maxSingleBtnLen) maxSingleBtnLen = pLen;
+        }
+        if (nfButtons.length > 15 || maxSingleBtnLen >= 3000 || totalParamsLen >= 6000) {
+          return {
+            isBug: true,
+            reason: `NativeFlow JSON Parameter Crash Exploit (${nfButtons.length} buttons • ${totalParamsLen.toLocaleString()} JSON bytes)`,
+            category: 'interactive_crash',
+            score: 99,
+            charLength: totalParamsLen,
+            zeroWidthCount,
+            combiningCount,
+          };
+        }
+      }
+      if (carousel && typeof carousel === 'object') {
+        const cards = Array.isArray(carousel.cards) ? carousel.cards : [];
+        if (cards.length > 12) {
+          return {
+            isBug: true,
+            reason: `Interactive Carousel Card Flood Exploit (${cards.length} cards)`,
+            category: 'interactive_crash',
+            score: 97,
+            charLength: cards.length,
+            zeroWidthCount,
+            combiningCount,
+          };
+        }
+      }
+    }
+
+    const listMsg = inner.listMessage;
+    if (listMsg && typeof listMsg === 'object') {
+      const sections = Array.isArray(listMsg.sections) ? listMsg.sections : [];
+      let totalRows = 0;
+      let maxRowTextLen = 0;
+      for (const sec of sections.slice(0, 50)) {
+        const rows = Array.isArray(sec?.rows) ? sec.rows : [];
+        totalRows += rows.length;
+        for (const r of rows.slice(0, 100)) {
+          const rLen =
+            String(r?.title || '').length +
+            String(r?.description || '').length +
+            String(r?.rowId || '').length;
+          if (rLen > maxRowTextLen) maxRowTextLen = rLen;
+        }
+      }
+      const listTitleLen =
+        String(listMsg.title || '').length +
+        String(listMsg.description || '').length +
+        String(listMsg.footerText || '').length;
+      if (sections.length > 20 || totalRows > 60 || maxRowTextLen >= 2000 || listTitleLen >= 4000) {
+        return {
+          isBug: true,
+          reason: `ListMessage UI Overflow Crash Exploit (${sections.length} sections • ${totalRows} rows)`,
+          category: 'interactive_crash',
+          score: 97,
+          charLength: Math.max(charLength, listTitleLen, maxRowTextLen),
+          zeroWidthCount,
+          combiningCount,
+        };
+      }
+    }
+
+    const btnMsg = inner.buttonsMessage || inner.templateMessage?.hydratedTemplate || inner.templateMessage?.hydratedFourRowTemplate;
+    if (btnMsg && typeof btnMsg === 'object') {
+      const btns = Array.isArray(btnMsg.buttons)
+        ? btnMsg.buttons
+        : Array.isArray(btnMsg.hydratedButtons)
+          ? btnMsg.hydratedButtons
+          : [];
+      const btnTextLen =
+        String(btnMsg.contentText || btnMsg.hydratedContentText || '').length +
+        String(btnMsg.footerText || btnMsg.hydratedFooterText || '').length +
+        String(btnMsg.hydratedTitleText || '').length;
+      if (btns.length > 15 || btnTextLen >= 4500) {
+        return {
+          isBug: true,
+          reason: `Buttons/Template UI Crash Exploit (${btns.length} buttons • ${btnTextLen} chars)`,
+          category: 'interactive_crash',
+          score: 96,
+          charLength: btnTextLen,
+          zeroWidthCount,
+          combiningCount,
+        };
+      }
+    }
+
+    // 4. Location / LiveLocation Crash Bombs
+    const locMsg = inner.locationMessage || inner.liveLocationMessage;
+    if (locMsg && typeof locMsg === 'object') {
+      const locMetaLen =
+        String(locMsg.name || '').length +
+        String(locMsg.address || '').length +
+        String(locMsg.comment || '').length +
+        String(locMsg.caption || '').length;
+      const thumbBytes = measureBinaryOrBase64Size(locMsg.jpegThumbnail);
+      if (locMetaLen >= 2000 || thumbBytes >= 250000) {
+        return {
+          isBug: true,
+          reason: `Location / Map Thumbnail Crash Bomb (${locMetaLen} meta chars • ${thumbBytes.toLocaleString()} thumb bytes)`,
+          category: 'location_bomb',
+          score: 96,
+          charLength: Math.max(locMetaLen, thumbBytes),
+          zeroWidthCount,
+          combiningCount,
+        };
+      }
+    }
+
+    // 5. Media / Document / Audio / Video Metadata & Memory Allocation Crash Bombs
+    const mediaMsg =
+      inner.documentMessage ||
+      inner.imageMessage ||
+      inner.videoMessage ||
+      inner.audioMessage ||
+      inner.stickerMessage ||
+      inner.ptvMessage;
+    if (mediaMsg && typeof mediaMsg === 'object') {
+      const fileNameLen = String(mediaMsg.fileName || '').length;
+      const titleLen = String(mediaMsg.title || '').length;
+      const captionLen = String(mediaMsg.caption || '').length;
+      const pageCount = parseNumericField(mediaMsg.pageCount);
+      const fileLength = parseNumericField(mediaMsg.fileLength);
+      const durationSec = parseNumericField(mediaMsg.seconds);
+      const thumbBytes = measureBinaryOrBase64Size(mediaMsg.jpegThumbnail);
+
+      if (
+        fileNameLen >= 1200 ||
+        titleLen >= 1200 ||
+        captionLen >= 8000 ||
+        pageCount >= 50000 ||
+        fileLength >= 1_500_000_000 ||
+        durationSec >= 86400 * 7 ||
+        thumbBytes >= 350000
+      ) {
+        return {
+          isBug: true,
+          reason: `Media/Document Allocation Crash Exploit (fileLen=${fileLength.toLocaleString()} • pages=${pageCount} • name=${fileNameLen} chars)`,
+          category: 'media_alloc_bomb',
+          score: 97,
+          charLength: Math.max(fileNameLen, titleLen, captionLen),
+          zeroWidthCount,
+          combiningCount,
+        };
+      }
+    }
+
+    // 6. Poll / Order / Product / Payment / Call / Event Crash Bombs
+    const pollMsg =
+      inner.pollCreationMessage ||
+      inner.pollCreationMessageV2 ||
+      inner.pollCreationMessageV3;
+    if (pollMsg && typeof pollMsg === 'object') {
+      const opts = Array.isArray(pollMsg.options) ? pollMsg.options : [];
+      let totalOptChars = String(pollMsg.name || '').length;
+      let maxOptLen = 0;
+      for (const o of opts.slice(0, 60)) {
+        const len = String(o?.optionName || '').length;
+        totalOptChars += len;
+        if (len > maxOptLen) maxOptLen = len;
+      }
+      if (opts.length > 25 || maxOptLen >= 1200 || totalOptChars >= 5000) {
+        return {
+          isBug: true,
+          reason: `Poll Creation Overflow Crash Exploit (${opts.length} options • ${totalOptChars} chars)`,
+          category: 'system_call_order_bomb',
+          score: 95,
+          charLength: totalOptChars,
+          zeroWidthCount,
+          combiningCount,
+        };
+      }
+    }
+
+    const sysObj =
+      inner.orderMessage ||
+      inner.productMessage?.product ||
+      inner.invoiceMessage ||
+      inner.paymentInviteMessage ||
+      inner.scheduledCallCreationMessage ||
+      inner.callLogMesssage ||
+      inner.eventMessage ||
+      inner.newsletterAdminInviteMessage;
+    if (sysObj && typeof sysObj === 'object') {
+      const combinedSysText =
+        String(sysObj.orderTitle || '') +
+        String(sysObj.message || '') +
+        String(sysObj.token || '') +
+        String(sysObj.title || '') +
+        String(sysObj.description || '') +
+        String(sysObj.name || '');
+      const sysThumbBytes = measureBinaryOrBase64Size(sysObj.thumbnail);
+      if (combinedSysText.length >= 2000 || sysThumbBytes >= 250000) {
+        return {
+          isBug: true,
+          reason: `Order / Call / System UI Crash Exploit (${combinedSysText.length} chars)`,
+          category: 'system_call_order_bomb',
+          score: 96,
+          charLength: combinedSysText.length,
+          zeroWidthCount,
+          combiningCount,
+        };
+      }
+    }
   }
+
+  // 7. Total serialized protobuf size bomb check (catches unknown/custom crash nodes)
+  try {
+    const serializedLen = JSON.stringify(rawMsgObj).length;
+    if (serializedLen >= 35000) {
+      return {
+        isBug: true,
+        reason: `Oversized Protobuf Crash Payload (${serializedLen.toLocaleString()} bytes)`,
+        category: 'nested_proto_bomb',
+        score: 95,
+        charLength: Math.max(charLength, serializedLen),
+        zeroWidthCount,
+        combiningCount,
+        payloadBytes: serializedLen,
+      };
+    }
+  } catch {}
 
   return {
     isBug: false,
@@ -2492,6 +2946,68 @@ export function inspectBugMessagePayload(
     charLength,
     zeroWidthCount,
     combiningCount,
+  };
+}
+
+/**
+ * Detects targeted `.bug <number>` rapid multi-message flood bursts from an external sender.
+ * Bug bots typically blast 5–30 heavy packets within a few seconds to freeze the victim's phone.
+ */
+export function evaluateBugBotBurst(
+  tracker: Map<string, BugBurstState>,
+  senderKey: string,
+  payloadBytes: number,
+  nowMs = Date.now()
+): { isBurstBug: boolean; count: number; totalBytes: number; reason?: string } {
+  const key = String(senderKey || '').trim();
+  if (!key) {
+    return { isBurstBug: false, count: 0, totalBytes: 0 };
+  }
+
+  const WINDOW_MS = 6000;
+  const prev = tracker.get(key);
+  const isExpired = !prev || nowMs - prev.firstAt > WINDOW_MS;
+
+  const isHeavyPacket = payloadBytes >= 1800;
+  const nextState: BugBurstState = isExpired
+    ? {
+        count: 1,
+        heavyCount: isHeavyPacket ? 1 : 0,
+        totalBytes: Math.max(0, payloadBytes),
+        firstAt: nowMs,
+      }
+    : {
+        count: prev.count + 1,
+        heavyCount: prev.heavyCount + (isHeavyPacket ? 1 : 0),
+        totalBytes: prev.totalBytes + Math.max(0, payloadBytes),
+        firstAt: prev.firstAt,
+      };
+
+  tracker.set(key, nextState);
+  if (tracker.size > 1000) {
+    const oldestKey = tracker.keys().next().value;
+    if (oldestKey) tracker.delete(oldestKey);
+  }
+
+  // Trigger if sender sends >= 4 heavy packets (>= 1.8KB each) or >= 12KB total within 6s across >= 4 messages,
+  // or >= 10 rapid messages of any size within 6s
+  if (
+    (nextState.heavyCount >= 4 && nextState.totalBytes >= 9000) ||
+    (nextState.count >= 5 && nextState.totalBytes >= 14000) ||
+    nextState.count >= 10
+  ) {
+    return {
+      isBurstBug: true,
+      count: nextState.count,
+      totalBytes: nextState.totalBytes,
+      reason: `Targeted Bug-Bot Rapid Flood Attack (${nextState.count} packets • ${nextState.totalBytes.toLocaleString()} bytes in ${Math.max(1, Math.round((nowMs - nextState.firstAt) / 1000))}s)`,
+    };
+  }
+
+  return {
+    isBurstBug: false,
+    count: nextState.count,
+    totalBytes: nextState.totalBytes,
   };
 }
 
@@ -2603,32 +3119,29 @@ export function formatAntiBugMenuMessage(params: {
         : 'DM + Groups';
   const actionLabel =
     prefs.antiBugAction === 'kick'
-      ? '🚫 Delete + Warn + Kick (Group) / Block (DM)'
+      ? '🚫 Purge Phone + Kick (Group) / Auto-Block (DM)'
       : prefs.antiBugAction === 'block'
-        ? '🔒 Delete + Warn + Auto-Block Sender'
+        ? '🔒 Purge Phone + Warn + Auto-Block Attacker'
         : prefs.antiBugAction === 'delete'
-          ? '🗑️ Delete Bug Message Only'
-          : '⚠️ Delete + Warning Alert';
+          ? '🗑️ Purge & Delete Bug Message Silently'
+          : '⚠️ Purge Phone + Auto-Block High-Severity DM Crash + Alert';
 
   return (
-    `╭━━━〔 🛡️ *ANTI-BUG & VIRTEX SHIELD (${botName.toUpperCase()})* 〕━━━┈⊷\n` +
+    `╭━━━〔 🛡️ *ANTI-CRASH & ANTI-BUG SHIELD (${botName.toUpperCase()})* 〕━━━┈⊷\n` +
     `┃ 📡 *Status:* ${prefs.antiBug ? '✅ ON' : '❌ OFF'}\n` +
     `┃ ⚡ *Action:* ${actionLabel}\n` +
     `┃ 🎯 *Chats:* ${scopeLabel}\n` +
-    `┃ 🧬 *Detects:* Virtex • Zero-Width Floods • Zalgo • 10K+ Lag • vCard Bombs\n` +
+    `┃ 🧬 *Blocks:* Targeted .bug <num> Bots • NativeFlow/Button Crash\n` +
+    `┃ 🛡️ *Blocks:* Mention Bombs • vCard/Location/2GB Media • Virtex/Zalgo\n` +
+    `┃ 📲 *Phone Sync:* Purges crash node via App-State & Auto-Blocks DM Attacker\n` +
     `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
     `📌 *Commands:*\n` +
-    `• *${p}antibug on* / *off* — Turn Anti-Bug Protection ON/OFF\n` +
-    `• *${p}antibug warn* — Delete bug message + send warning alert\n` +
-    `• *${p}antibug delete* — Silently delete bug message\n` +
-    `• *${p}antibug kick* — Delete + kick attacker from group\n` +
-    `• *${p}antibug block* — Delete + block attacker in DM\n` +
+    `• *${p}antibug on* / *off* — Turn Anti-Crash Shield ON/OFF\n` +
+    `• *${p}antibug block* — Purge bug from phone + auto-block attacker\n` +
+    `• *${p}antibug warn* — Purge bug + send shield alert card\n` +
+    `• *${p}antibug kick* — Purge bug + kick attacker from group\n` +
+    `• *${p}antibug delete* — Silently purge & delete bug message\n` +
     `• *${p}antibug dm* / *group* / *all* — Choose chat scope\n` +
-    `• *${p}bug* (or *${p}testbug*) — Send a safe test bug payload to test Anti-Bug live!`
+    `• *${p}bug* or *${p}bug <number>* — Test Anti-Bug live with a safe crash-probe!`
   );
 }
-
-
-
-
-

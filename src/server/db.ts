@@ -2077,6 +2077,15 @@ export class BotDatabase {
     }
   }
 
+  public updateAutoJoinInviteCode(id: number, inviteCode: string): void {
+    const now = Date.now();
+    this.db.prepare(`
+      UPDATE bot_auto_joins
+      SET invite_code = ?, updated_at = ?
+      WHERE id = ?
+    `).run(inviteCode, now, id);
+  }
+
   public updateAutoJoinStatus(
     id: number,
     status: 'pending' | 'success' | 'failed',

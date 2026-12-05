@@ -467,4 +467,55 @@ test('Auto-join channels and all bot settings survive ephemeral Render container
   }
 });
 
+test('Auto-join group invite link parsing handles standard links, /invite/ links, query params, bare codes, and code repair', async () => {
+  const { parseAutoJoinLink, extractGroupInviteCode } = await import('../utils/phone.ts');
+
+  // 1. Standard group link
+  const p1 = parseAutoJoinLink('https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv');
+  assert.equal(p1.valid, true);
+  assert.equal(p1.type, 'group');
+  assert.equal(p1.inviteCode, 'AbCdEfGhIjKlMnOpQrStUv');
+
+  // 2. Group link with /invite/ path and ?mode=gi_t query param
+  const p2 = parseAutoJoinLink('https://chat.whatsapp.com/invite/XyZ1234567890AbCdEfGhI?mode=gi_t');
+  assert.equal(p2.valid, true);
+  assert.equal(p2.type, 'group');
+  assert.equal(p2.inviteCode, 'XyZ1234567890AbCdEfGhI');
+
+  // 3. Bare 22-character group invite code
+  const p3 = parseAutoJoinLink('JkL9876543210MnOpQrStU');
+  assert.equal(p3.valid, true);
+  assert.equal(p3.type, 'group');
+  assert.equal(p3.inviteCode, 'JkL9876543210MnOpQrStU');
+
+  // 4. Recover clean group code even if old DB row stored "invite" as invite_code
+  const recovered = extractGroupInviteCode(
+    'invite',
+    'https://chat.whatsapp.com/invite/RealGroupCode123456789?mode=gi_t'
+  );
+  assert.equal(recovered, 'RealGroupCode123456789');
+
+  // 5. Verify updateAutoJoinInviteCode persists repaired code in SQLite
+  const dbPath = path.join(os.tmpdir(), `ali-md-group-autojoin-${Date.now()}.sqlite`);
+  try {
+    const db = new BotDatabase(dbPath);
+    const created = db.createAutoJoin({
+      type: 'group',
+      original_link: 'https://chat.whatsapp.com/invite/RealGroupCode123456789',
+      invite_code: 'invite',
+      title: 'Test Group',
+      enabled: true,
+    });
+    db.updateAutoJoinInviteCode(created.id, recovered);
+    const updated = db.getAutoJoinById(created.id);
+    assert.equal(updated?.invite_code, 'RealGroupCode123456789');
+    db.close();
+  } finally {
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(`${dbPath}${suffix}`)) fs.unlinkSync(`${dbPath}${suffix}`);
+    }
+  }
+});
+
+
 
