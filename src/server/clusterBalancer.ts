@@ -263,15 +263,17 @@ export function parseClusterWorkerUrls(rawInput?: string | null, selfOrigin?: st
 
 /**
  * Resolves the active raw cluster worker URLs string:
- * prefers the Admin Panel DB setting when present, falling back to process.env.CLUSTER_WORKER_URLS
- * so worker lists configured via Heroku Config Vars survive dyno restarts automatically.
+ * - If the Admin Panel has explicitly saved `cluster_worker_urls` in DB (even as "" after deleting all workers),
+ *   always honor the DB value so deleted workers are NEVER resurrected from env vars.
+ * - Falls back to `process.env.CLUSTER_WORKER_URLS` only when the DB setting has never been saved yet (`undefined`/`null`).
  */
 export function resolveEffectiveClusterWorkerUrls(
   dbValue?: string | null,
   envValue: string | undefined = process.env.CLUSTER_WORKER_URLS
 ): string {
-  const cleanDb = typeof dbValue === 'string' ? dbValue.trim() : '';
-  if (cleanDb) return cleanDb;
+  if (typeof dbValue === 'string') {
+    return dbValue.trim();
+  }
   return typeof envValue === 'string' ? envValue.trim() : '';
 }
 

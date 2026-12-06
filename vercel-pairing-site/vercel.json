@@ -3,7 +3,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://test-bot-deploy.onrender.com/api/:path*"
+      "destination": "https://ais-dev-zv4mwbzltopzxjubqbmign-527408117252.asia-east1.run.app/api/:path*"
     },
     {
       "source": "/(.*)",

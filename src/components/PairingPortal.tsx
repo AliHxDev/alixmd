@@ -30,7 +30,6 @@ import {
   LayoutGrid,
 } from 'lucide-react';
 import {
-  CLUSTER_NODE_COUNT,
   FEI_COMMANDS_CATALOG,
   FEI_MENU_SECTIONS,
   OWNER_PROFILE_IMAGE_URL,
@@ -123,12 +122,12 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
   const [pairedSuccess, setPairedSuccess] = useState<PairedEventSnapshot | null>(null);
   const [pairAnotherMode, setPairAnotherMode] = useState<boolean>(false);
 
-  // 49-Node cluster state (collapsed by default for visual clarity)
+  // Real live multi-server cluster state (Primary + configured Heroku workers)
   const [nodes, setNodes] = useState<ClusterNodeInfo[]>(() =>
-    buildClusterNodes({ baseLatencyMs: 36, activePairedCount: 1 })
+    buildClusterNodes({ baseLatencyMs: 24, activePairedCount: 0, maxLocalCapacity: 50 })
   );
   const [selectedNodeId, setSelectedNodeId] = useState<string>('auto');
-  const [showServersDrawer, setShowServersDrawer] = useState<boolean>(false);
+  const [showServersDrawer, setShowServersDrawer] = useState<boolean>(true);
   const [clusterConnected, setClusterConnected] = useState<boolean>(true);
   const [isPingingCluster, setIsPingingCluster] = useState<boolean>(false);
   const [overridePairedCount, setOverridePairedCount] = useState<number | undefined>(undefined);
@@ -313,7 +312,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
     }
   }, []);
 
-  // Load 49-node cluster status from real backend
+  // Load real live servers status from backend (Primary + configured Heroku workers)
   const loadClusterStatus = useCallback(
     async (silent = false) => {
       try {
@@ -333,7 +332,11 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
         }
         setClusterConnected(true);
         if (!silent) {
-          logActivity('49-Node edge cluster synchronized with backend.', 'success');
+          const count = Array.isArray(data.nodes) ? data.nodes.length : 1;
+          logActivity(
+            `Live server cluster synced (${count} ${count === 1 ? 'server' : 'servers'} active).`,
+            'success'
+          );
         }
       } catch (err: unknown) {
         setClusterConnected(false);
@@ -489,6 +492,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
       const payload: Record<string, string> = { phone: cleanPhone };
       if (cleanCustomCode.length >= 4) {
         payload.customCode = sanitizePairingCode(cleanCustomCode);
+      }
+      if (selectedNodeId && selectedNodeId !== 'auto') {
+        payload.nodeId = selectedNodeId;
       }
 
       const res = await apiFetch('/api/pair/code', {
@@ -646,7 +652,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
       if (!res.ok) throw new Error(data.message || 'Routing update failed');
 
       setSelectedNodeId('auto');
-      logActivity('Smart Auto Load-Balancer enabled across 49 edge nodes.', 'success');
+      logActivity('Smart Auto Load-Balancer enabled across active bot servers.', 'success');
       showToast('Smart Auto routing enabled', 'success');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Auto routing failed';
@@ -655,7 +661,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
     }
   };
 
-  // Ping & refresh 49-node cluster
+  // Ping & refresh live servers cluster
   const handlePingCluster = async () => {
     setIsPingingCluster(true);
     try {
@@ -804,7 +810,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                   Pairing Studio
                 </a>
                 <a href="#cluster" className="hover:text-blue-700 transition-colors whitespace-nowrap">
-                  Edge Cluster
+                  Live Servers
                 </a>
                 <a href="#commands" className="hover:text-blue-700 transition-colors whitespace-nowrap">
                   Main Commands
@@ -828,7 +834,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                 Pairing
               </a>
               <a href="#cluster" className="hover:text-blue-700 whitespace-nowrap shrink-0 py-0.5">
-                49 Nodes
+                Live Servers
               </a>
               <a href="#commands" className="hover:text-blue-700 whitespace-nowrap shrink-0 py-0.5">
                 Commands
@@ -866,7 +872,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                     Pair Your WhatsApp <span className="text-blue-700">in Seconds.</span>
                   </h1>
                   <p className="portal-hero-lead text-slate-600">
-                    Generate an encrypted 8-digit pairing code or scan a live QR session with zero wait time and automatic 49-node failover.
+                    Generate an encrypted 8-digit pairing code or scan a live QR session with automatic multi-server load balancing.
                   </p>
                 </div>
 
@@ -1333,14 +1339,14 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
 
               <div className="portal-surface-card card-2d-lift rounded-2xl p-3.5 sm:p-4 border-l-4 border-l-indigo-600 min-w-0">
                 <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                  Edge Workers
+                  Live Servers
                 </p>
                 <div className="mt-1 sm:mt-1.5 flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-0.5 sm:gap-2">
                   <span className="portal-metric-value font-extrabold text-slate-900 tabular-nums">
                     {clusterMetrics.onlineCount}/{clusterMetrics.totalNodes}
                   </span>
                   <span className="text-[11px] font-semibold text-indigo-700 tabular-nums whitespace-nowrap">
-                    {clusterMetrics.totalPaired} Paired
+                    {clusterMetrics.totalPaired}/{clusterMetrics.totalCapacity} Paired
                   </span>
                 </div>
               </div>
@@ -1361,37 +1367,44 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
 
               <div className="portal-surface-card card-2d-lift rounded-2xl p-3.5 sm:p-4 border-l-4 border-l-emerald-500 min-w-0">
                 <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                  Engine Uptime
+                  Free Slots
                 </p>
                 <div className="mt-1 sm:mt-1.5 flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-0.5 sm:gap-2">
                   <span className="portal-metric-value font-extrabold text-slate-900 tabular-nums">
-                    99.9%
+                    {clusterMetrics.availableSlots}
                   </span>
                   <span className="text-[11px] font-semibold text-emerald-700 whitespace-nowrap">
-                    Keep-Alive ON
+                    Ready to Pair
                   </span>
                 </div>
               </div>
             </section>
 
-            {/* 4. Deep Midnight-Navy 49-Node Edge Routing Engine (Responsive Cluster Grid) */}
+            {/* 4. Real Live Multi-Server Cluster Pool (Primary + Added Heroku Workers) */}
             <section
               id="cluster"
-              className="portal-navy-surface anim-2d-enter anim-2d-delay-2 rounded-2xl p-4 sm:p-6 space-y-4"
+              className="portal-navy-surface anim-2d-enter anim-2d-delay-2 scroll-mt-24 rounded-2xl p-4 sm:p-6 space-y-4"
             >
               <div className="portal-cluster-header">
                 <div className="space-y-1.5 min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="h-2.5 w-2.5 rounded-full bg-blue-400 anim-2d-radar-dot shrink-0" />
+                    <span className="h-2.5 w-2.5 rounded-full bg-emerald-400 anim-2d-radar-dot shrink-0" />
                     <h2 className="text-[13px] sm:text-sm font-extrabold uppercase tracking-wider text-white leading-snug">
-                      {CLUSTER_NODE_COUNT}-Node Edge Routing Network
+                      Live Bot Servers
                     </h2>
-                    <span className="rounded-md bg-blue-500/20 border border-blue-400/30 px-2 py-0.5 font-mono text-[11px] font-semibold text-blue-200 tabular-nums whitespace-nowrap">
+                    <span className="rounded-md bg-emerald-500/20 border border-emerald-400/30 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-200 tabular-nums whitespace-nowrap">
                       {clusterMetrics.onlineCount}/{clusterMetrics.totalNodes} Online
+                    </span>
+                    <span className="rounded-md bg-blue-500/20 border border-blue-400/30 px-2 py-0.5 font-mono text-[11px] font-semibold text-blue-200 tabular-nums whitespace-nowrap">
+                      {clusterMetrics.totalPaired} / {clusterMetrics.totalCapacity} Paired
                     </span>
                   </div>
                   <p className="text-xs text-slate-300 leading-relaxed">
-                    Automatic lowest-latency load balancing with instant failover across all {CLUSTER_NODE_COUNT} bot workers.
+                    Real-time capacity across all connected servers —{' '}
+                    <strong className="text-emerald-300 font-mono tabular-nums">
+                      {clusterMetrics.availableSlots}
+                    </strong>{' '}
+                    free pairing slots available right now.
                   </p>
                 </div>
 
@@ -1407,7 +1420,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                   >
                     <Shuffle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
                     <span className="truncate">
-                      {selectedNodeId === 'auto' ? 'Smart Auto' : `Node ${selectedNodeId}`}
+                      {selectedNodeId === 'auto' ? 'Smart Auto' : `Server ${selectedNodeId}`}
                     </span>
                   </button>
 
@@ -1419,7 +1432,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                     className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800/80 px-3 py-2 text-xs font-semibold text-slate-200 hover:border-blue-400/50 hover:text-white transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isPingingCluster ? 'animate-spin' : ''}`} />
-                    <span>Ping</span>
+                    <span>Refresh</span>
                   </button>
 
                   <button
@@ -1430,7 +1443,11 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                     className="portal-cluster-inspect-btn inline-flex items-center gap-1.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 px-3.5 py-2 text-xs font-bold text-white transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <Server className="w-3.5 h-3.5 text-blue-300 shrink-0" />
-                    <span>{showServersDrawer ? 'Hide Nodes' : `Inspect ${CLUSTER_NODE_COUNT} Nodes`}</span>
+                    <span>
+                      {showServersDrawer
+                        ? 'Hide Servers'
+                        : `Show Servers (${nodes.length})`}
+                    </span>
                     {showServersDrawer ? (
                       <ChevronUp className="w-3.5 h-3.5 shrink-0" />
                     ) : (
@@ -1448,29 +1465,115 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                   {nodes.map((node) => {
                     const isSelected = selectedNodeId === String(node.id);
                     const isOnline = node.online === true;
+                    const paired = node.paired ?? 0;
+                    const maxCap = node.maxCapacity ?? 0;
+                    const freeSlots = Math.max(0, node.availableSlots ?? (maxCap - paired));
+                    const loadPct =
+                      isOnline && maxCap > 0
+                        ? Math.min(100, Math.round((paired / maxCap) * 100))
+                        : 0;
+                    const barColor =
+                      loadPct >= 90
+                        ? 'bg-rose-400'
+                        : loadPct >= 70
+                          ? 'bg-amber-400'
+                          : 'bg-emerald-400';
+
                     return (
                       <button
                         key={node.id}
                         type="button"
                         disabled={!isOnline}
                         onClick={() => handleSelectNode(node)}
-                        className={`portal-navy-node rounded-xl px-2.5 py-2 text-left cursor-pointer ${
+                        className={`portal-navy-node rounded-2xl p-3.5 text-left space-y-2.5 cursor-pointer ${
                           isSelected ? 'selected' : ''
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-[11px] font-bold text-white truncate">
-                            {node.name}
-                          </span>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`h-2 w-2 rounded-full shrink-0 ${
+                                  isOnline ? 'bg-emerald-400' : 'bg-rose-400'
+                                }`}
+                              />
+                              <span className="text-xs font-extrabold text-white truncate">
+                                {node.name}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-400 font-medium truncate mt-0.5">
+                              {node.host}
+                              {node.ramLabel ? ` · ${node.ramLabel.split(' (')[0]}` : ''}
+                            </p>
+                          </div>
+
                           <span
-                            className={`h-2 w-2 rounded-full shrink-0 ${
-                              isOnline ? 'bg-emerald-400' : 'bg-rose-400'
+                            className={`px-2 py-0.5 rounded-md font-mono text-[10px] font-bold shrink-0 tabular-nums border ${
+                              isOnline
+                                ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
+                                : 'bg-rose-500/15 border-rose-400/30 text-rose-300'
                             }`}
-                          />
+                          >
+                            {isOnline
+                              ? node.latency != null
+                                ? `${node.latency}ms`
+                                : 'ONLINE'
+                              : 'OFFLINE'}
+                          </span>
                         </div>
-                        <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-slate-400 tabular-nums">
-                          <span>{node.latency != null ? `${node.latency}ms` : 'OFF'}</span>
-                          <span>{node.paired ?? 0}p</span>
+
+                        <div className="grid grid-cols-3 gap-1.5 text-center rounded-xl bg-slate-950/60 border border-white/10 p-2 font-mono tabular-nums">
+                          <div>
+                            <span className="block text-[9px] uppercase tracking-wider text-slate-400">
+                              Paired
+                            </span>
+                            <span className="text-xs font-extrabold text-white">
+                              {paired}
+                            </span>
+                          </div>
+                          <div className="border-x border-white/10">
+                            <span className="block text-[9px] uppercase tracking-wider text-slate-400">
+                              Max
+                            </span>
+                            <span className="text-xs font-extrabold text-blue-300">
+                              {isOnline ? maxCap : 0}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-[9px] uppercase tracking-wider text-slate-400">
+                              Free
+                            </span>
+                            <span
+                              className={`text-xs font-extrabold ${
+                                freeSlots > 0 ? 'text-emerald-300' : 'text-rose-300'
+                              }`}
+                            >
+                              {isOnline ? freeSlots : 0}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all ${barColor}`}
+                              style={{ width: `${isOnline ? Math.max(4, loadPct) : 0}%` }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between text-[10px] font-semibold">
+                            <span className="text-slate-400">
+                              {isOnline ? `${loadPct}% load` : 'Server offline'}
+                            </span>
+                            <span className={isSelected ? 'text-blue-300 font-bold' : 'text-slate-400'}>
+                              {isSelected
+                                ? 'Selected'
+                                : isOnline
+                                  ? freeSlots > 0
+                                    ? 'Tap to use'
+                                    : 'Server full'
+                                  : 'Unavailable'}
+                            </span>
+                          </div>
                         </div>
                       </button>
                     );

@@ -38,6 +38,10 @@ export interface ClusterNodeInfo {
   online: boolean | null;
   latency: number | null;
   paired: number | null;
+  maxCapacity: number;
+  availableSlots: number;
+  ramLabel?: string | null;
+  isPrimary?: boolean;
 }
 
 export interface ClusterMetricsSummary {
@@ -46,6 +50,8 @@ export interface ClusterMetricsSummary {
   offlineCount: number;
   unknownCount: number;
   totalPaired: number;
+  totalCapacity: number;
+  availableSlots: number;
   averageLatencyMs: number | null;
 }
 
@@ -65,54 +71,76 @@ export const PORTAL_COMMAND_SHORTCUTS: PortalCommandShortcut[] = [
   { cmd: '.tagall', desc: 'Tag members and manage group protections', cat: 'GROUP', icon: '🛡️' },
 ];
 
-export const CLUSTER_NODE_COUNT = 49;
-
-const HOST_POOL = [
-  'Render-AP-1',
-  'Render-EU-1',
-  'Render-US-1',
-  'Edge-PK-1',
-  'Edge-SG-1',
-  'Cloud-IN-1',
-  'Worker-UK-1',
-];
+export interface RealWorkerInput {
+  online: boolean;
+  latencyMs: number | null;
+  activeSessions: number;
+  maxSessions: number;
+  provider?: string | null;
+  ramLabel?: string | null;
+}
 
 /**
- * Generates deterministic 49-node cluster status records anchored by live backend metrics.
+ * Builds real live server cluster records from the actual Primary server + configured Heroku workers.
+ * Never fabricates demo/fake nodes.
  */
 export function buildClusterNodes(options: {
   baseLatencyMs?: number;
   activePairedCount?: number;
+  maxLocalCapacity?: number;
+  primaryProvider?: string;
+  primaryRamLabel?: string | null;
   botConnected?: boolean;
+  workers?: RealWorkerInput[];
 } = {}): ClusterNodeInfo[] {
-  const baseLatency = Math.max(12, Math.min(250, options.baseLatencyMs || 38));
-  const pairedBase = Math.max(0, options.activePairedCount ?? 1);
+  const primaryLatency =
+    typeof options.baseLatencyMs === 'number' && options.baseLatencyMs > 0
+      ? Math.round(options.baseLatencyMs)
+      : 24;
+  const primaryPaired = Math.max(0, Math.round(options.activePairedCount ?? 0));
+  const primaryMax = Math.max(1, Math.round(options.maxLocalCapacity ?? 50));
+  const primaryProvider = options.primaryProvider || 'Heroku';
 
-  return Array.from({ length: CLUSTER_NODE_COUNT }, (_, idx) => {
-    const id = String(idx + 1);
-    const host = `${HOST_POOL[idx % HOST_POOL.length]}-${String((idx % 7) + 1).padStart(2, '0')}`;
-    const isOnline = idx !== 43 && idx !== 47;
-    const jitter = ((idx * 17) % 31) - 12;
-    const latency = isOnline ? Math.max(14, baseLatency + jitter) : null;
-    const paired = isOnline
-      ? idx === 0
-        ? Math.max(1, pairedBase)
-        : (idx * 3) % 5
-      : 0;
+  const primaryNode: ClusterNodeInfo = {
+    id: '1',
+    name: 'Server 1 (Primary)',
+    host: `${primaryProvider} · Primary`,
+    online: true,
+    latency: primaryLatency,
+    paired: primaryPaired,
+    maxCapacity: primaryMax,
+    availableSlots: Math.max(0, primaryMax - primaryPaired),
+    ramLabel: options.primaryRamLabel ?? null,
+    isPrimary: true,
+  };
+
+  const remoteNodes: ClusterNodeInfo[] = (options.workers || []).map((w, idx) => {
+    const id = String(idx + 2);
+    const isOnline = w.online === true;
+    const paired = isOnline ? Math.max(0, Math.round(w.activeSessions || 0)) : 0;
+    const maxCap = isOnline ? Math.max(1, Math.round(w.maxSessions || 0)) : 0;
+    const providerLabel = w.provider && w.provider !== 'Offline' ? w.provider : 'Heroku';
 
     return {
       id,
-      name: `Node ${id}`,
-      host,
+      name: `Server ${id}`,
+      host: isOnline ? `${providerLabel} · Worker` : 'Offline',
       online: isOnline,
-      latency,
+      latency: isOnline && typeof w.latencyMs === 'number' ? Math.round(w.latencyMs) : null,
       paired,
+      maxCapacity: maxCap,
+      availableSlots: isOnline ? Math.max(0, maxCap - paired) : 0,
+      ramLabel: isOnline ? (w.ramLabel ?? null) : null,
+      isPrimary: false,
     };
   });
+
+  return [primaryNode, ...remoteNodes];
 }
 
 /**
- * Computes aggregate metrics (online count, offline count, total paired, average latency) for the cluster.
+ * Computes aggregate live metrics (online count, offline count, total paired, total capacity,
+ * available slots, and average latency) across real configured servers.
  */
 export function computeClusterMetrics(
   nodes: ClusterNodeInfo[],
@@ -131,11 +159,21 @@ export function computeClusterMetrics(
       ? Math.round(latencies.reduce((acc, v) => acc + v, 0) / latencies.length)
       : null;
 
-  const summedPaired = nodes.reduce((acc, n) => acc + (typeof n.paired === 'number' ? n.paired : 0), 0);
+  const summedPaired = onlineNodes.reduce(
+    (acc, n) => acc + (typeof n.paired === 'number' && Number.isFinite(n.paired) ? n.paired : 0),
+    0
+  );
   const totalPaired =
     typeof overrideTotalPaired === 'number' && Number.isFinite(overrideTotalPaired)
       ? overrideTotalPaired
       : summedPaired;
+
+  const totalCapacity = onlineNodes.reduce(
+    (acc, n) => acc + (typeof n.maxCapacity === 'number' && Number.isFinite(n.maxCapacity) ? n.maxCapacity : 0),
+    0
+  );
+
+  const availableSlots = Math.max(0, totalCapacity - totalPaired);
 
   return {
     totalNodes: nodes.length,
@@ -143,6 +181,8 @@ export function computeClusterMetrics(
     offlineCount: offlineNodes.length,
     unknownCount: unknownNodes.length,
     totalPaired,
+    totalCapacity,
+    availableSlots,
     averageLatencyMs,
   };
 }

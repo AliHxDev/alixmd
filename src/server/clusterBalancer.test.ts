@@ -4,6 +4,7 @@ import {
   detectServerHardwareProfile,
   formatRamLabel,
   parseClusterWorkerUrls,
+  resolveEffectiveClusterWorkerUrls,
   resolveEffectiveLocalMaxSessions,
   selectClusterNodeForPairing,
   type ClusterWorkerNodeStatus,
@@ -89,6 +90,24 @@ test('parseClusterWorkerUrls normalizes multiline and comma-separated URLs and e
     'https://worker2.example.com',
     'https://node2.onrender.com',
   ]);
+});
+
+test('resolveEffectiveClusterWorkerUrls respects explicit empty clear in DB without resurrecting old env var URLs', () => {
+  // Never configured in DB yet -> falls back to env var
+  assert.equal(
+    resolveEffectiveClusterWorkerUrls(undefined, 'https://node2.herokuapp.com'),
+    'https://node2.herokuapp.com'
+  );
+  // Explicitly cleared in Admin Panel ("") -> stays empty, never resurrects old Hugging Face URL from env
+  assert.equal(
+    resolveEffectiveClusterWorkerUrls('', 'https://old-node.hf.space'),
+    ''
+  );
+  // Explicitly replaced in Admin Panel -> returns new Heroku URL
+  assert.equal(
+    resolveEffectiveClusterWorkerUrls('https://new-heroku-worker.herokuapp.com', 'https://old-node.hf.space'),
+    'https://new-heroku-worker.herokuapp.com'
+  );
 });
 
 test('selectClusterNodeForPairing load-balances across 1,000+ capacity worker pool, honors sticky affinity, and overflows on full/elevated local node', () => {

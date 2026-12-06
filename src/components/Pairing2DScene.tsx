@@ -307,7 +307,7 @@ export const Pairing2DScene: React.FC<Pairing2DSceneProps> = ({
           <circle cx="360" cy="105" r="2.8" fill="#fbbf24" className="anim-2d-blink-2" />
           <rect x="369" y="103" width="35" height="4" rx="2" fill="#3b82f6" opacity="0.7" />
 
-          {/* Floating 2D "49x" Node Badge */}
+          {/* Floating 2D "LIVE" Node Badge */}
           <g className="anim-2d-pop-badge">
             <rect x="404" y="16" width="38" height="20" rx="7" fill="url(#aliCobaltGrad)" />
             <text
@@ -315,11 +315,11 @@ export const Pairing2DScene: React.FC<Pairing2DSceneProps> = ({
               y="29.5"
               textAnchor="middle"
               fill="#ffffff"
-              fontSize="10"
+              fontSize="9.5"
               fontWeight="800"
               fontFamily="ui-monospace, monospace"
             >
-              49x
+              LIVE
             </text>
           </g>
         </g>

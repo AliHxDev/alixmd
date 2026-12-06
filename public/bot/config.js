@@ -6,7 +6,7 @@
 
 window.BOT_CONFIG = {
   // 1️⃣ Live Heroku Backend URL (aligillani.dev/bot calls this; direct Heroku visits auto-use same-origin):
-  BACKEND_API_URL: "https://aligillani-mdbot-50e58574e195.herokuapp.com",
+  BACKEND_API_URL: "https://ais-dev-zv4mwbzltopzxjubqbmign-527408117252.asia-east1.run.app",
 
   // 2️⃣ Branding & Navigation Links:
   BOT_NAME: "MR ALI MD",

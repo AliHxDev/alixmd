@@ -191,25 +191,54 @@ const handlePairingRequest = async (req: Request, res: Response) => {
 
     const isForwarded = Boolean(forwardedByCluster || req.headers['x-cluster-forwarded'] === '1');
     const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+    const manualRouteId = String(req.body?.nodeId || settings.cluster_route_node || 'auto').trim();
 
-    // 1. Multi-Server Cluster Load Balancer check (routes across Render + Cloud VPS worker nodes for 1,000+ users)
+    // 1. Multi-Server Cluster Load Balancer check (routes across real Primary + Heroku worker servers)
     if (!isForwarded && rawWorkers) {
       try {
         const remoteWorkers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url);
-        const strategy =
-          settings.cluster_load_balancer_strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded';
-        const decision = selectClusterNodeForPairing({
-          phone: validation.normalized,
-          strategy,
-          localNode: {
-            activeSessions: whatsappService.getActiveSessionCount(),
-            maxSessions: whatsappService.getMaxLocalSessionCapacity(),
-            memoryPressure: whatsappService.getMemoryPressureLevel(),
-            hasPhonePairedLocally: whatsappService.isPhonePairedLocally(validation.normalized),
-          },
-          remoteWorkers,
-          stickyPhoneWorkerMap: clusterBalancer.getStickyPhoneMap(),
-        });
+        let decision: ReturnType<typeof selectClusterNodeForPairing> | null = null;
+
+        // Honor explicit manual server selection if online & has capacity
+        if (manualRouteId && manualRouteId !== 'auto') {
+          const idxNum = parseInt(manualRouteId, 10);
+          if (idxNum === 1) {
+            decision = {
+              target: 'local',
+              nodeId: 'local',
+              nodeName: 'Server 1 (Primary)',
+              reason: 'Manual routing selected Primary Server 1',
+            };
+          } else if (Number.isFinite(idxNum) && idxNum >= 2) {
+            const chosenWorker = remoteWorkers[idxNum - 2];
+            if (chosenWorker && chosenWorker.online && chosenWorker.activeSessions < chosenWorker.maxSessions) {
+              decision = {
+                target: 'remote',
+                nodeId: chosenWorker.id,
+                nodeName: `Server ${idxNum}`,
+                workerUrl: chosenWorker.url,
+                reason: `Manual routing selected Server ${idxNum}`,
+              };
+            }
+          }
+        }
+
+        if (!decision) {
+          const strategy =
+            settings.cluster_load_balancer_strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded';
+          decision = selectClusterNodeForPairing({
+            phone: validation.normalized,
+            strategy,
+            localNode: {
+              activeSessions: whatsappService.getActiveSessionCount(),
+              maxSessions: whatsappService.getMaxLocalSessionCapacity(),
+              memoryPressure: whatsappService.getMemoryPressureLevel(),
+              hasPhonePairedLocally: whatsappService.isPhonePairedLocally(validation.normalized),
+            },
+            remoteWorkers,
+            stickyPhoneWorkerMap: clusterBalancer.getStickyPhoneMap(),
+          });
+        }
 
         if (decision.target === 'remote' && decision.workerUrl) {
           const forwarded = await clusterBalancer.forwardPairingRequestToWorker({
@@ -317,31 +346,51 @@ apiRouter.post('/pair/qr', async (req: Request, res: Response) => {
 });
 
 // 49-Node Cluster Telemetry & Routing Endpoints
-const buildClusterTelemetryPayload = () => {
+const buildClusterTelemetryPayload = async (forceProbe = false) => {
   const botStatus = whatsappService.getStatus();
   const keepAlive = keepAliveService.getStatus();
-  const connectedAccounts = botDb.getConnectedAccounts();
   const settings = botDb.getSettings();
-  const selectedNodeId = settings.cluster_route_node || 'auto';
+  const hw = clusterBalancer.getHardwareProfile();
 
-  const baseLatencyMs = keepAlive.lastPingLatencyMs > 0 ? keepAlive.lastPingLatencyMs : 36;
-  const activePairedCount = Math.max(
-    botStatus.connected ? 1 : 0,
-    connectedAccounts.length
-  );
+  const baseLatencyMs = keepAlive.lastPingLatencyMs > 0 ? keepAlive.lastPingLatencyMs : 22;
+  const localActive = whatsappService.getActiveSessionCount();
+  const localMax = whatsappService.getMaxLocalSessionCapacity();
+
+  const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+  const remoteWorkers = rawWorkers
+    ? await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, forceProbe)
+    : [];
 
   const nodes = buildClusterNodes({
     baseLatencyMs,
-    activePairedCount,
+    activePairedCount: localActive,
+    maxLocalCapacity: localMax,
+    primaryProvider: hw.provider,
+    primaryRamLabel: formatRamLabel(hw.detectedRamMb),
     botConnected: botStatus.connected,
+    workers: remoteWorkers.map((w) => ({
+      online: w.online,
+      latencyMs: w.latencyMs,
+      activeSessions: w.activeSessions,
+      maxSessions: w.maxSessions,
+      provider: w.provider,
+      ramLabel: w.detectedRamMb ? formatRamLabel(w.detectedRamMb) : null,
+    })),
   });
 
   const metrics = computeClusterMetrics(nodes);
+  const savedRoute = String(settings.cluster_route_node || 'auto');
+  const validNodeIds = new Set(nodes.map((n) => n.id));
+  const selectedNodeId =
+    savedRoute === 'auto' || validNodeIds.has(savedRoute) ? savedRoute : 'auto';
 
   return {
     success: true,
     nodes,
+    totalNodes: metrics.totalNodes,
     totalPaired: metrics.totalPaired,
+    totalCapacity: metrics.totalCapacity,
+    availableSlots: metrics.availableSlots,
     onlineNodes: metrics.onlineCount,
     averageLatencyMs: metrics.averageLatencyMs,
     selectedNodeId,
@@ -349,23 +398,36 @@ const buildClusterTelemetryPayload = () => {
   };
 };
 
-apiRouter.get('/cluster/status', (_req: Request, res: Response) => {
-  res.json(buildClusterTelemetryPayload());
+apiRouter.get('/cluster/status', async (_req: Request, res: Response) => {
+  try {
+    res.json(await buildClusterTelemetryPayload(false));
+  } catch (err: any) {
+    res.status(500).json({ success: false, message: err?.message || 'Failed to load server cluster status' });
+  }
 });
 
-apiRouter.post('/cluster/ping', (_req: Request, res: Response) => {
-  res.json(buildClusterTelemetryPayload());
+apiRouter.post('/cluster/ping', async (_req: Request, res: Response) => {
+  try {
+    res.json(await buildClusterTelemetryPayload(true));
+  } catch (err: any) {
+    res.status(500).json({ success: false, message: err?.message || 'Failed to ping cluster servers' });
+  }
 });
 
 apiRouter.post('/cluster/route', (req: Request, res: Response) => {
   const { mode, nodeId } = req.body || {};
+  const settings = botDb.getSettings();
+  const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+  const configuredWorkerCount = parseClusterWorkerUrls(rawWorkers, settings.render_url).length;
+  const maxServerId = 1 + configuredWorkerCount;
+
   if (mode === 'manual' && nodeId) {
     const cleanId = String(nodeId).replace(/[^0-9]/g, '');
     const num = parseInt(cleanId, 10);
-    if (!num || num < 1 || num > 49) {
+    if (!num || num < 1 || num > maxServerId) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid cluster node ID. Select a node between 1 and 49.',
+        message: `Invalid server ID. Select an active server between 1 and ${maxServerId}.`,
       });
     }
     botDb.updateSetting('cluster_route_node', String(num));
@@ -373,7 +435,7 @@ apiRouter.post('/cluster/route', (req: Request, res: Response) => {
       success: true,
       mode: 'manual',
       nodeId: String(num),
-      message: `Manual routing set to Node ${num}`,
+      message: `Manual routing set to Server ${num}`,
     });
   }
 
@@ -435,6 +497,7 @@ const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?
 
 apiRouter.get('/admin/cluster', requireAdminAuth, async (_req: Request, res: Response) => {
   try {
+    await whatsappService.waitForCloudVaultBootstrap(300);
     const data = await buildAdminClusterSnapshot(false);
     res.json({ success: true, data });
   } catch (err: any) {
@@ -444,13 +507,28 @@ apiRouter.get('/admin/cluster', requireAdminAuth, async (_req: Request, res: Res
 
 apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, res: Response) => {
   try {
+    await whatsappService.waitForCloudVaultBootstrap(4000);
     const settings = botDb.getSettings();
     const workerUrls = typeof req.body?.workerUrls === 'string' ? req.body.workerUrls : undefined;
     const strategy = typeof req.body?.strategy === 'string' ? req.body.strategy : undefined;
 
     let normalizedRaw = workerUrls;
     if (workerUrls !== undefined) {
-      const cleanedList = parseClusterWorkerUrls(workerUrls, settings.render_url);
+      const trimmedInput = workerUrls.trim();
+      const parsedWithoutSelfFilter = parseClusterWorkerUrls(trimmedInput);
+      const cleanedList = parseClusterWorkerUrls(trimmedInput, settings.render_url);
+      if (trimmedInput.length > 0 && parsedWithoutSelfFilter.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'Please enter a valid Heroku App URL (e.g. https://your-worker-app.herokuapp.com).',
+        });
+      }
+      if (trimmedInput.length > 0 && parsedWithoutSelfFilter.length > 0 && cleanedList.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'That URL is already your Primary Server (Server 1). Enter a separate Heroku worker app URL.',
+        });
+      }
       normalizedRaw = cleanedList.join('\n');
       botDb.updateSetting('cluster_worker_urls', normalizedRaw);
     }
@@ -466,7 +544,7 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
         `Updated Heroku worker pool (${parseClusterWorkerUrls(normalizedRaw || '', settings.render_url).length} worker URLs)`,
         ip
       );
-      void whatsappService.syncAdminStateToCloudVault(2000).catch(() => {});
+      await whatsappService.syncAdminStateToCloudVault(4000);
     }
 
     const data = await buildAdminClusterSnapshot(true, normalizedRaw);
@@ -1535,12 +1613,19 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
     let count = 0;
     for (const [k, v] of Object.entries(settings)) {
       if (typeof k === 'string' && v !== undefined) {
-        // Never allow stale admin dashboard snapshots to overwrite live WhatsApp per-session
-        // preferences (autoreact, antiedit, autoread, custom prefix, schedules, per-session mode).
+        // Never allow stale admin dashboard form snapshots to overwrite live per-session
+        // preferences, Heroku worker cluster configuration, or internal system keys.
         if (
           k.startsWith('session_prefs_') ||
           k.startsWith('bot_mode_session_') ||
-          k === 'group_time_schedules_v1'
+          k === 'group_time_schedules_v1' ||
+          k === 'cluster_worker_urls' ||
+          k === 'cluster_load_balancer_strategy' ||
+          k === 'cluster_route_node' ||
+          k === 'deleted_builtin_commands_v1' ||
+          k === 'menu_image_data_uri' ||
+          k === 'purged_all_except_menu_pair_v2' ||
+          k === 'unified_10_categories_v1'
         ) {
           continue;
         }
@@ -1569,7 +1654,11 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
     }
     await whatsappService.syncAdminStateToCloudVault(4000);
     botDb.logAudit('UPDATE_SETTINGS_BATCH', `Updated ${count} bot settings in batch`, ip);
-    return res.json({ success: true, message: `${count} settings updated successfully.` });
+    return res.json({
+      success: true,
+      message: `${count} settings updated successfully.`,
+      data: botDb.getSettings(),
+    });
   }
 
   if (!key || typeof key !== 'string' || value === undefined) {

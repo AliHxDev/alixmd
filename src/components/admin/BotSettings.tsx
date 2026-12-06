@@ -261,23 +261,74 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
     }
   };
 
+  const BOT_SETTINGS_FORM_KEYS = [
+    'bot_name',
+    'prefix',
+    'owner_name',
+    'auto_read',
+    'welcome_msg_enabled',
+    'response_footer',
+    'anti_spam_cooldown',
+    'menu_image_enabled',
+    'menu_image_url',
+    'render_url',
+    'keep_alive_enabled',
+    'keep_alive_interval_minutes',
+    'custom_pairing_code_enabled',
+    'custom_pairing_code',
+    'menu_forward_channel_enabled',
+    'menu_forward_channel_link',
+    'menu_forward_channel_jid',
+    'menu_forward_channel_name',
+    'bot_mode',
+  ] as const;
+
   const handleSaveAll = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    const botName = (settings.bot_name || '').trim();
+    const prefix = (settings.prefix || '').trim();
+    if (!botName) {
+      setStatusMessage({ type: 'error', text: 'Bot Display Name cannot be empty.' });
+      return;
+    }
+    if (!prefix) {
+      setStatusMessage({ type: 'error', text: 'Command Prefix cannot be empty.' });
+      return;
+    }
+
     setIsSaving(true);
     setStatusMessage(null);
 
     try {
+      // Build a clean payload containing ONLY form-managed settings (never overwrite cluster_worker_urls,
+      // menu_image_data_uri, deleted commands, or per-session preferences with stale state)
+      const payload: Record<string, string> = {};
+      for (const k of BOT_SETTINGS_FORM_KEYS) {
+        if (settings[k] !== undefined) {
+          payload[k] = String(settings[k]);
+        }
+      }
+      payload.bot_name = botName;
+      payload.prefix = prefix;
+
+      // Auto-normalize Heroku App URL if user omitted https://
+      if (payload.render_url) {
+        const trimmedUrl = payload.render_url.trim().replace(/\/+$/, '');
+        payload.render_url =
+          trimmedUrl && !/^https?:\/\//i.test(trimmedUrl) ? `https://${trimmedUrl}` : trimmedUrl;
+      }
+
       if (onSaveBatchSettings) {
-        await onSaveBatchSettings(settings);
+        await onSaveBatchSettings(payload);
       } else {
-        // Fallback: save individually
-        for (const [k, v] of Object.entries(settings)) {
+        for (const [k, v] of Object.entries(payload)) {
           await onSaveSetting(k, v);
         }
       }
 
-      // Sync with KeepAliveService and Vercel edge rewrites
-      if (settings.render_url) {
+      // Sync with KeepAliveService and static configs
+      if (payload.render_url) {
         try {
           await apiFetch('/api/admin/render-url', {
             method: 'POST',
@@ -286,18 +337,19 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
               Authorization: `Bearer ${token}`,
             },
             body: JSON.stringify({
-              renderUrl: settings.render_url,
-              enabled: settings.keep_alive_enabled !== 'false',
-              intervalMinutes: parseInt(settings.keep_alive_interval_minutes || '10', 10),
+              renderUrl: payload.render_url,
+              enabled: payload.keep_alive_enabled !== 'false',
+              intervalMinutes: parseInt(payload.keep_alive_interval_minutes || '10', 10),
               testImmediately: false,
             }),
           });
         } catch {
-          // ignore
+          // ignore non-fatal keep-alive sync warning
         }
       }
 
-      setStatusMessage({ type: 'success', text: 'All bot and deployment settings updated successfully!' });
+      setSettings((prev) => ({ ...prev, ...payload }));
+      setStatusMessage({ type: 'success', text: 'All bot and deployment settings saved successfully!' });
       onRefresh();
     } catch (err: any) {
       setStatusMessage({ type: 'error', text: err.message || 'Failed to update settings.' });
@@ -375,7 +427,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
         </div>
       )}
 
-      <form onSubmit={handleSaveAll} className="space-y-6">
+      <form onSubmit={handleSaveAll} noValidate className="space-y-6">
         {/* Section 1: Identity & Triggers */}
         <div className="glass-panel-glow rounded-2xl p-6 border-slate-800 space-y-4">
           <div className="flex items-center space-x-2 border-b border-slate-800/80 pb-3">
@@ -1231,7 +1283,8 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
               </label>
               <div className="flex gap-2">
                 <input
-                  type="url"
+                  type="text"
+                  inputMode="url"
                   value={settings.render_url || ''}
                   onChange={(e) => {
                     handleChange('render_url', e.target.value);
@@ -1315,11 +1368,6 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
           </div>
         </div>
 
-        {/* ==================================================== */}
-        {/* HEROKU WORKER SERVERS (MULTI-SERVER AUTO SCALING)    */}
-        {/* ==================================================== */}
-        <HerokuWorkersCard token={token} primaryAppUrl={settings.render_url} />
-
         {/* Live Preview Box */}
         <div className="glass-panel rounded-2xl p-5 border-slate-800 space-y-2">
           <div className="flex items-center space-x-1.5 text-xs text-slate-400">
@@ -1354,6 +1402,13 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
           </button>
         </div>
       </form>
+
+      {/* ==================================================== */}
+      {/* HEROKU WORKER SERVERS (INDEPENDENT LIVE AUTO-SAVE)   */}
+      {/* Mounted outside <form> so edits save instantly and   */}
+      {/* can never be overwritten by BotSettings batch saves. */}
+      {/* ==================================================== */}
+      <HerokuWorkersCard token={token} primaryAppUrl={settings.render_url} />
     </div>
   );
 };

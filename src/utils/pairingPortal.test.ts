@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  CLUSTER_NODE_COUNT,
   FEI_COMMANDS_CATALOG,
   FEI_MENU_SECTIONS,
   PORTAL_COMMAND_SHORTCUTS,
@@ -21,25 +20,57 @@ test('getFeaturedMainCommands returns the 12 core highlighted commands including
   assert.deepEqual(featured.slice(0, 3).map((c) => c.name), ['menu', 'swipemenu', 'pair']);
 });
 
-test('buildClusterNodes generates 49 nodes with deterministic hosts and latency', () => {
-  const nodes = buildClusterNodes({ baseLatencyMs: 42, activePairedCount: 3 });
-  assert.equal(nodes.length, CLUSTER_NODE_COUNT);
+test('buildClusterNodes builds ONLY real Primary + configured Heroku worker servers with exact capacity & free slots', () => {
+  const nodes = buildClusterNodes({
+    baseLatencyMs: 28,
+    activePairedCount: 12,
+    maxLocalCapacity: 50,
+    primaryProvider: 'Heroku',
+    primaryRamLabel: '1 GB (1,024 MB)',
+    workers: [
+      { online: true, latencyMs: 44, activeSessions: 8, maxSessions: 50, provider: 'Heroku', ramLabel: '1 GB (1,024 MB)' },
+      { online: false, latencyMs: null, activeSessions: 0, maxSessions: 0, provider: 'Offline' },
+    ],
+  });
+  assert.equal(nodes.length, 3);
   assert.equal(nodes[0].id, '1');
-  assert.equal(nodes[0].name, 'Node 1');
+  assert.equal(nodes[0].name, 'Server 1 (Primary)');
   assert.equal(nodes[0].online, true);
-  assert.ok(typeof nodes[0].latency === 'number' && nodes[0].latency > 0);
-  assert.equal(nodes[0].paired, 3);
+  assert.equal(nodes[0].paired, 12);
+  assert.equal(nodes[0].maxCapacity, 50);
+  assert.equal(nodes[0].availableSlots, 38);
+
+  assert.equal(nodes[1].id, '2');
+  assert.equal(nodes[1].name, 'Server 2');
+  assert.equal(nodes[1].paired, 8);
+  assert.equal(nodes[1].maxCapacity, 50);
+  assert.equal(nodes[1].availableSlots, 42);
+
+  assert.equal(nodes[2].id, '3');
+  assert.equal(nodes[2].online, false);
+  assert.equal(nodes[2].maxCapacity, 0);
+  assert.equal(nodes[2].availableSlots, 0);
 });
 
-test('computeClusterMetrics calculates online, offline, paired, and average latency accurately', () => {
-  const nodes = buildClusterNodes({ baseLatencyMs: 40, activePairedCount: 5 });
+test('computeClusterMetrics calculates online, offline, paired, totalCapacity, availableSlots, and average latency accurately', () => {
+  const nodes = buildClusterNodes({
+    baseLatencyMs: 30,
+    activePairedCount: 15,
+    maxLocalCapacity: 50,
+    workers: [
+      { online: true, latencyMs: 50, activeSessions: 10, maxSessions: 50, provider: 'Heroku' },
+      { online: false, latencyMs: null, activeSessions: 0, maxSessions: 0, provider: 'Offline' },
+    ],
+  });
   const summary = computeClusterMetrics(nodes);
-  assert.equal(summary.totalNodes, 49);
-  assert.equal(summary.onlineCount, 47);
-  assert.equal(summary.offlineCount, 2);
+  assert.equal(summary.totalNodes, 3);
+  assert.equal(summary.onlineCount, 2);
+  assert.equal(summary.offlineCount, 1);
   assert.equal(summary.unknownCount, 0);
-  assert.ok(summary.totalPaired >= 5);
-  assert.ok(typeof summary.averageLatencyMs === 'number' && summary.averageLatencyMs > 10);
+  assert.equal(summary.totalPaired, 25);
+  assert.equal(summary.totalCapacity, 100);
+  assert.equal(summary.availableSlots, 75);
+  assert.equal(summary.averageLatencyMs, 40);
 });
 
 test('filterPortalCommands filters by category and returns all for All', () => {

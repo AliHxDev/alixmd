@@ -123,7 +123,10 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
     fetchCluster();
   }, [fetchCluster]);
 
-  const syncWorkers = async (payload: { workerUrls?: string; strategy?: string }, successMsg: string) => {
+  const syncWorkers = async (
+    payload: { workerUrls?: string; strategy?: string },
+    successMsg: string
+  ): Promise<boolean> => {
     setIsBusy(true);
     setFeedback(null);
     try {
@@ -136,18 +139,20 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
         },
         body: JSON.stringify(payload),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success || !json.data) {
-        throw new Error(json.error || 'Failed to update Heroku worker servers.');
+        throw new Error(json.error || `Failed to save worker servers (HTTP ${res.status}).`);
       }
       setCluster(json.data);
       setBulkText(json.data.workerUrlsRaw || '');
       setFeedback({ type: 'success', text: successMsg });
+      return true;
     } catch (err: any) {
       setFeedback({
         type: 'error',
-        text: err?.message || 'Could not reach worker server.',
+        text: err?.message || 'Could not save worker server.',
       });
+      return false;
     } finally {
       setIsBusy(false);
     }
@@ -167,7 +172,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
     if (normalizedPrimary && clean.toLowerCase() === normalizedPrimary.toLowerCase()) {
       setFeedback({
         type: 'error',
-        text: 'This is already your Primary Server URL. Enter an additional Heroku worker URL.',
+        text: 'This is already your Primary Server (Server 1). Enter a separate Heroku worker app URL.',
       });
       return;
     }
@@ -182,11 +187,13 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
     }
 
     const updatedRaw = [...existing, clean].join('\n');
-    setNewWorkerUrl('');
-    await syncWorkers(
+    const ok = await syncWorkers(
       { workerUrls: updatedRaw },
-      `Worker added & probed (${clean.replace(/^https?:\/\//, '')}).`
+      `Saved & connected (${clean.replace(/^https?:\/\//, '')}).`
     );
+    if (ok) {
+      setNewWorkerUrl('');
+    }
   };
 
   const handleRemoveWorker = async (urlToRemove: string) => {
@@ -195,7 +202,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
       .filter((u) => u.toLowerCase() !== urlToRemove.toLowerCase());
     await syncWorkers(
       { workerUrls: remaining.join('\n') },
-      'Worker server removed from cluster pool.'
+      'Worker server permanently removed & synced.'
     );
   };
 
@@ -376,7 +383,8 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
           <div className="flex flex-col sm:flex-row gap-2">
             <input
               id="new-heroku-worker-input"
-              type="url"
+              type="text"
+              inputMode="url"
               value={newWorkerUrl}
               onChange={(e) => {
                 setNewWorkerUrl(e.target.value);
