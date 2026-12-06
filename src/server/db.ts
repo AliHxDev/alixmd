@@ -732,6 +732,24 @@ export class BotDatabase {
         .prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)')
         .run('menu_forward_channel_jid', '');
     }
+
+    const resetForeignJidV3 = (getSetting.get('reset_foreign_channel_jid_v3') as { value?: string } | undefined)?.value;
+    if (resetForeignJidV3 !== 'true') {
+      this.db
+        .prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)')
+        .run('menu_forward_channel_jid', '');
+      this.db
+        .prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)')
+        .run('menu_forward_channel_server_msg_id', '');
+      try {
+        this.db
+          .prepare("UPDATE bot_auto_joins SET resolved_jid = NULL, last_status = 'pending' WHERE type = 'channel'")
+          .run();
+      } catch {}
+      this.db
+        .prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)')
+        .run('reset_foreign_channel_jid_v3', 'true');
+    }
   }
 
   private seedDefaultAutoJoins() {

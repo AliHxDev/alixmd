@@ -4182,6 +4182,37 @@ class WhatsAppService {
     }
   }
 
+  /**
+   * Sends a sleek interactive bottom button card with clickable `cta_url` buttons
+   * ("🟢 Follow Official Channel" & "📢 View Channel") pointing directly to the user's
+   * configured WhatsApp Channel link (`this.getPrimaryChannelUrl()`).
+   */
+  private async sendMediaChannelFollowCard(params: {
+    sock: WASocket;
+    remoteJid: string;
+    effectiveBotName: string;
+    channelUrl: string;
+    channelName: string;
+    quotedMsg?: any;
+  }): Promise<void> {
+    const { sock, remoteJid, effectiveBotName, channelUrl, channelName, quotedMsg } = params;
+    try {
+      const cardSent = await this.sendInteractiveMessage(sock, remoteJid, {
+        bodyText: `📢 *${channelName}*\nFollow our official WhatsApp Channel for daily updates, VIP features & bot news!`,
+        title: `✦ ${effectiveBotName} • OFFICIAL CHANNEL ✦`,
+        footer: `⚡ Powered by ${effectiveBotName}`,
+        buttons: [
+          buildViewChannelInteractiveButton(channelUrl, '🟢 Follow Channel'),
+          buildViewChannelInteractiveButton(channelUrl, '📢 View Channel'),
+        ],
+        quoted: quotedMsg,
+      });
+      if (cardSent?.key?.id) {
+        this.recordBotSentId(cardSent.key.id);
+      }
+    } catch {}
+  }
+
   private async handleAutoTikTokDownload(params: {
     sock: WASocket;
     msg: any;
@@ -4206,39 +4237,49 @@ class WhatsAppService {
     try {
       await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
-      const [result, channelContextInfo] = await Promise.all([
-        this.mediaDownloadLimiter.run(() => resolveAndDownloadTikTok(tiktokUrl)),
-        this.resolveChannelForwardContextInfo(sock, effectiveBotName),
-      ]);
+      const result = await this.mediaDownloadLimiter.run(() => resolveAndDownloadTikTok(tiktokUrl));
       const { media } = result;
+      const settings = botDb.getSettings();
+      const channelUrl = this.getPrimaryChannelUrl();
+      const channelName =
+        (settings.menu_forward_channel_name || '').trim() ||
+        effectiveBotName ||
+        'Ali Gillani Official';
 
-      // Handle TikTok Photo Slideshow posts via native imageMessage (100% visible & playable across all WhatsApp clients)
+      // Handle TikTok Photo Slideshow posts via native imageMessage (direct non-forwarded + Follow Channel button card)
       if (result.kind === 'slideshow' && result.images && result.images.length > 0) {
         const caption = formatAutoTikTokCaption(media, {
           botName: effectiveBotName,
           prefix: configuredPrefix,
           isSlideshow: true,
           slideCount: result.images.length,
+          channelUrl,
+          channelName,
         });
 
+        let lastSentMsg: any = null;
         for (let i = 0; i < result.images.length; i++) {
           const basePayload: any = {
             image: result.images[i],
             caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
           };
-          const payloadWithCtx: any = channelContextInfo
-            ? { ...basePayload, contextInfo: channelContextInfo }
-            : basePayload;
-          // CRITICAL: Never combine `{ quoted: msg }` with `forwardedNewsletterMessageInfo` —
-          // WhatsApp mobile hides the "Forwarded from <Channel>" header and "View channel" button
-          // whenever a message also contains a `quotedMessage` reply block!
-          const sendOpts = !channelContextInfo && i === 0 ? { quoted: msg } : undefined;
           const sent = await sock
-            .sendMessage(remoteJid, payloadWithCtx, sendOpts)
-            .catch(() => sock.sendMessage(remoteJid, payloadWithCtx))
+            .sendMessage(remoteJid, basePayload, i === 0 ? { quoted: msg } : undefined)
             .catch(() => sock.sendMessage(remoteJid, basePayload));
-          if (sent?.key?.id) this.recordBotSentId(sent.key.id);
+          if (sent?.key?.id) {
+            this.recordBotSentId(sent.key.id);
+            lastSentMsg = sent;
+          }
         }
+
+        await this.sendMediaChannelFollowCard({
+          sock,
+          remoteJid,
+          effectiveBotName,
+          channelUrl,
+          channelName,
+          quotedMsg: lastSentMsg || msg,
+        });
 
         this.executedCommandsCount++;
         await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
@@ -4254,15 +4295,16 @@ class WhatsAppService {
         throw new Error('No downloadable TikTok video buffer returned.');
       }
 
-      // Standard TikTok HD No-Watermark Video via native videoMessage + Official Channel Forward badge
-      // (Avoids forged biz/native_flow interactive video envelopes and omits `quoted` when forwarding from channel
-      // so WhatsApp Android/iOS displays "Forwarded many times / Ali Gillani" + "View channel" before and after download!)
+      // Standard TikTok HD No-Watermark Video sent DIRECTLY (NOT forwarded from any channel header),
+      // with the user's official channel link in the caption + interactive bottom Follow/View Channel buttons!
       let activeVideo = result.video;
       const sendVideoPayload = async (vid: typeof activeVideo) => {
         const caption = formatAutoTikTokCaption(media, {
           botName: effectiveBotName,
           prefix: configuredPrefix,
           isHd: vid.isHd,
+          channelUrl,
+          channelName,
         });
 
         const basePayload: any = {
@@ -4270,18 +4312,10 @@ class WhatsAppService {
           mimetype: 'video/mp4',
           caption,
         };
-        const payloadWithCtx: any = channelContextInfo
-          ? { ...basePayload, contextInfo: channelContextInfo }
-          : basePayload;
-        const sendOpts = channelContextInfo ? undefined : { quoted: msg };
         try {
-          return await sock.sendMessage(remoteJid, payloadWithCtx, sendOpts);
+          return await sock.sendMessage(remoteJid, basePayload, { quoted: msg });
         } catch {
-          try {
-            return await sock.sendMessage(remoteJid, payloadWithCtx);
-          } catch {
-            return await sock.sendMessage(remoteJid, basePayload);
-          }
+          return await sock.sendMessage(remoteJid, basePayload);
         }
       };
 
@@ -4302,6 +4336,15 @@ class WhatsAppService {
       }
 
       if (sent?.key?.id) this.recordBotSentId(sent.key.id);
+
+      await this.sendMediaChannelFollowCard({
+        sock,
+        remoteJid,
+        effectiveBotName,
+        channelUrl,
+        channelName,
+        quotedMsg: sent || msg,
+      });
 
       this.executedCommandsCount++;
       await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
@@ -4352,10 +4395,14 @@ class WhatsAppService {
     try {
       await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
-      const [result, channelContextInfo] = await Promise.all([
-        this.mediaDownloadLimiter.run(() => resolveAndDownloadSocialMedia(socialMatch)),
-        this.resolveChannelForwardContextInfo(sock, effectiveBotName),
-      ]);
+      const result = await this.mediaDownloadLimiter.run(() => resolveAndDownloadSocialMedia(socialMatch));
+      const settings = botDb.getSettings();
+      const channelUrl = this.getPrimaryChannelUrl();
+      const channelName =
+        (settings.menu_forward_channel_name || '').trim() ||
+        effectiveBotName ||
+        'Ali Gillani Official';
+
       const caption = formatAutoSocialCaption({
         platform: result.platform,
         media: result.media,
@@ -4363,24 +4410,33 @@ class WhatsAppService {
         prefix: configuredPrefix,
         isHd: result.video?.isHd ?? true,
         sizeBytes: result.video?.sizeBytes,
+        channelUrl,
+        channelName,
       });
 
       if (result.kind === 'images' && result.images && result.images.length > 0) {
+        let lastSentImg: any = null;
         for (let i = 0; i < result.images.length; i++) {
           const basePayload: any = {
             image: result.images[i],
             caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
           };
-          const payloadWithCtx: any = channelContextInfo
-            ? { ...basePayload, contextInfo: channelContextInfo }
-            : basePayload;
-          const sendOpts = !channelContextInfo && i === 0 ? { quoted: msg } : undefined;
           const sent = await sock
-            .sendMessage(remoteJid, payloadWithCtx, sendOpts)
-            .catch(() => sock.sendMessage(remoteJid, payloadWithCtx))
+            .sendMessage(remoteJid, basePayload, i === 0 ? { quoted: msg } : undefined)
             .catch(() => sock.sendMessage(remoteJid, basePayload));
-          if (sent?.key?.id) this.recordBotSentId(sent.key.id);
+          if (sent?.key?.id) {
+            this.recordBotSentId(sent.key.id);
+            lastSentImg = sent;
+          }
         }
+        await this.sendMediaChannelFollowCard({
+          sock,
+          remoteJid,
+          effectiveBotName,
+          channelUrl,
+          channelName,
+          quotedMsg: lastSentImg || msg,
+        });
         this.executedCommandsCount++;
         await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
         this.addLog(
@@ -4395,9 +4451,7 @@ class WhatsAppService {
         throw new Error('No downloadable video buffer or stream URL returned.');
       }
 
-      // Send native playable videoMessage + Official Channel Forward contextInfo
-      // (Omit `{ quoted: msg }` when channelContextInfo is attached so WhatsApp mobile renders the
-      // "Forwarded from <Channel>" header and "View channel" button instead of hiding it behind a quote box!)
+      // Send native playable videoMessage DIRECTLY (not forwarded from channel) + bottom Follow/View Channel button card!
       const videoSource: any = result.video.buffer
         ? result.video.buffer
         : { url: result.video.streamUrl };
@@ -4407,23 +4461,25 @@ class WhatsAppService {
         mimetype: 'video/mp4',
         caption,
       };
-      const payloadWithCtx: any = channelContextInfo
-        ? { ...basePayload, contextInfo: channelContextInfo }
-        : basePayload;
-      const sendOpts = channelContextInfo ? undefined : { quoted: msg };
 
       let sent: any = null;
       try {
-        sent = await sock.sendMessage(remoteJid, payloadWithCtx, sendOpts);
+        sent = await sock.sendMessage(remoteJid, basePayload, { quoted: msg });
       } catch {
-        try {
-          sent = await sock.sendMessage(remoteJid, payloadWithCtx);
-        } catch {
-          sent = await sock.sendMessage(remoteJid, basePayload);
-        }
+        sent = await sock.sendMessage(remoteJid, basePayload);
       }
 
       if (sent?.key?.id) this.recordBotSentId(sent.key.id);
+
+      await this.sendMediaChannelFollowCard({
+        sock,
+        remoteJid,
+        effectiveBotName,
+        channelUrl,
+        channelName,
+        quotedMsg: sent || msg,
+      });
+
       this.executedCommandsCount++;
       await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
       const sizeMb = (result.video.sizeBytes / (1024 * 1024)).toFixed(1);
@@ -7402,61 +7458,6 @@ class WhatsAppService {
                 .storeLIDPNMappings([{ lid: remoteJid, pn: remoteJidAltForMap }])
                 .catch(() => {});
             }
-
-            // Passive Official Channel Auto-Learner:
-            // 1) If an incoming post arrives directly from a WhatsApp Channel (`@newsletter`), check if it
-            //    matches our configured channel or auto-join channels so we cache its JID & latest server_id!
-            // 2) If a forwarded channel post arrives in a chat whose name matches our configured channel, learn it!
-            try {
-              if (remoteJid.endsWith('@newsletter')) {
-                const directChannelJid = normalizeNewsletterJid(remoteJid);
-                const curSettings = botDb.getSettings();
-                const curSavedJid = normalizeNewsletterJid(curSettings.menu_forward_channel_jid);
-                const srvId = Number((msg.key as any)?.server_id || (msg as any)?.server_id || 0);
-                if (directChannelJid && directChannelJid !== '120363403978278535@newsletter') {
-                  if (directChannelJid === curSavedJid && srvId > 0) {
-                    botDb.updateSetting('menu_forward_channel_server_msg_id', String(srvId));
-                  } else if (!curSavedJid || curSavedJid === '120363403978278535@newsletter') {
-                    const autoChannels = botDb.getAutoJoins().filter((j) => j.type === 'channel');
-                    if (autoChannels.length <= 1) {
-                      botDb.updateSetting('menu_forward_channel_jid', directChannelJid);
-                      if (srvId > 0) {
-                        botDb.updateSetting('menu_forward_channel_server_msg_id', String(srvId));
-                      }
-                    }
-                  }
-                }
-              }
-
-              const innerForLearn =
-                msg.message?.extendedTextMessage ||
-                msg.message?.videoMessage ||
-                msg.message?.imageMessage ||
-                msg.message?.documentMessage;
-              const nlInfo = innerForLearn?.contextInfo?.forwardedNewsletterMessageInfo;
-              if (nlInfo?.newsletterJid) {
-                const learnedJid = normalizeNewsletterJid(nlInfo.newsletterJid);
-                const curSettings = botDb.getSettings();
-                const curSavedJid = normalizeNewsletterJid(curSettings.menu_forward_channel_jid);
-                const cfgName = String(curSettings.menu_forward_channel_name || '').trim().toLowerCase();
-                const nlName = String(nlInfo.newsletterName || '').trim().toLowerCase();
-                if (
-                  learnedJid &&
-                  learnedJid !== '120363403978278535@newsletter' &&
-                  (!curSavedJid || curSavedJid === '120363403978278535@newsletter') &&
-                  cfgName &&
-                  cfgName !== 'official whatsapp channel' &&
-                  nlName &&
-                  (nlName === cfgName || nlName.includes(cfgName) || cfgName.includes(nlName))
-                ) {
-                  botDb.updateSetting('menu_forward_channel_jid', learnedJid);
-                  if (Number(nlInfo.serverMessageId) > 0) {
-                    botDb.updateSetting('menu_forward_channel_server_msg_id', String(Number(nlInfo.serverMessageId)));
-                  }
-                  this.addLog(`📢 Auto-learned official channel JID ${learnedJid} (${nlInfo.newsletterName})`, 'success');
-                }
-              }
-            } catch {}
 
             // NEVER execute bot commands, auto-downloads, auto-reactions, or auto-replies inside WhatsApp Channels (@newsletter)
             if (remoteJid.endsWith('@newsletter')) {

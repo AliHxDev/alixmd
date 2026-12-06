@@ -265,7 +265,10 @@ export function buildChannelForwardContext(params: {
   };
 }
 
-export function buildViewChannelInteractiveButton(channelUrl?: string | null): {
+export function buildViewChannelInteractiveButton(
+  channelUrl?: string | null,
+  displayText: string = 'View channel'
+): {
   name: 'cta_url';
   buttonParamsJson: string;
 } {
@@ -274,10 +277,11 @@ export function buildViewChannelInteractiveButton(channelUrl?: string | null): {
     rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
       ? rawUrl
       : DEFAULT_OFFICIAL_CHANNEL_URL;
+  const label = String(displayText || 'View channel').trim() || 'View channel';
   return {
     name: 'cta_url',
     buttonParamsJson: JSON.stringify({
-      display_text: 'View channel',
+      display_text: label,
       url: safeUrl,
       merchant_url: safeUrl,
     }),
@@ -466,9 +470,13 @@ export function extractNewsletterFromMexPayload(
     );
     if (exactName) return { jid: exactName.jid, name: exactName.name };
   }
-  // If only 1 channel was returned (e.g. direct invite metadata lookup), return it
+  // If only 1 channel was returned (e.g. direct invite metadata lookup), return it ONLY if its invite code does not conflict
   if (entries.length === 1) {
-    return { jid: entries[0].jid, name: entries[0].name };
+    const only = entries[0];
+    if (cleanInvite && only.invite && only.invite.toLowerCase() !== cleanInvite) {
+      return null;
+    }
+    return { jid: only.jid, name: only.name };
   }
   return null;
 }
@@ -526,10 +534,14 @@ export function formatAutoTikTokCaption(
     isSlideshow?: boolean;
     slideCount?: number;
     omitFooter?: boolean;
+    channelUrl?: string | null;
+    channelName?: string | null;
   } = {}
 ): string {
   const botName = (options.botName || 'MR ALI MD').toUpperCase();
   const prefix = options.prefix || '.';
+  const channelUrl = String(options.channelUrl || DEFAULT_OFFICIAL_CHANNEL_URL).trim() || DEFAULT_OFFICIAL_CHANNEL_URL;
+  const channelLabel = String(options.channelName || options.botName || 'Official Channel').trim();
   const qualityBadge = options.isSlideshow
     ? `📸 HD Slideshow (${options.slideCount || media.images?.length || 1} Photos)`
     : options.isHd
@@ -555,13 +567,15 @@ export function formatAutoTikTokCaption(
   lines.push(`┃ ✨ *Quality:* ${qualityBadge}`);
   if (creator) lines.push(`┃ 👤 *Creator:* ${creator}`);
   if (statParts.length > 0) lines.push(`┃ 📊 ${statParts.join('  •  ')}`);
+  lines.push(`┃ 📢 *Channel:* ${channelLabel}`);
   lines.push(`╰━━━━━━━━━━━━━━━━━━┈⊷`);
 
   if (shortTitle) {
     lines.push(`\n📝 ${shortTitle}`);
   }
+  lines.push(`\n🟢 *Follow Channel:* ${channelUrl}`);
   if (!options.omitFooter) {
-    lines.push(`\n_⚡ Auto TikTok HD • Turn off: ${prefix}autotiktok off_`);
+    lines.push(`_⚡ Auto TikTok HD • Turn off: ${prefix}autotiktok off_`);
   }
   return lines.join('\n');
 }

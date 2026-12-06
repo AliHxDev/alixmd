@@ -179,25 +179,15 @@ const ALWAYS_FORWARD_COMMANDS = new Set([
   'menu', 'allmenu', 'swipemenu', 'cardsmenu', 'list', 'menuinfo', 'help', 'commands',
   // Channel & Broadcast
   'chcast', 'chemojis', 'wachannel', 'newsletter', 'cforward', 'channel',
-  // Auto & Featured Media / Music / Movies / Prayer / News / Quotes
-  'autotiktok', 'autodl',
-  'yts', 'ytsearch', 'shazam', 'whatmusic', 'findmusic', 'musicfind', 'movieinfo', 'imdb',
+  // Featured Info / Prayer / News / Quotes (text cards only — downloaded media uses bottom Follow Channel button!)
   'prayertime', 'prayer', 'namaz', 'ayah', 'quran', 'hadith', 'dua', 'azkar', 'tasbeeh', 'hijri',
   'gnews', 'news', 'technews', 'cricketnews', 'worldnews',
   'quote', 'quotes', 'wisdom', 'shayari', 'poetry', 'motivation', 'dailyquote',
 ]);
 
 const FORWARD_CATEGORIES = new Set([
-  'download',
-  'media',
-  'audio',
   'islamic',
-  'anime',
-  'random',
   'quotes',
-  'textmaker',
-  'imagefx',
-  'videofx',
   'channel',
 ]);
 
@@ -285,8 +275,25 @@ export function sanitizeOutgoingPayload(
       existingCtx.externalAdReply = ad;
     }
 
-    const isMediaPayload = Boolean(next.video || next.image);
-    if (
+    const isMediaPayload = Boolean(next.video || next.image || next.audio || next.document);
+    if (isMediaPayload) {
+      // Downloaded video/image/audio media must NEVER be forwarded from a channel header
+      // (`forwardedNewsletterMessageInfo` / `forwardingScore: 999`). Instead, clean any foreign
+      // channel header and include the user's official channel link in the video/image caption.
+      delete existingCtx.forwardedNewsletterMessageInfo;
+      delete existingCtx.forwardingScore;
+      delete existingCtx.isForwarded;
+      delete existingCtx.externalAdReply;
+      if (
+        (next.video || next.image) &&
+        brand.channelLink &&
+        typeof next.caption === 'string' &&
+        next.caption.trim().length > 0 &&
+        !next.caption.includes(brand.channelLink)
+      ) {
+        next.caption = `${next.caption.trim()}\n\n🟢 *Follow Channel:* ${brand.channelLink}`;
+      }
+    } else if (
       allowChannelForward &&
       brand.forwardEnabled &&
       brand.newsletterJid &&
@@ -304,20 +311,17 @@ export function sanitizeOutgoingPayload(
         contentType: 1,
       };
     } else if (allowChannelForward && brand.forwardEnabled && brand.channelLink) {
-      // JID not resolved yet: keep forwarded status + channel link card on text/menu messages,
-      // but NEVER inject externalAdReply + forwardingScore: 999 on video/image media (causes single-tick drops on mobile!)
+      // JID not resolved yet: keep forwarded status + channel link card on text/menu messages
       delete existingCtx.forwardedNewsletterMessageInfo;
-      if (!isMediaPayload) {
-        existingCtx.forwardingScore = 999;
-        existingCtx.isForwarded = true;
-        if (!existingCtx.externalAdReply) {
-          existingCtx.externalAdReply = {
-            title: brand.channelName || brand.botName,
-            body: brand.botName,
-            sourceUrl: brand.channelLink,
-            mediaType: 1,
-          };
-        }
+      existingCtx.forwardingScore = 999;
+      existingCtx.isForwarded = true;
+      if (!existingCtx.externalAdReply) {
+        existingCtx.externalAdReply = {
+          title: brand.channelName || brand.botName,
+          body: brand.botName,
+          sourceUrl: brand.channelLink,
+          mediaType: 1,
+        };
       }
     } else if (!allowChannelForward || !brand.forwardEnabled) {
       // Realistic mode or forwarding globally disabled: strip any plugin-hardcoded channel badge
@@ -330,15 +334,7 @@ export function sanitizeOutgoingPayload(
         delete existingCtx.isForwarded;
       }
     } else if (existingCtx.forwardedNewsletterMessageInfo) {
-      if (brand.newsletterJid && brand.newsletterJid.endsWith('@newsletter')) {
-        existingCtx.forwardedNewsletterMessageInfo = {
-          ...existingCtx.forwardedNewsletterMessageInfo,
-          newsletterJid: brand.newsletterJid,
-          newsletterName: brand.channelName || brand.botName,
-        };
-      } else {
-        delete existingCtx.forwardedNewsletterMessageInfo;
-      }
+      delete existingCtx.forwardedNewsletterMessageInfo;
     }
 
     if (Object.keys(existingCtx).length > 0) {

@@ -335,7 +335,8 @@ test('normalizeNewsletterJid, buildChannelForwardContextOrFallback, and buildVie
   assert.equal(fallbackCtx.forwardedNewsletterMessageInfo, undefined);
   assert.equal(fallbackCtx.externalAdReply?.sourceUrl, DEFAULT_OFFICIAL_CHANNEL_URL);
 
-  // 4) brandingSanitizer attaches official channel forward (forwardingScore=1, contentType=1, cached serverMessageId) on .tiktok video payloads
+  // 4) brandingSanitizer NEVER attaches channel forwarding header on video/image media payloads
+  //    (prevents foreign channel headers & single-tick drops) and instead embeds the user's official channel link in the caption
   const brandResolved = buildBrandConfig({
     bot_name: 'ALI-MD BOT',
     menu_forward_channel_enabled: 'true',
@@ -349,17 +350,17 @@ test('normalizeNewsletterJid, buildChannelForwardContextOrFallback, and buildVie
     brandResolved,
     { allowChannelForward: true }
   );
-  assert.equal(sanitizedVideo.contextInfo?.isForwarded, true);
-  assert.equal(sanitizedVideo.contextInfo?.forwardingScore, 999);
-  assert.equal(
-    sanitizedVideo.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid,
-    '120363999888777666@newsletter'
-  );
-  assert.equal(sanitizedVideo.contextInfo?.forwardedNewsletterMessageInfo?.serverMessageId, 245);
-  assert.equal(sanitizedVideo.contextInfo?.forwardedNewsletterMessageInfo?.contentType, 1);
+  assert.equal(sanitizedVideo.contextInfo, undefined);
+  assert.equal(sanitizedVideo.caption.includes(DEFAULT_OFFICIAL_CHANNEL_URL), true);
+  assert.equal(sanitizedVideo.caption.includes('Follow Channel:'), true);
 
-  // 5) brandingSanitizer with unresolved JID omits externalAdReply on video/image media (prevents single-tick drops!)
-  //    while keeping externalAdReply fallback on text/menu payloads
+  // Follow & View Channel interactive buttons support custom labels pointing to the user's channel
+  const followBtn = buildViewChannelInteractiveButton(DEFAULT_OFFICIAL_CHANNEL_URL, '🟢 Follow Channel');
+  const parsedFollowBtn = JSON.parse(followBtn.buttonParamsJson);
+  assert.equal(parsedFollowBtn.display_text, '🟢 Follow Channel');
+  assert.equal(parsedFollowBtn.url, DEFAULT_OFFICIAL_CHANNEL_URL);
+
+  // 5) brandingSanitizer keeps channel forward / externalAdReply on text/menu payloads
   const brandPending = buildBrandConfig({
     bot_name: 'ALI-MD BOT',
     menu_forward_channel_enabled: 'true',
@@ -373,6 +374,7 @@ test('normalizeNewsletterJid, buildChannelForwardContextOrFallback, and buildVie
     { allowChannelForward: true }
   );
   assert.equal(sanitizedPendingVideo.contextInfo, undefined);
+  assert.equal(sanitizedPendingVideo.caption.includes(DEFAULT_OFFICIAL_CHANNEL_URL), true);
 
   const sanitizedPendingText = sanitizeOutgoingPayload(
     { text: 'ALI-MD Menu' },

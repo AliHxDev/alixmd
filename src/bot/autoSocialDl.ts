@@ -893,8 +893,21 @@ export function formatAutoSocialCaption(params: {
   prefix?: string;
   isHd?: boolean;
   sizeBytes?: number;
+  channelUrl?: string | null;
+  channelName?: string | null;
 }): string {
-  const { platform, media, botName, prefix = '.', isHd = true, sizeBytes } = params;
+  const {
+    platform,
+    media,
+    botName,
+    prefix = '.',
+    isHd = true,
+    sizeBytes,
+    channelUrl = 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+    channelName,
+  } = params;
+  const cleanChannelUrl = String(channelUrl || 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m').trim();
+  const cleanChannelName = String(channelName || botName || 'Official Channel').trim();
   const platformBadge =
     platform === 'instagram'
       ? '📸 *INSTAGRAM REEL HD*'
@@ -914,6 +927,7 @@ export function formatAutoSocialCaption(params: {
   if (sizeBytes && sizeBytes > 0) {
     lines.push(`┃ 📦 *Size:* ${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`);
   }
+  lines.push(`┃ 📢 *Channel:* ${cleanChannelName}`);
   lines.push(`╰━━━━━━━━━━━━━━━━━━┈⊷`);
 
   const cleanTitle = (media.title || '').replace(/\s+/g, ' ').trim();
@@ -922,6 +936,7 @@ export function formatAutoSocialCaption(params: {
     lines.push(`\n📝 ${clipped}`);
   }
 
+  lines.push(`\n🟢 *Follow Channel:* ${cleanChannelUrl}`);
   lines.push(`_💡 Turn off anytime: *${prefix}autodl off*_`);
 
   return lines.join('\n');
