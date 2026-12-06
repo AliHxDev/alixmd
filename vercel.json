@@ -6,7 +6,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://ais-dev-zv4mwbzltopzxjubqbmign-527408117252.asia-east1.run.app/api/:path*"
+      "destination": "https://aligillani-mdbot-50e58574e195.herokuapp.com/api/:path*"
     },
     {
       "source": "/(.*)",

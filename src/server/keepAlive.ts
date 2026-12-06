@@ -41,6 +41,11 @@ export function isPlaceholderUrl(rawUrl: string | null | undefined): boolean {
     lower.includes('alixmd-mo4x.onrender.com') ||
     lower.includes('ali-md-bot.onrender.com') ||
     lower.includes('alixmd-7de8.onrender.com') ||
+    lower.includes('ais-dev-') ||
+    lower.includes('ais-pre-') ||
+    lower.includes('.run.app') ||
+    lower.includes('localhost') ||
+    lower.includes('127.0.0.1') ||
     lower.includes('example.com') ||
     lower.includes('placeholder')
   );
@@ -63,8 +68,9 @@ export class KeepAliveService {
   constructor() {
     const settings = botDb.getSettings();
     const envUrl =
+      (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : null) ||
       process.env.APP_URL ||
-      (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : null);
+      'https://aligillani-mdbot-50e58574e195.herokuapp.com';
 
     const savedUrl = (settings.render_url || '').trim();
     if (savedUrl && !isPlaceholderUrl(savedUrl)) {
@@ -72,7 +78,7 @@ export class KeepAliveService {
     } else if (envUrl && !isPlaceholderUrl(envUrl)) {
       this.renderUrl = envUrl.trim();
     } else {
-      this.renderUrl = '';
+      this.renderUrl = 'https://aligillani-mdbot-50e58574e195.herokuapp.com';
     }
 
     this.enabled = settings.keep_alive_enabled !== 'false';
@@ -87,8 +93,9 @@ export class KeepAliveService {
   public reloadFromDb(): void {
     const settings = botDb.getSettings();
     const envUrl =
+      (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : null) ||
       process.env.APP_URL ||
-      (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : null);
+      'https://aligillani-mdbot-50e58574e195.herokuapp.com';
     const savedUrl = (settings.render_url || '').trim();
     if (savedUrl && !isPlaceholderUrl(savedUrl)) {
       this.renderUrl = savedUrl;

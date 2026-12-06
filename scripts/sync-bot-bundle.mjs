@@ -46,7 +46,7 @@ function buildHtml({ title, viewMode, isSubdirAdmin }) {
     // ⚡ HEROKU BACKEND API URL CONFIGURATION (Auto same-origin on Heroku)
     // ============================================================================
     window.BOT_CONFIG = window.BOT_CONFIG || {
-      BACKEND_API_URL: "",
+      BACKEND_API_URL: "https://aligillani-mdbot-50e58574e195.herokuapp.com",
       BOT_NAME: "MR ALI MD",
       OWNER_NAME: "Mr Ali"
     };
@@ -101,10 +101,19 @@ const targetRoots = [
   path.resolve(rootDir, 'dist', 'bot'),
 ];
 
+const DEFAULT_HEROKU_BACKEND_URL = 'https://aligillani-mdbot-50e58574e195.herokuapp.com';
 const botConfigPath = path.resolve(rootDir, 'bot', 'config.js');
-const botConfigContent = fs.existsSync(botConfigPath)
+let botConfigContent = fs.existsSync(botConfigPath)
   ? fs.readFileSync(botConfigPath, 'utf8')
   : null;
+
+if (botConfigContent && /ais-(dev|pre)-|\.run\.app|onrender\.com/i.test(botConfigContent)) {
+  botConfigContent = botConfigContent.replace(
+    /BACKEND_API_URL:\s*"[^"]*"/g,
+    `BACKEND_API_URL: "${DEFAULT_HEROKU_BACKEND_URL}"`
+  );
+  fs.writeFileSync(botConfigPath, botConfigContent, 'utf8');
+}
 
 const ownerAvatarSrc = path.resolve(
   rootDir,

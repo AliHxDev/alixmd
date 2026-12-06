@@ -45,20 +45,38 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
         body: JSON.stringify({ username: username.trim() || 'owner', password }),
       });
 
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
 
-      if (!res.ok || !data.success) {
-        if (data.remainingAttempts !== undefined) {
+      if (!res.ok || !data?.success) {
+        if (data?.remainingAttempts !== undefined) {
           setRemainingAttempts(data.remainingAttempts);
         }
-        throw new Error(data.error || 'Authentication failed. Please try again.');
+        throw new Error(
+          data?.error ||
+            (res.status >= 500
+              ? 'Server is starting up or temporarily unavailable. Please wait a few seconds and try again.'
+              : 'Authentication failed. Please check your password and try again.')
+        );
       }
 
       if (data.data?.token) {
         onLoginSuccess(data.data.token);
       }
     } catch (err: any) {
-      setErrorMessage(err.message || 'Login failed.');
+      const msg = String(err?.message || '').trim();
+      if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+        setErrorMessage(
+          'Could not reach the Heroku bot server. Please check your internet connection or wait 5 seconds for the server to wake up, then try again.'
+        );
+      } else {
+        setErrorMessage(msg || 'Login failed.');
+      }
     } finally {
       setIsLoading(false);
     }

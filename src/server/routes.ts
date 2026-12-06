@@ -2304,13 +2304,28 @@ apiRouter.post('/admin/auto-joins/run-now', requireAdminAuth, async (req: Reques
 // VERCEL & ALIGILLANI.DEV/BOT PACKAGE EXPORTERS (ZIP)
 // ==========================================
 
+const DEFAULT_PUBLIC_HEROKU_URL = 'https://aligillani-mdbot-50e58574e195.herokuapp.com';
+
+function isEphemeralOrLocalUrl(rawUrl: string): boolean {
+  const lower = String(rawUrl || '').toLowerCase();
+  return (
+    !lower ||
+    lower.includes('localhost') ||
+    lower.includes('127.0.0.1') ||
+    lower.includes('test-bot-deploy') ||
+    lower.includes('ais-dev-') ||
+    lower.includes('ais-pre-') ||
+    lower.includes('.run.app')
+  );
+}
+
 function getActiveRenderBackendUrl(req: Request): string {
   const queryUrl = typeof req.query.backendUrl === 'string' ? req.query.backendUrl.trim() : '';
-  if (queryUrl && /^https?:\/\//i.test(queryUrl)) {
+  if (queryUrl && /^https?:\/\//i.test(queryUrl) && !isEphemeralOrLocalUrl(queryUrl)) {
     return queryUrl.replace(/\/+$/, '');
   }
   const kaUrl = (keepAliveService.getStatus().renderUrl || '').trim().replace(/\/+$/, '');
-  if (kaUrl && !kaUrl.includes('localhost') && !kaUrl.includes('test-bot-deploy')) {
+  if (kaUrl && !isEphemeralOrLocalUrl(kaUrl)) {
     return kaUrl;
   }
   if (process.env.HEROKU_APP_NAME) {
@@ -2318,12 +2333,15 @@ function getActiveRenderBackendUrl(req: Request): string {
   }
   const host = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
   const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
-  return host ? `${proto}://${host}` : '';
+  if (host && !isEphemeralOrLocalUrl(host)) {
+    return `${proto}://${host}`;
+  }
+  return DEFAULT_PUBLIC_HEROKU_URL;
 }
 
 function syncStaticFolderConfigs(renderUrl: string) {
   const clean = String(renderUrl || '').trim().replace(/\/+$/, '');
-  if (!clean || !/^https?:\/\//i.test(clean)) return;
+  if (!clean || !/^https?:\/\//i.test(clean) || isEphemeralOrLocalUrl(clean)) return;
 
   const filesToSync = [
     path.resolve(process.cwd(), 'bot', 'config.js'),
