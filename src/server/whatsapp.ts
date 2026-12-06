@@ -125,6 +125,9 @@ import {
   applyAutoTikTokCommandAction,
   buildChannelForwardContext,
   buildChannelForwardContextOrFallback,
+  buildMediaChannelForwardContext,
+  extractNewsletterFromMexPayload,
+  extractLatestNewsletterServerMsgId,
   buildViewChannelInteractiveButton,
   normalizeNewsletterJid,
   resolveAndDownloadTikTok,
@@ -2681,14 +2684,170 @@ class WhatsAppService {
   }
 
   /**
+   * Wraps sock.sendMessage so EVERY outgoing bot message (videos, photos, audio, text, menus)
+   * is immediately cached in messageCache. When any recipient's WhatsApp client sends a Signal
+   * `<receipt type="retry">`, Baileys `getMessage(key)` finds the exact encrypted proto and
+   * re-delivers immediately instead of leaving the message stuck on a single tick (✓)!
+   */
+  private attachOutgoingRetryCache(sock: WASocket | null | undefined): void {
+    if (!sock || (sock as any).__outgoingRetryCacheAttached) return;
+    (sock as any).__outgoingRetryCacheAttached = true;
+    const origSend = sock.sendMessage.bind(sock);
+    (sock as any).sendMessage = async (jid: string, content: any, options?: any) => {
+      const sent = await origSend(jid, content, options);
+      try {
+        if (sent?.key?.id && sent?.message) {
+          cacheIncomingMessage(sent);
+        }
+      } catch {}
+      return sent;
+    };
+    const origRelay = typeof sock.relayMessage === 'function' ? sock.relayMessage.bind(sock) : null;
+    if (origRelay) {
+      (sock as any).relayMessage = async (jid: string, message: any, opts?: any) => {
+        const msgId = await origRelay(jid, message, opts);
+        try {
+          if (msgId && message && !message.protocolMessage && !message.reactionMessage) {
+            cacheIncomingMessage({
+              key: { remoteJid: jid, id: String(msgId), fromMe: true },
+              message,
+            });
+          }
+        } catch {}
+        return msgId;
+      };
+    }
+  }
+
+  /**
+   * Multi-strategy WhatsApp Channel invite -> `@newsletter` JID resolver:
+   * 1. Baileys built-in `newsletterMetadata('invite', code)`
+   * 2. Direct `w:mex` `xwa2_newsletter_metadata` IQ with current WA Web query IDs
+   * 3. Direct `w:mex` `xwa2_newsletter_subscribed` IQ (matches owned/followed channels by invite or name!)
+   * 4. Classic XML `<iq xmlns="newsletter"><query type="invite" key="..." /></iq>` fallback
+   */
+  private async queryNewsletterInviteMultiStrategy(
+    activeSock: WASocket,
+    inviteCode: string,
+    expectedName?: string,
+    timeoutMs: number = 4500
+  ): Promise<{ jid: string; name?: string } | null> {
+    const cleanCode = String(inviteCode || '').trim();
+    const sockAny = activeSock as any;
+
+    // Strategy 1: Baileys built-in newsletterMetadata('invite', code)
+    if (cleanCode && typeof sockAny?.newsletterMetadata === 'function') {
+      try {
+        const meta: any = await withTimeout(
+          sockAny.newsletterMetadata('invite', cleanCode),
+          Math.min(timeoutMs, 3500),
+          'newsletterMetadata timeout'
+        );
+        const extracted = extractNewsletterFromMexPayload(meta, cleanCode, expectedName);
+        if (extracted?.jid) return extracted;
+      } catch {}
+    }
+
+    const runMexQuery = async (queryId: string, variables: Record<string, any>): Promise<any> => {
+      if (typeof sockAny?.query !== 'function') return null;
+      const msgTag =
+        typeof sockAny.generateMessageTag === 'function'
+          ? sockAny.generateMessageTag()
+          : `mex_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const iq = await withTimeout(
+        sockAny.query({
+          tag: 'iq',
+          attrs: {
+            id: msgTag,
+            type: 'get',
+            to: 's.whatsapp.net',
+            xmlns: 'w:mex',
+          },
+          content: [
+            {
+              tag: 'query',
+              attrs: { query_id: queryId },
+              content: Buffer.from(JSON.stringify({ variables }), 'utf-8'),
+            },
+          ],
+        }),
+        Math.min(timeoutMs, 3500),
+        'MEX newsletter query timeout'
+      );
+      const children = Array.isArray((iq as any)?.content) ? (iq as any).content : [];
+      const resultNode = children.find((c: any) => c?.tag === 'result');
+      if (resultNode?.content) {
+        const rawStr = Buffer.isBuffer(resultNode.content)
+          ? resultNode.content.toString('utf8')
+          : String(resultNode.content);
+        return JSON.parse(rawStr);
+      }
+      return iq;
+    };
+
+    // Strategy 2: Direct MEX xwa2_newsletter_metadata with rotated WA Web query IDs
+    if (cleanCode) {
+      for (const qid of ['6620195908089573', '6563316087068696']) {
+        try {
+          const parsed = await runMexQuery(qid, {
+            input: { key: cleanCode, type: 'INVITE' },
+            fetch_creation_time: true,
+            fetch_full_image: false,
+            fetch_viewer_metadata: true,
+          });
+          const extracted = extractNewsletterFromMexPayload(parsed, cleanCode, expectedName);
+          if (extracted?.jid) return extracted;
+        } catch {}
+      }
+    }
+
+    // Strategy 3: Direct MEX xwa2_newsletter_subscribed (lists owned & followed channels on this account!)
+    for (const qid of ['6388546374527196', '25216068121319194', '10051610751535867']) {
+      try {
+        const parsed = await runMexQuery(qid, {});
+        const extracted = extractNewsletterFromMexPayload(parsed, cleanCode, expectedName);
+        if (extracted?.jid) return extracted;
+      } catch {}
+    }
+
+    // Strategy 4: Classic XML newsletter IQ fallback
+    if (cleanCode && typeof sockAny?.query === 'function') {
+      try {
+        const msgTag =
+          typeof sockAny.generateMessageTag === 'function'
+            ? sockAny.generateMessageTag()
+            : `nl_${Date.now()}`;
+        const iq = await withTimeout(
+          sockAny.query({
+            tag: 'iq',
+            attrs: {
+              id: msgTag,
+              type: 'get',
+              to: 's.whatsapp.net',
+              xmlns: 'newsletter',
+            },
+            content: [{ tag: 'query', attrs: { type: 'invite', key: cleanCode } }],
+          }),
+          Math.min(timeoutMs, 3000),
+          'XML newsletter IQ timeout'
+        );
+        const extracted = extractNewsletterFromMexPayload(iq, cleanCode, expectedName);
+        if (extracted?.jid) return extracted;
+      } catch {}
+    }
+
+    return null;
+  }
+
+  /**
    * Resolves the configured official WhatsApp channel invite link (default:
    * https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m) into its live @newsletter JID
-   * via Baileys newsletterMetadata('invite', code) and caches it in bot_settings.
+   * and latest post serverMessageId via multi-strategy MEX/IQ queries and caches both in bot_settings.
    */
   private async ensureForwardChannelResolved(
     sock?: WASocket | null,
     timeoutMs: number = 4500
-  ): Promise<{ channelJid: string; channelName: string; channelUrl: string }> {
+  ): Promise<{ channelJid: string; channelName: string; channelUrl: string; serverMessageId?: number }> {
     const settings = botDb.getSettings();
     const channelUrl = this.getPrimaryChannelUrl();
     let channelJid = normalizeNewsletterJid(settings.menu_forward_channel_jid);
@@ -2701,9 +2860,32 @@ class WhatsAppService {
       settings.bot_name ||
       'Official WhatsApp Channel'
     ).trim();
+    let serverMessageId = Number(settings.menu_forward_channel_server_msg_id || 0) || undefined;
+
+    const refreshLatestServerMsgId = async (targetSock: WASocket | null | undefined, jid: string) => {
+      if (!jid || serverMessageId || typeof (targetSock as any)?.newsletterFetchMessages !== 'function') {
+        return;
+      }
+      try {
+        const res = await withTimeout(
+          (targetSock as any).newsletterFetchMessages(jid, 1),
+          2500,
+          'newsletterFetchMessages timeout'
+        );
+        const sid = extractLatestNewsletterServerMsgId(res);
+        if (sid && sid > 0) {
+          serverMessageId = sid;
+          botDb.updateSetting('menu_forward_channel_server_msg_id', String(sid));
+        }
+      } catch {}
+    };
 
     if (channelJid && channelJid.endsWith('@newsletter')) {
-      return { channelJid, channelName, channelUrl };
+      const activeSock = this.getAnyOpenNewsletterSocket(sock);
+      if (!serverMessageId && activeSock) {
+        void refreshLatestServerMsgId(activeSock, channelJid);
+      }
+      return { channelJid, channelName, channelUrl, serverMessageId };
     }
 
     try {
@@ -2716,7 +2898,9 @@ class WhatsAppService {
       ) {
         channelJid = parsedResolvedJid;
         botDb.updateSetting('menu_forward_channel_jid', channelJid);
-        return { channelJid, channelName, channelUrl };
+        const activeSock = this.getAnyOpenNewsletterSocket(sock);
+        await refreshLatestServerMsgId(activeSock, channelJid);
+        return { channelJid, channelName, channelUrl, serverMessageId };
       }
 
       // Check if bot_auto_joins already resolved this exact invite code earlier
@@ -2742,48 +2926,43 @@ class WhatsAppService {
             channelName = cachedJoin.title;
             botDb.updateSetting('menu_forward_channel_name', channelName);
           }
-          return { channelJid, channelName, channelUrl };
+          const activeSock = this.getAnyOpenNewsletterSocket(sock);
+          await refreshLatestServerMsgId(activeSock, channelJid);
+          return { channelJid, channelName, channelUrl, serverMessageId };
         }
       }
 
       const activeSock = this.getAnyOpenNewsletterSocket(sock);
-      if (parsedLink.valid && parsedLink.inviteCode && typeof (activeSock as any)?.newsletterMetadata === 'function') {
-        const meta: any = await withTimeout(
-          (activeSock as any).newsletterMetadata('invite', parsedLink.inviteCode),
-          timeoutMs,
-          'Channel invite metadata timeout'
+      if (activeSock && parsedLink.valid && parsedLink.inviteCode) {
+        const resolved = await this.queryNewsletterInviteMultiStrategy(
+          activeSock,
+          parsedLink.inviteCode,
+          channelName,
+          timeoutMs
         );
-        const resolvedId = normalizeNewsletterJid(
-          meta?.id || meta?.jid || meta?.thread_metadata?.id || meta?.result?.id
-        );
-        const resolvedName = String(
-          meta?.thread_metadata?.name?.text ||
-            meta?.thread_metadata?.name ||
-            meta?.name ||
-            meta?.result?.thread_metadata?.name?.text ||
-            ''
-        ).trim();
-        if (resolvedId && resolvedId.endsWith('@newsletter')) {
-          channelJid = resolvedId;
+        if (resolved?.jid && resolved.jid.endsWith('@newsletter')) {
+          channelJid = resolved.jid;
           botDb.updateSetting('menu_forward_channel_jid', channelJid);
           if (
-            resolvedName &&
+            resolved.name &&
             (!settings.menu_forward_channel_name ||
               settings.menu_forward_channel_name === 'Official WhatsApp Channel')
           ) {
-            channelName = resolvedName;
-            botDb.updateSetting('menu_forward_channel_name', resolvedName);
+            channelName = resolved.name;
+            botDb.updateSetting('menu_forward_channel_name', resolved.name);
           }
           try {
             const matchingJoins = botDb
               .getAutoJoins()
               .filter((j) => j.type === 'channel' && j.invite_code === parsedLink.inviteCode);
             for (const row of matchingJoins) {
-              botDb.updateAutoJoinJid(row.id, resolvedId, resolvedName || row.title || undefined);
+              botDb.updateAutoJoinJid(row.id, channelJid, resolved.name || row.title || undefined);
             }
           } catch {}
-          void (activeSock as any).newsletterFollow?.(resolvedId).catch(() => {});
-          return { channelJid, channelName, channelUrl };
+          void (activeSock as any).newsletterFollow?.(channelJid).catch(() => {});
+          await refreshLatestServerMsgId(activeSock, channelJid);
+          this.addLog(`📢 Resolved official channel JID: ${channelJid} (${channelName})`, 'success');
+          return { channelJid, channelName, channelUrl, serverMessageId };
         }
       }
     } catch (err: any) {
@@ -2804,7 +2983,7 @@ class WhatsAppService {
       }
     } catch {}
 
-    return { channelJid, channelName, channelUrl };
+    return { channelJid, channelName, channelUrl, serverMessageId };
   }
 
   /**
@@ -3196,6 +3375,7 @@ class WhatsAppService {
       });
 
       (sock as any).__isAndroidCompanion = companionMode === 'android';
+      this.attachOutgoingRetryCache(sock);
       this.sock = sock;
 
       // Save creds.json fast on every creds.update, and DEBOUNCE heavy SQLite/full-archive
@@ -3907,11 +4087,14 @@ class WhatsAppService {
         (effectiveBotName || '').trim() ||
         (settings.bot_name || '').trim() ||
         'MR ALI MD Official';
+      const cachedServerMsgId = Number(settings.menu_forward_channel_server_msg_id || 0) || 100;
 
-      return buildChannelForwardContext({
+      return buildMediaChannelForwardContext({
         newsletterJid: channelJid,
         newsletterName: channelName,
-        serverMessageId: 100,
+        channelUrl: this.getPrimaryChannelUrl(),
+        botName: effectiveBotName || settings.bot_name || 'MR ALI MD',
+        serverMessageId: cachedServerMsgId,
       });
     } catch {
       return undefined;
@@ -3919,15 +4102,15 @@ class WhatsAppService {
   }
 
   /**
-   * Async channel-forward context resolver for Auto-TikTok, Auto-Social, and media downloaders.
+   * Async media-safe channel-forward context resolver for Auto-TikTok, Auto-Social, and media downloaders.
    * Awaits live invite-code -> @newsletter JID resolution on the active socket (primary or secondary)
-   * when menu_forward_channel_jid is not cached yet, and falls back to an official channel forward card
-   * only if WhatsApp MEX metadata is temporarily unreachable.
+   * when menu_forward_channel_jid is not cached yet. Returns ONLY genuine `forwardedNewsletterMessageInfo`
+   * (never `externalAdReply` on videoMessage, which causes single-tick drops on mobile recipients!).
    */
   private async resolveChannelForwardContextInfo(
     sock?: WASocket | null,
     effectiveBotName?: string
-  ): Promise<ReturnType<typeof buildChannelForwardContextOrFallback> | undefined> {
+  ): Promise<ReturnType<typeof buildMediaChannelForwardContext>> {
     try {
       const settings = botDb.getSettings();
       if (settings.menu_forward_channel_enabled === 'false') {
@@ -3947,13 +4130,17 @@ class WhatsAppService {
         (effectiveBotName || '').trim() ||
         (refreshedSettings.bot_name || '').trim() ||
         'MR ALI MD Official';
+      const serverMsgId =
+        resolved.serverMessageId ||
+        Number(refreshedSettings.menu_forward_channel_server_msg_id || 0) ||
+        100;
 
-      return buildChannelForwardContextOrFallback({
+      return buildMediaChannelForwardContext({
         newsletterJid: resolved.channelJid,
         newsletterName: channelName,
         channelUrl: resolved.channelUrl || this.getPrimaryChannelUrl(),
         botName: effectiveBotName || refreshedSettings.bot_name || 'MR ALI MD',
-        serverMessageId: 100,
+        serverMessageId: serverMsgId,
       });
     } catch {
       return undefined;
@@ -7158,6 +7345,52 @@ class WhatsAppService {
               return;
             }
 
+            // Ensure Baileys v7 LID <-> PN mapping is persisted whenever both are present on a 1:1 DM
+            // so Signal device enumeration and delivery receipts always resolve the recipient's devices cleanly.
+            const remoteJidAltForMap = String((msg.key as any)?.remoteJidAlt || '').trim();
+            if (
+              remoteJid.endsWith('@lid') &&
+              remoteJidAltForMap.endsWith('@s.whatsapp.net') &&
+              typeof (sock as any)?.signalRepository?.lidMapping?.storeLIDPNMappings === 'function'
+            ) {
+              void (sock as any).signalRepository.lidMapping
+                .storeLIDPNMappings([{ lid: remoteJid, pn: remoteJidAltForMap }])
+                .catch(() => {});
+            }
+
+            // Passive Official Channel Auto-Learner: if a forwarded channel post arrives whose name
+            // matches our configured channel name and menu_forward_channel_jid isn't saved yet, learn it!
+            try {
+              const innerForLearn =
+                msg.message?.extendedTextMessage ||
+                msg.message?.videoMessage ||
+                msg.message?.imageMessage ||
+                msg.message?.documentMessage;
+              const nlInfo = innerForLearn?.contextInfo?.forwardedNewsletterMessageInfo;
+              if (nlInfo?.newsletterJid) {
+                const learnedJid = normalizeNewsletterJid(nlInfo.newsletterJid);
+                const curSettings = botDb.getSettings();
+                const curSavedJid = normalizeNewsletterJid(curSettings.menu_forward_channel_jid);
+                const cfgName = String(curSettings.menu_forward_channel_name || '').trim().toLowerCase();
+                const nlName = String(nlInfo.newsletterName || '').trim().toLowerCase();
+                if (
+                  learnedJid &&
+                  learnedJid !== '120363403978278535@newsletter' &&
+                  (!curSavedJid || curSavedJid === '120363403978278535@newsletter') &&
+                  cfgName &&
+                  cfgName !== 'official whatsapp channel' &&
+                  nlName &&
+                  (nlName === cfgName || nlName.includes(cfgName) || cfgName.includes(nlName))
+                ) {
+                  botDb.updateSetting('menu_forward_channel_jid', learnedJid);
+                  if (Number(nlInfo.serverMessageId) > 0) {
+                    botDb.updateSetting('menu_forward_channel_server_msg_id', String(Number(nlInfo.serverMessageId)));
+                  }
+                  this.addLog(`📢 Auto-learned official channel JID ${learnedJid} (${nlInfo.newsletterName})`, 'success');
+                }
+              }
+            } catch {}
+
             const cleanOverridePhone = String((sock as any).__sessionPhoneOverride || sessionPhoneOverride || '').replace(/\D/g, '');
             const sockPhone = sock?.user?.id ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
             const primaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
@@ -8539,6 +8772,7 @@ class WhatsAppService {
       });
 
       (liveSock as any).__isAndroidCompanion = secCompanionMode === 'android';
+      this.attachOutgoingRetryCache(liveSock);
 
       liveSock.ev.on('creds.update', () => {
         pendingSecCredsSave = pendingSecCredsSave
@@ -10638,21 +10872,16 @@ class WhatsAppService {
     }
 
     try {
-      const meta: any = await (activeSock as any).newsletterMetadata('invite', code);
-      const resolvedId = String(meta?.id || meta?.jid || meta?.thread_metadata?.id || '').trim();
-      const resolvedName =
-        String(meta?.thread_metadata?.name?.text || meta?.thread_metadata?.name || meta?.name || '').trim() || undefined;
-      if (resolvedId) {
+      const expectedName = (botDb.getSettings().menu_forward_channel_name || '').trim() || undefined;
+      const resolved = await this.queryNewsletterInviteMultiStrategy(activeSock, code, expectedName, 5000);
+      if (resolved?.jid && resolved.jid.endsWith('@newsletter')) {
         return {
-          id: resolvedId,
-          name: resolvedName,
-          subscribers: Number(meta?.thread_metadata?.subscribers_count || meta?.subscribers || 0) || undefined,
-          description:
-            String(meta?.thread_metadata?.description?.text || meta?.description || '').trim() || undefined,
+          id: resolved.jid,
+          name: resolved.name,
         };
       }
     } catch (err: any) {
-      console.warn(`[resolveChannelInvite] Error: ${err.message}`);
+      console.warn(`[resolveChannelInvite] Error: ${err?.message || err}`);
     }
 
     return null;

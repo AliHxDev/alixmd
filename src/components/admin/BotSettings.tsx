@@ -1155,14 +1155,37 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
 
                   {/* Channel Status Badge */}
                   <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <span className="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-emerald-950/60 border border-emerald-500/30 text-emerald-300 flex items-center gap-1.5">
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                      <span>Forwarding Header: <strong className="text-emerald-300 font-bold">Enabled & Verified</strong></span>
-                    </span>
+                    {settings.menu_forward_channel_jid && settings.menu_forward_channel_jid.endsWith('@newsletter') ? (
+                      <span className="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-emerald-950/60 border border-emerald-500/30 text-emerald-300 flex items-center gap-1.5">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        <span>Channel JID Verified: <strong className="text-emerald-300 font-bold">{settings.menu_forward_channel_jid}</strong></span>
+                      </span>
+                    ) : (
+                      <span className="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-amber-950/50 border border-amber-500/30 text-amber-300 flex items-center gap-1.5">
+                        <span>Auto-resolving Channel JID on WhatsApp connect (or paste <code className="text-amber-200">120363...@newsletter</code> below)</span>
+                      </span>
+                    )}
                   </div>
 
                   <p className="text-[11px] text-slate-500 mt-1">
                     Apne WhatsApp channel ka link paste karein (e.g. <code className="text-emerald-400">https://whatsapp.com/channel/...</code>).
+                  </p>
+                </div>
+
+                {/* Optional Direct Channel Newsletter JID */}
+                <div>
+                  <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                    Channel Newsletter JID (Auto-Resolved / Optional Manual Override)
+                  </label>
+                  <input
+                    type="text"
+                    value={settings.menu_forward_channel_jid || ''}
+                    onChange={(e) => handleChange('menu_forward_channel_jid', e.target.value.trim())}
+                    placeholder="120363xxxxxxxxxxxx@newsletter (auto-fills when bot connects)"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-cyan-300 focus:outline-none focus:border-emerald-400 font-mono"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Bot automatically aapke channel link ya followed channels se JID nikal leta hai; agar chaho to direct <code className="text-cyan-300">120363...@newsletter</code> JID bhi daal sakte ho.
                   </p>
                 </div>
 

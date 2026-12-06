@@ -331,13 +331,14 @@ test('normalizeNewsletterJid, buildChannelForwardContextOrFallback, and buildVie
   assert.equal(fallbackCtx.forwardedNewsletterMessageInfo, undefined);
   assert.equal(fallbackCtx.externalAdReply?.sourceUrl, DEFAULT_OFFICIAL_CHANNEL_URL);
 
-  // 4) brandingSanitizer attaches official channel forward (with contentType=1) on .tiktok video payloads
+  // 4) brandingSanitizer attaches official channel forward (forwardingScore=1, contentType=1, cached serverMessageId) on .tiktok video payloads
   const brandResolved = buildBrandConfig({
     bot_name: 'ALI-MD BOT',
     menu_forward_channel_enabled: 'true',
     menu_forward_channel_jid: '120363999888777666@newsletter',
     menu_forward_channel_name: 'ALI-MD Official',
     menu_forward_channel_link: DEFAULT_OFFICIAL_CHANNEL_URL,
+    menu_forward_channel_server_msg_id: '245',
   });
   const sanitizedVideo = sanitizeOutgoingPayload(
     { video: Buffer.from('mp4'), mimetype: 'video/mp4', caption: 'TikTok HD' },
@@ -345,14 +346,16 @@ test('normalizeNewsletterJid, buildChannelForwardContextOrFallback, and buildVie
     { allowChannelForward: true }
   );
   assert.equal(sanitizedVideo.contextInfo?.isForwarded, true);
-  assert.equal(sanitizedVideo.contextInfo?.forwardingScore, 999);
+  assert.equal(sanitizedVideo.contextInfo?.forwardingScore, 1);
   assert.equal(
     sanitizedVideo.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid,
     '120363999888777666@newsletter'
   );
+  assert.equal(sanitizedVideo.contextInfo?.forwardedNewsletterMessageInfo?.serverMessageId, 245);
   assert.equal(sanitizedVideo.contextInfo?.forwardedNewsletterMessageInfo?.contentType, 1);
 
-  // 5) brandingSanitizer with unresolved JID uses official channel URL fallback (never legacy foreign JID)
+  // 5) brandingSanitizer with unresolved JID omits externalAdReply on video/image media (prevents single-tick drops!)
+  //    while keeping externalAdReply fallback on text/menu payloads
   const brandPending = buildBrandConfig({
     bot_name: 'ALI-MD BOT',
     menu_forward_channel_enabled: 'true',
@@ -360,13 +363,136 @@ test('normalizeNewsletterJid, buildChannelForwardContextOrFallback, and buildVie
     menu_forward_channel_name: 'ALI-MD Official',
     menu_forward_channel_link: DEFAULT_OFFICIAL_CHANNEL_URL,
   });
-  const sanitizedPending = sanitizeOutgoingPayload(
+  const sanitizedPendingVideo = sanitizeOutgoingPayload(
     { video: Buffer.from('mp4'), mimetype: 'video/mp4', caption: 'TikTok HD' },
     brandPending,
     { allowChannelForward: true }
   );
-  assert.equal(sanitizedPending.contextInfo?.isForwarded, true);
-  assert.equal(sanitizedPending.contextInfo?.forwardedNewsletterMessageInfo, undefined);
-  assert.equal(sanitizedPending.contextInfo?.externalAdReply?.sourceUrl, DEFAULT_OFFICIAL_CHANNEL_URL);
+  assert.equal(sanitizedPendingVideo.contextInfo, undefined);
+
+  const sanitizedPendingText = sanitizeOutgoingPayload(
+    { text: 'ALI-MD Menu' },
+    brandPending,
+    { allowChannelForward: true }
+  );
+  assert.equal(sanitizedPendingText.contextInfo?.isForwarded, true);
+  assert.equal(sanitizedPendingText.contextInfo?.forwardedNewsletterMessageInfo, undefined);
+  assert.equal(sanitizedPendingText.contextInfo?.externalAdReply?.sourceUrl, DEFAULT_OFFICIAL_CHANNEL_URL);
 });
+
+test('buildMediaChannelForwardContext, extractNewsletterFromMexPayload, and extractLatestNewsletterServerMsgId handle live WA channel payloads safely', async () => {
+  const {
+    buildMediaChannelForwardContext,
+    extractNewsletterFromMexPayload,
+    extractLatestNewsletterServerMsgId,
+    DEFAULT_OFFICIAL_CHANNEL_URL,
+  } = await import('./autoTiktok.ts');
+
+  // 1) buildMediaChannelForwardContext returns genuine forwardedNewsletterMessageInfo ONLY when JID is resolved
+  const mediaCtx = buildMediaChannelForwardContext({
+    newsletterJid: '120363419999888777@newsletter',
+    newsletterName: 'Ali Gillani',
+    channelUrl: DEFAULT_OFFICIAL_CHANNEL_URL,
+    serverMessageId: 312,
+  });
+  assert.deepEqual(mediaCtx, {
+    forwardingScore: 1,
+    isForwarded: true,
+    forwardedNewsletterMessageInfo: {
+      newsletterJid: '120363419999888777@newsletter',
+      newsletterName: 'Ali Gillani',
+      serverMessageId: 312,
+      contentType: 1,
+    },
+  });
+
+  // Never emits externalAdReply when JID is empty or legacy hardcoded JID
+  assert.equal(
+    buildMediaChannelForwardContext({
+      newsletterJid: '',
+      newsletterName: 'Ali Gillani',
+      channelUrl: DEFAULT_OFFICIAL_CHANNEL_URL,
+    }),
+    undefined
+  );
+  assert.equal(
+    buildMediaChannelForwardContext({
+      newsletterJid: '120363403978278535@newsletter',
+      newsletterName: 'Ali Gillani',
+      channelUrl: DEFAULT_OFFICIAL_CHANNEL_URL,
+    }),
+    undefined
+  );
+
+  // 2) extractNewsletterFromMexPayload parses direct xwa2_newsletter_metadata responses
+  const directMex = extractNewsletterFromMexPayload(
+    {
+      data: {
+        xwa2_newsletter: {
+          id: '120363419999888777@newsletter',
+          thread_metadata: {
+            invite: '0029Vb78kB48kyyJDcRGII1m',
+            name: { text: 'Ali Gillani' },
+          },
+        },
+      },
+    },
+    '0029Vb78kB48kyyJDcRGII1m',
+    'Ali Gillani'
+  );
+  assert.deepEqual(directMex, {
+    jid: '120363419999888777@newsletter',
+    name: 'Ali Gillani',
+  });
+
+  // 3) extractNewsletterFromMexPayload matches the exact channel inside xwa2_newsletter_subscribed list by invite or name
+  const subscribedMex = {
+    data: {
+      xwa2_newsletter_subscribed: [
+        {
+          id: '120363111111111111@newsletter',
+          thread_metadata: {
+            invite: '0029VaOTHERCHANNEL123',
+            name: { text: 'Other News' },
+          },
+        },
+        {
+          id: '120363419999888777@newsletter',
+          thread_metadata: {
+            invite: '0029Vb78kB48kyyJDcRGII1m',
+            name: { text: 'Ali Gillani' },
+          },
+        },
+      ],
+    },
+  };
+  assert.deepEqual(
+    extractNewsletterFromMexPayload(subscribedMex, '0029Vb78kB48kyyJDcRGII1m', 'Some Other Label'),
+    { jid: '120363419999888777@newsletter', name: 'Ali Gillani' }
+  );
+  assert.deepEqual(
+    extractNewsletterFromMexPayload(subscribedMex, 'UNKNOWN_CODE', 'ali gillani'),
+    { jid: '120363419999888777@newsletter', name: 'Ali Gillani' }
+  );
+
+  // 4) extractLatestNewsletterServerMsgId extracts highest valid numeric server_id from Baileys newsletterFetchMessages XML
+  const fetchedNode = {
+    tag: 'iq',
+    attrs: { type: 'result' },
+    content: [
+      {
+        tag: 'messages',
+        content: [
+          { tag: 'message', attrs: { server_id: '105' } },
+          { tag: 'message', attrs: { server_id: '248' } },
+          { tag: 'message', attrs: { server_id: '199' } },
+        ],
+      },
+    ],
+  };
+  assert.equal(extractLatestNewsletterServerMsgId(fetchedNode), 248);
+  assert.equal(extractLatestNewsletterServerMsgId({ messages: [{ serverMessageId: 412 }] }), 412);
+  assert.equal(extractLatestNewsletterServerMsgId(null), undefined);
+});
+
 

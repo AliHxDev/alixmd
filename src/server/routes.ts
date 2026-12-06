@@ -1844,8 +1844,34 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
   const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
   const { key, value, settings } = req.body || {};
 
-  const resolveForwardChannelSetting = async (channelLink: string, providedJid?: string) => {
+  const prevSettingsSnapshot = botDb.getSettings();
+  const resolveForwardChannelSetting = async (
+    channelLink: string,
+    providedJid?: string,
+    prevLink?: string,
+    prevJid?: string
+  ) => {
     const cleanLink = String(channelLink || '').trim();
+    const rawProvidedJid = String(providedJid || '').trim();
+    const normalizedProvidedJid = /^\d{10,22}$/.test(rawProvidedJid)
+      ? `${rawProvidedJid}@newsletter`
+      : /^\d{10,22}@newsletter$/i.test(rawProvidedJid)
+        ? rawProvidedJid.toLowerCase()
+        : '';
+
+    const linkChanged = Boolean(prevLink && cleanLink && prevLink.trim() !== cleanLink);
+    const jidManuallyChanged = Boolean(normalizedProvidedJid && normalizedProvidedJid !== (prevJid || '').trim());
+
+    // If admin manually provided a valid non-legacy @newsletter JID (and did not switch to a different link), keep it!
+    if (
+      normalizedProvidedJid &&
+      normalizedProvidedJid !== '120363403978278535@newsletter' &&
+      (!linkChanged || jidManuallyChanged)
+    ) {
+      botDb.updateSetting('menu_forward_channel_jid', normalizedProvidedJid);
+      return;
+    }
+
     if (!cleanLink) return;
     const parsed = parseAutoJoinLink(cleanLink);
     if (!parsed.valid || parsed.type !== 'channel') return;
@@ -1878,7 +1904,7 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
       }
 
       // Clear stale hardcoded JID if user switched to a new unresolved invite link
-      if (!providedJid || providedJid === '120363403978278535@newsletter') {
+      if (!normalizedProvidedJid || normalizedProvidedJid === '120363403978278535@newsletter' || linkChanged) {
         botDb.updateSetting('menu_forward_channel_jid', '');
       }
     }
@@ -1908,6 +1934,10 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
         if (k === 'custom_pairing_code') {
           valToSave = sanitizePairingCode(valToSave);
         }
+        if (k === 'menu_forward_channel_jid') {
+          const trimmedJid = valToSave.trim();
+          valToSave = /^\d{10,22}$/.test(trimmedJid) ? `${trimmedJid}@newsletter` : trimmedJid;
+        }
         if (k === 'bot_mode') {
           valToSave = valToSave.toLowerCase() === 'private' ? 'private' : 'public';
           const primaryPhone = whatsappService.getStatus().phoneNumber;
@@ -1924,7 +1954,9 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
     if (typeof (settings as any).menu_forward_channel_link === 'string') {
       await resolveForwardChannelSetting(
         (settings as any).menu_forward_channel_link,
-        (settings as any).menu_forward_channel_jid
+        (settings as any).menu_forward_channel_jid,
+        prevSettingsSnapshot.menu_forward_channel_link,
+        prevSettingsSnapshot.menu_forward_channel_jid
       );
     }
     await whatsappService.syncAdminStateToCloudVault(4000);

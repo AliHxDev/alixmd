@@ -13,6 +13,7 @@ export interface BrandConfig {
   channelName: string;
   channelLink: string;
   forwardEnabled: boolean;
+  serverMessageId?: number;
 }
 
 const DEFAULT_CHANNEL_JID = '';
@@ -37,6 +38,8 @@ export function buildBrandConfig(settings: Record<string, string | undefined> = 
     'MR ALI MD Official'
   ).trim();
   const forwardEnabled = settings.menu_forward_channel_enabled !== 'false';
+  const rawServerMsgId = Number(settings.menu_forward_channel_server_msg_id || 0);
+  const serverMessageId = Number.isFinite(rawServerMsgId) && rawServerMsgId > 0 ? Math.floor(rawServerMsgId) : undefined;
 
   return {
     botName,
@@ -45,6 +48,7 @@ export function buildBrandConfig(settings: Record<string, string | undefined> = 
     channelName,
     channelLink,
     forwardEnabled,
+    serverMessageId,
   };
 }
 
@@ -281,32 +285,39 @@ export function sanitizeOutgoingPayload(
       existingCtx.externalAdReply = ad;
     }
 
+    const isMediaPayload = Boolean(next.video || next.image);
     if (
       allowChannelForward &&
       brand.forwardEnabled &&
       brand.newsletterJid &&
       brand.newsletterJid.endsWith('@newsletter')
     ) {
-      existingCtx.forwardingScore = 999;
+      existingCtx.forwardingScore = isMediaPayload ? 1 : 999;
       existingCtx.isForwarded = true;
       existingCtx.forwardedNewsletterMessageInfo = {
         newsletterJid: brand.newsletterJid,
         newsletterName: brand.channelName || brand.botName,
-        serverMessageId: 143,
+        serverMessageId:
+          existingCtx.forwardedNewsletterMessageInfo?.serverMessageId ||
+          brand.serverMessageId ||
+          100,
         contentType: 1,
       };
     } else if (allowChannelForward && brand.forwardEnabled && brand.channelLink) {
-      // JID not resolved yet: keep forwarded status + channel link card instead of leaking foreign/empty newsletter JID
+      // JID not resolved yet: keep forwarded status + channel link card on text/menu messages,
+      // but NEVER inject externalAdReply + forwardingScore: 999 on video/image media (causes single-tick drops on mobile!)
       delete existingCtx.forwardedNewsletterMessageInfo;
-      existingCtx.forwardingScore = 999;
-      existingCtx.isForwarded = true;
-      if (!existingCtx.externalAdReply) {
-        existingCtx.externalAdReply = {
-          title: brand.channelName || brand.botName,
-          body: brand.botName,
-          sourceUrl: brand.channelLink,
-          mediaType: 1,
-        };
+      if (!isMediaPayload) {
+        existingCtx.forwardingScore = 999;
+        existingCtx.isForwarded = true;
+        if (!existingCtx.externalAdReply) {
+          existingCtx.externalAdReply = {
+            title: brand.channelName || brand.botName,
+            body: brand.botName,
+            sourceUrl: brand.channelLink,
+            mediaType: 1,
+          };
+        }
       }
     } else if (!allowChannelForward || !brand.forwardEnabled) {
       // Realistic mode or forwarding globally disabled: strip any plugin-hardcoded channel badge

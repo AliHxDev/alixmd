@@ -328,6 +328,173 @@ export function buildChannelForwardContextOrFallback(params: {
   };
 }
 
+/**
+ * Media-safe Official Channel Forward contextInfo builder for video/image messages.
+ *
+ * CRITICAL: WhatsApp mobile/Business recipients reject or drop `videoMessage` payloads that
+ * carry `externalAdReply` + fake `forwardingScore: 999` without a real `forwardedNewsletterMessageInfo`
+ * (causing single-tick non-delivery). Therefore:
+ * - When a genuine `@newsletter` JID is resolved, attach ONLY clean `forwardedNewsletterMessageInfo`
+ *   with `forwardingScore: 1, isForwarded: true` (renders "Forwarded from <Channel>" natively!).
+ * - When no real `@newsletter` JID is resolved yet, return `undefined` so the video delivers reliably.
+ */
+export function buildMediaChannelForwardContext(params: {
+  newsletterJid?: string | null;
+  newsletterName?: string | null;
+  channelUrl?: string | null;
+  botName?: string | null;
+  serverMessageId?: number | null;
+}):
+  | {
+      forwardingScore: number;
+      isForwarded: boolean;
+      forwardedNewsletterMessageInfo: {
+        newsletterJid: string;
+        newsletterName: string;
+        serverMessageId: number;
+        contentType: number;
+      };
+    }
+  | undefined {
+  const normalizedJid = normalizeNewsletterJid(params.newsletterJid);
+  const channelUrl = String(params.channelUrl || DEFAULT_OFFICIAL_CHANNEL_URL).trim();
+  const isLegacyUnrequested =
+    normalizedJid === LEGACY_REMOVED_CHANNEL_JID && !channelUrl.includes('120363403978278535');
+  const effectiveJid = isLegacyUnrequested ? '' : normalizedJid;
+  if (!effectiveJid) {
+    return undefined;
+  }
+
+  const name =
+    String(params.newsletterName || params.botName || 'MR ALI MD Official').trim() || 'MR ALI MD Official';
+  const msgId =
+    typeof params.serverMessageId === 'number' &&
+    Number.isFinite(params.serverMessageId) &&
+    params.serverMessageId > 0
+      ? Math.floor(params.serverMessageId)
+      : 100;
+
+  return {
+    forwardingScore: 1,
+    isForwarded: true,
+    forwardedNewsletterMessageInfo: {
+      newsletterJid: effectiveJid,
+      newsletterName: name,
+      serverMessageId: msgId,
+      contentType: 1,
+    },
+  };
+}
+
+/**
+ * Extracts a newsletter JID (`120363...@newsletter`) and display name from any Baileys
+ * `newsletterMetadata`, `xwa2_newsletter_metadata`, `xwa2_newsletter_subscribed`, or XML IQ response.
+ */
+export function extractNewsletterFromMexPayload(
+  payload: any,
+  targetInviteCode?: string | null,
+  targetChannelName?: string | null
+): { jid: string; name?: string } | null {
+  if (!payload) return null;
+
+  const cleanInvite = String(targetInviteCode || '').trim().toLowerCase();
+  const cleanTargetName = String(targetChannelName || '').trim().toLowerCase();
+  const entries: Array<{ jid: string; name?: string; invite?: string }> = [];
+  const seenJids = new Set<string>();
+
+  const collect = (node: any, depth: number) => {
+    if (!node || depth > 10) return;
+    if (typeof node === 'string') {
+      const m = node.match(/\b(120363\d{10,}@newsletter)\b/i);
+      if (m && m[1] && !seenJids.has(m[1])) {
+        seenJids.add(m[1]);
+        entries.push({ jid: m[1] });
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) collect(item, depth + 1);
+      return;
+    }
+    if (typeof node !== 'object') return;
+
+    const rawId = node.id || node.jid || node.attrs?.jid || node.attrs?.id;
+    const jid = normalizeNewsletterJid(typeof rawId === 'string' ? rawId : '');
+    if (jid && jid !== LEGACY_REMOVED_CHANNEL_JID && !seenJids.has(jid)) {
+      const thread = node.thread_metadata || node.metadata || node;
+      const name = String(
+        thread?.name?.text ||
+          (typeof thread?.name === 'string' ? thread.name : '') ||
+          node.name?.text ||
+          (typeof node.name === 'string' ? node.name : '') ||
+          ''
+      ).trim();
+      const invite = String(
+        thread?.invite || node.invite || node.attrs?.invite || ''
+      ).trim();
+      seenJids.add(jid);
+      entries.push({ jid, name: name || undefined, invite: invite || undefined });
+    }
+
+    for (const val of Object.values(node)) {
+      if (val && (typeof val === 'object' || typeof val === 'string')) {
+        collect(val, depth + 1);
+      }
+    }
+  };
+
+  collect(payload, 0);
+  if (entries.length === 0) return null;
+
+  if (cleanInvite) {
+    const exactInvite = entries.find((e) => e.invite && e.invite.toLowerCase() === cleanInvite);
+    if (exactInvite) return { jid: exactInvite.jid, name: exactInvite.name };
+  }
+  if (cleanTargetName && cleanTargetName !== 'official whatsapp channel') {
+    const exactName = entries.find(
+      (e) =>
+        e.name &&
+        (e.name.toLowerCase() === cleanTargetName ||
+          e.name.toLowerCase().includes(cleanTargetName) ||
+          cleanTargetName.includes(e.name.toLowerCase()))
+    );
+    if (exactName) return { jid: exactName.jid, name: exactName.name };
+  }
+  // If only 1 channel was returned (e.g. direct invite metadata lookup), return it
+  if (entries.length === 1) {
+    return { jid: entries[0].jid, name: entries[0].name };
+  }
+  return null;
+}
+
+/**
+ * Extracts the latest numeric `server_id` from a Baileys `newsletterFetchMessages` XML node.
+ */
+export function extractLatestNewsletterServerMsgId(node: any): number | undefined {
+  if (!node || typeof node !== 'object') return undefined;
+  let maxId = 0;
+  const walk = (n: any, depth: number) => {
+    if (!n || depth > 8) return;
+    if (Array.isArray(n)) {
+      for (const item of n) walk(item, depth + 1);
+      return;
+    }
+    if (typeof n !== 'object') return;
+    const rawSid = n.attrs?.server_id || n.server_id || n.serverMessageId || n.serverId;
+    if (rawSid !== undefined && rawSid !== null) {
+      const parsed = Number(rawSid);
+      if (Number.isFinite(parsed) && parsed > maxId && parsed < 2_000_000_000) {
+        maxId = Math.floor(parsed);
+      }
+    }
+    if (n.content) walk(n.content, depth + 1);
+    if (n.messages) walk(n.messages, depth + 1);
+    if (n.data) walk(n.data, depth + 1);
+  };
+  walk(node, 0);
+  return maxId > 0 ? maxId : undefined;
+}
+
 export function formatCompactCount(value?: number | null): string {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '';
   if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(1).replace(/\.0$/, '')}B`;
