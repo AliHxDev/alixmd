@@ -3,7 +3,7 @@ import os from 'os';
 import axios from 'axios';
 
 export interface ServerHardwareProfile {
-  provider: 'Oracle-Cloud' | 'High-RAM-VPS' | 'Render' | 'Heroku' | 'Koyeb' | 'Railway' | 'Cloud-VPS';
+  provider: 'Heroku' | 'High-RAM-VPS' | 'Cloud-VPS';
   detectedRamMb: number;
   is16GbTier: boolean;
   isLowRam512MbTier: boolean;
@@ -42,8 +42,8 @@ export interface ClusterRoutingDecision {
 }
 
 /**
- * Reads the Linux cgroup v2 or cgroup v1 container memory limit in bytes,
- * falling back to `os.totalmem()` when no container cgroup ceiling is enforced.
+ * Reads the container memory limit (WEB_MEMORY on Heroku, cgroup v2/v1, or os.totalmem())
+ * without imposing artificial low-RAM caps.
  */
 export function readContainerMemoryLimitBytes(options?: {
   cgroupV2Text?: string | null;
@@ -54,8 +54,8 @@ export function readContainerMemoryLimitBytes(options?: {
   const env = options?.env ?? process.env;
   const osTotal = options?.osTotalMemBytes ?? os.totalmem();
 
-  // Allow explicit override via CONTAINER_RAM_MB if user specifies it
-  const explicitMb = Number(env.CONTAINER_RAM_MB || env.SERVER_RAM_MB || 0);
+  // Respect explicit CONTAINER_RAM_MB / SERVER_RAM_MB or Heroku WEB_MEMORY
+  const explicitMb = Number(env.CONTAINER_RAM_MB || env.SERVER_RAM_MB || env.WEB_MEMORY || 0);
   if (Number.isFinite(explicitMb) && explicitMb >= 256) {
     return explicitMb * 1024 * 1024;
   }
@@ -65,7 +65,6 @@ export function readContainerMemoryLimitBytes(options?: {
     const clean = raw.trim();
     if (!clean || clean === 'max') return null;
     const val = Number(clean);
-    // Ignore uncapped 64-bit kernel sentinel values (> 128 GB)
     if (!Number.isFinite(val) || val <= 0 || val > 128 * 1024 * 1024 * 1024) {
       return null;
     }
@@ -102,21 +101,12 @@ export function readContainerMemoryLimitBytes(options?: {
     return Math.min(v1Bytes, osTotal);
   }
 
-  // Render Free containers sometimes expose 32GB host os.totalmem() when cgroup file isn't readable;
-  // if RENDER=true and no paid plan is indicated, default safely to 512MB unless cgroup says otherwise.
-  if (
-    (env.RENDER === 'true' || Boolean(env.RENDER_EXTERNAL_URL)) &&
-    (!env.RENDER_INSTANCE_TYPE || env.RENDER_INSTANCE_TYPE.toLowerCase() === 'free')
-  ) {
-    return 512 * 1024 * 1024;
-  }
-
   return osTotal;
 }
 
 /**
- * Auto-detects the hosting provider, container RAM ceiling (512MB Render vs High-RAM Cloud VPS),
- * adaptive memory pressure thresholds, and safe concurrent WhatsApp session capacity.
+ * Auto-detects the Heroku dyno or host hardware profile in Full-Speed Uncapped mode
+ * (no artificial 350MB RAM shield or 20-session choke).
  */
 export function detectServerHardwareProfile(options?: {
   cgroupV2Text?: string | null;
@@ -127,78 +117,38 @@ export function detectServerHardwareProfile(options?: {
 }): ServerHardwareProfile {
   const env = options?.env ?? process.env;
   const memBytes = readContainerMemoryLimitBytes(options);
-  const detectedRamMb = Math.max(256, Math.round(memBytes / (1024 * 1024)));
+  const detectedRamMb = Math.max(512, Math.round(memBytes / (1024 * 1024)));
   const cpuCores = options?.cpuCores ?? Math.max(1, os.cpus()?.length || 1);
 
   let provider: ServerHardwareProfile['provider'] = 'Cloud-VPS';
-  if (env.ORACLE_CLOUD === 'true' || env.OCI_REGION) {
-    provider = 'Oracle-Cloud';
-  } else if (env.RENDER === 'true' || Boolean(env.RENDER_EXTERNAL_URL)) {
-    provider = 'Render';
-  } else if (env.DYNO || env.HEROKU_APP_NAME) {
+  if (env.DYNO || env.HEROKU_APP_NAME || env.HEROKU_SLUG_COMMIT) {
     provider = 'Heroku';
-  } else if (env.KOYEB_SERVICE_NAME) {
-    provider = 'Koyeb';
-  } else if (env.RAILWAY_ENVIRONMENT || env.RAILWAY_PROJECT_ID) {
-    provider = 'Railway';
   } else if (detectedRamMb >= 12000) {
     provider = 'High-RAM-VPS';
   }
 
-  const isLowRam512MbTier = detectedRamMb <= 640;
   const is16GbTier = detectedRamMb >= 12000;
+  const isLowRam512MbTier = false; // Artificial low-RAM throttling disabled for full speed
 
-  if (isLowRam512MbTier) {
-    // Render Free 512MB -> Strict 350MB Ultra-Low RAM Shield
-    return {
-      provider,
-      detectedRamMb,
-      is16GbTier: false,
-      isLowRam512MbTier: true,
-      ramShieldTargetCeilingMb: 350,
-      elevatedRssMb: 360,
-      criticalRssMb: 420,
-      elevatedHeapMb: 220,
-      criticalHeapMb: 280,
-      recommendedMaxSessions: 20, // 1 primary + 19 secondary sessions safely within 350MB shield
-      cpuCores,
-    };
-  }
-
-  if (is16GbTier) {
-    // High-RAM Cloud VPS (16GB -> 450 sessions, 24GB Oracle Cloud ARM -> 800 sessions)
-    const is24GbPlus = detectedRamMb >= 20000;
-    const shieldCeiling = Math.round(detectedRamMb * 0.82);
-    return {
-      provider,
-      detectedRamMb,
-      is16GbTier: true,
-      isLowRam512MbTier: false,
-      ramShieldTargetCeilingMb: shieldCeiling,
-      elevatedRssMb: Math.round(detectedRamMb * 0.65),
-      criticalRssMb: Math.round(detectedRamMb * 0.8),
-      elevatedHeapMb: is24GbPlus ? 6000 : 1400,
-      criticalHeapMb: is24GbPlus ? 9000 : 1850,
-      recommendedMaxSessions: is24GbPlus ? 800 : 450,
-      cpuCores,
-    };
-  }
-
-  // Mid-tier server (1 GB - 8 GB RAM)
-  const shieldCeiling = Math.round(detectedRamMb * 0.78);
-  const usableForSessionsMb = Math.max(200, shieldCeiling - 180);
-  const recommendedMaxSessions = Math.max(25, Math.min(350, Math.floor(usableForSessionsMb / 12)));
+  const recommendedMaxSessions =
+    detectedRamMb >= 12000
+      ? 1000
+      : detectedRamMb >= 4096
+      ? 500
+      : detectedRamMb >= 2048
+      ? 250
+      : 100;
 
   return {
     provider,
     detectedRamMb,
-    is16GbTier: false,
-    isLowRam512MbTier: false,
-    ramShieldTargetCeilingMb: shieldCeiling,
-    elevatedRssMb: Math.round(detectedRamMb * 0.62),
-    criticalRssMb: Math.round(detectedRamMb * 0.76),
-    elevatedHeapMb: Math.min(1200, Math.round(detectedRamMb * 0.5)),
-    criticalHeapMb: Math.min(1650, Math.round(detectedRamMb * 0.65)),
+    is16GbTier,
+    isLowRam512MbTier,
+    ramShieldTargetCeilingMb: Math.round(detectedRamMb * 0.92),
+    elevatedRssMb: Math.round(detectedRamMb * 0.88),
+    criticalRssMb: Math.round(detectedRamMb * 0.95),
+    elevatedHeapMb: Math.round(detectedRamMb * 0.85),
+    criticalHeapMb: Math.round(detectedRamMb * 0.92),
     recommendedMaxSessions,
     cpuCores,
   };

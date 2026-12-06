@@ -30,7 +30,7 @@ function pickUrl(result) {
 }
 
 async function knightFacebookDownload(url) {
-  const data = await knightDownload('/api/download/facebook', { url }, { timeout: 180000 });
+  const data = await knightDownload('/api/download/facebook', { url }, { timeout: 12000 });
   const dl_url = data.download || pickUrl(data.raw);
   if (!dl_url) throw new Error('Media API returned no download URL');
 
@@ -67,13 +67,16 @@ async function scraperFacebookDownload(url) {
 }
 
 async function resolveFacebook(url) {
-  try {
-    return await knightFacebookDownload(url);
-  } catch (err) {
-    console.error('[facebook] Media API failed, trying scraper:', err?.message || err);
-  }
-
-  return scraperFacebookDownload(url);
+  return Promise.any([
+    knightFacebookDownload(url).then((res) => {
+      if (!res?.dl_url) throw new Error('Media API returned no download URL');
+      return res;
+    }),
+    scraperFacebookDownload(url).then((res) => {
+      if (!res?.buffer && !res?.dl_url) throw new Error('Scraper returned no video');
+      return res;
+    }),
+  ]);
 }
 
 async function sendVideo(sock, jid, msg, videoUrl, title, buffer) {

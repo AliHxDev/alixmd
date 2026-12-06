@@ -40,6 +40,14 @@ module.exports = {
   }
 };
 
+function resolveFfmpegBin() {
+  try {
+    const bin = require('ffmpeg-static');
+    if (typeof bin === 'string' && bin && fs.existsSync(bin)) return bin;
+  } catch {}
+  return 'ffmpeg';
+}
+
 function renderBlinkingVideoWithFfmpeg(text) {
   return new Promise((resolve, reject) => {
     const fontPath = process.platform === 'win32'
@@ -56,17 +64,19 @@ function renderBlinkingVideoWithFfmpeg(text) {
       .replace(/%/g, '\\%');
 
     const safeText = escapeDrawtextText(text);
+    const hasFontFile = fs.existsSync(fontPath);
     const safeFontPath = process.platform === 'win32'
       ? fontPath.replace(/\\/g, '/').replace(':', '\\:')
       : fontPath;
+    const fontOpt = hasFontFile ? `fontfile='${safeFontPath}':` : '';
 
     // Blink cycle length (seconds) and fast delay ~0.1s per color
     const cycle = 0.3;
     const dur = 1.8; // 6 cycles
 
-    const drawRed = `drawtext=fontfile='${safeFontPath}':text='${safeText}':fontcolor=red:borderw=2:bordercolor=black@0.6:fontsize=56:x=(w-text_w)/2:y=(h-text_h)/2:enable='lt(mod(t\\,${cycle})\\,0.1)'`;
-    const drawBlue = `drawtext=fontfile='${safeFontPath}':text='${safeText}':fontcolor=blue:borderw=2:bordercolor=black@0.6:fontsize=56:x=(w-text_w)/2:y=(h-text_h)/2:enable='between(mod(t\\,${cycle})\\,0.1\\,0.2)'`;
-    const drawGreen = `drawtext=fontfile='${safeFontPath}':text='${safeText}':fontcolor=green:borderw=2:bordercolor=black@0.6:fontsize=56:x=(w-text_w)/2:y=(h-text_h)/2:enable='gte(mod(t\\,${cycle})\\,0.2)'`;
+    const drawRed = `drawtext=${fontOpt}text='${safeText}':fontcolor=red:borderw=2:bordercolor=black@0.6:fontsize=56:x=(w-text_w)/2:y=(h-text_h)/2:enable='lt(mod(t\\,${cycle})\\,0.1)'`;
+    const drawBlue = `drawtext=${fontOpt}text='${safeText}':fontcolor=blue:borderw=2:bordercolor=black@0.6:fontsize=56:x=(w-text_w)/2:y=(h-text_h)/2:enable='between(mod(t\\,${cycle})\\,0.1\\,0.2)'`;
+    const drawGreen = `drawtext=${fontOpt}text='${safeText}':fontcolor=green:borderw=2:bordercolor=black@0.6:fontsize=56:x=(w-text_w)/2:y=(h-text_h)/2:enable='gte(mod(t\\,${cycle})\\,0.2)'`;
 
     const filter = `${drawRed},${drawBlue},${drawGreen}`;
 
@@ -76,6 +86,7 @@ function renderBlinkingVideoWithFfmpeg(text) {
       '-i', `color=c=black:s=512x512:d=${dur}:r=20`,
       '-vf', filter,
       '-c:v', 'libx264',
+      '-preset', 'ultrafast',
       '-pix_fmt', 'yuv420p',
       '-movflags', '+faststart+frag_keyframe+empty_moov',
       '-t', String(dur),
@@ -83,7 +94,7 @@ function renderBlinkingVideoWithFfmpeg(text) {
       'pipe:1'
     ];
 
-    const ff = spawn('ffmpeg', args);
+    const ff = spawn(resolveFfmpegBin(), args);
     const chunks = [];
     const errors = [];
     ff.stdout.on('data', d => chunks.push(d));

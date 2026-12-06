@@ -30,7 +30,7 @@ function pickUrl(result) {
 }
 
 async function knightTikTokDownload(url) {
-  const data = await knightDownload('/api/download/tiktok', { url }, { timeout: 180000 });
+  const data = await knightDownload('/api/download/tiktok', { url }, { timeout: 12000 });
   const dl_url = data.download || pickUrl(data.raw);
   if (!dl_url) throw new Error('Media API returned no download URL');
 
@@ -60,12 +60,12 @@ async function scraperTikTokDownload(url) {
 }
 
 async function tikwmTikTokDownload(url) {
-  let last = null;
-  for (const host of ['https://www.tikwm.com', 'https://api.tikwm.com']) {
-    try {
+  const hosts = ['https://www.tikwm.com', 'https://api.tikwm.com'];
+  return Promise.any(
+    hosts.map(async (host) => {
       const { data } = await axios.get(`${host}/api/`, {
         params: { url, hd: 1 },
-        timeout: 30000,
+        timeout: 10000,
         headers: { 'User-Agent': UA, Accept: 'application/json' },
       });
       const d = data?.data;
@@ -74,29 +74,31 @@ async function tikwmTikTokDownload(url) {
       if (dl && !/^https?:\/\//i.test(dl)) dl = `${host}${dl}`;
       if (!dl) throw new Error('tikwm: no video url');
       return { title: d.title || 'TikTok Video', thumbnail: d.cover || null, dl_url: dl };
-    } catch (e) { last = e; }
-  }
-  throw last || new Error('tikwm failed');
+    })
+  );
 }
 
 async function resolveTikTok(url) {
   const steps = [
-    ['media API', knightTikTokDownload],
     ['tikwm', tikwmTikTokDownload],
+    ['media API', knightTikTokDownload],
     ['ttdl', scraperTikTokDownload],
   ];
-  const errors = [];
-  for (const [name, fn] of steps) {
-    try {
-      const r = await fn(url);
-      if (r?.dl_url) return r;
-      errors.push(`${name}: empty result`);
-    } catch (err) {
-      errors.push(`${name}: ${String(err?.message || err).slice(0, 120)}`);
-    }
+  try {
+    return await Promise.any(
+      steps.map(async ([name, fn]) => {
+        const r = await fn(url);
+        if (!r?.dl_url) throw new Error(`${name}: empty result`);
+        return r;
+      })
+    );
+  } catch (aggErr) {
+    const errors = Array.isArray(aggErr?.errors)
+      ? aggErr.errors.map((e, i) => `${steps[i]?.[0] || i}: ${String(e?.message || e).slice(0, 120)}`)
+      : [String(aggErr?.message || aggErr)];
+    console.error('[tiktok] all sources failed ->', errors.join(' | '));
+    throw new Error(errors.join(' | '));
   }
-  console.error('[tiktok] all sources failed ->', errors.join(' | '));
-  throw new Error(errors.join(' | '));
 }
 
 async function sendVideo(sock, jid, msg, videoUrl, title, thumbnail) {

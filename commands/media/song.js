@@ -183,13 +183,13 @@ async function hectorSongDownload(url, attempts = 1) {
   throw lastError || new Error('Hector API failed');
 }
 
-async function knightSongDownload(url) {
+async function knightSongDownload(url, title = '') {
   const { base, key } = getMediaApiConfig();
   console.log(`[song] Knight primary → ${base} (key=${maskKey(key)})`);
   return knightDownload(
     '/api/download/ytaudio',
-    { format: '128kbps', url },
-    { timeout: 15000, attemptsPerBase: 1 }
+    { format: '128kbps', url, ...(title ? { title } : {}) },
+    { timeout: 12000, attemptsPerBase: 1 }
   );
 }
 
@@ -294,19 +294,15 @@ module.exports = {
       let downloadSuccess = false;
       let lastFailReason = '';
 
-      // Try direct resolved fallback URL first if already found, then downloaders
+      // Try direct resolved fallback URL first if already found, then unique fast downloaders
       const apiMethods = [
         ...(video.directAudioUrl
           ? [{ name: 'Direct Fallback', method: async () => ({ download: video.directAudioUrl, title: video.title }) }]
           : []),
-        { name: 'Media API', method: () => knightSongDownload(video.url) },
+        { name: 'Media API', method: () => knightSongDownload(video.url, video.title || text) },
         { name: 'Prince API', method: () => princeSongDownload(video.url) },
         { name: 'Hector', method: () => hectorSongDownload(video.url) },
         { name: 'Prexzy', method: () => prexzySongDownload(video.url) },
-        { name: 'EliteProTech', method: () => APIs.getEliteProTechDownloadByUrl(video.url) },
-        { name: 'Yupra', method: () => APIs.getYupraDownloadByUrl(video.url) },
-        { name: 'Okatsu', method: () => APIs.getOkatsuDownloadByUrl(video.url) },
-        { name: 'Izumi', method: () => APIs.getIzumiDownloadByUrl(video.url) },
       ];
 
       for (const apiMethod of apiMethods) {
@@ -402,7 +398,7 @@ module.exports = {
         }
       }
 
-      await Promise.race([cardPromise, sleep(3500)]);
+      await Promise.race([cardPromise, sleep(1200)]);
 
       await sock.sendMessage(
         chatId,

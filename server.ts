@@ -2,6 +2,7 @@ import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
+import { createRequire } from 'module';
 import dotenv from 'dotenv';
 import { apiRouter } from './src/server/routes.ts';
 import { keepAliveService, registerWhatsAppService, isPlaceholderUrl } from './src/server/keepAlive.ts';
@@ -10,10 +11,23 @@ import { clusterBalancer } from './src/server/clusterBalancer.ts';
 
 dotenv.config({ override: true });
 
+// Ensure bundled ffmpeg-static binary is available on PATH (Heroku-24 has no system ffmpeg by default)
+try {
+  const _req = createRequire(import.meta.url);
+  const ffmpegStaticPath = _req('ffmpeg-static');
+  if (typeof ffmpegStaticPath === 'string' && ffmpegStaticPath && fs.existsSync(ffmpegStaticPath)) {
+    const ffmpegDir = path.dirname(ffmpegStaticPath);
+    const currentPath = process.env.PATH || '';
+    if (!currentPath.split(path.delimiter).includes(ffmpegDir)) {
+      process.env.PATH = `${ffmpegDir}${path.delimiter}${currentPath}`;
+    }
+  }
+} catch {}
+
 // Bridge WhatsApp socket presence with 24/7 KeepAlive worker
 registerWhatsAppService(whatsappService);
 
-// Process crash resilience: catch uncaught errors to ensure 24/7 continuous uptime on Render
+// Process crash resilience: catch uncaught errors to ensure 24/7 continuous uptime on Heroku
 process.on('uncaughtException', (err: any) => {
   console.error('[MR ALI MD 24/7 Guardian] Caught uncaughtException:', err?.message || err);
 });
@@ -26,24 +40,24 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const isProd = process.env.NODE_ENV === 'production';
-const isRenderApiOnly =
+const isHerokuProd =
   isProd ||
-  process.env.RENDER === 'true' ||
-  Boolean(process.env.RENDER_EXTERNAL_URL) ||
-  process.env.RENDER_API_ONLY === 'true';
+  Boolean(process.env.DYNO) ||
+  Boolean(process.env.HEROKU_APP_NAME) ||
+  process.env.API_ONLY === 'true';
 const cliPortIndex = process.argv.indexOf('--port');
 const cliPortArg =
   cliPortIndex !== -1 && process.argv[cliPortIndex + 1] ? process.argv[cliPortIndex + 1] : undefined;
 const rawEnvPort = process.env.PORT;
 const isNginxCollision = Boolean(
-  !isRenderApiOnly &&
+  !isHerokuProd &&
     rawEnvPort &&
     process.env.NGINX_PORT &&
     rawEnvPort === process.env.NGINX_PORT
 );
 const PORT = parseInt(
   cliPortArg ||
-    (isRenderApiOnly
+    (isHerokuProd
       ? rawEnvPort || '3000'
       : isNginxCollision
       ? process.env.DEFAULT_APP_PORT || '3000'
@@ -74,11 +88,11 @@ app.use((req, res, next) => {
   next();
 });
 
-// Auto-detect public Render domain (e.g. *.onrender.com) from incoming requests for 24/7 self-ping
+// Auto-detect public Heroku domain (e.g. *.herokuapp.com) from incoming requests for 24/7 self-ping
 app.use((req, _res, next) => {
   const host = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
   const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
-  if (host && host.includes('.onrender.com') && !isPlaceholderUrl(host)) {
+  if (host && host.includes('.herokuapp.com') && !isPlaceholderUrl(host)) {
     keepAliveService.updateAutoDetectedUrl(`${proto}://${host}`);
   }
   next();
@@ -178,7 +192,7 @@ for (const mountPath of ['/bot', '/bot-static']) {
   });
 }
 
-// Ultra-lightweight Render API status page HTML
+// Ultra-lightweight Heroku API status page HTML
 function renderMinimalApiWorkingHtml(originUrl: string): string {
   const botState = whatsappService.getStatus();
   const uptimeSec = Math.floor(process.uptime());
@@ -192,7 +206,7 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MR ALI MD — API Working (24/7 Render Backend)</title>
+  <title>MR ALI MD — Heroku Bot Server (24/7 Full Speed)</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -287,9 +301,9 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
 </head>
 <body>
   <div class="card">
-    <div class="badge"><span class="dot"></span> API WORKING • 24/7 ACTIVE</div>
-    <h1>⚡ MR ALI MD — Bot API Server</h1>
-    <p class="sub">Lightweight Render Backend Engine is running without interruption.</p>
+    <div class="badge"><span class="dot"></span> HEROKU SERVER ONLINE • FULL SPEED</div>
+    <h1>⚡ MR ALI MD — Bot Server</h1>
+    <p class="sub">Heroku 24/7 Bot Engine is running at full speed without artificial memory limits.</p>
     <div class="grid">
       <div class="stat">
         <div class="stat-label">WhatsApp Socket</div>
@@ -297,7 +311,7 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
       </div>
       <div class="stat">
         <div class="stat-label">Linked Number</div>
-        <div class="stat-val">+923402748529</div>
+        <div class="stat-val">${botState.phoneNumber ? '+' + botState.phoneNumber.replace(/^\+/, '') : '+923402748529'}</div>
       </div>
       <div class="stat">
         <div class="stat-label">Server Uptime</div>
@@ -308,9 +322,11 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
         <div class="stat-val">${keepAliveService.getStatus().enabled ? '🟢 Enabled' : 'Paused'}</div>
       </div>
     </div>
-    <div class="url-box">Render API Base URL: ${originUrl}</div>
+    <div class="url-box">Heroku Base URL: ${originUrl}</div>
     <div class="btns">
-      <a class="btn btn-primary" href="/health">🩺 /health JSON</a>
+      <a class="btn btn-primary" href="/bot">📱 Open Pairing Portal</a>
+      <a class="btn" href="/bot/admin">🛡️ Admin Panel</a>
+      <a class="btn" href="/health">🩺 /health JSON</a>
     </div>
   </div>
 </body>
@@ -318,7 +334,7 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
 }
 
 async function startServer() {
-  if (!isRenderApiOnly) {
+  if (!isHerokuProd) {
     // In local/AI Studio development preview, mount Vite middlewares
     const { createServer } = await import('vite');
     const vite = await createServer({
@@ -331,9 +347,9 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    // On Render.com / production: no heavy website needed, just show "API Working" status screen
+    // On Heroku production: serve lightweight status & direct links to /bot and /bot/admin
     app.get('*', (req, res) => {
-      const host = (req.headers['x-forwarded-host'] || req.headers.host || 'localhost:10000') as string;
+      const host = (req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`) as string;
       const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
       const originUrl = `${proto}://${host}`;
       if (req.headers.accept && req.headers.accept.includes('application/json') && !req.headers.accept.includes('text/html')) {
@@ -345,12 +361,12 @@ async function startServer() {
   }
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[MR ALI MD] Lightweight Bot & API Server running on http://0.0.0.0:${PORT}`);
+    console.log(`[MR ALI MD] Heroku Full-Speed Bot & API Server running on http://0.0.0.0:${PORT}`);
     // Start 24/7 Keep-Alive self-pinger worker
     keepAliveService.start();
   });
 
-  // Graceful handoff for Render zero-downtime redeploys: flush all primary & secondary
+  // Graceful handoff for Heroku dyno restarts (30s SIGTERM window): flush all primary & secondary
   // WhatsApp sessions to SQLite + encrypted Cloud Vault and close sockets cleanly so
   // the new container resumes every user immediately without 440 conflict or re-pairing.
   let shuttingDown = false;

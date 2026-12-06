@@ -1292,27 +1292,25 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
             <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800">
               <div className="text-[10px] text-slate-400 uppercase">Active Server Tier</div>
               <div className="text-xs font-bold text-white mt-0.5 font-mono">
-                {Array.isArray(clusterInfo?.workers) && clusterInfo.workers.some((w: any) => w.online && (w.detectedRamMb || 0) >= 12000)
-                  ? 'Render + High-RAM VPS'
-                  : `${clusterInfo?.localNode?.provider || 'Render'} (${clusterInfo?.localNode?.detectedRamMb || 512} MB)`}
+                {`${clusterInfo?.localNode?.provider || 'Heroku'} (${clusterInfo?.localNode?.detectedRamMb || 1024} MB)`}
               </div>
             </div>
             <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800">
-              <div className="text-[10px] text-slate-400 uppercase">RAM Shield Ceiling</div>
+              <div className="text-[10px] text-slate-400 uppercase">Live RAM Usage</div>
               <div className="text-xs font-bold text-emerald-300 mt-0.5 font-mono">
-                {clusterInfo?.localNode?.memoryUsageMb ?? '—'} / {clusterInfo?.localNode?.ramShieldTargetCeilingMb || 350} MB
+                {clusterInfo?.localNode?.memoryUsageMb ?? '—'} MB (Full Speed)
               </div>
             </div>
             <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800">
               <div className="text-[10px] text-slate-400 uppercase">Local Node Sessions</div>
               <div className="text-xs font-bold text-cyan-300 mt-0.5 font-mono">
-                {clusterInfo?.localNode?.activeSessions ?? 0} / {clusterInfo?.localNode?.maxSessions ?? 20} Active
+                {clusterInfo?.localNode?.activeSessions ?? 0} / {clusterInfo?.localNode?.maxSessions ?? 100} Active
               </div>
             </div>
             <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800">
               <div className="text-[10px] text-slate-400 uppercase">Cluster Total Capacity</div>
               <div className="text-xs font-bold text-amber-300 mt-0.5 font-mono">
-                {clusterInfo?.totalClusterActiveSessions ?? 0} / {clusterInfo?.totalClusterCapacity ?? 20} Users
+                {clusterInfo?.totalClusterActiveSessions ?? 0} / {clusterInfo?.totalClusterCapacity ?? 100} Users
               </div>
             </div>
           </div>
@@ -1321,7 +1319,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
             <div>
               <div className="flex items-center justify-between mb-1.5">
                 <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
-                  Cluster Worker Server URLs (One per line or comma-separated)
+                  Additional Heroku Worker App URLs (Optional — One per line)
                 </label>
                 <button
                   type="button"
@@ -1337,11 +1335,11 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                 rows={3}
                 value={settings.cluster_worker_urls || ''}
                 onChange={(e) => handleChange('cluster_worker_urls', e.target.value)}
-                placeholder={'https://node2.yourdomain.com\nhttps://alixmd-node2.onrender.com'}
+                placeholder={'https://alimd-node2.herokuapp.com\nhttps://alimd-node3.herokuapp.com'}
                 className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-emerald-300 focus:outline-none focus:border-emerald-400 font-mono"
               />
               <p className="text-[11px] text-slate-400 mt-1">
-                Tip: Add any secondary Render, Oracle Cloud VPS, or Linux server URL above and click <strong>Probe &amp; Attach Nodes</strong> to load-balance users across multiple servers.
+                Tip: Optionally add secondary Heroku app URLs above and click <strong>Probe &amp; Attach Nodes</strong> to load-balance users across multiple Heroku apps.
               </p>
             </div>
 
@@ -1364,19 +1362,18 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
               <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between">
                 <div>
                   <span className="text-xs font-bold text-white block">Local Node Max Sessions</span>
-                  <span className="text-[10px] text-slate-400">Auto scales: 20 on 512MB · 450 on 16GB</span>
+                  <span className="text-[10px] text-slate-400">Uncapped full-speed Heroku mode</span>
                 </div>
                 <select
                   value={settings.max_local_sessions || 'auto'}
                   onChange={(e) => handleChange('max_local_sessions', e.target.value)}
                   className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-emerald-400 cursor-pointer font-mono font-bold"
                 >
-                  <option value="auto">Auto ({clusterInfo?.hardware?.recommendedMaxSessions || 20} Users)</option>
-                  <option value="15">15 Users (Ultra Safe 512MB)</option>
-                  <option value="20">20 Users (Render 350MB Shield)</option>
-                  <option value="50">50 Users (1GB+ Server)</option>
-                  <option value="150">150 Users (4GB+ Server)</option>
-                  <option value="450">450 Users (16GB Free Server)</option>
+                  <option value="auto">Auto ({clusterInfo?.hardware?.recommendedMaxSessions || 100} Users)</option>
+                  <option value="100">100 Users (Heroku Standard)</option>
+                  <option value="250">250 Users (Heroku Standard-2X)</option>
+                  <option value="500">500 Users (Heroku Performance-M)</option>
+                  <option value="1000">1000 Users (Maximum Uncapped)</option>
                 </select>
               </div>
             </div>
@@ -1435,14 +1432,14 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
         </div>
 
         {/* ==================================================== */}
-        {/* RENDER DEPLOYMENT & 24/7 KEEP-ALIVE CARD */}
+        {/* HEROKU DEPLOYMENT & 24/7 KEEP-ALIVE CARD */}
         {/* ==================================================== */}
         <div className="glass-panel-glow rounded-2xl p-6 border-cyan-500/30 space-y-4">
           <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
             <div className="flex items-center space-x-2.5 text-cyan-400">
               <Cloud className="w-5 h-5" />
               <h3 className="text-sm font-bold text-white uppercase tracking-wider">
-                Render Deployment &amp; 24/7 Operation Guardian
+                Heroku Deployment &amp; 24/7 Operation Guardian
               </h3>
             </div>
             <span className="px-2.5 py-0.5 rounded-full bg-cyan-950/80 border border-cyan-500/30 text-cyan-300 text-[10px] font-bold font-mono">
@@ -1451,13 +1448,13 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
           </div>
 
           <p className="text-xs text-slate-400">
-            Render spins down inactive web services after 15 minutes. With 24/7 Keep-Alive enabled, the bot automatically issues self-pings to keep the container awake continuously.
+            Heroku Eco dynos sleep after 30 minutes of inactivity (Basic &amp; Standard dynos never sleep). With 24/7 Keep-Alive enabled, the bot automatically pings itself to stay awake continuously.
           </p>
 
           <div className="space-y-3">
             <div>
               <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
-                Render Backend Service URL
+                Heroku App URL
               </label>
               <div className="flex gap-2">
                 <input
@@ -1467,7 +1464,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                     handleChange('render_url', e.target.value);
                     setPingTestResult(null);
                   }}
-                  placeholder="https://your-bot.onrender.com"
+                  placeholder="https://your-app.herokuapp.com"
                   className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-cyan-300 focus:outline-none focus:border-cyan-400 font-mono font-semibold"
                 />
                 <button
@@ -1514,7 +1511,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
               <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between">
                 <div>
                   <span className="text-xs font-bold text-white block">24/7 Keep-Alive Self-Pinger</span>
-                  <span className="text-[10px] text-slate-400">Prevent hosting spin-down</span>
+                  <span className="text-[10px] text-slate-400">Keep Heroku dyno awake</span>
                 </div>
                 <select
                   value={settings.keep_alive_enabled || 'true'}
@@ -1529,7 +1526,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
               <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between">
                 <div>
                   <span className="text-xs font-bold text-white block">Self-Ping Interval</span>
-                  <span className="text-[10px] text-slate-400">Render sleeps after 15m</span>
+                  <span className="text-[10px] text-slate-400">Eco dynos sleep after 30m</span>
                 </div>
                 <select
                   value={settings.keep_alive_interval_minutes || '10'}
@@ -1538,7 +1535,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                 >
                   <option value="5">Every 5 mins</option>
                   <option value="10">Every 10 mins (Optimal)</option>
-                  <option value="14">Every 14 mins</option>
+                  <option value="20">Every 20 mins</option>
                 </select>
               </div>
             </div>

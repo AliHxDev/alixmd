@@ -155,8 +155,8 @@ export class BotDatabase {
     instance.exec('PRAGMA synchronous = NORMAL;');
     instance.exec('PRAGMA wal_autocheckpoint = 200;');
     instance.exec('PRAGMA journal_size_limit = 2097152;');
-    // Keep SQLite page cache at 8MB in RAM for instant command & session reads while staying well within 350MB shield
-    instance.exec('PRAGMA cache_size = -8000;');
+    // Keep SQLite page cache at 16MB in RAM for instant full-speed command & session reads on Heroku
+    instance.exec('PRAGMA cache_size = -16000;');
     instance.exec('PRAGMA temp_store = MEMORY;');
     instance.exec('PRAGMA mmap_size = 0;');
   }
@@ -1539,13 +1539,12 @@ export class BotDatabase {
       !map.render_url ||
       map.render_url.includes('alixmd-mo4x.onrender.com') ||
       map.render_url.includes('my-live-instance.onrender.com') ||
-      map.render_url.includes('ali-md-bot.onrender.com')
+      map.render_url.includes('ali-md-bot.onrender.com') ||
+      map.render_url.includes('alixmd-7de8.onrender.com')
     ) {
       map.render_url = (
-        process.env.RENDER_EXTERNAL_URL ||
-        (process.env.RENDER_EXTERNAL_HOSTNAME
-          ? `https://${process.env.RENDER_EXTERNAL_HOSTNAME}`
-          : 'https://alixmd-7de8.onrender.com')
+        process.env.APP_URL ||
+        (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '')
       ).trim();
     }
     if (!map.keep_alive_enabled) {

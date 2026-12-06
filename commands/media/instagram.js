@@ -92,27 +92,34 @@ module.exports = {
       const targetUrl = urlMatch ? urlMatch[0] : text.trim();
 
       let downloadData = null;
+      const providers = [];
       if (typeof igdl2 === 'function') {
-        try {
-          downloadData = await igdl2(targetUrl);
-        } catch {}
+        providers.push(async () => {
+          const res = await igdl2(targetUrl);
+          if (!res?.data?.length) throw new Error('igdl2 empty');
+          return res;
+        });
       }
-      if (!downloadData?.data?.length) {
-        try {
-          const aswin = await axios.get('https://api-aswin-sparky.koyeb.app/api/downloader/igdl', {
-            params: { url: targetUrl },
-            timeout: 14000,
-          });
-          if (Array.isArray(aswin.data?.data) && aswin.data.data.length > 0) {
-            downloadData = { data: aswin.data.data };
-          }
-        } catch {}
+      providers.push(async () => {
+        const aswin = await axios.get('https://api-aswin-sparky.koyeb.app/api/downloader/igdl', {
+          params: { url: targetUrl },
+          timeout: 10000,
+        });
+        if (!Array.isArray(aswin.data?.data) || aswin.data.data.length === 0) {
+          throw new Error('aswin igdl empty');
+        }
+        return { data: aswin.data.data };
+      });
+      if (typeof igdl === 'function') {
+        providers.push(async () => {
+          const res = await igdl(targetUrl);
+          if (!res?.data?.length) throw new Error('igdl empty');
+          return res;
+        });
       }
-      if (!downloadData?.data?.length && typeof igdl === 'function') {
-        try {
-          downloadData = await igdl(targetUrl);
-        } catch {}
-      }
+      try {
+        downloadData = await Promise.any(providers.map((run) => run()));
+      } catch {}
       
       if (!downloadData || !downloadData.data || downloadData.data.length === 0) {
         return extra.reply('❌ No media found at the provided link. The post might be private or the link is invalid.');
@@ -155,9 +162,9 @@ module.exports = {
             }, { quoted: msg });
           }
           
-          // Add small delay between downloads to prevent rate limiting
+          // Add tiny delay between downloads to prevent rate limiting
           if (i < mediaToDownload.length - 1) {
-            await new Promise(resolve => setTimeout(resolve, 1000));
+            await new Promise(resolve => setTimeout(resolve, 150));
           }
           
         } catch (mediaError) {

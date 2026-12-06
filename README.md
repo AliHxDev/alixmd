@@ -153,50 +153,14 @@ Open [http://localhost:3000](http://localhost:3000) in your browser.
 
 ---
 
-## 🌐 Production Deployment Guide
+## 🚀 Heroku Production Deployment
 
-WhatsApp sockets require a persistent Node.js environment (not serverless functions like Vercel/Netlify) and a persistent disk volume to retain the `./session/` directory across server restarts.
+This project is pre-configured for **Heroku** (`Procfile`, `app.json`, Node.js `22.x` engine, built-in `ffmpeg-static`, zero artificial memory caps).
 
-### Option A: Railway / Render (Docker or Node.js with Volume)
-1. Set build command:
-   ```bash
-   npm run build
-   ```
-2. Set start command:
-   ```bash
-   npm start
-   ```
-3. Attach a Persistent Volume to mount at `/app/session` so WhatsApp credentials persist between restarts.
+1. Connect your GitHub repository in the **Heroku Dashboard** → **Deploy** → **GitHub** → **Deploy Branch**.
+2. In **Settings → Config Vars**, optionally add:
+   - `ADMIN_PASSWORD` (Admin panel password for `/bot/admin`)
+   - `GITHUB_TOKEN` (Personal Access Token with `gist` scope so WhatsApp sessions auto-restore across Heroku's 24h dyno restarts)
+   - `APP_URL` (`https://your-app-name.herokuapp.com` for 24/7 Keep-Alive)
+3. Open `https://your-app-name.herokuapp.com/bot` to pair WhatsApp and `https://your-app-name.herokuapp.com/bot/admin` for the Admin Panel.
 
-### Option B: Linux VPS with PM2
-1. Clone the repository and install dependencies:
-   ```bash
-   git clone <repo-url>
-   cd ali-md-bot
-   npm install
-   npm run build
-   ```
-2. Start using PM2:
-   ```bash
-   pm2 start "npm start" --name ali-md-bot
-   pm2 save
-   pm2 startup
-   ```
-
-### Option C: Docker
-```dockerfile
-FROM node:22-alpine
-WORKDIR /app
-COPY package*.json ./
-RUN npm ci
-COPY . .
-RUN npm run build
-EXPOSE 3000
-VOLUME ["/app/session"]
-CMD ["npm", "start"]
-```
-Run with:
-```bash
-docker build -t ali-md-bot .
-docker run -d -p 3000:3000 -v ali_session:/app/session --name ali-md ali-md-bot
-```

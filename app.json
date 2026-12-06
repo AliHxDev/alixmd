@@ -1,0 +1,56 @@
+{
+  "name": "ALI-MD WhatsApp Bot",
+  "description": "Fast, full-featured multi-device WhatsApp Bot & Pairing Portal powered by Node.js 22 and Baileys v7.",
+  "keywords": [
+    "whatsapp-bot",
+    "baileys",
+    "nodejs",
+    "ali-md",
+    "heroku"
+  ],
+  "stack": "heroku-24",
+  "buildpacks": [
+    {
+      "url": "heroku/nodejs"
+    }
+  ],
+  "formation": {
+    "web": {
+      "quantity": 1
+    }
+  },
+  "env": {
+    "NODE_ENV": {
+      "description": "Runs Express + prebuilt React pairing/admin UI in fast production mode.",
+      "value": "production"
+    },
+    "ADMIN_PASSWORD": {
+      "description": "Password for your /bot/admin dashboard.",
+      "value": "admin123"
+    },
+    "BOT_NAME": {
+      "description": "Display name shown in bot menus and replies.",
+      "value": "MR ALI MD"
+    },
+    "PREFIX": {
+      "description": "Command prefix (default: .).",
+      "value": "."
+    },
+    "APP_URL": {
+      "description": "Optional: Your Heroku app URL (e.g. https://your-app.herokuapp.com) for 24/7 keep-alive.",
+      "required": false
+    },
+    "GITHUB_TOKEN": {
+      "description": "Optional (Recommended on Heroku): GitHub Personal Access Token (gist scope) to auto-backup WhatsApp sessions across Heroku daily dyno restarts.",
+      "required": false
+    },
+    "SESSION_GIST_ID": {
+      "description": "Optional: Existing private Gist ID for Cloud Session Vault restore.",
+      "required": false
+    },
+    "GEMINI_API_KEY": {
+      "description": "Optional: API key for AI commands (.ai / .gpt).",
+      "required": false
+    }
+  }
+}

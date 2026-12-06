@@ -50,9 +50,9 @@ test('filterPortalCommands filters by category and returns all for All', () => {
   assert.equal(aiOnly[0].cmd, '.ai <prompt>');
 });
 
-test('FEI_COMMANDS_CATALOG contains all 10 unified categories and 1,215 commands including VIP automation & aliases', () => {
+test('FEI_COMMANDS_CATALOG contains all 10 unified categories and 1,216 commands including VIP automation & aliases', () => {
   assert.equal(FEI_MENU_SECTIONS.length, 10);
-  assert.equal(FEI_COMMANDS_CATALOG.length, 1215);
+  assert.equal(FEI_COMMANDS_CATALOG.length, 1216);
 
   assert.equal(findFeiCommand('.menu')?.name, 'menu');
   assert.equal(findFeiCommand('.swipemenu')?.name, 'swipemenu');
@@ -90,9 +90,9 @@ test('FEI_COMMANDS_CATALOG contains all 10 unified categories and 1,215 commands
   assert.equal(findFeiCommand('.gctime')?.sectionKey, 'Group');
 });
 
-test('filterAndSearchFeiCommands filters by unified or legacy section and searches across 1,215 commands', () => {
+test('filterAndSearchFeiCommands filters by unified or legacy section and searches across 1,216 commands', () => {
   const all = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'All', '');
-  assert.equal(all.length, 1215);
+  assert.equal(all.length, 1216);
 
   const ai = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'AI', '');
   assert.ok(ai.length >= 70);

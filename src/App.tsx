@@ -147,12 +147,12 @@ export default function App() {
   const currentOrigin =
     backendUrl ||
     RENDER_BACKEND_URL ||
-    (typeof window !== 'undefined' ? window.location.origin : 'https://your-bot.onrender.com');
+    (typeof window !== 'undefined' ? window.location.origin : 'https://your-app.herokuapp.com');
 
   const isConnected =
     status?.connected === true || (status as any)?.connectionStatus === 'connected';
 
-  // DEFAULT VIEW: Ultra-Lightweight Render "API WORKING" Status Screen
+  // DEFAULT VIEW: Ultra-Lightweight Heroku "API WORKING" Status Screen
   if (viewMode === 'api-status') {
     return (
       <div className="min-h-screen bg-[#050811] text-slate-100 flex flex-col items-center justify-center p-4 selection:bg-emerald-500 selection:text-slate-950">
@@ -160,15 +160,15 @@ export default function App() {
           {/* Status Pill */}
           <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-extrabold tracking-wide">
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shadow-[0_0_10px_#10b981]" />
-            <span>API WORKING • 24/7 RENDER ENGINE ACTIVE</span>
+            <span>API WORKING • 24/7 HEROKU ENGINE ACTIVE</span>
           </div>
 
           <div className="space-y-1.5">
             <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
-              ⚡ MR ALI MD — Bot API
+              ⚡ MR ALI MD — Heroku Bot API
             </h1>
             <p className="text-xs sm:text-sm text-slate-400">
-              Lightweight Render Backend Server is online and ready to serve your Vercel Pairing Site (<code className="text-emerald-400 font-mono">aligillani.dev/bot</code>) & Vercel Admin Panel.
+              Full-Speed Heroku Backend Server is online and running without artificial memory limits.
             </p>
           </div>
 
@@ -198,11 +198,11 @@ export default function App() {
             </div>
           </div>
 
-          {/* Copyable Render API Base URL */}
+          {/* Copyable Heroku API Base URL */}
           <div className="p-3 rounded-xl bg-[#050811] border border-slate-800 flex items-center justify-between gap-2 text-left">
             <div className="min-w-0">
               <div className="text-[10px] uppercase font-semibold text-slate-500">
-                Render API URL (Paste in config.js on Vercel)
+                Heroku API Base URL
               </div>
               <div className="text-xs font-mono text-emerald-400 truncate mt-0.5">{currentOrigin}</div>
             </div>
@@ -287,7 +287,7 @@ export default function App() {
             onClick={() => setViewMode('api-status')}
             className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-mono font-semibold text-[11px] cursor-pointer"
           >
-            🟢 Render API View
+            🟢 Heroku API View
           </button>
         </div>
 
@@ -296,7 +296,7 @@ export default function App() {
             href="/api/download/bot-folder"
             className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-[11px] transition"
           >
-            📥 Download /bot Folder (Exact UI for Vercel)
+            📥 Download /bot Folder
           </a>
           <button
             type="button"
@@ -306,7 +306,7 @@ export default function App() {
             }}
             className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-mono text-[11px] transition cursor-pointer"
           >
-            ⚙️ Render URL
+            ⚙️ Heroku URL
           </button>
         </div>
       </div>
@@ -319,7 +319,7 @@ export default function App() {
         <div className="w-full max-w-lg rounded-2xl bg-slate-900 border border-slate-700 p-5 sm:p-6 space-y-4 shadow-2xl text-slate-100">
           <div className="flex items-center justify-between">
             <h3 className="text-base font-extrabold text-white">
-              🚀 Render API + Vercel Setup
+              🚀 Heroku Backend URL Setup
             </h3>
             <button
               type="button"
@@ -333,13 +333,13 @@ export default function App() {
           <form onSubmit={handleSaveBackendUrl} className="space-y-3">
             <div>
               <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300 mb-1">
-                Render Backend URL
+                Heroku App URL
               </label>
               <input
                 type="url"
                 value={backendInput}
                 onChange={(e) => setBackendInput(e.target.value)}
-                placeholder="https://alixmd-7de8.onrender.com"
+                placeholder="https://your-app.herokuapp.com"
                 className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-xs font-mono text-white"
               />
             </div>
@@ -356,7 +356,7 @@ export default function App() {
                 type="submit"
                 className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs cursor-pointer"
               >
-                Save Render URL
+                Save Heroku URL
               </button>
             </div>
           </form>

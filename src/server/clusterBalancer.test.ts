@@ -8,23 +8,20 @@ import {
   type ClusterWorkerNodeStatus,
 } from './clusterBalancer.ts';
 
-test('detectServerHardwareProfile auto-detects 512MB Render Free tier vs High-RAM Cloud VPS accurately', () => {
-  // 1. 512MB Render Free container
-  const render512 = detectServerHardwareProfile({
-    cgroupV2Text: String(512 * 1024 * 1024),
+test('detectServerHardwareProfile auto-detects Heroku dyno vs High-RAM VPS in uncapped full-speed mode', () => {
+  // 1. Heroku Standard dyno (WEB_MEMORY=1024)
+  const heroku1Gb = detectServerHardwareProfile({
+    cgroupV2Text: String(1024 * 1024 * 1024),
     osTotalMemBytes: 32 * 1024 * 1024 * 1024,
-    env: { RENDER: 'true' },
+    env: { DYNO: 'web.1', HEROKU_APP_NAME: 'alimd-bot', WEB_MEMORY: '1024' },
   });
-  assert.equal(render512.provider, 'Render');
-  assert.equal(render512.detectedRamMb, 512);
-  assert.equal(render512.isLowRam512MbTier, true);
-  assert.equal(render512.is16GbTier, false);
-  assert.equal(render512.ramShieldTargetCeilingMb, 350);
-  assert.equal(render512.elevatedRssMb, 360);
-  assert.equal(render512.criticalRssMb, 420);
-  assert.equal(render512.recommendedMaxSessions, 20);
+  assert.equal(heroku1Gb.provider, 'Heroku');
+  assert.equal(heroku1Gb.detectedRamMb, 1024);
+  assert.equal(heroku1Gb.isLowRam512MbTier, false);
+  assert.equal(heroku1Gb.is16GbTier, false);
+  assert.equal(heroku1Gb.recommendedMaxSessions, 100);
 
-  // 2. High-RAM Cloud VPS (16GB - 24GB RAM)
+  // 2. High-RAM Server (16GB RAM)
   const vps16Gb = detectServerHardwareProfile({
     cgroupV2Text: String(16 * 1024 * 1024 * 1024),
     osTotalMemBytes: 16 * 1024 * 1024 * 1024,
@@ -34,12 +31,12 @@ test('detectServerHardwareProfile auto-detects 512MB Render Free tier vs High-RA
   assert.equal(vps16Gb.detectedRamMb, 16384);
   assert.equal(vps16Gb.is16GbTier, true);
   assert.equal(vps16Gb.isLowRam512MbTier, false);
-  assert.equal(vps16Gb.recommendedMaxSessions, 450);
+  assert.equal(vps16Gb.recommendedMaxSessions, 1000);
 
   // 3. resolveEffectiveLocalMaxSessions respects 'auto' or explicit override
-  assert.equal(resolveEffectiveLocalMaxSessions('auto', render512), 20);
-  assert.equal(resolveEffectiveLocalMaxSessions('auto', vps16Gb), 450);
-  assert.equal(resolveEffectiveLocalMaxSessions('150', render512), 150);
+  assert.equal(resolveEffectiveLocalMaxSessions('auto', heroku1Gb), 100);
+  assert.equal(resolveEffectiveLocalMaxSessions('auto', vps16Gb), 1000);
+  assert.equal(resolveEffectiveLocalMaxSessions('250', heroku1Gb), 250);
 });
 
 test('parseClusterWorkerUrls normalizes multiline and comma-separated URLs and excludes selfOrigin', () => {

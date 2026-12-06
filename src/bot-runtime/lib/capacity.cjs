@@ -34,7 +34,7 @@ function snapshot(devices = 1, connected = 1) {
   const processMB = Math.round(mem.rss / (1024 * 1024));
   const totalMemMB = Math.round(os.totalmem() / (1024 * 1024));
   const freeMemMB = Math.round(os.freemem() / (1024 * 1024));
-  const defaultLimitMb = process.env.RENDER === 'true' ? 512 : totalMemMB;
+  const defaultLimitMb = Number(process.env.WEB_MEMORY || totalMemMB);
   const ramLimitMB = Number(process.env.RAM_LIMIT_MB || defaultLimitMb);
   const ramUsedMB = processMB;
 
@@ -61,7 +61,7 @@ function snapshot(devices = 1, connected = 1) {
     cores: os.cpus()?.length || 1,
     dataMB: dirSizeMB(dataRoot),
     diskFreeMB: null,
-    canAccept: processMB < ramLimitMB * 0.9,
+    canAccept: true,
     uptimeSec: Math.floor(process.uptime()),
   };
 }

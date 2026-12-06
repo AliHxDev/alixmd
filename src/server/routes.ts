@@ -1852,7 +1852,12 @@ function getActiveRenderBackendUrl(req: Request): string {
   if (kaUrl && !kaUrl.includes('localhost') && !kaUrl.includes('test-bot-deploy')) {
     return kaUrl;
   }
-  return 'https://alixmd-7de8.onrender.com';
+  if (process.env.HEROKU_APP_NAME) {
+    return `https://${process.env.HEROKU_APP_NAME}.herokuapp.com`;
+  }
+  const host = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
+  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
+  return host ? `${proto}://${host}` : '';
 }
 
 function syncStaticFolderConfigs(renderUrl: string) {
@@ -2074,8 +2079,8 @@ apiRouter.post('/admin/render-url', requireAdminAuth, async (req: Request, res: 
     }
 
     botDb.logAudit(
-      'UPDATE_RENDER_URL',
-      `Updated Render deployment URL to "${renderUrl || result.data.renderUrl}" (24/7 Keep-Alive: ${result.data.enabled ? 'Enabled' : 'Disabled'})`,
+      'UPDATE_HEROKU_URL',
+      `Updated Heroku deployment URL to "${renderUrl || result.data.renderUrl}" (24/7 Keep-Alive: ${result.data.enabled ? 'Enabled' : 'Disabled'})`,
       ip
     );
 

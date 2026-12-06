@@ -1,9 +1,9 @@
 /**
  * ============================================================================
- * 👇 AAPKA LIVE RENDER BACKEND URL YAHAN SET KAR DIYA GAYA HAI 👇
+ * ⚡ HEROKU BACKEND URL CONFIGURATION (Auto same-origin on *.herokuapp.com)
  * ============================================================================
  */
-export const LIVE_RENDER_BACKEND_URL = 'https://alixmd-7de8.onrender.com';
+export const LIVE_RENDER_BACKEND_URL = '';
 
 export const RENDER_BACKEND_URL: string =
   (typeof window !== 'undefined' &&
@@ -15,7 +15,7 @@ const STORAGE_KEY = 'ali_md_render_backend_url';
 
 /**
  * Checks if the current browser tab is running on the backend server itself
- * (Render.com instance, localhost, or AI Studio Cloud Run container).
+ * (Heroku instance, localhost, or AI Studio Cloud Run container).
  */
 function isRunningOnBackendOrigin(): boolean {
   if (typeof window === 'undefined') return true;
@@ -23,7 +23,7 @@ function isRunningOnBackendOrigin(): boolean {
   return (
     host === 'localhost' ||
     host === '127.0.0.1' ||
-    host.endsWith('.onrender.com') ||
+    host.endsWith('.herokuapp.com') ||
     host.endsWith('.run.app')
   );
 }
@@ -31,8 +31,7 @@ function isRunningOnBackendOrigin(): boolean {
 /**
  * Returns the active backend base URL (trimmed, without trailing slash).
  * - If user explicitly saved a custom URL in localStorage, uses that.
- * - If running on Vercel (e.g. aligillani.dev or *.vercel.app), uses https://alixmd-7de8.onrender.com.
- * - If running directly on the backend server (Render / localhost / preview), uses same-origin ('') for zero-latency local routing.
+ * - If running directly on the Heroku backend server / localhost / preview, uses same-origin ('') for zero-latency local routing.
  */
 export function getBackendBaseUrl(): string {
   const onBackendOrigin = isRunningOnBackendOrigin();

@@ -1,12 +1,12 @@
 // ============================================================================
 // ⚡ MR ALI MD — UNIFIED CONFIG FOR aligillani.dev/bot & aligillani.dev/bot/admin
 // ============================================================================
-// 👇 SIRF IS 1 JAGAH APNA RENDER BACKEND URL SET HAI (PAIRING + ADMIN DONO KE LIYE) 👇
+// 👇 HEROKU BACKEND URL (Leave empty "" when hosted directly on Heroku for 0ms speed) 👇
 // ============================================================================
 
 window.BOT_CONFIG = {
-  // 1️⃣ Live Render.com Backend URL:
-  BACKEND_API_URL: "https://alixmd-7de8.onrender.com",
+  // 1️⃣ Heroku Backend URL (empty = automatic same-origin on https://your-app.herokuapp.com):
+  BACKEND_API_URL: "",
 
   // 2️⃣ Branding & Navigation Links:
   BOT_NAME: "MR ALI MD",

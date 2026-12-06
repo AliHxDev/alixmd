@@ -6,8 +6,15 @@ import { computeFrontendSourceHash, isBotBundleStale } from './bot-bundle-hash.m
 const rootDir = process.cwd();
 const forceRebuild = process.argv.includes('--force');
 
-if (process.env.SKIP_POSTINSTALL_BUILD === 'true' && !forceRebuild) {
-  console.log('[ensure-bot-bundle] Skipped via SKIP_POSTINSTALL_BUILD=true');
+if (
+  !forceRebuild &&
+  (process.env.SKIP_POSTINSTALL_BUILD === 'true' ||
+    Boolean(process.env.HEROKU_APP_NAME) ||
+    Boolean(process.env.DYNO) ||
+    Boolean(process.env.BUILD_DIR) ||
+    Boolean(process.env.SOURCE_VERSION))
+) {
+  console.log('[ensure-bot-bundle] Skipped during Heroku postinstall (Heroku runs npm run build next).');
   process.exit(0);
 }
 
@@ -37,7 +44,6 @@ try {
     stdio: 'inherit',
     env: {
       ...process.env,
-      NODE_OPTIONS: process.env.NODE_OPTIONS || '--max-old-space-size=320',
     },
   });
   execFileSync(process.execPath, [syncScript], {
@@ -46,7 +52,7 @@ try {
   });
 } catch (err) {
   console.error('[ensure-bot-bundle] Failed to rebuild /bot UI bundle:', err?.message || err);
-  if (process.env.RENDER === 'true' || process.env.CI === 'true') {
+  if (process.env.CI === 'true') {
     process.exit(1);
   }
 }

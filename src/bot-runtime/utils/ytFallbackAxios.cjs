@@ -7,8 +7,10 @@ const { cleanSongQuery, selectBestSaavnSong } = require('./songFastUtils.cjs');
 const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
 
 let tiooAudioCircuitOpenUntil = 0;
+let tiooVideoCircuitOpenUntil = 0;
 function resetTiooCircuitBreaker() {
   tiooAudioCircuitOpenUntil = 0;
+  tiooVideoCircuitOpenUntil = 0;
 }
 
 const YT_WATCH_BASE = 'https://www.youtube.com/watch?v=';
@@ -54,7 +56,8 @@ async function queryLiveAI(promptText, systemPrompt = '') {
     POLLINATIONS_OPENAI_ENDPOINT,
     { model: 'openai', messages },
     {
-      timeout: 30000,
+      httpsAgent: ipv4HttpsAgent,
+      timeout: 18000,
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': STD_UA,
@@ -75,7 +78,7 @@ async function queryLiveAI(promptText, systemPrompt = '') {
 const sharp = require('sharp');
 try {
   sharp.cache(false);
-  sharp.concurrency(1);
+  sharp.concurrency(2);
 } catch {}
 
 function escapeXml(unsafe) {
@@ -372,7 +375,8 @@ async function resolveSaavnAudio(query) {
   if (!q) return null;
   const r = await axios.get(SAAVN_SEARCH_ENDPOINT, {
     params: { query: q, limit: 8 },
-    timeout: 6500,
+    httpsAgent: ipv4HttpsAgent,
+    timeout: 5500,
     headers: { 'User-Agent': STD_UA },
   });
   const list = r.data?.data?.results;
@@ -399,7 +403,8 @@ async function resolveAudiusAudio(query) {
   if (!q) return null;
   const r = await axios.get(AUDIUS_SEARCH_ENDPOINT, {
     params: { query: q, limit: 5 },
-    timeout: 12000,
+    httpsAgent: ipv4HttpsAgent,
+    timeout: 10000,
     headers: { 'User-Agent': STD_UA },
   });
   const list = r.data?.data;
@@ -429,7 +434,8 @@ async function resolveAswinYoutubeVideo(targetUrl, metaFromSearch = null, hintQu
   const vidId = extractYouTubeId(targetUrl);
   const res = await axios.get(ASWIN_YTV_ENDPOINT, {
     params: { url: targetUrl },
-    timeout: 25000,
+    httpsAgent: ipv4HttpsAgent,
+    timeout: 12000,
     headers: {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
     },
@@ -463,7 +469,7 @@ async function resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch = null, 
     { url: targetUrl },
     {
       httpsAgent: ipv4HttpsAgent,
-      timeout: 26000,
+      timeout: 14000,
       headers: {
         'Content-Type': 'application/json',
         Origin: 'https://ytdownloader.tech',
@@ -547,80 +553,122 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
   const skipTiooForAudio = !options.videoOnly && Date.now() < tiooAudioCircuitOpenUntil;
   let lastData = null;
 
-  if (!skipTiooForAudio) {
-    const tiooTimeout = options.videoOnly ? 25000 : 6000;
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      try {
-        const res = await axios.get(TIOO_YT_ENDPOINT, {
-          params: { url: targetUrl },
-          timeout: tiooTimeout,
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
-          },
-        });
-        const data = res.data;
-        lastData = data;
-        const hasRequiredStream = options.videoOnly
-          ? Boolean(data?.mp4)
-          : Boolean(data?.mp3 || data?.mp4);
-        if (data?.status && hasRequiredStream) {
-          if (!options.videoOnly) {
-            tiooAudioCircuitOpenUntil = 0;
-          }
-          return {
-            status: true,
-            title: data.title || metaFromSearch?.title || hintQuery || 'YouTube Media',
-            author: data.author || metaFromSearch?.author?.name || 'Unknown',
-            thumbnail: data.thumbnail || metaFromSearch?.thumbnail || null,
-            duration: metaFromSearch?.timestamp || '',
-            views: metaFromSearch?.views || '',
-            mp3: data.mp3 || null,
-            mp4: data.mp4 || null,
-            sourceUrl: targetUrl,
-            provider: 'tioo',
-          };
-        }
-      } catch {}
-      if (attempt < 2) {
-        await new Promise((r) => setTimeout(r, 50));
+  const fetchTiooOnce = async (timeoutMs) => {
+    const res = await axios.get(TIOO_YT_ENDPOINT, {
+      params: { url: targetUrl },
+      httpsAgent: ipv4HttpsAgent,
+      timeout: timeoutMs,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
+      },
+    });
+    const data = res.data;
+    lastData = data;
+    const hasRequiredStream = options.videoOnly
+      ? Boolean(data?.mp4)
+      : Boolean(data?.mp3 || data?.mp4);
+    if (data?.status && hasRequiredStream) {
+      if (!options.videoOnly) {
+        tiooAudioCircuitOpenUntil = 0;
       }
+      return {
+        status: true,
+        title: data.title || metaFromSearch?.title || hintQuery || 'YouTube Media',
+        author: data.author || metaFromSearch?.author?.name || 'Unknown',
+        thumbnail: data.thumbnail || metaFromSearch?.thumbnail || null,
+        duration: metaFromSearch?.timestamp || '',
+        views: metaFromSearch?.views || '',
+        mp3: data.mp3 || null,
+        mp4: data.mp4 || null,
+        sourceUrl: targetUrl,
+        provider: 'tioo',
+      };
     }
-    if (!options.videoOnly) {
-      // Avoid wasting 3-12s per .song call while tioo is returning empty audio streams
-      tiooAudioCircuitOpenUntil = Date.now() + 60_000;
-    }
-  }
+    throw new Error('tioo returned no required stream');
+  };
 
   if (options.videoOnly) {
+    // Fast single tioo check (with 5-min circuit breaker if tioo omits mp4), then Aswin -> direct ytdownloader.tech
+    if (Date.now() >= tiooVideoCircuitOpenUntil) {
+      try {
+        const tiooVid = await fetchTiooOnce(7000);
+        if (tiooVid?.mp4) {
+          tiooVideoCircuitOpenUntil = 0;
+          return tiooVid;
+        }
+      } catch {}
+      tiooVideoCircuitOpenUntil = Date.now() + 300_000;
+    }
+
     const aswinVideo = await resolveAswinYoutubeVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
     if (aswinVideo?.mp4) return aswinVideo;
 
     const directVideo = await resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
     if (directVideo?.mp4) return directVideo;
+
+    void lastData;
+    throw new Error('YouTube downloader returned no media stream');
+  }
+
+  // Fast path for audio when song query/title is already known: race tioo & JioSaavn in parallel!
+  if (initialQueryCandidate) {
+    if (!skipTiooForAudio) {
+      try {
+        const fastAudio = await Promise.any([
+          fetchTiooOnce(4500),
+          resolveSaavnAudio(initialQueryCandidate).then((s) => {
+            if (!s?.mp3) throw new Error('saavn empty');
+            return s;
+          }),
+        ]);
+        if (fastAudio) return fastAudio;
+      } catch {
+        tiooAudioCircuitOpenUntil = Date.now() + 300_000;
+      }
+    } else {
+      const saavn = await resolveSaavnAudio(initialQueryCandidate).catch(() => null);
+      if (saavn) return saavn;
+    }
+    const audius = await resolveAudiusAudio(initialQueryCandidate).catch(() => null);
+    if (audius) return audius;
+    void lastData;
+    throw new Error('YouTube downloader returned no media stream');
+  }
+
+  // Direct YouTube URL without title: check tioo (2 fast attempts), then oEmbed -> Saavn/Audius
+  if (!skipTiooForAudio) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        return await fetchTiooOnce(4500);
+      } catch {}
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+    // Avoid wasting seconds per .song call while tioo is returning empty audio streams
+    tiooAudioCircuitOpenUntil = Date.now() + 300_000;
   }
 
   // Fallback for audio requests when YouTube extractor returns empty stream (e.g. { status: true } with no mp3/mp4)
-  if (!options.videoOnly) {
-    let songQuery = initialQueryCandidate;
-    if (!songQuery && targetUrl) {
-      const oembed = await fetchYoutubeOembedMeta(targetUrl);
-      if (oembed?.title) songQuery = oembed.title;
-      if (!songQuery) {
-        const vidId = extractYouTubeId(targetUrl);
-        if (vidId) {
-          try {
-            const info = await yts({ videoId: vidId });
-            if (info?.title) songQuery = info.title;
-          } catch {}
-        }
+  let songQuery = initialQueryCandidate;
+  if (!songQuery && targetUrl) {
+    const oembed = await fetchYoutubeOembedMeta(targetUrl);
+    if (oembed?.title) songQuery = oembed.title;
+    if (!songQuery) {
+      const vidId = extractYouTubeId(targetUrl);
+      if (vidId) {
+        try {
+          const info = await yts({ videoId: vidId });
+          if (info?.title) songQuery = info.title;
+        } catch {}
       }
     }
-    if (songQuery) {
-      const saavn = await resolveSaavnAudio(songQuery).catch(() => null);
-      if (saavn) return saavn;
-      const audius = await resolveAudiusAudio(songQuery).catch(() => null);
-      if (audius) return audius;
-    }
+  }
+  if (songQuery) {
+    const saavn = await resolveSaavnAudio(songQuery).catch(() => null);
+    if (saavn) return saavn;
+    const audius = await resolveAudiusAudio(songQuery).catch(() => null);
+    if (audius) return audius;
   }
 
   void lastData;
@@ -630,7 +678,8 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
 async function resolveTikTokLive(ttUrl) {
   const res = await axios.get(TIKWM_ENDPOINT, {
     params: { url: ttUrl, hd: 1 },
-    timeout: 25000,
+    httpsAgent: ipv4HttpsAgent,
+    timeout: 12000,
   });
   const d = res.data?.data;
   if (!d || (!d.play && !d.hdplay && !d.wmplay)) {

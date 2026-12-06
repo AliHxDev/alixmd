@@ -672,10 +672,11 @@ class WhatsAppService {
     if (this.ramShieldInterval) {
       clearInterval(this.ramShieldInterval);
     }
+    // Lightweight background dedupe-set housekeeping every 2 minutes (zero GC pauses or throttling)
     this.ramShieldInterval = setInterval(() => {
       if (this.isShuttingDown) return;
       this.checkAndRelieveMemoryPressure();
-    }, 60_000);
+    }, 120_000);
     if (this.ramShieldInterval.unref) {
       this.ramShieldInterval.unref();
     }
@@ -683,6 +684,22 @@ class WhatsAppService {
 
   private checkAndRelieveMemoryPressure(): void {
     try {
+      // Gentle housekeeping only on unbounded dedupe sets — never blocks event loop or drops active sessions
+      this.trimSetToMax(this.processedMessageIds, 5000);
+      this.trimSetToMax(this.botSentMessageIds, 2000);
+      this.trimSetToMax(this.claimedPublicCommandIds, 3000);
+      this.trimSetToMax(this.claimedAutoTiktokIds, 2000);
+      this.trimSetToMax(this.claimedAutoDlIds, 2000);
+      this.trimSetToMax(this.handledCallIds, 1000);
+      this.trimSetToMax(this.handledRevokeIds, 2000);
+      this.trimSetToMax(this.handledEditKeys, 2000);
+      this.trimSetToMax(this.handledAutoVvIds, 2000);
+      this.trimMapToMax(this.afkReplyCooldowns, 1000);
+      this.trimMapToMax(this.autoReplyCooldowns, 1000);
+      this.trimMapToMax(this.bugBurstTrackers, 1000);
+      this.trimMapToMax(this.bugAlertCooldowns, 1000);
+      this.trimMapToMax(this.handledGroupEventKeys, 1000);
+
       const mem = process.memoryUsage();
       const hw = clusterBalancer.getHardwareProfile();
       const level = evaluateMemoryPressureLevel({
@@ -693,35 +710,10 @@ class WhatsAppService {
         elevatedHeapMb: hw.elevatedHeapMb,
         criticalHeapMb: hw.criticalHeapMb,
       });
-      if (level === 'normal') return;
-
-      trimMemoryCachesForPressure(level);
-      menuImageCache.pruneExpired();
-
-      const cap = level === 'critical' ? 500 : 1200;
-      this.trimSetToMax(this.processedMessageIds, cap);
-      this.trimSetToMax(this.botSentMessageIds, level === 'critical' ? 300 : 600);
-      this.trimSetToMax(this.claimedPublicCommandIds, cap);
-      this.trimSetToMax(this.claimedAutoTiktokIds, cap);
-      this.trimSetToMax(this.claimedAutoDlIds, cap);
-      this.trimSetToMax(this.handledCallIds, 200);
-      this.trimSetToMax(this.handledRevokeIds, cap);
-      this.trimSetToMax(this.handledEditKeys, cap);
-      this.trimSetToMax(this.handledAutoVvIds, cap);
-      this.trimMapToMax(this.afkReplyCooldowns, 200);
-      this.trimMapToMax(this.autoReplyCooldowns, 200);
-      this.trimMapToMax(this.bugBurstTrackers, 200);
-      this.trimMapToMax(this.bugAlertCooldowns, 200);
-      this.trimMapToMax(this.handledGroupEventKeys, 200);
-
       if (level === 'critical') {
+        trimMemoryCachesForPressure('critical');
+        menuImageCache.pruneExpired();
         pruneMediaStreamTempFiles(60_000);
-        botDb.shrinkMemory();
-        if (typeof (globalThis as any).gc === 'function') {
-          try {
-            (globalThis as any).gc();
-          } catch {}
-        }
       }
     } catch {}
   }

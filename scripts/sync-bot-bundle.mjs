@@ -43,10 +43,10 @@ function buildHtml({ title, viewMode, isSubdirAdmin }) {
   <script src="${configSrc}"></script>
   <script>
     // ============================================================================
-    // 👇 RENDER BACKEND API URL CONFIGURATION (Connected to Render 24/7 Engine) 👇
+    // ⚡ HEROKU BACKEND API URL CONFIGURATION (Auto same-origin on Heroku)
     // ============================================================================
     window.BOT_CONFIG = window.BOT_CONFIG || {
-      BACKEND_API_URL: "https://alixmd-7de8.onrender.com",
+      BACKEND_API_URL: "",
       BOT_NAME: "MR ALI MD",
       OWNER_NAME: "Mr Ali"
     };

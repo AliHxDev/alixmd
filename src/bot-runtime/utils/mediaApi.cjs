@@ -22,12 +22,16 @@ async function knightDownload(endpoint, params = {}, opts = {}) {
   const cleanEp = String(endpoint || '').toLowerCase();
   const urlOrQuery = params?.url || params?.query || '';
   if (urlOrQuery && (cleanEp.includes('yt') || /youtube\.com|youtu\.be/i.test(String(urlOrQuery)))) {
-    const yt = await resolveTiooYoutube(urlOrQuery);
     const wantVideo = cleanEp.includes('ytmp4') || cleanEp.includes('ytvideo') || cleanEp.includes('video');
-    const dlUrl = wantVideo ? (yt.mp4 || yt.mp3) : (yt.mp3 || yt.mp4);
+    const queryHint = String(params?.title || params?.queryHint || params?.query || '').trim();
+    const yt = await resolveTiooYoutube(urlOrQuery, { videoOnly: wantVideo, queryHint });
+    const dlUrl = wantVideo ? yt.mp4 : (yt.mp3 || yt.mp4);
+    if (!dlUrl) {
+      throw new Error(wantVideo ? 'No MP4 video stream available' : 'No audio stream available');
+    }
     return {
       download: dlUrl,
-      title: yt.title || '',
+      title: yt.title || queryHint || '',
       url: yt.sourceUrl,
       raw: {
         title: yt.title,
@@ -44,7 +48,7 @@ async function knightDownload(endpoint, params = {}, opts = {}) {
   const fullUrl = `${baseUrl.replace(/\/+$/, '')}${ep}`;
   const res = await axios.get(fullUrl, {
     params: { apikey: apiKey, ...params },
-    timeout: opts.timeout || 45000,
+    timeout: Math.min(Number(opts.timeout) || 12000, 20000),
     headers: { 'User-Agent': UA },
   });
   const data = res.data;

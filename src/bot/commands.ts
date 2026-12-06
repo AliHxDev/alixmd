@@ -1320,10 +1320,10 @@ export function handleCommand(
         `┃ 📊 *Used RAM:* *${rssMb} MB* / *${totalRamMb} MB* (${usedPct}%)`,
         `┃ 🟢 *Free RAM:* *${freeRamMb} MB* Available`,
         `┃ 🧠 *Heap Memory:* ${heapUsedMb} MB / ${heapTotalMb} MB`,
-        `┃ 🛡️ *RAM Shield:* ${hw.ramShieldTargetCeilingMb} MB Ceiling (${pressureBadge})`,
-        `┣━━━〔 🚀 *CLUSTER & CAPACITY* 〕━━━┈⊷`,
+        `┃ ⚡ *Speed Mode:* Full Speed Uncapped (${pressureBadge})`,
+        `┣━━━〔 🚀 *CAPACITY* 〕━━━┈⊷`,
         `┃ 📱 *Local Sessions:* *${localActive} / ${localMax}* Users`,
-        `┃ 💎 *Total Cluster RAM:* *${totalClusterRamMb.toLocaleString()} MB* (${(totalClusterRamMb / 1024).toFixed(1)} GB)`,
+        `┃ 💎 *Total Server RAM:* *${totalClusterRamMb.toLocaleString()} MB* (${(totalClusterRamMb / 1024).toFixed(1)} GB)`,
         `┃ 👥 *Total Capacity:* *${totalClusterActive} / ${totalClusterCap}* Users`,
       ];
 

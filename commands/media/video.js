@@ -112,38 +112,35 @@ function formatInfo(video) {
   return `🎬 *${video.title}*\n⏱ Duration: ${video.timestamp || '—'}\n👀 Views: ${views}`;
 }
 
-async function knightVideoDownload({ url, query, format = '720p' }) {
+async function knightVideoDownload({ url, query, title, format = '720p' }) {
   const params = { format };
   if (url) params.url = url;
   else params.query = query;
+  if (title) params.title = title;
 
   const data = await knightDownload('/api/download/ytmp4', params, {
-    timeout: 180000,
-    attemptsPerBase: 2,
+    timeout: 15000,
+    attemptsPerBase: 1,
   });
   const dl_url = data.download || pickUrl(data.raw);
   if (!dl_url) throw new Error('Media API returned no download URL');
 
   return {
-    title: data.title || data.raw?.title || 'Video',
+    title: data.title || data.raw?.title || title || 'Video',
     dl_url,
     sourceUrl: data.url || data.raw?.url || url,
   };
 }
 
 async function legacyVideoDownload(url) {
-  try {
-    return await APIs.getEliteProTechVideoByUrl(url);
-  } catch {
-    try {
-      return await APIs.getYupraVideoByUrl(url);
-    } catch {
-      return APIs.getOkatsuVideoByUrl(url);
-    }
-  }
+  return Promise.any([
+    APIs.getEliteProTechVideoByUrl(url),
+    APIs.getYupraVideoByUrl(url),
+    APIs.getOkatsuVideoByUrl(url),
+  ]);
 }
 
-async function resolveVideo({ url, query }) {
+async function resolveVideo({ url, query, title }) {
   let videoUrl = url;
   if (!videoUrl && query) {
     const search = await yts(query);
@@ -151,26 +148,29 @@ async function resolveVideo({ url, query }) {
     if (!videoUrl) throw new Error('No videos found');
   }
 
-  const steps = [
-    ['Media', () => knightVideoDownload({ url: videoUrl })],
-    ['Prince', () => princeVideoDownload(videoUrl)],
-    ['Hector', () => hectorVideoDownload(videoUrl)],
-  ];
   let lastError;
-  for (const [name, run] of steps) {
-    try {
-      return await run();
-    } catch (err) {
-      lastError = err;
-      console.error(`[video] ${name} failed:`, err?.message || err);
-    }
+  try {
+    return await knightVideoDownload({ url: videoUrl, title });
+  } catch (err) {
+    lastError = err;
+    console.error('[video] Media failed:', err?.message || err);
+  }
+
+  try {
+    return await Promise.any([
+      princeVideoDownload(videoUrl),
+      hectorVideoDownload(videoUrl),
+    ]);
+  } catch (err) {
+    lastError = err;
+    console.error('[video] Prince/Hector failed:', err?.message || err);
   }
 
   try {
     const legacy = await legacyVideoDownload(videoUrl);
     const dl_url = legacy?.download || legacy?.dl_url || legacy?.dl;
     if (!dl_url) throw new Error('Legacy API returned no download URL');
-    return { title: legacy?.title || 'Video', dl_url, sourceUrl: videoUrl };
+    return { title: legacy?.title || title || 'Video', dl_url, sourceUrl: videoUrl };
   } catch (err) {
     throw lastError || err;
   }
@@ -313,28 +313,26 @@ module.exports = {
         if (!preview) return await reply('❌ No results found. Try another search.');
       }
 
-      await sock.sendMessage(from, { react: { text: '🎬', key: msg.key } }).catch(() => {});
+      sock.sendMessage(from, { react: { text: '🎬', key: msg.key } }).catch(() => {});
 
-      if (preview.thumbnail) {
-        try {
-          await sock.sendMessage(from, {
+      const previewPromise = preview.thumbnail
+        ? sock.sendMessage(from, {
             image: { url: preview.thumbnail },
             caption: `${formatInfo(preview)}\n\nDownloading...`,
-          }, { quoted: msg });
-        } catch {
-          await reply(`${formatInfo(preview)}\n\nDownloading...`).catch(() => {});
-        }
-      }
+          }, { quoted: msg }).catch(() => reply(`${formatInfo(preview)}\n\nDownloading...`).catch(() => {}))
+        : Promise.resolve();
 
       const dl = await resolveVideo({
         url: isYouTubeUrl(query) ? extractUrl(query) : preview.url,
         query: isYouTubeUrl(query) ? undefined : query,
+        title: preview.title,
       });
 
       if (!dl?.dl_url || !/^https?:\/\//i.test(dl.dl_url)) {
         throw new Error('Invalid download response');
       }
 
+      await Promise.race([previewPromise, new Promise((r) => setTimeout(r, 1200))]);
       await sendVideo(sock, from, msg, dl.dl_url, dl.title || preview.title);
     } catch (err) {
       console.error('[video]', err?.message || err);
