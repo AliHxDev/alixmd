@@ -893,6 +893,7 @@ export function formatAutoSocialCaption(params: {
   prefix?: string;
   isHd?: boolean;
   sizeBytes?: number;
+  omitFooter?: boolean;
   channelUrl?: string | null;
   channelName?: string | null;
 }): string {
@@ -903,6 +904,7 @@ export function formatAutoSocialCaption(params: {
     prefix = '.',
     isHd = true,
     sizeBytes,
+    omitFooter = false,
     channelUrl = 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
     channelName,
   } = params;
@@ -937,7 +939,9 @@ export function formatAutoSocialCaption(params: {
   }
 
   lines.push(`\n🟢 *Follow Channel:* ${cleanChannelUrl}`);
-  lines.push(`_💡 Turn off anytime: *${prefix}autodl off*_`);
+  if (!omitFooter) {
+    lines.push(`_💡 Turn off anytime: *${prefix}autodl off*_`);
+  }
 
   return lines.join('\n');
 }

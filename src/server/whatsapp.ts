@@ -3036,7 +3036,7 @@ class WhatsAppService {
       footer?: string;
       imageBuffer?: Buffer | null;
       imageCacheKey?: string;
-      videoBuffer?: Buffer | null;
+      videoBuffer?: Buffer | { url: string } | null;
       videoMimetype?: string;
       requireMedia?: boolean;
       buttons: Array<{
@@ -3065,16 +3065,26 @@ class WhatsAppService {
         hasMediaAttachment: false,
       };
 
-      if (options.videoBuffer && options.videoBuffer.length > 0) {
+      const hasVideoPayload =
+        options.videoBuffer &&
+        (Buffer.isBuffer(options.videoBuffer)
+          ? options.videoBuffer.length > 0
+          : typeof (options.videoBuffer as any)?.url === 'string' &&
+            Boolean((options.videoBuffer as any).url));
+
+      if (hasVideoPayload) {
         const preparedVid = await withTimeout(
           prepareWAMessageMedia(
             {
-              video: options.videoBuffer,
+              video: options.videoBuffer as any,
               mimetype: options.videoMimetype || 'video/mp4',
             },
-            { upload: sock.waUploadToServer }
+            {
+              upload: sock.waUploadToServer,
+              mediaUploadTimeoutMs: 45_000,
+            } as any
           ),
-          25_000,
+          45_000,
           'Interactive video upload timed out'
         );
         if (preparedVid?.videoMessage) {
@@ -4182,37 +4192,6 @@ class WhatsAppService {
     }
   }
 
-  /**
-   * Sends a sleek interactive bottom button card with clickable `cta_url` buttons
-   * ("🟢 Follow Official Channel" & "📢 View Channel") pointing directly to the user's
-   * configured WhatsApp Channel link (`this.getPrimaryChannelUrl()`).
-   */
-  private async sendMediaChannelFollowCard(params: {
-    sock: WASocket;
-    remoteJid: string;
-    effectiveBotName: string;
-    channelUrl: string;
-    channelName: string;
-    quotedMsg?: any;
-  }): Promise<void> {
-    const { sock, remoteJid, effectiveBotName, channelUrl, channelName, quotedMsg } = params;
-    try {
-      const cardSent = await this.sendInteractiveMessage(sock, remoteJid, {
-        bodyText: `📢 *${channelName}*\nFollow our official WhatsApp Channel for daily updates, VIP features & bot news!`,
-        title: `✦ ${effectiveBotName} • OFFICIAL CHANNEL ✦`,
-        footer: `⚡ Powered by ${effectiveBotName}`,
-        buttons: [
-          buildViewChannelInteractiveButton(channelUrl, '🟢 Follow Channel'),
-          buildViewChannelInteractiveButton(channelUrl, '📢 View Channel'),
-        ],
-        quoted: quotedMsg,
-      });
-      if (cardSent?.key?.id) {
-        this.recordBotSentId(cardSent.key.id);
-      }
-    } catch {}
-  }
-
   private async handleAutoTikTokDownload(params: {
     sock: WASocket;
     msg: any;
@@ -4245,10 +4224,23 @@ class WhatsAppService {
         (settings.menu_forward_channel_name || '').trim() ||
         effectiveBotName ||
         'Ali Gillani Official';
+      const channelButtons = [
+        buildViewChannelInteractiveButton(channelUrl, '🟢 Follow Channel'),
+        buildViewChannelInteractiveButton(channelUrl, '📢 View Channel'),
+      ];
 
-      // Handle TikTok Photo Slideshow posts via native imageMessage (direct non-forwarded + Follow Channel button card)
+      // Handle TikTok Photo Slideshow posts with Follow/View Channel buttons attached directly to the photo post
       if (result.kind === 'slideshow' && result.images && result.images.length > 0) {
-        const caption = formatAutoTikTokCaption(media, {
+        const interactiveCaption = formatAutoTikTokCaption(media, {
+          botName: effectiveBotName,
+          prefix: configuredPrefix,
+          isSlideshow: true,
+          slideCount: result.images.length,
+          omitFooter: true,
+          channelUrl,
+          channelName,
+        });
+        const fullCaption = formatAutoTikTokCaption(media, {
           botName: effectiveBotName,
           prefix: configuredPrefix,
           isSlideshow: true,
@@ -4256,30 +4248,33 @@ class WhatsAppService {
           channelUrl,
           channelName,
         });
+        const footerText = `⚡ Auto TikTok Slideshow • Turn off: ${configuredPrefix}autotiktok off`;
 
-        let lastSentMsg: any = null;
         for (let i = 0; i < result.images.length; i++) {
-          const basePayload: any = {
-            image: result.images[i],
-            caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
-          };
-          const sent = await sock
-            .sendMessage(remoteJid, basePayload, i === 0 ? { quoted: msg } : undefined)
-            .catch(() => sock.sendMessage(remoteJid, basePayload));
+          let sent: any = null;
+          if (i === 0) {
+            sent = await this.sendInteractiveMessage(sock, remoteJid, {
+              bodyText: interactiveCaption,
+              footer: footerText,
+              imageBuffer: result.images[0],
+              requireMedia: true,
+              buttons: channelButtons,
+              quoted: msg,
+            });
+          }
+          if (!sent?.key?.id) {
+            const basePayload: any = {
+              image: result.images[i],
+              caption: i === 0 ? fullCaption : `📸 Slide ${i + 1}/${result.images.length}`,
+            };
+            sent = await sock
+              .sendMessage(remoteJid, basePayload, i === 0 ? { quoted: msg } : undefined)
+              .catch(() => sock.sendMessage(remoteJid, basePayload));
+          }
           if (sent?.key?.id) {
             this.recordBotSentId(sent.key.id);
-            lastSentMsg = sent;
           }
         }
-
-        await this.sendMediaChannelFollowCard({
-          sock,
-          remoteJid,
-          effectiveBotName,
-          channelUrl,
-          channelName,
-          quotedMsg: lastSentMsg || msg,
-        });
 
         this.executedCommandsCount++;
         await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
@@ -4295,22 +4290,43 @@ class WhatsAppService {
         throw new Error('No downloadable TikTok video buffer returned.');
       }
 
-      // Standard TikTok HD No-Watermark Video sent DIRECTLY (NOT forwarded from any channel header),
-      // with the user's official channel link in the caption + interactive bottom Follow/View Channel buttons!
+      // Standard TikTok HD No-Watermark Video with Follow/View Channel buttons attached directly on the video post itself!
       let activeVideo = result.video;
       const sendVideoPayload = async (vid: typeof activeVideo) => {
-        const caption = formatAutoTikTokCaption(media, {
+        const interactiveCaption = formatAutoTikTokCaption(media, {
+          botName: effectiveBotName,
+          prefix: configuredPrefix,
+          isHd: vid.isHd,
+          omitFooter: true,
+          channelUrl,
+          channelName,
+        });
+        const footerText = `⚡ Auto TikTok ${vid.isHd ? 'HD' : 'SD'} • Turn off: ${configuredPrefix}autotiktok off`;
+
+        const interactiveSent = await this.sendInteractiveMessage(sock, remoteJid, {
+          bodyText: interactiveCaption,
+          footer: footerText,
+          videoBuffer: vid.buffer,
+          videoMimetype: 'video/mp4',
+          requireMedia: true,
+          buttons: channelButtons,
+          quoted: msg,
+        });
+        if (interactiveSent?.key?.id) {
+          return interactiveSent;
+        }
+
+        const fallbackCaption = formatAutoTikTokCaption(media, {
           botName: effectiveBotName,
           prefix: configuredPrefix,
           isHd: vid.isHd,
           channelUrl,
           channelName,
         });
-
         const basePayload: any = {
           video: vid.buffer,
           mimetype: 'video/mp4',
-          caption,
+          caption: fallbackCaption,
         };
         try {
           return await sock.sendMessage(remoteJid, basePayload, { quoted: msg });
@@ -4336,15 +4352,6 @@ class WhatsAppService {
       }
 
       if (sent?.key?.id) this.recordBotSentId(sent.key.id);
-
-      await this.sendMediaChannelFollowCard({
-        sock,
-        remoteJid,
-        effectiveBotName,
-        channelUrl,
-        channelName,
-        quotedMsg: sent || msg,
-      });
 
       this.executedCommandsCount++;
       await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
@@ -4402,8 +4409,23 @@ class WhatsAppService {
         (settings.menu_forward_channel_name || '').trim() ||
         effectiveBotName ||
         'Ali Gillani Official';
+      const channelButtons = [
+        buildViewChannelInteractiveButton(channelUrl, '🟢 Follow Channel'),
+        buildViewChannelInteractiveButton(channelUrl, '📢 View Channel'),
+      ];
 
-      const caption = formatAutoSocialCaption({
+      const interactiveCaption = formatAutoSocialCaption({
+        platform: result.platform,
+        media: result.media,
+        botName: effectiveBotName,
+        prefix: configuredPrefix,
+        isHd: result.video?.isHd ?? true,
+        sizeBytes: result.video?.sizeBytes,
+        omitFooter: true,
+        channelUrl,
+        channelName,
+      });
+      const fullCaption = formatAutoSocialCaption({
         platform: result.platform,
         media: result.media,
         botName: effectiveBotName,
@@ -4413,30 +4435,34 @@ class WhatsAppService {
         channelUrl,
         channelName,
       });
+      const footerText = `⚡ Auto-DL • Turn off: ${configuredPrefix}autodl off`;
 
       if (result.kind === 'images' && result.images && result.images.length > 0) {
-        let lastSentImg: any = null;
         for (let i = 0; i < result.images.length; i++) {
-          const basePayload: any = {
-            image: result.images[i],
-            caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
-          };
-          const sent = await sock
-            .sendMessage(remoteJid, basePayload, i === 0 ? { quoted: msg } : undefined)
-            .catch(() => sock.sendMessage(remoteJid, basePayload));
+          let sent: any = null;
+          if (i === 0) {
+            sent = await this.sendInteractiveMessage(sock, remoteJid, {
+              bodyText: interactiveCaption,
+              footer: footerText,
+              imageBuffer: result.images[0],
+              requireMedia: true,
+              buttons: channelButtons,
+              quoted: msg,
+            });
+          }
+          if (!sent?.key?.id) {
+            const basePayload: any = {
+              image: result.images[i],
+              caption: i === 0 ? fullCaption : `📸 Slide ${i + 1}/${result.images.length}`,
+            };
+            sent = await sock
+              .sendMessage(remoteJid, basePayload, i === 0 ? { quoted: msg } : undefined)
+              .catch(() => sock.sendMessage(remoteJid, basePayload));
+          }
           if (sent?.key?.id) {
             this.recordBotSentId(sent.key.id);
-            lastSentImg = sent;
           }
         }
-        await this.sendMediaChannelFollowCard({
-          sock,
-          remoteJid,
-          effectiveBotName,
-          channelUrl,
-          channelName,
-          quotedMsg: lastSentImg || msg,
-        });
         this.executedCommandsCount++;
         await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
         this.addLog(
@@ -4451,34 +4477,35 @@ class WhatsAppService {
         throw new Error('No downloadable video buffer or stream URL returned.');
       }
 
-      // Send native playable videoMessage DIRECTLY (not forwarded from channel) + bottom Follow/View Channel button card!
+      // Send playable video with Follow/View Channel buttons attached directly on the video post itself!
       const videoSource: any = result.video.buffer
         ? result.video.buffer
         : { url: result.video.streamUrl };
 
-      const basePayload: any = {
-        video: videoSource,
-        mimetype: 'video/mp4',
-        caption,
-      };
+      let sent: any = await this.sendInteractiveMessage(sock, remoteJid, {
+        bodyText: interactiveCaption,
+        footer: footerText,
+        videoBuffer: videoSource,
+        videoMimetype: 'video/mp4',
+        requireMedia: true,
+        buttons: channelButtons,
+        quoted: msg,
+      });
 
-      let sent: any = null;
-      try {
-        sent = await sock.sendMessage(remoteJid, basePayload, { quoted: msg });
-      } catch {
-        sent = await sock.sendMessage(remoteJid, basePayload);
+      if (!sent?.key?.id) {
+        const basePayload: any = {
+          video: videoSource,
+          mimetype: 'video/mp4',
+          caption: fullCaption,
+        };
+        try {
+          sent = await sock.sendMessage(remoteJid, basePayload, { quoted: msg });
+        } catch {
+          sent = await sock.sendMessage(remoteJid, basePayload);
+        }
       }
 
       if (sent?.key?.id) this.recordBotSentId(sent.key.id);
-
-      await this.sendMediaChannelFollowCard({
-        sock,
-        remoteJid,
-        effectiveBotName,
-        channelUrl,
-        channelName,
-        quotedMsg: sent || msg,
-      });
 
       this.executedCommandsCount++;
       await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
