@@ -153,16 +153,19 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
     batterySub: 'Charging',
   });
 
-  // Toast notification
+  // Toast notification & server routing feedback
   const [toast, setToast] = useState<{
     message: string;
     type: 'success' | 'warn' | 'error';
   } | null>(null);
+  const [serverRouteError, setServerRouteError] = useState<string | null>(null);
+  const [routedNodeLabel, setRoutedNodeLabel] = useState<string | null>(null);
 
   const pairCountdownRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const feedContainerRef = useRef<HTMLDivElement | null>(null);
   const phoneInputRef = useRef<HTMLInputElement | null>(null);
+  const routedNodeIdRef = useRef<string | null>(null);
 
   const logActivity = useCallback(
     (message: string, type: 'info' | 'success' | 'warn' | 'error' = 'info') => {
@@ -323,12 +326,15 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
         const data = await res.json();
         if (Array.isArray(data.nodes) && data.nodes.length > 0) {
           setNodes(data.nodes);
+          // Preserve visitor's own server selection unless that server no longer exists
+          setSelectedNodeId((prev) => {
+            if (prev === 'auto') return 'auto';
+            const exists = data.nodes.some((n: ClusterNodeInfo) => String(n.id) === String(prev));
+            return exists ? prev : 'auto';
+          });
         }
         if (typeof data.totalPaired === 'number') {
           setOverridePairedCount(data.totalPaired);
-        }
-        if (data.selectedNodeId) {
-          setSelectedNodeId(String(data.selectedNodeId));
         }
         setClusterConnected(true);
         if (!silent) {
@@ -406,6 +412,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
         }
         params.set('method', activePairAttempt.method);
         params.set('since', String(activePairAttempt.startedAt));
+        if (routedNodeIdRef.current) {
+          params.set('nodeId', routedNodeIdRef.current);
+        }
         const res = await apiFetch(`/api/pairing/status?${params.toString()}`, {
           headers: { Accept: 'application/json' },
         });
@@ -467,6 +476,31 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
       return;
     }
 
+    // Pre-check manual server capacity before calling backend
+    if (selectedNodeId && selectedNodeId !== 'auto') {
+      const chosen = nodes.find((n) => String(n.id) === String(selectedNodeId));
+      if (chosen) {
+        const pairedCount = chosen.paired ?? 0;
+        const free = Math.max(0, chosen.availableSlots ?? (chosen.maxCapacity - pairedCount));
+        if (!chosen.online) {
+          const msg = `${chosen.name} is offline. Please choose another server or switch to Smart Auto.`;
+          setServerRouteError(msg);
+          showToast(msg, 'error');
+          return;
+        }
+        if (free <= 0) {
+          const msg = `${chosen.name} is FULL (${pairedCount}/${chosen.maxCapacity} slots used). Please choose another server with free slots or switch to Smart Auto.`;
+          setServerRouteError(msg);
+          showToast(msg, 'error');
+          return;
+        }
+      }
+    }
+
+    setServerRouteError(null);
+    setRoutedNodeLabel(null);
+    routedNodeIdRef.current = null;
+
     const cleanCustomCode = customPairCode
       .replace(/[^a-zA-Z0-9]/g, '')
       .toUpperCase()
@@ -489,12 +523,12 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
     setPairTimerLabel('Connecting');
 
     try {
-      const payload: Record<string, string> = { phone: cleanPhone };
+      const payload: Record<string, string> = {
+        phone: cleanPhone,
+        nodeId: selectedNodeId || 'auto',
+      };
       if (cleanCustomCode.length >= 4) {
         payload.customCode = sanitizePairingCode(cleanCustomCode);
-      }
-      if (selectedNodeId && selectedNodeId !== 'auto') {
-        payload.nodeId = selectedNodeId;
       }
 
       const res = await apiFetch('/api/pair/code', {
@@ -507,7 +541,12 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.success === false) {
-        throw new Error(data.message || data.error || `Server error (${res.status})`);
+        const errMsg = data.message || data.error || `Server error (${res.status})`;
+        if (res.status === 409 || data.code === 'SERVER_FULL' || data.code === 'CLUSTER_FULL') {
+          setServerRouteError(errMsg);
+          void loadClusterStatus(true);
+        }
+        throw new Error(errMsg);
       }
 
       const rawCode = String(data.code || data.data?.pairingCode || '')
@@ -518,10 +557,15 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
         throw new Error('The server did not return a valid 8-character pairing code.');
       }
 
+      const assignedNode = String(data.node || data.data?.node || 'Server 1 (Primary)');
+      const assignedNodeId = String(data.routedNodeId || data.data?.routedNodeId || '1');
+      setRoutedNodeLabel(assignedNode);
+      routedNodeIdRef.current = assignedNodeId;
+
       setPairCode(rawCode);
       setPairDisplay(formatPortalPairingCode(rawCode));
       setPairStatusNote(
-        'Open WhatsApp → Linked Devices → Link a Device → Link with phone number instead.'
+        `Routed via ${assignedNode} — Open WhatsApp → Linked Devices → Link a Device → Link with phone number instead.`
       );
 
       let seconds = Math.max(1, Math.min(600, Number(data.expiresIn) || 120));
@@ -541,10 +585,10 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
       pairCountdownRef.current = setInterval(tick, 1000);
 
       logActivity(
-        `Pairing code [${formatPortalPairingCode(rawCode)}] generated for +${cleanPhone}.`,
+        `Pairing code [${formatPortalPairingCode(rawCode)}] generated via ${assignedNode} for +${cleanPhone}.`,
         'success'
       );
-      showToast('Pairing code generated!', 'success');
+      showToast(`Code ready on ${assignedNode}`, 'success');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to create pairing session.';
       setActivePairAttempt(null);
@@ -558,8 +602,32 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
     }
   };
 
-  // Request live QR code from real backend
+  // Request live QR code from real backend (supports Manual Server & Smart Auto least-paired)
   const handleCreateQrSession = async () => {
+    if (selectedNodeId && selectedNodeId !== 'auto') {
+      const chosen = nodes.find((n) => String(n.id) === String(selectedNodeId));
+      if (chosen) {
+        const pairedCount = chosen.paired ?? 0;
+        const free = Math.max(0, chosen.availableSlots ?? (chosen.maxCapacity - pairedCount));
+        if (!chosen.online) {
+          const msg = `${chosen.name} is offline. Please choose another server or switch to Smart Auto.`;
+          setServerRouteError(msg);
+          showToast(msg, 'error');
+          return;
+        }
+        if (free <= 0) {
+          const msg = `${chosen.name} is FULL (${pairedCount}/${chosen.maxCapacity} slots used). Please choose another server with free slots or switch to Smart Auto.`;
+          setServerRouteError(msg);
+          showToast(msg, 'error');
+          return;
+        }
+      }
+    }
+
+    setServerRouteError(null);
+    setRoutedNodeLabel(null);
+    routedNodeIdRef.current = null;
+
     const attemptStart = Date.now();
     setPairedSuccess(null);
     setActivePairAttempt({
@@ -579,17 +647,27 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ nodeId: selectedNodeId || 'auto' }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.success === false) {
-        throw new Error(data.message || data.error || `Server error (${res.status})`);
+        const errMsg = data.message || data.error || `Server error (${res.status})`;
+        if (res.status === 409 || data.code === 'SERVER_FULL' || data.code === 'CLUSTER_FULL') {
+          setServerRouteError(errMsg);
+          void loadClusterStatus(true);
+        }
+        throw new Error(errMsg);
       }
 
       const qrPayload = data.qr || data.data?.qr;
       if (!qrPayload || typeof qrPayload !== 'string') {
         throw new Error('The server did not return a valid QR payload.');
       }
+
+      const assignedNode = String(data.node || data.data?.node || 'Server 1 (Primary)');
+      const assignedNodeId = String(data.routedNodeId || data.data?.routedNodeId || '1');
+      setRoutedNodeLabel(assignedNode);
+      routedNodeIdRef.current = assignedNodeId;
 
       const dataUrl = await QRCode.toDataURL(qrPayload, {
         width: 204,
@@ -604,9 +682,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
       setQrDataUrl(dataUrl);
       const expiry =
         Number(data.expiresIn) > 0 ? ` Expires in ${Number(data.expiresIn)} seconds.` : '';
-      setQrStatusNote(`Scan in WhatsApp → Linked Devices → Link a Device.${expiry}`);
-      logActivity('Live QR session generated by bot backend.', 'success');
-      showToast('Live QR code ready', 'success');
+      setQrStatusNote(`Routed via ${assignedNode} — Scan in WhatsApp → Linked Devices → Link a Device.${expiry}`);
+      logActivity(`Live QR session generated via ${assignedNode}.`, 'success');
+      showToast(`Live QR ready on ${assignedNode}`, 'success');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to create QR session.';
       setActivePairAttempt(null);
@@ -618,9 +696,26 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
     }
   };
 
-  // Select manual cluster node
+  // Select manual cluster server (explicit error if server is FULL 50/50 or OFFLINE)
   const handleSelectNode = async (node: ClusterNodeInfo) => {
-    if (node.online !== true) return;
+    if (node.online !== true) {
+      const msg = `${node.name} is offline. Please choose an online server or switch to Smart Auto.`;
+      setServerRouteError(msg);
+      logActivity(msg, 'error');
+      showToast(msg, 'error');
+      return;
+    }
+
+    const pairedCount = node.paired ?? 0;
+    const freeSlots = Math.max(0, node.availableSlots ?? (node.maxCapacity - pairedCount));
+    if (freeSlots <= 0) {
+      const msg = `${node.name} is FULL (${pairedCount}/${node.maxCapacity} slots used). Please choose another server with free slots or switch to Smart Auto.`;
+      setServerRouteError(msg);
+      logActivity(msg, 'error');
+      showToast(msg, 'error');
+      return;
+    }
+
     try {
       const res = await apiFetch('/api/cluster/route', {
         method: 'POST',
@@ -628,20 +723,32 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
         body: JSON.stringify({ mode: 'manual', nodeId: String(node.id) }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.message || 'Routing update failed');
+      if (!res.ok || data.success === false) {
+        const errMsg = data.message || data.error || 'Routing update failed';
+        setServerRouteError(errMsg);
+        if (res.status === 409 || data.code === 'SERVER_FULL') {
+          void loadClusterStatus(true);
+        }
+        throw new Error(errMsg);
+      }
 
+      setServerRouteError(null);
       setSelectedNodeId(String(node.id));
-      logActivity(`Manual routing locked to ${node.name} (${node.host}).`, 'success');
-      showToast(`Routed to ${node.name}`, 'success');
+      logActivity(
+        `Selected ${node.name} (${node.paired}/${node.maxCapacity} paired · ${freeSlots} free).`,
+        'success'
+      );
+      showToast(`Selected ${node.name} (${freeSlots} free slots)`, 'success');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Routing update failed';
-      logActivity(`Unable to switch node: ${msg}`, 'error');
+      logActivity(`Unable to select server: ${msg}`, 'error');
       showToast(msg, 'error');
     }
   };
 
-  // Enable Smart Auto Load-Balancer
+  // Enable Smart Auto Load-Balancer (always picks server with fewest paired numbers)
   const handleSmartAutoRoute = async () => {
+    setServerRouteError(null);
     try {
       const res = await apiFetch('/api/cluster/route', {
         method: 'POST',
@@ -652,12 +759,23 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
       if (!res.ok) throw new Error(data.message || 'Routing update failed');
 
       setSelectedNodeId('auto');
-      logActivity('Smart Auto Load-Balancer enabled across active bot servers.', 'success');
-      showToast('Smart Auto routing enabled', 'success');
+      logActivity('Smart Auto enabled — will route to the server with fewest paired numbers.', 'success');
+      showToast('Smart Auto enabled (fewest paired)', 'success');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Auto routing failed';
       logActivity(`Auto routing failed: ${msg}`, 'error');
       showToast(msg, 'error');
+    }
+  };
+
+  const handleServerDropdownChange = (value: string) => {
+    if (value === 'auto') {
+      void handleSmartAutoRoute();
+      return;
+    }
+    const target = nodes.find((n) => String(n.id) === String(value));
+    if (target) {
+      void handleSelectNode(target);
     }
   };
 
@@ -1096,6 +1214,60 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                   </button>
                 </div>
 
+                {/* Target Server Picker: Smart Auto (Fewest Paired) or Manual Server Selection */}
+                <div className="rounded-xl border border-slate-200/90 bg-slate-50/90 p-2.5 sm:p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="pairing-server-select"
+                      className="inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-slate-600"
+                    >
+                      <Server className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                      <span>Pairing Server</span>
+                    </label>
+                    <span className="font-mono text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-md tabular-nums">
+                      {clusterMetrics.availableSlots} free slots
+                    </span>
+                  </div>
+                  <select
+                    id="pairing-server-select"
+                    value={selectedNodeId}
+                    onChange={(e) => handleServerDropdownChange(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300/90 bg-white px-3 py-2 text-xs font-bold text-slate-800 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20 cursor-pointer"
+                  >
+                    <option value="auto">
+                      ⚡ Smart Auto — Fewest Paired ({clusterMetrics.onlineCount} online · {clusterMetrics.availableSlots} free)
+                    </option>
+                    {nodes.map((node) => {
+                      const pairedCount = node.paired ?? 0;
+                      const free = Math.max(0, node.availableSlots ?? (node.maxCapacity - pairedCount));
+                      const isFull = node.online && free <= 0;
+                      const label = !node.online
+                        ? `${node.name} — OFFLINE`
+                        : isFull
+                          ? `${node.name} — FULL (${pairedCount}/${node.maxCapacity})`
+                          : `${node.name} — ${pairedCount}/${node.maxCapacity} paired (${free} free)`;
+                      return (
+                        <option key={node.id} value={String(node.id)}>
+                          {label}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  {serverRouteError && (
+                    <div
+                      role="alert"
+                      className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] font-semibold text-rose-700 leading-snug"
+                    >
+                      {serverRouteError}
+                    </div>
+                  )}
+                  {routedNodeLabel && !serverRouteError && (
+                    <p className="text-[11px] font-semibold text-blue-700 px-0.5">
+                      Active pairing server: <span className="font-extrabold">{routedNodeLabel}</span>
+                    </p>
+                  )}
+                </div>
+
                 {/* Panel 1: 8-Digit Code */}
                 {activeMode === 'pair' ? (
                   <div
@@ -1468,12 +1640,13 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                     const paired = node.paired ?? 0;
                     const maxCap = node.maxCapacity ?? 0;
                     const freeSlots = Math.max(0, node.availableSlots ?? (maxCap - paired));
+                    const isFull = isOnline && freeSlots <= 0;
                     const loadPct =
                       isOnline && maxCap > 0
                         ? Math.min(100, Math.round((paired / maxCap) * 100))
                         : 0;
                     const barColor =
-                      loadPct >= 90
+                      isFull || loadPct >= 90
                         ? 'bg-rose-400'
                         : loadPct >= 70
                           ? 'bg-amber-400'
@@ -1483,18 +1656,21 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                       <button
                         key={node.id}
                         type="button"
-                        disabled={!isOnline}
                         onClick={() => handleSelectNode(node)}
                         className={`portal-navy-node rounded-2xl p-3.5 text-left space-y-2.5 cursor-pointer ${
                           isSelected ? 'selected' : ''
-                        }`}
+                        } ${isFull ? 'border-rose-400/40' : ''}`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
                               <span
                                 className={`h-2 w-2 rounded-full shrink-0 ${
-                                  isOnline ? 'bg-emerald-400' : 'bg-rose-400'
+                                  !isOnline
+                                    ? 'bg-rose-400'
+                                    : isFull
+                                      ? 'bg-amber-400'
+                                      : 'bg-emerald-400'
                                 }`}
                               />
                               <span className="text-xs font-extrabold text-white truncate">
@@ -1509,16 +1685,18 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
 
                           <span
                             className={`px-2 py-0.5 rounded-md font-mono text-[10px] font-bold shrink-0 tabular-nums border ${
-                              isOnline
-                                ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
-                                : 'bg-rose-500/15 border-rose-400/30 text-rose-300'
+                              !isOnline || isFull
+                                ? 'bg-rose-500/15 border-rose-400/35 text-rose-300'
+                                : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
                             }`}
                           >
-                            {isOnline
-                              ? node.latency != null
-                                ? `${node.latency}ms`
-                                : 'ONLINE'
-                              : 'OFFLINE'}
+                            {!isOnline
+                              ? 'OFFLINE'
+                              : isFull
+                                ? 'FULL'
+                                : node.latency != null
+                                  ? `${node.latency}ms`
+                                  : 'ONLINE'}
                           </span>
                         </div>
 
@@ -1564,13 +1742,21 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                             <span className="text-slate-400">
                               {isOnline ? `${loadPct}% load` : 'Server offline'}
                             </span>
-                            <span className={isSelected ? 'text-blue-300 font-bold' : 'text-slate-400'}>
+                            <span
+                              className={
+                                isSelected
+                                  ? 'text-blue-300 font-bold'
+                                  : isFull
+                                    ? 'text-rose-300 font-bold'
+                                    : 'text-slate-400'
+                              }
+                            >
                               {isSelected
                                 ? 'Selected'
                                 : isOnline
                                   ? freeSlots > 0
-                                    ? 'Tap to use'
-                                    : 'Server full'
+                                    ? 'Tap to select'
+                                    : 'Slots Full (50/50)'
                                   : 'Unavailable'}
                             </span>
                           </div>

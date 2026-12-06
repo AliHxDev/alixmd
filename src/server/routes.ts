@@ -32,6 +32,7 @@ import {
   formatRamLabel,
   parseClusterWorkerUrls,
   resolveEffectiveClusterWorkerUrls,
+  resolveManualServerSelection,
   selectClusterNodeForPairing,
 } from './clusterBalancer.ts';
 
@@ -94,11 +95,40 @@ apiRouter.get('/status', (_req: Request, res: Response) => {
 });
 
 // Privacy-safe scoped pairing status check (NEVER exposes other users' phone numbers, JIDs, or codes)
-apiRouter.get('/pairing/status', (req: Request, res: Response) => {
-  const status = whatsappService.getStatus();
+apiRouter.get('/pairing/status', async (req: Request, res: Response) => {
   const reqPhone = String(req.query.phone || '').replace(/\D/g, '');
   const reqMethod = String(req.query.method || '').toLowerCase();
   const sinceRaw = Number(req.query.since || 0);
+  const reqNodeId = String(req.query.nodeId || '').replace(/[^0-9]/g, '');
+  const isForwarded = req.headers['x-cluster-forwarded'] === '1';
+
+  // If pairing was routed to a specific remote Heroku worker (Server 2+), proxy status check there
+  if (!isForwarded && reqNodeId) {
+    const idxNum = parseInt(reqNodeId, 10);
+    if (Number.isFinite(idxNum) && idxNum >= 2) {
+      try {
+        const settings = botDb.getSettings();
+        const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+        const workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, false);
+        const targetWorker = workers[idxNum - 2];
+        if (targetWorker && targetWorker.online && targetWorker.url) {
+          const remoteData = await clusterBalancer.checkRemotePairingStatus({
+            workerUrl: targetWorker.url,
+            phone: reqPhone || undefined,
+            method: reqMethod || undefined,
+            since: Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : undefined,
+          });
+          if (remoteData) {
+            return res.json({ success: true, data: remoteData });
+          }
+        }
+      } catch {
+        // Fall through to local status on transient probe error
+      }
+    }
+  }
+
+  const status = whatsappService.getStatus();
   const threshold = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw - 5000 : 0;
 
   let matched = false;
@@ -191,87 +221,165 @@ const handlePairingRequest = async (req: Request, res: Response) => {
 
     const isForwarded = Boolean(forwardedByCluster || req.headers['x-cluster-forwarded'] === '1');
     const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
-    const manualRouteId = String(req.body?.nodeId || settings.cluster_route_node || 'auto').trim();
+    const requestedNodeId = String(req.body?.nodeId || 'auto').trim().toLowerCase();
 
-    // 1. Multi-Server Cluster Load Balancer check (routes across real Primary + Heroku worker servers)
-    if (!isForwarded && rawWorkers) {
-      try {
-        const remoteWorkers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url);
-        let decision: ReturnType<typeof selectClusterNodeForPairing> | null = null;
+    const localActive = whatsappService.getActiveSessionCount();
+    const localMax = whatsappService.getMaxLocalSessionCapacity();
+    const isAlreadyLocal = whatsappService.isPhonePairedLocally(validation.normalized);
 
-        // Honor explicit manual server selection if online & has capacity
-        if (manualRouteId && manualRouteId !== 'auto') {
-          const idxNum = parseInt(manualRouteId, 10);
-          if (idxNum === 1) {
-            decision = {
-              target: 'local',
-              nodeId: 'local',
-              nodeName: 'Server 1 (Primary)',
-              reason: 'Manual routing selected Primary Server 1',
-            };
-          } else if (Number.isFinite(idxNum) && idxNum >= 2) {
-            const chosenWorker = remoteWorkers[idxNum - 2];
-            if (chosenWorker && chosenWorker.online && chosenWorker.activeSessions < chosenWorker.maxSessions) {
-              decision = {
-                target: 'remote',
-                nodeId: chosenWorker.id,
-                nodeName: `Server ${idxNum}`,
-                workerUrl: chosenWorker.url,
-                reason: `Manual routing selected Server ${idxNum}`,
-              };
-            }
-          }
+    // 1. Multi-Server Cluster Routing:
+    //    - Manual mode (nodeId = "1", "2", ...): routes strictly to that server; returns SERVER_FULL / SERVER_OFFLINE error if unavailable!
+    //    - Smart Auto mode (nodeId = "auto"): strictly picks the online server with the FEWEST paired numbers!
+    if (!isForwarded) {
+      const remoteWorkers = rawWorkers
+        ? await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, false)
+        : [];
+
+      if (requestedNodeId && requestedNodeId !== 'auto') {
+        const manual = resolveManualServerSelection({
+          requestedNodeId,
+          localNode: {
+            activeSessions: localActive,
+            maxSessions: localMax,
+            hasPhonePairedLocally: isAlreadyLocal,
+          },
+          remoteWorkers,
+        });
+
+        if (!manual.ok) {
+          const statusCode =
+            manual.code === 'SERVER_FULL' ? 409 : manual.code === 'SERVER_OFFLINE' ? 503 : 400;
+          return res.status(statusCode).json({
+            success: false,
+            code: manual.code,
+            error: manual.error,
+            message: manual.error,
+          });
         }
 
-        if (!decision) {
-          const strategy =
-            settings.cluster_load_balancer_strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded';
-          decision = selectClusterNodeForPairing({
-            phone: validation.normalized,
-            strategy,
-            localNode: {
-              activeSessions: whatsappService.getActiveSessionCount(),
-              maxSessions: whatsappService.getMaxLocalSessionCapacity(),
-              memoryPressure: whatsappService.getMemoryPressureLevel(),
-              hasPhonePairedLocally: whatsappService.isPhonePairedLocally(validation.normalized),
-            },
-            remoteWorkers,
-            stickyPhoneWorkerMap: clusterBalancer.getStickyPhoneMap(),
+        if (manual.target === 'remote' && manual.workerUrl) {
+          try {
+            const forwarded = await clusterBalancer.forwardPairingRequestToWorker({
+              workerUrl: manual.workerUrl,
+              nodeName: manual.nodeName,
+              phone: validation.normalized,
+              customCode: requestedCode,
+            });
+            return res.json({
+              success: true,
+              code: forwarded.code,
+              expiresIn: forwarded.expiresIn,
+              node: manual.nodeName,
+              routedNodeId: manual.nodeId,
+              data: {
+                pairingCode: forwarded.code,
+                formattedCode: forwarded.formattedCode,
+                phone: validation.normalized,
+                isCustomCode: isCustom,
+                expiresInSeconds: 60,
+                node: manual.nodeName,
+                routedNodeId: manual.nodeId,
+                instructions:
+                  'Open WhatsApp > Settings > Linked Devices > Link a Device > Link with phone number instead, then enter this code.',
+              },
+            });
+          } catch (workerErr: any) {
+            const remoteStatus = workerErr?.response?.status;
+            const remoteMsg =
+              workerErr?.response?.data?.error ||
+              workerErr?.response?.data?.message ||
+              workerErr?.message ||
+              `${manual.nodeName} could not generate a pairing code.`;
+            return res.status(remoteStatus === 409 ? 409 : 502).json({
+              success: false,
+              code: remoteStatus === 409 ? 'SERVER_FULL' : 'WORKER_ERROR',
+              error: remoteMsg,
+              message: remoteMsg,
+            });
+          }
+        }
+      } else {
+        // Smart Auto mode: pick the online server with FEWEST paired numbers
+        const strategy =
+          settings.cluster_load_balancer_strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded';
+        const decision = selectClusterNodeForPairing({
+          phone: validation.normalized,
+          strategy,
+          localNode: {
+            activeSessions: localActive,
+            maxSessions: localMax,
+            memoryPressure: whatsappService.getMemoryPressureLevel(),
+            hasPhonePairedLocally: isAlreadyLocal,
+          },
+          remoteWorkers,
+          stickyPhoneWorkerMap: clusterBalancer.getStickyPhoneMap(),
+        });
+
+        if (decision.target === 'full') {
+          return res.status(409).json({
+            success: false,
+            code: 'CLUSTER_FULL',
+            error: decision.reason,
+            message: decision.reason,
           });
         }
 
         if (decision.target === 'remote' && decision.workerUrl) {
-          const forwarded = await clusterBalancer.forwardPairingRequestToWorker({
-            workerUrl: decision.workerUrl,
-            nodeName: decision.nodeName,
-            phone: validation.normalized,
-            customCode: requestedCode,
-          });
-          return res.json({
-            success: true,
-            code: forwarded.code,
-            expiresIn: forwarded.expiresIn,
-            node: forwarded.nodeName,
-            routedWorkerUrl: forwarded.workerUrl,
-            data: {
-              pairingCode: forwarded.code,
-              formattedCode: forwarded.formattedCode,
+          try {
+            const forwarded = await clusterBalancer.forwardPairingRequestToWorker({
+              workerUrl: decision.workerUrl,
+              nodeName: decision.nodeName,
               phone: validation.normalized,
-              isCustomCode: isCustom,
-              expiresInSeconds: 60,
-              node: forwarded.nodeName,
-              routedWorkerUrl: forwarded.workerUrl,
-              instructions:
-                'Open WhatsApp > Settings > Linked Devices > Link a Device > Link with phone number instead, then enter this code.',
-            },
-          });
+              customCode: requestedCode,
+            });
+            return res.json({
+              success: true,
+              code: forwarded.code,
+              expiresIn: forwarded.expiresIn,
+              node: decision.nodeName,
+              routedNodeId: decision.nodeId,
+              data: {
+                pairingCode: forwarded.code,
+                formattedCode: forwarded.formattedCode,
+                phone: validation.normalized,
+                isCustomCode: isCustom,
+                expiresInSeconds: 60,
+                node: decision.nodeName,
+                routedNodeId: decision.nodeId,
+                instructions:
+                  'Open WhatsApp > Settings > Linked Devices > Link a Device > Link with phone number instead, then enter this code.',
+              },
+            });
+          } catch (clusterErr: any) {
+            console.warn(
+              `[ClusterLoadBalancer] Auto forward fallback for +${validation.normalized}: ${clusterErr?.message}`
+            );
+            // Only fall back locally if local server still has free slots (< 50)
+            if (!isAlreadyLocal && localActive >= localMax) {
+              return res.status(409).json({
+                success: false,
+                code: 'CLUSTER_FULL',
+                error: `Selected auto server failed and Server 1 is full (${localActive}/${localMax}). Please retry in a moment.`,
+                message: `Selected auto server failed and Server 1 is full (${localActive}/${localMax}). Please retry in a moment.`,
+              });
+            }
+          }
         }
-      } catch (clusterErr: any) {
-        console.warn(`[ClusterLoadBalancer] Remote worker forward fallback for +${validation.normalized}: ${clusterErr?.message}`);
       }
     }
 
-    // 2. Local Node Baileys WhatsApp handshake (up to 25s)
+    // 2. Hard 50-slot capacity guard on THIS server (protects both direct & forwarded requests)
+    if (!isAlreadyLocal && localActive >= localMax) {
+      const fullMsg = `This server is FULL (${localActive}/${localMax} slots used). Please choose another server with free slots or switch to Smart Auto.`;
+      return res.status(409).json({
+        success: false,
+        code: 'SERVER_FULL',
+        error: fullMsg,
+        message: fullMsg,
+      });
+    }
+
+    // 3. Local Node Baileys WhatsApp handshake (up to 25s)
     const rawCode = await Promise.race([
       whatsappService.requestPairingCode(validation.normalized, requestedCode),
       new Promise<string>((_, reject) =>
@@ -292,15 +400,14 @@ const handlePairingRequest = async (req: Request, res: Response) => {
       ? `${cleanCode.slice(0, 4)}-${cleanCode.slice(4)}`
       : cleanCode;
 
-    const selectedNode = settings.cluster_route_node || 'auto';
-    const hw = clusterBalancer.getHardwareProfile();
-    const nodeLabel = selectedNode === 'auto' ? `Node 1 (${hw.provider})` : `Node ${selectedNode}`;
+    const nodeLabel = 'Server 1 (Primary)';
 
     return res.json({
       success: true,
       code: cleanCode,
       expiresIn: 120,
       node: nodeLabel,
+      routedNodeId: '1',
       data: {
         pairingCode: cleanCode,
         formattedCode,
@@ -308,6 +415,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
         isCustomCode: isCustom,
         expiresInSeconds: 60,
         node: nodeLabel,
+        routedNodeId: '1',
         instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Link with phone number instead, then enter this code.',
       },
     });
@@ -324,17 +432,166 @@ apiRouter.post('/pair', handlePairingRequest);
 apiRouter.post('/pair/code', handlePairingRequest);
 apiRouter.post('/pairing/request', handlePairingRequest);
 
-// Request live QR session payload for QR tab
+// Request live QR session payload for QR tab (supports manual server selection + Smart Auto least-paired + 50-slot cap)
 apiRouter.post('/pair/qr', async (req: Request, res: Response) => {
   try {
     const mode = req.body?.mode === 'chrome' ? 'chrome' : 'android';
+    const isForwarded = Boolean(req.body?.forwardedByCluster || req.headers['x-cluster-forwarded'] === '1');
+    const requestedNodeId = String(req.body?.nodeId || 'auto').trim().toLowerCase();
+    const settings = botDb.getSettings();
+    const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+    const localActive = whatsappService.getActiveSessionCount();
+    const localMax = whatsappService.getMaxLocalSessionCapacity();
+
+    if (!isForwarded) {
+      const remoteWorkers = rawWorkers
+        ? await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, false)
+        : [];
+
+      if (requestedNodeId && requestedNodeId !== 'auto') {
+        const manual = resolveManualServerSelection({
+          requestedNodeId,
+          localNode: {
+            activeSessions: localActive,
+            maxSessions: localMax,
+            hasPhonePairedLocally: false,
+          },
+          remoteWorkers,
+        });
+
+        if (!manual.ok) {
+          const statusCode =
+            manual.code === 'SERVER_FULL' ? 409 : manual.code === 'SERVER_OFFLINE' ? 503 : 400;
+          return res.status(statusCode).json({
+            success: false,
+            code: manual.code,
+            error: manual.error,
+            message: manual.error,
+          });
+        }
+
+        if (manual.target === 'remote' && manual.workerUrl) {
+          try {
+            const forwarded = await clusterBalancer.forwardQrRequestToWorker({
+              workerUrl: manual.workerUrl,
+              nodeName: manual.nodeName,
+              mode,
+            });
+            return res.json({
+              success: true,
+              qr: forwarded.qr,
+              expiresIn: forwarded.expiresIn,
+              companionMode: forwarded.companionMode,
+              node: manual.nodeName,
+              routedNodeId: manual.nodeId,
+              data: {
+                qr: forwarded.qr,
+                expiresIn: forwarded.expiresIn,
+                companionMode: forwarded.companionMode,
+                node: manual.nodeName,
+                routedNodeId: manual.nodeId,
+              },
+            });
+          } catch (workerErr: any) {
+            const remoteStatus = workerErr?.response?.status;
+            const remoteMsg =
+              workerErr?.response?.data?.error ||
+              workerErr?.response?.data?.message ||
+              workerErr?.message ||
+              `${manual.nodeName} could not generate a QR session.`;
+            return res.status(remoteStatus === 409 ? 409 : 502).json({
+              success: false,
+              code: remoteStatus === 409 ? 'SERVER_FULL' : 'WORKER_ERROR',
+              error: remoteMsg,
+              message: remoteMsg,
+            });
+          }
+        }
+      } else {
+        const strategy =
+          settings.cluster_load_balancer_strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded';
+        const decision = selectClusterNodeForPairing({
+          phone: '',
+          strategy,
+          localNode: {
+            activeSessions: localActive,
+            maxSessions: localMax,
+            memoryPressure: whatsappService.getMemoryPressureLevel(),
+            hasPhonePairedLocally: false,
+          },
+          remoteWorkers,
+        });
+
+        if (decision.target === 'full') {
+          return res.status(409).json({
+            success: false,
+            code: 'CLUSTER_FULL',
+            error: decision.reason,
+            message: decision.reason,
+          });
+        }
+
+        if (decision.target === 'remote' && decision.workerUrl) {
+          try {
+            const forwarded = await clusterBalancer.forwardQrRequestToWorker({
+              workerUrl: decision.workerUrl,
+              nodeName: decision.nodeName,
+              mode,
+            });
+            return res.json({
+              success: true,
+              qr: forwarded.qr,
+              expiresIn: forwarded.expiresIn,
+              companionMode: forwarded.companionMode,
+              node: decision.nodeName,
+              routedNodeId: decision.nodeId,
+              data: {
+                qr: forwarded.qr,
+                expiresIn: forwarded.expiresIn,
+                companionMode: forwarded.companionMode,
+                node: decision.nodeName,
+                routedNodeId: decision.nodeId,
+              },
+            });
+          } catch (qrErr: any) {
+            console.warn(`[ClusterLoadBalancer] QR auto forward fallback: ${qrErr?.message}`);
+            if (localActive >= localMax) {
+              return res.status(409).json({
+                success: false,
+                code: 'CLUSTER_FULL',
+                error: `Auto server failed and Server 1 is full (${localActive}/${localMax}). Please retry.`,
+                message: `Auto server failed and Server 1 is full (${localActive}/${localMax}). Please retry.`,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // Hard 50-slot cap on local QR generation
+    if (localActive >= localMax) {
+      const fullMsg = `This server is FULL (${localActive}/${localMax} slots used). Please choose another server with free slots or switch to Smart Auto.`;
+      return res.status(409).json({
+        success: false,
+        code: 'SERVER_FULL',
+        error: fullMsg,
+        message: fullMsg,
+      });
+    }
+
     const result = await whatsappService.requestQrSession(mode);
     return res.json({
       success: true,
       qr: result.qr,
       expiresIn: result.expiresIn,
       companionMode: result.companionMode || mode,
-      data: result,
+      node: 'Server 1 (Primary)',
+      routedNodeId: '1',
+      data: {
+        ...result,
+        node: 'Server 1 (Primary)',
+        routedNodeId: '1',
+      },
     });
   } catch (err: any) {
     return res.status(500).json({
@@ -379,10 +636,6 @@ const buildClusterTelemetryPayload = async (forceProbe = false) => {
   });
 
   const metrics = computeClusterMetrics(nodes);
-  const savedRoute = String(settings.cluster_route_node || 'auto');
-  const validNodeIds = new Set(nodes.map((n) => n.id));
-  const selectedNodeId =
-    savedRoute === 'auto' || validNodeIds.has(savedRoute) ? savedRoute : 'auto';
 
   return {
     success: true,
@@ -393,7 +646,7 @@ const buildClusterTelemetryPayload = async (forceProbe = false) => {
     availableSlots: metrics.availableSlots,
     onlineNodes: metrics.onlineCount,
     averageLatencyMs: metrics.averageLatencyMs,
-    selectedNodeId,
+    selectedNodeId: 'auto',
     botConnected: botStatus.connected,
   };
 };
@@ -414,37 +667,57 @@ apiRouter.post('/cluster/ping', async (_req: Request, res: Response) => {
   }
 });
 
-apiRouter.post('/cluster/route', (req: Request, res: Response) => {
+apiRouter.post('/cluster/route', async (req: Request, res: Response) => {
   const { mode, nodeId } = req.body || {};
-  const settings = botDb.getSettings();
-  const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
-  const configuredWorkerCount = parseClusterWorkerUrls(rawWorkers, settings.render_url).length;
-  const maxServerId = 1 + configuredWorkerCount;
 
   if (mode === 'manual' && nodeId) {
-    const cleanId = String(nodeId).replace(/[^0-9]/g, '');
-    const num = parseInt(cleanId, 10);
-    if (!num || num < 1 || num > maxServerId) {
-      return res.status(400).json({
+    try {
+      const settings = botDb.getSettings();
+      const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+      const remoteWorkers = rawWorkers
+        ? await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, false)
+        : [];
+      const manual = resolveManualServerSelection({
+        requestedNodeId: String(nodeId),
+        localNode: {
+          activeSessions: whatsappService.getActiveSessionCount(),
+          maxSessions: whatsappService.getMaxLocalSessionCapacity(),
+          hasPhonePairedLocally: false,
+        },
+        remoteWorkers,
+      });
+
+      if (!manual.ok) {
+        const statusCode =
+          manual.code === 'SERVER_FULL' ? 409 : manual.code === 'SERVER_OFFLINE' ? 503 : 400;
+        return res.status(statusCode).json({
+          success: false,
+          code: manual.code,
+          message: manual.error,
+          error: manual.error,
+        });
+      }
+
+      return res.json({
+        success: true,
+        mode: 'manual',
+        nodeId: manual.nodeId,
+        nodeName: manual.nodeName,
+        message: `Selected ${manual.nodeName}`,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
         success: false,
-        message: `Invalid server ID. Select an active server between 1 and ${maxServerId}.`,
+        message: err?.message || 'Failed to validate selected server',
       });
     }
-    botDb.updateSetting('cluster_route_node', String(num));
-    return res.json({
-      success: true,
-      mode: 'manual',
-      nodeId: String(num),
-      message: `Manual routing set to Server ${num}`,
-    });
   }
 
-  botDb.updateSetting('cluster_route_node', 'auto');
   return res.json({
     success: true,
     mode: 'auto',
     nodeId: 'auto',
-    message: 'Smart auto routing enabled',
+    message: 'Smart Auto enabled — automatically picks the server with fewest paired numbers.',
   });
 });
 

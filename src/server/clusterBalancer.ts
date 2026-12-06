@@ -44,13 +44,34 @@ export interface ClusterWorkerNodeStatus {
   error?: string;
 }
 
+/**
+ * Hard per-server WhatsApp session cap for fast, stable, zero-lag operation.
+ * Each Heroku server handles up to 50 paired numbers cleanly; scale capacity by adding worker servers.
+ */
+export const MAX_SESSIONS_PER_SERVER = 50;
+
 export interface ClusterRoutingDecision {
-  target: 'local' | 'remote';
+  target: 'local' | 'remote' | 'full';
   nodeId: string;
   nodeName: string;
   workerUrl?: string;
   reason: string;
 }
+
+export type ManualServerSelectionResult =
+  | {
+      ok: true;
+      target: 'local' | 'remote';
+      nodeId: string;
+      nodeName: string;
+      workerUrl?: string;
+      reason: string;
+    }
+  | {
+      ok: false;
+      code: 'SERVER_FULL' | 'SERVER_OFFLINE' | 'INVALID_SERVER';
+      error: string;
+    };
 
 /**
  * Formats RAM in MB into a clean human-readable label (e.g. "2.5 GB (2,560 MB)" or "512 MB").
@@ -209,14 +230,8 @@ export function detectServerHardwareProfile(options?: {
   const is16GbTier = detectedRamMb >= 12000;
   const isLowRam512MbTier = false; // Artificial low-RAM throttling disabled for full speed
 
-  const recommendedMaxSessions =
-    detectedRamMb >= 12000
-      ? 1000
-      : detectedRamMb >= 4096
-      ? 500
-      : detectedRamMb >= 2048
-      ? 250
-      : 100;
+  // Cap each server at MAX_SESSIONS_PER_SERVER (50) for consistently fast, bug-free multi-device performance
+  const recommendedMaxSessions = MAX_SESSIONS_PER_SERVER;
 
   return {
     provider,
@@ -291,29 +306,104 @@ export function normalizeWorkerBaseUrl(rawUrl: string): string {
 }
 
 /**
- * Resolves the effective maximum sessions allowed on the local node,
- * respecting any explicit admin override (`max_local_sessions`) or falling back
- * to the auto-detected hardware profile capacity.
+ * Resolves the effective maximum sessions allowed on the local node (hard-capped at 50 per server
+ * so every server stays ultra-fast and stable).
  */
 export function resolveEffectiveLocalMaxSessions(
   maxLocalSessionsSetting?: string | null,
   profile: ServerHardwareProfile = detectServerHardwareProfile()
 ): number {
+  const defaultCap = Math.min(MAX_SESSIONS_PER_SERVER, Math.max(1, profile.recommendedMaxSessions));
   const clean = String(maxLocalSessionsSetting || '').trim().toLowerCase();
   if (!clean || clean === 'auto' || clean === '0') {
-    return profile.recommendedMaxSessions;
+    return defaultCap;
   }
   const parsed = parseInt(clean, 10);
-  if (Number.isFinite(parsed) && parsed >= 2 && parsed <= 1000) {
-    return parsed;
+  if (Number.isFinite(parsed) && parsed >= 1) {
+    return Math.min(MAX_SESSIONS_PER_SERVER, parsed);
   }
-  return profile.recommendedMaxSessions;
+  return defaultCap;
 }
 
 /**
- * Pure load-balancing router that decides whether a pairing request for `phone`
- * should be handled by the local server or forwarded to a remote worker node
- * in the Multi-Server Cluster Pool.
+ * Validates and resolves an explicit manual server choice (`"1"`, `"2"`, `"3"`, ...).
+ * Never silently falls back when the user's chosen server is FULL (50/50) or OFFLINE —
+ * returns an explicit error so the pairing website alerts the user immediately.
+ */
+export function resolveManualServerSelection(params: {
+  requestedNodeId: string;
+  localNode: {
+    activeSessions: number;
+    maxSessions: number;
+    hasPhonePairedLocally: boolean;
+  };
+  remoteWorkers: ClusterWorkerNodeStatus[];
+}): ManualServerSelectionResult {
+  const cleanId = String(params.requestedNodeId || '').replace(/[^0-9]/g, '');
+  const idxNum = parseInt(cleanId, 10);
+  const maxServerId = 1 + params.remoteWorkers.length;
+
+  if (!Number.isFinite(idxNum) || idxNum < 1 || idxNum > maxServerId) {
+    return {
+      ok: false,
+      code: 'INVALID_SERVER',
+      error: `Invalid server selected. Choose Smart Auto or a server between 1 and ${maxServerId}.`,
+    };
+  }
+
+  if (idxNum === 1) {
+    const cap = Math.max(1, params.localNode.maxSessions);
+    if (
+      !params.localNode.hasPhonePairedLocally &&
+      params.localNode.activeSessions >= cap
+    ) {
+      return {
+        ok: false,
+        code: 'SERVER_FULL',
+        error: `Server 1 (Primary) is FULL (${params.localNode.activeSessions}/${cap} slots used). Please choose another server with free slots or switch to Smart Auto.`,
+      };
+    }
+    return {
+      ok: true,
+      target: 'local',
+      nodeId: '1',
+      nodeName: 'Server 1 (Primary)',
+      reason: `Manual routing selected Server 1 (Primary) (${params.localNode.activeSessions}/${cap} paired)`,
+    };
+  }
+
+  const chosenWorker = params.remoteWorkers[idxNum - 2];
+  if (!chosenWorker || !chosenWorker.online) {
+    return {
+      ok: false,
+      code: 'SERVER_OFFLINE',
+      error: `Server ${idxNum} is currently offline. Please select an online server or switch to Smart Auto.`,
+    };
+  }
+
+  const workerCap = Math.max(1, chosenWorker.maxSessions || MAX_SESSIONS_PER_SERVER);
+  if (chosenWorker.activeSessions >= workerCap) {
+    return {
+      ok: false,
+      code: 'SERVER_FULL',
+      error: `Server ${idxNum} is FULL (${chosenWorker.activeSessions}/${workerCap} slots used). Please choose another server with free slots or switch to Smart Auto.`,
+    };
+  }
+
+  return {
+    ok: true,
+    target: 'remote',
+    nodeId: String(idxNum),
+    nodeName: `Server ${idxNum}`,
+    workerUrl: chosenWorker.url,
+    reason: `Manual routing selected Server ${idxNum} (${chosenWorker.activeSessions}/${workerCap} paired)`,
+  };
+}
+
+/**
+ * Pure load-balancing router for Smart Auto mode:
+ * Picks the online server with the FEWEST paired numbers (strictly respecting the 50-slot cap per server).
+ * If every connected server is at full capacity, returns `target: 'full'`.
  */
 export function selectClusterNodeForPairing(params: {
   phone: string;
@@ -328,88 +418,108 @@ export function selectClusterNodeForPairing(params: {
   stickyPhoneWorkerMap?: Map<string, string>;
 }): ClusterRoutingDecision {
   const cleanPhone = String(params.phone || '').replace(/\D/g, '');
+  const localCap = Math.max(1, params.localNode.maxSessions || MAX_SESSIONS_PER_SERVER);
 
-  // 1. Sticky affinity: if this phone is already active on the local node, keep it local
+  // 1. Sticky affinity: if this phone is already active on the local node, re-use its existing slot
   if (params.localNode.hasPhonePairedLocally) {
     return {
       target: 'local',
-      nodeId: 'local',
-      nodeName: 'Node 1 (Primary Local)',
-      reason: 'Sticky session: phone is already registered on local node',
+      nodeId: '1',
+      nodeName: 'Server 1 (Primary)',
+      reason: 'Sticky session: phone is already registered on Server 1 (Primary)',
     };
   }
 
-  // 2. Sticky affinity: if this phone was recently routed to an online remote worker with capacity
+  // 2. Sticky affinity: if this phone was recently routed to an online remote worker with free slots
   const stickyUrl = cleanPhone ? params.stickyPhoneWorkerMap?.get(cleanPhone) : undefined;
   if (stickyUrl) {
-    const stickyWorker = params.remoteWorkers.find(
-      (w) => w.url.toLowerCase() === stickyUrl.toLowerCase() && w.online && w.activeSessions < w.maxSessions
+    const stickyIdx = params.remoteWorkers.findIndex(
+      (w) =>
+        w.url.toLowerCase() === stickyUrl.toLowerCase() &&
+        w.online &&
+        w.activeSessions < Math.max(1, w.maxSessions || MAX_SESSIONS_PER_SERVER)
     );
-    if (stickyWorker) {
+    if (stickyIdx !== -1) {
+      const stickyWorker = params.remoteWorkers[stickyIdx];
       return {
         target: 'remote',
-        nodeId: stickyWorker.id,
-        nodeName: stickyWorker.name,
+        nodeId: String(stickyIdx + 2),
+        nodeName: `Server ${stickyIdx + 2}`,
         workerUrl: stickyWorker.url,
-        reason: `Sticky session: phone is assigned to ${stickyWorker.name}`,
+        reason: `Sticky session: phone is assigned to Server ${stickyIdx + 2}`,
       };
     }
   }
 
+  // Build list of online remote workers that still have free pairing slots (< maxSessions)
   const eligibleRemotes = params.remoteWorkers
-    .filter((w) => w.online && w.activeSessions < w.maxSessions)
+    .map((worker, idx) => ({
+      worker,
+      serverNumber: idx + 2,
+      cap: Math.max(1, worker.maxSessions || MAX_SESSIONS_PER_SERVER),
+    }))
+    .filter(({ worker, cap }) => worker.online && worker.activeSessions < cap)
     .sort((a, b) => {
-      if (Math.abs(a.loadRatio - b.loadRatio) > 0.05) {
-        return a.loadRatio - b.loadRatio;
+      // Strictly fewest paired numbers first; break ties by lowest latency
+      if (a.worker.activeSessions !== b.worker.activeSessions) {
+        return a.worker.activeSessions - b.worker.activeSessions;
       }
-      return (a.latencyMs ?? 999) - (b.latencyMs ?? 999);
+      return (a.worker.latencyMs ?? 999) - (b.worker.latencyMs ?? 999);
     });
 
   const localHasCapacity =
-    params.localNode.activeSessions < params.localNode.maxSessions &&
+    params.localNode.activeSessions < localCap &&
     params.localNode.memoryPressure !== 'critical';
-  const localLoadRatio =
-    params.localNode.maxSessions > 0
-      ? params.localNode.activeSessions / params.localNode.maxSessions
-      : 1;
 
-  // 3. If local is under critical RAM pressure or full, immediately offload to best remote worker
+  // 3. If ALL servers (Primary + all online workers) are full -> return explicit full error
+  if (!localHasCapacity && eligibleRemotes.length === 0) {
+    return {
+      target: 'full',
+      nodeId: 'full',
+      nodeName: 'All Servers Full',
+      reason: `All connected servers are full (${params.localNode.activeSessions}/${localCap} on Server 1). Please try again later or add another Heroku server.`,
+    };
+  }
+
+  // 4. If local is full or under critical RAM pressure -> immediately offload to least-paired remote worker
   if (!localHasCapacity && eligibleRemotes.length > 0) {
     const best = eligibleRemotes[0];
     return {
       target: 'remote',
-      nodeId: best.id,
-      nodeName: best.name,
-      workerUrl: best.url,
-      reason: `Local node at capacity (${params.localNode.activeSessions}/${params.localNode.maxSessions}, RAM: ${params.localNode.memoryPressure}); auto-offloaded to ${best.name}`,
+      nodeId: String(best.serverNumber),
+      nodeName: `Server ${best.serverNumber}`,
+      workerUrl: best.worker.url,
+      reason: `Server 1 is full (${params.localNode.activeSessions}/${localCap}); auto-routed to Server ${best.serverNumber} (${best.worker.activeSessions}/${best.cap} paired)`,
     };
   }
 
-  // 4. If strategy is 'least_loaded' (or local RAM is 'elevated'), compare local load ratio with best remote worker
+  // 5. Smart Auto (least_loaded): strictly pick the server with FEWEST paired numbers!
   if (
     eligibleRemotes.length > 0 &&
     (params.strategy === 'least_loaded' || params.localNode.memoryPressure === 'elevated')
   ) {
     const best = eligibleRemotes[0];
-    const effectiveLocalRatio =
-      params.localNode.memoryPressure === 'elevated' ? Math.max(localLoadRatio, 0.82) : localLoadRatio;
+    const shouldPreferRemote =
+      params.localNode.memoryPressure === 'elevated'
+        ? best.worker.activeSessions <= params.localNode.activeSessions
+        : best.worker.activeSessions < params.localNode.activeSessions;
 
-    if (best.loadRatio + 0.05 < effectiveLocalRatio) {
+    if (shouldPreferRemote) {
       return {
         target: 'remote',
-        nodeId: best.id,
-        nodeName: best.name,
-        workerUrl: best.url,
-        reason: `Smart Load-Balanced to ${best.name} (${best.activeSessions}/${best.maxSessions} sessions vs local ${params.localNode.activeSessions}/${params.localNode.maxSessions})`,
+        nodeId: String(best.serverNumber),
+        nodeName: `Server ${best.serverNumber}`,
+        workerUrl: best.worker.url,
+        reason: `Smart Auto selected least-paired Server ${best.serverNumber} (${best.worker.activeSessions}/${best.cap} vs Server 1 ${params.localNode.activeSessions}/${localCap})`,
       };
     }
   }
 
   return {
     target: 'local',
-    nodeId: 'local',
-    nodeName: 'Node 1 (Primary Local)',
-    reason: 'Local node has optimal capacity and lowest latency',
+    nodeId: '1',
+    nodeName: 'Server 1 (Primary)',
+    reason: `Smart Auto selected Server 1 (Primary) (${params.localNode.activeSessions}/${localCap} paired)`,
   };
 }
 
@@ -455,21 +565,25 @@ class ClusterLoadBalancerService {
       });
       const latencyMs = Math.max(1, Date.now() - start);
       const data = resp.data;
-      // Strictly verify the remote endpoint is a live running ALI-MD Bot JSON health response (never HTML or 404 page)
+      // Strictly verify the remote endpoint is a live running MR ALI MD / ALI-MD Bot JSON health response
       if (
         !data ||
         typeof data !== 'object' ||
         data.status !== 'ok' ||
-        (data.bot !== 'ALI-MD BOT' && typeof data.detectedRamMb !== 'number' && !data.hardware)
+        (data.bot !== 'ALI-MD BOT' &&
+          data.bot !== 'MR ALI MD' &&
+          typeof data.detectedRamMb !== 'number' &&
+          !data.hardware)
       ) {
         throw new Error('URL did not return a valid ALI-MD Bot health response');
       }
       const detectedRamMb = Number(data.detectedRamMb || data.hardware?.detectedRamMb || 512);
       const is16Gb = detectedRamMb >= 12000;
-      const defaultMax = is16Gb ? 450 : detectedRamMb >= 1024 ? 80 : 20;
-      const maxSessions = Number(data.maxSessions || data.hardware?.recommendedMaxSessions || defaultMax);
-      const activeSessions = Number(
-        data.activeSessions ?? data.totalPaired ?? (data.connected ? 1 : 0)
+      const reportedMax = Number(data.maxSessions || data.hardware?.recommendedMaxSessions || MAX_SESSIONS_PER_SERVER);
+      const maxSessions = Math.min(MAX_SESSIONS_PER_SERVER, Math.max(1, reportedMax));
+      const activeSessions = Math.max(
+        0,
+        Number(data.activeSessions ?? data.totalPaired ?? (data.connected ? 1 : 0))
       );
       const memoryUsageMb = typeof data.memoryUsageMb === 'number' ? data.memoryUsageMb : null;
       const provider =
@@ -634,6 +748,76 @@ class ClusterLoadBalancerService {
       nodeName: params.nodeName,
       workerUrl: params.workerUrl,
     };
+  }
+
+  /**
+   * Forwards a live QR pairing session request to a selected remote worker server.
+   */
+  public async forwardQrRequestToWorker(params: {
+    workerUrl: string;
+    nodeName: string;
+    mode: 'android' | 'chrome';
+  }): Promise<{
+    qr: string;
+    expiresIn: number;
+    companionMode: string;
+    nodeName: string;
+    workerUrl: string;
+  }> {
+    const endpoint = `${normalizeWorkerBaseUrl(params.workerUrl)}/api/pair/qr`;
+    const resp = await axios.post(
+      endpoint,
+      {
+        mode: params.mode,
+        forwardedByCluster: true,
+      },
+      {
+        timeout: 25_000,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Cluster-Forwarded': '1',
+        },
+      }
+    );
+
+    const qrPayload = String(resp.data?.qr || resp.data?.data?.qr || '').trim();
+    if (!qrPayload) {
+      throw new Error(
+        resp.data?.error || resp.data?.message || `${params.nodeName} did not return a valid QR session`
+      );
+    }
+
+    return {
+      qr: qrPayload,
+      expiresIn: Number(resp.data?.expiresIn || 60),
+      companionMode: String(resp.data?.companionMode || params.mode),
+      nodeName: params.nodeName,
+      workerUrl: params.workerUrl,
+    };
+  }
+
+  /**
+   * Proxies a privacy-safe `/api/pairing/status` check to the specific remote worker server
+   * where a visitor initiated pairing so the success confirmation fires accurately.
+   */
+  public async checkRemotePairingStatus(params: {
+    workerUrl: string;
+    phone?: string;
+    method?: string;
+    since?: number;
+  }): Promise<any | null> {
+    const base = normalizeWorkerBaseUrl(params.workerUrl);
+    if (!base) return null;
+    const qs = new URLSearchParams();
+    if (params.phone) qs.set('phone', params.phone);
+    if (params.method) qs.set('method', params.method);
+    if (params.since && params.since > 0) qs.set('since', String(params.since));
+    const resp = await axios.get(`${base}/api/pairing/status?${qs.toString()}`, {
+      timeout: 4000,
+      headers: { Accept: 'application/json', 'X-Cluster-Forwarded': '1' },
+    });
+    return resp.data?.data || null;
   }
 
   public getStickyPhoneMap(): Map<string, string> {

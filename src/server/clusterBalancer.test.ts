@@ -1,16 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  MAX_SESSIONS_PER_SERVER,
   detectServerHardwareProfile,
   formatRamLabel,
   parseClusterWorkerUrls,
   resolveEffectiveClusterWorkerUrls,
   resolveEffectiveLocalMaxSessions,
+  resolveManualServerSelection,
   selectClusterNodeForPairing,
   type ClusterWorkerNodeStatus,
 } from './clusterBalancer.ts';
 
-test('detectServerHardwareProfile auto-detects real Heroku dyno RAM even when buildpack sets WEB_MEMORY=512', () => {
+test('detectServerHardwareProfile auto-detects real Heroku dyno RAM and enforces 50-slot cap per server', () => {
+  assert.equal(MAX_SESSIONS_PER_SERVER, 50);
+
   // 1. Heroku Standard-2X dyno (1GB cgroup) while buildpack defaults WEB_MEMORY=512
   const heroku1Gb = detectServerHardwareProfile({
     cgroupV2Text: String(1024 * 1024 * 1024),
@@ -22,11 +26,9 @@ test('detectServerHardwareProfile auto-detects real Heroku dyno RAM even when bu
   assert.equal(heroku1Gb.hostTotalRamMb, 32768);
   assert.equal(heroku1Gb.dynoName, 'web.1');
   assert.equal(heroku1Gb.ramSource, 'cgroup-v2');
-  assert.equal(heroku1Gb.isLowRam512MbTier, false);
-  assert.equal(heroku1Gb.is16GbTier, false);
-  assert.equal(heroku1Gb.recommendedMaxSessions, 100);
+  assert.equal(heroku1Gb.recommendedMaxSessions, 50);
 
-  // 2. Heroku Performance-M dyno (2.5GB via MEMORY_AVAILABLE when cgroup is 'max') with WEB_MEMORY=512
+  // 2. Heroku Performance-M dyno (2.5GB via MEMORY_AVAILABLE)
   const herokuPerfM = detectServerHardwareProfile({
     cgroupV2Text: 'max',
     cgroupV1Text: null,
@@ -36,21 +38,10 @@ test('detectServerHardwareProfile auto-detects real Heroku dyno RAM even when bu
   assert.equal(herokuPerfM.provider, 'Heroku');
   assert.equal(herokuPerfM.detectedRamMb, 2560);
   assert.equal(herokuPerfM.ramSource, 'heroku-memory-available');
-  assert.equal(herokuPerfM.recommendedMaxSessions, 250);
+  assert.equal(herokuPerfM.recommendedMaxSessions, 50);
   assert.equal(formatRamLabel(herokuPerfM.detectedRamMb), '2.5 GB (2,560 MB)');
 
-  // 3. Heroku Performance-L dyno (14GB cgroup) with WEB_MEMORY=512
-  const herokuPerfL = detectServerHardwareProfile({
-    cgroupV2Text: String(14336 * 1024 * 1024),
-    osTotalMemBytes: 64 * 1024 * 1024 * 1024,
-    env: { DYNO: 'web.1', MEMORY_AVAILABLE: '14336', WEB_MEMORY: '512' },
-  });
-  assert.equal(herokuPerfL.provider, 'Heroku');
-  assert.equal(herokuPerfL.detectedRamMb, 14336);
-  assert.equal(herokuPerfL.is16GbTier, true);
-  assert.equal(herokuPerfL.recommendedMaxSessions, 1000);
-
-  // 4. High-RAM Server (16GB RAM)
+  // 3. High-RAM Server (16GB RAM) still caps cleanly at 50 sessions per server
   const vps16Gb = detectServerHardwareProfile({
     cgroupV2Text: String(16 * 1024 * 1024 * 1024),
     osTotalMemBytes: 16 * 1024 * 1024 * 1024,
@@ -59,22 +50,13 @@ test('detectServerHardwareProfile auto-detects real Heroku dyno RAM even when bu
   assert.equal(vps16Gb.provider, 'High-RAM-VPS');
   assert.equal(vps16Gb.detectedRamMb, 16384);
   assert.equal(vps16Gb.is16GbTier, true);
-  assert.equal(vps16Gb.isLowRam512MbTier, false);
-  assert.equal(vps16Gb.recommendedMaxSessions, 1000);
+  assert.equal(vps16Gb.recommendedMaxSessions, 50);
 
-  // 5. Explicit CONTAINER_RAM_MB override works
-  const explicitOverride = detectServerHardwareProfile({
-    cgroupV2Text: String(512 * 1024 * 1024),
-    osTotalMemBytes: 32 * 1024 * 1024 * 1024,
-    env: { DYNO: 'web.1', CONTAINER_RAM_MB: '4096', WEB_MEMORY: '512' },
-  });
-  assert.equal(explicitOverride.detectedRamMb, 4096);
-  assert.equal(explicitOverride.ramSource, 'override');
-
-  // 6. resolveEffectiveLocalMaxSessions respects 'auto' or explicit override
-  assert.equal(resolveEffectiveLocalMaxSessions('auto', heroku1Gb), 100);
-  assert.equal(resolveEffectiveLocalMaxSessions('auto', vps16Gb), 1000);
-  assert.equal(resolveEffectiveLocalMaxSessions('250', heroku1Gb), 250);
+  // 4. resolveEffectiveLocalMaxSessions defaults to 50 and clamps overrides to 1..50
+  assert.equal(resolveEffectiveLocalMaxSessions('auto', heroku1Gb), 50);
+  assert.equal(resolveEffectiveLocalMaxSessions('auto', vps16Gb), 50);
+  assert.equal(resolveEffectiveLocalMaxSessions('250', heroku1Gb), 50);
+  assert.equal(resolveEffectiveLocalMaxSessions('30', heroku1Gb), 30);
 });
 
 test('parseClusterWorkerUrls normalizes multiline and comma-separated URLs and excludes selfOrigin', () => {
@@ -93,113 +75,210 @@ test('parseClusterWorkerUrls normalizes multiline and comma-separated URLs and e
 });
 
 test('resolveEffectiveClusterWorkerUrls respects explicit empty clear in DB without resurrecting old env var URLs', () => {
-  // Never configured in DB yet -> falls back to env var
   assert.equal(
     resolveEffectiveClusterWorkerUrls(undefined, 'https://node2.herokuapp.com'),
     'https://node2.herokuapp.com'
   );
-  // Explicitly cleared in Admin Panel ("") -> stays empty, never resurrects old Hugging Face URL from env
   assert.equal(
     resolveEffectiveClusterWorkerUrls('', 'https://old-node.hf.space'),
     ''
   );
-  // Explicitly replaced in Admin Panel -> returns new Heroku URL
   assert.equal(
     resolveEffectiveClusterWorkerUrls('https://new-heroku-worker.herokuapp.com', 'https://old-node.hf.space'),
     'https://new-heroku-worker.herokuapp.com'
   );
 });
 
-test('selectClusterNodeForPairing load-balances across 1,000+ capacity worker pool, honors sticky affinity, and overflows on full/elevated local node', () => {
+test('selectClusterNodeForPairing strictly picks server with FEWEST paired numbers in Auto mode and returns full when all 50/50', () => {
   const remoteWorkers: ClusterWorkerNodeStatus[] = [
     {
       id: 'worker-2',
-      name: 'Node 2 (High-RAM-VPS)',
-      url: 'https://worker1.example.com',
+      name: 'Node 2 (Heroku)',
+      url: 'https://worker2.herokuapp.com',
       isLocal: false,
       online: true,
       latencyMs: 42,
-      activeSessions: 45,
-      maxSessions: 450,
-      memoryUsageMb: 620,
-      detectedRamMb: 16384,
-      provider: 'High-RAM-VPS',
-      loadRatio: 45 / 450,
+      activeSessions: 14,
+      maxSessions: 50,
+      memoryUsageMb: 280,
+      detectedRamMb: 1024,
+      provider: 'Heroku',
+      loadRatio: 14 / 50,
       lastCheckedAt: Date.now(),
     },
     {
       id: 'worker-3',
-      name: 'Node 3 (High-RAM-VPS)',
-      url: 'https://worker2.example.com',
+      name: 'Node 3 (Heroku)',
+      url: 'https://worker3.herokuapp.com',
       isLocal: false,
       online: true,
       latencyMs: 38,
-      activeSessions: 10,
-      maxSessions: 450,
-      memoryUsageMb: 310,
-      detectedRamMb: 16384,
-      provider: 'High-RAM-VPS',
-      loadRatio: 10 / 450,
+      activeSessions: 3,
+      maxSessions: 50,
+      memoryUsageMb: 180,
+      detectedRamMb: 1024,
+      provider: 'Heroku',
+      loadRatio: 3 / 50,
       lastCheckedAt: Date.now(),
     },
   ];
 
-  // 1. Sticky local affinity: phone already paired locally stays on local node
-  const stickyLocal = selectClusterNodeForPairing({
-    phone: '923001112233',
-    strategy: 'least_loaded',
-    localNode: {
-      activeSessions: 15,
-      maxSessions: 20,
-      memoryPressure: 'normal',
-      hasPhonePairedLocally: true,
-    },
-    remoteWorkers,
-  });
-  assert.equal(stickyLocal.target, 'local');
-
-  // 2. Least-loaded routing: local node is at 50% load (10/20), Node 3 is at 2.2% load (10/450) -> routes to Node 3!
-  const balanced = selectClusterNodeForPairing({
+  // 1. Auto picks Server 3 (3/50) over Server 1 (10/50) and Server 2 (14/50)
+  const leastPaired = selectClusterNodeForPairing({
     phone: '923009998877',
     strategy: 'least_loaded',
     localNode: {
       activeSessions: 10,
-      maxSessions: 20,
+      maxSessions: 50,
       memoryPressure: 'normal',
       hasPhonePairedLocally: false,
     },
     remoteWorkers,
   });
-  assert.equal(balanced.target, 'remote');
-  assert.equal(balanced.workerUrl, 'https://worker2.example.com');
-  assert.equal(balanced.nodeName, 'Node 3 (High-RAM-VPS)');
+  assert.equal(leastPaired.target, 'remote');
+  assert.equal(leastPaired.nodeId, '3');
+  assert.equal(leastPaired.nodeName, 'Server 3');
+  assert.equal(leastPaired.workerUrl, 'https://worker3.herokuapp.com');
 
-  // 3. Fill-local-first strategy keeps pairing local when local has normal RAM and available slots
-  const localFirst = selectClusterNodeForPairing({
+  // 2. When Server 1 has fewest paired (2/50 vs 14/50 and 3/50), Auto picks Server 1
+  const localFewest = selectClusterNodeForPairing({
+    phone: '923009998877',
+    strategy: 'least_loaded',
+    localNode: {
+      activeSessions: 2,
+      maxSessions: 50,
+      memoryPressure: 'normal',
+      hasPhonePairedLocally: false,
+    },
+    remoteWorkers,
+  });
+  assert.equal(localFewest.target, 'local');
+  assert.equal(localFewest.nodeId, '1');
+
+  // 3. When Server 1 is FULL (50/50), Auto automatically routes to Server 3 (3/50)
+  const localFullOverflow = selectClusterNodeForPairing({
     phone: '923004445566',
     strategy: 'fill_local_first',
     localNode: {
-      activeSessions: 10,
-      maxSessions: 20,
+      activeSessions: 50,
+      maxSessions: 50,
       memoryPressure: 'normal',
       hasPhonePairedLocally: false,
     },
     remoteWorkers,
   });
-  assert.equal(localFirst.target, 'local');
+  assert.equal(localFullOverflow.target, 'remote');
+  assert.equal(localFullOverflow.nodeId, '3');
 
-  // 4. Fill-local-first automatically overflows to least-loaded High-RAM remote worker when local hits maxSessions or critical RAM
-  const overflow = selectClusterNodeForPairing({
+  // 4. When ALL servers are FULL (50/50), Auto returns target === 'full'
+  const allFull = selectClusterNodeForPairing({
     phone: '923004445566',
-    strategy: 'fill_local_first',
+    strategy: 'least_loaded',
     localNode: {
-      activeSessions: 20,
-      maxSessions: 20,
+      activeSessions: 50,
+      maxSessions: 50,
       memoryPressure: 'normal',
       hasPhonePairedLocally: false,
     },
+    remoteWorkers: remoteWorkers.map((w) => ({ ...w, activeSessions: 50, loadRatio: 1 })),
+  });
+  assert.equal(allFull.target, 'full');
+});
+
+test('resolveManualServerSelection routes directly to chosen free server and returns SERVER_FULL error if chosen server is 50/50', () => {
+  const remoteWorkers: ClusterWorkerNodeStatus[] = [
+    {
+      id: 'worker-2',
+      name: 'Node 2 (Heroku)',
+      url: 'https://worker2.herokuapp.com',
+      isLocal: false,
+      online: true,
+      latencyMs: 40,
+      activeSessions: 50,
+      maxSessions: 50,
+      memoryUsageMb: 350,
+      detectedRamMb: 1024,
+      provider: 'Heroku',
+      loadRatio: 1,
+      lastCheckedAt: Date.now(),
+    },
+    {
+      id: 'worker-3',
+      name: 'Node 3 (Heroku)',
+      url: 'https://worker3.herokuapp.com',
+      isLocal: false,
+      online: true,
+      latencyMs: 35,
+      activeSessions: 7,
+      maxSessions: 50,
+      memoryUsageMb: 200,
+      detectedRamMb: 1024,
+      provider: 'Heroku',
+      loadRatio: 7 / 50,
+      lastCheckedAt: Date.now(),
+    },
+    {
+      id: 'worker-4',
+      name: 'Node 4 (Offline)',
+      url: 'https://worker4.herokuapp.com',
+      isLocal: false,
+      online: false,
+      latencyMs: null,
+      activeSessions: 0,
+      maxSessions: 0,
+      memoryUsageMb: null,
+      detectedRamMb: null,
+      provider: 'Offline',
+      loadRatio: 1,
+      lastCheckedAt: Date.now(),
+    },
+  ];
+
+  // Selecting FULL Server 2 (50/50) -> explicit SERVER_FULL error
+  const fullWorker = resolveManualServerSelection({
+    requestedNodeId: '2',
+    localNode: { activeSessions: 10, maxSessions: 50, hasPhonePairedLocally: false },
     remoteWorkers,
   });
-  assert.equal(overflow.target, 'remote');
-  assert.equal(overflow.workerUrl, 'https://worker2.example.com');
+  assert.equal(fullWorker.ok, false);
+  if (!fullWorker.ok) assert.equal(fullWorker.code, 'SERVER_FULL');
+
+  // Selecting FREE Server 3 (7/50) -> routes directly to Server 3
+  const freeWorker = resolveManualServerSelection({
+    requestedNodeId: '3',
+    localNode: { activeSessions: 2, maxSessions: 50, hasPhonePairedLocally: false },
+    remoteWorkers,
+  });
+  assert.equal(freeWorker.ok, true);
+  if (freeWorker.ok) {
+    assert.equal(freeWorker.target, 'remote');
+    assert.equal(freeWorker.nodeId, '3');
+    assert.equal(freeWorker.workerUrl, 'https://worker3.herokuapp.com');
+  }
+
+  // Selecting OFFLINE Server 4 -> explicit SERVER_OFFLINE error
+  const offlineWorker = resolveManualServerSelection({
+    requestedNodeId: '4',
+    localNode: { activeSessions: 2, maxSessions: 50, hasPhonePairedLocally: false },
+    remoteWorkers,
+  });
+  assert.equal(offlineWorker.ok, false);
+  if (!offlineWorker.ok) assert.equal(offlineWorker.code, 'SERVER_OFFLINE');
+
+  // Selecting FULL Primary Server 1 (50/50) for a NEW number -> SERVER_FULL error
+  const fullPrimary = resolveManualServerSelection({
+    requestedNodeId: '1',
+    localNode: { activeSessions: 50, maxSessions: 50, hasPhonePairedLocally: false },
+    remoteWorkers,
+  });
+  assert.equal(fullPrimary.ok, false);
+  if (!fullPrimary.ok) assert.equal(fullPrimary.code, 'SERVER_FULL');
+
+  // Selecting FULL Primary Server 1 for an ALREADY PAIRED phone -> allowed (re-uses own slot)
+  const repairPrimary = resolveManualServerSelection({
+    requestedNodeId: '1',
+    localNode: { activeSessions: 50, maxSessions: 50, hasPhonePairedLocally: true },
+    remoteWorkers,
+  });
+  assert.equal(repairPrimary.ok, true);
 });
