@@ -60,6 +60,10 @@ test('shouldAutoDownloadTikTok respects toggle and chat scope (DM / Group / All)
   assert.equal(shouldAutoDownloadTikTok({ autoTiktok: false, autoTiktokScope: 'all' }, dmJid), false);
   assert.equal(shouldAutoDownloadTikTok({ autoTiktok: false, autoTiktokScope: 'all' }, groupJid), false);
   assert.equal(shouldAutoDownloadTikTok({ autoTiktok: true, autoTiktokScope: 'all' }, 'status@broadcast'), false);
+  assert.equal(
+    shouldAutoDownloadTikTok({ autoTiktok: true, autoTiktokScope: 'all' }, '120363419999888777@newsletter'),
+    false
+  );
 });
 
 test('isValidVideoBuffer accepts valid binary video payloads and rejects HTML/JSON/corrupt buffers', () => {
@@ -346,7 +350,7 @@ test('normalizeNewsletterJid, buildChannelForwardContextOrFallback, and buildVie
     { allowChannelForward: true }
   );
   assert.equal(sanitizedVideo.contextInfo?.isForwarded, true);
-  assert.equal(sanitizedVideo.contextInfo?.forwardingScore, 1);
+  assert.equal(sanitizedVideo.contextInfo?.forwardingScore, 999);
   assert.equal(
     sanitizedVideo.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid,
     '120363999888777666@newsletter'
@@ -396,7 +400,7 @@ test('buildMediaChannelForwardContext, extractNewsletterFromMexPayload, and extr
     serverMessageId: 312,
   });
   assert.deepEqual(mediaCtx, {
-    forwardingScore: 1,
+    forwardingScore: 999,
     isForwarded: true,
     forwardedNewsletterMessageInfo: {
       newsletterJid: '120363419999888777@newsletter',

@@ -274,7 +274,14 @@ export function shouldAutoReactToMessage(
   remoteJid: string,
   isCommand: boolean = false
 ): boolean {
-  if (!prefs.autoReact) return false;
+  if (!prefs.autoReact || !remoteJid) return false;
+  if (
+    remoteJid === 'status@broadcast' ||
+    remoteJid.endsWith('@broadcast') ||
+    remoteJid.endsWith('@newsletter')
+  ) {
+    return false;
+  }
   const isGroup = Boolean(remoteJid && remoteJid.endsWith('@g.us'));
   if (prefs.autoReactScope === 'dm' && isGroup) return false;
   if (prefs.autoReactScope === 'group' && !isGroup) return false;

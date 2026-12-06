@@ -40,6 +40,7 @@ export interface TikTokResolvedMedia {
   hdFallbackUrls?: string[];
   sdUrl?: string;
   sdFallbackUrls?: string[];
+  coverUrl?: string;
   hdSizeBytes?: number;
   sdSizeBytes?: number;
   images?: string[];
@@ -119,7 +120,12 @@ export function shouldAutoDownloadTikTok(
   remoteJid: string | null | undefined
 ): boolean {
   if (!prefs || !prefs.autoTiktok) return false;
-  if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@broadcast')) {
+  if (
+    !remoteJid ||
+    remoteJid === 'status@broadcast' ||
+    remoteJid.endsWith('@broadcast') ||
+    remoteJid.endsWith('@newsletter')
+  ) {
     return false;
   }
 
@@ -375,7 +381,7 @@ export function buildMediaChannelForwardContext(params: {
       : 100;
 
   return {
-    forwardingScore: 1,
+    forwardingScore: 999,
     isForwarded: true,
     forwardedNewsletterMessageInfo: {
       newsletterJid: effectiveJid,
@@ -671,10 +677,13 @@ function parseTikWMData(d: any, url: string, provider: string, baseHost?: string
 
   if (!hdUrl && !sdUrl && images.length === 0) return null;
 
+  const coverUrl = normalizeUrl(d.origin_cover || d.cover || d.ai_dynamic_cover, baseHost);
+
   return {
     url,
     hdUrl,
     sdUrl,
+    coverUrl,
     hdSizeBytes: parseOptionalNumber(d.hd_size),
     sdSizeBytes: parseOptionalNumber(d.size),
     images: images.length > 0 ? images : undefined,
@@ -721,6 +730,7 @@ export function parseDavidCyrilTikTokResponse(data: any, url: string): TikTokRes
     hdUrl: hdUrl || sdCandidates[0],
     sdUrl: sdCandidates[0] || hdUrl,
     sdFallbackUrls: sdCandidates.slice(1),
+    coverUrl: normalizeUrl(r.cover || r.thumbnail || r.origin_cover || r.image),
     images: images.length > 0 ? images : undefined,
     musicUrl: normalizeUrl(r.music || r.audio),
     title:
@@ -802,6 +812,7 @@ export function parseSiputzxResponse(data: any, url: string): TikTokResolvedMedi
     hdFallbackUrls: hdCandidates.slice(1),
     sdUrl: sdCandidates[0],
     sdFallbackUrls: sdCandidates.slice(1),
+    coverUrl: normalizeUrl(d.cover || d.thumbnail || d.origin_cover || d.metadata?.cover || d.metadata?.thumbnail),
     images: images.length > 0 ? images : undefined,
     musicUrl: normalizeUrl(d.music?.url || d.music?.source || d.music),
     title:
@@ -927,6 +938,7 @@ export function parseRuhendResponse(res: any, url: string): TikTokResolvedMedia 
     url,
     hdUrl,
     sdUrl,
+    coverUrl: normalizeUrl(res.cover || res.thumbnail || res.origin_cover),
     musicUrl: normalizeUrl(res.music),
     title: typeof res.title === 'string' ? res.title : undefined,
     authorName: typeof res.author === 'string' ? res.author : undefined,

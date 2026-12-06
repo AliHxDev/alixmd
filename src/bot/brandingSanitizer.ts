@@ -292,7 +292,7 @@ export function sanitizeOutgoingPayload(
       brand.newsletterJid &&
       brand.newsletterJid.endsWith('@newsletter')
     ) {
-      existingCtx.forwardingScore = isMediaPayload ? 1 : 999;
+      existingCtx.forwardingScore = 999;
       existingCtx.isForwarded = true;
       existingCtx.forwardedNewsletterMessageInfo = {
         newsletterJid: brand.newsletterJid,
