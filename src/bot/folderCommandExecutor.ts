@@ -351,7 +351,19 @@ function wrapSocketForTracking(
             const brand = buildBrandConfig(liveSettings);
             finalContent = sanitizeOutgoingPayload(content, brand, { allowChannelForward });
           } catch {}
-          const sent = await target.sendMessage(jid, finalContent, sendOpts);
+          // When a video/image carries an official `forwardedNewsletterMessageInfo` channel header,
+          // strip `quoted` from sendOpts so WhatsApp Android/iOS renders "Forwarded from <Channel>" + "View channel"
+          // immediately (WhatsApp mobile hides the View channel button on undownloaded media if a quote box is attached!).
+          let effectiveSendOpts = sendOpts;
+          if (
+            effectiveSendOpts?.quoted &&
+            (finalContent?.video || finalContent?.image) &&
+            finalContent?.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid
+          ) {
+            const { quoted: _omitQuoted, ...restOpts } = effectiveSendOpts;
+            effectiveSendOpts = Object.keys(restOpts).length > 0 ? restOpts : undefined;
+          }
+          const sent = await target.sendMessage(jid, finalContent, effectiveSendOpts);
           if (sent?.key?.id && onMessageSent) {
             const textPreview =
               typeof finalContent?.text === 'string'

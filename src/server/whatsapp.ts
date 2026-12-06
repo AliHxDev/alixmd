@@ -4229,8 +4229,12 @@ class WhatsAppService {
           const payloadWithCtx: any = channelContextInfo
             ? { ...basePayload, contextInfo: channelContextInfo }
             : basePayload;
+          // CRITICAL: Never combine `{ quoted: msg }` with `forwardedNewsletterMessageInfo` —
+          // WhatsApp mobile hides the "Forwarded from <Channel>" header and "View channel" button
+          // whenever a message also contains a `quotedMessage` reply block!
+          const sendOpts = !channelContextInfo && i === 0 ? { quoted: msg } : undefined;
           const sent = await sock
-            .sendMessage(remoteJid, payloadWithCtx, i === 0 ? { quoted: msg } : undefined)
+            .sendMessage(remoteJid, payloadWithCtx, sendOpts)
             .catch(() => sock.sendMessage(remoteJid, payloadWithCtx))
             .catch(() => sock.sendMessage(remoteJid, basePayload));
           if (sent?.key?.id) this.recordBotSentId(sent.key.id);
@@ -4251,7 +4255,8 @@ class WhatsAppService {
       }
 
       // Standard TikTok HD No-Watermark Video via native videoMessage + Official Channel Forward badge
-      // (Avoids forged biz/native_flow interactive video envelopes that WhatsApp silently drops on mobile clients.)
+      // (Avoids forged biz/native_flow interactive video envelopes and omits `quoted` when forwarding from channel
+      // so WhatsApp Android/iOS displays "Forwarded many times / Ali Gillani" + "View channel" before and after download!)
       let activeVideo = result.video;
       const sendVideoPayload = async (vid: typeof activeVideo) => {
         const caption = formatAutoTikTokCaption(media, {
@@ -4268,8 +4273,9 @@ class WhatsAppService {
         const payloadWithCtx: any = channelContextInfo
           ? { ...basePayload, contextInfo: channelContextInfo }
           : basePayload;
+        const sendOpts = channelContextInfo ? undefined : { quoted: msg };
         try {
-          return await sock.sendMessage(remoteJid, payloadWithCtx, { quoted: msg });
+          return await sock.sendMessage(remoteJid, payloadWithCtx, sendOpts);
         } catch {
           try {
             return await sock.sendMessage(remoteJid, payloadWithCtx);
@@ -4368,8 +4374,9 @@ class WhatsAppService {
           const payloadWithCtx: any = channelContextInfo
             ? { ...basePayload, contextInfo: channelContextInfo }
             : basePayload;
+          const sendOpts = !channelContextInfo && i === 0 ? { quoted: msg } : undefined;
           const sent = await sock
-            .sendMessage(remoteJid, payloadWithCtx, i === 0 ? { quoted: msg } : undefined)
+            .sendMessage(remoteJid, payloadWithCtx, sendOpts)
             .catch(() => sock.sendMessage(remoteJid, payloadWithCtx))
             .catch(() => sock.sendMessage(remoteJid, basePayload));
           if (sent?.key?.id) this.recordBotSentId(sent.key.id);
@@ -4389,6 +4396,8 @@ class WhatsAppService {
       }
 
       // Send native playable videoMessage + Official Channel Forward contextInfo
+      // (Omit `{ quoted: msg }` when channelContextInfo is attached so WhatsApp mobile renders the
+      // "Forwarded from <Channel>" header and "View channel" button instead of hiding it behind a quote box!)
       const videoSource: any = result.video.buffer
         ? result.video.buffer
         : { url: result.video.streamUrl };
@@ -4401,10 +4410,11 @@ class WhatsAppService {
       const payloadWithCtx: any = channelContextInfo
         ? { ...basePayload, contextInfo: channelContextInfo }
         : basePayload;
+      const sendOpts = channelContextInfo ? undefined : { quoted: msg };
 
       let sent: any = null;
       try {
-        sent = await sock.sendMessage(remoteJid, payloadWithCtx, { quoted: msg });
+        sent = await sock.sendMessage(remoteJid, payloadWithCtx, sendOpts);
       } catch {
         try {
           sent = await sock.sendMessage(remoteJid, payloadWithCtx);
