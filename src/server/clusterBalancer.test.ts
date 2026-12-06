@@ -2,26 +2,54 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   detectServerHardwareProfile,
+  formatRamLabel,
   parseClusterWorkerUrls,
   resolveEffectiveLocalMaxSessions,
   selectClusterNodeForPairing,
   type ClusterWorkerNodeStatus,
 } from './clusterBalancer.ts';
 
-test('detectServerHardwareProfile auto-detects Heroku dyno vs High-RAM VPS in uncapped full-speed mode', () => {
-  // 1. Heroku Standard dyno (WEB_MEMORY=1024)
+test('detectServerHardwareProfile auto-detects real Heroku dyno RAM even when buildpack sets WEB_MEMORY=512', () => {
+  // 1. Heroku Standard-2X dyno (1GB cgroup) while buildpack defaults WEB_MEMORY=512
   const heroku1Gb = detectServerHardwareProfile({
     cgroupV2Text: String(1024 * 1024 * 1024),
     osTotalMemBytes: 32 * 1024 * 1024 * 1024,
-    env: { DYNO: 'web.1', HEROKU_APP_NAME: 'alimd-bot', WEB_MEMORY: '1024' },
+    env: { DYNO: 'web.1', HEROKU_APP_NAME: 'alimd-bot', WEB_MEMORY: '512' },
   });
   assert.equal(heroku1Gb.provider, 'Heroku');
   assert.equal(heroku1Gb.detectedRamMb, 1024);
+  assert.equal(heroku1Gb.hostTotalRamMb, 32768);
+  assert.equal(heroku1Gb.dynoName, 'web.1');
+  assert.equal(heroku1Gb.ramSource, 'cgroup-v2');
   assert.equal(heroku1Gb.isLowRam512MbTier, false);
   assert.equal(heroku1Gb.is16GbTier, false);
   assert.equal(heroku1Gb.recommendedMaxSessions, 100);
 
-  // 2. High-RAM Server (16GB RAM)
+  // 2. Heroku Performance-M dyno (2.5GB via MEMORY_AVAILABLE when cgroup is 'max') with WEB_MEMORY=512
+  const herokuPerfM = detectServerHardwareProfile({
+    cgroupV2Text: 'max',
+    cgroupV1Text: null,
+    osTotalMemBytes: 64 * 1024 * 1024 * 1024,
+    env: { DYNO: 'web.1', MEMORY_AVAILABLE: '2560', WEB_MEMORY: '512' },
+  });
+  assert.equal(herokuPerfM.provider, 'Heroku');
+  assert.equal(herokuPerfM.detectedRamMb, 2560);
+  assert.equal(herokuPerfM.ramSource, 'heroku-memory-available');
+  assert.equal(herokuPerfM.recommendedMaxSessions, 250);
+  assert.equal(formatRamLabel(herokuPerfM.detectedRamMb), '2.5 GB (2,560 MB)');
+
+  // 3. Heroku Performance-L dyno (14GB cgroup) with WEB_MEMORY=512
+  const herokuPerfL = detectServerHardwareProfile({
+    cgroupV2Text: String(14336 * 1024 * 1024),
+    osTotalMemBytes: 64 * 1024 * 1024 * 1024,
+    env: { DYNO: 'web.1', MEMORY_AVAILABLE: '14336', WEB_MEMORY: '512' },
+  });
+  assert.equal(herokuPerfL.provider, 'Heroku');
+  assert.equal(herokuPerfL.detectedRamMb, 14336);
+  assert.equal(herokuPerfL.is16GbTier, true);
+  assert.equal(herokuPerfL.recommendedMaxSessions, 1000);
+
+  // 4. High-RAM Server (16GB RAM)
   const vps16Gb = detectServerHardwareProfile({
     cgroupV2Text: String(16 * 1024 * 1024 * 1024),
     osTotalMemBytes: 16 * 1024 * 1024 * 1024,
@@ -33,7 +61,16 @@ test('detectServerHardwareProfile auto-detects Heroku dyno vs High-RAM VPS in un
   assert.equal(vps16Gb.isLowRam512MbTier, false);
   assert.equal(vps16Gb.recommendedMaxSessions, 1000);
 
-  // 3. resolveEffectiveLocalMaxSessions respects 'auto' or explicit override
+  // 5. Explicit CONTAINER_RAM_MB override works
+  const explicitOverride = detectServerHardwareProfile({
+    cgroupV2Text: String(512 * 1024 * 1024),
+    osTotalMemBytes: 32 * 1024 * 1024 * 1024,
+    env: { DYNO: 'web.1', CONTAINER_RAM_MB: '4096', WEB_MEMORY: '512' },
+  });
+  assert.equal(explicitOverride.detectedRamMb, 4096);
+  assert.equal(explicitOverride.ramSource, 'override');
+
+  // 6. resolveEffectiveLocalMaxSessions respects 'auto' or explicit override
   assert.equal(resolveEffectiveLocalMaxSessions('auto', heroku1Gb), 100);
   assert.equal(resolveEffectiveLocalMaxSessions('auto', vps16Gb), 1000);
   assert.equal(resolveEffectiveLocalMaxSessions('250', heroku1Gb), 250);

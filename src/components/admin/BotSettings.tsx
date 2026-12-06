@@ -25,7 +25,6 @@ import {
   Smartphone,
   Key,
   Share2,
-  Layers,
 } from 'lucide-react';
 import { sanitizePairingCode, formatPairingCode, parseAutoJoinLink } from '../../utils/phone';
 import { apiFetch, resolveApiUrl } from '../../config/backendUrl';
@@ -63,9 +62,6 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
     menu_forward_channel_jid: '',
     menu_forward_channel_name: 'Official WhatsApp Channel',
     bot_mode: 'public',
-    cluster_worker_urls: '',
-    cluster_load_balancer_strategy: 'least_loaded',
-    max_local_sessions: 'auto',
   });
 
   const [isLoading, setIsLoading] = useState(true);
@@ -74,8 +70,6 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
   const [imageTestStatus, setImageTestStatus] = useState<{ success: boolean; message: string } | null>(null);
   const [isTestingPing, setIsTestingPing] = useState(false);
   const [pingTestResult, setPingTestResult] = useState<{ success: boolean; latencyMs: number; message: string } | null>(null);
-  const [clusterInfo, setClusterInfo] = useState<any | null>(null);
-  const [isProbingCluster, setIsProbingCluster] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [statusMessage, setStatusMessage] = useState<{
     type: 'success' | 'error';
@@ -108,52 +102,8 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
     }
   };
 
-  const fetchClusterStatus = async () => {
-    try {
-      const res = await apiFetch('/api/admin/cluster', {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-        },
-      });
-      if (res.ok) {
-        const json = await res.json();
-        if (json.success && json.data) {
-          setClusterInfo(json.data);
-        }
-      }
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleProbeClusterNodes = async () => {
-    setIsProbingCluster(true);
-    try {
-      const res = await apiFetch('/api/admin/cluster/probe', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ workerUrls: settings.cluster_worker_urls || '' }),
-      });
-      if (res.ok) {
-        const json = await res.json();
-        if (json.success && json.data) {
-          setClusterInfo(json.data);
-        }
-      }
-    } catch (err: any) {
-      setStatusMessage({ type: 'error', text: err?.message || 'Failed to probe cluster workers.' });
-    } finally {
-      setIsProbingCluster(false);
-    }
-  };
-
   useEffect(() => {
     fetchSettings();
-    fetchClusterStatus();
   }, [token]);
 
   const handleChange = (key: string, value: string) => {
@@ -269,7 +219,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
   const handleTestPing = async () => {
     const url = settings.render_url?.trim();
     if (!url) {
-      setPingTestResult({ success: false, latencyMs: 0, message: 'Please enter a Render URL.' });
+      setPingTestResult({ success: false, latencyMs: 0, message: 'Please enter a Heroku App URL.' });
       return;
     }
 
@@ -1247,184 +1197,6 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                       {`╭━━━〔 ✦ ${settings.bot_name || 'ALI-MD BOT'} ✦ 〕━━━╮\n┃ 👋 Hello, User!\n┃ ⚡ Status: Online\n┃ 🔧 Prefix: [ ${settings.prefix || '.'} ]\n╰━━━━━━━━━━━━━━━━━━━━━━╯`}
                     </div>
                   </div>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* ==================================================== */}
-        {/* MULTI-SERVER CLUSTER LOAD BALANCER & 16GB AUTO-DETECT */}
-        {/* ==================================================== */}
-        <div className="glass-panel-glow rounded-2xl p-6 border-emerald-500/30 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
-            <div className="flex items-center space-x-2.5 text-emerald-400">
-              <Layers className="w-5 h-5" />
-              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
-                Multi-Server Cluster Load Balancer (1,000+ Users) &amp; 16GB Auto-Detect
-              </h3>
-            </div>
-            <div className="text-[11px] font-mono text-emerald-300">
-              <span>
-                {Array.isArray(clusterInfo?.workers) && clusterInfo.workers.some((w: any) => w.online && (w.detectedRamMb || 0) >= 12000)
-                  ? `${clusterInfo?.hardware?.provider || 'Render'} + High-RAM VPS`
-                  : clusterInfo?.hardware?.provider || 'Auto-Detecting'}
-              </span>
-              <span aria-hidden="true"> · </span>
-              <span>
-                {Array.isArray(clusterInfo?.workers) && clusterInfo.workers.some((w: any) => w.online && (w.detectedRamMb || 0) >= 12000)
-                  ? 'High-RAM Cluster Active'
-                  : clusterInfo?.hardware?.detectedRamMb
-                  ? `${clusterInfo.hardware.detectedRamMb} MB RAM`
-                  : '512 MB Shield'}
-              </span>
-              <span aria-hidden="true"> · </span>
-              <span>Total Cap: {clusterInfo?.totalClusterCapacity ?? 20} Users</span>
-            </div>
-          </div>
-
-          <p className="text-xs text-slate-400">
-            Automatically detects whether this server is running on a 512MB Render container (350MB Ultra-Low RAM Shield, 20 local sessions) or a High-RAM Cloud VPS (450+ local sessions). Only genuinely <strong>ONLINE</strong> verified servers are added to cluster RAM &amp; capacity.
-          </p>
-
-          {/* Auto-Detected Local & Cluster Hardware Summary */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800">
-              <div className="text-[10px] text-slate-400 uppercase">Active Server Tier</div>
-              <div className="text-xs font-bold text-white mt-0.5 font-mono">
-                {`${clusterInfo?.localNode?.provider || 'Heroku'} (${clusterInfo?.localNode?.detectedRamMb || 1024} MB)`}
-              </div>
-            </div>
-            <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800">
-              <div className="text-[10px] text-slate-400 uppercase">Live RAM Usage</div>
-              <div className="text-xs font-bold text-emerald-300 mt-0.5 font-mono">
-                {clusterInfo?.localNode?.memoryUsageMb ?? '—'} MB (Full Speed)
-              </div>
-            </div>
-            <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800">
-              <div className="text-[10px] text-slate-400 uppercase">Local Node Sessions</div>
-              <div className="text-xs font-bold text-cyan-300 mt-0.5 font-mono">
-                {clusterInfo?.localNode?.activeSessions ?? 0} / {clusterInfo?.localNode?.maxSessions ?? 100} Active
-              </div>
-            </div>
-            <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800">
-              <div className="text-[10px] text-slate-400 uppercase">Cluster Total Capacity</div>
-              <div className="text-xs font-bold text-amber-300 mt-0.5 font-mono">
-                {clusterInfo?.totalClusterActiveSessions ?? 0} / {clusterInfo?.totalClusterCapacity ?? 100} Users
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-3">
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
-                  Additional Heroku Worker App URLs (Optional — One per line)
-                </label>
-                <button
-                  type="button"
-                  disabled={isProbingCluster}
-                  onClick={handleProbeClusterNodes}
-                  className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-emerald-300 border border-slate-800 text-[11px] font-bold flex items-center space-x-1.5 cursor-pointer disabled:opacity-50 transition-colors"
-                >
-                  <RefreshCw className={`w-3 h-3 ${isProbingCluster ? 'animate-spin' : ''}`} />
-                  <span>Probe &amp; Attach Nodes</span>
-                </button>
-              </div>
-              <textarea
-                rows={3}
-                value={settings.cluster_worker_urls || ''}
-                onChange={(e) => handleChange('cluster_worker_urls', e.target.value)}
-                placeholder={'https://alimd-node2.herokuapp.com\nhttps://alimd-node3.herokuapp.com'}
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-emerald-300 focus:outline-none focus:border-emerald-400 font-mono"
-              />
-              <p className="text-[11px] text-slate-400 mt-1">
-                Tip: Optionally add secondary Heroku app URLs above and click <strong>Probe &amp; Attach Nodes</strong> to load-balance users across multiple Heroku apps.
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between">
-                <div>
-                  <span className="text-xs font-bold text-white block">Load Balancing Strategy</span>
-                  <span className="text-[10px] text-slate-400">How new .pair &amp; web users distribute</span>
-                </div>
-                <select
-                  value={settings.cluster_load_balancer_strategy || 'least_loaded'}
-                  onChange={(e) => handleChange('cluster_load_balancer_strategy', e.target.value)}
-                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-emerald-400 cursor-pointer font-semibold"
-                >
-                  <option value="least_loaded">Smart Least-Loaded (Even Split)</option>
-                  <option value="fill_local_first">Local First + Auto-Overflow</option>
-                </select>
-              </div>
-
-              <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between">
-                <div>
-                  <span className="text-xs font-bold text-white block">Local Node Max Sessions</span>
-                  <span className="text-[10px] text-slate-400">Uncapped full-speed Heroku mode</span>
-                </div>
-                <select
-                  value={settings.max_local_sessions || 'auto'}
-                  onChange={(e) => handleChange('max_local_sessions', e.target.value)}
-                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-emerald-400 cursor-pointer font-mono font-bold"
-                >
-                  <option value="auto">Auto ({clusterInfo?.hardware?.recommendedMaxSessions || 100} Users)</option>
-                  <option value="100">100 Users (Heroku Standard)</option>
-                  <option value="250">250 Users (Heroku Standard-2X)</option>
-                  <option value="500">500 Users (Heroku Performance-M)</option>
-                  <option value="1000">1000 Users (Maximum Uncapped)</option>
-                </select>
-              </div>
-            </div>
-
-            {Array.isArray(clusterInfo?.workers) && clusterInfo.workers.length > 0 && (
-              <div className="space-y-2 pt-1">
-                <div className="text-[11px] font-bold text-slate-300 uppercase tracking-wider">
-                  Configured Worker Nodes ({clusterInfo.workers.length})
-                </div>
-                <div className="space-y-1.5">
-                  {clusterInfo.workers.map((w: any) => (
-                    <div
-                      key={w.url}
-                      className="p-2.5 rounded-xl bg-slate-950/90 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs font-mono"
-                    >
-                      <div className="flex items-center space-x-2 truncate">
-                        <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${
-                            w.online ? 'bg-emerald-400' : 'bg-rose-400'
-                          }`}
-                        />
-                        <span className="text-white font-bold">{w.name}</span>
-                        <span className="text-slate-500 truncate">{w.url}</span>
-                      </div>
-                      <div className="text-[11px] text-slate-300 shrink-0">
-                        {w.online ? (
-                          <>
-                            <span className="text-emerald-400 font-bold">ONLINE</span>
-                            <span aria-hidden="true"> · </span>
-                            <span>{w.activeSessions}/{w.maxSessions} Users</span>
-                            {w.detectedRamMb ? (
-                              <>
-                                <span aria-hidden="true"> · </span>
-                                <span>{w.detectedRamMb} MB RAM</span>
-                              </>
-                            ) : null}
-                            {typeof w.latencyMs === 'number' ? (
-                              <>
-                                <span aria-hidden="true"> · </span>
-                                <span>{w.latencyMs} ms</span>
-                              </>
-                            ) : null}
-                          </>
-                        ) : (
-                          <span className="text-rose-400 font-bold">
-                            OFFLINE — Not Connected ({w.error || 'Server unreachable'})
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  ))}
                 </div>
               </div>
             )}

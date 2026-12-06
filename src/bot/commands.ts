@@ -1252,7 +1252,7 @@ export function handleCommand(
     return `⏳ Requesting live 8-digit WhatsApp pairing code for *+${parsed.phone}*${customLabel}...`;
   }
 
-  // 1b. Real-Time Server RAM, Hardware & Multi-Server Cluster Status (.ram, .server, .serverinfo, .cluster, .sysinfo, .memory, .host)
+  // 1b. Real-Time Server RAM & Heroku Hardware Status (.ram, .server, .serverinfo, .cluster, .sysinfo, .memory, .host)
   if (
     cmd === 'ram' ||
     cmd === 'server' ||
@@ -1262,105 +1262,75 @@ export function handleCommand(
     cmd === 'memory' ||
     cmd === 'host'
   ) {
-    const buildRamReport = (workers: Awaited<ReturnType<typeof clusterBalancer.getOrProbeWorkers>> = []) => {
-      const hw = clusterBalancer.getHardwareProfile();
-      const mem = process.memoryUsage();
-      const rssMb = Math.round((mem.rss / (1024 * 1024)) * 10) / 10;
-      const heapUsedMb = Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10;
-      const heapTotalMb = Math.round((mem.heapTotal / (1024 * 1024)) * 10) / 10;
-      const totalRamMb = hw.detectedRamMb;
-      const freeRamMb = Math.max(0, Math.round((totalRamMb - rssMb) * 10) / 10);
-      const usedPct = Math.min(100, Math.round((rssMb / Math.max(1, totalRamMb)) * 1000) / 10);
-      const pressure = evaluateMemoryPressureLevel({
-        rssBytes: mem.rss,
-        heapUsedBytes: mem.heapUsed,
-        elevatedRssMb: hw.elevatedRssMb,
-        criticalRssMb: hw.criticalRssMb,
-        elevatedHeapMb: hw.elevatedHeapMb,
-        criticalHeapMb: hw.criticalHeapMb,
-      });
-      const pressureBadge =
-        pressure === 'normal'
-          ? '🟢 Normal (Makkhan Speed)'
-          : pressure === 'elevated'
-          ? '🟡 Elevated (Auto-GC Active)'
-          : '🔴 High (RAM Shield Cleaning)';
+    const hw = clusterBalancer.getHardwareProfile();
+    const mem = process.memoryUsage();
+    const rssMb = Math.round((mem.rss / (1024 * 1024)) * 10) / 10;
+    const heapUsedMb = Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10;
+    const heapTotalMb = Math.round((mem.heapTotal / (1024 * 1024)) * 10) / 10;
+    const totalRamMb = hw.detectedRamMb;
+    const hostRamMb = hw.hostTotalRamMb || Math.round(os.totalmem() / (1024 * 1024));
+    const freeRamMb = Math.max(0, Math.round((totalRamMb - rssMb) * 10) / 10);
+    const usedPct = Math.min(100, Math.round((rssMb / Math.max(1, totalRamMb)) * 1000) / 10);
 
-      const localMax = resolveEffectiveLocalMaxSessions(settings.max_local_sessions, hw);
-      let localActive = 1;
-      try {
-        const connectedAccounts = typeof botDb !== 'undefined' ? botDb.getConnectedAccounts() : [];
-        const activeCount = connectedAccounts.filter((a: any) => a.status === 'active').length;
-        if (activeCount > 0) localActive = activeCount;
-      } catch {}
-
-      const onlineWorkers = workers.filter((w) => w.online);
-      const workerRamTotalMb = onlineWorkers.reduce(
-        (sum, w) => sum + (w.detectedRamMb || 512),
-        0
-      );
-      const totalClusterRamMb = totalRamMb + workerRamTotalMb;
-      const totalClusterCap = localMax + onlineWorkers.reduce((sum, w) => sum + (w.maxSessions || 0), 0);
-      const totalClusterActive = localActive + onlineWorkers.reduce((sum, w) => sum + (w.activeSessions || 0), 0);
-
-      const has16GbWorker = onlineWorkers.some((w) => (w.detectedRamMb || 0) >= 12000);
-      const serverDisplayName = hw.is16GbTier
-        ? `High-RAM Cloud VPS (${Math.round(totalRamMb / 1024)} GB)`
-        : has16GbWorker
-        ? `${hw.provider} (${totalRamMb} MB) + High-RAM VPS`
-        : `${hw.provider} Server (${totalRamMb} MB)`;
-
-      const lines: string[] = [
-        `╭━━━〔 🖥️ *${botName.toUpperCase()} SERVER & RAM* 〕━━━┈⊷`,
-        `┃ 🏷️ *Server Name:* ${serverDisplayName}`,
-        `┃ 🌐 *Host / OS:* ${os.hostname()} (${os.platform()}/${os.arch()})`,
-        `┃ ⚙️ *CPU / Node:* ${hw.cpuCores} vCPU · Node ${process.version}`,
-        `┃ ⏱️ *Uptime:* ${formattedUptime}`,
-        `┣━━━〔 💾 *REAL-TIME RAM USAGE* 〕━━━┈⊷`,
-        `┃ 📊 *Used RAM:* *${rssMb} MB* / *${totalRamMb} MB* (${usedPct}%)`,
-        `┃ 🟢 *Free RAM:* *${freeRamMb} MB* Available`,
-        `┃ 🧠 *Heap Memory:* ${heapUsedMb} MB / ${heapTotalMb} MB`,
-        `┃ ⚡ *Speed Mode:* Full Speed Uncapped (${pressureBadge})`,
-        `┣━━━〔 🚀 *CAPACITY* 〕━━━┈⊷`,
-        `┃ 📱 *Local Sessions:* *${localActive} / ${localMax}* Users`,
-        `┃ 💎 *Total Server RAM:* *${totalClusterRamMb.toLocaleString()} MB* (${(totalClusterRamMb / 1024).toFixed(1)} GB)`,
-        `┃ 👥 *Total Capacity:* *${totalClusterActive} / ${totalClusterCap}* Users`,
-      ];
-
-      if (workers.length > 0) {
-        lines.push(`┣━━━〔 🔗 *ATTACHED WORKER NODES (${workers.length})* 〕━━━┈⊷`);
-        for (const w of workers) {
-          const shortHost = w.url.replace(/^https?:\/\//i, '');
-          if (w.online) {
-            const wRam = w.detectedRamMb || 512;
-            const lat = typeof w.latencyMs === 'number' ? ` · ${w.latencyMs}ms` : '';
-            lines.push(
-              `┃ 🟢 *${w.name}:* ONLINE · ${wRam} MB RAM · ${w.activeSessions}/${w.maxSessions} Users${lat}\n┃    ↳ _${shortHost}_`
-            );
-          } else {
-            lines.push(
-              `┃ 🔴 *${w.name}:* OFFLINE (Not Connected)\n┃    ↳ _${shortHost}_ (${w.error || 'Unreachable'})`
-            );
-          }
-        }
+    const fmtRam = (mb: number): string => {
+      if (mb >= 1024) {
+        const gb = mb / 1024;
+        const gbStr = Number.isInteger(gb) ? String(gb) : gb.toFixed(1);
+        return `${gbStr} GB (${Math.round(mb).toLocaleString()} MB)`;
       }
-
-      lines.push(`╰━━━━━━━━━━━━━━━━━━━━━━━━━━┈⊷`);
-      return lines.join('\n');
+      return `${Math.round(mb)} MB`;
     };
 
-    const rawWorkers = (settings.cluster_worker_urls || '').trim();
-    if (options.sock && rawWorkers) {
-      return (async () => {
-        try {
-          const workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, true);
-          return buildRamReport(workers);
-        } catch {
-          return buildRamReport([]);
-        }
-      })();
-    }
-    return buildRamReport([]);
+    const pressure = evaluateMemoryPressureLevel({
+      rssBytes: mem.rss,
+      heapUsedBytes: mem.heapUsed,
+      elevatedRssMb: hw.elevatedRssMb,
+      criticalRssMb: hw.criticalRssMb,
+      elevatedHeapMb: hw.elevatedHeapMb,
+      criticalHeapMb: hw.criticalHeapMb,
+    });
+    const pressureBadge =
+      pressure === 'normal'
+        ? '🟢 Normal (Full Speed)'
+        : pressure === 'elevated'
+        ? '🟡 Elevated (Auto-GC Active)'
+        : '🔴 High (Cleaning Cache)';
+
+    const localMax = resolveEffectiveLocalMaxSessions(settings.max_local_sessions, hw);
+    let localActive = 1;
+    try {
+      const connectedAccounts = typeof botDb !== 'undefined' ? botDb.getConnectedAccounts() : [];
+      const activeCount = connectedAccounts.filter((a: any) => a.status === 'active').length;
+      if (activeCount > 0) localActive = activeCount;
+    } catch {}
+
+    const dynoTag = hw.dynoName ? ` · Dyno: ${hw.dynoName}` : '';
+    const serverDisplayName =
+      hw.provider === 'Heroku'
+        ? `Heroku Cloud (${fmtRam(totalRamMb)})${dynoTag}`
+        : `${hw.provider} (${fmtRam(totalRamMb)})`;
+
+    const lines: string[] = [
+      `╭━━━〔 🖥️ *${botName.toUpperCase()} SERVER & RAM* 〕━━━┈⊷`,
+      `┃ 🏷️ *Server:* ${serverDisplayName}`,
+      `┃ 🌐 *Host / OS:* ${os.hostname()} (${os.platform()}/${os.arch()})`,
+      `┃ ⚙️ *CPU / Node:* ${hw.cpuCores} vCPU · Node ${process.version}`,
+      `┃ ⏱️ *Uptime:* ${formattedUptime}`,
+      `┣━━━〔 💾 *REAL-TIME RAM USAGE* 〕━━━┈⊷`,
+      `┃ 💎 *Dyno / Server RAM:* *${fmtRam(totalRamMb)}*`,
+      ...(hostRamMb > totalRamMb + 512
+        ? [`┃ 🖥️ *Host Machine RAM:* *${fmtRam(hostRamMb)}*`]
+        : []),
+      `┃ 📊 *Used RAM:* *${rssMb} MB* / *${fmtRam(totalRamMb)}* (${usedPct}%)`,
+      `┃ 🟢 *Free RAM:* *${fmtRam(freeRamMb)}* Available`,
+      `┃ 🧠 *Heap Memory:* ${heapUsedMb} MB / ${heapTotalMb} MB`,
+      `┃ ⚡ *Speed Mode:* Full Speed (${pressureBadge})`,
+      `┣━━━〔 🚀 *CAPACITY* 〕━━━┈⊷`,
+      `┃ 📱 *Active Sessions:* *${localActive} / ${localMax}* Users`,
+      `╰━━━━━━━━━━━━━━━━━━━━━━━━━━┈⊷`,
+    ];
+
+    return lines.join('\n');
   }
 
   // 2. Carousel Swipe Menu (.swipemenu) & Main Overview / Category Submenus (.menu, .menu <1..28|cat>)

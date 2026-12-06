@@ -2,9 +2,20 @@ import fs from 'fs';
 import os from 'os';
 import axios from 'axios';
 
+export type RamDetectionSource =
+  | 'override'
+  | 'cgroup-v2'
+  | 'cgroup-v1'
+  | 'heroku-memory-available'
+  | 'web-memory'
+  | 'os-totalmem';
+
 export interface ServerHardwareProfile {
   provider: 'Heroku' | 'High-RAM-VPS' | 'Cloud-VPS';
   detectedRamMb: number;
+  hostTotalRamMb: number;
+  dynoName: string;
+  ramSource: RamDetectionSource;
   is16GbTier: boolean;
   isLowRam512MbTier: boolean;
   ramShieldTargetCeilingMb: number;
@@ -42,22 +53,43 @@ export interface ClusterRoutingDecision {
 }
 
 /**
- * Reads the container memory limit (WEB_MEMORY on Heroku, cgroup v2/v1, or os.totalmem())
- * without imposing artificial low-RAM caps.
+ * Formats RAM in MB into a clean human-readable label (e.g. "2.5 GB (2,560 MB)" or "512 MB").
  */
-export function readContainerMemoryLimitBytes(options?: {
+export function formatRamLabel(ramMb: number): string {
+  const safeMb = Math.max(0, Math.round(ramMb));
+  if (safeMb >= 1024) {
+    const gb = safeMb / 1024;
+    const gbText = Number.isInteger(gb) ? String(gb) : gb.toFixed(1);
+    return `${gbText} GB (${safeMb.toLocaleString()} MB)`;
+  }
+  return `${safeMb} MB`;
+}
+
+/**
+ * Reads the true container/dyno memory limit in bytes along with its source.
+ * Priority order:
+ *   1. Explicit user overrides (CONTAINER_RAM_MB / SERVER_RAM_MB / RAM_LIMIT_MB)
+ *   2. Real container cgroup v2 (/sys/fs/cgroup/memory.max) or cgroup v1 (memory.limit_in_bytes)
+ *      combined with Heroku's official MEMORY_AVAILABLE (actual dyno RAM in MB)
+ *   3. WEB_MEMORY fallback ONLY when neither cgroup nor MEMORY_AVAILABLE is present
+ *      (Heroku's Node buildpack defaults WEB_MEMORY=512 even on 1GB/2.5GB/14GB dynos!)
+ *   4. os.totalmem()
+ */
+export function readContainerMemoryLimitDetails(options?: {
   cgroupV2Text?: string | null;
   cgroupV1Text?: string | null;
   osTotalMemBytes?: number;
   env?: NodeJS.ProcessEnv;
-}): number {
+}): { bytes: number; source: RamDetectionSource } {
   const env = options?.env ?? process.env;
   const osTotal = options?.osTotalMemBytes ?? os.totalmem();
 
-  // Respect explicit CONTAINER_RAM_MB / SERVER_RAM_MB or Heroku WEB_MEMORY
-  const explicitMb = Number(env.CONTAINER_RAM_MB || env.SERVER_RAM_MB || env.WEB_MEMORY || 0);
+  // 1. Respect explicit user-configured overrides ONLY (never Heroku's default WEB_MEMORY=512)
+  const explicitMb = Number(
+    env.CONTAINER_RAM_MB || env.SERVER_RAM_MB || env.RAM_LIMIT_MB || 0
+  );
   if (Number.isFinite(explicitMb) && explicitMb >= 256) {
-    return explicitMb * 1024 * 1024;
+    return { bytes: explicitMb * 1024 * 1024, source: 'override' };
   }
 
   const parseCgroupBytes = (raw?: string | null): number | null => {
@@ -65,7 +97,7 @@ export function readContainerMemoryLimitBytes(options?: {
     const clean = raw.trim();
     if (!clean || clean === 'max') return null;
     const val = Number(clean);
-    if (!Number.isFinite(val) || val <= 0 || val > 128 * 1024 * 1024 * 1024) {
+    if (!Number.isFinite(val) || val < 128 * 1024 * 1024 || val > 512 * 1024 * 1024 * 1024) {
       return null;
     }
     return val;
@@ -82,12 +114,9 @@ export function readContainerMemoryLimitBytes(options?: {
     }
   }
   const v2Bytes = parseCgroupBytes(v2Raw);
-  if (v2Bytes) {
-    return Math.min(v2Bytes, osTotal);
-  }
 
   let v1Raw = options?.cgroupV1Text;
-  if (v1Raw === undefined) {
+  if (v1Raw === undefined && !v2Bytes) {
     try {
       if (fs.existsSync('/sys/fs/cgroup/memory/memory.limit_in_bytes')) {
         v1Raw = fs.readFileSync('/sys/fs/cgroup/memory/memory.limit_in_bytes', 'utf-8');
@@ -96,12 +125,59 @@ export function readContainerMemoryLimitBytes(options?: {
       v1Raw = null;
     }
   }
-  const v1Bytes = parseCgroupBytes(v1Raw);
-  if (v1Bytes) {
-    return Math.min(v1Bytes, osTotal);
+  const v1Bytes = !v2Bytes ? parseCgroupBytes(v1Raw) : null;
+
+  // Heroku's official dyno RAM env var (actual dyno quota in MB: 512, 1024, 2560, 14336, etc.)
+  const herokuAvailableMb = Number(env.MEMORY_AVAILABLE || 0);
+  const herokuAvailableBytes =
+    Number.isFinite(herokuAvailableMb) && herokuAvailableMb >= 256
+      ? herokuAvailableMb * 1024 * 1024
+      : null;
+
+  // 2. Real cgroup v2/v1 limit (if MEMORY_AVAILABLE is also present and larger, trust the higher true dyno limit)
+  if (v2Bytes) {
+    const cappedV2 = Math.min(v2Bytes, osTotal);
+    if (herokuAvailableBytes && herokuAvailableBytes > cappedV2) {
+      return { bytes: Math.min(herokuAvailableBytes, osTotal), source: 'heroku-memory-available' };
+    }
+    return { bytes: cappedV2, source: 'cgroup-v2' };
   }
 
-  return osTotal;
+  if (v1Bytes) {
+    const cappedV1 = Math.min(v1Bytes, osTotal);
+    if (herokuAvailableBytes && herokuAvailableBytes > cappedV1) {
+      return { bytes: Math.min(herokuAvailableBytes, osTotal), source: 'heroku-memory-available' };
+    }
+    return { bytes: cappedV1, source: 'cgroup-v1' };
+  }
+
+  // 3. Heroku MEMORY_AVAILABLE when cgroup is unbounded ('max') or unreadable
+  if (herokuAvailableBytes) {
+    return { bytes: Math.min(herokuAvailableBytes, osTotal), source: 'heroku-memory-available' };
+  }
+
+  // 4. WEB_MEMORY only if explicitly set above default or no host RAM info available
+  const webMemoryMb = Number(env.WEB_MEMORY || 0);
+  const isHerokuEnv = Boolean(env.DYNO || env.HEROKU_APP_NAME || env.HEROKU_SLUG_COMMIT);
+  if (Number.isFinite(webMemoryMb) && webMemoryMb >= 256 && (!isHerokuEnv || webMemoryMb > 512)) {
+    return { bytes: Math.min(webMemoryMb * 1024 * 1024, osTotal), source: 'web-memory' };
+  }
+
+  // 5. Fallback to full OS total RAM
+  return { bytes: osTotal, source: 'os-totalmem' };
+}
+
+/**
+ * Reads the container memory limit (cgroup v2/v1, Heroku MEMORY_AVAILABLE, or os.totalmem())
+ * without being falsely clamped to Heroku buildpack's default WEB_MEMORY=512.
+ */
+export function readContainerMemoryLimitBytes(options?: {
+  cgroupV2Text?: string | null;
+  cgroupV1Text?: string | null;
+  osTotalMemBytes?: number;
+  env?: NodeJS.ProcessEnv;
+}): number {
+  return readContainerMemoryLimitDetails(options).bytes;
 }
 
 /**
@@ -116,9 +192,12 @@ export function detectServerHardwareProfile(options?: {
   env?: NodeJS.ProcessEnv;
 }): ServerHardwareProfile {
   const env = options?.env ?? process.env;
-  const memBytes = readContainerMemoryLimitBytes(options);
+  const osTotal = options?.osTotalMemBytes ?? os.totalmem();
+  const { bytes: memBytes, source: ramSource } = readContainerMemoryLimitDetails(options);
   const detectedRamMb = Math.max(512, Math.round(memBytes / (1024 * 1024)));
+  const hostTotalRamMb = Math.max(detectedRamMb, Math.round(osTotal / (1024 * 1024)));
   const cpuCores = options?.cpuCores ?? Math.max(1, os.cpus()?.length || 1);
+  const dynoName = String(env.DYNO || '').trim();
 
   let provider: ServerHardwareProfile['provider'] = 'Cloud-VPS';
   if (env.DYNO || env.HEROKU_APP_NAME || env.HEROKU_SLUG_COMMIT) {
@@ -142,6 +221,9 @@ export function detectServerHardwareProfile(options?: {
   return {
     provider,
     detectedRamMb,
+    hostTotalRamMb,
+    dynoName,
+    ramSource,
     is16GbTier,
     isLowRam512MbTier,
     ramShieldTargetCeilingMb: Math.round(detectedRamMb * 0.92),

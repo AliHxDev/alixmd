@@ -41,17 +41,21 @@ cmd({
 }, async (conn, mek, m, ctx) => {
     const sm = require('../../lib/sessionManager');
     const i = require('../../lib/capacity').snapshot(sm.count(), sm.liveSessions().length);
-    const pct = i.ramLimitMB ? Math.round(i.ramUsedMB / i.ramLimitMB * 100) : 0;
-    return ctx.reply([
+    const pct = i.ramLimitMB ? Math.min(100, Math.round(i.ramUsedMB / i.ramLimitMB * 100)) : 0;
+    const fmtRam = (mb) => mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GB (${mb} MB)` : `${mb} MB`;
+    const lines = [
         '🖥️ *SERVER INFO*',
         '',
         `📱 Devices: *${i.connected}* connected / *${i.devices}* linked`,
-        `💾 RAM: *${i.ramUsedMB}/${i.ramLimitMB} MB* (${pct}%) · bot ${i.processMB} MB`,
+        `💎 Server RAM: *${fmtRam(i.ramLimitMB)}*`,
+        ...(i.hostTotalMemMB && i.hostTotalMemMB > i.ramLimitMB + 512 ? [`🖥️ Host RAM: *${fmtRam(i.hostTotalMemMB)}*`] : []),
+        `💾 Used RAM: *${i.ramUsedMB} MB* / *${fmtRam(i.ramLimitMB)}* (${pct}%) · free *${fmtRam(i.freeMemMB)}*`,
         `⚙ CPU: *${i.cpuPercent}%* of one core · ${i.cores} core${i.cores === 1 ? '' : 's'}`,
         `💽 Bot data: *${i.dataMB} MB*${i.diskFreeMB === null ? '' : ` · disk free ${i.diskFreeMB} MB`}`,
         `➕ New devices: *${i.canAccept ? 'accepted' : 'server full'}*`,
         `⏱ Uptime: *${Math.floor(i.uptimeSec / 3600)}h ${Math.floor(i.uptimeSec % 3600 / 60)}m*`
-    ].join('\n'));
+    ];
+    return ctx.reply(lines.join('\n'));
 });
 
 cmd({
