@@ -6,7 +6,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://aligillani-mdbot-50e58574e195.herokuapp.com/api/:path*"
+      "destination": "https://test-bot-deploy.onrender.com/api/:path*"
     },
     {
       "source": "/(.*)",

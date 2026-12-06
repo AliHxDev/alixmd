@@ -28,7 +28,7 @@ export const CONNECTION_WELCOME_IMAGE_URL =
 
 export const DEFAULT_MENU_IMAGE_URL = CONNECTION_WELCOME_IMAGE_URL;
 
-export const DEFAULT_RENDER_PAIRING_BASE_URL = 'https://alixmd-7de8.onrender.com';
+export const DEFAULT_RENDER_PAIRING_BASE_URL = 'https://aligillani-mdbot-50e58574e195.herokuapp.com';
 
 export const OFFICIAL_WHATSAPP_CHANNEL_URL = 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m';
 export const OFFICIAL_WHATSAPP_CHANNEL_INVITE_CODE = '0029Vb78kB48kyyJDcRGII1m';

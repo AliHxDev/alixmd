@@ -136,11 +136,11 @@ test('parsePairCommandArgs and resolveRenderPairingApiUrl parse phone, custom 8-
 
   assert.equal(
     resolveRenderPairingApiUrl({ keep_alive_url: 'http://localhost:3000' }, ''),
-    'https://alixmd-7de8.onrender.com/api/pair/code'
+    'https://aligillani-mdbot-50e58574e195.herokuapp.com/api/pair/code'
   );
   assert.equal(
-    resolveRenderPairingApiUrl({ keep_alive_url: 'https://alixmd-7de8.onrender.com' }, ''),
-    'https://alixmd-7de8.onrender.com/api/pair/code'
+    resolveRenderPairingApiUrl({ keep_alive_url: 'https://aligillani-mdbot-50e58574e195.herokuapp.com' }, ''),
+    'https://aligillani-mdbot-50e58574e195.herokuapp.com/api/pair/code'
   );
 });
 

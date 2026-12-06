@@ -47,7 +47,7 @@ interface KeepAliveData {
 }
 
 export const DeploymentHub: React.FC<DeploymentHubProps> = ({ token }) => {
-  const currentOrigin = 'https://alixmd-7de8.onrender.com';
+  const currentOrigin = 'https://aligillani-mdbot-50e58574e195.herokuapp.com';
   const [renderUrlInput, setRenderUrlInput] = useState(currentOrigin);
   const [keepAliveEnabled, setKeepAliveEnabled] = useState(true);
   const [intervalMinutes, setIntervalMinutes] = useState(10);
@@ -247,14 +247,14 @@ export const DeploymentHub: React.FC<DeploymentHubProps> = ({ token }) => {
           <div className="flex items-center space-x-2">
             <h2 className="text-xl sm:text-2xl font-extrabold text-white flex items-center space-x-2.5">
               <Cloud className="w-6 h-6 text-cyan-400" />
-              <span>Render Deployment &amp; 24/7 Keep-Alive Guardian</span>
+              <span>Heroku Deployment &amp; 24/7 Keep-Alive Guardian</span>
             </h2>
             <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold uppercase tracking-wider">
               24/7 Active
             </span>
           </div>
           <p className="text-xs text-slate-400 mt-1">
-            Manage your backend Render URL, monitor self-ping heartbeat, and prevent inactivity spin-downs on free-tier hosting.
+            Manage your backend Heroku URL, monitor self-ping heartbeat, and keep your bot awake 24/7.
           </p>
         </div>
 
@@ -283,13 +283,13 @@ export const DeploymentHub: React.FC<DeploymentHubProps> = ({ token }) => {
             </div>
             <div>
               <h3 className="text-sm sm:text-base font-extrabold text-white flex items-center space-x-2">
-                <span>Manage Render Deployment URL</span>
+                <span>Manage Heroku App URL</span>
                 <span className="px-2 py-0.5 rounded-full text-[10px] bg-cyan-950 text-cyan-300 border border-cyan-500/30 font-mono">
                   Database Synced
                 </span>
               </h3>
               <p className="text-xs text-slate-400">
-                Configure your public Render web service URL. The bot uses this for keep-alive self-pings and Vercel edge rewrites.
+                Configure your public Heroku app URL. The bot uses this for keep-alive self-pings and Vercel edge rewrites.
               </p>
             </div>
           </div>
@@ -333,14 +333,14 @@ export const DeploymentHub: React.FC<DeploymentHubProps> = ({ token }) => {
         <form onSubmit={handleSaveRenderUrl} className="space-y-4">
           <div>
             <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
-              Configured Render Deployment URL
+              Configured Heroku App URL
             </label>
             <div className="flex flex-col sm:flex-row gap-2">
               <input
                 type="url"
                 value={renderUrlInput}
                 onChange={(e) => setRenderUrlInput(e.target.value)}
-                placeholder="https://your-bot-name.onrender.com"
+                placeholder="https://aligillani-mdbot-50e58574e195.herokuapp.com"
                 required
                 className="flex-1 px-4 py-3 rounded-2xl bg-slate-950 border border-slate-800 text-xs sm:text-sm font-mono text-cyan-300 focus:outline-none focus:border-cyan-400 placeholder:text-slate-600 font-semibold"
               />

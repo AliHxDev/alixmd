@@ -40,6 +40,7 @@ export function isPlaceholderUrl(rawUrl: string | null | undefined): boolean {
     lower.includes('my-live-instance.onrender.com') ||
     lower.includes('alixmd-mo4x.onrender.com') ||
     lower.includes('ali-md-bot.onrender.com') ||
+    lower.includes('alixmd-7de8.onrender.com') ||
     lower.includes('example.com') ||
     lower.includes('placeholder')
   );

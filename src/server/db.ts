@@ -533,9 +533,10 @@ export class BotDatabase {
       if (current?.value && (
         current.value.includes('my-live-instance.onrender.com') ||
         current.value.includes('alixmd-mo4x.onrender.com') ||
-        current.value.includes('ali-md-bot.onrender.com')
+        current.value.includes('ali-md-bot.onrender.com') ||
+        current.value.includes('alixmd-7de8.onrender.com')
       )) {
-        this.db.prepare("UPDATE bot_settings SET value = '' WHERE key = 'render_url'").run();
+        this.db.prepare("UPDATE bot_settings SET value = 'https://aligillani-mdbot-50e58574e195.herokuapp.com' WHERE key = 'render_url'").run();
       }
     } catch {
       // safe fallback
@@ -1544,7 +1545,7 @@ export class BotDatabase {
     ) {
       map.render_url = (
         process.env.APP_URL ||
-        (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '')
+        (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : 'https://aligillani-mdbot-50e58574e195.herokuapp.com')
       ).trim();
     }
     if (!map.keep_alive_enabled) {
