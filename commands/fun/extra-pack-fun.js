@@ -117,39 +117,57 @@ cmd({
 cmd({
     pattern: 'dare2',
     alias: ['harddare'],
-    desc: 'Extreme dare',
+    desc: 'Extreme AI dare challenge',
     category: 'fun',
     react: '🔥',
     filename: __filename
 }, async (conn, mek, m, ctx) => {
-    const dares = [
-        'Apne ex ko "I miss you" bhejo 💔',
-        'Group me apni latest selfie bhejo 📸',
-        'Apni chat history ka screenshot bhejo 📱',
-        'Voice note me apna favourite song gao 🎤',
-        'Kisi bhi random contact ko "Good morning" bhejo 🌅',
-        'Apne bank balance ka screenshot bhejo 💰'
-    ];
-    return ctx.reply(`🔥 *HARD DARE*\n\n${dares[crypto.randomInt(dares.length)]}`);
+    const tod = require('../../utils/truthOrDareEngine');
+    const chatId = ctx?.from || mek?.key?.remoteJid;
+    const { mode, customTopic } = tod.parseTruthOrDareArgs(ctx?.args || [], 'hard');
+    const targetPlayer = tod.extractTargetPlayer(mek, ctx);
+    const result = await tod.getTruthOrDare({ type: 'dare', mode, customTopic, chatId });
+    const text = tod.formatTruthOrDareMessage({
+        type: 'dare',
+        mode: result.mode,
+        question: result.question,
+        source: result.source,
+        prefix: ctx?.prefix || '.',
+        targetPlayer,
+        customTopic,
+    });
+    if (targetPlayer.mentions.length > 0 && conn?.sendMessage) {
+        return conn.sendMessage(chatId, { text, mentions: targetPlayer.mentions }, { quoted: mek });
+    }
+    return ctx.reply(text);
 });
 
 cmd({
     pattern: 'truth2',
     alias: ['hardtruth'],
-    desc: 'Deep truth question',
+    desc: 'Deep extreme AI truth question',
     category: 'fun',
     react: '🤔',
     filename: __filename
 }, async (conn, mek, m, ctx) => {
-    const truths = [
-        'Apni zindagi ka sabse bara regret kya hai?',
-        'Kis insaan ko tum hamesha miss karte ho?',
-        'Apna sabse bara darr kya hai?',
-        'Agar 1 din ki zindagi bachi ho to kya karo?',
-        'Kya tumne kabhi kisi ko dhoka diya hai?',
-        'Aap apne aap me kya badalna chahte ho?'
-    ];
-    return ctx.reply(`🤔 *HARD TRUTH*\n\n${truths[crypto.randomInt(truths.length)]}`);
+    const tod = require('../../utils/truthOrDareEngine');
+    const chatId = ctx?.from || mek?.key?.remoteJid;
+    const { mode, customTopic } = tod.parseTruthOrDareArgs(ctx?.args || [], 'hard');
+    const targetPlayer = tod.extractTargetPlayer(mek, ctx);
+    const result = await tod.getTruthOrDare({ type: 'truth', mode, customTopic, chatId });
+    const text = tod.formatTruthOrDareMessage({
+        type: 'truth',
+        mode: result.mode,
+        question: result.question,
+        source: result.source,
+        prefix: ctx?.prefix || '.',
+        targetPlayer,
+        customTopic,
+    });
+    if (targetPlayer.mentions.length > 0 && conn?.sendMessage) {
+        return conn.sendMessage(chatId, { text, mentions: targetPlayer.mentions }, { quoted: mek });
+    }
+    return ctx.reply(text);
 });
 
 cmd({

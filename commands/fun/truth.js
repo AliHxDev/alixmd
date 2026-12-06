@@ -1,29 +1,68 @@
 /**
- * Truth - Get a random truth question from @bochilteam/scraper (translated to English)
+ * Truth - AI-Powered Infinite Truth Question System
+ * Modes: classic (default), funny, hard, couple, urdu, or any custom topic + @mention support
  */
 
-const { truth } = require('@bochilteam/scraper');
-const { translate } = require('@vitalets/google-translate-api');
+const {
+  getTruthOrDare,
+  parseTruthOrDareArgs,
+  extractTargetPlayer,
+  formatTruthOrDareMessage,
+} = require('../../utils/truthOrDareEngine');
 
 module.exports = {
-    name: 'truth',
-    aliases: [],
-    category: 'fun',
-    desc: 'Get a random truth question',
-    usage: 'truth',
-    execute: async (sock, msg, args, extra) => {
-      try {
-        const question = await truth();
-        
-        // Translate to English
-        const res = await translate(question, { to: 'en' });
-        
-        await extra.reply(res.text);
-        
-      } catch (error) {
-        console.error('Truth Error:', error);
-        await extra.reply(`❌ Error: ${error.message}`);
+  name: 'truth',
+  aliases: [],
+  category: 'fun',
+  desc: 'Get a fresh AI-generated truth question (modes: funny, hard, couple, urdu, or any topic)',
+  usage: 'truth [funny|hard|couple|urdu|topic] [@user]',
+  execute: async (sock, msg, args, extra) => {
+    const chatId = extra?.from || msg?.key?.remoteJid;
+    const prefix = extra?.prefix || '.';
+    try {
+      const { mode, customTopic } = parseTruthOrDareArgs(args, 'classic');
+      const targetPlayer = extractTargetPlayer(msg, extra);
+
+      if (sock?.sendMessage && msg?.key) {
+        sock.sendMessage(chatId, { react: { text: '🎯', key: msg.key } }).catch(() => {});
+      }
+
+      const result = await getTruthOrDare({
+        type: 'truth',
+        mode,
+        customTopic,
+        chatId,
+      });
+
+      const text = formatTruthOrDareMessage({
+        type: 'truth',
+        mode: result.mode,
+        question: result.question,
+        source: result.source,
+        prefix,
+        targetPlayer,
+        customTopic,
+      });
+
+      if (targetPlayer.mentions.length > 0 && sock?.sendMessage) {
+        await sock.sendMessage(
+          chatId,
+          { text, mentions: targetPlayer.mentions },
+          { quoted: msg }
+        );
+      } else if (extra?.reply) {
+        await extra.reply(text);
+      } else {
+        await sock.sendMessage(chatId, { text }, { quoted: msg });
+      }
+    } catch (error) {
+      console.error('Truth Error:', error);
+      const errText = `❌ Truth error: ${error?.message || 'Please try again.'}`;
+      if (extra?.reply) {
+        await extra.reply(errText);
+      } else if (sock?.sendMessage && chatId) {
+        await sock.sendMessage(chatId, { text: errText }, { quoted: msg });
       }
     }
-  };
-  
+  },
+};

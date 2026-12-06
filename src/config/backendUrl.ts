@@ -3,7 +3,7 @@
  * ⚡ HEROKU BACKEND URL CONFIGURATION (Auto same-origin on *.herokuapp.com)
  * ============================================================================
  */
-export const LIVE_RENDER_BACKEND_URL = '';
+export const LIVE_RENDER_BACKEND_URL = 'https://aligillani-mdbot-50e58574e195.herokuapp.com';
 
 export const RENDER_BACKEND_URL: string =
   (typeof window !== 'undefined' &&

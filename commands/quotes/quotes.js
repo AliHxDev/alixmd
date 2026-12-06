@@ -39,8 +39,50 @@ module.exports = make('quotes', [
   { n: 'proverb', d: 'A proverb', ex: '', run: one('proverb', '📜 *Proverb*') },
   { n: 'riddlex', a: ['puzzle'], d: 'A riddle with the answer', ex: '', run: one('riddle', '🧩 *Riddle*') },
   { n: 'wyrq',  d: 'Would you rather…', ex: '', run: one('wyr', '🤔 *Would you rather*') },
-  { n: 'truthq', a: ['truthquestion'], d: 'A truth question', ex: '', run: one('truth', '🗣️ *Truth*') },
-  { n: 'dareq', a: ['darechallenge'], d: 'A dare', ex: '', run: one('dare', '😈 *Dare*') },
+  {
+    n: 'truthq',
+    a: ['truthquestion'],
+    d: 'A fresh AI truth question',
+    ex: '',
+    run: async ({ args, extra, msg }) => {
+      const tod = require('../../utils/truthOrDareEngine');
+      const chatId = extra?.from || msg?.key?.remoteJid;
+      const { mode, customTopic } = tod.parseTruthOrDareArgs(args, 'classic');
+      const targetPlayer = tod.extractTargetPlayer(msg, extra);
+      const result = await tod.getTruthOrDare({ type: 'truth', mode, customTopic, chatId });
+      return tod.formatTruthOrDareMessage({
+        type: 'truth',
+        mode: result.mode,
+        question: result.question,
+        source: result.source,
+        prefix: extra?.prefix || '.',
+        targetPlayer,
+        customTopic,
+      });
+    },
+  },
+  {
+    n: 'dareq',
+    a: ['darechallenge'],
+    d: 'A fresh AI dare challenge',
+    ex: '',
+    run: async ({ args, extra, msg }) => {
+      const tod = require('../../utils/truthOrDareEngine');
+      const chatId = extra?.from || msg?.key?.remoteJid;
+      const { mode, customTopic } = tod.parseTruthOrDareArgs(args, 'classic');
+      const targetPlayer = tod.extractTargetPlayer(msg, extra);
+      const result = await tod.getTruthOrDare({ type: 'dare', mode, customTopic, chatId });
+      return tod.formatTruthOrDareMessage({
+        type: 'dare',
+        mode: result.mode,
+        question: result.question,
+        source: result.source,
+        prefix: extra?.prefix || '.',
+        targetPlayer,
+        customTopic,
+      });
+    },
+  },
   { n: 'pickupx',  d: 'A pickup line', ex: '', run: one('pickup', '💘 *Pickup line*') },
   { n: 'complimentx',  d: 'A compliment', ex: '', run: one('compliment', '🌷 *Compliment*') },
   { n: 'adviceme', a: ['tip4life'], d: 'A little advice', ex: '', run: one('advice', '🧭 *Advice*') },

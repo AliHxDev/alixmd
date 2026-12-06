@@ -114,7 +114,7 @@ function renderDeterministicQrSvg(payload: string): React.ReactNode {
 
 export default function App() {
   const apiBase = (
-    (import.meta as any).env?.VITE_BACKEND_URL || 'https://alixmd-7de8.onrender.com'
+    (import.meta as any).env?.VITE_BACKEND_URL || 'https://aligillani-mdbot-50e58574e195.herokuapp.com'
   )
     .trim()
     .replace(/\/+$/, '');
