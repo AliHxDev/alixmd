@@ -134,6 +134,7 @@ import {
 import {
   extractSocialMediaUrl,
   shouldAutoDownloadSocial,
+  shouldAutoDownloadTikTokLink,
   resolveAndDownloadSocialMedia,
   formatAutoSocialCaption,
   type SocialMediaLinkMatch,
@@ -165,6 +166,7 @@ import {
   evaluatePrimaryWatchdogAction,
   evaluateSecondaryStuckConnecting,
   computeReconnectDelayMs,
+  evaluateDisconnectAutoClear,
   DEFAULT_FALLBACK_WA_VERSION,
   pickHighestWaVersion,
   parseWaClientRevisionFromText,
@@ -959,11 +961,17 @@ class WhatsAppService {
         this.addLog('Bot ready for pairing. Connect your number via Vercel pairing portal.', 'info');
       }
 
-      // 4. Discover & Auto-Reconnect ALL Secondary Paired User Sessions (from disk & SQLite)
+      // 4. Auto-prune any stale disconnected account rows from previous runs
+      const prunedOnBoot = botDb.removeDisconnectedAccounts();
+      if (prunedOnBoot > 0) {
+        this.addLog(`🧹 Auto-cleared ${prunedOnBoot} previously disconnected account record(s) on boot.`, 'info');
+      }
+
+      // 4a. Discover & Auto-Reconnect ALL Secondary Paired User Sessions (from disk & SQLite)
       const primaryPhoneClean = (this.phoneNumber || '').replace(/\D/g, '');
       const secondaryMap = new Map<string, string>(); // phone -> dir
 
-      // 4a. From persistent data/sessions/<phone> folders
+      // From persistent data/sessions/<phone> folders
       if (fs.existsSync(this.secondarySessionsRoot)) {
         for (const entry of fs.readdirSync(this.secondarySessionsRoot, { withFileTypes: true })) {
           if (!entry.isDirectory()) continue;
@@ -971,12 +979,23 @@ class WhatsAppService {
           if (!cleanPhone || cleanPhone === primaryPhoneClean) continue;
           const dir = path.join(this.secondarySessionsRoot, entry.name);
           const credsFile = path.join(dir, 'creds.json');
+          let isValidPaired = false;
           if (fs.existsSync(credsFile)) {
             try {
               const creds = JSON.parse(fs.readFileSync(credsFile, 'utf-8'));
               if (this.isCredsPaired(creds)) {
                 secondaryMap.set(cleanPhone, dir);
+                isValidPaired = true;
               }
+            } catch {}
+          }
+          if (!isValidPaired) {
+            // Auto-clear corrupt or unpaired stale folder so it never clogs disk or slots
+            try {
+              fs.rmSync(dir, { recursive: true, force: true });
+              botDb.removeConnectedAccount(cleanPhone);
+              botDb.deleteSessionBackup(cleanPhone);
+              botDb.deleteSessionAuthFiles(cleanPhone);
             } catch {}
           }
         }
@@ -1082,6 +1101,119 @@ class WhatsAppService {
     }
   }
 
+  /**
+   * Completely auto-clears a disconnected primary WhatsApp session from memory,
+   * disk, SQLite, connected_accounts, and schedules Cloud Vault purge so the
+   * slot is freed immediately and never resurrects.
+   */
+  private purgePrimarySession(reason: string): void {
+    const clearedPhone = this.phoneNumber;
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+    this.reconnectAttempts = 0;
+    this.primaryWatchdogProbeFailures = 0;
+    this.setConnectionState('idle');
+    this.pairingCode = null;
+    this.userJid = null;
+    this.phoneNumber = null;
+    this.connectedAt = null;
+    this.welcomeMessageSent = false;
+    this.cleanSessionFolder();
+
+    try {
+      const b1 = path.join(this.dataRoot, 'session_backup.json');
+      if (fs.existsSync(b1)) fs.unlinkSync(b1);
+      const b2 = path.join(this.dataRoot, 'session_full_backup.json');
+      if (fs.existsSync(b2)) fs.unlinkSync(b2);
+    } catch {}
+
+    try {
+      if (clearedPhone) {
+        botDb.deleteSessionBackup(clearedPhone);
+        botDb.deleteSessionAuthFiles(clearedPhone);
+        botDb.removeConnectedAccount(clearedPhone);
+      }
+      botDb.deleteSessionBackup('primary');
+      botDb.deleteSessionAuthFiles('primary');
+      botDb.removeDisconnectedAccounts();
+    } catch {}
+
+    botDb.logAudit(
+      'SESSION_AUTO_CLEAR',
+      `Primary WhatsApp session ${clearedPhone ? `+${clearedPhone}` : ''} auto-cleared (${reason})`
+    );
+    this.addLog(
+      `🧹 Primary number${clearedPhone ? ` (+${clearedPhone})` : ''} disconnected (${reason}) — auto-cleared cleanly & slot freed!`,
+      'warn'
+    );
+    this.scheduleCloudVaultSync(1500, true);
+  }
+
+  /**
+   * Completely auto-clears a disconnected secondary WhatsApp number from RAM maps,
+   * timers, disk folders, SQLite backups/auth/connected_accounts, and Cloud Vault
+   * so its slot in the 50-user server cap is freed instantaneously.
+   */
+  private purgeSecondarySession(
+    rawPhone: string,
+    activeDir?: string,
+    reason = 'disconnected'
+  ): void {
+    const cleanPhone = String(rawPhone || '').replace(/\D/g, '');
+    if (!cleanPhone) return;
+
+    const existing = this.secondarySessions.get(cleanPhone);
+    if (existing?.sock) {
+      try {
+        existing.sock.ev.removeAllListeners('connection.update');
+        existing.sock.ev.removeAllListeners('creds.update');
+        existing.sock.ev.removeAllListeners('messages.upsert');
+        existing.sock.end(undefined);
+      } catch {}
+    }
+    this.secondarySessions.delete(cleanPhone);
+
+    const pendingTimer = this.secondaryReconnectTimers.get(cleanPhone);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.secondaryReconnectTimers.delete(cleanPhone);
+    }
+    this.secondaryReconnectAttempts.delete(cleanPhone);
+    this.secondaryWatchdogProbeFailures.delete(cleanPhone);
+    this.secondaryConnectingSince.delete(cleanPhone);
+    this.cleanupEphemeralPairForPhone(cleanPhone, true);
+    this.sessionDbSyncThrottle.clear(cleanPhone);
+
+    const dirsToDelete = new Set<string>();
+    if (activeDir) dirsToDelete.add(activeDir);
+    if (existing?.dir) dirsToDelete.add(existing.dir);
+    dirsToDelete.add(path.join(this.secondarySessionsRoot, cleanPhone));
+
+    for (const dir of dirsToDelete) {
+      try {
+        if (dir && fs.existsSync(dir)) {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      } catch {}
+    }
+
+    try {
+      botDb.deleteSessionBackup(cleanPhone);
+      botDb.deleteSessionAuthFiles(cleanPhone);
+      botDb.removeConnectedAccount(cleanPhone);
+      botDb.removeDisconnectedAccounts();
+    } catch {}
+
+    botDb.logAudit('SESSION_AUTO_CLEAR', `Secondary number +${cleanPhone} auto-cleared (${reason})`);
+    this.addLog(
+      `🧹 Disconnected number (+${cleanPhone}) auto-cleared (${reason}) — session purged & slot freed instantly!`,
+      'warn'
+    );
+    this.scheduleCloudVaultSync(1500, true);
+  }
+
   private handlePrimaryDisconnect(statusCode: number | undefined, flushCreds?: () => Promise<void>): void {
     this.setConnectionState('close');
     this.connectedAt = null;
@@ -1095,33 +1227,18 @@ class WhatsAppService {
       this.addLog('WhatsApp rejected protocol revision (405). Refreshing live WA Web version for next reconnect...', 'warn');
     }
 
-    if (statusCode === DisconnectReason.loggedOut) {
-      const loggedOutPhone = this.phoneNumber;
-      this.addLog('WhatsApp session was logged out or unlinked. Resetting session credentials...', 'warn');
-      this.setConnectionState('idle');
-      this.pairingCode = null;
-      this.userJid = null;
-      this.phoneNumber = null;
-      this.connectedAt = null;
-      this.welcomeMessageSent = false;
-      this.cleanSessionFolder();
-      if (loggedOutPhone) {
-        botDb.deleteSessionBackup(loggedOutPhone);
-        botDb.deleteSessionAuthFiles(loggedOutPhone);
-        botDb.upsertConnectedAccount({
-          phoneNumber: loggedOutPhone,
-          status: 'disconnected',
-        });
-      }
-      try {
-        const b1 = path.join(this.dataRoot, 'session_backup.json');
-        if (fs.existsSync(b1)) fs.unlinkSync(b1);
-        const b2 = path.join(this.dataRoot, 'session_full_backup.json');
-        if (fs.existsSync(b2)) fs.unlinkSync(b2);
-      } catch {}
-      botDb.logAudit('SESSION_LOGOUT', `WhatsApp session for ${loggedOutPhone ? `+${loggedOutPhone}` : 'active account'} logged out and cleaned`);
-      this.addLog('Session reset cleanly. Ready for re-linking anytime.', 'info');
-    } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+    const immediateDecision = evaluateDisconnectAutoClear({
+      statusCode,
+      consecutiveFailures: this.reconnectAttempts,
+      isShuttingDown: this.isShuttingDown,
+    });
+
+    if (immediateDecision.shouldAutoClear) {
+      this.purgePrimarySession(immediateDecision.reason);
+      return;
+    }
+
+    if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
       this.schedulePrimaryReconnect(
         350,
         'Pairing accepted by WhatsApp! Flushing credentials & finalizing connection...',
@@ -1131,6 +1248,16 @@ class WhatsAppService {
       return;
     } else if (!this.isResetting && this.hasRegisteredSession()) {
       this.reconnectAttempts++;
+      const retryDecision = evaluateDisconnectAutoClear({
+        statusCode,
+        consecutiveFailures: this.reconnectAttempts,
+        isShuttingDown: this.isShuttingDown,
+      });
+      if (retryDecision.shouldAutoClear) {
+        this.purgePrimarySession(retryDecision.reason);
+        return;
+      }
+
       const isDeployConflict =
         statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
       const backoffDelay = computeReconnectDelayMs({
@@ -1324,7 +1451,10 @@ class WhatsAppService {
           }
         }
 
-        // 5. Proactive Render 512MB RAM Guardian: trim volatile buffers & run GC before OOM
+        // 5. Auto-prune any orphaned disconnected rows in SQLite
+        botDb.removeDisconnectedAccounts();
+
+        // 6. Proactive Render 512MB RAM Guardian: trim volatile buffers & run GC before OOM
         this.checkAndRelieveMemoryPressure();
       } catch (err: any) {
         console.warn(`[Watchdog Error] ${err.message}`);
@@ -3838,8 +3968,18 @@ class WhatsAppService {
     effectiveBotName: string;
     configuredPrefix: string;
     senderName: string;
+    notifyOnError?: boolean;
   }): Promise<void> {
-    const { sock, msg, remoteJid, tiktokUrl, effectiveBotName, configuredPrefix, senderName } = params;
+    const {
+      sock,
+      msg,
+      remoteJid,
+      tiktokUrl,
+      effectiveBotName,
+      configuredPrefix,
+      senderName,
+      notifyOnError = false,
+    } = params;
 
     try {
       await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
@@ -3849,11 +3989,8 @@ class WhatsAppService {
         this.resolveChannelForwardContextInfo(sock, effectiveBotName),
       ]);
       const { media } = result;
-      const channelUrl = this.getPrimaryChannelUrl();
-      const viewChannelButtons = [buildViewChannelInteractiveButton(channelUrl)];
-      const tiktokFooter = `⚡ Auto TikTok HD • Turn off: ${configuredPrefix}autotiktok off`;
 
-      // Handle TikTok Photo Slideshow posts cleanly (forwarded from official WhatsApp Channel + View channel button)
+      // Handle TikTok Photo Slideshow posts via native imageMessage (100% visible & playable across all WhatsApp clients)
       if (result.kind === 'slideshow' && result.images && result.images.length > 0) {
         const caption = formatAutoTikTokCaption(media, {
           botName: effectiveBotName,
@@ -3861,38 +3998,20 @@ class WhatsAppService {
           isSlideshow: true,
           slideCount: result.images.length,
         });
-        const interactiveBody = formatAutoTikTokCaption(media, {
-          botName: effectiveBotName,
-          prefix: configuredPrefix,
-          isSlideshow: true,
-          slideCount: result.images.length,
-          omitFooter: true,
-        });
 
         for (let i = 0; i < result.images.length; i++) {
-          let sent: any = null;
-          if (i === 0 && channelContextInfo) {
-            sent = await this.sendInteractiveMessage(sock, remoteJid, {
-              bodyText: interactiveBody,
-              footer: tiktokFooter,
-              imageBuffer: result.images[i],
-              requireMedia: true,
-              buttons: viewChannelButtons,
-              contextInfo: channelContextInfo,
-              quoted: msg,
-            });
-          }
-          if (!sent?.key?.id) {
-            const payload: any = {
-              image: result.images[i],
-              caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
-              ...(channelContextInfo ? { contextInfo: channelContextInfo } : {}),
-            };
-            sent = await sock
-              .sendMessage(remoteJid, payload, i === 0 ? { quoted: msg } : undefined)
-              .catch(() => sock.sendMessage(remoteJid, payload));
-          }
-          if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+          const basePayload: any = {
+            image: result.images[i],
+            caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
+          };
+          const payloadWithCtx: any = channelContextInfo
+            ? { ...basePayload, contextInfo: channelContextInfo }
+            : basePayload;
+          const sent = await sock
+            .sendMessage(remoteJid, payloadWithCtx, i === 0 ? { quoted: msg } : undefined)
+            .catch(() => sock.sendMessage(remoteJid, payloadWithCtx))
+            .catch(() => sock.sendMessage(remoteJid, basePayload));
+          if (sent?.key?.id) this.recordBotSentId(sent.key.id);
         }
 
         this.executedCommandsCount++;
@@ -3901,6 +4020,7 @@ class WhatsAppService {
           `🎵 Auto-TikTok slideshow (${result.images.length} photos via ${media.provider}) sent for ${senderName}`,
           'success'
         );
+        this.checkAndRelieveMemoryPressure();
         return;
       }
 
@@ -3908,7 +4028,8 @@ class WhatsAppService {
         throw new Error('No downloadable TikTok video buffer returned.');
       }
 
-      // Standard TikTok HD No-Watermark Video (forwarded from official WhatsApp Channel + View channel button + upload retry)
+      // Standard TikTok HD No-Watermark Video via native videoMessage + Official Channel Forward badge
+      // (Avoids forged biz/native_flow interactive video envelopes that WhatsApp silently drops on mobile clients.)
       let activeVideo = result.video;
       const sendVideoPayload = async (vid: typeof activeVideo) => {
         const caption = formatAutoTikTokCaption(media, {
@@ -3916,31 +4037,7 @@ class WhatsAppService {
           prefix: configuredPrefix,
           isHd: vid.isHd,
         });
-        const interactiveBody = formatAutoTikTokCaption(media, {
-          botName: effectiveBotName,
-          prefix: configuredPrefix,
-          isHd: vid.isHd,
-          omitFooter: true,
-        });
 
-        // Primary delivery: Playable HD Video + Official Channel Forward header + clickable "View channel" button at bottom
-        if (channelContextInfo) {
-          const interactiveSent = await this.sendInteractiveMessage(sock, remoteJid, {
-            bodyText: interactiveBody,
-            footer: tiktokFooter,
-            videoBuffer: vid.buffer,
-            videoMimetype: 'video/mp4',
-            requireMedia: true,
-            buttons: viewChannelButtons,
-            contextInfo: channelContextInfo,
-            quoted: msg,
-          });
-          if (interactiveSent?.key?.id) {
-            return interactiveSent;
-          }
-        }
-
-        // Fallback delivery: Standard videoMessage with official channel forwarding contextInfo
         const basePayload: any = {
           video: vid.buffer,
           mimetype: 'video/mp4',
@@ -3989,6 +4086,18 @@ class WhatsAppService {
     } catch (err: any) {
       await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
       this.addLog(`Auto-TikTok warning (${tiktokUrl.slice(0, 48)}): ${err?.message || err}`, 'warn');
+      if (notifyOnError) {
+        const sentErr = await sock
+          .sendMessage(
+            remoteJid,
+            {
+              text: `❌ *TikTok Download Failed:* Could not download this TikTok link (video may be private, region-locked, or removed).`,
+            },
+            { quoted: msg }
+          )
+          .catch(() => null);
+        if (sentErr?.key?.id) this.recordBotSentId(sentErr.key.id);
+      }
     }
   }
 
@@ -4019,8 +4128,6 @@ class WhatsAppService {
         this.mediaDownloadLimiter.run(() => resolveAndDownloadSocialMedia(socialMatch)),
         this.resolveChannelForwardContextInfo(sock, effectiveBotName),
       ]);
-      const channelUrl = this.getPrimaryChannelUrl();
-      const viewChannelButtons = [buildViewChannelInteractiveButton(channelUrl)];
       const caption = formatAutoSocialCaption({
         platform: result.platform,
         media: result.media,
@@ -4032,31 +4139,17 @@ class WhatsAppService {
 
       if (result.kind === 'images' && result.images && result.images.length > 0) {
         for (let i = 0; i < result.images.length; i++) {
-          let sent: any = null;
-          if (i === 0 && channelContextInfo) {
-            sent = await this.sendInteractiveMessage(sock, remoteJid, {
-              bodyText: caption,
-              footer: `⚡ ${effectiveBotName} • Official Channel`,
-              imageBuffer: result.images[i],
-              requireMedia: true,
-              buttons: viewChannelButtons,
-              contextInfo: channelContextInfo,
-              quoted: msg,
-            });
-          }
-          if (!sent?.key?.id) {
-            const basePayload: any = {
-              image: result.images[i],
-              caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
-            };
-            const payloadWithCtx: any = channelContextInfo
-              ? { ...basePayload, contextInfo: channelContextInfo }
-              : basePayload;
-            sent = await sock
-              .sendMessage(remoteJid, payloadWithCtx, i === 0 ? { quoted: msg } : undefined)
-              .catch(() => sock.sendMessage(remoteJid, payloadWithCtx))
-              .catch(() => sock.sendMessage(remoteJid, basePayload));
-          }
+          const basePayload: any = {
+            image: result.images[i],
+            caption: i === 0 ? caption : `📸 Slide ${i + 1}/${result.images.length}`,
+          };
+          const payloadWithCtx: any = channelContextInfo
+            ? { ...basePayload, contextInfo: channelContextInfo }
+            : basePayload;
+          const sent = await sock
+            .sendMessage(remoteJid, payloadWithCtx, i === 0 ? { quoted: msg } : undefined)
+            .catch(() => sock.sendMessage(remoteJid, payloadWithCtx))
+            .catch(() => sock.sendMessage(remoteJid, basePayload));
           if (sent?.key?.id) this.recordBotSentId(sent.key.id);
         }
         this.executedCommandsCount++;
@@ -4073,42 +4166,28 @@ class WhatsAppService {
         throw new Error('No downloadable video buffer or stream URL returned.');
       }
 
+      // Send native playable videoMessage + Official Channel Forward contextInfo
+      const videoSource: any = result.video.buffer
+        ? result.video.buffer
+        : { url: result.video.streamUrl };
+
+      const basePayload: any = {
+        video: videoSource,
+        mimetype: 'video/mp4',
+        caption,
+      };
+      const payloadWithCtx: any = channelContextInfo
+        ? { ...basePayload, contextInfo: channelContextInfo }
+        : basePayload;
+
       let sent: any = null;
-      if (result.video.buffer && channelContextInfo) {
-        sent = await this.sendInteractiveMessage(sock, remoteJid, {
-          bodyText: caption,
-          footer: `⚡ ${effectiveBotName} • Official Channel`,
-          videoBuffer: result.video.buffer,
-          videoMimetype: 'video/mp4',
-          requireMedia: true,
-          buttons: viewChannelButtons,
-          contextInfo: channelContextInfo,
-          quoted: msg,
-        });
-      }
-
-      if (!sent?.key?.id) {
-        const videoSource: any = result.video.buffer
-          ? result.video.buffer
-          : { url: result.video.streamUrl };
-
-        const basePayload: any = {
-          video: videoSource,
-          mimetype: 'video/mp4',
-          caption,
-        };
-        const payloadWithCtx: any = channelContextInfo
-          ? { ...basePayload, contextInfo: channelContextInfo }
-          : basePayload;
-
+      try {
+        sent = await sock.sendMessage(remoteJid, payloadWithCtx, { quoted: msg });
+      } catch {
         try {
-          sent = await sock.sendMessage(remoteJid, payloadWithCtx, { quoted: msg });
+          sent = await sock.sendMessage(remoteJid, payloadWithCtx);
         } catch {
-          try {
-            sent = await sock.sendMessage(remoteJid, payloadWithCtx);
-          } catch {
-            sent = await sock.sendMessage(remoteJid, basePayload);
-          }
+          sent = await sock.sendMessage(remoteJid, basePayload);
         }
       }
 
@@ -5193,6 +5272,7 @@ class WhatsAppService {
             effectiveBotName,
             configuredPrefix: p,
             senderName,
+            notifyOnError: true,
           });
           return;
         }
@@ -5769,10 +5849,10 @@ class WhatsAppService {
 
         if (!sub) {
           await reply(
-            `╭━━━〔 🎬 *AUTO IG / FB / YT HD (${effectiveBotName.toUpperCase()})* 〕━━━┈⊷\n` +
+            `╭━━━〔 🎬 *AUTO SOCIAL HD (${effectiveBotName.toUpperCase()})* 〕━━━┈⊷\n` +
               `┃ 📡 *Status:* ${sessionPrefs.autoDl ? '✅ ON' : '❌ OFF'}\n` +
               `┃ 🎯 *Chats:* ${scopeLabel}\n` +
-              `┃ 🌐 *Platforms:* Instagram Reels • Facebook • YouTube Shorts\n` +
+              `┃ 🌐 *Platforms:* TikTok • Instagram • Facebook • YouTube\n` +
               `┃ 🔒 *Private Mode:* Works even in Private Mode!\n` +
               `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
               `📌 *Commands:*\n` +
@@ -5781,7 +5861,7 @@ class WhatsAppService {
               `• *${p}autodl dm* — Auto-download in DMs only\n` +
               `• *${p}autodl group* — Auto-download in Groups only\n` +
               `• *${p}autodl all* — Auto-download in both DMs & Groups\n` +
-              `• *${p}autodl <link>* — Directly download any IG/FB/YT/TikTok link`
+              `• *${p}autodl <link>* — Directly download any TikTok/IG/FB/YT link`
           );
           return;
         }
@@ -5790,9 +5870,9 @@ class WhatsAppService {
         if (transition.handled && transition.patch) {
           const updated = savePrefs(transition.patch);
           if (!updated.autoDl) {
-            this.addLog(`🎬 Auto-DL (IG/FB/YT) disabled for +${sessionKey}`, 'info');
+            this.addLog(`🎬 Auto-DL (TikTok/IG/FB/YT) disabled for +${sessionKey}`, 'info');
             await reply(
-              `❌ *Auto IG / FB / YT Downloader Disabled!*\n` +
+              `❌ *Auto Social Downloader Disabled!*\n` +
                 `Instagram, Facebook & YouTube links will no longer auto-download.\n` +
                 `💡 Turn back on anytime: *${p}autodl on*`
             );
@@ -5804,10 +5884,10 @@ class WhatsAppService {
               : updated.autoDlScope === 'group'
               ? 'Groups Only'
               : 'DM + Groups';
-          this.addLog(`🎬 Auto-DL (IG/FB/YT) enabled (${activeLabel}) for +${sessionKey}`, 'success');
+          this.addLog(`🎬 Auto-DL (TikTok/IG/FB/YT) enabled (${activeLabel}) for +${sessionKey}`, 'success');
           await reply(
-            `✅ *Auto IG / FB / YT Downloader Enabled (${activeLabel})!*\n` +
-              `🎬 Any Instagram Reel, Facebook Video, or YouTube Short sent in *${activeLabel}* will auto-download in *HD with official Channel badge*.\n` +
+            `✅ *Auto Social Downloader Enabled (${activeLabel})!*\n` +
+              `🎬 Any TikTok, Instagram Reel, Facebook Video, or YouTube Short sent in *${activeLabel}* will auto-download in *HD*.\n` +
               `💡 Turn off anytime: *${p}autodl off*`
           );
           return;
@@ -7420,14 +7500,14 @@ class WhatsAppService {
                 extractTikTokUrl(rawText) ||
                 extractTikTokUrl(extMsg?.canonicalUrl) ||
                 extractTikTokUrl(extMsg?.matchedText);
-              if (tiktokUrl && shouldAutoDownloadTikTok(sessionPrefs, remoteJid)) {
+              if (tiktokUrl && shouldAutoDownloadTikTokLink(sessionPrefs, remoteJid)) {
                 let yieldToSenderAutoTt = false;
                 if (
                   routing.reason === 'yield_to_sender_live_session' &&
                   routing.matchedOtherSessionKey
                 ) {
                   const otherPrefs = botDb.getSessionFeaturePrefs(routing.matchedOtherSessionKey);
-                  if (shouldAutoDownloadTikTok(otherPrefs, remoteJid)) {
+                  if (shouldAutoDownloadTikTokLink(otherPrefs, remoteJid)) {
                     yieldToSenderAutoTt = true;
                   }
                 }
@@ -7652,8 +7732,8 @@ class WhatsAppService {
               return;
             }
 
-            // Route manual .tiktok / .tt / .ttdl / .tiktokdl <url> straight through the VIP HD TikTok
-            // downloader so manual commands also carry Official Channel Forwarding + "View channel" button!
+            // Route manual social download commands (.tiktok/.tt, .ig/.insta/.reels, .fb/.facebook, .yt/.ytv/.ytmp4/.shorts)
+            // straight through the verified native-delivery HD downloader pipeline!
             const preBareCmd = cmdName.toLowerCase().startsWith(configuredPrefix.toLowerCase())
               ? cmdName.slice(configuredPrefix.length).toLowerCase()
               : cmdName.toLowerCase();
@@ -7677,6 +7757,41 @@ class WhatsAppService {
                   effectiveBotName,
                   configuredPrefix,
                   senderName,
+                  notifyOnError: true,
+                });
+                return;
+              }
+            } else if (
+              preBareCmd === 'ig' ||
+              preBareCmd === 'insta' ||
+              preBareCmd === 'instagram' ||
+              preBareCmd === 'igdl' ||
+              preBareCmd === 'reels' ||
+              preBareCmd === 'fb' ||
+              preBareCmd === 'facebook' ||
+              preBareCmd === 'fbdl' ||
+              preBareCmd === 'facebookdl' ||
+              preBareCmd === 'yt' ||
+              preBareCmd === 'ytv' ||
+              preBareCmd === 'ytmp4' ||
+              preBareCmd === 'shorts'
+            ) {
+              const quotedInner =
+                msg.message?.extendedTextMessage?.contextInfo?.quotedMessage ||
+                msg.message?.ephemeralMessage?.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+              const quotedText = quotedInner ? extractMessageContentText(quotedInner) : '';
+              const manualSocialMatch =
+                extractSocialMediaUrl(rawText) || extractSocialMediaUrl(quotedText);
+              if (manualSocialMatch) {
+                await this.handleAutoSocialDownload({
+                  sock,
+                  msg,
+                  remoteJid,
+                  socialMatch: manualSocialMatch,
+                  effectiveBotName,
+                  configuredPrefix,
+                  senderName,
+                  notifyOnError: true,
                 });
                 return;
               }
@@ -8604,28 +8719,14 @@ class WhatsAppService {
           const targetPhone = activePhone || cleanFallback;
           this.secondaryConnectingSince.delete(targetPhone);
 
-          if (statusCode === DisconnectReason.loggedOut) {
-            this.secondarySessions.delete(targetPhone);
-            const t = this.secondaryReconnectTimers.get(targetPhone);
-            if (t) clearTimeout(t);
-            this.secondaryReconnectTimers.delete(targetPhone);
-            this.secondaryReconnectAttempts.delete(targetPhone);
+          const immediateDecision = evaluateDisconnectAutoClear({
+            statusCode,
+            consecutiveFailures: this.secondaryReconnectAttempts.get(targetPhone) || 0,
+            isShuttingDown: this.isShuttingDown,
+          });
 
-            try {
-              if (fs.existsSync(activeDir)) fs.rmSync(activeDir, { recursive: true, force: true });
-            } catch {}
-            try {
-              botDb.deleteSessionBackup(targetPhone);
-              botDb.deleteSessionAuthFiles(targetPhone);
-              botDb.upsertConnectedAccount({
-                phoneNumber: targetPhone,
-                userJid: `${targetPhone}@s.whatsapp.net`,
-                displayName: 'Logged Out Device',
-                status: 'disconnected',
-              });
-            } catch {}
-            this.addLog(`Secondary device (+${targetPhone}) logged out from WhatsApp. Removed session cleanly.`, 'warn');
-            this.scheduleCloudVaultSync(1500, true);
+          if (immediateDecision.shouldAutoClear) {
+            this.purgeSecondarySession(targetPhone, activeDir, immediateDecision.reason);
           } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
             const timer = setTimeout(() => {
               this.secondaryReconnectTimers.delete(targetPhone);
@@ -8639,7 +8740,7 @@ class WhatsAppService {
             if (statusCode === 405) {
               this.cachedWaVersion = null;
             }
-            // Auto-reconnect on ALL transient disconnects (408, 428, 440 deploy overlap, 500, network drop)
+            // Brief auto-reconnect on transient drops; auto-clear cleanly if dead after consecutive failures
             const current = this.secondarySessions.get(targetPhone);
             if (current && current.sock === liveSock) {
               this.secondarySessions.delete(targetPhone);
@@ -8647,6 +8748,17 @@ class WhatsAppService {
             const prevAttempts = this.secondaryReconnectAttempts.get(targetPhone) || 0;
             const nextAttempts = prevAttempts + 1;
             this.secondaryReconnectAttempts.set(targetPhone, nextAttempts);
+
+            const retryDecision = evaluateDisconnectAutoClear({
+              statusCode,
+              consecutiveFailures: nextAttempts,
+              isShuttingDown: this.isShuttingDown,
+            });
+
+            if (retryDecision.shouldAutoClear) {
+              this.purgeSecondarySession(targetPhone, activeDir, retryDecision.reason);
+              return;
+            }
 
             const delayMs = computeReconnectDelayMs({
               statusCode,
@@ -8658,7 +8770,7 @@ class WhatsAppService {
               clearTimeout(this.secondaryReconnectTimers.get(targetPhone)!);
             }
             this.addLog(
-              `Secondary user (+${targetPhone}) disconnected (code: ${statusCode || 'network'}). Auto-reconnecting in ${(delayMs / 1000).toFixed(1)}s...`,
+              `Secondary user (+${targetPhone}) disconnected (code: ${statusCode || 'network'}). Auto-reconnecting in ${(delayMs / 1000).toFixed(1)}s (attempt #${nextAttempts})...`,
               'warn'
             );
             const timer = setTimeout(() => {
@@ -8833,9 +8945,17 @@ class WhatsAppService {
               } catch {}
               this.finalizeSecondarySessionAfterPairing(tempDir, linkedPhone, 'QR').catch(() => {});
             }, 350);
-          } else if (qrPaired && !this.isShuttingDown && statusCode !== DisconnectReason.loggedOut) {
+          } else if (qrPaired && !this.isShuttingDown) {
             const linkedPhone = tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
-            if (linkedPhone) {
+            const qrClearDecision = evaluateDisconnectAutoClear({
+              statusCode,
+              isShuttingDown: this.isShuttingDown,
+            });
+            if (qrClearDecision.shouldAutoClear) {
+              if (linkedPhone) {
+                this.purgeSecondarySession(linkedPhone, tempDir, qrClearDecision.reason);
+              }
+            } else if (linkedPhone) {
               const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
               setTimeout(() => {
                 this.finalizeSecondarySessionAfterPairing(durableDir, linkedPhone, 'QR', {
@@ -9103,14 +9223,22 @@ class WhatsAppService {
             } catch {}
             this.finalizeSecondarySessionAfterPairing(tempDir, cleanPhone, 'Pairing Code').catch(() => {});
           }, 350);
-        } else if (pairAccepted && !this.isShuttingDown && statusCode !== DisconnectReason.loggedOut) {
+        } else if (pairAccepted && !this.isShuttingDown) {
           const linkedPhone = tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : cleanPhone;
-          const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
-          setTimeout(() => {
-            this.finalizeSecondarySessionAfterPairing(durableDir, linkedPhone, 'Pairing Code', {
-              isRestore: true,
-            }).catch(() => {});
-          }, 3000);
+          const pairClearDecision = evaluateDisconnectAutoClear({
+            statusCode,
+            isShuttingDown: this.isShuttingDown,
+          });
+          if (pairClearDecision.shouldAutoClear) {
+            this.purgeSecondarySession(linkedPhone, tempDir, pairClearDecision.reason);
+          } else {
+            const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
+            setTimeout(() => {
+              this.finalizeSecondarySessionAfterPairing(durableDir, linkedPhone, 'Pairing Code', {
+                isRestore: true,
+              }).catch(() => {});
+            }, 3000);
+          }
         } else if (!pairAccepted && this.activePairSessions.get(cleanPhone)?.sock === tempSock) {
           this.cleanupEphemeralPairForPhone(cleanPhone, true);
         }
@@ -10096,6 +10224,21 @@ class WhatsAppService {
   }
 
   public async resetSession(specificPhone?: string): Promise<void> {
+    const cleanSpecific = String(specificPhone || '').replace(/\D/g, '');
+    const primaryClean = String(this.phoneNumber || '').replace(/\D/g, '');
+
+    // If disconnecting a specific secondary number, purge ONLY that number without touching the primary session
+    if (
+      cleanSpecific &&
+      cleanSpecific !== primaryClean &&
+      (this.secondarySessions.has(cleanSpecific) ||
+        fs.existsSync(path.join(this.secondarySessionsRoot, cleanSpecific)) ||
+        Boolean(primaryClean))
+    ) {
+      this.purgeSecondarySession(cleanSpecific, undefined, 'manual_disconnect');
+      return;
+    }
+
     this.isResetting = true;
     this.addLog('Clearing session credentials and resetting connection state...', 'warn');
     if (this.reconnectTimeout) {
@@ -10103,7 +10246,7 @@ class WhatsAppService {
       this.reconnectTimeout = null;
     }
 
-    const currentPhone = specificPhone || this.phoneNumber;
+    const currentPhone = cleanSpecific || this.phoneNumber;
     this.cleanSessionFolder();
 
     try {
@@ -10119,13 +10262,11 @@ class WhatsAppService {
       if (currentPhone) {
         botDb.deleteSessionBackup(currentPhone);
         botDb.deleteSessionAuthFiles(currentPhone);
-        botDb.upsertConnectedAccount({
-          phoneNumber: currentPhone,
-          status: 'disconnected',
-        });
+        botDb.removeConnectedAccount(currentPhone);
       }
       botDb.deleteSessionBackup('primary');
       botDb.deleteSessionAuthFiles('primary');
+      botDb.removeDisconnectedAccounts();
     } catch {
       // ignore
     }
@@ -10137,8 +10278,10 @@ class WhatsAppService {
     this.connectedAt = null;
     this.welcomeMessageSent = false;
     this.isPairingInProgress = false;
+    this.reconnectAttempts = 0;
     this.isResetting = false;
-    botDb.logAudit('SESSION_RESET', `Owner unlinked session credentials${currentPhone ? ` for +${currentPhone}` : ''}`);
+    this.scheduleCloudVaultSync(1500, true);
+    botDb.logAudit('SESSION_RESET', `Owner unlinked and cleared session${currentPhone ? ` for +${currentPhone}` : ''}`);
     this.addLog('Session cleared cleanly. Ready for re-linking anytime.', 'info');
   }
 

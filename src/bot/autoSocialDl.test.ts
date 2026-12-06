@@ -118,3 +118,90 @@ test('formatAutoSocialCaption builds VIP branded caption with platform badge and
   assert.ok(caption.includes('Amazing sunset reel'));
   assert.ok(caption.includes(',autodl off'));
 });
+
+test('shouldAutoDownloadTikTokLink honors both .autotiktok and .autodl toggles/scopes', async () => {
+  const { shouldAutoDownloadTikTokLink } = await import('./autoSocialDl.ts');
+  const dmJid = '923001234567@s.whatsapp.net';
+  const groupJid = '120363025000000000@g.us';
+
+  // .autodl on covers TikTok even if autoTiktok is false
+  assert.equal(
+    shouldAutoDownloadTikTokLink({ autoTiktok: false, autoDl: true, autoDlScope: 'all' }, dmJid),
+    true
+  );
+  assert.equal(
+    shouldAutoDownloadTikTokLink({ autoTiktok: false, autoDl: true, autoDlScope: 'dm' }, groupJid),
+    false
+  );
+  // Both off -> disabled
+  assert.equal(
+    shouldAutoDownloadTikTokLink({ autoTiktok: false, autoDl: false }, dmJid),
+    false
+  );
+  // autoTiktok on in group while autoDl off -> group works, dm off
+  assert.equal(
+    shouldAutoDownloadTikTokLink({ autoTiktok: true, autoTiktokScope: 'group', autoDl: false }, groupJid),
+    true
+  );
+  assert.equal(
+    shouldAutoDownloadTikTokLink({ autoTiktok: true, autoTiktokScope: 'group', autoDl: false }, dmJid),
+    false
+  );
+});
+
+test('parseSiputzxFacebookResponse, parseDavidCyrilYouTubeResponse, and parseSiputzxFastdlResponse parse live API schemas accurately', async () => {
+  const {
+    parseSiputzxFacebookResponse,
+    parseDavidCyrilYouTubeResponse,
+    parseSiputzxFastdlResponse,
+  } = await import('./autoSocialDl.ts');
+
+  const fb = parseSiputzxFacebookResponse(
+    {
+      status: true,
+      data: {
+        title: 'Funny FB Clip',
+        downloads: [
+          { quality: '360p (SD)', type: 'video', url: 'https://dl.snapcdn.app/sd.mp4' },
+          { quality: '720p (HD)', type: 'video', url: 'https://dl.snapcdn.app/hd.mp4' },
+        ],
+      },
+    },
+    'https://www.facebook.com/watch/?v=12345'
+  );
+  assert.ok(fb);
+  assert.equal(fb?.hdUrl, 'https://dl.snapcdn.app/hd.mp4');
+  assert.equal(fb?.sdUrl, 'https://dl.snapcdn.app/sd.mp4');
+  assert.equal(fb?.provider, 'siputzx-fbdl');
+
+  const yt = parseDavidCyrilYouTubeResponse(
+    {
+      success: true,
+      result: {
+        title: 'Short Demo',
+        download_url: 'https://cdn.example.com/short.mp4',
+      },
+    },
+    'https://youtube.com/shorts/aqz-KE-bpKQ'
+  );
+  assert.ok(yt);
+  assert.equal(yt?.hdUrl, 'https://cdn.example.com/short.mp4');
+  assert.equal(yt?.provider, 'davidcyril-yt');
+
+  const ig = parseSiputzxFastdlResponse(
+    {
+      status: true,
+      data: {
+        title: 'Sunset Reel',
+        username: 'traveler',
+        media: [{ type: 'video', url: 'https://cdninstagram.com/reel.mp4' }],
+      },
+    },
+    'https://www.instagram.com/reel/ABC123/'
+  );
+  assert.ok(ig);
+  assert.equal(ig?.hdUrl, 'https://cdninstagram.com/reel.mp4');
+  assert.equal(ig?.author, 'traveler');
+  assert.equal(ig?.provider, 'siputzx-fastdl');
+});
+

@@ -153,6 +153,32 @@ test('parseSiputzxResponse and parseRuhendResponse extract real HD and SD no-wat
   assert.equal(ruhendParsed?.sdUrl, 'https://www.tikwm.com/video/media/play/123.mp4');
   assert.equal(ruhendParsed?.views, 598732);
   assert.equal(ruhendParsed?.likes, 98923);
+
+  const { parseDavidCyrilTikTokResponse } = await import('./autoTiktok.ts');
+  const dcParsed = parseDavidCyrilTikTokResponse(
+    {
+      status: 200,
+      success: true,
+      result: {
+        title: 'Fast TikTok Video',
+        author: 'Ali Creator',
+        username: 'ali_dev',
+        video: 'https://apis.davidcyril.name.ng/download/proxy?url=https%3A%2F%2Fv16.tiktok.com%2Fclip.mp4',
+        music: 'https://apis.davidcyril.name.ng/audio.mp3',
+      },
+    },
+    'https://vt.tiktok.com/ZSY9xAbCd/'
+  );
+  assert.ok(dcParsed);
+  assert.equal(dcParsed?.provider, 'davidcyril');
+  assert.ok(dcParsed?.hdUrl?.includes('davidcyril'));
+  assert.equal(dcParsed?.authorHandle, 'ali_dev');
+
+  // Custom maxBytes allows 26 MB social videos while default 24 MB cap still rejects them
+  const largeBuf = Buffer.alloc(26 * 1024 * 1024, 0x22);
+  largeBuf.write('ftypisom', 4, 'ascii');
+  assert.equal(isValidVideoBuffer(largeBuf, 'video/mp4'), false);
+  assert.equal(isValidVideoBuffer(largeBuf, 'video/mp4', 36 * 1024 * 1024), true);
 });
 
 test('All Auto TikTok controls (on, off, dm, dm off, group, groups, group off, all, att) persist in SQLite & gate chats accurately', async () => {

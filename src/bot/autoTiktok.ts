@@ -398,10 +398,11 @@ export function formatAutoTikTokCaption(
  */
 export function isValidVideoBuffer(
   buf: Buffer | null | undefined,
-  contentType?: string | null
+  contentType?: string | null,
+  maxBytes: number = MAX_TIKTOK_VIDEO_BYTES
 ): boolean {
   if (!buf || !Buffer.isBuffer(buf)) return false;
-  if (buf.length < MIN_TIKTOK_VIDEO_BYTES || buf.length > MAX_TIKTOK_VIDEO_BYTES) return false;
+  if (buf.length < MIN_TIKTOK_VIDEO_BYTES || buf.length > maxBytes) return false;
 
   const ct = String(contentType || '').toLowerCase();
   if (ct.includes('text/html') || ct.includes('application/json') || ct.includes('text/plain')) {
@@ -524,17 +525,74 @@ function parseTikWMData(d: any, url: string, provider: string, baseHost?: string
 }
 
 /**
- * Provider 1: JerryCoder Cloudflare Worker (fast ~700ms, immune to Render shared-IP rate-limits)
+ * Provider 2: DavidCyril TikTok API (fast ~900ms no-watermark video + proxy stream)
  */
-async function resolveViaJerryCoder(url: string): Promise<TikTokResolvedMedia | null> {
+export function parseDavidCyrilTikTokResponse(data: any, url: string): TikTokResolvedMedia | null {
+  const r = data?.result;
+  if (!r || typeof r !== 'object') return null;
+
+  const hdUrl = normalizeUrl(r.video_hd || r.hd || r.hdplay);
+  const sdCandidates = [
+    normalizeUrl(r.video),
+    normalizeUrl(r.video_sd),
+    normalizeUrl(r.sd),
+    normalizeUrl(r.play),
+    normalizeUrl(r.nowm),
+  ].filter((x: string | undefined): x is string => Boolean(x));
+
+  const images = Array.isArray(r.images)
+    ? r.images
+        .map((img: any) => normalizeUrl(typeof img === 'string' ? img : img?.url))
+        .filter((x: string | undefined): x is string => Boolean(x))
+        .slice(0, MAX_SLIDESHOW_IMAGES)
+    : [];
+
+  if (!hdUrl && sdCandidates.length === 0 && images.length === 0) return null;
+
+  return {
+    url,
+    hdUrl: hdUrl || sdCandidates[0],
+    sdUrl: sdCandidates[0] || hdUrl,
+    sdFallbackUrls: sdCandidates.slice(1),
+    images: images.length > 0 ? images : undefined,
+    musicUrl: normalizeUrl(r.music || r.audio),
+    title:
+      typeof r.title === 'string'
+        ? r.title
+        : typeof r.desc === 'string'
+        ? r.desc
+        : typeof r.description === 'string'
+        ? r.description
+        : undefined,
+    authorName:
+      typeof r.author === 'string'
+        ? r.author
+        : typeof r.author?.nickname === 'string'
+        ? r.author.nickname
+        : typeof r.nickname === 'string'
+        ? r.nickname
+        : undefined,
+    authorHandle:
+      typeof r.username === 'string'
+        ? r.username
+        : typeof r.author?.unique_id === 'string'
+        ? r.author.unique_id
+        : undefined,
+    durationSec: parseOptionalNumber(r.duration),
+    views: parseOptionalNumber(r.views || r.play_count),
+    likes: parseOptionalNumber(r.likes || r.like || r.digg_count),
+    provider: 'davidcyril',
+  };
+}
+
+async function resolveViaDavidCyril(url: string): Promise<TikTokResolvedMedia | null> {
   try {
-    const { data } = await axios.get('https://jerrycoder.oggyapi.workers.dev/down/tiktok', {
+    const { data } = await axios.get('https://apis.davidcyriltech.my.id/download/tiktok', {
       params: { url },
-      timeout: 14000,
+      timeout: 11000,
       headers: { 'User-Agent': TIKTOK_USER_AGENT, Accept: 'application/json' },
     });
-    const payload = data?.result?.data || data?.data;
-    return parseTikWMData(payload, url, 'jerrycoder', 'https://www.tikwm.com');
+    return parseDavidCyrilTikTokResponse(data, url);
   } catch {
     return null;
   }
@@ -600,7 +658,7 @@ async function resolveViaSiputzx(url: string): Promise<TikTokResolvedMedia | nul
   try {
     const { data } = await axios.get('https://api.siputzx.my.id/api/d/tiktok', {
       params: { url },
-      timeout: 15000,
+      timeout: 11000,
       headers: { 'User-Agent': TIKTOK_USER_AGENT, Accept: 'application/json' },
     });
     return parseSiputzxResponse(data, url);
@@ -610,14 +668,16 @@ async function resolveViaSiputzx(url: string): Promise<TikTokResolvedMedia | nul
 }
 
 /**
- * Provider 3: TikWM Official (POST hd=1, with 1.2s retry if 1-req/sec rate-limit hits)
+ * Provider 3: TikWM Official (POST hd=1 with host fallback & 1.2s retry if 1-req/sec rate-limit hits)
  */
 async function resolveViaTikWM(url: string): Promise<TikTokResolvedMedia | null> {
+  const hosts = ['https://www.tikwm.com', 'https://api.tikwm.com'];
   for (let attempt = 0; attempt < 2; attempt++) {
+    const host = hosts[attempt % hosts.length];
     try {
       const body = new URLSearchParams({ url, hd: '1' });
-      const { data } = await axios.post('https://www.tikwm.com/api/', body.toString(), {
-        timeout: 15000,
+      const { data } = await axios.post(`${host}/api/`, body.toString(), {
+        timeout: 12000,
         headers: {
           'User-Agent': TIKTOK_USER_AGENT,
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -625,15 +685,16 @@ async function resolveViaTikWM(url: string): Promise<TikTokResolvedMedia | null>
         },
       });
       if (data?.code === 0 && data?.data) {
-        return parseTikWMData(data.data, url, 'tikwm', 'https://www.tikwm.com');
+        return parseTikWMData(data.data, url, 'tikwm', host);
       }
-      // Free API 1 req/sec rate limit — pause briefly once and retry
+      // Free API 1 req/sec rate limit — pause briefly once and retry on mirror host
       if (attempt === 0 && String(data?.msg || '').toLowerCase().includes('limit')) {
         await new Promise((r) => setTimeout(r, 1200));
         continue;
       }
       return null;
     } catch {
+      if (attempt === 0) continue;
       return null;
     }
   }
@@ -835,11 +896,11 @@ export async function downloadTikTokImageBuffer(imageUrl: string): Promise<Buffe
 export async function resolveTikTokMedia(rawUrl: string): Promise<TikTokResolvedMedia> {
   const expandedUrl = await expandTikTokShortUrl(rawUrl);
   const providers: Array<() => Promise<TikTokResolvedMedia | null>> = [
-    () => resolveViaJerryCoder(expandedUrl),
     () => resolveViaSiputzx(expandedUrl),
+    () => resolveViaDavidCyril(expandedUrl),
     () => resolveViaTikWM(expandedUrl),
-    () => resolveViaSSSTik(expandedUrl),
     () => resolveViaRuhendScraper(expandedUrl),
+    () => resolveViaSSSTik(expandedUrl),
   ];
 
   for (const runProvider of providers) {
@@ -858,7 +919,7 @@ export async function resolveTikTokMedia(rawUrl: string): Promise<TikTokResolved
 
 /**
  * Unified VIP Resolve + Verified Download pipeline:
- * Expands short links and tries each provider end-to-end (resolve metadata + actually download
+ * Expands short links and tries each live provider end-to-end (resolve metadata + actually download
  * and verify the MP4/photo bytes). If Provider 1's CDN stream returns 403, 515 bytes, or exceeds
  * WhatsApp limits, it seamlessly continues to Provider 2, 3, 4, 5 until verified media is obtained!
  */
@@ -866,11 +927,11 @@ export async function resolveAndDownloadTikTok(rawUrl: string): Promise<AutoTikT
   const expandedUrl = await expandTikTokShortUrl(rawUrl);
 
   const providers: Array<{ name: string; fn: (u: string) => Promise<TikTokResolvedMedia | null> }> = [
-    { name: 'jerrycoder', fn: resolveViaJerryCoder },
     { name: 'siputzx', fn: resolveViaSiputzx },
+    { name: 'davidcyril', fn: resolveViaDavidCyril },
     { name: 'tikwm', fn: resolveViaTikWM },
-    { name: 'ssstik', fn: resolveViaSSSTik },
     { name: 'ruhend-scraper', fn: resolveViaRuhendScraper },
+    { name: 'ssstik', fn: resolveViaSSSTik },
   ];
 
   const errors: string[] = [];

@@ -2024,6 +2024,17 @@ export class BotDatabase {
     }
   }
 
+  public removeDisconnectedAccounts(): number {
+    try {
+      const result = this.db
+        .prepare("DELETE FROM connected_accounts WHERE LOWER(COALESCE(status, '')) = 'disconnected'")
+        .run();
+      return Number((result as any)?.changes || 0);
+    } catch {
+      return 0;
+    }
+  }
+
   // --- Auto-Join Channels & Groups Management ---
   public getAutoJoins(): AutoJoinRecord[] {
     try {

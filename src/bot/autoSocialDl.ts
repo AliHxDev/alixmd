@@ -203,13 +203,61 @@ export function shouldAutoDownloadSocial(
   return true;
 }
 
+/**
+ * Checks whether TikTok links should auto-download when either `.autotiktok` OR `.autodl` is enabled for this chat.
+ */
+export function shouldAutoDownloadTikTokLink(
+  prefs: (AutoDlPrefsLike & { autoTiktok?: boolean; autoTiktokScope?: AutoDlScope }) | null | undefined,
+  remoteJid: string | null | undefined
+): boolean {
+  if (!prefs || !remoteJid) return false;
+  if (remoteJid === 'status@broadcast' || remoteJid.endsWith('@broadcast') || remoteJid.endsWith('@newsletter')) {
+    return false;
+  }
+  const isGroup = remoteJid.endsWith('@g.us');
+  if (prefs.autoTiktok) {
+    const ttScope: AutoDlScope = prefs.autoTiktokScope || 'all';
+    if (ttScope === 'all' || (ttScope === 'dm' && !isGroup) || (ttScope === 'group' && isGroup)) {
+      return true;
+    }
+  }
+  return shouldAutoDownloadSocial(prefs, remoteJid);
+}
+
+function withProviderTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(null);
+      }
+    }, ms);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(null);
+        }
+      });
+  });
+}
+
 async function fetchVerifiedVideoStream(
   url: string | undefined,
   platform: SocialPlatform
 ): Promise<{ buffer?: Buffer; streamUrl?: string; sizeBytes: number } | null> {
   if (!url || !/^https?:\/\//i.test(url)) return null;
 
-  const isProxyCdn = /rapidcdn\.app|snapcdn\.app|tikwm\.com|tioo\.eu\.org/i.test(url);
+  const isProxyCdn = /rapidcdn\.app|snapcdn\.app|tikwm\.com|tioo\.eu\.org|ytsdownloader\.com|davidcyril/i.test(url);
   const referer =
     platform === 'instagram'
       ? 'https://www.instagram.com/'
@@ -217,120 +265,247 @@ async function fetchVerifiedVideoStream(
       ? 'https://www.facebook.com/'
       : 'https://www.youtube.com/';
 
-  try {
-    const res = await axios.get(url, {
-      responseType: 'arraybuffer',
-      timeout: 32000,
-      maxContentLength: MAX_SOCIAL_VIDEO_BYTES,
-      maxBodyLength: MAX_SOCIAL_VIDEO_BYTES,
-      maxRedirects: 5,
-      headers: {
-        'User-Agent': SOCIAL_DL_USER_AGENT,
-        Accept: 'video/mp4,video/*,*/*;q=0.8',
-        ...(isProxyCdn ? {} : { Referer: referer }),
-      },
-      validateStatus: (status) => status >= 200 && status < 300,
-    });
+  const refererModes = isProxyCdn ? [false, true] : [true, false];
 
-    const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
-    if (contentType.includes('text/html') || contentType.includes('application/json')) {
-      return null;
-    }
+  for (const useReferer of refererModes) {
+    try {
+      const res = await axios.get(url, {
+        responseType: 'arraybuffer',
+        timeout: 32000,
+        maxContentLength: MAX_SOCIAL_VIDEO_BYTES,
+        maxBodyLength: MAX_SOCIAL_VIDEO_BYTES,
+        maxRedirects: 5,
+        headers: {
+          'User-Agent': SOCIAL_DL_USER_AGENT,
+          Accept: 'video/mp4,video/*,*/*;q=0.8',
+          ...(useReferer ? { Referer: referer } : {}),
+        },
+        validateStatus: (status) => status >= 200 && status < 300,
+      });
 
-    const buf = Buffer.from(res.data);
-    if (!isValidVideoBuffer(buf)) {
-      return null;
+      const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
+      if (contentType.includes('text/html') || contentType.includes('application/json')) {
+        return null;
+      }
+
+      const buf = Buffer.from(res.data);
+      if (!isValidVideoBuffer(buf, contentType, MAX_SOCIAL_VIDEO_BYTES)) {
+        return null;
+      }
+      return { buffer: buf, sizeBytes: buf.length };
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (
+        msg.includes('maxContentLength') ||
+        msg.includes('maxBodyLength') ||
+        err?.code === 'ERR_FR_MAX_BODY_LENGTH_EXCEEDED'
+      ) {
+        // Video exists and is valid, but exceeds the 36 MB in-memory buffer limit.
+        // Return streamUrl so Baileys can stream it directly without spiking heap RAM.
+        return { streamUrl: url, sizeBytes: MAX_SOCIAL_VIDEO_BYTES };
+      }
+      const status = err?.response?.status;
+      if (status !== 403 && status !== 401) {
+        return null;
+      }
     }
-    return { buffer: buf, sizeBytes: buf.length };
-  } catch (err: any) {
-    const msg = String(err?.message || '');
-    if (
-      msg.includes('maxContentLength') ||
-      msg.includes('maxBodyLength') ||
-      err?.code === 'ERR_FR_MAX_BODY_LENGTH_EXCEEDED'
-    ) {
-      // Video exists and is valid, but exceeds the 36 MB in-memory buffer limit.
-      // Return streamUrl so Baileys can stream it directly without spiking heap RAM.
-      return { streamUrl: url, sizeBytes: MAX_SOCIAL_VIDEO_BYTES };
-    }
-    return null;
   }
+  return null;
 }
 
 async function fetchVerifiedImageStream(url: string): Promise<Buffer | null> {
   if (!url || !/^https?:\/\//i.test(url)) return null;
+  for (const useReferer of [false, true]) {
+    try {
+      const res = await axios.get(url, {
+        responseType: 'arraybuffer',
+        timeout: 15000,
+        maxContentLength: 10 * 1024 * 1024,
+        headers: {
+          'User-Agent': SOCIAL_DL_USER_AGENT,
+          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          ...(useReferer ? { Referer: 'https://www.instagram.com/' } : {}),
+        },
+        validateStatus: (s) => s >= 200 && s < 300,
+      });
+      const ct = String(res.headers?.['content-type'] || '').toLowerCase();
+      if (ct.includes('text/html') || ct.includes('application/json')) continue;
+      const buf = Buffer.from(res.data);
+      if (buf.length > 1024) return buf;
+    } catch {}
+  }
+  return null;
+}
+
+/**
+ * Pure parser for Siputzx Facebook API (`https://api.siputzx.my.id/api/d/facebook`).
+ */
+export function parseSiputzxFacebookResponse(data: any, targetUrl: string): SocialResolvedMedia | null {
+  const d = data?.data;
+  if (!d || typeof d !== 'object') return null;
+  const list = Array.isArray(d.downloads) ? d.downloads : [];
+  const videoItems = list.filter(
+    (item: any) =>
+      typeof item?.url === 'string' &&
+      /^https?:\/\//i.test(item.url) &&
+      String(item?.type || 'video').toLowerCase() !== 'audio'
+  );
+  if (videoItems.length === 0) return null;
+
+  const hdItem =
+    videoItems.find((item: any) => /hd|720|1080/i.test(String(item?.quality || ''))) || videoItems[0];
+  const sdItem =
+    videoItems.find((item: any) => /sd|360|480/i.test(String(item?.quality || '')) && item.url !== hdItem.url) ||
+    videoItems.find((item: any) => item.url !== hdItem.url);
+
+  const fallbacks: string[] = [];
+  const seen = new Set<string>([hdItem.url]);
+  if (sdItem?.url && !seen.has(sdItem.url)) {
+    seen.add(sdItem.url);
+    fallbacks.push(sdItem.url);
+  }
+  for (const item of videoItems) {
+    if (!seen.has(item.url)) {
+      seen.add(item.url);
+      fallbacks.push(item.url);
+    }
+    const tokenInfo = inspectMediaTokenUrl(item.url);
+    if (tokenInfo.directCdnUrl && !seen.has(tokenInfo.directCdnUrl)) {
+      seen.add(tokenInfo.directCdnUrl);
+      fallbacks.push(tokenInfo.directCdnUrl);
+    }
+  }
+
+  return {
+    platform: 'facebook',
+    sourceUrl: targetUrl,
+    hdUrl: hdItem.url,
+    sdUrl: sdItem?.url || hdItem.url,
+    fallbackUrls: fallbacks,
+    title: typeof d.title === 'string' && d.title.trim() ? d.title.trim() : 'Facebook Video',
+    provider: 'siputzx-fbdl',
+  };
+}
+
+/**
+ * Pure parser for DavidCyril YouTube MP4 API (`https://apis.davidcyriltech.my.id/download/ytmp4`).
+ */
+export function parseDavidCyrilYouTubeResponse(data: any, targetUrl: string): SocialResolvedMedia | null {
+  const r = data?.result;
+  if (!r || typeof r !== 'object') return null;
+  const dlUrl = r.download_url || r.url || r.video || r.mp4;
+  if (typeof dlUrl !== 'string' || !/^https?:\/\//i.test(dlUrl)) return null;
+  return {
+    platform: 'youtube',
+    sourceUrl: targetUrl,
+    hdUrl: dlUrl,
+    title: typeof r.title === 'string' && r.title.trim() ? r.title.trim() : 'YouTube Short / Video',
+    author: typeof r.author === 'string' ? r.author : undefined,
+    provider: 'davidcyril-yt',
+  };
+}
+
+/**
+ * Pure parser for Siputzx FastDL Instagram API (`https://api.siputzx.my.id/api/d/fastdl`).
+ */
+export function parseSiputzxFastdlResponse(data: any, targetUrl: string): SocialResolvedMedia | null {
+  const d = data?.data;
+  const list = Array.isArray(d?.media) ? d.media : Array.isArray(d) ? d : [];
+  if (list.length === 0) return null;
+
+  const seen = new Set<string>();
+  const videos: string[] = [];
+  const images: string[] = [];
+  for (const item of list) {
+    const u = typeof item === 'string' ? item : item?.url || item?.download;
+    if (typeof u !== 'string' || !/^https?:\/\//i.test(u) || seen.has(u)) continue;
+    seen.add(u);
+    const tokenInfo = inspectMediaTokenUrl(u);
+    if (item?.type === 'image' || (tokenInfo.isImage && item?.type !== 'video')) {
+      images.push(u);
+    } else {
+      videos.push(u);
+      if (tokenInfo.directCdnUrl && !seen.has(tokenInfo.directCdnUrl)) {
+        seen.add(tokenInfo.directCdnUrl);
+        videos.push(tokenInfo.directCdnUrl);
+      }
+    }
+  }
+  if (videos.length === 0 && images.length === 0) return null;
+  return {
+    platform: 'instagram',
+    sourceUrl: targetUrl,
+    hdUrl: videos[0],
+    sdUrl: videos[1],
+    fallbackUrls: videos.slice(1),
+    imageUrls: videos.length === 0 ? images.slice(0, 6) : undefined,
+    title: typeof d?.title === 'string' && d.title.trim() ? d.title.trim() : 'Instagram Reel',
+    author: typeof d?.username === 'string' && d.username.trim() ? d.username.trim() : undefined,
+    provider: 'siputzx-fastdl',
+  };
+}
+
+// --- Instagram Individual Providers ---
+
+async function resolveInstagramViaRuhend(targetUrl: string): Promise<SocialResolvedMedia | null> {
   try {
-    const res = await axios.get(url, {
-      responseType: 'arraybuffer',
-      timeout: 15000,
-      maxContentLength: 10 * 1024 * 1024,
-      headers: {
-        'User-Agent': SOCIAL_DL_USER_AGENT,
-        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-      },
-      validateStatus: (s) => s >= 200 && s < 300,
-    });
-    const ct = String(res.headers?.['content-type'] || '').toLowerCase();
-    if (ct.includes('text/html') || ct.includes('application/json')) return null;
-    const buf = Buffer.from(res.data);
-    return buf.length > 1024 ? buf : null;
+    const { igdl2 } = require('ruhend-scraper');
+    if (typeof igdl2 !== 'function') return null;
+    const dl = await withProviderTimeout<any>(igdl2(targetUrl), 16000);
+    const list = Array.isArray(dl?.data) ? dl.data : Array.isArray(dl) ? dl : [];
+    const seen = new Set<string>();
+    const videos: string[] = [];
+    const images: string[] = [];
+    for (const item of list) {
+      const u = typeof item === 'string' ? item : item?.url || item?.download;
+      if (typeof u === 'string' && /^https?:\/\//i.test(u) && !seen.has(u)) {
+        seen.add(u);
+        const tokenInfo = inspectMediaTokenUrl(u);
+        if (item?.type === 'image' || (tokenInfo.isImage && item?.type !== 'video')) {
+          images.push(u);
+        } else {
+          videos.push(u);
+          if (tokenInfo.directCdnUrl && !seen.has(tokenInfo.directCdnUrl)) {
+            seen.add(tokenInfo.directCdnUrl);
+            videos.push(tokenInfo.directCdnUrl);
+          }
+        }
+      }
+    }
+    if (videos.length === 0 && images.length === 0) return null;
+    return {
+      platform: 'instagram',
+      sourceUrl: targetUrl,
+      hdUrl: videos[0],
+      sdUrl: videos[1],
+      fallbackUrls: videos.slice(1),
+      imageUrls: videos.length === 0 ? images.slice(0, 6) : undefined,
+      title: 'Instagram Reel',
+      provider: 'ruhend-igdl2',
+    };
   } catch {
     return null;
   }
 }
 
-export async function resolveInstagramCandidates(rawTargetUrl: string): Promise<SocialResolvedMedia[]> {
-  const targetUrl = await expandSocialShareUrl(rawTargetUrl);
-  const candidates: SocialResolvedMedia[] = [];
-
-  // Provider 1: ruhend-scraper igdl2 (SnapSave / RapidCDN engine - fast & reliable for Reels and Photo Carousels)
+async function resolveInstagramViaSiputzxFastdl(targetUrl: string): Promise<SocialResolvedMedia | null> {
   try {
-    const { igdl2 } = require('ruhend-scraper');
-    if (typeof igdl2 === 'function') {
-      const dl = await igdl2(targetUrl);
-      const list = Array.isArray(dl?.data) ? dl.data : Array.isArray(dl) ? dl : [];
-      const seen = new Set<string>();
-      const videos: string[] = [];
-      const images: string[] = [];
-      for (const item of list) {
-        const u = typeof item === 'string' ? item : item?.url || item?.download;
-        if (typeof u === 'string' && /^https?:\/\//i.test(u) && !seen.has(u)) {
-          seen.add(u);
-          const tokenInfo = inspectMediaTokenUrl(u);
-          if (item?.type === 'image' || (tokenInfo.isImage && item?.type !== 'video')) {
-            images.push(u);
-            if (tokenInfo.directCdnUrl && !seen.has(tokenInfo.directCdnUrl)) {
-              seen.add(tokenInfo.directCdnUrl);
-            }
-          } else {
-            videos.push(u);
-            if (tokenInfo.directCdnUrl && !seen.has(tokenInfo.directCdnUrl)) {
-              seen.add(tokenInfo.directCdnUrl);
-              videos.push(tokenInfo.directCdnUrl);
-            }
-          }
-        }
-      }
-      if (videos.length > 0 || images.length > 0) {
-        candidates.push({
-          platform: 'instagram',
-          sourceUrl: targetUrl,
-          hdUrl: videos[0],
-          sdUrl: videos[1],
-          fallbackUrls: videos.slice(1),
-          imageUrls: videos.length === 0 ? images.slice(0, 6) : undefined,
-          title: 'Instagram Reel',
-          provider: 'ruhend-igdl2',
-        });
-      }
-    }
-  } catch {}
+    const res = await axios.get('https://api.siputzx.my.id/api/d/fastdl', {
+      params: { url: targetUrl },
+      timeout: 11000,
+      headers: { 'User-Agent': SOCIAL_DL_USER_AGENT },
+    });
+    return parseSiputzxFastdlResponse(res.data, targetUrl);
+  } catch {
+    return null;
+  }
+}
 
-  // Provider 2: Aswin Sparky IGDL (SnapCDN engine)
+async function resolveInstagramViaAswin(targetUrl: string): Promise<SocialResolvedMedia | null> {
   try {
     const res = await axios.get('https://api-aswin-sparky.koyeb.app/api/downloader/igdl', {
       params: { url: targetUrl },
-      timeout: 12000,
+      timeout: 10000,
       headers: { 'User-Agent': SOCIAL_DL_USER_AGENT },
     });
     const list = Array.isArray(res.data?.data) ? res.data.data : [];
@@ -346,77 +521,102 @@ export async function resolveInstagramCandidates(rawTargetUrl: string): Promise<
         if (tokenInfo.directCdnUrl) videos.push(tokenInfo.directCdnUrl);
       }
     }
-    if (videos.length > 0 || images.length > 0) {
-      candidates.push({
-        platform: 'instagram',
-        sourceUrl: targetUrl,
-        hdUrl: videos[0],
-        fallbackUrls: videos.slice(1),
-        imageUrls: videos.length === 0 ? images.slice(0, 6) : undefined,
-        title: 'Instagram Reel',
-        provider: 'aswin-igdl',
-      });
-    }
-  } catch {}
+    if (videos.length === 0 && images.length === 0) return null;
+    return {
+      platform: 'instagram',
+      sourceUrl: targetUrl,
+      hdUrl: videos[0],
+      fallbackUrls: videos.slice(1),
+      imageUrls: videos.length === 0 ? images.slice(0, 6) : undefined,
+      title: 'Instagram Reel',
+      provider: 'aswin-igdl',
+    };
+  } catch {
+    return null;
+  }
+}
 
-  // Provider 3: JerryCoder Insta-v2 Cloudflare Worker
+async function resolveInstagramViaDavidCyril(targetUrl: string): Promise<SocialResolvedMedia | null> {
   try {
-    const res = await axios.get('https://jerrycoder.oggyapi.workers.dev/down/insta-v2', {
+    const res = await axios.get('https://apis.davidcyriltech.my.id/instagram', {
       params: { url: targetUrl },
       timeout: 10000,
       headers: { 'User-Agent': SOCIAL_DL_USER_AGENT },
     });
-    const r = res.data?.result || res.data?.data || res.data;
-    const videoUrl = r?.video || r?.download || r?.url;
-    if (typeof videoUrl === 'string' && /^https?:\/\//i.test(videoUrl)) {
-      const isImg = r?.type === 'image' || /\.(jpg|jpeg|png|webp)(\?|$)/i.test(videoUrl);
-      candidates.push({
-        platform: 'instagram',
-        sourceUrl: targetUrl,
-        hdUrl: isImg ? undefined : videoUrl,
-        imageUrls: isImg ? [videoUrl] : undefined,
-        title: r?.title || r?.caption || 'Instagram Reel',
-        author: r?.username || r?.author || undefined,
-        provider: 'jerrycoder-ig',
-      });
+    const r = res.data?.result || res.data?.data;
+    const list = Array.isArray(r) ? r : r ? [r] : [];
+    const videos: string[] = [];
+    const images: string[] = [];
+    for (const item of list) {
+      const u = typeof item === 'string' ? item : item?.downloadUrl || item?.url || item?.video;
+      if (typeof u !== 'string' || !/^https?:\/\//i.test(u)) continue;
+      const tokenInfo = inspectMediaTokenUrl(u);
+      if (item?.type === 'image' || (tokenInfo.isImage && item?.type !== 'video')) {
+        images.push(u);
+      } else {
+        videos.push(u);
+      }
     }
-  } catch {}
-
-  return candidates;
+    if (videos.length === 0 && images.length === 0) return null;
+    return {
+      platform: 'instagram',
+      sourceUrl: targetUrl,
+      hdUrl: videos[0],
+      fallbackUrls: videos.slice(1),
+      imageUrls: videos.length === 0 ? images.slice(0, 6) : undefined,
+      title: 'Instagram Reel',
+      provider: 'davidcyril-ig',
+    };
+  } catch {
+    return null;
+  }
 }
 
-export async function resolveFacebookCandidates(rawTargetUrl: string): Promise<SocialResolvedMedia[]> {
-  const targetUrl = await expandSocialShareUrl(rawTargetUrl);
-  const candidates: SocialResolvedMedia[] = [];
+// --- Facebook Individual Providers ---
 
-  // Provider 1: DavidCyril Facebook API (SnapCDN HD/SD - fastest & most reliable)
+async function resolveFacebookViaSiputzx(targetUrl: string): Promise<SocialResolvedMedia | null> {
+  try {
+    const res = await axios.get('https://api.siputzx.my.id/api/d/facebook', {
+      params: { url: targetUrl },
+      timeout: 10000,
+      headers: { 'User-Agent': SOCIAL_DL_USER_AGENT },
+    });
+    return parseSiputzxFacebookResponse(res.data, targetUrl);
+  } catch {
+    return null;
+  }
+}
+
+async function resolveFacebookViaDavidCyril(targetUrl: string): Promise<SocialResolvedMedia | null> {
   try {
     const dc = await axios.get('https://apis.davidcyriltech.my.id/facebook', {
       params: { url: targetUrl },
-      timeout: 12000,
+      timeout: 11000,
       headers: { 'User-Agent': SOCIAL_DL_USER_AGENT },
     });
     const dl = dc.data?.result?.downloads || dc.data?.result;
     const hd = dl?.hd?.url || dl?.hd || dl?.sd?.url || dl?.sd || dl?.url;
     const sd = dl?.sd?.url || dl?.sd || hd;
-    if (typeof hd === 'string' && /^https?:\/\//i.test(hd)) {
-      const tokenInfo = inspectMediaTokenUrl(hd);
-      const fallbacks: string[] = [];
-      if (typeof sd === 'string' && sd !== hd) fallbacks.push(sd);
-      if (tokenInfo.directCdnUrl) fallbacks.push(tokenInfo.directCdnUrl);
-      candidates.push({
-        platform: 'facebook',
-        sourceUrl: targetUrl,
-        hdUrl: hd,
-        sdUrl: typeof sd === 'string' ? sd : hd,
-        fallbackUrls: fallbacks,
-        title: dc.data?.result?.title || 'Facebook Video',
-        provider: 'davidcyril-fbdl',
-      });
-    }
-  } catch {}
+    if (typeof hd !== 'string' || !/^https?:\/\//i.test(hd)) return null;
+    const tokenInfo = inspectMediaTokenUrl(hd);
+    const fallbacks: string[] = [];
+    if (typeof sd === 'string' && sd !== hd) fallbacks.push(sd);
+    if (tokenInfo.directCdnUrl) fallbacks.push(tokenInfo.directCdnUrl);
+    return {
+      platform: 'facebook',
+      sourceUrl: targetUrl,
+      hdUrl: hd,
+      sdUrl: typeof sd === 'string' ? sd : hd,
+      fallbackUrls: fallbacks,
+      title: dc.data?.result?.title || 'Facebook Video',
+      provider: 'davidcyril-fbdl',
+    };
+  } catch {
+    return null;
+  }
+}
 
-  // Provider 2: Aswin Sparky FBDL
+async function resolveFacebookViaAswin(targetUrl: string): Promise<SocialResolvedMedia | null> {
   try {
     const res = await axios.get('https://api-aswin-sparky.koyeb.app/api/downloader/fbdl', {
       params: { url: targetUrl },
@@ -426,169 +626,252 @@ export async function resolveFacebookCandidates(rawTargetUrl: string): Promise<S
     const d = res.data?.data;
     const hd = d?.high || d?.hd || d?.low || d?.sd;
     const sd = d?.low || d?.sd || hd;
-    if (typeof hd === 'string' && /^https?:\/\//i.test(hd)) {
-      candidates.push({
-        platform: 'facebook',
-        sourceUrl: targetUrl,
-        hdUrl: hd,
-        sdUrl: sd,
-        title: d?.title || 'Facebook Video',
-        provider: 'aswin-fbdl',
-      });
-    }
-  } catch {}
-
-  // Provider 3: ruhend-scraper fbdl2
-  try {
-    const { fbdl2 } = require('ruhend-scraper');
-    if (typeof fbdl2 === 'function') {
-      const res = await fbdl2(targetUrl);
-      const list = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
-      const urls = list
-        .map((item: any) => (typeof item === 'string' ? item : item?.url || item?.download))
-        .filter((u: any) => typeof u === 'string' && /^https?:\/\//i.test(u));
-      if (urls.length > 0) {
-        candidates.push({
-          platform: 'facebook',
-          sourceUrl: targetUrl,
-          hdUrl: urls[0],
-          sdUrl: urls[1] || urls[0],
-          fallbackUrls: urls.slice(1),
-          title: 'Facebook Video',
-          provider: 'ruhend-fbdl2',
-        });
-      }
-    }
-  } catch {}
-
-  return candidates;
+    if (typeof hd !== 'string' || !/^https?:\/\//i.test(hd)) return null;
+    return {
+      platform: 'facebook',
+      sourceUrl: targetUrl,
+      hdUrl: hd,
+      sdUrl: sd,
+      title: d?.title || 'Facebook Video',
+      provider: 'aswin-fbdl',
+    };
+  } catch {
+    return null;
+  }
 }
 
-async function resolveYouTubeCandidates(targetUrl: string): Promise<SocialResolvedMedia[]> {
-  const candidates: SocialResolvedMedia[] = [];
+async function resolveFacebookViaRuhend(targetUrl: string): Promise<SocialResolvedMedia | null> {
+  try {
+    const { fbdl2 } = require('ruhend-scraper');
+    if (typeof fbdl2 !== 'function') return null;
+    const res = await withProviderTimeout<any>(fbdl2(targetUrl), 12000);
+    const list = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
+    const urls = list
+      .map((item: any) => (typeof item === 'string' ? item : item?.url || item?.download))
+      .filter((u: any) => typeof u === 'string' && /^https?:\/\//i.test(u));
+    if (urls.length === 0) return null;
+    return {
+      platform: 'facebook',
+      sourceUrl: targetUrl,
+      hdUrl: urls[0],
+      sdUrl: urls[1] || urls[0],
+      fallbackUrls: urls.slice(1),
+      title: 'Facebook Video',
+      provider: 'ruhend-fbdl2',
+    };
+  } catch {
+    return null;
+  }
+}
 
-  // Normalize shorts URL or youtu.be to standard watch?v= ID when needed
+// --- YouTube Individual Providers ---
+
+function normalizeYouTubeWatchUrl(targetUrl: string): string {
   const idMatch = targetUrl.match(
     /(?:youtube\.com\/(?:watch\?.*?v=|shorts\/|embed\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/i
   );
   const videoId = idMatch?.[1] || '';
-  const watchUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : targetUrl;
+  return videoId ? `https://www.youtube.com/watch?v=${videoId}` : targetUrl;
+}
 
-  // Provider 1: Tioo YouTube Direct Backend
+async function resolveYouTubeViaTioo(targetUrl: string, watchUrl: string): Promise<SocialResolvedMedia | null> {
   try {
     const res = await axios.get('https://backend1.tioo.eu.org/YouTube', {
       params: { url: watchUrl },
-      timeout: 22000,
+      timeout: 15000,
       headers: { 'User-Agent': SOCIAL_DL_USER_AGENT },
     });
     const d = res.data;
-    if (d?.status && typeof d?.mp4 === 'string' && /^https?:\/\//i.test(d.mp4)) {
-      candidates.push({
-        platform: 'youtube',
-        sourceUrl: targetUrl,
-        hdUrl: d.mp4,
-        title: d.title || 'YouTube Short / Video',
-        author: d.author || undefined,
-        provider: 'tioo-yt',
-      });
-    }
-  } catch {}
+    if (!d?.status || typeof d?.mp4 !== 'string' || !/^https?:\/\//i.test(d.mp4)) return null;
+    return {
+      platform: 'youtube',
+      sourceUrl: targetUrl,
+      hdUrl: d.mp4,
+      title: d.title || 'YouTube Short / Video',
+      author: d.author || undefined,
+      provider: 'tioo-yt',
+    };
+  } catch {
+    return null;
+  }
+}
 
-  // Provider 2: Aswin Sparky YTV
+async function resolveYouTubeViaAswin(targetUrl: string, watchUrl: string): Promise<SocialResolvedMedia | null> {
   try {
     const res = await axios.get('https://api-aswin-sparky.koyeb.app/api/downloader/ytv', {
       params: { url: watchUrl },
-      timeout: 25000,
+      timeout: 16000,
       headers: { 'User-Agent': SOCIAL_DL_USER_AGENT },
     });
     const d = res.data?.data;
     const dlUrl = d?.url || d?.dl_link || d?.download;
-    if (typeof dlUrl === 'string' && /^https?:\/\//i.test(dlUrl)) {
-      candidates.push({
-        platform: 'youtube',
-        sourceUrl: targetUrl,
-        hdUrl: dlUrl,
-        title: d?.title || 'YouTube Short / Video',
-        provider: 'aswin-yt',
-      });
-    }
-  } catch {}
+    if (typeof dlUrl !== 'string' || !/^https?:\/\//i.test(dlUrl)) return null;
+    return {
+      platform: 'youtube',
+      sourceUrl: targetUrl,
+      hdUrl: dlUrl,
+      title: d?.title || 'YouTube Short / Video',
+      provider: 'aswin-yt',
+    };
+  } catch {
+    return null;
+  }
+}
 
-  // Provider 3: Direct ytdownloader.tech /api/resolve (IPv4)
+async function resolveYouTubeViaDavidCyril(targetUrl: string, watchUrl: string): Promise<SocialResolvedMedia | null> {
+  try {
+    const res = await axios.get('https://apis.davidcyriltech.my.id/download/ytmp4', {
+      params: { url: watchUrl },
+      timeout: 15000,
+      headers: { 'User-Agent': SOCIAL_DL_USER_AGENT },
+    });
+    return parseDavidCyrilYouTubeResponse(res.data, targetUrl);
+  } catch {
+    return null;
+  }
+}
+
+async function resolveYouTubeViaDirect(targetUrl: string, watchUrl: string): Promise<SocialResolvedMedia | null> {
   try {
     const { resolveDirectYtDownloaderVideo } = require('../bot-runtime/utils/ytFallbackAxios.cjs');
-    if (typeof resolveDirectYtDownloaderVideo === 'function') {
-      const direct = await resolveDirectYtDownloaderVideo(watchUrl);
-      if (direct?.mp4 && /^https?:\/\//i.test(direct.mp4)) {
-        candidates.push({
-          platform: 'youtube',
-          sourceUrl: targetUrl,
-          hdUrl: direct.mp4,
-          title: direct.title || 'YouTube Short / Video',
-          author: direct.author || undefined,
-          provider: 'ytdownloader-direct',
-        });
-      }
-    }
-  } catch {}
+    if (typeof resolveDirectYtDownloaderVideo !== 'function') return null;
+    const direct = await withProviderTimeout<any>(resolveDirectYtDownloaderVideo(watchUrl), 15000);
+    if (!direct?.mp4 || !/^https?:\/\//i.test(direct.mp4)) return null;
+    return {
+      platform: 'youtube',
+      sourceUrl: targetUrl,
+      hdUrl: direct.mp4,
+      title: direct.title || 'YouTube Short / Video',
+      author: direct.author || undefined,
+      provider: 'ytdownloader-direct',
+    };
+  } catch {
+    return null;
+  }
+}
 
-  return candidates;
+export async function resolveInstagramCandidates(rawTargetUrl: string): Promise<SocialResolvedMedia[]> {
+  const targetUrl = await expandSocialShareUrl(rawTargetUrl);
+  const settled = await Promise.allSettled([
+    resolveInstagramViaRuhend(targetUrl),
+    resolveInstagramViaSiputzxFastdl(targetUrl),
+    resolveInstagramViaAswin(targetUrl),
+    resolveInstagramViaDavidCyril(targetUrl),
+  ]);
+  return settled
+    .map((r) => (r.status === 'fulfilled' ? r.value : null))
+    .filter((x): x is SocialResolvedMedia => Boolean(x));
+}
+
+export async function resolveFacebookCandidates(rawTargetUrl: string): Promise<SocialResolvedMedia[]> {
+  const targetUrl = await expandSocialShareUrl(rawTargetUrl);
+  const settled = await Promise.allSettled([
+    resolveFacebookViaSiputzx(targetUrl),
+    resolveFacebookViaDavidCyril(targetUrl),
+    resolveFacebookViaAswin(targetUrl),
+    resolveFacebookViaRuhend(targetUrl),
+  ]);
+  return settled
+    .map((r) => (r.status === 'fulfilled' ? r.value : null))
+    .filter((x): x is SocialResolvedMedia => Boolean(x));
+}
+
+async function tryDownloadResolvedMedia(
+  media: SocialResolvedMedia,
+  platform: SocialPlatform
+): Promise<AutoSocialDownloadResult | null> {
+  // 1. Try video candidates (HD first, then SD & fallbacks)
+  const seenUrls = new Set<string>();
+  const videoUrls: Array<{ url: string; isHd: boolean }> = [];
+  const addUrl = (u: string | undefined, isHd: boolean) => {
+    if (!u || seenUrls.has(u)) return;
+    seenUrls.add(u);
+    videoUrls.push({ url: u, isHd });
+  };
+  addUrl(media.hdUrl, true);
+  addUrl(media.sdUrl, false);
+  for (const u of media.fallbackUrls || []) addUrl(u, false);
+
+  for (const cand of videoUrls) {
+    const stream = await fetchVerifiedVideoStream(cand.url, platform);
+    if (stream && (stream.buffer || stream.streamUrl)) {
+      return {
+        kind: 'video',
+        platform,
+        media,
+        video: {
+          buffer: stream.buffer,
+          streamUrl: stream.streamUrl,
+          isHd: cand.isHd,
+          sourceUrl: cand.url,
+          sizeBytes: stream.sizeBytes,
+        },
+      };
+    }
+  }
+
+  // 2. Try image candidates (e.g. Instagram photo carousel)
+  if (Array.isArray(media.imageUrls) && media.imageUrls.length > 0) {
+    const buffers: Buffer[] = [];
+    for (const imgUrl of media.imageUrls.slice(0, 6)) {
+      const buf = await fetchVerifiedImageStream(imgUrl);
+      if (buf) buffers.push(buf);
+    }
+    if (buffers.length > 0) {
+      return {
+        kind: 'images',
+        platform,
+        media,
+        images: buffers,
+      };
+    }
+  }
+
+  return null;
 }
 
 /**
  * Resolves and downloads verified binary media for Instagram, Facebook, or YouTube links.
+ * Uses a fast provider-by-provider lazy pipeline: returns immediately as soon as the fastest
+ * provider delivers a verified video/image buffer instead of waiting for slow fallbacks!
  */
 export async function resolveAndDownloadSocialMedia(
   link: DetectedSocialLink
 ): Promise<AutoSocialDownloadResult> {
-  const candidates =
-    link.platform === 'instagram'
-      ? await resolveInstagramCandidates(link.url)
-      : link.platform === 'facebook'
-      ? await resolveFacebookCandidates(link.url)
-      : await resolveYouTubeCandidates(link.url);
+  const targetUrl =
+    link.platform === 'youtube' ? link.url : await expandSocialShareUrl(link.url);
 
-  for (const media of candidates) {
-    // 1. Try video candidates (HD first, then SD & fallbacks)
-    const videoUrls = [
-      ...(media.hdUrl ? [{ url: media.hdUrl, isHd: true }] : []),
-      ...(media.sdUrl && media.sdUrl !== media.hdUrl ? [{ url: media.sdUrl, isHd: false }] : []),
-      ...(media.fallbackUrls || []).map((u) => ({ url: u, isHd: false })),
+  let providers: Array<() => Promise<SocialResolvedMedia | null>>;
+  if (link.platform === 'instagram') {
+    providers = [
+      () => resolveInstagramViaRuhend(targetUrl),
+      () => resolveInstagramViaSiputzxFastdl(targetUrl),
+      () => resolveInstagramViaAswin(targetUrl),
+      () => resolveInstagramViaDavidCyril(targetUrl),
     ];
+  } else if (link.platform === 'facebook') {
+    providers = [
+      () => resolveFacebookViaSiputzx(targetUrl),
+      () => resolveFacebookViaDavidCyril(targetUrl),
+      () => resolveFacebookViaAswin(targetUrl),
+      () => resolveFacebookViaRuhend(targetUrl),
+    ];
+  } else {
+    const watchUrl = normalizeYouTubeWatchUrl(targetUrl);
+    providers = [
+      () => resolveYouTubeViaTioo(targetUrl, watchUrl),
+      () => resolveYouTubeViaAswin(targetUrl, watchUrl),
+      () => resolveYouTubeViaDavidCyril(targetUrl, watchUrl),
+      () => resolveYouTubeViaDirect(targetUrl, watchUrl),
+    ];
+  }
 
-    for (const cand of videoUrls) {
-      const stream = await fetchVerifiedVideoStream(cand.url, link.platform);
-      if (stream && (stream.buffer || stream.streamUrl)) {
-        return {
-          kind: 'video',
-          platform: link.platform,
-          media,
-          video: {
-            buffer: stream.buffer,
-            streamUrl: stream.streamUrl,
-            isHd: cand.isHd,
-            sourceUrl: cand.url,
-            sizeBytes: stream.sizeBytes,
-          },
-        };
-      }
-    }
-
-    // 2. Try image candidates (e.g. Instagram photo carousel)
-    if (Array.isArray(media.imageUrls) && media.imageUrls.length > 0) {
-      const buffers: Buffer[] = [];
-      for (const imgUrl of media.imageUrls.slice(0, 6)) {
-        const buf = await fetchVerifiedImageStream(imgUrl);
-        if (buf) buffers.push(buf);
-      }
-      if (buffers.length > 0) {
-        return {
-          kind: 'images',
-          platform: link.platform,
-          media,
-          images: buffers,
-        };
-      }
+  for (const runProvider of providers) {
+    const media = await runProvider().catch(() => null);
+    if (!media) continue;
+    const downloaded = await tryDownloadResolvedMedia(media, link.platform);
+    if (downloaded) {
+      return downloaded;
     }
   }
 

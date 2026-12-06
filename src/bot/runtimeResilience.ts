@@ -241,6 +241,73 @@ export function computeReconnectDelayMs(params: {
   return Math.min(Math.round(2500 * Math.pow(1.3, Math.min(attempts, 8))) + jitter, 45000);
 }
 
+export interface DisconnectAutoClearDecision {
+  shouldAutoClear: boolean;
+  reason:
+    | 'keep_reconnecting'
+    | 'restart_required'
+    | 'shutting_down'
+    | 'logged_out'
+    | 'forbidden'
+    | 'multidevice_mismatch'
+    | 'bad_session'
+    | 'connection_replaced'
+    | 'max_reconnect_failed';
+}
+
+/**
+ * Decides whether a disconnected WhatsApp session should be automatically cleared
+ * (removing socket, disk folder, SQLite records, connected_accounts row, and Cloud Vault entry)
+ * vs. retrying a brief transient network reconnect.
+ *
+ * - Immediate clear (0ms): 401 (loggedOut), 403 (forbidden/banned), 411 (multideviceMismatch), 500 (badSession).
+ * - Fast clear after failed retries: 440 (connectionReplaced) after >= 3 attempts; other transient drops after >= 5 consecutive failures.
+ * - Never clear on 515 (normal post-pair restart) or graceful server shutdown.
+ */
+export function evaluateDisconnectAutoClear(params: {
+  statusCode?: number;
+  consecutiveFailures?: number;
+  isShuttingDown?: boolean;
+  maxTransientFailures?: number;
+  maxReplacedFailures?: number;
+}): DisconnectAutoClearDecision {
+  if (params.isShuttingDown) {
+    return { shouldAutoClear: false, reason: 'shutting_down' };
+  }
+
+  const code = params.statusCode;
+  if (code === 515) {
+    return { shouldAutoClear: false, reason: 'restart_required' };
+  }
+
+  if (code === 401) {
+    return { shouldAutoClear: true, reason: 'logged_out' };
+  }
+  if (code === 403) {
+    return { shouldAutoClear: true, reason: 'forbidden' };
+  }
+  if (code === 411) {
+    return { shouldAutoClear: true, reason: 'multidevice_mismatch' };
+  }
+  if (code === 500) {
+    return { shouldAutoClear: true, reason: 'bad_session' };
+  }
+
+  const failures = Math.max(0, Math.floor(params.consecutiveFailures || 0));
+  const maxReplaced = Math.max(1, params.maxReplacedFailures ?? 3);
+  const maxTransient = Math.max(1, params.maxTransientFailures ?? 5);
+
+  if (code === 440 && failures >= maxReplaced) {
+    return { shouldAutoClear: true, reason: 'connection_replaced' };
+  }
+
+  if (failures >= maxTransient) {
+    return { shouldAutoClear: true, reason: 'max_reconnect_failed' };
+  }
+
+  return { shouldAutoClear: false, reason: 'keep_reconnecting' };
+}
+
 export type WaVersionTuple = [number, number, number];
 
 export const DEFAULT_FALLBACK_WA_VERSION: WaVersionTuple = [2, 3000, 1056616254];

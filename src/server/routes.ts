@@ -967,6 +967,8 @@ apiRouter.get('/admin/overview', requireAdminAuth, (_req: Request, res: Response
 
 // Connected Sessions listing and details
 apiRouter.get('/admin/sessions', requireAdminAuth, (_req: Request, res: Response) => {
+  // Auto-prune any stale disconnected account rows so admin console always reflects live paired sessions
+  botDb.removeDisconnectedAccounts();
   const status = whatsappService.getStatus();
   const registeredAccounts = botDb.getConnectedAccounts();
   const sessionString = whatsappService.getSessionString();
@@ -974,7 +976,7 @@ apiRouter.get('/admin/sessions', requireAdminAuth, (_req: Request, res: Response
   const sessions: any[] = [];
   const seenPhones = new Set<string>();
 
-  // 1. Current runtime active session
+  // 1. Current runtime active primary session
   if (status.hasSession || status.phoneNumber || status.connected) {
     const activePhone = status.phoneNumber || (status.userJid ? status.userJid.split('@')[0] : 'Unknown');
     seenPhones.add(activePhone);
@@ -993,21 +995,21 @@ apiRouter.get('/admin/sessions', requireAdminAuth, (_req: Request, res: Response
     });
   }
 
-  // 2. Previously paired accounts preserved in persistent database
+  // 2. Live secondary paired accounts
   for (const acc of registeredAccounts) {
     if (!seenPhones.has(acc.phone_number)) {
       seenPhones.add(acc.phone_number);
-      const isAccActive = acc.status === 'active' && status.connected;
+      const isAccActive = whatsappService.isPhonePairedLocally(acc.phone_number);
       sessions.push({
         id: `account-${acc.phone_number}`,
         phoneNumber: acc.phone_number,
-        connectionStatus: isAccActive ? 'open' : (acc.status === 'disconnected' ? 'disconnected' : 'standby'),
+        connectionStatus: isAccActive ? 'open' : 'connecting',
         botWorkerStatus: isAccActive ? 'operational' : 'standby',
         connectedAt: acc.last_connected_at,
         lastActivityAt: acc.last_connected_at,
         processedMessagesCount: 0,
         executedCommandsCount: 0,
-        sessionHealth: isAccActive ? 'Optimal' : (acc.status === 'disconnected' ? 'Unlinked' : 'Standby'),
+        sessionHealth: isAccActive ? 'Optimal' : 'Standby',
         userJid: acc.user_jid,
         displayName: acc.display_name,
         isPrimary: false,
@@ -1019,7 +1021,7 @@ apiRouter.get('/admin/sessions', requireAdminAuth, (_req: Request, res: Response
     success: true,
     data: {
       sessions,
-      activeCount: status.connected ? 1 : 0,
+      activeCount: whatsappService.getActiveSessionCount(),
       sessionString,
       hasBackup: !!latestBackup,
       backupUpdated: latestBackup?.updated_at || null,
