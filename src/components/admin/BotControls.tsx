@@ -239,13 +239,13 @@ export const BotControls: React.FC<BotControlsProps> = ({
             {recentLogs.slice(0, 8).map((l) => (
               <div
                 key={l.id}
-                className="p-2.5 rounded-xl bg-slate-50/90 border border-slate-200/70 flex items-start gap-2"
+                className="p-2.5 rounded-xl bg-slate-50/90 border border-slate-200/70 flex items-start gap-2 min-w-0"
               >
                 <span className="text-[10px] text-slate-400 font-bold shrink-0 tabular-nums">
                   {l.timestamp}
                 </span>
                 <span
-                  className={`font-semibold ${
+                  className={`font-semibold break-words min-w-0 flex-1 ${
                     l.type === 'error'
                       ? 'text-rose-700'
                       : l.type === 'warn'

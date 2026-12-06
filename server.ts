@@ -103,13 +103,13 @@ const healthResponse = () => {
   const botState = whatsappService.getStatus();
   const mem = process.memoryUsage();
   const hw = clusterBalancer.getHardwareProfile();
+  const cloudVault = whatsappService.getCloudVaultStatus();
   return {
     status: 'ok',
     message: 'API Working',
     bot: 'MR ALI MD',
     connected: botState.connected,
     connectionState: botState.connectionState,
-    phoneNumber: botState.phoneNumber,
     activeSessions: whatsappService.getActiveSessionCount(),
     maxSessions: whatsappService.getMaxLocalSessionCapacity(),
     detectedRamMb: hw.detectedRamMb,
@@ -120,7 +120,9 @@ const healthResponse = () => {
     memoryUsageMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
     heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
     imageCache: getImageBufferCacheStats(),
-    cloudVault: whatsappService.getCloudVaultStatus(),
+    cloudVault: {
+      configured: Boolean(cloudVault?.configured),
+    },
     keepAlive: keepAliveService.getStatus().enabled,
     service: '24/7 Active',
   };
@@ -310,8 +312,8 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
         <div class="stat-val">${botState.connected ? '🟢 Connected' : botState.connectionState === 'connecting' ? '🔄 Reconnecting...' : '🟡 Ready to Pair'}</div>
       </div>
       <div class="stat">
-        <div class="stat-label">Linked Number</div>
-        <div class="stat-val">${botState.phoneNumber ? '+' + botState.phoneNumber.replace(/^\+/, '') : '+923402748529'}</div>
+        <div class="stat-label">Privacy &amp; Security</div>
+        <div class="stat-val">🔒 End-to-End Protected</div>
       </div>
       <div class="stat">
         <div class="stat-label">Server Uptime</div>
@@ -322,11 +324,9 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
         <div class="stat-val">${keepAliveService.getStatus().enabled ? '🟢 Enabled' : 'Paused'}</div>
       </div>
     </div>
-    <div class="url-box">Heroku Base URL: ${originUrl}</div>
+    <div class="url-box">API Status: Online · Ready for Multi-Device Pairing</div>
     <div class="btns">
       <a class="btn btn-primary" href="/bot">📱 Open Pairing Portal</a>
-      <a class="btn" href="/bot/admin">🛡️ Admin Panel</a>
-      <a class="btn" href="/health">🩺 /health JSON</a>
     </div>
   </div>
 </body>

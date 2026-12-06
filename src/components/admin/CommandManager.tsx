@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useDeferredValue } from 'react';
 import {
   Terminal,
   Plus,
@@ -100,10 +100,11 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
     }
   };
   const [searchTerm, setSearchTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [filterErrorsOnly, setFilterErrorsOnly] = useState(false);
   const [cmdPage, setCmdPage] = useState(1);
-  const CMD_PAGE_SIZE = 50;
+  const CMD_PAGE_SIZE = 30;
 
   // Categories State
   const [categoriesList, setCategoriesList] = useState<CategoryItem[]>(propCategories || []);
@@ -282,53 +283,75 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
 
   useEffect(() => {
     fetchCategories();
-    fetchMasterPrompt();
   }, [token]);
 
-  // All category names list
-  const categoryNames = Array.from(
-    new Set([
-      'General',
-      'AI',
-      'Utility',
-      'Fun',
-      'Dev',
-      'Group',
-      'Media',
-      'Anime',
-      'Owner',
-      'TextMaker',
-      ...categoriesList.map((c) => c.name),
-      ...commands.map((c) => c.category || 'General'),
-    ])
+  // All category names list (memoized)
+  const categoryNames = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          'General',
+          'AI',
+          'Utility',
+          'Fun',
+          'Dev',
+          'Group',
+          'Media',
+          'Anime',
+          'Owner',
+          'TextMaker',
+          ...categoriesList.map((c) => c.name),
+          ...commands.map((c) => c.category || 'General'),
+        ])
+      ),
+    [categoriesList, commands]
   );
 
-  // Filter commands
-  const filteredCommands = commands.filter((c) => {
-    const matchesSearch =
-      c.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      c.description.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      c.aliases.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (c.category && c.category.toLowerCase().includes(searchTerm.toLowerCase()));
-
-    const matchesCategory = selectedCategory === 'all' || c.category === selectedCategory;
-    const matchesError = !filterErrorsOnly || !!c.last_error;
-
-    return matchesSearch && matchesCategory && matchesError;
-  });
+  // Filter commands (memoized + deferred search for zero typing lag)
+  const filteredCommands = useMemo(() => {
+    const q = deferredSearchTerm.trim().toLowerCase();
+    return commands.filter((c) => {
+      if (selectedCategory !== 'all' && c.category !== selectedCategory) return false;
+      if (filterErrorsOnly && !c.last_error) return false;
+      if (!q) return true;
+      return (
+        c.name.toLowerCase().includes(q) ||
+        c.description.toLowerCase().includes(q) ||
+        c.aliases.toLowerCase().includes(q) ||
+        (c.category ? c.category.toLowerCase().includes(q) : false)
+      );
+    });
+  }, [commands, deferredSearchTerm, selectedCategory, filterErrorsOnly]);
 
   const totalCmdPages = Math.max(1, Math.ceil(filteredCommands.length / CMD_PAGE_SIZE));
   const safeCmdPage = Math.min(cmdPage, totalCmdPages);
-  const paginatedCommands = filteredCommands.slice(
-    (safeCmdPage - 1) * CMD_PAGE_SIZE,
-    safeCmdPage * CMD_PAGE_SIZE
+  const paginatedCommands = useMemo(
+    () =>
+      filteredCommands.slice(
+        (safeCmdPage - 1) * CMD_PAGE_SIZE,
+        safeCmdPage * CMD_PAGE_SIZE
+      ),
+    [filteredCommands, safeCmdPage, CMD_PAGE_SIZE]
   );
 
-  // Calculate metrics
-  const totalInstalled = commands.length;
-  const enabledCount = commands.filter((c) => c.enabled !== 0).length;
-  const jsCount = commands.filter((c) => c.is_js === 1).length;
-  const errorCount = commands.filter((c) => !!c.last_error).length;
+  // Calculate metrics (memoized single pass)
+  const { totalInstalled, enabledCount, jsCount, errorCount } = useMemo(() => {
+    let enabledC = 0;
+    let jsC = 0;
+    let errC = 0;
+    for (let i = 0; i < commands.length; i++) {
+      const c = commands[i];
+      if (c.enabled !== 0) enabledC++;
+      if (c.is_js === 1) jsC++;
+      if (c.last_error) errC++;
+    }
+    return {
+      totalInstalled: commands.length,
+      enabledCount: enabledC,
+      jsCount: jsC,
+      errorCount: errC,
+    };
+  }, [commands]);
 
   const resetForm = () => {
     setName('');

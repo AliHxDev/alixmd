@@ -28,9 +28,9 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
   const connectionState = data?.bot.connectionState ?? 'idle';
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4 sm:space-y-6">
       {/* Executive Control Banner */}
-      <div className="exec-glass rounded-3xl p-6 sm:p-7 flex flex-col md:flex-row md:items-center justify-between gap-5">
+      <div className="exec-glass rounded-2xl sm:rounded-3xl p-4 sm:p-7 flex flex-col md:flex-row md:items-center justify-between gap-4 sm:gap-5">
         <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 text-white text-[10px] font-bold uppercase tracking-wider">
@@ -84,40 +84,40 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 sm:gap-2.5 shrink-0">
           <button
             type="button"
             onClick={() => onNavigateTab('send')}
-            className="exec-sapphire-btn flex-1 sm:flex-none px-4 py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+            className="exec-sapphire-btn px-3 sm:px-4 py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer min-h-[40px]"
           >
-            <MessageSquare className="w-3.5 h-3.5" />
-            <span>Dispatch Message</span>
+            <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Dispatch</span>
           </button>
           <button
             type="button"
             onClick={onQuickRestart}
-            className="exec-util-btn flex-1 sm:flex-none px-4 py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+            className="exec-util-btn px-3 sm:px-4 py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer min-h-[40px]"
           >
-            <Zap className="w-3.5 h-3.5 text-amber-600" />
-            <span>Restart Worker</span>
+            <Zap className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+            <span className="truncate">Restart Bot</span>
           </button>
         </div>
       </div>
 
       {/* Two Column Layout: Recent Owner Audit Trail & System Specifications */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-6">
         {/* Left 2 Cols: Recent Audit Activity */}
-        <div className="lg:col-span-2 exec-glass rounded-3xl p-5 sm:p-6 space-y-4">
+        <div className="lg:col-span-2 exec-glass rounded-2xl sm:rounded-3xl p-4 sm:p-6 space-y-4 min-w-0">
           <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-200/70">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-blue-50 border border-blue-200/70 text-blue-600 flex items-center justify-center">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-blue-50 border border-blue-200/70 text-blue-600 flex items-center justify-center shrink-0">
                 <Shield className="w-4 h-4" />
               </div>
-              <div>
-                <h3 className="text-sm font-extrabold text-slate-950 tracking-tight">
+              <div className="min-w-0">
+                <h3 className="text-sm font-extrabold text-slate-950 tracking-tight truncate">
                   Recent Audit Trail
                 </h3>
-                <p className="text-[11px] text-slate-500 font-medium">
+                <p className="text-[11px] text-slate-500 font-medium truncate">
                   Latest administrative actions and supervisor events
                 </p>
               </div>
@@ -125,7 +125,7 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
             <button
               type="button"
               onClick={() => onNavigateTab('controls')}
-              className="exec-util-btn px-3 py-1.5 rounded-xl text-xs font-bold text-blue-700 inline-flex items-center gap-1 cursor-pointer"
+              className="exec-util-btn px-3 py-1.5 rounded-xl text-xs font-bold text-blue-700 inline-flex items-center gap-1 cursor-pointer shrink-0"
             >
               <span>All Logs</span>
               <ArrowUpRight className="w-3.5 h-3.5" />
@@ -141,18 +141,18 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
               data.recentAuditLogs.slice(0, 7).map((log) => (
                 <div
                   key={log.id}
-                  className="flex items-center justify-between py-3 px-2 -mx-2 rounded-xl hover:bg-blue-50/40 transition-colors text-xs gap-3"
+                  className="flex flex-col sm:flex-row sm:items-center justify-between py-3 px-2 -mx-2 rounded-xl hover:bg-blue-50/40 transition-colors text-xs gap-1.5 sm:gap-3"
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="w-2 h-2 rounded-full bg-blue-600 shrink-0" />
-                    <span className="font-bold text-blue-700 shrink-0 font-mono text-[11px] bg-blue-50 border border-blue-200/70 px-2 py-0.5 rounded-md">
+                  <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
+                    <span className="w-2 h-2 rounded-full bg-blue-600 shrink-0 hidden sm:inline-block" />
+                    <span className="font-bold text-blue-700 shrink-0 font-mono text-[10px] sm:text-[11px] bg-blue-50 border border-blue-200/70 px-2 py-0.5 rounded-md">
                       {log.action}
                     </span>
-                    <span className="text-slate-600 font-medium truncate text-xs">
+                    <span className="text-slate-600 font-medium break-words sm:truncate text-xs min-w-0">
                       {log.details}
                     </span>
                   </div>
-                  <span className="text-[11px] text-slate-500 font-mono font-semibold shrink-0 tabular-nums">
+                  <span className="text-[10px] sm:text-[11px] text-slate-500 font-mono font-semibold shrink-0 tabular-nums">
                     {new Date(log.timestamp).toLocaleTimeString()}
                   </span>
                 </div>
@@ -162,7 +162,7 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
         </div>
 
         {/* Right 1 Col: System Specifications & Quick Shortcuts */}
-        <div className="exec-glass rounded-3xl p-5 sm:p-6 space-y-4">
+        <div className="exec-glass rounded-2xl sm:rounded-3xl p-4 sm:p-6 space-y-4 min-w-0">
           <div className="flex items-center gap-2.5 pb-3 border-b border-slate-200/70">
             <div className="w-8 h-8 rounded-xl bg-indigo-50 border border-indigo-200/70 text-indigo-600 flex items-center justify-center">
               <Server className="w-4 h-4" />

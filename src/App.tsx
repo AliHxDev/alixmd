@@ -181,9 +181,9 @@ export default function App() {
               </div>
             </div>
             <div className="p-3.5 rounded-xl bg-[#050811] border border-slate-800">
-              <div className="text-[11px] uppercase font-semibold text-slate-500">Linked Number</div>
-              <div className="text-sm font-mono font-extrabold text-slate-200 mt-1">
-                +923402748529
+              <div className="text-[11px] uppercase font-semibold text-slate-500">Privacy &amp; Security</div>
+              <div className="text-sm font-extrabold text-emerald-400 mt-1">
+                🔒 End-to-End Protected
               </div>
             </div>
             <div className="p-3.5 rounded-xl bg-[#050811] border border-slate-800">
@@ -219,32 +219,15 @@ export default function App() {
             </button>
           </div>
 
-          {/* Optional Preview Switchers for Testing */}
+          {/* Primary Action */}
           <div className="pt-4 border-t border-slate-800/90 flex flex-wrap items-center justify-center gap-3 text-xs text-slate-400">
             <button
               type="button"
               onClick={() => setViewMode('portal')}
-              className="hover:text-emerald-400 underline underline-offset-4 cursor-pointer"
+              className="px-4 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-bold cursor-pointer transition-colors"
             >
-              Preview Pairing Site (/bot)
+              📱 Open Pairing Portal
             </button>
-            <span>•</span>
-            <button
-              type="button"
-              onClick={() => setViewMode('admin')}
-              className="hover:text-cyan-400 underline underline-offset-4 cursor-pointer"
-            >
-              Preview Admin Panel (/bot/admin)
-            </button>
-            <span>•</span>
-            <a
-              href="/health"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="hover:text-white font-mono underline underline-offset-4"
-            >
-              /health JSON
-            </a>
           </div>
         </div>
       </div>
@@ -253,7 +236,9 @@ export default function App() {
 
   const isStandaloneVercelPortal =
     typeof window !== 'undefined' &&
-    Boolean((window as any).__HIDE_DEPLOY_BAR__);
+    (Boolean((window as any).__HIDE_DEPLOY_BAR__) ||
+      window.location.hostname.includes('herokuapp.com') ||
+      window.location.hostname.includes('aligillani.dev'));
 
   const renderDeploySetupBar = () => {
     if (isStandaloneVercelPortal) return null;

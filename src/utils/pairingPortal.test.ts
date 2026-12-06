@@ -146,4 +146,47 @@ test('detectCompletedPairingEvent detects primary, secondary Pair Another Number
   );
   assert.ok(secondary);
   assert.equal(secondary.phoneNumber, '923002222222');
+
+  // Privacy: another user's pairing event MUST NOT match when targetPhone is different
+  assert.equal(
+    detectCompletedPairingEvent(
+      {
+        connected: true,
+        lastPairedEvent: {
+          phoneNumber: '923009999999',
+          method: 'code',
+          pairedAt: startedAt + 6_000,
+        },
+      },
+      { startedAt, method: 'code', targetPhone: '923002222222', wasConnectedAtStart: true }
+    ),
+    null
+  );
+
+  // Privacy-safe scoped confirmation ({ matched: true }) works without backend leaking phoneNumber
+  const scopedCode = detectCompletedPairingEvent(
+    {
+      connected: true,
+      matched: true,
+      matchedMethod: 'code',
+      matchedAt: startedAt + 4_000,
+    },
+    { startedAt, method: 'code', targetPhone: '923002222222', wasConnectedAtStart: true }
+  );
+  assert.ok(scopedCode);
+  assert.equal(scopedCode.phoneNumber, '923002222222');
+  assert.equal(scopedCode.method, 'code');
+
+  const scopedQr = detectCompletedPairingEvent(
+    {
+      connected: true,
+      matched: true,
+      matchedMethod: 'qr',
+      matchedAt: startedAt + 4_000,
+    },
+    { startedAt, method: 'qr', targetPhone: null, wasConnectedAtStart: true }
+  );
+  assert.ok(scopedQr);
+  assert.equal(scopedQr.phoneNumber, 'WhatsApp Device');
+  assert.equal(scopedQr.method, 'qr');
 });

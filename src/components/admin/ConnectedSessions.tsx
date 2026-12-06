@@ -147,11 +147,11 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
           />
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 text-xs">
+        <div className="flex items-center gap-2 shrink-0 text-xs w-full sm:w-auto">
           <span className="text-[11px] font-semibold text-slate-500 tabular-nums hidden md:inline">
             Showing {filteredSessions.length} of {sessions.length}
           </span>
-          <div className="flex items-center gap-1 bg-slate-100/90 p-1 rounded-xl border border-slate-200/80">
+          <div className="grid grid-cols-3 sm:flex items-center gap-1 bg-slate-100/90 p-1 rounded-xl border border-slate-200/80 w-full sm:w-auto">
             {[
               { id: 'all', label: 'All' },
               { id: 'connected', label: 'Connected' },
@@ -161,7 +161,7 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => setStatusFilter(item.id as any)}
-                className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
+                className={`px-3 py-1.5 rounded-lg font-bold transition-colors cursor-pointer text-center ${
                   statusFilter === item.id
                     ? 'bg-slate-900 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-950'

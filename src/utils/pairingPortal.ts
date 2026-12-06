@@ -256,11 +256,15 @@ export interface PairingStatusCheckInput {
   userJid?: string | null;
   connectedAt?: number | null;
   lastPairedEvent?: PairedEventSnapshot | null;
+  matched?: boolean;
+  matchedMethod?: 'code' | 'qr' | null;
+  matchedAt?: number | null;
 }
 
 /**
  * Pure helper to determine whether an active pairing attempt (primary or secondary
- * "Pair Another Number") has completed based on backend status snapshots.
+ * "Pair Another Number") has completed based on privacy-safe backend status snapshots.
+ * Never returns another user's phone number when targetPhone is specified.
  */
 export function detectCompletedPairingEvent(
   status: PairingStatusCheckInput | null | undefined,
@@ -268,27 +272,46 @@ export function detectCompletedPairingEvent(
 ): PairedEventSnapshot | null {
   if (!status || !attempt) return null;
 
+  const targetDigits = String(attempt.targetPhone || '').replace(/\D/g, '');
   // Allow small clock skew between browser and backend server (up to 3s)
   const threshold = attempt.startedAt - 3000;
 
-  // 1. Explicit lastPairedEvent recorded by backend (supports both primary & secondary/multi-device pairing)
+  // 0. Privacy-safe scoped confirmation returned by /api/pairing/status?phone=...&since=...
+  if (status.matched === true) {
+    const matchedAt = typeof status.matchedAt === 'number' && status.matchedAt > 0 ? status.matchedAt : Date.now();
+    if (matchedAt >= threshold) {
+      return {
+        phoneNumber: targetDigits || 'WhatsApp Device',
+        displayName: null,
+        method: status.matchedMethod === 'qr' || attempt.method === 'qr' ? 'qr' : 'code',
+        pairedAt: matchedAt,
+      };
+    }
+  }
+
+  // 1. Explicit lastPairedEvent recorded by backend (strictly matched to targetPhone when present)
   const evt = status.lastPairedEvent;
   if (evt && evt.phoneNumber && typeof evt.pairedAt === 'number' && evt.pairedAt >= threshold) {
-    return {
-      phoneNumber: String(evt.phoneNumber).replace(/\D/g, '') || evt.phoneNumber,
-      displayName: evt.displayName || null,
-      method: evt.method === 'qr' ? 'qr' : 'code',
-      pairedAt: evt.pairedAt,
-    };
+    const evtDigits = String(evt.phoneNumber).replace(/\D/g, '');
+    if (!targetDigits || evtDigits === targetDigits) {
+      return {
+        phoneNumber: evtDigits || evt.phoneNumber,
+        displayName: evt.displayName || null,
+        method: evt.method === 'qr' ? 'qr' : 'code',
+        pairedAt: evt.pairedAt,
+      };
+    }
   }
 
   // 2. Fallback: primary bot transitioned from disconnected -> connected during this pairing attempt
   if (status.connected && !attempt.wasConnectedAtStart) {
     const connectedAt = typeof status.connectedAt === 'number' ? status.connectedAt : Date.now();
     if (connectedAt >= threshold) {
-      const phone =
-        (status.phoneNumber || (status.userJid ? status.userJid.split('@')[0] : '') || attempt.targetPhone || '')
-          .replace(/\D/g, '');
+      const serverPhone = (status.phoneNumber || (status.userJid ? status.userJid.split('@')[0] : '')).replace(/\D/g, '');
+      if (targetDigits && serverPhone && serverPhone !== targetDigits) {
+        return null;
+      }
+      const phone = targetDigits || serverPhone;
       if (phone) {
         return {
           phoneNumber: phone,

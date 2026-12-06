@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   LayoutDashboard,
   Smartphone,
@@ -76,25 +76,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [inboxSearch, setInboxSearch] = useState('');
   const [inboxDirection, setInboxDirection] = useState<string | undefined>(undefined);
 
+  // Refs to keep callbacks stable and avoid redundant full-dashboard reloads
+  const inboxParamsRef = useRef({ page: 1, search: '', direction: undefined as string | undefined });
+  const activeTabRef = useRef<AdminTab>('overview');
+  const loadedTabsRef = useRef<Set<AdminTab>>(new Set());
+
   // Bot settings (prefix, bot_name, etc.)
   const [botSettings, setBotSettings] = useState<Record<string, string>>({});
 
   // Loading & Toasts
   const [isLoading, setIsLoading] = useState(false);
+  const [tabLoading, setTabLoading] = useState<AdminTab | null>(null);
   const [isDownloadingCommandsZip, setIsDownloadingCommandsZip] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  const addToast = (type: ToastMessage['type'], message: string) => {
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  const addToast = useCallback((type: ToastMessage['type'], message: string) => {
     const id = Math.random().toString(36).substring(2, 9);
     setToasts((prev) => [...prev, { id, type, message }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4500);
-  };
+  }, []);
 
-  const removeToast = (id: string) => {
+  const removeToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
-  };
+  }, []);
 
   // Helper for authorized API calls
   const authFetch = useCallback(
@@ -113,10 +123,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       return res;
     },
-    [token, onLogout]
+    [token, onLogout, addToast]
   );
 
-  // Fetch Overview Data
+  // Fetch Overview Data (fast & lightweight)
   const fetchOverview = useCallback(async () => {
     try {
       const res = await authFetch('/api/admin/overview');
@@ -124,6 +134,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const json = await res.json();
         if (json.success && json.data) {
           setOverviewData(json.data);
+          if (typeof json.data.totalInboxMessages === 'number') {
+            setInboxTotal((prev) => (prev === 0 ? json.data.totalInboxMessages : prev));
+          }
         }
       }
     } catch {
@@ -161,18 +174,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   }, [authFetch]);
 
-  // Fetch Inbox Messages
+  // Fetch Inbox Messages (stable dependency list via inboxParamsRef)
   const fetchInbox = useCallback(
-    async (page = inboxPage, search = inboxSearch, direction = inboxDirection) => {
+    async (page?: number, search?: string, direction?: string | null) => {
+      const targetPage = page ?? inboxParamsRef.current.page;
+      const targetSearch = search ?? inboxParamsRef.current.search;
+      const targetDirection =
+        direction === undefined
+          ? inboxParamsRef.current.direction
+          : direction === null
+            ? undefined
+            : direction;
+      inboxParamsRef.current = {
+        page: targetPage,
+        search: targetSearch,
+        direction: targetDirection,
+      };
       try {
         const limit = 20;
-        const offset = (page - 1) * limit;
+        const offset = (targetPage - 1) * limit;
         const params = new URLSearchParams({
           limit: String(limit),
           offset: String(offset),
         });
-        if (search) params.append('search', search);
-        if (direction) params.append('direction', direction);
+        if (targetSearch) params.append('search', targetSearch);
+        if (targetDirection) params.append('direction', targetDirection);
 
         const res = await authFetch(`/api/admin/inbox?${params.toString()}`);
         if (res.ok) {
@@ -186,26 +212,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         // Handled
       }
     },
-    [authFetch, inboxPage, inboxSearch, inboxDirection]
+    [authFetch]
   );
 
-  // Fetch Logs & History
+  // Fetch Logs & Restart History in parallel
   const fetchLogs = useCallback(async () => {
     try {
-      const resHistory = await authFetch('/api/admin/restart-history');
-      if (resHistory.ok) {
-        const json = await resHistory.json();
-        if (json.success && json.data) {
-          setRestartHistory(json.data);
-        }
-      }
+      const [resHistory, resLogs] = await Promise.all([
+        authFetch('/api/admin/restart-history'),
+        authFetch('/api/admin/logs'),
+      ]);
 
-      const resLogs = await authFetch('/api/admin/logs');
-      if (resLogs.ok) {
-        const json = await resLogs.json();
-        if (json.success && json.data) {
-          setRecentLogs(json.data.botLogs || []);
-        }
+      const [histJson, logsJson] = await Promise.all([
+        resHistory.ok ? resHistory.json() : Promise.resolve(null),
+        resLogs.ok ? resLogs.json() : Promise.resolve(null),
+      ]);
+
+      if (histJson?.success && histJson.data) {
+        setRestartHistory(histJson.data);
+      }
+      if (logsJson?.success && logsJson.data) {
+        setRecentLogs(logsJson.data.botLogs || []);
       }
     } catch {
       // Handled
@@ -227,29 +254,98 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   }, [authFetch]);
 
-  // Refresh everything
-  const refreshAllData = useCallback(async () => {
+  // Load only the data needed for a specific tab
+  const loadTabData = useCallback(
+    async (tab: AdminTab, showSpinner = false) => {
+      if (showSpinner) setTabLoading(tab);
+      try {
+        switch (tab) {
+          case 'overview':
+            await fetchOverview();
+            break;
+          case 'sessions':
+            await fetchSessions();
+            break;
+          case 'commands':
+            await fetchCommands();
+            break;
+          case 'inbox':
+            await fetchInbox();
+            break;
+          case 'controls':
+            await fetchLogs();
+            break;
+          case 'settings':
+            await fetchSettings();
+            break;
+          default:
+            break;
+        }
+        loadedTabsRef.current.add(tab);
+      } finally {
+        if (showSpinner) {
+          setTabLoading((curr) => (curr === tab ? null : curr));
+        }
+      }
+    },
+    [fetchOverview, fetchSessions, fetchCommands, fetchInbox, fetchLogs, fetchSettings]
+  );
+
+  // Fast targeted refresh (Overview + currently active tab only)
+  const refreshActiveData = useCallback(async () => {
     setIsLoading(true);
-    await Promise.all([
-      fetchOverview(),
-      fetchSessions(),
-      fetchCommands(),
-      fetchInbox(),
-      fetchLogs(),
-      fetchSettings(),
-    ]);
+    const current = activeTabRef.current;
+    const tasks: Promise<unknown>[] = [fetchOverview()];
+    if (current === 'sessions') tasks.push(fetchSessions());
+    else if (current === 'commands') tasks.push(fetchCommands());
+    else if (current === 'inbox') tasks.push(fetchInbox());
+    else if (current === 'controls') tasks.push(fetchLogs());
+    else if (current === 'settings') tasks.push(fetchSettings());
+    await Promise.all(tasks);
     setIsLoading(false);
   }, [fetchOverview, fetchSessions, fetchCommands, fetchInbox, fetchLogs, fetchSettings]);
 
-  // Initial load and periodic background poll
+  // Initial fast boot: fetch ONLY overview + settings in parallel (2 tiny calls instead of 7)
   useEffect(() => {
-    refreshAllData();
+    let cancelled = false;
+    setIsLoading(true);
+    Promise.all([fetchOverview(), fetchSettings()]).finally(() => {
+      if (!cancelled) {
+        loadedTabsRef.current.add('overview');
+        loadedTabsRef.current.add('settings');
+        setIsLoading(false);
+      }
+    });
+
+    // Smart visibility-aware polling (every 15s, pauses when tab is hidden)
     const interval = setInterval(() => {
+      if (document.hidden) return;
       fetchOverview();
-      fetchSessions();
-    }, 6000);
-    return () => clearInterval(interval);
-  }, [refreshAllData, fetchOverview, fetchSessions]);
+      if (activeTabRef.current === 'sessions') {
+        fetchSessions();
+      }
+    }, 15000);
+
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        fetchOverview();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [fetchOverview, fetchSettings, fetchSessions]);
+
+  // Lazy-load tab data on first visit (cached on subsequent switches for instant navigation)
+  useEffect(() => {
+    if (!loadedTabsRef.current.has(activeTab)) {
+      loadTabData(activeTab, true);
+    }
+  }, [activeTab, loadTabData]);
 
   // Handlers
   const handleRestartWorker = async (reason?: string) => {
@@ -262,7 +358,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       throw new Error(json.error || 'Worker restart failed');
     }
     addToast('success', 'Bot worker supervisor restarted successfully.');
-    await refreshAllData();
+    await Promise.all([fetchOverview(), fetchLogs()]);
   };
 
   const handleReconnectSession = async () => {
@@ -274,7 +370,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       throw new Error(json.error || 'Failed to reconnect session');
     }
     addToast('success', 'WhatsApp reconnect signal dispatched to socket.');
-    await refreshAllData();
+    await Promise.all([fetchOverview(), fetchSessions()]);
   };
 
   const handleDisconnectSession = async (sessionId: string) => {
@@ -287,7 +383,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       throw new Error(json.error || 'Failed to disconnect session');
     }
     addToast('warn', 'Session disconnected and credentials cleared.');
-    await refreshAllData();
+    await Promise.all([fetchOverview(), fetchSessions()]);
   };
 
   const handleCreateCommand = async (data: any) => {
@@ -304,8 +400,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         ? `Command .${json.data.name} created & announcement sent to ${json.notification.sent} connected numbers!`
         : `Command .${json.data.name} created successfully!`;
     addToast('success', msg);
-    await fetchCommands();
-    await fetchOverview();
+    await Promise.all([fetchCommands(), fetchOverview()]);
   };
 
   const handleUpdateCommand = async (id: number, data: any) => {
@@ -318,8 +413,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       throw new Error(json.error || 'Failed to update command');
     }
     addToast('success', `Command .${json.data.name} updated.`);
-    await fetchCommands();
-    await fetchOverview();
+    await Promise.all([fetchCommands(), fetchOverview()]);
   };
 
   const handleDeleteCommand = async (id: number) => {
@@ -331,8 +425,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       throw new Error(json.error || 'Failed to delete command');
     }
     addToast('info', 'Command deleted successfully.');
-    await fetchCommands();
-    await fetchOverview();
+    await Promise.all([fetchCommands(), fetchOverview()]);
   };
 
   const handleToggleCommand = async (id: number, enabled: boolean) => {
@@ -345,8 +438,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       throw new Error(json.error || 'Failed to toggle command');
     }
     addToast('info', `Command status set to ${enabled ? 'Enabled' : 'Disabled'}.`);
-    await fetchCommands();
-    await fetchOverview();
+    await Promise.all([fetchCommands(), fetchOverview()]);
   };
 
   const handleUploadJs = async (payloadOrFileName: any, maybeContent?: string) => {
@@ -367,8 +459,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       throw new Error(json.error || 'Script validation failed');
     }
     addToast('success', json.message || 'Script validated and registered.');
-    await fetchCommands();
-    await fetchOverview();
+    await Promise.all([fetchCommands(), fetchOverview()]);
     return json;
   };
 
@@ -412,11 +503,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       throw new Error(json.error || 'Failed to send WhatsApp message');
     }
     addToast('success', `Message dispatched to +${recipient}!`);
-    await fetchInbox();
+    if (loadedTabsRef.current.has('inbox')) {
+      fetchInbox();
+    }
+    fetchOverview();
     return json.data;
   };
 
-  const handleBroadcastMessage = async (message: string, targetType: 'all' | 'groups' | 'contacts') => {
+  const handleBroadcastMessage = async (
+    message: string,
+    targetType: 'all' | 'groups' | 'contacts'
+  ) => {
     const res = await authFetch('/api/admin/messages/broadcast', {
       method: 'POST',
       body: JSON.stringify({ message, targetType }),
@@ -425,8 +522,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!res.ok || !json.success) {
       throw new Error(json.error || 'Failed to dispatch broadcast');
     }
-    addToast('success', `Broadcast completed! Sent: ${json.data.sent}, Failed: ${json.data.failed}`);
-    await fetchInbox();
+    addToast(
+      'success',
+      `Broadcast completed! Sent: ${json.data.sent}, Failed: ${json.data.failed}`
+    );
+    if (loadedTabsRef.current.has('inbox')) {
+      fetchInbox();
+    }
+    fetchOverview();
     return json.data;
   };
 
@@ -439,8 +542,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       throw new Error(json.error || 'Failed to clear inbox');
     }
     addToast('info', json.message || 'Inbox cleared.');
-    await fetchInbox();
-    await fetchOverview();
+    await Promise.all([fetchInbox(), fetchOverview()]);
   };
 
   const handleSaveSetting = async (key: string, value: string) => {
@@ -452,6 +554,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!res.ok || !json.success) {
       throw new Error(json.error || 'Failed to save setting');
     }
+    setBotSettings((prev) => ({ ...prev, [key]: value }));
     addToast('success', `Setting "${key}" saved.`);
   };
 
@@ -464,6 +567,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!res.ok || !json.success) {
       throw new Error(json.error || 'Failed to save batch settings');
     }
+    setBotSettings((prev) => ({ ...prev, ...settingsMap }));
     addToast('success', json.message || 'Settings saved successfully.');
   };
 
@@ -476,11 +580,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     onLogout();
   };
 
+  // Derive instant KPI metrics from overviewData first so first paint is complete before lazy tabs load
   const isConnected = overviewData?.bot.connected ?? publicStatus?.connected ?? false;
   const connectedNumber = overviewData?.bot.phoneNumber ?? publicStatus?.phoneNumber ?? null;
   const officialOwnerNumber = '923402748529';
-  const enabledCommandsCount = commands.filter((c) => c.enabled !== 0).length;
-  const openSessionsCount = sessions.filter((s) => s.connectionStatus === 'open').length;
+
+  const totalCommandsCount =
+    commands.length > 0 ? commands.length : (overviewData?.totalCommands ?? 0);
+  const enabledCommandsCount =
+    commands.length > 0
+      ? commands.filter((c) => c.enabled !== 0).length
+      : (overviewData?.enabledCommands ?? 0);
+  const totalSessionsCount =
+    sessions.length > 0
+      ? sessions.length
+      : Math.max(isConnected ? 1 : 0, overviewData?.totalConnectedAccounts ?? 0);
+  const openSessionsCount =
+    sessions.length > 0
+      ? sessions.filter((s) => s.connectionStatus === 'open').length
+      : isConnected
+        ? 1
+        : 0;
+  const displayInboxTotal = inboxTotal || (overviewData?.totalInboxMessages ?? 0);
 
   const navItems: Array<{
     id: AdminTab;
@@ -490,9 +611,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     count?: number;
   }> = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard, activeIconColor: 'text-blue-400' },
-    { id: 'commands', label: 'Commands', icon: Terminal, activeIconColor: 'text-blue-400', count: commands.length },
-    { id: 'sessions', label: 'Sessions', icon: Smartphone, activeIconColor: 'text-indigo-400', count: sessions.length },
-    { id: 'inbox', label: 'Inbox', icon: Inbox, activeIconColor: 'text-emerald-400', count: inboxTotal },
+    {
+      id: 'commands',
+      label: 'Commands',
+      icon: Terminal,
+      activeIconColor: 'text-blue-400',
+      count: totalCommandsCount,
+    },
+    {
+      id: 'sessions',
+      label: 'Sessions',
+      icon: Smartphone,
+      activeIconColor: 'text-indigo-400',
+      count: totalSessionsCount,
+    },
+    {
+      id: 'inbox',
+      label: 'Inbox',
+      icon: Inbox,
+      activeIconColor: 'text-emerald-400',
+      count: displayInboxTotal,
+    },
     { id: 'autojoin', label: 'Channels', icon: Radio, activeIconColor: 'text-sky-400' },
     { id: 'send', label: 'Dispatch', icon: Send, activeIconColor: 'text-emerald-400' },
     { id: 'controls', label: 'Controls', icon: Zap, activeIconColor: 'text-amber-400' },
@@ -505,17 +644,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   return (
-    <div className="flex flex-col min-h-screen w-full">
+    <div className="flex flex-col min-h-dvh w-full overflow-x-clip">
       {/* Toast Notifications */}
       <ToastContainer toasts={toasts} onDismiss={removeToast} />
 
       {/* ================================================================= */}
-      {/* 3. STICKY EXECUTIVE TOP CONSOLE HEADER                            */}
+      {/* STICKY EXECUTIVE TOP CONSOLE HEADER (Mobile-First Responsive)     */}
       {/* ================================================================= */}
       <header className="sticky top-0 z-40 exec-header w-full">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex items-center justify-between gap-3">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-2.5 sm:py-3 flex items-center justify-between gap-2 sm:gap-3">
           {/* Left Zone */}
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
             {onBackToPublic && (
               <button
                 type="button"
@@ -528,17 +667,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
             )}
 
-            <div className="w-10 h-10 rounded-xl exec-navy flex items-center justify-center shrink-0 shadow-sm">
-              <ShieldCheck className="w-5 h-5 text-blue-400" />
+            <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl exec-navy flex items-center justify-center shrink-0 shadow-sm">
+              <ShieldCheck className="w-4 h-4 sm:w-5 sm:h-5 text-blue-400" />
             </div>
 
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 sm:gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
                 <span className="text-sm sm:text-base font-extrabold text-slate-950 tracking-tight truncate">
                   {botSettings.bot_name || 'ALI-MD BOT'}
                 </span>
                 <span className="px-1.5 sm:px-2 py-0.5 rounded-md bg-slate-900 text-white text-[9px] sm:text-[10px] font-bold uppercase tracking-wider shrink-0">
-                  ADMIN CONSOLE
+                  <span className="sm:hidden">ADMIN</span>
+                  <span className="hidden sm:inline">ADMIN CONSOLE</span>
                 </span>
                 <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200/80 text-emerald-700 text-[10px] font-bold shrink-0">
                   <span className="relative flex h-1.5 w-1.5">
@@ -549,7 +689,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </span>
               </div>
               <p className="text-[11px] text-slate-500 font-medium truncate mt-0.5">
-                Multi-Device Supervisor •{' '}
+                <span className="hidden sm:inline">Multi-Device Supervisor • </span>
                 <span className="font-mono text-slate-600">
                   +{connectedNumber || officialOwnerNumber}
                 </span>
@@ -558,12 +698,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
 
           {/* Right Zone: Streamlined Utility Controls */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setActiveTab('settings')}
               className={`exec-util-btn hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold cursor-pointer ${
-                activeTab === 'settings' ? 'ring-2 ring-blue-600/20 border-blue-300 text-blue-700' : ''
+                activeTab === 'settings'
+                  ? 'ring-2 ring-blue-600/20 border-blue-300 text-blue-700'
+                  : ''
               }`}
               title="Profile & Security Settings"
             >
@@ -588,19 +730,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <button
               type="button"
-              onClick={refreshAllData}
+              onClick={refreshActiveData}
               disabled={isLoading}
               className="exec-util-btn w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer disabled:opacity-50"
               title="Refresh Telemetry"
               aria-label="Refresh Telemetry"
             >
-              <RefreshCw className={`w-4 h-4 text-slate-600 ${isLoading ? 'animate-spin text-blue-600' : ''}`} />
+              <RefreshCw
+                className={`w-4 h-4 text-slate-600 ${isLoading ? 'animate-spin text-blue-600' : ''}`}
+              />
             </button>
 
             <button
               type="button"
               onClick={handleLogoutClick}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/80 transition-colors cursor-pointer"
+              className="inline-flex items-center justify-center gap-1.5 h-9 px-2.5 sm:px-3 rounded-xl text-xs font-bold bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/80 transition-colors cursor-pointer"
+              aria-label="Sign Out"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Sign Out</span>
@@ -610,37 +755,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       </header>
 
       {/* Main Executive Workspace Container */}
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
+      <main className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-7 space-y-4 sm:space-y-6">
         {/* =============================================================== */}
-        {/* 4. 4-CARD EXECUTIVE KPI RIBBON                                  */}
+        {/* 4-CARD EXECUTIVE KPI RIBBON                                     */}
         {/* =============================================================== */}
         <section
           aria-label="Executive KPI Summary"
-          className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4"
+          className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4"
         >
           {/* KPI 1: Commands Registry (Blue) */}
           <button
             type="button"
             onClick={() => setActiveTab('commands')}
-            className={`exec-glass exec-glass-interactive rounded-2xl p-4 sm:p-5 text-left flex flex-col justify-between gap-4 cursor-pointer ${
-              activeTab === 'commands'
-                ? 'ring-2 ring-blue-600/35 !border-blue-400'
-                : ''
+            className={`exec-glass exec-glass-interactive rounded-2xl p-3 sm:p-5 text-left flex flex-col justify-between gap-2.5 sm:gap-4 cursor-pointer min-w-0 ${
+              activeTab === 'commands' ? 'ring-2 ring-blue-600/35 !border-blue-400' : ''
             }`}
           >
-            <div className="flex items-center justify-between gap-2 w-full">
-              <span className="text-[10px] font-bold uppercase tracking-widest text-slate-500">
+            <div className="flex items-center justify-between gap-1.5 w-full min-w-0">
+              <span className="text-[10px] font-bold uppercase tracking-wider sm:tracking-widest text-slate-500 truncate">
                 Commands
               </span>
-              <span className="w-8 h-8 rounded-xl bg-blue-50 border border-blue-200/70 text-blue-600 flex items-center justify-center shrink-0">
-                <Terminal className="w-4 h-4" />
+              <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl bg-blue-50 border border-blue-200/70 text-blue-600 flex items-center justify-center shrink-0">
+                <Terminal className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               </span>
             </div>
-            <div className="flex items-end justify-between gap-2 w-full">
-              <span className="text-2xl sm:text-3xl font-extrabold text-slate-950 tabular-nums tracking-tight leading-none">
-                {commands.length}
+            <div className="flex flex-wrap items-end justify-between gap-1.5 w-full">
+              <span className="text-xl sm:text-3xl font-extrabold text-slate-950 tabular-nums tracking-tight leading-none">
+                {totalCommandsCount}
               </span>
-              <span className="px-2 py-0.5 rounded-lg bg-blue-50 text-blue-700 border border-blue-200/60 text-[10px] font-bold tabular-nums">
+              <span className="px-1.5 sm:px-2 py-0.5 rounded-md sm:rounded-lg bg-blue-50 text-blue-700 border border-blue-200/60 text-[10px] font-bold tabular-nums whitespace-nowrap">
                 {enabledCommandsCount} Active
               </span>
             </div>
@@ -650,26 +793,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab('inbox')}
-            className={`exec-glass exec-glass-interactive rounded-2xl p-4 sm:p-5 text-left flex flex-col justify-between gap-4 cursor-pointer ${
-              activeTab === 'inbox'
-                ? 'ring-2 ring-emerald-600/35 !border-emerald-400'
-                : ''
+            className={`exec-glass exec-glass-interactive rounded-2xl p-3 sm:p-5 text-left flex flex-col justify-between gap-2.5 sm:gap-4 cursor-pointer min-w-0 ${
+              activeTab === 'inbox' ? 'ring-2 ring-emerald-600/35 !border-emerald-400' : ''
             }`}
           >
-            <div className="flex items-center justify-between gap-2 w-full">
-              <span className="text-[10px] font-bold uppercase tracking-widest text-slate-500">
-                Message Traffic
+            <div className="flex items-center justify-between gap-1.5 w-full min-w-0">
+              <span className="text-[10px] font-bold uppercase tracking-wider sm:tracking-widest text-slate-500 truncate">
+                Messages
               </span>
-              <span className="w-8 h-8 rounded-xl bg-emerald-50 border border-emerald-200/70 text-emerald-600 flex items-center justify-center shrink-0">
-                <Activity className="w-4 h-4" />
+              <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl bg-emerald-50 border border-emerald-200/70 text-emerald-600 flex items-center justify-center shrink-0">
+                <Activity className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               </span>
             </div>
-            <div className="flex items-end justify-between gap-2 w-full">
-              <span className="text-2xl sm:text-3xl font-extrabold text-slate-950 tabular-nums tracking-tight leading-none">
-                {overviewData?.bot.processedMessagesCount ?? inboxTotal}
+            <div className="flex flex-wrap items-end justify-between gap-1.5 w-full">
+              <span className="text-xl sm:text-3xl font-extrabold text-slate-950 tabular-nums tracking-tight leading-none">
+                {overviewData?.bot.processedMessagesCount ?? displayInboxTotal}
               </span>
-              <span className="px-2 py-0.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200/60 text-[10px] font-bold tabular-nums">
-                {inboxTotal} Logged
+              <span className="px-1.5 sm:px-2 py-0.5 rounded-md sm:rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200/60 text-[10px] font-bold tabular-nums whitespace-nowrap">
+                {displayInboxTotal} Logged
               </span>
             </div>
           </button>
@@ -678,53 +819,49 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab('sessions')}
-            className={`exec-glass exec-glass-interactive rounded-2xl p-4 sm:p-5 text-left flex flex-col justify-between gap-4 cursor-pointer ${
-              activeTab === 'sessions'
-                ? 'ring-2 ring-indigo-600/35 !border-indigo-400'
-                : ''
+            className={`exec-glass exec-glass-interactive rounded-2xl p-3 sm:p-5 text-left flex flex-col justify-between gap-2.5 sm:gap-4 cursor-pointer min-w-0 ${
+              activeTab === 'sessions' ? 'ring-2 ring-indigo-600/35 !border-indigo-400' : ''
             }`}
           >
-            <div className="flex items-center justify-between gap-2 w-full">
-              <span className="text-[10px] font-bold uppercase tracking-widest text-slate-500">
-                Linked Sessions
+            <div className="flex items-center justify-between gap-1.5 w-full min-w-0">
+              <span className="text-[10px] font-bold uppercase tracking-wider sm:tracking-widest text-slate-500 truncate">
+                Sessions
               </span>
-              <span className="w-8 h-8 rounded-xl bg-indigo-50 border border-indigo-200/70 text-indigo-600 flex items-center justify-center shrink-0">
-                <Smartphone className="w-4 h-4" />
+              <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl bg-indigo-50 border border-indigo-200/70 text-indigo-600 flex items-center justify-center shrink-0">
+                <Smartphone className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               </span>
             </div>
-            <div className="flex items-end justify-between gap-2 w-full">
-              <span className="text-2xl sm:text-3xl font-extrabold text-slate-950 tabular-nums tracking-tight leading-none">
-                {sessions.length}
+            <div className="flex flex-wrap items-end justify-between gap-1.5 w-full">
+              <span className="text-xl sm:text-3xl font-extrabold text-slate-950 tabular-nums tracking-tight leading-none">
+                {totalSessionsCount}
               </span>
-              <span className="px-2 py-0.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200/60 text-[10px] font-bold tabular-nums">
+              <span className="px-1.5 sm:px-2 py-0.5 rounded-md sm:rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200/60 text-[10px] font-bold tabular-nums whitespace-nowrap">
                 {isConnected ? `${Math.max(1, openSessionsCount)} Online` : 'Standby'}
               </span>
             </div>
           </button>
 
-          {/* KPI 4: Worker Uptime & Alerts (Amber) */}
+          {/* KPI 4: Worker Uptime & RAM (Amber) */}
           <button
             type="button"
             onClick={() => setActiveTab('controls')}
-            className={`exec-glass exec-glass-interactive rounded-2xl p-4 sm:p-5 text-left flex flex-col justify-between gap-4 cursor-pointer ${
-              activeTab === 'controls'
-                ? 'ring-2 ring-amber-500/40 !border-amber-400'
-                : ''
+            className={`exec-glass exec-glass-interactive rounded-2xl p-3 sm:p-5 text-left flex flex-col justify-between gap-2.5 sm:gap-4 cursor-pointer min-w-0 ${
+              activeTab === 'controls' ? 'ring-2 ring-amber-500/40 !border-amber-400' : ''
             }`}
           >
-            <div className="flex items-center justify-between gap-2 w-full">
-              <span className="text-[10px] font-bold uppercase tracking-widest text-slate-500">
-                Worker Uptime
+            <div className="flex items-center justify-between gap-1.5 w-full min-w-0">
+              <span className="text-[10px] font-bold uppercase tracking-wider sm:tracking-widest text-slate-500 truncate">
+                Uptime
               </span>
-              <span className="w-8 h-8 rounded-xl bg-amber-50 border border-amber-200/80 text-amber-600 flex items-center justify-center shrink-0">
-                <Zap className="w-4 h-4" />
+              <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl bg-amber-50 border border-amber-200/80 text-amber-600 flex items-center justify-center shrink-0">
+                <Zap className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               </span>
             </div>
-            <div className="flex items-end justify-between gap-2 w-full">
-              <span className="text-2xl sm:text-3xl font-extrabold text-slate-950 tabular-nums tracking-tight leading-none">
+            <div className="flex flex-wrap items-end justify-between gap-1.5 w-full">
+              <span className="text-xl sm:text-3xl font-extrabold text-slate-950 tabular-nums tracking-tight leading-none">
                 {formatUptime(overviewData?.systemUptime ?? 0)}
               </span>
-              <span className="px-2 py-0.5 rounded-lg bg-amber-50 text-amber-800 border border-amber-200/70 text-[10px] font-bold font-mono tabular-nums">
+              <span className="px-1.5 sm:px-2 py-0.5 rounded-md sm:rounded-lg bg-amber-50 text-amber-800 border border-amber-200/70 text-[10px] font-bold font-mono tabular-nums whitespace-nowrap">
                 {overviewData?.memory.heapUsedMb ?? 0} MB
               </span>
             </div>
@@ -732,12 +869,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </section>
 
         {/* =============================================================== */}
-        {/* 5. SEGMENTED WORKSPACE NAVIGATION BAR + EMERALD CTA             */}
+        {/* RESPONSIVE WORKSPACE NAVIGATION BAR + PRIMARY CTA               */}
+        {/* Mobile (<md): 4x2 touch grid (all 8 tabs visible, zero hidden   */}
+        {/* horizontal scroll) + Create/Export bar                          */}
+        {/* Desktop (md+): sleek segmented pill bar + Emerald CTA           */}
         {/* =============================================================== */}
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="space-y-2.5 md:space-y-0 md:flex md:items-center md:justify-between md:gap-3">
+          {/* Mobile 4x2 Quick Navigation Grid */}
           <nav
-            aria-label="Admin Workspace Tabs"
-            className="exec-glass rounded-2xl p-1.5 flex items-center gap-1 overflow-x-auto no-scrollbar"
+            aria-label="Mobile Admin Workspace Tabs"
+            className="md:hidden exec-glass rounded-2xl p-1.5 grid grid-cols-4 gap-1"
           >
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -747,7 +888,71 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer shrink-0 ${
+                  className={`relative px-1.5 py-2 rounded-xl text-[11px] font-bold flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer min-h-[52px] ${
+                    isActive
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'text-slate-700 hover:text-slate-950 hover:bg-slate-100/80'
+                  }`}
+                >
+                  <Icon
+                    className={`w-4 h-4 shrink-0 ${
+                      isActive ? item.activeIconColor : 'text-slate-500'
+                    }`}
+                  />
+                  <span className="truncate max-w-full leading-none">{item.label}</span>
+                  {item.count !== undefined && item.count > 0 && (
+                    <span
+                      className={`absolute top-1 right-1 px-1 py-0.2 rounded text-[9px] font-mono font-bold tabular-nums leading-tight ${
+                        isActive ? 'bg-white/20 text-white' : 'bg-slate-200/80 text-slate-700'
+                      }`}
+                    >
+                      {item.count > 999 ? '999+' : item.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Mobile Quick Actions Row */}
+          <div className="md:hidden grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={handleCreateCommandClick}
+              className="exec-emerald-btn px-3 py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer min-h-[42px]"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Create Command</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadAllCommandsZip}
+              disabled={isDownloadingCommandsZip}
+              className="exec-util-btn px-3 py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 min-h-[42px]"
+            >
+              {isDownloadingCommandsZip ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+              ) : (
+                <Download className="w-3.5 h-3.5 text-blue-600" />
+              )}
+              <span>Export ZIP</span>
+            </button>
+          </div>
+
+          {/* Desktop Segmented Navigation Bar */}
+          <nav
+            aria-label="Admin Workspace Tabs"
+            className="hidden md:flex exec-glass rounded-2xl p-1.5 items-center gap-1 overflow-x-auto no-scrollbar"
+          >
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer shrink-0 ${
                     isActive
                       ? 'bg-slate-900 text-white shadow-sm'
                       : 'text-slate-700 hover:text-slate-950 hover:bg-slate-100/80'
@@ -762,9 +967,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {item.count !== undefined && item.count > 0 && (
                     <span
                       className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono font-bold tabular-nums ${
-                        isActive
-                          ? 'bg-white/15 text-white'
-                          : 'bg-slate-200/70 text-slate-700'
+                        isActive ? 'bg-white/15 text-white' : 'bg-slate-200/70 text-slate-700'
                       }`}
                     >
                       {item.count}
@@ -775,11 +978,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             })}
           </nav>
 
-          {/* Sleek Emerald Green Primary CTA Button */}
+          {/* Desktop Emerald Primary CTA Button */}
           <button
             type="button"
             onClick={handleCreateCommandClick}
-            className="exec-emerald-btn px-4 py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-2 cursor-pointer shrink-0"
+            className="hidden md:flex exec-emerald-btn px-4 py-2.5 rounded-xl text-xs font-bold items-center justify-center gap-2 cursor-pointer shrink-0"
           >
             <Plus className="w-4 h-4" />
             <span>Create Command</span>
@@ -790,105 +993,124 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {/* TAB WORKSPACE CONTENT                                           */}
         {/* =============================================================== */}
         <div className="pb-10">
-          {activeTab === 'overview' && (
-            <AdminOverview
-              data={overviewData}
-              onNavigateTab={(tab) => setActiveTab(tab as AdminTab)}
-              onQuickRestart={() => handleRestartWorker('Quick restart from Overview Dashboard')}
-            />
-          )}
+          {tabLoading === activeTab &&
+          ((activeTab === 'commands' && commands.length === 0) ||
+            (activeTab === 'sessions' && sessions.length === 0) ||
+            (activeTab === 'inbox' && inboxMessages.length === 0) ||
+            (activeTab === 'controls' &&
+              restartHistory.length === 0 &&
+              recentLogs.length === 0)) ? (
+            <div className="exec-glass rounded-3xl p-10 flex flex-col items-center justify-center gap-3 text-center">
+              <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+              <p className="text-xs font-bold text-slate-600">Loading workspace data...</p>
+            </div>
+          ) : (
+            <>
+              {activeTab === 'overview' && (
+                <AdminOverview
+                  data={overviewData}
+                  onNavigateTab={(tab) => setActiveTab(tab as AdminTab)}
+                  onQuickRestart={() =>
+                    handleRestartWorker('Quick restart from Overview Dashboard')
+                  }
+                />
+              )}
 
-          {activeTab === 'sessions' && (
-            <ConnectedSessions
-              sessions={sessions}
-              onRefresh={fetchSessions}
-              onReconnect={handleReconnectSession}
-              onRestartWorker={() => handleRestartWorker('Worker restarted from sessions panel')}
-              onDisconnect={handleDisconnectSession}
-              isLoading={isLoading}
-            />
-          )}
+              {activeTab === 'sessions' && (
+                <ConnectedSessions
+                  sessions={sessions}
+                  onRefresh={fetchSessions}
+                  onReconnect={handleReconnectSession}
+                  onRestartWorker={() =>
+                    handleRestartWorker('Worker restarted from sessions panel')
+                  }
+                  onDisconnect={handleDisconnectSession}
+                  isLoading={isLoading || tabLoading === 'sessions'}
+                />
+              )}
 
-          {activeTab === 'commands' && (
-            <CommandManager
-              commands={commands}
-              configuredPrefix={botSettings.prefix || '.'}
-              openCreateSignal={createCommandSignal}
-              onRefresh={fetchCommands}
-              onCreateCommand={handleCreateCommand}
-              onUpdateCommand={handleUpdateCommand}
-              onDeleteCommand={handleDeleteCommand}
-              onToggleCommand={handleToggleCommand}
-              onUploadJs={handleUploadJs}
-              onReloadCommand={handleReloadCommand}
-              onDownloadAllCommandsZip={handleDownloadAllCommandsZip}
-              isDownloadingCommandsZip={isDownloadingCommandsZip}
-              token={token}
-            />
-          )}
+              {activeTab === 'commands' && (
+                <CommandManager
+                  commands={commands}
+                  configuredPrefix={botSettings.prefix || '.'}
+                  openCreateSignal={createCommandSignal}
+                  onRefresh={fetchCommands}
+                  onCreateCommand={handleCreateCommand}
+                  onUpdateCommand={handleUpdateCommand}
+                  onDeleteCommand={handleDeleteCommand}
+                  onToggleCommand={handleToggleCommand}
+                  onUploadJs={handleUploadJs}
+                  onReloadCommand={handleReloadCommand}
+                  onDownloadAllCommandsZip={handleDownloadAllCommandsZip}
+                  isDownloadingCommandsZip={isDownloadingCommandsZip}
+                  token={token}
+                />
+              )}
 
-          {activeTab === 'inbox' && (
-            <InboxView
-              messages={inboxMessages}
-              total={inboxTotal}
-              currentPage={inboxPage}
-              pageSize={20}
-              onPageChange={(page) => {
-                setInboxPage(page);
-                fetchInbox(page, inboxSearch, inboxDirection);
-              }}
-              onSearchChange={(search) => {
-                setInboxSearch(search);
-                setInboxPage(1);
-                fetchInbox(1, search, inboxDirection);
-              }}
-              onDirectionFilter={(dir) => {
-                setInboxDirection(dir);
-                setInboxPage(1);
-                fetchInbox(1, inboxSearch, dir);
-              }}
-              onClearInbox={handleClearInbox}
-              onRefresh={() => fetchInbox(inboxPage, inboxSearch, inboxDirection)}
-              isLoading={isLoading}
-            />
-          )}
+              {activeTab === 'inbox' && (
+                <InboxView
+                  messages={inboxMessages}
+                  total={displayInboxTotal}
+                  currentPage={inboxPage}
+                  pageSize={20}
+                  onPageChange={(page) => {
+                    setInboxPage(page);
+                    fetchInbox(page, inboxSearch, inboxDirection ?? null);
+                  }}
+                  onSearchChange={(search) => {
+                    setInboxSearch(search);
+                    setInboxPage(1);
+                    fetchInbox(1, search, inboxDirection ?? null);
+                  }}
+                  onDirectionFilter={(dir) => {
+                    setInboxDirection(dir);
+                    setInboxPage(1);
+                    fetchInbox(1, inboxSearch, dir ?? null);
+                  }}
+                  onClearInbox={handleClearInbox}
+                  onRefresh={() => fetchInbox(inboxPage, inboxSearch, inboxDirection ?? null)}
+                  isLoading={isLoading || tabLoading === 'inbox'}
+                />
+              )}
 
-          {activeTab === 'autojoin' && (
-            <AutoJoinManager
-              token={token}
-              onRefresh={refreshAllData}
-              isBotConnected={isConnected}
-            />
-          )}
+              {activeTab === 'autojoin' && (
+                <AutoJoinManager
+                  token={token}
+                  onRefresh={refreshActiveData}
+                  isBotConnected={isConnected}
+                />
+              )}
 
-          {activeTab === 'send' && (
-            <MessageCenter
-              token={token}
-              connectedNumber={connectedNumber}
-              isConnected={isConnected}
-              onSendMessage={handleSendMessage}
-              onBroadcastMessage={handleBroadcastMessage}
-            />
-          )}
+              {activeTab === 'send' && (
+                <MessageCenter
+                  token={token}
+                  connectedNumber={connectedNumber}
+                  isConnected={isConnected}
+                  onSendMessage={handleSendMessage}
+                  onBroadcastMessage={handleBroadcastMessage}
+                />
+              )}
 
-          {activeTab === 'controls' && (
-            <BotControls
-              onRestartWorker={handleRestartWorker}
-              onReconnectSession={handleReconnectSession}
-              restartHistory={restartHistory}
-              recentLogs={recentLogs}
-              workerStatus={overviewData?.bot.workerStatus}
-              isWhatsappConnected={isConnected}
-            />
-          )}
+              {activeTab === 'controls' && (
+                <BotControls
+                  onRestartWorker={handleRestartWorker}
+                  onReconnectSession={handleReconnectSession}
+                  restartHistory={restartHistory}
+                  recentLogs={recentLogs}
+                  workerStatus={overviewData?.bot.workerStatus}
+                  isWhatsappConnected={isConnected}
+                />
+              )}
 
-          {activeTab === 'settings' && (
-            <BotSettings
-              token={token}
-              onSaveSetting={handleSaveSetting}
-              onSaveBatchSettings={handleSaveBatchSettings}
-              onRefresh={refreshAllData}
-            />
+              {activeTab === 'settings' && (
+                <BotSettings
+                  token={token}
+                  onSaveSetting={handleSaveSetting}
+                  onSaveBatchSettings={handleSaveBatchSettings}
+                  onRefresh={refreshActiveData}
+                />
+              )}
+            </>
           )}
         </div>
       </main>

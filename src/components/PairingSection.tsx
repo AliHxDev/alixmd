@@ -142,7 +142,7 @@ export const PairingSection: React.FC<PairingSectionProps> = ({
           </p>
 
           <div className="py-2 px-4 rounded-xl bg-slate-950/70 border border-slate-800 text-xs text-slate-300 inline-block font-mono">
-            Linked Number: <strong className="text-emerald-400">+{status?.phoneNumber || status?.userJid?.split('@')[0] || 'Active'}</strong>
+            Session Status: <strong className="text-emerald-400">🔒 Active &amp; Privacy Protected</strong>
           </div>
 
           <div className="pt-2 text-xs text-slate-400">

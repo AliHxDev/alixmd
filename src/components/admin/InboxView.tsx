@@ -120,13 +120,13 @@ export const InboxView: React.FC<InboxViewProps> = ({
           </button>
         </form>
 
-        <div className="flex items-center gap-1 bg-slate-100/90 p-1 rounded-xl border border-slate-200/80 shrink-0 text-xs">
+        <div className="grid grid-cols-3 sm:flex items-center gap-1 bg-slate-100/90 p-1 rounded-xl border border-slate-200/80 shrink-0 text-xs">
           {(['all', 'in', 'out'] as const).map((dir) => (
             <button
               key={dir}
               type="button"
               onClick={() => handleDirectionChange(dir)}
-              className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
+              className={`px-3 py-1.5 rounded-lg font-bold transition-colors cursor-pointer text-center ${
                 selectedDirection === dir
                   ? 'bg-slate-900 text-white shadow-xs'
                   : 'text-slate-600 hover:text-slate-950'
@@ -207,7 +207,7 @@ export const InboxView: React.FC<InboxViewProps> = ({
                   </span>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-slate-50/90 border border-slate-200/75 text-xs text-slate-800 whitespace-pre-wrap font-mono leading-relaxed">
+                <div className="p-3 sm:p-3.5 rounded-xl bg-slate-50/90 border border-slate-200/75 text-xs text-slate-800 whitespace-pre-wrap break-words font-mono leading-relaxed overflow-hidden">
                   {m.text}
                 </div>
               </div>

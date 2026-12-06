@@ -72,24 +72,93 @@ apiRouter.get('/ping', (_req: Request, res: Response) => {
 
 apiRouter.get('/status', (_req: Request, res: Response) => {
   const status = whatsappService.getStatus();
-  res.json({ success: true, data: status });
-});
-
-// Alias for pairing status check
-apiRouter.get('/pairing/status', (_req: Request, res: Response) => {
-  const status = whatsappService.getStatus();
+  // Privacy-safe public operational status: NEVER expose user phone numbers, JIDs, or pairing codes publicly
   res.json({
     success: true,
     data: {
       connected: status.connected,
       connectionState: status.connectionState,
-      pairingCode: status.pairingCode,
-      phoneNumber: status.phoneNumber,
-      userJid: status.userJid,
+      workerStatus: status.workerStatus,
       connectedAt: status.connectedAt,
-      lastPairedEvent: status.lastPairedEvent || null,
+      lastActivityAt: status.lastActivityAt,
+      uptime: Math.floor(process.uptime()),
+      processUptimeSeconds: status.processUptimeSeconds,
+      activeSessions: whatsappService.getActiveSessionCount(),
+      maxSessions: whatsappService.getMaxLocalSessionCapacity(),
+      hasSession: status.hasSession,
+    },
+  });
+});
+
+// Privacy-safe scoped pairing status check (NEVER exposes other users' phone numbers, JIDs, or codes)
+apiRouter.get('/pairing/status', (req: Request, res: Response) => {
+  const status = whatsappService.getStatus();
+  const reqPhone = String(req.query.phone || '').replace(/\D/g, '');
+  const reqMethod = String(req.query.method || '').toLowerCase();
+  const sinceRaw = Number(req.query.since || 0);
+  const threshold = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw - 5000 : 0;
+
+  let matched = false;
+  let matchedMethod: 'code' | 'qr' = reqMethod === 'qr' ? 'qr' : 'code';
+  let matchedAt: number | null = null;
+
+  const evt = status.lastPairedEvent;
+  if (reqPhone) {
+    const evtPhone = String(evt?.phoneNumber || '').replace(/\D/g, '');
+    if (evt && evtPhone && evtPhone === reqPhone && typeof evt.pairedAt === 'number' && evt.pairedAt >= threshold) {
+      matched = true;
+      matchedMethod = evt.method === 'qr' ? 'qr' : 'code';
+      matchedAt = evt.pairedAt;
+    } else if (status.connected) {
+      const primaryPhone = String(status.phoneNumber || (status.userJid ? status.userJid.split('@')[0] : '')).replace(/\D/g, '');
+      const connAt = typeof status.connectedAt === 'number' ? status.connectedAt : 0;
+      if (primaryPhone && primaryPhone === reqPhone && connAt >= threshold) {
+        matched = true;
+        matchedMethod = 'code';
+        matchedAt = connAt;
+      } else {
+        try {
+          const accounts = botDb.getConnectedAccounts();
+          const hit = accounts.find(
+            (a: any) =>
+              String(a.phone_number || '').replace(/\D/g, '') === reqPhone &&
+              a.status === 'active'
+          );
+          if (hit) {
+            const linkedAtMs = typeof hit.last_connected_at === 'number' ? hit.last_connected_at : 0;
+            if (!threshold || linkedAtMs >= threshold - 15000) {
+              matched = true;
+              matchedMethod = 'code';
+              matchedAt = linkedAtMs > 0 ? linkedAtMs : Date.now();
+            }
+          }
+        } catch {
+          // ignore DB lookup error
+        }
+      }
+    }
+  } else if (reqMethod === 'qr' && threshold > 0) {
+    if (evt && evt.method === 'qr' && typeof evt.pairedAt === 'number' && evt.pairedAt >= threshold) {
+      matched = true;
+      matchedMethod = 'qr';
+      matchedAt = evt.pairedAt;
+    } else if (status.connected && typeof status.connectedAt === 'number' && status.connectedAt >= threshold) {
+      matched = true;
+      matchedMethod = 'qr';
+      matchedAt = status.connectedAt;
+    }
+  }
+
+  res.json({
+    success: true,
+    data: {
+      connected: status.connected,
+      connectionState: status.connectionState,
       workerStatus: status.workerStatus,
       lastActivityAt: status.lastActivityAt,
+      matched,
+      matchedMethod: matched ? matchedMethod : null,
+      matchedAt,
     },
   });
 });
@@ -274,7 +343,6 @@ const buildClusterTelemetryPayload = () => {
     averageLatencyMs: metrics.averageLatencyMs,
     selectedNodeId,
     botConnected: botStatus.connected,
-    userJid: botStatus.userJid,
   };
 };
 
@@ -487,24 +555,25 @@ apiRouter.post('/admin/logout', requireAdminAuth, (req: Request, res: Response) 
 apiRouter.get('/admin/overview', requireAdminAuth, (_req: Request, res: Response) => {
   const botStatus = whatsappService.getStatus();
   const commands = botDb.getCommands();
-  const enabledCommands = commands.filter((c) => c.enabled);
+  let enabledCommandsCount = 0;
+  for (let i = 0; i < commands.length; i++) {
+    if (commands[i].enabled) enabledCommandsCount++;
+  }
   const categories = botDb.getCategories();
   const inbox = botDb.getInbox({ limit: 1 });
   const recentLogs = botDb.getAuditLogs(10);
   const memory = process.memoryUsage();
   const connectedAccounts = botDb.getConnectedAccounts();
-  const sessionString = whatsappService.getSessionString();
 
   res.json({
     success: true,
     data: {
       bot: botStatus,
       totalCommands: commands.length,
-      enabledCommands: enabledCommands.length,
+      enabledCommands: enabledCommandsCount,
       totalCategories: categories.length,
       totalInboxMessages: inbox.total,
       totalConnectedAccounts: connectedAccounts.length,
-      sessionString,
       memory: {
         rssMb: Math.round(memory.rss / 1024 / 1024),
         heapUsedMb: Math.round(memory.heapUsed / 1024 / 1024),
@@ -674,7 +743,7 @@ apiRouter.get('/admin/restart-history', requireAdminAuth, (_req: Request, res: R
 
 // Get all dynamic commands
 apiRouter.get('/admin/commands', requireAdminAuth, async (_req: Request, res: Response) => {
-  await whatsappService.waitForCloudVaultBootstrap(5000);
+  await whatsappService.waitForCloudVaultBootstrap(300);
   const commands = botDb.getCommands();
   res.json({ success: true, data: commands });
 });

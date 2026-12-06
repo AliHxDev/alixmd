@@ -397,7 +397,13 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
 
     const checkPairingStatus = async () => {
       try {
-        const res = await apiFetch('/api/pairing/status', {
+        const params = new URLSearchParams();
+        if (activePairAttempt.targetPhone) {
+          params.set('phone', activePairAttempt.targetPhone);
+        }
+        params.set('method', activePairAttempt.method);
+        params.set('since', String(activePairAttempt.startedAt));
+        const res = await apiFetch(`/api/pairing/status?${params.toString()}`, {
           headers: { Accept: 'application/json' },
         });
         if (!res.ok || cancelled) return;
@@ -690,20 +696,10 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
         ).slice(0, 12);
 
   const isBotConnected = status?.connected ?? false;
-  const linkedPhone = status?.phoneNumber || (status?.userJid ? status.userJid.split('@')[0] : null);
 
-  // Show the celebratory paired success card whenever a pairing just succeeded OR an active
-  // session is already connected (until the user clicks "Pair Another Number")
-  const displayedPairedSuccess: PairedEventSnapshot | null =
-    pairedSuccess ??
-    (!pairAnotherMode && isBotConnected && linkedPhone
-      ? {
-          phoneNumber: linkedPhone,
-          displayName: status?.lastPairedEvent?.displayName || null,
-          method: status?.lastPairedEvent?.method || 'code',
-          pairedAt: status?.lastPairedEvent?.pairedAt || status?.connectedAt || Date.now(),
-        }
-      : null);
+  // Privacy-first: ONLY show the paired success card for THIS visitor's own completed pairing attempt.
+  // Never display another user's phone number from global server status.
+  const displayedPairedSuccess: PairedEventSnapshot | null = pairAnotherMode ? null : pairedSuccess;
 
   const openCommandsPage = (section: string = 'All') => {
     setSelectedCategory(section);
@@ -860,7 +856,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                   <span className="h-2.5 w-2.5 rounded-full bg-emerald-500 anim-2d-radar-dot shrink-0" />
                   <span className="break-words leading-snug">
                     {isBotConnected
-                      ? `Live Session Connected · +${linkedPhone || 'Active'}`
+                      ? 'Cloud Bot Engine Online · 24/7 Multi-Device Ready'
                       : 'Baileys v7 Multi-Device · 24/7 Cloud Sync'}
                   </span>
                 </div>
@@ -985,7 +981,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                             id="paired-phone-number"
                             className="font-mono text-sm sm:text-base font-extrabold text-slate-900 tabular-nums truncate"
                           >
-                            +{displayedPairedSuccess.phoneNumber}
+                            {/^\d+$/.test(displayedPairedSuccess.phoneNumber)
+                              ? `+${displayedPairedSuccess.phoneNumber}`
+                              : displayedPairedSuccess.phoneNumber}
                           </p>
                           <p className="text-[11px] font-medium text-slate-500 truncate">
                             {displayedPairedSuccess.displayName
