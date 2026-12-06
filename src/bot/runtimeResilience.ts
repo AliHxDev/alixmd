@@ -236,9 +236,9 @@ export function computeReconnectDelayMs(params: {
     return 350;
   }
   if (params.statusCode === 440) {
-    return Math.min(8000 + attempts * 2000 + jitter, 30000);
+    return Math.min(8000 + attempts * 3000 + jitter, 45000);
   }
-  return Math.min(Math.round(2500 * Math.pow(1.3, Math.min(attempts, 8))) + jitter, 45000);
+  return Math.min(Math.round(2500 * Math.pow(1.3, Math.min(attempts, 8))) + jitter, 60000);
 }
 
 export interface DisconnectAutoClearDecision {
@@ -258,11 +258,16 @@ export interface DisconnectAutoClearDecision {
 /**
  * Decides whether a disconnected WhatsApp session should be automatically cleared
  * (removing socket, disk folder, SQLite records, connected_accounts row, and Cloud Vault entry)
- * vs. retrying a brief transient network reconnect.
+ * vs. retrying reconnect.
  *
- * - Immediate clear (0ms): 401 (loggedOut), 403 (forbidden/banned), 411 (multideviceMismatch), 500 (badSession).
- * - Fast clear after failed retries: 440 (connectionReplaced) after >= 3 attempts; other transient drops after >= 5 consecutive failures.
- * - Never clear on 515 (normal post-pair restart) or graceful server shutdown.
+ * Redeploy Safety Rule:
+ * - Immediate clear (0ms) ONLY on irreversible WhatsApp revocation:
+ *   401 (loggedOut), 403 (forbidden/banned), 411 (multideviceMismatch).
+ * - 500 (badSession): allow several retries first because Baileys can emit transient 500
+ *   during dyno restarts / stream handoffs; auto-clear only after repeated consecutive failures.
+ * - NEVER auto-clear on 440 (deploy overlap / connectionReplaced), 515 (post-pair restart),
+ *   graceful shutdown, or transient network drops (408/428/503/undefined) unless explicitly
+ *   requested by caller bounds.
  */
 export function evaluateDisconnectAutoClear(params: {
   statusCode?: number;
@@ -270,6 +275,7 @@ export function evaluateDisconnectAutoClear(params: {
   isShuttingDown?: boolean;
   maxTransientFailures?: number;
   maxReplacedFailures?: number;
+  maxBadSessionFailures?: number;
 }): DisconnectAutoClearDecision {
   if (params.isShuttingDown) {
     return { shouldAutoClear: false, reason: 'shutting_down' };
@@ -289,20 +295,30 @@ export function evaluateDisconnectAutoClear(params: {
   if (code === 411) {
     return { shouldAutoClear: true, reason: 'multidevice_mismatch' };
   }
-  if (code === 500) {
-    return { shouldAutoClear: true, reason: 'bad_session' };
-  }
 
   const failures = Math.max(0, Math.floor(params.consecutiveFailures || 0));
-  const maxReplaced = Math.max(1, params.maxReplacedFailures ?? 3);
-  const maxTransient = Math.max(1, params.maxTransientFailures ?? 5);
 
-  if (code === 440 && failures >= maxReplaced) {
-    return { shouldAutoClear: true, reason: 'connection_replaced' };
+  if (code === 500) {
+    const maxBadSession = Math.max(1, params.maxBadSessionFailures ?? 6);
+    if (failures >= maxBadSession) {
+      return { shouldAutoClear: true, reason: 'bad_session' };
+    }
+    return { shouldAutoClear: false, reason: 'keep_reconnecting' };
   }
 
-  if (failures >= maxTransient) {
-    return { shouldAutoClear: true, reason: 'max_reconnect_failed' };
+  if (code === 440) {
+    if (typeof params.maxReplacedFailures === 'number' && params.maxReplacedFailures > 0) {
+      if (failures >= params.maxReplacedFailures) {
+        return { shouldAutoClear: true, reason: 'connection_replaced' };
+      }
+    }
+    return { shouldAutoClear: false, reason: 'keep_reconnecting' };
+  }
+
+  if (typeof params.maxTransientFailures === 'number' && params.maxTransientFailures > 0) {
+    if (failures >= params.maxTransientFailures) {
+      return { shouldAutoClear: true, reason: 'max_reconnect_failed' };
+    }
   }
 
   return { shouldAutoClear: false, reason: 'keep_reconnecting' };

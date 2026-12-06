@@ -349,8 +349,8 @@ test('evaluateMemoryPressureLevel detects normal, elevated, and critical RAM thr
   assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(300), heapUsedBytes: mb(225) }), 'critical');
 });
 
-test('evaluateDisconnectAutoClear immediately purges loggedOut/forbidden/badSession/mismatch and clears persistently dead sessions', () => {
-  // Immediate auto-clear codes
+test('evaluateDisconnectAutoClear only purges permanent logout/ban/mismatch immediately and preserves sessions across 440/transient redeploy drops', () => {
+  // Immediate auto-clear codes (irreversible WhatsApp revocations)
   assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 401 }), {
     shouldAutoClear: true,
     reason: 'logged_out',
@@ -363,7 +363,13 @@ test('evaluateDisconnectAutoClear immediately purges loggedOut/forbidden/badSess
     shouldAutoClear: true,
     reason: 'multidevice_mismatch',
   });
-  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 500 }), {
+
+  // 500 badSession: tolerates transient restart resets (< 6 failures), clears after >= 6
+  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 500, consecutiveFailures: 1 }), {
+    shouldAutoClear: false,
+    reason: 'keep_reconnecting',
+  });
+  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 500, consecutiveFailures: 6 }), {
     shouldAutoClear: true,
     reason: 'bad_session',
   });
@@ -378,25 +384,16 @@ test('evaluateDisconnectAutoClear immediately purges loggedOut/forbidden/badSess
     reason: 'shutting_down',
   });
 
-  // 440 connectionReplaced: allows 2 brief handoff attempts, auto-clears on 3rd failure
-  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 440, consecutiveFailures: 2 }), {
+  // 440 connectionReplaced (deploy overlap) and transient network drops NEVER auto-purge sessions by default
+  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 440, consecutiveFailures: 12 }), {
     shouldAutoClear: false,
     reason: 'keep_reconnecting',
   });
-  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 440, consecutiveFailures: 3 }), {
-    shouldAutoClear: true,
-    reason: 'connection_replaced',
-  });
-
-  // Transient network drops (408/428/undefined): allows brief recovery, auto-clears on 5th consecutive failure
-  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 428, consecutiveFailures: 4 }), {
+  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 428, consecutiveFailures: 20 }), {
     shouldAutoClear: false,
     reason: 'keep_reconnecting',
-  });
-  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 428, consecutiveFailures: 5 }), {
-    shouldAutoClear: true,
-    reason: 'max_reconnect_failed',
   });
 });
+
 
 

@@ -1032,6 +1032,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <ConnectedSessions
                   sessions={sessions}
                   clusterSummary={sessionsClusterSummary}
+                  token={token}
                   onRefresh={fetchSessions}
                   onReconnect={handleReconnectSession}
                   onRestartWorker={() =>

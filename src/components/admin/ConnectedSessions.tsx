@@ -12,7 +12,11 @@ import {
   ShieldCheck,
   Server,
   AlertTriangle,
+  CloudUpload,
+  CheckCircle2,
+  Loader2,
 } from 'lucide-react';
+import { apiFetch } from '../../config/backendUrl.ts';
 import type { ConnectedSessionClusterSummary } from '../../types.ts';
 
 export interface ConnectedSession {
@@ -36,6 +40,7 @@ export interface ConnectedSession {
 interface ConnectedSessionsProps {
   sessions: ConnectedSession[];
   clusterSummary?: ConnectedSessionClusterSummary | null;
+  token?: string;
   onRefresh: () => void;
   onReconnect: (sessionId: string, phoneNumber?: string, workerUrl?: string | null) => Promise<void>;
   onRestartWorker: () => Promise<void>;
@@ -46,6 +51,7 @@ interface ConnectedSessionsProps {
 export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
   sessions,
   clusterSummary,
+  token,
   onRefresh,
   onReconnect,
   onRestartWorker,
@@ -56,6 +62,40 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | 'connected' | 'disconnected'>('all');
   const [serverFilter, setServerFilter] = useState<string>('all');
   const [actionLoading, setActionLoading] = useState<string | null>(null);
+  const [isBackingUp, setIsBackingUp] = useState(false);
+  const [vaultFeedback, setVaultFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const handleBackupAllServers = async () => {
+    if (!token) return;
+    setIsBackingUp(true);
+    setVaultFeedback(null);
+    try {
+      const res = await apiFetch('/api/admin/cluster/backup', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `Backup failed (HTTP ${res.status}).`);
+      }
+      setVaultFeedback({
+        type: 'success',
+        text: json.message || 'All server sessions backed up cleanly.',
+      });
+      onRefresh();
+    } catch (err: any) {
+      setVaultFeedback({
+        type: 'error',
+        text: err?.message || 'Failed to back up server sessions.',
+      });
+    } finally {
+      setIsBackingUp(false);
+    }
+  };
 
   const serverTabs = useMemo(() => {
     const map = new Map<string, { id: string; label: string; count: number }>();
@@ -159,19 +199,107 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
         </button>
       </div>
 
-      {/* Persistent Key & Session Protection Banner */}
-      <div className="exec-glass rounded-2xl p-4 flex items-center gap-3.5 text-xs">
-        <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200/80 text-emerald-600 flex items-center justify-center shrink-0">
-          <ShieldCheck className="w-5 h-5" />
+      {/* Cloud Vault & Multi-Server Redeploy Persistence Banner */}
+      {(() => {
+        const cv = clusterSummary?.cloudVault;
+        const isConfigured = cv?.configured === true;
+        const providerLabel =
+          cv?.provider === 'github-gist'
+            ? 'GitHub Encrypted Gist'
+            : cv?.provider === 'upstash'
+            ? 'Upstash Redis'
+            : cv?.provider === 'custom-url'
+            ? 'Custom Cloud Vault'
+            : 'Not Configured';
+
+        return (
+          <div
+            className={`rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 text-xs border ${
+              cv && !isConfigured
+                ? 'bg-amber-50/90 border-amber-200/90'
+                : 'exec-glass border-slate-200/80'
+            }`}
+          >
+            <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+              <div
+                className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+                  cv && !isConfigured
+                    ? 'bg-amber-100/90 border-amber-300 text-amber-700'
+                    : 'bg-emerald-50 border-emerald-200/80 text-emerald-600'
+                }`}
+              >
+                {cv && !isConfigured ? (
+                  <AlertTriangle className="w-5 h-5" />
+                ) : (
+                  <ShieldCheck className="w-5 h-5" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-extrabold text-slate-950">
+                    {cv && !isConfigured
+                      ? 'Local SQLite Only — Cloud Backup Not Set'
+                      : `Cloud Session Vault Active (${providerLabel})`}
+                  </span>
+                  {cv?.lastPushAt && (
+                    <span className="text-[10px] font-mono font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-full">
+                      Synced {new Date(cv.lastPushAt).toLocaleTimeString()}
+                    </span>
+                  )}
+                </div>
+                <span className="text-slate-600 font-medium text-[11px] leading-relaxed block mt-0.5">
+                  {cv && !isConfigured ? (
+                    <>
+                      Heroku wipes local disks on every redeploy. Add{' '}
+                      <code className="font-mono font-bold text-slate-900">GITHUB_TOKEN</code> (with{' '}
+                      <code className="font-mono font-bold text-slate-900">gist</code> scope) in Server 1
+                      Heroku Config Vars so Server 1 &amp; all worker servers survive every code update automatically.
+                    </>
+                  ) : (
+                    <>
+                      All Baileys keypairs &amp; credentials across Server 1 and worker servers are backed up to{' '}
+                      <span className="font-bold text-slate-800">{providerLabel}</span> and auto-restored on every redeploy.
+                    </>
+                  )}
+                </span>
+              </div>
+            </div>
+
+            {token && (
+              <button
+                type="button"
+                onClick={handleBackupAllServers}
+                disabled={isBackingUp || isLoading}
+                className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 self-start sm:self-center"
+              >
+                {isBackingUp ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                ) : (
+                  <CloudUpload className="w-3.5 h-3.5 text-blue-600" />
+                )}
+                <span>{isBackingUp ? 'Backing Up...' : 'Backup All Servers'}</span>
+              </button>
+            )}
+          </div>
+        );
+      })()}
+
+      {vaultFeedback && (
+        <div
+          className={`p-3 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
+            vaultFeedback.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          {vaultFeedback.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          ) : (
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+          )}
+          <span className="break-words min-w-0">{vaultFeedback.text}</span>
         </div>
-        <div>
-          <span className="font-extrabold text-slate-950 block">Persistent Session Vault Active</span>
-          <span className="text-slate-600 font-medium text-[11px] leading-relaxed">
-            All Baileys cryptographic keypairs, pre-keys, and credentials are mirrored to SQLite and cloud backups,
-            with multi-server session discovery &amp; live command sync across worker servers.
-          </span>
-        </div>
-      </div>
+      )}
 
       {/* Worker Session Fetch Warnings (if any remote worker returned auth mismatch or was unreachable) */}
       {clusterSummary && clusterSummary.workerErrors && clusterSummary.workerErrors.length > 0 && (

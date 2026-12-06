@@ -42,8 +42,85 @@ import {
 export const apiRouter = Router();
 
 clusterBalancer.setSyncSnapshotProvider(() =>
-  botDb.getClusterSyncSnapshot(keepAliveService.getStatus().renderUrl || undefined)
+  botDb.getClusterSyncSnapshot(
+    botDb.getSettings().render_url || keepAliveService.getStatus().renderUrl || undefined
+  )
 );
+
+const lastWorkerVaultBackupAt = new Map<string, number>();
+const lastWorkerVaultRestoreAt = new Map<string, number>();
+
+clusterBalancer.setOnWorkersProbed(async (workers) => {
+  if (!workers || workers.length === 0) return;
+  const settings = botDb.getSettings();
+  if (settings.is_cluster_worker === 'true') return;
+  const primaryUrl = (settings.render_url || keepAliveService.getStatus().renderUrl || '').trim();
+  const now = Date.now();
+
+  for (const w of workers) {
+    if (!w.online || !w.url) continue;
+    const wKey = w.url.trim().replace(/\/+$/, '').toLowerCase();
+    const reportedCount = Math.max(w.activeSessions || 0, w.registeredSessions ?? 0);
+    const existingBackup = botDb.getWorkerVaultBackup(wKey);
+
+    if (reportedCount === 0 && existingBackup && existingBackup.sessionCount > 0) {
+      const lastRestore = lastWorkerVaultRestoreAt.get(wKey) || 0;
+      if (now - lastRestore >= 45_000) {
+        lastWorkerVaultRestoreAt.set(wKey, now);
+        void clusterBalancer.pushWorkerVaultRestore(
+          w.url,
+          existingBackup.sessions,
+          primaryUrl || undefined
+        );
+      }
+    } else if (reportedCount > 0) {
+      const needsBackupRefresh =
+        !existingBackup ||
+        existingBackup.sessionCount !== reportedCount ||
+        now - existingBackup.updatedAt >= 300_000;
+      const lastFetch = lastWorkerVaultBackupAt.get(wKey) || 0;
+      if (needsBackupRefresh && now - lastFetch >= 20_000) {
+        lastWorkerVaultBackupAt.set(wKey, now);
+        void clusterBalancer
+          .fetchWorkerVaultExport(w.url)
+          .then((exported) => {
+            if (exported.ok && Object.keys(exported.sessions).length > 0) {
+              botDb.upsertWorkerVaultBackup(wKey, exported.sessions);
+              whatsappService.scheduleCloudVaultSync(5000, false);
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  }
+});
+
+// Background worker health, config sync & session backup sweep (every 3 minutes on Primary)
+const clusterMaintenanceInterval = setInterval(() => {
+  try {
+    const settings = botDb.getSettings();
+    if (settings.is_cluster_worker === 'true') return;
+    const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+    if (!rawWorkers) return;
+    void clusterBalancer
+      .getOrProbeWorkers(rawWorkers, settings.render_url, true)
+      .then((workers) => {
+        const primaryHash = botDb.getClusterConfigSyncHash();
+        const outOfSync = workers.filter(
+          (w) => w.online && (!w.syncHash || w.syncHash !== primaryHash)
+        );
+        if (outOfSync.length > 0) {
+          void clusterBalancer.syncStateToAllWorkers({
+            rawWorkerUrls: rawWorkers,
+            selfOrigin: settings.render_url,
+            onlyOutOfSync: true,
+          });
+        }
+      })
+      .catch(() => {});
+  } catch {}
+}, 180_000);
+if (clusterMaintenanceInterval.unref) clusterMaintenanceInterval.unref();
 
 let clusterSyncDebounceTimer: NodeJS.Timeout | null = null;
 
@@ -851,10 +928,19 @@ const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?
   const totalClusterActiveSessions =
     localActive + onlineWorkers.reduce((sum, w) => sum + (w.activeSessions || 0), 0);
 
+  const workerBackups = botDb.getAllWorkerVaultBackups();
+  const backedUpWorkerSessions = Object.values(workerBackups).reduce(
+    (sum, entry) => sum + Object.keys(entry?.sessions || {}).length,
+    0
+  );
+
   return {
     hardware: hw,
     primarySyncHash,
     outOfSyncCount: outOfSyncWorkers.length,
+    cloudVault: whatsappService.getCloudVaultStatus(),
+    backedUpWorkerCount: Object.keys(workerBackups).length,
+    backedUpWorkerSessions,
     localNode: {
       id: 'local',
       name: `Node 1 (Primary ${hw.provider})`,
@@ -1004,6 +1090,65 @@ apiRouter.post('/admin/cluster/sync', requireAdminAuth, async (req: Request, res
   }
 });
 
+// Force snapshot & encrypted Cloud Vault backup of Server 1 + all configured Worker Servers
+apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    await whatsappService.waitForCloudVaultBootstrap(3000);
+    const settings = botDb.getSettings();
+    const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+    const workers = rawWorkers
+      ? await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, true)
+      : [];
+
+    let backedUpWorkers = 0;
+    let totalSessionsBackedUp = Object.keys(whatsappService.exportLocalVaultSessions()).length;
+
+    const onlineWorkers = workers.filter((w) => w.online && w.url);
+    await Promise.all(
+      onlineWorkers.map(async (w) => {
+        const exported = await clusterBalancer.fetchWorkerVaultExport(w.url);
+        if (exported.ok) {
+          const count = Object.keys(exported.sessions).length;
+          if (count > 0) {
+            botDb.upsertWorkerVaultBackup(w.url, exported.sessions);
+            totalSessionsBackedUp += count;
+          }
+          backedUpWorkers++;
+        }
+      })
+    );
+
+    const vaultSaved = await whatsappService.syncAdminStateToCloudVault(6000);
+    const cloudVault = whatsappService.getCloudVaultStatus();
+    const cluster = await buildAdminClusterSnapshot(false);
+
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit(
+      'CLUSTER_VAULT_BACKUP',
+      `Backed up ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) (Cloud Vault: ${cloudVault.configured ? (vaultSaved ? cloudVault.provider : 'queued') : 'local SQLite only'})`,
+      ip
+    );
+
+    res.json({
+      success: true,
+      message: cloudVault.configured
+        ? vaultSaved
+          ? `All ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) backed up to encrypted Cloud Vault!`
+          : `Collected ${totalSessionsBackedUp} session(s) into local backup & queued Cloud Vault sync.`
+        : `Backed up ${totalSessionsBackedUp} session(s) into Server 1 SQLite. Set GITHUB_TOKEN on Server 1 to survive Heroku redeploys.`,
+      data: {
+        backedUpWorkers,
+        totalSessionsBackedUp,
+        vaultSaved,
+        cloudVault,
+        cluster,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to back up cluster sessions' });
+  }
+});
+
 // ==========================================
 // CLUSTER WORKER INTER-SERVER ENDPOINTS (HMAC-Authenticated)
 // ==========================================
@@ -1094,6 +1239,94 @@ apiRouter.delete('/cluster/sessions/:id', requireClusterAuth, (req: Request, res
     res.json({ success: true, message: `Removed worker session record for +${targetPhone}.` });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to delete worker session' });
+  }
+});
+
+apiRouter.get('/cluster/vault-export', requireClusterAuth, (_req: Request, res: Response) => {
+  try {
+    const sessions = whatsappService.exportLocalVaultSessions();
+    const activeCount = whatsappService.getActiveSessionCount();
+    const registeredCount = Math.max(activeCount, Object.keys(sessions).length);
+    res.json({
+      success: true,
+      data: {
+        sessions,
+        activeCount,
+        registeredCount,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to export worker vault' });
+  }
+});
+
+apiRouter.post('/cluster/vault-restore', requireClusterAuth, async (req: Request, res: Response) => {
+  try {
+    const { sessions, primaryOrigin } = req.body || {};
+    if (!sessions || typeof sessions !== 'object' || Array.isArray(sessions)) {
+      return res.status(400).json({ success: false, error: 'Invalid sessions payload.' });
+    }
+    if (typeof primaryOrigin === 'string' && primaryOrigin.trim()) {
+      botDb.updateSetting('primary_server_url', primaryOrigin.trim());
+      botDb.updateSetting('is_cluster_worker', 'true');
+    }
+    const restoredCount = await whatsappService.importClusterVaultSessions(sessions, true);
+    res.json({
+      success: true,
+      data: { restoredCount },
+      message: `Restored ${restoredCount} session(s) on worker node.`,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to restore worker vault' });
+  }
+});
+
+apiRouter.post('/cluster/worker-vault', requireClusterAuth, (req: Request, res: Response) => {
+  try {
+    const { workerUrl, sessions, updatedAt } = req.body || {};
+    const authorizedUrl = resolveAuthorizedClusterWorkerUrl(
+      typeof workerUrl === 'string' ? workerUrl : undefined
+    );
+    if (!authorizedUrl) {
+      return res.status(403).json({ success: false, error: 'Unrecognized or unauthorized cluster worker URL.' });
+    }
+    if (!sessions || typeof sessions !== 'object' || Array.isArray(sessions)) {
+      return res.status(400).json({ success: false, error: 'Invalid sessions payload.' });
+    }
+    const ts = typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? updatedAt : Date.now();
+    botDb.upsertWorkerVaultBackup(authorizedUrl, sessions, ts);
+    whatsappService.scheduleCloudVaultSync(4000, false);
+    res.json({
+      success: true,
+      data: {
+        workerUrl: authorizedUrl,
+        sessionCount: Object.keys(sessions).length,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to store worker vault backup' });
+  }
+});
+
+apiRouter.get('/cluster/worker-vault', requireClusterAuth, (req: Request, res: Response) => {
+  try {
+    const workerUrlParam = typeof req.query.workerUrl === 'string' ? req.query.workerUrl : '';
+    const authorizedUrl = resolveAuthorizedClusterWorkerUrl(workerUrlParam);
+    if (!authorizedUrl) {
+      return res.status(403).json({ success: false, error: 'Unrecognized or unauthorized cluster worker URL.' });
+    }
+    const backup = botDb.getWorkerVaultBackup(authorizedUrl);
+    res.json({
+      success: true,
+      data: backup || {
+        workerUrl: authorizedUrl,
+        sessions: {},
+        sessionCount: 0,
+        updatedAt: null,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch worker vault backup' });
   }
 });
 
@@ -1291,6 +1524,7 @@ apiRouter.get('/admin/sessions', requireAdminAuth, async (req: Request, res: Res
           totalSessions: merged.sessions.length,
           onlineSessions: merged.activeCount,
           workerErrors: merged.workerErrors,
+          cloudVault: whatsappService.getCloudVaultStatus(),
         },
         sessionString,
         hasBackup: !!latestBackup,

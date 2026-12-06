@@ -5,6 +5,9 @@ import {
   encryptVaultPayload,
   decryptVaultPayload,
   selectEssentialAuthFiles,
+  resolveExplicitGistId,
+  getVaultNodeScope,
+  isVaultOwnedByAnotherNode,
   type MultiSessionVault,
 } from './sessionCloudSync.ts';
 
@@ -162,4 +165,74 @@ test('encryptVaultPayload and decryptVaultPayload preserve autoJoins and all bot
   assert.equal(restored.autoJoins?.[1].type, 'group');
   assert.equal(restored.autoJoins?.[1].enabled, 0);
 });
+
+test('resolveExplicitGistId supports both SESSION_GIST_ID and GITHUB_GIST_ID, and worker nodes stay isolated from Primary vaults', () => {
+  assert.equal(resolveExplicitGistId({ SESSION_GIST_ID: 'gist_a' }), 'gist_a');
+  assert.equal(resolveExplicitGistId({ GITHUB_GIST_ID: 'gist_b' }), 'gist_b');
+  assert.equal(getVaultNodeScope({}), 'primary');
+  assert.equal(
+    getVaultNodeScope({
+      PRIMARY_SERVER_URL: 'https://main-bot.herokuapp.com',
+      HEROKU_APP_NAME: 'worker-bot-2',
+    }),
+    'worker-worker-bot-2'
+  );
+
+  const primaryVault: MultiSessionVault = {
+    version: 1,
+    updatedAt: Date.now(),
+    primaryPhone: '923001112233',
+    ownerUrl: 'https://main-bot.herokuapp.com',
+    ownerAppName: 'main-bot',
+    knownWorkerUrls: ['https://worker2-bot.herokuapp.com'],
+    sessions: {
+      '923001112233': {
+        phone: '923001112233',
+        role: 'primary',
+        updatedAt: Date.now(),
+        files: { 'creds.json': '{"registered":true}' },
+      },
+    },
+    workerVaults: {
+      'https://worker2-bot.herokuapp.com': {
+        workerUrl: 'https://worker2-bot.herokuapp.com',
+        updatedAt: Date.now(),
+        sessions: {
+          '923451112233': {
+            phone: '923451112233',
+            role: 'primary',
+            updatedAt: Date.now(),
+            files: { 'creds.json': '{"registered":true}' },
+          },
+        },
+      },
+    },
+  };
+
+  assert.equal(
+    isVaultOwnedByAnotherNode(primaryVault, {
+      selfUrl: 'https://main-bot.herokuapp.com',
+      selfAppName: 'main-bot',
+      isWorkerNode: false,
+    }),
+    false
+  );
+  assert.equal(
+    isVaultOwnedByAnotherNode(primaryVault, {
+      selfUrl: 'https://worker2-bot.herokuapp.com',
+      selfAppName: 'worker2-bot',
+      isWorkerNode: false,
+    }),
+    true
+  );
+
+  const env = encryptVaultPayload(primaryVault, 'cluster-secret');
+  const dec = decryptVaultPayload(env, 'cluster-secret');
+  assert.ok(dec?.workerVaults?.['https://worker2-bot.herokuapp.com']);
+  assert.equal(
+    dec?.workerVaults?.['https://worker2-bot.herokuapp.com']?.sessions['923451112233']?.phone,
+    '923451112233'
+  );
+});
+
 

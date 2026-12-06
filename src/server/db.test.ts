@@ -561,6 +561,7 @@ test('Cluster sync snapshot replicates commands, deleted built-ins, categories &
     assert.equal(workerDb.getSettings().render_url, 'https://alimd-worker2.herokuapp.com');
     assert.equal(workerDb.getSettings().cluster_worker_urls, '');
     assert.equal(workerDb.getSettings().primary_server_url, 'https://alimd-primary.herokuapp.com');
+    assert.equal(workerDb.getSettings().is_cluster_worker, 'true');
     assert.equal(workerDb.getSessionFeaturePrefs('923008889900').customPrefix, '!');
     assert.ok(workerDb.getCommandByName('clustersync'));
     assert.equal(workerDb.getCommandByName('calc'), null);
@@ -572,6 +573,28 @@ test('Cluster sync snapshot replicates commands, deleted built-ins, categories &
     assert.equal(applied2.syncHash, primaryDb.getClusterConfigSyncHash());
     assert.equal(workerDb.getCommandByName('clustersync'), null);
 
+    // Worker vault backup CRUD & Cloud Vault snapshot restore on Primary
+    primaryDb.upsertWorkerVaultBackup('https://alimd-worker2.herokuapp.com/', {
+      '923008889900': {
+        phone: '923008889900',
+        role: 'primary',
+        updatedAt: Date.now(),
+        files: { 'creds.json': '{"registered":true}' },
+      },
+    });
+    const savedBackups = primaryDb.getAllWorkerVaultBackups();
+    assert.equal(Object.keys(savedBackups).length, 1);
+    assert.ok(savedBackups['https://alimd-worker2.herokuapp.com']);
+
+    const restoredCount = workerDb.restoreWorkerVaultBackupsSnapshot(savedBackups);
+    assert.equal(restoredCount, 1);
+    const loadedBackup = workerDb.getWorkerVaultBackup('https://alimd-worker2.herokuapp.com');
+    assert.equal(loadedBackup?.sessionCount, 1);
+    assert.equal(loadedBackup?.sessions['923008889900']?.phone, '923008889900');
+
+    primaryDb.deleteWorkerVaultBackup('https://alimd-worker2.herokuapp.com');
+    assert.equal(primaryDb.getWorkerVaultBackup('https://alimd-worker2.herokuapp.com'), null);
+
     primaryDb.close();
     workerDb.close();
   } finally {
@@ -582,6 +605,7 @@ test('Cluster sync snapshot replicates commands, deleted built-ins, categories &
     }
   }
 });
+
 
 
 

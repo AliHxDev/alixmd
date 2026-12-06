@@ -99,11 +99,22 @@ export interface SessionBackupInfo {
   updatedAt: number;
 }
 
+export interface CloudVaultStatusInfo {
+  configured: boolean;
+  provider: string;
+  lastPushAt: number | null;
+  lastPullAt: number | null;
+  lastRestoredCount: number;
+  lastError: string | null;
+  gistId?: string | null;
+}
+
 export interface ConnectedSessionClusterSummary {
   totalServers: number;
   onlineServers: number;
   totalSessions: number;
   onlineSessions: number;
+  cloudVault?: CloudVaultStatusInfo;
   workerErrors: Array<{
     serverId: string;
     serverName: string;

@@ -18,6 +18,7 @@ export const NODE_LOCAL_SETTING_KEYS = new Set<string>([
   'keep_alive_enabled',
   'keep_alive_interval_minutes',
   'primary_server_url',
+  'is_cluster_worker',
   'last_cluster_sync_at',
   'deleted_builtin_commands_v1',
   'purged_all_except_menu_pair_v2',
@@ -563,6 +564,13 @@ export class BotDatabase {
         updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_cached_media_updated ON cached_media_messages(updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS worker_vault_backups (
+        worker_url TEXT PRIMARY KEY,
+        sessions_json TEXT NOT NULL,
+        session_count INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
     `);
 
     // Migration columns for existing database
@@ -1598,6 +1606,7 @@ export class BotDatabase {
 
     if (payload.primaryUrl && typeof payload.primaryUrl === 'string' && payload.primaryUrl.trim()) {
       this.updateSetting('primary_server_url', payload.primaryUrl.trim());
+      this.updateSetting('is_cluster_worker', 'true');
     }
     this.updateSetting('last_cluster_sync_at', String(Date.now()));
 
@@ -2540,6 +2549,112 @@ export class BotDatabase {
     } catch {
       return null;
     }
+  }
+
+  public upsertWorkerVaultBackup(
+    workerUrl: string,
+    sessions: Record<string, any>,
+    updatedAt = Date.now()
+  ): void {
+    const cleanUrl = String(workerUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+    if (!cleanUrl || !sessions || typeof sessions !== 'object') return;
+    const count = Object.keys(sessions).length;
+    try {
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO worker_vault_backups (worker_url, sessions_json, session_count, updated_at)
+           VALUES (?, ?, ?, ?)`
+        )
+        .run(cleanUrl, JSON.stringify(sessions), count, updatedAt);
+    } catch {
+      // non-fatal
+    }
+  }
+
+  public getWorkerVaultBackup(workerUrl: string): {
+    workerUrl: string;
+    sessions: Record<string, any>;
+    sessionCount: number;
+    updatedAt: number;
+  } | null {
+    const cleanUrl = String(workerUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+    if (!cleanUrl) return null;
+    try {
+      const row = this.db
+        .prepare(
+          'SELECT worker_url, sessions_json, session_count, updated_at FROM worker_vault_backups WHERE worker_url = ?'
+        )
+        .get(cleanUrl) as
+        | { worker_url: string; sessions_json: string; session_count: number; updated_at: number }
+        | undefined;
+      if (!row?.sessions_json) return null;
+      const parsed = JSON.parse(row.sessions_json);
+      if (!parsed || typeof parsed !== 'object') return null;
+      return {
+        workerUrl: row.worker_url,
+        sessions: parsed,
+        sessionCount: Object.keys(parsed).length,
+        updatedAt: row.updated_at,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  public getAllWorkerVaultBackups(): Record<
+    string,
+    { workerUrl: string; updatedAt: number; sessions: Record<string, any> }
+  > {
+    const out: Record<string, { workerUrl: string; updatedAt: number; sessions: Record<string, any> }> = {};
+    try {
+      const rows = this.db
+        .prepare('SELECT worker_url, sessions_json, updated_at FROM worker_vault_backups')
+        .all() as unknown as Array<{
+        worker_url: string;
+        sessions_json: string;
+        updated_at: number;
+      }>;
+      for (const row of rows) {
+        if (!row?.worker_url || !row?.sessions_json) continue;
+        try {
+          const parsed = JSON.parse(row.sessions_json);
+          if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+            out[row.worker_url] = {
+              workerUrl: row.worker_url,
+              updatedAt: row.updated_at || Date.now(),
+              sessions: parsed,
+            };
+          }
+        } catch {}
+      }
+    } catch {}
+    return out;
+  }
+
+  public restoreWorkerVaultBackupsSnapshot(
+    workerVaults:
+      | Record<string, { workerUrl?: string; updatedAt?: number; sessions?: Record<string, any> }>
+      | undefined
+      | null
+  ): number {
+    if (!workerVaults || typeof workerVaults !== 'object') return 0;
+    let count = 0;
+    for (const [key, entry] of Object.entries(workerVaults)) {
+      const url = String(entry?.workerUrl || key || '').trim().replace(/\/+$/, '').toLowerCase();
+      if (!url || !entry?.sessions || typeof entry.sessions !== 'object') continue;
+      if (Object.keys(entry.sessions).length === 0) continue;
+      this.upsertWorkerVaultBackup(url, entry.sessions, entry.updatedAt || Date.now());
+      count++;
+    }
+    return count;
+  }
+
+  public deleteWorkerVaultBackup(workerUrl: string): void {
+    const cleanUrl = String(workerUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+    if (!cleanUrl) return;
+    try {
+      this.db.prepare('DELETE FROM worker_vault_backups WHERE worker_url = ?').run(cleanUrl);
+    } catch {}
   }
 
   public close(): void {

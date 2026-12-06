@@ -54,11 +54,21 @@ export interface VaultAutoJoinEntry {
   updated_at: number;
 }
 
+export interface WorkerVaultBackupEntry {
+  workerUrl: string;
+  updatedAt: number;
+  sessions: Record<string, VaultSessionEntry>;
+}
+
 export interface MultiSessionVault {
   version: 1;
   updatedAt: number;
   primaryPhone: string | null;
+  ownerUrl?: string | null;
+  ownerAppName?: string | null;
+  knownWorkerUrls?: string[];
   sessions: Record<string, VaultSessionEntry>;
+  workerVaults?: Record<string, WorkerVaultBackupEntry>;
   botSettings?: Record<string, string>;
   autoJoins?: VaultAutoJoinEntry[];
   customCommands?: VaultCommandEntry[];
@@ -91,6 +101,78 @@ export interface CloudVaultStatus {
 const GIST_FILENAME = 'mr-ali-md-session-vault.enc.json';
 const GIST_DESCRIPTION = 'MR ALI MD Multi-Session Encrypted Vault (Auto-Managed)';
 const UPSTASH_KEY = 'mr_ali_md:session_vault:v1';
+
+export function resolveExplicitGistId(env: NodeJS.ProcessEnv = process.env): string {
+  return (env.SESSION_GIST_ID || env.GITHUB_GIST_ID || '').trim();
+}
+
+export function normalizeClusterUrlKey(rawUrl: string | null | undefined): string {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withProto);
+    return `${parsed.protocol}//${parsed.host}`.toLowerCase().replace(/\/+$/, '');
+  } catch {
+    return trimmed.toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+export function getVaultNodeScope(env: NodeJS.ProcessEnv = process.env): string {
+  const explicitNs = (env.SESSION_CLOUD_NAMESPACE || env.CLUSTER_NODE_ID || '').trim();
+  if (explicitNs) {
+    return explicitNs.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(0, 64);
+  }
+  const isWorkerEnv =
+    Boolean(env.PRIMARY_SERVER_URL?.trim()) ||
+    env.IS_CLUSTER_WORKER === 'true' ||
+    env.IS_CLUSTER_WORKER === '1';
+  if (isWorkerEnv) {
+    const appHint = (env.HEROKU_APP_NAME || env.APP_URL || '').trim();
+    if (appHint) {
+      const cleaned = appHint
+        .replace(/^https?:\/\//i, '')
+        .split('/')[0]
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, '-');
+      if (cleaned) return `worker-${cleaned.slice(0, 56)}`;
+    }
+    return 'worker';
+  }
+  return 'primary';
+}
+
+export function isVaultOwnedByAnotherNode(
+  vault: MultiSessionVault | null | undefined,
+  localCtx: {
+    selfUrl?: string | null;
+    selfAppName?: string | null;
+    isWorkerNode?: boolean;
+  }
+): boolean {
+  if (!vault) return false;
+  if (localCtx.isWorkerNode) return true;
+
+  const selfKey = normalizeClusterUrlKey(localCtx.selfUrl);
+  const selfApp = (localCtx.selfAppName || '').trim().toLowerCase();
+  const ownerKey = normalizeClusterUrlKey(vault.ownerUrl);
+  const ownerApp = (vault.ownerAppName || '').trim().toLowerCase();
+
+  if (selfApp && ownerApp && selfApp !== ownerApp) {
+    return true;
+  }
+  if (selfKey && ownerKey && selfKey !== ownerKey) {
+    return true;
+  }
+  if (selfKey && Array.isArray(vault.knownWorkerUrls)) {
+    const workerSet = new Set(vault.knownWorkerUrls.map((u) => normalizeClusterUrlKey(u)).filter(Boolean));
+    if (workerSet.has(selfKey) && (!ownerKey || ownerKey !== selfKey)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Filters a Baileys auth directory map down to essential cryptographic keys so
@@ -243,9 +325,56 @@ export class SessionCloudSyncService {
   private lastPullFailed = false;
   private discoveredGistId: string | null = null;
   private pushInFlight: Promise<boolean> | null = null;
+  private lastKnownSessions: Record<string, VaultSessionEntry> = {};
+  private lastKnownWorkerVaults: Record<string, WorkerVaultBackupEntry> = {};
+  private workerNodeFlag = false;
 
   public didLastPullFail(): boolean {
     return this.lastPullFailed;
+  }
+
+  public setWorkerNodeFlag(isWorker: boolean): void {
+    this.workerNodeFlag = Boolean(isWorker);
+  }
+
+  public isWorkerNode(): boolean {
+    return this.workerNodeFlag || getVaultNodeScope(process.env) !== 'primary';
+  }
+
+  public getLastKnownSessions(): Record<string, VaultSessionEntry> {
+    return { ...this.lastKnownSessions };
+  }
+
+  public getLastKnownWorkerVaults(): Record<string, WorkerVaultBackupEntry> {
+    return { ...this.lastKnownWorkerVaults };
+  }
+
+  public recordKnownSessions(sessions: Record<string, VaultSessionEntry>): void {
+    this.lastKnownSessions = { ...sessions };
+  }
+
+  public removeKnownSession(phone: string): void {
+    const clean = String(phone || '').replace(/\D/g, '');
+    if (!clean) return;
+    delete this.lastKnownSessions[clean];
+  }
+
+  public clearAllKnownSessions(): void {
+    this.lastKnownSessions = {};
+  }
+
+  private getScopedUpstashKey(): string {
+    const scope = this.workerNodeFlag && getVaultNodeScope(process.env) === 'primary'
+      ? 'worker'
+      : getVaultNodeScope(process.env);
+    return scope === 'primary' ? UPSTASH_KEY : `${UPSTASH_KEY}:${scope}`;
+  }
+
+  private getScopedGistFilename(): string {
+    const scope = this.workerNodeFlag && getVaultNodeScope(process.env) === 'primary'
+      ? 'worker'
+      : getVaultNodeScope(process.env);
+    return scope === 'primary' ? GIST_FILENAME : `mr-ali-md-session-vault.${scope}.enc.json`;
   }
 
   private getSecret(): string {
@@ -275,7 +404,7 @@ export class SessionCloudSyncService {
       lastPullAt: this.lastPullAt,
       lastRestoredCount: this.lastRestoredCount,
       lastError: this.lastError,
-      gistId: process.env.SESSION_GIST_ID?.trim() || this.discoveredGistId,
+      gistId: resolveExplicitGistId(process.env) || this.discoveredGistId,
     };
   }
 
@@ -284,12 +413,13 @@ export class SessionCloudSyncService {
   }
 
   private async resolveGitHubGistId(createIfMissing: boolean): Promise<string | null> {
-    const explicit = process.env.SESSION_GIST_ID?.trim();
+    const explicit = resolveExplicitGistId(process.env);
     if (explicit) return explicit;
     if (this.discoveredGistId) return this.discoveredGistId;
 
     const token = this.getGitHubToken();
     if (!token) return null;
+    const scopedFilename = this.getScopedGistFilename();
 
     // 1. Search authenticated user's gists for existing managed vault
     const listRes = await fetch('https://api.github.com/gists?per_page=50', {
@@ -305,8 +435,10 @@ export class SessionCloudSyncService {
       const gists = (await listRes.json()) as any[];
       const match = gists.find(
         (g) =>
-          g?.files?.[GIST_FILENAME] ||
-          String(g?.description || '').includes('MR ALI MD Multi-Session Encrypted Vault')
+          g?.files?.[scopedFilename] ||
+          (scopedFilename === GIST_FILENAME &&
+            (g?.files?.[GIST_FILENAME] ||
+              String(g?.description || '').includes('MR ALI MD Multi-Session Encrypted Vault')))
       );
       if (match?.id) {
         this.discoveredGistId = String(match.id);
@@ -329,7 +461,7 @@ export class SessionCloudSyncService {
         description: GIST_DESCRIPTION,
         public: false,
         files: {
-          [GIST_FILENAME]: { content: '{}' },
+          [scopedFilename]: { content: '{}' },
         },
       }),
       signal: AbortSignal.timeout(10000),
@@ -351,6 +483,8 @@ export class SessionCloudSyncService {
   public async pushVault(vault: MultiSessionVault): Promise<boolean> {
     const provider = this.getProvider();
     if (provider === 'none') return false;
+    const upstashKey = this.getScopedUpstashKey();
+    const scopedGistFilename = this.getScopedGistFilename();
 
     const run = async (): Promise<boolean> => {
       try {
@@ -360,7 +494,7 @@ export class SessionCloudSyncService {
         if (provider === 'upstash') {
           const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
           const token = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
-          const res = await fetch(`${baseUrl}/set/${encodeURIComponent(UPSTASH_KEY)}`, {
+          const res = await fetch(`${baseUrl}/set/${encodeURIComponent(upstashKey)}`, {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${token}`,
@@ -387,7 +521,7 @@ export class SessionCloudSyncService {
             body: JSON.stringify({
               description: GIST_DESCRIPTION,
               files: {
-                [GIST_FILENAME]: { content: serialized },
+                [scopedGistFilename]: { content: serialized },
               },
             }),
             signal: AbortSignal.timeout(12000),
@@ -411,6 +545,12 @@ export class SessionCloudSyncService {
           }
         }
 
+        if (vault.sessions && typeof vault.sessions === 'object') {
+          this.lastKnownSessions = { ...vault.sessions };
+        }
+        if (vault.workerVaults && typeof vault.workerVaults === 'object') {
+          this.lastKnownWorkerVaults = { ...vault.workerVaults };
+        }
         this.lastPushAt = Date.now();
         this.lastError = null;
         return true;
@@ -431,6 +571,8 @@ export class SessionCloudSyncService {
   public async pullVault(): Promise<MultiSessionVault | null> {
     const provider = this.getProvider();
     if (provider === 'none') return null;
+    const upstashKey = this.getScopedUpstashKey();
+    const scopedGistFilename = this.getScopedGistFilename();
 
     try {
       let rawEnvelope: string | null = null;
@@ -438,7 +580,7 @@ export class SessionCloudSyncService {
       if (provider === 'upstash') {
         const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
         const token = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
-        const res = await fetch(`${baseUrl}/get/${encodeURIComponent(UPSTASH_KEY)}`, {
+        const res = await fetch(`${baseUrl}/get/${encodeURIComponent(upstashKey)}`, {
           headers: { Authorization: `Bearer ${token}` },
           signal: AbortSignal.timeout(12000),
         });
@@ -459,7 +601,7 @@ export class SessionCloudSyncService {
         });
         if (!res.ok) throw new Error(`GitHub Gist GET failed (${res.status})`);
         const gist = (await res.json()) as any;
-        const fileEntry = gist?.files?.[GIST_FILENAME];
+        const fileEntry = gist?.files?.[scopedGistFilename] || gist?.files?.[GIST_FILENAME];
         if (fileEntry?.truncated && fileEntry?.raw_url) {
           const rawRes = await fetch(fileEntry.raw_url, {
             headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'mr-ali-md-bot' },
@@ -492,6 +634,12 @@ export class SessionCloudSyncService {
       if (vault) {
         this.lastRestoredCount = Object.keys(vault.sessions || {}).length;
         this.lastError = null;
+        if (vault.sessions && typeof vault.sessions === 'object') {
+          this.lastKnownSessions = { ...vault.sessions };
+        }
+        if (vault.workerVaults && typeof vault.workerVaults === 'object') {
+          this.lastKnownWorkerVaults = { ...vault.workerVaults };
+        }
       }
       return vault;
     } catch (err: any) {

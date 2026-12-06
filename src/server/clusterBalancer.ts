@@ -626,6 +626,7 @@ class ClusterLoadBalancerService {
   private lastProbeAt = 0;
   private isProbing = false;
   private syncSnapshotProvider: (() => any) | null = null;
+  private onWorkersProbedCallback: ((workers: ClusterWorkerNodeStatus[]) => void | Promise<void>) | null = null;
   private readonly hardwareProfile: ServerHardwareProfile;
 
   constructor() {
@@ -634,6 +635,10 @@ class ClusterLoadBalancerService {
 
   public setSyncSnapshotProvider(provider: () => any): void {
     this.syncSnapshotProvider = provider;
+  }
+
+  public setOnWorkersProbed(cb: (workers: ClusterWorkerNodeStatus[]) => void | Promise<void>): void {
+    this.onWorkersProbedCallback = cb;
   }
 
   public getExpectedSyncHash(): string | null {
@@ -795,6 +800,9 @@ class ClusterLoadBalancerService {
       try {
         const results = await Promise.all(urls.map((u, idx) => this.probeSingleWorker(u, idx)));
         this.lastProbeAt = Date.now();
+        if (this.onWorkersProbedCallback) {
+          void Promise.resolve(this.onWorkersProbedCallback(results)).catch(() => {});
+        }
         return results;
       } finally {
         this.isProbing = false;
@@ -1262,6 +1270,143 @@ class ClusterLoadBalancerService {
           ? 'Remote session reconnect initiated.'
           : 'Remote session disconnected.'),
     };
+  }
+
+  public async fetchWorkerVaultExport(workerUrl: string): Promise<{
+    ok: boolean;
+    sessions: Record<string, any>;
+    registeredCount: number;
+    error?: string;
+  }> {
+    const cleanUrl = normalizeWorkerBaseUrl(workerUrl);
+    if (!cleanUrl) return { ok: false, sessions: {}, registeredCount: 0, error: 'Invalid worker URL' };
+    const reqPath = '/api/cluster/vault-export';
+    try {
+      const authHeaders = createClusterAuthHeaders('GET', reqPath);
+      const resp = await axios.get(`${cleanUrl}${reqPath}`, {
+        timeout: 7000,
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+          ...authHeaders,
+        },
+      });
+      const data = resp.data?.data || resp.data || {};
+      const sessions = data.sessions && typeof data.sessions === 'object' ? data.sessions : {};
+      return {
+        ok: true,
+        sessions,
+        registeredCount: Number(data.registeredCount ?? Object.keys(sessions).length),
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        sessions: {},
+        registeredCount: 0,
+        error: err?.response?.data?.error || err?.message || 'Worker vault export failed',
+      };
+    }
+  }
+
+  public async pushWorkerVaultRestore(
+    workerUrl: string,
+    sessions: Record<string, any>,
+    primaryOrigin?: string | null
+  ): Promise<{ ok: boolean; restoredCount: number; error?: string }> {
+    const cleanUrl = normalizeWorkerBaseUrl(workerUrl);
+    if (!cleanUrl) return { ok: false, restoredCount: 0, error: 'Invalid worker URL' };
+    const reqPath = '/api/cluster/vault-restore';
+    try {
+      const authHeaders = createClusterAuthHeaders('POST', reqPath);
+      const resp = await axios.post(
+        `${cleanUrl}${reqPath}`,
+        {
+          sessions,
+          ...(primaryOrigin ? { primaryOrigin } : {}),
+        },
+        {
+          timeout: 9000,
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+            ...authHeaders,
+          },
+        }
+      );
+      return {
+        ok: Boolean(resp.data?.success),
+        restoredCount: Number(resp.data?.data?.restoredCount || 0),
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        restoredCount: 0,
+        error: err?.response?.data?.error || err?.message || 'Worker vault restore failed',
+      };
+    }
+  }
+
+  public async pushWorkerVaultToPrimary(
+    primaryUrl: string,
+    workerUrl: string | null | undefined,
+    sessions: Record<string, any>,
+    timeoutMs = 4000
+  ): Promise<boolean> {
+    const cleanPrimary = normalizeWorkerBaseUrl(primaryUrl);
+    const cleanSelf = normalizeWorkerBaseUrl(workerUrl || '');
+    if (!cleanPrimary || !cleanSelf) return false;
+    if (cleanPrimary === cleanSelf) return false;
+    const reqPath = '/api/cluster/worker-vault';
+    try {
+      const authHeaders = createClusterAuthHeaders('POST', reqPath);
+      const resp = await axios.post(
+        `${cleanPrimary}${reqPath}`,
+        {
+          workerUrl: cleanSelf,
+          sessions,
+          updatedAt: Date.now(),
+        },
+        {
+          timeout: Math.max(1000, timeoutMs),
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+            ...authHeaders,
+          },
+        }
+      );
+      return Boolean(resp.data?.success);
+    } catch {
+      return false;
+    }
+  }
+
+  public async pullWorkerVaultFromPrimary(
+    primaryUrl: string,
+    workerUrl: string | null | undefined
+  ): Promise<Record<string, any> | null> {
+    const cleanPrimary = normalizeWorkerBaseUrl(primaryUrl);
+    const cleanSelf = normalizeWorkerBaseUrl(workerUrl || '');
+    if (!cleanPrimary || !cleanSelf || cleanPrimary === cleanSelf) return null;
+    const reqPath = '/api/cluster/worker-vault';
+    try {
+      const authHeaders = createClusterAuthHeaders('GET', reqPath);
+      const qs = new URLSearchParams({ workerUrl: cleanSelf });
+      const resp = await axios.get(`${cleanPrimary}${reqPath}?${qs.toString()}`, {
+        timeout: 6000,
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+          ...authHeaders,
+        },
+      });
+      const sessions = resp.data?.data?.sessions;
+      return sessions && typeof sessions === 'object' ? sessions : null;
+    } catch {
+      return null;
+    }
   }
 
   public getStickyPhoneMap(): Map<string, string> {

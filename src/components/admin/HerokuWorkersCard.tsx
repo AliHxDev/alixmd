@@ -12,8 +12,12 @@ import {
   Zap,
   Cpu,
   Gauge,
+  CloudUpload,
+  ShieldCheck,
+  AlertTriangle,
 } from 'lucide-react';
 import { apiFetch } from '../../config/backendUrl';
+import type { CloudVaultStatusInfo } from '../../types.ts';
 
 interface ClusterWorkerNode {
   id: string;
@@ -42,6 +46,9 @@ interface ClusterWorkerNode {
 interface AdminClusterSnapshot {
   primarySyncHash?: string | null;
   outOfSyncCount?: number;
+  cloudVault?: CloudVaultStatusInfo;
+  backedUpWorkerCount?: number;
+  backedUpWorkerSessions?: number;
   localNode: {
     id: string;
     name: string;
@@ -271,6 +278,39 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
     }
   };
 
+  const handleBackupAllServers = async () => {
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch('/api/admin/cluster/backup', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `Failed to back up sessions (HTTP ${res.status}).`);
+      }
+      if (json.data?.cluster) {
+        setCluster(json.data.cluster);
+      }
+      setFeedback({
+        type: 'success',
+        text: json.message || 'Backed up all server sessions cleanly.',
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Could not back up server sessions.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
   const localNode = cluster?.localNode;
   const workers = cluster?.workers || [];
   const onlineWorkersCount = workers.filter((w) => w.online).length;
@@ -309,7 +349,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           {workers.length > 0 && (
             <button
               type="button"
@@ -327,6 +367,15 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
           )}
           <button
             type="button"
+            onClick={handleBackupAllServers}
+            disabled={isBusy || isLoading}
+            className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+          >
+            <CloudUpload className="w-3.5 h-3.5 text-emerald-600" />
+            <span>Backup All Servers</span>
+          </button>
+          <button
+            type="button"
             onClick={handleRefreshAll}
             disabled={isBusy || isLoading}
             className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
@@ -336,6 +385,38 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Redeploy Persistence Status Strip */}
+      {cluster?.cloudVault && (
+        <div
+          className={`p-3 rounded-xl border text-[11px] flex items-start sm:items-center gap-2.5 ${
+            cluster.cloudVault.configured
+              ? 'bg-emerald-50/80 border-emerald-200/80 text-emerald-900'
+              : 'bg-amber-50/90 border-amber-200/90 text-amber-900'
+          }`}
+        >
+          {cluster.cloudVault.configured ? (
+            <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
+          ) : (
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+          )}
+          <div className="min-w-0 leading-relaxed">
+            {cluster.cloudVault.configured ? (
+              <span>
+                <span className="font-extrabold">Redeploy Protection Active ({cluster.cloudVault.provider}):</span>{' '}
+                Server 1 + all worker server sessions ({cluster.backedUpWorkerSessions ?? 0} worker session(s) backed up)
+                auto-restore cleanly on every code deploy.
+              </span>
+            ) : (
+              <span>
+                <span className="font-extrabold">Cloud Vault Not Configured on Server 1:</span>{' '}
+                Set <code className="font-mono font-bold">GITHUB_TOKEN</code> (with{' '}
+                <code className="font-mono font-bold">gist</code> permission) in Server 1 Heroku Config Vars so all 10 servers never disconnect on redeploy.
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* 4 Live Capacity KPI Pills (2x2 mobile, 4-col desktop) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
@@ -477,7 +558,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
         )}
 
         <p className="text-[11px] text-slate-500 font-medium leading-relaxed">
-          Tip: Deploy the same GitHub repo to extra Heroku apps (without <code className="font-mono text-slate-700 font-bold">GITHUB_GIST_ID</code> on workers), set the same <code className="font-mono text-slate-700 font-bold">ADMIN_PASSWORD</code> on every app, and paste each URL here. Commands, settings &amp; paired numbers sync automatically!
+          Tip: Deploy the same GitHub repo to extra Heroku worker apps, set the same <code className="font-mono text-slate-700 font-bold">ADMIN_PASSWORD</code> across all apps, and set <code className="font-mono text-slate-700 font-bold">GITHUB_TOKEN</code> only on <span className="font-bold text-slate-700">Server 1</span> (keep <code className="font-mono text-slate-700 font-bold">GITHUB_GIST_ID</code> / <code className="font-mono text-slate-700 font-bold">GITHUB_TOKEN</code> unset on workers). Server 1 automatically backs up and restores every worker server&apos;s sessions after redeploys!
         </p>
       </div>
 
