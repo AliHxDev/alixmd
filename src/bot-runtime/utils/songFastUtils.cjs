@@ -248,11 +248,107 @@ function detectNativeWhatsAppAudio(buf, contentType = '', sourceUrl = '') {
   return { valid: false, needsTranscode: false, mimetype: 'audio/mpeg', ext: 'mp3' };
 }
 
+function decodeHtmlEntities(str) {
+  return String(str || '')
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&')
+    .replace(/&#0?39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .trim();
+}
+
+/**
+ * Converts an official JioSaavn `song.generateAuthToken` signed URL into a direct,
+ * fast `https://aac.saavncdn.com/..._160.mp4` CDN stream URL.
+ */
+function convertJioSaavnAuthUrl(authUrl, preferredBitrate = '160') {
+  if (!authUrl || typeof authUrl !== 'string') return '';
+  const base = authUrl.split('?')[0].trim();
+  if (!base || !/^https?:\/\//i.test(base)) return '';
+  return base
+    .replace(/^https?:\/\/web\.saavncdn\.com/i, 'https://aac.saavncdn.com')
+    .replace(/_(48|96|160|320)\.(mp4|m4a)$/i, `_${preferredBitrate}.$2`);
+}
+
+/**
+ * Ranks raw results from official JioSaavn `search.getResults` (`https://www.jiosaavn.com/api.php`)
+ * and returns the best candidate with its `encryptedMediaUrl` so only 1 token request is needed.
+ */
+function selectBestOfficialJioSaavnCandidate(query, rawResults, options = {}) {
+  const list = Array.isArray(rawResults) ? rawResults : [];
+  let best = null;
+  let bestScore = -Infinity;
+  let bestStrong = false;
+
+  for (const item of list) {
+    const encUrl = item?.more_info?.encrypted_media_url || item?.encrypted_media_url;
+    if (!encUrl || typeof encUrl !== 'string') continue;
+
+    const cleanTitle = decodeHtmlEntities(item?.title || item?.name || '');
+    const primaryArr = Array.isArray(item?.more_info?.artistMap?.primary_artists)
+      ? item.more_info.artistMap.primary_artists
+      : [];
+    const primaryNames = primaryArr.map((a) => decodeHtmlEntities(a?.name)).filter(Boolean);
+    const fallbackArtist = decodeHtmlEntities(item?.more_info?.music || item?.subtitle || '');
+
+    const normalizedForScoring = {
+      name: cleanTitle,
+      playCount: Number(item?.play_count || item?.playCount || 0),
+      artists: {
+        primary: primaryNames.length
+          ? primaryNames.map((name) => ({ name }))
+          : fallbackArtist
+          ? [{ name: fallbackArtist }]
+          : [],
+      },
+    };
+
+    const { score, isStrongMatch } = scoreSaavnMatch(query, normalizedForScoring);
+    if (score > bestScore) {
+      bestScore = score;
+      bestStrong = isStrongMatch;
+      best = {
+        item,
+        cleanTitle,
+        artist: primaryNames.length ? primaryNames.join(', ') : fallbackArtist || 'Unknown Artist',
+        encryptedMediaUrl: encUrl,
+        score,
+        isStrongMatch,
+      };
+    }
+  }
+
+  if (!best) return null;
+  if (options.requireStrongMatch && !bestStrong) return null;
+
+  const durSec = Number(best.item?.more_info?.duration || best.item?.duration || 0);
+  const durStr = durSec > 0 ? `${Math.floor(durSec / 60)}:${String(durSec % 60).padStart(2, '0')}` : '';
+  const rawImg = String(best.item?.image || '').trim();
+  const thumbnail = rawImg ? rawImg.replace(/150x150|50x50/g, '500x500') : null;
+
+  return {
+    title: best.cleanTitle || cleanSongQuery(query),
+    artist: best.artist || 'Unknown Artist',
+    duration: durStr,
+    thumbnail,
+    views: 'HD Audio',
+    encryptedMediaUrl: best.encryptedMediaUrl,
+    source: 'saavn',
+    isStrongMatch: bestStrong,
+    score: bestScore,
+  };
+}
+
 module.exports = {
   cleanSongQuery,
   pickOptimalSaavnDownloadUrl,
   scoreSaavnMatch,
   selectBestSaavnSong,
+  decodeHtmlEntities,
+  convertJioSaavnAuthUrl,
+  selectBestOfficialJioSaavnCandidate,
   isLikelyHtmlBuffer,
   detectNativeWhatsAppAudio,
 };
+

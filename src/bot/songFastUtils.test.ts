@@ -8,8 +8,52 @@ const {
   pickOptimalSaavnDownloadUrl,
   scoreSaavnMatch,
   selectBestSaavnSong,
+  convertJioSaavnAuthUrl,
+  selectBestOfficialJioSaavnCandidate,
   detectNativeWhatsAppAudio,
 } = req('../bot-runtime/utils/songFastUtils.cjs');
+
+test('convertJioSaavnAuthUrl and selectBestOfficialJioSaavnCandidate rank official JioSaavn results and convert signed URLs to direct aac.saavncdn.com streams', () => {
+  const signed =
+    'https://web.saavncdn.com/663/8c3e1b7a98d4f01c8b3f20c1028c1491_96.mp4?Expires=1796580000&Signature=abc&Key-Pair-Id=APKA';
+  assert.equal(
+    convertJioSaavnAuthUrl(signed, '160'),
+    'https://aac.saavncdn.com/663/8c3e1b7a98d4f01c8b3f20c1028c1491_160.mp4'
+  );
+
+  const rawOfficialResults = [
+    {
+      title: 'Kesariya (Lofi Flip)',
+      play_count: '5000',
+      image: 'https://c.saavncdn.com/111/lofi-150x150.jpg',
+      more_info: {
+        duration: '210',
+        encrypted_media_url: 'ENC_LOFI',
+        artistMap: { primary_artists: [{ name: 'VIBIE' }] },
+      },
+    },
+    {
+      title: 'Kesariya (From &quot;Brahmastra&quot;)',
+      play_count: '85000000',
+      image: 'https://c.saavncdn.com/222/orig-150x150.jpg',
+      more_info: {
+        duration: '268',
+        encrypted_media_url: 'ENC_ORIG',
+        artistMap: { primary_artists: [{ name: 'Pritam' }, { name: 'Arijit Singh' }] },
+      },
+    },
+  ];
+
+  const picked = selectBestOfficialJioSaavnCandidate('kesariya', rawOfficialResults, {
+    requireStrongMatch: true,
+  });
+  assert.ok(picked);
+  assert.equal(picked.encryptedMediaUrl, 'ENC_ORIG');
+  assert.equal(picked.title, 'Kesariya (From "Brahmastra")');
+  assert.equal(picked.artist, 'Pritam, Arijit Singh');
+  assert.equal(picked.duration, '4:28');
+  assert.equal(picked.thumbnail, 'https://c.saavncdn.com/222/orig-500x500.jpg');
+});
 
 test('pickOptimalSaavnDownloadUrl prefers 160kbps over 320kbps and gracefully falls back', () => {
   const mixed = [

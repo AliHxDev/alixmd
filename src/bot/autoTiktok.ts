@@ -16,9 +16,14 @@
  */
 
 import axios from 'axios';
+import http from 'http';
+import https from 'https';
 import { createRequire } from 'module';
 
 const require = createRequire(import.meta.url);
+
+const ipv4HttpAgent = new http.Agent({ family: 4, keepAlive: true });
+const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
 
 export const TIKTOK_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -652,7 +657,9 @@ export async function expandTikTokShortUrl(url: string): Promise<string> {
 
     const resp = await axios.get(url, {
       maxRedirects: 8,
-      timeout: 7000,
+      timeout: 5500,
+      httpAgent: ipv4HttpAgent,
+      httpsAgent: ipv4HttpsAgent,
       validateStatus: (s) => s >= 200 && s < 400,
       headers: {
         'User-Agent': TIKTOK_USER_AGENT,
@@ -780,7 +787,9 @@ async function resolveViaDavidCyril(url: string): Promise<TikTokResolvedMedia | 
   try {
     const { data } = await axios.get('https://apis.davidcyriltech.my.id/download/tiktok', {
       params: { url },
-      timeout: 11000,
+      httpAgent: ipv4HttpAgent,
+      httpsAgent: ipv4HttpsAgent,
+      timeout: 8000,
       headers: { 'User-Agent': TIKTOK_USER_AGENT, Accept: 'application/json' },
     });
     return parseDavidCyrilTikTokResponse(data, url);
@@ -850,7 +859,9 @@ async function resolveViaSiputzx(url: string): Promise<TikTokResolvedMedia | nul
   try {
     const { data } = await axios.get('https://api.siputzx.my.id/api/d/tiktok', {
       params: { url },
-      timeout: 11000,
+      httpAgent: ipv4HttpAgent,
+      httpsAgent: ipv4HttpsAgent,
+      timeout: 7500,
       headers: { 'User-Agent': TIKTOK_USER_AGENT, Accept: 'application/json' },
     });
     return parseSiputzxResponse(data, url);
@@ -869,7 +880,9 @@ async function resolveViaTikWM(url: string): Promise<TikTokResolvedMedia | null>
     try {
       const body = new URLSearchParams({ url, hd: '1' });
       const { data } = await axios.post(`${host}/api/`, body.toString(), {
-        timeout: 12000,
+        httpAgent: ipv4HttpAgent,
+        httpsAgent: ipv4HttpsAgent,
+        timeout: 9000,
         headers: {
           'User-Agent': TIKTOK_USER_AGENT,
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -900,7 +913,9 @@ async function resolveViaSSSTik(url: string): Promise<TikTokResolvedMedia | null
   try {
     const body = new URLSearchParams({ id: url, locale: 'en', tt: 'RFBiZ3Bi' });
     const { data } = await axios.post('https://ssstik.io/abc?url=dl', body.toString(), {
-      timeout: 14000,
+      httpAgent: ipv4HttpAgent,
+      httpsAgent: ipv4HttpsAgent,
+      timeout: 10000,
       headers: {
         'User-Agent': TIKTOK_USER_AGENT,
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
@@ -990,7 +1005,9 @@ async function fetchMediaBuffer(
 
   const response = await axios.get<ArrayBuffer>(mediaUrl, {
     responseType: 'arraybuffer',
-    timeout: 30000,
+    httpAgent: ipv4HttpAgent,
+    httpsAgent: ipv4HttpsAgent,
+    timeout: 22000,
     maxContentLength: maxBytes,
     maxBodyLength: maxBytes,
     headers,

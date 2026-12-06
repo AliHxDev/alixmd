@@ -4,6 +4,8 @@ const config = require('../../utils/adapterSettings');
 
 const axios = require('axios');
 
+const https = require('https');
+
 const yts = require('yt-search');
 
 const ffmpeg = require('fluent-ffmpeg');
@@ -15,6 +17,8 @@ const fs = require('fs');
 const path = require('path');
 
 const { fakevCard } = require('../../utils/fakeCard');
+
+const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
 
 ffmpeg.setFfmpegPath(ffmpegPath);
 
@@ -72,12 +76,35 @@ function looksLikeVideoBuffer(buf, contentType) {
 }
 
 const APIS = {
+    directTioo: async (url, type, queryHint = '') => {
+        try {
+            const { resolveTiooYoutube } = require('../../utils/ytFallbackAxios');
+            const yt = await resolveTiooYoutube(url, {
+                videoOnly: type === 'video',
+                queryHint,
+                preferDirectFirst: true,
+            });
+            const dlUrl = type === 'video' ? (yt?.mp4 || yt?.mp3) : (yt?.mp3 || yt?.mp4);
+            if (dlUrl) {
+                return {
+                    success: true,
+                    downloadUrl: dlUrl,
+                    title: yt.title || '🌸 Media',
+                    quality: type === 'video' ? '360p' : '128kbps'
+                };
+            }
+            return { success: false };
+        } catch (e) {
+            return { success: false };
+        }
+    },
     primary: async (url, type) => {
         try {
             const endpoint = type === 'video' ? 'ytmp4' : 'ytmp3';
             const response = await axios.get(`https://arslan-apis-v2.vercel.app/download/${endpoint}`, {
                 params: { url: url },
-                timeout: 35000
+                httpsAgent: ipv4HttpsAgent,
+                timeout: 15000
             });
             const dlUrl = response.data?.result?.download?.url || response.data?.result?.download_url || response.data?.result?.url;
             if (response.data?.status === true && dlUrl) {
@@ -98,7 +125,8 @@ const APIS = {
             const format = type === 'video' ? 'mp4' : 'mp3';
             const response = await axios.get(`https://eliteprotech-apis.zone.id/ytdown`, {
                 params: { url: url, format: format },
-                timeout: 35000
+                httpsAgent: ipv4HttpsAgent,
+                timeout: 15000
             });
             if (response.data?.success && response.data?.downloadURL) {
                 return {
@@ -118,7 +146,8 @@ const APIS = {
             const endpoint = type === 'video' ? 'ytmp4v2' : 'ytmp3v2';
             const response = await axios.get(`https://api.giftedtech.co.ke/api/download/${endpoint}`, {
                 params: { apikey: 'gifted', url: url },
-                timeout: 35000
+                httpsAgent: ipv4HttpsAgent,
+                timeout: 15000
             });
             if (response.data?.success && response.data?.result?.download_url) {
                 return {
@@ -126,24 +155,6 @@ const APIS = {
                     downloadUrl: response.data.result.download_url,
                     title: response.data.result.title || '🌸 Media',
                     quality: response.data.result.quality || (type === 'video' ? '720p' : '320kbps')
-                };
-            }
-            return { success: false };
-        } catch (e) {
-            return { success: false };
-        }
-    },
-    directTioo: async (url, type, queryHint = '') => {
-        try {
-            const { resolveTiooYoutube } = require('../../utils/ytFallbackAxios');
-            const yt = await resolveTiooYoutube(url, { videoOnly: type === 'video', queryHint });
-            const dlUrl = type === 'video' ? (yt?.mp4 || yt?.mp3) : (yt?.mp3 || yt?.mp4);
-            if (dlUrl) {
-                return {
-                    success: true,
-                    downloadUrl: dlUrl,
-                    title: yt.title || '🌸 Media',
-                    quality: type === 'video' ? '360p' : '128kbps'
                 };
             }
             return { success: false };
@@ -160,7 +171,11 @@ async function searchVideo(query) {
     } catch {}
 
     try {
-        const tiooRes = await axios.get(TIOO_YTS_ENDPOINT, { params: { q: query }, timeout: 15000 });
+        const tiooRes = await axios.get(TIOO_YTS_ENDPOINT, {
+            params: { q: query },
+            httpsAgent: ipv4HttpsAgent,
+            timeout: 10000,
+        });
         if (tiooRes.data?.videos?.length) return tiooRes.data.videos[0];
     } catch {}
 
@@ -201,7 +216,8 @@ async function resolveVideoCandidates(videoUrl, queryHint = '') {
 async function downloadVerifiedVideoBuffer(downloadUrl) {
     const res = await axios.get(downloadUrl, {
         responseType: 'arraybuffer',
-        timeout: 120000,
+        httpsAgent: ipv4HttpsAgent,
+        timeout: 45000,
         maxContentLength: 85 * 1024 * 1024,
         maxBodyLength: 85 * 1024 * 1024,
         headers: {
