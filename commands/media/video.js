@@ -6,12 +6,16 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+const https = require('https');
 const yts = require('yt-search');
 const axios = require('axios');
 const ffmpegPath = require('ffmpeg-static');
 const APIs = require('../../utils/api');
 const config = require('../../config');
 const { knightDownload, getMediaApiConfig, UA } = require('../../utils/mediaApi');
+
+const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
+const ipv4FreshAgent = new https.Agent({ family: 4, keepAlive: false });
 
 const HECTOR_API = 'https://yt-dl.officialhectormanuel.workers.dev';
 
@@ -74,7 +78,8 @@ async function princeVideoDownload(url, quality = '720') {
   endpoint.searchParams.set('quality', q);
   endpoint.searchParams.set('url', watchUrl);
   const { data, status } = await axios.get(endpoint.toString(), {
-    timeout: 25000,
+    httpsAgent: ipv4HttpsAgent,
+    timeout: 6000,
     validateStatus: () => true,
     headers: { Accept: 'application/json', 'User-Agent': UA },
   });
@@ -90,7 +95,8 @@ async function princeVideoDownload(url, quality = '720') {
 async function hectorVideoDownload(url, quality = '720') {
   const { data, status } = await axios.get(HECTOR_API, {
     params: { url: toYouTubeWatchUrl(url) },
-    timeout: 30000,
+    httpsAgent: ipv4HttpsAgent,
+    timeout: 6000,
     validateStatus: () => true,
     headers: { Accept: 'application/json', 'User-Agent': UA },
   });
@@ -143,7 +149,10 @@ async function legacyVideoDownload(url) {
 async function resolveVideo({ url, query, title }) {
   let videoUrl = url;
   if (!videoUrl && query) {
-    const search = await yts(query);
+    const search = await Promise.race([
+      yts(query).catch(() => null),
+      new Promise((resolve) => setTimeout(() => resolve(null), 4500)),
+    ]);
     videoUrl = search?.videos?.[0]?.url;
     if (!videoUrl) throw new Error('No videos found');
   }
@@ -240,19 +249,26 @@ async function sendVideo(sock, jid, msg, videoUrl, title) {
   const output = path.join(os.tmpdir(), `ytv-${stamp}-wa.mp4`);
 
   try {
+    const isYtDownloaderHost = /ytdownloader\.tech/i.test(String(videoUrl || ''));
     const { data } = await axios.get(videoUrl, {
       responseType: 'arraybuffer',
-      timeout: 180000,
+      httpsAgent: isYtDownloaderHost ? ipv4FreshAgent : ipv4HttpsAgent,
+      timeout: 30000,
       maxContentLength: 80 * 1024 * 1024,
       maxBodyLength: 80 * 1024 * 1024,
       headers: { 'User-Agent': UA, Accept: 'video/mp4,video/*,*/*' },
     });
     const source = Buffer.from(data);
     if (!looksLikeMedia(source)) throw new Error('Download was not a video file');
-    fs.writeFileSync(input, source);
-    await toWhatsAppMp4(input, output);
-    const video = fs.readFileSync(output);
-    if (!looksLikeMedia(video)) throw new Error('Converted file is not a video');
+
+    // Fast path: native ftyp MP4s (e.g. from ytdownloader.tech) need zero disk I/O or FFmpeg remux!
+    let video = source;
+    if (source.slice(4, 8).toString('ascii') !== 'ftyp') {
+      fs.writeFileSync(input, source);
+      await toWhatsAppMp4(input, output);
+      video = fs.readFileSync(output);
+      if (!looksLikeMedia(video)) throw new Error('Converted file is not a video');
+    }
     const payload = {
       video,
       mimetype: 'video/mp4',
@@ -301,12 +317,19 @@ module.exports = {
         };
       } else {
         try {
-          const search = await yts(query);
+          const search = await Promise.race([
+            yts(query).catch(() => null),
+            new Promise((resolve) => setTimeout(() => resolve(null), 4500)),
+          ]);
           preview = search?.videos?.[0];
         } catch {}
         if (!preview) {
           try {
-            const tiooRes = await axios.get('https://backend1.tioo.eu.org/yts', { params: { q: query }, timeout: 15000 });
+            const tiooRes = await axios.get('https://backend1.tioo.eu.org/yts', {
+              params: { q: query },
+              httpsAgent: ipv4HttpsAgent,
+              timeout: 3500,
+            });
             preview = tiooRes.data?.videos?.[0];
           } catch {}
         }
@@ -332,7 +355,7 @@ module.exports = {
         throw new Error('Invalid download response');
       }
 
-      await Promise.race([previewPromise, new Promise((r) => setTimeout(r, 1200))]);
+      await Promise.race([previewPromise, new Promise((r) => setTimeout(r, 350))]);
       await sendVideo(sock, from, msg, dl.dl_url, dl.title || preview.title);
     } catch (err) {
       console.error('[video]', err?.message || err);

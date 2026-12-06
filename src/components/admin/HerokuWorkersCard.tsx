@@ -30,9 +30,18 @@ interface ClusterWorkerNode {
   loadRatio: number;
   lastCheckedAt: number;
   error?: string;
+  registeredSessions?: number | null;
+  syncHash?: string | null;
+  customCommandsCount?: number | null;
+  totalCommandsCount?: number | null;
+  inSync?: boolean | null;
+  syncError?: string | null;
+  lastSyncedAt?: number | null;
 }
 
 interface AdminClusterSnapshot {
+  primarySyncHash?: string | null;
+  outOfSyncCount?: number;
   localNode: {
     id: string;
     name: string;
@@ -45,6 +54,8 @@ interface AdminClusterSnapshot {
     memoryPressure: string;
     activeSessions: number;
     maxSessions: number;
+    registeredSessions?: number;
+    syncHash?: string | null;
   };
   workers: ClusterWorkerNode[];
   onlineWorkerCount?: number;
@@ -227,6 +238,39 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
     await syncWorkers({}, 'All Heroku servers re-checked live.');
   };
 
+  const handleSyncCommandsAll = async () => {
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch('/api/admin/cluster/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `Failed to sync commands (HTTP ${res.status}).`);
+      }
+      if (json.data?.cluster) {
+        setCluster(json.data.cluster);
+      }
+      setFeedback({
+        type: (json.data?.failedCount ?? 0) > 0 ? 'error' : 'success',
+        text: json.message || 'Commands & settings synced to worker servers.',
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Could not sync commands & settings to workers.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
   const localNode = cluster?.localNode;
   const workers = cluster?.workers || [];
   const onlineWorkersCount = workers.filter((w) => w.online).length;
@@ -256,24 +300,41 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
               </h3>
               <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200/90 text-emerald-700 text-[10px] font-bold">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                <span>Auto Load Balancer</span>
+                <span>Auto Load Balancer &amp; Sync</span>
               </span>
             </div>
             <p className="text-xs text-slate-600 font-medium mt-0.5 leading-relaxed">
-              Add extra Heroku apps to automatically split WhatsApp pairings across multiple servers for maximum speed.
+              Add extra Heroku apps to automatically split WhatsApp pairings and sync commands &amp; settings live across all servers.
             </p>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={handleRefreshAll}
-          disabled={isBusy || isLoading}
-          className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 text-blue-600 ${isBusy ? 'animate-spin' : ''}`} />
-          <span>{isBusy ? 'Checking...' : 'Check All'}</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {workers.length > 0 && (
+            <button
+              type="button"
+              onClick={handleSyncCommandsAll}
+              disabled={isBusy || isLoading}
+              className="exec-emerald-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+            >
+              {isBusy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Zap className="w-3.5 h-3.5" />
+              )}
+              <span>Sync Commands</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleRefreshAll}
+            disabled={isBusy || isLoading}
+            className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-blue-600 ${isBusy ? 'animate-spin' : ''}`} />
+            <span>{isBusy ? 'Checking...' : 'Check All'}</span>
+          </button>
+        </div>
       </div>
 
       {/* 4 Live Capacity KPI Pills (2x2 mobile, 4-col desktop) */}
@@ -416,7 +477,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
         )}
 
         <p className="text-[11px] text-slate-500 font-medium leading-relaxed">
-          Tip: Deploy the same GitHub repo to extra Heroku apps (without setting <code className="font-mono text-slate-700 font-bold">GITHUB_GIST_ID</code> on workers), then paste each app URL here.
+          Tip: Deploy the same GitHub repo to extra Heroku apps (without <code className="font-mono text-slate-700 font-bold">GITHUB_GIST_ID</code> on workers), set the same <code className="font-mono text-slate-700 font-bold">ADMIN_PASSWORD</code> on every app, and paste each URL here. Commands, settings &amp; paired numbers sync automatically!
         </p>
       </div>
 
@@ -520,6 +581,16 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
                           {w.latencyMs}ms
                         </span>
                       )}
+                      {w.online && w.inSync === true && (
+                        <span className="px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200/80 text-[10px] font-bold">
+                          Commands Synced
+                        </span>
+                      )}
+                      {w.online && w.inSync === false && (
+                        <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200/80 text-[10px] font-bold">
+                          Sync Needed
+                        </span>
+                      )}
                     </div>
                     <a
                       href={w.url}
@@ -533,6 +604,11 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
                     {!w.online && w.error && (
                       <p className="text-[11px] text-rose-700 font-medium break-words">
                         {w.error}
+                      </p>
+                    )}
+                    {w.online && w.syncError && (
+                      <p className="text-[11px] text-amber-800 font-medium break-words">
+                        Sync warning: {w.syncError}
                       </p>
                     )}
                   </div>

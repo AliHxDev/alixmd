@@ -6,33 +6,18 @@
  */
 
 const axios = require('axios');
+const https = require('https');
+const yts = require('yt-search');
 const config = require('../../config');
+const {
+  resolveTiooYoutube,
+  extractYouTubeId,
+  normalizeYouTubeUrl,
+} = require('../../utils/ytFallbackAxios');
 
-const USER_AGENTS = [
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15',
-  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1',
-  'okhttp/4.9.3'
-];
-
-async function fetchWithRetry(url, maxRetries = 3, timeout = 15000) {
-  let lastError;
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    try {
-      const userAgent = USER_AGENTS[(attempt - 1) % USER_AGENTS.length];
-      const response = await axios.get(url, {
-        timeout,
-        headers: { 'User-Agent': userAgent }
-      });
-      return response;
-    } catch (err) {
-      lastError = err;
-      if (attempt === maxRetries) break;
-      await new Promise(resolve => setTimeout(resolve, Math.pow(2, attempt - 1) * 1000));
-    }
-  }
-  throw lastError;
-}
+const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
+const ipv4FreshAgent = new https.Agent({ family: 4, keepAlive: false });
+const STD_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36';
 
 // Helper: Check if text contains a YouTube URL
 function isYoutubeUrl(text) {
@@ -50,13 +35,41 @@ function isYoutubeUrl(text) {
 
 function extractCleanYoutubeUrl(text) {
   const m = String(text || '').match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/i);
-  return m ? m[0] : String(text || '').trim();
+  return normalizeYouTubeUrl(m ? m[0] : String(text || '').trim());
 }
 
-// Helper: Search YouTube and get top video info
+function looksLikeMp4Buffer(buf, contentType) {
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/json')) return false;
+  if (!Buffer.isBuffer(buf) || buf.length < 4096) return false;
+  if (buf.slice(4, 8).toString('ascii') === 'ftyp') return true;
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return true;
+  return ct.includes('video/');
+}
+
+// Helper: Search YouTube via fast local yt-search (~1.1s), falling back to tioo /yts only if empty
 async function searchYoutube(query) {
+  try {
+    const search = await Promise.race([
+      yts(query).catch(() => null),
+      new Promise((resolve) => setTimeout(() => resolve(null), 4500)),
+    ]);
+    const top = search?.videos?.[0];
+    if (top?.url) {
+      return {
+        title: top.title || query,
+        videoUrl: normalizeYouTubeUrl(top.url),
+        author: top.author?.name || 'Unknown',
+      };
+    }
+  } catch {}
+
   const apiUrl = `https://backend1.tioo.eu.org/yts?q=${encodeURIComponent(query)}`;
-  const response = await fetchWithRetry(apiUrl, 3, 20000);
+  const response = await axios.get(apiUrl, {
+    httpsAgent: ipv4HttpsAgent,
+    timeout: 6000,
+    headers: { 'User-Agent': STD_UA },
+  });
   const data = response.data;
 
   if (!data?.status || !data?.videos || data.videos.length === 0) {
@@ -66,39 +79,62 @@ async function searchYoutube(query) {
   const topVideo = data.videos[0];
   return {
     title: topVideo.title,
-    videoUrl: topVideo.url,
+    videoUrl: normalizeYouTubeUrl(topVideo.url),
     author: topVideo.author?.name || 'Unknown'
   };
 }
 
-// Helper: Download video info from URL
-async function downloadYoutube(url) {
+// Helper: Resolve direct MP4 stream via fast direct IPv4 provider (~310ms) with resilient fallback
+async function downloadYoutube(url, hintTitle = '') {
   const cleanUrl = extractCleanYoutubeUrl(url);
-  const apiUrl = `https://backend1.tioo.eu.org/YouTube?url=${encodeURIComponent(cleanUrl)}`;
-  let lastError;
+  const yt = await resolveTiooYoutube(cleanUrl, {
+    videoOnly: true,
+    preferDirectFirst: true,
+    queryHint: hintTitle,
+  });
+
+  if (!yt?.mp4) {
+    throw new Error('Could not extract video URL.');
+  }
+
+  return {
+    mp4: yt.mp4,
+    title: yt.title || hintTitle || 'YouTube Video',
+    author: yt.author || 'Unknown',
+    thumbnail: yt.thumbnail || null,
+    sourceUrl: yt.sourceUrl || cleanUrl,
+  };
+}
+
+async function fetchVideoBufferSafe(videoUrl) {
+  let lastErr;
+  const isYtDownloaderHost = /ytdownloader\.tech/i.test(String(videoUrl || ''));
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      const response = await fetchWithRetry(apiUrl, 2, 30000);
-      const data = response.data;
-
-      if (!data?.status || !data?.mp4) {
-        throw new Error('Could not extract video URL.');
+      const res = await axios.get(videoUrl, {
+        responseType: 'arraybuffer',
+        httpsAgent: isYtDownloaderHost || attempt > 1 ? ipv4FreshAgent : ipv4HttpsAgent,
+        timeout: attempt === 1 ? 18000 : 28000,
+        maxContentLength: 85 * 1024 * 1024,
+        maxBodyLength: 85 * 1024 * 1024,
+        headers: {
+          'User-Agent': STD_UA,
+          Accept: 'video/mp4,video/*,*/*',
+        },
+        validateStatus: (s) => s >= 200 && s < 400,
+      });
+      const buf = Buffer.from(res.data);
+      const ct = res.headers?.['content-type'] || '';
+      if (!looksLikeMp4Buffer(buf, ct)) {
+        throw new Error('Upstream returned invalid or empty video stream');
       }
-
-      return {
-        mp4: data.mp4,
-        title: data.title || 'YouTube Video',
-        author: data.author || 'Unknown',
-        thumbnail: data.thumbnail || null
-      };
+      return buf;
     } catch (err) {
-      lastError = err;
-      if (attempt < 2) {
-        await new Promise(resolve => setTimeout(resolve, 600));
-      }
+      lastErr = err;
+      if (/Unexpected URL|invalid or HTML|invalid or empty/i.test(String(err?.message || ''))) break;
     }
   }
-  throw lastError || new Error('Could not extract video URL.');
+  throw lastErr || new Error('Failed to download video buffer');
 }
 
 module.exports = {
@@ -120,15 +156,15 @@ module.exports = {
       await react('⏳');
 
       let videoInfo;
+      let targetWatchUrl = '';
 
       if (isYoutubeUrl(input)) {
-        // Direct URL – download directly
-        videoInfo = await downloadYoutube(input);
+        targetWatchUrl = extractCleanYoutubeUrl(input);
+        videoInfo = await downloadYoutube(targetWatchUrl);
       } else {
-        // Search query
         const searchInfo = await searchYoutube(input);
-        videoInfo = await downloadYoutube(searchInfo.videoUrl);
-        // If the download didn't return an author, use the search one
+        targetWatchUrl = searchInfo.videoUrl;
+        videoInfo = await downloadYoutube(targetWatchUrl, searchInfo.title);
         if (videoInfo.author === 'Unknown' && searchInfo.author !== 'Unknown') {
           videoInfo.author = searchInfo.author;
         }
@@ -137,7 +173,6 @@ module.exports = {
       const botName = config.botName || 'MR ALI MD';
       const cleanTitle = String(videoInfo.title || 'YouTube Video').replace(/\s+/g, ' ').trim();
 
-      // Build professional VIP caption (no third-party Author credit)
       const caption = [
         `╭━━━〔 ▶️ *YOUTUBE VIDEO HD* 〕━━━┈⊷`,
         `┃ 🎬 *Title:* ${cleanTitle}`,
@@ -149,9 +184,24 @@ module.exports = {
         `> ⚡ *Powered by ${botName}*`,
       ].join('\n');
 
-      // Send clean native video (official channel forwarding badge is attached automatically by sanitizer)
+      // Download into verified Buffer via IPv4 keepAlive socket so Baileys doesn't hang on IPv6 fetch()
+      let videoMedia = null;
+      try {
+        videoMedia = await fetchVideoBufferSafe(videoInfo.mp4);
+      } catch (bufErr) {
+        if (!/Unexpected URL/i.test(String(bufErr?.message || '')) && extractYouTubeId(targetWatchUrl)) {
+          // Retry resolution without preferDirectFirst if primary CDN failed
+          const alt = await resolveTiooYoutube(targetWatchUrl, { videoOnly: true, queryHint: cleanTitle }).catch(() => null);
+          if (alt?.mp4 && alt.mp4 !== videoInfo.mp4) {
+            try {
+              videoMedia = await fetchVideoBufferSafe(alt.mp4);
+            } catch {}
+          }
+        }
+      }
+
       const payload = {
-        video: { url: videoInfo.mp4 },
+        video: videoMedia || { url: videoInfo.mp4 },
         mimetype: 'video/mp4',
         caption: caption,
       };

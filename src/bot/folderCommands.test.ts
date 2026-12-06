@@ -1898,9 +1898,9 @@ test('.song and ytFallbackAxios recover cleanly via JioSaavn/Audius when YouTube
   };
 
   try {
-    // 1. Direct resolveTiooYoutube retries tioo twice then falls back to Saavn instead of throwing
+    // 1. Direct resolveTiooYoutube tries tioo once (no double stall) then falls back to Saavn instead of throwing
     const resolved = await ytProxy.resolveTiooYoutube('https://www.youtube.com/watch?v=-2RAq5o5pwc');
-    assert.equal(tiooCalls, 2);
+    assert.equal(tiooCalls, 1);
     assert.equal(resolved.mp3, 'https://cdn.example/jhol_320.mp3');
     assert.equal(resolved.provider, 'saavn');
 

@@ -137,3 +137,128 @@ export function requireAdminAuth(req: Request, res: Response, next: NextFunction
   (req as any).adminSession = session;
   next();
 }
+
+const CLUSTER_SIGNATURE_MAX_SKEW_MS = 5 * 60 * 1000;
+
+export function getClusterSigningSecrets(): string[] {
+  const candidates = [
+    process.env.CLUSTER_SHARED_SECRET,
+    process.env.ADMIN_PASSWORD,
+    process.env.SESSION_ENCRYPTION_KEY,
+  ];
+  const unique: string[] = [];
+  for (const c of candidates) {
+    const clean = typeof c === 'string' ? c.trim() : '';
+    if (clean && !unique.includes(clean)) {
+      unique.push(clean);
+    }
+  }
+  return unique;
+}
+
+export function createClusterAuthHeaders(
+  method: string,
+  requestPath: string,
+  secretOverride?: string
+): Record<string, string> {
+  const secret = (secretOverride || getClusterSigningSecrets()[0] || '').trim();
+  if (!secret) {
+    return {};
+  }
+  const ts = String(Date.now());
+  const normalizedMethod = String(method || 'GET').toUpperCase();
+  const normalizedPath = String(requestPath || '/').split('?')[0];
+  const payload = `${ts}:${normalizedMethod}:${normalizedPath}`;
+  const sig = crypto.createHmac('sha256', secret).update(payload, 'utf8').digest('hex');
+  return {
+    'X-Cluster-Timestamp': ts,
+    'X-Cluster-Signature': sig,
+  };
+}
+
+export function verifyClusterRequestSignature(params: {
+  timestampHeader?: string | string[] | undefined;
+  signatureHeader?: string | string[] | undefined;
+  method: string;
+  requestPath: string;
+  secrets?: string[];
+  nowMs?: number;
+}): boolean {
+  const rawTs = Array.isArray(params.timestampHeader)
+    ? params.timestampHeader[0]
+    : params.timestampHeader;
+  const rawSig = Array.isArray(params.signatureHeader)
+    ? params.signatureHeader[0]
+    : params.signatureHeader;
+  if (!rawTs || !rawSig) return false;
+
+  const tsNum = Number(rawTs);
+  const now = params.nowMs ?? Date.now();
+  if (!Number.isFinite(tsNum) || Math.abs(now - tsNum) > CLUSTER_SIGNATURE_MAX_SKEW_MS) {
+    return false;
+  }
+
+  const secrets = (params.secrets ?? getClusterSigningSecrets()).filter(
+    (s) => typeof s === 'string' && s.trim().length > 0
+  );
+  if (secrets.length === 0) return false;
+
+  const normalizedMethod = String(params.method || 'GET').toUpperCase();
+  const normalizedPath = String(params.requestPath || '/').split('?')[0];
+  const payload = `${String(rawTs).trim()}:${normalizedMethod}:${normalizedPath}`;
+  const providedBuf = Buffer.from(String(rawSig).trim(), 'utf8');
+
+  for (const secret of secrets) {
+    const expected = crypto.createHmac('sha256', secret).update(payload, 'utf8').digest('hex');
+    const expectedBuf = Buffer.from(expected, 'utf8');
+    if (
+      providedBuf.length === expectedBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, providedBuf)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function requireClusterAuth(req: Request, res: Response, next: NextFunction) {
+  // 1. Allow authenticated Admin Panel Bearer token
+  const token = extractToken(req);
+  if (token) {
+    const session = botDb.getSession(token);
+    if (session) {
+      (req as any).adminSession = session;
+      return next();
+    }
+  }
+
+  // 2. Verify HMAC-signed inter-server cluster headers
+  const secrets = getClusterSigningSecrets();
+  if (secrets.length === 0) {
+    return res.status(503).json({
+      success: false,
+      code: 'CLUSTER_SECRET_NOT_CONFIGURED',
+      error: 'Set ADMIN_PASSWORD or CLUSTER_SHARED_SECRET on this worker server to allow cluster sync.',
+    });
+  }
+
+  const fullPath = req.originalUrl || `${req.baseUrl || ''}${req.path || ''}` || req.path;
+  const isValidSig = verifyClusterRequestSignature({
+    timestampHeader: req.headers['x-cluster-timestamp'],
+    signatureHeader: req.headers['x-cluster-signature'],
+    method: req.method,
+    requestPath: fullPath,
+    secrets,
+  });
+
+  if (!isValidSig) {
+    return res.status(401).json({
+      success: false,
+      code: 'CLUSTER_AUTH_FAILED',
+      error: 'Cluster signature invalid. Ensure ADMIN_PASSWORD or CLUSTER_SHARED_SECRET matches Server 1.',
+    });
+  }
+
+  next();
+}
+

@@ -8,6 +8,7 @@ import { apiRouter } from './src/server/routes.ts';
 import { keepAliveService, registerWhatsAppService, isPlaceholderUrl } from './src/server/keepAlive.ts';
 import { whatsappService, getImageBufferCacheStats } from './src/server/whatsapp.ts';
 import { clusterBalancer } from './src/server/clusterBalancer.ts';
+import { botDb } from './src/server/db.ts';
 
 dotenv.config({ override: true });
 
@@ -81,7 +82,10 @@ app.use('/assets', express.static(path.resolve(__dirname, 'public', 'assets')));
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Cluster-Forwarded');
+  res.header(
+    'Access-Control-Allow-Headers',
+    'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Cluster-Forwarded, X-Cluster-Timestamp, X-Cluster-Signature'
+  );
   if (req.method === 'OPTIONS') {
     return res.sendStatus(200);
   }
@@ -104,14 +108,28 @@ const healthResponse = () => {
   const mem = process.memoryUsage();
   const hw = clusterBalancer.getHardwareProfile();
   const cloudVault = whatsappService.getCloudVaultStatus();
+  const cmds = botDb.getCommands();
+  let customCommandsCount = 0;
+  for (let i = 0; i < cmds.length; i++) {
+    if (cmds[i].is_js === 1) customCommandsCount++;
+  }
+  const activeSessions = whatsappService.getActiveSessionCount();
+  const registeredSessions = Math.max(
+    activeSessions,
+    whatsappService.getAllLocalSessionDetails().length
+  );
   return {
     status: 'ok',
     message: 'API Working',
     bot: 'MR ALI MD',
     connected: botState.connected,
     connectionState: botState.connectionState,
-    activeSessions: whatsappService.getActiveSessionCount(),
+    activeSessions,
+    registeredSessions,
     maxSessions: whatsappService.getMaxLocalSessionCapacity(),
+    syncHash: botDb.getClusterConfigSyncHash(),
+    customCommandsCount,
+    totalCommandsCount: cmds.length,
     detectedRamMb: hw.detectedRamMb,
     provider: hw.provider,
     hardware: hw,

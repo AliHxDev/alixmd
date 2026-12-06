@@ -44,7 +44,7 @@ import {
 } from '../utils/pairingPortal';
 import type { BotStatus } from '../types';
 import { apiFetch } from '../config/backendUrl';
-import { sanitizePairingCode, formatPairingCode } from '../utils/phone';
+import { sanitizePairingCode, normalizePairingCodeDraft, formatPairingCode } from '../utils/phone';
 import { CommandsDirectoryPage } from './CommandsDirectoryPage';
 import { Pairing2DScene } from './Pairing2DScene';
 import { WhatsAppMenuCarousel } from './WhatsAppMenuCarousel';
@@ -101,6 +101,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
   const [phoneInput, setPhoneInput] = useState('');
   const [showCustomCodeInput, setShowCustomCodeInput] = useState(false);
   const [customPairCode, setCustomPairCode] = useState('');
+  const [customCodeAdjustedNotice, setCustomCodeAdjustedNotice] = useState(false);
   const [isRequestingCode, setIsRequestingCode] = useState(false);
   const [showPairResult, setShowPairResult] = useState(false);
   const [pairCode, setPairCode] = useState('');
@@ -1318,7 +1319,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                         ) : (
                           <ChevronRight className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                         )}
-                        <span>Custom 8-Character Code (Optional: MRALIVIP)</span>
+                        <span>Custom 8-Character Code (Optional: MRAL1V1P)</span>
                       </button>
                       {showCustomCodeInput && (
                         <div className="mt-2 space-y-1.5">
@@ -1327,14 +1328,23 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                             type="text"
                             maxLength={8}
                             value={customPairCode}
-                            onChange={(e) =>
-                              setCustomPairCode(
-                                e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 8)
-                              )
-                            }
-                            placeholder="4–8 chars (e.g. MRALIVIP or ALIXMD24)"
+                            onChange={(e) => {
+                              const draft = normalizePairingCodeDraft(e.target.value);
+                              setCustomPairCode(draft.value);
+                              if (draft.adjusted) {
+                                setCustomCodeAdjustedNotice(true);
+                              } else if (!draft.value) {
+                                setCustomCodeAdjustedNotice(false);
+                              }
+                            }}
+                            placeholder="4–8 chars (e.g. MRAL1V1P or AL1XMD24)"
                             className="portal-input-clean py-2.5 px-3.5 text-base sm:text-xs font-mono tracking-widest uppercase"
                           />
+                          {customCodeAdjustedNotice && (
+                            <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                              WhatsApp keypad me <code className="font-mono font-bold">I, O, U, 0</code> nahi hota — is liye <code className="font-mono font-bold">I→1</code>, <code className="font-mono font-bold">0/O→8</code>, <code className="font-mono font-bold">U→V</code> auto-convert hota hai.
+                            </p>
+                          )}
                           {customPairCode.length >= 4 && (
                             <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500 px-0.5">
                               <span>
@@ -1343,11 +1353,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                                   {formatPairingCode(sanitizePairingCode(customPairCode))}
                                 </code>
                               </span>
-                              {/[0IOU]/.test(customPairCode) && (
-                                <span className="text-[10px] text-slate-400">
-                                  I→1, 0/O→8, U→V (WA keypad safe)
-                                </span>
-                              )}
+                              <span className="text-[10px] text-slate-400">
+                                Keypad chars: 1–9 &amp; A–Z (no I, O, U, 0)
+                              </span>
                             </div>
                           )}
                         </div>

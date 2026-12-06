@@ -2,10 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   normalizePhoneNumber,
+  normalizePairingCodeDraft,
   sanitizePairingCode,
   parseAutoJoinLink,
   CROCKFORD_PAIRING_CHARS,
 } from './phone';
+
+test('normalizePairingCodeDraft converts I->1, 0/O->8, U->V live without padding short drafts', () => {
+  assert.deepEqual(normalizePairingCodeDraft('ALIX'), { value: 'AL1X', adjusted: true });
+  assert.deepEqual(normalizePairingCodeDraft('MRAL1V1P'), { value: 'MRAL1V1P', adjusted: false });
+  assert.deepEqual(normalizePairingCodeDraft('0OIU-1234'), { value: '881V1234', adjusted: true });
+  assert.deepEqual(normalizePairingCodeDraft('al1xmd2499'), { value: 'AL1XMD24', adjusted: false });
+});
 
 test('sanitizePairingCode converts custom codes to valid 8-char WhatsApp Crockford keypad characters', () => {
   const mrali = sanitizePairingCode('MRALIVIP');

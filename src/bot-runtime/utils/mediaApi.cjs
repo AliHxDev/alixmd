@@ -24,7 +24,7 @@ async function knightDownload(endpoint, params = {}, opts = {}) {
   if (urlOrQuery && (cleanEp.includes('yt') || /youtube\.com|youtu\.be/i.test(String(urlOrQuery)))) {
     const wantVideo = cleanEp.includes('ytmp4') || cleanEp.includes('ytvideo') || cleanEp.includes('video');
     const queryHint = String(params?.title || params?.queryHint || params?.query || '').trim();
-    const yt = await resolveTiooYoutube(urlOrQuery, { videoOnly: wantVideo, queryHint });
+    const yt = await resolveTiooYoutube(urlOrQuery, { videoOnly: wantVideo, queryHint, preferDirectFirst: true });
     const dlUrl = wantVideo ? yt.mp4 : (yt.mp3 || yt.mp4);
     if (!dlUrl) {
       throw new Error(wantVideo ? 'No MP4 video stream available' : 'No audio stream available');

@@ -99,6 +99,19 @@ export interface SessionBackupInfo {
   updatedAt: number;
 }
 
+export interface ConnectedSessionClusterSummary {
+  totalServers: number;
+  onlineServers: number;
+  totalSessions: number;
+  onlineSessions: number;
+  workerErrors: Array<{
+    serverId: string;
+    serverName: string;
+    workerUrl: string;
+    error: string;
+  }>;
+}
+
 export interface AdminOverviewData {
   bot: BotStatus;
   totalCommands: number;
@@ -106,6 +119,10 @@ export interface AdminOverviewData {
   totalCategories?: number;
   totalInboxMessages: number;
   totalConnectedAccounts?: number;
+  onlineSessionsCount?: number;
+  clusterTotalServers?: number;
+  clusterOnlineServers?: number;
+  clusterOutOfSyncCount?: number;
   sessionString?: string | null;
   memory: {
     rssMb: number;

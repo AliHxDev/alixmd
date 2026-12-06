@@ -4,6 +4,7 @@ import {
   MAX_SESSIONS_PER_SERVER,
   detectServerHardwareProfile,
   formatRamLabel,
+  mergeClusterSessions,
   parseClusterWorkerUrls,
   resolveEffectiveClusterWorkerUrls,
   resolveEffectiveLocalMaxSessions,
@@ -11,6 +12,10 @@ import {
   selectClusterNodeForPairing,
   type ClusterWorkerNodeStatus,
 } from './clusterBalancer.ts';
+import {
+  createClusterAuthHeaders,
+  verifyClusterRequestSignature,
+} from './auth.ts';
 
 test('detectServerHardwareProfile auto-detects real Heroku dyno RAM and enforces 50-slot cap per server', () => {
   assert.equal(MAX_SESSIONS_PER_SERVER, 50);
@@ -282,3 +287,121 @@ test('resolveManualServerSelection routes directly to chosen free server and ret
   });
   assert.equal(repairPrimary.ok, true);
 });
+
+test('mergeClusterSessions combines Server 1 and remote workers cleanly without dropping paired numbers or errors', () => {
+  const merged = mergeClusterSessions({
+    localSessions: [
+      {
+        id: 'session-primary',
+        phoneNumber: '923402748529',
+        connectionStatus: 'open',
+        botWorkerStatus: 'operational',
+        connectedAt: 1000,
+        lastActivityAt: 2000,
+        processedMessagesCount: 15,
+        executedCommandsCount: 4,
+        sessionHealth: 'Optimal',
+        userJid: '923402748529@s.whatsapp.net',
+        isPrimary: true,
+      },
+    ],
+    remoteResults: [
+      {
+        serverId: '2',
+        serverName: 'Server 2',
+        workerUrl: 'https://alimd-node2.herokuapp.com',
+        online: true,
+        activeCount: 1,
+        sessions: [
+          {
+            id: 'account-923001112233',
+            phoneNumber: '923001112233',
+            connectionStatus: 'open',
+            botWorkerStatus: 'operational',
+            connectedAt: 3000,
+            lastActivityAt: 4000,
+            processedMessagesCount: 2,
+            executedCommandsCount: 1,
+            sessionHealth: 'Optimal',
+            userJid: '923001112233@s.whatsapp.net',
+            isPrimary: false,
+          },
+        ],
+      },
+      {
+        serverId: '3',
+        serverName: 'Server 3',
+        workerUrl: 'https://alimd-node3.herokuapp.com',
+        online: false,
+        activeCount: 0,
+        sessions: [],
+        error: 'Auth mismatch (HTTP 401)',
+      },
+    ],
+  });
+
+  assert.equal(merged.sessions.length, 2);
+  assert.equal(merged.activeCount, 2);
+  assert.equal(merged.sessions[0].serverId, '1');
+  assert.equal(merged.sessions[0].serverName, 'Server 1 (Primary)');
+  assert.equal(merged.sessions[0].workerUrl, null);
+
+  assert.equal(merged.sessions[1].id, 'worker-2-account-923001112233');
+  assert.equal(merged.sessions[1].phoneNumber, '923001112233');
+  assert.equal(merged.sessions[1].serverId, '2');
+  assert.equal(merged.sessions[1].serverName, 'Server 2 (alimd-node2.herokuapp.com)');
+  assert.equal(merged.sessions[1].workerUrl, 'https://alimd-node2.herokuapp.com');
+
+  assert.equal(merged.workerErrors.length, 1);
+  assert.equal(merged.workerErrors[0].serverId, '3');
+  assert.match(merged.workerErrors[0].error, /Auth mismatch/);
+});
+
+test('createClusterAuthHeaders and verifyClusterRequestSignature enforce HMAC-SHA256, path/method binding, and replay window', () => {
+  const secret = 'super-cluster-test-secret-2026';
+  const headers = createClusterAuthHeaders('POST', '/api/cluster/sync', secret);
+  assert.ok(headers['X-Cluster-Timestamp']);
+  assert.ok(headers['X-Cluster-Signature']);
+
+  // Valid check
+  const valid = verifyClusterRequestSignature({
+    timestampHeader: headers['X-Cluster-Timestamp'],
+    signatureHeader: headers['X-Cluster-Signature'],
+    method: 'POST',
+    requestPath: '/api/cluster/sync?ignored=1',
+    secrets: [secret],
+  });
+  assert.equal(valid, true);
+
+  // Wrong method fails
+  const wrongMethod = verifyClusterRequestSignature({
+    timestampHeader: headers['X-Cluster-Timestamp'],
+    signatureHeader: headers['X-Cluster-Signature'],
+    method: 'GET',
+    requestPath: '/api/cluster/sync',
+    secrets: [secret],
+  });
+  assert.equal(wrongMethod, false);
+
+  // Wrong secret fails
+  const wrongSecret = verifyClusterRequestSignature({
+    timestampHeader: headers['X-Cluster-Timestamp'],
+    signatureHeader: headers['X-Cluster-Signature'],
+    method: 'POST',
+    requestPath: '/api/cluster/sync',
+    secrets: ['different-secret'],
+  });
+  assert.equal(wrongSecret, false);
+
+  // Expired timestamp fails
+  const expired = verifyClusterRequestSignature({
+    timestampHeader: headers['X-Cluster-Timestamp'],
+    signatureHeader: headers['X-Cluster-Signature'],
+    method: 'POST',
+    requestPath: '/api/cluster/sync',
+    secrets: [secret],
+    nowMs: Number(headers['X-Cluster-Timestamp']) + 10 * 60 * 1000,
+  });
+  assert.equal(expired, false);
+});
+

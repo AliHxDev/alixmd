@@ -19,6 +19,7 @@ const path = require('path');
 const { fakevCard } = require('../../utils/fakeCard');
 
 const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
+const ipv4FreshAgent = new https.Agent({ family: 4, keepAlive: false });
 
 ffmpeg.setFfmpegPath(ffmpegPath);
 
@@ -166,7 +167,10 @@ const APIS = {
 
 async function searchVideo(query) {
     try {
-        const search = await yts(query);
+        const search = await Promise.race([
+            yts(query).catch(() => null),
+            new Promise((resolve) => setTimeout(() => resolve(null), 4500)),
+        ]);
         if (search?.videos?.length) return search.videos[0];
     } catch {}
 
@@ -174,7 +178,7 @@ async function searchVideo(query) {
         const tiooRes = await axios.get(TIOO_YTS_ENDPOINT, {
             params: { q: query },
             httpsAgent: ipv4HttpsAgent,
-            timeout: 10000,
+            timeout: 3500,
         });
         if (tiooRes.data?.videos?.length) return tiooRes.data.videos[0];
     } catch {}
@@ -183,55 +187,60 @@ async function searchVideo(query) {
 }
 
 async function resolveVideoCandidates(videoUrl, queryHint = '') {
-    const candidates = [];
-    const seen = new Set();
-
-    for (const [name, apiFn] of Object.entries(APIS)) {
-        try {
-            console.log(`🌸 [VIDEO] Trying ${name}...`);
-            const res = await apiFn(videoUrl, 'video', queryHint);
-            if (res?.success && res?.downloadUrl && !seen.has(res.downloadUrl)) {
-                seen.add(res.downloadUrl);
-                candidates.push(res);
-                console.log(`🌸 [VIDEO] ✅ ${name} resolved`);
-                break;
-            }
-        } catch {}
-    }
-
-    if (candidates.length === 0) {
+    try {
         const direct = await APIS.directTioo(videoUrl, 'video', queryHint);
-        if (direct?.success && direct?.downloadUrl && !seen.has(direct.downloadUrl)) {
-            candidates.push(direct);
+        if (direct?.success && direct?.downloadUrl) {
+            return direct;
         }
-    }
+    } catch {}
 
-    if (candidates.length === 0) {
-        throw new Error("🌸 All video APIs failed! Please try again. 💕");
-    }
+    try {
+        const raceWin = await Promise.any(
+            [APIS.primary, APIS.eliteProTech, APIS.gifted].map((fn) =>
+                Promise.race([
+                    fn(videoUrl, 'video', queryHint),
+                    new Promise((resolve) => setTimeout(() => resolve({ success: false }), 4500)),
+                ]).then((res) => {
+                    if (res?.success && res?.downloadUrl) return res;
+                    throw new Error('empty');
+                })
+            )
+        );
+        if (raceWin?.downloadUrl) return raceWin;
+    } catch {}
 
-    return candidates[0];
+    throw new Error("🌸 All video APIs failed! Please try again. 💕");
 }
 
 async function downloadVerifiedVideoBuffer(downloadUrl) {
-    const res = await axios.get(downloadUrl, {
-        responseType: 'arraybuffer',
-        httpsAgent: ipv4HttpsAgent,
-        timeout: 45000,
-        maxContentLength: 85 * 1024 * 1024,
-        maxBodyLength: 85 * 1024 * 1024,
-        headers: {
-            'User-Agent': STD_UA,
-            Accept: 'video/mp4,video/*,*/*',
-        },
-        validateStatus: (s) => s >= 200 && s < 400,
-    });
-    const buf = Buffer.from(res.data);
-    const ct = res.headers?.['content-type'] || '';
-    if (!looksLikeVideoBuffer(buf, ct)) {
-        throw new Error('Upstream returned invalid or empty video stream');
+    let lastErr;
+    const isYtDownloaderHost = /ytdownloader\.tech/i.test(String(downloadUrl || ''));
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+            const res = await axios.get(downloadUrl, {
+                responseType: 'arraybuffer',
+                httpsAgent: isYtDownloaderHost || attempt > 1 ? ipv4FreshAgent : ipv4HttpsAgent,
+                timeout: attempt === 1 ? 16000 : 25000,
+                maxContentLength: 85 * 1024 * 1024,
+                maxBodyLength: 85 * 1024 * 1024,
+                headers: {
+                    'User-Agent': STD_UA,
+                    Accept: 'video/mp4,video/*,*/*',
+                },
+                validateStatus: (s) => s >= 200 && s < 400,
+            });
+            const buf = Buffer.from(res.data);
+            const ct = res.headers?.['content-type'] || '';
+            if (!looksLikeVideoBuffer(buf, ct)) {
+                throw new Error('Upstream returned invalid or empty video stream');
+            }
+            return buf;
+        } catch (err) {
+            lastErr = err;
+            if (/invalid or empty video stream/i.test(String(err?.message || ''))) break;
+        }
     }
-    return buf;
+    throw lastErr || new Error('Failed to download video stream');
 }
 
 async function fetchVideoBufferWithRetry(videoUrl, initialResult, queryHint = '') {
@@ -332,36 +341,46 @@ define({
             }
         }
 
-        await sock.sendMessage(from, { react: { text: "🌸", key: mek.key } }).catch(() => {});
+        sock.sendMessage(from, { react: { text: "🌸", key: mek.key } }).catch(() => {});
 
-        // Get video URL and info
+        // Get video URL and info — run URL metadata lookup in parallel with resolution so nothing stalls!
         let videoUrl, videoTitle, videoThumb, videoDuration, videoViews;
+        let resolvedPromise = null;
+        let metaPromise = Promise.resolve();
 
         if (/youtube\.com|youtu\.be/i.test(query)) {
             const urlMatch = query.match(/https?:\/\/[^\s]+/i);
             videoUrl = urlMatch ? urlMatch[0] : query;
             const videoId = extractYouTubeId(videoUrl);
             if (videoId) {
-                try {
-                    const search = await yts({ videoId });
-                    if (search) {
-                        videoTitle = search.title;
-                        videoThumb = search.thumbnail;
-                        videoDuration = search.timestamp;
-                        videoViews = search.views;
-                    }
-                } catch {}
-                if (!videoTitle) {
-                    try {
-                        const oe = await axios.get(YT_OEMBED_ENDPOINT, {
-                            params: { url: `https://www.youtube.com/watch?v=${videoId}`, format: 'json' },
-                            timeout: 7000
-                        });
-                        videoTitle = oe.data?.title || videoTitle;
-                        videoThumb = oe.data?.thumbnail_url || videoThumb;
-                    } catch {}
-                }
+                videoThumb = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
             }
+            resolvedPromise = resolveVideoCandidates(videoUrl, query);
+            metaPromise = (async () => {
+                if (!videoId) return;
+                const [ytsMeta, oeRes] = await Promise.all([
+                    Promise.race([
+                        yts({ videoId }).catch(() => null),
+                        new Promise((r) => setTimeout(() => r(null), 1500)),
+                    ]),
+                    axios.get(YT_OEMBED_ENDPOINT, {
+                        params: { url: `https://www.youtube.com/watch?v=${videoId}`, format: 'json' },
+                        httpsAgent: ipv4HttpsAgent,
+                        timeout: 2500,
+                    }).catch(() => null),
+                ]);
+                if (ytsMeta) {
+                    videoTitle = ytsMeta.title || videoTitle;
+                    videoThumb = ytsMeta.thumbnail || videoThumb;
+                    videoDuration = ytsMeta.timestamp || videoDuration;
+                    videoViews = ytsMeta.views || videoViews;
+                }
+                if (oeRes?.data) {
+                    videoTitle = videoTitle || oeRes.data.title;
+                    videoThumb = videoThumb || oeRes.data.thumbnail_url;
+                }
+            })();
+            await Promise.race([metaPromise, new Promise((r) => setTimeout(r, 250))]);
         } else {
             const searchResult = await searchVideo(query);
             videoUrl = searchResult.url;
@@ -369,32 +388,33 @@ define({
             videoThumb = searchResult.thumbnail;
             videoDuration = searchResult.timestamp;
             videoViews = searchResult.views;
+            resolvedPromise = resolveVideoCandidates(videoUrl, videoTitle || query);
         }
 
         if (!videoTitle) videoTitle = "🌸 Video";
 
-        // ============ SEND THUMBNAIL WITH GIRL STYLE ============
-        if (videoThumb) {
-            const thumbnailCaption = girlBox('🎬 VIDEO INFO', [
-                ['🎬', 'Title', String(videoTitle).substring(0, 60) + (String(videoTitle).length > 60 ? '...' : '')],
-                ['⏱️', 'Duration', videoDuration || 'Unknown'],
-                ['👁️', 'Views', videoViews || 'N/A'],
-                ['⏳', 'Status', 'Processing...']
-            ]);
-            await sendQuotedWithFallback(sock, from, mek, {
+        // ============ FIRE THUMBNAIL NON-BLOCKING SO IT NEVER DELAYS DOWNLOAD ============
+        const previewPromise = videoThumb
+            ? sendQuotedWithFallback(sock, from, mek, {
                 image: { url: videoThumb },
-                caption: thumbnailCaption
-            }).catch(() => {});
-        }
+                caption: girlBox('🎬 VIDEO INFO', [
+                    ['🎬', 'Title', String(videoTitle).substring(0, 60) + (String(videoTitle).length > 60 ? '...' : '')],
+                    ['⏱️', 'Duration', videoDuration || 'Unknown'],
+                    ['👁️', 'Views', videoViews || 'N/A'],
+                    ['⏳', 'Status', 'Processing...']
+                ])
+            }).catch(() => {})
+            : Promise.resolve();
 
-        const initialResult = await resolveVideoCandidates(videoUrl, videoTitle !== '🌸 Video' ? videoTitle : query);
+        const [initialResult] = await Promise.all([resolvedPromise, metaPromise]);
         const { buffer: videoBuffer, result } = await fetchVideoBufferWithRetry(
             videoUrl,
             initialResult,
-            videoTitle !== '🌸 Video' ? videoTitle : query
+            (videoTitle && videoTitle !== '🌸 Video') ? videoTitle : query
         );
 
         let finalTitle = String(result.title || videoTitle || '🌸 Video');
+        await Promise.race([previewPromise, new Promise((r) => setTimeout(r, 350))]);
 
         // If trim requested, process verified buffer with ffmpeg
         if (trimStart && trimDuration) {

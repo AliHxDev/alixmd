@@ -1,11 +1,68 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS } from '../bot/commandCatalog.ts';
 import {
   normalizeSessionFeaturePrefs,
   type SessionFeaturePrefs,
 } from '../bot/sessionFeatures.ts';
+import { sanitizePairingCode } from '../utils/phone.ts';
+
+export const NODE_LOCAL_SETTING_KEYS = new Set<string>([
+  'cluster_worker_urls',
+  'cluster_load_balancer_strategy',
+  'cluster_route_node',
+  'render_url',
+  'max_local_sessions',
+  'keep_alive_enabled',
+  'keep_alive_interval_minutes',
+  'primary_server_url',
+  'last_cluster_sync_at',
+  'deleted_builtin_commands_v1',
+  'purged_all_except_menu_pair_v2',
+  'unified_10_categories_v1',
+  'reset_foreign_channel_jid_v3',
+  'master_prompt',
+  'master_prompt_generated_at',
+]);
+
+export function isNodeLocalSettingKey(key: string): boolean {
+  const clean = String(key || '').trim();
+  if (!clean) return true;
+  if (NODE_LOCAL_SETTING_KEYS.has(clean)) return true;
+  if (
+    clean.startsWith('session_prefs_') ||
+    clean.startsWith('bot_mode_session_') ||
+    clean === 'group_time_schedules_v1'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function filterSyncableClusterSettings(
+  settings: Record<string, string>
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!settings || typeof settings !== 'object') return result;
+  for (const key of Object.keys(settings).sort()) {
+    const val = settings[key];
+    if (typeof val !== 'string' || isNodeLocalSettingKey(key)) continue;
+    result[key] = val;
+  }
+  return result;
+}
+
+export interface ClusterSyncSnapshot {
+  version: 1;
+  updatedAt: number;
+  syncHash: string;
+  primaryUrl?: string;
+  botSettings: Record<string, string>;
+  commandSnapshot: ReturnType<BotDatabase['getCommandPersistenceSnapshot']>;
+  autoJoins: ReturnType<BotDatabase['getAutoJoinPersistenceSnapshot']>;
+}
 
 export interface DynamicCommandRecord {
   id: number;
@@ -1234,25 +1291,30 @@ export class BotDatabase {
    * from a Cloud Vault snapshot so commands added or deleted in the Admin Panel never vanish
    * or come back after a container restart or redeploy.
    */
-  public restoreCommandPersistenceSnapshot(snapshot: {
-    customCommands?: Array<{
-      name: string;
-      description?: string;
-      category?: string;
-      response?: string;
-      aliases?: string;
-      enabled?: number;
-      source_code?: string | null;
-      file_name?: string | null;
-      is_js?: number;
-      created_at?: number;
-      updated_at?: number;
-    }>;
-    deletedBuiltInCommands?: string[];
-    customCategories?: Array<{ name: string; description?: string; created_at?: number }>;
-  }): void {
+  public restoreCommandPersistenceSnapshot(
+    snapshot: {
+      customCommands?: Array<{
+        name: string;
+        description?: string;
+        category?: string;
+        response?: string;
+        aliases?: string;
+        enabled?: number;
+        source_code?: string | null;
+        file_name?: string | null;
+        is_js?: number;
+        created_at?: number;
+        updated_at?: number;
+      }>;
+      deletedBuiltInCommands?: string[];
+      customCategories?: Array<{ name: string; description?: string; created_at?: number }>;
+    },
+    options: { replaceCustomCommands?: boolean; replaceDeletedBuiltIns?: boolean } = {}
+  ): void {
     if (!snapshot || typeof snapshot !== 'object') return;
     const now = Date.now();
+    const replaceCustom = Boolean(options.replaceCustomCommands);
+    const replaceDeleted = Boolean(options.replaceDeletedBuiltIns);
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -1269,9 +1331,11 @@ export class BotDatabase {
         }
       }
 
-      // 2. Merge & apply deleted built-in commands
+      // 2. Apply deleted built-in commands (authoritative replace during cluster sync, merge on boot restore)
       if (Array.isArray(snapshot.deletedBuiltInCommands)) {
-        const mergedDeleted = new Set(this.getDeletedCommandNamesSet());
+        const mergedDeleted = replaceDeleted
+          ? new Set<string>()
+          : new Set(this.getDeletedCommandNamesSet());
         for (const rawName of snapshot.deletedBuiltInCommands) {
           const clean = String(rawName || '').toLowerCase().trim().replace(/^\./, '');
           if (clean) mergedDeleted.add(clean);
@@ -1286,6 +1350,86 @@ export class BotDatabase {
       // 3. Upsert custom / modified commands
       if (Array.isArray(snapshot.customCommands)) {
         const deletedSet = this.getDeletedCommandNamesSet();
+        const incomingNames = new Set(
+          snapshot.customCommands
+            .map((c) => String(c?.name || '').toLowerCase().trim().replace(/^\./, ''))
+            .filter(Boolean)
+        );
+
+        // If authoritative Primary sync: prune deleted custom commands & revert un-customized built-ins
+        if (replaceCustom) {
+          const catalogByLower = new Map(
+            FEI_COMMANDS_CATALOG.map((spec) => [spec.name.toLowerCase(), spec])
+          );
+          const allExisting = this.db
+            .prepare('SELECT id, name, is_js, enabled, response FROM dynamic_commands')
+            .all() as unknown as Array<{
+            id: number;
+            name: string;
+            is_js: number;
+            enabled: number;
+            response: string;
+          }>;
+          const delRowStmt = this.db.prepare('DELETE FROM dynamic_commands WHERE id = ?');
+          const revertBuiltInStmt = this.db.prepare(`
+            UPDATE dynamic_commands
+            SET description = ?, category = ?, response = ?, aliases = ?, enabled = 1,
+                source_code = NULL, file_name = NULL, is_js = 0, updated_at = ?
+            WHERE id = ?
+          `);
+
+          for (const row of allExisting) {
+            const lower = String(row.name || '').toLowerCase();
+            if (!lower || incomingNames.has(lower) || deletedSet.has(lower)) continue;
+            const isUnmodifiedStub =
+              row.is_js === 0 &&
+              row.enabled !== 0 &&
+              /^╭━━〔 .*? 〕━━┈⊷/.test(String(row.response || '').trim());
+            if (isUnmodifiedStub) continue;
+
+            const catalogSpec = catalogByLower.get(lower);
+            if (catalogSpec) {
+              revertBuiltInStmt.run(
+                catalogSpec.description,
+                catalogSpec.sectionKey,
+                `╭━━〔 ${catalogSpec.badge.toUpperCase()} · ${catalogSpec.name.toUpperCase()} 〕━━┈⊷\n┃ ✧ Usage: ${catalogSpec.usage}\n┃ ✧ ${catalogSpec.description}\n╰━━━━━━━━━━━━┈⊷`,
+                catalogSpec.aliases.join(','),
+                now,
+                row.id
+              );
+            } else {
+              delRowStmt.run(row.id);
+            }
+          }
+
+          // Re-seed any built-in catalog command that was previously deleted on worker but un-deleted on Primary
+          const existingAfterClean = new Set(
+            (
+              this.db.prepare('SELECT LOWER(name) as lname FROM dynamic_commands').all() as unknown as Array<{
+                lname: string;
+              }>
+            ).map((r) => r.lname)
+          );
+          const insertMissingBuiltIn = this.db.prepare(`
+            INSERT OR IGNORE INTO dynamic_commands (name, description, category, response, aliases, enabled, is_js, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?)
+          `);
+          for (const spec of FEI_COMMANDS_CATALOG) {
+            const lower = spec.name.toLowerCase();
+            if (!deletedSet.has(lower) && !existingAfterClean.has(lower)) {
+              insertMissingBuiltIn.run(
+                spec.name,
+                spec.description,
+                spec.sectionKey,
+                `╭━━〔 ${spec.badge.toUpperCase()} · ${spec.name.toUpperCase()} 〕━━┈⊷\n┃ ✧ Usage: ${spec.usage}\n┃ ✧ ${spec.description}\n╰━━━━━━━━━━━━┈⊷`,
+                spec.aliases.join(','),
+                now,
+                now
+              );
+            }
+          }
+        }
+
         const findStmt = this.db.prepare('SELECT id, updated_at, is_js, response FROM dynamic_commands WHERE LOWER(name) = ? LIMIT 1');
         const insertStmt = this.db.prepare(`
           INSERT INTO dynamic_commands (
@@ -1334,7 +1478,7 @@ export class BotDatabase {
             const isExistingStub =
               existing.is_js === 0 && /^╭━━〔 .*? 〕━━┈⊷/.test(String(existing.response || '').trim());
             const incomingUpdated = Number(cmd.updated_at || 0);
-            if (isExistingStub || incomingUpdated >= Number(existing.updated_at || 0)) {
+            if (replaceCustom || isExistingStub || incomingUpdated >= Number(existing.updated_at || 0)) {
               updateStmt.run(
                 String(cmd.description || ''),
                 cat,
@@ -1362,6 +1506,107 @@ export class BotDatabase {
 
     this.invalidateCommandCache();
     this.checkpointWal('PASSIVE');
+  }
+
+  public getClusterConfigSyncHash(): string {
+    const syncableSettings = filterSyncableClusterSettings(this.getSettings());
+    const cmdSnap = this.getCommandPersistenceSnapshot();
+    const autoJoins = this.getAutoJoinPersistenceSnapshot();
+
+    const canonical = {
+      botSettings: syncableSettings,
+      customCommands: [...cmdSnap.customCommands]
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((c) => ({
+          name: c.name,
+          description: c.description,
+          category: c.category,
+          response: c.response,
+          aliases: c.aliases,
+          enabled: c.enabled,
+          source_code: c.source_code,
+          file_name: c.file_name,
+          is_js: c.is_js,
+        })),
+      deletedBuiltInCommands: [...cmdSnap.deletedBuiltInCommands].sort(),
+      customCategories: [...cmdSnap.customCategories]
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((cat) => ({ name: cat.name, description: cat.description })),
+      autoJoins: [...autoJoins]
+        .sort((a, b) => a.original_link.localeCompare(b.original_link))
+        .map((j) => ({
+          type: j.type,
+          original_link: j.original_link,
+          invite_code: j.invite_code,
+          title: j.title,
+          enabled: j.enabled,
+        })),
+    };
+
+    return crypto
+      .createHash('sha256')
+      .update(JSON.stringify(canonical), 'utf8')
+      .digest('hex')
+      .slice(0, 16);
+  }
+
+  public getClusterSyncSnapshot(primaryUrl?: string): ClusterSyncSnapshot {
+    const botSettings = filterSyncableClusterSettings(this.getSettings());
+    const commandSnapshot = this.getCommandPersistenceSnapshot();
+    const autoJoins = this.getAutoJoinPersistenceSnapshot();
+    return {
+      version: 1,
+      updatedAt: Date.now(),
+      syncHash: this.getClusterConfigSyncHash(),
+      ...(primaryUrl ? { primaryUrl } : {}),
+      botSettings,
+      commandSnapshot,
+      autoJoins,
+    };
+  }
+
+  public applyClusterSyncSnapshot(
+    payload: Partial<ClusterSyncSnapshot>
+  ): {
+    restoredSettings: number;
+    restoredCommands: number;
+    restoredAutoJoins: number;
+    syncHash: string;
+  } {
+    let restoredSettings = 0;
+    let restoredCommands = 0;
+    let restoredAutoJoins = 0;
+
+    if (payload.botSettings && typeof payload.botSettings === 'object') {
+      const safeSettings = filterSyncableClusterSettings(payload.botSettings);
+      restoredSettings = this.restoreSettingsSnapshot(safeSettings);
+    }
+
+    if (payload.commandSnapshot && typeof payload.commandSnapshot === 'object') {
+      this.restoreCommandPersistenceSnapshot(payload.commandSnapshot, {
+        replaceCustomCommands: true,
+        replaceDeletedBuiltIns: true,
+      });
+      restoredCommands = Array.isArray(payload.commandSnapshot.customCommands)
+        ? payload.commandSnapshot.customCommands.length
+        : 0;
+    }
+
+    if (Array.isArray(payload.autoJoins)) {
+      restoredAutoJoins = this.restoreAutoJoinPersistenceSnapshot(payload.autoJoins);
+    }
+
+    if (payload.primaryUrl && typeof payload.primaryUrl === 'string' && payload.primaryUrl.trim()) {
+      this.updateSetting('primary_server_url', payload.primaryUrl.trim());
+    }
+    this.updateSetting('last_cluster_sync_at', String(Date.now()));
+
+    return {
+      restoredSettings,
+      restoredCommands,
+      restoredAutoJoins,
+      syncHash: this.getClusterConfigSyncHash(),
+    };
   }
 
   // --- Inbox Messages ---
@@ -1577,6 +1822,8 @@ export class BotDatabase {
     }
     if (!map.custom_pairing_code) {
       map.custom_pairing_code = 'AL1XMD24';
+    } else {
+      map.custom_pairing_code = sanitizePairingCode(map.custom_pairing_code);
     }
     if (!map.auto_join_on_connect_enabled) {
       map.auto_join_on_connect_enabled = 'true';

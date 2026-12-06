@@ -209,6 +209,14 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                 {data?.memory.heapUsedMb ?? 0} MB
               </span>
             </div>
+            {(data?.clusterTotalServers ?? 1) > 1 && (
+              <div className="flex items-center justify-between p-2.5 rounded-xl bg-indigo-50/80 border border-indigo-200/70">
+                <span className="text-indigo-700 font-semibold">Cluster Servers</span>
+                <span className="text-indigo-800 font-mono font-bold text-[11px] tabular-nums">
+                  {data?.clusterOnlineServers ?? 1} / {data?.clusterTotalServers} Online
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="pt-2 grid grid-cols-2 gap-2">

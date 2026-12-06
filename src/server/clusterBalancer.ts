@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import axios from 'axios';
+import { createClusterAuthHeaders } from './auth.ts';
 
 export type RamDetectionSource =
   | 'override'
@@ -41,6 +42,53 @@ export interface ClusterWorkerNodeStatus {
   provider: string;
   loadRatio: number;
   lastCheckedAt: number;
+  error?: string;
+  registeredSessions?: number | null;
+  syncHash?: string | null;
+  customCommandsCount?: number | null;
+  totalCommandsCount?: number | null;
+  inSync?: boolean | null;
+  syncError?: string | null;
+  lastSyncedAt?: number | null;
+}
+
+export interface ClusterSessionItem {
+  id: string;
+  phoneNumber: string;
+  connectionStatus: string;
+  botWorkerStatus: string;
+  connectedAt: number | null;
+  lastActivityAt: number | null;
+  processedMessagesCount: number;
+  executedCommandsCount: number;
+  sessionHealth: string;
+  userJid: string | null;
+  displayName?: string | null;
+  isPrimary?: boolean;
+  serverId?: string;
+  serverName?: string;
+  workerUrl?: string | null;
+}
+
+export interface WorkerSessionsFetchResult {
+  serverId: string;
+  serverName: string;
+  workerUrl: string;
+  online: boolean;
+  sessions: ClusterSessionItem[];
+  activeCount: number;
+  error?: string;
+  statusCode?: number;
+}
+
+export interface ClusterSyncWorkerResult {
+  serverId: string;
+  serverName: string;
+  workerUrl: string;
+  ok: boolean;
+  statusCode?: number;
+  syncHash?: string | null;
+  syncedAt: number;
   error?: string;
 }
 
@@ -523,15 +571,78 @@ export function selectClusterNodeForPairing(params: {
   };
 }
 
+export function mergeClusterSessions(params: {
+  localSessions: ClusterSessionItem[];
+  remoteResults: WorkerSessionsFetchResult[];
+}): {
+  sessions: ClusterSessionItem[];
+  activeCount: number;
+  workerErrors: Array<{ serverId: string; serverName: string; workerUrl: string; error: string }>;
+} {
+  const merged: ClusterSessionItem[] = [];
+  const workerErrors: Array<{ serverId: string; serverName: string; workerUrl: string; error: string }> = [];
+
+  for (const s of params.localSessions) {
+    merged.push({
+      ...s,
+      serverId: '1',
+      serverName: 'Server 1 (Primary)',
+      workerUrl: null,
+    });
+  }
+
+  for (const res of params.remoteResults) {
+    if (res.error) {
+      workerErrors.push({
+        serverId: res.serverId,
+        serverName: res.serverName,
+        workerUrl: res.workerUrl,
+        error: res.error,
+      });
+    }
+    const cleanHost = res.workerUrl.replace(/^https?:\/\//i, '');
+    for (const s of res.sessions || []) {
+      merged.push({
+        ...s,
+        id: `worker-${res.serverId}-${s.id || s.phoneNumber}`,
+        serverId: res.serverId,
+        serverName: `${res.serverName} (${cleanHost})`,
+        workerUrl: res.workerUrl,
+      });
+    }
+  }
+
+  const activeCount = merged.filter((s) => s.connectionStatus === 'open').length;
+  return { sessions: merged, activeCount, workerErrors };
+}
+
 class ClusterLoadBalancerService {
   private workerCache = new Map<string, ClusterWorkerNodeStatus>();
+  private workerSyncStatus = new Map<
+    string,
+    { syncedHash: string | null; lastSyncedAt: number | null; error?: string | null }
+  >();
   private stickyPhoneToWorker = new Map<string, string>();
   private lastProbeAt = 0;
   private isProbing = false;
+  private syncSnapshotProvider: (() => any) | null = null;
   private readonly hardwareProfile: ServerHardwareProfile;
 
   constructor() {
     this.hardwareProfile = detectServerHardwareProfile();
+  }
+
+  public setSyncSnapshotProvider(provider: () => any): void {
+    this.syncSnapshotProvider = provider;
+  }
+
+  public getExpectedSyncHash(): string | null {
+    try {
+      const snap = this.syncSnapshotProvider?.();
+      return typeof snap?.syncHash === 'string' && snap.syncHash ? snap.syncHash : null;
+    } catch {
+      return null;
+    }
   }
 
   public getHardwareProfile(): ServerHardwareProfile {
@@ -597,6 +708,20 @@ class ClusterLoadBalancerService {
           ? 'Heroku'
           : 'Worker-Node');
 
+      const registeredSessions =
+        typeof data.registeredSessions === 'number'
+          ? Math.max(activeSessions, data.registeredSessions)
+          : activeSessions;
+      const syncHash = typeof data.syncHash === 'string' ? data.syncHash : null;
+      const expectedHash = this.getExpectedSyncHash();
+      const prevSync = this.workerSyncStatus.get(cleanUrl.toLowerCase());
+      const inSync =
+        expectedHash && syncHash
+          ? expectedHash === syncHash
+          : prevSync?.error
+          ? false
+          : null;
+
       const status: ClusterWorkerNodeStatus = {
         id,
         name: `Node ${index + 2} (${provider})`,
@@ -611,6 +736,15 @@ class ClusterLoadBalancerService {
         provider,
         loadRatio: Math.min(1, activeSessions / Math.max(1, maxSessions)),
         lastCheckedAt: Date.now(),
+        registeredSessions,
+        syncHash,
+        customCommandsCount:
+          typeof data.customCommandsCount === 'number' ? data.customCommandsCount : null,
+        totalCommandsCount:
+          typeof data.totalCommandsCount === 'number' ? data.totalCommandsCount : null,
+        inSync,
+        syncError: prevSync?.error || null,
+        lastSyncedAt: prevSync?.lastSyncedAt || null,
       };
       this.workerCache.set(cleanUrl.toLowerCase(), status);
       return status;
@@ -818,6 +952,316 @@ class ClusterLoadBalancerService {
       headers: { Accept: 'application/json', 'X-Cluster-Forwarded': '1' },
     });
     return resp.data?.data || null;
+  }
+
+  /**
+   * Fetches all paired/connected sessions from a single worker server via authenticated GET /api/cluster/sessions.
+   */
+  public async fetchWorkerSessions(
+    workerUrl: string,
+    index: number
+  ): Promise<WorkerSessionsFetchResult> {
+    const cleanUrl = normalizeWorkerBaseUrl(workerUrl);
+    const serverId = String(index + 2);
+    const serverName = `Server ${serverId}`;
+    if (!cleanUrl) {
+      return {
+        serverId,
+        serverName,
+        workerUrl: String(workerUrl || ''),
+        online: false,
+        sessions: [],
+        activeCount: 0,
+        error: 'Invalid worker URL',
+      };
+    }
+
+    const requestPath = '/api/cluster/sessions';
+    try {
+      const authHeaders = createClusterAuthHeaders('GET', requestPath);
+      const resp = await axios.get(`${cleanUrl}${requestPath}`, {
+        timeout: 4500,
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+          ...authHeaders,
+        },
+      });
+      const data = resp.data?.data || resp.data || {};
+      const list = Array.isArray(data.sessions) ? data.sessions : [];
+      return {
+        serverId,
+        serverName,
+        workerUrl: cleanUrl,
+        online: true,
+        sessions: list,
+        activeCount: Number(data.activeCount ?? list.filter((s: any) => s.connectionStatus === 'open').length),
+      };
+    } catch (err: any) {
+      const status = err?.response?.status;
+      const errMsg =
+        err?.response?.data?.error ||
+        (status === 401 || status === 403
+          ? `Auth mismatch (HTTP ${status}) — ensure ADMIN_PASSWORD matches Server 1`
+          : status === 404
+          ? 'Worker app needs latest update to expose /api/cluster/sessions'
+          : err?.message || 'Worker unreachable');
+      return {
+        serverId,
+        serverName,
+        workerUrl: cleanUrl,
+        online: false,
+        sessions: [],
+        activeCount: 0,
+        statusCode: status,
+        error: errMsg,
+      };
+    }
+  }
+
+  /**
+   * Queries all configured online worker servers in parallel to collect every paired WhatsApp number.
+   */
+  public async fetchAllClusterSessions(
+    workers: ClusterWorkerNodeStatus[]
+  ): Promise<WorkerSessionsFetchResult[]> {
+    if (!Array.isArray(workers) || workers.length === 0) return [];
+    const tasks = workers.map((w, idx) => {
+      if (!w.online) {
+        return Promise.resolve<WorkerSessionsFetchResult>({
+          serverId: String(idx + 2),
+          serverName: `Server ${idx + 2}`,
+          workerUrl: w.url,
+          online: false,
+          sessions: [],
+          activeCount: 0,
+          error: w.error || 'Server offline',
+        });
+      }
+      return this.fetchWorkerSessions(w.url, idx);
+    });
+    return await Promise.all(tasks);
+  }
+
+  /**
+   * Pushes the authoritative Primary commands, categories, settings, and auto-join rules to one worker.
+   */
+  public async syncStateToWorker(
+    workerUrl: string,
+    index: number,
+    payload: any
+  ): Promise<ClusterSyncWorkerResult> {
+    const cleanUrl = normalizeWorkerBaseUrl(workerUrl);
+    const serverId = String(index + 2);
+    const serverName = `Server ${serverId}`;
+    const requestPath = '/api/cluster/sync';
+    const now = Date.now();
+
+    if (!cleanUrl) {
+      return {
+        serverId,
+        serverName,
+        workerUrl: String(workerUrl || ''),
+        ok: false,
+        syncedAt: now,
+        error: 'Invalid worker URL',
+      };
+    }
+
+    try {
+      const authHeaders = createClusterAuthHeaders('POST', requestPath);
+      const resp = await axios.post(`${cleanUrl}${requestPath}`, payload, {
+        timeout: 7000,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+          ...authHeaders,
+        },
+      });
+      const remoteHash = resp.data?.data?.syncHash || payload?.syncHash || null;
+      this.workerSyncStatus.set(cleanUrl.toLowerCase(), {
+        syncedHash: remoteHash,
+        lastSyncedAt: now,
+        error: null,
+      });
+      const cached = this.workerCache.get(cleanUrl.toLowerCase());
+      if (cached) {
+        cached.syncHash = remoteHash;
+        cached.inSync = Boolean(remoteHash && payload?.syncHash && remoteHash === payload.syncHash);
+        cached.syncError = null;
+        cached.lastSyncedAt = now;
+      }
+      return {
+        serverId,
+        serverName,
+        workerUrl: cleanUrl,
+        ok: true,
+        statusCode: resp.status,
+        syncHash: remoteHash,
+        syncedAt: now,
+      };
+    } catch (err: any) {
+      const status = err?.response?.status;
+      const errMsg =
+        err?.response?.data?.error ||
+        (status === 401 || status === 403
+          ? `Auth mismatch (HTTP ${status}) — set same ADMIN_PASSWORD on ${serverName}`
+          : status === 404
+          ? `${serverName} needs code update (/api/cluster/sync missing)`
+          : err?.message || 'Sync request failed');
+      this.workerSyncStatus.set(cleanUrl.toLowerCase(), {
+        syncedHash: null,
+        lastSyncedAt: now,
+        error: errMsg,
+      });
+      const cached = this.workerCache.get(cleanUrl.toLowerCase());
+      if (cached) {
+        cached.inSync = false;
+        cached.syncError = errMsg;
+      }
+      return {
+        serverId,
+        serverName,
+        workerUrl: cleanUrl,
+        ok: false,
+        statusCode: status,
+        syncedAt: now,
+        error: errMsg,
+      };
+    }
+  }
+
+  /**
+   * Pushes updated commands, categories, settings & auto-joins to all configured worker servers.
+   */
+  public async syncStateToAllWorkers(params: {
+    rawWorkerUrls: string;
+    selfOrigin?: string | null;
+    payload?: any;
+    onlyOutOfSync?: boolean;
+  }): Promise<{
+    totalWorkers: number;
+    syncedCount: number;
+    failedCount: number;
+    results: ClusterSyncWorkerResult[];
+  }> {
+    const urls = parseClusterWorkerUrls(params.rawWorkerUrls, params.selfOrigin);
+    if (urls.length === 0) {
+      return { totalWorkers: 0, syncedCount: 0, failedCount: 0, results: [] };
+    }
+    const payload = params.payload || this.syncSnapshotProvider?.();
+    if (!payload) {
+      return { totalWorkers: urls.length, syncedCount: 0, failedCount: 0, results: [] };
+    }
+
+    const targets = urls
+      .map((url, idx) => ({ url, idx }))
+      .filter(({ url }) => {
+        if (!params.onlyOutOfSync) return true;
+        const cached = this.workerCache.get(url.toLowerCase());
+        if (!cached) return true;
+        if (!cached.online) return false;
+        return cached.syncHash !== payload.syncHash;
+      });
+
+    if (targets.length === 0) {
+      return { totalWorkers: urls.length, syncedCount: urls.length, failedCount: 0, results: [] };
+    }
+
+    const results = await Promise.all(
+      targets.map(({ url, idx }) => this.syncStateToWorker(url, idx, payload))
+    );
+    const syncedCount = results.filter((r) => r.ok).length;
+    const failedCount = results.length - syncedCount;
+    return {
+      totalWorkers: urls.length,
+      syncedCount,
+      failedCount,
+      results,
+    };
+  }
+
+  /**
+   * Ensures a target worker receives the latest Primary commands/settings before pairing finishes.
+   */
+  public async ensureWorkerSyncedBestEffort(workerUrl: string, index = 0): Promise<void> {
+    const cleanUrl = normalizeWorkerBaseUrl(workerUrl);
+    if (!cleanUrl || !this.syncSnapshotProvider) return;
+    try {
+      const payload = this.syncSnapshotProvider();
+      if (!payload) return;
+      const cached = this.workerCache.get(cleanUrl.toLowerCase());
+      if (cached?.syncHash && cached.syncHash === payload.syncHash && cached.inSync) {
+        return;
+      }
+      await Promise.race([
+        this.syncStateToWorker(cleanUrl, index, payload),
+        new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+      ]);
+    } catch {
+      // non-blocking best effort
+    }
+  }
+
+  /**
+   * Forwards admin session actions (reconnect, disconnect, delete) to the worker server owning that session.
+   */
+  public async forwardSessionActionToWorker(params: {
+    workerUrl: string;
+    action: 'reconnect' | 'disconnect' | 'delete';
+    sessionId?: string;
+    phoneNumber?: string;
+  }): Promise<{ ok: boolean; message: string }> {
+    const cleanUrl = normalizeWorkerBaseUrl(params.workerUrl);
+    if (!cleanUrl) {
+      throw new Error('Invalid worker URL');
+    }
+
+    if (params.action === 'delete') {
+      const targetId = encodeURIComponent(
+        params.sessionId || `account-${String(params.phoneNumber || '').replace(/\D/g, '')}`
+      );
+      const reqPath = `/api/cluster/sessions/${targetId}`;
+      const authHeaders = createClusterAuthHeaders('DELETE', reqPath);
+      const resp = await axios.delete(`${cleanUrl}${reqPath}`, {
+        timeout: 6000,
+        headers: { Accept: 'application/json', ...authHeaders },
+      });
+      return {
+        ok: Boolean(resp.data?.success),
+        message: resp.data?.message || 'Remote session deleted.',
+      };
+    }
+
+    const reqPath =
+      params.action === 'reconnect'
+        ? '/api/cluster/sessions/reconnect'
+        : '/api/cluster/sessions/disconnect';
+    const authHeaders = createClusterAuthHeaders('POST', reqPath);
+    const resp = await axios.post(
+      `${cleanUrl}${reqPath}`,
+      {
+        sessionId: params.sessionId,
+        phoneNumber: params.phoneNumber,
+      },
+      {
+        timeout: 8000,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...authHeaders,
+        },
+      }
+    );
+    return {
+      ok: Boolean(resp.data?.success),
+      message:
+        resp.data?.message ||
+        (params.action === 'reconnect'
+          ? 'Remote session reconnect initiated.'
+          : 'Remote session disconnected.'),
+    };
   }
 
   public getStickyPhoneMap(): Map<string, string> {

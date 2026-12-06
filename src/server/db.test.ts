@@ -517,5 +517,72 @@ test('Auto-join group invite link parsing handles standard links, /invite/ links
   }
 });
 
+test('Cluster sync snapshot replicates commands, deleted built-ins, categories & settings across worker DBs while preserving worker-local URLs', () => {
+  const primaryDbPath = path.join(os.tmpdir(), `ali-md-cluster-primary-${Date.now()}.sqlite`);
+  const workerDbPath = path.join(os.tmpdir(), `ali-md-cluster-worker-${Date.now()}.sqlite`);
+
+  try {
+    const primaryDb = new BotDatabase(primaryDbPath);
+    const workerDb = new BotDatabase(workerDbPath);
+
+    // Worker has its own local render_url, worker URLs, and per-user session prefs
+    workerDb.updateSetting('render_url', 'https://alimd-worker2.herokuapp.com');
+    workerDb.updateSetting('cluster_worker_urls', '');
+    workerDb.updateSessionFeaturePrefs('923008889900', { customPrefix: '!' });
+
+    // Primary updates bot config, creates custom category & JS command, and deletes a built-in command
+    primaryDb.updateSetting('bot_name', 'CLUSTER SYNCED MD');
+    primaryDb.updateSetting('prefix', '!');
+    primaryDb.updateSetting('render_url', 'https://alimd-primary.herokuapp.com');
+    primaryDb.updateSetting('cluster_worker_urls', 'https://alimd-worker2.herokuapp.com');
+    primaryDb.createCategory('VIPCluster', 'Synced VIP plugins');
+    const plugin1 = primaryDb.createCommand({
+      name: 'clustersync',
+      description: 'Synced plugin test',
+      category: 'VIPCluster',
+      response: 'Cluster plugin active!',
+      aliases: 'csync',
+      enabled: true,
+      is_js: true,
+      source_code: 'module.exports = { name: "clustersync", execute: async () => {} };',
+      file_name: 'clustersync.js',
+    });
+    const calc = primaryDb.getCommandByName('calc');
+    if (calc) primaryDb.deleteCommand(calc.id);
+
+    const snapshot1 = primaryDb.getClusterSyncSnapshot('https://alimd-primary.herokuapp.com');
+    const applied1 = workerDb.applyClusterSyncSnapshot(snapshot1);
+
+    // Worker matches Primary sync hash, receives custom command/category/settings, and keeps its own render_url & user prefs
+    assert.equal(applied1.syncHash, primaryDb.getClusterConfigSyncHash());
+    assert.equal(workerDb.getClusterConfigSyncHash(), primaryDb.getClusterConfigSyncHash());
+    assert.equal(workerDb.getSettings().bot_name, 'CLUSTER SYNCED MD');
+    assert.equal(workerDb.getSettings().prefix, '!');
+    assert.equal(workerDb.getSettings().render_url, 'https://alimd-worker2.herokuapp.com');
+    assert.equal(workerDb.getSettings().cluster_worker_urls, '');
+    assert.equal(workerDb.getSettings().primary_server_url, 'https://alimd-primary.herokuapp.com');
+    assert.equal(workerDb.getSessionFeaturePrefs('923008889900').customPrefix, '!');
+    assert.ok(workerDb.getCommandByName('clustersync'));
+    assert.equal(workerDb.getCommandByName('calc'), null);
+
+    // Deleting custom command on Primary also deletes it on Worker on next sync
+    primaryDb.deleteCommand(plugin1.id);
+    const snapshot2 = primaryDb.getClusterSyncSnapshot('https://alimd-primary.herokuapp.com');
+    const applied2 = workerDb.applyClusterSyncSnapshot(snapshot2);
+    assert.equal(applied2.syncHash, primaryDb.getClusterConfigSyncHash());
+    assert.equal(workerDb.getCommandByName('clustersync'), null);
+
+    primaryDb.close();
+    workerDb.close();
+  } finally {
+    for (const base of [primaryDbPath, workerDbPath]) {
+      for (const suffix of ['', '-wal', '-shm']) {
+        if (fs.existsSync(`${base}${suffix}`)) fs.unlinkSync(`${base}${suffix}`);
+      }
+    }
+  }
+});
+
+
 
 

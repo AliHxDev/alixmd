@@ -13,10 +13,12 @@ const {
 } = require('../../utils/songFastUtils');
 const {
     resolveSaavnAudio,
+    resolveArslanYoutubeAudio,
     resolveDirectYtDownloaderVideo,
 } = require('../../utils/ytFallbackAxios');
 
 const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
+const ipv4FreshAgent = new https.Agent({ family: 4, keepAlive: false });
 const BASE = 'https://apis.davidcyriltech.my.id';
 const TIOO_YTS = 'https://backend1.tioo.eu.org/yts';
 const SAAVN_SEARCH = 'https://saavn.sumit.co/api/search/songs';
@@ -76,18 +78,7 @@ async function searchSaavnDirect(query, options = {}) {
             };
         }
     } catch {}
-    try {
-        const r = await axios.get(SAAVN_SEARCH, {
-            params: { query: q, limit: 8 },
-            httpsAgent: ipv4HttpsAgent,
-            timeout: 4500,
-            headers: { 'User-Agent': USER_AGENT },
-        });
-        const list = r.data?.data?.results;
-        return selectBestSaavnSong(q, list, options);
-    } catch {
-        return null;
-    }
+    return null;
 }
 
 async function searchAudiusDirect(query) {
@@ -132,20 +123,30 @@ async function searchFallbackDirectAudio(query) {
 }
 
 async function downloadVerifiedAudioBuffer(url) {
-    const res = await axios.get(url, {
-        responseType: 'arraybuffer',
-        httpsAgent: ipv4HttpsAgent,
-        timeout: 22000,
-        maxContentLength: Infinity,
-        maxBodyLength: Infinity,
-        headers: { 'User-Agent': USER_AGENT },
-    });
-    const buf = Buffer.from(res.data);
-    const ct = res.headers?.['content-type'] || '';
-    if (buf.length < 4096 || isLikelyHtmlBuffer(buf, ct)) {
-        throw new Error('Upstream returned invalid or empty audio stream');
+    let lastErr;
+    const isYtDownloaderHost = /ytdownloader\.tech/i.test(String(url || ''));
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+            const res = await axios.get(url, {
+                responseType: 'arraybuffer',
+                httpsAgent: isYtDownloaderHost || attempt > 1 ? ipv4FreshAgent : ipv4HttpsAgent,
+                timeout: attempt === 1 ? 12000 : 15000,
+                maxContentLength: Infinity,
+                maxBodyLength: Infinity,
+                headers: { 'User-Agent': USER_AGENT },
+            });
+            const buf = Buffer.from(res.data);
+            const ct = res.headers?.['content-type'] || '';
+            if (buf.length < 4096 || isLikelyHtmlBuffer(buf, ct)) {
+                throw new Error('Upstream returned invalid or empty audio stream');
+            }
+            return { buf, ct, url };
+        } catch (err) {
+            lastErr = err;
+            if (/invalid or empty audio stream/i.test(String(err?.message || ''))) break;
+        }
     }
-    return { buf, ct, url };
+    throw lastErr || new Error('Failed to download audio stream');
 }
 
 define({
@@ -193,17 +194,20 @@ async (sock, mek, m, { from, reply, text }) => {
         if (!directAudioUrl) {
             if (isUrl) {
                 videoUrl = queryText;
-                // Fetch fast YouTube direct M4A resolver (~380ms) + oEmbed (~200ms) + yt-search in parallel!
-                const [directYtRes, oeRes, ytsRes] = await Promise.all([
-                    resolveDirectYtDownloaderVideo(videoUrl).catch(() => null),
-                    axios.get(YT_OEMBED, { params: { url: videoUrl, format: 'json' }, httpsAgent: ipv4HttpsAgent, timeout: 3500 }).catch(() => null),
-                    raceWithTimeout(yts(videoUrl).catch(() => null), 1800),
+                // Race unified fast YT audio resolver (direct M4A + strong JioSaavn + tioo) alongside oEmbed + yts metadata
+                const { resolveTiooYoutube } = require('../../utils/ytFallbackAxios');
+                const [resolvedYt, oeRes, ytsRes] = await Promise.all([
+                    resolveTiooYoutube(videoUrl, { videoOnly: false }).catch(() => null),
+                    axios.get(YT_OEMBED, { params: { url: videoUrl, format: 'json' }, httpsAgent: ipv4HttpsAgent, timeout: 3000 }).catch(() => null),
+                    raceWithTimeout(yts(videoUrl).catch(() => null), 1500),
                 ]);
-                if (directYtRes?.mp3) {
-                    directAudioUrl = directYtRes.mp3;
-                    if (directYtRes.title) title = String(directYtRes.title).trim();
-                    if (directYtRes.author && directYtRes.author !== 'Unknown') artist = directYtRes.author;
-                    if (directYtRes.thumbnail) thumbnail = directYtRes.thumbnail;
+                if (resolvedYt?.mp3) {
+                    directAudioUrl = resolvedYt.mp3;
+                    if (resolvedYt.title) title = String(resolvedYt.title).trim();
+                    if (resolvedYt.author && resolvedYt.author !== 'Unknown') artist = resolvedYt.author;
+                    if (resolvedYt.thumbnail) thumbnail = resolvedYt.thumbnail;
+                    if (resolvedYt.duration) duration = resolvedYt.duration;
+                    if (resolvedYt.views) views = resolvedYt.views;
                 }
                 const vid = ytsRes?.videos?.[0];
                 if (vid) {
@@ -220,27 +224,69 @@ async (sock, mek, m, { from, reply, text }) => {
                 }
                 if (!title) title = '🎵 Audio';
             } else {
-                // ULTRA-FAST PATH: Race official JioSaavn direct search (~380ms) against yt-search in parallel!
-                // If JioSaavn returns a strong match, we get studio metadata + direct 160kbps CDN URL
-                // in ~380ms without waiting for YouTube search or slow YouTube extractors!
-                const saavnPromise = searchSaavnDirect(queryText, { requireStrongMatch: true });
-                const ytsPromise = yts(queryText).catch(() => null);
+                // ULTRA-FAST SPECULATIVE RACE:
+                // Start official JioSaavn match AND YouTube search -> direct M4A resolver IN PARALLEL!
+                // Whichever finishes first with a verified stream URL wins immediately without waiting sequentially!
+                const saavnStrongPromise = searchSaavnDirect(queryText, { requireStrongMatch: true })
+                    .then((res) => (res?.downloadUrl ? { kind: 'saavn', res } : null))
+                    .catch(() => null);
 
-                const fastSaavn = await saavnPromise;
-                if (fastSaavn?.downloadUrl) {
+                const ytSpeculativePromise = raceWithTimeout(yts(queryText).catch(() => null), 3500)
+                    .then(async (search) => {
+                        const vid = search?.videos?.[0] || null;
+                        if (!vid?.url) return null;
+                        const resolved = await Promise.any([
+                            resolveDirectYtDownloaderVideo(vid.url, vid, vid.title).then((r) => {
+                                if (!r?.mp3) throw new Error('no direct mp3');
+                                return r;
+                            }),
+                            resolveArslanYoutubeAudio(vid.url, vid, vid.title).then((r) => {
+                                if (!r?.mp3) throw new Error('no arslan mp3');
+                                return r;
+                            }),
+                        ]).catch(() => null);
+                        if (resolved?.mp3) {
+                            return { kind: 'yt', vid, resolved };
+                        }
+                        return { kind: 'yt_meta_only', vid, resolved: null };
+                    })
+                    .catch(() => null);
+
+                const winner = await Promise.any([
+                    saavnStrongPromise.then((w) => {
+                        if (!w?.res?.downloadUrl) throw new Error('saavn miss');
+                        return w;
+                    }),
+                    ytSpeculativePromise.then((w) => {
+                        if (!w?.resolved?.mp3) throw new Error('yt direct miss');
+                        return w;
+                    }),
+                ]).catch(() => null);
+
+                if (winner?.kind === 'saavn') {
+                    const fastSaavn = winner.res;
                     title = String(fastSaavn.title || queryText || '🎵 Audio');
                     artist = fastSaavn.artist || artist;
                     duration = fastSaavn.duration || '';
                     thumbnail = fastSaavn.thumbnail || '';
                     views = 'HD Audio';
                     directAudioUrl = fastSaavn.downloadUrl;
+                } else if (winner?.kind === 'yt') {
+                    const { vid, resolved } = winner;
+                    videoUrl = String(vid.url);
+                    title = String(resolved.title || vid.title || queryText || '🎵 Audio');
+                    artist = resolved.author !== 'Unknown' ? resolved.author : (vid.author?.name || artist);
+                    duration = vid.timestamp || '';
+                    thumbnail = vid.thumbnail || resolved.thumbnail || '';
+                    views = vid.views || '';
+                    directAudioUrl = resolved.mp3;
                 } else {
-                    const search = await raceWithTimeout(ytsPromise, 3500);
-                    let vid = search?.videos?.[0] || null;
+                    const ytMeta = await ytSpeculativePromise;
+                    let vid = ytMeta?.vid || null;
 
                     if (!vid) {
                         try {
-                            const tiooSearch = await axios.get(TIOO_YTS, { params: { q: queryText }, httpsAgent: ipv4HttpsAgent, timeout: 4500 });
+                            const tiooSearch = await axios.get(TIOO_YTS, { params: { q: queryText }, httpsAgent: ipv4HttpsAgent, timeout: 3500 });
                             if (tiooSearch.data?.videos?.length) vid = tiooSearch.data.videos[0];
                         } catch {}
                     }
@@ -285,34 +331,19 @@ async (sock, mek, m, { from, reply, text }) => {
             caption
         }, { quoted: fakevCard }).catch(() => {});
 
-        // STEP 2: Resolve Audio Stream URL (if not already resolved on fast path)
+        // STEP 2: Resolve Audio Stream URL (if not already resolved on speculative fast path)
         if (!directAudioUrl && videoUrl) {
             try {
-                const directYt = await resolveDirectYtDownloaderVideo(videoUrl, null, safeTitle).catch(() => null);
-                if (directYt?.mp3) {
-                    directAudioUrl = directYt.mp3;
+                const { resolveTiooYoutube } = require('../../utils/ytFallbackAxios');
+                const resolvedYt = await resolveTiooYoutube(videoUrl, {
+                    videoOnly: false,
+                    queryHint: safeTitle !== '🎵 Audio' ? safeTitle : queryText,
+                }).catch(() => null);
+                if (resolvedYt?.mp3) {
+                    directAudioUrl = resolvedYt.mp3;
+                    if (title === '🎵 Audio' && resolvedYt.title) title = String(resolvedYt.title);
                 }
             } catch {}
-        }
-
-        if (!directAudioUrl && videoUrl) {
-            try {
-                const apiUrl = `${BASE}/download/ytmp3?url=${encodeURIComponent(videoUrl)}&q=${encodeURIComponent(safeTitle !== '🎵 Audio' ? safeTitle : queryText)}`;
-                const { data } = await axios.get(apiUrl, { timeout: 14000 });
-                directAudioUrl =
-                    data?.result?.download_url ||
-                    data?.result?.downloadUrl ||
-                    data?.result?.url ||
-                    data?.url ||
-                    data?.link ||
-                    data?.result?.download?.url ||
-                    '';
-                if (data?.result?.metadata?.title && title === '🎵 Audio') {
-                    title = String(data.result.metadata.title);
-                }
-            } catch (ytErr) {
-                console.log('🎵 Primary YT resolver failed, trying direct audio fallback:', ytErr?.message || ytErr);
-            }
         }
 
         if (!directAudioUrl) {
@@ -335,9 +366,13 @@ async (sock, mek, m, { from, reply, text }) => {
             resolvedSongCache.delete(cacheKey);
             let retryUrl = '';
             if (videoUrl) {
-                const directYt = await resolveDirectYtDownloaderVideo(videoUrl, null, safeTitle).catch(() => null);
-                if (directYt?.mp3 && directYt.mp3 !== directAudioUrl) {
-                    retryUrl = directYt.mp3;
+                const { resolveTiooYoutube } = require('../../utils/ytFallbackAxios');
+                const altYt = await resolveTiooYoutube(videoUrl, {
+                    videoOnly: false,
+                    queryHint: safeTitle !== '🎵 Audio' ? safeTitle : queryText,
+                }).catch(() => null);
+                if (altYt?.mp3 && altYt.mp3 !== directAudioUrl) {
+                    retryUrl = altYt.mp3;
                 }
             }
             if (!retryUrl) {
@@ -384,8 +419,8 @@ async (sock, mek, m, { from, reply, text }) => {
 
         const safeFileName = String(title || 'song').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
 
-        // Wait up to 400ms max for thumbnail card so card never delays audio delivery
-        await raceWithTimeout(cardPromise, 400);
+        // Wait up to 350ms max for thumbnail card so card never delays audio delivery
+        await raceWithTimeout(cardPromise, 350);
 
         // STEP 4: Send Audio (retry without fakevCard quote if quoted payload fails)
         const audioPayload = {

@@ -26,7 +26,7 @@ import {
   Key,
   Share2,
 } from 'lucide-react';
-import { sanitizePairingCode, formatPairingCode, parseAutoJoinLink } from '../../utils/phone';
+import { sanitizePairingCode, normalizePairingCodeDraft, formatPairingCode, parseAutoJoinLink } from '../../utils/phone';
 import { apiFetch, resolveApiUrl } from '../../config/backendUrl';
 import { HerokuWorkersCard } from './HerokuWorkersCard.tsx';
 
@@ -72,6 +72,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
   const [isTestingPing, setIsTestingPing] = useState(false);
   const [pingTestResult, setPingTestResult] = useState<{ success: boolean; latencyMs: number; message: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [pairingCodeAdjustedNote, setPairingCodeAdjustedNote] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -700,10 +701,10 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                     {[
                       { label: 'AL1XMD24 (Official Ali-MD Default)', code: 'AL1XMD24', badge: 'Default' },
-                      { label: 'ALIXMD24 (Ali-X MD)', code: 'ALIXMD24', badge: 'Popular' },
-                      { label: 'BOSS7788', code: 'BOSS7788', badge: 'VIP' },
-                      { label: 'KING1234', code: 'KING1234', badge: 'Classic' },
-                      { label: 'PAK92BOT', code: 'PAK92BOT', badge: 'Official' },
+                      { label: 'MRAL1V1P (MR ALI VIP)', code: 'MRAL1V1P', badge: 'VIP' },
+                      { label: 'K1NG1234 (King Classic)', code: 'K1NG1234', badge: 'Classic' },
+                      { label: 'PAK92786 (Pakistan Official)', code: 'PAK92786', badge: 'Official' },
+                      { label: 'AL1MD786 (Ali-MD 786)', code: 'AL1MD786', badge: 'Popular' },
                     ].map((preset) => {
                       const isSelected = (settings.custom_pairing_code || 'AL1XMD24') === preset.code;
                       return (
@@ -713,6 +714,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                           onClick={() => {
                             handleChange('custom_pairing_code', preset.code);
                             handleChange('custom_pairing_code_enabled', 'true');
+                            setPairingCodeAdjustedNote(false);
                           }}
                           className={`p-2.5 rounded-xl text-left border transition-all cursor-pointer flex items-center justify-between ${
                             isSelected
@@ -754,15 +756,25 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                       maxLength={8}
                       value={settings.custom_pairing_code || ''}
                       onChange={(e) => {
-                        const raw = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
-                        handleChange('custom_pairing_code', raw);
+                        const draft = normalizePairingCodeDraft(e.target.value);
+                        handleChange('custom_pairing_code', draft.value);
+                        if (draft.adjusted) {
+                          setPairingCodeAdjustedNote(true);
+                        } else if (!draft.value) {
+                          setPairingCodeAdjustedNote(false);
+                        }
                       }}
-                      placeholder="e.g. AL1XMD24"
+                      placeholder="e.g. AL1XMD24 or MRAL1V1P"
                       className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-cyan-300 focus:outline-none focus:border-cyan-400 font-mono font-bold tracking-widest uppercase"
                     />
                   </div>
+                  {pairingCodeAdjustedNote && (
+                    <p className="text-[11px] text-amber-300 bg-amber-950/50 border border-amber-500/30 rounded-lg px-2.5 py-1.5 mt-2">
+                      WhatsApp keypad me <code className="font-mono font-bold">I, O, U, 0</code> nahi hota — is liye <code className="font-mono font-bold">I→1</code>, <code className="font-mono font-bold">0/O→8</code>, <code className="font-mono font-bold">U→V</code> auto-use hota hai.
+                    </p>
+                  )}
                   <p className="text-[11px] text-slate-500 mt-1">
-                    Agar presets me se koi select karna ho to upar button click karein. Agar apni marzi ka likhna ho to yahan 8 characters type karein.
+                    WhatsApp keypad sirf <code className="text-slate-300 font-mono">1–9</code> aur <code className="text-slate-300 font-mono">A–Z</code> (bina <code className="text-slate-300 font-mono">I, O, U, 0</code> ke) support karta hai — is liye <code className="text-slate-300 font-mono">I</code> ki jagah <code className="text-slate-300 font-mono">1</code> likha jata hai.
                   </p>
                 </div>
 

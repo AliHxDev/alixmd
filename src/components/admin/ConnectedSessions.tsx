@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Smartphone,
   WifiOff,
@@ -10,9 +10,12 @@ import {
   Clock,
   Activity,
   ShieldCheck,
+  Server,
+  AlertTriangle,
 } from 'lucide-react';
+import type { ConnectedSessionClusterSummary } from '../../types.ts';
 
-interface ConnectedSession {
+export interface ConnectedSession {
   id: string;
   phoneNumber: string;
   connectionStatus: string;
@@ -25,19 +28,24 @@ interface ConnectedSession {
   userJid: string | null;
   displayName?: string | null;
   isPrimary?: boolean;
+  serverId?: string;
+  serverName?: string;
+  workerUrl?: string | null;
 }
 
 interface ConnectedSessionsProps {
   sessions: ConnectedSession[];
+  clusterSummary?: ConnectedSessionClusterSummary | null;
   onRefresh: () => void;
-  onReconnect: (sessionId: string) => Promise<void>;
+  onReconnect: (sessionId: string, phoneNumber?: string, workerUrl?: string | null) => Promise<void>;
   onRestartWorker: () => Promise<void>;
-  onDisconnect: (sessionId: string) => Promise<void>;
+  onDisconnect: (sessionId: string, phoneNumber?: string, workerUrl?: string | null) => Promise<void>;
   isLoading: boolean;
 }
 
 export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
   sessions,
+  clusterSummary,
   onRefresh,
   onReconnect,
   onRestartWorker,
@@ -46,12 +54,32 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'connected' | 'disconnected'>('all');
+  const [serverFilter, setServerFilter] = useState<string>('all');
   const [actionLoading, setActionLoading] = useState<string | null>(null);
+
+  const serverTabs = useMemo(() => {
+    const map = new Map<string, { id: string; label: string; count: number }>();
+    for (const s of sessions) {
+      const sid = s.serverId || '1';
+      const label = sid === '1' ? 'Server 1' : `Server ${sid}`;
+      const prev = map.get(sid);
+      if (prev) {
+        prev.count += 1;
+      } else {
+        map.set(sid, { id: sid, label, count: 1 });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => Number(a.id) - Number(b.id));
+  }, [sessions]);
 
   const filteredSessions = sessions.filter((s) => {
     const matchesSearch =
       s.phoneNumber.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (s.displayName && s.displayName.toLowerCase().includes(searchTerm.toLowerCase()));
+      (s.displayName && s.displayName.toLowerCase().includes(searchTerm.toLowerCase())) ||
+      (s.serverName && s.serverName.toLowerCase().includes(searchTerm.toLowerCase()));
+
+    const sid = s.serverId || '1';
+    if (serverFilter !== 'all' && sid !== serverFilter) return false;
 
     const isConn = s.connectionStatus === 'open';
     if (statusFilter === 'connected') return matchesSearch && isConn;
@@ -59,17 +87,17 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
     return matchesSearch;
   });
 
-  const handleReconnectClick = async (sessionId: string) => {
-    setActionLoading(`reconnect-${sessionId}`);
+  const handleReconnectClick = async (s: ConnectedSession) => {
+    setActionLoading(`reconnect-${s.id}`);
     try {
-      await onReconnect(sessionId);
+      await onReconnect(s.id, s.phoneNumber, s.workerUrl);
     } finally {
       setActionLoading(null);
     }
   };
 
   const handleRestartWorkerClick = async () => {
-    if (confirm('Restart bot worker now? The worker will quickly re-initialize connection.')) {
+    if (confirm('Restart main bot worker now? The worker will quickly re-initialize connection.')) {
       setActionLoading('restart-worker');
       try {
         await onRestartWorker();
@@ -79,31 +107,44 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
     }
   };
 
-  const handleDisconnectClick = async (sessionId: string) => {
+  const handleDisconnectClick = async (s: ConnectedSession) => {
+    const nodeText = s.serverName ? ` on ${s.serverName}` : '';
     if (
       confirm(
-        'Are you sure you want to disconnect this session? This will unlink WhatsApp and remove local credentials.'
+        `Are you sure you want to disconnect +${s.phoneNumber}${nodeText}? This will unlink WhatsApp and remove credentials from that server.`
       )
     ) {
-      setActionLoading(`disconnect-${sessionId}`);
+      setActionLoading(`disconnect-${s.id}`);
       try {
-        await onDisconnect(sessionId);
+        await onDisconnect(s.id, s.phoneNumber, s.workerUrl);
       } finally {
         setActionLoading(null);
       }
     }
   };
 
+  const hasMultiServer = (clusterSummary?.totalServers ?? 1) > 1 || serverTabs.length > 1;
+
   return (
     <div className="space-y-5">
       {/* Header & Controls */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-extrabold text-slate-950 tracking-tight">
-            Linked WhatsApp Sessions
-          </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-xl font-extrabold text-slate-950 tracking-tight">
+              Linked WhatsApp Sessions
+            </h2>
+            {hasMultiServer && clusterSummary && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-50 border border-indigo-200/80 text-indigo-700 text-[10px] font-bold">
+                <Server className="w-3 h-3" />
+                <span>
+                  {clusterSummary.onlineServers}/{clusterSummary.totalServers} Servers Active
+                </span>
+              </span>
+            )}
+          </div>
           <p className="text-xs font-medium text-slate-600 mt-0.5">
-            Real-time status of authenticated WhatsApp accounts and supervisor workers.
+            Real-time status of authenticated WhatsApp accounts across Server 1 and all connected worker servers.
           </p>
         </div>
 
@@ -126,52 +167,109 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
         <div>
           <span className="font-extrabold text-slate-950 block">Persistent Session Vault Active</span>
           <span className="text-slate-600 font-medium text-[11px] leading-relaxed">
-            All Baileys cryptographic keypairs, pre-keys, and credentials are automatically mirrored
-            to SQLite and encrypted cloud backups. Restarts and updates preserve paired numbers.
+            All Baileys cryptographic keypairs, pre-keys, and credentials are mirrored to SQLite and cloud backups,
+            with multi-server session discovery &amp; live command sync across worker servers.
           </span>
         </div>
       </div>
 
-      {/* Search and Filters Bar */}
-      <div className="exec-glass rounded-2xl p-4 flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
-        <div className="relative flex-1">
-          <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none z-10 text-slate-400">
-            <Search className="w-4 h-4" />
+      {/* Worker Session Fetch Warnings (if any remote worker returned auth mismatch or was unreachable) */}
+      {clusterSummary && clusterSummary.workerErrors && clusterSummary.workerErrors.length > 0 && (
+        <div className="rounded-2xl p-4 bg-amber-50/90 border border-amber-200/90 flex items-start gap-3 text-xs">
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <div className="space-y-1 min-w-0">
+            <span className="font-extrabold text-amber-900 block">
+              Some worker servers could not report sessions ({clusterSummary.workerErrors.length})
+            </span>
+            <ul className="space-y-0.5 text-[11px] font-medium text-amber-800">
+              {clusterSummary.workerErrors.map((we) => (
+                <li key={we.workerUrl} className="break-words">
+                  <span className="font-bold">{we.serverName}</span> (
+                  <span className="font-mono">{we.workerUrl.replace(/^https?:\/\//i, '')}</span>):{' '}
+                  {we.error}
+                </li>
+              ))}
+            </ul>
           </div>
-          <input
-            type="text"
-            value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Search by WhatsApp phone number or display name..."
-            className="exec-input w-full pl-10 pr-4 py-2.5 rounded-xl text-xs font-semibold"
-          />
+        </div>
+      )}
+
+      {/* Search, Server Filter & Status Filters Bar */}
+      <div className="exec-glass rounded-2xl p-4 space-y-3">
+        <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
+          <div className="relative flex-1">
+            <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none z-10 text-slate-400">
+              <Search className="w-4 h-4" />
+            </div>
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Search by phone number, display name, or server..."
+              className="exec-input w-full pl-10 pr-4 py-2.5 rounded-xl text-xs font-semibold"
+            />
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 text-xs w-full sm:w-auto">
+            <span className="text-[11px] font-semibold text-slate-500 tabular-nums hidden md:inline">
+              Showing {filteredSessions.length} of {sessions.length}
+            </span>
+            <div className="grid grid-cols-3 sm:flex items-center gap-1 bg-slate-100/90 p-1 rounded-xl border border-slate-200/80 w-full sm:w-auto">
+              {[
+                { id: 'all', label: 'All' },
+                { id: 'connected', label: 'Connected' },
+                { id: 'disconnected', label: 'Standby' },
+              ].map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setStatusFilter(item.id as any)}
+                  className={`px-3 py-1.5 rounded-lg font-bold transition-colors cursor-pointer text-center ${
+                    statusFilter === item.id
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-950'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 text-xs w-full sm:w-auto">
-          <span className="text-[11px] font-semibold text-slate-500 tabular-nums hidden md:inline">
-            Showing {filteredSessions.length} of {sessions.length}
-          </span>
-          <div className="grid grid-cols-3 sm:flex items-center gap-1 bg-slate-100/90 p-1 rounded-xl border border-slate-200/80 w-full sm:w-auto">
-            {[
-              { id: 'all', label: 'All' },
-              { id: 'connected', label: 'Connected' },
-              { id: 'disconnected', label: 'Standby' },
-            ].map((item) => (
+        {/* Multi-Server Filter Bar */}
+        {serverTabs.length > 1 && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200/70 text-[11px]">
+            <span className="font-bold text-slate-500 uppercase tracking-wider mr-1 text-[10px]">
+              Server Node:
+            </span>
+            <button
+              type="button"
+              onClick={() => setServerFilter('all')}
+              className={`px-2.5 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
+                serverFilter === 'all'
+                  ? 'bg-blue-600 text-white shadow-xs'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200/70'
+              }`}
+            >
+              All ({sessions.length})
+            </button>
+            {serverTabs.map((tab) => (
               <button
-                key={item.id}
+                key={tab.id}
                 type="button"
-                onClick={() => setStatusFilter(item.id as any)}
-                className={`px-3 py-1.5 rounded-lg font-bold transition-colors cursor-pointer text-center ${
-                  statusFilter === item.id
-                    ? 'bg-slate-900 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-950'
+                onClick={() => setServerFilter(tab.id)}
+                className={`px-2.5 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
+                  serverFilter === tab.id
+                    ? 'bg-blue-600 text-white shadow-xs'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200/70'
                 }`}
               >
-                {item.label}
+                {tab.label} ({tab.count})
               </button>
             ))}
           </div>
-        </div>
+        )}
       </div>
 
       {/* Sessions List */}
@@ -190,6 +288,7 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
         <div className="grid grid-cols-1 gap-4">
           {filteredSessions.map((s) => {
             const isConn = s.connectionStatus === 'open';
+            const isRemote = Boolean(s.workerUrl);
 
             return (
               <div
@@ -221,6 +320,16 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                           />
                           <span>{isConn ? 'Active' : 'Standby / Offline'}</span>
                         </span>
+                        <span
+                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                            isRemote
+                              ? 'bg-indigo-50 text-indigo-700 border-indigo-200/80'
+                              : 'bg-blue-50 text-blue-700 border-blue-200/80'
+                          }`}
+                        >
+                          <Server className="w-3 h-3 shrink-0" />
+                          <span>{s.serverName || 'Server 1 (Primary)'}</span>
+                        </span>
                       </div>
                       <p className="text-xs font-medium text-slate-600 mt-0.5">
                         {s.displayName ||
@@ -233,7 +342,7 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => handleReconnectClick(s.id)}
+                      onClick={() => handleReconnectClick(s)}
                       disabled={actionLoading !== null}
                       className="exec-sapphire-btn px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                       title="Reconnect WhatsApp socket"
@@ -246,24 +355,26 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                       <span>Reconnect</span>
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={handleRestartWorkerClick}
-                      disabled={actionLoading !== null}
-                      className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                      title="Restart background bot worker"
-                    >
-                      <Zap
-                        className={`w-3.5 h-3.5 text-amber-600 ${
-                          actionLoading === 'restart-worker' ? 'animate-spin' : ''
-                        }`}
-                      />
-                      <span>Restart Worker</span>
-                    </button>
+                    {!isRemote && (
+                      <button
+                        type="button"
+                        onClick={handleRestartWorkerClick}
+                        disabled={actionLoading !== null}
+                        className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        title="Restart main bot worker"
+                      >
+                        <Zap
+                          className={`w-3.5 h-3.5 text-amber-600 ${
+                            actionLoading === 'restart-worker' ? 'animate-spin' : ''
+                          }`}
+                        />
+                        <span>Restart Worker</span>
+                      </button>
+                    )}
 
                     <button
                       type="button"
-                      onClick={() => handleDisconnectClick(s.id)}
+                      onClick={() => handleDisconnectClick(s)}
                       disabled={actionLoading !== null}
                       className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/80 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
                       title="Unlink credentials and reset session"

@@ -31,6 +31,7 @@ import { triggerDownloadAllCommandsZip } from '../../utils/downloadCommandsZip.t
 import { formatUptime } from '../../utils/format.ts';
 import type {
   AdminOverviewData,
+  ConnectedSessionClusterSummary,
   DynamicCommand,
   InboxMessage,
   RestartEvent,
@@ -66,6 +67,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [overviewData, setOverviewData] = useState<AdminOverviewData | null>(null);
   const [commands, setCommands] = useState<DynamicCommand[]>([]);
   const [sessions, setSessions] = useState<any[]>([]);
+  const [sessionsClusterSummary, setSessionsClusterSummary] = useState<ConnectedSessionClusterSummary | null>(null);
   const [restartHistory, setRestartHistory] = useState<RestartEvent[]>([]);
   const [recentLogs, setRecentLogs] = useState<LogEntry[]>([]);
 
@@ -152,6 +154,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const json = await res.json();
         if (json.success && json.data?.sessions) {
           setSessions(json.data.sessions);
+          if (json.data.clusterSummary) {
+            setSessionsClusterSummary(json.data.clusterSummary);
+          }
         }
       }
     } catch {
@@ -361,28 +366,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     await Promise.all([fetchOverview(), fetchLogs()]);
   };
 
-  const handleReconnectSession = async () => {
+  const handleReconnectSession = async (
+    sessionId?: string,
+    phoneNumber?: string,
+    workerUrl?: string | null
+  ) => {
     const res = await authFetch('/api/admin/sessions/reconnect', {
       method: 'POST',
+      body: JSON.stringify({ sessionId, phoneNumber, workerUrl }),
     });
     const json = await res.json();
     if (!res.ok || !json.success) {
       throw new Error(json.error || 'Failed to reconnect session');
     }
-    addToast('success', 'WhatsApp reconnect signal dispatched to socket.');
+    addToast('success', json.message || 'WhatsApp reconnect signal dispatched to socket.');
     await Promise.all([fetchOverview(), fetchSessions()]);
   };
 
-  const handleDisconnectSession = async (sessionId: string) => {
+  const handleDisconnectSession = async (
+    sessionId: string,
+    phoneNumber?: string,
+    workerUrl?: string | null
+  ) => {
     const res = await authFetch('/api/admin/sessions/disconnect', {
       method: 'POST',
-      body: JSON.stringify({ sessionId }),
+      body: JSON.stringify({ sessionId, phoneNumber, workerUrl }),
     });
     const json = await res.json();
     if (!res.ok || !json.success) {
       throw new Error(json.error || 'Failed to disconnect session');
     }
-    addToast('warn', 'Session disconnected and credentials cleared.');
+    addToast('warn', json.message || 'Session disconnected and credentials cleared.');
     await Promise.all([fetchOverview(), fetchSessions()]);
   };
 
@@ -593,14 +607,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       : (overviewData?.enabledCommands ?? 0);
   const totalSessionsCount =
     sessions.length > 0
-      ? sessions.length
+      ? Math.max(sessions.length, overviewData?.totalConnectedAccounts ?? 0)
       : Math.max(isConnected ? 1 : 0, overviewData?.totalConnectedAccounts ?? 0);
   const openSessionsCount =
     sessions.length > 0
       ? sessions.filter((s) => s.connectionStatus === 'open').length
-      : isConnected
-        ? 1
-        : 0;
+      : (overviewData?.onlineSessionsCount ?? (isConnected ? 1 : 0));
   const displayInboxTotal = inboxTotal || (overviewData?.totalInboxMessages ?? 0);
 
   const navItems: Array<{
@@ -836,7 +848,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 {totalSessionsCount}
               </span>
               <span className="px-1.5 sm:px-2 py-0.5 rounded-md sm:rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200/60 text-[10px] font-bold tabular-nums whitespace-nowrap">
-                {isConnected ? `${Math.max(1, openSessionsCount)} Online` : 'Standby'}
+                {openSessionsCount > 0 ? `${openSessionsCount} Online` : 'Standby'}
               </span>
             </div>
           </button>
@@ -1019,6 +1031,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               {activeTab === 'sessions' && (
                 <ConnectedSessions
                   sessions={sessions}
+                  clusterSummary={sessionsClusterSummary}
                   onRefresh={fetchSessions}
                   onReconnect={handleReconnectSession}
                   onRestartWorker={() =>

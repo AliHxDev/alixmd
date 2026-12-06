@@ -146,18 +146,30 @@ export const CROCKFORD_PAIRING_CHARS = '123456789ABCDEFGHJKLMNPQRSTVWXYZ';
  *
  * Example: 'ALIXMD24' -> 'AL1XMD24' (renders as 'AL1X-MD24')
  */
+export function normalizePairingCodeDraft(raw: string): {
+  value: string;
+  adjusted: boolean;
+} {
+  if (!raw || typeof raw !== 'string') {
+    return { value: '', adjusted: false };
+  }
+  const alnum = raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+  const normalized = alnum
+    .replace(/I/g, '1')
+    .replace(/[0O]/g, '8')
+    .replace(/U/g, 'V');
+  return {
+    value: normalized,
+    adjusted: normalized !== alnum,
+  };
+}
+
 export function sanitizePairingCode(raw: string, fallback: string = 'AL1XMD24'): string {
   if (!raw || typeof raw !== 'string') return fallback;
 
   // Uppercase, strip spaces/hyphens/non-alphanumeric, and map chars missing from WhatsApp's pairing keypad
   // WhatsApp / Baileys Crockford Base32 alphabet: 123456789ABCDEFGHJKLMNPQRSTVWXYZ (no 0, I, O, U)
-  let clean = raw
-    .trim()
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '')
-    .replace(/I/g, '1')
-    .replace(/[0O]/g, '8')
-    .replace(/U/g, 'V');
+  let clean = normalizePairingCodeDraft(raw.trim()).value;
 
   // If clean is empty, return fallback
   if (!clean) return fallback;

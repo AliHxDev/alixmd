@@ -22,6 +22,7 @@ const require = createRequire(import.meta.url);
 
 const ipv4HttpAgent = new http.Agent({ family: 4, keepAlive: true });
 const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
+const ipv4FreshAgent = new https.Agent({ family: 4, keepAlive: false });
 
 export const SOCIAL_DL_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -277,13 +278,15 @@ async function fetchVerifiedVideoStream(
 
   const refererModes = isProxyCdn ? [false, true] : [true, false];
 
+  const isYtDownloaderHost = /ytdownloader\.tech/i.test(url);
+
   for (const useReferer of refererModes) {
     try {
       const res = await axios.get(url, {
         responseType: 'arraybuffer',
         timeout: 20000,
         httpAgent: ipv4HttpAgent,
-        httpsAgent: ipv4HttpsAgent,
+        httpsAgent: isYtDownloaderHost ? ipv4FreshAgent : ipv4HttpsAgent,
         maxContentLength: MAX_SOCIAL_VIDEO_BYTES,
         maxBodyLength: MAX_SOCIAL_VIDEO_BYTES,
         maxRedirects: 5,
@@ -895,16 +898,30 @@ export async function resolveAndDownloadSocialMedia(
       if (downloaded) return downloaded;
     }
 
-    // 2. Fallback YouTube providers
-    const ytFallbacks = [
-      () => resolveYouTubeViaAswin(targetUrl, watchUrl),
-      () => resolveYouTubeViaTioo(targetUrl, watchUrl),
-      () => resolveYouTubeViaDavidCyril(targetUrl, watchUrl),
+    // 2. Fallback YouTube providers raced concurrently via Promise.any
+    const ytFallbackPromises = [
+      resolveYouTubeViaAswin(targetUrl, watchUrl),
+      resolveYouTubeViaTioo(targetUrl, watchUrl),
+      resolveYouTubeViaDavidCyril(targetUrl, watchUrl),
     ];
-    for (const runFallback of ytFallbacks) {
-      const media = await runFallback().catch(() => null);
-      if (!media) continue;
-      const downloaded = await tryDownloadResolvedMedia(media, 'youtube');
+    try {
+      const firstFallback = await Promise.any(
+        ytFallbackPromises.map((p) =>
+          p.then((m) => {
+            if (!m) throw new Error('empty');
+            return m;
+          })
+        )
+      );
+      if (firstFallback) {
+        const downloaded = await tryDownloadResolvedMedia(firstFallback, 'youtube');
+        if (downloaded) return downloaded;
+      }
+    } catch {}
+    const settledYt = await Promise.allSettled(ytFallbackPromises);
+    for (const res of settledYt) {
+      if (res.status !== 'fulfilled' || !res.value) continue;
+      const downloaded = await tryDownloadResolvedMedia(res.value, 'youtube');
       if (downloaded) return downloaded;
     }
     throw new Error('Could not download YouTube media (video may be private, age-restricted, or unavailable).');

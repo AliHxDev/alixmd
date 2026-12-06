@@ -2435,6 +2435,121 @@ class WhatsAppService {
     return this.secondarySessions.has(clean);
   }
 
+  public getAllLocalSessionDetails(): Array<{
+    id: string;
+    phoneNumber: string;
+    connectionStatus: string;
+    botWorkerStatus: string;
+    connectedAt: number | null;
+    lastActivityAt: number | null;
+    processedMessagesCount: number;
+    executedCommandsCount: number;
+    sessionHealth: string;
+    userJid: string | null;
+    displayName: string | null;
+    isPrimary: boolean;
+  }> {
+    botDb.removeDisconnectedAccounts();
+    const status = this.getStatus();
+    const registeredAccounts = botDb.getConnectedAccounts();
+    const accountsByPhone = new Map<string, (typeof registeredAccounts)[number]>();
+    for (const acc of registeredAccounts) {
+      const cleanAcc = String(acc.phone_number || '').replace(/\D/g, '');
+      if (cleanAcc) accountsByPhone.set(cleanAcc, acc);
+    }
+
+    const sessions: Array<{
+      id: string;
+      phoneNumber: string;
+      connectionStatus: string;
+      botWorkerStatus: string;
+      connectedAt: number | null;
+      lastActivityAt: number | null;
+      processedMessagesCount: number;
+      executedCommandsCount: number;
+      sessionHealth: string;
+      userJid: string | null;
+      displayName: string | null;
+      isPrimary: boolean;
+    }> = [];
+    const seenPhones = new Set<string>();
+
+    // 1. Primary session on this node
+    if (status.hasSession || status.phoneNumber || status.connected) {
+      const rawPhone = status.phoneNumber || (status.userJid ? status.userJid.split('@')[0] : 'Unknown');
+      const cleanPrimary = String(rawPhone || '').replace(/\D/g, '') || rawPhone;
+      seenPhones.add(cleanPrimary);
+      const dbMeta = accountsByPhone.get(cleanPrimary);
+      sessions.push({
+        id: 'session-primary',
+        phoneNumber: cleanPrimary,
+        connectionStatus: status.connectionState,
+        botWorkerStatus: status.workerStatus || 'operational',
+        connectedAt: status.connectedAt,
+        lastActivityAt: status.lastActivityAt ?? null,
+        processedMessagesCount: status.processedMessagesCount ?? 0,
+        executedCommandsCount: status.executedCommandsCount ?? 0,
+        sessionHealth: status.sessionHealth || 'Optimal',
+        userJid: status.userJid,
+        displayName: dbMeta?.display_name || null,
+        isPrimary: true,
+      });
+    }
+
+    // 2. Live secondary sessions in memory (even if SQLite metadata lags briefly)
+    for (const [secPhone, info] of this.secondarySessions.entries()) {
+      const cleanSec = String(secPhone || '').replace(/\D/g, '') || secPhone;
+      if (!cleanSec || seenPhones.has(cleanSec)) continue;
+      seenPhones.add(cleanSec);
+
+      const ws = (info?.sock as any)?.ws;
+      const wsState = ws?.readyState;
+      const wsClosed = wsState === 2 || wsState === 3 || ws?.isOpen === false;
+      const isOpen = Boolean(info?.sock && !wsClosed);
+      const dbMeta = accountsByPhone.get(cleanSec);
+      const sockUser = (info?.sock as any)?.user;
+
+      sessions.push({
+        id: `account-${cleanSec}`,
+        phoneNumber: cleanSec,
+        connectionStatus: isOpen ? 'open' : 'connecting',
+        botWorkerStatus: isOpen ? 'operational' : 'standby',
+        connectedAt: dbMeta?.last_connected_at || Date.now(),
+        lastActivityAt: dbMeta?.last_connected_at || Date.now(),
+        processedMessagesCount: 0,
+        executedCommandsCount: 0,
+        sessionHealth: isOpen ? 'Optimal' : 'Degraded',
+        userJid: dbMeta?.user_jid || sockUser?.id || `${cleanSec}@s.whatsapp.net`,
+        displayName: dbMeta?.display_name || sockUser?.name || null,
+        isPrimary: false,
+      });
+    }
+
+    // 3. Remaining registered accounts in SQLite DB
+    for (const acc of registeredAccounts) {
+      const cleanAcc = String(acc.phone_number || '').replace(/\D/g, '') || acc.phone_number;
+      if (!cleanAcc || seenPhones.has(cleanAcc)) continue;
+      seenPhones.add(cleanAcc);
+      const isAccActive = this.isPhonePairedLocally(cleanAcc);
+      sessions.push({
+        id: `account-${cleanAcc}`,
+        phoneNumber: cleanAcc,
+        connectionStatus: isAccActive ? 'open' : 'connecting',
+        botWorkerStatus: isAccActive ? 'operational' : 'standby',
+        connectedAt: acc.last_connected_at,
+        lastActivityAt: acc.last_connected_at,
+        processedMessagesCount: 0,
+        executedCommandsCount: 0,
+        sessionHealth: isAccActive ? 'Optimal' : 'Standby',
+        userJid: acc.user_jid,
+        displayName: acc.display_name,
+        isPrimary: false,
+      });
+    }
+
+    return sessions;
+  }
+
   public getMemoryPressureLevel(): 'normal' | 'elevated' | 'critical' {
     const mem = process.memoryUsage();
     const hw = clusterBalancer.getHardwareProfile();
@@ -10548,7 +10663,31 @@ class WhatsAppService {
     }
   }
 
-  public async reconnectSession(): Promise<void> {
+  public async reconnectSession(specificPhone?: string): Promise<void> {
+    const cleanSpecific = String(specificPhone || '').replace(/\D/g, '');
+    const primaryClean = String(this.phoneNumber || '').replace(/\D/g, '');
+
+    if (cleanSpecific && cleanSpecific !== primaryClean) {
+      const secDir = path.join(this.secondarySessionsRoot, cleanSpecific);
+      const existing = this.secondarySessions.get(cleanSpecific);
+      if (existing || fs.existsSync(path.join(secDir, 'creds.json'))) {
+        this.addLog(`Reconnecting secondary WhatsApp session +${cleanSpecific} on demand...`, 'info');
+        if (existing?.sock) {
+          try {
+            existing.sock.end(undefined);
+          } catch {}
+          this.secondarySessions.delete(cleanSpecific);
+        }
+        await this.finalizeSecondarySessionAfterPairing(
+          existing?.dir || secDir,
+          cleanSpecific,
+          'Pairing Code',
+          { isRestore: true }
+        );
+        return;
+      }
+    }
+
     this.addLog('Reconnecting WhatsApp session on demand...', 'info');
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);

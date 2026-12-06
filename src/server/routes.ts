@@ -22,6 +22,7 @@ import {
   clearRateLimit,
   createAdminSession,
   requireAdminAuth,
+  requireClusterAuth,
   extractToken,
 } from './auth.ts';
 import { keepAliveService } from './keepAlive.ts';
@@ -30,6 +31,8 @@ import { buildAllCommandsAtoZZip } from './commandsZipExport.ts';
 import {
   clusterBalancer,
   formatRamLabel,
+  mergeClusterSessions,
+  normalizeWorkerBaseUrl,
   parseClusterWorkerUrls,
   resolveEffectiveClusterWorkerUrls,
   resolveManualServerSelection,
@@ -38,23 +41,102 @@ import {
 
 export const apiRouter = Router();
 
+clusterBalancer.setSyncSnapshotProvider(() =>
+  botDb.getClusterSyncSnapshot(keepAliveService.getStatus().renderUrl || undefined)
+);
+
+let clusterSyncDebounceTimer: NodeJS.Timeout | null = null;
+
+function scheduleClusterPushSync(delayMs = 250): void {
+  if (clusterSyncDebounceTimer) {
+    clearTimeout(clusterSyncDebounceTimer);
+  }
+  clusterSyncDebounceTimer = setTimeout(() => {
+    clusterSyncDebounceTimer = null;
+    try {
+      const settings = botDb.getSettings();
+      const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+      if (!rawWorkers) return;
+      void clusterBalancer.syncStateToAllWorkers({
+        rawWorkerUrls: rawWorkers,
+        selfOrigin: settings.render_url,
+      });
+    } catch {
+      // Non-blocking background sync
+    }
+  }, delayMs);
+}
+
+function resolveAuthorizedClusterWorkerUrl(rawUrl?: string | null, sessionIdHint?: string | null): string | null {
+  const settings = botDb.getSettings();
+  const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+  const allowedList = parseClusterWorkerUrls(rawWorkers, settings.render_url);
+  if (allowedList.length === 0) return null;
+
+  const cleanInput = rawUrl ? normalizeWorkerBaseUrl(String(rawUrl)) : '';
+  if (cleanInput) {
+    const matched = allowedList.find((u) => u.toLowerCase() === cleanInput.toLowerCase());
+    if (matched) return matched;
+  }
+
+  // Fallback by namespaced ID: worker-<serverId>-...
+  if (sessionIdHint && typeof sessionIdHint === 'string') {
+    const m = /^worker-(\d+)-/i.exec(sessionIdHint.trim());
+    if (m) {
+      const idx = parseInt(m[1], 10) - 2;
+      if (idx >= 0 && idx < allowedList.length) {
+        return allowedList[idx];
+      }
+    }
+  }
+  return null;
+}
+
+function extractTargetPhoneFromSessionInput(sessionId?: string | null, phoneNumber?: string | null): string | undefined {
+  const cleanPhone = String(phoneNumber || '').replace(/\D/g, '');
+  if (cleanPhone) return cleanPhone;
+  const rawId = String(sessionId || '').trim();
+  if (!rawId) return undefined;
+  const unwrapped = rawId.replace(/^worker-\d+-/i, '');
+  if (unwrapped.startsWith('account-')) {
+    const extracted = unwrapped.slice('account-'.length).replace(/\D/g, '');
+    return extracted || undefined;
+  }
+  if (unwrapped.startsWith('session-primary')) {
+    return undefined;
+  }
+  const digits = unwrapped.replace(/\D/g, '');
+  return digits || undefined;
+}
+
 // ==========================================
 // PUBLIC ENDPOINTS (Preserved & Functional)
 // ==========================================
 
 // Retrieve live WhatsApp bot status and recent activity logs
-// Public health check and ping endpoints (exposes 16GB/512MB hardware profile & live session capacity for cluster probing)
+// Public health check and ping endpoints (exposes hardware profile, capacity & sync hash for cluster probing)
 const buildPublicHealthJson = () => {
   const hw = clusterBalancer.getHardwareProfile();
   const mem = process.memoryUsage();
   const status = whatsappService.getStatus();
+  const cmds = botDb.getCommands();
+  let customCommandsCount = 0;
+  for (let i = 0; i < cmds.length; i++) {
+    if (cmds[i].is_js === 1) customCommandsCount++;
+  }
+  const localDetails = whatsappService.getAllLocalSessionDetails();
+  const activeSessions = whatsappService.getActiveSessionCount();
   return {
     success: true,
     status: 'ok',
     bot: 'ALI-MD BOT',
     connected: status.connected,
-    activeSessions: whatsappService.getActiveSessionCount(),
+    activeSessions,
+    registeredSessions: Math.max(activeSessions, localDetails.length),
     maxSessions: whatsappService.getMaxLocalSessionCapacity(),
+    syncHash: botDb.getClusterConfigSyncHash(),
+    customCommandsCount,
+    totalCommandsCount: cmds.length,
     detectedRamMb: hw.detectedRamMb,
     provider: hw.provider,
     hardware: hw,
@@ -259,6 +341,10 @@ const handlePairingRequest = async (req: Request, res: Response) => {
 
         if (manual.target === 'remote' && manual.workerUrl) {
           try {
+            await clusterBalancer.ensureWorkerSyncedBestEffort(
+              manual.workerUrl,
+              Math.max(0, parseInt(manual.nodeId, 10) - 2)
+            );
             const forwarded = await clusterBalancer.forwardPairingRequestToWorker({
               workerUrl: manual.workerUrl,
               nodeName: manual.nodeName,
@@ -326,6 +412,10 @@ const handlePairingRequest = async (req: Request, res: Response) => {
 
         if (decision.target === 'remote' && decision.workerUrl) {
           try {
+            await clusterBalancer.ensureWorkerSyncedBestEffort(
+              decision.workerUrl,
+              Math.max(0, parseInt(decision.nodeId, 10) - 2)
+            );
             const forwarded = await clusterBalancer.forwardPairingRequestToWorker({
               workerUrl: decision.workerUrl,
               nodeName: decision.nodeName,
@@ -472,6 +562,10 @@ apiRouter.post('/pair/qr', async (req: Request, res: Response) => {
 
         if (manual.target === 'remote' && manual.workerUrl) {
           try {
+            await clusterBalancer.ensureWorkerSyncedBestEffort(
+              manual.workerUrl,
+              Math.max(0, parseInt(manual.nodeId, 10) - 2)
+            );
             const forwarded = await clusterBalancer.forwardQrRequestToWorker({
               workerUrl: manual.workerUrl,
               nodeName: manual.nodeName,
@@ -533,6 +627,10 @@ apiRouter.post('/pair/qr', async (req: Request, res: Response) => {
 
         if (decision.target === 'remote' && decision.workerUrl) {
           try {
+            await clusterBalancer.ensureWorkerSyncedBestEffort(
+              decision.workerUrl,
+              Math.max(0, parseInt(decision.nodeId, 10) - 2)
+            );
             const forwarded = await clusterBalancer.forwardQrRequestToWorker({
               workerUrl: decision.workerUrl,
               nodeName: decision.nodeName,
@@ -733,6 +831,19 @@ const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?
       ? overrideWorkerUrls
       : resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
   const workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, forceProbe);
+  const primarySyncHash = botDb.getClusterConfigSyncHash();
+
+  // Auto-sync out-of-sync online workers in background when probing
+  const outOfSyncWorkers = workers.filter(
+    (w) => w.online && w.syncHash && w.syncHash !== primarySyncHash
+  );
+  if (outOfSyncWorkers.length > 0 && rawWorkers) {
+    void clusterBalancer.syncStateToAllWorkers({
+      rawWorkerUrls: rawWorkers,
+      selfOrigin: settings.render_url,
+      onlyOutOfSync: true,
+    });
+  }
 
   const onlineWorkers = workers.filter((w) => w.online);
   const totalClusterCapacity =
@@ -742,6 +853,8 @@ const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?
 
   return {
     hardware: hw,
+    primarySyncHash,
+    outOfSyncCount: outOfSyncWorkers.length,
     localNode: {
       id: 'local',
       name: `Node 1 (Primary ${hw.provider})`,
@@ -756,6 +869,8 @@ const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?
       memoryPressure: whatsappService.getMemoryPressureLevel(),
       activeSessions: localActive,
       maxSessions: localMax,
+      registeredSessions: Math.max(localActive, whatsappService.getAllLocalSessionDetails().length),
+      syncHash: primarySyncHash,
     },
     workers,
     onlineWorkerCount: onlineWorkers.length,
@@ -820,10 +935,165 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
       await whatsappService.syncAdminStateToCloudVault(4000);
     }
 
+    // Push commands, categories & settings to any newly connected or out-of-sync workers immediately
+    const effectiveRaw = normalizedRaw !== undefined
+      ? normalizedRaw
+      : resolveEffectiveClusterWorkerUrls(botDb.getSettings().cluster_worker_urls);
+    if (effectiveRaw) {
+      await clusterBalancer.syncStateToAllWorkers({
+        rawWorkerUrls: effectiveRaw,
+        selfOrigin: settings.render_url,
+        onlyOutOfSync: workerUrls === undefined,
+      }).catch(() => {});
+    }
+
     const data = await buildAdminClusterSnapshot(true, normalizedRaw);
     res.json({ success: true, data });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to probe cluster workers' });
+  }
+});
+
+// Force push Primary commands, categories, settings & auto-joins live to all configured workers
+apiRouter.post('/admin/cluster/sync', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    await whatsappService.waitForCloudVaultBootstrap(3000);
+    const settings = botDb.getSettings();
+    const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+    if (!rawWorkers) {
+      return res.json({
+        success: true,
+        message: 'No remote worker servers configured.',
+        data: {
+          syncedCount: 0,
+          failedCount: 0,
+          totalWorkers: 0,
+          results: [],
+          cluster: await buildAdminClusterSnapshot(false),
+        },
+      });
+    }
+
+    const syncResult = await clusterBalancer.syncStateToAllWorkers({
+      rawWorkerUrls: rawWorkers,
+      selfOrigin: settings.render_url,
+      onlyOutOfSync: false,
+    });
+
+    const cluster = await buildAdminClusterSnapshot(true);
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit(
+      'CLUSTER_CONFIG_SYNC',
+      `Synced commands & settings to ${syncResult.syncedCount}/${syncResult.totalWorkers} worker servers (${syncResult.failedCount} failed)`,
+      ip
+    );
+
+    res.json({
+      success: true,
+      message:
+        syncResult.failedCount === 0
+          ? `Commands & settings synced live to all ${syncResult.syncedCount} worker server(s)!`
+          : `Synced ${syncResult.syncedCount}/${syncResult.totalWorkers} workers (${syncResult.failedCount} failed). Check worker errors below.`,
+      data: {
+        ...syncResult,
+        cluster,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to sync cluster workers' });
+  }
+});
+
+// ==========================================
+// CLUSTER WORKER INTER-SERVER ENDPOINTS (HMAC-Authenticated)
+// ==========================================
+
+apiRouter.get('/cluster/sessions', requireClusterAuth, (_req: Request, res: Response) => {
+  try {
+    const sessions = whatsappService.getAllLocalSessionDetails();
+    const activeCount = whatsappService.getActiveSessionCount();
+    res.json({
+      success: true,
+      data: {
+        sessions,
+        activeCount,
+        registeredCount: Math.max(activeCount, sessions.length),
+        maxSessions: whatsappService.getMaxLocalSessionCapacity(),
+        syncHash: botDb.getClusterConfigSyncHash(),
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to list worker sessions' });
+  }
+});
+
+apiRouter.post('/cluster/sync', requireClusterAuth, (req: Request, res: Response) => {
+  try {
+    const payload = req.body;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return res.status(400).json({ success: false, error: 'Invalid cluster sync payload.' });
+    }
+    const result = botDb.applyClusterSyncSnapshot(payload);
+    invalidateMenuImageCache();
+    try {
+      const updatedSettings = botDb.getSettings();
+      keepAliveService.updateConfig({
+        enabled: updatedSettings.keep_alive_enabled !== 'false',
+        intervalMinutes: parseInt(updatedSettings.keep_alive_interval_minutes || '4', 10) || 4,
+      });
+    } catch {
+      // Non-fatal keepAlive sync
+    }
+    res.json({
+      success: true,
+      message: 'Worker commands and settings synchronized successfully.',
+      data: result,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to apply cluster sync' });
+  }
+});
+
+apiRouter.post('/cluster/sessions/reconnect', requireClusterAuth, async (req: Request, res: Response) => {
+  try {
+    const { sessionId, phoneNumber } = req.body || {};
+    const targetPhone = extractTargetPhoneFromSessionInput(sessionId, phoneNumber);
+    await whatsappService.reconnectSession(targetPhone);
+    res.json({
+      success: true,
+      message: `Session reconnect initiated${targetPhone ? ` for +${targetPhone}` : ''}.`,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Worker reconnect failed' });
+  }
+});
+
+apiRouter.post('/cluster/sessions/disconnect', requireClusterAuth, async (req: Request, res: Response) => {
+  try {
+    const { sessionId, phoneNumber } = req.body || {};
+    const targetPhone = extractTargetPhoneFromSessionInput(sessionId, phoneNumber);
+    await whatsappService.resetSession(targetPhone);
+    res.json({
+      success: true,
+      message: `Session disconnected${targetPhone ? ` for +${targetPhone}` : ''}.`,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Worker disconnect failed' });
+  }
+});
+
+apiRouter.delete('/cluster/sessions/:id', requireClusterAuth, (req: Request, res: Response) => {
+  try {
+    const targetPhone = extractTargetPhoneFromSessionInput(req.params.id, undefined);
+    if (!targetPhone) {
+      return res.status(400).json({ success: false, error: 'Valid phone/session identifier required.' });
+    }
+    botDb.removeConnectedAccount(targetPhone);
+    botDb.deleteSessionBackup(targetPhone);
+    botDb.deleteSessionAuthFiles(targetPhone);
+    res.json({ success: true, message: `Removed worker session record for +${targetPhone}.` });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to delete worker session' });
   }
 });
 
@@ -932,8 +1202,8 @@ apiRouter.post('/admin/logout', requireAdminAuth, (req: Request, res: Response) 
 // ADMIN PROTECTED DASHBOARD ENDPOINTS
 // ==========================================
 
-// Dashboard Overview metrics
-apiRouter.get('/admin/overview', requireAdminAuth, (_req: Request, res: Response) => {
+// Dashboard Overview metrics (cluster-aware across Server 1 + all configured Heroku workers)
+apiRouter.get('/admin/overview', requireAdminAuth, async (_req: Request, res: Response) => {
   const botStatus = whatsappService.getStatus();
   const commands = botDb.getCommands();
   let enabledCommandsCount = 0;
@@ -944,7 +1214,27 @@ apiRouter.get('/admin/overview', requireAdminAuth, (_req: Request, res: Response
   const inbox = botDb.getInbox({ limit: 1 });
   const recentLogs = botDb.getAuditLogs(10);
   const memory = process.memoryUsage();
-  const connectedAccounts = botDb.getConnectedAccounts();
+  const localDetails = whatsappService.getAllLocalSessionDetails();
+  const localActiveCount = whatsappService.getActiveSessionCount();
+
+  const settings = botDb.getSettings();
+  const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+  let workers: Awaited<ReturnType<typeof clusterBalancer.getOrProbeWorkers>> = [];
+  if (rawWorkers) {
+    try {
+      workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, false, 15_000);
+    } catch {
+      workers = [];
+    }
+  }
+  const onlineWorkers = workers.filter((w) => w.online);
+  const remoteRegistered = onlineWorkers.reduce(
+    (sum, w) => sum + Math.max(w.activeSessions || 0, w.registeredSessions ?? 0),
+    0
+  );
+  const remoteActive = onlineWorkers.reduce((sum, w) => sum + (w.activeSessions || 0), 0);
+  const totalConnectedAccounts = localDetails.length + remoteRegistered;
+  const onlineSessionsCount = localActiveCount + remoteActive;
 
   res.json({
     success: true,
@@ -954,7 +1244,11 @@ apiRouter.get('/admin/overview', requireAdminAuth, (_req: Request, res: Response
       enabledCommands: enabledCommandsCount,
       totalCategories: categories.length,
       totalInboxMessages: inbox.total,
-      totalConnectedAccounts: connectedAccounts.length,
+      totalConnectedAccounts,
+      onlineSessionsCount,
+      clusterTotalServers: 1 + workers.length,
+      clusterOnlineServers: 1 + onlineWorkers.length,
+      clusterOutOfSyncCount: onlineWorkers.filter((w) => w.inSync === false).length,
       memory: {
         rssMb: Math.round(memory.rss / 1024 / 1024),
         heapUsedMb: Math.round(memory.heapUsed / 1024 / 1024),
@@ -965,69 +1259,48 @@ apiRouter.get('/admin/overview', requireAdminAuth, (_req: Request, res: Response
   });
 });
 
-// Connected Sessions listing and details
-apiRouter.get('/admin/sessions', requireAdminAuth, (_req: Request, res: Response) => {
-  // Auto-prune any stale disconnected account rows so admin console always reflects live paired sessions
-  botDb.removeDisconnectedAccounts();
-  const status = whatsappService.getStatus();
-  const registeredAccounts = botDb.getConnectedAccounts();
-  const sessionString = whatsappService.getSessionString();
-  const latestBackup = botDb.getLatestSessionBackup();
-  const sessions: any[] = [];
-  const seenPhones = new Set<string>();
+// Connected Sessions listing and details across Primary Server + all configured worker servers
+apiRouter.get('/admin/sessions', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const localSessions = whatsappService.getAllLocalSessionDetails();
+    const sessionString = whatsappService.getSessionString();
+    const latestBackup = botDb.getLatestSessionBackup();
 
-  // 1. Current runtime active primary session
-  if (status.hasSession || status.phoneNumber || status.connected) {
-    const activePhone = status.phoneNumber || (status.userJid ? status.userJid.split('@')[0] : 'Unknown');
-    seenPhones.add(activePhone);
-    sessions.push({
-      id: 'session-primary',
-      phoneNumber: activePhone,
-      connectionStatus: status.connectionState,
-      botWorkerStatus: status.workerStatus,
-      connectedAt: status.connectedAt,
-      lastActivityAt: status.lastActivityAt,
-      processedMessagesCount: status.processedMessagesCount,
-      executedCommandsCount: status.executedCommandsCount,
-      sessionHealth: status.sessionHealth,
-      userJid: status.userJid,
-      isPrimary: true,
+    const settings = botDb.getSettings();
+    const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+    const forceProbe = req.query.force === '1';
+    const workers = rawWorkers
+      ? await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, forceProbe, 12_000)
+      : [];
+    const remoteResults = workers.length > 0
+      ? await clusterBalancer.fetchAllClusterSessions(workers)
+      : [];
+
+    const merged = mergeClusterSessions({ localSessions, remoteResults });
+    const onlineWorkers = remoteResults.filter((r) => r.online).length;
+
+    res.json({
+      success: true,
+      data: {
+        sessions: merged.sessions,
+        activeCount: merged.activeCount,
+        localActiveCount: whatsappService.getActiveSessionCount(),
+        clusterSummary: {
+          totalServers: 1 + workers.length,
+          onlineServers: 1 + onlineWorkers,
+          totalSessions: merged.sessions.length,
+          onlineSessions: merged.activeCount,
+          workerErrors: merged.workerErrors,
+        },
+        sessionString,
+        hasBackup: !!latestBackup,
+        backupUpdated: latestBackup?.updated_at || null,
+        backupPhone: latestBackup?.phone_number || null,
+      },
     });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch sessions' });
   }
-
-  // 2. Live secondary paired accounts
-  for (const acc of registeredAccounts) {
-    if (!seenPhones.has(acc.phone_number)) {
-      seenPhones.add(acc.phone_number);
-      const isAccActive = whatsappService.isPhonePairedLocally(acc.phone_number);
-      sessions.push({
-        id: `account-${acc.phone_number}`,
-        phoneNumber: acc.phone_number,
-        connectionStatus: isAccActive ? 'open' : 'connecting',
-        botWorkerStatus: isAccActive ? 'operational' : 'standby',
-        connectedAt: acc.last_connected_at,
-        lastActivityAt: acc.last_connected_at,
-        processedMessagesCount: 0,
-        executedCommandsCount: 0,
-        sessionHealth: isAccActive ? 'Optimal' : 'Standby',
-        userJid: acc.user_jid,
-        displayName: acc.display_name,
-        isPrimary: false,
-      });
-    }
-  }
-
-  res.json({
-    success: true,
-    data: {
-      sessions,
-      activeCount: whatsappService.getActiveSessionCount(),
-      sessionString,
-      hasBackup: !!latestBackup,
-      backupUpdated: latestBackup?.updated_at || null,
-      backupPhone: latestBackup?.phone_number || null,
-    },
-  });
 });
 
 // Restore session from string or database backup
@@ -1058,28 +1331,53 @@ apiRouter.post('/admin/sessions/restore', requireAdminAuth, async (req: Request,
   }
 });
 
-// Reconnect specific session
+// Reconnect specific session (local or on remote worker server)
 apiRouter.post('/admin/sessions/reconnect', requireAdminAuth, async (req: Request, res: Response) => {
   try {
-    await whatsappService.reconnectSession();
+    const { sessionId, phoneNumber, workerUrl } = req.body || {};
+    const remoteWorkerUrl = resolveAuthorizedClusterWorkerUrl(workerUrl, sessionId);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
-    botDb.logAudit('SESSION_RECONNECT', 'Manual session reconnect triggered', ip);
+
+    if (remoteWorkerUrl) {
+      const forwarded = await clusterBalancer.forwardSessionActionToWorker({
+        workerUrl: remoteWorkerUrl,
+        action: 'reconnect',
+        sessionId,
+        phoneNumber,
+      });
+      botDb.logAudit('SESSION_RECONNECT', `Remote worker reconnect initiated (${phoneNumber || sessionId || remoteWorkerUrl})`, ip);
+      return res.json({ success: true, message: forwarded.message });
+    }
+
+    const targetPhone = extractTargetPhoneFromSessionInput(sessionId, phoneNumber);
+    await whatsappService.reconnectSession(targetPhone);
+    botDb.logAudit('SESSION_RECONNECT', `Manual session reconnect triggered (${targetPhone || 'primary'})`, ip);
     res.json({ success: true, message: 'Session reconnect initiated.' });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Disconnect specific session
+// Disconnect specific session (local or on remote worker server)
 apiRouter.post('/admin/sessions/disconnect', requireAdminAuth, async (req: Request, res: Response) => {
   try {
-    const { sessionId, phoneNumber } = req.body || {};
-    let targetPhone = phoneNumber;
-    if (!targetPhone && typeof sessionId === 'string' && sessionId.startsWith('account-')) {
-      targetPhone = sessionId.replace('account-', '');
-    }
-    await whatsappService.resetSession(targetPhone);
+    const { sessionId, phoneNumber, workerUrl } = req.body || {};
+    const remoteWorkerUrl = resolveAuthorizedClusterWorkerUrl(workerUrl, sessionId);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+
+    if (remoteWorkerUrl) {
+      const forwarded = await clusterBalancer.forwardSessionActionToWorker({
+        workerUrl: remoteWorkerUrl,
+        action: 'disconnect',
+        sessionId,
+        phoneNumber,
+      });
+      botDb.logAudit('SESSION_DISCONNECT', `Remote session disconnected (${phoneNumber || sessionId})`, ip);
+      return res.json({ success: true, message: forwarded.message });
+    }
+
+    const targetPhone = extractTargetPhoneFromSessionInput(sessionId, phoneNumber);
+    await whatsappService.resetSession(targetPhone);
     botDb.logAudit('SESSION_DISCONNECT', `Session disconnected by owner (${targetPhone || 'active'})`, ip);
     res.json({ success: true, message: 'Session disconnected and credentials cleared.' });
   } catch (err: any) {
@@ -1087,15 +1385,33 @@ apiRouter.post('/admin/sessions/disconnect', requireAdminAuth, async (req: Reque
   }
 });
 
-// Delete session history record
-apiRouter.delete('/admin/sessions/:id', requireAdminAuth, (req: Request, res: Response) => {
+// Delete session history record (local or on remote worker server)
+apiRouter.delete('/admin/sessions/:id', requireAdminAuth, async (req: Request, res: Response) => {
   try {
     const id = req.params.id;
-    const phone = id.replace('account-', '').replace('session-', '');
+    const rawWorkerUrl =
+      typeof req.query.workerUrl === 'string'
+        ? req.query.workerUrl
+        : typeof req.body?.workerUrl === 'string'
+        ? req.body.workerUrl
+        : null;
+    const remoteWorkerUrl = resolveAuthorizedClusterWorkerUrl(rawWorkerUrl, id);
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+
+    if (remoteWorkerUrl) {
+      const forwarded = await clusterBalancer.forwardSessionActionToWorker({
+        workerUrl: remoteWorkerUrl,
+        action: 'delete',
+        sessionId: id,
+      });
+      botDb.logAudit('SESSION_DELETE', `Remote session record removed (${id})`, ip);
+      return res.json({ success: true, message: forwarded.message });
+    }
+
+    const phone = extractTargetPhoneFromSessionInput(id, undefined) || id.replace('account-', '').replace('session-', '');
     botDb.removeConnectedAccount(phone);
     botDb.deleteSessionBackup(phone);
     botDb.deleteSessionAuthFiles(phone);
-    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('SESSION_DELETE', `Session record removed for +${phone}`, ip);
     res.json({ success: true, message: 'Session history record removed.' });
   } catch (err: any) {
@@ -1233,6 +1549,7 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('CREATE_COMMAND', `Created custom command .${cmd.name} (${isJsFlag ? 'JS Plugin' : 'Template'})`, ip);
     whatsappService.scheduleCloudVaultSync(1500, true);
+    scheduleClusterPushSync();
 
     // If user selected the option to notify connected numbers, send WhatsApp announcement
     let notificationResult: any = null;
@@ -1330,6 +1647,7 @@ apiRouter.put('/admin/commands/:id', requireAdminAuth, (req: Request, res: Respo
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('UPDATE_COMMAND', `Updated command .${updated.name}`, ip);
     whatsappService.scheduleCloudVaultSync(1500, true);
+    scheduleClusterPushSync();
     res.json({ success: true, data: updated });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -1352,6 +1670,7 @@ apiRouter.delete('/admin/commands/:id', requireAdminAuth, (req: Request, res: Re
   const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
   botDb.logAudit('DELETE_COMMAND', `Deleted command #${id} (${cmd ? cmd.name : ''})`, ip);
   whatsappService.scheduleCloudVaultSync(1500, true);
+  scheduleClusterPushSync();
   res.json({ success: true, message: 'Command deleted successfully.' });
 });
 
@@ -1368,6 +1687,7 @@ apiRouter.post('/admin/commands/:id/toggle', requireAdminAuth, (req: Request, re
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('TOGGLE_COMMAND', `${enabled ? 'Enabled' : 'Disabled'} command .${cmd.name}`, ip);
     whatsappService.scheduleCloudVaultSync(1500, true);
+    scheduleClusterPushSync();
     res.json({ success: true, data: cmd });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -1486,6 +1806,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('OVERWRITE_JS_COMMAND', `Updated JS command .${updated.name}`, ip);
     whatsappService.scheduleCloudVaultSync(1500, true);
+    scheduleClusterPushSync();
 
     let notificationResult: any = null;
     if (notifyUsers === true) {
@@ -1530,6 +1851,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('INSTALL_JS_COMMAND', `Validated and installed JS command .${cmd.name}`, ip);
     whatsappService.scheduleCloudVaultSync(1500, true);
+    scheduleClusterPushSync();
 
     let notificationResult: any = null;
     if (notifyUsers === true) {
@@ -1580,6 +1902,7 @@ apiRouter.post('/admin/categories', requireAdminAuth, (req: Request, res: Respon
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('CREATE_CATEGORY', `Created category "${cat.name}"`, ip);
     whatsappService.scheduleCloudVaultSync(1500, true);
+    scheduleClusterPushSync();
     res.json({ success: true, data: cat });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -1599,6 +1922,7 @@ apiRouter.put('/admin/categories/:name', requireAdminAuth, (req: Request, res: R
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('RENAME_CATEGORY', `Renamed category "${oldName}" to "${newName}"`, ip);
     whatsappService.scheduleCloudVaultSync(1500, true);
+    scheduleClusterPushSync();
     res.json({ success: true, message: `Category renamed to "${newName}".` });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -1613,6 +1937,7 @@ apiRouter.delete('/admin/categories/:name', requireAdminAuth, (req: Request, res
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('DELETE_CATEGORY', `Deleted category "${name}"`, ip);
     whatsappService.scheduleCloudVaultSync(1500, true);
+    scheduleClusterPushSync();
     res.json({ success: true, message: `Category "${name}" deleted successfully.` });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -1960,6 +2285,7 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
       );
     }
     await whatsappService.syncAdminStateToCloudVault(4000);
+    scheduleClusterPushSync();
     botDb.logAudit('UPDATE_SETTINGS_BATCH', `Updated ${count} bot settings in batch`, ip);
     return res.json({
       success: true,
@@ -1991,6 +2317,7 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
     invalidateMenuImageCache();
   }
   await whatsappService.syncAdminStateToCloudVault(4000);
+  scheduleClusterPushSync();
   botDb.logAudit('UPDATE_SETTING', `Updated setting ${key} = ${finalValue}`, ip);
 
   res.json({ success: true, message: 'Setting updated successfully.' });
@@ -2047,6 +2374,7 @@ apiRouter.post('/admin/menu-picture/upload', requireAdminAuth, async (req: Reque
     }
 
     await whatsappService.syncAdminStateToCloudVault(4000);
+    scheduleClusterPushSync();
 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('UPLOAD_MENU_PICTURE', `Uploaded custom menu picture banner (${(buffer.length / 1024).toFixed(1)} KB)`, ip);
@@ -2241,6 +2569,7 @@ apiRouter.post('/admin/auto-joins', requireAdminAuth, async (req: Request, res: 
     }
 
     await whatsappService.syncAdminStateToCloudVault(4000);
+    scheduleClusterPushSync();
 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
@@ -2283,6 +2612,7 @@ apiRouter.put('/admin/auto-joins/:id/toggle', requireAdminAuth, async (req: Requ
     }
 
     await whatsappService.syncAdminStateToCloudVault(4000);
+    scheduleClusterPushSync();
 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('TOGGLE_AUTO_JOIN', `${enabled ? 'Enabled' : 'Disabled'} auto-join for ${item.title || item.original_link}`, ip);
@@ -2307,6 +2637,7 @@ apiRouter.delete('/admin/auto-joins/:id', requireAdminAuth, async (req: Request,
   }
 
   await whatsappService.syncAdminStateToCloudVault(4000);
+  scheduleClusterPushSync();
 
   const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
   botDb.logAudit('DELETE_AUTO_JOIN', `Deleted auto-join #${id} (${item ? item.title : ''})`, ip);
@@ -2585,6 +2916,7 @@ apiRouter.post('/admin/render-url', requireAdminAuth, async (req: Request, res: 
     }
 
     await whatsappService.syncAdminStateToCloudVault(4000);
+    scheduleClusterPushSync();
 
     let testResult = null;
     if (testImmediately !== false) {

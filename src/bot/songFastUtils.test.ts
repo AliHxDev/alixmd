@@ -231,3 +231,72 @@ test('ytFallbackAxios routes tioo /YouTube as videoOnly and falls back to Aswin 
   }
 });
 
+test('ytFallbackAxios races Arslan YTMP3 in parallel when ytdownloader.tech fails, and handles /yts fast interception', async () => {
+  const ytProxy = req('../bot-runtime/utils/ytFallbackAxios.cjs');
+  const axios = req('axios');
+  const origGet = axios.get;
+  const origPost = axios.post;
+
+  let arslanCalls = 0;
+
+  try {
+    ytProxy.resetTiooCircuitBreaker();
+
+    axios.post = async (url: string) => {
+      if (String(url) === ytProxy.YTDOWNLOADER_RESOLVE_ENDPOINT) {
+        throw new Error('ytdownloader timeout');
+      }
+      throw new Error(`Unexpected POST URL: ${url}`);
+    };
+
+    axios.get = async (url: string, cfg?: any) => {
+      const u = String(url);
+      if (u.startsWith('https://arslan-apis-v2.vercel.app/download/ytmp3')) {
+        arslanCalls++;
+        return {
+          status: 200,
+          data: {
+            status: true,
+            result: {
+              status: true,
+              metadata: { title: 'Faded', type: 'audio', format: 'mp3', quality: '128k' },
+              download: { url: 'https://iota.123tokyo.xyz/get.php/faded.mp3' },
+            },
+          },
+        };
+      }
+      if (u.startsWith(ytProxy.TIOO_YT_ENDPOINT)) {
+        throw new Error('tioo timeout');
+      }
+      if (u.startsWith(ytProxy.TIOO_YTS_ENDPOINT)) {
+        return {
+          status: 200,
+          data: {
+            status: true,
+            videos: [{ title: 'Pasoori', url: 'https://www.youtube.com/watch?v=5Eqb_-j3FDA', timestamp: '3:44' }],
+          },
+        };
+      }
+      throw new Error(`Unexpected GET URL: ${u} ${JSON.stringify(cfg?.params || {})}`);
+    };
+
+    const resolvedAudio = await ytProxy.resolveTiooYoutube('https://www.youtube.com/watch?v=60ItHLz5WEA', {
+      videoOnly: false,
+      queryHint: 'Alan Walker Faded',
+    });
+    assert.equal(arslanCalls, 1);
+    assert.equal(resolvedAudio.provider, 'arslan-ytmp3');
+    assert.equal(resolvedAudio.mp3, 'https://iota.123tokyo.xyz/get.php/faded.mp3');
+
+    const pluginAxios = ytProxy.createPluginAxios();
+    const searchRes = await pluginAxios.get('https://backend1.tioo.eu.org/yts?q=pasoori');
+    assert.equal(searchRes.data.status, true);
+    assert.ok(Array.isArray(searchRes.data.videos) && searchRes.data.videos.length > 0);
+  } finally {
+    axios.get = origGet;
+    axios.post = origPost;
+    ytProxy.resetTiooCircuitBreaker();
+  }
+});
+
+

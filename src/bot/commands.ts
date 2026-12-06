@@ -259,13 +259,30 @@ export function getMenuMessage(
     title: sec.title,
     count: (categoriesMap[sec.key] || []).length,
   }));
+  const knownSectionKeys = new Set(FEI_MENU_SECTIONS.map((s) => s.key.toLowerCase()));
   if (categoriesMap.Custom?.length) {
     sectionEntries.push({
-      num: String(FEI_MENU_SECTIONS.length + 1).padStart(2, '0'),
+      num: String(sectionEntries.length + 1).padStart(2, '0'),
       icon: '📦',
       key: 'Custom',
       title: 'Custom Plugins',
       count: categoriesMap.Custom.length,
+    });
+  }
+  for (const [catKey, cmdsList] of Object.entries(categoriesMap)) {
+    if (
+      catKey.toLowerCase() === 'custom' ||
+      knownSectionKeys.has(catKey.toLowerCase()) ||
+      cmdsList.length === 0
+    ) {
+      continue;
+    }
+    sectionEntries.push({
+      num: String(sectionEntries.length + 1).padStart(2, '0'),
+      icon: getCategoryIcon(catKey),
+      key: catKey,
+      title: `${catKey} Plugins`,
+      count: cmdsList.length,
     });
   }
 
@@ -363,6 +380,13 @@ export function resolveSectionFromMenuQuery(
       FEI_MENU_SECTIONS.find((s) => s.key.toLowerCase().includes(cleanArg) || cleanArg.includes(s.key.toLowerCase()));
     if (exactOrPartial) {
       return exactOrPartial.key;
+    }
+    if (typeof botDb !== 'undefined') {
+      const dbCategories = botDb.getCategories();
+      const customCatMatch = dbCategories.find((c) => c.name.toLowerCase() === cleanArg);
+      if (customCatMatch) {
+        return customCatMatch.name;
+      }
     }
   }
 

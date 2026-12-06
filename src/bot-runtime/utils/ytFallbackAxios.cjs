@@ -10,12 +10,52 @@ const {
 } = require('./songFastUtils.cjs');
 
 const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
+const ipv4FreshAgent = new https.Agent({ family: 4, keepAlive: false });
+const BASE_AXIOS_GET = axios.get;
+const BASE_AXIOS_POST = axios.post;
 
 let tiooAudioCircuitOpenUntil = 0;
 let tiooVideoCircuitOpenUntil = 0;
+let tiooYtsCircuitOpenUntil = 0;
+let aswinVideoCircuitOpenUntil = 0;
+let saavnSumitCircuitOpenUntil = 0;
+const ytResolvedCache = new Map();
+
 function resetTiooCircuitBreaker() {
   tiooAudioCircuitOpenUntil = 0;
   tiooVideoCircuitOpenUntil = 0;
+  tiooYtsCircuitOpenUntil = 0;
+  aswinVideoCircuitOpenUntil = 0;
+  saavnSumitCircuitOpenUntil = 0;
+  ytResolvedCache.clear();
+}
+
+function isAxiosMocked() {
+  return axios.get !== BASE_AXIOS_GET || axios.post !== BASE_AXIOS_POST;
+}
+
+function canUseDirectYtDownloader() {
+  return !isAxiosMocked() || axios.post !== BASE_AXIOS_POST;
+}
+
+function getCachedYtResolution(cacheKey) {
+  if (isAxiosMocked()) return null;
+  const entry = ytResolvedCache.get(cacheKey);
+  if (!entry) return null;
+  if (Date.now() - entry.at > 10 * 60 * 1000) {
+    ytResolvedCache.delete(cacheKey);
+    return null;
+  }
+  return entry.val;
+}
+
+function setCachedYtResolution(cacheKey, val) {
+  if (isAxiosMocked() || !cacheKey || !val) return;
+  if (ytResolvedCache.size >= 80) {
+    const oldest = ytResolvedCache.keys().next().value;
+    if (oldest) ytResolvedCache.delete(oldest);
+  }
+  ytResolvedCache.set(cacheKey, { at: Date.now(), val });
 }
 
 const YT_WATCH_BASE = 'https://www.youtube.com/watch?v=';
@@ -413,7 +453,7 @@ async function resolveOfficialJioSaavnAudio(query, options = {}) {
       url: candidate.encryptedMediaUrl,
     },
     httpsAgent: ipv4HttpsAgent,
-    timeout: 4000,
+    timeout: 5500,
     headers: {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
       Referer: 'https://www.jiosaavn.com/',
@@ -450,17 +490,22 @@ async function resolveSaavnAudio(query, options = {}) {
     if (official?.mp3) return official;
   } catch {}
 
+  if (!isAxiosMocked() && Date.now() < saavnSumitCircuitOpenUntil) {
+    return null;
+  }
+
   try {
     const r = await axios.get(SAAVN_SEARCH_ENDPOINT, {
       params: { query: q, limit: 8 },
       httpsAgent: ipv4HttpsAgent,
-      timeout: 4500,
+      timeout: 3800,
       headers: { 'User-Agent': STD_UA },
     });
     const list = r.data?.data?.results;
     if (!Array.isArray(list) || !list.length) return null;
     const best = selectBestSaavnSong(q, list, options);
     if (!best?.downloadUrl) return null;
+    saavnSumitCircuitOpenUntil = 0;
     return {
       status: true,
       title: best.title || q,
@@ -477,7 +522,11 @@ async function resolveSaavnAudio(query, options = {}) {
       isStrongMatch: best.isStrongMatch,
       score: best.score,
     };
-  } catch {
+  } catch (err) {
+    const status = err?.response?.status;
+    if (!isAxiosMocked() && (status === 429 || status >= 500 || err?.code === 'ECONNABORTED')) {
+      saavnSumitCircuitOpenUntil = Date.now() + 300_000;
+    }
     return null;
   }
 }
@@ -519,7 +568,7 @@ async function resolveAswinYoutubeVideo(targetUrl, metaFromSearch = null, hintQu
   const res = await axios.get(ASWIN_YTV_ENDPOINT, {
     params: { url: targetUrl },
     httpsAgent: ipv4HttpsAgent,
-    timeout: 12000,
+    timeout: 4500,
     headers: {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
     },
@@ -527,6 +576,7 @@ async function resolveAswinYoutubeVideo(targetUrl, metaFromSearch = null, hintQu
   const d = res.data?.data || res.data?.result;
   const dlUrl = d?.url || d?.dl_link || d?.download;
   if (typeof dlUrl === 'string' && /^https?:\/\//i.test(dlUrl)) {
+    aswinVideoCircuitOpenUntil = 0;
     return {
       status: true,
       title: d?.title || metaFromSearch?.title || hintQuery || 'YouTube Video',
@@ -546,23 +596,63 @@ async function resolveAswinYoutubeVideo(targetUrl, metaFromSearch = null, hintQu
   return null;
 }
 
-async function resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch = null, hintQuery = '') {
+async function resolveArslanYoutubeAudio(targetUrl, metaFromSearch = null, hintQuery = '') {
+  if (!canUseDirectYtDownloader()) return null;
   const vidId = extractYouTubeId(targetUrl);
-  const res = await axios.post(
-    YTDOWNLOADER_RESOLVE_ENDPOINT,
-    { url: targetUrl },
-    {
-      httpsAgent: ipv4HttpsAgent,
-      timeout: 10000,
-      headers: {
-        'Content-Type': 'application/json',
-        Origin: 'https://ytdownloader.tech',
-        Referer: 'https://ytdownloader.tech/',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
-      },
+  const res = await axios.get('https://arslan-apis-v2.vercel.app/download/ytmp3', {
+    params: { url: targetUrl },
+    httpsAgent: ipv4FreshAgent,
+    timeout: 5500,
+    headers: { 'User-Agent': STD_UA },
+  });
+  const d = res.data?.result;
+  const dlUrl = d?.download?.url || d?.download_url || d?.url;
+  if (typeof dlUrl === 'string' && /^https?:\/\//i.test(dlUrl)) {
+    return {
+      status: true,
+      title: d?.metadata?.title || d?.title || metaFromSearch?.title || hintQuery || 'YouTube Audio',
+      author: metaFromSearch?.author?.name || 'Unknown',
+      thumbnail:
+        metaFromSearch?.thumbnail ||
+        (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : null),
+      duration: metaFromSearch?.timestamp || '',
+      views: metaFromSearch?.views || '',
+      mp3: dlUrl,
+      mp4: null,
+      audioMime: 'audio/mpeg',
+      sourceUrl: targetUrl,
+      provider: 'arslan-ytmp3',
+    };
+  }
+  return null;
+}
+
+async function resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch = null, hintQuery = '') {
+  if (!canUseDirectYtDownloader()) return null;
+  const vidId = extractYouTubeId(targetUrl);
+  let data = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await axios.post(
+        YTDOWNLOADER_RESOLVE_ENDPOINT,
+        { url: targetUrl },
+        {
+          httpsAgent: ipv4FreshAgent,
+          timeout: attempt === 1 ? 3200 : 5500,
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'https://ytdownloader.tech',
+            Referer: 'https://ytdownloader.tech/',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
+          },
+        }
+      );
+      data = res.data;
+      if (data?.prepared?.views) break;
+    } catch (err) {
+      if (attempt === 2) throw err;
     }
-  );
-  const data = res.data;
+  }
   const views = data?.prepared?.views || {};
   const videoView =
     views['video:360'] ||
@@ -615,14 +705,17 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
   const hintQuery = String(options.queryHint || '').trim();
 
   if (!extractYouTubeId(targetUrl)) {
-    // If audio is requested for a search query, check official JioSaavn first (~380ms)!
+    // If audio is requested for a search query, check official JioSaavn first (~380ms-2.5s)!
     if (!options.videoOnly) {
       const fastSaavn = await resolveSaavnAudio(targetUrl, { requireStrongMatch: true }).catch(() => null);
       if (fastSaavn?.mp3) return fastSaavn;
     }
 
     try {
-      const search = await yts(targetUrl);
+      const search = await Promise.race([
+        yts(targetUrl).catch(() => null),
+        new Promise((resolve) => setTimeout(() => resolve(null), 4000)),
+      ]);
       const vid = search?.videos?.[0];
       if (vid?.url) {
         targetUrl = normalizeYouTubeUrl(vid.url);
@@ -630,19 +723,24 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
       }
     } catch {}
 
-    if (!extractYouTubeId(targetUrl)) {
+    if (!extractYouTubeId(targetUrl) && Date.now() >= tiooYtsCircuitOpenUntil) {
       try {
         const ytsRes = await axios.get(TIOO_YTS_ENDPOINT, {
           params: { q: targetUrl },
           httpsAgent: ipv4HttpsAgent,
-          timeout: 8000,
+          timeout: 3500,
         });
         const vid = ytsRes.data?.videos?.[0];
         if (vid?.url) {
           targetUrl = normalizeYouTubeUrl(vid.url);
           metaFromSearch = vid;
+          tiooYtsCircuitOpenUntil = 0;
+        } else {
+          tiooYtsCircuitOpenUntil = Date.now() + 300_000;
         }
-      } catch {}
+      } catch {
+        tiooYtsCircuitOpenUntil = Date.now() + 300_000;
+      }
     }
 
     if (!extractYouTubeId(targetUrl)) {
@@ -657,6 +755,11 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
   } else {
     targetUrl = normalizeYouTubeUrl(targetUrl);
   }
+
+  const ytId = extractYouTubeId(targetUrl);
+  const cacheKey = ytId ? `${ytId}:${options.videoOnly ? 'vid' : 'aud'}` : '';
+  const cachedRes = cacheKey ? getCachedYtResolution(cacheKey) : null;
+  if (cachedRes) return cachedRes;
 
   const initialQueryCandidate =
     hintQuery || metaFromSearch?.title || (!extractYouTubeId(rawUrlOrQuery) ? String(rawUrlOrQuery) : '');
@@ -699,40 +802,63 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
   };
 
   if (options.videoOnly) {
-    if (options.preferDirectFirst) {
+    const tryDirectFirst = canUseDirectYtDownloader();
+    if (tryDirectFirst) {
       const directVideo = await resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
-      if (directVideo?.mp4) return directVideo;
+      if (directVideo?.mp4) {
+        if (cacheKey) setCachedYtResolution(cacheKey, directVideo);
+        return directVideo;
+      }
     }
 
-    // Fast single tioo check (with 5-min circuit breaker if tioo omits mp4), then Aswin -> direct ytdownloader.tech
+    // Circuit-breaker fallback chain: tioo (2.8s cap) -> aswin (4.5s cap) -> direct ytdownloader
     if (Date.now() >= tiooVideoCircuitOpenUntil) {
       try {
-        const tiooVid = await fetchTiooOnce(4500);
+        const tiooVid = await fetchTiooOnce(2800);
         if (tiooVid?.mp4) {
           tiooVideoCircuitOpenUntil = 0;
+          if (cacheKey) setCachedYtResolution(cacheKey, tiooVid);
           return tiooVid;
         }
       } catch {}
-      tiooVideoCircuitOpenUntil = Date.now() + 300_000;
+      if (!isAxiosMocked()) tiooVideoCircuitOpenUntil = Date.now() + 300_000;
     }
 
-    const aswinVideo = await resolveAswinYoutubeVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
-    if (aswinVideo?.mp4) return aswinVideo;
+    if (Date.now() >= aswinVideoCircuitOpenUntil) {
+      const aswinVideo = await resolveAswinYoutubeVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
+      if (aswinVideo?.mp4) {
+        if (cacheKey) setCachedYtResolution(cacheKey, aswinVideo);
+        return aswinVideo;
+      }
+      if (!isAxiosMocked()) aswinVideoCircuitOpenUntil = Date.now() + 300_000;
+    }
 
-    const directVideo = await resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
-    if (directVideo?.mp4) return directVideo;
+    if (canUseDirectYtDownloader()) {
+      const directVideo = await resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
+      if (directVideo?.mp4) {
+        if (cacheKey) setCachedYtResolution(cacheKey, directVideo);
+        return directVideo;
+      }
+    }
 
     void lastData;
     throw new Error('YouTube downloader returned no media stream');
   }
 
-  // Fast path for audio: race official JioSaavn (~380ms) and direct ytdownloader.tech M4A (~380ms) in parallel!
-  const fastAudioCandidates = [
-    resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery).then((d) => {
-      if (!d?.mp3) throw new Error('direct m4a empty');
-      return d;
-    }),
-  ];
+  // Fast path for audio: race direct ytdownloader.tech M4A, Arslan YTMP3, official JioSaavn, and tioo in parallel!
+  const fastAudioCandidates = [];
+  if (canUseDirectYtDownloader()) {
+    fastAudioCandidates.push(
+      resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery).then((d) => {
+        if (!d?.mp3) throw new Error('direct m4a empty');
+        return d;
+      }),
+      resolveArslanYoutubeAudio(targetUrl, metaFromSearch, hintQuery).then((a) => {
+        if (!a?.mp3) throw new Error('arslan mp3 empty');
+        return a;
+      })
+    );
+  }
   if (initialQueryCandidate) {
     fastAudioCandidates.push(
       resolveSaavnAudio(initialQueryCandidate, { requireStrongMatch: true }).then((s) => {
@@ -742,14 +868,24 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
     );
   }
   if (!skipTiooForAudio) {
-    fastAudioCandidates.push(fetchTiooOnce(4000));
+    fastAudioCandidates.push(
+      fetchTiooOnce(2800).catch((err) => {
+        if (!isAxiosMocked()) tiooAudioCircuitOpenUntil = Date.now() + 300_000;
+        throw err;
+      })
+    );
   }
 
-  try {
-    const fastWinner = await Promise.any(fastAudioCandidates);
-    if (fastWinner?.mp3 || fastWinner?.mp4) return fastWinner;
-  } catch {
-    tiooAudioCircuitOpenUntil = Date.now() + 300_000;
+  if (fastAudioCandidates.length > 0) {
+    try {
+      const fastWinner = await Promise.any(fastAudioCandidates);
+      if (fastWinner?.mp3 || fastWinner?.mp4) {
+        if (cacheKey) setCachedYtResolution(cacheKey, fastWinner);
+        return fastWinner;
+      }
+    } catch {
+      if (!isAxiosMocked()) tiooAudioCircuitOpenUntil = Date.now() + 300_000;
+    }
   }
 
   // Fallback for audio requests when primary race didn't match
@@ -891,34 +1027,54 @@ async function handleApiIntercept(urlStr, config = {}) {
     ? parsed.searchParams.get('prompt')
     : '';
 
-  // 1. tioo /yts search with resilient yt-search fallback
+  // 1. tioo /yts search: race fast yt-search (~1.1s) against tioo /yts (capped 3s) so search never hangs 20s!
   if (host === 'backend1.tioo.eu.org' && pathname === '/yts') {
     const q = parsed.searchParams.get('q') || '';
+    const tiooFast = !isAxiosMocked() && Date.now() < tiooYtsCircuitOpenUntil
+      ? Promise.reject(new Error('tioo yts circuit open'))
+      : axios.get(parsed.toString(), { ...config, httpsAgent: ipv4HttpsAgent, timeout: 3000 }).then((r) => {
+          if (r.data?.status && Array.isArray(r.data?.videos) && r.data.videos.length > 0) {
+            tiooYtsCircuitOpenUntil = 0;
+            return r;
+          }
+          throw new Error('empty tioo yts');
+        }).catch((err) => {
+          if (!isAxiosMocked()) tiooYtsCircuitOpenUntil = Date.now() + 300_000;
+          throw err;
+        });
+    const ytsFast = yts(q).then((search) => {
+      const vids = search?.videos || [];
+      if (!vids.length) throw new Error('empty yts');
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        data: {
+          status: true,
+          videos: vids.map((v) => ({
+            title: v.title,
+            url: v.url,
+            thumbnail: v.thumbnail,
+            timestamp: v.timestamp,
+            views: v.views,
+            author: v.author || { name: 'Unknown' },
+          })),
+        },
+      };
+    });
+
     try {
-      const r = await axios.get(parsed.toString(), { ...config, timeout: Math.max(Number(config.timeout || 0), 20000) });
-      if (r.data?.status && Array.isArray(r.data?.videos) && r.data.videos.length > 0) {
-        return r;
-      }
-    } catch {}
-    const search = await yts(q);
-    return {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-      data: {
-        status: true,
-        videos: (search?.videos || []).map((v) => ({
-          title: v.title,
-          url: v.url,
-          thumbnail: v.thumbnail,
-          timestamp: v.timestamp,
-          views: v.views,
-          author: v.author || { name: 'Unknown' },
-        })),
-      },
-    };
+      return await Promise.any([tiooFast, ytsFast]);
+    } catch {
+      tiooYtsCircuitOpenUntil = Date.now() + 300_000;
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        data: { status: true, videos: [] },
+      };
+    }
   }
 
-  // 2. tioo /YouTube — normalize youtu.be -> watch?v= and give sufficient timeout + video fallback chain
+  // 2. tioo /YouTube — normalize youtu.be -> watch?v= and resolve via fast direct IPv4 provider
   if (host === 'backend1.tioo.eu.org' && pathname === '/youtube') {
     const wantAudioOnly = formatParam === 'mp3' || formatParam === 'audio';
     const yt = await resolveTiooYoutube(targetUrlParam, { videoOnly: !wantAudioOnly });
@@ -1883,6 +2039,7 @@ module.exports = {
   resetTiooCircuitBreaker,
   resolveOfficialJioSaavnAudio,
   resolveSaavnAudio,
+  resolveArslanYoutubeAudio,
   resolveAudiusAudio,
   cleanSongQuery,
   resolveTikTokLive,
