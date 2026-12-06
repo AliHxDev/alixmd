@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { sanitizePairingCode, formatPairingCode, parseAutoJoinLink } from '../../utils/phone';
 import { apiFetch, resolveApiUrl } from '../../config/backendUrl';
+import { HerokuWorkersCard } from './HerokuWorkersCard.tsx';
 
 interface BotSettingsProps {
   onSaveSetting: (key: string, value: string) => Promise<void>;
@@ -1313,6 +1314,11 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
             </div>
           </div>
         </div>
+
+        {/* ==================================================== */}
+        {/* HEROKU WORKER SERVERS (MULTI-SERVER AUTO SCALING)    */}
+        {/* ==================================================== */}
+        <HerokuWorkersCard token={token} primaryAppUrl={settings.render_url} />
 
         {/* Live Preview Box */}
         <div className="glass-panel rounded-2xl p-5 border-slate-800 space-y-2">

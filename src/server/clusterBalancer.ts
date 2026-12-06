@@ -261,6 +261,20 @@ export function parseClusterWorkerUrls(rawInput?: string | null, selfOrigin?: st
   return unique;
 }
 
+/**
+ * Resolves the active raw cluster worker URLs string:
+ * prefers the Admin Panel DB setting when present, falling back to process.env.CLUSTER_WORKER_URLS
+ * so worker lists configured via Heroku Config Vars survive dyno restarts automatically.
+ */
+export function resolveEffectiveClusterWorkerUrls(
+  dbValue?: string | null,
+  envValue: string | undefined = process.env.CLUSTER_WORKER_URLS
+): string {
+  const cleanDb = typeof dbValue === 'string' ? dbValue.trim() : '';
+  if (cleanDb) return cleanDb;
+  return typeof envValue === 'string' ? envValue.trim() : '';
+}
+
 export function normalizeWorkerBaseUrl(rawUrl: string): string {
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed) return '';
@@ -434,7 +448,7 @@ class ClusterLoadBalancerService {
     const start = Date.now();
     try {
       const resp = await axios.get(`${cleanUrl}/api/health`, {
-        timeout: 4500,
+        timeout: 3500,
         headers: { Accept: 'application/json', 'User-Agent': 'ALI-MD-Cluster-Balancer/1.0' },
       });
       const latencyMs = Math.max(1, Date.now() - start);
@@ -500,7 +514,7 @@ class ClusterLoadBalancerService {
         loadRatio: 1,
         lastCheckedAt: Date.now(),
         error: err?.response?.status
-          ? `HTTP ${err.response.status} (Space not running or URL invalid)`
+          ? `HTTP ${err.response.status} (App not running or URL invalid)`
           : err?.message || 'Unreachable',
       };
       this.workerCache.set(cleanUrl.toLowerCase(), offlineStatus);

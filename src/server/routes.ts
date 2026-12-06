@@ -29,6 +29,9 @@ import { buildClusterNodes, computeClusterMetrics } from '../utils/pairingPortal
 import { buildAllCommandsAtoZZip } from './commandsZipExport.ts';
 import {
   clusterBalancer,
+  formatRamLabel,
+  parseClusterWorkerUrls,
+  resolveEffectiveClusterWorkerUrls,
   selectClusterNodeForPairing,
 } from './clusterBalancer.ts';
 
@@ -187,7 +190,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
     );
 
     const isForwarded = Boolean(forwardedByCluster || req.headers['x-cluster-forwarded'] === '1');
-    const rawWorkers = (settings.cluster_worker_urls || '').trim();
+    const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
 
     // 1. Multi-Server Cluster Load Balancer check (routes across Render + Cloud VPS worker nodes for 1,000+ users)
     if (!isForwarded && rawWorkers) {
@@ -383,7 +386,7 @@ apiRouter.post('/cluster/route', (req: Request, res: Response) => {
   });
 });
 
-// Admin Multi-Server Cluster Load Balancer & 16GB Hardware Auto-Detection status
+// Admin Multi-Server Cluster Load Balancer & Hardware Auto-Detection status
 const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?: string) => {
   const settings = botDb.getSettings();
   const hw = clusterBalancer.getHardwareProfile();
@@ -391,7 +394,9 @@ const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?
   const localActive = whatsappService.getActiveSessionCount();
   const localMax = whatsappService.getMaxLocalSessionCapacity();
   const rawWorkers =
-    overrideWorkerUrls !== undefined ? overrideWorkerUrls : settings.cluster_worker_urls || '';
+    overrideWorkerUrls !== undefined
+      ? overrideWorkerUrls
+      : resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
   const workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, forceProbe);
 
   const onlineWorkers = workers.filter((w) => w.online);
@@ -407,6 +412,8 @@ const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?
       name: `Node 1 (Primary ${hw.provider})`,
       provider: hw.provider,
       detectedRamMb: hw.detectedRamMb,
+      detectedRamLabel: formatRamLabel(hw.detectedRamMb),
+      dynoName: hw.dynoName,
       is16GbTier: hw.is16GbTier,
       ramShieldTargetCeilingMb: hw.ramShieldTargetCeilingMb,
       memoryUsageMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
@@ -416,6 +423,8 @@ const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?
       maxSessions: localMax,
     },
     workers,
+    onlineWorkerCount: onlineWorkers.length,
+    totalNodesOnline: 1 + onlineWorkers.length,
     totalClusterCapacity,
     totalClusterActiveSessions,
     strategy: settings.cluster_load_balancer_strategy || 'least_loaded',
@@ -435,11 +444,32 @@ apiRouter.get('/admin/cluster', requireAdminAuth, async (_req: Request, res: Res
 
 apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, res: Response) => {
   try {
+    const settings = botDb.getSettings();
     const workerUrls = typeof req.body?.workerUrls === 'string' ? req.body.workerUrls : undefined;
+    const strategy = typeof req.body?.strategy === 'string' ? req.body.strategy : undefined;
+
+    let normalizedRaw = workerUrls;
     if (workerUrls !== undefined) {
-      botDb.updateSetting('cluster_worker_urls', workerUrls.trim());
+      const cleanedList = parseClusterWorkerUrls(workerUrls, settings.render_url);
+      normalizedRaw = cleanedList.join('\n');
+      botDb.updateSetting('cluster_worker_urls', normalizedRaw);
     }
-    const data = await buildAdminClusterSnapshot(true, workerUrls);
+
+    if (strategy === 'least_loaded' || strategy === 'fill_local_first') {
+      botDb.updateSetting('cluster_load_balancer_strategy', strategy);
+    }
+
+    if (workerUrls !== undefined || strategy !== undefined) {
+      const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+      botDb.logAudit(
+        'UPDATE_HEROKU_WORKERS',
+        `Updated Heroku worker pool (${parseClusterWorkerUrls(normalizedRaw || '', settings.render_url).length} worker URLs)`,
+        ip
+      );
+      void whatsappService.syncAdminStateToCloudVault(2000).catch(() => {});
+    }
+
+    const data = await buildAdminClusterSnapshot(true, normalizedRaw);
     res.json({ success: true, data });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to probe cluster workers' });
@@ -1450,7 +1480,7 @@ apiRouter.get('/admin/logs', requireAdminAuth, (_req: Request, res: Response) =>
 
 // Retrieve bot settings
 apiRouter.get('/admin/settings', requireAdminAuth, async (_req: Request, res: Response) => {
-  await whatsappService.waitForCloudVaultBootstrap(5000);
+  await whatsappService.waitForCloudVaultBootstrap(300);
   const settings = botDb.getSettings();
   res.json({ success: true, data: settings });
 });

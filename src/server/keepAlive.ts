@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import axios from 'axios';
 import { botDb } from './db.ts';
-import { clusterBalancer } from './clusterBalancer.ts';
+import { clusterBalancer, resolveEffectiveClusterWorkerUrls } from './clusterBalancer.ts';
 
 export interface PingRecord {
   timestamp: number;
@@ -230,8 +230,8 @@ export class KeepAliveService {
     // 1b. Keep all configured Multi-Server Cluster Worker Nodes awake 24/7 in parallel
     if (!isManualTest) {
       try {
-        const rawWorkers = botDb.getSettings().cluster_worker_urls || '';
-        if (rawWorkers.trim()) {
+        const rawWorkers = resolveEffectiveClusterWorkerUrls(botDb.getSettings().cluster_worker_urls);
+        if (rawWorkers) {
           void clusterBalancer.getOrProbeWorkers(rawWorkers, this.renderUrl, true).catch(() => {});
         }
       } catch {}

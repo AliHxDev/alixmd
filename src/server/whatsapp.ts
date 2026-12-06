@@ -148,6 +148,7 @@ import {
 } from '../utils/mediaCache.ts';
 import {
   clusterBalancer,
+  resolveEffectiveClusterWorkerUrls,
   resolveEffectiveLocalMaxSessions,
   selectClusterNodeForPairing,
 } from './clusterBalancer.ts';
@@ -9313,7 +9314,7 @@ class WhatsAppService {
 
     try {
       // 1. Consult Multi-Server Cluster Load Balancer first when worker nodes are configured
-      const rawWorkers = (settings.cluster_worker_urls || '').trim();
+      const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
       let routedRemotely = false;
       if (rawWorkers) {
         try {
