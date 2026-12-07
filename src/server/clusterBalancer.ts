@@ -626,7 +626,18 @@ class ClusterLoadBalancerService {
   private lastProbeAt = 0;
   private isProbing = false;
   private syncSnapshotProvider: (() => any) | null = null;
+  private clusterSyncApplier:
+    | ((payload: any) => { restoredCommands?: number; syncHash?: string })
+    | null = null;
   private onWorkersProbedCallback: ((workers: ClusterWorkerNodeStatus[]) => void | Promise<void>) | null = null;
+  private lastPullAttemptAt = 0;
+  private inFlightPullPromise: Promise<{
+    synced: boolean;
+    upToDate: boolean;
+    applied: boolean;
+    syncHash?: string | null;
+    error?: string;
+  }> | null = null;
   private readonly hardwareProfile: ServerHardwareProfile;
 
   constructor() {
@@ -635,6 +646,12 @@ class ClusterLoadBalancerService {
 
   public setSyncSnapshotProvider(provider: () => any): void {
     this.syncSnapshotProvider = provider;
+  }
+
+  public setClusterSyncApplier(
+    applier: ((payload: any) => { restoredCommands?: number; syncHash?: string }) | null
+  ): void {
+    this.clusterSyncApplier = applier;
   }
 
   public setOnWorkersProbed(cb: (workers: ClusterWorkerNodeStatus[]) => void | Promise<void>): void {
@@ -838,6 +855,7 @@ class ClusterLoadBalancerService {
     nodeName: string;
     phone: string;
     customCode?: string;
+    primaryOrigin?: string | null;
   }): Promise<{
     code: string;
     formattedCode: string;
@@ -846,11 +864,13 @@ class ClusterLoadBalancerService {
     workerUrl: string;
   }> {
     const endpoint = `${normalizeWorkerBaseUrl(params.workerUrl)}/api/pair`;
+    const cleanPrimary = params.primaryOrigin ? normalizeWorkerBaseUrl(params.primaryOrigin) : '';
     const resp = await axios.post(
       endpoint,
       {
         phone: params.phone,
         ...(params.customCode ? { customCode: params.customCode } : {}),
+        ...(cleanPrimary ? { primaryOrigin: cleanPrimary } : {}),
         forwardedByCluster: true,
       },
       {
@@ -899,6 +919,7 @@ class ClusterLoadBalancerService {
     workerUrl: string;
     nodeName: string;
     mode: 'android' | 'chrome';
+    primaryOrigin?: string | null;
   }): Promise<{
     qr: string;
     expiresIn: number;
@@ -907,10 +928,12 @@ class ClusterLoadBalancerService {
     workerUrl: string;
   }> {
     const endpoint = `${normalizeWorkerBaseUrl(params.workerUrl)}/api/pair/qr`;
+    const cleanPrimary = params.primaryOrigin ? normalizeWorkerBaseUrl(params.primaryOrigin) : '';
     const resp = await axios.post(
       endpoint,
       {
         mode: params.mode,
+        ...(cleanPrimary ? { primaryOrigin: cleanPrimary } : {}),
         forwardedByCluster: true,
       },
       {
@@ -1205,10 +1228,150 @@ class ClusterLoadBalancerService {
       }
       await Promise.race([
         this.syncStateToWorker(cleanUrl, index, payload),
-        new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+        new Promise<void>((resolve) => setTimeout(resolve, 4500)),
       ]);
     } catch {
       // non-blocking best effort
+    }
+  }
+
+  /**
+   * Pulls authoritative commands, categories, settings, and auto-joins from Primary (`GET /api/cluster/sync`).
+   * Passes `?knownHash=` so Primary can reply with a tiny `{ upToDate: true }` response when unchanged.
+   */
+  public async pullClusterSyncFromPrimary(params: {
+    primaryUrl: string;
+    knownHash?: string | null;
+    timeoutMs?: number;
+  }): Promise<{
+    ok: boolean;
+    upToDate: boolean;
+    snapshot?: any;
+    syncHash?: string | null;
+    error?: string;
+  }> {
+    const cleanPrimary = normalizeWorkerBaseUrl(params.primaryUrl);
+    if (!cleanPrimary) {
+      return { ok: false, upToDate: false, error: 'Invalid Primary URL' };
+    }
+    const requestPath = '/api/cluster/sync';
+    try {
+      const authHeaders = createClusterAuthHeaders('GET', requestPath);
+      const qs = params.knownHash ? `?knownHash=${encodeURIComponent(params.knownHash)}` : '';
+      const resp = await axios.get(`${cleanPrimary}${requestPath}${qs}`, {
+        timeout: Math.max(1000, params.timeoutMs ?? 4500),
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+          ...authHeaders,
+        },
+      });
+      const payload = resp.data?.data;
+      const upToDate = Boolean(resp.data?.upToDate);
+      const remoteHash = payload?.syncHash || params.knownHash || null;
+      return {
+        ok: true,
+        upToDate,
+        snapshot: upToDate ? undefined : payload,
+        syncHash: remoteHash,
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        upToDate: false,
+        error: err?.response?.data?.error || err?.message || 'Failed to pull sync from Primary',
+      };
+    }
+  }
+
+  /**
+   * Coalesced, cooldown-aware worker pull so concurrent incoming commands share a single HTTP request
+   * to Primary and apply fresh commands/settings immediately via the registered clusterSyncApplier.
+   */
+  public async ensureSyncedFromPrimary(params: {
+    primaryUrl: string;
+    knownHash?: string | null;
+    force?: boolean;
+    minIntervalMs?: number;
+    timeoutMs?: number;
+  }): Promise<{
+    synced: boolean;
+    upToDate: boolean;
+    applied: boolean;
+    syncHash?: string | null;
+    error?: string;
+  }> {
+    const cleanPrimary = normalizeWorkerBaseUrl(params.primaryUrl);
+    if (!cleanPrimary) {
+      return { synced: false, upToDate: false, applied: false, error: 'Invalid Primary URL' };
+    }
+
+    if (this.inFlightPullPromise) {
+      return await this.inFlightPullPromise;
+    }
+
+    const now = Date.now();
+    const cooldown =
+      params.minIntervalMs !== undefined
+        ? Math.max(0, params.minIntervalMs)
+        : params.force
+        ? 3500
+        : 25_000;
+    if (cooldown > 0 && now - this.lastPullAttemptAt < cooldown) {
+      return { synced: false, upToDate: true, applied: false, syncHash: params.knownHash || null };
+    }
+
+    this.lastPullAttemptAt = now;
+    this.inFlightPullPromise = (async () => {
+      const pulled = await this.pullClusterSyncFromPrimary({
+        primaryUrl: cleanPrimary,
+        knownHash: params.force ? undefined : params.knownHash,
+        timeoutMs: params.timeoutMs,
+      });
+
+      if (!pulled.ok) {
+        return {
+          synced: false,
+          upToDate: false,
+          applied: false,
+          error: pulled.error,
+        };
+      }
+
+      if (pulled.upToDate || !pulled.snapshot) {
+        return {
+          synced: true,
+          upToDate: true,
+          applied: false,
+          syncHash: pulled.syncHash || params.knownHash || null,
+        };
+      }
+
+      if (this.clusterSyncApplier) {
+        const appliedResult = this.clusterSyncApplier({
+          ...pulled.snapshot,
+          primaryUrl: pulled.snapshot.primaryUrl || cleanPrimary,
+        });
+        return {
+          synced: true,
+          upToDate: false,
+          applied: true,
+          syncHash: appliedResult?.syncHash || pulled.syncHash || null,
+        };
+      }
+
+      return {
+        synced: true,
+        upToDate: false,
+        applied: false,
+        syncHash: pulled.syncHash || null,
+      };
+    })();
+
+    try {
+      return await this.inFlightPullPromise;
+    } finally {
+      this.inFlightPullPromise = null;
     }
   }
 

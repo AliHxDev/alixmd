@@ -648,7 +648,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
-        body: JSON.stringify({ nodeId: selectedNodeId || 'auto' }),
+        body: JSON.stringify({ nodeId: selectedNodeId || 'auto', mode: 'chrome' }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.success === false) {
@@ -1374,7 +1374,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                     </button>
 
                     <p className="text-[11px] text-slate-500 text-center">
-                      Links in Chrome Web mode — use{' '}
+                      Works on WhatsApp &amp; WhatsApp Business — or use{' '}
                       <button
                         type="button"
                         onClick={() => setActiveMode('qr')}
@@ -1382,7 +1382,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                       >
                         Live QR Scan
                       </button>{' '}
-                      for Android Companion (.vv View-Once reveal).
+                      to link via QR.
                     </p>
 
                     {/* Live Code Output Box */}
@@ -1492,7 +1492,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
 
                     <p className="text-xs text-slate-500">{qrStatusNote}</p>
                     <p className="text-[11px] font-medium text-emerald-700/90">
-                      Android Companion Mode — enables full .vv / View-Once media reveal
+                      WhatsApp Web Mode — compatible with both WhatsApp &amp; WhatsApp Business
                     </p>
                   </div>
                 )}

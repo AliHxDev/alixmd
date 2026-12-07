@@ -1253,13 +1253,23 @@ export class BotDatabase {
     deletedBuiltInCommands: string[];
     customCategories: Array<{ name: string; description: string; created_at: number }>;
   } {
+    const catalogByLower = new Map(
+      FEI_COMMANDS_CATALOG.map((spec) => [spec.name.toLowerCase(), spec])
+    );
     const allCmds = this.getCommands();
     const customCommands = allCmds
       .filter((c) => {
         if (c.is_js === 1) return true;
         if (c.enabled === 0) return true;
-        const isUnmodifiedCatalogStub = /^╭━━〔 .*? 〕━━┈⊷/.test(String(c.response || '').trim());
-        return !isUnmodifiedCatalogStub;
+        const cleanName = String(c.name || '').toLowerCase().trim();
+        const catalogSpec = catalogByLower.get(cleanName);
+        if (!catalogSpec) return true;
+        const defaultStub = `╭━━〔 ${catalogSpec.badge.toUpperCase()} · ${catalogSpec.name.toUpperCase()} 〕━━┈⊷\n┃ ✧ Usage: ${catalogSpec.usage}\n┃ ✧ ${catalogSpec.description}\n╰━━━━━━━━━━━━┈⊷`;
+        if (String(c.response || '').trim() !== defaultStub.trim()) return true;
+        if (String(c.description || '').trim() !== String(catalogSpec.description || '').trim()) return true;
+        if (String(c.category || '').trim() !== String(catalogSpec.sectionKey || '').trim()) return true;
+        if (String(c.aliases || '').trim() !== catalogSpec.aliases.join(',').trim()) return true;
+        return false;
       })
       .map((c) => ({
         name: c.name,
@@ -1389,14 +1399,15 @@ export class BotDatabase {
           for (const row of allExisting) {
             const lower = String(row.name || '').toLowerCase();
             if (!lower || incomingNames.has(lower) || deletedSet.has(lower)) continue;
-            const isUnmodifiedStub =
-              row.is_js === 0 &&
-              row.enabled !== 0 &&
-              /^╭━━〔 .*? 〕━━┈⊷/.test(String(row.response || '').trim());
-            if (isUnmodifiedStub) continue;
 
             const catalogSpec = catalogByLower.get(lower);
             if (catalogSpec) {
+              const defaultStub = `╭━━〔 ${catalogSpec.badge.toUpperCase()} · ${catalogSpec.name.toUpperCase()} 〕━━┈⊷\n┃ ✧ Usage: ${catalogSpec.usage}\n┃ ✧ ${catalogSpec.description}\n╰━━━━━━━━━━━━┈⊷`;
+              const isAlreadyDefault =
+                row.is_js === 0 &&
+                row.enabled !== 0 &&
+                String(row.response || '').trim() === defaultStub.trim();
+              if (isAlreadyDefault) continue;
               revertBuiltInStmt.run(
                 catalogSpec.description,
                 catalogSpec.sectionKey,
@@ -1476,7 +1487,7 @@ export class BotDatabase {
               String(cmd.aliases || ''),
               cmd.enabled === 0 ? 0 : 1,
               cmd.source_code || null,
-              cmd.file_name || `${cleanName}.js`,
+              cmd.file_name || (cmd.is_js ? `${cleanName}.js` : null),
               cmd.updated_at || now,
               cmd.is_js ? 1 : 0,
               cmd.created_at || now,
@@ -1494,7 +1505,7 @@ export class BotDatabase {
                 String(cmd.aliases || ''),
                 cmd.enabled === 0 ? 0 : 1,
                 cmd.source_code || null,
-                cmd.file_name || `${cleanName}.js`,
+                cmd.file_name || (cmd.is_js ? `${cleanName}.js` : null),
                 cmd.is_js ? 1 : 0,
                 cmd.updated_at || now,
                 existing.id
@@ -1605,8 +1616,12 @@ export class BotDatabase {
     }
 
     if (payload.primaryUrl && typeof payload.primaryUrl === 'string' && payload.primaryUrl.trim()) {
-      this.updateSetting('primary_server_url', payload.primaryUrl.trim());
-      this.updateSetting('is_cluster_worker', 'true');
+      const cleanPrimary = payload.primaryUrl.trim().replace(/\/+$/, '');
+      const selfUrl = String(this.getSettings().render_url || '').trim().replace(/\/+$/, '');
+      if (!selfUrl || cleanPrimary.toLowerCase() !== selfUrl.toLowerCase()) {
+        this.updateSetting('primary_server_url', cleanPrimary);
+        this.updateSetting('is_cluster_worker', 'true');
+      }
     }
     this.updateSetting('last_cluster_sync_at', String(Date.now()));
 

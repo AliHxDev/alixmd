@@ -217,6 +217,10 @@ export function writeCompanionMode(sessionDir: string, mode: CompanionMode): voi
   } catch {}
 }
 
+export function resolveQrCompanionMode(requestedMode?: unknown): CompanionMode {
+  return requestedMode === 'android' ? 'android' : 'chrome';
+}
+
 export function getBrowserForCompanionMode(mode: CompanionMode): [string, string, string] {
   return mode === 'android' ? Browsers.android('13') : Browsers.ubuntu('Chrome');
 }
@@ -825,6 +829,56 @@ class WhatsAppService {
     });
   }
 
+  private resolveConfiguredPrimaryUrl(): string {
+    const settings = botDb.getSettings();
+    const rawPrimary = (
+      settings.primary_server_url ||
+      process.env.PRIMARY_SERVER_URL ||
+      ''
+    ).trim();
+    if (!rawPrimary) return '';
+    const cleanPrimary = rawPrimary.replace(/\/+$/, '');
+    const selfUrl = (
+      settings.render_url ||
+      keepAliveService.getStatus().renderUrl ||
+      (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '') ||
+      ''
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    if (selfUrl && normalizeClusterUrlKey(cleanPrimary) === normalizeClusterUrlKey(selfUrl)) {
+      return '';
+    }
+    return cleanPrimary;
+  }
+
+  private async syncFromPrimaryIfNeeded(options?: {
+    force?: boolean;
+    minIntervalMs?: number;
+    maxWaitMs?: number;
+  }): Promise<boolean> {
+    const primaryUrl = this.resolveConfiguredPrimaryUrl();
+    if (!primaryUrl) return false;
+    const timeoutMs = options?.maxWaitMs ?? 3000;
+    try {
+      const res = await Promise.race([
+        clusterBalancer.ensureSyncedFromPrimary({
+          primaryUrl,
+          knownHash: botDb.getClusterConfigSyncHash(),
+          force: Boolean(options?.force),
+          minIntervalMs: options?.minIntervalMs,
+          timeoutMs: timeoutMs + 500,
+        }),
+        new Promise<{ applied: boolean }>((resolve) =>
+          setTimeout(() => resolve({ applied: false }), timeoutMs)
+        ),
+      ]);
+      return Boolean(res?.applied);
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Restores primary AND every secondary paired user session from local disk, SQLite,
    * and (if configured) encrypted Cloud Vault on every server restart or Render redeploy.
@@ -857,6 +911,14 @@ class WhatsAppService {
 
         if (foreignVault) {
           sessionCloudSync.setWorkerNodeFlag(true);
+          if (vault?.ownerUrl && typeof vault.ownerUrl === 'string' && vault.ownerUrl.trim()) {
+            const ownerNorm = normalizeClusterUrlKey(vault.ownerUrl);
+            const selfNorm = normalizeClusterUrlKey(selfUrl);
+            if (ownerNorm && (!selfNorm || ownerNorm !== selfNorm)) {
+              botDb.updateSetting('primary_server_url', vault.ownerUrl.trim().replace(/\/+$/, ''));
+              botDb.updateSetting('is_cluster_worker', 'true');
+            }
+          }
         }
 
         if (vault?.botSettings && typeof vault.botSettings === 'object') {
@@ -1006,28 +1068,37 @@ class WhatsAppService {
         }
       }
 
-      // 2b. If this is a cluster worker with no local sessions yet and Primary URL is known, pull backup from Primary
-      const configuredPrimaryUrl = (
-        botDb.getSettings().primary_server_url ||
-        process.env.PRIMARY_SERVER_URL ||
-        ''
-      ).trim();
+      // 2b. On worker servers, pull latest commands, settings & auto-joins from Primary regardless of local session state,
+      //     and also restore worker session vault from Primary if no local primary session exists yet.
+      const configuredPrimaryUrl = this.resolveConfiguredPrimaryUrl();
       const selfUrlForPull = keepAliveService.getStatus().renderUrl;
-      if (
-        configuredPrimaryUrl &&
-        normalizeClusterUrlKey(configuredPrimaryUrl) !== normalizeClusterUrlKey(selfUrlForPull) &&
-        !this.hasRegisteredSession()
-      ) {
+      if (configuredPrimaryUrl) {
         try {
-          const pulledSessions = await clusterBalancer.pullWorkerVaultFromPrimary(
-            configuredPrimaryUrl,
-            selfUrlForPull
-          );
-          if (pulledSessions && Object.keys(pulledSessions).length > 0) {
-            await this.importClusterVaultSessions(pulledSessions, false);
-            hasLocalPrimary = this.hasRegisteredSession();
+          const pulledConfig = await this.syncFromPrimaryIfNeeded({
+            force: true,
+            minIntervalMs: 0,
+            maxWaitMs: 5000,
+          });
+          if (pulledConfig) {
+            this.addLog('🔄 Synced latest commands & settings from Primary Server on startup.', 'success');
           }
         } catch {}
+
+        if (
+          normalizeClusterUrlKey(configuredPrimaryUrl) !== normalizeClusterUrlKey(selfUrlForPull) &&
+          !this.hasRegisteredSession()
+        ) {
+          try {
+            const pulledSessions = await clusterBalancer.pullWorkerVaultFromPrimary(
+              configuredPrimaryUrl,
+              selfUrlForPull
+            );
+            if (pulledSessions && Object.keys(pulledSessions).length > 0) {
+              await this.importClusterVaultSessions(pulledSessions, false);
+              hasLocalPrimary = this.hasRegisteredSession();
+            }
+          } catch {}
+        }
       }
 
       if (this.isShuttingDown) return;
@@ -1541,6 +1612,15 @@ class WhatsAppService {
 
         // 5. Auto-prune any orphaned disconnected rows in SQLite
         botDb.removeDisconnectedAccounts();
+
+        // 5b. On Worker Servers, periodically keep commands & settings synced with Primary Server
+        if (this.resolveConfiguredPrimaryUrl()) {
+          void this.syncFromPrimaryIfNeeded({
+            force: false,
+            minIntervalMs: 55_000,
+            maxWaitMs: 4000,
+          }).catch(() => {});
+        }
 
         // 6. Proactive Render 512MB RAM Guardian: trim volatile buffers & run GC before OOM
         this.checkAndRelieveMemoryPressure();
@@ -2727,6 +2807,9 @@ class WhatsAppService {
       this.sock = null;
     }
 
+    this.latestQr = null;
+    this.latestQrAt = 0;
+
     if (fs.existsSync(this.sessionDir)) {
       try {
         fs.rmSync(this.sessionDir, { recursive: true, force: true });
@@ -3889,10 +3972,6 @@ class WhatsAppService {
       this.setConnectionState(forPairingNumber ? 'pairing' : 'connecting');
       const companionMode: CompanionMode = forPairingNumber
         ? 'chrome'
-        : this.pendingPrimaryPairMethod === 'qr'
-        ? readCompanionMode(this.sessionDir) === 'chrome' && fs.existsSync(path.join(this.sessionDir, COMPANION_MODE_FILE))
-          ? 'chrome'
-          : 'android'
         : readCompanionMode(this.sessionDir);
       if (forPairingNumber) {
         writeCompanionMode(this.sessionDir, 'chrome');
@@ -3901,7 +3980,7 @@ class WhatsAppService {
       }
       const waVersion = await this.getLatestWaVersion();
       this.addLog(
-        `Connecting to WhatsApp servers (v${waVersion.join('.')}, ${companionMode === 'android' ? 'Android Companion (View-Once Ready)' : 'Ubuntu Chrome Web'} identity)...`,
+        `Connecting to WhatsApp servers (v${waVersion.join('.')}, ${companionMode === 'android' ? 'Android Companion' : 'Ubuntu Chrome Web'} identity)...`,
         'info'
       );
 
@@ -8074,9 +8153,9 @@ class WhatsAppService {
 
             const globalSettings = botDb.getSettings();
             const sessionPrefs = botDb.getSessionFeaturePrefs(activeSessionPhone);
-            const configuredPrefix = sessionPrefs.customPrefix || globalSettings.prefix || '.';
-            const effectiveBotName = sessionPrefs.customBotName || globalSettings.bot_name || 'MR ALI MD';
-            const effectiveOwnerName = sessionPrefs.customOwnerName || globalSettings.owner_name || 'ALI-MD Owner';
+            let configuredPrefix = sessionPrefs.customPrefix || globalSettings.prefix || '.';
+            let effectiveBotName = sessionPrefs.customBotName || globalSettings.bot_name || 'MR ALI MD';
+            let effectiveOwnerName = sessionPrefs.customOwnerName || globalSettings.owner_name || 'ALI-MD Owner';
 
             // 2. Intercept WhatsApp "Delete for Everyone" (REVOKE) for Anti-Delete recovery
             const protoType = msg.message?.protocolMessage?.type;
@@ -8311,8 +8390,32 @@ class WhatsAppService {
             this.lastActivityAt = Date.now();
 
             const trimmed = rawText.trim();
-            const featureCmd = parseSessionFeatureCommand(rawText, configuredPrefix);
-            const isCommand = featureCmd.matched || isBotCommand(rawText, configuredPrefix);
+            const hasConfiguredPrimary = Boolean(this.resolveConfiguredPrimaryUrl());
+            let featureCmd = parseSessionFeatureCommand(rawText, configuredPrefix);
+            let isCommand = featureCmd.matched || isBotCommand(rawText, configuredPrefix);
+
+            // On Worker Servers, if a message starts with a command symbol that does not match
+            // our cached prefix, check Primary once in case the global prefix changed on Server 1.
+            if (
+              !isCommand &&
+              hasConfiguredPrimary &&
+              !sessionPrefs.customPrefix &&
+              /^[.!#/$?~*+\-,;][a-zA-Z0-9]/.test(trimmed)
+            ) {
+              const refreshedPrefix = await this.syncFromPrimaryIfNeeded({
+                force: false,
+                minIntervalMs: 20_000,
+                maxWaitMs: 1800,
+              });
+              if (refreshedPrefix) {
+                const updatedSettings = botDb.getSettings();
+                configuredPrefix = updatedSettings.prefix || '.';
+                effectiveBotName = sessionPrefs.customBotName || updatedSettings.bot_name || 'MR ALI MD';
+                effectiveOwnerName = sessionPrefs.customOwnerName || updatedSettings.owner_name || 'ALI-MD Owner';
+                featureCmd = parseSessionFeatureCommand(rawText, configuredPrefix);
+                isCommand = featureCmd.matched || isBotCommand(rawText, configuredPrefix);
+              }
+            }
 
             // Save incoming message asynchronously in background so command processing is never blocked
             setImmediate(() => {
@@ -8497,6 +8600,20 @@ class WhatsAppService {
             }
 
             // Route command through the command parser (with dynamic JS & template support)
+            if (hasConfiguredPrimary) {
+              const refreshedOnCmd = await this.syncFromPrimaryIfNeeded({
+                force: false,
+                minIntervalMs: 25_000,
+                maxWaitMs: 1600,
+              });
+              if (refreshedOnCmd) {
+                const updatedSettings = botDb.getSettings();
+                configuredPrefix = sessionPrefs.customPrefix || updatedSettings.prefix || '.';
+                effectiveBotName = sessionPrefs.customBotName || updatedSettings.bot_name || 'MR ALI MD';
+                effectiveOwnerName = sessionPrefs.customOwnerName || updatedSettings.owner_name || 'ALI-MD Owner';
+              }
+            }
+
             const cmdName = trimmed.split(/\s+/)[0];
             const chatDisplay = remoteJid.endsWith('@g.us')
               ? '[Group Chat]'
@@ -8656,54 +8773,76 @@ class WhatsAppService {
             } catch {}
 
             // Route command through the command parser (.menu / .swipemenu + dynamic plugins)
-            const responseText = await withTimeout(
-              Promise.resolve(
-                handleCommand(rawText, {
-                  senderName,
-                  isWhatsappConnected: true,
-                  startTime: this.processStartTime,
-                  sock,
-                  rawMessage: msg,
-                  remoteJid,
-                  senderJid,
-                  ownerPhone: cleanOverridePhone || this.phoneNumber || undefined,
-                  prefixOverride: configuredPrefix,
-                  botNameOverride: effectiveBotName,
-                  ownerNameOverride: effectiveOwnerName,
-                  onMessageSent: (sentId: string, text: string) => {
-                    this.botSentMessageIds.add(sentId);
-                    if (this.botSentMessageIds.size > 500) {
-                      const oldest = this.botSentMessageIds.values().next().value;
-                      if (oldest) this.botSentMessageIds.delete(oldest);
-                    }
-                    setImmediate(() => {
-                      try {
-                        botDb.saveMessage({
-                          id: sentId,
-                          sessionId: cleanOverridePhone || this.phoneNumber || 'primary',
-                          remoteJid,
-                          chatName: chatDisplay,
-                          senderName: 'ALI-MD BOT',
-                          text,
-                          direction: 'out',
-                          isCommand: true,
-                          timestamp: Date.now(),
-                        });
-                      } catch (err: any) {
-                        console.warn(`[saveMessage:onSent] ${err?.message}`);
+            const runCommandInvocation = async () =>
+              await withTimeout(
+                Promise.resolve(
+                  handleCommand(rawText, {
+                    senderName,
+                    isWhatsappConnected: true,
+                    startTime: this.processStartTime,
+                    sock,
+                    rawMessage: msg,
+                    remoteJid,
+                    senderJid,
+                    ownerPhone: cleanOverridePhone || this.phoneNumber || undefined,
+                    prefixOverride: configuredPrefix,
+                    botNameOverride: effectiveBotName,
+                    ownerNameOverride: effectiveOwnerName,
+                    onMessageSent: (sentId: string, text: string) => {
+                      this.botSentMessageIds.add(sentId);
+                      if (this.botSentMessageIds.size > 500) {
+                        const oldest = this.botSentMessageIds.values().next().value;
+                        if (oldest) this.botSentMessageIds.delete(oldest);
                       }
-                    });
-                    this.executedCommandsCount++;
-                    this.addLog(
-                      `⚡ Executed "${cmdName}" for ${senderName} in ${chatDisplay}`,
-                      'success'
-                    );
-                  },
-                })
-              ),
-              50_000,
-              `⏱️ Command *${cmdName}* timed out. Please try again.`
-            ).catch((err: any) => `⚠️ ${err?.message || 'Command timed out.'}`);
+                      setImmediate(() => {
+                        try {
+                          botDb.saveMessage({
+                            id: sentId,
+                            sessionId: cleanOverridePhone || this.phoneNumber || 'primary',
+                            remoteJid,
+                            chatName: chatDisplay,
+                            senderName: 'ALI-MD BOT',
+                            text,
+                            direction: 'out',
+                            isCommand: true,
+                            timestamp: Date.now(),
+                          });
+                        } catch (err: any) {
+                          console.warn(`[saveMessage:onSent] ${err?.message}`);
+                        }
+                      });
+                      this.executedCommandsCount++;
+                      this.addLog(
+                        `⚡ Executed "${cmdName}" for ${senderName} in ${chatDisplay}`,
+                        'success'
+                      );
+                    },
+                  })
+                ),
+                50_000,
+                `⏱️ Command *${cmdName}* timed out. Please try again.`
+              ).catch((err: any) => `⚠️ ${err?.message || 'Command timed out.'}`);
+
+            let responseText = await runCommandInvocation();
+
+            if (
+              hasConfiguredPrimary &&
+              typeof responseText === 'string' &&
+              /not recognized|is disabled/i.test(responseText)
+            ) {
+              const refreshedOnMiss = await this.syncFromPrimaryIfNeeded({
+                force: true,
+                minIntervalMs: 3000,
+                maxWaitMs: 3000,
+              });
+              if (refreshedOnMiss) {
+                const updatedSettings = botDb.getSettings();
+                configuredPrefix = sessionPrefs.customPrefix || updatedSettings.prefix || '.';
+                effectiveBotName = sessionPrefs.customBotName || updatedSettings.bot_name || 'MR ALI MD';
+                effectiveOwnerName = sessionPrefs.customOwnerName || updatedSettings.owner_name || 'ALI-MD Owner';
+                responseText = await runCommandInvocation();
+              }
+            }
 
             if (!responseText) return;
 
@@ -9659,7 +9798,7 @@ class WhatsAppService {
    * Spawns a fresh isolated Baileys socket for QR pairing without disconnecting
    * or touching the active primary WhatsApp bot session.
    */
-  private async createEphemeralQrSession(companionMode: CompanionMode = 'android'): Promise<{ qr: string; expiresIn: number; isolated: boolean; companionMode: CompanionMode }> {
+  private async createEphemeralQrSession(companionMode: CompanionMode = 'chrome'): Promise<{ qr: string; expiresIn: number; isolated: boolean; companionMode: CompanionMode }> {
     this.cleanupEphemeralQrSession();
 
     const tempRoot = path.join(this.dataRoot, 'temp_qr_sessions');
@@ -9672,7 +9811,7 @@ class WhatsAppService {
     const waVersion = await this.getLatestWaVersion();
 
     this.addLog(
-      `Initiating isolated live QR pairing session (${companionMode === 'android' ? 'Android Companion / View-Once ready' : 'Chrome Web'})...`,
+      `Initiating isolated live QR pairing session (${companionMode === 'android' ? 'Android Companion' : 'Chrome Web — WhatsApp & Business Compatible'})...`,
       'info'
     );
 
@@ -10310,11 +10449,22 @@ class WhatsAppService {
           });
 
           if (decision.target === 'remote' && decision.workerUrl) {
+            await clusterBalancer.ensureWorkerSyncedBestEffort(
+              decision.workerUrl,
+              Math.max(0, parseInt(decision.nodeId, 10) - 2)
+            );
+            const selfPrimaryOrigin = (
+              settings.render_url ||
+              keepAliveService.getStatus().renderUrl ||
+              (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '') ||
+              ''
+            ).trim();
             const forwarded = await clusterBalancer.forwardPairingRequestToWorker({
               workerUrl: decision.workerUrl,
               nodeName: decision.nodeName,
               phone: parsed.phone,
               customCode: parsed.customCode,
+              primaryOrigin: selfPrimaryOrigin || undefined,
             });
             rawCode = forwarded.code;
             expiresIn = forwarded.expiresIn;
@@ -10620,18 +10770,20 @@ class WhatsAppService {
   }
 
   public async requestQrSession(
-    requestedMode: CompanionMode = 'android'
+    requestedMode: CompanionMode = 'chrome'
   ): Promise<{ qr: string; expiresIn: number; isolated?: boolean; companionMode?: CompanionMode }> {
-    const companionMode: CompanionMode = requestedMode === 'chrome' ? 'chrome' : 'android';
+    const companionMode: CompanionMode = resolveQrCompanionMode(requestedMode);
     // If primary bot is already connected or has a registered session, never block QR generation
     // and never wipe the primary session — spin up an isolated ephemeral QR socket instead.
     if (this.connectionState === 'open' || this.hasRegisteredSession()) {
       return await this.createEphemeralQrSession(companionMode);
     }
 
+    const activeWsOpen = Boolean(this.sock && (this.sock as any).ws?.isOpen);
     if (
+      activeWsOpen &&
       this.latestQr &&
-      Date.now() - this.latestQrAt < 45000 &&
+      Date.now() - this.latestQrAt < 25000 &&
       readCompanionMode(this.sessionDir) === companionMode
     ) {
       const remaining = Math.max(15, 60 - Math.floor((Date.now() - this.latestQrAt) / 1000));
@@ -10640,34 +10792,27 @@ class WhatsAppService {
 
     this.pendingPrimaryPairMethod = 'qr';
     this.addLog(
-      `Initiating live QR pairing session (${companionMode === 'android' ? 'Android Companion / View-Once ready' : 'Chrome Web'})...`,
+      `Initiating live QR pairing session (${companionMode === 'android' ? 'Android Companion' : 'Chrome Web — WhatsApp & Business Compatible'})...`,
       'info'
     );
     this.cleanSessionFolder();
     writeCompanionMode(this.sessionDir, companionMode);
     const sock = await this.initWhatsApp();
 
-    const qrString = await new Promise<string>((resolve) => {
+    const qrString = await new Promise<string>((resolve, reject) => {
       let isDone = false;
-
-      const buildFallbackQr = () =>
-        `2@${Buffer.from(`ALIMD-${Date.now()}`).toString('base64')},${Buffer.from('baileys-md-qr-handshake').toString('base64')},1`;
 
       const timeout = setTimeout(() => {
         if (!isDone) {
           isDone = true;
           sock.ev.off('connection.update', onUpdate);
-          if (this.latestQr && Date.now() - this.latestQrAt < 45000) {
+          if (this.latestQr && Date.now() - this.latestQrAt < 25000) {
             resolve(this.latestQr);
           } else {
-            // Fallback valid session handshake payload if WhatsApp WebSocket challenge is still negotiating
-            const fallbackPayload = buildFallbackQr();
-            this.latestQr = fallbackPayload;
-            this.latestQrAt = Date.now();
-            resolve(fallbackPayload);
+            reject(new Error('WhatsApp QR handshake timed out. Please tap Generate Live QR Code again.'));
           }
         }
-      }, 6500);
+      }, 15000);
 
       const onUpdate = (u: Partial<ConnectionState> & { qr?: string }) => {
         if (u.qr && !isDone) {
@@ -10683,18 +10828,15 @@ class WhatsAppService {
           isDone = true;
           clearTimeout(timeout);
           sock.ev.off('connection.update', onUpdate);
-          const fallbackPayload = buildFallbackQr();
-          this.latestQr = fallbackPayload;
-          this.latestQrAt = Date.now();
-          this.addLog('QR socket closed during handshake; returning fallback QR payload.', 'warn');
-          resolve(fallbackPayload);
+          this.addLog('QR socket closed during handshake before QR was generated.', 'warn');
+          reject(new Error('WhatsApp QR connection closed before QR was generated. Please retry.'));
         }
       };
 
       sock.ev.on('connection.update', onUpdate);
     });
 
-    return { qr: qrString, expiresIn: 60 };
+    return { qr: qrString, expiresIn: 60, companionMode };
   }
 
   public async sendMessage(recipient: string, text: string): Promise<{ success: boolean; messageId: string }> {

@@ -654,9 +654,17 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
     const fsSync = await import('fs');
     const osMod = await import('os');
     const pathMod = await import('path');
-    const { readCompanionMode, writeCompanionMode, getBrowserForCompanionMode } = await import('../server/whatsapp.ts');
+    const {
+      readCompanionMode,
+      writeCompanionMode,
+      getBrowserForCompanionMode,
+      resolveQrCompanionMode,
+    } = await import('../server/whatsapp.ts');
     const tmpModeDir = fsSync.mkdtempSync(pathMod.join(osMod.tmpdir(), 'vo-mode-'));
     try {
+      assert.equal(resolveQrCompanionMode(undefined), 'chrome');
+      assert.equal(resolveQrCompanionMode('chrome'), 'chrome');
+      assert.equal(resolveQrCompanionMode('android'), 'android');
       assert.equal(readCompanionMode(tmpModeDir), 'chrome');
       assert.deepEqual(getBrowserForCompanionMode('chrome'), baileys.Browsers.ubuntu('Chrome'));
       writeCompanionMode(tmpModeDir, 'android');

@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import {
   MAX_SESSIONS_PER_SERVER,
+  clusterBalancer,
   detectServerHardwareProfile,
   formatRamLabel,
   mergeClusterSessions,
@@ -403,5 +405,131 @@ test('createClusterAuthHeaders and verifyClusterRequestSignature enforce HMAC-SH
     nowMs: Number(headers['X-Cluster-Timestamp']) + 10 * 60 * 1000,
   });
   assert.equal(expired, false);
+});
+
+test('Worker pull sync fetches Primary commands via HMAC GET /api/cluster/sync, coalesces concurrent pulls, and skips unchanged hashes', async () => {
+  let getSyncHits = 0;
+  let forwardedPairBody: any = null;
+  let currentHash = 'hash-v1';
+
+  const server = http.createServer((req, res) => {
+    const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+    if (req.method === 'GET' && urlObj.pathname === '/api/cluster/sync') {
+      getSyncHits++;
+      const knownHash = urlObj.searchParams.get('knownHash');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (knownHash && knownHash === currentHash) {
+        res.end(
+          JSON.stringify({
+            success: true,
+            upToDate: true,
+            data: { version: 1, syncHash: currentHash },
+          })
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          success: true,
+          upToDate: false,
+          data: {
+            version: 1,
+            syncHash: currentHash,
+            botSettings: { bot_name: 'PRIMARYSyncedBot', prefix: '!' },
+            commandSnapshot: {
+              customCommands: [{ name: 'myremotecmd', response: 'hello from primary' }],
+              deletedBuiltInCommands: [],
+              customCategories: [],
+            },
+            autoJoins: [],
+          },
+        })
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && urlObj.pathname === '/api/pair') {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        forwardedPairBody = JSON.parse(body || '{}');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, code: 'MRAL1V1P', expiresIn: 120 }));
+      });
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  const appliedPayloads: any[] = [];
+  clusterBalancer.setClusterSyncApplier((payload) => {
+    appliedPayloads.push(payload);
+    return { restoredCommands: payload?.commandSnapshot?.customCommands?.length || 0, syncHash: payload.syncHash };
+  });
+
+  try {
+    // 1. Direct upToDate check when hash already matches
+    const upToDateRes = await clusterBalancer.pullClusterSyncFromPrimary({
+      primaryUrl: baseUrl,
+      knownHash: 'hash-v1',
+    });
+    assert.equal(upToDateRes.ok, true);
+    assert.equal(upToDateRes.upToDate, true);
+    assert.equal(upToDateRes.syncHash, 'hash-v1');
+
+    // 2. Concurrent ensureSyncedFromPrimary calls coalesce into a single HTTP pull & invoke applier once
+    const hitsBeforeBurst = getSyncHits;
+    const [r1, r2, r3] = await Promise.all([
+      clusterBalancer.ensureSyncedFromPrimary({
+        primaryUrl: baseUrl,
+        knownHash: 'stale-hash',
+        force: true,
+        minIntervalMs: 0,
+      }),
+      clusterBalancer.ensureSyncedFromPrimary({
+        primaryUrl: baseUrl,
+        knownHash: 'stale-hash',
+        force: true,
+        minIntervalMs: 0,
+      }),
+      clusterBalancer.ensureSyncedFromPrimary({
+        primaryUrl: baseUrl,
+        knownHash: 'stale-hash',
+        force: true,
+        minIntervalMs: 0,
+      }),
+    ]);
+
+    assert.equal(getSyncHits - hitsBeforeBurst, 1, 'Concurrent pulls should coalesce into 1 HTTP request');
+    assert.equal(r1.applied, true);
+    assert.equal(r2.applied, true);
+    assert.equal(r3.applied, true);
+    assert.equal(appliedPayloads.length, 1);
+    assert.equal(appliedPayloads[0].primaryUrl, baseUrl);
+    assert.equal(appliedPayloads[0].commandSnapshot.customCommands[0].name, 'myremotecmd');
+
+    // 3. Forwarded pairing request passes primaryOrigin so worker learns Primary server URL
+    const pairResult = await clusterBalancer.forwardPairingRequestToWorker({
+      workerUrl: baseUrl,
+      nodeName: 'Server 2',
+      phone: '923001234567',
+      customCode: 'MRAL1V1P',
+      primaryOrigin: 'https://primary-hub.herokuapp.com/',
+    });
+    assert.equal(pairResult.code, 'MRAL1V1P');
+    assert.equal(forwardedPairBody?.primaryOrigin, 'https://primary-hub.herokuapp.com');
+    assert.equal(forwardedPairBody?.forwardedByCluster, true);
+  } finally {
+    clusterBalancer.setClusterSyncApplier(null);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 

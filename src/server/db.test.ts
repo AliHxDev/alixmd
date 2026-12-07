@@ -550,6 +550,14 @@ test('Cluster sync snapshot replicates commands, deleted built-ins, categories &
     const calc = primaryDb.getCommandByName('calc');
     if (calc) primaryDb.deleteCommand(calc.id);
 
+    // Editing built-in command description/aliases (without altering response box) must also sync to workers
+    const pingPrimary = primaryDb.getCommandByName('ping');
+    assert.ok(pingPrimary, 'Built-in ping command should exist');
+    primaryDb.updateCommand(pingPrimary.id, {
+      description: 'Custom synced ping description',
+      aliases: 'pingsync,speedtest',
+    });
+
     const snapshot1 = primaryDb.getClusterSyncSnapshot('https://alimd-primary.herokuapp.com');
     const applied1 = workerDb.applyClusterSyncSnapshot(snapshot1);
 
@@ -565,6 +573,8 @@ test('Cluster sync snapshot replicates commands, deleted built-ins, categories &
     assert.equal(workerDb.getSessionFeaturePrefs('923008889900').customPrefix, '!');
     assert.ok(workerDb.getCommandByName('clustersync'));
     assert.equal(workerDb.getCommandByName('calc'), null);
+    assert.equal(workerDb.getCommandByName('ping')?.description, 'Custom synced ping description');
+    assert.ok(workerDb.getCommandByName('pingsync'), 'Synced custom alias should resolve on worker DB');
 
     // Deleting custom command on Primary also deletes it on Worker on next sync
     primaryDb.deleteCommand(plugin1.id);

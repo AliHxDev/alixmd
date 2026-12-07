@@ -41,11 +41,37 @@ import {
 
 export const apiRouter = Router();
 
+const resolvePrimaryPublicUrl = (): string => {
+  const settings = botDb.getSettings();
+  const candidate = (
+    settings.render_url ||
+    keepAliveService.getStatus().renderUrl ||
+    (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '') ||
+    process.env.APP_URL ||
+    ''
+  ).trim();
+  return normalizeWorkerBaseUrl(candidate) || '';
+};
+
+const applyIncomingClusterSnapshot = (payload: any) => {
+  const result = botDb.applyClusterSyncSnapshot(payload);
+  invalidateMenuImageCache();
+  try {
+    const updatedSettings = botDb.getSettings();
+    keepAliveService.updateConfig({
+      enabled: updatedSettings.keep_alive_enabled !== 'false',
+      intervalMinutes: parseInt(updatedSettings.keep_alive_interval_minutes || '4', 10) || 4,
+    });
+  } catch {
+    // Non-fatal keepAlive sync
+  }
+  return result;
+};
+
 clusterBalancer.setSyncSnapshotProvider(() =>
-  botDb.getClusterSyncSnapshot(
-    botDb.getSettings().render_url || keepAliveService.getStatus().renderUrl || undefined
-  )
+  botDb.getClusterSyncSnapshot(resolvePrimaryPublicUrl() || undefined)
 );
+clusterBalancer.setClusterSyncApplier(applyIncomingClusterSnapshot);
 
 const lastWorkerVaultBackupAt = new Map<string, number>();
 const lastWorkerVaultRestoreAt = new Map<string, number>();
@@ -54,7 +80,7 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
   if (!workers || workers.length === 0) return;
   const settings = botDb.getSettings();
   if (settings.is_cluster_worker === 'true') return;
-  const primaryUrl = (settings.render_url || keepAliveService.getStatus().renderUrl || '').trim();
+  const primaryUrl = resolvePrimaryPublicUrl();
   const now = Date.now();
 
   for (const w of workers) {
@@ -102,8 +128,9 @@ const clusterMaintenanceInterval = setInterval(() => {
     if (settings.is_cluster_worker === 'true') return;
     const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
     if (!rawWorkers) return;
+    const selfOrigin = resolvePrimaryPublicUrl();
     void clusterBalancer
-      .getOrProbeWorkers(rawWorkers, settings.render_url, true)
+      .getOrProbeWorkers(rawWorkers, selfOrigin, true)
       .then((workers) => {
         const primaryHash = botDb.getClusterConfigSyncHash();
         const outOfSync = workers.filter(
@@ -112,7 +139,7 @@ const clusterMaintenanceInterval = setInterval(() => {
         if (outOfSync.length > 0) {
           void clusterBalancer.syncStateToAllWorkers({
             rawWorkerUrls: rawWorkers,
-            selfOrigin: settings.render_url,
+            selfOrigin,
             onlyOutOfSync: true,
           });
         }
@@ -136,7 +163,7 @@ function scheduleClusterPushSync(delayMs = 250): void {
       if (!rawWorkers) return;
       void clusterBalancer.syncStateToAllWorkers({
         rawWorkerUrls: rawWorkers,
-        selfOrigin: settings.render_url,
+        selfOrigin: resolvePrimaryPublicUrl(),
       });
     } catch {
       // Non-blocking background sync
@@ -147,7 +174,7 @@ function scheduleClusterPushSync(delayMs = 250): void {
 function resolveAuthorizedClusterWorkerUrl(rawUrl?: string | null, sessionIdHint?: string | null): string | null {
   const settings = botDb.getSettings();
   const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
-  const allowedList = parseClusterWorkerUrls(rawWorkers, settings.render_url);
+  const allowedList = parseClusterWorkerUrls(rawWorkers, resolvePrimaryPublicUrl());
   if (allowedList.length === 0) return null;
 
   const cleanInput = rawUrl ? normalizeWorkerBaseUrl(String(rawUrl)) : '';
@@ -379,6 +406,20 @@ const handlePairingRequest = async (req: Request, res: Response) => {
     );
 
     const isForwarded = Boolean(forwardedByCluster || req.headers['x-cluster-forwarded'] === '1');
+    const primaryPublicUrl = resolvePrimaryPublicUrl();
+    if (isForwarded && typeof req.body?.primaryOrigin === 'string' && req.body.primaryOrigin.trim()) {
+      const incomingPrimary = normalizeWorkerBaseUrl(req.body.primaryOrigin);
+      if (incomingPrimary && (!primaryPublicUrl || incomingPrimary.toLowerCase() !== primaryPublicUrl.toLowerCase())) {
+        botDb.updateSetting('primary_server_url', incomingPrimary);
+        botDb.updateSetting('is_cluster_worker', 'true');
+        void clusterBalancer.ensureSyncedFromPrimary({
+          primaryUrl: incomingPrimary,
+          knownHash: botDb.getClusterConfigSyncHash(),
+          force: false,
+          minIntervalMs: 10_000,
+        });
+      }
+    }
     const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
     const requestedNodeId = String(req.body?.nodeId || 'auto').trim().toLowerCase();
 
@@ -391,7 +432,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
     //    - Smart Auto mode (nodeId = "auto"): strictly picks the online server with the FEWEST paired numbers!
     if (!isForwarded) {
       const remoteWorkers = rawWorkers
-        ? await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, false)
+        ? await clusterBalancer.getOrProbeWorkers(rawWorkers, primaryPublicUrl, false)
         : [];
 
       if (requestedNodeId && requestedNodeId !== 'auto') {
@@ -427,6 +468,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
               nodeName: manual.nodeName,
               phone: validation.normalized,
               customCode: requestedCode,
+              primaryOrigin: primaryPublicUrl,
             });
             return res.json({
               success: true,
@@ -498,6 +540,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
               nodeName: decision.nodeName,
               phone: validation.normalized,
               customCode: requestedCode,
+              primaryOrigin: primaryPublicUrl,
             });
             return res.json({
               success: true,
@@ -602,8 +645,22 @@ apiRouter.post('/pairing/request', handlePairingRequest);
 // Request live QR session payload for QR tab (supports manual server selection + Smart Auto least-paired + 50-slot cap)
 apiRouter.post('/pair/qr', async (req: Request, res: Response) => {
   try {
-    const mode = req.body?.mode === 'chrome' ? 'chrome' : 'android';
+    const mode = req.body?.mode === 'android' ? 'android' : 'chrome';
     const isForwarded = Boolean(req.body?.forwardedByCluster || req.headers['x-cluster-forwarded'] === '1');
+    const primaryPublicUrl = resolvePrimaryPublicUrl();
+    if (isForwarded && typeof req.body?.primaryOrigin === 'string' && req.body.primaryOrigin.trim()) {
+      const incomingPrimary = normalizeWorkerBaseUrl(req.body.primaryOrigin);
+      if (incomingPrimary && (!primaryPublicUrl || incomingPrimary.toLowerCase() !== primaryPublicUrl.toLowerCase())) {
+        botDb.updateSetting('primary_server_url', incomingPrimary);
+        botDb.updateSetting('is_cluster_worker', 'true');
+        void clusterBalancer.ensureSyncedFromPrimary({
+          primaryUrl: incomingPrimary,
+          knownHash: botDb.getClusterConfigSyncHash(),
+          force: false,
+          minIntervalMs: 10_000,
+        });
+      }
+    }
     const requestedNodeId = String(req.body?.nodeId || 'auto').trim().toLowerCase();
     const settings = botDb.getSettings();
     const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
@@ -612,7 +669,7 @@ apiRouter.post('/pair/qr', async (req: Request, res: Response) => {
 
     if (!isForwarded) {
       const remoteWorkers = rawWorkers
-        ? await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, false)
+        ? await clusterBalancer.getOrProbeWorkers(rawWorkers, primaryPublicUrl, false)
         : [];
 
       if (requestedNodeId && requestedNodeId !== 'auto') {
@@ -647,6 +704,7 @@ apiRouter.post('/pair/qr', async (req: Request, res: Response) => {
               workerUrl: manual.workerUrl,
               nodeName: manual.nodeName,
               mode,
+              primaryOrigin: primaryPublicUrl,
             });
             return res.json({
               success: true,
@@ -712,6 +770,7 @@ apiRouter.post('/pair/qr', async (req: Request, res: Response) => {
               workerUrl: decision.workerUrl,
               nodeName: decision.nodeName,
               mode,
+              primaryOrigin: primaryPublicUrl,
             });
             return res.json({
               success: true,
@@ -907,7 +966,8 @@ const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?
     overrideWorkerUrls !== undefined
       ? overrideWorkerUrls
       : resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
-  const workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, forceProbe);
+  const selfOrigin = resolvePrimaryPublicUrl();
+  const workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, selfOrigin, forceProbe);
   const primarySyncHash = botDb.getClusterConfigSyncHash();
 
   // Auto-sync out-of-sync online workers in background when probing
@@ -917,7 +977,7 @@ const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?
   if (outOfSyncWorkers.length > 0 && rawWorkers) {
     void clusterBalancer.syncStateToAllWorkers({
       rawWorkerUrls: rawWorkers,
-      selfOrigin: settings.render_url,
+      selfOrigin,
       onlyOutOfSync: true,
     });
   }
@@ -1028,7 +1088,7 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
     if (effectiveRaw) {
       await clusterBalancer.syncStateToAllWorkers({
         rawWorkerUrls: effectiveRaw,
-        selfOrigin: settings.render_url,
+        selfOrigin: resolvePrimaryPublicUrl(),
         onlyOutOfSync: workerUrls === undefined,
       }).catch(() => {});
     }
@@ -1062,7 +1122,7 @@ apiRouter.post('/admin/cluster/sync', requireAdminAuth, async (req: Request, res
 
     const syncResult = await clusterBalancer.syncStateToAllWorkers({
       rawWorkerUrls: rawWorkers,
-      selfOrigin: settings.render_url,
+      selfOrigin: resolvePrimaryPublicUrl(),
       onlyOutOfSync: false,
     });
 
@@ -1172,23 +1232,41 @@ apiRouter.get('/cluster/sessions', requireClusterAuth, (_req: Request, res: Resp
   }
 });
 
+apiRouter.get('/cluster/sync', requireClusterAuth, (req: Request, res: Response) => {
+  try {
+    const primaryUrl = resolvePrimaryPublicUrl() || undefined;
+    const knownHash = typeof req.query.knownHash === 'string' ? req.query.knownHash.trim() : '';
+    const currentHash = botDb.getClusterConfigSyncHash();
+    if (knownHash && knownHash === currentHash) {
+      return res.json({
+        success: true,
+        upToDate: true,
+        data: {
+          version: 1,
+          updatedAt: Date.now(),
+          syncHash: currentHash,
+          ...(primaryUrl ? { primaryUrl } : {}),
+        },
+      });
+    }
+    const snapshot = botDb.getClusterSyncSnapshot(primaryUrl);
+    res.json({
+      success: true,
+      upToDate: false,
+      data: snapshot,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to build cluster sync snapshot' });
+  }
+});
+
 apiRouter.post('/cluster/sync', requireClusterAuth, (req: Request, res: Response) => {
   try {
     const payload = req.body;
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return res.status(400).json({ success: false, error: 'Invalid cluster sync payload.' });
     }
-    const result = botDb.applyClusterSyncSnapshot(payload);
-    invalidateMenuImageCache();
-    try {
-      const updatedSettings = botDb.getSettings();
-      keepAliveService.updateConfig({
-        enabled: updatedSettings.keep_alive_enabled !== 'false',
-        intervalMinutes: parseInt(updatedSettings.keep_alive_interval_minutes || '4', 10) || 4,
-      });
-    } catch {
-      // Non-fatal keepAlive sync
-    }
+    const result = applyIncomingClusterSnapshot(payload);
     res.json({
       success: true,
       message: 'Worker commands and settings synchronized successfully.',
@@ -1959,6 +2037,8 @@ apiRouter.post('/admin/commands/:id/reload', requireAdminAuth, (req: Request, re
     });
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('RELOAD_COMMAND', `Reloaded command .${cmd.name}`, ip);
+    whatsappService.scheduleCloudVaultSync(1500, true);
+    scheduleClusterPushSync();
     res.json({ success: true, message: `Command .${cmd.name} successfully verified and reloaded!`, data: updated });
   } catch (err: any) {
     botDb.updateCommandError(id, err.message);
