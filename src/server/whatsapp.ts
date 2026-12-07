@@ -244,8 +244,16 @@ export function resolveQrCompanionMode(requestedMode?: unknown): CompanionMode {
   return normalizeCompanionMode(requestedMode, 'android');
 }
 
-export function resolvePairingCompanionMode(requestedMode?: unknown): CompanionMode {
-  return normalizeCompanionMode(requestedMode, 'android');
+/**
+ * WhatsApp's `link_code_companion_reg` (8-digit Pairing Code) IQ is strictly a Web
+ * Companion protocol: sending `Platform.ANDROID` / `Platform.SMB_ANDROID` (without
+ * `webInfo`) causes WhatsApp's server to reject every number with `400 bad-request`.
+ * Always use canonical `'chrome'` (`Browsers.ubuntu('Chrome')`) for Pairing Code so
+ * every WhatsApp Messenger & WhatsApp Business number links cleanly, while QR Scan
+ * (`resolveQrCompanionMode`) uses `Android (Chrome)` for native View-Once delivery.
+ */
+export function resolvePairingCompanionMode(_requestedMode?: unknown): CompanionMode {
+  return 'chrome';
 }
 
 export function getBrowserForCompanionMode(mode: CompanionMode): [string, string, string] {
@@ -503,7 +511,7 @@ export async function requestVerifiedPairingCode(
   sock: WASocket,
   phoneNumber: string,
   customPairingCode?: string,
-  companionMode: CompanionMode = 'android'
+  _companionMode: CompanionMode = 'chrome'
 ): Promise<string> {
   const cleanPhone = String(phoneNumber || '').replace(/\D/g, '');
   if (!cleanPhone) {
@@ -593,10 +601,7 @@ export async function requestVerifiedPairingCode(
           {
             tag: 'companion_platform_display',
             attrs: {},
-            content:
-              companionMode === 'chrome'
-                ? 'Chrome (Ubuntu)'
-                : 'Android (Chrome)',
+            content: 'Chrome (Ubuntu)',
           },
           {
             tag: 'link_code_pairing_nonce',
@@ -10319,7 +10324,7 @@ class WhatsAppService {
   private async createEphemeralPairingCodeSession(
     cleanPhone: string,
     targetCode?: string,
-    companionMode: CompanionMode = 'android',
+    companionMode: CompanionMode = 'chrome',
     allowVersionRetry = true
   ): Promise<string> {
     // Reuse an already-live pairing socket for this exact phone number (within 55s)

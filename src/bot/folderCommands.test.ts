@@ -669,8 +669,9 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
       assert.equal(resolveQrCompanionMode('android'), 'android');
       assert.equal(resolveQrCompanionMode('smb_android'), 'smb_android');
       assert.equal(resolveQrCompanionMode('business'), 'smb_android');
-      assert.equal(resolvePairingCompanionMode(undefined), 'android');
-      assert.equal(resolvePairingCompanionMode('smb_android'), 'smb_android');
+      assert.equal(resolvePairingCompanionMode(undefined), 'chrome');
+      assert.equal(resolvePairingCompanionMode('android'), 'chrome');
+      assert.equal(resolvePairingCompanionMode('smb_android'), 'chrome');
       assert.equal(resolvePairingCompanionMode('chrome'), 'chrome');
       assert.equal(isAndroidCompanionMode('android'), true);
       assert.equal(isAndroidCompanionMode('smb_android'), true);
@@ -1087,13 +1088,13 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
     const platformDisplayNode = regContent.find((n: any) => n.tag === 'companion_platform_display');
     const wrappedPubNode = regContent.find((n: any) => n.tag === 'link_code_pairing_wrapped_companion_ephemeral_pub');
     assert.equal(platformIdNode?.content, '1', 'Expected companion_platform_id to be canonical 1 for Messenger & Business');
-    assert.equal(platformDisplayNode?.content, 'Android (Chrome)');
+    assert.equal(platformDisplayNode?.content, 'Chrome (Ubuntu)');
     assert.equal(wrappedPubNode?.content?.length, 32 + 16 + 32, 'Expected salt(32)+iv(16)+cipheredPub(32) wrapped key');
 
     await requestVerifiedPairingCode(fakePairSock, '923402748529', undefined, 'smb_android');
     const bizRegContent = sentPairingIq?.content?.[0]?.content || [];
     const bizDisplayNode = bizRegContent.find((n: any) => n.tag === 'companion_platform_display');
-    assert.equal(bizDisplayNode?.content, 'Android (Chrome)');
+    assert.equal(bizDisplayNode?.content, 'Chrome (Ubuntu)');
 
     // Verify 429 rate-overlimit is caught immediately instead of returning a dead code
     const rateLimitedSock: any = {

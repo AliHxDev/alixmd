@@ -530,7 +530,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
       const payload: Record<string, string> = {
         phone: cleanPhone,
         nodeId: selectedNodeId || 'auto',
-        mode: companionApp,
+        mode: 'chrome',
       };
       if (cleanCustomCode.length >= 4) {
         payload.customCode = sanitizePairingCode(cleanCustomCode);
@@ -1273,75 +1273,77 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                   )}
                 </div>
 
-                {/* WhatsApp App Selector (Enables native View-Once .vv for both WhatsApp & WhatsApp Business) */}
-                <div className="rounded-xl border border-slate-200/90 bg-slate-50/90 p-2.5 sm:p-3 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600">
-                      WhatsApp App
-                    </span>
-                    <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
-                        companionApp === 'chrome'
-                          ? 'text-slate-600 bg-slate-100 border-slate-200'
-                          : 'text-emerald-700 bg-emerald-50 border-emerald-200/80'
-                      }`}
+                {/* WhatsApp App Selector (Live QR Scan only — links as Android (Chrome) for native .vv) */}
+                {activeMode === 'qr' && (
+                  <div className="rounded-xl border border-slate-200/90 bg-slate-50/90 p-2.5 sm:p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600">
+                        WhatsApp App
+                      </span>
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
+                          companionApp === 'chrome'
+                            ? 'text-slate-600 bg-slate-100 border-slate-200'
+                            : 'text-emerald-700 bg-emerald-50 border-emerald-200/80'
+                        }`}
+                      >
+                        {companionApp === 'chrome' ? 'Universal Web' : 'Android (Chrome) · .vv Ready'}
+                      </span>
+                    </div>
+                    <div
+                      className="grid grid-cols-3 gap-1.5"
+                      role="group"
+                      aria-label="WhatsApp app type"
                     >
-                      {companionApp === 'chrome' ? 'Universal Web' : '.vv View-Once Ready'}
-                    </span>
+                      <button
+                        id="app-mode-whatsapp"
+                        type="button"
+                        aria-pressed={companionApp === 'android'}
+                        onClick={() => setCompanionApp('android')}
+                        className={`rounded-lg px-2 py-2 text-[11px] font-bold border transition-colors cursor-pointer ${
+                          companionApp === 'android'
+                            ? 'bg-blue-700 text-white border-blue-700 shadow-sm'
+                            : 'bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:text-blue-700'
+                        }`}
+                      >
+                        WhatsApp
+                      </button>
+                      <button
+                        id="app-mode-business"
+                        type="button"
+                        aria-pressed={companionApp === 'smb_android'}
+                        onClick={() => setCompanionApp('smb_android')}
+                        className={`rounded-lg px-2 py-2 text-[11px] font-bold border transition-colors cursor-pointer ${
+                          companionApp === 'smb_android'
+                            ? 'bg-blue-700 text-white border-blue-700 shadow-sm'
+                            : 'bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:text-blue-700'
+                        }`}
+                      >
+                        WA Business
+                      </button>
+                      <button
+                        id="app-mode-web"
+                        type="button"
+                        aria-pressed={companionApp === 'chrome'}
+                        onClick={() => setCompanionApp('chrome')}
+                        className={`rounded-lg px-2 py-2 text-[11px] font-bold border transition-colors cursor-pointer ${
+                          companionApp === 'chrome'
+                            ? 'bg-slate-800 text-white border-slate-800 shadow-sm'
+                            : 'bg-white text-slate-600 border-slate-200 hover:border-slate-400'
+                        }`}
+                      >
+                        Web Mode
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-500 leading-snug">
+                      {companionApp === 'android'
+                        ? 'Links as Android (Chrome) on regular WhatsApp — native .vv View-Once supported.'
+                        : companionApp === 'smb_android'
+                          ? 'Links as Android (Chrome) on WhatsApp Business — native .vv View-Once supported.'
+                          : 'Universal Chrome Web fallback (works on either app, but WhatsApp restricts .vv View-Once on Web).'}
+                    </p>
                   </div>
-                  <div
-                    className="grid grid-cols-3 gap-1.5"
-                    role="group"
-                    aria-label="WhatsApp app type"
-                  >
-                    <button
-                      id="app-mode-whatsapp"
-                      type="button"
-                      aria-pressed={companionApp === 'android'}
-                      onClick={() => setCompanionApp('android')}
-                      className={`rounded-lg px-2 py-2 text-[11px] font-bold border transition-colors cursor-pointer ${
-                        companionApp === 'android'
-                          ? 'bg-blue-700 text-white border-blue-700 shadow-sm'
-                          : 'bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:text-blue-700'
-                      }`}
-                    >
-                      WhatsApp
-                    </button>
-                    <button
-                      id="app-mode-business"
-                      type="button"
-                      aria-pressed={companionApp === 'smb_android'}
-                      onClick={() => setCompanionApp('smb_android')}
-                      className={`rounded-lg px-2 py-2 text-[11px] font-bold border transition-colors cursor-pointer ${
-                        companionApp === 'smb_android'
-                          ? 'bg-blue-700 text-white border-blue-700 shadow-sm'
-                          : 'bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:text-blue-700'
-                      }`}
-                    >
-                      WA Business
-                    </button>
-                    <button
-                      id="app-mode-web"
-                      type="button"
-                      aria-pressed={companionApp === 'chrome'}
-                      onClick={() => setCompanionApp('chrome')}
-                      className={`rounded-lg px-2 py-2 text-[11px] font-bold border transition-colors cursor-pointer ${
-                        companionApp === 'chrome'
-                          ? 'bg-slate-800 text-white border-slate-800 shadow-sm'
-                          : 'bg-white text-slate-600 border-slate-200 hover:border-slate-400'
-                      }`}
-                    >
-                      Web Mode
-                    </button>
-                  </div>
-                  <p className="text-[11px] text-slate-500 leading-snug">
-                    {companionApp === 'android'
-                      ? 'Select WhatsApp for regular WhatsApp Messenger (native .vv View-Once supported).'
-                      : companionApp === 'smb_android'
-                        ? 'Select WA Business for WhatsApp Business (prevents app-mismatch QR error + native .vv supported).'
-                        : 'Universal Chrome Web fallback (works on either app, but WhatsApp restricts .vv View-Once on Web).'}
-                  </p>
-                </div>
+                )}
 
                 {/* Panel 1: 8-Digit Code */}
                 {activeMode === 'pair' ? (
