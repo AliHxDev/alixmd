@@ -249,8 +249,8 @@ export function resolvePairingCompanionMode(requestedMode?: unknown): CompanionM
 }
 
 export function getBrowserForCompanionMode(mode: CompanionMode): [string, string, string] {
-  if (mode === 'android') return Browsers.android('13');
-  if (mode === 'smb_android') return ['13', 'SMBAndroid', ''];
+  if (mode === 'android') return Browsers.android('Chrome');
+  if (mode === 'smb_android') return ['Chrome', 'SMBAndroid', ''];
   return Browsers.ubuntu('Chrome');
 }
 
@@ -594,11 +594,9 @@ export async function requestVerifiedPairingCode(
             tag: 'companion_platform_display',
             attrs: {},
             content:
-              companionMode === 'smb_android'
-                ? 'WhatsApp Business (Android)'
-                : companionMode === 'android'
-                ? 'Android (13)'
-                : 'Chrome (Ubuntu)',
+              companionMode === 'chrome'
+                ? 'Chrome (Ubuntu)'
+                : 'Android (Chrome)',
           },
           {
             tag: 'link_code_pairing_nonce',

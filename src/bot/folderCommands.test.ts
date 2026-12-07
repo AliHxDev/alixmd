@@ -680,10 +680,10 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
       assert.deepEqual(getBrowserForCompanionMode('chrome'), baileys.Browsers.ubuntu('Chrome'));
       writeCompanionMode(tmpModeDir, 'android');
       assert.equal(readCompanionMode(tmpModeDir), 'android');
-      assert.deepEqual(getBrowserForCompanionMode('android'), baileys.Browsers.android('13'));
+      assert.deepEqual(getBrowserForCompanionMode('android'), baileys.Browsers.android('Chrome'));
       writeCompanionMode(tmpModeDir, 'smb_android');
       assert.equal(readCompanionMode(tmpModeDir), 'smb_android');
-      assert.deepEqual(getBrowserForCompanionMode('smb_android'), ['13', 'SMBAndroid', '']);
+      assert.deepEqual(getBrowserForCompanionMode('smb_android'), ['Chrome', 'SMBAndroid', '']);
 
       // Verify patched Baileys validate-connection produces exact ANDROID (0), SMB_ANDROID (10), and WEB (14) payloads
       const { generateRegistrationNode } = await import('@whiskeysockets/baileys/lib/Utils/validate-connection.js');
@@ -705,6 +705,7 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
       assert.equal(regAndroid.webInfo, null);
       const devAndroid = baileys.proto.DeviceProps.decode(regAndroid.devicePairingData!.deviceProps!);
       assert.equal(devAndroid.platformType, baileys.proto.DeviceProps.PlatformType.ANDROID_PHONE);
+      assert.equal(devAndroid.os, 'Chrome');
 
       const regBusiness = generateRegistrationNode(fakeRegCreds, {
         ...baseCfg,
@@ -714,6 +715,7 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
       assert.equal(regBusiness.webInfo, null);
       const devBusiness = baileys.proto.DeviceProps.decode(regBusiness.devicePairingData!.deviceProps!);
       assert.equal(devBusiness.platformType, baileys.proto.DeviceProps.PlatformType.ANDROID_PHONE);
+      assert.equal(devBusiness.os, 'Chrome');
 
       const regChrome = generateRegistrationNode(fakeRegCreds, {
         ...baseCfg,
@@ -1085,13 +1087,13 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
     const platformDisplayNode = regContent.find((n: any) => n.tag === 'companion_platform_display');
     const wrappedPubNode = regContent.find((n: any) => n.tag === 'link_code_pairing_wrapped_companion_ephemeral_pub');
     assert.equal(platformIdNode?.content, '1', 'Expected companion_platform_id to be canonical 1 for Messenger & Business');
-    assert.equal(platformDisplayNode?.content, 'Android (13)');
+    assert.equal(platformDisplayNode?.content, 'Android (Chrome)');
     assert.equal(wrappedPubNode?.content?.length, 32 + 16 + 32, 'Expected salt(32)+iv(16)+cipheredPub(32) wrapped key');
 
     await requestVerifiedPairingCode(fakePairSock, '923402748529', undefined, 'smb_android');
     const bizRegContent = sentPairingIq?.content?.[0]?.content || [];
     const bizDisplayNode = bizRegContent.find((n: any) => n.tag === 'companion_platform_display');
-    assert.equal(bizDisplayNode?.content, 'WhatsApp Business (Android)');
+    assert.equal(bizDisplayNode?.content, 'Android (Chrome)');
 
     // Verify 429 rate-overlimit is caught immediately instead of returning a dead code
     const rateLimitedSock: any = {
