@@ -211,6 +211,7 @@ function unwrapContainerPreserveViewOnce(raw: any): any {
     else if (m.futureProofMessage?.message) m = m.futureProofMessage.message;
     else if (m.documentWithCaptionMessage?.message) m = m.documentWithCaptionMessage.message;
     else if (m.editedMessage?.message) m = m.editedMessage.message;
+    else if (m.protocolMessage?.editedMessage) m = m.protocolMessage.editedMessage;
     else if (m.associatedChildMessage?.message) m = m.associatedChildMessage.message;
     else if (m.botInvokeMessage?.message) m = m.botInvokeMessage.message;
     else break;

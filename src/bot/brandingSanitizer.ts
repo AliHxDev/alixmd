@@ -285,6 +285,7 @@ export function sanitizeOutgoingPayload(
       delete existingCtx.isForwarded;
       delete existingCtx.externalAdReply;
       if (
+        allowChannelForward &&
         (next.video || next.image) &&
         brand.channelLink &&
         typeof next.caption === 'string' &&

@@ -25,8 +25,17 @@ async function downloadContentFromMessage(...args) {
   return b.downloadContentFromMessage(...args);
 }
 
+async function downloadMediaMessage(...args) {
+  const b = getBaileys();
+  if (typeof b.downloadMediaMessage !== 'function') {
+    throw new Error('Baileys downloadMediaMessage is not available yet');
+  }
+  return b.downloadMediaMessage(...args);
+}
+
 module.exports = {
   setBaileys,
   getBaileys,
   downloadContentFromMessage,
+  downloadMediaMessage,
 };

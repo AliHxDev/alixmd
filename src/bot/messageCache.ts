@@ -219,6 +219,11 @@ function setMemoryEntry(cacheKey: string, val: any): void {
   }
 }
 
+function normalizeCacheJid(jid?: string | null): string {
+  const clean = String(jid || '').trim();
+  return clean ? clean.replace(/:\d+@/, '@') : '';
+}
+
 function recordChatViewOnce(
   msgId: string,
   remoteJid?: string | null,
@@ -237,10 +242,10 @@ function recordChatViewOnce(
     if (oldest) knownViewOnceIds.delete(oldest);
   }
 
-  const cleanJid = String(remoteJid || '').trim();
-  const cleanAlt = String(meta?.remoteJidAlt || '').trim();
-  const cleanPart = String(meta?.participant || '').trim();
-  const cleanPartAlt = String(meta?.participantAlt || '').trim();
+  const cleanJid = normalizeCacheJid(remoteJid);
+  const cleanAlt = normalizeCacheJid(meta?.remoteJidAlt);
+  const cleanPart = normalizeCacheJid(meta?.participant);
+  const cleanPartAlt = normalizeCacheJid(meta?.participantAlt);
 
   const keys = ['__global__'];
   if (cleanAlt && cleanAlt !== cleanJid) keys.unshift(cleanAlt);
@@ -404,7 +409,7 @@ export function getLatestViewOnceForChat(
   participantAlt?: string;
   fromMe?: boolean;
 } | null {
-  const cleanJid = String(remoteJid || '').trim();
+  const cleanJid = normalizeCacheJid(remoteJid);
   const now = Date.now();
   const chatList = cleanJid ? recentViewOnceByChat.get(cleanJid) || [] : [];
   const globalList = recentViewOnceByChat.get('__global__') || [];
@@ -1004,8 +1009,8 @@ export function getPreviousTextForEditedMessage(
 export function cacheIncomingMessage(msg: any): void {
   if (!msg || !msg.key?.id) return;
   const msgId = String(msg.key.id).trim();
-  const remoteJid = String(msg.key.remoteJid || '').trim();
-  const remoteJidAlt = String(msg.key.remoteJidAlt || '').trim();
+  const remoteJid = normalizeCacheJid(msg.key.remoteJid);
+  const remoteJidAlt = normalizeCacheJid(msg.key.remoteJidAlt);
   if (!msgId) return;
 
   if (msg.key?.isViewOnce || knownViewOnceIds.has(msgId)) {
@@ -1095,8 +1100,14 @@ export function cacheIncomingMessage(msg: any): void {
   );
 
   if (isVO) {
-    recordChatViewOnce(msgId, remoteJid);
-    if (remoteJidAlt) recordChatViewOnce(msgId, remoteJidAlt);
+    const voMeta = {
+      remoteJidAlt,
+      participant: msg.key?.participant || msg.participant,
+      participantAlt: msg.key?.participantAlt,
+      fromMe: typeof msg.key?.fromMe === 'boolean' ? msg.key.fromMe : undefined,
+    };
+    recordChatViewOnce(msgId, remoteJid, voMeta);
+    if (remoteJidAlt) recordChatViewOnce(msgId, remoteJidAlt, voMeta);
   }
 
   const incomingHasPath = Boolean(
@@ -1151,7 +1162,7 @@ export function cacheIncomingMessage(msg: any): void {
 export function getCachedMessage(msgId?: string | null, remoteJid?: string | null): any | null {
   const cleanId = String(msgId || '').trim();
   if (!cleanId) return null;
-  const cleanJid = String(remoteJid || '').trim();
+  const cleanJid = normalizeCacheJid(remoteJid);
 
   if (cleanJid) {
     const exact = memoryStore.get(`${cleanJid}:${cleanId}`);

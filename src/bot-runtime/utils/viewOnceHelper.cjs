@@ -184,46 +184,51 @@ function normDigits(jid) {
   return String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
 }
 
+function stripDeviceJid(jid) {
+  const s = String(jid || '').trim();
+  return s ? s.replace(/:\d+@/, '@') : '';
+}
+
 async function buildCandidateMessageKeys(sock, ctx) {
   const stanzaId = ctx?.stanzaId;
-  const remoteJid = ctx?.remoteJid;
-  const remoteJidAlt = ctx?.remoteJidAlt;
-  const quotedRemoteJid = ctx?.quotedRemoteJid;
+  const remoteJid = stripDeviceJid(ctx?.remoteJid);
+  const remoteJidAlt = stripDeviceJid(ctx?.remoteJidAlt);
+  const quotedRemoteJid = stripDeviceJid(ctx?.quotedRemoteJid);
   if (!stanzaId) return [];
 
   const jidSet = new Set();
-  if (remoteJid) jidSet.add(String(remoteJid));
-  if (remoteJidAlt) jidSet.add(String(remoteJidAlt));
-  if (quotedRemoteJid) jidSet.add(String(quotedRemoteJid));
+  if (remoteJid) jidSet.add(remoteJid);
+  if (remoteJidAlt) jidSet.add(remoteJidAlt);
+  if (quotedRemoteJid) jidSet.add(quotedRemoteJid);
 
   const lidMapping = sock?.signalRepository?.lidMapping;
   if (lidMapping) {
     for (const j of Array.from(jidSet)) {
       try {
         if (j.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
-          const pn = await lidMapping.getPNForLID(j);
-          if (pn) jidSet.add(String(pn));
+          const pn = stripDeviceJid(await lidMapping.getPNForLID(j));
+          if (pn) jidSet.add(pn);
         } else if (j.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
-          const lid = await lidMapping.getLIDForPN(j);
-          if (lid) jidSet.add(String(lid));
+          const lid = stripDeviceJid(await lidMapping.getLIDForPN(j));
+          if (lid) jidSet.add(lid);
         }
       } catch {}
     }
   }
 
   const partSet = new Set();
-  if (ctx?.participant) partSet.add(String(ctx.participant));
-  if (ctx?.participantAlt) partSet.add(String(ctx.participantAlt));
-  if (ctx?.msgParticipantAlt) partSet.add(String(ctx.msgParticipantAlt));
+  if (ctx?.participant) partSet.add(stripDeviceJid(ctx.participant));
+  if (ctx?.participantAlt) partSet.add(stripDeviceJid(ctx.participantAlt));
+  if (ctx?.msgParticipantAlt) partSet.add(stripDeviceJid(ctx.msgParticipantAlt));
   if (lidMapping && partSet.size > 0) {
     for (const p of Array.from(partSet)) {
       try {
         if (p.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
-          const pn = await lidMapping.getPNForLID(p);
-          if (pn) partSet.add(String(pn));
+          const pn = stripDeviceJid(await lidMapping.getPNForLID(p));
+          if (pn) partSet.add(pn);
         } else if (p.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
-          const lid = await lidMapping.getLIDForPN(p);
-          if (lid) partSet.add(String(lid));
+          const lid = stripDeviceJid(await lidMapping.getLIDForPN(p));
+          if (lid) partSet.add(lid);
         }
       } catch {}
     }
@@ -406,17 +411,53 @@ async function tryRecoverMediaFromCacheOrPhone(sock, ctx) {
           });
         }
         if (typeof sock.fetchMessageHistory === 'function') {
-          const seenHistJids = new Set();
-          const histKeys = [];
-          for (const k of candidateKeys) {
-            if (k?.remoteJid && !seenHistJids.has(k.remoteJid)) {
-              seenHistJids.add(k.remoteJid);
-              histKeys.push(k);
-              if (histKeys.length >= 3) break;
+          // WhatsApp's HISTORY_SYNC_ON_DEMAND returns the `count` messages OLDER than `oldestMsgKey`.
+          // Anchor on the `.vv` trigger message itself (which is newer than the View-Once) first
+          // so the primary phone sends back the View-Once message directly!
+          const seenHistReq = new Set();
+          const histRequests = [];
+          const rawTriggerTs = Number(ctx?.triggerTimestamp || 0);
+          const triggerTsMs =
+            rawTriggerTs > 1_000_000_000_000
+              ? rawTriggerTs
+              : rawTriggerTs > 0
+              ? rawTriggerTs * 1000
+              : Date.now();
+          const triggerId = ctx?.triggerMsgKey?.id;
+          const triggerFromMe = Boolean(ctx?.triggerMsgKey?.fromMe);
+          const uniqueChatJids = Array.from(
+            new Set(candidateKeys.map((k) => stripDeviceJid(k?.remoteJid)).filter(Boolean))
+          );
+
+          if (triggerId) {
+            for (const chatJid of uniqueChatJids.slice(0, 2)) {
+              const sig = `${chatJid}|${triggerId}`;
+              if (!seenHistReq.has(sig)) {
+                seenHistReq.add(sig);
+                histRequests.push({
+                  count: 15,
+                  key: { remoteJid: chatJid, fromMe: triggerFromMe, id: triggerId },
+                  tsMs: triggerTsMs,
+                });
+              }
             }
           }
-          for (const k of histKeys) {
-            void sock.fetchMessageHistory(8, k, Date.now() + 2000).catch((err) => {
+          for (const k of candidateKeys) {
+            const chatJid = stripDeviceJid(k?.remoteJid);
+            if (!chatJid) continue;
+            const sig = `${chatJid}|${k.id}`;
+            if (!seenHistReq.has(sig)) {
+              seenHistReq.add(sig);
+              histRequests.push({
+                count: 10,
+                key: { ...k, remoteJid: chatJid },
+                tsMs: Date.now() + 2000,
+              });
+              if (histRequests.length >= 4) break;
+            }
+          }
+          for (const reqItem of histRequests) {
+            void sock.fetchMessageHistory(reqItem.count, reqItem.key, reqItem.tsMs).catch((err) => {
               console.warn('[ViewOnceHistory] fetchMessageHistory error:', err?.message || err);
             });
           }
@@ -485,6 +526,15 @@ function isAndroidCompanionSocket(sock) {
 function resolveContextOrLatestViewOnce(msg, chatId, remoteJidAlt) {
   const ctx = extractContextInfo(msg);
   const msgParticipantAlt = msg?.key?.participantAlt;
+  const triggerMsgKey = msg?.key
+    ? {
+        remoteJid: stripDeviceJid(msg.key.remoteJid || chatId),
+        fromMe: Boolean(msg.key.fromMe),
+        id: msg.key.id,
+        ...(msg.key.participant ? { participant: stripDeviceJid(msg.key.participant) } : {}),
+      }
+    : undefined;
+  const triggerTimestamp = msg?.messageTimestamp;
   if (ctx?.stanzaId) {
     const cached =
       messageCacheBridge.getCachedMessage(ctx.stanzaId, chatId) ||
@@ -514,6 +564,8 @@ function resolveContextOrLatestViewOnce(msg, chatId, remoteJidAlt) {
       ...ctx,
       quotedRemoteJid: ctx.remoteJid || cachedKey.remoteJid || matchingLatest?.remoteJid,
       remoteJid: chatId,
+      ...(triggerMsgKey ? { triggerMsgKey } : {}),
+      ...(triggerTimestamp ? { triggerTimestamp } : {}),
       ...(effectiveRemoteAlt ? { remoteJidAlt: effectiveRemoteAlt } : {}),
       ...(effectiveParticipant ? { participant: effectiveParticipant } : {}),
       ...(effectiveParticipantAlt ? { participantAlt: effectiveParticipantAlt } : {}),
@@ -532,6 +584,8 @@ function resolveContextOrLatestViewOnce(msg, chatId, remoteJidAlt) {
       quotedRemoteJid: latest.remoteJid,
       remoteJid: chatId,
       remoteJidAlt: remoteJidAlt || latest.remoteJidAlt,
+      ...(triggerMsgKey ? { triggerMsgKey } : {}),
+      ...(triggerTimestamp ? { triggerTimestamp } : {}),
       ...(latest.participant ? { participant: latest.participant } : {}),
       ...(latest.participantAlt ? { participantAlt: latest.participantAlt } : {}),
       ...(msgParticipantAlt ? { msgParticipantAlt } : {}),
@@ -544,6 +598,8 @@ function resolveContextOrLatestViewOnce(msg, chatId, remoteJidAlt) {
         quotedRemoteJid: ctx.remoteJid,
         remoteJid: chatId,
         remoteJidAlt,
+        ...(triggerMsgKey ? { triggerMsgKey } : {}),
+        ...(triggerTimestamp ? { triggerTimestamp } : {}),
         ...(msgParticipantAlt ? { msgParticipantAlt } : {}),
       }
     : null;
@@ -646,23 +702,30 @@ async function tryMediaRetryRecovery(sock, ctx, activeInspected, mediaNode, medi
           },
         ];
 
+  // Baileys' assertMediaContent does not recognize ptvMessage directly — map to videoMessage for mediaretry
+  const retryKeyName = mediaKeyName === 'ptvMessage' ? 'videoMessage' : mediaKeyName;
+  const retryDeadline = Date.now() + 7500;
+
   for (const key of keysToTry) {
+    if (Date.now() >= retryDeadline) break;
     try {
       const cloneNode = { ...mediaNode };
       const wrappedMessage = activeInspected?.isViewOnce
-        ? { viewOnceMessageV2: { message: { [mediaKeyName]: cloneNode } } }
-        : { [mediaKeyName]: cloneNode };
+        ? { viewOnceMessageV2: { message: { [retryKeyName]: cloneNode } } }
+        : { [retryKeyName]: cloneNode };
 
+      const remainingMs = Math.max(800, Math.min(2500, retryDeadline - Date.now()));
       const refreshed = await Promise.race([
         sock.updateMediaMessage({
           key,
           message: wrappedMessage,
         }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('mediaretry timeout')), 4500)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('mediaretry timeout')), remainingMs)),
       ]);
       const refreshedInfo = inspectViewOnceQuoted(refreshed?.message || wrappedMessage);
       if (refreshedInfo?.mediaNode && (refreshedInfo.mediaNode.url || refreshedInfo.mediaNode.directPath)) {
         return {
+          ...mediaNode,
           ...refreshedInfo.mediaNode,
           mediaKey: refreshedInfo.mediaNode.mediaKey || mediaNode.mediaKey,
         };
@@ -797,14 +860,14 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
       throw new Error(
         isAndroid
           ? 'WhatsApp did not deliver the media payload for this view-once message (it may have already been opened or sent before the bot connected).'
-          : 'WhatsApp withheld this view-once media because Pairing Code links in Chrome Web mode (WhatsApp restricts view-once delivery to Web devices). Link via QR Code (Android Companion mode) for native .vv / View-Once reveal.'
+          : 'WhatsApp did not deliver this view-once media to your Chrome Web linked session (already opened on phone or withheld by primary device). Keep the view-once unopened before replying .vv, or link via QR Code Android mode on regular WhatsApp.'
       );
     }
     throw new Error('Unsupported view-once message type.');
   }
 
   if (!mediaNode.url && !mediaNode.directPath) {
-    // If WhatsApp withheld url/directPath on a Pairing Code Web session, reveal using embedded jpegThumbnail if present!
+    // If WhatsApp withheld url/directPath on a Web session, reveal using embedded jpegThumbnail if present!
     const thumbBuf = await extractThumbnailFallbackBuffer(mediaNode, ctx?.quotedMessage);
     if (thumbBuf) {
       const fallbackInspected = {
@@ -826,7 +889,7 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
     throw new Error(
       isAndroid
         ? 'WhatsApp stripped the view-once media link (it may have expired or been opened before delivery). Ask the sender to resend it.'
-        : 'WhatsApp withheld this view-once media because Pairing Code links in Chrome Web mode (WhatsApp restricts view-once delivery to Web devices). Link via QR Code (Android Companion mode) for native .vv / View-Once reveal.'
+        : 'WhatsApp did not deliver this view-once media to your Chrome Web linked session (already opened on phone or withheld by primary device). Keep the view-once unopened before replying .vv, or link via QR Code Android mode on regular WhatsApp.'
     );
   }
 
@@ -847,15 +910,16 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
       }
     }
 
-    // Fallback 2: try downloadMediaMessage if available
+    // Fallback 2: try downloadMediaMessage if available (normalize ptvMessage -> videoMessage for Baileys assertMediaContent)
     if (typeof downloadMediaMessage === 'function' && mediaKeyName) {
       try {
+        const dlKeyName = mediaKeyName === 'ptvMessage' ? 'videoMessage' : mediaKeyName;
         const fakeWebMsg = {
           key: {
             id: ctx?.stanzaId || `vo_${Date.now()}`,
-            remoteJid: ctx?.remoteJid || '',
+            remoteJid: stripDeviceJid(ctx?.remoteJid || ''),
           },
-          message: { [mediaKeyName]: mediaNode },
+          message: { [dlKeyName]: mediaNode },
         };
         const buf2 = await downloadMediaMessage(
           fakeWebMsg,

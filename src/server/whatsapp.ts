@@ -225,6 +225,243 @@ export function getBrowserForCompanionMode(mode: CompanionMode): [string, string
   return mode === 'android' ? Browsers.android('13') : Browsers.ubuntu('Chrome');
 }
 
+/**
+ * Allows Baileys to process ON_DEMAND (`fetchMessageHistory`) and NON_BLOCKING_DATA
+ * history sync notifications (essential for recovering View-Once messages on Chrome Web
+ * sessions linked via QR or Pairing Code) while skipping heavy startup sync blobs
+ * (INITIAL_BOOTSTRAP / RECENT / FULL / PUSH_NAME) so commands remain instant.
+ */
+export function shouldSyncBotHistoryMessage(historyMsg: any): boolean {
+  const syncType = historyMsg?.syncType;
+  const ON_DEMAND = proto?.HistorySync?.HistorySyncType?.ON_DEMAND ?? 5;
+  const NON_BLOCKING_DATA = proto?.HistorySync?.HistorySyncType?.NON_BLOCKING_DATA ?? 6;
+  return (
+    syncType === ON_DEMAND ||
+    syncType === NON_BLOCKING_DATA ||
+    syncType === 'ON_DEMAND' ||
+    syncType === 'NON_BLOCKING_DATA'
+  );
+}
+
+/**
+ * Inspects a raw incoming `<message>` stanza before Baileys' `handleMessage` runs.
+ * Rewrites `view_once_unavailable_fanout` (which Baileys skips for PDO) to `'view_once'`
+ * so Baileys BOTH sets `fullMessage.key.isViewOnce = true` in `decodeMessageNode`
+ * AND automatically triggers `requestPlaceholderResend`.
+ */
+export function rewriteViewOnceUnavailableStanza(
+  node: any,
+  selfJids?: { id?: string | null; lid?: string | null }
+): {
+  matched: boolean;
+  msgId?: string;
+  candidateChats: string[];
+  altJid?: string;
+  participant?: string;
+  participantAlt?: string;
+  fromMe?: boolean;
+} {
+  const empty = { matched: false, candidateChats: [] as string[] };
+  if (!node || !Array.isArray(node.content)) return empty;
+
+  const stripDevice = (val: unknown): string => {
+    const s = String(val || '').trim();
+    return s ? s.replace(/:\d+@/, '@') : '';
+  };
+  const bareDigits = (val: unknown): string =>
+    String(val || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+
+  let matched = false;
+  for (const child of node.content) {
+    if (child && child.tag === 'unavailable') {
+      const uType = child.attrs?.type;
+      if (
+        uType === 'view_once' ||
+        uType === 'view_once_unavailable_fanout' ||
+        uType === 'view_once_pdo'
+      ) {
+        matched = true;
+        // Keep/normalize to 'view_once' so decode-wa-message sets key.isViewOnce = true
+        // AND messages-recv runs requestPlaceholderResend instead of dropping the fanout!
+        child.attrs = { ...(child.attrs || {}), type: 'view_once' };
+      }
+    }
+  }
+
+  if (!matched) return empty;
+
+  const attrs = node.attrs || {};
+  const msgId = String(attrs.id || '').trim() || undefined;
+  const fromJid = stripDevice(attrs.from);
+  const altJid =
+    stripDevice(attrs.sender_pn) ||
+    stripDevice(attrs.sender_lid) ||
+    stripDevice(attrs.peer_recipient_pn) ||
+    stripDevice(attrs.peer_recipient_lid) ||
+    stripDevice(attrs.recipient_pn) ||
+    stripDevice(attrs.recipient_lid) ||
+    stripDevice(attrs.recipient) ||
+    undefined;
+  const participant = stripDevice(attrs.participant) || undefined;
+  const participantAlt =
+    stripDevice(attrs.participant_pn) || stripDevice(attrs.participant_lid) || undefined;
+
+  const candidateChats = Array.from(
+    new Set(
+      [
+        fromJid,
+        stripDevice(attrs.sender_pn),
+        stripDevice(attrs.sender_lid),
+        stripDevice(attrs.peer_recipient_pn),
+        stripDevice(attrs.peer_recipient_lid),
+        stripDevice(attrs.recipient),
+        stripDevice(attrs.recipient_pn),
+        stripDevice(attrs.recipient_lid),
+      ].filter(Boolean)
+    )
+  );
+
+  const selfIdDigits = bareDigits(selfJids?.id);
+  const selfLidDigits = bareDigits(selfJids?.lid);
+  const actorDigits = bareDigits(participant || fromJid);
+  const actorAltDigits = bareDigits(participantAlt || attrs.sender_pn || attrs.sender_lid);
+  let fromMe: boolean | undefined;
+  if (selfIdDigits || selfLidDigits) {
+    const matchesSelf = (d: string) =>
+      Boolean(d && ((selfIdDigits && d === selfIdDigits) || (selfLidDigits && d === selfLidDigits)));
+    if (matchesSelf(actorDigits) || matchesSelf(actorAltDigits)) {
+      fromMe = true;
+    } else if (actorDigits) {
+      fromMe = false;
+    }
+  }
+
+  return {
+    matched: true,
+    msgId,
+    candidateChats,
+    altJid,
+    participant,
+    participantAlt,
+    fromMe,
+  };
+}
+
+/**
+ * Auto-Read (`sock.readMessages`) must NEVER mark incoming View-Once messages as read/opened,
+ * because once marked opened the sender's phone or primary device may refuse media re-upload/PDO.
+ */
+export function shouldSkipAutoReadForMessage(msg: any): boolean {
+  if (!msg) return false;
+  const msgId = String(msg?.key?.id || '').trim();
+  if (msg?.key?.isViewOnce) return true;
+  if (msgId && isKnownViewOnceId(msgId)) return true;
+  if (msg?.message) {
+    const meta = inspectMessageMediaMeta(msg.message);
+    if (meta.isViewOnce) return true;
+  }
+  return false;
+}
+
+/**
+ * Refreshes stripped View-Once media URLs via `sock.updateMediaMessage` safely,
+ * including `ptvMessage` (video notes) which Baileys' `assertMediaContent` does not
+ * recognize natively unless temporarily wrapped as `videoMessage`.
+ */
+export async function refreshViewOnceMediaSafely(sock: any, msg: any): Promise<any | null> {
+  if (!sock || typeof sock.updateMediaMessage !== 'function' || !msg?.message || !msg?.key?.id) {
+    return null;
+  }
+  const meta = inspectMessageMediaMeta(msg.message);
+  if (!meta.hasMediaKey || meta.hasUrl || meta.hasDirectPath) {
+    return null;
+  }
+
+  const keyVariants: any[] = [];
+  const seen = new Set<string>();
+  const addKey = (k: any) => {
+    if (!k?.remoteJid || !k?.id) return;
+    const cleanRemote = String(k.remoteJid).replace(/:\d+@/, '@');
+    const cleanPart = k.participant ? String(k.participant).replace(/:\d+@/, '@') : undefined;
+    const sig = `${cleanRemote}|${Boolean(k.fromMe)}|${cleanPart || ''}|${k.id}`;
+    if (seen.has(sig)) return;
+    seen.add(sig);
+    keyVariants.push({
+      remoteJid: cleanRemote,
+      fromMe: Boolean(k.fromMe),
+      id: k.id,
+      ...(cleanPart ? { participant: cleanPart } : {}),
+    });
+  };
+
+  addKey(msg.key);
+  if (msg.key?.remoteJidAlt) {
+    addKey({
+      ...msg.key,
+      remoteJid: msg.key.remoteJidAlt,
+      participant: msg.key.participantAlt || msg.key.participant,
+    });
+  }
+  if (msg.key?.participantAlt && msg.key?.remoteJid) {
+    addKey({
+      ...msg.key,
+      participant: msg.key.participantAlt,
+    });
+  }
+
+  const isPtv = meta.mediaKeyName === 'ptvMessage';
+  for (const key of keyVariants.slice(0, 4)) {
+    try {
+      let targetMessage = msg.message;
+      if (isPtv) {
+        // Temporarily unwrap ptvMessage -> videoMessage so Baileys' assertMediaContent succeeds
+        const rawPtv =
+          msg.message?.viewOnceMessageV2?.message?.ptvMessage ||
+          msg.message?.viewOnceMessage?.message?.ptvMessage ||
+          msg.message?.viewOnceMessageV2Extension?.message?.ptvMessage ||
+          msg.message?.ephemeralMessage?.message?.viewOnceMessageV2?.message?.ptvMessage ||
+          msg.message?.ptvMessage;
+        if (!rawPtv) continue;
+        targetMessage = {
+          viewOnceMessageV2: {
+            message: {
+              videoMessage: { ...rawPtv },
+            },
+          },
+        };
+      }
+      const refreshed = await Promise.race([
+        sock.updateMediaMessage({ key, message: targetMessage }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('mediaretry timeout')), 3000)),
+      ]);
+      const refreshedMsg = (refreshed as any)?.message;
+      if (!refreshedMsg) continue;
+      if (isPtv) {
+        const refreshedVideo =
+          refreshedMsg?.viewOnceMessageV2?.message?.videoMessage ||
+          refreshedMsg?.videoMessage;
+        if (refreshedVideo && (refreshedVideo.url || refreshedVideo.directPath)) {
+          return {
+            viewOnceMessageV2: {
+              message: {
+                ptvMessage: { ...refreshedVideo, viewOnce: true },
+              },
+            },
+          };
+        }
+      } else {
+        const refreshedMeta = inspectMessageMediaMeta(refreshedMsg);
+        if (refreshedMeta.hasUrl || refreshedMeta.hasDirectPath) {
+          return refreshedMsg;
+        }
+      }
+    } catch {
+      // try next key variant
+    }
+  }
+  return null;
+}
+
 const CROCKFORD_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTVWXYZ';
 
 /**
@@ -3999,7 +4236,7 @@ class WhatsAppService {
         qrTimeout: forPairingNumber ? 120000 : 60000,
         fireInitQueries: false,
         syncFullHistory: false,
-        shouldSyncHistoryMessage: () => false,
+        shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
         markOnlineOnConnect: true,
         generateHighQualityLinkPreview: false,
         connectTimeoutMs: 60000,
@@ -5353,10 +5590,10 @@ class WhatsAppService {
 
       if (!media && typeof (sock as any).updateMediaMessage === 'function') {
         try {
-          const refreshed = await (sock as any).updateMediaMessage(msg);
-          if (refreshed?.message) {
-            cacheIncomingMessage({ key: msg.key, message: refreshed.message });
-            media = await downloadMediaBufferFromMessage(refreshed.message, 20 * 1024 * 1024);
+          const refreshedMessage = await refreshViewOnceMediaSafely(sock, msg);
+          if (refreshedMessage) {
+            cacheIncomingMessage({ key: msg.key, message: refreshedMessage });
+            media = await downloadMediaBufferFromMessage(refreshedMessage, 20 * 1024 * 1024);
           }
         } catch {}
       }
@@ -7546,59 +7783,22 @@ class WhatsAppService {
           (sock as any).__voWsHookAttached = true;
           const onRawMessageStanza = (node: any) => {
             try {
-              if (!node || !Array.isArray(node.content)) return;
-              for (const child of node.content) {
-                if (child && child.tag === 'unavailable') {
-                  const uType = child.attrs?.type;
-                  if (uType === 'view_once' || uType === 'view_once_unavailable_fanout' || uType === 'view_once_pdo') {
-                    const msgId = node.attrs?.id;
-                    const attrs = node.attrs || {};
-                    const fromJid = attrs.from;
-                    const altJid =
-                      attrs.sender_pn ||
-                      attrs.sender_lid ||
-                      attrs.peer_recipient_pn ||
-                      attrs.peer_recipient_lid ||
-                      attrs.recipient_pn ||
-                      attrs.recipient_lid ||
-                      attrs.recipient;
-                    const participant = attrs.participant;
-                    const participantAlt = attrs.participant_pn || attrs.participant_lid;
-                    if (msgId) {
-                      const candidateChats = Array.from(
-                        new Set(
-                          [
-                            fromJid,
-                            attrs.sender_pn,
-                            attrs.sender_lid,
-                            attrs.peer_recipient_pn,
-                            attrs.peer_recipient_lid,
-                            attrs.recipient,
-                            attrs.recipient_pn,
-                            attrs.recipient_lid,
-                          ]
-                            .map((x) => String(x || '').trim())
-                            .filter(Boolean)
-                        )
-                      );
-                      if (candidateChats.length === 0) {
-                        markKnownViewOnceMessage(msgId, fromJid, {
-                          remoteJidAlt: altJid,
-                          participant,
-                          participantAlt,
-                        });
-                      } else {
-                        for (const cj of candidateChats) {
-                          markKnownViewOnceMessage(msgId, cj, {
-                            remoteJidAlt: altJid,
-                            participant,
-                            participantAlt,
-                          });
-                        }
-                      }
-                    }
-                    child.attrs = { ...(child.attrs || {}), type: 'view_once_pdo' };
-                  }
+              const rewritten = rewriteViewOnceUnavailableStanza(node, {
+                id: sock?.user?.id || (sock as any)?.authState?.creds?.me?.id,
+                lid: (sock?.user as any)?.lid || (sock as any)?.authState?.creds?.me?.lid,
+              });
+              if (!rewritten.matched || !rewritten.msgId) return;
+              const meta = {
+                remoteJidAlt: rewritten.altJid,
+                participant: rewritten.participant,
+                participantAlt: rewritten.participantAlt,
+                fromMe: rewritten.fromMe,
+              };
+              if (rewritten.candidateChats.length === 0) {
+                markKnownViewOnceMessage(rewritten.msgId, node?.attrs?.from, meta);
+              } else {
+                for (const cj of rewritten.candidateChats) {
+                  markKnownViewOnceMessage(rewritten.msgId, cj, meta);
                 }
               }
             } catch {}
@@ -7732,6 +7932,18 @@ class WhatsAppService {
           if (Array.isArray(histMsgs)) {
             for (const hm of histMsgs) {
               cacheIncomingMessage(hm);
+              if (hm?.message && hm?.key?.id) {
+                const hMeta = inspectMessageMediaMeta(hm.message);
+                if (hMeta.isViewOnce && !hMeta.hasUrl && !hMeta.hasDirectPath && hMeta.hasMediaKey) {
+                  void refreshViewOnceMediaSafely(sock, hm)
+                    .then((refreshedMessage) => {
+                      if (refreshedMessage) {
+                        cacheIncomingMessage({ key: hm.key, message: refreshedMessage });
+                      }
+                    })
+                    .catch(() => {});
+                }
+              }
             }
           }
         });
@@ -7838,9 +8050,9 @@ class WhatsAppService {
                 if (!meta.hasUrl && !meta.hasDirectPath && meta.hasMediaKey && typeof (sock as any).updateMediaMessage === 'function') {
                   void (async () => {
                     try {
-                      const refreshed = await (sock as any).updateMediaMessage(m);
-                      if (refreshed?.message) {
-                        cacheIncomingMessage({ key: m.key, message: refreshed.message });
+                      const refreshedMessage = await refreshViewOnceMediaSafely(sock, m);
+                      if (refreshedMessage) {
+                        cacheIncomingMessage({ key: m.key, message: refreshedMessage });
                       }
                     } catch (err: any) {
                       console.warn('[ViewOnceCache] updateMediaMessage error:', err?.message || err);
@@ -7970,7 +8182,7 @@ class WhatsAppService {
                       (m.key.remoteJidAlt ? getCachedViewOnceBuffer(m.key.id, m.key.remoteJidAlt) : null);
                     if (!alreadyResolved && batchKeys.length > 0) {
                       await (sock as any).sendPeerDataOperationMessage({
-                        placeholderMessageResendRequest: batchKeys.slice(0, 4),
+                        placeholderMessageResendRequest: batchKeys.slice(0, 8),
                         peerDataOperationRequestType: 4,
                       });
                     }
@@ -8291,7 +8503,7 @@ class WhatsAppService {
 
             // 3. Auto-Read / Auto-Seen Messages (Blue Tick) & Auto-React Emoji + Auto Typing / Auto Recording presence pulse
             if (!msg.key?.fromMe) {
-              if (sessionPrefs.autoRead) {
+              if (sessionPrefs.autoRead && !shouldSkipAutoReadForMessage(msg)) {
                 const msgReadKeys = buildMessageReadKeys(msg.key);
                 if (msgReadKeys.length > 0) {
                   void (async () => {
@@ -9514,7 +9726,7 @@ class WhatsAppService {
         browser: getBrowserForCompanionMode(secCompanionMode),
         fireInitQueries: false,
         syncFullHistory: false,
-        shouldSyncHistoryMessage: () => false,
+        shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
         markOnlineOnConnect: true,
         generateHighQualityLinkPreview: false,
         connectTimeoutMs: 45000,
@@ -9825,7 +10037,7 @@ class WhatsAppService {
       printQRInTerminal: false,
       browser: getBrowserForCompanionMode(companionMode),
       syncFullHistory: false,
-      shouldSyncHistoryMessage: () => false,
+      shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       connectTimeoutMs: 30000,
@@ -9835,6 +10047,7 @@ class WhatsAppService {
     });
 
     (tempSock as any).__isAndroidCompanion = companionMode === 'android';
+    this.attachOutgoingRetryCache(tempSock);
     this.ephemeralQrSock = tempSock;
     this.ephemeralQrDir = tempDir;
     this.attachMessageHandler(tempSock);
@@ -10023,7 +10236,7 @@ class WhatsAppService {
       browser: getBrowserForCompanionMode('chrome'),
       qrTimeout: 120000,
       syncFullHistory: false,
-      shouldSyncHistoryMessage: () => false,
+      shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       connectTimeoutMs: 45000,
@@ -10034,6 +10247,7 @@ class WhatsAppService {
 
     (tempSock as any).__isAndroidCompanion = false;
     (tempSock as any).__sessionPhoneOverride = cleanPhone;
+    this.attachOutgoingRetryCache(tempSock);
     this.attachMessageHandler(tempSock, cleanPhone);
 
     let pendingPairCredsSave: Promise<void> = Promise.resolve();

@@ -868,6 +868,139 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
     assert.ok(thumbOut, 'Expected .vv to reveal view-once image from jpegThumbnail when url/directPath are withheld');
     assert.equal(thumbOut?.content?.caption, 'Thumb Revealed');
 
+    // 15b) shouldSyncBotHistoryMessage allows ON_DEMAND (fetchMessageHistory) & NON_BLOCKING_DATA while blocking startup blobs
+    const {
+      shouldSyncBotHistoryMessage,
+      rewriteViewOnceUnavailableStanza,
+      shouldSkipAutoReadForMessage,
+      refreshViewOnceMediaSafely,
+    } = await import('../server/whatsapp.ts');
+    assert.equal(shouldSyncBotHistoryMessage({ syncType: baileys.proto.HistorySync.HistorySyncType.ON_DEMAND }), true);
+    assert.equal(shouldSyncBotHistoryMessage({ syncType: baileys.proto.HistorySync.HistorySyncType.NON_BLOCKING_DATA }), true);
+    assert.equal(shouldSyncBotHistoryMessage({ syncType: baileys.proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP }), false);
+    assert.equal(shouldSyncBotHistoryMessage({ syncType: baileys.proto.HistorySync.HistorySyncType.RECENT }), false);
+    assert.equal(shouldSyncBotHistoryMessage({ syncType: baileys.proto.HistorySync.HistorySyncType.FULL }), false);
+
+    // 15c) rewriteViewOnceUnavailableStanza rewrites view_once_unavailable_fanout -> 'view_once' (preserving decodeMessageNode key.isViewOnce), strips :device@, and resolves fromMe
+    const fanoutNode = {
+      tag: 'message',
+      attrs: {
+        id: 'vo_fanout_99',
+        from: '923001112222:14@s.whatsapp.net',
+        sender_lid: '888877776666:3@lid',
+      },
+      content: [{ tag: 'unavailable', attrs: { type: 'view_once_unavailable_fanout' } }],
+    };
+    const rw = rewriteViewOnceUnavailableStanza(fanoutNode, {
+      id: '923000000001:4@s.whatsapp.net',
+      lid: '111111111111:4@lid',
+    });
+    assert.equal(rw.matched, true);
+    assert.equal(fanoutNode.content[0].attrs.type, 'view_once');
+    assert.equal(rw.fromMe, false);
+    assert.ok(rw.candidateChats.includes('923001112222@s.whatsapp.net'));
+    assert.ok(rw.candidateChats.includes('888877776666@lid'));
+
+    // 15d) Auto-Read must skip View-Once messages so they are never marked opened before .vv runs
+    assert.equal(shouldSkipAutoReadForMessage({ key: { id: 'vo_ar_1', isViewOnce: true }, message: { conversation: '' } }), true);
+    assert.equal(shouldSkipAutoReadForMessage({ key: { id: 'vo_ar_2' }, message: voQuoted }), true);
+    assert.equal(shouldSkipAutoReadForMessage({ key: { id: 'norm_ar_3' }, message: { conversation: 'hello' } }), false);
+
+    // 15e) baileysBridge exports downloadMediaMessage and ptvMessage mediaretry maps safely to videoMessage
+    const { createRequire: createReqVo } = await import('module');
+    const reqVo = createReqVo(import.meta.url);
+    const baileysBridgeMod = reqVo('../bot-runtime/lib/baileysBridge.cjs');
+    assert.equal(typeof baileysBridgeMod.downloadMediaMessage, 'function');
+
+    let ptvRetrySawVideoKey = false;
+    const ptvRefreshed = await refreshViewOnceMediaSafely(
+      {
+        updateMediaMessage: async (mObj: any) => {
+          if (mObj?.message?.viewOnceMessageV2?.message?.videoMessage) {
+            ptvRetrySawVideoKey = true;
+            return {
+              ...mObj,
+              message: {
+                viewOnceMessageV2: {
+                  message: {
+                    videoMessage: {
+                      ...mObj.message.viewOnceMessageV2.message.videoMessage,
+                      url: mediaUrl,
+                      directPath: '/mms/video/recovered',
+                    },
+                  },
+                },
+              },
+            };
+          }
+          throw new Error('assertMediaContent failed on ptvMessage');
+        },
+      },
+      {
+        key: { id: 'vo_ptv_1', remoteJid: lidChat, fromMe: false },
+        message: {
+          viewOnceMessageV2: {
+            message: {
+              ptvMessage: {
+                viewOnce: true,
+                mimetype: 'video/mp4',
+                mediaKey: enc.mediaKey,
+              },
+            },
+          },
+        },
+      }
+    );
+    assert.equal(ptvRetrySawVideoKey, true, 'Expected ptvMessage mediaretry to map temporarily to videoMessage');
+    assert.equal(ptvRefreshed?.viewOnceMessageV2?.message?.ptvMessage?.url, mediaUrl);
+
+    // 15f) .vv anchors fetchMessageHistory on the .vv trigger message itself so ON_DEMAND sync returns the View-Once
+    const histVoId = `vo_hist_${Date.now()}`;
+    const histCalls: any[] = [];
+    sock.sendPeerDataOperationMessage = undefined;
+    sock.requestPlaceholderResend = undefined;
+    sock.fetchMessageHistory = async (count: number, oldestKey: any, tsMs: number) => {
+      histCalls.push({ count, oldestKey, tsMs });
+      if (oldestKey?.id === 'vv_hist_trigger_1') {
+        setTimeout(() => {
+          cacheIncomingMessage({
+            key: { id: histVoId, remoteJid: pnChat, fromMe: false },
+            message: voQuoted,
+          });
+        }, 100);
+      }
+      return 'hist_req_1';
+    };
+    const beforeOnDemandHist = sentMessages.length;
+    await handleCommand('.vv', {
+      sock,
+      senderName: 'Ali Hx',
+      remoteJid: lidChat,
+      senderJid: lidChat,
+      rawMessage: {
+        key: { id: 'vv_hist_trigger_1', remoteJid: lidChat, fromMe: true },
+        messageTimestamp: Math.floor(Date.now() / 1000),
+        message: {
+          extendedTextMessage: {
+            text: '.vv',
+            contextInfo: {
+              stanzaId: histVoId,
+              quotedMessage: { viewOnceMessageV2: { message: {} } },
+            },
+          },
+        },
+      },
+    });
+    assert.ok(
+      histCalls.some((c) => c.oldestKey?.id === 'vv_hist_trigger_1' && c.count >= 10),
+      'Expected .vv to anchor fetchMessageHistory on the .vv trigger message ID so ON_DEMAND sync includes the View-Once'
+    );
+    assert.ok(
+      sentMessages.slice(beforeOnDemandHist).some((m) => m.jid === lidChat && Buffer.isBuffer(m.content?.image)),
+      'Expected .vv to reveal View-Once recovered via ON_DEMAND fetchMessageHistory'
+    );
+    sock.fetchMessageHistory = undefined;
+
     // 16) requestVerifiedPairingCode generates random 8-char Crockford codes, sends canonical companion_platform_id '1', and surfaces 429 rate-overlimit cleanly
     const { requestVerifiedPairingCode } = await import('../server/whatsapp.ts');
     let sentPairingIq: any = null;
