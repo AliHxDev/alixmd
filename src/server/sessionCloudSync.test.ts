@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  SessionCloudSyncService,
   detectCloudVaultProvider,
   encryptVaultPayload,
   decryptVaultPayload,
@@ -8,6 +9,8 @@ import {
   resolveExplicitGistId,
   getVaultNodeScope,
   isVaultOwnedByAnotherNode,
+  hasMeaningfulVaultData,
+  resolveVaultEncryptionSecret,
   type MultiSessionVault,
 } from './sessionCloudSync.ts';
 
@@ -233,6 +236,138 @@ test('resolveExplicitGistId supports both SESSION_GIST_ID and GITHUB_GIST_ID, an
     dec?.workerVaults?.['https://worker2-bot.herokuapp.com']?.sessions['923451112233']?.phone,
     '923451112233'
   );
+});
+
+test('auto-migrates sessions & custom commands from GitHub Gist to Upstash Redis and survives GITHUB_TOKEN removal', async () => {
+  // 1. Verify Redis encryption secret never depends on GITHUB_TOKEN
+  assert.equal(
+    resolveVaultEncryptionSecret(
+      {
+        UPSTASH_REDIS_REST_URL: 'https://demo.upstash.io',
+        UPSTASH_REDIS_REST_TOKEN: 'upstash_tok_999',
+        GITHUB_TOKEN: 'ghp_old_token_123',
+      },
+      'upstash'
+    ),
+    'upstash_tok_999'
+  );
+
+  assert.equal(hasMeaningfulVaultData(null), false);
+  assert.equal(
+    hasMeaningfulVaultData({ version: 1, updatedAt: Date.now(), primaryPhone: null, sessions: {} }),
+    false
+  );
+
+  // 2. End-to-end auto-migration test with mocked Upstash + GitHub Gist APIs
+  const legacyVault: MultiSessionVault = {
+    version: 1,
+    updatedAt: 1735000000000,
+    primaryPhone: '923402748529',
+    sessions: {
+      '923402748529': {
+        phone: '923402748529',
+        role: 'primary',
+        userJid: '923402748529@s.whatsapp.net',
+        updatedAt: 1735000000000,
+        files: {
+          'creds.json': '{"registered":true,"me":{"id":"923402748529:1@s.whatsapp.net"}}',
+          'companion_mode.json': '{"mode":"android","updatedAt":1735000000000}',
+        },
+      },
+    },
+    customCommands: [
+      {
+        name: 'vipinfo',
+        description: 'Custom VIP command',
+        category: 'General',
+        response: 'Welcome VIP!',
+        aliases: 'vinfo',
+        enabled: 1,
+        source_code: null,
+        file_name: null,
+        is_js: 0,
+        created_at: 1735000000000,
+        updated_at: 1735000000000,
+      },
+    ],
+    botSettings: { bot_name: 'MR ALI MD', prefix: '.' },
+  };
+
+  // Legacy vault was encrypted using old GITHUB_TOKEN (before Upstash Redis existed)
+  const legacyEncrypted = JSON.stringify(encryptVaultPayload(legacyVault, 'ghp_old_token_123'));
+  const redisStore = new Map<string, string>();
+  let githubCalls = 0;
+
+  const origFetch = globalThis.fetch;
+  const origEnv = { ...process.env };
+  try {
+    process.env.UPSTASH_REDIS_REST_URL = 'https://demo-mig.upstash.io';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'upstash_tok_999';
+    process.env.GITHUB_TOKEN = 'ghp_old_token_123';
+    process.env.SESSION_GIST_ID = 'gist_legacy_1';
+    delete process.env.SESSION_ENCRYPTION_KEY;
+    delete process.env.ADMIN_PASSWORD;
+
+    (globalThis as any).fetch = async (url: string, init?: any) => {
+      const target = String(url);
+      if (target.startsWith('https://demo-mig.upstash.io/get/')) {
+        const key = decodeURIComponent(target.split('/get/')[1]);
+        return new Response(JSON.stringify({ result: redisStore.get(key) ?? null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (target.startsWith('https://demo-mig.upstash.io/set/')) {
+        const key = decodeURIComponent(target.split('/set/')[1]);
+        redisStore.set(key, String(init?.body || ''));
+        return new Response(JSON.stringify({ result: 'OK' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (target.startsWith('https://api.github.com/gists/gist_legacy_1')) {
+        githubCalls++;
+        return new Response(
+          JSON.stringify({
+            id: 'gist_legacy_1',
+            files: {
+              'mr-ali-md-session-vault.enc.json': { content: legacyEncrypted },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected fetch URL in test: ${target}`);
+    };
+
+    // Restart #1: Redis is empty + GITHUB_TOKEN is present -> auto-migrates everything to Redis
+    const svc1 = new SessionCloudSyncService();
+    const restored1 = await svc1.pullVault();
+    assert.ok(restored1, 'Expected auto-migrated vault from GitHub Gist');
+    assert.equal(restored1.primaryPhone, '923402748529');
+    assert.equal(restored1.customCommands?.[0]?.name, 'vipinfo');
+    assert.equal(restored1.botSettings?.bot_name, 'MR ALI MD');
+    assert.equal(svc1.getStatus().lastMigratedFrom, 'github-gist');
+    assert.equal(redisStore.size, 1, 'Expected migrated vault to be persisted to Upstash Redis');
+    assert.equal(githubCalls, 1, 'Expected exactly 1 GitHub Gist read during migration');
+
+    // Restart #2: User deletes GITHUB_TOKEN completely -> Redis alone restores everything with 0 GitHub calls!
+    delete process.env.GITHUB_TOKEN;
+    delete process.env.SESSION_GIST_ID;
+    const svc2 = new SessionCloudSyncService();
+    const restored2 = await svc2.pullVault();
+    assert.ok(restored2, 'Expected Redis vault to decrypt cleanly even after GITHUB_TOKEN is deleted');
+    assert.equal(restored2.primaryPhone, '923402748529');
+    assert.equal(restored2.sessions['923402748529'].files['companion_mode.json'], '{"mode":"android","updatedAt":1735000000000}');
+    assert.equal(restored2.customCommands?.[0]?.name, 'vipinfo');
+    assert.equal(githubCalls, 1, 'Expected zero GitHub API calls once Redis already has data');
+  } finally {
+    globalThis.fetch = origFetch;
+    for (const k of Object.keys(process.env)) {
+      if (!(k in origEnv)) delete process.env[k];
+    }
+    Object.assign(process.env, origEnv);
+  }
 });
 
 

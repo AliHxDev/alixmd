@@ -96,6 +96,8 @@ export interface CloudVaultStatus {
   lastRestoredCount: number;
   lastError: string | null;
   gistId?: string | null;
+  lastMigratedFrom?: CloudVaultProvider | null;
+  lastMigratedAt?: number | null;
 }
 
 const GIST_FILENAME = 'mr-ali-md-session-vault.enc.json';
@@ -317,6 +319,94 @@ export function detectCloudVaultProvider(env: NodeJS.ProcessEnv = process.env): 
   return 'none';
 }
 
+export function hasMeaningfulVaultData(vault: MultiSessionVault | null | undefined): boolean {
+  if (!vault || typeof vault !== 'object') return false;
+  if (vault.sessions && Object.keys(vault.sessions).length > 0) return true;
+  if (Array.isArray(vault.customCommands) && vault.customCommands.length > 0) return true;
+  if (Array.isArray(vault.customCategories) && vault.customCategories.length > 0) return true;
+  if (Array.isArray(vault.deletedBuiltInCommands) && vault.deletedBuiltInCommands.length > 0) return true;
+  if (Array.isArray(vault.autoJoins) && vault.autoJoins.length > 0) return true;
+  if (vault.workerVaults && Object.keys(vault.workerVaults).length > 0) return true;
+  if (vault.botSettings && Object.keys(vault.botSettings).length > 0) return true;
+  return false;
+}
+
+/**
+ * Picks the canonical encryption secret for the active provider.
+ * CRITICAL: When `provider === 'upstash'`, this intentionally excludes `GITHUB_TOKEN`
+ * so migrating from GitHub Gist -> Upstash Redis and subsequently deleting `GITHUB_TOKEN`
+ * will NEVER break Redis vault decryption!
+ */
+export function resolveVaultEncryptionSecret(
+  env: NodeJS.ProcessEnv = process.env,
+  provider: CloudVaultProvider = detectCloudVaultProvider(env)
+): string {
+  const explicitKey = env.SESSION_ENCRYPTION_KEY?.trim();
+  if (explicitKey) return explicitKey;
+
+  const adminPass = env.ADMIN_PASSWORD?.trim();
+  if (adminPass) return adminPass;
+
+  if (provider === 'upstash') {
+    return env.UPSTASH_REDIS_REST_TOKEN?.trim() || 'mr-ali-md-default-vault-key-v1';
+  }
+  if (provider === 'github-gist') {
+    return env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim() || 'mr-ali-md-default-vault-key-v1';
+  }
+  if (provider === 'custom-url') {
+    return env.SESSION_CLOUD_TOKEN?.trim() || 'mr-ali-md-default-vault-key-v1';
+  }
+  return (
+    env.GITHUB_TOKEN?.trim() ||
+    env.GH_TOKEN?.trim() ||
+    env.UPSTASH_REDIS_REST_TOKEN?.trim() ||
+    'mr-ali-md-default-vault-key-v1'
+  );
+}
+
+/**
+ * Ordered deduplicated candidate secrets used during decryption / auto-migration
+ * (e.g. decrypting an older GitHub Gist vault encrypted with `GITHUB_TOKEN` while
+ * migrating to Upstash Redis).
+ */
+export function getCandidateVaultDecryptionSecrets(
+  env: NodeJS.ProcessEnv = process.env,
+  provider: CloudVaultProvider = detectCloudVaultProvider(env)
+): string[] {
+  const candidates = [
+    resolveVaultEncryptionSecret(env, provider),
+    env.SESSION_ENCRYPTION_KEY?.trim(),
+    env.ADMIN_PASSWORD?.trim(),
+    env.GITHUB_TOKEN?.trim(),
+    env.GH_TOKEN?.trim(),
+    env.UPSTASH_REDIS_REST_TOKEN?.trim(),
+    env.SESSION_CLOUD_TOKEN?.trim(),
+    'mr-ali-md-default-vault-key-v1',
+  ];
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const c of candidates) {
+    if (c && !seen.has(c)) {
+      seen.add(c);
+      unique.push(c);
+    }
+  }
+  return unique;
+}
+
+export function decryptVaultWithFallbackSecrets(
+  raw: string | EncryptedVaultEnvelope,
+  secrets: string[]
+): { vault: MultiSessionVault; usedSecret: string } | null {
+  for (const secret of secrets) {
+    const vault = decryptVaultPayload(raw, secret);
+    if (vault) {
+      return { vault, usedSecret: secret };
+    }
+  }
+  return null;
+}
+
 export class SessionCloudSyncService {
   private lastPushAt: number | null = null;
   private lastPullAt: number | null = null;
@@ -328,6 +418,8 @@ export class SessionCloudSyncService {
   private lastKnownSessions: Record<string, VaultSessionEntry> = {};
   private lastKnownWorkerVaults: Record<string, WorkerVaultBackupEntry> = {};
   private workerNodeFlag = false;
+  private lastMigratedFrom: CloudVaultProvider | null = null;
+  private lastMigratedAt: number | null = null;
 
   public didLastPullFail(): boolean {
     return this.lastPullFailed;
@@ -378,13 +470,7 @@ export class SessionCloudSyncService {
   }
 
   private getSecret(): string {
-    return (
-      process.env.SESSION_ENCRYPTION_KEY?.trim() ||
-      process.env.ADMIN_PASSWORD?.trim() ||
-      process.env.GITHUB_TOKEN?.trim() ||
-      process.env.UPSTASH_REDIS_REST_TOKEN?.trim() ||
-      'mr-ali-md-default-vault-key-v1'
-    );
+    return resolveVaultEncryptionSecret(process.env, this.getProvider());
   }
 
   public getProvider(): CloudVaultProvider {
@@ -405,6 +491,8 @@ export class SessionCloudSyncService {
       lastRestoredCount: this.lastRestoredCount,
       lastError: this.lastError,
       gistId: resolveExplicitGistId(process.env) || this.discoveredGistId,
+      lastMigratedFrom: this.lastMigratedFrom,
+      lastMigratedAt: this.lastMigratedAt,
     };
   }
 
@@ -568,11 +656,42 @@ export class SessionCloudSyncService {
     return next;
   }
 
+  private async pullRawFromGitHubGist(scopedGistFilename: string): Promise<string | null> {
+    const token = this.getGitHubToken();
+    if (!token) return null;
+    const gistId = await this.resolveGitHubGistId(false);
+    if (!gistId) return null;
+
+    const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'mr-ali-md-bot',
+      },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) throw new Error(`GitHub Gist GET failed (${res.status})`);
+    const gist = (await res.json()) as any;
+    const fileEntry = gist?.files?.[scopedGistFilename] || gist?.files?.[GIST_FILENAME];
+    if (fileEntry?.truncated && fileEntry?.raw_url) {
+      const rawRes = await fetch(fileEntry.raw_url, {
+        headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'mr-ali-md-bot' },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (rawRes.ok) return await rawRes.text();
+    } else if (typeof fileEntry?.content === 'string') {
+      return fileEntry.content;
+    }
+    return null;
+  }
+
   public async pullVault(): Promise<MultiSessionVault | null> {
     const provider = this.getProvider();
     if (provider === 'none') return null;
     const upstashKey = this.getScopedUpstashKey();
     const scopedGistFilename = this.getScopedGistFilename();
+    const primarySecret = this.getSecret();
+    const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, provider);
 
     try {
       let rawEnvelope: string | null = null;
@@ -588,29 +707,7 @@ export class SessionCloudSyncService {
         const json = (await res.json()) as { result?: string | null };
         rawEnvelope = typeof json?.result === 'string' ? json.result : null;
       } else if (provider === 'github-gist') {
-        const gistId = await this.resolveGitHubGistId(false);
-        if (!gistId) return null;
-        const token = this.getGitHubToken();
-        const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: 'application/vnd.github+json',
-            'User-Agent': 'mr-ali-md-bot',
-          },
-          signal: AbortSignal.timeout(12000),
-        });
-        if (!res.ok) throw new Error(`GitHub Gist GET failed (${res.status})`);
-        const gist = (await res.json()) as any;
-        const fileEntry = gist?.files?.[scopedGistFilename] || gist?.files?.[GIST_FILENAME];
-        if (fileEntry?.truncated && fileEntry?.raw_url) {
-          const rawRes = await fetch(fileEntry.raw_url, {
-            headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'mr-ali-md-bot' },
-            signal: AbortSignal.timeout(12000),
-          });
-          if (rawRes.ok) rawEnvelope = await rawRes.text();
-        } else if (typeof fileEntry?.content === 'string') {
-          rawEnvelope = fileEntry.content;
-        }
+        rawEnvelope = await this.pullRawFromGitHubGist(scopedGistFilename);
       } else if (provider === 'custom-url') {
         const url = process.env.SESSION_CLOUD_URL!.trim();
         const token = (process.env.SESSION_CLOUD_TOKEN || '').trim();
@@ -626,11 +723,48 @@ export class SessionCloudSyncService {
 
       this.lastPullAt = Date.now();
       this.lastPullFailed = false;
-      if (!rawEnvelope || rawEnvelope.trim() === '{}' || !rawEnvelope.trim()) {
-        return null;
+
+      let decrypted: { vault: MultiSessionVault; usedSecret: string } | null = null;
+      if (rawEnvelope && rawEnvelope.trim() && rawEnvelope.trim() !== '{}') {
+        decrypted = decryptVaultWithFallbackSecrets(rawEnvelope, candidateSecrets);
       }
 
-      const vault = decryptVaultPayload(rawEnvelope, this.getSecret());
+      // Automatic zero-loss migration: if Upstash Redis is active & empty (or has no meaningful
+      // sessions/commands/settings yet), and a legacy GITHUB_TOKEN is still configured, pull the
+      // existing vault from GitHub Gist, re-encrypt with the Redis-independent secret, and push
+      // it into Upstash Redis so the user can safely remove GITHUB_TOKEN afterward!
+      if (
+        provider === 'upstash' &&
+        !hasMeaningfulVaultData(decrypted?.vault) &&
+        this.getGitHubToken()
+      ) {
+        try {
+          const legacyRaw = await this.pullRawFromGitHubGist(scopedGistFilename);
+          if (legacyRaw && legacyRaw.trim() && legacyRaw.trim() !== '{}') {
+            const legacyDecrypted = decryptVaultWithFallbackSecrets(legacyRaw, candidateSecrets);
+            if (legacyDecrypted && hasMeaningfulVaultData(legacyDecrypted.vault)) {
+              const migratedVault = legacyDecrypted.vault;
+              const pushed = await this.pushVault(migratedVault);
+              this.lastMigratedFrom = 'github-gist';
+              this.lastMigratedAt = Date.now();
+              const sessionCount = Object.keys(migratedVault.sessions || {}).length;
+              const cmdCount = Array.isArray(migratedVault.customCommands)
+                ? migratedVault.customCommands.length
+                : 0;
+              console.log(
+                `[SessionCloudSync] ✅ Auto-migrated ${sessionCount} session(s) & ${cmdCount} custom command(s) from GitHub Gist → Upstash Redis (${pushed ? 'saved to Redis' : 'will retry Redis push'}).`
+              );
+              decrypted = { vault: migratedVault, usedSecret: primarySecret };
+            }
+          }
+        } catch (migErr: any) {
+          console.warn(
+            `[SessionCloudSync] GitHub Gist → Upstash Redis migration check skipped: ${migErr?.message || migErr}`
+          );
+        }
+      }
+
+      const vault = decrypted?.vault || null;
       if (vault) {
         this.lastRestoredCount = Object.keys(vault.sessions || {}).length;
         this.lastError = null;
@@ -639,6 +773,11 @@ export class SessionCloudSyncService {
         }
         if (vault.workerVaults && typeof vault.workerVaults === 'object') {
           this.lastKnownWorkerVaults = { ...vault.workerVaults };
+        }
+        // Self-healing key upgrade: if Redis vault was previously encrypted with a legacy secret
+        // (e.g. old GITHUB_TOKEN), re-encrypt in place with the canonical Redis secret!
+        if (provider === 'upstash' && decrypted && decrypted.usedSecret !== primarySecret) {
+          void this.pushVault(vault);
         }
       }
       return vault;
