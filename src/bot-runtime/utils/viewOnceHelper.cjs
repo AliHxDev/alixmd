@@ -1,16 +1,23 @@
-const { downloadContentFromMessage, downloadMediaMessage } = require('../lib/baileysBridge.cjs');
+'use strict';
+
+const baileysBridge = require('../lib/baileysBridge.cjs');
 const messageCacheBridge = require('../lib/messageCacheBridge.cjs');
 
-const MEDIA_PRIORITY = [
-  { key: 'imageMessage', dlType: 'image', kind: 'image' },
-  { key: 'videoMessage', dlType: 'video', kind: 'video' },
-  { key: 'ptvMessage', dlType: 'video', kind: 'video' },
-  { key: 'audioMessage', dlType: 'audio', kind: 'audio' },
-  { key: 'documentMessage', dlType: 'document', kind: 'document' },
-  { key: 'stickerMessage', dlType: 'sticker', kind: 'sticker' },
-];
+let sharpLib = null;
+let sharpTried = false;
+function getSharp() {
+  if (!sharpTried) {
+    sharpTried = true;
+    try {
+      sharpLib = require('sharp');
+    } catch {
+      sharpLib = null;
+    }
+  }
+  return sharpLib;
+}
 
-const WRAPPER_KEYS = [
+const CONTAINER_KEYS = [
   'ephemeralMessage',
   'deviceSentMessage',
   'futureProofMessage',
@@ -18,158 +25,468 @@ const WRAPPER_KEYS = [
   'editedMessage',
   'associatedChildMessage',
   'botInvokeMessage',
-  'groupStatusMessage',
-  'groupStatusMessageV2',
-  'groupStatusMentionMessage',
-  'viewOnceMessageV2Extension',
-  'viewOnceMessageV2',
-  'viewOnceMessage',
-  'viewOnce',
 ];
 
-function unwrapMessageContainers(rawMsg) {
-  let curr = rawMsg;
-  let hasViewOnceWrapper = false;
-  for (let i = 0; i < 8 && curr && typeof curr === 'object'; i++) {
-    if (curr.viewOnce === true) {
-      hasViewOnceWrapper = true;
-    }
-    let stepped = false;
-    for (const k of WRAPPER_KEYS) {
-      if (curr[k] && typeof curr[k] === 'object') {
-        if (k.toLowerCase().includes('viewonce')) {
-          hasViewOnceWrapper = true;
-        }
-        if (curr[k].message && typeof curr[k].message === 'object') {
-          curr = curr[k].message;
-          stepped = true;
-          break;
-        }
-      }
-    }
-    if (!stepped) break;
-  }
-  return { unwrapped: curr, hasViewOnceWrapper };
+const VIEW_ONCE_WRAPPERS = [
+  'viewOnceMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension',
+];
+
+const MEDIA_SPECS = {
+  imageMessage: {
+    kind: 'image',
+    dlType: 'image',
+    dlKey: 'imageMessage',
+    defaultMime: 'image/jpeg',
+    label: 'Photo',
+  },
+  videoMessage: {
+    kind: 'video',
+    dlType: 'video',
+    dlKey: 'videoMessage',
+    defaultMime: 'video/mp4',
+    label: 'Video',
+  },
+  ptvMessage: {
+    kind: 'video',
+    dlType: 'video',
+    dlKey: 'videoMessage',
+    defaultMime: 'video/mp4',
+    label: 'Video Note',
+    isPtv: true,
+  },
+  audioMessage: {
+    kind: 'audio',
+    dlType: 'audio',
+    dlKey: 'audioMessage',
+    defaultMime: 'audio/ogg; codecs=opus',
+    label: 'Voice Note',
+  },
+  documentMessage: {
+    kind: 'document',
+    dlType: 'document',
+    dlKey: 'documentMessage',
+    defaultMime: 'application/octet-stream',
+    label: 'Document',
+  },
+  stickerMessage: {
+    kind: 'sticker',
+    dlType: 'sticker',
+    dlKey: 'stickerMessage',
+    defaultMime: 'image/webp',
+    label: 'Sticker',
+  },
+};
+
+const CONTEXT_HOLDERS = [
+  'extendedTextMessage',
+  'imageMessage',
+  'videoMessage',
+  'ptvMessage',
+  'audioMessage',
+  'documentMessage',
+  'stickerMessage',
+  'buttonsResponseMessage',
+  'listResponseMessage',
+  'interactiveResponseMessage',
+  'templateButtonReplyMessage',
+];
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function extractContextInfo(msg) {
-  if (!msg || !msg.message) return null;
-  const { unwrapped } = unwrapMessageContainers(msg.message);
-  const candidates = [unwrapped, msg.message];
-  for (const container of candidates) {
-    if (!container || typeof container !== 'object') continue;
-    const directKeys = [
-      'extendedTextMessage',
-      'imageMessage',
-      'videoMessage',
-      'ptvMessage',
-      'audioMessage',
-      'documentMessage',
-      'stickerMessage',
-      'buttonsResponseMessage',
-      'listResponseMessage',
-      'interactiveResponseMessage',
-      'templateButtonReplyMessage',
-    ];
-    for (const k of directKeys) {
-      if (container[k]?.contextInfo?.quotedMessage || container[k]?.contextInfo?.stanzaId) {
-        return container[k].contextInfo;
-      }
+function stripDeviceJid(jid) {
+  const s = String(jid || '').trim();
+  return s ? s.replace(/:\d+@/, '@') : '';
+}
+
+function normalizePhoneFromJid(jid) {
+  return String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+}
+
+function toBufferMaybe(val) {
+  if (!val) return null;
+  if (Buffer.isBuffer(val)) return val.length > 0 ? val : null;
+  if (val instanceof Uint8Array) return val.length > 0 ? Buffer.from(val) : null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    try {
+      const b = Buffer.from(trimmed, 'base64');
+      return b.length > 0 ? b : null;
+    } catch {
+      return null;
     }
-    for (const val of Object.values(container)) {
-      if (val && typeof val === 'object' && val.contextInfo && (val.contextInfo.quotedMessage || val.contextInfo.stanzaId)) {
-        return val.contextInfo;
-      }
+  }
+  if (typeof val === 'object') {
+    if (val.type === 'Buffer' && Array.isArray(val.data)) {
+      return val.data.length > 0 ? Buffer.from(val.data) : null;
+    }
+    const keys = Object.keys(val);
+    if (keys.length > 0 && keys.every((k) => /^\d+$/.test(k))) {
+      const len = keys.length;
+      const arr = new Uint8Array(len);
+      for (let i = 0; i < len; i++) arr[i] = Number(val[i]) || 0;
+      return arr.length > 0 ? Buffer.from(arr) : null;
     }
   }
   return null;
 }
 
-function toBufferMaybe(val) {
-  if (!val) return val;
-  if (Buffer.isBuffer(val)) return val;
-  if (val instanceof Uint8Array) return Buffer.from(val);
-  if (typeof val === 'string') {
-    return Buffer.from(val.replace(/^data:[^;]+;base64,/, ''), 'base64');
+function isAndroidCompanionSocket(sock) {
+  if (!sock) return false;
+  if (sock.__isAndroidCompanion === true) return true;
+  const browser = sock?.config?.browser;
+  if (Array.isArray(browser) && typeof browser[1] === 'string') {
+    const b = browser[1].toLowerCase();
+    if (b.includes('android')) return true;
   }
-  if (typeof val === 'object') {
-    if (val.type === 'Buffer' && Array.isArray(val.data)) {
-      return Buffer.from(val.data);
-    }
-    const keys = Object.keys(val);
-    if (keys.length > 0 && keys.every((k) => /^\d+$/.test(k))) {
-      const arr = [];
-      for (let i = 0; i < keys.length; i++) arr.push(val[i]);
-      return Buffer.from(arr);
-    }
-  }
-  return val;
+  return false;
 }
 
-function normalizeMediaNode(node) {
-  if (!node || typeof node !== 'object') return node;
-  const directPath = node.directPath || node.direct_path || undefined;
-  const url = node.url || node.staticUrl || undefined;
-  const mediaKey = toBufferMaybe(node.mediaKey || node.media_key);
-  const jpegThumbnail = toBufferMaybe(node.jpegThumbnail || node.jpeg_thumbnail);
+function unwrapMessageDeep(rawMessage) {
+  let current = rawMessage;
+  let isViewOnce = false;
+  for (let depth = 0; depth < 12 && current && typeof current === 'object'; depth++) {
+    let advanced = false;
+    for (const vw of VIEW_ONCE_WRAPPERS) {
+      if (current[vw]?.message && typeof current[vw].message === 'object') {
+        isViewOnce = true;
+        current = current[vw].message;
+        advanced = true;
+        break;
+      }
+      if (current[vw] && typeof current[vw] === 'object') {
+        isViewOnce = true;
+      }
+    }
+    if (advanced) continue;
+
+    for (const ck of CONTAINER_KEYS) {
+      if (current[ck]?.message && typeof current[ck].message === 'object') {
+        current = current[ck].message;
+        advanced = true;
+        break;
+      }
+    }
+    if (advanced) continue;
+
+    if (current.protocolMessage?.editedMessage && typeof current.protocolMessage.editedMessage === 'object') {
+      current = current.protocolMessage.editedMessage;
+      continue;
+    }
+    break;
+  }
+  return { inner: current, isViewOnce };
+}
+
+function inspectViewOnceQuoted(rawMessage) {
+  if (!rawMessage || typeof rawMessage !== 'object') {
+    return {
+      isViewOnce: false,
+      mediaNode: null,
+      mediaKeyName: null,
+      kind: null,
+      dlType: null,
+      dlKey: null,
+      defaultMime: null,
+      label: null,
+      hasDownloadSource: false,
+      hasMediaKey: false,
+      hasThumbnail: false,
+      isPtv: false,
+    };
+  }
+
+  const { inner, isViewOnce: wrappedViewOnce } = unwrapMessageDeep(rawMessage);
+  let isViewOnce = wrappedViewOnce;
+
+  if (inner && typeof inner === 'object') {
+    for (const [keyName, spec] of Object.entries(MEDIA_SPECS)) {
+      const node = inner[keyName];
+      if (node && typeof node === 'object') {
+        if (node.viewOnce === true) {
+          isViewOnce = true;
+        }
+        const directPath = node.directPath || node.direct_path || null;
+        const url = node.url || node.staticUrl || null;
+        const mediaKey = toBufferMaybe(node.mediaKey || node.media_key);
+        const thumb = toBufferMaybe(node.jpegThumbnail || node.jpeg_thumbnail);
+        return {
+          isViewOnce,
+          mediaNode: node,
+          mediaKeyName: keyName,
+          kind: spec.kind,
+          dlType: spec.dlType,
+          dlKey: spec.dlKey,
+          defaultMime: spec.defaultMime,
+          label: spec.label,
+          hasDownloadSource: Boolean(directPath || url),
+          hasMediaKey: Boolean(mediaKey),
+          hasThumbnail: Boolean(thumb),
+          isPtv: Boolean(spec.isPtv),
+        };
+      }
+    }
+  }
+
   return {
-    ...node,
-    ...(directPath ? { directPath } : {}),
-    ...(url ? { url } : {}),
-    ...(mediaKey ? { mediaKey } : {}),
-    ...(jpegThumbnail ? { jpegThumbnail } : {}),
+    isViewOnce,
+    mediaNode: null,
+    mediaKeyName: null,
+    kind: null,
+    dlType: null,
+    dlKey: null,
+    defaultMime: null,
+    label: null,
+    hasDownloadSource: false,
+    hasMediaKey: false,
+    hasThumbnail: false,
+    isPtv: false,
   };
 }
 
-function inspectFromPreDownloaded(bufEntry) {
-  if (!bufEntry || !Buffer.isBuffer(bufEntry.buffer) || bufEntry.buffer.length === 0) {
-    return null;
+function mergeInspectedMedia(primary, secondary) {
+  if (!primary?.mediaNode && !secondary?.mediaNode) {
+    return {
+      ...(primary || secondary || inspectViewOnceQuoted(null)),
+      isViewOnce: Boolean(primary?.isViewOnce || secondary?.isViewOnce),
+    };
   }
+  if (!primary?.mediaNode) {
+    return { ...secondary, isViewOnce: Boolean(primary?.isViewOnce || secondary?.isViewOnce) };
+  }
+  if (!secondary?.mediaNode) {
+    return { ...primary, isViewOnce: Boolean(primary?.isViewOnce || secondary?.isViewOnce) };
+  }
+
+  const primaryScore =
+    (primary.hasDownloadSource ? 4 : 0) +
+    (primary.hasMediaKey ? 2 : 0) +
+    (primary.hasThumbnail ? 1 : 0);
+  const secondaryScore =
+    (secondary.hasDownloadSource ? 4 : 0) +
+    (secondary.hasMediaKey ? 2 : 0) +
+    (secondary.hasThumbnail ? 1 : 0);
+
+  const base = secondaryScore > primaryScore ? secondary : primary;
+  const donor = base === primary ? secondary : primary;
+
+  const mergedNode = {
+    ...donor.mediaNode,
+    ...base.mediaNode,
+    caption: base.mediaNode.caption || donor.mediaNode.caption || '',
+    mimetype: base.mediaNode.mimetype || donor.mediaNode.mimetype || base.defaultMime,
+    directPath: base.mediaNode.directPath || base.mediaNode.direct_path || donor.mediaNode.directPath || donor.mediaNode.direct_path,
+    url: base.mediaNode.url || base.mediaNode.staticUrl || donor.mediaNode.url || donor.mediaNode.staticUrl,
+    mediaKey: base.mediaNode.mediaKey || base.mediaNode.media_key || donor.mediaNode.mediaKey || donor.mediaNode.media_key,
+    jpegThumbnail: base.mediaNode.jpegThumbnail || base.mediaNode.jpeg_thumbnail || donor.mediaNode.jpegThumbnail || donor.mediaNode.jpeg_thumbnail,
+  };
+
   return {
-    isViewOnce: true,
-    mediaKeyName: bufEntry.mediaKeyName || 'imageMessage',
-    dlType: bufEntry.dlType || 'image',
-    kind: bufEntry.kind || 'image',
-    preDownloadedBuffer: bufEntry.buffer,
-    mediaNode: {
-      mimetype: bufEntry.mimetype,
-      caption: bufEntry.caption || '',
-      ptt: bufEntry.ptt,
-      fileName: bufEntry.fileName,
-    },
+    ...base,
+    mediaNode: mergedNode,
+    isViewOnce: Boolean(primary.isViewOnce || secondary.isViewOnce),
+    hasDownloadSource: Boolean(mergedNode.directPath || mergedNode.url),
+    hasMediaKey: Boolean(toBufferMaybe(mergedNode.mediaKey)),
+    hasThumbnail: Boolean(toBufferMaybe(mergedNode.jpegThumbnail)),
   };
 }
 
-function inspectViewOnceQuoted(quotedMsg) {
-  if (!quotedMsg || typeof quotedMsg !== 'object') {
-    return { isViewOnce: false, mediaKeyName: null, dlType: null, kind: null, mediaNode: null };
+function extractContextInfo(msg) {
+  if (!msg || typeof msg !== 'object') return null;
+  const { inner } = unwrapMessageDeep(msg.message);
+  if (!inner || typeof inner !== 'object') return null;
+
+  let ctx = null;
+  for (const key of CONTEXT_HOLDERS) {
+    if (inner[key]?.contextInfo) {
+      ctx = inner[key].contextInfo;
+      break;
+    }
+  }
+  if (!ctx && inner.contextInfo) {
+    ctx = inner.contextInfo;
+  }
+  if (!ctx) return null;
+
+  const stanzaId = String(ctx.stanzaId || '').trim();
+  const quotedMessage = ctx.quotedMessage || null;
+  if (!stanzaId && !quotedMessage) return null;
+
+  return {
+    stanzaId,
+    quotedMessage,
+    participant: ctx.participant ? stripDeviceJid(ctx.participant) : undefined,
+    remoteJid: stripDeviceJid(ctx.remoteJid || msg.key?.remoteJid || ''),
+    remoteJidAlt: msg.key?.remoteJidAlt ? stripDeviceJid(msg.key.remoteJidAlt) : undefined,
+    quotedRemoteJid: ctx.remoteJid ? stripDeviceJid(ctx.remoteJid) : undefined,
+    triggerKey: msg.key || null,
+    triggerTimestamp: msg.messageTimestamp || null,
+  };
+}
+
+function lookupCachedMessageMulti(stanzaId, chatJids) {
+  if (!stanzaId || typeof messageCacheBridge.getCachedMessage !== 'function') return null;
+  const seen = new Set();
+  for (const jid of chatJids) {
+    const clean = stripDeviceJid(jid);
+    for (const candidate of [jid, clean]) {
+      if (!candidate || seen.has(candidate)) continue;
+      seen.add(candidate);
+      const found = messageCacheBridge.getCachedMessage(stanzaId, candidate);
+      if (found) return found;
+    }
+  }
+  return messageCacheBridge.getCachedMessage(stanzaId);
+}
+
+function lookupCachedBufferMulti(stanzaId, chatJids) {
+  if (!stanzaId || typeof messageCacheBridge.getCachedViewOnceBuffer !== 'function') return null;
+  const seen = new Set();
+  for (const jid of chatJids) {
+    const clean = stripDeviceJid(jid);
+    for (const candidate of [jid, clean]) {
+      if (!candidate || seen.has(candidate)) continue;
+      seen.add(candidate);
+      const found = messageCacheBridge.getCachedViewOnceBuffer(stanzaId, candidate);
+      if (found && Buffer.isBuffer(found.buffer) && found.buffer.length > 0) {
+        return found;
+      }
+    }
+  }
+  const fallback = messageCacheBridge.getCachedViewOnceBuffer(stanzaId);
+  return fallback && Buffer.isBuffer(fallback.buffer) && fallback.buffer.length > 0 ? fallback : null;
+}
+
+function resolveViewOnceTarget(msg, extra) {
+  const chatJid = stripDeviceJid(extra?.from || msg?.key?.remoteJid || '');
+  const altJid = msg?.key?.remoteJidAlt ? stripDeviceJid(msg.key.remoteJidAlt) : '';
+  const ctx = extractContextInfo(msg);
+
+  // Path A: User replied to a specific message
+  if (ctx) {
+    const chatCandidates = [ctx.remoteJid, ctx.quotedRemoteJid, ctx.remoteJidAlt, chatJid, altJid].filter(Boolean);
+    const cachedBuf = ctx.stanzaId ? lookupCachedBufferMulti(ctx.stanzaId, chatCandidates) : null;
+    const cachedEntry = ctx.stanzaId ? lookupCachedMessageMulti(ctx.stanzaId, chatCandidates) : null;
+
+    const fromQuoted = inspectViewOnceQuoted(ctx.quotedMessage);
+    const fromCached = inspectViewOnceQuoted(cachedEntry?.message);
+    let inspected = mergeInspectedMedia(fromQuoted, fromCached);
+
+    const knownVo = Boolean(
+      ctx.stanzaId &&
+        typeof messageCacheBridge.isKnownViewOnceId === 'function' &&
+        messageCacheBridge.isKnownViewOnceId(ctx.stanzaId)
+    );
+    if (knownVo || cachedBuf) {
+      inspected = { ...inspected, isViewOnce: true };
+    }
+
+    if (cachedBuf && !inspected.kind) {
+      const spec = MEDIA_SPECS[cachedBuf.mediaKeyName] || MEDIA_SPECS.imageMessage;
+      inspected = {
+        ...inspected,
+        isViewOnce: true,
+        kind: cachedBuf.kind || spec.kind,
+        dlType: cachedBuf.dlType || spec.dlType,
+        dlKey: spec.dlKey,
+        mediaKeyName: cachedBuf.mediaKeyName || 'imageMessage',
+        defaultMime: cachedBuf.mimetype || spec.defaultMime,
+        label: spec.label,
+        mediaNode: inspected.mediaNode || {
+          caption: cachedBuf.caption || '',
+          mimetype: cachedBuf.mimetype || spec.defaultMime,
+          ptt: cachedBuf.ptt,
+          fileName: cachedBuf.fileName,
+        },
+      };
+    }
+
+    return {
+      found: Boolean(inspected.isViewOnce || inspected.mediaNode || cachedBuf),
+      isQuoted: true,
+      context: {
+        ...ctx,
+        remoteJid: ctx.remoteJid || chatJid,
+        remoteJidAlt: ctx.remoteJidAlt || altJid || cachedEntry?.remoteJidAlt,
+        participant: ctx.participant || cachedEntry?.participant,
+        participantAlt: cachedEntry?.participantAlt,
+        fromMe: typeof cachedEntry?.fromMe === 'boolean' ? cachedEntry.fromMe : undefined,
+        cachedBufferEntry: cachedBuf,
+      },
+      inspected,
+    };
   }
 
-  const { unwrapped, hasViewOnceWrapper } = unwrapMessageContainers(quotedMsg);
-  if (!unwrapped || typeof unwrapped !== 'object') {
-    return { isViewOnce: hasViewOnceWrapper, mediaKeyName: null, dlType: null, kind: null, mediaNode: null };
-  }
-
-  for (const spec of MEDIA_PRIORITY) {
-    const rawNode = unwrapped[spec.key];
-    if (rawNode && typeof rawNode === 'object') {
-      const isVO = Boolean(
-        hasViewOnceWrapper ||
-          quotedMsg.viewOnce ||
-          unwrapped.viewOnce ||
-          rawNode.viewOnce
-      );
+  // Path B: User ran .vv / .vv2 directly without replying -> grab latest View-Once in this chat
+  if (typeof messageCacheBridge.getLatestViewOnceForChat === 'function') {
+    const latest =
+      (chatJid ? messageCacheBridge.getLatestViewOnceForChat(chatJid) : null) ||
+      (altJid ? messageCacheBridge.getLatestViewOnceForChat(altJid) : null);
+    if (latest) {
+      const fromLatest = inspectViewOnceQuoted(latest.message);
+      let inspected = { ...fromLatest, isViewOnce: true };
+      const bufEntry = latest.bufferEntry || null;
+      if (bufEntry && !inspected.kind) {
+        const spec = MEDIA_SPECS[bufEntry.mediaKeyName] || MEDIA_SPECS.imageMessage;
+        inspected = {
+          ...inspected,
+          kind: bufEntry.kind || spec.kind,
+          dlType: bufEntry.dlType || spec.dlType,
+          dlKey: spec.dlKey,
+          mediaKeyName: bufEntry.mediaKeyName || 'imageMessage',
+          defaultMime: bufEntry.mimetype || spec.defaultMime,
+          label: spec.label,
+          mediaNode: inspected.mediaNode || {
+            caption: bufEntry.caption || '',
+            mimetype: bufEntry.mimetype || spec.defaultMime,
+            ptt: bufEntry.ptt,
+            fileName: bufEntry.fileName,
+          },
+        };
+      }
       return {
-        isViewOnce: isVO,
-        mediaKeyName: spec.key,
-        dlType: spec.dlType,
-        kind: spec.kind,
-        mediaNode: normalizeMediaNode(rawNode),
+        found: true,
+        isQuoted: false,
+        context: {
+          stanzaId: latest.msgId,
+          quotedMessage: latest.message,
+          remoteJid: stripDeviceJid(latest.remoteJid || chatJid),
+          remoteJidAlt: stripDeviceJid(latest.remoteJidAlt || altJid) || undefined,
+          participant: latest.participant ? stripDeviceJid(latest.participant) : undefined,
+          participantAlt: latest.participantAlt ? stripDeviceJid(latest.participantAlt) : undefined,
+          fromMe: typeof latest.fromMe === 'boolean' ? latest.fromMe : undefined,
+          triggerKey: msg?.key || null,
+          triggerTimestamp: msg?.messageTimestamp || null,
+          cachedBufferEntry: bufEntry,
+        },
+        inspected,
       };
     }
   }
 
-  return { isViewOnce: hasViewOnceWrapper, mediaKeyName: null, dlType: null, kind: null, mediaNode: null };
+  return {
+    found: false,
+    isQuoted: false,
+    context: null,
+    inspected: inspectViewOnceQuoted(null),
+  };
+}
+
+function normalizeDownloadNode(mediaNode) {
+  if (!mediaNode || typeof mediaNode !== 'object') return null;
+  const directPath = mediaNode.directPath || mediaNode.direct_path || undefined;
+  const url = mediaNode.url || mediaNode.staticUrl || undefined;
+  const mediaKey = toBufferMaybe(mediaNode.mediaKey || mediaNode.media_key);
+  return {
+    ...mediaNode,
+    ...(directPath ? { directPath } : {}),
+    ...(url ? { url } : {}),
+    ...(mediaKey ? { mediaKey } : {}),
+  };
 }
 
 async function streamToBuffer(stream) {
@@ -180,835 +497,434 @@ async function streamToBuffer(stream) {
   return Buffer.concat(chunks);
 }
 
-function normDigits(jid) {
-  return String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
-}
-
-function stripDeviceJid(jid) {
-  const s = String(jid || '').trim();
-  return s ? s.replace(/:\d+@/, '@') : '';
-}
-
-async function buildCandidateMessageKeys(sock, ctx) {
-  const stanzaId = ctx?.stanzaId;
-  const remoteJid = stripDeviceJid(ctx?.remoteJid);
-  const remoteJidAlt = stripDeviceJid(ctx?.remoteJidAlt);
-  const quotedRemoteJid = stripDeviceJid(ctx?.quotedRemoteJid);
-  if (!stanzaId) return [];
-
-  const jidSet = new Set();
-  if (remoteJid) jidSet.add(remoteJid);
-  if (remoteJidAlt) jidSet.add(remoteJidAlt);
-  if (quotedRemoteJid) jidSet.add(quotedRemoteJid);
-
-  const lidMapping = sock?.signalRepository?.lidMapping;
-  if (lidMapping) {
-    for (const j of Array.from(jidSet)) {
-      try {
-        if (j.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
-          const pn = stripDeviceJid(await lidMapping.getPNForLID(j));
-          if (pn) jidSet.add(pn);
-        } else if (j.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
-          const lid = stripDeviceJid(await lidMapping.getLIDForPN(j));
-          if (lid) jidSet.add(lid);
-        }
-      } catch {}
-    }
-  }
-
-  const partSet = new Set();
-  if (ctx?.participant) partSet.add(stripDeviceJid(ctx.participant));
-  if (ctx?.participantAlt) partSet.add(stripDeviceJid(ctx.participantAlt));
-  if (ctx?.msgParticipantAlt) partSet.add(stripDeviceJid(ctx.msgParticipantAlt));
-  if (lidMapping && partSet.size > 0) {
-    for (const p of Array.from(partSet)) {
-      try {
-        if (p.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
-          const pn = stripDeviceJid(await lidMapping.getPNForLID(p));
-          if (pn) partSet.add(pn);
-        } else if (p.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
-          const lid = stripDeviceJid(await lidMapping.getLIDForPN(p));
-          if (lid) partSet.add(lid);
-        }
-      } catch {}
-    }
-  }
-
-  const botNum = normDigits(sock?.user?.id || sock?.authState?.creds?.me?.id);
-  const botLidNum = normDigits(sock?.user?.lid || sock?.authState?.creds?.me?.lid);
-  const partNums = Array.from(partSet).map((p) => normDigits(p)).filter(Boolean);
-  const isLikelyOwnSent =
-    typeof ctx?.fromMe === 'boolean'
-      ? ctx.fromMe
-      : partNums.some((pn) => (botNum && pn === botNum) || (botLidNum && pn === botLidNum));
-  const fromMeOrder = isLikelyOwnSent ? [true, false] : [false, true];
-
-  const candidateKeys = [];
-  const seen = new Set();
-
-  // First pass: for 1:1 DMs, add ALL non-participant keys (across all LID/PN JIDs and fromMe flags)
-  // BEFORE any participant-bearing variants so pnChat/lidChat keys are never pushed past slice caps!
-  // For groups, add participant keys covering both LID & PN participant identities first.
-  for (const rJid of jidSet) {
-    const isGroup = rJid.endsWith('@g.us');
-    for (const fromMe of fromMeOrder) {
-      if (isGroup && partSet.size > 0) {
-        for (const part of partSet) {
-          const sig = `${rJid}|${fromMe}|${part}|${stanzaId}`;
-          if (!seen.has(sig)) {
-            seen.add(sig);
-            candidateKeys.push({
-              remoteJid: rJid,
-              fromMe,
-              id: stanzaId,
-              participant: part,
-            });
-          }
-        }
-      } else {
-        const sig = `${rJid}|${fromMe}||${stanzaId}`;
-        if (!seen.has(sig)) {
-          seen.add(sig);
-          candidateKeys.push({
-            remoteJid: rJid,
-            fromMe,
-            id: stanzaId,
-          });
-        }
-      }
-    }
-  }
-
-  // Second pass: add participant-bearing variants for 1:1 DMs (and bare group fallback if partSet was non-empty)
-  for (const rJid of jidSet) {
-    const isGroup = rJid.endsWith('@g.us');
-    for (const fromMe of fromMeOrder) {
-      if (!isGroup && partSet.size > 0) {
-        for (const part of partSet) {
-          const sigP = `${rJid}|${fromMe}|${part}|${stanzaId}`;
-          if (!seen.has(sigP)) {
-            seen.add(sigP);
-            candidateKeys.push({
-              remoteJid: rJid,
-              fromMe,
-              id: stanzaId,
-              participant: part,
-            });
-          }
-        }
-      } else if (isGroup) {
-        const sig = `${rJid}|${fromMe}||${stanzaId}`;
-        if (!seen.has(sig)) {
-          seen.add(sig);
-          candidateKeys.push({
-            remoteJid: rJid,
-            fromMe,
-            id: stanzaId,
-          });
-        }
-      }
-    }
-  }
-
-  return candidateKeys;
-}
-
-function hasValidThumb(node) {
-  const thumb = toBufferMaybe(node?.jpegThumbnail || node?.jpeg_thumbnail);
-  return Boolean(Buffer.isBuffer(thumb) && thumb.length >= 32);
-}
-
-async function tryRecoverMediaFromCacheOrPhone(sock, ctx) {
-  const stanzaId = ctx?.stanzaId;
-  const remoteJid = ctx?.remoteJid;
-  const remoteJidAlt = ctx?.remoteJidAlt;
-  const quotedRemoteJid = ctx?.quotedRemoteJid;
-  if (!stanzaId) return null;
-
-  let bestPartial = null;
-  const inspectCacheState = () => {
-    const preBuf =
-      messageCacheBridge.getCachedViewOnceBuffer(stanzaId, remoteJid) ||
-      (remoteJidAlt ? messageCacheBridge.getCachedViewOnceBuffer(stanzaId, remoteJidAlt) : null) ||
-      (quotedRemoteJid ? messageCacheBridge.getCachedViewOnceBuffer(stanzaId, quotedRemoteJid) : null);
-    if (preBuf) {
-      return { ready: inspectFromPreDownloaded(preBuf), partial: null };
-    }
-
-    const cached =
-      messageCacheBridge.getCachedMessage(stanzaId, remoteJid) ||
-      (remoteJidAlt ? messageCacheBridge.getCachedMessage(stanzaId, remoteJidAlt) : null) ||
-      (quotedRemoteJid ? messageCacheBridge.getCachedMessage(stanzaId, quotedRemoteJid) : null);
-    if (cached?.message) {
-      const info = inspectViewOnceQuoted(cached.message);
-      if (info?.mediaNode) {
-        const normalized = { ...info, isViewOnce: true };
-        if (info.mediaNode.url || info.mediaNode.directPath) {
-          return { ready: normalized, partial: null };
-        }
-        if (info.mediaNode.mediaKey || hasValidThumb(info.mediaNode)) {
-          return { ready: null, partial: normalized };
-        }
-      }
-    }
-    return { ready: null, partial: null };
-  };
-
-  const immediate = inspectCacheState();
-  if (immediate.ready) return immediate.ready;
-  if (immediate.partial) bestPartial = immediate.partial;
-
-  if (ctx.__pdoTried) {
-    return bestPartial;
-  }
-  ctx.__pdoTried = true;
-
-  if (sock && (remoteJid || remoteJidAlt || quotedRemoteJid)) {
-    const candidateKeys = await buildCandidateMessageKeys(sock, ctx);
-    const primaryKey = candidateKeys[0] || {
-      remoteJid: remoteJid || remoteJidAlt || quotedRemoteJid,
-      fromMe: false,
-      id: stanzaId,
-    };
-
-    // If a cached/partial entry already has a mediaKey, attempt mediaretry recovery first before blocking on full PDO timeout
-    if (bestPartial?.mediaNode?.mediaKey) {
-      const retried = await tryMediaRetryRecovery(
-        sock,
-        ctx,
-        bestPartial,
-        bestPartial.mediaNode,
-        bestPartial.mediaKeyName
-      );
-      if (retried && (retried.url || retried.directPath)) {
-        return { ...bestPartial, mediaNode: retried };
-      }
-    }
-
-    const hasDirectPdo = typeof sock.sendPeerDataOperationMessage === 'function';
-    const hasPdo =
-      hasDirectPdo ||
-      typeof sock.requestPlaceholderResend === 'function' ||
-      typeof sock.fetchMessageHistory === 'function';
-
-    if (hasPdo) {
-      try {
-        if (hasDirectPdo && candidateKeys.length > 0) {
-          // Immediately dispatch a single multi-key PDO batch covering both @lid & @s.whatsapp.net
-          // and both fromMe:false & fromMe:true (bypasses Baileys' 2000ms delay & 8s single-key lock!)
-          void sock
-            .sendPeerDataOperationMessage({
-              placeholderMessageResendRequest: candidateKeys.slice(0, 8).map((k) => ({ messageKey: k })),
-              peerDataOperationRequestType: 4, // PLACEHOLDER_MESSAGE_RESEND
-            })
-            .catch((err) => {
-              console.warn('[ViewOncePDO] sendPeerDataOperationMessage error:', err?.message || err);
-            });
-        }
-        if (typeof sock.requestPlaceholderResend === 'function') {
-          void sock.requestPlaceholderResend(primaryKey, { key: primaryKey }).catch((err) => {
-            console.warn('[ViewOncePDO] requestPlaceholderResend error:', err?.message || err);
-          });
-        }
-        if (typeof sock.fetchMessageHistory === 'function') {
-          // WhatsApp's HISTORY_SYNC_ON_DEMAND returns the `count` messages OLDER than `oldestMsgKey`.
-          // Anchor on the `.vv` trigger message itself (which is newer than the View-Once) first
-          // so the primary phone sends back the View-Once message directly!
-          const seenHistReq = new Set();
-          const histRequests = [];
-          const rawTriggerTs = Number(ctx?.triggerTimestamp || 0);
-          const triggerTsMs =
-            rawTriggerTs > 1_000_000_000_000
-              ? rawTriggerTs
-              : rawTriggerTs > 0
-              ? rawTriggerTs * 1000
-              : Date.now();
-          const triggerId = ctx?.triggerMsgKey?.id;
-          const triggerFromMe = Boolean(ctx?.triggerMsgKey?.fromMe);
-          const uniqueChatJids = Array.from(
-            new Set(candidateKeys.map((k) => stripDeviceJid(k?.remoteJid)).filter(Boolean))
-          );
-
-          if (triggerId) {
-            for (const chatJid of uniqueChatJids.slice(0, 2)) {
-              const sig = `${chatJid}|${triggerId}`;
-              if (!seenHistReq.has(sig)) {
-                seenHistReq.add(sig);
-                histRequests.push({
-                  count: 15,
-                  key: { remoteJid: chatJid, fromMe: triggerFromMe, id: triggerId },
-                  tsMs: triggerTsMs,
-                });
-              }
-            }
-          }
-          for (const k of candidateKeys) {
-            const chatJid = stripDeviceJid(k?.remoteJid);
-            if (!chatJid) continue;
-            const sig = `${chatJid}|${k.id}`;
-            if (!seenHistReq.has(sig)) {
-              seenHistReq.add(sig);
-              histRequests.push({
-                count: 10,
-                key: { ...k, remoteJid: chatJid },
-                tsMs: Date.now() + 2000,
-              });
-              if (histRequests.length >= 4) break;
-            }
-          }
-          for (const reqItem of histRequests) {
-            void sock.fetchMessageHistory(reqItem.count, reqItem.key, reqItem.tsMs).catch((err) => {
-              console.warn('[ViewOnceHistory] fetchMessageHistory error:', err?.message || err);
-            });
-          }
-        }
-      } catch (err) {
-        console.warn('[ViewOncePDO] dispatch error:', err?.message || err);
-      }
-
-      const startTime = Date.now();
-      const deadline = startTime + 6500;
-      let retriedDirectPdo = false;
-      let triedMediaRetryOnPartial = false;
-      while (Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 220));
-        const state = inspectCacheState();
-        if (state.ready) return state.ready;
-        if (state.partial) {
-          if (!bestPartial || (state.partial.mediaNode?.mediaKey && !bestPartial.mediaNode?.mediaKey)) {
-            bestPartial = state.partial;
-          }
-          if (!triedMediaRetryOnPartial && bestPartial?.mediaNode?.mediaKey) {
-            triedMediaRetryOnPartial = true;
-            const retried = await tryMediaRetryRecovery(
-              sock,
-              ctx,
-              bestPartial,
-              bestPartial.mediaNode,
-              bestPartial.mediaKeyName
-            );
-            if (retried && (retried.url || retried.directPath)) {
-              return { ...bestPartial, mediaNode: retried };
-            }
-          }
-        }
-
-        if (!retriedDirectPdo && hasDirectPdo && Date.now() - startTime > 2400 && candidateKeys.length > 0) {
-          retriedDirectPdo = true;
-          try {
-            void sock
-              .sendPeerDataOperationMessage({
-                placeholderMessageResendRequest: candidateKeys.slice(0, 8).map((k) => ({ messageKey: k })),
-                peerDataOperationRequestType: 4,
-              })
-              .catch(() => {});
-          } catch {}
-        }
-      }
-    }
-  }
-
-  return bestPartial;
-}
-
-function isAndroidCompanionSocket(sock) {
-  const osOrBrowser = Array.isArray(sock?.ws?.config?.browser)
-    ? sock.ws.config.browser
-    : Array.isArray(sock?.config?.browser)
-    ? sock.config.browser
-    : null;
-  if (osOrBrowser && String(osOrBrowser[1] || '').toLowerCase().includes('android')) {
-    return true;
-  }
-  return Boolean(sock?.__isAndroidCompanion);
-}
-
-function resolveContextOrLatestViewOnce(msg, chatId, remoteJidAlt) {
-  const ctx = extractContextInfo(msg);
-  const msgParticipantAlt = msg?.key?.participantAlt;
-  const triggerMsgKey = msg?.key
-    ? {
-        remoteJid: stripDeviceJid(msg.key.remoteJid || chatId),
-        fromMe: Boolean(msg.key.fromMe),
-        id: msg.key.id,
-        ...(msg.key.participant ? { participant: stripDeviceJid(msg.key.participant) } : {}),
-      }
-    : undefined;
-  const triggerTimestamp = msg?.messageTimestamp;
-  if (ctx?.stanzaId) {
-    const cached =
-      messageCacheBridge.getCachedMessage(ctx.stanzaId, chatId) ||
-      (remoteJidAlt ? messageCacheBridge.getCachedMessage(ctx.stanzaId, remoteJidAlt) : null) ||
-      (ctx.remoteJid ? messageCacheBridge.getCachedMessage(ctx.stanzaId, ctx.remoteJid) : null);
-    const latest =
-      messageCacheBridge.getLatestViewOnceForChat(chatId) ||
-      (remoteJidAlt ? messageCacheBridge.getLatestViewOnceForChat(remoteJidAlt) : null);
-    const matchingLatest = latest?.msgId === ctx.stanzaId ? latest : null;
-    const cachedKey = cached?.key || {};
-    const effectiveFromMe =
-      typeof ctx.fromMe === 'boolean'
-        ? ctx.fromMe
-        : typeof cachedKey.fromMe === 'boolean'
-        ? cachedKey.fromMe
-        : typeof matchingLatest?.fromMe === 'boolean'
-        ? matchingLatest.fromMe
-        : undefined;
-    const effectiveRemoteAlt =
-      remoteJidAlt || cachedKey.remoteJidAlt || matchingLatest?.remoteJidAlt || undefined;
-    const effectiveParticipant =
-      ctx.participant || cachedKey.participant || matchingLatest?.participant || undefined;
-    const effectiveParticipantAlt =
-      ctx.participantAlt || cachedKey.participantAlt || matchingLatest?.participantAlt || undefined;
-
-    return {
-      ...ctx,
-      quotedRemoteJid: ctx.remoteJid || cachedKey.remoteJid || matchingLatest?.remoteJid,
-      remoteJid: chatId,
-      ...(triggerMsgKey ? { triggerMsgKey } : {}),
-      ...(triggerTimestamp ? { triggerTimestamp } : {}),
-      ...(effectiveRemoteAlt ? { remoteJidAlt: effectiveRemoteAlt } : {}),
-      ...(effectiveParticipant ? { participant: effectiveParticipant } : {}),
-      ...(effectiveParticipantAlt ? { participantAlt: effectiveParticipantAlt } : {}),
-      ...(msgParticipantAlt ? { msgParticipantAlt } : {}),
-      ...(typeof effectiveFromMe === 'boolean' ? { fromMe: effectiveFromMe } : {}),
-    };
-  }
-  // If user typed .vv without quoting a message, check if there is a recent view-once in this chat
-  const latest =
-    messageCacheBridge.getLatestViewOnceForChat(chatId) ||
-    (remoteJidAlt ? messageCacheBridge.getLatestViewOnceForChat(remoteJidAlt) : null);
-  if (latest?.msgId) {
-    return {
-      stanzaId: latest.msgId,
-      quotedMessage: latest.message || { viewOnceMessageV2: { message: {} } },
-      quotedRemoteJid: latest.remoteJid,
-      remoteJid: chatId,
-      remoteJidAlt: remoteJidAlt || latest.remoteJidAlt,
-      ...(triggerMsgKey ? { triggerMsgKey } : {}),
-      ...(triggerTimestamp ? { triggerTimestamp } : {}),
-      ...(latest.participant ? { participant: latest.participant } : {}),
-      ...(latest.participantAlt ? { participantAlt: latest.participantAlt } : {}),
-      ...(msgParticipantAlt ? { msgParticipantAlt } : {}),
-      ...(typeof latest.fromMe === 'boolean' ? { fromMe: latest.fromMe } : {}),
-    };
-  }
-  return ctx
-    ? {
-        ...ctx,
-        quotedRemoteJid: ctx.remoteJid,
-        remoteJid: chatId,
-        remoteJidAlt,
-        ...(triggerMsgKey ? { triggerMsgKey } : {}),
-        ...(triggerTimestamp ? { triggerTimestamp } : {}),
-        ...(msgParticipantAlt ? { msgParticipantAlt } : {}),
-      }
-    : null;
-}
-
-async function resolveInspectedViewOnce(sock, ctx) {
-  if (ctx?.stanzaId) {
-    const preBuf =
-      messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.remoteJid) ||
-      (ctx.remoteJidAlt ? messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.remoteJidAlt) : null) ||
-      (ctx.quotedRemoteJid ? messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.quotedRemoteJid) : null);
-    if (preBuf) {
-      return inspectFromPreDownloaded(preBuf);
-    }
-  }
-
-  const quoted = ctx?.quotedMessage;
-  let inspected = inspectViewOnceQuoted(quoted);
-
-  if (ctx?.stanzaId && messageCacheBridge.isKnownViewOnceId(ctx.stanzaId)) {
-    inspected.isViewOnce = true;
-  }
-
-  // Even if quotedMessage was stripped down to an empty stub / placeholder,
-  // check cache + PDO before rejecting!
-  if (
-    (!inspected.isViewOnce ||
-      !inspected.mediaNode ||
-      (!inspected.mediaNode.url && !inspected.mediaNode.directPath)) &&
-    ctx?.stanzaId
-  ) {
-    const cached =
-      messageCacheBridge.getCachedMessage(ctx.stanzaId, ctx.remoteJid) ||
-      (ctx.remoteJidAlt ? messageCacheBridge.getCachedMessage(ctx.stanzaId, ctx.remoteJidAlt) : null) ||
-      (ctx.quotedRemoteJid ? messageCacheBridge.getCachedMessage(ctx.stanzaId, ctx.quotedRemoteJid) : null);
-    if (cached?.message) {
-      const fromCache = inspectViewOnceQuoted(cached.message);
-      if (fromCache?.mediaNode || fromCache?.isViewOnce) {
-        // Merge so we keep jpegThumbnail or mediaKey from quotedMessage if cache didn't have url/directPath
-        const mergedMediaNode =
-          fromCache.mediaNode && inspected.mediaNode
-            ? { ...inspected.mediaNode, ...fromCache.mediaNode }
-            : fromCache.mediaNode || inspected.mediaNode;
-        inspected = {
-          ...inspected,
-          ...fromCache,
-          mediaNode: mergedMediaNode,
-          isViewOnce: Boolean(
-            fromCache.isViewOnce ||
-              inspected.isViewOnce ||
-              Boolean(fromCache.mediaNode)
-          ),
-        };
-      }
-    }
-  }
-
-  // If user explicitly ran .vv on a quoted media message (image/video/ptv/audio) where
-  // WhatsApp's quote preview omitted the viewOnce boolean, allow revealing it!
-  if (
-    !inspected.isViewOnce &&
-    inspected.mediaNode &&
-    (inspected.kind === 'image' || inspected.kind === 'video' || inspected.kind === 'audio')
-  ) {
-    inspected.isViewOnce = true;
-  }
-
-  // If still not identified as view-once or missing media node, try PDO recovery right now
-  if ((!inspected.isViewOnce || !inspected.mediaNode) && ctx?.stanzaId) {
-    const recovered = await tryRecoverMediaFromCacheOrPhone(sock, ctx);
-    if (recovered) {
-      return recovered;
-    }
-  }
-
-  return inspected;
-}
-
-async function tryMediaRetryRecovery(sock, ctx, activeInspected, mediaNode, mediaKeyName) {
-  if (
-    !sock ||
-    typeof sock.updateMediaMessage !== 'function' ||
-    !ctx?.stanzaId ||
-    !mediaNode?.mediaKey ||
-    !mediaKeyName
-  ) {
+async function downloadDirectly(sock, context, inspected) {
+  if (!inspected?.mediaNode || !inspected?.dlType) return null;
+  const node = normalizeDownloadNode(inspected.mediaNode);
+  if (!node || !node.mediaKey || (!node.directPath && !node.url)) {
     return null;
   }
 
-  const candidateKeys = await buildCandidateMessageKeys(sock, ctx);
-  const keysToTry =
-    candidateKeys.length > 0
-      ? candidateKeys.slice(0, 8)
-      : [
-          {
-            id: ctx.stanzaId,
-            remoteJid: ctx.remoteJid || ctx.remoteJidAlt || '',
-            participant: ctx.participant || undefined,
-            fromMe: false,
-          },
-        ];
+  const baileys = baileysBridge.getBaileys() || {};
+  const downloadContentFromMessage =
+    baileys.downloadContentFromMessage || baileys.default?.downloadContentFromMessage;
+  const downloadMediaMessage =
+    baileys.downloadMediaMessage || baileys.default?.downloadMediaMessage;
 
-  // Baileys' assertMediaContent does not recognize ptvMessage directly — map to videoMessage for mediaretry
-  const retryKeyName = mediaKeyName === 'ptvMessage' ? 'videoMessage' : mediaKeyName;
-  const retryDeadline = Date.now() + 7500;
-
-  for (const key of keysToTry) {
-    if (Date.now() >= retryDeadline) break;
+  // Attempt 1: downloadContentFromMessage (fastest, works directly on any media node)
+  if (typeof downloadContentFromMessage === 'function') {
     try {
-      const cloneNode = { ...mediaNode };
-      const wrappedMessage = activeInspected?.isViewOnce
-        ? { viewOnceMessageV2: { message: { [retryKeyName]: cloneNode } } }
-        : { [retryKeyName]: cloneNode };
+      const stream = await downloadContentFromMessage(node, inspected.dlType);
+      const buf = await streamToBuffer(stream);
+      if (buf && buf.length > 0) return buf;
+    } catch {
+      // Fall through to downloadMediaMessage
+    }
+  }
 
-      const remainingMs = Math.max(800, Math.min(2500, retryDeadline - Date.now()));
-      const refreshed = await Promise.race([
-        sock.updateMediaMessage({
-          key,
-          message: wrappedMessage,
-        }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('mediaretry timeout')), remainingMs)),
+  // Attempt 2: downloadMediaMessage with reuploadRequest support
+  if (typeof downloadMediaMessage === 'function') {
+    try {
+      const dlKey = inspected.dlKey || 'imageMessage';
+      const fakeMsg = {
+        key: {
+          remoteJid: stripDeviceJid(context?.remoteJid || ''),
+          fromMe: Boolean(context?.fromMe),
+          id: context?.stanzaId || `vv_${Date.now()}`,
+          ...(context?.participant ? { participant: stripDeviceJid(context.participant) } : {}),
+        },
+        message: {
+          [dlKey]: { ...node, viewOnce: false },
+        },
+      };
+      const opts =
+        sock && typeof sock.updateMediaMessage === 'function'
+          ? { reuploadRequest: sock.updateMediaMessage.bind(sock) }
+          : {};
+      const buf = await downloadMediaMessage(fakeMsg, 'buffer', {}, opts);
+      if (Buffer.isBuffer(buf) && buf.length > 0) return buf;
+    } catch {
+      // Fall through to mediaretry
+    }
+  }
+
+  return null;
+}
+
+async function expandJidsWithLidMapping(sock, initialJids) {
+  const out = new Set();
+  for (const j of initialJids) {
+    const clean = stripDeviceJid(j);
+    if (clean) out.add(clean);
+  }
+  const lidMapping = sock?.signalRepository?.lidMapping;
+  if (!lidMapping) return Array.from(out);
+
+  for (const j of Array.from(out)) {
+    try {
+      if (j.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
+        const pn = await lidMapping.getPNForLID(j);
+        if (pn) out.add(stripDeviceJid(pn));
+      } else if (j.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
+        const lid = await lidMapping.getLIDForPN(j);
+        if (lid) out.add(stripDeviceJid(lid));
+      }
+    } catch {}
+  }
+  return Array.from(out);
+}
+
+function buildKeyVariants(stanzaId, chatJids, participantJids, fromMeHint) {
+  const variants = [];
+  const seen = new Set();
+  const fromMeOrder =
+    typeof fromMeHint === 'boolean' ? [fromMeHint, !fromMeHint] : [false, true];
+
+  for (const rJid of chatJids) {
+    const isGroup = rJid.endsWith('@g.us');
+    for (const fm of fromMeOrder) {
+      if (isGroup && participantJids.length > 0) {
+        for (const pJid of participantJids) {
+          const sig = `${rJid}|${fm}|${pJid}`;
+          if (seen.has(sig)) continue;
+          seen.add(sig);
+          variants.push({ remoteJid: rJid, fromMe: fm, id: stanzaId, participant: pJid });
+        }
+      } else {
+        const sig = `${rJid}|${fm}|`;
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        variants.push({ remoteJid: rJid, fromMe: fm, id: stanzaId });
+      }
+    }
+  }
+  return variants;
+}
+
+async function refreshMediaViaUpdateMediaMessage(sock, context, inspected) {
+  if (!sock || typeof sock.updateMediaMessage !== 'function') return null;
+  if (!context?.stanzaId || !inspected?.mediaNode) return null;
+  const node = normalizeDownloadNode(inspected.mediaNode);
+  if (!node?.mediaKey) return null;
+
+  const chatJids = await expandJidsWithLidMapping(sock, [
+    context.remoteJid,
+    context.quotedRemoteJid,
+    context.remoteJidAlt,
+  ]);
+  const participantJids = await expandJidsWithLidMapping(sock, [
+    context.participant,
+    context.participantAlt,
+  ]);
+  const keyVariants = buildKeyVariants(
+    context.stanzaId,
+    chatJids,
+    participantJids,
+    context.fromMe
+  );
+
+  const dlKey = inspected.dlKey || 'imageMessage';
+  for (const key of keyVariants.slice(0, 4)) {
+    try {
+      const targetMsg = {
+        key,
+        message: {
+          viewOnceMessageV2: {
+            message: {
+              [dlKey]: { ...node },
+            },
+          },
+        },
+      };
+      const updated = await Promise.race([
+        sock.updateMediaMessage(targetMsg),
+        sleep(3000).then(() => null),
       ]);
-      const refreshedInfo = inspectViewOnceQuoted(refreshed?.message || wrappedMessage);
-      if (refreshedInfo?.mediaNode && (refreshedInfo.mediaNode.url || refreshedInfo.mediaNode.directPath)) {
-        return {
-          ...mediaNode,
-          ...refreshedInfo.mediaNode,
-          mediaKey: refreshedInfo.mediaNode.mediaKey || mediaNode.mediaKey,
-        };
+      const updatedInspected = inspectViewOnceQuoted(updated?.message);
+      if (updatedInspected?.mediaNode && updatedInspected.hasDownloadSource) {
+        return mergeInspectedMedia(inspected, updatedInspected);
       }
     } catch {
-      // try next candidate key
+      // try next key variant
     }
   }
   return null;
 }
 
-async function extractThumbnailFallbackBuffer(mediaNode, quotedMessage) {
-  let thumb = toBufferMaybe(mediaNode?.jpegThumbnail || mediaNode?.jpeg_thumbnail);
-  if ((!Buffer.isBuffer(thumb) || thumb.length === 0) && quotedMessage) {
-    const { unwrapped } = unwrapMessageContainers(quotedMessage);
-    for (const spec of MEDIA_PRIORITY) {
-      const candidate = unwrapped?.[spec.key] || quotedMessage?.[spec.key];
-      const t = toBufferMaybe(candidate?.jpegThumbnail || candidate?.jpeg_thumbnail);
-      if (Buffer.isBuffer(t) && t.length > 0) {
-        thumb = t;
-        break;
-      }
-    }
-  }
-  if (!Buffer.isBuffer(thumb) || thumb.length < 32) {
-    return null;
-  }
-  try {
-    const sharp = require('sharp');
-    const enhanced = await sharp(thumb)
-      .resize({ width: 1080, withoutEnlargement: false, kernel: 'lanczos3' })
-      .sharpen()
-      .jpeg({ quality: 92 })
-      .toBuffer();
-    if (Buffer.isBuffer(enhanced) && enhanced.length > 0) {
-      return enhanced;
-    }
-  } catch {}
-  return thumb;
-}
+async function recoverStrippedViewOnceFromPhone(sock, context) {
+  if (!sock || !context?.stanzaId) return { bufferEntry: null, inspected: null };
 
-async function downloadViewOnceMedia(sock, ctx, inspected) {
-  let activeInspected = inspected;
+  const chatJids = await expandJidsWithLidMapping(sock, [
+    context.remoteJid,
+    context.quotedRemoteJid,
+    context.remoteJidAlt,
+  ]);
+  const participantJids = await expandJidsWithLidMapping(sock, [
+    context.participant,
+    context.participantAlt,
+  ]);
+  const keyVariants = buildKeyVariants(
+    context.stanzaId,
+    chatJids,
+    participantJids,
+    context.fromMe
+  );
 
-  if (
-    activeInspected?.preDownloadedBuffer &&
-    Buffer.isBuffer(activeInspected.preDownloadedBuffer) &&
-    activeInspected.preDownloadedBuffer.length > 0
-  ) {
-    return { buffer: activeInspected.preDownloadedBuffer, inspected: activeInspected };
-  }
-
-  if (ctx?.stanzaId) {
-    const preBuf =
-      messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.remoteJid) ||
-      (ctx.remoteJidAlt ? messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.remoteJidAlt) : null) ||
-      (ctx.quotedRemoteJid ? messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.quotedRemoteJid) : null);
-    if (preBuf && Buffer.isBuffer(preBuf.buffer) && preBuf.buffer.length > 0) {
-      const fromPre = inspectFromPreDownloaded(preBuf);
-      return { buffer: preBuf.buffer, inspected: fromPre };
-    }
-  }
-
-  let { mediaNode, dlType, mediaKeyName } = activeInspected || {};
-
-  if (!mediaNode || !dlType || (!mediaNode.url && !mediaNode.directPath)) {
-    const recovered = await tryRecoverMediaFromCacheOrPhone(sock, ctx);
-    if (recovered) {
-      if (recovered.preDownloadedBuffer && Buffer.isBuffer(recovered.preDownloadedBuffer)) {
-        return { buffer: recovered.preDownloadedBuffer, inspected: recovered };
-      }
-      activeInspected = {
-        ...activeInspected,
-        ...recovered,
-        mediaNode:
-          mediaNode && recovered.mediaNode
-            ? { ...mediaNode, ...recovered.mediaNode }
-            : recovered.mediaNode || mediaNode,
-      };
-      mediaNode = activeInspected.mediaNode;
-      dlType = activeInspected.dlType;
-      mediaKeyName = activeInspected.mediaKeyName;
-    }
-  }
-
-  const saveBufferToCache = (buf, overrideKind, overrideMimetype) => {
-    if (ctx?.stanzaId && Buffer.isBuffer(buf) && buf.length > 0) {
-      messageCacheBridge.cacheViewOnceBuffer({
-        msgId: ctx.stanzaId,
-        remoteJid: ctx.remoteJid || '',
-        buffer: buf,
-        kind: overrideKind || activeInspected?.kind || 'image',
-        dlType: dlType || 'image',
-        mediaKeyName: mediaKeyName || 'imageMessage',
-        mimetype: overrideMimetype || mediaNode?.mimetype || 'image/jpeg',
-        caption: mediaNode?.caption || '',
-        ptt: mediaNode?.ptt,
-        fileName: mediaNode?.fileName,
-        timestamp: Date.now(),
-      });
-    }
-  };
-
-  // If url & directPath are still missing, try WhatsApp's <receipt type="mediaretry"> protocol via sock.updateMediaMessage
-  // whenever mediaKey is available on mediaNode!
-  if (mediaNode && dlType && !mediaNode.url && !mediaNode.directPath && mediaNode.mediaKey) {
-    const retriedNode = await tryMediaRetryRecovery(sock, ctx, activeInspected, mediaNode, mediaKeyName);
-    if (retriedNode && (retriedNode.url || retriedNode.directPath)) {
-      mediaNode = retriedNode;
-      activeInspected = { ...activeInspected, mediaNode };
-    }
-  }
-
-  if (!mediaNode || !dlType) {
-    const thumbBuf = await extractThumbnailFallbackBuffer(mediaNode, ctx?.quotedMessage);
-    if (thumbBuf) {
-      const fallbackInspected = {
-        isViewOnce: true,
-        mediaKeyName: 'imageMessage',
-        dlType: 'image',
-        kind: 'image',
-        mediaNode: {
-          ...(mediaNode || {}),
-          mimetype: 'image/jpeg',
-        },
-      };
-      saveBufferToCache(thumbBuf, 'image', 'image/jpeg');
-      return { buffer: thumbBuf, inspected: fallbackInspected };
-    }
-    if (activeInspected?.isViewOnce) {
-      const isAndroid = isAndroidCompanionSocket(sock);
-      throw new Error(
-        isAndroid
-          ? 'WhatsApp did not deliver the media payload for this view-once message (it may have already been opened or sent before the bot connected).'
-          : 'WhatsApp does not send View-Once media to old Chrome Web sessions. Please re-pair your number once from the Pairing Portal in WhatsApp (or WhatsApp Business) mode to enable native .vv delivery.'
-      );
-    }
-    throw new Error('Unsupported view-once message type.');
-  }
-
-  if (!mediaNode.url && !mediaNode.directPath) {
-    // If WhatsApp withheld url/directPath on a Web session, reveal using embedded jpegThumbnail if present!
-    const thumbBuf = await extractThumbnailFallbackBuffer(mediaNode, ctx?.quotedMessage);
-    if (thumbBuf) {
-      const fallbackInspected = {
-        ...activeInspected,
-        isViewOnce: true,
-        mediaKeyName: 'imageMessage',
-        dlType: 'image',
-        kind: 'image',
-        mediaNode: {
-          ...mediaNode,
-          mimetype: 'image/jpeg',
-        },
-      };
-      saveBufferToCache(thumbBuf, 'image', 'image/jpeg');
-      return { buffer: thumbBuf, inspected: fallbackInspected };
-    }
-
-    const isAndroid = isAndroidCompanionSocket(sock);
-    throw new Error(
-      isAndroid
-        ? 'WhatsApp stripped the view-once media link (it may have expired or been opened before delivery). Ask the sender to resend it.'
-        : 'WhatsApp does not send View-Once media to old Chrome Web sessions. Please re-pair your number once from the Pairing Portal in WhatsApp (or WhatsApp Business) mode to enable native .vv delivery.'
+  // Fire PDO placeholder resend + fetchMessageHistory concurrently
+  const fireRequests = [];
+  if (typeof sock.sendPeerDataOperationMessage === 'function' && keyVariants.length > 0) {
+    fireRequests.push(
+      sock
+        .sendPeerDataOperationMessage({
+          placeholderMessageResendRequest: keyVariants.slice(0, 8).map((k) => ({ messageKey: k })),
+          peerDataOperationRequestType: 4,
+        })
+        .catch(() => {})
     );
   }
-
-  try {
-    const stream = await downloadContentFromMessage(mediaNode, dlType);
-    const buffer = await streamToBuffer(stream);
-    if (!buffer || buffer.length === 0) {
-      throw new Error('Empty view-once media stream');
+  if (typeof sock.requestPlaceholderResend === 'function' && keyVariants[0]) {
+    fireRequests.push(
+      sock.requestPlaceholderResend(keyVariants[0]).catch(() => {})
+    );
+  }
+  if (typeof sock.fetchMessageHistory === 'function' && context.triggerKey?.id) {
+    const rawTs = Number(context.triggerTimestamp || 0);
+    const tsMs =
+      rawTs > 1_000_000_000_000
+        ? rawTs
+        : (rawTs || Math.floor(Date.now() / 1000)) * 1000;
+    for (const rJid of chatJids.slice(0, 2)) {
+      fireRequests.push(
+        sock
+          .fetchMessageHistory(
+            10,
+            {
+              remoteJid: rJid,
+              fromMe: Boolean(context.triggerKey.fromMe),
+              id: context.triggerKey.id,
+            },
+            tsMs + 1000
+          )
+          .catch(() => {})
+      );
     }
-    saveBufferToCache(buffer);
-    return { buffer, inspected: activeInspected };
-  } catch (err) {
-    // Fallback 1: check if background pre-downloader finished while we were trying
-    if (ctx?.stanzaId) {
-      const preBuf = messageCacheBridge.getCachedViewOnceBuffer(ctx.stanzaId, ctx.remoteJid);
-      if (preBuf && Buffer.isBuffer(preBuf.buffer) && preBuf.buffer.length > 0) {
-        return { buffer: preBuf.buffer, inspected: inspectFromPreDownloaded(preBuf) };
+  }
+
+  if (fireRequests.length === 0) {
+    return { bufferEntry: null, inspected: null };
+  }
+
+  await Promise.race([Promise.allSettled(fireRequests), sleep(1200)]);
+
+  // Poll cache briefly for phone PDO / history sync delivery
+  const maxWaitMs = 4200;
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < maxWaitMs) {
+    const bufEntry = lookupCachedBufferMulti(context.stanzaId, chatJids);
+    if (bufEntry) {
+      return { bufferEntry: bufEntry, inspected: null };
+    }
+    const cached = lookupCachedMessageMulti(context.stanzaId, chatJids);
+    if (cached?.message) {
+      const recovered = inspectViewOnceQuoted(cached.message);
+      if (recovered.mediaNode && (recovered.hasDownloadSource || recovered.hasMediaKey)) {
+        return { bufferEntry: null, inspected: recovered };
       }
     }
-
-    // Fallback 2: try downloadMediaMessage if available (normalize ptvMessage -> videoMessage for Baileys assertMediaContent)
-    if (typeof downloadMediaMessage === 'function' && mediaKeyName) {
-      try {
-        const dlKeyName = mediaKeyName === 'ptvMessage' ? 'videoMessage' : mediaKeyName;
-        const fakeWebMsg = {
-          key: {
-            id: ctx?.stanzaId || `vo_${Date.now()}`,
-            remoteJid: stripDeviceJid(ctx?.remoteJid || ''),
-          },
-          message: { [dlKeyName]: mediaNode },
-        };
-        const buf2 = await downloadMediaMessage(
-          fakeWebMsg,
-          'buffer',
-          {},
-          sock?.updateMediaMessage ? { reuploadRequest: sock.updateMediaMessage } : undefined
-        );
-        if (Buffer.isBuffer(buf2) && buf2.length > 0) {
-          saveBufferToCache(buf2);
-          return { buffer: buf2, inspected: activeInspected };
-        }
-      } catch {}
-    }
-
-    // Fallback 3: Retry once via tryMediaRetryRecovery if CDN link expired (404/410)
-    const msgStr = String(err?.message || '');
-    const status = err?.output?.statusCode || err?.statusCode || err?.status;
-    if (
-      status === 404 ||
-      status === 410 ||
-      status === 401 ||
-      /404|410|expired|empty/i.test(msgStr)
-    ) {
-      try {
-        const refreshedNode = await tryMediaRetryRecovery(sock, ctx, activeInspected, mediaNode, mediaKeyName);
-        if (refreshedNode && (refreshedNode.url || refreshedNode.directPath)) {
-          const stream2 = await downloadContentFromMessage(refreshedNode, dlType);
-          const buffer2 = await streamToBuffer(stream2);
-          if (buffer2 && buffer2.length > 0) {
-            saveBufferToCache(buffer2);
-            return { buffer: buffer2, inspected: activeInspected };
-          }
-        }
-      } catch {}
-    }
-
-    // Fallback 4: If download failed completely, still reveal from jpegThumbnail if available
-    const thumbBuf = await extractThumbnailFallbackBuffer(mediaNode, ctx?.quotedMessage);
-    if (thumbBuf) {
-      const fallbackInspected = {
-        ...activeInspected,
-        isViewOnce: true,
-        mediaKeyName: 'imageMessage',
-        dlType: 'image',
-        kind: 'image',
-        mediaNode: {
-          ...mediaNode,
-          mimetype: 'image/jpeg',
-        },
-      };
-      saveBufferToCache(thumbBuf, 'image', 'image/jpeg');
-      return { buffer: thumbBuf, inspected: fallbackInspected };
-    }
-
-    throw err;
+    await sleep(220);
   }
+
+  return { bufferEntry: null, inspected: null };
 }
 
-function buildRevealedPayload(buffer, inspected) {
-  const { kind, mediaKeyName, mediaNode } = inspected;
-  const caption = mediaNode?.caption || '';
+async function buildThumbnailFallback(inspected) {
+  const thumb = toBufferMaybe(
+    inspected?.mediaNode?.jpegThumbnail || inspected?.mediaNode?.jpeg_thumbnail
+  );
+  if (!thumb || thumb.length < 40) return null;
 
-  if (kind === 'video') {
-    const payload = {
-      video: buffer,
-      caption,
-      mimetype: mediaNode?.mimetype || 'video/mp4',
-      viewOnce: false,
-    };
-    if (mediaKeyName === 'ptvMessage') {
-      payload.ptv = true;
+  const sharp = getSharp();
+  if (sharp) {
+    try {
+      const enhanced = await sharp(thumb)
+        .resize({ width: 720, withoutEnlargement: false, kernel: 'lanczos3' })
+        .sharpen()
+        .jpeg({ quality: 92 })
+        .toBuffer();
+      if (enhanced && enhanced.length > 0) {
+        return { buffer: enhanced, fromThumbnail: true };
+      }
+    } catch {
+      // fall back to raw thumbnail buffer
     }
-    return payload;
+  }
+  return { buffer: thumb, fromThumbnail: true };
+}
+
+function cacheDownloadedViewOnce(context, inspected, buffer) {
+  try {
+    if (typeof messageCacheBridge.cacheViewOnceBuffer !== 'function' || !context?.stanzaId) return;
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) return;
+    messageCacheBridge.cacheViewOnceBuffer({
+      msgId: context.stanzaId,
+      remoteJid: stripDeviceJid(context.remoteJid || ''),
+      buffer,
+      kind: inspected.kind || 'image',
+      dlType: inspected.dlType || 'image',
+      mediaKeyName: inspected.mediaKeyName || 'imageMessage',
+      mimetype: inspected.mediaNode?.mimetype || inspected.defaultMime || 'image/jpeg',
+      caption: inspected.mediaNode?.caption || '',
+      ptt: inspected.mediaNode?.ptt !== undefined ? Boolean(inspected.mediaNode.ptt) : undefined,
+      fileName: inspected.mediaNode?.fileName || undefined,
+      timestamp: Date.now(),
+    });
+  } catch {}
+}
+
+async function downloadViewOnceMedia(sock, context, initialInspected) {
+  let inspected = initialInspected || inspectViewOnceQuoted(context?.quotedMessage);
+  const chatCandidates = [
+    context?.remoteJid,
+    context?.quotedRemoteJid,
+    context?.remoteJidAlt,
+  ].filter(Boolean);
+
+  // Tier 1: Pre-downloaded buffer already in memory/disk cache (instant!)
+  const preCached =
+    context?.cachedBufferEntry ||
+    (context?.stanzaId ? lookupCachedBufferMulti(context.stanzaId, chatCandidates) : null);
+  if (preCached && Buffer.isBuffer(preCached.buffer) && preCached.buffer.length > 0) {
+    const spec = MEDIA_SPECS[preCached.mediaKeyName] || MEDIA_SPECS.imageMessage;
+    const resolvedInspected = {
+      ...inspected,
+      isViewOnce: true,
+      kind: preCached.kind || inspected.kind || spec.kind,
+      dlType: preCached.dlType || inspected.dlType || spec.dlType,
+      dlKey: inspected.dlKey || spec.dlKey,
+      mediaKeyName: preCached.mediaKeyName || inspected.mediaKeyName || 'imageMessage',
+      defaultMime: preCached.mimetype || inspected.defaultMime || spec.defaultMime,
+      label: inspected.label || spec.label,
+      mediaNode: {
+        ...(inspected.mediaNode || {}),
+        caption: inspected.mediaNode?.caption || preCached.caption || '',
+        mimetype: inspected.mediaNode?.mimetype || preCached.mimetype || spec.defaultMime,
+        ...(preCached.ptt !== undefined ? { ptt: preCached.ptt } : {}),
+        ...(preCached.fileName ? { fileName: preCached.fileName } : {}),
+      },
+    };
+    return { buffer: preCached.buffer, inspected: resolvedInspected, source: 'cache' };
   }
 
-  if (kind === 'image') {
+  // Tier 2 & 3: Direct download if mediaKey + directPath/url are present
+  if (inspected?.mediaNode && inspected.hasMediaKey && inspected.hasDownloadSource) {
+    const directBuf = await downloadDirectly(sock, context, inspected);
+    if (directBuf && directBuf.length > 0) {
+      cacheDownloadedViewOnce(context, inspected, directBuf);
+      return { buffer: directBuf, inspected, source: 'direct' };
+    }
+  }
+
+  // Tier 4: Refresh expired/stripped URL via sock.updateMediaMessage when mediaKey exists
+  if (inspected?.mediaNode && inspected.hasMediaKey) {
+    const refreshed = await refreshMediaViaUpdateMediaMessage(sock, context, inspected);
+    if (refreshed) {
+      inspected = refreshed;
+      const refreshedBuf = await downloadDirectly(sock, context, inspected);
+      if (refreshedBuf && refreshedBuf.length > 0) {
+        cacheDownloadedViewOnce(context, inspected, refreshedBuf);
+        return { buffer: refreshedBuf, inspected, source: 'mediaretry' };
+      }
+    }
+  }
+
+  // Tier 5: On-demand recovery from primary phone via PDO + fetchMessageHistory
+  if (context?.stanzaId) {
+    const recovered = await recoverStrippedViewOnceFromPhone(sock, context);
+    if (recovered.bufferEntry && Buffer.isBuffer(recovered.bufferEntry.buffer)) {
+      const b = recovered.bufferEntry;
+      const spec = MEDIA_SPECS[b.mediaKeyName] || MEDIA_SPECS.imageMessage;
+      const resolvedInspected = {
+        ...inspected,
+        isViewOnce: true,
+        kind: b.kind || spec.kind,
+        dlType: b.dlType || spec.dlType,
+        dlKey: spec.dlKey,
+        mediaKeyName: b.mediaKeyName || 'imageMessage',
+        defaultMime: b.mimetype || spec.defaultMime,
+        label: spec.label,
+        mediaNode: {
+          ...(inspected.mediaNode || {}),
+          caption: b.caption || inspected.mediaNode?.caption || '',
+          mimetype: b.mimetype || spec.defaultMime,
+          ...(b.ptt !== undefined ? { ptt: b.ptt } : {}),
+          ...(b.fileName ? { fileName: b.fileName } : {}),
+        },
+      };
+      return { buffer: b.buffer, inspected: resolvedInspected, source: 'pdo-cache' };
+    }
+    if (recovered.inspected) {
+      inspected = mergeInspectedMedia(inspected, recovered.inspected);
+      if (inspected.hasMediaKey && !inspected.hasDownloadSource) {
+        const refreshed = await refreshMediaViaUpdateMediaMessage(sock, context, inspected);
+        if (refreshed) inspected = refreshed;
+      }
+      const recoveredBuf = await downloadDirectly(sock, context, inspected);
+      if (recoveredBuf && recoveredBuf.length > 0) {
+        cacheDownloadedViewOnce(context, inspected, recoveredBuf);
+        return { buffer: recoveredBuf, inspected, source: 'pdo-download' };
+      }
+    }
+  }
+
+  // Tier 6: Crisp thumbnail fallback if WhatsApp only provided jpegThumbnail
+  const thumbResult = await buildThumbnailFallback(inspected);
+  if (thumbResult) {
+    const thumbInspected = {
+      ...inspected,
+      kind: 'image',
+      dlType: 'image',
+      dlKey: 'imageMessage',
+      defaultMime: 'image/jpeg',
+      fromThumbnail: true,
+    };
+    return { buffer: thumbResult.buffer, inspected: thumbInspected, source: 'thumbnail' };
+  }
+
+  // Tier 7: Honest, clear error only after every recovery path exhausted
+  const isAndroid = isAndroidCompanionSocket(sock);
+  if (isAndroid) {
+    throw new Error(
+      'WhatsApp did not deliver this View-Once media (it may already be opened on your phone or expired). Reply .vv BEFORE opening the View-Once.'
+    );
+  }
+  throw new Error(
+    'WhatsApp withheld this View-Once media on this Chrome Web session. Please re-pair once from the Pairing Portal in WhatsApp or WhatsApp Business mode, and reply .vv before opening the media.'
+  );
+}
+
+function buildRevealedPayload(buffer, inspected, options = {}) {
+  const kind = inspected?.kind || 'image';
+  const node = inspected?.mediaNode || {};
+  const baseCaption = String(node.caption || '').trim();
+  const extraHeader = options.header ? String(options.header).trim() : '';
+  const captionParts = [extraHeader, baseCaption].filter(Boolean);
+  const finalCaption = captionParts.join('\n\n');
+
+  if (kind === 'video') {
     return {
-      image: buffer,
-      caption,
-      mimetype: mediaNode?.mimetype || 'image/jpeg',
+      video: buffer,
+      mimetype: node.mimetype || 'video/mp4',
+      ...(finalCaption ? { caption: finalCaption } : {}),
+      ...(node.gifPlayback ? { gifPlayback: true } : {}),
       viewOnce: false,
     };
   }
 
   if (kind === 'audio') {
+    const isVoiceNote = node.ptt !== undefined ? Boolean(node.ptt) : true;
     return {
       audio: buffer,
-      ptt: mediaNode?.ptt !== undefined ? Boolean(mediaNode.ptt) : true,
-      mimetype: mediaNode?.mimetype || 'audio/ogg; codecs=opus',
+      mimetype: node.mimetype || 'audio/ogg; codecs=opus',
+      ptt: isVoiceNote,
       viewOnce: false,
     };
   }
@@ -1016,9 +932,10 @@ function buildRevealedPayload(buffer, inspected) {
   if (kind === 'document') {
     return {
       document: buffer,
-      mimetype: mediaNode?.mimetype || 'application/octet-stream',
-      fileName: mediaNode?.fileName || 'viewonce_document',
-      caption,
+      mimetype: node.mimetype || 'application/octet-stream',
+      fileName: node.fileName || 'viewonce_file',
+      ...(finalCaption ? { caption: finalCaption } : {}),
+      viewOnce: false,
     };
   }
 
@@ -1028,28 +945,129 @@ function buildRevealedPayload(buffer, inspected) {
     };
   }
 
-  throw new Error('Unsupported view-once media format.');
+  return {
+    image: buffer,
+    mimetype: node.mimetype || 'image/jpeg',
+    ...(finalCaption ? { caption: finalCaption } : {}),
+    viewOnce: false,
+  };
 }
 
-async function sendWithQuoteFallback(sock, jid, payload, quotedMsg) {
-  if (!quotedMsg) {
-    return await sock.sendMessage(jid, payload);
+async function resolvePrivateDmJid(sock, msg, extra) {
+  const selfNum = normalizePhoneFromJid(sock?.user?.id || sock?.authState?.creds?.me?.id);
+  const selfPnJid = selfNum ? `${selfNum}@s.whatsapp.net` : '';
+
+  // Owner triggered .vv2 from any chat (friend DM or group) -> ALWAYS send to owner's own self-chat!
+  if (msg?.key?.fromMe) {
+    return selfPnJid || stripDeviceJid(extra?.from || msg?.key?.remoteJid || '');
   }
+
+  // Group or DM requester -> resolve their PN JID so we send directly to their private inbox
+  const candidates = [
+    extra?.sender,
+    msg?.key?.participantAlt,
+    msg?.key?.participant,
+    msg?.key?.remoteJidAlt,
+    msg?.key?.remoteJid,
+  ]
+    .map(stripDeviceJid)
+    .filter((j) => j && !j.endsWith('@g.us'));
+
+  for (const j of candidates) {
+    if (j.endsWith('@s.whatsapp.net')) return j;
+  }
+
+  const lidMapping = sock?.signalRepository?.lidMapping;
+  if (lidMapping && typeof lidMapping.getPNForLID === 'function') {
+    for (const j of candidates) {
+      if (j.endsWith('@lid')) {
+        try {
+          const pn = await lidMapping.getPNForLID(j);
+          if (pn) return stripDeviceJid(pn);
+        } catch {}
+      }
+    }
+  }
+
+  return candidates[0] || selfPnJid || stripDeviceJid(extra?.from || '');
+}
+
+async function revealViewOnceCommand(sock, msg, extra, options = {}) {
+  const mode = options.mode || 'chat'; // 'chat' (.vv) | 'dm' (.vv2) | 'silent_dm' (.viewonce2)
+  const from = extra?.from || msg?.key?.remoteJid;
+
+  const reactSafe = async (emoji) => {
+    try {
+      if (typeof extra?.react === 'function') await extra.react(emoji);
+    } catch {}
+  };
+  const replySafe = async (text) => {
+    try {
+      if (typeof extra?.reply === 'function') {
+        await extra.reply(text);
+      } else if (from) {
+        await sock.sendMessage(from, { text }, { quoted: msg });
+      }
+    } catch {}
+  };
+
   try {
-    return await sock.sendMessage(jid, payload, { quoted: quotedMsg });
-  } catch {
-    return await sock.sendMessage(jid, payload);
+    const target = resolveViewOnceTarget(msg, extra);
+    if (!target.found || !target.context) {
+      const cmdHint = mode === 'chat' ? '.vv' : '.vv2';
+      await replySafe(`❌ Reply to a View-Once photo, video, or voice note with *${cmdHint}*!`);
+      await reactSafe('❌');
+      return;
+    }
+
+    await reactSafe('⏳');
+
+    const { buffer, inspected } = await downloadViewOnceMedia(
+      sock,
+      target.context,
+      target.inspected
+    );
+
+    if (mode === 'chat') {
+      const payload = buildRevealedPayload(buffer, inspected);
+      await sock.sendMessage(from, payload, { quoted: msg });
+      await reactSafe('✅');
+      return;
+    }
+
+    // Private DM reveal (.vv2 / .viewonce2)
+    const dmJid = await resolvePrivateDmJid(sock, msg, extra);
+    if (!dmJid) {
+      throw new Error('Could not resolve your private DM inbox.');
+    }
+
+    const sourceTag =
+      mode === 'silent_dm'
+        ? `🔓 *View-Once Saved*\n• Chat: ${String(from || '').split('@')[0]}`
+        : '';
+
+    const payload = buildRevealedPayload(buffer, inspected, {
+      header: inspected.kind === 'audio' || inspected.kind === 'sticker' ? '' : sourceTag,
+    });
+
+    if (sourceTag && (inspected.kind === 'audio' || inspected.kind === 'sticker')) {
+      await sock.sendMessage(dmJid, { text: sourceTag });
+    }
+    await sock.sendMessage(dmJid, payload);
+    await reactSafe('✅');
+  } catch (err) {
+    await reactSafe('❌');
+    await replySafe(`❌ View-Once reveal failed: ${err?.message || 'Unable to download media.'}`);
   }
 }
 
 module.exports = {
-  unwrapMessageContainers,
-  extractContextInfo,
-  resolveContextOrLatestViewOnce,
   inspectViewOnceQuoted,
-  resolveInspectedViewOnce,
   downloadViewOnceMedia,
   buildRevealedPayload,
-  sendWithQuoteFallback,
+  extractContextInfo,
+  resolveViewOnceTarget,
+  resolvePrivateDmJid,
+  isAndroidCompanionSocket,
+  revealViewOnceCommand,
 };
-

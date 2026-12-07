@@ -2884,7 +2884,19 @@ class WhatsAppService {
       return durableDir;
     }
     try {
-      fs.mkdirSync(durableDir, { recursive: true });
+      // Wipe stale Signal keys & old companion_mode.json when promoting a freshly paired session
+      // so old Chrome Web device keys never pollute the newly linked Android Companion session.
+      if (fs.existsSync(durableDir)) {
+        for (const oldFile of fs.readdirSync(durableDir)) {
+          if (oldFile.endsWith('.json')) {
+            try {
+              fs.unlinkSync(path.join(durableDir, oldFile));
+            } catch {}
+          }
+        }
+      } else {
+        fs.mkdirSync(durableDir, { recursive: true });
+      }
       if (fs.existsSync(sourceDir)) {
         for (const f of fs.readdirSync(sourceDir)) {
           if (f.endsWith('.json')) {
@@ -9742,6 +9754,20 @@ class WhatsAppService {
       }
       let secCredsSyncTimer: ReturnType<typeof setTimeout> | null = null;
       let pendingSecCredsSave: Promise<void> = Promise.resolve();
+      const mirrorAuthDirToPrimary = (srcDir: string) => {
+        try {
+          if (!srcDir || path.resolve(srcDir) === path.resolve(this.sessionDir)) return;
+          fs.mkdirSync(this.sessionDir, { recursive: true });
+          if (fs.existsSync(srcDir)) {
+            for (const f of fs.readdirSync(srcDir)) {
+              if (f.endsWith('.json')) {
+                fs.copyFileSync(path.join(srcDir, f), path.join(this.sessionDir, f));
+              }
+            }
+          }
+        } catch {}
+      };
+
       const scheduleSecDbSync = (force = false) => {
         if (this.isShuttingDown) return;
         if (secCredsSyncTimer) {
@@ -9751,7 +9777,12 @@ class WhatsAppService {
         secCredsSyncTimer = setTimeout(() => {
           secCredsSyncTimer = null;
           if (activePhone && /^\d{7,16}$/.test(activePhone)) {
-            void this.syncSessionDirToDatabaseAsync(activePhone, activeDir, false, force);
+            if (promotedToPrimary) {
+              mirrorAuthDirToPrimary(activeDir);
+              void this.syncSessionDirToDatabaseAsync(activePhone, this.sessionDir, true, force);
+            } else {
+              void this.syncSessionDirToDatabaseAsync(activePhone, activeDir, false, force);
+            }
           }
         }, force ? 3500 : 45_000);
         if (secCredsSyncTimer.unref) secCredsSyncTimer.unref();
@@ -9781,10 +9812,16 @@ class WhatsAppService {
       (liveSock as any).__isAndroidCompanion = isAndroidCompanionMode(secCompanionMode);
       this.attachOutgoingRetryCache(liveSock);
 
+      let postConnectDone = false;
+      let promotedToPrimary = false;
+
       liveSock.ev.on('creds.update', () => {
         pendingSecCredsSave = pendingSecCredsSave
           .then(async () => {
             await saveCreds();
+            if (promotedToPrimary) {
+              mirrorAuthDirToPrimary(activeDir);
+            }
             scheduleSecDbSync(false);
           })
           .catch(() => {});
@@ -9792,8 +9829,6 @@ class WhatsAppService {
 
       this.attachMessageHandler(liveSock, activePhone);
 
-      let postConnectDone = false;
-      let promotedToPrimary = false;
       liveSock.ev.on('connection.update', async (u: Partial<ConnectionState>) => {
         if (u.connection === 'open' && !postConnectDone) {
           postConnectDone = true;
@@ -9803,25 +9838,11 @@ class WhatsAppService {
           this.secondaryConnectingSince.delete(linkedPhone);
           activePhone = linkedPhone;
 
-          // Ensure QR-paired users whose phone was only known after connect are also promoted to durable dir
-          if (linkedPhone && /^\d{7,16}$/.test(linkedPhone)) {
-            const promoted = this.promoteSecondaryDir(activeDir, linkedPhone);
-            if (promoted !== activeDir) {
-              activeDir = promoted;
-            }
-          }
-
           // If the owner re-paired the SAME phone number as an already-connected primary session
           // (e.g. upgrading from Chrome Web to WhatsApp/Business Android Companion for View-Once),
           // promote the newly paired session cleanly to primary!
           const currentPrimaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
-          const currentPrimaryMode = readCompanionMode(this.sessionDir);
-          if (
-            !options.isRestore &&
-            currentPrimaryPhone &&
-            linkedPhone === currentPrimaryPhone &&
-            (isAndroidCompanionMode(secCompanionMode) || currentPrimaryMode !== secCompanionMode)
-          ) {
+          if (!options.isRestore && currentPrimaryPhone && linkedPhone === currentPrimaryPhone) {
             try {
               const oldPrimary = this.sock;
               if (oldPrimary && oldPrimary !== liveSock) {
@@ -9833,21 +9854,12 @@ class WhatsAppService {
                 } catch {}
               }
               this.cleanSessionFolder();
-              fs.mkdirSync(this.sessionDir, { recursive: true });
-              if (fs.existsSync(activeDir)) {
-                for (const f of fs.readdirSync(activeDir)) {
-                  if (f.endsWith('.json')) {
-                    fs.copyFileSync(path.join(activeDir, f), path.join(this.sessionDir, f));
-                  }
-                }
-                // Remove duplicate secondary directory so primary & secondary never compete with 440 loops
-                if (path.resolve(activeDir) !== path.resolve(this.sessionDir)) {
-                  try {
-                    fs.rmSync(activeDir, { recursive: true, force: true });
-                  } catch {}
-                }
-              }
+              mirrorAuthDirToPrimary(activeDir);
               writeCompanionMode(this.sessionDir, secCompanionMode);
+              // Keep activeDir alive only if it is outside data/sessions (e.g. temp dir) while liveSock runs;
+              // remove duplicate data/sessions/<phone> directory only AFTER primary reconnects, OR keep it out of secondary maps
+              // (actually if activeDir is inside data/sessions/<phone>, leave it readable for saveCreds during this process
+              //  and ensure restore skips primaryPhone, which it already does).
               promotedToPrimary = true;
               this.sock = liveSock;
               this.setConnectionState('open');
@@ -9864,6 +9876,7 @@ class WhatsAppService {
               }
               this.secondaryReconnectAttempts.delete(linkedPhone);
               const deferPrimarySync = setTimeout(() => {
+                mirrorAuthDirToPrimary(activeDir);
                 void this.syncSessionDirToDatabaseAsync(linkedPhone, this.sessionDir, true, true);
               }, 3500);
               if (deferPrimarySync.unref) deferPrimarySync.unref();
@@ -9882,6 +9895,14 @@ class WhatsAppService {
               return;
             } catch (upgradeErr: any) {
               console.warn(`[upgradePrimaryToAndroid] ${upgradeErr?.message}`);
+            }
+          }
+
+          // Ensure QR-paired users whose phone was only known after connect are also promoted to durable dir
+          if (linkedPhone && /^\d{7,16}$/.test(linkedPhone)) {
+            const promoted = this.promoteSecondaryDir(activeDir, linkedPhone);
+            if (promoted !== activeDir) {
+              activeDir = promoted;
             }
           }
 
@@ -10096,8 +10117,28 @@ class WhatsAppService {
     this.attachMessageHandler(tempSock);
 
     let pendingQrCredsSave: Promise<void> = Promise.resolve();
+    let qrPromotedToPrimary = false;
+    const mirrorQrToPrimary = () => {
+      try {
+        fs.mkdirSync(this.sessionDir, { recursive: true });
+        if (fs.existsSync(tempDir)) {
+          for (const f of fs.readdirSync(tempDir)) {
+            if (f.endsWith('.json')) {
+              fs.copyFileSync(path.join(tempDir, f), path.join(this.sessionDir, f));
+            }
+          }
+        }
+      } catch {}
+    };
     tempSock.ev.on('creds.update', () => {
-      pendingQrCredsSave = pendingQrCredsSave.then(() => saveCreds()).catch(() => {});
+      pendingQrCredsSave = pendingQrCredsSave
+        .then(async () => {
+          await saveCreds();
+          if (qrPromotedToPrimary) {
+            mirrorQrToPrimary();
+          }
+        })
+        .catch(() => {});
     });
 
     // Auto-cleanup abandoned QR socket after 120 seconds if never paired
@@ -10133,7 +10174,7 @@ class WhatsAppService {
             clearTimeout(this.ephemeralQrTimer);
             this.ephemeralQrTimer = null;
           }
-          // Hand off to permanent secondary session tracking without deleting tempDir
+          // Hand off to permanent session tracking without deleting tempDir
           this.ephemeralQrSock = null;
           this.ephemeralQrDir = null;
           try {
@@ -10143,6 +10184,59 @@ class WhatsAppService {
             const linkedPhone = linkedJid ? linkedJid.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
             if (linkedPhone) {
               (tempSock as any).__sessionPhoneOverride = linkedPhone;
+              const currentPrimaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
+              if (currentPrimaryPhone && linkedPhone === currentPrimaryPhone) {
+                const oldPrimary = this.sock;
+                if (oldPrimary && oldPrimary !== tempSock) {
+                  try {
+                    oldPrimary.ev.removeAllListeners('connection.update');
+                    oldPrimary.ev.removeAllListeners('creds.update');
+                    oldPrimary.ev.removeAllListeners('messages.upsert');
+                    oldPrimary.end(undefined);
+                  } catch {}
+                }
+                this.cleanSessionFolder();
+                mirrorQrToPrimary();
+                writeCompanionMode(this.sessionDir, companionMode);
+                qrPromotedToPrimary = true;
+                this.sock = tempSock;
+                this.setConnectionState('open');
+                this.connectedAt = Date.now();
+                this.reconnectAttempts = 0;
+                this.primaryWatchdogProbeFailures = 0;
+                this.phoneNumber = linkedPhone;
+                this.userJid = `${linkedPhone}@s.whatsapp.net`;
+                this.secondarySessions.delete(linkedPhone);
+                this.attachMessageHandler(tempSock, linkedPhone);
+                const deferPrimaryQrSync = setTimeout(() => {
+                  mirrorQrToPrimary();
+                  void this.syncSessionDirToDatabaseAsync(linkedPhone, this.sessionDir, true, true);
+                }, 3500);
+                if (deferPrimaryQrSync.unref) deferPrimaryQrSync.unref();
+                this.lastPairedEvent = {
+                  phoneNumber: linkedPhone,
+                  displayName: tempSock.user?.name || 'QR Paired Account',
+                  method: 'qr',
+                  pairedAt: Date.now(),
+                };
+                this.addLog(
+                  `✅ Upgraded primary session (+${linkedPhone}) to ${describeCompanionMode(companionMode)} via QR!`,
+                  'success'
+                );
+                this.warmUpSocketForInstantMenu(tempSock);
+                await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
+                return;
+              }
+
+              const existingSec = this.secondarySessions.get(linkedPhone);
+              if (existingSec && existingSec.sock !== tempSock) {
+                try {
+                  existingSec.sock.ev.removeAllListeners('connection.update');
+                  existingSec.sock.ev.removeAllListeners('creds.update');
+                  existingSec.sock.ev.removeAllListeners('messages.upsert');
+                  existingSec.sock.end(undefined);
+                } catch {}
+              }
               const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
               this.attachMessageHandler(tempSock, linkedPhone);
               this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: durableDir });
@@ -10294,8 +10388,28 @@ class WhatsAppService {
     this.attachMessageHandler(tempSock, cleanPhone);
 
     let pendingPairCredsSave: Promise<void> = Promise.resolve();
+    let pairPromotedToPrimary = false;
+    const mirrorPairToPrimary = () => {
+      try {
+        fs.mkdirSync(this.sessionDir, { recursive: true });
+        if (fs.existsSync(tempDir)) {
+          for (const f of fs.readdirSync(tempDir)) {
+            if (f.endsWith('.json')) {
+              fs.copyFileSync(path.join(tempDir, f), path.join(this.sessionDir, f));
+            }
+          }
+        }
+      } catch {}
+    };
     tempSock.ev.on('creds.update', () => {
-      pendingPairCredsSave = pendingPairCredsSave.then(() => saveCreds()).catch(() => {});
+      pendingPairCredsSave = pendingPairCredsSave
+        .then(async () => {
+          await saveCreds();
+          if (pairPromotedToPrimary) {
+            mirrorPairToPrimary();
+          }
+        })
+        .catch(() => {});
     });
 
     let pairAccepted = false;
@@ -10424,6 +10538,59 @@ class WhatsAppService {
           const linkedJid = tempSock.user?.id || `${cleanPhone}@s.whatsapp.net`;
           const linkedPhone = linkedJid.split(':')[0].split('@')[0].replace(/\D/g, '') || cleanPhone;
           (tempSock as any).__sessionPhoneOverride = linkedPhone;
+          const currentPrimaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
+          if (currentPrimaryPhone && linkedPhone === currentPrimaryPhone) {
+            const oldPrimary = this.sock;
+            if (oldPrimary && oldPrimary !== tempSock) {
+              try {
+                oldPrimary.ev.removeAllListeners('connection.update');
+                oldPrimary.ev.removeAllListeners('creds.update');
+                oldPrimary.ev.removeAllListeners('messages.upsert');
+                oldPrimary.end(undefined);
+              } catch {}
+            }
+            this.cleanSessionFolder();
+            mirrorPairToPrimary();
+            writeCompanionMode(this.sessionDir, companionMode);
+            pairPromotedToPrimary = true;
+            this.sock = tempSock;
+            this.setConnectionState('open');
+            this.connectedAt = Date.now();
+            this.reconnectAttempts = 0;
+            this.primaryWatchdogProbeFailures = 0;
+            this.phoneNumber = linkedPhone;
+            this.userJid = `${linkedPhone}@s.whatsapp.net`;
+            this.secondarySessions.delete(linkedPhone);
+            this.attachMessageHandler(tempSock, linkedPhone);
+            const deferPrimaryPairSync = setTimeout(() => {
+              mirrorPairToPrimary();
+              void this.syncSessionDirToDatabaseAsync(linkedPhone, this.sessionDir, true, true);
+            }, 3500);
+            if (deferPrimaryPairSync.unref) deferPrimaryPairSync.unref();
+            this.lastPairedEvent = {
+              phoneNumber: linkedPhone,
+              displayName: tempSock.user?.name || 'Paired WhatsApp Account',
+              method: 'code',
+              pairedAt: Date.now(),
+            };
+            this.addLog(
+              `✅ Upgraded primary session (+${linkedPhone}) to ${describeCompanionMode(companionMode)} via Pairing Code!`,
+              'success'
+            );
+            this.warmUpSocketForInstantMenu(tempSock);
+            await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
+            return;
+          }
+
+          const existingSec = this.secondarySessions.get(linkedPhone);
+          if (existingSec && existingSec.sock !== tempSock) {
+            try {
+              existingSec.sock.ev.removeAllListeners('connection.update');
+              existingSec.sock.ev.removeAllListeners('creds.update');
+              existingSec.sock.ev.removeAllListeners('messages.upsert');
+              existingSec.sock.end(undefined);
+            } catch {}
+          }
           const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
           this.attachMessageHandler(tempSock, linkedPhone);
           this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: durableDir });

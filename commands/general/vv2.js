@@ -1,63 +1,15 @@
-/**
- * vv2 — reveal a view-once message into the command user's DM.
- * .vv still reveals it in the same chat.
- */
+'use strict';
 
-const {
-  resolveContextOrLatestViewOnce,
-  resolveInspectedViewOnce,
-  downloadViewOnceMedia,
-  buildRevealedPayload,
-  sendWithQuoteFallback,
-} = require('../../utils/viewOnceHelper');
-
-function dmJid(extra, msg) {
-  let jid = extra?.sender || msg.key.participant || msg.key.remoteJid || '';
-  if (String(jid).endsWith('@g.us')) {
-    jid = msg.key.participant || '';
-  }
-  return String(jid).replace(/:\d+@/, '@');
-}
+const { revealViewOnceCommand } = require('../../utils/viewOnceHelper');
 
 module.exports = {
   name: 'vv2',
+  aliases: ['vvdm', 'vvme'],
   category: 'general',
-  description: 'Reveal a view-once message into your DM',
-  usage: '.vv2 (reply to view-once message)',
+  description: 'Reveal a View-Once photo, video, video note, or voice note privately in your DM',
+  usage: '.vv2 (reply to a view-once message)',
 
   async execute(sock, msg, args, extra) {
-    const chatId = msg.key.remoteJid;
-    const fail = (text) => sendWithQuoteFallback(sock, chatId, { text }, msg);
-
-    try {
-      const fullCtx = resolveContextOrLatestViewOnce(msg, chatId, msg.key?.remoteJidAlt);
-
-      if (!fullCtx?.stanzaId) {
-        return fail('🗑️ Reply to a *view-once* message.\nIt will be sent to your DM.');
-      }
-
-      const inspected = await resolveInspectedViewOnce(sock, fullCtx);
-      if (!inspected.isViewOnce) {
-        return fail('❌ This is not a view-once message!');
-      }
-
-      const dest = dmJid(extra, msg);
-      if (!dest || dest.endsWith('@g.us') || dest.endsWith('@broadcast')) {
-        return fail('❌ Could not find your DM.');
-      }
-
-      const { buffer, inspected: resolved } = await downloadViewOnceMedia(sock, fullCtx, inspected);
-      const payload = buildRevealedPayload(buffer, resolved);
-
-      await sock.sendMessage(dest, payload);
-
-      if (dest !== chatId) {
-        await sendWithQuoteFallback(sock, chatId, { text: '✅ Sent to your DM.' }, msg);
-      }
-    } catch (error) {
-      console.error('Error in vv2 command:', error);
-      await fail('❌ Error processing view-once message: ' + (error.message || 'Unknown error'));
-    }
+    await revealViewOnceCommand(sock, msg, extra, { mode: 'dm' });
   },
 };
-

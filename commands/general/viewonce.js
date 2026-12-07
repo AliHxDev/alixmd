@@ -1,63 +1,15 @@
-/**
- * ViewOnce Command - Reveal view-once messages
- */
+'use strict';
 
-const {
-  resolveContextOrLatestViewOnce,
-  resolveInspectedViewOnce,
-  downloadViewOnceMedia,
-  buildRevealedPayload,
-  sendWithQuoteFallback,
-} = require('../../utils/viewOnceHelper');
+const { revealViewOnceCommand } = require('../../utils/viewOnceHelper');
 
 module.exports = {
-  name: 'viewonce',
-  aliases: ['readvo', 'read', 'vv', 'readviewonce'],
+  name: 'vv',
+  aliases: ['viewonce', 'readvo', 'read', 'readviewonce'],
   category: 'general',
-  description: 'Reveal view-once messages (images/videos/audio)',
-  usage: '.viewonce (reply to view-once message)',
+  description: 'Reveal a View-Once photo, video, video note, or voice note in the same chat',
+  usage: '.vv (reply to a view-once message)',
 
-  async execute(sock, msg, args) {
-    try {
-      const chatId = msg.key.remoteJid;
-      const fullCtx = resolveContextOrLatestViewOnce(msg, chatId, msg.key?.remoteJidAlt);
-
-      if (!fullCtx?.stanzaId) {
-        return await sendWithQuoteFallback(
-          sock,
-          chatId,
-          { text: '🗑️ Reply to a *view-once* message to reveal it.' },
-          msg
-        );
-      }
-
-      const inspected = await resolveInspectedViewOnce(sock, fullCtx);
-      if (!inspected.isViewOnce) {
-        return await sendWithQuoteFallback(
-          sock,
-          chatId,
-          { text: '❌ This is not a view-once message!' },
-          msg
-        );
-      }
-
-      const { buffer, inspected: resolved } = await downloadViewOnceMedia(sock, fullCtx, inspected);
-      const payload = buildRevealedPayload(buffer, resolved);
-
-      await sendWithQuoteFallback(sock, chatId, payload, msg);
-    } catch (error) {
-      console.error('Error in viewonce command:', error);
-      await sendWithQuoteFallback(
-        sock,
-        msg.key.remoteJid,
-        {
-          text:
-            '❌ Error processing view-once message: ' +
-            (error.message || 'Unknown error'),
-        },
-        msg
-      );
-    }
+  async execute(sock, msg, args, extra) {
+    await revealViewOnceCommand(sock, msg, extra, { mode: 'chat' });
   },
 };
-
