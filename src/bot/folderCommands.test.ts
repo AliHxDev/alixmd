@@ -669,9 +669,10 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
       assert.equal(resolveQrCompanionMode('android'), 'android');
       assert.equal(resolveQrCompanionMode('smb_android'), 'smb_android');
       assert.equal(resolveQrCompanionMode('business'), 'smb_android');
-      assert.equal(resolvePairingCompanionMode(undefined), 'chrome');
-      assert.equal(resolvePairingCompanionMode('android'), 'chrome');
-      assert.equal(resolvePairingCompanionMode('smb_android'), 'chrome');
+      assert.equal(resolvePairingCompanionMode(undefined), 'android');
+      assert.equal(resolvePairingCompanionMode('android'), 'android');
+      assert.equal(resolvePairingCompanionMode('smb_android'), 'smb_android');
+      assert.equal(resolvePairingCompanionMode('business'), 'smb_android');
       assert.equal(resolvePairingCompanionMode('chrome'), 'chrome');
       assert.equal(isAndroidCompanionMode('android'), true);
       assert.equal(isAndroidCompanionMode('smb_android'), true);

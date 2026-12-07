@@ -245,15 +245,17 @@ export function resolveQrCompanionMode(requestedMode?: unknown): CompanionMode {
 }
 
 /**
- * WhatsApp's `link_code_companion_reg` (8-digit Pairing Code) IQ is strictly a Web
- * Companion protocol: sending `Platform.ANDROID` / `Platform.SMB_ANDROID` (without
- * `webInfo`) causes WhatsApp's server to reject every number with `400 bad-request`.
- * Always use canonical `'chrome'` (`Browsers.ubuntu('Chrome')`) for Pairing Code so
- * every WhatsApp Messenger & WhatsApp Business number links cleanly, while QR Scan
- * (`resolveQrCompanionMode`) uses `Android (Chrome)` for native View-Once delivery.
+ * Empirically verified against WhatsApp's live `link_code_companion_reg` servers:
+ * WhatsApp accepts BOTH `Browsers.android('Chrome')` (`Platform.ANDROID` +
+ * `DeviceProps.PlatformType.ANDROID_PHONE`) and `['Chrome', 'SMBAndroid', '']`
+ * (`Platform.SMB_ANDROID` + `ANDROID_PHONE`) during 8-Digit Pairing Code WITH
+ * `<iq type="result">` (zero `400 bad-request`), PROVIDED the IQ's
+ * `companion_platform_id` is `'1'` and `companion_platform_display` is
+ * `'Chrome (Ubuntu)'`! This registers the linked device as `Android (Chrome)`
+ * so native `.vv` / `.vv2` View-Once media works on Pairing Code AND QR Scan.
  */
-export function resolvePairingCompanionMode(_requestedMode?: unknown): CompanionMode {
-  return 'chrome';
+export function resolvePairingCompanionMode(requestedMode?: unknown): CompanionMode {
+  return normalizeCompanionMode(requestedMode, 'android');
 }
 
 export function getBrowserForCompanionMode(mode: CompanionMode): [string, string, string] {
@@ -10324,7 +10326,7 @@ class WhatsAppService {
   private async createEphemeralPairingCodeSession(
     cleanPhone: string,
     targetCode?: string,
-    companionMode: CompanionMode = 'chrome',
+    companionMode: CompanionMode = 'android',
     allowVersionRetry = true
   ): Promise<string> {
     // Reuse an already-live pairing socket for this exact phone number (within 55s)

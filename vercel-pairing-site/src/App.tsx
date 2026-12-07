@@ -358,7 +358,7 @@ export default function App() {
           phoneNumber: digits,
           phone: digits,
           nodeId: selectedNodeId,
-          mode: 'chrome',
+          mode: companionMode || 'android',
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -732,12 +732,7 @@ export default function App() {
                 <button
                   id="tab-qr"
                   type="button"
-                  onClick={() => {
-                    setActiveTab('qr');
-                    if (!qrPayload) {
-                      setCompanionMode(null);
-                    }
-                  }}
+                  onClick={() => setActiveTab('qr')}
                   className={`py-2.5 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
                     activeTab === 'qr'
                       ? 'bg-emerald-400 text-slate-950 shadow'
@@ -749,10 +744,92 @@ export default function App() {
                 </button>
               </div>
 
-              {/* 8-Digit Code Panel */}
+              {/* 8-Digit Code Panel (2-Step: Choose App -> Enter Number & Pair) */}
               {activeTab === 'code' ? (
                 <div id="panel-code" className="space-y-4">
-                  <form onSubmit={handleRequestCode} className="space-y-3">
+                  {companionMode === null ? (
+                    <div className="portal-code-box rounded-2xl p-4 sm:p-5 space-y-3.5">
+                      <div className="space-y-1">
+                        <span className="inline-block text-[10px] font-mono uppercase tracking-wider text-emerald-300 bg-emerald-400/10 border border-emerald-400/25 px-2 py-0.5 rounded-md">
+                          Step 1 of 2
+                        </span>
+                        <h3 className="text-sm font-bold text-white">Choose Your WhatsApp App</h3>
+                        <p className="text-xs portal-muted">
+                          Select your phone&apos;s app first so your 8-Digit Code links as Android (Chrome) with full .vv support.
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => setCompanionMode('android')}
+                          className="group rounded-xl p-3.5 text-left bg-slate-950/80 hover:bg-emerald-400/10 border border-white/10 hover:border-emerald-400/40 transition cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-white group-hover:text-emerald-300">
+                              WhatsApp
+                            </span>
+                            <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-emerald-300" />
+                          </div>
+                          <p className="text-[11px] portal-muted mt-1">Regular WhatsApp Messenger</p>
+                          <span className="mt-2 inline-block text-[10px] font-mono text-emerald-300/90">
+                            Android (Chrome) · .vv Ready
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setCompanionMode('smb_android')}
+                          className="group rounded-xl p-3.5 text-left bg-slate-950/80 hover:bg-emerald-400/10 border border-white/10 hover:border-emerald-400/40 transition cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-white group-hover:text-emerald-300">
+                              WhatsApp Business
+                            </span>
+                            <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-emerald-300" />
+                          </div>
+                          <p className="text-[11px] portal-muted mt-1">WA Business App</p>
+                          <span className="mt-2 inline-block text-[10px] font-mono text-emerald-300/90">
+                            Android (Chrome) · .vv Ready
+                          </span>
+                        </button>
+                      </div>
+
+                      <div className="text-center pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setCompanionMode('chrome')}
+                          className="text-[11px] text-slate-400 hover:text-white underline underline-offset-2 cursor-pointer"
+                        >
+                          Or continue with Universal Web Mode
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between gap-2 rounded-xl bg-slate-950/70 border border-white/[0.08] px-3 py-2">
+                        <div>
+                          <span className="block text-[10px] uppercase tracking-wider text-slate-400 font-mono">
+                            Step 2 of 2 · Selected App
+                          </span>
+                          <span className="text-xs font-bold text-emerald-300">
+                            {companionMode === 'android'
+                              ? 'WhatsApp · Android (Chrome)'
+                              : companionMode === 'smb_android'
+                                ? 'WhatsApp Business · Android (Chrome)'
+                                : 'Universal Web Mode'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setCompanionMode(null)}
+                          className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-slate-200 cursor-pointer"
+                        >
+                          Change App
+                        </button>
+                      </div>
+
+                      <form onSubmit={handleRequestCode} className="space-y-3">
                     <div>
                       <div className="flex items-center justify-between text-xs mb-1.5">
                         <label htmlFor="phone-input" className="font-semibold text-slate-200">
@@ -871,6 +948,8 @@ export default function App() {
                       </span>
                     </div>
                   </div>
+                    </>
+                  )}
                 </div>
               ) : (
                 /* QR Scan Panel (2-Step: Choose App -> Pair via QR) */

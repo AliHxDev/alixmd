@@ -530,7 +530,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
       const payload: Record<string, string> = {
         phone: cleanPhone,
         nodeId: selectedNodeId || 'auto',
-        mode: 'chrome',
+        mode: companionApp || 'android',
       };
       if (cleanCustomCode.length >= 4) {
         payload.customCode = sanitizePairingCode(cleanCustomCode);
@@ -1207,12 +1207,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                     role="tab"
                     aria-selected={activeMode === 'qr'}
                     aria-controls="panel-qr"
-                    onClick={() => {
-                      setActiveMode('qr');
-                      if (!qrDataUrl) {
-                        setCompanionApp(null);
-                      }
-                    }}
+                    onClick={() => setActiveMode('qr')}
                     className={`inline-flex items-center justify-center gap-2 rounded-lg px-3.5 py-2.5 text-xs sm:text-sm font-bold cursor-pointer transition-all whitespace-nowrap ${
                       activeMode === 'qr'
                         ? 'portal-cobalt-btn'
@@ -1280,7 +1275,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
 
 
 
-                {/* Panel 1: 8-Digit Code */}
+                {/* Panel 1: 8-Digit Code (2-Step: Choose App -> Enter Number & Pair) */}
                 {activeMode === 'pair' ? (
                   <div
                     id="panel-pair"
@@ -1288,118 +1283,225 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                     aria-labelledby="tab-pair"
                     className="space-y-3.5"
                   >
-                    <div className="space-y-1.5">
-                      <label
-                        htmlFor="phone-input"
-                        className="block text-xs font-bold text-slate-700"
+                    {companionApp === null ? (
+                      <div
+                        id="pair-app-step"
+                        className="rounded-2xl border border-slate-200/90 bg-slate-50/90 p-4 sm:p-5 space-y-3.5 text-left"
                       >
-                        WhatsApp Number <span className="font-normal text-slate-400">(with country code)</span>
-                      </label>
-                      <div className="relative">
-                        <Phone className="w-4 h-4 text-blue-600 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <input
-                          ref={phoneInputRef}
-                          id="phone-input"
-                          type="tel"
-                          inputMode="numeric"
-                          autoComplete="tel"
-                          maxLength={16}
-                          value={phoneInput}
-                          onChange={(e) => setPhoneInput(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              handleRequestPairingCode();
-                            }
-                          }}
-                          placeholder="e.g. 923001234567"
-                          className="portal-input-clean py-3 pl-10 pr-4 text-base sm:text-sm font-mono font-semibold tabular-nums"
-                        />
-                      </div>
-                    </div>
+                        <div className="space-y-1">
+                          <span className="inline-block text-[10px] font-extrabold uppercase tracking-wider text-blue-700 bg-blue-50 border border-blue-200/80 px-2 py-0.5 rounded-md">
+                            Step 1 of 2
+                          </span>
+                          <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
+                            Choose Your WhatsApp App
+                          </h3>
+                          <p className="text-xs text-slate-500 leading-relaxed">
+                            Select your phone&apos;s WhatsApp app first so your 8-Digit Pairing Code links as Android (Chrome) with full .vv support.
+                          </p>
+                        </div>
 
-                    {/* Optional Custom 8-Char Code Toggle */}
-                    <div>
-                      <button
-                        type="button"
-                        onClick={() => setShowCustomCodeInput((prev) => !prev)}
-                        className="inline-flex items-start gap-1.5 text-left text-xs font-medium text-slate-500 hover:text-blue-700 transition-colors cursor-pointer leading-snug"
-                      >
-                        {showCustomCodeInput ? (
-                          <ChevronDown className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        ) : (
-                          <ChevronRight className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        )}
-                        <span>Custom 8-Character Code (Optional: MRAL1V1P)</span>
-                      </button>
-                      {showCustomCodeInput && (
-                        <div className="mt-2 space-y-1.5">
-                          <input
-                            id="custom-code-input"
-                            type="text"
-                            maxLength={8}
-                            value={customPairCode}
-                            onChange={(e) => {
-                              const draft = normalizePairingCodeDraft(e.target.value);
-                              setCustomPairCode(draft.value);
-                              if (draft.adjusted) {
-                                setCustomCodeAdjustedNotice(true);
-                              } else if (!draft.value) {
-                                setCustomCodeAdjustedNotice(false);
-                              }
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5" role="group" aria-label="Choose WhatsApp app">
+                          <button
+                            id="app-mode-whatsapp"
+                            type="button"
+                            onClick={() => {
+                              setCompanionApp('android');
+                              setShowPairResult(false);
                             }}
-                            placeholder="4–8 chars (e.g. MRAL1V1P or AL1XMD24)"
-                            className="portal-input-clean py-2.5 px-3.5 text-base sm:text-xs font-mono tracking-widest uppercase"
-                          />
-                          {customCodeAdjustedNotice && (
-                            <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
-                              WhatsApp keypad me <code className="font-mono font-bold">I, O, U, 0</code> nahi hota — is liye <code className="font-mono font-bold">I→1</code>, <code className="font-mono font-bold">0/O→8</code>, <code className="font-mono font-bold">U→V</code> auto-convert hota hai.
+                            className="group rounded-xl border border-slate-200 bg-white p-3.5 text-left hover:border-emerald-500 hover:bg-emerald-50/40 transition-all cursor-pointer shadow-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-sm font-extrabold text-slate-900 group-hover:text-emerald-800">
+                                WhatsApp
+                              </span>
+                              <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-emerald-600 group-hover:translate-x-0.5 transition-transform" />
+                            </div>
+                            <p className="mt-1 text-[11px] font-medium text-slate-500">
+                              Regular WhatsApp Messenger
                             </p>
-                          )}
-                          {customPairCode.length >= 4 && (
-                            <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500 px-0.5">
-                              <span>
-                                WhatsApp Code:{' '}
-                                <code className="font-mono font-bold text-blue-700">
-                                  {formatPairingCode(sanitizePairingCode(customPairCode))}
-                                </code>
+                            <span className="mt-2 inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-md">
+                              Android (Chrome) · .vv Ready
+                            </span>
+                          </button>
+
+                          <button
+                            id="app-mode-business"
+                            type="button"
+                            onClick={() => {
+                              setCompanionApp('smb_android');
+                              setShowPairResult(false);
+                            }}
+                            className="group rounded-xl border border-slate-200 bg-white p-3.5 text-left hover:border-blue-500 hover:bg-blue-50/40 transition-all cursor-pointer shadow-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-sm font-extrabold text-slate-900 group-hover:text-blue-800">
+                                WhatsApp Business
                               </span>
-                              <span className="text-[10px] text-slate-400">
-                                Keypad chars: 1–9 &amp; A–Z (no I, O, U, 0)
-                              </span>
+                              <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-blue-600 group-hover:translate-x-0.5 transition-transform" />
+                            </div>
+                            <p className="mt-1 text-[11px] font-medium text-slate-500">
+                              WA Business App
+                            </p>
+                            <span className="mt-2 inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-md">
+                              Android (Chrome) · .vv Ready
+                            </span>
+                          </button>
+                        </div>
+
+                        <div className="pt-1 text-center">
+                          <button
+                            id="app-mode-web"
+                            type="button"
+                            onClick={() => {
+                              setCompanionApp('chrome');
+                              setShowPairResult(false);
+                            }}
+                            className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 underline underline-offset-2 cursor-pointer"
+                          >
+                            Or continue with Universal Web Mode
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/90 bg-slate-50/90 px-3 py-2 text-left">
+                          <div className="min-w-0">
+                            <span className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                              Step 2 of 2 · Selected App
+                            </span>
+                            <span className="text-xs font-extrabold text-slate-800">
+                              {companionApp === 'android'
+                                ? 'WhatsApp · Android (Chrome)'
+                                : companionApp === 'smb_android'
+                                  ? 'WhatsApp Business · Android (Chrome)'
+                                  : 'Universal Web Mode'}
+                            </span>
+                          </div>
+                          <button
+                            id="change-pair-app-btn"
+                            type="button"
+                            onClick={() => {
+                              setCompanionApp(null);
+                              setShowPairResult(false);
+                              setQrDataUrl(null);
+                              setIsRequestingCode(false);
+                              setActivePairAttempt(null);
+                            }}
+                            className="shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-600 hover:text-blue-700 hover:border-blue-300 transition-colors cursor-pointer"
+                          >
+                            Change App
+                          </button>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="phone-input"
+                            className="block text-xs font-bold text-slate-700"
+                          >
+                            WhatsApp Number <span className="font-normal text-slate-400">(with country code)</span>
+                          </label>
+                          <div className="relative">
+                            <Phone className="w-4 h-4 text-blue-600 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <input
+                              ref={phoneInputRef}
+                              id="phone-input"
+                              type="tel"
+                              inputMode="numeric"
+                              autoComplete="tel"
+                              maxLength={16}
+                              value={phoneInput}
+                              onChange={(e) => setPhoneInput(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleRequestPairingCode();
+                                }
+                              }}
+                              placeholder="e.g. 923001234567"
+                              className="portal-input-clean py-3 pl-10 pr-4 text-base sm:text-sm font-mono font-semibold tabular-nums"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Optional Custom 8-Char Code Toggle */}
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() => setShowCustomCodeInput((prev) => !prev)}
+                            className="inline-flex items-start gap-1.5 text-left text-xs font-medium text-slate-500 hover:text-blue-700 transition-colors cursor-pointer leading-snug"
+                          >
+                            {showCustomCodeInput ? (
+                              <ChevronDown className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            )}
+                            <span>Custom 8-Character Code (Optional: MRAL1V1P)</span>
+                          </button>
+                          {showCustomCodeInput && (
+                            <div className="mt-2 space-y-1.5">
+                              <input
+                                id="custom-code-input"
+                                type="text"
+                                maxLength={8}
+                                value={customPairCode}
+                                onChange={(e) => {
+                                  const draft = normalizePairingCodeDraft(e.target.value);
+                                  setCustomPairCode(draft.value);
+                                  if (draft.adjusted) {
+                                    setCustomCodeAdjustedNotice(true);
+                                  } else if (!draft.value) {
+                                    setCustomCodeAdjustedNotice(false);
+                                  }
+                                }}
+                                placeholder="4–8 chars (e.g. MRAL1V1P or AL1XMD24)"
+                                className="portal-input-clean py-2.5 px-3.5 text-base sm:text-xs font-mono tracking-widest uppercase"
+                              />
+                              {customCodeAdjustedNotice && (
+                                <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                                  WhatsApp keypad me <code className="font-mono font-bold">I, O, U, 0</code> nahi hota — is liye <code className="font-mono font-bold">I→1</code>, <code className="font-mono font-bold">0/O→8</code>, <code className="font-mono font-bold">U→V</code> auto-convert hota hai.
+                                </p>
+                              )}
+                              {customPairCode.length >= 4 && (
+                                <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500 px-0.5">
+                                  <span>
+                                    WhatsApp Code:{' '}
+                                    <code className="font-mono font-bold text-blue-700">
+                                      {formatPairingCode(sanitizePairingCode(customPairCode))}
+                                    </code>
+                                  </span>
+                                  <span className="text-[10px] text-slate-400">
+                                    Keypad chars: 1–9 &amp; A–Z (no I, O, U, 0)
+                                  </span>
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
-                      )}
-                    </div>
 
-                    <button
-                      id="get-code-btn"
-                      type="button"
-                      disabled={isRequestingCode}
-                      onClick={handleRequestPairingCode}
-                      className="portal-cobalt-btn btn-2d-shimmer w-full rounded-xl px-5 py-3.5 text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-60"
-                    >
-                      <Zap className="w-4 h-4 fill-current" />
-                      <span>{isRequestingCode ? 'Generating Code…' : 'Generate 8-Digit Code'}</span>
-                    </button>
+                        <button
+                          id="get-code-btn"
+                          type="button"
+                          disabled={isRequestingCode}
+                          onClick={handleRequestPairingCode}
+                          className="portal-cobalt-btn btn-2d-shimmer w-full rounded-xl px-5 py-3.5 text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-60"
+                        >
+                          <Zap className="w-4 h-4 fill-current" />
+                          <span>{isRequestingCode ? 'Generating Code…' : 'Generate 8-Digit Code'}</span>
+                        </button>
 
-                    <p className="text-[11px] text-slate-500 text-center">
-                      Works on WhatsApp &amp; WhatsApp Business — or use{' '}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveMode('qr');
-                          if (!qrDataUrl) {
-                            setCompanionApp(null);
-                          }
-                        }}
-                        className="font-semibold text-blue-700 hover:underline cursor-pointer"
-                      >
-                        Live QR Scan
-                      </button>{' '}
-                      to link via QR.
-                    </p>
+                        <p className="text-[11px] text-slate-500 text-center">
+                          Links as Android (Chrome) with .vv support — or switch to{' '}
+                          <button
+                            type="button"
+                            onClick={() => setActiveMode('qr')}
+                            className="font-semibold text-blue-700 hover:underline cursor-pointer"
+                          >
+                            Live QR Scan
+                          </button>
+                          .
+                        </p>
+                      </>
+                    )}
 
                     {/* Live Code Output Box */}
                     {showPairResult && (
