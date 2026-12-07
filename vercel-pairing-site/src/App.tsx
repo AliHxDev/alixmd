@@ -120,6 +120,7 @@ export default function App() {
     .replace(/\/+$/, '');
 
   const [activeTab, setActiveTab] = useState<'code' | 'qr'>('code');
+  const [companionMode, setCompanionMode] = useState<'android' | 'smb_android' | 'chrome'>('android');
   const [phoneInput, setPhoneInput] = useState('');
   const [isGeneratingCode, setIsGeneratingCode] = useState(false);
   const [rawCode, setRawCode] = useState('');
@@ -357,6 +358,7 @@ export default function App() {
           phoneNumber: digits,
           phone: digits,
           nodeId: selectedNodeId,
+          mode: companionMode,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -428,7 +430,7 @@ export default function App() {
       const res = await fetch(`${apiBase}/api/pair/qr`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ nodeId: selectedNodeId }),
+        body: JSON.stringify({ nodeId: selectedNodeId, mode: companionMode }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.success === false) {
@@ -740,6 +742,36 @@ export default function App() {
                   <QrCode className="w-3.5 h-3.5" />
                   <span>QR Scan</span>
                 </button>
+              </div>
+
+              {/* WhatsApp App Selector */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-semibold text-slate-300">WhatsApp App on Phone</span>
+                  <span className="text-[10px] text-emerald-300/90 font-mono">Match your installed app</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-950/70 border border-white/[0.07]">
+                  {(
+                    [
+                      { id: 'android', label: 'WhatsApp' },
+                      { id: 'smb_android', label: 'WA Business' },
+                      { id: 'chrome', label: 'Web Mode' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setCompanionMode(opt.id)}
+                      className={`py-2 px-2 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                        companionMode === opt.id
+                          ? 'bg-emerald-400/20 text-emerald-300 border border-emerald-400/40'
+                          : 'text-slate-400 hover:text-white border border-transparent'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               {/* 8-Digit Code Panel */}
