@@ -189,16 +189,39 @@ sharp.concurrency(1);
 
 const makeWASocket: any = (baileysPkg as any).default || baileysPkg;
 
-export type CompanionMode = 'android' | 'chrome';
+export type CompanionMode = 'android' | 'smb_android' | 'chrome';
 
 const COMPANION_MODE_FILE = 'companion_mode.json';
+
+export function isAndroidCompanionMode(mode?: unknown): boolean {
+  return mode === 'android' || mode === 'smb_android';
+}
+
+export function normalizeCompanionMode(
+  requestedMode?: unknown,
+  fallback: CompanionMode = 'android'
+): CompanionMode {
+  const raw = String(requestedMode || '').trim().toLowerCase();
+  if (raw === 'android' || raw === 'whatsapp' || raw === 'regular') return 'android';
+  if (raw === 'smb_android' || raw === 'business' || raw === 'whatsapp_business' || raw === 'smb') {
+    return 'smb_android';
+  }
+  if (raw === 'chrome' || raw === 'web') return 'chrome';
+  return fallback;
+}
+
+export function describeCompanionMode(mode: CompanionMode): string {
+  if (mode === 'android') return 'WhatsApp Android Companion (View-Once Ready)';
+  if (mode === 'smb_android') return 'WhatsApp Business Android Companion (View-Once Ready)';
+  return 'Ubuntu Chrome Web';
+}
 
 export function readCompanionMode(sessionDir: string): CompanionMode {
   try {
     const filePath = path.join(sessionDir, COMPANION_MODE_FILE);
     if (!fs.existsSync(filePath)) return 'chrome';
     const raw = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    return raw?.mode === 'android' ? 'android' : 'chrome';
+    return normalizeCompanionMode(raw?.mode, 'chrome');
   } catch {
     return 'chrome';
   }
@@ -218,11 +241,17 @@ export function writeCompanionMode(sessionDir: string, mode: CompanionMode): voi
 }
 
 export function resolveQrCompanionMode(requestedMode?: unknown): CompanionMode {
-  return requestedMode === 'android' ? 'android' : 'chrome';
+  return normalizeCompanionMode(requestedMode, 'android');
+}
+
+export function resolvePairingCompanionMode(requestedMode?: unknown): CompanionMode {
+  return normalizeCompanionMode(requestedMode, 'android');
 }
 
 export function getBrowserForCompanionMode(mode: CompanionMode): [string, string, string] {
-  return mode === 'android' ? Browsers.android('13') : Browsers.ubuntu('Chrome');
+  if (mode === 'android') return Browsers.android('13');
+  if (mode === 'smb_android') return ['13', 'SMBAndroid', ''];
+  return Browsers.ubuntu('Chrome');
 }
 
 /**
@@ -473,7 +502,8 @@ const CROCKFORD_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTVWXYZ';
 export async function requestVerifiedPairingCode(
   sock: WASocket,
   phoneNumber: string,
-  customPairingCode?: string
+  customPairingCode?: string,
+  companionMode: CompanionMode = 'android'
 ): Promise<string> {
   const cleanPhone = String(phoneNumber || '').replace(/\D/g, '');
   if (!cleanPhone) {
@@ -563,7 +593,12 @@ export async function requestVerifiedPairingCode(
           {
             tag: 'companion_platform_display',
             attrs: {},
-            content: 'Chrome (Ubuntu)',
+            content:
+              companionMode === 'smb_android'
+                ? 'WhatsApp Business (Android)'
+                : companionMode === 'android'
+                ? 'Android (13)'
+                : 'Chrome (Ubuntu)',
           },
           {
             tag: 'link_code_pairing_nonce',
@@ -828,7 +863,15 @@ class WhatsAppService {
   private ephemeralPairTimer: NodeJS.Timeout | null = null;
   private activePairSessions = new Map<
     string,
-    { sock: WASocket; dir: string; code: string; customCode?: string; createdAt: number; timer: NodeJS.Timeout }
+    {
+      sock: WASocket;
+      dir: string;
+      code: string;
+      customCode?: string;
+      companionMode: CompanionMode;
+      createdAt: number;
+      timer: NodeJS.Timeout;
+    }
   >();
   private pairingCodeGeneratedAt = 0;
   private secondarySessions = new Map<string, { sock: WASocket; dir: string }>();
@@ -4167,7 +4210,7 @@ class WhatsAppService {
     }
   }
 
-  public async initWhatsApp(forPairingNumber?: string): Promise<WASocket> {
+  public async initWhatsApp(forPairingNumber?: string, requestedMode?: CompanionMode): Promise<WASocket> {
     if (
       this.isInitializing &&
       !forPairingNumber &&
@@ -4208,16 +4251,16 @@ class WhatsAppService {
       this.connectingStartedAt = forPairingNumber ? null : Date.now();
       this.setConnectionState(forPairingNumber ? 'pairing' : 'connecting');
       const companionMode: CompanionMode = forPairingNumber
-        ? 'chrome'
+        ? resolvePairingCompanionMode(requestedMode)
         : readCompanionMode(this.sessionDir);
       if (forPairingNumber) {
-        writeCompanionMode(this.sessionDir, 'chrome');
+        writeCompanionMode(this.sessionDir, companionMode);
       } else if (!fs.existsSync(path.join(this.sessionDir, COMPANION_MODE_FILE))) {
         writeCompanionMode(this.sessionDir, companionMode);
       }
       const waVersion = await this.getLatestWaVersion();
       this.addLog(
-        `Connecting to WhatsApp servers (v${waVersion.join('.')}, ${companionMode === 'android' ? 'Android Companion' : 'Ubuntu Chrome Web'} identity)...`,
+        `Connecting to WhatsApp servers (v${waVersion.join('.')}, ${describeCompanionMode(companionMode)} identity)...`,
         'info'
       );
 
@@ -4245,7 +4288,7 @@ class WhatsAppService {
         getMessage: async (key: any) => getBaileysMessageForRetry(key),
       });
 
-      (sock as any).__isAndroidCompanion = companionMode === 'android';
+      (sock as any).__isAndroidCompanion = isAndroidCompanionMode(companionMode);
       this.attachOutgoingRetryCache(sock);
       this.sock = sock;
 
@@ -9735,7 +9778,7 @@ class WhatsAppService {
         getMessage: async (key: any) => getBaileysMessageForRetry(key),
       });
 
-      (liveSock as any).__isAndroidCompanion = secCompanionMode === 'android';
+      (liveSock as any).__isAndroidCompanion = isAndroidCompanionMode(secCompanionMode);
       this.attachOutgoingRetryCache(liveSock);
 
       liveSock.ev.on('creds.update', () => {
@@ -9768,16 +9811,16 @@ class WhatsAppService {
             }
           }
 
-          // If the owner scanned QR (Android Companion mode) with the SAME phone number as an
-          // already-connected Chrome Web primary session, promote the new Android session to primary!
+          // If the owner re-paired the SAME phone number as an already-connected primary session
+          // (e.g. upgrading from Chrome Web to WhatsApp/Business Android Companion for View-Once),
+          // promote the newly paired session cleanly to primary!
           const currentPrimaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
           const currentPrimaryMode = readCompanionMode(this.sessionDir);
           if (
             !options.isRestore &&
-            secCompanionMode === 'android' &&
             currentPrimaryPhone &&
             linkedPhone === currentPrimaryPhone &&
-            currentPrimaryMode !== 'android'
+            (isAndroidCompanionMode(secCompanionMode) || currentPrimaryMode !== secCompanionMode)
           ) {
             try {
               const oldPrimary = this.sock;
@@ -9804,7 +9847,7 @@ class WhatsAppService {
                   } catch {}
                 }
               }
-              writeCompanionMode(this.sessionDir, 'android');
+              writeCompanionMode(this.sessionDir, secCompanionMode);
               promotedToPrimary = true;
               this.sock = liveSock;
               this.setConnectionState('open');
@@ -9831,7 +9874,7 @@ class WhatsAppService {
                 pairedAt: Date.now(),
               };
               this.addLog(
-                `✅ Upgraded primary session (+${linkedPhone}) to Android Companion mode via ${sourceLabel} (View-Once Ready)!`,
+                `✅ Upgraded primary session (+${linkedPhone}) to ${describeCompanionMode(secCompanionMode)} via ${sourceLabel}!`,
                 'success'
               );
               this.warmUpSocketForInstantMenu(liveSock);
@@ -10010,7 +10053,7 @@ class WhatsAppService {
    * Spawns a fresh isolated Baileys socket for QR pairing without disconnecting
    * or touching the active primary WhatsApp bot session.
    */
-  private async createEphemeralQrSession(companionMode: CompanionMode = 'chrome'): Promise<{ qr: string; expiresIn: number; isolated: boolean; companionMode: CompanionMode }> {
+  private async createEphemeralQrSession(companionMode: CompanionMode = 'android'): Promise<{ qr: string; expiresIn: number; isolated: boolean; companionMode: CompanionMode }> {
     this.cleanupEphemeralQrSession();
 
     const tempRoot = path.join(this.dataRoot, 'temp_qr_sessions');
@@ -10023,7 +10066,7 @@ class WhatsAppService {
     const waVersion = await this.getLatestWaVersion();
 
     this.addLog(
-      `Initiating isolated live QR pairing session (${companionMode === 'android' ? 'Android Companion' : 'Chrome Web — WhatsApp & Business Compatible'})...`,
+      `Initiating isolated live QR pairing session (${describeCompanionMode(companionMode)})...`,
       'info'
     );
 
@@ -10046,7 +10089,7 @@ class WhatsAppService {
       getMessage: async (key: any) => getBaileysMessageForRetry(key),
     });
 
-    (tempSock as any).__isAndroidCompanion = companionMode === 'android';
+    (tempSock as any).__isAndroidCompanion = isAndroidCompanionMode(companionMode);
     this.attachOutgoingRetryCache(tempSock);
     this.ephemeralQrSock = tempSock;
     this.ephemeralQrDir = tempDir;
@@ -10184,6 +10227,7 @@ class WhatsAppService {
   private async createEphemeralPairingCodeSession(
     cleanPhone: string,
     targetCode?: string,
+    companionMode: CompanionMode = 'android',
     allowVersionRetry = true
   ): Promise<string> {
     // Reuse an already-live pairing socket for this exact phone number (within 55s)
@@ -10193,7 +10237,8 @@ class WhatsAppService {
       existingActive &&
       Date.now() - existingActive.createdAt < 55000 &&
       (existingActive.sock as any)?.ws?.isOpen &&
-      (existingActive.customCode || '') === (targetCode || '')
+      (existingActive.customCode || '') === (targetCode || '') &&
+      existingActive.companionMode === companionMode
     ) {
       this.addLog(
         `Reusing live pairing code ${existingActive.code} for +${cleanPhone} (socket still active).`,
@@ -10212,16 +10257,14 @@ class WhatsAppService {
     const tempRoot = path.join(this.dataRoot, 'temp_pair_sessions');
     const tempDir = path.join(tempRoot, `pair_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
     fs.mkdirSync(tempDir, { recursive: true });
-    // Always use canonical Ubuntu Chrome Web identity for Pairing Code so BOTH
-    // WhatsApp Messenger and WhatsApp Business accept the code cleanly without "Couldn't link device".
-    writeCompanionMode(tempDir, 'chrome');
+    writeCompanionMode(tempDir, companionMode);
 
     const logger = pino({ level: 'silent' });
     const { state, saveCreds } = await useMultiFileAuthState(tempDir);
     const waVersion = await this.getLatestWaVersion(!allowVersionRetry);
 
     this.addLog(
-      `Initiating isolated pairing handshake for +${cleanPhone}${targetCode ? ` [${targetCode}]` : ''} (v${waVersion.join('.')})...`,
+      `Initiating isolated pairing handshake for +${cleanPhone}${targetCode ? ` [${targetCode}]` : ''} (v${waVersion.join('.')}, ${describeCompanionMode(companionMode)})...`,
       'info'
     );
 
@@ -10233,7 +10276,7 @@ class WhatsAppService {
       },
       logger,
       printQRInTerminal: false,
-      browser: getBrowserForCompanionMode('chrome'),
+      browser: getBrowserForCompanionMode(companionMode),
       qrTimeout: 120000,
       syncFullHistory: false,
       shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
@@ -10245,7 +10288,7 @@ class WhatsAppService {
       getMessage: async (key: any) => getBaileysMessageForRetry(key),
     });
 
-    (tempSock as any).__isAndroidCompanion = false;
+    (tempSock as any).__isAndroidCompanion = isAndroidCompanionMode(companionMode);
     (tempSock as any).__sessionPhoneOverride = cleanPhone;
     this.attachOutgoingRetryCache(tempSock);
     this.attachMessageHandler(tempSock, cleanPhone);
@@ -10323,7 +10366,7 @@ class WhatsAppService {
           `Isolated pairing handshake closed (code ${handshakeCloseCode}). Retrying once with fresh live WA Web version...`,
           'warn'
         );
-        return await this.createEphemeralPairingCodeSession(cleanPhone, targetCode, false);
+        return await this.createEphemeralPairingCodeSession(cleanPhone, targetCode, companionMode, false);
       }
       throw handshakeErr;
     }
@@ -10331,7 +10374,7 @@ class WhatsAppService {
     // Single-shot verified pairing IQ per clean socket (never send duplicate nonce=0 on the same socket!)
     let code = '';
     try {
-      code = await requestVerifiedPairingCode(tempSock, cleanPhone, targetCode);
+      code = await requestVerifiedPairingCode(tempSock, cleanPhone, targetCode, companionMode);
     } catch (err: any) {
       clearTimeout(sessionTimer);
       try {
@@ -10361,6 +10404,7 @@ class WhatsAppService {
       dir: tempDir,
       code,
       customCode: targetCode,
+      companionMode,
       createdAt: Date.now(),
       timer: sessionTimer,
     });
@@ -10819,8 +10863,13 @@ class WhatsAppService {
     }
   }
 
-  public async requestPairingCode(phone: string, requestedCustomCode?: string): Promise<string> {
+  public async requestPairingCode(
+    phone: string,
+    requestedCustomCode?: string,
+    requestedMode?: CompanionMode
+  ): Promise<string> {
     const cleanPhone = normalizePhoneNumber(phone);
+    const companionMode: CompanionMode = resolvePairingCompanionMode(requestedMode);
 
     // Prevent duplicate simultaneous pairing requests
     if (this.isPairingInProgress) {
@@ -10847,16 +10896,17 @@ class WhatsAppService {
 
     // If primary bot is already connected/registered, use an isolated ephemeral socket so primary stays online
     if (this.connectionState === 'open' || this.hasRegisteredSession()) {
-      return await this.createEphemeralPairingCodeSession(cleanPhone, targetCode);
+      return await this.createEphemeralPairingCodeSession(cleanPhone, targetCode, companionMode);
     }
 
-    // Reuse an already-live primary pairing code if the same number clicks twice within 55s
+    // Reuse an already-live primary pairing code if the same number clicks twice within 55s with the same companion mode
     if (
       this.connectionState === 'pairing' &&
       this.pairingCode &&
       this.phoneNumber === cleanPhone &&
       Date.now() - this.pairingCodeGeneratedAt < 55000 &&
       (this.sock as any)?.ws?.isOpen &&
+      readCompanionMode(this.sessionDir) === companionMode &&
       (!targetCode || this.pairingCode === targetCode)
     ) {
       this.addLog(`Reusing live primary pairing code ${this.pairingCode} for +${cleanPhone}.`, 'info');
@@ -10869,7 +10919,7 @@ class WhatsAppService {
     this.welcomeMessageSent = false;
 
     this.addLog(
-      `Initiating pairing handshake for WhatsApp: +${cleanPhone}${targetCode ? ` with custom code [${targetCode}]` : ''}...`,
+      `Initiating pairing handshake for WhatsApp: +${cleanPhone}${targetCode ? ` with custom code [${targetCode}]` : ''} (${describeCompanionMode(companionMode)})...`,
       'info'
     );
 
@@ -10892,7 +10942,7 @@ class WhatsAppService {
           this.cachedWaVersion = null;
           this.cleanSessionFolder();
         }
-        sock = await this.initWhatsApp(cleanPhone);
+        sock = await this.initWhatsApp(cleanPhone, companionMode);
 
         let handshakeCloseCode: number | undefined;
         try {
@@ -10961,7 +11011,7 @@ class WhatsAppService {
       }
 
       // Single-shot verified pairing IQ per clean socket (no duplicate nonce=0 retries on same socket!)
-      const code = await requestVerifiedPairingCode(sock, cleanPhone, targetCode);
+      const code = await requestVerifiedPairingCode(sock, cleanPhone, targetCode, companionMode);
 
       if (!code || typeof code !== 'string' || code.length < 6) {
         throw new Error('Failed to generate genuine WhatsApp pairing code. Please check your phone number and try again.');
@@ -10984,7 +11034,7 @@ class WhatsAppService {
   }
 
   public async requestQrSession(
-    requestedMode: CompanionMode = 'chrome'
+    requestedMode: CompanionMode = 'android'
   ): Promise<{ qr: string; expiresIn: number; isolated?: boolean; companionMode?: CompanionMode }> {
     const companionMode: CompanionMode = resolveQrCompanionMode(requestedMode);
     // If primary bot is already connected or has a registered session, never block QR generation
@@ -11006,7 +11056,7 @@ class WhatsAppService {
 
     this.pendingPrimaryPairMethod = 'qr';
     this.addLog(
-      `Initiating live QR pairing session (${companionMode === 'android' ? 'Android Companion' : 'Chrome Web — WhatsApp & Business Compatible'})...`,
+      `Initiating live QR pairing session (${describeCompanionMode(companionMode)})...`,
       'info'
     );
     this.cleanSessionFolder();

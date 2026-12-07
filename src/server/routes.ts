@@ -2,7 +2,13 @@ import fs from 'fs';
 import path from 'path';
 import AdmZip from 'adm-zip';
 import { Router, Request, Response } from 'express';
-import { whatsappService, resolveImageBuffer, invalidateMenuImageCache } from './whatsapp.ts';
+import {
+  whatsappService,
+  resolveImageBuffer,
+  invalidateMenuImageCache,
+  resolvePairingCompanionMode,
+  resolveQrCompanionMode,
+} from './whatsapp.ts';
 import {
   validatePhoneNumber,
   sanitizePairingCode,
@@ -384,7 +390,8 @@ apiRouter.get('/pairing/status', async (req: Request, res: Response) => {
 
 // Request real Baileys pairing code (supports both /pair and /pairing/request + Multi-Server Cluster Load Balancing)
 const handlePairingRequest = async (req: Request, res: Response) => {
-  const { phone, phoneNumber, customCode, forwardedByCluster } = req.body || {};
+  const { phone, phoneNumber, customCode, forwardedByCluster, mode: requestedMode } = req.body || {};
+  const companionMode = resolvePairingCompanionMode(requestedMode);
   const targetPhone = phone || phoneNumber;
 
   const validation = validatePhoneNumber(targetPhone);
@@ -468,12 +475,14 @@ const handlePairingRequest = async (req: Request, res: Response) => {
               nodeName: manual.nodeName,
               phone: validation.normalized,
               customCode: requestedCode,
+              mode: companionMode,
               primaryOrigin: primaryPublicUrl,
             });
             return res.json({
               success: true,
               code: forwarded.code,
               expiresIn: forwarded.expiresIn,
+              companionMode,
               node: manual.nodeName,
               routedNodeId: manual.nodeId,
               data: {
@@ -481,6 +490,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
                 formattedCode: forwarded.formattedCode,
                 phone: validation.normalized,
                 isCustomCode: isCustom,
+                companionMode,
                 expiresInSeconds: 60,
                 node: manual.nodeName,
                 routedNodeId: manual.nodeId,
@@ -540,12 +550,14 @@ const handlePairingRequest = async (req: Request, res: Response) => {
               nodeName: decision.nodeName,
               phone: validation.normalized,
               customCode: requestedCode,
+              mode: companionMode,
               primaryOrigin: primaryPublicUrl,
             });
             return res.json({
               success: true,
               code: forwarded.code,
               expiresIn: forwarded.expiresIn,
+              companionMode,
               node: decision.nodeName,
               routedNodeId: decision.nodeId,
               data: {
@@ -553,6 +565,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
                 formattedCode: forwarded.formattedCode,
                 phone: validation.normalized,
                 isCustomCode: isCustom,
+                companionMode,
                 expiresInSeconds: 60,
                 node: decision.nodeName,
                 routedNodeId: decision.nodeId,
@@ -591,7 +604,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
 
     // 3. Local Node Baileys WhatsApp handshake (up to 25s)
     const rawCode = await Promise.race([
-      whatsappService.requestPairingCode(validation.normalized, requestedCode),
+      whatsappService.requestPairingCode(validation.normalized, requestedCode, companionMode),
       new Promise<string>((_, reject) =>
         setTimeout(
           () =>
@@ -616,6 +629,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
       success: true,
       code: cleanCode,
       expiresIn: 120,
+      companionMode,
       node: nodeLabel,
       routedNodeId: '1',
       data: {
@@ -623,6 +637,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
         formattedCode,
         phone: validation.normalized,
         isCustomCode: isCustom,
+        companionMode,
         expiresInSeconds: 60,
         node: nodeLabel,
         routedNodeId: '1',
@@ -645,7 +660,7 @@ apiRouter.post('/pairing/request', handlePairingRequest);
 // Request live QR session payload for QR tab (supports manual server selection + Smart Auto least-paired + 50-slot cap)
 apiRouter.post('/pair/qr', async (req: Request, res: Response) => {
   try {
-    const mode = req.body?.mode === 'android' ? 'android' : 'chrome';
+    const mode = resolveQrCompanionMode(req.body?.mode);
     const isForwarded = Boolean(req.body?.forwardedByCluster || req.headers['x-cluster-forwarded'] === '1');
     const primaryPublicUrl = resolvePrimaryPublicUrl();
     if (isForwarded && typeof req.body?.primaryOrigin === 'string' && req.body.primaryOrigin.trim()) {

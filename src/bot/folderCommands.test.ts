@@ -644,10 +644,10 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
     const missingReply = sentMessages.slice(beforeMissing).find((m) => typeof m.content?.text === 'string');
     const missingReplyText = String(missingReply?.content?.text || '');
     assert.ok(
-      missingReplyText.includes('QR Code') &&
-        missingReplyText.includes('Chrome Web') &&
-        !missingReplyText.includes('Re-pair your number once (Pairing Code'),
-      `Expected honest Chrome Web / QR Code guidance without misleading Pairing Code upgrade claim, got: ${missingReplyText}`
+      missingReplyText.includes('Chrome Web') &&
+        missingReplyText.includes('WhatsApp Business') &&
+        missingReplyText.includes('re-pair'),
+      `Expected clear Chrome Web re-pair guidance mentioning WhatsApp & WhatsApp Business mode, got: ${missingReplyText}`
     );
 
     // 10) Verify companion mode helpers return Android browser for QR and Ubuntu Chrome for pairing-code/legacy
@@ -659,17 +659,70 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
       writeCompanionMode,
       getBrowserForCompanionMode,
       resolveQrCompanionMode,
+      resolvePairingCompanionMode,
+      isAndroidCompanionMode,
     } = await import('../server/whatsapp.ts');
     const tmpModeDir = fsSync.mkdtempSync(pathMod.join(osMod.tmpdir(), 'vo-mode-'));
     try {
-      assert.equal(resolveQrCompanionMode(undefined), 'chrome');
+      assert.equal(resolveQrCompanionMode(undefined), 'android');
       assert.equal(resolveQrCompanionMode('chrome'), 'chrome');
       assert.equal(resolveQrCompanionMode('android'), 'android');
+      assert.equal(resolveQrCompanionMode('smb_android'), 'smb_android');
+      assert.equal(resolveQrCompanionMode('business'), 'smb_android');
+      assert.equal(resolvePairingCompanionMode(undefined), 'android');
+      assert.equal(resolvePairingCompanionMode('smb_android'), 'smb_android');
+      assert.equal(resolvePairingCompanionMode('chrome'), 'chrome');
+      assert.equal(isAndroidCompanionMode('android'), true);
+      assert.equal(isAndroidCompanionMode('smb_android'), true);
+      assert.equal(isAndroidCompanionMode('chrome'), false);
+      // Missing companion_mode.json defaults to chrome so legacy Chrome sessions never break on reconnect
       assert.equal(readCompanionMode(tmpModeDir), 'chrome');
       assert.deepEqual(getBrowserForCompanionMode('chrome'), baileys.Browsers.ubuntu('Chrome'));
       writeCompanionMode(tmpModeDir, 'android');
       assert.equal(readCompanionMode(tmpModeDir), 'android');
       assert.deepEqual(getBrowserForCompanionMode('android'), baileys.Browsers.android('13'));
+      writeCompanionMode(tmpModeDir, 'smb_android');
+      assert.equal(readCompanionMode(tmpModeDir), 'smb_android');
+      assert.deepEqual(getBrowserForCompanionMode('smb_android'), ['13', 'SMBAndroid', '']);
+
+      // Verify patched Baileys validate-connection produces exact ANDROID (0), SMB_ANDROID (10), and WEB (14) payloads
+      const { generateRegistrationNode } = await import('@whiskeysockets/baileys/lib/Utils/validate-connection.js');
+      const fakeRegCreds: any = {
+        registrationId: 12345,
+        signedPreKey: {
+          keyId: 1,
+          keyPair: { public: Buffer.alloc(32, 1), private: Buffer.alloc(32, 4) },
+          signature: Buffer.alloc(64, 2),
+        },
+        signedIdentityKey: { public: Buffer.alloc(32, 3), private: Buffer.alloc(32, 5) },
+      };
+      const baseCfg: any = { version: [2, 3000, 1020000000], syncFullHistory: false, countryCode: 'US' };
+      const regAndroid = generateRegistrationNode(fakeRegCreds, {
+        ...baseCfg,
+        browser: getBrowserForCompanionMode('android'),
+      });
+      assert.equal(regAndroid.userAgent?.platform, baileys.proto.ClientPayload.UserAgent.Platform.ANDROID);
+      assert.equal(regAndroid.webInfo, null);
+      const devAndroid = baileys.proto.DeviceProps.decode(regAndroid.devicePairingData!.deviceProps!);
+      assert.equal(devAndroid.platformType, baileys.proto.DeviceProps.PlatformType.ANDROID_PHONE);
+
+      const regBusiness = generateRegistrationNode(fakeRegCreds, {
+        ...baseCfg,
+        browser: getBrowserForCompanionMode('smb_android'),
+      });
+      assert.equal(regBusiness.userAgent?.platform, baileys.proto.ClientPayload.UserAgent.Platform.SMB_ANDROID);
+      assert.equal(regBusiness.webInfo, null);
+      const devBusiness = baileys.proto.DeviceProps.decode(regBusiness.devicePairingData!.deviceProps!);
+      assert.equal(devBusiness.platformType, baileys.proto.DeviceProps.PlatformType.ANDROID_PHONE);
+
+      const regChrome = generateRegistrationNode(fakeRegCreds, {
+        ...baseCfg,
+        browser: getBrowserForCompanionMode('chrome'),
+      });
+      assert.equal(regChrome.userAgent?.platform, baileys.proto.ClientPayload.UserAgent.Platform.WEB);
+      assert.ok(regChrome.webInfo);
+      const devChrome = baileys.proto.DeviceProps.decode(regChrome.devicePairingData!.deviceProps!);
+      assert.equal(devChrome.platformType, baileys.proto.DeviceProps.PlatformType.CHROME);
     } finally {
       fsSync.rmSync(tmpModeDir, { recursive: true, force: true });
     }
@@ -1023,15 +1076,22 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
         return { tag: 'iq', attrs: { type: 'result' } };
       },
     };
-    const randomCode = await requestVerifiedPairingCode(fakePairSock, '923402748529');
+    const randomCode = await requestVerifiedPairingCode(fakePairSock, '923402748529', undefined, 'android');
     assert.match(randomCode, /^[1-9A-HJ-NP-TV-Z]{8}$/, 'Expected random 8-char Crockford pairing code');
     assert.equal(emittedCreds?.pairingCode, randomCode);
     assert.equal(emittedCreds?.me?.id, '923402748529@s.whatsapp.net');
     const regContent = sentPairingIq?.content?.[0]?.content || [];
     const platformIdNode = regContent.find((n: any) => n.tag === 'companion_platform_id');
+    const platformDisplayNode = regContent.find((n: any) => n.tag === 'companion_platform_display');
     const wrappedPubNode = regContent.find((n: any) => n.tag === 'link_code_pairing_wrapped_companion_ephemeral_pub');
     assert.equal(platformIdNode?.content, '1', 'Expected companion_platform_id to be canonical 1 for Messenger & Business');
+    assert.equal(platformDisplayNode?.content, 'Android (13)');
     assert.equal(wrappedPubNode?.content?.length, 32 + 16 + 32, 'Expected salt(32)+iv(16)+cipheredPub(32) wrapped key');
+
+    await requestVerifiedPairingCode(fakePairSock, '923402748529', undefined, 'smb_android');
+    const bizRegContent = sentPairingIq?.content?.[0]?.content || [];
+    const bizDisplayNode = bizRegContent.find((n: any) => n.tag === 'companion_platform_display');
+    assert.equal(bizDisplayNode?.content, 'WhatsApp Business (Android)');
 
     // Verify 429 rate-overlimit is caught immediately instead of returning a dead code
     const rateLimitedSock: any = {

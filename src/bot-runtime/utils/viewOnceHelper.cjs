@@ -860,7 +860,7 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
       throw new Error(
         isAndroid
           ? 'WhatsApp did not deliver the media payload for this view-once message (it may have already been opened or sent before the bot connected).'
-          : 'WhatsApp did not deliver this view-once media to your Chrome Web linked session (already opened on phone or withheld by primary device). Keep the view-once unopened before replying .vv, or link via QR Code Android mode on regular WhatsApp.'
+          : 'WhatsApp does not send View-Once media to old Chrome Web sessions. Please re-pair your number once from the Pairing Portal in WhatsApp (or WhatsApp Business) mode to enable native .vv delivery.'
       );
     }
     throw new Error('Unsupported view-once message type.');
@@ -889,7 +889,7 @@ async function downloadViewOnceMedia(sock, ctx, inspected) {
     throw new Error(
       isAndroid
         ? 'WhatsApp stripped the view-once media link (it may have expired or been opened before delivery). Ask the sender to resend it.'
-        : 'WhatsApp did not deliver this view-once media to your Chrome Web linked session (already opened on phone or withheld by primary device). Keep the view-once unopened before replying .vv, or link via QR Code Android mode on regular WhatsApp.'
+        : 'WhatsApp does not send View-Once media to old Chrome Web sessions. Please re-pair your number once from the Pairing Portal in WhatsApp (or WhatsApp Business) mode to enable native .vv delivery.'
     );
   }
 

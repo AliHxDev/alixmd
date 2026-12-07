@@ -855,6 +855,7 @@ class ClusterLoadBalancerService {
     nodeName: string;
     phone: string;
     customCode?: string;
+    mode?: 'android' | 'smb_android' | 'chrome';
     primaryOrigin?: string | null;
   }): Promise<{
     code: string;
@@ -870,6 +871,7 @@ class ClusterLoadBalancerService {
       {
         phone: params.phone,
         ...(params.customCode ? { customCode: params.customCode } : {}),
+        ...(params.mode ? { mode: params.mode } : {}),
         ...(cleanPrimary ? { primaryOrigin: cleanPrimary } : {}),
         forwardedByCluster: true,
       },
@@ -918,7 +920,7 @@ class ClusterLoadBalancerService {
   public async forwardQrRequestToWorker(params: {
     workerUrl: string;
     nodeName: string;
-    mode: 'android' | 'chrome';
+    mode: 'android' | 'smb_android' | 'chrome';
     primaryOrigin?: string | null;
   }): Promise<{
     qr: string;
