@@ -111,8 +111,8 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
     'Your real pairing code will appear here after the backend responds.'
   );
 
-  // Companion app mode for native View-Once (.vv) support across WhatsApp & WhatsApp Business
-  const [companionApp, setCompanionApp] = useState<'android' | 'smb_android' | 'chrome'>('android');
+  // Step 1 of Live QR Scan: user chooses WhatsApp / WA Business before QR pairing step appears
+  const [companionApp, setCompanionApp] = useState<'android' | 'smb_android' | 'chrome' | null>(null);
 
   // Live QR state
   const [isRequestingQr, setIsRequestingQr] = useState(false);
@@ -652,7 +652,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
-        body: JSON.stringify({ nodeId: selectedNodeId || 'auto', mode: companionApp }),
+        body: JSON.stringify({ nodeId: selectedNodeId || 'auto', mode: companionApp || 'android' }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.success === false) {
@@ -1207,7 +1207,12 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                     role="tab"
                     aria-selected={activeMode === 'qr'}
                     aria-controls="panel-qr"
-                    onClick={() => setActiveMode('qr')}
+                    onClick={() => {
+                      setActiveMode('qr');
+                      if (!qrDataUrl) {
+                        setCompanionApp(null);
+                      }
+                    }}
                     className={`inline-flex items-center justify-center gap-2 rounded-lg px-3.5 py-2.5 text-xs sm:text-sm font-bold cursor-pointer transition-all whitespace-nowrap ${
                       activeMode === 'qr'
                         ? 'portal-cobalt-btn'
@@ -1273,77 +1278,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                   )}
                 </div>
 
-                {/* WhatsApp App Selector (Live QR Scan only — links as Android (Chrome) for native .vv) */}
-                {activeMode === 'qr' && (
-                  <div className="rounded-xl border border-slate-200/90 bg-slate-50/90 p-2.5 sm:p-3 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600">
-                        WhatsApp App
-                      </span>
-                      <span
-                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
-                          companionApp === 'chrome'
-                            ? 'text-slate-600 bg-slate-100 border-slate-200'
-                            : 'text-emerald-700 bg-emerald-50 border-emerald-200/80'
-                        }`}
-                      >
-                        {companionApp === 'chrome' ? 'Universal Web' : 'Android (Chrome) · .vv Ready'}
-                      </span>
-                    </div>
-                    <div
-                      className="grid grid-cols-3 gap-1.5"
-                      role="group"
-                      aria-label="WhatsApp app type"
-                    >
-                      <button
-                        id="app-mode-whatsapp"
-                        type="button"
-                        aria-pressed={companionApp === 'android'}
-                        onClick={() => setCompanionApp('android')}
-                        className={`rounded-lg px-2 py-2 text-[11px] font-bold border transition-colors cursor-pointer ${
-                          companionApp === 'android'
-                            ? 'bg-blue-700 text-white border-blue-700 shadow-sm'
-                            : 'bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:text-blue-700'
-                        }`}
-                      >
-                        WhatsApp
-                      </button>
-                      <button
-                        id="app-mode-business"
-                        type="button"
-                        aria-pressed={companionApp === 'smb_android'}
-                        onClick={() => setCompanionApp('smb_android')}
-                        className={`rounded-lg px-2 py-2 text-[11px] font-bold border transition-colors cursor-pointer ${
-                          companionApp === 'smb_android'
-                            ? 'bg-blue-700 text-white border-blue-700 shadow-sm'
-                            : 'bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:text-blue-700'
-                        }`}
-                      >
-                        WA Business
-                      </button>
-                      <button
-                        id="app-mode-web"
-                        type="button"
-                        aria-pressed={companionApp === 'chrome'}
-                        onClick={() => setCompanionApp('chrome')}
-                        className={`rounded-lg px-2 py-2 text-[11px] font-bold border transition-colors cursor-pointer ${
-                          companionApp === 'chrome'
-                            ? 'bg-slate-800 text-white border-slate-800 shadow-sm'
-                            : 'bg-white text-slate-600 border-slate-200 hover:border-slate-400'
-                        }`}
-                      >
-                        Web Mode
-                      </button>
-                    </div>
-                    <p className="text-[11px] text-slate-500 leading-snug">
-                      {companionApp === 'android'
-                        ? 'Links as Android (Chrome) on regular WhatsApp — native .vv View-Once supported.'
-                        : companionApp === 'smb_android'
-                          ? 'Links as Android (Chrome) on WhatsApp Business — native .vv View-Once supported.'
-                          : 'Universal Chrome Web fallback (works on either app, but WhatsApp restricts .vv View-Once on Web).'}
-                    </p>
-                  </div>
-                )}
+
 
                 {/* Panel 1: 8-Digit Code */}
                 {activeMode === 'pair' ? (
@@ -1453,7 +1388,12 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                       Works on WhatsApp &amp; WhatsApp Business — or use{' '}
                       <button
                         type="button"
-                        onClick={() => setActiveMode('qr')}
+                        onClick={() => {
+                          setActiveMode('qr');
+                          if (!qrDataUrl) {
+                            setCompanionApp(null);
+                          }
+                        }}
                         className="font-semibold text-blue-700 hover:underline cursor-pointer"
                       >
                         Live QR Scan
@@ -1504,76 +1444,191 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                     aria-labelledby="tab-qr"
                     className="space-y-4 text-center"
                   >
-                    <div
-                      id="qr-scanner-stage"
-                      className="relative overflow-hidden mx-auto w-52 h-52 sm:w-56 sm:h-56 rounded-2xl border border-blue-200/80 bg-white grid place-items-center p-3.5 sm:p-4 shadow-sm"
-                    >
-                      {/* 2D Optical Viewfinder Corner Brackets */}
-                      <span
-                        className="pointer-events-none absolute top-2.5 left-2.5 h-5 w-5 border-t-[2.5px] border-l-[2.5px] border-emerald-500 rounded-tl-md z-20"
-                        aria-hidden="true"
-                      />
-                      <span
-                        className="pointer-events-none absolute top-2.5 right-2.5 h-5 w-5 border-t-[2.5px] border-r-[2.5px] border-emerald-500 rounded-tr-md z-20"
-                        aria-hidden="true"
-                      />
-                      <span
-                        className="pointer-events-none absolute bottom-2.5 left-2.5 h-5 w-5 border-b-[2.5px] border-l-[2.5px] border-emerald-500 rounded-bl-md z-20"
-                        aria-hidden="true"
-                      />
-                      <span
-                        className="pointer-events-none absolute bottom-2.5 right-2.5 h-5 w-5 border-b-[2.5px] border-r-[2.5px] border-emerald-500 rounded-br-md z-20"
-                        aria-hidden="true"
-                      />
-
-                      {/* Animated 2D Bright Emerald Laser Sweep Assembly */}
+                    {companionApp === null ? (
                       <div
-                        id="qr-laser-sweep"
-                        className="pointer-events-none absolute left-2.5 right-2.5 top-4 h-11 flex items-center anim-2d-qr-laser z-10"
-                        aria-hidden="true"
+                        id="qr-app-step"
+                        className="rounded-2xl border border-slate-200/90 bg-slate-50/90 p-4 sm:p-5 space-y-3.5 text-left"
                       >
-                        <div className="w-full h-11 bg-gradient-to-b from-emerald-400/0 via-emerald-400/25 to-emerald-400/0 flex items-center">
-                          <div className="w-full h-[3px] rounded-full bg-gradient-to-r from-emerald-400/0 via-emerald-400 to-emerald-400/0 shadow-[0_0_14px_rgba(16,185,129,0.95),0_0_6px_rgba(52,211,153,1)]" />
-                        </div>
-                      </div>
-
-                      {qrDataUrl ? (
-                        <img
-                          src={qrDataUrl}
-                          alt="Live WhatsApp Pairing QR Code"
-                          className="relative z-0 w-full h-full object-contain rounded-lg"
-                        />
-                      ) : (
-                        <div className="relative z-0 space-y-2.5 px-3">
-                          <div className="h-12 w-12 rounded-2xl bg-blue-50 border border-blue-100 grid place-items-center mx-auto">
-                            <QrCode className="w-7 h-7 text-blue-600" />
-                          </div>
-                          <p className="text-xs font-medium text-slate-500 leading-relaxed">
-                            Tap below to generate a live WhatsApp QR code.
+                        <div className="space-y-1">
+                          <span className="inline-block text-[10px] font-extrabold uppercase tracking-wider text-blue-700 bg-blue-50 border border-blue-200/80 px-2 py-0.5 rounded-md">
+                            Step 1 of 2
+                          </span>
+                          <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
+                            Choose Your WhatsApp App
+                          </h3>
+                          <p className="text-xs text-slate-500 leading-relaxed">
+                            Select the app on your phone first so your QR pairs smoothly as Android (Chrome) with full .vv support.
                           </p>
                         </div>
-                      )}
-                    </div>
 
-                    <button
-                      id="generate-qr-btn"
-                      type="button"
-                      disabled={isRequestingQr}
-                      onClick={handleCreateQrSession}
-                      className="portal-cobalt-btn btn-2d-shimmer w-full rounded-xl px-5 py-3 text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-60"
-                    >
-                      <QrCode className="w-4 h-4" />
-                      <span>{isRequestingQr ? 'Generating QR…' : 'Generate Live QR Code'}</span>
-                    </button>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5" role="group" aria-label="Choose WhatsApp app">
+                          <button
+                            id="app-mode-whatsapp"
+                            type="button"
+                            onClick={() => {
+                              setCompanionApp('android');
+                              setQrDataUrl(null);
+                              setQrStatusNote('Open WhatsApp → Linked Devices → Link a Device → Scan QR.');
+                            }}
+                            className="group rounded-xl border border-slate-200 bg-white p-3.5 text-left hover:border-emerald-500 hover:bg-emerald-50/40 transition-all cursor-pointer shadow-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-sm font-extrabold text-slate-900 group-hover:text-emerald-800">
+                                WhatsApp
+                              </span>
+                              <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-emerald-600 group-hover:translate-x-0.5 transition-transform" />
+                            </div>
+                            <p className="mt-1 text-[11px] font-medium text-slate-500">
+                              Regular WhatsApp Messenger
+                            </p>
+                            <span className="mt-2 inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-md">
+                              Android (Chrome) · .vv Ready
+                            </span>
+                          </button>
 
-                    <p className="text-xs text-slate-500">{qrStatusNote}</p>
-                    <p className="text-[11px] font-medium text-emerald-700/90">
-                      {companionApp === 'android'
-                        ? 'WhatsApp Android Companion — native .vv View-Once ready'
-                        : companionApp === 'smb_android'
-                          ? 'WhatsApp Business Companion — native .vv View-Once ready'
-                          : 'WhatsApp Web Mode — compatible with both WhatsApp & WhatsApp Business'}
-                    </p>
+                          <button
+                            id="app-mode-business"
+                            type="button"
+                            onClick={() => {
+                              setCompanionApp('smb_android');
+                              setQrDataUrl(null);
+                              setQrStatusNote('Open WhatsApp Business → Linked Devices → Link a Device → Scan QR.');
+                            }}
+                            className="group rounded-xl border border-slate-200 bg-white p-3.5 text-left hover:border-blue-500 hover:bg-blue-50/40 transition-all cursor-pointer shadow-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-sm font-extrabold text-slate-900 group-hover:text-blue-800">
+                                WhatsApp Business
+                              </span>
+                              <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-blue-600 group-hover:translate-x-0.5 transition-transform" />
+                            </div>
+                            <p className="mt-1 text-[11px] font-medium text-slate-500">
+                              WA Business App
+                            </p>
+                            <span className="mt-2 inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-md">
+                              Android (Chrome) · .vv Ready
+                            </span>
+                          </button>
+                        </div>
+
+                        <div className="pt-1 text-center">
+                          <button
+                            id="app-mode-web"
+                            type="button"
+                            onClick={() => {
+                              setCompanionApp('chrome');
+                              setQrDataUrl(null);
+                              setQrStatusNote('Open WhatsApp or WA Business → Linked Devices → Scan QR.');
+                            }}
+                            className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 underline underline-offset-2 cursor-pointer"
+                          >
+                            Or continue with Universal Web Mode
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/90 bg-slate-50/90 px-3 py-2 text-left">
+                          <div className="min-w-0">
+                            <span className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                              Step 2 of 2 · Selected App
+                            </span>
+                            <span className="text-xs font-extrabold text-slate-800">
+                              {companionApp === 'android'
+                                ? 'WhatsApp · Android (Chrome)'
+                                : companionApp === 'smb_android'
+                                  ? 'WhatsApp Business · Android (Chrome)'
+                                  : 'Universal Web Mode'}
+                            </span>
+                          </div>
+                          <button
+                            id="change-qr-app-btn"
+                            type="button"
+                            onClick={() => {
+                              setCompanionApp(null);
+                              setQrDataUrl(null);
+                              setIsRequestingQr(false);
+                              setActivePairAttempt(null);
+                            }}
+                            className="shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-600 hover:text-blue-700 hover:border-blue-300 transition-colors cursor-pointer"
+                          >
+                            Change App
+                          </button>
+                        </div>
+
+                        <div
+                          id="qr-scanner-stage"
+                          className="relative overflow-hidden mx-auto w-52 h-52 sm:w-56 sm:h-56 rounded-2xl border border-blue-200/80 bg-white grid place-items-center p-3.5 sm:p-4 shadow-sm"
+                        >
+                          {/* 2D Optical Viewfinder Corner Brackets */}
+                          <span
+                            className="pointer-events-none absolute top-2.5 left-2.5 h-5 w-5 border-t-[2.5px] border-l-[2.5px] border-emerald-500 rounded-tl-md z-20"
+                            aria-hidden="true"
+                          />
+                          <span
+                            className="pointer-events-none absolute top-2.5 right-2.5 h-5 w-5 border-t-[2.5px] border-r-[2.5px] border-emerald-500 rounded-tr-md z-20"
+                            aria-hidden="true"
+                          />
+                          <span
+                            className="pointer-events-none absolute bottom-2.5 left-2.5 h-5 w-5 border-b-[2.5px] border-l-[2.5px] border-emerald-500 rounded-bl-md z-20"
+                            aria-hidden="true"
+                          />
+                          <span
+                            className="pointer-events-none absolute bottom-2.5 right-2.5 h-5 w-5 border-b-[2.5px] border-r-[2.5px] border-emerald-500 rounded-br-md z-20"
+                            aria-hidden="true"
+                          />
+
+                          {/* Animated 2D Bright Emerald Laser Sweep Assembly */}
+                          <div
+                            id="qr-laser-sweep"
+                            className="pointer-events-none absolute left-2.5 right-2.5 top-4 h-11 flex items-center anim-2d-qr-laser z-10"
+                            aria-hidden="true"
+                          >
+                            <div className="w-full h-11 bg-gradient-to-b from-emerald-400/0 via-emerald-400/25 to-emerald-400/0 flex items-center">
+                              <div className="w-full h-[3px] rounded-full bg-gradient-to-r from-emerald-400/0 via-emerald-400 to-emerald-400/0 shadow-[0_0_14px_rgba(16,185,129,0.95),0_0_6px_rgba(52,211,153,1)]" />
+                            </div>
+                          </div>
+
+                          {qrDataUrl ? (
+                            <img
+                              src={qrDataUrl}
+                              alt="Live WhatsApp Pairing QR Code"
+                              className="relative z-0 w-full h-full object-contain rounded-lg"
+                            />
+                          ) : (
+                            <div className="relative z-0 space-y-2.5 px-3">
+                              <div className="h-12 w-12 rounded-2xl bg-blue-50 border border-blue-100 grid place-items-center mx-auto">
+                                <QrCode className="w-7 h-7 text-blue-600" />
+                              </div>
+                              <p className="text-xs font-medium text-slate-500 leading-relaxed">
+                                Tap below to generate a live QR code for{' '}
+                                <span className="font-bold text-slate-700">
+                                  {companionApp === 'android'
+                                    ? 'WhatsApp'
+                                    : companionApp === 'smb_android'
+                                      ? 'WhatsApp Business'
+                                      : 'Web Mode'}
+                                </span>
+                                .
+                              </p>
+                            </div>
+                          )}
+                        </div>
+
+                        <button
+                          id="generate-qr-btn"
+                          type="button"
+                          disabled={isRequestingQr}
+                          onClick={handleCreateQrSession}
+                          className="portal-cobalt-btn btn-2d-shimmer w-full rounded-xl px-5 py-3 text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-60"
+                        >
+                          <QrCode className="w-4 h-4" />
+                          <span>{isRequestingQr ? 'Generating QR…' : 'Generate Live QR Code'}</span>
+                        </button>
+
+                        <p className="text-xs text-slate-500">{qrStatusNote}</p>
+                      </>
+                    )}
                   </div>
                 )}
                   </>

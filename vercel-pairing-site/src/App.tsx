@@ -120,7 +120,7 @@ export default function App() {
     .replace(/\/+$/, '');
 
   const [activeTab, setActiveTab] = useState<'code' | 'qr'>('code');
-  const [companionMode, setCompanionMode] = useState<'android' | 'smb_android' | 'chrome'>('android');
+  const [companionMode, setCompanionMode] = useState<'android' | 'smb_android' | 'chrome' | null>(null);
   const [phoneInput, setPhoneInput] = useState('');
   const [isGeneratingCode, setIsGeneratingCode] = useState(false);
   const [rawCode, setRawCode] = useState('');
@@ -430,7 +430,7 @@ export default function App() {
       const res = await fetch(`${apiBase}/api/pair/qr`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ nodeId: selectedNodeId, mode: companionMode }),
+        body: JSON.stringify({ nodeId: selectedNodeId, mode: companionMode || 'android' }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.success === false) {
@@ -732,7 +732,12 @@ export default function App() {
                 <button
                   id="tab-qr"
                   type="button"
-                  onClick={() => setActiveTab('qr')}
+                  onClick={() => {
+                    setActiveTab('qr');
+                    if (!qrPayload) {
+                      setCompanionMode(null);
+                    }
+                  }}
                   className={`py-2.5 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
                     activeTab === 'qr'
                       ? 'bg-emerald-400 text-slate-950 shadow'
@@ -743,40 +748,6 @@ export default function App() {
                   <span>QR Scan</span>
                 </button>
               </div>
-
-              {/* WhatsApp App Selector (QR Scan only — links as Android (Chrome) for native .vv) */}
-              {activeTab === 'qr' && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-semibold text-slate-300">WhatsApp App on Phone</span>
-                    <span className="text-[10px] text-emerald-300/90 font-mono">
-                      {companionMode === 'chrome' ? 'Universal Web' : 'Android (Chrome) · .vv Ready'}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-950/70 border border-white/[0.07]">
-                    {(
-                      [
-                        { id: 'android', label: 'WhatsApp' },
-                        { id: 'smb_android', label: 'WA Business' },
-                        { id: 'chrome', label: 'Web Mode' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setCompanionMode(opt.id)}
-                        className={`py-2 px-2 rounded-lg text-[11px] font-bold transition cursor-pointer ${
-                          companionMode === opt.id
-                            ? 'bg-emerald-400/20 text-emerald-300 border border-emerald-400/40'
-                            : 'text-slate-400 hover:text-white border border-transparent'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
 
               {/* 8-Digit Code Panel */}
               {activeTab === 'code' ? (
@@ -902,37 +873,133 @@ export default function App() {
                   </div>
                 </div>
               ) : (
-                /* QR Scan Panel */
+                /* QR Scan Panel (2-Step: Choose App -> Pair via QR) */
                 <div id="panel-qr" className="space-y-4">
-                  <div className="portal-code-box rounded-2xl p-5 flex flex-col items-center justify-center text-center min-h-[230px]">
-                    <div
-                      id="qr-code"
-                      className="p-3 rounded-2xl bg-white text-slate-950 shadow-lg flex items-center justify-center min-w-[186px] min-h-[186px]"
-                    >
-                      {qrPayload ? (
-                        renderDeterministicQrSvg(qrPayload)
-                      ) : (
-                        <div className="flex flex-col items-center justify-center text-slate-500 text-xs px-4 py-8 gap-2">
-                          <QrCode className="w-10 h-10 text-slate-400" />
-                          <span>Click Refresh QR Session below</span>
-                        </div>
-                      )}
-                    </div>
-                    <p id="qr-status" className="text-xs portal-muted mt-3">
-                      {qrStatusText}
-                    </p>
-                  </div>
+                  {companionMode === null ? (
+                    <div className="portal-code-box rounded-2xl p-4 sm:p-5 space-y-3.5">
+                      <div className="space-y-1">
+                        <span className="inline-block text-[10px] font-mono uppercase tracking-wider text-emerald-300 bg-emerald-400/10 border border-emerald-400/25 px-2 py-0.5 rounded-md">
+                          Step 1 of 2
+                        </span>
+                        <h3 className="text-sm font-bold text-white">Choose Your WhatsApp App</h3>
+                        <p className="text-xs portal-muted">
+                          Select which app you will scan with to link as Android (Chrome) with full .vv support.
+                        </p>
+                      </div>
 
-                  <button
-                    id="create-qr-btn"
-                    type="button"
-                    onClick={handleGenerateQr}
-                    disabled={isGeneratingQr}
-                    className="w-full py-3 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] border border-white/15 text-xs font-bold text-white transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isGeneratingQr ? 'animate-spin' : ''}`} />
-                    <span>{isGeneratingQr ? 'Requesting QR...' : 'Refresh QR Session'}</span>
-                  </button>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCompanionMode('android');
+                            setQrPayload(null);
+                          }}
+                          className="group rounded-xl p-3.5 text-left bg-slate-950/80 hover:bg-emerald-400/10 border border-white/10 hover:border-emerald-400/40 transition cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-white group-hover:text-emerald-300">
+                              WhatsApp
+                            </span>
+                            <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-emerald-300" />
+                          </div>
+                          <p className="text-[11px] portal-muted mt-1">Regular WhatsApp Messenger</p>
+                          <span className="mt-2 inline-block text-[10px] font-mono text-emerald-300/90">
+                            Android (Chrome) · .vv Ready
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCompanionMode('smb_android');
+                            setQrPayload(null);
+                          }}
+                          className="group rounded-xl p-3.5 text-left bg-slate-950/80 hover:bg-emerald-400/10 border border-white/10 hover:border-emerald-400/40 transition cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-white group-hover:text-emerald-300">
+                              WhatsApp Business
+                            </span>
+                            <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-emerald-300" />
+                          </div>
+                          <p className="text-[11px] portal-muted mt-1">WA Business App</p>
+                          <span className="mt-2 inline-block text-[10px] font-mono text-emerald-300/90">
+                            Android (Chrome) · .vv Ready
+                          </span>
+                        </button>
+                      </div>
+
+                      <div className="text-center pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCompanionMode('chrome');
+                            setQrPayload(null);
+                          }}
+                          className="text-[11px] text-slate-400 hover:text-white underline underline-offset-2 cursor-pointer"
+                        >
+                          Or continue with Universal Web Mode
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between gap-2 rounded-xl bg-slate-950/70 border border-white/[0.08] px-3 py-2">
+                        <div>
+                          <span className="block text-[10px] uppercase tracking-wider text-slate-400 font-mono">
+                            Step 2 of 2 · Selected App
+                          </span>
+                          <span className="text-xs font-bold text-emerald-300">
+                            {companionMode === 'android'
+                              ? 'WhatsApp · Android (Chrome)'
+                              : companionMode === 'smb_android'
+                                ? 'WhatsApp Business · Android (Chrome)'
+                                : 'Universal Web Mode'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCompanionMode(null);
+                            setQrPayload(null);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-slate-200 cursor-pointer"
+                        >
+                          Change App
+                        </button>
+                      </div>
+
+                      <div className="portal-code-box rounded-2xl p-5 flex flex-col items-center justify-center text-center min-h-[230px]">
+                        <div
+                          id="qr-code"
+                          className="p-3 rounded-2xl bg-white text-slate-950 shadow-lg flex items-center justify-center min-w-[186px] min-h-[186px]"
+                        >
+                          {qrPayload ? (
+                            renderDeterministicQrSvg(qrPayload)
+                          ) : (
+                            <div className="flex flex-col items-center justify-center text-slate-500 text-xs px-4 py-8 gap-2">
+                              <QrCode className="w-10 h-10 text-slate-400" />
+                              <span>Click Generate QR Session below</span>
+                            </div>
+                          )}
+                        </div>
+                        <p id="qr-status" className="text-xs portal-muted mt-3">
+                          {qrStatusText}
+                        </p>
+                      </div>
+
+                      <button
+                        id="create-qr-btn"
+                        type="button"
+                        onClick={handleGenerateQr}
+                        disabled={isGeneratingQr}
+                        className="w-full py-3 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] border border-white/15 text-xs font-bold text-white transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isGeneratingQr ? 'animate-spin' : ''}`} />
+                        <span>{isGeneratingQr ? 'Requesting QR...' : 'Generate Live QR Code'}</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>
