@@ -387,36 +387,53 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
       </div>
 
       {/* Redeploy Persistence Status Strip */}
-      {cluster?.cloudVault && (
-        <div
-          className={`p-3 rounded-xl border text-[11px] flex items-start sm:items-center gap-2.5 ${
-            cluster.cloudVault.configured
-              ? 'bg-emerald-50/80 border-emerald-200/80 text-emerald-900'
-              : 'bg-amber-50/90 border-amber-200/90 text-amber-900'
-          }`}
-        >
-          {cluster.cloudVault.configured ? (
-            <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
-          ) : (
-            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
-          )}
-          <div className="min-w-0 leading-relaxed">
-            {cluster.cloudVault.configured ? (
-              <span>
-                <span className="font-extrabold">Redeploy Protection Active ({cluster.cloudVault.provider}):</span>{' '}
-                Server 1 + all worker server sessions ({cluster.backedUpWorkerSessions ?? 0} worker session(s) backed up)
-                auto-restore cleanly on every code deploy.
-              </span>
+      {cluster?.cloudVault && (() => {
+        const cv = cluster.cloudVault;
+        const providerLabel =
+          cv.provider === 'upstash'
+            ? 'Upstash Redis'
+            : cv.provider === 'github-gist'
+            ? 'GitHub Gist'
+            : cv.provider === 'custom-url'
+            ? 'Custom Cloud Vault'
+            : cv.provider;
+        return (
+          <div
+            className={`p-3 rounded-xl border text-[11px] flex items-start sm:items-center gap-2.5 ${
+              cv.configured
+                ? 'bg-emerald-50/80 border-emerald-200/80 text-emerald-900'
+                : 'bg-amber-50/90 border-amber-200/90 text-amber-900'
+            }`}
+          >
+            {cv.configured ? (
+              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
             ) : (
-              <span>
-                <span className="font-extrabold">Cloud Vault Not Configured on Server 1:</span>{' '}
-                Set <code className="font-mono font-bold">GITHUB_TOKEN</code> (with{' '}
-                <code className="font-mono font-bold">gist</code> permission) in Server 1 Heroku Config Vars so all 10 servers never disconnect on redeploy.
-              </span>
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
             )}
+            <div className="min-w-0 leading-relaxed">
+              {cv.configured ? (
+                <span>
+                  <span className="font-extrabold">Redeploy Protection Active ({providerLabel}):</span>{' '}
+                  Server 1 + all worker server sessions ({cluster.backedUpWorkerSessions ?? 0} worker session(s) backed up)
+                  auto-restore cleanly on every code deploy.
+                  {cv.lastMigratedFrom === 'github-gist' && (
+                    <span className="ml-1.5 inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300/80 text-emerald-800 text-[10px] font-bold">
+                      Migrated from GitHub Gist
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <span>
+                  <span className="font-extrabold">Cloud Vault Not Configured on Server 1:</span>{' '}
+                  Set <code className="font-mono font-bold">UPSTASH_REDIS_REST_URL</code> +{' '}
+                  <code className="font-mono font-bold">UPSTASH_REDIS_REST_TOKEN</code> (or{' '}
+                  <code className="font-mono font-bold">GITHUB_TOKEN</code>) in Server 1 Heroku Config Vars so all servers never disconnect on redeploy.
+                </span>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 4 Live Capacity KPI Pills (2x2 mobile, 4-col desktop) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
@@ -558,7 +575,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
         )}
 
         <p className="text-[11px] text-slate-500 font-medium leading-relaxed">
-          Tip: Deploy the same GitHub repo to extra Heroku worker apps, set the same <code className="font-mono text-slate-700 font-bold">ADMIN_PASSWORD</code> across all apps, and set <code className="font-mono text-slate-700 font-bold">GITHUB_TOKEN</code> only on <span className="font-bold text-slate-700">Server 1</span> (keep <code className="font-mono text-slate-700 font-bold">GITHUB_GIST_ID</code> / <code className="font-mono text-slate-700 font-bold">GITHUB_TOKEN</code> unset on workers). Server 1 automatically backs up and restores every worker server&apos;s sessions after redeploys!
+          Tip: Deploy the same GitHub repo to extra Heroku worker apps, set the same <code className="font-mono text-slate-700 font-bold">ADMIN_PASSWORD</code> across all apps, and set <code className="font-mono text-slate-700 font-bold">UPSTASH_REDIS_REST_URL</code> + <code className="font-mono text-slate-700 font-bold">UPSTASH_REDIS_REST_TOKEN</code> only on <span className="font-bold text-slate-700">Server 1</span> (keep Redis &amp; GitHub tokens unset on workers). Server 1 automatically backs up and restores every worker server&apos;s paired sessions after redeploys!
         </p>
       </div>
 

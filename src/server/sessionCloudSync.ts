@@ -74,6 +74,7 @@ export interface MultiSessionVault {
   customCommands?: VaultCommandEntry[];
   deletedBuiltInCommands?: string[];
   customCategories?: VaultCategoryEntry[];
+  migratedFromGistAt?: number | null;
 }
 
 export interface EncryptedVaultEnvelope {
@@ -322,13 +323,162 @@ export function detectCloudVaultProvider(env: NodeJS.ProcessEnv = process.env): 
 export function hasMeaningfulVaultData(vault: MultiSessionVault | null | undefined): boolean {
   if (!vault || typeof vault !== 'object') return false;
   if (vault.sessions && Object.keys(vault.sessions).length > 0) return true;
+  if (vault.workerVaults && typeof vault.workerVaults === 'object') {
+    for (const entry of Object.values(vault.workerVaults)) {
+      if (entry?.sessions && Object.keys(entry.sessions).length > 0) return true;
+    }
+  }
   if (Array.isArray(vault.customCommands) && vault.customCommands.length > 0) return true;
   if (Array.isArray(vault.customCategories) && vault.customCategories.length > 0) return true;
   if (Array.isArray(vault.deletedBuiltInCommands) && vault.deletedBuiltInCommands.length > 0) return true;
   if (Array.isArray(vault.autoJoins) && vault.autoJoins.length > 0) return true;
-  if (vault.workerVaults && Object.keys(vault.workerVaults).length > 0) return true;
-  if (vault.botSettings && Object.keys(vault.botSettings).length > 0) return true;
   return false;
+}
+
+export function countWorkerVaultSessions(
+  workerVaults: Record<string, WorkerVaultBackupEntry> | null | undefined
+): number {
+  if (!workerVaults || typeof workerVaults !== 'object') return 0;
+  let total = 0;
+  for (const entry of Object.values(workerVaults)) {
+    if (entry?.sessions && typeof entry.sessions === 'object') {
+      total += Object.keys(entry.sessions).length;
+    }
+  }
+  return total;
+}
+
+/**
+ * Safely merges a legacy GitHub Gist vault into an existing (possibly default-only or partially populated)
+ * Upstash Redis vault without losing any primary sessions, worker server sessions, custom commands, or settings.
+ */
+export function mergeLegacyGistVaultIntoRedisVault(
+  redisVault: MultiSessionVault | null | undefined,
+  legacyVault: MultiSessionVault,
+  migratedAt = Date.now()
+): MultiSessionVault {
+  if (!redisVault) {
+    return {
+      ...legacyVault,
+      migratedFromGistAt: migratedAt,
+    };
+  }
+
+  const redisHadRealData = hasMeaningfulVaultData(redisVault);
+
+  // Merge primary & secondary sessions (newer updatedAt wins per phone)
+  const mergedSessions: Record<string, VaultSessionEntry> = { ...(legacyVault.sessions || {}) };
+  for (const [phone, entry] of Object.entries(redisVault.sessions || {})) {
+    if (!entry?.files?.['creds.json']) continue;
+    const prev = mergedSessions[phone];
+    if (!prev || (entry.updatedAt || 0) >= (prev.updatedAt || 0)) {
+      mergedSessions[phone] = entry;
+    }
+  }
+
+  // Merge workerVaults across all worker servers (normalized URL key + session union)
+  const mergedWorkerVaults: Record<string, WorkerVaultBackupEntry> = {};
+  const addWorkerVaults = (source?: Record<string, WorkerVaultBackupEntry>) => {
+    if (!source || typeof source !== 'object') return;
+    for (const [rawKey, entry] of Object.entries(source)) {
+      if (!entry?.sessions || typeof entry.sessions !== 'object') continue;
+      const normKey = normalizeClusterUrlKey(entry.workerUrl || rawKey) || rawKey;
+      if (!normKey) continue;
+      const existing = mergedWorkerVaults[normKey];
+      if (!existing) {
+        mergedWorkerVaults[normKey] = {
+          workerUrl: normKey,
+          updatedAt: entry.updatedAt || Date.now(),
+          sessions: { ...entry.sessions },
+        };
+      } else {
+        const combinedSessions: Record<string, VaultSessionEntry> = { ...existing.sessions };
+        for (const [p, s] of Object.entries(entry.sessions)) {
+          if (!s?.files?.['creds.json']) continue;
+          const prev = combinedSessions[p];
+          if (!prev || (s.updatedAt || 0) >= (prev.updatedAt || 0)) {
+            combinedSessions[p] = s;
+          }
+        }
+        mergedWorkerVaults[normKey] = {
+          workerUrl: normKey,
+          updatedAt: Math.max(existing.updatedAt || 0, entry.updatedAt || 0),
+          sessions: combinedSessions,
+        };
+      }
+    }
+  };
+  addWorkerVaults(legacyVault.workerVaults);
+  addWorkerVaults(redisVault.workerVaults);
+
+  // Merge custom commands by lowercase name (newer updated_at wins)
+  const cmdMap = new Map<string, VaultCommandEntry>();
+  for (const cmd of legacyVault.customCommands || []) {
+    if (cmd?.name) cmdMap.set(cmd.name.toLowerCase(), cmd);
+  }
+  for (const cmd of redisVault.customCommands || []) {
+    if (!cmd?.name) continue;
+    const k = cmd.name.toLowerCase();
+    const prev = cmdMap.get(k);
+    if (!prev || (cmd.updated_at || 0) >= (prev.updated_at || 0)) {
+      cmdMap.set(k, cmd);
+    }
+  }
+
+  // Merge custom categories by lowercase name
+  const catMap = new Map<string, VaultCategoryEntry>();
+  for (const cat of legacyVault.customCategories || []) {
+    if (cat?.name) catMap.set(cat.name.toLowerCase(), cat);
+  }
+  for (const cat of redisVault.customCategories || []) {
+    if (cat?.name) catMap.set(cat.name.toLowerCase(), cat);
+  }
+
+  // Merge deleted built-in commands & known worker URLs
+  const deletedBuiltIns = Array.from(
+    new Set([
+      ...(legacyVault.deletedBuiltInCommands || []),
+      ...(redisVault.deletedBuiltInCommands || []),
+    ])
+  );
+  const knownWorkerUrls = Array.from(
+    new Set(
+      [...(legacyVault.knownWorkerUrls || []), ...(redisVault.knownWorkerUrls || [])]
+        .map((u) => normalizeClusterUrlKey(u))
+        .filter(Boolean)
+    )
+  );
+
+  // Merge auto-join links by original_link
+  const autoJoinMap = new Map<string, VaultAutoJoinEntry>();
+  for (const item of legacyVault.autoJoins || []) {
+    if (item?.original_link) autoJoinMap.set(item.original_link.trim(), item);
+  }
+  for (const item of redisVault.autoJoins || []) {
+    if (item?.original_link) autoJoinMap.set(item.original_link.trim(), item);
+  }
+
+  // Prefer legacy custom settings over factory defaults when Redis only held an empty/default snapshot
+  const mergedSettings: Record<string, string> = redisHadRealData
+    ? { ...(legacyVault.botSettings || {}), ...(redisVault.botSettings || {}) }
+    : { ...(redisVault.botSettings || {}), ...(legacyVault.botSettings || {}) };
+
+  return {
+    version: 1,
+    updatedAt: Math.max(legacyVault.updatedAt || 0, redisVault.updatedAt || 0, migratedAt),
+    primaryPhone: redisVault.primaryPhone || legacyVault.primaryPhone || null,
+    ownerUrl: redisVault.ownerUrl || legacyVault.ownerUrl || null,
+    ownerAppName: redisVault.ownerAppName || legacyVault.ownerAppName || null,
+    knownWorkerUrls: knownWorkerUrls.length > 0 ? knownWorkerUrls : undefined,
+    sessions: mergedSessions,
+    workerVaults: Object.keys(mergedWorkerVaults).length > 0 ? mergedWorkerVaults : undefined,
+    botSettings: Object.keys(mergedSettings).length > 0 ? mergedSettings : undefined,
+    autoJoins: autoJoinMap.size > 0 ? Array.from(autoJoinMap.values()) : undefined,
+    customCommands: cmdMap.size > 0 ? Array.from(cmdMap.values()) : undefined,
+    deletedBuiltInCommands: deletedBuiltIns.length > 0 ? deletedBuiltIns : undefined,
+    customCategories: catMap.size > 0 ? Array.from(catMap.values()) : undefined,
+    migratedFromGistAt: migratedAt,
+  };
 }
 
 /**
@@ -420,6 +570,7 @@ export class SessionCloudSyncService {
   private workerNodeFlag = false;
   private lastMigratedFrom: CloudVaultProvider | null = null;
   private lastMigratedAt: number | null = null;
+  private migratedFromGistAt: number | null = null;
 
   public didLastPullFail(): boolean {
     return this.lastPullFailed;
@@ -576,7 +727,11 @@ export class SessionCloudSyncService {
 
     const run = async (): Promise<boolean> => {
       try {
-        const envelope = await encryptVaultPayloadAsync(vault, this.getSecret());
+        const vaultToPush: MultiSessionVault =
+          this.migratedFromGistAt && !vault.migratedFromGistAt
+            ? { ...vault, migratedFromGistAt: this.migratedFromGistAt }
+            : vault;
+        const envelope = await encryptVaultPayloadAsync(vaultToPush, this.getSecret());
         const serialized = JSON.stringify(envelope);
 
         if (provider === 'upstash') {
@@ -729,30 +884,44 @@ export class SessionCloudSyncService {
         decrypted = decryptVaultWithFallbackSecrets(rawEnvelope, candidateSecrets);
       }
 
-      // Automatic zero-loss migration: if Upstash Redis is active & empty (or has no meaningful
-      // sessions/commands/settings yet), and a legacy GITHUB_TOKEN is still configured, pull the
-      // existing vault from GitHub Gist, re-encrypt with the Redis-independent secret, and push
-      // it into Upstash Redis so the user can safely remove GITHUB_TOKEN afterward!
+      // Automatic zero-loss migration: if Upstash Redis is active, a legacy GITHUB_TOKEN is still
+      // configured, and this Redis vault has not yet completed a one-time GitHub Gist merge
+      // (even if Redis already held default settings or a partial snapshot!), pull the legacy
+      // GitHub Gist vault ONCE, merge all primary sessions, worker server sessions, custom commands,
+      // categories, auto-joins & settings cleanly, stamp migratedFromGistAt, and save into Upstash Redis!
       if (
         provider === 'upstash' &&
-        !hasMeaningfulVaultData(decrypted?.vault) &&
+        !decrypted?.vault?.migratedFromGistAt &&
         this.getGitHubToken()
       ) {
         try {
           const legacyRaw = await this.pullRawFromGitHubGist(scopedGistFilename);
           if (legacyRaw && legacyRaw.trim() && legacyRaw.trim() !== '{}') {
             const legacyDecrypted = decryptVaultWithFallbackSecrets(legacyRaw, candidateSecrets);
-            if (legacyDecrypted && hasMeaningfulVaultData(legacyDecrypted.vault)) {
-              const migratedVault = legacyDecrypted.vault;
+            const legacyHasAnyData =
+              legacyDecrypted &&
+              (hasMeaningfulVaultData(legacyDecrypted.vault) ||
+                (!decrypted?.vault &&
+                  legacyDecrypted.vault.botSettings &&
+                  Object.keys(legacyDecrypted.vault.botSettings).length > 0));
+            if (legacyDecrypted && legacyHasAnyData) {
+              const migratedAt = Date.now();
+              const migratedVault = mergeLegacyGistVaultIntoRedisVault(
+                decrypted?.vault,
+                legacyDecrypted.vault,
+                migratedAt
+              );
+              this.migratedFromGistAt = migratedAt;
               const pushed = await this.pushVault(migratedVault);
               this.lastMigratedFrom = 'github-gist';
-              this.lastMigratedAt = Date.now();
+              this.lastMigratedAt = migratedAt;
               const sessionCount = Object.keys(migratedVault.sessions || {}).length;
+              const workerSessionCount = countWorkerVaultSessions(migratedVault.workerVaults);
               const cmdCount = Array.isArray(migratedVault.customCommands)
                 ? migratedVault.customCommands.length
                 : 0;
               console.log(
-                `[SessionCloudSync] ✅ Auto-migrated ${sessionCount} session(s) & ${cmdCount} custom command(s) from GitHub Gist → Upstash Redis (${pushed ? 'saved to Redis' : 'will retry Redis push'}).`
+                `[SessionCloudSync] ✅ Auto-migrated ${sessionCount} primary/secondary session(s), ${workerSessionCount} worker session(s), & ${cmdCount} custom command(s) from GitHub Gist → Upstash Redis (${pushed ? 'saved to Redis' : 'will retry Redis push'}).`
               );
               decrypted = { vault: migratedVault, usedSecret: primarySecret };
             }
@@ -768,6 +937,11 @@ export class SessionCloudSyncService {
       if (vault) {
         this.lastRestoredCount = Object.keys(vault.sessions || {}).length;
         this.lastError = null;
+        if (vault.migratedFromGistAt && !this.migratedFromGistAt) {
+          this.migratedFromGistAt = vault.migratedFromGistAt;
+          this.lastMigratedFrom = 'github-gist';
+          this.lastMigratedAt = vault.migratedFromGistAt;
+        }
         if (vault.sessions && typeof vault.sessions === 'object') {
           this.lastKnownSessions = { ...vault.sessions };
         }

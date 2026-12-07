@@ -246,13 +246,19 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                       Synced {new Date(cv.lastPushAt).toLocaleTimeString()}
                     </span>
                   )}
+                  {cv?.lastMigratedFrom === 'github-gist' && (
+                    <span className="text-[10px] font-bold text-blue-700 bg-blue-50 border border-blue-200/80 px-2 py-0.5 rounded-full">
+                      Migrated from GitHub Gist
+                    </span>
+                  )}
                 </div>
                 <span className="text-slate-600 font-medium text-[11px] leading-relaxed block mt-0.5">
                   {cv && !isConfigured ? (
                     <>
                       Heroku wipes local disks on every redeploy. Add{' '}
-                      <code className="font-mono font-bold text-slate-900">GITHUB_TOKEN</code> (with{' '}
-                      <code className="font-mono font-bold text-slate-900">gist</code> scope) in Server 1
+                      <code className="font-mono font-bold text-slate-900">UPSTASH_REDIS_REST_URL</code> +{' '}
+                      <code className="font-mono font-bold text-slate-900">UPSTASH_REDIS_REST_TOKEN</code> (or{' '}
+                      <code className="font-mono font-bold text-slate-900">GITHUB_TOKEN</code>) in Server 1
                       Heroku Config Vars so Server 1 &amp; all worker servers survive every code update automatically.
                     </>
                   ) : (

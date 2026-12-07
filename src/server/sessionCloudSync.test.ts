@@ -238,7 +238,7 @@ test('resolveExplicitGistId supports both SESSION_GIST_ID and GITHUB_GIST_ID, an
   );
 });
 
-test('auto-migrates sessions & custom commands from GitHub Gist to Upstash Redis and survives GITHUB_TOKEN removal', async () => {
+test('auto-migrates primary sessions, worker server sessions, & custom commands from GitHub Gist to Upstash Redis even if Redis already had default settings, and survives GITHUB_TOKEN removal', async () => {
   // 1. Verify Redis encryption secret never depends on GITHUB_TOKEN
   assert.equal(
     resolveVaultEncryptionSecret(
@@ -254,7 +254,13 @@ test('auto-migrates sessions & custom commands from GitHub Gist to Upstash Redis
 
   assert.equal(hasMeaningfulVaultData(null), false);
   assert.equal(
-    hasMeaningfulVaultData({ version: 1, updatedAt: Date.now(), primaryPhone: null, sessions: {} }),
+    hasMeaningfulVaultData({
+      version: 1,
+      updatedAt: Date.now(),
+      primaryPhone: null,
+      sessions: {},
+      botSettings: { bot_name: 'DEFAULT' },
+    }),
     false
   );
 
@@ -263,6 +269,7 @@ test('auto-migrates sessions & custom commands from GitHub Gist to Upstash Redis
     version: 1,
     updatedAt: 1735000000000,
     primaryPhone: '923402748529',
+    knownWorkerUrls: ['https://worker2-bot.herokuapp.com'],
     sessions: {
       '923402748529': {
         phone: '923402748529',
@@ -272,6 +279,24 @@ test('auto-migrates sessions & custom commands from GitHub Gist to Upstash Redis
         files: {
           'creds.json': '{"registered":true,"me":{"id":"923402748529:1@s.whatsapp.net"}}',
           'companion_mode.json': '{"mode":"android","updatedAt":1735000000000}',
+        },
+      },
+    },
+    workerVaults: {
+      'https://worker2-bot.herokuapp.com': {
+        workerUrl: 'https://worker2-bot.herokuapp.com',
+        updatedAt: 1735000000500,
+        sessions: {
+          '923112223334': {
+            phone: '923112223334',
+            role: 'primary',
+            userJid: '923112223334@s.whatsapp.net',
+            updatedAt: 1735000000500,
+            files: {
+              'creds.json': '{"registered":true,"me":{"id":"923112223334:1@s.whatsapp.net"}}',
+              'companion_mode.json': '{"mode":"android","updatedAt":1735000000500}',
+            },
+          },
         },
       },
     },
@@ -290,12 +315,27 @@ test('auto-migrates sessions & custom commands from GitHub Gist to Upstash Redis
         updated_at: 1735000000000,
       },
     ],
-    botSettings: { bot_name: 'MR ALI MD', prefix: '.' },
+    botSettings: { bot_name: 'MR ALI MD', prefix: '.', cluster_worker_urls: 'https://worker2-bot.herokuapp.com' },
   };
 
   // Legacy vault was encrypted using old GITHUB_TOKEN (before Upstash Redis existed)
   const legacyEncrypted = JSON.stringify(encryptVaultPayload(legacyVault, 'ghp_old_token_123'));
-  const redisStore = new Map<string, string>();
+
+  // Simulate user ALREADY adding Upstash Redis to Server 1 BEFORE deploying migration code:
+  // Redis already contains a factory-default snapshot with 0 sessions and default botSettings!
+  const preExistingDefaultRedisVault: MultiSessionVault = {
+    version: 1,
+    updatedAt: 1735000009000,
+    primaryPhone: null,
+    sessions: {},
+    botSettings: { bot_name: 'FACTORY DEFAULT', prefix: '!' },
+  };
+  const redisStore = new Map<string, string>([
+    [
+      'mr_ali_md:session_vault:v1',
+      JSON.stringify(encryptVaultPayload(preExistingDefaultRedisVault, 'upstash_tok_999')),
+    ],
+  ]);
   let githubCalls = 0;
 
   const origFetch = globalThis.fetch;
@@ -340,27 +380,48 @@ test('auto-migrates sessions & custom commands from GitHub Gist to Upstash Redis
       throw new Error(`Unexpected fetch URL in test: ${target}`);
     };
 
-    // Restart #1: Redis is empty + GITHUB_TOKEN is present -> auto-migrates everything to Redis
+    // Restart #1: Redis had factory-default botSettings + 0 sessions -> STILL auto-migrates EVERYTHING from GitHub Gist!
     const svc1 = new SessionCloudSyncService();
     const restored1 = await svc1.pullVault();
     assert.ok(restored1, 'Expected auto-migrated vault from GitHub Gist');
     assert.equal(restored1.primaryPhone, '923402748529');
     assert.equal(restored1.customCommands?.[0]?.name, 'vipinfo');
     assert.equal(restored1.botSettings?.bot_name, 'MR ALI MD');
+    assert.equal(
+      restored1.workerVaults?.['https://worker2-bot.herokuapp.com']?.sessions['923112223334']?.phone,
+      '923112223334',
+      'Expected worker server paired session to migrate into Upstash Redis'
+    );
+    assert.ok(restored1.migratedFromGistAt, 'Expected migratedFromGistAt marker to be stamped');
     assert.equal(svc1.getStatus().lastMigratedFrom, 'github-gist');
     assert.equal(redisStore.size, 1, 'Expected migrated vault to be persisted to Upstash Redis');
     assert.equal(githubCalls, 1, 'Expected exactly 1 GitHub Gist read during migration');
 
-    // Restart #2: User deletes GITHUB_TOKEN completely -> Redis alone restores everything with 0 GitHub calls!
-    delete process.env.GITHUB_TOKEN;
-    delete process.env.SESSION_GIST_ID;
+    // Restart #2: GITHUB_TOKEN is STILL set -> because migratedFromGistAt is stamped, 0 extra GitHub calls happen!
     const svc2 = new SessionCloudSyncService();
     const restored2 = await svc2.pullVault();
-    assert.ok(restored2, 'Expected Redis vault to decrypt cleanly even after GITHUB_TOKEN is deleted');
-    assert.equal(restored2.primaryPhone, '923402748529');
-    assert.equal(restored2.sessions['923402748529'].files['companion_mode.json'], '{"mode":"android","updatedAt":1735000000000}');
-    assert.equal(restored2.customCommands?.[0]?.name, 'vipinfo');
-    assert.equal(githubCalls, 1, 'Expected zero GitHub API calls once Redis already has data');
+    assert.ok(restored2);
+    assert.equal(githubCalls, 1, 'Expected zero repeat GitHub API calls once migratedFromGistAt is stamped');
+    assert.equal(svc2.getStatus().lastMigratedFrom, 'github-gist');
+
+    // Restart #3: User deletes GITHUB_TOKEN completely -> Redis alone restores primary + worker sessions with 0 GitHub calls!
+    delete process.env.GITHUB_TOKEN;
+    delete process.env.SESSION_GIST_ID;
+    const svc3 = new SessionCloudSyncService();
+    const restored3 = await svc3.pullVault();
+    assert.ok(restored3, 'Expected Redis vault to decrypt cleanly even after GITHUB_TOKEN is deleted');
+    assert.equal(restored3.primaryPhone, '923402748529');
+    assert.equal(
+      restored3.sessions['923402748529'].files['companion_mode.json'],
+      '{"mode":"android","updatedAt":1735000000000}'
+    );
+    assert.equal(
+      restored3.workerVaults?.['https://worker2-bot.herokuapp.com']?.sessions['923112223334']?.phone,
+      '923112223334'
+    );
+    assert.equal(restored3.customCommands?.[0]?.name, 'vipinfo');
+    assert.equal(svc3.getStatus().lastMigratedFrom, 'github-gist');
+    assert.equal(githubCalls, 1, 'Expected zero GitHub API calls after GITHUB_TOKEN deletion');
   } finally {
     globalThis.fetch = origFetch;
     for (const k of Object.keys(process.env)) {
@@ -369,5 +430,6 @@ test('auto-migrates sessions & custom commands from GitHub Gist to Upstash Redis
     Object.assign(process.env, origEnv);
   }
 });
+
 
 

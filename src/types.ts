@@ -107,6 +107,8 @@ export interface CloudVaultStatusInfo {
   lastRestoredCount: number;
   lastError: string | null;
   gistId?: string | null;
+  lastMigratedFrom?: string | null;
+  lastMigratedAt?: number | null;
 }
 
 export interface ConnectedSessionClusterSummary {

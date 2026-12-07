@@ -118,7 +118,7 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
           .then((exported) => {
             if (exported.ok && Object.keys(exported.sessions).length > 0) {
               botDb.upsertWorkerVaultBackup(wKey, exported.sessions);
-              whatsappService.scheduleCloudVaultSync(5000, false);
+              whatsappService.scheduleCloudVaultSync(2500, true);
             }
           })
           .catch(() => {});
@@ -1210,7 +1210,7 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
         ? vaultSaved
           ? `All ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) backed up to encrypted Cloud Vault!`
           : `Collected ${totalSessionsBackedUp} session(s) into local backup & queued Cloud Vault sync.`
-        : `Backed up ${totalSessionsBackedUp} session(s) into Server 1 SQLite. Set GITHUB_TOKEN on Server 1 to survive Heroku redeploys.`,
+        : `Backed up ${totalSessionsBackedUp} session(s) into Server 1 SQLite. Set UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN (or GITHUB_TOKEN) on Server 1 to survive Heroku redeploys.`,
       data: {
         backedUpWorkers,
         totalSessionsBackedUp,
@@ -1247,8 +1247,9 @@ apiRouter.get('/cluster/sessions', requireClusterAuth, (_req: Request, res: Resp
   }
 });
 
-apiRouter.get('/cluster/sync', requireClusterAuth, (req: Request, res: Response) => {
+apiRouter.get('/cluster/sync', requireClusterAuth, async (req: Request, res: Response) => {
   try {
+    await whatsappService.waitForCloudVaultBootstrap(5000);
     const primaryUrl = resolvePrimaryPublicUrl() || undefined;
     const knownHash = typeof req.query.knownHash === 'string' ? req.query.knownHash.trim() : '';
     const currentHash = botDb.getClusterConfigSyncHash();
@@ -1388,7 +1389,7 @@ apiRouter.post('/cluster/worker-vault', requireClusterAuth, (req: Request, res: 
     }
     const ts = typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? updatedAt : Date.now();
     botDb.upsertWorkerVaultBackup(authorizedUrl, sessions, ts);
-    whatsappService.scheduleCloudVaultSync(4000, false);
+    whatsappService.scheduleCloudVaultSync(1500, true);
     res.json({
       success: true,
       data: {
@@ -1401,8 +1402,9 @@ apiRouter.post('/cluster/worker-vault', requireClusterAuth, (req: Request, res: 
   }
 });
 
-apiRouter.get('/cluster/worker-vault', requireClusterAuth, (req: Request, res: Response) => {
+apiRouter.get('/cluster/worker-vault', requireClusterAuth, async (req: Request, res: Response) => {
   try {
+    await whatsappService.waitForCloudVaultBootstrap(5000);
     const workerUrlParam = typeof req.query.workerUrl === 'string' ? req.query.workerUrl : '';
     const authorizedUrl = resolveAuthorizedClusterWorkerUrl(workerUrlParam);
     if (!authorizedUrl) {
