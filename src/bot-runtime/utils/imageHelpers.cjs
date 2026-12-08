@@ -1,7 +1,12 @@
 const { uploadToCatbox } = require('./catbox.cjs');
 
 async function uploadImageBuffer(buffer, filename = 'image.jpg') {
-  return uploadToCatbox(buffer, filename);
+  try {
+    return await uploadToCatbox(buffer, filename);
+  } catch {
+    return null;
+  }
 }
 
 module.exports = { uploadImageBuffer };
+

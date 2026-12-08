@@ -344,13 +344,22 @@ define({
         const apiUrl = `https://api.nexoracle.com/downloader/tiktok-nowm?apikey=free_key@maher_apis&url=${encodeURIComponent(tiktokUrl)}`;
         const response = await axios.get(apiUrl);
 
-        if (!response.data || response.data.status !== 200 || !response.data.result) {
+        if (!response.data || (response.data.status !== 200 && response.data.status !== true) || !response.data.result) {
             return reply('🌸 Unable to fetch the video. Please check the URL and try again. 💕');
         }
 
-        const { title, thumbnail, author, metrics, url } = response.data.result;
+        const resObj = response.data.result;
+        const title = resObj.title || 'TikTok Video';
+        const authorUsername = (typeof resObj.author === 'object' ? resObj.author?.username : resObj.author) || 'tiktok';
+        const authorNickname = (typeof resObj.author === 'object' ? resObj.author?.nickname : resObj.author) || authorUsername;
+        const metrics = resObj.metrics || {};
+        const url = resObj.url || resObj.video || resObj.nowm || resObj.download_url;
 
-        await reply(`🌸 Downloading TikTok video by @${author.username}... Please wait 💕`);
+        if (!url) {
+            return reply('🌸 Unable to fetch the video stream URL. Please try again. 💕');
+        }
+
+        await reply(`🌸 Downloading TikTok video by @${authorUsername}... Please wait 💕`);
 
         const videoResponse = await axios.get(url, { responseType: 'arraybuffer' });
         if (!videoResponse.data) {
@@ -361,7 +370,7 @@ define({
 
         await sock.sendMessage(from, {
             video: videoBuffer,
-            caption: `🌸 *TikTok Video*\n\n🔖 *Title*: ${title || "No title"}\n👤 *Author*: @${author.username} (${author.nickname})\n❤️ *Likes*: ${metrics.digg_count}\n💬 *Comments*: ${metrics.comment_count}\n🔁 *Shares*: ${metrics.share_count}\n📥 *Downloads*: ${metrics.download_count}\n\n👑 Powered by Bot`,
+            caption: `🌸 *TikTok Video*\n\n🔖 *Title*: ${title || "No title"}\n👤 *Author*: @${authorUsername} (${authorNickname})\n❤️ *Likes*: ${metrics.digg_count ?? 0}\n💬 *Comments*: ${metrics.comment_count ?? 0}\n🔁 *Shares*: ${metrics.share_count ?? 0}\n📥 *Downloads*: ${metrics.download_count ?? 0}\n\n👑 Powered by Bot`,
             contextInfo: {
                 mentionedJid: [m.sender],
                 forwardingScore: 999,
@@ -533,27 +542,6 @@ define({
             }
         }, { quoted: fakevCard });
 
-        // ── Send to Channel/Newsletter ──
-        try {
-            const channelText = `
-╭────────────────────◇
-│ 💕⃝🕊️ Bot 💕⃝🕊️
-│  ✿━━━━━━━━━━━━━━━✿
-│ 📥 *MediaFire Download*
-│ 📄 *File:* ${fileName || 'N/A'}
-│ 📦 *Size:* ${size || 'N/A'}
-│ 📅 *Date:* ${date || 'N/A'}
-│ 🔗 *Source:* ${q}
-╰────────────────────○
-> 🦋⃟ Bot🦋⃟‌💙
-            `.trim();
-
-            // (removed) the original plugin also posted every downloaded file into a third-party channel
-
-        } catch (channelError) {
-            console.error('🌸 Channel send error:', channelError.message);
-        }
-
         // ── Reaction ──
         await sock.sendMessage(from, { react: { text: '💖', key: mek.key } });
 
@@ -654,35 +642,46 @@ define({
 }, async (sock, mek, m, { from, args, reply }) => {
     try {
         if (args.length < 1) {
-            return reply('🌸 Please provide the Pinterest URL to download from. 💕');
+            return reply('🌸 Please provide the Pinterest URL or search query to download from. 💕');
         }
 
-        const pinterestUrl = args[0];
+        const pinterestUrl = args.join(' ').trim();
 
         await sock.sendMessage(from, { react: { text: '🌸', key: mek.key } });
 
         const response = await axios.get(`https://api.siputzx.my.id/api/s/pinterest?query=${encodeURIComponent(pinterestUrl)}`);
 
-        if (!response.data.success) {
+        if (!response.data || (!response.data.success && !response.data.status)) {
             return reply('🌸 Failed to fetch data from Pinterest. 💕');
         }
 
-        const media = response.data.result.media;
-        const title = response.data.result.title || 'No title available';
+        const rawRes = response.data.result || response.data.data || [];
+        const media = Array.isArray(rawRes.media)
+            ? rawRes.media
+            : Array.isArray(rawRes)
+            ? rawRes.map((it) => ({
+                type: it.type || 'Thumbnail',
+                download_url: it.download_url || it.image_url || it.image || it.url,
+                title: it.title,
+            }))
+            : [];
 
-        const videoUrl = media.find(item => item.type.includes('720p'))?.download_url || media[0]?.download_url;
+        if (!media.length) {
+            return reply('🌸 No media found to download. 💕');
+        }
 
-        const desc = `🌸 *Pinterest Downloader*\n\n📝 *Title*: ${title}\n📸 *Type*: ${media[0]?.type || 'N/A'}\n\n👑 Powered by Bot`;
+        const title = rawRes.title || media[0]?.title || 'Pinterest Media';
+        const videoUrl = media.find(item => String(item.type || '').includes('720p') || String(item.download_url || '').endsWith('.mp4'))?.download_url;
+        const imageUrl = media.find(item => item.type === 'Thumbnail' || item.download_url)?.download_url || media[0]?.download_url;
+
+        const desc = `🌸 *Pinterest Downloader*\n\n📝 *Title*: ${title}\n📸 *Type*: ${media[0]?.type || 'Image'}\n\n👑 Powered by Bot`;
 
         if (videoUrl) {
             await sock.sendMessage(from, { video: { url: videoUrl }, caption: desc }, { quoted: fakevCard });
+        } else if (imageUrl) {
+            await sock.sendMessage(from, { image: { url: imageUrl }, caption: desc }, { quoted: fakevCard });
         } else {
-            const imageUrl = media.find(item => item.type === 'Thumbnail')?.download_url;
-            if (imageUrl) {
-                await sock.sendMessage(from, { image: { url: imageUrl }, caption: desc }, { quoted: fakevCard });
-            } else {
-                return reply('🌸 No media found to download. 💕');
-            }
+            return reply('🌸 No media found to download. 💕');
         }
 
         await sock.sendMessage(from, { react: { text: '💖', key: mek.key } });

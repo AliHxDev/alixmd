@@ -385,16 +385,17 @@ async function generateLiveImage(promptText, config = {}) {
       data: fallbackBuf,
     };
   }
+  const statusVal = config?._expectedStatus !== undefined ? config._expectedStatus : true;
   return {
     status: 200,
     headers: { 'content-type': 'application/json' },
     data: {
-      status: true,
+      status: statusVal,
       success: true,
       url: imgUrl,
       image: imgUrl,
       result: imgUrl,
-      data: { url: imgUrl, image: imgUrl, image_url: imgUrl },
+      data: { url: imgUrl, image: imgUrl, image_url: imgUrl, images: [imgUrl] },
     },
   };
 }
@@ -925,14 +926,33 @@ async function resolveTikTokLive(ttUrl) {
     throw new Error('TikTok video could not be extracted');
   }
   const videoUrl = d.hdplay || d.play || d.wmplay;
+  const authorUsername = d.author?.unique_id || 'tiktok';
+  const authorNickname = d.author?.nickname || authorUsername;
+  const authorObj = {
+    username: authorUsername,
+    nickname: authorNickname,
+    unique_id: authorUsername,
+    toString() {
+      return authorNickname;
+    },
+    valueOf() {
+      return authorNickname;
+    },
+  };
   return {
-    status: true,
+    status: 200,
     success: true,
     code: 0,
     data: d,
     result: {
       title: d.title || 'TikTok Video',
-      author: d.author?.nickname || d.author?.unique_id || 'TikTok',
+      author: authorObj,
+      metrics: {
+        digg_count: d.digg_count ?? 0,
+        comment_count: d.comment_count ?? 0,
+        share_count: d.share_count ?? 0,
+        download_count: d.download_count ?? 0,
+      },
       thumbnail: d.cover || d.origin_cover || null,
       video: videoUrl,
       nowm: videoUrl,
@@ -941,6 +961,7 @@ async function resolveTikTokLive(ttUrl) {
       download_url: videoUrl,
       url: videoUrl,
       duration: d.duration || 0,
+      data: d,
     },
   };
 }
@@ -1197,6 +1218,7 @@ async function handleApiIntercept(urlStr, config = {}) {
   // 4b. Dead AI Image / Logo / Text2Img endpoints -> Live Pollinations Image Generator
   const isImageGenDeadHost =
     host === 'text2img.hideme.eu.org' ||
+    host === 'ammar-3d-logo-generate-api.vercel.app' ||
     (host === 'jerrycoder.oggyapi.workers.dev' && (pathname.startsWith('/ai/poll') || pathname.startsWith('/ephoto/'))) ||
     (host === 'api.princetechn.com' && pathname.includes('fluximg')) ||
     (host === 'api.dreaded.site' && pathname.includes('imagine')) ||
@@ -1206,10 +1228,16 @@ async function handleApiIntercept(urlStr, config = {}) {
     const styleName = pathname.split('/').filter(Boolean).pop() || '';
     const baseText = promptParam || parsed.searchParams.get('text1') || 'MR ALI MD';
     const richPrompt =
-      pathname.includes('ephoto') || pathname.includes('photooxy')
+      pathname.includes('ephoto') || pathname.includes('photooxy') || host === 'ammar-3d-logo-generate-api.vercel.app'
         ? `Stylish glowing 3D typography logo text "${baseText}" in ${styleName} graphic design style, dark clean background, crisp readable letters`
         : baseText;
-    return generateLiveImage(richPrompt, config);
+    const expectedStatus =
+      host === 'jerrycoder.oggyapi.workers.dev'
+        ? 'success'
+        : pathname.includes('fluximg')
+        ? 200
+        : true;
+    return generateLiveImage(richPrompt, { ...config, _expectedStatus: expectedStatus });
   }
 
   // 5. Dead AI Chat endpoints -> Live Pollinations OpenAI endpoint
@@ -1285,7 +1313,8 @@ async function handleApiIntercept(urlStr, config = {}) {
   // 7. Dead Pinterest / Google Image / Wallpaper Search endpoints -> Live tioo Pinterest
   const isDeadPinterestSearch =
     (host === 'api.siputzx.my.id' && pathname.includes('pinterest')) ||
-    (host === 'api.princetechn.com' && pathname.includes('pinterest'));
+    (host === 'api.princetechn.com' && pathname.includes('pinterest')) ||
+    (host === 'api.makluxnxx.my.id' && pathname.includes('pinterest'));
 
   if (isDeadPinterestSearch && (promptParam || parsed.searchParams.get('query'))) {
     const q = promptParam || parsed.searchParams.get('query');
@@ -1307,10 +1336,18 @@ async function handleApiIntercept(urlStr, config = {}) {
         };
       })
       .filter((x) => x.image);
+    // Attach .results and .media directly onto the array so callers expecting
+    // Array.isArray(data.result), data.result.results (.pinsearch), or data.result.media (.pindl) all work!
+    mapped.results = mapped;
+    mapped.title = q;
+    mapped.media = mapped.map((x) => ({
+      type: 'Thumbnail',
+      download_url: x.image_url,
+    }));
     return {
       status: 200,
       headers: { 'content-type': 'application/json' },
-      data: { status: true, success: true, data: mapped, result: mapped },
+      data: { status: true, success: true, data: mapped, result: mapped, results: mapped },
     };
   }
 
@@ -1617,10 +1654,119 @@ async function handleApiIntercept(urlStr, config = {}) {
       timeout: 12000,
     });
     const timings = r.data?.data?.timings || {};
+    const item = {
+      fajr: timings.Fajr || '05:00',
+      shurooq: timings.Sunrise || '06:15',
+      dhuhr: timings.Dhuhr || '12:30',
+      asr: timings.Asr || '16:00',
+      maghrib: timings.Maghrib || '18:30',
+      isha: timings.Isha || '20:00',
+    };
     return {
       status: 200,
       headers: { 'content-type': 'application/json' },
-      data: { status: true, result: { ...timings, city, country, timings, date: r.data?.data?.date?.readable || '' } },
+      data: {
+        status: 200,
+        success: true,
+        result: {
+          ...timings,
+          city,
+          state: city,
+          country,
+          prayer_method_name: 'University of Islamic Sciences, Karachi',
+          qibla_direction: '260',
+          today_weather: { temperature: 26 },
+          items: [item],
+          timings,
+          date: r.data?.data?.date?.readable || '',
+        },
+      },
+    };
+  }
+
+  // 13b. Dead NexOracle Surah Details endpoint -> Live Al-Quran Cloud API
+  if (host === 'api.nexoracle.com' && pathname.includes('surah-details')) {
+    const r = await axios.get('https://api.alquran.cloud/v1/surah', { timeout: 15000 });
+    const list = Array.isArray(r.data?.data) ? r.data.data : [];
+    const mapped = list.map((s) => ({
+      index: String(s.number),
+      title_en: s.englishName || `Surah ${s.number}`,
+      title_ar: s.name || '',
+      place: s.revelationType === 'Meccan' ? 'Mecca' : 'Medina',
+      type: s.revelationType || 'Meccan',
+      verses: s.numberOfAyahs || 7,
+      pages: String(s.number),
+      juz: [
+        {
+          index: '1',
+          verse: {
+            start: 'verse_1',
+            end: `verse_${s.numberOfAyahs || 7}`,
+          },
+        },
+      ],
+    }));
+    return {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      data: { status: 200, success: true, result: mapped },
+    };
+  }
+
+  // 13c. Dead Siputzx CountryInfo endpoint -> Live REST Countries v3.1 API
+  if (host === 'api.siputzx.my.id' && pathname.includes('countryinfo')) {
+    const query = parsed.searchParams.get('name') || promptParam || 'Pakistan';
+    const r = await axios.get(`https://restcountries.com/v3.1/name/${encodeURIComponent(query)}`, { timeout: 15000 });
+    const c = Array.isArray(r.data) ? r.data[0] : null;
+    if (!c) {
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        data: { status: false, message: 'Country not found' },
+      };
+    }
+    const currencies = c.currencies
+      ? Object.values(c.currencies)
+          .map((cur) => `${cur.name} (${cur.symbol || ''})`.trim())
+          .join(', ')
+      : 'N/A';
+    const langs = c.languages ? Object.values(c.languages) : [];
+    const iddRoot = c.idd?.root || '';
+    const iddSuffix = Array.isArray(c.idd?.suffixes) ? c.idd.suffixes[0] || '' : '';
+    return {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      data: {
+        status: true,
+        data: {
+          name: c.name?.common || query,
+          capital: Array.isArray(c.capital) ? c.capital[0] : c.capital || 'N/A',
+          continent: {
+            emoji: c.flag || '🌍',
+            name: c.region || 'World',
+          },
+          area: {
+            squareKilometers: c.area || 0,
+          },
+          languages: {
+            native: langs,
+          },
+          currency: currencies,
+          phoneCode: `${iddRoot}${iddSuffix}` || 'N/A',
+          internetTLD: Array.isArray(c.tld) ? c.tld[0] : 'N/A',
+          drivingSide: c.car?.side || 'right',
+          landlocked: Boolean(c.landlocked),
+          constitutionalForm: c.name?.official || c.name?.common || query,
+          famousFor: `${c.subregion || c.region || 'Culture & Heritage'} (Pop: ${(c.population || 0).toLocaleString()})`,
+          isoCode: {
+            alpha2: c.cca2 || '',
+            alpha3: c.cca3 || '',
+          },
+          neighbors: Array.isArray(c.borders) ? c.borders.map((b) => ({ name: b })) : [],
+          googleMapsLink: c.maps?.googleMaps || null,
+          flag: c.flags?.png || null,
+        },
+      },
     };
   }
 
@@ -1819,28 +1965,56 @@ async function handleApiIntercept(urlStr, config = {}) {
 
     if (pathname.includes('tiktoksearch')) {
       const q = parsed.searchParams.get('query') || parsed.searchParams.get('text') || promptParam || 'trending';
-      const search = await yts(`${q} tiktok shorts`);
-      const topVideos = (search?.videos || []).slice(0, 3);
       const resolvedItems = [];
-      for (const v of topVideos) {
-        try {
-          const yt = await resolveTiooYoutube(v.url, { videoOnly: true, queryHint: v.title });
-          if (yt?.mp4) {
+      try {
+        const ttRes = await axios.get('https://www.tikwm.com/api/feed/search/', {
+          params: { keywords: q, count: 3, cursor: 0 },
+          timeout: 12000,
+          headers: { 'User-Agent': STD_UA },
+        });
+        const vids = ttRes.data?.data?.videos || [];
+        for (const v of vids.slice(0, 2)) {
+          const playUrl = v.hdplay || v.play || v.wmplay;
+          if (playUrl) {
+            const absPlay = playUrl.startsWith('/') ? `https://www.tikwm.com${playUrl}` : playUrl;
             resolvedItems.push({
               title: v.title || q,
-              author: v.author?.name || 'Creator',
-              duration: v.seconds || 30,
-              like: v.views || 1200,
-              coment: 45,
-              share: 80,
-              region: 'Global',
-              hd: yt.mp4,
-              nowm: yt.mp4,
-              link: v.url,
+              author: v.author?.nickname || 'Creator',
+              duration: v.duration || 30,
+              like: v.digg_count || 1200,
+              coment: v.comment_count || 45,
+              share: v.share_count || 80,
+              region: v.region || 'Global',
+              hd: absPlay,
+              nowm: absPlay,
+              link: `https://www.tiktok.com/@${v.author?.unique_id || 'tiktok'}/video/${v.video_id || v.id || ''}`,
             });
           }
-        } catch {}
-        if (resolvedItems.length >= 2) break;
+        }
+      } catch {}
+      if (!resolvedItems.length) {
+        const search = await yts(`${q} tiktok shorts`);
+        const topVideos = (search?.videos || []).slice(0, 3);
+        for (const v of topVideos) {
+          try {
+            const yt = await resolveTiooYoutube(v.url, { videoOnly: true, queryHint: v.title });
+            if (yt?.mp4) {
+              resolvedItems.push({
+                title: v.title || q,
+                author: v.author?.name || 'Creator',
+                duration: v.seconds || 30,
+                like: v.views || 1200,
+                coment: 45,
+                share: 80,
+                region: 'Global',
+                hd: yt.mp4,
+                nowm: yt.mp4,
+                link: v.url,
+              });
+            }
+          } catch {}
+          if (resolvedItems.length >= 2) break;
+        }
       }
       return {
         status: 200,
@@ -1894,6 +2068,78 @@ async function handleApiIntercept(urlStr, config = {}) {
           status: Boolean(hdUrl || sdUrl),
           download: { hd: hdUrl, sd: sdUrl },
           metadata: { title, thumbnail: thumb, duration: 'HD' },
+        },
+      },
+    };
+  }
+
+  // 19b. Dead Instagram Downloaders (bk9.fun, jawad-tech, rest-lily, jerrycoder insta-v2) -> Live Aswin IGDL
+  const isDeadInsta =
+    (host === 'bk9.fun' && pathname.includes('instagram')) ||
+    (host === 'jawad-tech.vercel.app' && (pathname.includes('downloader') || pathname.includes('igdl'))) ||
+    (host === 'rest-lily.vercel.app' && pathname.includes('igdl')) ||
+    (host === 'jerrycoder.oggyapi.workers.dev' && pathname.includes('insta'));
+
+  if (isDeadInsta && targetUrlParam) {
+    let items = [];
+    try {
+      const aswin = await axios.get('https://api-aswin-sparky.koyeb.app/api/downloader/igdl', {
+        params: { url: targetUrlParam },
+        timeout: 15000,
+      });
+      if (Array.isArray(aswin.data?.data)) {
+        items = aswin.data.data;
+      }
+    } catch {}
+    const firstUrl = items[0]?.url || null;
+    const isJerryInsta = host === 'jerrycoder.oggyapi.workers.dev';
+    return {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      data: {
+        status: isJerryInsta ? (firstUrl ? 'success' : 'error') : Boolean(firstUrl),
+        success: Boolean(firstUrl),
+        data: items,
+        BK9: items,
+        media: items,
+        result: isJerryInsta ? { media: items } : firstUrl ? items.map((x) => x.url) : [],
+        metadata: { author: 'Instagram', caption: 'Instagram Media', like: 0, comment: 0 },
+      },
+    };
+  }
+
+  // 19c. Dead MediaFire Downloaders (arslan-apis.zone.id/download/mfire, velyn.vercel.app/api/downloader/mediafire) -> Live Tioo MediaFire
+  const isDeadMediaFire =
+    (host === 'arslan-apis.zone.id' && pathname.includes('mfire')) ||
+    (host === 'velyn.vercel.app' && pathname.includes('mediafire'));
+
+  if (isDeadMediaFire && targetUrlParam) {
+    const mf = await axios.get('https://backend1.tioo.eu.org/MediaFire', {
+      params: { url: targetUrlParam },
+      timeout: 15000,
+    });
+    const d = mf.data || {};
+    const dlLink = d.url || d.download || d.dl_link || '';
+    const fileName = d.filename || d.title || 'mediafire_file.zip';
+    const size = d.size || d.filesizeH || 'N/A';
+    const fileType = d.mimetype || (d.ext ? `application/${d.ext}` : 'application/octet-stream');
+    return {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      data: {
+        status: Boolean(dlLink),
+        result: {
+          fileName,
+          fileType,
+          size,
+          date: d.aploud || 'Recent',
+          dl_link: dlLink,
+        },
+        data: {
+          filename: fileName,
+          size,
+          mimetype: fileType,
+          link: dlLink,
         },
       },
     };

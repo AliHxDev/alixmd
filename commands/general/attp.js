@@ -4,8 +4,7 @@
 
 const { spawn } = require('child_process');
 const fs = require('fs');
-const path = require('path');
-const { writeExifVid } = require('../../utils/exif');
+const { writeExifVid, writeExifImg } = require('../../utils/exif');
 
 module.exports = {
   name: 'attp',
@@ -25,13 +24,31 @@ module.exports = {
         return extra.reply('❌ Text is too long! Maximum 50 characters.');
       }
       
+      const packname = require('../../config').packname || require('../../config').botName || 'MR ALI MD';
       try {
         const mp4Buffer = await renderBlinkingVideoWithFfmpeg(text);
-        const webpBuffer = await writeExifVid(mp4Buffer, { packname: require('../../config').packname || require('../../config').botName });
+        const webpBuffer = await writeExifVid(mp4Buffer, { packname });
         await sock.sendMessage(extra.from, { sticker: webpBuffer }, { quoted: msg });
-      } catch (error) {
-        console.error('Error generating attp sticker:', error);
-        await extra.reply('❌ Failed to generate the sticker.');
+      } catch (err) {
+        // Fallback: render crisp SVG sticker directly via sharp if drawtext filter is missing
+        try {
+          const sharp = require('sharp');
+          const safeXml = String(text)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+          const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
+            <rect width="512" height="512" rx="48" fill="#000000" fill-opacity="0"/>
+            <text x="256" y="256" font-family="DejaVu Sans, sans-serif" font-size="64" font-weight="900" fill="#FF2E63" stroke="#000000" stroke-width="4" text-anchor="middle" dominant-baseline="central">${safeXml}</text>
+          </svg>`;
+          const pngBuf = await sharp(Buffer.from(svg)).png().toBuffer();
+          const webpBuffer = await writeExifImg(pngBuf, { packname });
+          await sock.sendMessage(extra.from, { sticker: webpBuffer }, { quoted: msg });
+        } catch (fallbackErr) {
+          console.error('Error generating attp sticker:', fallbackErr);
+          await extra.reply('❌ Failed to generate the sticker.');
+        }
       }
     } catch (error) {
       console.error('ATTP command error:', error);
@@ -41,6 +58,9 @@ module.exports = {
 };
 
 function resolveFfmpegBin() {
+  // Prefer system /usr/bin/ffmpeg first because it is compiled with --enable-libfreetype (drawtext filter),
+  // whereas npm ffmpeg-static binaries often omit drawtext.
+  if (fs.existsSync('/usr/bin/ffmpeg')) return '/usr/bin/ffmpeg';
   try {
     const bin = require('ffmpeg-static');
     if (typeof bin === 'string' && bin && fs.existsSync(bin)) return bin;
@@ -106,3 +126,4 @@ function renderBlinkingVideoWithFfmpeg(text) {
     });
   });
 }
+

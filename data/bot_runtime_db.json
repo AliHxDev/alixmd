@@ -104,7 +104,7 @@
       "mute": false,
       "nsfw": false,
       "autosticker": false,
-      "_updatedAt": 1796745600240
+      "_updatedAt": 1796759863231
     },
     "923000000001::120363000000000123@g.us": {
       "antilink": false,
@@ -126,7 +126,7 @@
       "mute": false,
       "nsfw": false,
       "autosticker": false,
-      "_updatedAt": 1796745600394
+      "_updatedAt": 1796759863420
     },
     "923000000001::120363000000777111@g.us": {
       "antilink": true,
@@ -148,7 +148,7 @@
       "mute": false,
       "nsfw": false,
       "autosticker": false,
-      "_updatedAt": 1796745604583
+      "_updatedAt": 1796759867135
     },
     "923001111111::120363000099988877@g.us": {
       "antilink": true,
@@ -170,7 +170,7 @@
       "mute": false,
       "nsfw": false,
       "autosticker": false,
-      "_updatedAt": 1796745604761
+      "_updatedAt": 1796759867294
     },
     "923004444444::120363000099988877@g.us": {
       "antilink": false,
@@ -192,7 +192,7 @@
       "mute": false,
       "nsfw": false,
       "autosticker": false,
-      "_updatedAt": 1796745604881
+      "_updatedAt": 1796759867404
     },
     "923001119999::120363000777666555@g.us": {
       "antilink": false,
@@ -214,7 +214,7 @@
       "mute": false,
       "nsfw": false,
       "autosticker": false,
-      "_updatedAt": 1796745605015
+      "_updatedAt": 1796759867517
     },
     "923009998877::120363000999111222@g.us": {
       "antilink": false,
@@ -236,7 +236,7 @@
       "mute": false,
       "nsfw": false,
       "autosticker": false,
-      "_updatedAt": 1796745605862
+      "_updatedAt": 1796759868222
     },
     "923005559988::120363999000111222@g.us": {
       "antilink": false,
@@ -258,19 +258,19 @@
       "mute": false,
       "nsfw": false,
       "autosticker": false,
-      "_updatedAt": 1796745606204
+      "_updatedAt": 1796759868465
     },
     "923005559988::120363999000999888@g.us": {
       "antilink": "delete",
       "antisticker": true,
       "welcome": true,
       "goodbye": true,
-      "_updatedAt": 1796745611205
+      "_updatedAt": 1796759873467
     }
   },
   "chats": {},
   "warnings": {},
   "global": {},
   "sudo": [],
-  "updatedAt": 1796745606204
+  "updatedAt": 1796759868465
 }

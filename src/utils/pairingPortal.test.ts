@@ -81,9 +81,9 @@ test('filterPortalCommands filters by category and returns all for All', () => {
   assert.equal(aiOnly[0].cmd, '.ai <prompt>');
 });
 
-test('FEI_COMMANDS_CATALOG contains all 10 unified categories and 1,217 commands including VIP automation & aliases', () => {
+test('FEI_COMMANDS_CATALOG contains all 10 unified categories and 1,225 commands including VIP automation & aliases', () => {
   assert.equal(FEI_MENU_SECTIONS.length, 10);
-  assert.equal(FEI_COMMANDS_CATALOG.length, 1217);
+  assert.equal(FEI_COMMANDS_CATALOG.length, 1225);
 
   assert.equal(findFeiCommand('.menu')?.name, 'menu');
   assert.equal(findFeiCommand('.swipemenu')?.name, 'swipemenu');
@@ -114,6 +114,14 @@ test('FEI_COMMANDS_CATALOG contains all 10 unified categories and 1,217 commands
   assert.equal(findFeiCommand('.dns')?.name, 'dns');
   assert.equal(findFeiCommand('.createqr')?.name, 'createqr');
   assert.equal(findFeiCommand('.audiosticker')?.name, 'audiosticker');
+  assert.equal(findFeiCommand('.qibla')?.name, 'qibla');
+  assert.equal(findFeiCommand('.netspeed')?.name, 'netspeed');
+  assert.equal(findFeiCommand('.vipbio')?.name, 'vipbio');
+  assert.equal(findFeiCommand('.rizzline')?.name, 'rizzline');
+  assert.equal(findFeiCommand('.colorinfo')?.name, 'colorinfo');
+  assert.equal(findFeiCommand('.textstats')?.name, 'textstats');
+  assert.equal(findFeiCommand('.pomodoro')?.name, 'pomodoro');
+  assert.equal(findFeiCommand('.ghprofile')?.name, 'ghprofile');
   assert.equal(findFeiCommand('.autoreact')?.sectionKey, 'Owner');
   assert.equal(findFeiCommand('.antiedit')?.sectionKey, 'Owner');
   assert.equal(findFeiCommand('.afk')?.sectionKey, 'Owner');
@@ -122,9 +130,9 @@ test('FEI_COMMANDS_CATALOG contains all 10 unified categories and 1,217 commands
   assert.equal(findFeiCommand('.gctime')?.sectionKey, 'Group');
 });
 
-test('filterAndSearchFeiCommands filters by unified or legacy section and searches across 1,217 commands', () => {
+test('filterAndSearchFeiCommands filters by unified or legacy section and searches across 1,225 commands', () => {
   const all = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'All', '');
-  assert.equal(all.length, 1217);
+  assert.equal(all.length, 1225);
 
   const ai = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'AI', '');
   assert.ok(ai.length >= 70);

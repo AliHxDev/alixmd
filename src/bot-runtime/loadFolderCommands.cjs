@@ -62,6 +62,34 @@ function loadCjsCommandFile(filePath) {
     if (req === 'axios') {
       return pluginAxios;
     }
+    if (req === 'node-fetch') {
+      return async function pluginFetch(url, opts = {}) {
+        const method = String(opts.method || 'GET').toUpperCase();
+        const axCfg = {
+          headers: opts.headers || {},
+          timeout: opts.timeout || 25000,
+          validateStatus: () => true,
+        };
+        const res = method === 'POST'
+          ? await pluginAxios.post(String(url), opts.body, axCfg)
+          : await pluginAxios.get(String(url), axCfg);
+        const rawData = res.data;
+        return {
+          ok: res.status >= 200 && res.status < 300,
+          status: res.status,
+          headers: {
+            get: (k) => res.headers?.[String(k || '').toLowerCase()] || null,
+          },
+          json: async () => (typeof rawData === 'string' ? JSON.parse(rawData) : rawData),
+          text: async () => (typeof rawData === 'string' ? rawData : Buffer.isBuffer(rawData) ? rawData.toString('utf8') : JSON.stringify(rawData)),
+          buffer: async () => (Buffer.isBuffer(rawData) ? rawData : Buffer.from(typeof rawData === 'string' ? rawData : JSON.stringify(rawData))),
+          arrayBuffer: async () => {
+            const b = Buffer.isBuffer(rawData) ? rawData : Buffer.from(typeof rawData === 'string' ? rawData : JSON.stringify(rawData));
+            return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+          },
+        };
+      };
+    }
     const mapped = resolveInternalModule(filePath, req);
     if (mapped) {
       return require(mapped);
@@ -102,6 +130,10 @@ function walkJsFiles(dir) {
 
 let cachedResult = null;
 
+// Intentional fast-engine aliases from commands/download/song.js and commands/download/videos.js
+// that should keep priority over legacy duplicates in commands/media/.
+const PROTECTED_FAST_ALIASES = new Set(['song', 'play', 'music', 'mp3', 'ytv', 'video']);
+
 function loadAllFolderCommands(force = false) {
   if (cachedResult && !force) return cachedResult;
 
@@ -132,7 +164,12 @@ function loadAllFolderCommands(force = false) {
           folderCategory,
         };
 
-        if (!commandsMap.has(cleanName)) {
+        const existingEntry = commandsMap.get(cleanName);
+        if (!existingEntry) {
+          commandsMap.set(cleanName, normalized);
+          uniqueCommands.push(normalized);
+        } else if (existingEntry.name !== cleanName && !PROTECTED_FAST_ALIASES.has(cleanName)) {
+          // An earlier plugin only claimed cleanName as a secondary alias; let the primary command win
           commandsMap.set(cleanName, normalized);
           uniqueCommands.push(normalized);
         }

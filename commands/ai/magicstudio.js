@@ -32,7 +32,7 @@ module.exports = {
         timeout: 120000,
       });
 
-      if (!data?.success || data?.status !== 200 || !data?.result) {
+      if ((!data?.success && data?.status !== 200 && data?.status !== true) || !data?.result) {
         throw new Error(data?.message || 'API did not return an image');
       }
 

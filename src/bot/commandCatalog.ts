@@ -433,6 +433,14 @@ const ADDED_PRO_COMMANDS: FeiCommandSpec[] = [
   { name: 'resetprefix', aliases: [], sectionKey: 'Owner', subGroup: 'Bot Mode & Setup', subGroupIcon: '⚙️', usage: '.resetprefix', description: 'Reset personal custom command prefix back to default', badge: 'Owner' },
   { name: 'setownername', aliases: ['myownername'], sectionKey: 'Owner', subGroup: 'Bot Mode & Setup', subGroupIcon: '⚙️', usage: '.setownername <name|reset>', description: 'Customize personal owner display name in menus & cards', badge: 'Owner' },
   { name: 'audiosticker', aliases: ['astick', 'saudio', 'stickeraudio', 'voicesticker', 'vsticker'], sectionKey: 'General', subGroup: 'Stickers & Media', subGroupIcon: '🎨', usage: '.audiosticker [title|text] (reply to video, audio, or sticker/image)', description: 'Create playable WhatsApp audio stickers from video, sticker/image + audio, or text', badge: 'Core', featured: true },
+  { name: 'qibla', aliases: ['qibladir', 'kaabadir'], sectionKey: 'Islamic', usage: '.qibla <city>', description: 'Exact Qibla compass bearing & distance to Makkah for any city', badge: 'Islamic', featured: true },
+  { name: 'netspeed', aliases: ['serverping', 'botbench'], sectionKey: 'General', usage: '.netspeed', description: 'Live server speed, latency, memory & CPU benchmark', badge: 'Core', featured: true },
+  { name: 'vipbio', aliases: ['shortbio', 'coolbio'], sectionKey: 'Texttools', usage: '.vipbio [attitude|islamic|coding|aesthetic]', description: 'Generate stylish VIP bios for WhatsApp & Instagram', badge: 'Smart', featured: true },
+  { name: 'rizzline', aliases: ['pickuplines', 'flirtline'], sectionKey: 'Fun', usage: '.rizzline [@user]', description: 'Get a smooth rizz / pickup line for fun chats', badge: 'Fun', featured: true },
+  { name: 'colorinfo', aliases: ['hexcolor', 'rgbcolor'], sectionKey: 'General', usage: '.colorinfo <#10B981 or emerald>', description: 'Inspect any HEX or named color with RGB, luminance & complement', badge: 'Core', featured: true },
+  { name: 'textstats', aliases: ['wordstats', 'analyzetext'], sectionKey: 'Texttools', usage: '.textstats <text or reply>', description: 'Analyze text for word count, characters, sentences & reading time', badge: 'Smart', featured: true },
+  { name: 'pomodoro', aliases: ['studyplan', 'focusplan'], sectionKey: 'General', usage: '.pomodoro [minutes] [task]', description: 'Generate a structured Pomodoro study or deep-work focus schedule', badge: 'Core', featured: true },
+  { name: 'ghprofile', aliases: ['githubuser', 'ghuser'], sectionKey: 'AI', usage: '.ghprofile <username>', description: 'Fetch live GitHub developer profile, public repos & followers', badge: 'AI', featured: true },
 ];
 
 export const FEI_MENU_SECTIONS: FeiMenuSection[] = UNIFIED_MENU_SECTIONS;

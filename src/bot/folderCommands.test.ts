@@ -3855,4 +3855,98 @@ test('group moderation settings fire mutation listener and hot-reload cleanly wh
   }
 });
 
+test('primary commands override secondary alias collisions, local sticker fallbacks (.attp, .bratgpt) produce WebP buffers, and all 8 new VIP commands execute cleanly', async () => {
+  // 1. Primary commands must win over secondary aliases registered by earlier files
+  assert.equal(findFolderCommand('deep')?.name, 'deep');
+  assert.equal(findFolderCommand('devil')?.name, 'devil');
+  assert.equal(findFolderCommand('heart')?.name, 'heart');
+  assert.equal(findFolderCommand('rate')?.name, 'rate');
+  assert.equal(findFolderCommand('pickone')?.name, 'pickone');
+  assert.equal(findFolderCommand('rolldice')?.name, 'rolldice');
+  assert.equal(findFolderCommand('edit')?.name, 'imix');
+
+  const { sock, sentMessages } = createMockSock('923000000001');
+  const remoteJid = '923002222222@s.whatsapp.net';
+
+  const runCmd = async (rawText: string) => {
+    const before = sentMessages.length;
+    await handleCommand(rawText, {
+      sock,
+      senderName: 'Ali',
+      remoteJid,
+      senderJid: remoteJid,
+      rawMessage: {
+        key: { id: `vip_${Date.now()}_${Math.random()}`, remoteJid, fromMe: false },
+        message: { conversation: rawText },
+      },
+      customCommands: [],
+    });
+    return sentMessages.slice(before);
+  };
+
+  // 2. .attp generates a real WebP sticker Buffer via /usr/bin/ffmpeg drawtext or sharp SVG fallback
+  const attpMsgs = await runCmd('.attp MR ALI MD');
+  assert.ok(
+    attpMsgs.some((m) => Buffer.isBuffer(m.content?.sticker)),
+    `Expected .attp to send a WebP sticker Buffer, got: ${JSON.stringify(attpMsgs.map((m) => m.content))}`
+  );
+
+  // 3. New VIP command: .qibla
+  const qiblaMsgs = await runCmd('.qibla Lahore');
+  assert.ok(
+    qiblaMsgs.some((m) => String(m.content?.text || '').includes('QIBLA COMPASS') && String(m.content?.text || '').includes('Lahore')),
+    'Expected .qibla Lahore to return Qibla bearing & distance'
+  );
+
+  // 4. New VIP command: .netspeed (and alias .serverping)
+  const speedMsgs = await runCmd('.netspeed');
+  assert.ok(
+    speedMsgs.some((m) => String(m.content?.text || '').includes('SERVER SPEED BENCHMARK')),
+    'Expected .netspeed to return live server speed benchmark'
+  );
+
+  // 5. New VIP command: .vipbio
+  const bioMsgs = await runCmd('.vipbio islamic');
+  assert.ok(
+    bioMsgs.some((m) => String(m.content?.text || '').includes('VIP BIO GENERATOR') && String(m.content?.text || '').includes('Alhamdulillah')),
+    'Expected .vipbio islamic to return Islamic VIP bios'
+  );
+
+  // 6. New VIP command: .rizzline
+  const rizzMsgs = await runCmd('.rizzline @Sara');
+  assert.ok(
+    rizzMsgs.some((m) => String(m.content?.text || '').includes('VIP RIZZ LINE')),
+    'Expected .rizzline to return a rizz line'
+  );
+
+  // 7. New VIP command: .colorinfo
+  const colorMsgs = await runCmd('.colorinfo emerald');
+  assert.ok(
+    colorMsgs.some((m) => String(m.content?.text || '').includes('#10B981') && String(m.content?.text || '').includes('rgb(16, 185, 129)')),
+    'Expected .colorinfo emerald to inspect #10B981'
+  );
+
+  // 8. New VIP command: .textstats
+  const statsMsgs = await runCmd('.textstats MR ALI MD is the fastest WhatsApp bot.');
+  assert.ok(
+    statsMsgs.some((m) => String(m.content?.text || '').includes('TEXT STATISTICS') && String(m.content?.text || '').includes('Words:')),
+    'Expected .textstats to analyze word and character counts'
+  );
+
+  // 9. New VIP command: .pomodoro
+  const pomoMsgs = await runCmd('.pomodoro 90 Exam Prep');
+  assert.ok(
+    pomoMsgs.some((m) => String(m.content?.text || '').includes('POMODORO PLANNER') && String(m.content?.text || '').includes('Exam Prep')),
+    'Expected .pomodoro to build a study sprint plan'
+  );
+
+  // 10. New VIP command: .ghprofile
+  const ghMsgs = await runCmd('.ghprofile torvalds');
+  assert.ok(
+    ghMsgs.some((m) => String(m.content?.text || '').includes('GITHUB DEVELOPER')),
+    'Expected .ghprofile to return GitHub developer profile card'
+  );
+});
+
+
 
