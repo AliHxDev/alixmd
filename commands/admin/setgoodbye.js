@@ -22,7 +22,7 @@ module.exports = {
         return await sock.sendMessage(
           groupId,
           {
-            text: `📝 *Current Goodbye Message*\n\n${groupSettings.goodbyeMessage || '👋 Goodbye @user from *@group*.'}\n\n*Usage:* .setgoodbye <message>\n\n*Tip:* Use @user to mention the member who left and @group for group name`,
+            text: `📝 *Current Goodbye Message*\n\n${groupSettings.goodbyeMessage || '👋 *A MEMBER HAS LEFT THE GROUP.*\n\nGoodbye @user from *@group*. Wishing you the best ahead!'}\n\n*Usage:* .setgoodbye <message>\n\n*Placeholders:* @user, @name, @group, @count, @time, @date`,
           },
           { quoted: msg }
         );

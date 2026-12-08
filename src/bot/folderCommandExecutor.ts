@@ -11,13 +11,14 @@ import {
   shouldForwardCommandReply,
 } from './brandingSanitizer.ts';
 import { containsProhibitedGroupLink } from './sessionFeatures.ts';
-import { generateMemberCard } from './welcomeCard.ts';
+import { generateWelcomeCard, generateGoodbyeCard } from './welcomeCard.ts';
 import {
   enrichQuotedMessageFromCache,
   getCachedMessage,
   getCachedViewOnceBuffer,
   cacheViewOnceBuffer,
   getLatestViewOnceForChat,
+  getKnownContactName,
   isKnownViewOnceId,
   markKnownViewOnceMessage,
 } from './messageCache.ts';
@@ -1307,29 +1308,30 @@ export async function runPassiveFolderHooks(options: {
 }
 
 export const DEFAULT_WELCOME_TEMPLATE =
-  `╭━━━〔 🌟 *WELCOME TO GROUP* 🌟 〕━━━┈⊷\n` +
-  `┃ 👋 *Assalam-o-Alaikum* @user!\n` +
-  `┃ 🏠 *Group:* *@group*\n` +
-  `┃ 👥 *Member #:* @count\n` +
-  `┃ 🕒 *Joined:* @time\n` +
-  `╰━━━━━━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
-  `✨ *Khush Aamdeed!* Group me ane ka shukriya.\n` +
-  `📌 Kindly group rules follow karein aur sab ke sath respect se pesh ayein. Enjoy your stay! 🤝`;
+  `🎉 *A NEW MEMBER HAS JOINED!*\n\n` +
+  `Welcome @user to *@group*!\n` +
+  `Make yourself comfortable and enjoy your stay.\n\n` +
+  `👥 *Members:* @count • 🕒 @time`;
 
 export const DEFAULT_GOODBYE_TEMPLATE =
-  `╭━━━〔 👋 *MEMBER LEFT GROUP* 👋 〕━━━┈⊷\n` +
-  `┃ 👤 *Member:* @user\n` +
-  `┃ 🏠 *Group:* *@group*\n` +
-  `┃ 👥 *Remaining:* @count Members\n` +
-  `┃ 🕒 *Left At:* @time\n` +
-  `╰━━━━━━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
-  `🥀 *Allah Hafiz!* Humari duaen apke sath hain. Take care & best wishes! ✨`;
+  `👋 *A MEMBER HAS LEFT THE GROUP.*\n\n` +
+  `Goodbye @user from *@group*.\n` +
+  `Wishing you the best ahead!\n\n` +
+  `👥 *Members:* @count • 🕒 @time`;
 
 const LEGACY_WELCOME_DEFAULTS = new Set([
   '',
   'default',
   '👋 Welcome @user to *@group*!',
   'Welcome @user to @group!',
+  `╭━━━〔 🌟 *WELCOME TO GROUP* 🌟 〕━━━┈⊷\n` +
+    `┃ 👋 *Assalam-o-Alaikum* @user!\n` +
+    `┃ 🏠 *Group:* *@group*\n` +
+    `┃ 👥 *Member #:* @count\n` +
+    `┃ 🕒 *Joined:* @time\n` +
+    `╰━━━━━━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+    `✨ *Khush Aamdeed!* Group me ane ka shukriya.\n` +
+    `📌 Kindly group rules follow karein aur sab ke sath respect se pesh ayein. Enjoy your stay! 🤝`,
 ]);
 
 const LEGACY_GOODBYE_DEFAULTS = new Set([
@@ -1337,11 +1339,19 @@ const LEGACY_GOODBYE_DEFAULTS = new Set([
   'default',
   '👋 Goodbye @user from *@group*.',
   'Goodbye @user from @group!',
+  `╭━━━〔 👋 *MEMBER LEFT GROUP* 👋 〕━━━┈⊷\n` +
+    `┃ 👤 *Member:* @user\n` +
+    `┃ 🏠 *Group:* *@group*\n` +
+    `┃ 👥 *Remaining:* @count Members\n` +
+    `┃ 🕒 *Left At:* @time\n` +
+    `╰━━━━━━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+    `🥀 *Allah Hafiz!* Humari duaen apke sath hain. Take care & best wishes! ✨`,
 ]);
 
 function formatGroupEventCaption(params: {
   template: string;
   userTag: string;
+  userName?: string;
   groupName: string;
   memberCount: number;
   botName: string;
@@ -1359,10 +1369,12 @@ function formatGroupEventCaption(params: {
     year: 'numeric',
     timeZone: 'Asia/Karachi',
   });
+  const countLabel = params.memberCount > 0 ? String(params.memberCount) : '—';
   return params.template
     .replace(/@user|\{user\}/gi, params.userTag)
+    .replace(/@name|\{name\}/gi, params.userName || params.userTag)
     .replace(/@group|\{group\}/gi, params.groupName)
-    .replace(/@count|\{count\}/gi, String(params.memberCount || 1))
+    .replace(/@count|\{count\}/gi, countLabel)
     .replace(/@time|\{time\}/gi, timeStr)
     .replace(/@date|\{date\}/gi, dateStr)
     .replace(/@bot|\{bot\}/gi, params.botName);
@@ -1382,6 +1394,244 @@ function normalizeCandidateAvatarJid(rawJid: string | undefined | null): string 
   return s;
 }
 
+export async function getParticipantProfilePicture(options: {
+  sock: any;
+  proxiedSock?: any;
+  entry: { id?: string; phoneNumber?: string; lid?: string };
+  resolvedPnJid?: string;
+  mergedParticipants?: any[];
+  timeoutMs?: number;
+}): Promise<Buffer | null> {
+  const { sock, proxiedSock, entry, resolvedPnJid, mergedParticipants = [], timeoutMs = 8000 } = options;
+  const profilePicFn =
+    typeof sock?.profilePictureUrl === 'function'
+      ? sock.profilePictureUrl.bind(sock)
+      : typeof proxiedSock?.profilePictureUrl === 'function'
+        ? proxiedSock.profilePictureUrl.bind(proxiedSock)
+        : null;
+  if (!profilePicFn) return null;
+
+  const candidateSet = new Set<string>();
+  const addCandidate = (j: string | undefined | null) => {
+    const norm = normalizeCandidateAvatarJid(j);
+    if (norm) candidateSet.add(norm);
+  };
+
+  addCandidate(resolvedPnJid);
+  addCandidate(entry?.phoneNumber);
+  addCandidate(entry?.id);
+  addCandidate(entry?.lid);
+
+  const entryNum = normalizeNum(entry?.id);
+  const resolvedNum = normalizeNum(resolvedPnJid);
+  for (const p of mergedParticipants) {
+    if (!p || typeof p === 'string') continue;
+    const pIdNum = normalizeNum(p.id || p.jid || p.participant);
+    const pPnNum = normalizeNum(p.phoneNumber);
+    const pLidNum = normalizeNum(p.lid);
+    if (
+      (entryNum && (entryNum === pIdNum || entryNum === pPnNum || entryNum === pLidNum)) ||
+      (resolvedNum && (resolvedNum === pIdNum || resolvedNum === pPnNum || resolvedNum === pLidNum))
+    ) {
+      addCandidate(p.phoneNumber);
+      addCandidate(p.id);
+      addCandidate(p.lid);
+      addCandidate(p.jid);
+    }
+  }
+
+  const lidMap = sock?.signalRepository?.lidMapping;
+  if (lidMap) {
+    try {
+      if (typeof lidMap.getPNForLID === 'function' && entry?.id && String(entry.id).endsWith('@lid')) {
+        const mappedPn = await lidMap.getPNForLID(entry.id);
+        if (mappedPn) addCandidate(mappedPn);
+      }
+    } catch {}
+    try {
+      if (
+        typeof lidMap.getLIDForPN === 'function' &&
+        resolvedPnJid &&
+        resolvedPnJid.endsWith('@s.whatsapp.net')
+      ) {
+        const mappedLid = await lidMap.getLIDForPN(resolvedPnJid);
+        if (mappedLid) addCandidate(mappedLid);
+      }
+    } catch {}
+  }
+
+  const candidates = Array.from(candidateSet);
+  for (const candidateJid of candidates) {
+    for (const picType of ['image', 'preview'] as const) {
+      try {
+        const url = await withTimeout(
+          Promise.resolve(profilePicFn(candidateJid, picType)).catch(() => null),
+          Math.min(timeoutMs, 6000),
+          'Profile picture URL lookup timeout'
+        );
+        if (!url || typeof url !== 'string' || !/^https?:\/\//i.test(url.trim())) continue;
+
+        const resp = await axios.get(url.trim(), {
+          responseType: 'arraybuffer',
+          timeout: timeoutMs,
+          maxContentLength: 8 * 1024 * 1024,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            Accept: 'image/avif,image/webp,image/apng,image/jpeg,image/png,image/*,*/*;q=0.8',
+          },
+        });
+        const contentType = String(resp.headers?.['content-type'] || '').toLowerCase();
+        if (contentType && (contentType.includes('text/') || contentType.includes('application/json'))) {
+          continue;
+        }
+        const buf = Buffer.from(resp.data);
+        if (buf.length > 0) {
+          return buf;
+        }
+      } catch {
+        // Fallback smoothly to next picType, next candidate JID, or generated avatar
+      }
+    }
+  }
+  return null;
+}
+
+function resolveParticipantDisplayName(
+  entry: { id?: string; phoneNumber?: string; lid?: string; name?: string },
+  resolvedPnJid: string,
+  mergedParticipants: any[]
+): string {
+  const candidates: Array<string | undefined | null> = [entry?.name];
+  const entryNum = normalizeNum(entry?.id);
+  const resolvedNum = normalizeNum(resolvedPnJid);
+
+  for (const p of mergedParticipants) {
+    if (!p || typeof p === 'string') continue;
+    const pIdNum = normalizeNum(p.id || p.jid || p.participant);
+    const pPnNum = normalizeNum(p.phoneNumber);
+    const pLidNum = normalizeNum(p.lid);
+    if (
+      (entryNum && (entryNum === pIdNum || entryNum === pPnNum || entryNum === pLidNum)) ||
+      (resolvedNum && (resolvedNum === pIdNum || resolvedNum === pPnNum || resolvedNum === pLidNum))
+    ) {
+      candidates.push(p.notify, p.verifiedName, p.name);
+    }
+  }
+
+  for (const raw of candidates) {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (clean && !/^@?\+?\d[\d\s-]{5,}$/.test(clean) && !clean.includes('@')) {
+      return clean;
+    }
+  }
+
+  return getKnownContactName([resolvedPnJid, entry?.phoneNumber, entry?.id, entry?.lid]);
+}
+
+export async function sendGroupNotification(options: {
+  type: 'welcome' | 'goodbye';
+  sock: any;
+  proxiedSock: any;
+  groupId: string;
+  groupName: string;
+  memberCount: number;
+  botName: string;
+  template: string;
+  entry: { id: string; phoneNumber?: string; lid?: string; name?: string };
+  mergedParticipants: any[];
+}): Promise<boolean> {
+  const {
+    type,
+    sock,
+    proxiedSock,
+    groupId,
+    groupName,
+    memberCount,
+    botName,
+    template,
+    entry,
+    mergedParticipants,
+  } = options;
+
+  const directPn = entry.phoneNumber ? normalizePnJid(entry.phoneNumber) : '';
+  const pnJid =
+    directPn && directPn.endsWith('@s.whatsapp.net')
+      ? directPn
+      : await resolvePnJid(proxiedSock, entry.id, mergedParticipants);
+
+  const isPhoneJid = pnJid.endsWith('@s.whatsapp.net');
+  const rawTagId = pnJid.split('@')[0].split(':')[0];
+  const memberPhone = isPhoneJid ? rawTagId : '';
+  const tag = `@${rawTagId}`;
+  const memberName = resolveParticipantDisplayName(entry, pnJid, mergedParticipants);
+
+  const caption = formatGroupEventCaption({
+    template,
+    userTag: tag,
+    userName: memberName || tag,
+    groupName,
+    memberCount,
+    botName,
+  });
+  const mentionJids = Array.from(new Set([pnJid, entry.id].filter(Boolean)));
+
+  const avatarBuf = await getParticipantProfilePicture({
+    sock,
+    proxiedSock,
+    entry,
+    resolvedPnJid: pnJid,
+    mergedParticipants,
+  });
+
+  let cardBuf: Buffer | null = null;
+  try {
+    cardBuf =
+      type === 'welcome'
+        ? await generateWelcomeCard({
+            memberName: memberName || tag,
+            memberPhone,
+            groupName,
+            memberCount,
+            botName,
+            avatarBuffer: avatarBuf,
+          })
+        : await generateGoodbyeCard({
+            memberName: memberName || tag,
+            memberPhone,
+            groupName,
+            memberCount,
+            botName,
+            avatarBuffer: avatarBuf,
+          });
+  } catch (genErr: any) {
+    console.warn(`[groupParticipantsHook] Failed to generate ${type} card: ${genErr?.message || genErr}`);
+    cardBuf = null;
+  }
+
+  if (cardBuf) {
+    try {
+      await proxiedSock.sendMessage(groupId, {
+        image: cardBuf,
+        caption,
+        mentions: mentionJids,
+      });
+      return true;
+    } catch (sendErr: any) {
+      console.warn(`[groupParticipantsHook] Failed to send ${type} card image: ${sendErr?.message || sendErr}`);
+      return false;
+    }
+  }
+
+  try {
+    await proxiedSock.sendMessage(groupId, { text: caption, mentions: mentionJids });
+    return true;
+  } catch (fallbackErr: any) {
+    console.warn(`[groupParticipantsHook] Failed to send ${type} fallback text: ${fallbackErr?.message || fallbackErr}`);
+    return false;
+  }
+}
+
 export async function runGroupParticipantsHooks(options: {
   sock: any;
   update: { id: string; participants: any[]; action: string };
@@ -1393,6 +1643,10 @@ export async function runGroupParticipantsHooks(options: {
     const { sock, update, ownerPhone, onMessageSent } = options;
     const groupId = update?.id;
     if (!groupId || !groupId.endsWith('@g.us')) return;
+
+    const isJoinAction = update.action === 'add' || update.action === 'invite';
+    const isLeaveAction = update.action === 'remove' || update.action === 'leave';
+    if (!isJoinAction && !isLeaveAction) return;
 
     invalidateGroupMetadataCache(groupId);
 
@@ -1423,9 +1677,6 @@ export async function runGroupParticipantsHooks(options: {
     await rt.sessionContext.runWithSession(
       { number: sessionNumber, sock: proxiedSock, getSock: () => proxiedSock },
       async () => {
-        const isJoinAction = update.action === 'add' || update.action === 'invite';
-        const isLeaveAction = update.action === 'remove' || update.action === 'leave';
-
         if (isJoinAction && gs.antifake) {
           const af = rt.loader.loadAllFolderCommands().commandsMap.get('antifake');
           if (af && typeof af.handleGroupUpdate === 'function') {
@@ -1447,7 +1698,7 @@ export async function runGroupParticipantsHooks(options: {
 
         if (!participantEntries.length) return;
 
-        const eventActionTag = isJoinAction ? 'join' : isLeaveAction ? 'leave' : String(update.action || '');
+        const eventActionTag = isJoinAction ? 'join' : 'leave';
         const eligibleEntries = participantEntries.filter((entry: any) => {
           const idKey = normalizeNum(entry.phoneNumber) || normalizeNum(entry.id) || String(entry.id);
           return claimCrossSessionDelivery(
@@ -1458,179 +1709,45 @@ export async function runGroupParticipantsHooks(options: {
         });
         if (!eligibleEntries.length) return;
 
-        const mergedParticipants = [
-          ...metaParticipants,
-          ...eligibleEntries,
-        ];
-
-        const fetchMemberAvatarBuffer = async (entry: any, resolvedPnJid: string): Promise<Buffer | null> => {
-          const profilePicFn =
-            typeof sock?.profilePictureUrl === 'function'
-              ? sock.profilePictureUrl.bind(sock)
-              : typeof proxiedSock?.profilePictureUrl === 'function'
-                ? proxiedSock.profilePictureUrl.bind(proxiedSock)
-                : null;
-          if (!profilePicFn) return null;
-
-          const candidateSet = new Set<string>();
-          const addCandidate = (j: string | undefined | null) => {
-            const norm = normalizeCandidateAvatarJid(j);
-            if (norm) candidateSet.add(norm);
-          };
-
-          addCandidate(resolvedPnJid);
-          addCandidate(entry?.phoneNumber);
-          addCandidate(entry?.id);
-          addCandidate(entry?.lid);
-
-          const entryNum = normalizeNum(entry?.id);
-          const resolvedNum = normalizeNum(resolvedPnJid);
-          for (const p of mergedParticipants) {
-            if (!p || typeof p === 'string') continue;
-            const pIdNum = normalizeNum(p.id || p.jid || p.participant);
-            const pPnNum = normalizeNum(p.phoneNumber);
-            const pLidNum = normalizeNum(p.lid);
-            if (
-              (entryNum && (entryNum === pIdNum || entryNum === pPnNum || entryNum === pLidNum)) ||
-              (resolvedNum && (resolvedNum === pIdNum || resolvedNum === pPnNum || resolvedNum === pLidNum))
-            ) {
-              addCandidate(p.phoneNumber);
-              addCandidate(p.id);
-              addCandidate(p.lid);
-              addCandidate(p.jid);
-            }
-          }
-
-          const lidMap = sock?.signalRepository?.lidMapping;
-          if (lidMap) {
-            try {
-              if (typeof lidMap.getPNForLID === 'function' && entry?.id && String(entry.id).endsWith('@lid')) {
-                const mappedPn = await lidMap.getPNForLID(entry.id);
-                if (mappedPn) addCandidate(mappedPn);
-              }
-            } catch {}
-            try {
-              if (typeof lidMap.getLIDForPN === 'function' && resolvedPnJid && resolvedPnJid.endsWith('@s.whatsapp.net')) {
-                const mappedLid = await lidMap.getLIDForPN(resolvedPnJid);
-                if (mappedLid) addCandidate(mappedLid);
-              }
-            } catch {}
-          }
-
-          const candidates = Array.from(candidateSet);
-          for (const candidateJid of candidates) {
-            for (const picType of ['image', 'preview'] as const) {
-              try {
-                const url = await profilePicFn(candidateJid, picType).catch(() => null);
-                if (!url || typeof url !== 'string') continue;
-                const resp = await axios.get(url, {
-                  responseType: 'arraybuffer',
-                  timeout: 8000,
-                  headers: {
-                    'User-Agent':
-                      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                    Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-                  },
-                });
-                const buf = Buffer.from(resp.data);
-                if (buf.length > 0) {
-                  return buf;
-                }
-              } catch {
-                // try next picType or candidate JID
-              }
-            }
-          }
-          return null;
-        };
-
+        const mergedParticipants = [...metaParticipants, ...eligibleEntries];
         const sessionPrefs = botDb.getSessionFeaturePrefs(ownerPhone || botNum);
-        const effectiveBotName = sessionPrefs.customBotName || botDb.getSettings().bot_name || 'MR ALI MD';
+        const effectiveBotName = sessionPrefs.customBotName || botDb.getSettings().bot_name || 'ALI-MD BOT';
         const memberCount = Array.isArray(groupMetadata?.participants) ? groupMetadata.participants.length : 0;
+        const groupName = groupMetadata?.subject || 'WhatsApp Group';
 
         if (isJoinAction && gs.welcome) {
-          const groupName = groupMetadata?.subject || 'this group';
           const rawTemplate = (gs.welcomeMessage || '').trim();
           const template = LEGACY_WELCOME_DEFAULTS.has(rawTemplate) ? DEFAULT_WELCOME_TEMPLATE : rawTemplate;
           for (const entry of eligibleEntries) {
-            const directPn = entry.phoneNumber ? normalizePnJid(entry.phoneNumber) : '';
-            const pnJid =
-              directPn && directPn.endsWith('@s.whatsapp.net')
-                ? directPn
-                : await resolvePnJid(proxiedSock, entry.id, mergedParticipants);
-            const isPhoneJid = pnJid.endsWith('@s.whatsapp.net');
-            const rawTagId = pnJid.split('@')[0].split(':')[0];
-            const memberPhone = isPhoneJid ? rawTagId : '';
-            const tag = `@${rawTagId}`;
-            const text = formatGroupEventCaption({
-              template,
-              userTag: tag,
+            await sendGroupNotification({
+              type: 'welcome',
+              sock,
+              proxiedSock,
+              groupId,
               groupName,
-              memberCount: memberCount || 1,
+              memberCount,
               botName: effectiveBotName,
+              template,
+              entry,
+              mergedParticipants,
             });
-            const mentionJids = Array.from(new Set([pnJid, entry.id].filter(Boolean)));
-            try {
-              const avatarBuf = await fetchMemberAvatarBuffer(entry, pnJid);
-              const cardBuf = await generateMemberCard({
-                type: 'welcome',
-                memberName: entry.name || tag,
-                memberPhone,
-                groupName,
-                memberCount,
-                botName: effectiveBotName,
-                avatarBuffer: avatarBuf,
-              });
-              await proxiedSock.sendMessage(groupId, {
-                image: cardBuf,
-                caption: text,
-                mentions: mentionJids,
-              });
-            } catch {
-              await proxiedSock.sendMessage(groupId, { text, mentions: mentionJids });
-            }
           }
         } else if (isLeaveAction && gs.goodbye) {
-          const groupName = groupMetadata?.subject || 'this group';
           const rawTemplate = (gs.goodbyeMessage || '').trim();
           const template = LEGACY_GOODBYE_DEFAULTS.has(rawTemplate) ? DEFAULT_GOODBYE_TEMPLATE : rawTemplate;
           for (const entry of eligibleEntries) {
-            const directPn = entry.phoneNumber ? normalizePnJid(entry.phoneNumber) : '';
-            const pnJid =
-              directPn && directPn.endsWith('@s.whatsapp.net')
-                ? directPn
-                : await resolvePnJid(proxiedSock, entry.id, mergedParticipants);
-            const isPhoneJid = pnJid.endsWith('@s.whatsapp.net');
-            const rawTagId = pnJid.split('@')[0].split(':')[0];
-            const memberPhone = isPhoneJid ? rawTagId : '';
-            const tag = `@${rawTagId}`;
-            const text = formatGroupEventCaption({
-              template,
-              userTag: tag,
+            await sendGroupNotification({
+              type: 'goodbye',
+              sock,
+              proxiedSock,
+              groupId,
               groupName,
-              memberCount: Math.max(0, memberCount),
+              memberCount,
               botName: effectiveBotName,
+              template,
+              entry,
+              mergedParticipants,
             });
-            const mentionJids = Array.from(new Set([pnJid, entry.id].filter(Boolean)));
-            try {
-              const avatarBuf = await fetchMemberAvatarBuffer(entry, pnJid);
-              const cardBuf = await generateMemberCard({
-                type: 'goodbye',
-                memberName: entry.name || tag,
-                memberPhone,
-                groupName,
-                memberCount,
-                botName: effectiveBotName,
-                avatarBuffer: avatarBuf,
-              });
-              await proxiedSock.sendMessage(groupId, {
-                image: cardBuf,
-                caption: text,
-                mentions: mentionJids,
-              });
-            } catch {
-              await proxiedSock.sendMessage(groupId, { text, mentions: mentionJids });
-            }
           }
         }
       }

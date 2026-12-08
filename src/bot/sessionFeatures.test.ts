@@ -43,7 +43,15 @@ import {
   formatAutoVvMenuMessage,
   type BugBurstState,
 } from './sessionFeatures.ts';
-import { generateMemberCard } from './welcomeCard.ts';
+import {
+  generateMemberCard,
+  generateWelcomeCard,
+  generateGoodbyeCard,
+  VIP_CARD_WIDTH,
+  VIP_CARD_HEIGHT,
+  WELCOME_AVATAR_GEOMETRY,
+  GOODBYE_AVATAR_GEOMETRY,
+} from './welcomeCard.ts';
 
 test('normalizeSessionFeaturePrefs returns safe defaults and sanitizes overrides', () => {
   const def = normalizeSessionFeaturePrefs(null);
@@ -167,43 +175,78 @@ test('formatMyBotDashboard renders active user configuration cleanly', () => {
   assert.ok(card.includes('✅ ON'));
 });
 
-test('generateMemberCard outputs valid 960x420 PNG for welcome and goodbye with and without DP buffer', async () => {
-  const welcomeNoDp = await generateMemberCard({
-    type: 'welcome',
+test('generateWelcomeCard and generateGoodbyeCard output 1200x520 PNGs with DP, monogram/crest fallback, and long-text resilience', async () => {
+  const welcomeNoDp = await generateWelcomeCard({
     memberName: 'Hamza <Dev> & Friends',
     memberPhone: '923001234567',
-    groupName: 'MR ALI MD Official Group',
+    groupName: 'MR ALI MD Official VIP Developers & Automation Community Hub 2026',
     memberCount: 42,
-    botName: 'MR ALI MD',
+    botName: 'ALI-MD BOT',
     avatarBuffer: null,
   });
-  assert.ok(Buffer.isBuffer(welcomeNoDp) && welcomeNoDp.length > 2000);
+  assert.ok(Buffer.isBuffer(welcomeNoDp) && welcomeNoDp.length > 5000);
   const meta1 = await sharp(welcomeNoDp).metadata();
   assert.equal(meta1.format, 'png');
-  assert.equal(meta1.width, 960);
-  assert.equal(meta1.height, 420);
+  assert.equal(meta1.width, VIP_CARD_WIDTH);
+  assert.equal(meta1.height, VIP_CARD_HEIGHT);
+  assert.equal(meta1.width, 1200);
+  assert.equal(meta1.height, 520);
 
-  // Create a tiny valid sample avatar image to test circular DP compositing
+  // Create a bright emerald/magenta sample avatar image to test circular DP compositing
   const sampleAvatar = await sharp({
-    create: { width: 120, height: 120, channels: 3, background: { r: 22, g: 163, b: 74 } },
+    create: { width: 200, height: 200, channels: 3, background: { r: 230, g: 20, b: 190 } },
   })
     .jpeg()
     .toBuffer();
 
-  const goodbyeWithDp = await generateMemberCard({
-    type: 'goodbye',
+  const welcomeWithDp = await generateMemberCard({
+    type: 'welcome',
+    memberName: 'Muhammad Abdullah Al-Mansoor Official Extremely Long Name',
+    memberPhone: '923001234567',
+    groupName: 'Ali Gillani Bot Testing',
+    memberCount: 56,
+    botName: 'ALI-MD BOT',
+    avatarBuffer: sampleAvatar,
+  });
+  const metaW = await sharp(welcomeWithDp).metadata();
+  assert.equal(metaW.width, 1200);
+  assert.equal(metaW.height, 520);
+
+  const rawW = await sharp(welcomeWithDp).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const wIdx = (WELCOME_AVATAR_GEOMETRY.cy * rawW.info.width + WELCOME_AVATAR_GEOMETRY.cx) * rawW.info.channels;
+  assert.ok(rawW.data[wIdx] > 180 && rawW.data[wIdx + 1] < 70 && rawW.data[wIdx + 2] > 140);
+
+  const goodbyeWithDp = await generateGoodbyeCard({
     memberName: 'Ali Khan',
     memberPhone: '923119876543',
     groupName: 'VIP Bot Testers',
     memberCount: 19,
-    botName: 'HAMZA MD',
+    botName: 'ALI-MD BOT',
     avatarBuffer: sampleAvatar,
   });
-  assert.ok(Buffer.isBuffer(goodbyeWithDp) && goodbyeWithDp.length > 2000);
+  assert.ok(Buffer.isBuffer(goodbyeWithDp) && goodbyeWithDp.length > 5000);
   const meta2 = await sharp(goodbyeWithDp).metadata();
   assert.equal(meta2.format, 'png');
-  assert.equal(meta2.width, 960);
-  assert.equal(meta2.height, 420);
+  assert.equal(meta2.width, 1200);
+  assert.equal(meta2.height, 520);
+
+  const rawG = await sharp(goodbyeWithDp).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const gIdx = (GOODBYE_AVATAR_GEOMETRY.cy * rawG.info.width + GOODBYE_AVATAR_GEOMETRY.cx) * rawG.info.channels;
+  assert.ok(rawG.data[gIdx] > 180 && rawG.data[gIdx + 1] < 70 && rawG.data[gIdx + 2] > 140);
+
+  // Number-only + corrupt image buffer must fall back gracefully without crashing
+  const corruptFallback = await generateGoodbyeCard({
+    memberName: '@923451112223',
+    memberPhone: '923451112223',
+    groupName: 'Fallback Check',
+    memberCount: 0,
+    botName: '',
+    avatarBuffer: Buffer.from('not-an-image-at-all'),
+  });
+  const meta3 = await sharp(corruptFallback).metadata();
+  assert.equal(meta3.format, 'png');
+  assert.equal(meta3.width, 1200);
+  assert.equal(meta3.height, 520);
 });
 
 import {

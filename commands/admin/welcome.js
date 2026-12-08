@@ -23,21 +23,17 @@ module.exports = {
       if (!action && invokedCmd === 'welcomeoff') action = 'off';
 
       const DEFAULT_WELCOME_TEXT =
-        `╭━━━〔 🌟 *WELCOME TO GROUP* 🌟 〕━━━┈⊷\n` +
-        `┃ 👋 *Assalam-o-Alaikum* @user!\n` +
-        `┃ 🏠 *Group:* *@group*\n` +
-        `┃ 👥 *Member #:* @count\n` +
-        `┃ 🕒 *Joined:* @time\n` +
-        `╰━━━━━━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
-        `✨ *Khush Aamdeed!* Group me ane ka shukriya.\n` +
-        `📌 Kindly group rules follow karein aur sab ke sath respect se pesh ayein. Enjoy your stay! 🤝`;
+        `🎉 *A NEW MEMBER HAS JOINED!*\n\n` +
+        `Welcome @user to *@group*!\n` +
+        `Make yourself comfortable and enjoy your stay.\n\n` +
+        `👥 *Members:* @count • 🕒 @time`;
 
       if (!action) {
         const groupSettings = db.getGroupSettings(groupId);
         const status = groupSettings.welcome ? '✅ ON' : '❌ OFF';
         const rawMsg = (groupSettings.welcomeMessage || '').trim();
         const currentMsg =
-          !rawMsg || rawMsg === '👋 Welcome @user to *@group*!'
+          !rawMsg || rawMsg === '👋 Welcome @user to *@group*!' || rawMsg.includes('Assalam-o-Alaikum')
             ? DEFAULT_WELCOME_TEXT
             : rawMsg;
         return await sock.sendMessage(

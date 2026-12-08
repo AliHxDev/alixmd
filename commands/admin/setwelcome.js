@@ -22,7 +22,7 @@ module.exports = {
         return await sock.sendMessage(
           groupId,
           {
-            text: `📝 *Current Welcome Message*\n\n${groupSettings.welcomeMessage || '👋 Welcome @user to *@group*!'}\n\n*Usage:* .setwelcome <message>\n\n*Tip:* Use @user to mention the new member and @group for group name`,
+            text: `📝 *Current Welcome Message*\n\n${groupSettings.welcomeMessage || '🎉 *A NEW MEMBER HAS JOINED!*\n\nWelcome @user to *@group*! Make yourself comfortable and enjoy your stay.'}\n\n*Usage:* .setwelcome <message>\n\n*Placeholders:* @user, @name, @group, @count, @time, @date`,
           },
           { quoted: msg }
         );

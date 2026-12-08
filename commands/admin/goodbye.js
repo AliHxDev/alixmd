@@ -23,20 +23,17 @@ module.exports = {
       if (!action && invokedCmd === 'goodbyeoff') action = 'off';
 
       const DEFAULT_GOODBYE_TEXT =
-        `╭━━━〔 👋 *MEMBER LEFT GROUP* 👋 〕━━━┈⊷\n` +
-        `┃ 👤 *Member:* @user\n` +
-        `┃ 🏠 *Group:* *@group*\n` +
-        `┃ 👥 *Remaining:* @count Members\n` +
-        `┃ 🕒 *Left At:* @time\n` +
-        `╰━━━━━━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
-        `🥀 *Allah Hafiz!* Humari duaen apke sath hain. Take care & best wishes! ✨`;
+        `👋 *A MEMBER HAS LEFT THE GROUP.*\n\n` +
+        `Goodbye @user from *@group*.\n` +
+        `Wishing you the best ahead!\n\n` +
+        `👥 *Members:* @count • 🕒 @time`;
 
       if (!action) {
         const groupSettings = db.getGroupSettings(groupId);
         const status = groupSettings.goodbye ? '✅ ON' : '❌ OFF';
         const rawMsg = (groupSettings.goodbyeMessage || '').trim();
         const currentMsg =
-          !rawMsg || rawMsg === '👋 Goodbye @user from *@group*.'
+          !rawMsg || rawMsg === '👋 Goodbye @user from *@group*.' || rawMsg.includes('Allah Hafiz')
             ? DEFAULT_GOODBYE_TEXT
             : rawMsg;
         return await sock.sendMessage(

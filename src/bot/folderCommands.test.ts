@@ -2995,8 +2995,8 @@ test('Group commands (.welcome, .goodbye, .setwelcome, .setgoodbye, .antilink, .
     assert.ok(vipWelcomeMsg, 'Expected welcome hook to send PNG card image');
     const welcomeCaption = String(vipWelcomeMsg?.content?.caption || '');
     assert.ok(
-      welcomeCaption.includes('WELCOME TO GROUP') &&
-        welcomeCaption.includes('Khush Aamdeed!') &&
+      welcomeCaption.includes('A NEW MEMBER HAS JOINED') &&
+        welcomeCaption.includes('Make yourself comfortable') &&
         welcomeCaption.includes('@923002222222') &&
         welcomeCaption.includes('VIP LID Group'),
       `Expected stylish VIP welcome caption, got: ${welcomeCaption}`
@@ -3006,9 +3006,13 @@ test('Group commands (.welcome, .goodbye, .setwelcome, .setgoodbye, .antilink, .
       'Expected profilePictureUrl to try preview type and @lid candidate when high-res image fails'
     );
 
-    // Inspect the pixel at the center of the avatar circle (x=168, y=210) to confirm the member's magenta DP was embedded
+    // Inspect the pixel at the center of the 1200x520 Welcome avatar circle (x=198, y=250) to confirm the member's magenta DP was embedded
+    const { WELCOME_AVATAR_GEOMETRY } = await import('./welcomeCard.ts');
     const cardRaw = await sharpMod(vipWelcomeMsg.content.image).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-    const centerIdx = (210 * cardRaw.info.width + 168) * cardRaw.info.channels;
+    assert.equal(cardRaw.info.width, 1200);
+    assert.equal(cardRaw.info.height, 520);
+    const centerIdx =
+      (WELCOME_AVATAR_GEOMETRY.cy * cardRaw.info.width + WELCOME_AVATAR_GEOMETRY.cx) * cardRaw.info.channels;
     const r = cardRaw.data[centerIdx];
     const g = cardRaw.data[centerIdx + 1];
     const b = cardRaw.data[centerIdx + 2];
@@ -3264,7 +3268,170 @@ test('Multi-session group isolation: welcome, goodbye, antilink, antisticker sta
   assert.ok(admin1.out.slice(adm1BeforeSticker).some((m) => m.content?.delete?.id === 'shared_stk_1'));
 });
 
+test('VIP Elite Member System handles simultaneous joiners, contact names, long titles, DP errors, image-send failures, and non-join/leave updates safely', async () => {
+  const { recordKnownContactName } = await import('./messageCache.ts');
+  const { sendGroupNotification } = await import('./folderCommandExecutor.ts');
+  const sharpMod = (await import('sharp')).default;
+  const httpMod = await import('http');
 
+  const botNum = '923001119999';
+  const groupJid = '120363000777666555@g.us';
+  const longGroupName = 'Ali Gillani Ultra VIP Tech, AI Automation & Bot Testing Network 2026';
 
+  const tealDp = await sharpMod({
+    create: { width: 160, height: 160, channels: 3, background: { r: 20, g: 184, b: 166 } },
+  })
+    .png()
+    .toBuffer();
 
+  const srv = httpMod.createServer((req, res) => {
+    if (req.url === '/good-dp.png') {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(tealDp);
+    } else if (req.url === '/bad-html') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html>not an image</html>');
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+  const port = (srv.address() as any).port;
 
+  try {
+    const sent: Array<{ jid: string; content: any }> = [];
+    let failSecondSend = false;
+
+    const sock: any = {
+      user: { id: `${botNum}:1@s.whatsapp.net`, lid: '999999999999@lid', name: 'ALI-MD BOT' },
+      sendMessage: async (jid: string, content: any) => {
+        if (failSecondSend && content?.image && String(content?.caption || '').includes('923008880002')) {
+          throw new Error('simulated transport failure');
+        }
+        sent.push({ jid, content });
+        return { key: { id: `vip_${sent.length}`, remoteJid: jid, fromMe: true } };
+      },
+      groupMetadata: async (jid: string) => ({
+        id: jid,
+        subject: longGroupName,
+        participants: [
+          { id: '999999999999@lid', phoneNumber: `${botNum}@s.whatsapp.net`, admin: 'superadmin' },
+          { id: '888888888801@lid', phoneNumber: '923008880001@s.whatsapp.net', admin: null },
+          { id: '888888888802@lid', phoneNumber: '923008880002@s.whatsapp.net', admin: null },
+          { id: '888888888803@lid', phoneNumber: '923008880003@s.whatsapp.net', admin: null },
+        ],
+      }),
+      profilePictureUrl: async (jid: string) => {
+        if (jid.includes('923008880001')) return `http://127.0.0.1:${port}/good-dp.png`;
+        if (jid.includes('923008880002')) return `http://127.0.0.1:${port}/bad-html`;
+        throw new Error('privacy-hidden');
+      },
+      signalRepository: {
+        lidMapping: { getPNForLID: async () => null, getLIDForPN: async () => null },
+      },
+    };
+
+    const runAdminCmd = async (text: string) => {
+      await handleCommand(text, {
+        sock,
+        senderName: 'Admin',
+        remoteJid: groupJid,
+        senderJid: `${botNum}@s.whatsapp.net`,
+        ownerPhone: botNum,
+        rawMessage: {
+          key: { id: `cmd_${Date.now()}_${Math.random()}`, remoteJid: groupJid, participant: '999999999999@lid', fromMe: true },
+          message: { conversation: text },
+        },
+      });
+    };
+
+    await runAdminCmd('.welcome on');
+    await runAdminCmd('.goodbye on');
+
+    // Record a very long WhatsApp pushName for member 1
+    recordKnownContactName(['923008880001@s.whatsapp.net', '888888888801@lid'], 'Muhammad Abdullah Al-Mansoor VIP Developer');
+
+    // Multiple simultaneous joiners (one with valid DP, one returning HTML error, one privacy-hidden)
+    const beforeMultiJoin = sent.length;
+    await runGroupParticipantsHooks({
+      sock,
+      update: {
+        id: groupJid,
+        action: 'add',
+        participants: [
+          { id: '888888888801@lid', phoneNumber: '923008880001@s.whatsapp.net' },
+          { id: '888888888802@lid', phoneNumber: '923008880002@s.whatsapp.net', notify: 'Zainab Fatima' },
+          { id: '888888888803@lid', phoneNumber: '923008880003@s.whatsapp.net' },
+        ],
+      },
+      ownerPhone: botNum,
+    });
+
+    const multiJoinMsgs = sent.slice(beforeMultiJoin);
+    assert.equal(multiJoinMsgs.length, 3, 'Expected one 1200x520 PNG card per simultaneous joiner');
+    for (const m of multiJoinMsgs) {
+      assert.ok(Buffer.isBuffer(m.content?.image));
+      const meta = await sharpMod(m.content.image).metadata();
+      assert.equal(meta.width, 1200);
+      assert.equal(meta.height, 520);
+    }
+
+    // Unrelated group actions (promote / demote / subject) MUST NOT trigger welcome or goodbye
+    const beforePromote = sent.length;
+    await runGroupParticipantsHooks({
+      sock,
+      update: {
+        id: groupJid,
+        action: 'promote',
+        participants: [{ id: '888888888801@lid', phoneNumber: '923008880001@s.whatsapp.net' }],
+      },
+      ownerPhone: botNum,
+    });
+    assert.equal(sent.length, beforePromote, 'Promote action must not send Welcome or Goodbye notification');
+
+    // Leave event + image send failure resilience: one participant send fails safely without crashing
+    failSecondSend = true;
+    const beforeMultiLeave = sent.length;
+    await runGroupParticipantsHooks({
+      sock,
+      update: {
+        id: groupJid,
+        action: 'remove',
+        participants: [
+          { id: '888888888801@lid', phoneNumber: '923008880001@s.whatsapp.net' },
+          { id: '888888888802@lid', phoneNumber: '923008880002@s.whatsapp.net' },
+        ],
+      },
+      ownerPhone: botNum,
+    });
+    const leaveMsgs = sent.slice(beforeMultiLeave);
+    assert.equal(leaveMsgs.length, 1, 'Expected first goodbye card to succeed even when second send throws safely');
+    const leaveMeta = await sharpMod(leaveMsgs[0].content.image).metadata();
+    assert.equal(leaveMeta.width, 1200);
+    assert.equal(leaveMeta.height, 520);
+    assert.ok(String(leaveMsgs[0].content.caption || '').includes('A MEMBER HAS LEFT THE GROUP'));
+
+    // Safe error handling when sendMessage throws directly on sendGroupNotification
+    const okFailedSend = await sendGroupNotification({
+      type: 'welcome',
+      sock,
+      proxiedSock: {
+        ...sock,
+        sendMessage: async () => {
+          throw new Error('network down');
+        },
+      },
+      groupId: groupJid,
+      groupName: longGroupName,
+      memberCount: 4,
+      botName: 'ALI-MD BOT',
+      template: 'Welcome @user to @group!',
+      entry: { id: '888888888803@lid', phoneNumber: '923008880003@s.whatsapp.net' },
+      mergedParticipants: [],
+    });
+    assert.equal(okFailedSend, false, 'Expected failed sendMessage to return false gracefully without crashing');
+  } finally {
+    srv.close();
+  }
+});

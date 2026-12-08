@@ -590,6 +590,81 @@ export function registerKnownSessionJids(jids: Array<string | null | undefined>)
   }
 }
 
+const knownContactNames = new Map<string, string>();
+const MAX_KNOWN_CONTACT_NAMES = 600;
+
+function sanitizeDisplayName(rawName?: string | null): string {
+  const clean = String(rawName || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean || clean.length < 2) return '';
+  const lower = clean.toLowerCase();
+  if (
+    lower === 'user' ||
+    lower === 'owner' ||
+    lower === 'unknown' ||
+    lower === 'member' ||
+    lower === 'whatsapp' ||
+    lower === 'status@broadcast'
+  ) {
+    return '';
+  }
+  // Ignore bare phone numbers or JIDs masquerading as names
+  if (/^@?\+?\d[\d\s-]{5,}$/.test(clean) || /@(s\.whatsapp\.net|lid|g\.us|c\.us)$/i.test(clean)) {
+    return '';
+  }
+  return clean.slice(0, 64);
+}
+
+export function recordKnownContactName(
+  jids: Array<string | null | undefined>,
+  rawName?: string | null
+): void {
+  const cleanName = sanitizeDisplayName(rawName);
+  if (!cleanName || !Array.isArray(jids) || jids.length === 0) return;
+
+  for (const raw of jids) {
+    const jid = String(raw || '').trim();
+    if (!jid || jid.endsWith('@g.us') || jid.endsWith('@newsletter') || jid === 'status@broadcast') {
+      continue;
+    }
+    const norm = normalizeCacheJid(jid);
+    const bare = jid.split(':')[0].split('@')[0].replace(/[^\w.-]/g, '').trim();
+    const keys = new Set<string>();
+    if (norm) keys.add(norm);
+    if (jid !== norm) keys.add(jid);
+    if (bare && bare.length >= 6) keys.add(bare);
+
+    for (const k of keys) {
+      if (knownContactNames.has(k)) knownContactNames.delete(k);
+      knownContactNames.set(k, cleanName);
+    }
+  }
+
+  while (knownContactNames.size > MAX_KNOWN_CONTACT_NAMES) {
+    const oldest = knownContactNames.keys().next().value;
+    if (!oldest) break;
+    knownContactNames.delete(oldest);
+  }
+}
+
+export function getKnownContactName(jids: Array<string | null | undefined>): string {
+  if (!Array.isArray(jids) || jids.length === 0) return '';
+  for (const raw of jids) {
+    const jid = String(raw || '').trim();
+    if (!jid) continue;
+    const norm = normalizeCacheJid(jid);
+    const bare = jid.split(':')[0].split('@')[0].replace(/[^\w.-]/g, '').trim();
+    const found =
+      knownContactNames.get(jid) ||
+      (norm ? knownContactNames.get(norm) : '') ||
+      (bare ? knownContactNames.get(bare) : '');
+    if (found) return found;
+  }
+  return '';
+}
+
 function extractPlainTextFromProto(m: any): string {
   if (!m || typeof m !== 'object') return '';
   let curr = m;
@@ -1012,6 +1087,21 @@ export function cacheIncomingMessage(msg: any): void {
   const remoteJid = normalizeCacheJid(msg.key.remoteJid);
   const remoteJidAlt = normalizeCacheJid(msg.key.remoteJidAlt);
   if (!msgId) return;
+
+  if (msg.pushName) {
+    const isGrpOrBcast =
+      !remoteJid || remoteJid.endsWith('@g.us') || remoteJid.endsWith('@newsletter') || remoteJid === 'status@broadcast';
+    recordKnownContactName(
+      [
+        msg.key?.participant,
+        (msg.key as any)?.participantAlt,
+        (msg as any)?.participant,
+        !isGrpOrBcast ? remoteJid : '',
+        !isGrpOrBcast ? remoteJidAlt : '',
+      ],
+      msg.pushName
+    );
+  }
 
   if (msg.key?.isViewOnce || knownViewOnceIds.has(msgId)) {
     recordChatViewOnce(msgId, remoteJid, {

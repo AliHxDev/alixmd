@@ -75,6 +75,7 @@ import {
   extractEditedMessageDetails,
   getPreviousTextForEditedMessage,
   registerKnownSessionJids,
+  recordKnownContactName,
   trimMemoryCachesForPressure,
   type EditedMessageDetails,
 } from '../bot/messageCache.ts';
@@ -8024,6 +8025,21 @@ class WhatsAppService {
             },
           });
         });
+
+        try {
+          const ingestContacts = (contacts: any[]) => {
+            if (!Array.isArray(contacts)) return;
+            for (const c of contacts) {
+              if (!c || typeof c !== 'object') continue;
+              const bestName = c.notify || c.name || c.verifiedName;
+              if (bestName) {
+                recordKnownContactName([c.id, c.lid, c.phoneNumber, c.jid], bestName);
+              }
+            }
+          };
+          sock.ev.on('contacts.upsert', ingestContacts);
+          sock.ev.on('contacts.update', ingestContacts);
+        } catch {}
       }
 
       // Attach Anti-Call Protection hook (for both primary and secondary connected sessions)
