@@ -2075,14 +2075,15 @@ export class BotDatabase {
     }
   ) {
     const all = this.getGroupTimeSchedules();
+    const actualGroupId = groupId.includes('::') ? groupId.split('::').slice(1).join('::') : groupId;
     const prev = all[groupId] || {
-      groupId,
+      groupId: actualGroupId,
       sessionPhone: patch.sessionPhone || 'primary',
       updatedAt: Date.now(),
     };
     const next = {
       ...prev,
-      groupId,
+      groupId: actualGroupId,
       sessionPhone: patch.sessionPhone ?? prev.sessionPhone,
       closeTime: patch.closeTime === null ? undefined : (patch.closeTime ?? prev.closeTime),
       openTime: patch.openTime === null ? undefined : (patch.openTime ?? prev.openTime),

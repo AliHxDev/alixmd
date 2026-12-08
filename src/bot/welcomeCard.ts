@@ -25,25 +25,10 @@ function truncateText(str: string, maxLen: number): string {
   return `${clean.slice(0, Math.max(1, maxLen - 1))}…`;
 }
 
-function getInitials(name: string, phone: string): string {
-  const letters = String(name || '')
-    .replace(/[^a-zA-Z0-9\s]/g, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (letters.length >= 2) {
-    return `${letters[0][0]}${letters[1][0]}`.toUpperCase();
-  }
-  if (letters.length === 1 && letters[0].length >= 2) {
-    return letters[0].slice(0, 2).toUpperCase();
-  }
-  const digits = String(phone || '').replace(/\D/g, '');
-  return digits.slice(-2) || 'WA';
-}
-
 /**
  * Generates a high-contrast 960x420 PNG Welcome / Goodbye card featuring the
- * member's circular profile picture (or monogram fallback), group name, and member count.
+ * member's circular profile picture (or sleek WhatsApp contact avatar silhouette fallback),
+ * group name, and member count.
  */
 export async function generateMemberCard(params: MemberCardParams): Promise<Buffer> {
   const width = 960;
@@ -59,12 +44,11 @@ export async function generateMemberCard(params: MemberCardParams): Promise<Buff
   const bgEnd = '#090D16';
   const badgeText = isWelcome ? 'NEW MEMBER JOINED' : 'MEMBER LEFT GROUP';
   const titleText = isWelcome ? 'WELCOME' : 'GOODBYE';
-  const safeMember = escapeXml(truncateText(params.memberName || `+${params.memberPhone}`, 26));
+  const safeMember = escapeXml(truncateText(params.memberName || (params.memberPhone ? `+${params.memberPhone}` : 'Member'), 26));
   const safePhone = escapeXml(params.memberPhone ? `+${params.memberPhone.replace(/^\+/, '')}` : '');
   const safeGroup = escapeXml(truncateText(params.groupName || 'WhatsApp Group', 34));
   const safeBot = escapeXml(truncateText(params.botName || 'MR ALI MD', 26).toUpperCase());
   const memberBadge = params.memberCount > 0 ? `MEMBER #${params.memberCount}` : 'GROUP COMMUNITY';
-  const initials = escapeXml(getInitials(params.memberName, params.memberPhone));
 
   let circularAvatar: Buffer | null = null;
   if (params.avatarBuffer && Buffer.isBuffer(params.avatarBuffer) && params.avatarBuffer.length > 0) {
@@ -75,6 +59,7 @@ export async function generateMemberCard(params: MemberCardParams): Promise<Buff
         </svg>`
       );
       circularAvatar = await sharp(params.avatarBuffer)
+        .rotate()
         .resize(avatarSize, avatarSize, { fit: 'cover', position: 'centre' })
         .composite([{ input: circleMask, blend: 'dest-in' }])
         .png()
@@ -86,11 +71,20 @@ export async function generateMemberCard(params: MemberCardParams): Promise<Buff
 
   const avatarCx = avatarX + avatarSize / 2;
   const avatarCy = avatarY + avatarSize / 2;
+  const avatarR = avatarSize / 2;
+  // When user has no WhatsApp profile picture (or privacy hides it), render a clean
+  // WhatsApp-style default contact portrait silhouette instead of country-code digits like "92".
   const fallbackAvatarSvg = circularAvatar
     ? ''
     : `
-      <circle cx="${avatarCx}" cy="${avatarCy}" r="${avatarSize / 2}" fill="url(#avatarGrad)"/>
-      <text x="${avatarCx}" y="${avatarCy + 22}" text-anchor="middle" fill="#F8FAFC" font-family="DejaVu Sans, Arial, sans-serif" font-size="62" font-weight="800" letter-spacing="2">${initials}</text>
+      <clipPath id="avatarClip">
+        <circle cx="${avatarCx}" cy="${avatarCy}" r="${avatarR}"/>
+      </clipPath>
+      <g clip-path="url(#avatarClip)">
+        <circle cx="${avatarCx}" cy="${avatarCy}" r="${avatarR}" fill="url(#avatarGrad)"/>
+        <circle cx="${avatarCx}" cy="${avatarCy - 20}" r="34" fill="#E2E8F0" fill-opacity="0.92"/>
+        <path d="M ${avatarCx - 64} ${avatarCy + 86} C ${avatarCx - 64} ${avatarCy + 36}, ${avatarCx + 64} ${avatarCy + 36}, ${avatarCx + 64} ${avatarCy + 86} Z" fill="#E2E8F0" fill-opacity="0.92"/>
+      </g>
     `;
 
   const svg = `
@@ -106,8 +100,8 @@ export async function generateMemberCard(params: MemberCardParams): Promise<Buff
         <stop offset="100%" stop-color="${accentSecondary}"/>
       </linearGradient>
       <linearGradient id="avatarGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-        <stop offset="0%" stop-color="${accentPrimary}"/>
-        <stop offset="100%" stop-color="#1E293B"/>
+        <stop offset="0%" stop-color="#1E293B"/>
+        <stop offset="100%" stop-color="#0F172A"/>
       </linearGradient>
       <radialGradient id="glowLeft" cx="18%" cy="50%" r="40%">
         <stop offset="0%" stop-color="${accentPrimary}" stop-opacity="0.24"/>

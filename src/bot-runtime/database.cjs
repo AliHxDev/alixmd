@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const sessionContext = require('./lib/sessionContext.cjs');
 
 const DATA_ROOT = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
@@ -36,6 +37,23 @@ const DEFAULT_CHAT = {
 
 let cache = null;
 let externalBridge = null;
+
+function normalizeSessionScopeId(sessionOverride) {
+  try {
+    const raw = String(sessionOverride || sessionContext.sessionId() || 'primary').trim();
+    const digits = raw.split('@')[0].split(':')[0].replace(/\D/g, '');
+    return digits || raw || 'primary';
+  } catch {
+    return 'primary';
+  }
+}
+
+function scopedGroupKey(groupId, sessionOverride) {
+  const g = String(groupId || '').trim();
+  if (!g) return '';
+  if (g.includes('::')) return g;
+  return `${normalizeSessionScopeId(sessionOverride)}::${g}`;
+}
 
 function setExternalBridge(bridge) {
   externalBridge = bridge;
@@ -100,17 +118,21 @@ function persist() {
   } catch {}
 }
 
-function getGroupSettings(groupId) {
+function getGroupSettings(groupId, sessionOverride) {
   const db = ensureStore();
-  if (!db.groups[groupId]) db.groups[groupId] = { ...DEFAULT_GROUP };
-  return { ...DEFAULT_GROUP, ...db.groups[groupId] };
+  const key = scopedGroupKey(groupId, sessionOverride);
+  if (!key) return { ...DEFAULT_GROUP };
+  if (!db.groups[key]) return { ...DEFAULT_GROUP };
+  return { ...DEFAULT_GROUP, ...db.groups[key] };
 }
 
-function updateGroupSettings(groupId, patch) {
+function updateGroupSettings(groupId, patch, sessionOverride) {
   const db = ensureStore();
-  db.groups[groupId] = { ...DEFAULT_GROUP, ...(db.groups[groupId] || {}), ...(patch || {}) };
+  const key = scopedGroupKey(groupId, sessionOverride);
+  if (!key) return { ...DEFAULT_GROUP };
+  db.groups[key] = { ...DEFAULT_GROUP, ...(db.groups[key] || {}), ...(patch || {}) };
   persist();
-  return db.groups[groupId];
+  return db.groups[key];
 }
 
 function getChatSettings(chatId) {
@@ -166,20 +188,21 @@ function removeSudoUser(jid) {
   return false;
 }
 
-function warnKey(groupId, userId) {
+function warnKey(groupId, userId, sessionOverride) {
   const cleanUser = String(userId || '').split('@')[0].split(':')[0];
-  return `${groupId}::${cleanUser}`;
+  const gKey = scopedGroupKey(groupId, sessionOverride) || String(groupId || '');
+  return `${gKey}::${cleanUser}`;
 }
 
-function getWarnings(groupId, userId) {
+function getWarnings(groupId, userId, sessionOverride) {
   const db = ensureStore();
-  const k = warnKey(groupId, userId);
+  const k = warnKey(groupId, userId, sessionOverride);
   return db.warnings[k] || { count: 0, reasons: [] };
 }
 
-function addWarning(groupId, userId, reason = '') {
+function addWarning(groupId, userId, reason = '', sessionOverride) {
   const db = ensureStore();
-  const k = warnKey(groupId, userId);
+  const k = warnKey(groupId, userId, sessionOverride);
   const current = db.warnings[k] || { count: 0, reasons: [] };
   current.count += 1;
   if (reason) current.reasons.push({ reason, at: Date.now() });
@@ -188,9 +211,9 @@ function addWarning(groupId, userId, reason = '') {
   return current;
 }
 
-function clearWarnings(groupId, userId) {
+function clearWarnings(groupId, userId, sessionOverride) {
   const db = ensureStore();
-  const k = warnKey(groupId, userId);
+  const k = warnKey(groupId, userId, sessionOverride);
   delete db.warnings[k];
   persist();
   return true;

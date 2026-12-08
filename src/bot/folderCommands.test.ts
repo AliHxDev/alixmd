@@ -2944,7 +2944,326 @@ test('Group commands (.welcome, .goodbye, .setwelcome, .setgoodbye, .antilink, .
     tagOut.some((m) => String(m.content?.text || '').includes('GROUP ANNOUNCEMENT') && Array.isArray(m.content?.mentions)),
     'Expected .tagall to tag all group members in @lid group'
   );
+
+  // 6) Verify .welcome reset / .goodbye reset restore VIP messages AND member profile picture is embedded even when 'image' fails and 'preview' succeeds on @lid
+  await runGrpCmd('.welcome reset');
+  await runGrpCmd('.goodbye reset');
+
+  const sharpMod = (await import('sharp')).default;
+  const httpMod = await import('http');
+  // Create a bright solid magenta 200x200 profile picture so we can verify its pixels inside the 960x420 card's avatar circle
+  const magentaDpBuf = await sharpMod({
+    create: { width: 200, height: 200, channels: 3, background: { r: 230, g: 20, b: 190 } },
+  })
+    .jpeg()
+    .toBuffer();
+
+  const dpServer = httpMod.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'image/jpeg' });
+    res.end(magentaDpBuf);
+  });
+  await new Promise<void>((resolve) => dpServer.listen(0, '127.0.0.1', () => resolve()));
+  const dpPort = (dpServer.address() as any).port;
+  const dpUrl = `http://127.0.0.1:${dpPort}/member-dp.jpg`;
+
+  const picCalls: Array<{ jid: string; type: string }> = [];
+  sock.profilePictureUrl = async (jid: string, type = 'preview') => {
+    picCalls.push({ jid, type });
+    // Simulate WhatsApp rejecting high-res 'image' and only returning 'preview' on @lid or @s.whatsapp.net
+    if (type === 'image') {
+      throw new Error('item-not-found');
+    }
+    if (jid === '333333333333@lid' && type === 'preview') {
+      return dpUrl;
+    }
+    throw new Error('not-authorized');
+  };
+
+  try {
+    const beforeVipWelcome = sentMessages.length;
+    await runGroupParticipantsHooks({
+      sock,
+      update: {
+        id: groupJid,
+        action: 'add',
+        // Bare numeric phoneNumber (without @s.whatsapp.net) + @lid id
+        participants: [{ id: '333333333333@lid', phoneNumber: '923002222222', admin: null }],
+      },
+      ownerPhone: botNum,
+    });
+    const vipWelcomeMsg = sentMessages.slice(beforeVipWelcome).find((m) => Buffer.isBuffer(m.content?.image));
+    assert.ok(vipWelcomeMsg, 'Expected welcome hook to send PNG card image');
+    const welcomeCaption = String(vipWelcomeMsg?.content?.caption || '');
+    assert.ok(
+      welcomeCaption.includes('WELCOME TO GROUP') &&
+        welcomeCaption.includes('Khush Aamdeed!') &&
+        welcomeCaption.includes('@923002222222') &&
+        welcomeCaption.includes('VIP LID Group'),
+      `Expected stylish VIP welcome caption, got: ${welcomeCaption}`
+    );
+    assert.ok(
+      picCalls.some((c) => c.type === 'preview' && c.jid === '333333333333@lid'),
+      'Expected profilePictureUrl to try preview type and @lid candidate when high-res image fails'
+    );
+
+    // Inspect the pixel at the center of the avatar circle (x=168, y=210) to confirm the member's magenta DP was embedded
+    const cardRaw = await sharpMod(vipWelcomeMsg.content.image).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    const centerIdx = (210 * cardRaw.info.width + 168) * cardRaw.info.channels;
+    const r = cardRaw.data[centerIdx];
+    const g = cardRaw.data[centerIdx + 1];
+    const b = cardRaw.data[centerIdx + 2];
+    assert.ok(
+      r > 180 && g < 70 && b > 140,
+      `Expected avatar circle center pixel to match member's magenta profile picture, got RGB(${r},${g},${b})`
+    );
+  } finally {
+    dpServer.close();
+  }
 });
+
+test('Multi-session group isolation: welcome, goodbye, antilink, antisticker stay scoped per session and execute ONLY from Group Admin number', async () => {
+  const { isBotGroupAdmin, isGroupAdminProtectedCommand } = await import('./folderCommandExecutor.ts');
+
+  const sharedGroupJid = '120363000099988877@g.us';
+  const admin1Phone = '923001111111';
+  const admin2Phone = '923004444444';
+  const memberPhone = '923002222222';
+  const thirdPartyMemberPhone = '923005555555';
+
+  const sharedParticipants = [
+    { id: '111111111111@lid', phoneNumber: `${admin1Phone}@s.whatsapp.net`, admin: 'superadmin' },
+    { id: '444444444444@lid', phoneNumber: `${admin2Phone}@s.whatsapp.net`, admin: 'admin' },
+    { id: '222222222222@lid', phoneNumber: `${memberPhone}@s.whatsapp.net`, admin: null },
+    { id: '555555555555@lid', phoneNumber: `${thirdPartyMemberPhone}@s.whatsapp.net`, admin: null },
+  ];
+
+  const makeSharedSock = (phone: string, lid: string) => {
+    const out: Array<{ jid: string; content: any }> = [];
+    const s: any = {
+      user: { id: `${phone}:2@s.whatsapp.net`, lid, name: `BOT ${phone}` },
+      sendMessage: async (jid: string, content: any) => {
+        out.push({ jid, content });
+        return { key: { id: `ms_${phone}_${out.length}`, remoteJid: jid, fromMe: true } };
+      },
+      groupMetadata: async (jid: string) => ({
+        id: jid,
+        subject: 'Shared Multi-Bot Group',
+        participants: sharedParticipants.map((p) => ({ ...p })),
+      }),
+      groupParticipantsUpdate: async () => [],
+      signalRepository: {
+        lidMapping: {
+          getPNForLID: async () => null,
+          getLIDForPN: async () => null,
+        },
+      },
+    };
+    return { sock: s, out };
+  };
+
+  const admin1 = makeSharedSock(admin1Phone, '111111111111@lid');
+  const admin2 = makeSharedSock(admin2Phone, '444444444444@lid');
+  const member = makeSharedSock(memberPhone, '222222222222@lid');
+
+  assert.equal(await isBotGroupAdmin(admin1.sock, sharedGroupJid, admin1Phone), true);
+  assert.equal(await isBotGroupAdmin(admin2.sock, sharedGroupJid, admin2Phone), true);
+  assert.equal(await isBotGroupAdmin(member.sock, sharedGroupJid, memberPhone), false);
+  assert.equal(isGroupAdminProtectedCommand('welcome'), true);
+  assert.equal(isGroupAdminProtectedCommand('antilink'), true);
+  assert.equal(isGroupAdminProtectedCommand('antisticker'), true);
+  assert.equal(isGroupAdminProtectedCommand('gctime'), true);
+  assert.equal(isGroupAdminProtectedCommand('ping'), false);
+
+  // 1) Group Admin 1 enables welcome, goodbye, antilink, antisticker on Admin 1's session
+  for (const cmdText of ['.welcome on', '.goodbye on', '.antilink on', '.antisticker on']) {
+    const before = admin1.out.length;
+    await handleCommand(cmdText, {
+      sock: admin1.sock,
+      senderName: 'Admin 1',
+      remoteJid: sharedGroupJid,
+      senderJid: `${admin1Phone}@s.whatsapp.net`,
+      ownerPhone: admin1Phone,
+      rawMessage: {
+        key: { id: `adm1_${cmdText}`, remoteJid: sharedGroupJid, participant: '111111111111@lid', fromMe: true },
+        message: { conversation: cmdText },
+      },
+    });
+    assert.ok(admin1.out.length > before, `Expected Admin 1 to succeed on ${cmdText}`);
+  }
+
+  // 2) Non-admin connected member tries to turn ON .welcome / .antilink / .antisticker even on their OWN session (fromMe: true) -> MUST BE BLOCKED
+  for (const cmdText of ['.welcome on', '.antilink on', '.antisticker on']) {
+    const before = member.out.length;
+    await handleCommand(cmdText, {
+      sock: member.sock,
+      senderName: 'Regular Member',
+      remoteJid: sharedGroupJid,
+      senderJid: `${memberPhone}@s.whatsapp.net`,
+      ownerPhone: memberPhone,
+      rawMessage: {
+        key: { id: `mem_try_${cmdText}`, remoteJid: sharedGroupJid, participant: '222222222222@lid', fromMe: true },
+        message: { conversation: cmdText },
+      },
+    });
+    const memReply = member.out.slice(before).map((m) => String(m.content?.text || '')).join(' ');
+    assert.ok(
+      memReply.includes('Group Admin Only'),
+      `Expected non-admin connected member to be blocked from ${cmdText}, got: ${memReply}`
+    );
+  }
+
+  // 3) Third-party non-admin member tries .antilink off on Admin 1's bot -> MUST BE BLOCKED
+  const beforeThirdParty = admin1.out.length;
+  await handleCommand('.antilink off', {
+    sock: admin1.sock,
+    senderName: 'Random Member',
+    remoteJid: sharedGroupJid,
+    senderJid: `${thirdPartyMemberPhone}@s.whatsapp.net`,
+    ownerPhone: admin1Phone,
+    rawMessage: {
+      key: { id: 'third_non_admin', remoteJid: sharedGroupJid, participant: '555555555555@lid', fromMe: false },
+      message: { conversation: '.antilink off' },
+    },
+  });
+  const tpReply = admin1.out.slice(beforeThirdParty).map((m) => String(m.content?.text || '')).join(' ');
+  assert.ok(
+    /group admin/i.test(tpReply),
+    `Expected third-party non-admin to be blocked from .antilink off, got: ${tpReply}`
+  );
+
+  // 4) Member joins & leaves: ONLY Admin 1 sends Welcome / Goodbye; non-admin Member session sends ZERO messages (even if fired first!)
+  const newJoiner = { id: '777777777777@lid', phoneNumber: '923007777777@s.whatsapp.net', admin: null };
+  const memBeforeJoin = member.out.length;
+  await runGroupParticipantsHooks({
+    sock: member.sock,
+    update: { id: sharedGroupJid, action: 'add', participants: [newJoiner] },
+    ownerPhone: memberPhone,
+  });
+  assert.equal(member.out.length, memBeforeJoin, 'Non-admin session MUST NOT send Welcome message');
+
+  const adm1BeforeJoin = admin1.out.length;
+  await runGroupParticipantsHooks({
+    sock: admin1.sock,
+    update: { id: sharedGroupJid, action: 'add', participants: [newJoiner] },
+    ownerPhone: admin1Phone,
+  });
+  assert.equal(admin1.out.length, adm1BeforeJoin + 1, 'Admin 1 session MUST send exactly one Welcome card');
+
+  // Even if Admin 2 also turns .welcome on in this shared group, Admin 2 is deduplicated for the same join event
+  await handleCommand('.welcome on', {
+    sock: admin2.sock,
+    senderName: 'Admin 2',
+    remoteJid: sharedGroupJid,
+    senderJid: `${admin2Phone}@s.whatsapp.net`,
+    ownerPhone: admin2Phone,
+    rawMessage: {
+      key: { id: 'adm2_w_on', remoteJid: sharedGroupJid, participant: '444444444444@lid', fromMe: true },
+      message: { conversation: '.welcome on' },
+    },
+  });
+  const adm2BeforeJoin = admin2.out.length;
+  await runGroupParticipantsHooks({
+    sock: admin2.sock,
+    update: { id: sharedGroupJid, action: 'add', participants: [newJoiner] },
+    ownerPhone: admin2Phone,
+  });
+  assert.equal(admin2.out.length, adm2BeforeJoin, 'Second Admin session MUST NOT send duplicate Welcome for same event');
+
+  // Goodbye check: non-admin Member session sends 0, Admin 1 sends 1
+  const memBeforeLeave = member.out.length;
+  await runGroupParticipantsHooks({
+    sock: member.sock,
+    update: { id: sharedGroupJid, action: 'remove', participants: [newJoiner] },
+    ownerPhone: memberPhone,
+  });
+  assert.equal(member.out.length, memBeforeLeave, 'Non-admin session MUST NOT send Goodbye message');
+
+  const adm1BeforeLeave = admin1.out.length;
+  await runGroupParticipantsHooks({
+    sock: admin1.sock,
+    update: { id: sharedGroupJid, action: 'remove', participants: [newJoiner] },
+    ownerPhone: admin1Phone,
+  });
+  assert.equal(admin1.out.length, adm1BeforeLeave + 1, 'Admin 1 session MUST send exactly one Goodbye card');
+
+  // 5) Link & sticker moderation: Member session MUST NOT trigger antilink/antisticker; ONLY Admin 1 deletes & warns
+  const memBeforeLink = member.out.length;
+  const memLinkRes = await runPassiveFolderHooks({
+    sock: member.sock,
+    msg: {
+      key: { id: 'shared_link_1', remoteJid: sharedGroupJid, participant: '555555555555@lid', fromMe: false },
+      message: { conversation: 'https://chat.whatsapp.com/TestInvite123456' },
+    },
+    remoteJid: sharedGroupJid,
+    senderJid: '555555555555@lid',
+    senderName: 'Member 5',
+    ownerPhone: memberPhone,
+    prefix: '.',
+    botName: 'MR ALI MD',
+    ownerName: 'Mr Ali',
+    rawText: 'https://chat.whatsapp.com/TestInvite123456',
+  });
+  assert.equal(memLinkRes, false);
+  assert.equal(member.out.length, memBeforeLink, 'Non-admin session MUST NOT trigger antilink');
+
+  const adm1BeforeLink = admin1.out.length;
+  const adm1LinkRes = await runPassiveFolderHooks({
+    sock: admin1.sock,
+    msg: {
+      key: { id: 'shared_link_1', remoteJid: sharedGroupJid, participant: '555555555555@lid', fromMe: false },
+      message: { conversation: 'https://chat.whatsapp.com/TestInvite123456' },
+    },
+    remoteJid: sharedGroupJid,
+    senderJid: '555555555555@lid',
+    senderName: 'Member 5',
+    ownerPhone: admin1Phone,
+    prefix: '.',
+    botName: 'MR ALI MD',
+    ownerName: 'Mr Ali',
+    rawText: 'https://chat.whatsapp.com/TestInvite123456',
+  });
+  assert.equal(adm1LinkRes, true);
+  assert.ok(admin1.out.slice(adm1BeforeLink).some((m) => m.content?.delete?.id === 'shared_link_1'));
+
+  const memBeforeSticker = member.out.length;
+  const memStkRes = await runPassiveFolderHooks({
+    sock: member.sock,
+    msg: {
+      key: { id: 'shared_stk_1', remoteJid: sharedGroupJid, participant: '555555555555@lid', fromMe: false },
+      message: { stickerMessage: { mimetype: 'image/webp' } },
+    },
+    remoteJid: sharedGroupJid,
+    senderJid: '555555555555@lid',
+    senderName: 'Member 5',
+    ownerPhone: memberPhone,
+    prefix: '.',
+    botName: 'MR ALI MD',
+    ownerName: 'Mr Ali',
+    rawText: '',
+  });
+  assert.equal(memStkRes, false);
+  assert.equal(member.out.length, memBeforeSticker, 'Non-admin session MUST NOT trigger antisticker');
+
+  const adm1BeforeSticker = admin1.out.length;
+  const adm1StkRes = await runPassiveFolderHooks({
+    sock: admin1.sock,
+    msg: {
+      key: { id: 'shared_stk_1', remoteJid: sharedGroupJid, participant: '555555555555@lid', fromMe: false },
+      message: { stickerMessage: { mimetype: 'image/webp' } },
+    },
+    remoteJid: sharedGroupJid,
+    senderJid: '555555555555@lid',
+    senderName: 'Member 5',
+    ownerPhone: admin1Phone,
+    prefix: '.',
+    botName: 'MR ALI MD',
+    ownerName: 'Mr Ali',
+    rawText: '',
+  });
+  assert.equal(adm1StkRes, true);
+  assert.ok(admin1.out.slice(adm1BeforeSticker).some((m) => m.content?.delete?.id === 'shared_stk_1'));
+});
+
 
 
 

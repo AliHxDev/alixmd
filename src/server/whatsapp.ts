@@ -47,6 +47,8 @@ import {
   recordGroupActivity,
   runPassiveFolderHooks,
   runGroupParticipantsHooks,
+  isBotGroupAdmin,
+  isGroupAdminProtectedCommand,
 } from '../bot/folderCommandExecutor.ts';
 import { shouldForwardCommandReply } from '../bot/brandingSanitizer.ts';
 import { findFeiCommand } from '../bot/commandCatalog.ts';
@@ -1948,21 +1950,30 @@ class WhatsAppService {
       const currentHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
       const currentYYYYMMDD = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
-      for (const groupId of groupIds) {
-        const sched = schedules[groupId];
-        if (!sched || !groupId.endsWith('@g.us')) continue;
+      for (const schedKey of groupIds) {
+        const sched = schedules[schedKey];
+        const rawGroupId = schedKey.includes('::')
+          ? schedKey.split('::').slice(1).join('::')
+          : (sched?.groupId || schedKey);
+        const groupId = rawGroupId.includes('::')
+          ? rawGroupId.split('::').slice(1).join('::')
+          : rawGroupId;
+        if (!sched || !groupId || !groupId.endsWith('@g.us')) continue;
 
         const cleanPhone = String(sched.sessionPhone || '').replace(/\D/g, '');
         const secSock = cleanPhone ? this.secondarySessions.get(cleanPhone)?.sock : undefined;
         const activeSock = secSock || (this.connectionState === 'open' ? this.sock : null);
         if (!activeSock || typeof (activeSock as any).groupSettingUpdate !== 'function') continue;
 
+        const stillBotAdmin = await isBotGroupAdmin(activeSock, groupId, cleanPhone || undefined);
+        if (!stillBotAdmin) continue;
+
         const prefs = botDb.getSessionFeaturePrefs(cleanPhone);
         const effectiveBotName = prefs.customBotName || botDb.getSettings().bot_name || 'MR ALI MD';
 
         // 1. Countdown Timer Auto-Close
         if (sched.timerCloseAt && nowMs >= sched.timerCloseAt) {
-          botDb.updateGroupTimeSchedule(groupId, { timerCloseAt: null });
+          botDb.updateGroupTimeSchedule(schedKey, { timerCloseAt: null });
           try {
             await activeSock.groupSettingUpdate(groupId, 'announcement');
             const sent = await activeSock.sendMessage(groupId, {
@@ -1979,7 +1990,7 @@ class WhatsAppService {
 
         // 2. Countdown Timer Auto-Open
         if (sched.timerOpenAt && nowMs >= sched.timerOpenAt) {
-          botDb.updateGroupTimeSchedule(groupId, { timerOpenAt: null });
+          botDb.updateGroupTimeSchedule(schedKey, { timerOpenAt: null });
           try {
             await activeSock.groupSettingUpdate(groupId, 'not_announcement');
             const sent = await activeSock.sendMessage(groupId, {
@@ -1996,7 +2007,7 @@ class WhatsAppService {
 
         // 3. Daily Scheduled Auto-Close
         if (sched.closeTime && sched.closeTime === currentHHMM && sched.lastClosedDate !== currentYYYYMMDD) {
-          botDb.updateGroupTimeSchedule(groupId, { lastClosedDate: currentYYYYMMDD });
+          botDb.updateGroupTimeSchedule(schedKey, { lastClosedDate: currentYYYYMMDD });
           try {
             await activeSock.groupSettingUpdate(groupId, 'announcement');
             const sent = await activeSock.sendMessage(groupId, {
@@ -2013,7 +2024,7 @@ class WhatsAppService {
 
         // 4. Daily Scheduled Auto-Open
         if (sched.openTime && sched.openTime === currentHHMM && sched.lastOpenedDate !== currentYYYYMMDD) {
-          botDb.updateGroupTimeSchedule(groupId, { lastOpenedDate: currentYYYYMMDD });
+          botDb.updateGroupTimeSchedule(schedKey, { lastOpenedDate: currentYYYYMMDD });
           try {
             await activeSock.groupSettingUpdate(groupId, 'not_announcement');
             const sent = await activeSock.sendMessage(groupId, {
@@ -7717,13 +7728,23 @@ class WhatsAppService {
           return;
         }
 
-        let isCallerGroupAdmin = isSessionOwner;
-        let isBotGroupAdmin = false;
+        let isCallerGroupAdmin = false;
+        let isBotGroupAdminFlag = false;
         try {
           const meta = await sock.groupMetadata(remoteJid);
           const participants = Array.isArray(meta?.participants) ? meta.participants : [];
           const botNum = (sock?.user?.id || activeSessionPhone || '').split(':')[0].split('@')[0].replace(/\D/g, '');
-          const botLid = String((sock?.user as any)?.lid || '').split(':')[0].split('@')[0].trim();
+          let botLid = String((sock?.user as any)?.lid || (sock as any)?.__discoveredSelfLid || '')
+            .split(':')[0]
+            .split('@')[0]
+            .trim();
+          const lidMap = (sock as any)?.signalRepository?.lidMapping;
+          if (!botLid && botNum && lidMap && typeof lidMap.getLIDForPN === 'function') {
+            try {
+              const mapped = await lidMap.getLIDForPN(`${botNum}@s.whatsapp.net`);
+              if (mapped) botLid = String(mapped).split(':')[0].split('@')[0].trim();
+            } catch {}
+          }
           const callerRaw = msg?.key?.participantAlt || msg?.key?.participant || '';
           const callerNum = String(callerRaw).split(':')[0].split('@')[0].replace(/\D/g, '');
           const callerLid = String(msg?.key?.participant || '').split(':')[0].split('@')[0].trim();
@@ -7738,7 +7759,7 @@ class WhatsAppService {
               (botNum && (pIdNum === botNum || pPhoneNum === botNum)) ||
               (botLid && pLid === botLid)
             ) {
-              isBotGroupAdmin = true;
+              isBotGroupAdminFlag = true;
             }
             if (
               (callerNum && (pIdNum === callerNum || pPhoneNum === callerNum)) ||
@@ -7747,15 +7768,25 @@ class WhatsAppService {
               isCallerGroupAdmin = true;
             }
           }
+          if (msg?.key?.fromMe && isBotGroupAdminFlag) {
+            isCallerGroupAdmin = true;
+          }
         } catch {}
 
+        if (!isBotGroupAdminFlag) {
+          if (isSessionOwner) {
+            await reply('🛡️ *Group Admin Only!* Ye group commands sirf Group Admin ke number par chal sakti hain.');
+          }
+          return;
+        }
         if (!isCallerGroupAdmin) {
-          await reply('🛡️ *Admin Only!* Only group admins or the bot owner can configure group schedules.');
+          await reply('🛡️ *Group Admin Only!* Group me ye command sirf Group Admin hi use ya ON/OFF kar sakta hai.');
           return;
         }
 
+        const schedScopeKey = `${(activeSessionPhone || 'primary').replace(/\D/g, '') || 'primary'}::${remoteJid}`;
         const gcCmd = parseGcTimeCommandArgs(parsed.rawArgs || '');
-        const existingSched = botDb.getGroupTimeSchedules()[remoteJid];
+        const existingSched = botDb.getGroupTimeSchedules()[schedScopeKey];
 
         if (gcCmd.action === 'status') {
           const dailyClose = existingSched?.closeTime || 'Not Set';
@@ -7787,13 +7818,8 @@ class WhatsAppService {
         }
 
         if (gcCmd.action === 'off') {
-          botDb.removeGroupTimeSchedule(remoteJid);
+          botDb.removeGroupTimeSchedule(schedScopeKey);
           await reply('✅ *Group Time Schedule Cleared!* Auto-open and auto-close timers for this group are now OFF.');
-          return;
-        }
-
-        if (!isBotGroupAdmin) {
-          await reply('🤖 *Bot Admin Needed!* Please make the bot a Group Admin first so it can open and close the group.');
           return;
         }
 
@@ -7811,7 +7837,7 @@ class WhatsAppService {
 
         if (gcCmd.action === 'timer_close' && gcCmd.durationMs) {
           const targetAt = Date.now() + gcCmd.durationMs;
-          botDb.updateGroupTimeSchedule(remoteJid, {
+          botDb.updateGroupTimeSchedule(schedScopeKey, {
             sessionPhone: activeSessionPhone,
             timerCloseAt: targetAt,
           });
@@ -7825,7 +7851,7 @@ class WhatsAppService {
 
         if (gcCmd.action === 'timer_open' && gcCmd.durationMs) {
           const targetAt = Date.now() + gcCmd.durationMs;
-          botDb.updateGroupTimeSchedule(remoteJid, {
+          botDb.updateGroupTimeSchedule(schedScopeKey, {
             sessionPhone: activeSessionPhone,
             timerOpenAt: targetAt,
           });
@@ -7838,7 +7864,7 @@ class WhatsAppService {
         }
 
         if (gcCmd.action === 'daily_schedule') {
-          const updated = botDb.updateGroupTimeSchedule(remoteJid, {
+          const updated = botDb.updateGroupTimeSchedule(schedScopeKey, {
             sessionPhone: activeSessionPhone,
             ...(gcCmd.closeTime ? { closeTime: gcCmd.closeTime } : {}),
             ...(gcCmd.openTime ? { openTime: gcCmd.openTime } : {}),
@@ -7974,7 +8000,10 @@ class WhatsAppService {
                 .join(',')
             : '';
           if (groupId && action && participantsKey) {
-            const eventKey = `${groupId}:${action}:${participantsKey}`;
+            const evtSession =
+              String(sessionPhoneOverride || this.phoneNumber || (sock?.user?.id || '').split(':')[0].split('@')[0] || 'primary')
+                .replace(/\D/g, '') || 'primary';
+            const eventKey = `${evtSession}:${groupId}:${action}:${participantsKey}`;
             const now = Date.now();
             const prevAt = this.handledGroupEventKeys.get(eventKey);
             if (prevAt && now - prevAt < 15000) {
@@ -8425,7 +8454,10 @@ class WhatsAppService {
                   .map((p: any) => (typeof p === 'string' ? p : p?.id || p?.jid || p?.phoneNumber || ''))
                   .sort()
                   .join(',');
-                const eventKey = `${stubGroupId}:${stubAction}:${participantsKey}`;
+                const stubSession =
+                  String(sessionPhoneOverride || this.phoneNumber || (sock?.user?.id || '').split(':')[0].split('@')[0] || 'primary')
+                    .replace(/\D/g, '') || 'primary';
+                const eventKey = `${stubSession}:${stubGroupId}:${stubAction}:${participantsKey}`;
                 const now = Date.now();
                 const prevAt = this.handledGroupEventKeys.get(eventKey);
                 if (!prevAt || now - prevAt >= 15000) {
@@ -9298,6 +9330,21 @@ class WhatsAppService {
             //   claim msgId atomically AFTER passing mode+prefix checks so only ONE bot replies.
             if (!routing.shouldHandle) {
               return;
+            }
+            if (routing.reason === 'public_third_party_allowed' && remoteJid.endsWith('@g.us')) {
+              const parsedCmdToken = trimmed.toLowerCase().startsWith(configuredPrefix.toLowerCase())
+                ? trimmed.slice(configuredPrefix.length).trim().split(/\s+/)[0].toLowerCase()
+                : '';
+              if (parsedCmdToken && isGroupAdminProtectedCommand(parsedCmdToken)) {
+                const botAdminHere = await isBotGroupAdmin(
+                  sock,
+                  remoteJid,
+                  cleanOverridePhone || this.phoneNumber || undefined
+                );
+                if (!botAdminHere) {
+                  return;
+                }
+              }
             }
             if (routing.reason === 'public_third_party_allowed' && msgId) {
               if (this.claimedPublicCommandIds.has(msgId)) {

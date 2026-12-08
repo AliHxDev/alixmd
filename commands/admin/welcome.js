@@ -22,24 +22,37 @@ module.exports = {
       if (!action && invokedCmd === 'welcomeon') action = 'on';
       if (!action && invokedCmd === 'welcomeoff') action = 'off';
 
+      const DEFAULT_WELCOME_TEXT =
+        `╭━━━〔 🌟 *WELCOME TO GROUP* 🌟 〕━━━┈⊷\n` +
+        `┃ 👋 *Assalam-o-Alaikum* @user!\n` +
+        `┃ 🏠 *Group:* *@group*\n` +
+        `┃ 👥 *Member #:* @count\n` +
+        `┃ 🕒 *Joined:* @time\n` +
+        `╰━━━━━━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+        `✨ *Khush Aamdeed!* Group me ane ka shukriya.\n` +
+        `📌 Kindly group rules follow karein aur sab ke sath respect se pesh ayein. Enjoy your stay! 🤝`;
+
       if (!action) {
         const groupSettings = db.getGroupSettings(groupId);
         const status = groupSettings.welcome ? '✅ ON' : '❌ OFF';
+        const rawMsg = (groupSettings.welcomeMessage || '').trim();
         const currentMsg =
-          groupSettings.welcomeMessage?.trim() || '👋 Welcome @user to *@group*!';
+          !rawMsg || rawMsg === '👋 Welcome @user to *@group*!'
+            ? DEFAULT_WELCOME_TEXT
+            : rawMsg;
         return await sock.sendMessage(
           groupId,
           {
             text:
               `╭━━━〔 👋 *GROUP WELCOME SYSTEM* 〕━━━┈⊷\n` +
               `┃ 📡 *Status:* ${status}\n` +
-              `┃ 📝 *Message:* ${currentMsg}\n` +
               `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+              `📝 *Active Welcome Message:*\n${currentMsg}\n\n` +
               `📌 *Commands:*\n` +
               `• *${p}welcome on* — Enable welcome card & message\n` +
               `• *${p}welcome off* — Disable welcome messages\n` +
-              `• *${p}welcome set <text>* — Set custom message (use @user & @group)\n` +
-              `• *${p}setwelcome <text>* — Set custom welcome message`,
+              `• *${p}welcome reset* — Restore default VIP welcome message\n` +
+              `• *${p}setwelcome <text>* — Set custom message (@user, @group, @count, @time)`,
           },
           { quoted: msg }
         );
@@ -52,8 +65,8 @@ module.exports = {
           {
             text:
               `✅ *Welcome Messages Enabled!*\n\n` +
-              `New members joining this group will now receive a welcome card & message.\n` +
-              `💡 Customize text anytime: *${p}setwelcome Welcome @user to @group!*`,
+              `New members joining this group will now receive a welcome card with their profile picture & VIP welcome message.\n` +
+              `💡 Customize text anytime: *${p}setwelcome <text>* or *${p}welcome reset*`,
           },
           { quoted: msg }
         );
@@ -65,6 +78,17 @@ module.exports = {
           groupId,
           {
             text: `❌ *Welcome Messages Disabled!*`,
+          },
+          { quoted: msg }
+        );
+      }
+
+      if (action === 'reset' || action === 'default') {
+        db.updateGroupSettings(groupId, { welcome: true, welcomeMessage: '' });
+        return await sock.sendMessage(
+          groupId,
+          {
+            text: `✅ *Default VIP Welcome Message Restored & Enabled!*\n\n${DEFAULT_WELCOME_TEXT}`,
           },
           { quoted: msg }
         );

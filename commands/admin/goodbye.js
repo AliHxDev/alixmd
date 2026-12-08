@@ -22,24 +22,36 @@ module.exports = {
       if (!action && invokedCmd === 'goodbyeon') action = 'on';
       if (!action && invokedCmd === 'goodbyeoff') action = 'off';
 
+      const DEFAULT_GOODBYE_TEXT =
+        `╭━━━〔 👋 *MEMBER LEFT GROUP* 👋 〕━━━┈⊷\n` +
+        `┃ 👤 *Member:* @user\n` +
+        `┃ 🏠 *Group:* *@group*\n` +
+        `┃ 👥 *Remaining:* @count Members\n` +
+        `┃ 🕒 *Left At:* @time\n` +
+        `╰━━━━━━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+        `🥀 *Allah Hafiz!* Humari duaen apke sath hain. Take care & best wishes! ✨`;
+
       if (!action) {
         const groupSettings = db.getGroupSettings(groupId);
         const status = groupSettings.goodbye ? '✅ ON' : '❌ OFF';
+        const rawMsg = (groupSettings.goodbyeMessage || '').trim();
         const currentMsg =
-          groupSettings.goodbyeMessage?.trim() || '👋 Goodbye @user from *@group*.';
+          !rawMsg || rawMsg === '👋 Goodbye @user from *@group*.'
+            ? DEFAULT_GOODBYE_TEXT
+            : rawMsg;
         return await sock.sendMessage(
           groupId,
           {
             text:
               `╭━━━〔 👋 *GROUP GOODBYE SYSTEM* 〕━━━┈⊷\n` +
               `┃ 📡 *Status:* ${status}\n` +
-              `┃ 📝 *Message:* ${currentMsg}\n` +
               `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+              `📝 *Active Goodbye Message:*\n${currentMsg}\n\n` +
               `📌 *Commands:*\n` +
               `• *${p}goodbye on* — Enable goodbye card & message\n` +
               `• *${p}goodbye off* — Disable goodbye messages\n` +
-              `• *${p}goodbye set <text>* — Set custom message (use @user & @group)\n` +
-              `• *${p}setgoodbye <text>* — Set custom goodbye message`,
+              `• *${p}goodbye reset* — Restore default VIP goodbye message\n` +
+              `• *${p}setgoodbye <text>* — Set custom message (@user, @group, @count, @time)`,
           },
           { quoted: msg }
         );
@@ -52,8 +64,8 @@ module.exports = {
           {
             text:
               `✅ *Goodbye Messages Enabled!*\n\n` +
-              `Leaving or removed members will now receive a goodbye card & message.\n` +
-              `💡 Customize text anytime: *${p}setgoodbye Goodbye @user!*`,
+              `Leaving or removed members will now receive a goodbye card with their profile picture & VIP farewell message.\n` +
+              `💡 Customize text anytime: *${p}setgoodbye <text>* or *${p}goodbye reset*`,
           },
           { quoted: msg }
         );
@@ -65,6 +77,17 @@ module.exports = {
           groupId,
           {
             text: `❌ *Goodbye Messages Disabled!*`,
+          },
+          { quoted: msg }
+        );
+      }
+
+      if (action === 'reset' || action === 'default') {
+        db.updateGroupSettings(groupId, { goodbye: true, goodbyeMessage: '' });
+        return await sock.sendMessage(
+          groupId,
+          {
+            text: `✅ *Default VIP Goodbye Message Restored & Enabled!*\n\n${DEFAULT_GOODBYE_TEXT}`,
           },
           { quoted: msg }
         );
