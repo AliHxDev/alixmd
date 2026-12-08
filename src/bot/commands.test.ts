@@ -10,6 +10,9 @@ import {
   isSwipeCarouselCommand,
   isPairCommand,
   parsePairCommandArgs,
+  parsePairCompanionModeToken,
+  formatPairAppSelectionMessage,
+  formatPairCodeMessage,
   extractSenderPhoneForPair,
   resolveRenderPairingApiUrl,
   isBotCommand,
@@ -74,6 +77,8 @@ test('isMenuCommand, isMenuOverviewQuery, isSwipeCarouselCommand, and isPairComm
   assert.equal(isPairCommand('!pair 923001234567', '!'), true);
   assert.equal(isPairCommand('🔗 Pair Usage'), true);
   assert.equal(isPairCommand('🔗 Pair New Number'), true);
+  assert.equal(isPairCommand('📱 WhatsApp (Simple)'), true);
+  assert.equal(isPairCommand('💼 WhatsApp Business'), true);
   assert.equal(isPairCommand('.menu'), false);
 
   assert.equal(isBotCommand('random message without prefix'), false);
@@ -81,7 +86,7 @@ test('isMenuCommand, isMenuOverviewQuery, isSwipeCarouselCommand, and isPairComm
   assert.equal(isBotCommand('.play believer'), true);
 });
 
-test('parsePairCommandArgs and resolveRenderPairingApiUrl parse phone, custom 8-char/8-digit code, and URL safely', () => {
+test('parsePairCommandArgs and resolveRenderPairingApiUrl parse phone, companionMode (wa vs business), custom 8-char/8-digit code, and URL safely', () => {
   const empty = parsePairCommandArgs('');
   assert.equal(empty.valid, false);
 
@@ -89,6 +94,42 @@ test('parsePairCommandArgs and resolveRenderPairingApiUrl parse phone, custom 8-
   assert.equal(valid.valid, true);
   assert.equal(valid.phone, '923001234567');
   assert.equal(valid.customCode, undefined);
+  assert.equal(valid.companionMode, undefined);
+
+  const validWa = parsePairCommandArgs('923001234567 wa');
+  assert.equal(validWa.valid, true);
+  assert.equal(validWa.phone, '923001234567');
+  assert.equal(validWa.companionMode, 'android');
+  assert.equal(validWa.customCode, undefined);
+
+  const validBusiness = parsePairCommandArgs('923001234567 business');
+  assert.equal(validBusiness.valid, true);
+  assert.equal(validBusiness.phone, '923001234567');
+  assert.equal(validBusiness.companionMode, 'smb_android');
+  assert.equal(validBusiness.customCode, undefined);
+
+  const validBusinessWithCustom = parsePairCommandArgs('923001234567 business MRAL1V1P');
+  assert.equal(validBusinessWithCustom.valid, true);
+  assert.equal(validBusinessWithCustom.phone, '923001234567');
+  assert.equal(validBusinessWithCustom.companionMode, 'smb_android');
+  assert.equal(validBusinessWithCustom.customCode, 'MRAL1V1P');
+
+  const validWaWithCustomSuffix = parsePairCommandArgs('923001234567 MRAL1V1P simple');
+  assert.equal(validWaWithCustomSuffix.valid, true);
+  assert.equal(validWaWithCustomSuffix.phone, '923001234567');
+  assert.equal(validWaWithCustomSuffix.companionMode, 'android');
+  assert.equal(validWaWithCustomSuffix.customCode, 'MRAL1V1P');
+
+  const modeOnlyWa = parsePairCommandArgs('wa');
+  assert.equal(modeOnlyWa.valid, false);
+  assert.equal(modeOnlyWa.companionMode, 'android');
+
+  const modeOnlyBiz = parsePairCommandArgs('business');
+  assert.equal(modeOnlyBiz.valid, false);
+  assert.equal(modeOnlyBiz.companionMode, 'smb_android');
+
+  assert.equal(parsePairCompanionModeToken('whatsapp'), 'android');
+  assert.equal(parsePairCompanionModeToken('smb'), 'smb_android');
 
   const validSpacedUs = parsePairCommandArgs('+1 234 567 8901');
   assert.equal(validSpacedUs.valid, true);
@@ -133,6 +174,23 @@ test('parsePairCommandArgs and resolveRenderPairingApiUrl parse phone, custom 8-
   const tooLongCustom = parsePairCommandArgs('923001234567 123456789');
   assert.equal(tooLongCustom.valid, false);
   assert.ok(tooLongCustom.error?.includes('8'));
+
+  const selectionMsg = formatPairAppSelectionMessage({
+    phone: '923001234567',
+    prefix: '.',
+    botName: 'MR ALI MD',
+    customCode: 'MRAL1V1P',
+  });
+  assert.ok(selectionMsg.includes('Step 1 of 2'));
+  assert.ok(selectionMsg.includes('.pair 923001234567 wa MRAL1V1P'));
+  assert.ok(selectionMsg.includes('.pair 923001234567 business MRAL1V1P'));
+
+  const codeMsgBiz = formatPairCodeMessage({
+    phone: '923001234567',
+    rawCode: 'MRAL1V1P',
+    companionMode: 'smb_android',
+  });
+  assert.ok(codeMsgBiz.includes('WhatsApp Business'));
 
   assert.equal(
     resolveRenderPairingApiUrl({ keep_alive_url: 'http://localhost:3000' }, ''),
@@ -183,6 +241,15 @@ test('handleCommand responds to .menu, .swipemenu, .pair, .menu <section|cmd>, f
 
   const pairRunRes = handleCommand('.pair 923001234567', { senderName: 'Ali', customCommands: [] });
   assert.ok(pairRunRes?.includes('+923001234567'));
+  assert.ok(pairRunRes?.includes('Step 1 of 2'));
+
+  const pairWaRes = handleCommand('.pair 923001234567 wa', { senderName: 'Ali', customCommands: [] });
+  assert.ok(pairWaRes?.includes('+923001234567'));
+  assert.ok(pairWaRes?.includes('WhatsApp (Simple)'));
+
+  const pairBizRes = handleCommand('.pair 923001234567 business', { senderName: 'Ali', customCommands: [] });
+  assert.ok(pairBizRes?.includes('+923001234567'));
+  assert.ok(pairBizRes?.includes('WhatsApp Business'));
 
   const menuKickHelp = handleCommand('.menu kick', { senderName: 'Ali', customCommands: [] });
   assert.ok(menuKickHelp?.includes('.kick'));

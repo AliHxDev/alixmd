@@ -120,7 +120,7 @@ export default function App() {
     .replace(/\/+$/, '');
 
   const [activeTab, setActiveTab] = useState<'code' | 'qr'>('code');
-  const [companionMode, setCompanionMode] = useState<'android' | 'smb_android' | 'chrome' | null>(null);
+  const [companionMode, setCompanionMode] = useState<'android' | 'smb_android' | null>(null);
   const [phoneInput, setPhoneInput] = useState('');
   const [isGeneratingCode, setIsGeneratingCode] = useState(false);
   const [rawCode, setRawCode] = useState('');
@@ -794,16 +794,6 @@ export default function App() {
                           </span>
                         </button>
                       </div>
-
-                      <div className="text-center pt-0.5">
-                        <button
-                          type="button"
-                          onClick={() => setCompanionMode('chrome')}
-                          className="text-[11px] text-slate-400 hover:text-white underline underline-offset-2 cursor-pointer"
-                        >
-                          Or continue with Universal Web Mode
-                        </button>
-                      </div>
                     </div>
                   ) : (
                     <>
@@ -813,11 +803,9 @@ export default function App() {
                             Step 2 of 2 · Selected App
                           </span>
                           <span className="text-xs font-bold text-emerald-300">
-                            {companionMode === 'android'
-                              ? 'WhatsApp · Android (Chrome)'
-                              : companionMode === 'smb_android'
-                                ? 'WhatsApp Business · Android (Chrome)'
-                                : 'Universal Web Mode'}
+                            {companionMode === 'smb_android'
+                              ? 'WhatsApp Business · Android (Chrome)'
+                              : 'WhatsApp · Android (Chrome)'}
                           </span>
                         </div>
                         <button
@@ -1007,19 +995,6 @@ export default function App() {
                           </span>
                         </button>
                       </div>
-
-                      <div className="text-center pt-0.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setCompanionMode('chrome');
-                            setQrPayload(null);
-                          }}
-                          className="text-[11px] text-slate-400 hover:text-white underline underline-offset-2 cursor-pointer"
-                        >
-                          Or continue with Universal Web Mode
-                        </button>
-                      </div>
                     </div>
                   ) : (
                     <>
@@ -1029,11 +1004,9 @@ export default function App() {
                             Step 2 of 2 · Selected App
                           </span>
                           <span className="text-xs font-bold text-emerald-300">
-                            {companionMode === 'android'
-                              ? 'WhatsApp · Android (Chrome)'
-                              : companionMode === 'smb_android'
-                                ? 'WhatsApp Business · Android (Chrome)'
-                                : 'Universal Web Mode'}
+                            {companionMode === 'smb_android'
+                              ? 'WhatsApp Business · Android (Chrome)'
+                              : 'WhatsApp · Android (Chrome)'}
                           </span>
                         </div>
                         <button

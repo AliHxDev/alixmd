@@ -589,6 +589,9 @@ export const BUTTON_LABEL_ALIASES: Record<string, string> = {
   '🔗 pair usage': 'pair',
   '🔗 pair new number': 'pair',
   'pair usage': 'pair',
+  '📱 whatsapp (simple)': 'pair wa',
+  '📱 whatsapp': 'pair wa',
+  '💼 whatsapp business': 'pair business',
   '⚡ open general': 'menu 1',
   '⚡ open custom': 'menu custom',
 };
@@ -673,7 +676,7 @@ export function resolveIncomingCommand(text: string | null | undefined, customPr
   // 3. Prefixless menu/swipemenu triggers ONLY (never trigger wrong-prefix commands like '.menu' when prefix is ',')
   const firstToken = lower.split(/\s+/)[0];
   const restOfText = trimmed.substring(firstToken.length).trim();
-  const restArg = restOfText ? ` ${restOfText}` : '';
+  const restArg = restOfText ? ` ${restArgText(restOfText)}` : '';
 
   if (firstToken === 'swipemenu' || firstToken === 'cardsmenu' || firstToken === 'carousel') {
     return `${prefix}swipemenu`;
@@ -685,6 +688,10 @@ export function resolveIncomingCommand(text: string | null | undefined, customPr
   return null;
 }
 
+function restArgText(s: string): string {
+  return s;
+}
+
 export function isBotCommand(text: string | null | undefined, customPrefix?: string): boolean {
   if (!text || typeof text !== 'string') return false;
   return resolveIncomingCommand(text, customPrefix) !== null;
@@ -694,7 +701,14 @@ export function isPairCommand(text: string | null | undefined, customPrefix?: st
   if (!text || typeof text !== 'string') return false;
   const prefix = customPrefix || (typeof botDb !== 'undefined' ? botDb.getSettings().prefix : null) || '.';
   const clean = normalizeLeadingDotIfActive(text, prefix).toLowerCase();
-  if (clean === '🔗 pair usage' || clean === '🔗 pair new number' || clean === 'pair usage') {
+  if (
+    clean === '🔗 pair usage' ||
+    clean === '🔗 pair new number' ||
+    clean === 'pair usage' ||
+    clean === '📱 whatsapp (simple)' ||
+    clean === '📱 whatsapp' ||
+    clean === '💼 whatsapp business'
+  ) {
     return true;
   }
   const p = prefix.toLowerCase();
@@ -713,7 +727,41 @@ export interface ParsedPairCommandArgs {
   phone?: string;
   customCode?: string;
   rawCustomCode?: string;
+  companionMode?: 'android' | 'smb_android';
   error?: string;
+}
+
+export function parsePairCompanionModeToken(token: string): 'android' | 'smb_android' | null {
+  const cleaned = String(token || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^(app|mode|type|client)[:=]/, '')
+    .replace(/^[-]+/, '');
+  if (
+    cleaned === 'wa' ||
+    cleaned === 'whatsapp' ||
+    cleaned === 'simple' ||
+    cleaned === 'regular' ||
+    cleaned === 'messenger' ||
+    cleaned === 'normal' ||
+    cleaned === 'android'
+  ) {
+    return 'android';
+  }
+  if (
+    cleaned === 'business' ||
+    cleaned === 'wabusiness' ||
+    cleaned === 'wa_business' ||
+    cleaned === 'wa-business' ||
+    cleaned === 'whatsappbusiness' ||
+    cleaned === 'whatsapp_business' ||
+    cleaned === 'smb' ||
+    cleaned === 'smb_android' ||
+    cleaned === 'biz'
+  ) {
+    return 'smb_android';
+  }
+  return null;
 }
 
 export function extractSenderPhoneForPair(params: {
@@ -767,16 +815,47 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
     return { valid: false, error: 'Missing phone number with country code.' };
   }
 
+  // Extract optional companion app mode token ('wa'/'simple'/'whatsapp' -> 'android', 'business'/'smb' -> 'smb_android')
+  let companionMode: 'android' | 'smb_android' | undefined;
+  const rawTokens = trimmed.split(/[\s,|/;]+/).filter(Boolean);
+  const remainingTokens: string[] = [];
+  for (const tok of rawTokens) {
+    const detectedMode = parsePairCompanionModeToken(tok);
+    if (detectedMode && !companionMode) {
+      companionMode = detectedMode;
+    } else {
+      remainingTokens.push(tok);
+    }
+  }
+
+  const normalizedRemaining = remainingTokens.join(' ').trim();
+  if (!normalizedRemaining) {
+    return {
+      valid: false,
+      companionMode,
+      error: 'Missing phone number with country code.',
+    };
+  }
+
   let rawPhoneCandidate = '';
   let explicitCodeCandidate: string | null = null;
 
   // Support explicit delimiters like ".pair 923001234567, 12345678" or ".pair 923001234567|ALIX1234"
-  const delimitedParts = trimmed.split(/[,|/;]+/).map((p) => p.trim()).filter(Boolean);
+  const delimitedParts = trimmed
+    .split(/[,|/;]+/)
+    .map((p) =>
+      p
+        .split(/\s+/)
+        .filter((tok) => !parsePairCompanionModeToken(tok))
+        .join(' ')
+        .trim()
+    )
+    .filter(Boolean);
   if (delimitedParts.length >= 2 && delimitedParts[0].replace(/\D/g, '').length >= 8) {
     rawPhoneCandidate = delimitedParts[0];
     explicitCodeCandidate = delimitedParts.slice(1).join('');
   } else {
-    const tokens = trimmed.split(/\s+/).filter(Boolean);
+    const tokens = remainingTokens;
     let phoneTokens = [...tokens];
 
     // Check for space-split 4+4 custom code at the end (e.g. ".pair 923001234567 1234 5678" or "ALIX MD24")
@@ -813,6 +892,7 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
         // User clearly appended a custom code token after a full phone number, but it's not 8 chars
         return {
           valid: false,
+          companionMode,
           error: `Custom pairing code must be exactly 8 characters/digits (you entered ${cleanLast.length}). Example: .pair 923001234567 12345678`,
         };
       }
@@ -829,6 +909,7 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
     if (cleanCode.length !== 8) {
       return {
         valid: false,
+        companionMode,
         error: `Custom pairing code must be exactly 8 characters/digits (you entered ${cleanCode.length}). Example: .pair 923001234567 12345678`,
       };
     }
@@ -836,6 +917,7 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
     if (!/^[1-9A-HJ-NP-TV-Z]{8}$/.test(sanitized)) {
       return {
         valid: false,
+        companionMode,
         error: 'Custom pairing code must contain 8 valid letters or numbers (e.g. 12345678 or MRAL1V1P).',
       };
     }
@@ -847,6 +929,7 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
   if (!validation.valid || !validation.normalized) {
     return {
       valid: false,
+      companionMode,
       error: validation.error || 'Invalid phone number. Include country code (e.g. 923001234567).',
     };
   }
@@ -856,6 +939,7 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
     phone: validation.normalized,
     customCode,
     rawCustomCode,
+    companionMode,
   };
 }
 
@@ -898,12 +982,45 @@ export function formatPairUsageMessage(prefix: string = '.', botName: string = '
   return `╭━━━〔 🔗 *${botName.toUpperCase()} PAIRING* 〕━━━┈⊷
 ┃ ⚡ *Pair Your Number:* ${prefix}pair
 ┃ 📱 *Pair Any Number:* ${prefix}pair 923001234567
-┃ 🔢 *Custom 8-Digit:* ${prefix}pair 923001234567 12345678
+┃ 🟢 *Simple WhatsApp:* ${prefix}pair 923001234567 wa
+┃ 💼 *WA Business:* ${prefix}pair 923001234567 business
 ┃ ✨ *Custom 8-Char:* ${prefix}pair 923001234567 MRAL1V1P
 ┃ 🌍 *Tip:* Enter number with country code (no + or 0)
 ╰━━━━━━━━━━━━━━━━━━┈⊷
 
-➤ Send *${prefix}pair* to pair your own number, or *${prefix}pair <number>* to pair any specific number!`;
+➤ Send *${prefix}pair <number>* and select *WhatsApp* or *WhatsApp Business* from the buttons!`;
+}
+
+export function formatPairAppSelectionMessage(params: {
+  phone: string;
+  prefix?: string;
+  botName?: string;
+  ownerName?: string;
+  customCode?: string;
+}): string {
+  const prefix = params.prefix || '.';
+  const botName = (params.botName || 'MR ALI MD').toUpperCase();
+  const ownerName = params.ownerName || 'MR ALI MD';
+  const customSuffix = params.customCode ? ` ${params.customCode}` : '';
+  const customLine = params.customCode
+    ? `\n┃ ✨ *Custom Code:* ${formatPairingCode(params.customCode)}`
+    : '';
+
+  return `╭━━━〔 🔗 *${botName} PAIRING* 〕━━━┈⊷
+┃ 📌 *Step 1 of 2:* Choose WhatsApp App
+┃ 📱 *Number:* +${params.phone}${customLine}
+╰━━━━━━━━━━━━━━━━━━┈⊷
+
+Select which WhatsApp app is installed on *+${params.phone}* so your 8-Digit Pairing Code links as Android (Chrome) with full *.vv* support:
+
+1️⃣ *WhatsApp (Simple / Messenger)*
+   ➤ \`${prefix}pair ${params.phone} wa${customSuffix}\`
+
+2️⃣ *WhatsApp Business*
+   ➤ \`${prefix}pair ${params.phone} business${customSuffix}\`
+
+👇 *Tap a button below to generate your pairing code:*
+👑 Powered by *${ownerName}*`;
 }
 
 export function formatPairCodeMessage(params: {
@@ -914,11 +1031,16 @@ export function formatPairCodeMessage(params: {
   ownerName?: string;
   isCustomCode?: boolean;
   adjustedFrom?: string;
+  companionMode?: 'android' | 'smb_android';
 }): string {
   const formatted = formatPairingCode(params.rawCode);
   const expires = params.expiresIn && params.expiresIn > 0 ? params.expiresIn : 120;
   const botName = (params.botName || 'MR ALI MD').toUpperCase();
   const ownerName = params.ownerName || 'MR ALI MD';
+  const appLabel =
+    params.companionMode === 'smb_android'
+      ? 'WhatsApp Business'
+      : 'WhatsApp (Simple)';
   const modeLine = params.isCustomCode
     ? `┃ ✨ *Mode:* Custom 8-Char Code`
     : `┃ 🟢 *Mode:* Auto Pairing Code`;
@@ -929,6 +1051,7 @@ export function formatPairCodeMessage(params: {
 
   return `╭━━━〔 🔗 *${botName} PAIRING CODE* 〕━━━┈⊷
 ┃ 📱 *Number:* +${params.phone}
+┃ 📲 *App:* ${appLabel}
 ┃ 🔑 *Code:* *${formatted}*
 ┃ ⏱️ *Expires In:* ${expires}s
 ${modeLine}
@@ -936,7 +1059,7 @@ ${modeLine}
 ${adjustNote}
 📌 *How to Connect:*
 1️⃣ Tap *Copy Code* button (or copy the code message below)
-2️⃣ Open *WhatsApp → Linked Devices*
+2️⃣ Open *${params.companionMode === 'smb_android' ? 'WhatsApp Business' : 'WhatsApp'} → Linked Devices*
 3️⃣ Tap *Link a Device → Link with phone number instead*
 4️⃣ Enter *${formatted}* & wait 5 seconds ✅
 
@@ -1252,7 +1375,7 @@ export function handleCommand(
   // 1. Live Pairing command (.pair)
   if (cmd === 'pair' || cmd === 'paircode' || cmd === 'getcode' || cmd === 'linkbot' || cmd === 'linkdevice' || cmd === 'getpair') {
     let parsed = parsePairCommandArgs(argString);
-    if (!argString.trim()) {
+    if (!parsed.phone && (!argString.trim() || parsed.companionMode)) {
       const senderPhone = extractSenderPhoneForPair({
         fromMe: Boolean(options.rawMessage?.key?.fromMe),
         remoteJid: options.remoteJid,
@@ -1263,15 +1386,29 @@ export function handleCommand(
         sessionPhone: options.ownerPhone,
       });
       if (senderPhone) {
-        parsed = { valid: true, phone: senderPhone };
+        parsed = {
+          valid: true,
+          phone: senderPhone,
+          companionMode: parsed.companionMode,
+        };
       }
     }
     if (!parsed.valid || !parsed.phone) {
       const usage = formatPairUsageMessage(configuredPrefix, botName);
-      return argString.trim() && parsed.error ? `❌ *${parsed.error}*\n\n${usage}` : usage;
+      return argString.trim() && parsed.error && !parsed.companionMode ? `❌ *${parsed.error}*\n\n${usage}` : usage;
     }
+    if (!parsed.companionMode) {
+      return formatPairAppSelectionMessage({
+        phone: parsed.phone,
+        prefix: configuredPrefix,
+        botName,
+        ownerName,
+        customCode: parsed.customCode,
+      });
+    }
+    const appLabel = parsed.companionMode === 'smb_android' ? 'WhatsApp Business' : 'WhatsApp (Simple)';
     const customLabel = parsed.customCode ? ` with custom code *${formatPairingCode(parsed.customCode)}*` : '';
-    return `⏳ Requesting live 8-digit WhatsApp pairing code for *+${parsed.phone}*${customLabel}...`;
+    return `⏳ Requesting live 8-digit *${appLabel}* pairing code for *+${parsed.phone}*${customLabel}...`;
   }
 
   // 1b. Real-Time Server RAM & Heroku Hardware Status (.ram, .server, .serverinfo, .cluster, .sysinfo, .memory, .host)

@@ -111,8 +111,8 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
     'Your real pairing code will appear here after the backend responds.'
   );
 
-  // Step 1 of Live QR Scan: user chooses WhatsApp / WA Business before QR pairing step appears
-  const [companionApp, setCompanionApp] = useState<'android' | 'smb_android' | 'chrome' | null>(null);
+  // Step 1 of pairing: user chooses WhatsApp / WA Business before pairing step appears
+  const [companionApp, setCompanionApp] = useState<'android' | 'smb_android' | null>(null);
 
   // Live QR state
   const [isRequestingQr, setIsRequestingQr] = useState(false);
@@ -1347,20 +1347,6 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                             </span>
                           </button>
                         </div>
-
-                        <div className="pt-1 text-center">
-                          <button
-                            id="app-mode-web"
-                            type="button"
-                            onClick={() => {
-                              setCompanionApp('chrome');
-                              setShowPairResult(false);
-                            }}
-                            className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 underline underline-offset-2 cursor-pointer"
-                          >
-                            Or continue with Universal Web Mode
-                          </button>
-                        </div>
                       </div>
                     ) : (
                       <>
@@ -1370,11 +1356,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                               Step 2 of 2 · Selected App
                             </span>
                             <span className="text-xs font-extrabold text-slate-800">
-                              {companionApp === 'android'
-                                ? 'WhatsApp · Android (Chrome)'
-                                : companionApp === 'smb_android'
-                                  ? 'WhatsApp Business · Android (Chrome)'
-                                  : 'Universal Web Mode'}
+                              {companionApp === 'smb_android'
+                                ? 'WhatsApp Business · Android (Chrome)'
+                                : 'WhatsApp · Android (Chrome)'}
                             </span>
                           </div>
                           <button
@@ -1612,21 +1596,6 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                             </span>
                           </button>
                         </div>
-
-                        <div className="pt-1 text-center">
-                          <button
-                            id="app-mode-web"
-                            type="button"
-                            onClick={() => {
-                              setCompanionApp('chrome');
-                              setQrDataUrl(null);
-                              setQrStatusNote('Open WhatsApp or WA Business → Linked Devices → Scan QR.');
-                            }}
-                            className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 underline underline-offset-2 cursor-pointer"
-                          >
-                            Or continue with Universal Web Mode
-                          </button>
-                        </div>
                       </div>
                     ) : (
                       <>
@@ -1636,11 +1605,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                               Step 2 of 2 · Selected App
                             </span>
                             <span className="text-xs font-extrabold text-slate-800">
-                              {companionApp === 'android'
-                                ? 'WhatsApp · Android (Chrome)'
-                                : companionApp === 'smb_android'
-                                  ? 'WhatsApp Business · Android (Chrome)'
-                                  : 'Universal Web Mode'}
+                              {companionApp === 'smb_android'
+                                ? 'WhatsApp Business · Android (Chrome)'
+                                : 'WhatsApp · Android (Chrome)'}
                             </span>
                           </div>
                           <button
@@ -1705,11 +1672,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                               <p className="text-xs font-medium text-slate-500 leading-relaxed">
                                 Tap below to generate a live QR code for{' '}
                                 <span className="font-bold text-slate-700">
-                                  {companionApp === 'android'
-                                    ? 'WhatsApp'
-                                    : companionApp === 'smb_android'
-                                      ? 'WhatsApp Business'
-                                      : 'Web Mode'}
+                                  {companionApp === 'smb_android' ? 'WhatsApp Business' : 'WhatsApp'}
                                 </span>
                                 .
                               </p>

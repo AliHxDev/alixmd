@@ -32,6 +32,7 @@ import {
   extractSenderPhoneForPair,
   resolveRenderPairingApiUrl,
   formatPairUsageMessage,
+  formatPairAppSelectionMessage,
   formatPairCodeMessage,
   isBotCommand,
   isButtonAlias,
@@ -11439,6 +11440,16 @@ class WhatsAppService {
    * WhatsApp pairing code from the Render backend (or local socket fallback) and replying
    * with an interactive Copy Code card plus a standalone tap-to-copy code message.
    */
+  private pendingPairSelections = new Map<
+    string,
+    {
+      phone: string;
+      customCode?: string;
+      rawCustomCode?: string;
+      expiresAt: number;
+    }
+  >();
+
   private async handleWhatsAppPairCommand(
     sock: WASocket,
     remoteJid: string,
@@ -11463,7 +11474,11 @@ class WhatsAppService {
     const isExplicitUsageButton = lower === '🔗 pair usage' || lower === 'pair usage';
 
     let argString = '';
-    if (!isExplicitUsageButton && lower !== '🔗 pair new number') {
+    if (lower === '📱 whatsapp (simple)' || lower === '📱 whatsapp') {
+      argString = 'wa';
+    } else if (lower === '💼 whatsapp business') {
+      argString = 'business';
+    } else if (!isExplicitUsageButton && lower !== '🔗 pair new number') {
       const prefixUsed = lower.startsWith(configuredPrefix.toLowerCase()) ? configuredPrefix : '';
       const afterPrefix = prefixUsed ? cleaned.slice(prefixUsed.length).trim() : cleaned;
       const firstSpace = afterPrefix.search(/\s+/);
@@ -11471,9 +11486,28 @@ class WhatsAppService {
     }
 
     let parsed = parsePairCommandArgs(argString);
+    const senderKey = `${remoteJid}:${senderJid || quotedMsg?.key?.participant || ''}`;
 
-    // If the user sent `.pair` without specifying any phone number, automatically pair the sender's own WhatsApp number
-    if (!isExplicitUsageButton && !argString.trim()) {
+    // If user tapped a mode button or typed `.pair wa` / `.pair business` right after Step 1 prompt,
+    // check pendingPairSelections for that sender/chat first.
+    if (!isExplicitUsageButton && !parsed.phone && parsed.companionMode) {
+      const now = Date.now();
+      const pending =
+        this.pendingPairSelections.get(senderKey) || this.pendingPairSelections.get(remoteJid);
+      if (pending && pending.expiresAt > now) {
+        parsed = {
+          valid: true,
+          phone: pending.phone,
+          customCode: pending.customCode,
+          rawCustomCode: pending.rawCustomCode,
+          companionMode: parsed.companionMode,
+        };
+      }
+    }
+
+    // If the user sent `.pair` (or `.pair wa` / `.pair business`) without specifying a phone number,
+    // automatically pair the sender's own WhatsApp number.
+    if (!isExplicitUsageButton && !parsed.phone && (!argString.trim() || parsed.companionMode)) {
       const activeSockPhone =
         String((sock as any)?.user?.id || '').split(':')[0].split('@')[0].replace(/\D/g, '') ||
         (sessionId !== 'primary' ? String(sessionId).replace(/\D/g, '') : '') ||
@@ -11511,14 +11545,18 @@ class WhatsAppService {
       }
 
       if (resolvedSenderPhone) {
-        parsed = { valid: true, phone: resolvedSenderPhone };
+        parsed = {
+          valid: true,
+          phone: resolvedSenderPhone,
+          companionMode: parsed.companionMode,
+        };
       }
     }
 
     if (!parsed.valid || !parsed.phone) {
       const usageMsg = formatPairUsageMessage(configuredPrefix, botName);
       const replyText =
-        argString.trim().length > 0 && parsed.error
+        argString.trim().length > 0 && parsed.error && !parsed.companionMode
           ? `❌ *${parsed.error}*\n\n${usageMsg}`
           : usageMsg;
       try {
@@ -11530,6 +11568,74 @@ class WhatsAppService {
       return;
     }
 
+    // Step 1 of 2: If WhatsApp app mode ('android' vs 'smb_android') has not been selected yet,
+    // ask the user whether they are pairing Regular WhatsApp or WhatsApp Business via interactive buttons.
+    if (!parsed.companionMode) {
+      const pendingPayload = {
+        phone: parsed.phone,
+        customCode: parsed.customCode,
+        rawCustomCode: parsed.rawCustomCode,
+        expiresAt: Date.now() + 5 * 60 * 1000,
+      };
+      this.pendingPairSelections.set(senderKey, pendingPayload);
+      this.pendingPairSelections.set(remoteJid, pendingPayload);
+
+      const selectionBody = formatPairAppSelectionMessage({
+        phone: parsed.phone,
+        prefix: configuredPrefix,
+        botName,
+        ownerName,
+        customCode: parsed.customCode,
+      });
+      const customCmdSuffix = parsed.rawCustomCode ? ` ${parsed.rawCustomCode}` : '';
+
+      try {
+        let sentPrompt = await this.sendInteractiveMessage(sock, remoteJid, {
+          title: `🔗 ${botName.toUpperCase()} · CHOOSE WHATSAPP APP`,
+          bodyText: selectionBody,
+          footer: `Step 1 of 2 · Powered by ${ownerName}`,
+          buttons: [
+            {
+              name: 'quick_reply',
+              buttonParamsJson: JSON.stringify({
+                display_text: '📱 WhatsApp (Simple)',
+                id: `${configuredPrefix}pair ${parsed.phone} wa${customCmdSuffix}`,
+              }),
+            },
+            {
+              name: 'quick_reply',
+              buttonParamsJson: JSON.stringify({
+                display_text: '💼 WhatsApp Business',
+                id: `${configuredPrefix}pair ${parsed.phone} business${customCmdSuffix}`,
+              }),
+            },
+          ],
+          quoted: quotedMsg,
+        });
+
+        if (!sentPrompt?.key?.id) {
+          sentPrompt = await sock.sendMessage(
+            remoteJid,
+            { text: selectionBody },
+            { quoted: quotedMsg }
+          );
+        }
+        if (sentPrompt?.key?.id) this.botSentMessageIds.add(sentPrompt.key.id);
+        this.executedCommandsCount++;
+        this.addLog(
+          `⚡ Prompted WhatsApp app selection for "${configuredPrefix}pair ${parsed.phone}" (${senderName})`,
+          'info'
+        );
+      } catch {}
+      return;
+    }
+
+    // Clear pending selection once mode is chosen
+    this.pendingPairSelections.delete(senderKey);
+    this.pendingPairSelections.delete(remoteJid);
+
+    const selectedAppLabel =
+      parsed.companionMode === 'smb_android' ? 'WhatsApp Business' : 'WhatsApp (Simple)';
     const formattedRequestedCustom = parsed.customCode
       ? `${parsed.customCode.slice(0, 4)}-${parsed.customCode.slice(4)}`
       : '';
@@ -11539,8 +11645,8 @@ class WhatsAppService {
         remoteJid,
         {
           text: parsed.customCode
-            ? `⏳ Pairing *+${parsed.phone}* with your custom code *${formattedRequestedCustom}*...`
-            : `⏳ Generating live 8-digit WhatsApp pairing code for *+${parsed.phone}*...`,
+            ? `⏳ Pairing *+${parsed.phone}* (*${selectedAppLabel}*) with your custom code *${formattedRequestedCustom}*...`
+            : `⏳ Generating live 8-digit *${selectedAppLabel}* pairing code for *+${parsed.phone}*...`,
         },
         { quoted: quotedMsg }
       );
@@ -11588,13 +11694,14 @@ class WhatsAppService {
               nodeName: decision.nodeName,
               phone: parsed.phone,
               customCode: parsed.customCode,
+              mode: parsed.companionMode,
               primaryOrigin: selfPrimaryOrigin || undefined,
             });
             rawCode = forwarded.code;
             expiresIn = forwarded.expiresIn;
             routedRemotely = true;
             this.addLog(
-              `🌐 Load-balanced .pair for +${parsed.phone} to ${decision.nodeName} (${decision.workerUrl})`,
+              `🌐 Load-balanced .pair (${parsed.companionMode}) for +${parsed.phone} to ${decision.nodeName} (${decision.workerUrl})`,
               'success'
             );
           }
@@ -11609,7 +11716,7 @@ class WhatsAppService {
       if (!routedRemotely) {
         // Execute directly on this live WhatsApp backend
         try {
-          rawCode = await this.requestPairingCode(parsed.phone, parsed.customCode);
+          rawCode = await this.requestPairingCode(parsed.phone, parsed.customCode, parsed.companionMode);
         } catch (localErr: any) {
           const isRateLimit = /rate-limit|429|wait 2/i.test(String(localErr?.message || ''));
           if (isRateLimit) {
@@ -11624,6 +11731,7 @@ class WhatsAppService {
             apiUrl,
             {
               phone: parsed.phone,
+              mode: parsed.companionMode,
               ...(parsed.customCode ? { customCode: parsed.customCode } : {}),
             },
             { timeout: 35000 }
@@ -11655,6 +11763,7 @@ class WhatsAppService {
           parsed.rawCustomCode && parsed.rawCustomCode !== rawCode
             ? parsed.rawCustomCode
             : undefined,
+        companionMode: parsed.companionMode,
       });
 
       const portalUrl = 'https://aligillani.dev/bot';
@@ -11694,7 +11803,7 @@ class WhatsAppService {
 
       this.executedCommandsCount++;
       this.addLog(
-        `⚡ Executed "${configuredPrefix}pair ${parsed.phone}" -> [${formattedDisplay}] for ${senderName}`,
+        `⚡ Executed "${configuredPrefix}pair ${parsed.phone} (${selectedAppLabel})" -> [${formattedDisplay}] for ${senderName}`,
         'success'
       );
 
