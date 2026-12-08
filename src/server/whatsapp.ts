@@ -115,6 +115,9 @@ import {
   shouldTriggerPresenceForMessage,
   buildPresencePulseSequence,
   buildMessageReadKeys,
+  matchesViewOnceReactEmoji,
+  applyAutoVvCommandAction,
+  formatAutoVvMenuMessage,
   type PresencePulseStep,
   type ParsedSessionFeatureCommand,
   type SessionFeaturePrefs,
@@ -919,6 +922,7 @@ class WhatsAppService {
   private handledRevokeIds = new Set<string>();
   private handledEditKeys = new Set<string>();
   private handledAutoVvIds = new Set<string>();
+  private handledVvReactionIds = new Set<string>();
   private afkReplyCooldowns = new Map<string, number>();
   private autoReplyCooldowns = new Map<string, number>();
   private bugBurstTrackers = new Map<string, BugBurstState>();
@@ -994,6 +998,7 @@ class WhatsAppService {
       this.trimSetToMax(this.handledRevokeIds, 2000);
       this.trimSetToMax(this.handledEditKeys, 2000);
       this.trimSetToMax(this.handledAutoVvIds, 2000);
+      this.trimSetToMax(this.handledVvReactionIds, 2000);
       this.trimMapToMax(this.afkReplyCooldowns, 1000);
       this.trimMapToMax(this.autoReplyCooldowns, 1000);
       this.trimMapToMax(this.bugBurstTrackers, 1000);
@@ -5655,7 +5660,7 @@ class WhatsAppService {
     if (!msgId || !msg?.message) return;
 
     const meta = inspectMessageMediaMeta(msg.message);
-    if (!meta.isViewOnce && !msg?.key?.isViewOnce) return;
+    if (!meta.isViewOnce && !msg?.key?.isViewOnce && !isKnownViewOnceId(msgId)) return;
 
     const scopeKey =
       sessionPrefs.autoVvTarget === 'chat'
@@ -5784,11 +5789,233 @@ class WhatsAppService {
           ptt: true,
         });
         if (audioSent?.key?.id) this.botSentMessageIds.add(audioSent.key.id);
+      } else if (media.kind === 'sticker') {
+        const infoSent = await sock.sendMessage(targetJid, {
+          text: header,
+          mentions,
+          ...(mergedContextInfo ? { contextInfo: mergedContextInfo } : {}),
+        });
+        if (infoSent?.key?.id) this.botSentMessageIds.add(infoSent.key.id);
+        const stickerSent = await sock.sendMessage(targetJid, {
+          sticker: media.buffer,
+        });
+        if (stickerSent?.key?.id) this.botSentMessageIds.add(stickerSent.key.id);
       }
 
       this.addLog(`🔓 Auto View-Once saved ${media.kind} from ${senderTag} in ${chatLabel}`, 'success');
     } catch (err: any) {
       this.addLog(`Auto View-Once warning: ${err?.message || err}`, 'warn');
+    }
+  }
+
+  /**
+   * Secret Emoji Reaction View-Once Saver:
+   * Whenever the session owner reacts to ANY View-Once photo, video, voice note, or sticker
+   * with a configured trigger emoji (e.g. 👀 🔥 ❤️ 😍 😈 🔓 📥 ⚡ 🤫 💯), silently recovers
+   * the media and delivers it straight to the owner's private self-DM (inbox).
+   */
+  private async handleViewOnceReactionTrigger(params: {
+    sock: WASocket;
+    targetKey: {
+      id?: string | null;
+      remoteJid?: string | null;
+      remoteJidAlt?: string | null;
+      participant?: string | null;
+      fromMe?: boolean | null;
+    };
+    reactionEmoji: string;
+    reactorFromMe: boolean;
+    reactorJid?: string | null;
+    activeSessionPhone: string;
+    activeSessionLid: string;
+    sessionPrefs: SessionFeaturePrefs;
+    effectiveBotName: string;
+  }): Promise<void> {
+    const {
+      sock,
+      targetKey,
+      reactionEmoji,
+      reactorFromMe,
+      reactorJid,
+      activeSessionPhone,
+      activeSessionLid,
+      sessionPrefs,
+      effectiveBotName,
+    } = params;
+
+    if (!matchesViewOnceReactEmoji(reactionEmoji, sessionPrefs)) return;
+
+    const targetMsgId = String(targetKey?.id || '').trim();
+    const targetChatJid = String(targetKey?.remoteJid || '').trim();
+    const targetChatJidAlt = String(targetKey?.remoteJidAlt || '').trim();
+    if (!targetMsgId || !targetChatJid) return;
+
+    // Owner-only guard so random group members reacting ❤️ never spam your private DM
+    const ownerPhoneClean = String(
+      activeSessionPhone ||
+        (sock?.user?.id ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '') ||
+        this.phoneNumber ||
+        ''
+    ).replace(/\D/g, '');
+    const ownerLidClean = String(activeSessionLid || '').split('@')[0].split(':')[0].trim();
+    const reactorNum = String(reactorJid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+    const reactorId = String(reactorJid || '').split('@')[0].split(':')[0].trim();
+    const isOwnerReaction = Boolean(
+      reactorFromMe ||
+        (ownerPhoneClean && reactorNum && reactorNum === ownerPhoneClean) ||
+        (ownerLidClean && reactorId && reactorId === ownerLidClean)
+    );
+    if (!isOwnerReaction) return;
+
+    // Look up the reacted message in View-Once buffer cache & message cache
+    let voCached =
+      getCachedViewOnceBuffer(targetMsgId, targetChatJid) ||
+      (targetChatJidAlt ? getCachedViewOnceBuffer(targetMsgId, targetChatJidAlt) : null);
+    const cachedMsg =
+      getCachedMessage(targetMsgId, targetChatJid) ||
+      (targetChatJidAlt ? getCachedMessage(targetMsgId, targetChatJidAlt) : null);
+
+    const meta = cachedMsg?.message ? inspectMessageMediaMeta(cachedMsg.message) : null;
+    const isConfirmedViewOnce = Boolean(
+      voCached ||
+        isKnownViewOnceId(targetMsgId) ||
+        meta?.isViewOnce ||
+        cachedMsg?.key?.isViewOnce
+    );
+    if (!isConfirmedViewOnce) return;
+
+    // Deduplicate across messages.upsert (reactionMessage) and messages.reaction events
+    const dedupKey = `${ownerPhoneClean || 'primary'}:${targetMsgId}`;
+    if (this.handledVvReactionIds.has(dedupKey)) return;
+    this.handledVvReactionIds.add(dedupKey);
+    if (this.handledVvReactionIds.size > 500) {
+      const oldest = this.handledVvReactionIds.values().next().value;
+      if (oldest) this.handledVvReactionIds.delete(oldest);
+    }
+
+    try {
+      if (!voCached) {
+        await new Promise((r) => setTimeout(r, 350));
+        voCached =
+          getCachedViewOnceBuffer(targetMsgId, targetChatJid) ||
+          (targetChatJidAlt ? getCachedViewOnceBuffer(targetMsgId, targetChatJidAlt) : null);
+      }
+
+      let media: {
+        buffer: Buffer;
+        kind: 'image' | 'video' | 'audio' | 'document' | 'sticker';
+        mimetype: string;
+        caption: string;
+        ptt?: boolean;
+      } | null = voCached
+        ? {
+            buffer: voCached.buffer,
+            kind: voCached.kind,
+            mimetype: voCached.mimetype,
+            caption: voCached.caption,
+            ptt: voCached.ptt,
+          }
+        : cachedMsg?.message
+          ? await downloadMediaBufferFromMessage(cachedMsg.message, 20 * 1024 * 1024)
+          : null;
+
+      if (!media && cachedMsg && typeof (sock as any).updateMediaMessage === 'function') {
+        try {
+          const refreshedMessage = await refreshViewOnceMediaSafely(sock, cachedMsg);
+          if (refreshedMessage) {
+            cacheIncomingMessage({ key: cachedMsg.key || targetKey, message: refreshedMessage });
+            media = await downloadMediaBufferFromMessage(refreshedMessage, 20 * 1024 * 1024);
+          }
+        } catch {}
+      }
+
+      if (!media || !Buffer.isBuffer(media.buffer) || media.buffer.length === 0) {
+        this.handledVvReactionIds.delete(dedupKey);
+        return;
+      }
+
+      const ownerSelfJid = ownerPhoneClean ? `${ownerPhoneClean}@s.whatsapp.net` : '';
+      if (!ownerSelfJid) return;
+
+      const senderRaw =
+        cachedMsg?.key?.participantAlt ||
+        cachedMsg?.key?.participant ||
+        targetKey?.participant ||
+        (!targetChatJid.endsWith('@g.us') ? cachedMsg?.key?.remoteJidAlt || targetChatJidAlt || targetChatJid : targetChatJid);
+      const senderNum = String(senderRaw || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+      const senderTag = senderNum ? `@${senderNum}` : cachedMsg?.pushName || 'User';
+      const senderMentionJid = senderNum ? `${senderNum}@s.whatsapp.net` : undefined;
+      const mentions = senderMentionJid ? [senderMentionJid] : [];
+
+      let chatLabel = targetChatJid.endsWith('@g.us') ? 'Group Chat' : `DM (+${senderNum || 'User'})`;
+      if (targetChatJid.endsWith('@g.us')) {
+        try {
+          const metaGroup = await sock.groupMetadata(targetChatJid).catch(() => null);
+          if (metaGroup?.subject) chatLabel = metaGroup.subject;
+        } catch {}
+      }
+
+      const timeStr = formatBotLocalTime(new Date());
+      const mergedContextInfo = mentions.length ? { mentionedJid: mentions } : undefined;
+      const header =
+        `╭━━━〔 ${reactionEmoji} *SECRET VIEW-ONCE SAVED* 〕━━━┈⊷\n` +
+        `┃ 🤖 *Bot:* ${effectiveBotName}\n` +
+        `┃ 👤 *Sender:* ${senderTag}\n` +
+        `┃ 💬 *Chat:* ${chatLabel}\n` +
+        `┃ ✨ *Trigger:* Reacted ${reactionEmoji}\n` +
+        `┃ 🕒 *Time:* ${timeStr}\n` +
+        `╰━━━━━━━━━━━━━━━━━━┈⊷` +
+        (media.caption ? `\n\n📝 *Caption:* ${media.caption}` : '');
+
+      if (media.kind === 'image') {
+        const sent = await sock.sendMessage(ownerSelfJid, {
+          image: media.buffer,
+          caption: header,
+          mentions,
+          ...(mergedContextInfo ? { contextInfo: mergedContextInfo } : {}),
+        });
+        if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+      } else if (media.kind === 'video') {
+        const sent = await sock.sendMessage(ownerSelfJid, {
+          video: media.buffer,
+          caption: header,
+          mentions,
+          ...(mergedContextInfo ? { contextInfo: mergedContextInfo } : {}),
+        });
+        if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+      } else if (media.kind === 'audio') {
+        const infoSent = await sock.sendMessage(ownerSelfJid, {
+          text: `${header}\n🎙️ *Recovered View-Once Voice Note below:*`,
+          mentions,
+          ...(mergedContextInfo ? { contextInfo: mergedContextInfo } : {}),
+        });
+        if (infoSent?.key?.id) this.botSentMessageIds.add(infoSent.key.id);
+        const audioSent = await sock.sendMessage(ownerSelfJid, {
+          audio: media.buffer,
+          mimetype: media.mimetype || 'audio/ogg; codecs=opus',
+          ptt: true,
+        });
+        if (audioSent?.key?.id) this.botSentMessageIds.add(audioSent.key.id);
+      } else if (media.kind === 'sticker') {
+        const infoSent = await sock.sendMessage(ownerSelfJid, {
+          text: header,
+          mentions,
+          ...(mergedContextInfo ? { contextInfo: mergedContextInfo } : {}),
+        });
+        if (infoSent?.key?.id) this.botSentMessageIds.add(infoSent.key.id);
+        const stickerSent = await sock.sendMessage(ownerSelfJid, {
+          sticker: media.buffer,
+        });
+        if (stickerSent?.key?.id) this.botSentMessageIds.add(stickerSent.key.id);
+      }
+
+      this.addLog(
+        `👀 Emoji React (${reactionEmoji}) saved View-Once ${media.kind} from ${senderTag} to Private DM`,
+        'success'
+      );
+    } catch (err: any) {
+      this.handledVvReactionIds.delete(dedupKey);
+      this.addLog(`View-Once Emoji React warning: ${err?.message || err}`, 'warn');
     }
   }
 
@@ -7153,47 +7380,30 @@ class WhatsAppService {
       }
 
       case 'autovv': {
-        if (!sub) {
+        const result = applyAutoVvCommandAction(sessionPrefs, parsed.rawArgs || '');
+        if (result.action === 'status') {
           await reply(
-            `╭━━━〔 🔓 *AUTO VIEW-ONCE SAVER (${effectiveBotName.toUpperCase()})* 〕━━━┈⊷\n` +
-              `┃ 📡 *Status:* ${sessionPrefs.autoVv ? '✅ ON' : '❌ OFF'}\n` +
-              `┃ 🎯 *Target:* ${sessionPrefs.autoVvTarget === 'dm' ? '📩 Secretly to Your DM' : '💬 Same Chat/Group'}\n` +
-              `┃ 🖼️ *Media:* Photos • Videos • Voice Notes\n` +
-              `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
-              `📌 *Commands:*\n` +
-              `• *${p}autovv on* — Secretly save incoming view-once media to your DM\n` +
-              `• *${p}autovv off* — Disable auto view-once saver\n` +
-              `• *${p}autovv dm* — Send saved view-once media to your private DM\n` +
-              `• *${p}autovv chat* — Reveal view-once media directly in the same chat`
+            formatAutoVvMenuMessage({
+              prefs: sessionPrefs,
+              prefix: p,
+              botName: effectiveBotName,
+            })
           );
           return;
         }
-        if (sub === 'on') {
-          savePrefs({ autoVv: true });
-          await reply(
-            `✅ *Auto View-Once Saver Enabled!*\n` +
-              `Any incoming view-once photo, video, or voice note will be automatically revealed and sent to *${
-                sessionPrefs.autoVvTarget === 'dm' ? 'your Private DM' : 'the same chat'
-              }* without typing *${p}vv*.`
-          );
+        if (result.action === 'update' && result.patch) {
+          savePrefs(result.patch);
+          await reply(result.summary || '✅ *Auto View-Once updated!*');
           return;
         }
-        if (sub === 'off') {
-          savePrefs({ autoVv: false });
-          await reply('❌ *Auto View-Once Saver Disabled.*');
-          return;
-        }
-        if (['dm', 'pm', 'self', 'inbox', 'private'].includes(sub)) {
-          savePrefs({ autoVv: true, autoVvTarget: 'dm' });
-          await reply('✅ *Auto View-Once ON (Private DM)* — Incoming view-once media will be secretly forwarded to *your DM*.');
-          return;
-        }
-        if (['chat', 'here', 'same', 'group'].includes(sub)) {
-          savePrefs({ autoVv: true, autoVvTarget: 'chat' });
-          await reply('✅ *Auto View-Once ON (Same Chat)* — Incoming view-once media will be revealed *in the same chat*.');
-          return;
-        }
-        await reply(`Usage: *${p}autovv on*, *${p}autovv off*, *${p}autovv dm*, or *${p}autovv chat*`);
+        await reply(
+          `📌 *Usage:*\n` +
+            `• *${p}autovv on dm* (or *${p}autovv private*) — Auto save view-once to Private DM\n` +
+            `• *${p}autovv on chat* — Auto reveal view-once in same chat\n` +
+            `• *${p}autovv off* — Disable auto view-once\n` +
+            `• *${p}autovv emoji 👀 🔥 ❤️* — Set secret emoji triggers\n` +
+            `• *${p}autovv react on/off* — Toggle secret emoji view-once saver`
+        );
         return;
       }
 
@@ -8126,6 +8336,46 @@ class WhatsAppService {
         });
       } catch {}
 
+      // Secret Emoji Reaction View-Once Saver (also handles Baileys `messages.reaction` events)
+      try {
+        sock.ev.on('messages.reaction', (reactions: any[]) => {
+          if (!Array.isArray(reactions) || reactions.length === 0) return;
+          const cleanOverridePhone = String((sock as any).__sessionPhoneOverride || sessionPhoneOverride || '').replace(/\D/g, '');
+          const sockPhone = sock?.user?.id ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
+          const activeSessionPhone = cleanOverridePhone || sockPhone || (this.phoneNumber || '').replace(/\D/g, '');
+          const activeSessionLid = (sock?.user as any)?.lid || (sock as any)?.authState?.creds?.me?.lid || '';
+          const sessionPrefs = botDb.getSessionFeaturePrefs(activeSessionPhone);
+          if (!sessionPrefs.vvReactEnabled) return;
+          const globalSettings = botDb.getSettings();
+          const effectiveBotName = sessionPrefs.customBotName || globalSettings.bot_name || 'MR ALI MD';
+
+          for (const item of reactions) {
+            const targetKey = item?.key;
+            const reactionObj = item?.reaction;
+            const emoji = String(reactionObj?.text || '').trim();
+            if (!targetKey?.id || !targetKey?.remoteJid || !emoji) continue;
+            const reactorKey = reactionObj?.key || {};
+            const reactorJid =
+              reactorKey.participantAlt ||
+              reactorKey.participant ||
+              reactorKey.remoteJidAlt ||
+              reactorKey.remoteJid ||
+              '';
+            void this.handleViewOnceReactionTrigger({
+              sock,
+              targetKey,
+              reactionEmoji: emoji,
+              reactorFromMe: Boolean(reactorKey.fromMe),
+              reactorJid,
+              activeSessionPhone,
+              activeSessionLid,
+              sessionPrefs,
+              effectiveBotName,
+            });
+          }
+        });
+      } catch {}
+
       sock.ev.on('messages.upsert', ({ messages, type }: { messages: any[]; type: any }) => {
         const liveOverride = String((sock as any).__sessionPhoneOverride || sessionPhoneOverride || '').trim();
         registerKnownSessionJids([
@@ -8351,6 +8601,25 @@ class WhatsAppService {
                   const ts = Number(m.messageTimestamp || 0);
                   return !ts || nowSec - ts <= 24 * 60 * 60;
                 }
+                // Allow fresh emoji reactions (e.g. owner reacting 👀/🔥/❤️ on a View-Once from phone)
+                // and fresh View-Once messages (often synced via placeholder retry with type === 'append')!
+                const ts = Number(m.messageTimestamp || 0);
+                const isFresh = !ts || nowSec - ts <= 900;
+                if (
+                  isFresh &&
+                  (m.message?.reactionMessage ||
+                    m.message?.ephemeralMessage?.message?.reactionMessage)
+                ) {
+                  return true;
+                }
+                if (
+                  isFresh &&
+                  (inspectMessageMediaMeta(m.message).isViewOnce ||
+                    Boolean(m?.key?.isViewOnce) ||
+                    isKnownViewOnceId(m?.key?.id))
+                ) {
+                  return true;
+                }
                 // Also intercept offline/reconnect crash-bug payloads so they are purged & blocked immediately
                 if (
                   inspectBugMessagePayload(
@@ -8504,6 +8773,39 @@ class WhatsAppService {
                 effectiveBotName,
                 editDetails,
               });
+              return;
+            }
+
+            // 2b-ii. Intercept Emoji Reactions on View-Once messages (Secret Emoji -> Private DM Saver)
+            const incomingReaction =
+              msg.message?.reactionMessage ||
+              msg.message?.ephemeralMessage?.message?.reactionMessage;
+            if (incomingReaction) {
+              const reactionEmoji = String(incomingReaction.text || '').trim();
+              const targetKey = incomingReaction.key;
+              if (reactionEmoji && targetKey?.id) {
+                const reactorJid =
+                  msg.key?.participantAlt ||
+                  msg.key?.participant ||
+                  (!remoteJid.endsWith('@g.us') ? (msg.key as any)?.remoteJidAlt || remoteJid : remoteJid);
+                void this.handleViewOnceReactionTrigger({
+                  sock,
+                  targetKey: {
+                    id: targetKey.id,
+                    remoteJid: targetKey.remoteJid || remoteJid,
+                    remoteJidAlt: (targetKey as any)?.remoteJidAlt || (msg.key as any)?.remoteJidAlt,
+                    participant: targetKey.participant,
+                    fromMe: targetKey.fromMe,
+                  },
+                  reactionEmoji,
+                  reactorFromMe: Boolean(msg.key?.fromMe),
+                  reactorJid,
+                  activeSessionPhone,
+                  activeSessionLid,
+                  sessionPrefs,
+                  effectiveBotName,
+                });
+              }
               return;
             }
 

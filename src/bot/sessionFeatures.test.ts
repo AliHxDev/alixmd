@@ -35,6 +35,12 @@ import {
   shouldInspectForAntiBug,
   buildAntiBugTestPayload,
   formatAntiBugMenuMessage,
+  DEFAULT_VV_REACT_EMOJIS,
+  normalizeEmojiForMatch,
+  parseEmojiListInput,
+  matchesViewOnceReactEmoji,
+  applyAutoVvCommandAction,
+  formatAutoVvMenuMessage,
   type BugBurstState,
 } from './sessionFeatures.ts';
 import { generateMemberCard } from './welcomeCard.ts';
@@ -1529,3 +1535,74 @@ test('Anti-Bug (.antibug) and Test Bug (.bug) command parsing, detection engine,
   assert.equal(fourthBurst.isBurstBug, true);
   assert.ok(fourthBurst.reason?.includes('Targeted Bug-Bot Rapid Flood Attack'));
 });
+
+test('Auto View-Once (.autovv) destinations and Secret Emoji Reaction trigger logic', () => {
+  const def = normalizeSessionFeaturePrefs(null);
+  assert.equal(def.autoVv, false);
+  assert.equal(def.autoVvTarget, 'dm');
+  assert.equal(def.vvReactEnabled, true);
+  assert.deepEqual(def.vvReactEmojis, DEFAULT_VV_REACT_EMOJIS);
+
+  // 1) Emoji normalization handles variation selectors across Android/iOS/Web (❤ vs ❤️, ⚡ vs ⚡️)
+  assert.equal(normalizeEmojiForMatch('❤️'), normalizeEmojiForMatch('❤'));
+  assert.equal(normalizeEmojiForMatch('⚡️'), normalizeEmojiForMatch('⚡'));
+  assert.equal(matchesViewOnceReactEmoji('❤', def), true);
+  assert.equal(matchesViewOnceReactEmoji('👀', def), true);
+  assert.equal(matchesViewOnceReactEmoji('🔥', def), true);
+  assert.equal(matchesViewOnceReactEmoji('🔓', def), true);
+  assert.equal(matchesViewOnceReactEmoji('', def), false); // un-react must never trigger
+  assert.equal(matchesViewOnceReactEmoji('😂', def), false); // non-trigger emoji must not trigger
+
+  // 2) Emoji parser supports both space-separated and adjacent emoji strings
+  assert.deepEqual(parseEmojiListInput('👀 🔥 🔓'), ['👀', '🔥', '🔓']);
+  assert.deepEqual(parseEmojiListInput('👀🔥❤'), ['👀', '🔥', '❤']);
+
+  // 3) .autovv command parsing supports single-word and two-word destinations (dm/private/inbox/chat/same)
+  let state = { ...def };
+  const statusRes = applyAutoVvCommandAction(state, '');
+  assert.equal(statusRes.action, 'status');
+
+  const onPrivate = applyAutoVvCommandAction(state, 'on private');
+  assert.equal(onPrivate.action, 'update');
+  assert.equal(onPrivate.patch?.autoVv, true);
+  assert.equal(onPrivate.patch?.autoVvTarget, 'dm');
+  state = normalizeSessionFeaturePrefs({ ...state, ...onPrivate.patch });
+  assert.equal(state.autoVv, true);
+  assert.equal(state.autoVvTarget, 'dm');
+
+  const onChat = applyAutoVvCommandAction(state, 'on chat');
+  assert.equal(onChat.action, 'update');
+  assert.equal(onChat.patch?.autoVv, true);
+  assert.equal(onChat.patch?.autoVvTarget, 'chat');
+  state = normalizeSessionFeaturePrefs({ ...state, ...onChat.patch });
+  assert.equal(state.autoVvTarget, 'chat');
+
+  const directInbox = applyAutoVvCommandAction(state, 'inbox');
+  assert.equal(directInbox.action, 'update');
+  assert.equal(directInbox.patch?.autoVv, true);
+  assert.equal(directInbox.patch?.autoVvTarget, 'dm');
+  state = normalizeSessionFeaturePrefs({ ...state, ...directInbox.patch });
+
+  // 4) Custom trigger emojis & toggle off/on
+  const customEmoji = applyAutoVvCommandAction(state, 'emoji 🕵️ 💎');
+  assert.equal(customEmoji.action, 'update');
+  assert.deepEqual(customEmoji.patch?.vvReactEmojis, ['🕵️', '💎']);
+  state = normalizeSessionFeaturePrefs({ ...state, ...customEmoji.patch });
+  assert.equal(matchesViewOnceReactEmoji('💎', state), true);
+  assert.equal(matchesViewOnceReactEmoji('👀', state), false);
+
+  const reactOff = applyAutoVvCommandAction(state, 'react off');
+  state = normalizeSessionFeaturePrefs({ ...state, ...reactOff.patch });
+  assert.equal(matchesViewOnceReactEmoji('💎', state), false);
+
+  const resetEmojis = applyAutoVvCommandAction(state, 'emoji reset');
+  state = normalizeSessionFeaturePrefs({ ...state, ...resetEmojis.patch });
+  assert.equal(state.vvReactEnabled, true);
+  assert.equal(matchesViewOnceReactEmoji('👀', state), true);
+
+  const menu = formatAutoVvMenuMessage({ prefs: state, prefix: '.', botName: 'MR ALI MD' });
+  assert.ok(menu.includes('.vv'));
+  assert.ok(menu.includes('.vv2'));
+  assert.ok(menu.includes('👀'));
+});
+

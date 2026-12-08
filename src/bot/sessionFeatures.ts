@@ -50,6 +50,8 @@ export interface SessionFeaturePrefs {
   autoDlScope: 'all' | 'dm' | 'group';
   autoVv: boolean;
   autoVvTarget: 'dm' | 'chat';
+  vvReactEnabled: boolean;
+  vvReactEmojis: string[];
   autoRead: boolean;
   autoReact: boolean;
   autoReactMode: 'random' | 'fixed';
@@ -84,6 +86,19 @@ export const AUTO_REACT_RANDOM_EMOJIS = [
 
 export const DEFAULT_STATUS_REPLY_TEXT = 'Nice status! 🔥';
 
+export const DEFAULT_VV_REACT_EMOJIS = [
+  '👀',
+  '🔥',
+  '❤️',
+  '😍',
+  '😈',
+  '🔓',
+  '📥',
+  '⚡',
+  '🤫',
+  '💯',
+];
+
 export const DEFAULT_SESSION_FEATURE_PREFS: SessionFeaturePrefs = {
   autoStatusView: false,
   autoStatusReact: false,
@@ -111,6 +126,8 @@ export const DEFAULT_SESSION_FEATURE_PREFS: SessionFeaturePrefs = {
   autoDlScope: 'all',
   autoVv: false,
   autoVvTarget: 'dm',
+  vvReactEnabled: true,
+  vvReactEmojis: [...DEFAULT_VV_REACT_EMOJIS],
   autoRead: false,
   autoReact: false,
   autoReactMode: 'random',
@@ -239,6 +256,14 @@ export function normalizeSessionFeaturePrefs(
     autoDlScope: dlScope,
     autoVv: Boolean(src.autoVv),
     autoVvTarget: src.autoVvTarget === 'chat' ? 'chat' : 'dm',
+    vvReactEnabled:
+      src.vvReactEnabled === undefined
+        ? DEFAULT_SESSION_FEATURE_PREFS.vvReactEnabled
+        : Boolean(src.vvReactEnabled),
+    vvReactEmojis:
+      Array.isArray(src.vvReactEmojis) && src.vvReactEmojis.length > 0
+        ? parseEmojiListInput(src.vvReactEmojis.map((e: any) => String(e || '')).join(' '))
+        : [...DEFAULT_VV_REACT_EMOJIS],
     autoRead: Boolean(src.autoRead),
     autoReact: Boolean(src.autoReact),
     autoReactMode: src.autoReactMode === 'fixed' ? 'fixed' : 'random',
@@ -1055,7 +1080,8 @@ export function formatMyBotDashboard(params: {
 ┣━━━〔 ⚡ *AUTOMATION & PROTECTION* 〕━━━┈⊷
 ┃ 🎵 *Auto TikTok HD:* ${onOff(prefs.autoTiktok)} (${scopeLabel(prefs.autoTiktokScope)})
 ┃ 🎬 *Auto IG/FB/YT (.autodl):* ${onOff(prefs.autoDl)} (${scopeLabel(prefs.autoDlScope)})
-┃ 🔓 *Auto View-Once (.autovv):* ${onOff(prefs.autoVv)} (${prefs.autoVvTarget === 'dm' ? 'Your DM' : 'Same Chat'})
+┃ 🔓 *Auto View-Once (.autovv):* ${onOff(prefs.autoVv)} (${prefs.autoVvTarget === 'dm' ? 'Private DM' : 'Same Chat'})
+┃ 👀 *VV Emoji Saver:* ${onOff(prefs.vvReactEnabled)} (${(prefs.vvReactEmojis || DEFAULT_VV_REACT_EMOJIS).slice(0, 5).join(' ')})
 ┃ 👁️ *Auto Status View:* ${onOff(prefs.autoStatusView)}
 ┃ 💖 *Auto Status Like:* ${onOff(prefs.autoStatusReact)} (${prefs.autoStatusEmoji})
 ┃ 💬 *Auto Status Reply:* ${onOff(prefs.autoStatusReply)}
@@ -3150,5 +3176,204 @@ export function formatAntiBugMenuMessage(params: {
     `• *${p}antibug delete* — Silently purge & delete bug message\n` +
     `• *${p}antibug dm* / *group* / *all* — Choose chat scope\n` +
     `• *${p}bug* or *${p}bug <number>* — Test Anti-Bug live with a safe crash-probe!`
+  );
+}
+
+/**
+ * Strips Unicode variation selectors (FE0F / FE0E) so equivalent emojis across Android,
+ * iOS, and WhatsApp Web (e.g. `❤` vs `❤️`, `⚡` vs `⚡️`) always match reliably.
+ */
+export function normalizeEmojiForMatch(raw: string | null | undefined): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw.replace(/[\uFE0E\uFE0F]/g, '').trim();
+}
+
+/**
+ * Parses space/comma-separated or adjacent emoji clusters (e.g. `👀 🔥 ❤️` or `👀🔥🔓`)
+ * into a clean deduplicated list of emoji strings (capped at 20).
+ */
+export function parseEmojiListInput(raw: string | null | undefined): string[] {
+  if (!raw || typeof raw !== 'string') return [];
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+
+  const tokens: string[] = [];
+  const SegmenterCtor = (Intl as any)?.Segmenter;
+  if (typeof SegmenterCtor === 'function') {
+    const seg = new SegmenterCtor('en', { granularity: 'grapheme' });
+    for (const part of seg.segment(trimmed)) {
+      const g = String(part?.segment || '').trim();
+      if (!g || /^[\s,|/;]+$/.test(g)) continue;
+      // Ignore plain ASCII letters/digits so words like "emoji" aren't treated as trigger emojis
+      if (/^[a-zA-Z0-9._-]+$/.test(g)) continue;
+      tokens.push(g);
+    }
+  } else {
+    for (const piece of trimmed.split(/[\s,|/;]+/)) {
+      const g = piece.trim();
+      if (!g || /^[a-zA-Z0-9._-]+$/.test(g)) continue;
+      tokens.push(g);
+    }
+  }
+
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const t of tokens) {
+    const norm = normalizeEmojiForMatch(t);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    unique.push(t);
+    if (unique.length >= 20) break;
+  }
+  return unique;
+}
+
+/**
+ * Returns true if the given reaction emoji should trigger secret View-Once recovery to private DM.
+ */
+export function matchesViewOnceReactEmoji(
+  emoji: string | null | undefined,
+  prefs: Pick<SessionFeaturePrefs, 'vvReactEnabled' | 'vvReactEmojis'>
+): boolean {
+  if (!prefs?.vvReactEnabled) return false;
+  const incomingNorm = normalizeEmojiForMatch(emoji);
+  if (!incomingNorm) return false;
+  const list =
+    Array.isArray(prefs.vvReactEmojis) && prefs.vvReactEmojis.length > 0
+      ? prefs.vvReactEmojis
+      : DEFAULT_VV_REACT_EMOJIS;
+  return list.some((e) => normalizeEmojiForMatch(e) === incomingNorm);
+}
+
+export interface AutoVvCommandResult {
+  action: 'status' | 'update' | 'invalid';
+  patch?: Partial<Pick<SessionFeaturePrefs, 'autoVv' | 'autoVvTarget' | 'vvReactEnabled' | 'vvReactEmojis'>>;
+  summary?: string;
+}
+
+export function applyAutoVvCommandAction(
+  prefs: SessionFeaturePrefs,
+  rawArgs: string
+): AutoVvCommandResult {
+  const trimmed = String(rawArgs || '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'status') {
+    return { action: 'status' };
+  }
+
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  const sub = (parts[0] || '').toLowerCase();
+  const arg2 = (parts[1] || '').toLowerCase();
+  const restAfterFirst = trimmed.slice(parts[0].length).trim();
+
+  const parseDest = (word: string): 'dm' | 'chat' | null => {
+    if (['dm', 'pm', 'self', 'inbox', 'private', 'personal'].includes(word)) return 'dm';
+    if (['chat', 'here', 'same', 'group', 'gc'].includes(word)) return 'chat';
+    return null;
+  };
+
+  if (sub === 'on' || sub === 'enable' || sub === '1' || sub === 'true') {
+    const dest = parseDest(arg2);
+    const finalTarget = dest || prefs.autoVvTarget || 'dm';
+    const patch: Partial<Pick<SessionFeaturePrefs, 'autoVv' | 'autoVvTarget'>> = dest
+      ? { autoVv: true, autoVvTarget: dest }
+      : { autoVv: true };
+    return {
+      action: 'update',
+      patch,
+      summary:
+        finalTarget === 'dm'
+          ? '✅ *Auto View-Once Saver ON (Private DM / Inbox)*\nAb har aane wali view-once photo, video aur voice note khud-ba-khud *aapki private DM* mein save ho jayegi!'
+          : '✅ *Auto View-Once Saver ON (Same Chat)*\nAb har aane wali view-once photo, video aur voice note khud-ba-khud *usi chat mein* reveal ho jayegi!',
+    };
+  }
+
+  if (sub === 'off' || sub === 'disable' || sub === '0' || sub === 'false') {
+    return {
+      action: 'update',
+      patch: { autoVv: false },
+      summary:
+        '❌ *Auto View-Once Saver Disabled.*\n_(Note: Secret Emoji Reaction recovery still works if enabled — check *.autovv*.)_',
+    };
+  }
+
+  const directDest = parseDest(sub);
+  if (directDest) {
+    return {
+      action: 'update',
+      patch: { autoVv: true, autoVvTarget: directDest },
+      summary:
+        directDest === 'dm'
+          ? '✅ *Auto View-Once ON (Private DM / Inbox)* — Har incoming view-once media secretly *aapke private DM* mein aa jayega!'
+          : '✅ *Auto View-Once ON (Same Chat)* — Har incoming view-once media *usi chat mein* reveal ho jayega!',
+    };
+  }
+
+  if (['react', 'emoji', 'emojis', 'reaction'].includes(sub)) {
+    if (!restAfterFirst) {
+      return { action: 'status' };
+    }
+    if (['on', 'enable', '1', 'true'].includes(arg2)) {
+      return {
+        action: 'update',
+        patch: { vvReactEnabled: true },
+        summary: `✅ *Secret View-Once Emoji Saver ON!*\nAb kisi bhi view-once par in emojis (${(prefs.vvReactEmojis || DEFAULT_VV_REACT_EMOJIS).join(' ')}) se react karein to media *aapki private DM* mein aa jayega.`,
+      };
+    }
+    if (['off', 'disable', '0', 'false'].includes(arg2)) {
+      return {
+        action: 'update',
+        patch: { vvReactEnabled: false },
+        summary: '❌ *Secret View-Once Emoji Saver Disabled.*',
+      };
+    }
+    if (['reset', 'default'].includes(arg2)) {
+      return {
+        action: 'update',
+        patch: { vvReactEnabled: true, vvReactEmojis: [...DEFAULT_VV_REACT_EMOJIS] },
+        summary: `✅ *View-Once Trigger Emojis Reset to Default!*\n${DEFAULT_VV_REACT_EMOJIS.join(' ')}`,
+      };
+    }
+    const parsedEmojis = parseEmojiListInput(restAfterFirst);
+    if (parsedEmojis.length > 0) {
+      return {
+        action: 'update',
+        patch: { vvReactEnabled: true, vvReactEmojis: parsedEmojis },
+        summary: `✅ *Secret View-Once Trigger Emojis Updated!*\n${parsedEmojis.join(' ')}\n\nAb kisi bhi view-once par in mein se koi emoji react karein to wo media *aapki private DM* mein aa jayega!`,
+      };
+    }
+    return { action: 'invalid' };
+  }
+
+  return { action: 'invalid' };
+}
+
+export function formatAutoVvMenuMessage(params: {
+  prefs: SessionFeaturePrefs;
+  prefix: string;
+  botName: string;
+}): string {
+  const { prefs, prefix: p, botName } = params;
+  const emojis =
+    Array.isArray(prefs.vvReactEmojis) && prefs.vvReactEmojis.length > 0
+      ? prefs.vvReactEmojis
+      : DEFAULT_VV_REACT_EMOJIS;
+  return (
+    `╭━━━〔 🔓 *VIEW-ONCE SUITE (${botName.toUpperCase()})* 〕━━━┈⊷\n` +
+    `┃ 📡 *Auto-VV Status:* ${prefs.autoVv ? '✅ ON' : '❌ OFF'}\n` +
+    `┃ 🎯 *Auto-VV Target:* ${prefs.autoVvTarget === 'dm' ? '📩 Private DM / Inbox' : '💬 Same Chat / Group'}\n` +
+    `┃ 👀 *Emoji React Saver:* ${prefs.vvReactEnabled ? '✅ ON (Private DM)' : '❌ OFF'}\n` +
+    `┃ ✨ *Trigger Emojis:* ${emojis.join(' ')}\n` +
+    `┃ 🖼️ *Media:* Photos • Videos • Voice Notes • Stickers\n` +
+    `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+    `📌 *How to Use View-Once Commands:*\n` +
+    `• *${p}vv* (reply) — Same chat mein view-once reveal karein\n` +
+    `• *${p}vv2* (reply) — Private Inbox / DM mein view-once save karein\n` +
+    `• *React with ${emojis.slice(0, 5).join(' ')}* on any View-Once — Silently aapke Private DM mein aa jayega!\n\n` +
+    `⚙️ *Auto-VV Controls:*\n` +
+    `• *${p}autovv on dm* / *${p}autovv private* — Auto save to Private DM\n` +
+    `• *${p}autovv on chat* / *${p}autovv chat* — Auto reveal in Same Chat\n` +
+    `• *${p}autovv off* — Auto-VV band karein\n` +
+    `• *${p}autovv emoji 👀 🔥 ❤️* — Custom trigger emojis set karein\n` +
+    `• *${p}autovv react on* / *off* — Emoji react saver ON/OFF karein`
   );
 }

@@ -176,6 +176,39 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
     }
   };
 
+  const handleMigrateFromGist = async () => {
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch('/api/admin/cluster/migrate-gist', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `Failed to migrate from GitHub Gist (HTTP ${res.status}).`);
+      }
+      if (json.data?.cluster) {
+        setCluster(json.data.cluster);
+      }
+      setFeedback({
+        type: json.migrated ? 'success' : 'error',
+        text: json.message || 'GitHub Gist migration completed.',
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Could not migrate from GitHub Gist.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
   const handleAddWorker = async () => {
     const clean = normalizeUrlClient(newWorkerUrl);
     if (!clean) {
@@ -305,39 +338,6 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
       setFeedback({
         type: 'error',
         text: err?.message || 'Could not back up server sessions.',
-      });
-    } finally {
-      setIsBusy(false);
-    }
-  };
-
-  const handleMigrateFromGist = async () => {
-    setIsBusy(true);
-    setFeedback(null);
-    try {
-      const res = await apiFetch('/api/admin/cluster/migrate-gist', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-        },
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !json.success) {
-        throw new Error(json.error || `Failed to migrate from GitHub Gist (HTTP ${res.status}).`);
-      }
-      if (json.data?.cluster) {
-        setCluster(json.data.cluster);
-      }
-      setFeedback({
-        type: json.migrated ? 'success' : 'error',
-        text: json.message || 'GitHub Gist migration completed.',
-      });
-    } catch (err: any) {
-      setFeedback({
-        type: 'error',
-        text: err?.message || 'Could not migrate from GitHub Gist.',
       });
     } finally {
       setIsBusy(false);
