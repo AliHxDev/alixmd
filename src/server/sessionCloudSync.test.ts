@@ -421,7 +421,112 @@ test('auto-migrates primary sessions, worker server sessions, & custom commands 
     );
     assert.equal(restored3.customCommands?.[0]?.name, 'vipinfo');
     assert.equal(svc3.getStatus().lastMigratedFrom, 'github-gist');
+    assert.equal(svc3.getStatus().migrationStatus, 'migrated');
     assert.equal(githubCalls, 1, 'Expected zero GitHub API calls after GITHUB_TOKEN deletion');
+  } finally {
+    globalThis.fetch = origFetch;
+    for (const k of Object.keys(process.env)) {
+      if (!(k in origEnv)) delete process.env[k];
+    }
+    Object.assign(process.env, origEnv);
+  }
+});
+
+test('runManualGitHubGistMigration triggers live on-demand merge into Upstash Redis and sets migrationStatus=migrated', async () => {
+  const legacyVault: MultiSessionVault = {
+    version: 1,
+    updatedAt: 1735000001000,
+    primaryPhone: '923402748529',
+    sessions: {
+      '923402748529': {
+        phone: '923402748529',
+        role: 'primary',
+        updatedAt: 1735000001000,
+        files: { 'creds.json': '{"registered":true}' },
+      },
+    },
+    workerVaults: {
+      'https://node2.herokuapp.com': {
+        workerUrl: 'https://node2.herokuapp.com',
+        updatedAt: 1735000001000,
+        sessions: {
+          '923009998877': {
+            phone: '923009998877',
+            role: 'primary',
+            updatedAt: 1735000001000,
+            files: { 'creds.json': '{"registered":true}' },
+          },
+        },
+      },
+    },
+  };
+  const legacyEncrypted = JSON.stringify(encryptVaultPayload(legacyVault, 'ghp_manual_tok'));
+  const redisStore = new Map<string, string>();
+
+  const origFetch = globalThis.fetch;
+  const origEnv = { ...process.env };
+  try {
+    process.env.UPSTASH_REDIS_REST_URL = 'https://manual-mig.upstash.io';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'upstash_manual_tok';
+    process.env.GITHUB_TOKEN = 'ghp_manual_tok';
+    delete process.env.SESSION_GIST_ID;
+    delete process.env.ADMIN_PASSWORD;
+    delete process.env.SESSION_ENCRYPTION_KEY;
+
+    (globalThis as any).fetch = async (url: string, init?: any) => {
+      const target = String(url);
+      if (target.startsWith('https://manual-mig.upstash.io/get/')) {
+        const key = decodeURIComponent(target.split('/get/')[1]);
+        return new Response(JSON.stringify({ result: redisStore.get(key) ?? null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (target.startsWith('https://manual-mig.upstash.io/set/')) {
+        const key = decodeURIComponent(target.split('/set/')[1]);
+        redisStore.set(key, String(init?.body || ''));
+        return new Response(JSON.stringify({ result: 'OK' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (target.startsWith('https://api.github.com/gists?per_page=100')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'discovered_gist_77',
+              description: 'MR ALI MD Multi-Session Encrypted Vault',
+              files: { 'mr-ali-md-session-vault.enc.json': {} },
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (target === 'https://api.github.com/gists/discovered_gist_77') {
+        return new Response(
+          JSON.stringify({
+            id: 'discovered_gist_77',
+            files: {
+              'mr-ali-md-session-vault.enc.json': { content: legacyEncrypted },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${target}`);
+    };
+
+    const svc = new SessionCloudSyncService();
+    assert.equal(svc.getStatus().hasLegacyGitHubToken, true);
+    assert.equal(svc.getStatus().migrationStatus, 'pending');
+
+    const res = await svc.runManualGitHubGistMigration();
+    assert.equal(res.migrated, true);
+    assert.equal(res.sessionCount, 1);
+    assert.equal(res.workerSessionCount, 1);
+    assert.equal(svc.getStatus().migrationStatus, 'migrated');
+    assert.equal(svc.getStatus().lastMigratedFrom, 'github-gist');
+    assert.ok(svc.getStatus().migrationMessage?.includes('1 worker session'));
   } finally {
     globalThis.fetch = origFetch;
     for (const k of Object.keys(process.env)) {

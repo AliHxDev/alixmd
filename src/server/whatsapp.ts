@@ -2999,6 +2999,55 @@ class WhatsAppService {
     };
   }
 
+  public async runManualGitHubGistMigrationToRedis() {
+    const result = await sessionCloudSync.runManualGitHubGistMigration();
+    const vault = result.vault;
+    if (result.migrated && vault) {
+      if (vault.botSettings && typeof vault.botSettings === 'object') {
+        try {
+          botDb.restoreSettingsSnapshot(vault.botSettings);
+          invalidateMenuImageCache();
+          try {
+            keepAliveService.reloadFromDb();
+          } catch {}
+        } catch {}
+      }
+      if (Array.isArray(vault.autoJoins)) {
+        try {
+          botDb.restoreAutoJoinPersistenceSnapshot(vault.autoJoins);
+        } catch {}
+      }
+      if (
+        Array.isArray(vault.customCommands) ||
+        Array.isArray(vault.deletedBuiltInCommands) ||
+        Array.isArray(vault.customCategories)
+      ) {
+        try {
+          botDb.restoreCommandPersistenceSnapshot({
+            customCommands: vault.customCommands,
+            deletedBuiltInCommands: vault.deletedBuiltInCommands,
+            customCategories: vault.customCategories,
+          });
+        } catch {}
+      }
+      if (vault.workerVaults && !sessionCloudSync.isWorkerNode()) {
+        try {
+          botDb.restoreWorkerVaultBackupsSnapshot(vault.workerVaults);
+        } catch {}
+      }
+      if (vault.sessions && Object.keys(vault.sessions).length > 0 && !sessionCloudSync.isWorkerNode()) {
+        try {
+          await this.importClusterVaultSessions(vault.sessions, true);
+        } catch {}
+      }
+      this.addLog(`☁️ ${result.message}`, 'success');
+    }
+    return {
+      ...result,
+      cloudVault: this.getCloudVaultStatus(),
+    };
+  }
+
   public getSessionString(): string | null {
     const credsPath = path.join(this.sessionDir, 'creds.json');
     if (fs.existsSync(credsPath)) {

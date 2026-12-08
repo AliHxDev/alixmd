@@ -311,6 +311,39 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
     }
   };
 
+  const handleMigrateFromGist = async () => {
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch('/api/admin/cluster/migrate-gist', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `Failed to migrate from GitHub Gist (HTTP ${res.status}).`);
+      }
+      if (json.data?.cluster) {
+        setCluster(json.data.cluster);
+      }
+      setFeedback({
+        type: json.migrated ? 'success' : 'error',
+        text: json.message || 'GitHub Gist migration completed.',
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Could not migrate from GitHub Gist.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
   const localNode = cluster?.localNode;
   const workers = cluster?.workers || [];
   const onlineWorkersCount = workers.filter((w) => w.online).length;
@@ -365,6 +398,22 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
               <span>Sync Commands</span>
             </button>
           )}
+          {cluster?.cloudVault?.provider === 'upstash' &&
+            cluster.cloudVault.hasLegacyGitHubToken && (
+              <button
+                type="button"
+                onClick={handleMigrateFromGist}
+                disabled={isBusy || isLoading}
+                className="exec-emerald-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>
+                  {cluster.cloudVault.lastMigratedFrom === 'github-gist'
+                    ? 'Re-Sync Gist'
+                    : 'Migrate from Gist'}
+                </span>
+              </button>
+            )}
           <button
             type="button"
             onClick={handleBackupAllServers}
@@ -389,6 +438,8 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
       {/* Redeploy Persistence Status Strip */}
       {cluster?.cloudVault && (() => {
         const cv = cluster.cloudVault;
+        const isMigrated =
+          cv.lastMigratedFrom === 'github-gist' || cv.migrationStatus === 'migrated';
         const providerLabel =
           cv.provider === 'upstash'
             ? 'Upstash Redis'
@@ -410,18 +461,41 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
             ) : (
               <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
             )}
-            <div className="min-w-0 leading-relaxed">
+            <div className="min-w-0 leading-relaxed space-y-0.5">
               {cv.configured ? (
-                <span>
-                  <span className="font-extrabold">Redeploy Protection Active ({providerLabel}):</span>{' '}
-                  Server 1 + all worker server sessions ({cluster.backedUpWorkerSessions ?? 0} worker session(s) backed up)
-                  auto-restore cleanly on every code deploy.
-                  {cv.lastMigratedFrom === 'github-gist' && (
-                    <span className="ml-1.5 inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300/80 text-emerald-800 text-[10px] font-bold">
-                      Migrated from GitHub Gist
+                <>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-extrabold">Redeploy Protection Active ({providerLabel}):</span>
+                    <span>
+                      Server 1 + all worker server sessions ({cluster.backedUpWorkerSessions ?? 0} worker session(s) backed up)
+                      auto-restore cleanly on every code deploy.
                     </span>
+                    {isMigrated && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300/80 text-emerald-800 text-[10px] font-extrabold">
+                        Migrated from GitHub Gist
+                      </span>
+                    )}
+                    {cv.provider === 'upstash' && !isMigrated && cv.hasLegacyGitHubToken && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-[10px] font-bold">
+                        {cv.migrationStatus === 'failed'
+                          ? 'Gist Migration Retry Needed'
+                          : cv.migrationStatus === 'no_legacy_gist'
+                          ? 'No Legacy Gist Found'
+                          : 'Gist Ready to Migrate'}
+                      </span>
+                    )}
+                    {cv.provider === 'upstash' && !isMigrated && !cv.hasLegacyGitHubToken && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100/70 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
+                        Pure Upstash Redis
+                      </span>
+                    )}
+                  </div>
+                  {cv.migrationMessage && (
+                    <p className="text-[11px] font-semibold text-emerald-900/90">
+                      {cv.migrationMessage}
+                    </p>
                   )}
-                </span>
+                </>
               ) : (
                 <span>
                   <span className="font-extrabold">Cloud Vault Not Configured on Server 1:</span>{' '}

@@ -109,6 +109,9 @@ export interface CloudVaultStatusInfo {
   gistId?: string | null;
   lastMigratedFrom?: string | null;
   lastMigratedAt?: number | null;
+  hasLegacyGitHubToken?: boolean;
+  migrationStatus?: 'migrated' | 'pending' | 'no_legacy_gist' | 'failed' | 'not_needed';
+  migrationMessage?: string | null;
 }
 
 export interface ConnectedSessionClusterSummary {
@@ -136,6 +139,7 @@ export interface AdminOverviewData {
   clusterTotalServers?: number;
   clusterOnlineServers?: number;
   clusterOutOfSyncCount?: number;
+  cloudVault?: CloudVaultStatusInfo;
   sessionString?: string | null;
   memory: {
     rssMb: number;

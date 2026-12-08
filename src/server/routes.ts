@@ -1169,6 +1169,14 @@ apiRouter.post('/admin/cluster/sync', requireAdminAuth, async (req: Request, res
 apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, res: Response) => {
   try {
     await whatsappService.waitForCloudVaultBootstrap(3000);
+    const preStatus = whatsappService.getCloudVaultStatus();
+    if (
+      preStatus.provider === 'upstash' &&
+      preStatus.hasLegacyGitHubToken &&
+      preStatus.lastMigratedFrom !== 'github-gist'
+    ) {
+      await whatsappService.runManualGitHubGistMigrationToRedis();
+    }
     const settings = botDb.getSettings();
     const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
     const workers = rawWorkers
@@ -1221,6 +1229,36 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to back up cluster sessions' });
+  }
+});
+
+// Live on-demand GitHub Gist -> Upstash Redis migration trigger from Admin Panel
+apiRouter.post('/admin/cluster/migrate-gist', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    await whatsappService.waitForCloudVaultBootstrap(3000);
+    const result = await whatsappService.runManualGitHubGistMigrationToRedis();
+    const cluster = await buildAdminClusterSnapshot(false);
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit(
+      'CLOUD_VAULT_MIGRATE',
+      result.message,
+      ip
+    );
+    res.json({
+      success: true,
+      migrated: result.migrated,
+      message: result.message,
+      data: {
+        migrated: result.migrated,
+        sessionCount: result.sessionCount,
+        workerSessionCount: result.workerSessionCount,
+        commandCount: result.commandCount,
+        cloudVault: result.cloudVault,
+        cluster,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to migrate GitHub Gist to Upstash Redis' });
   }
 });
 
@@ -1577,6 +1615,7 @@ apiRouter.get('/admin/overview', requireAdminAuth, async (_req: Request, res: Re
       clusterTotalServers: 1 + workers.length,
       clusterOnlineServers: 1 + onlineWorkers.length,
       clusterOutOfSyncCount: onlineWorkers.filter((w) => w.inSync === false).length,
+      cloudVault: whatsappService.getCloudVaultStatus(),
       memory: {
         rssMb: Math.round(memory.rss / 1024 / 1024),
         heapUsedMb: Math.round(memory.heapUsed / 1024 / 1024),

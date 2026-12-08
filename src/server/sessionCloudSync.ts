@@ -89,6 +89,13 @@ export interface EncryptedVaultEnvelope {
 
 export type CloudVaultProvider = 'upstash' | 'github-gist' | 'custom-url' | 'none';
 
+export type CloudVaultMigrationStatus =
+  | 'migrated'
+  | 'pending'
+  | 'no_legacy_gist'
+  | 'failed'
+  | 'not_needed';
+
 export interface CloudVaultStatus {
   configured: boolean;
   provider: CloudVaultProvider;
@@ -99,6 +106,9 @@ export interface CloudVaultStatus {
   gistId?: string | null;
   lastMigratedFrom?: CloudVaultProvider | null;
   lastMigratedAt?: number | null;
+  hasLegacyGitHubToken?: boolean;
+  migrationStatus?: CloudVaultMigrationStatus;
+  migrationMessage?: string | null;
 }
 
 const GIST_FILENAME = 'mr-ali-md-session-vault.enc.json';
@@ -571,6 +581,8 @@ export class SessionCloudSyncService {
   private lastMigratedFrom: CloudVaultProvider | null = null;
   private lastMigratedAt: number | null = null;
   private migratedFromGistAt: number | null = null;
+  private migrationStatus: CloudVaultMigrationStatus | null = null;
+  private migrationMessage: string | null = null;
 
   public didLastPullFail(): boolean {
     return this.lastPullFailed;
@@ -634,6 +646,15 @@ export class SessionCloudSyncService {
 
   public getStatus(): CloudVaultStatus {
     const provider = this.getProvider();
+    const hasLegacyGitHubToken = Boolean(this.getGitHubToken());
+    let derivedMigrationStatus: CloudVaultMigrationStatus = 'not_needed';
+    if (this.lastMigratedFrom === 'github-gist' || this.migratedFromGistAt) {
+      derivedMigrationStatus = 'migrated';
+    } else if (this.migrationStatus) {
+      derivedMigrationStatus = this.migrationStatus;
+    } else if (provider === 'upstash' && hasLegacyGitHubToken) {
+      derivedMigrationStatus = 'pending';
+    }
     return {
       configured: provider !== 'none',
       provider,
@@ -644,6 +665,9 @@ export class SessionCloudSyncService {
       gistId: resolveExplicitGistId(process.env) || this.discoveredGistId,
       lastMigratedFrom: this.lastMigratedFrom,
       lastMigratedAt: this.lastMigratedAt,
+      hasLegacyGitHubToken,
+      migrationStatus: derivedMigrationStatus,
+      migrationMessage: this.migrationMessage,
     };
   }
 
@@ -661,7 +685,7 @@ export class SessionCloudSyncService {
     const scopedFilename = this.getScopedGistFilename();
 
     // 1. Search authenticated user's gists for existing managed vault
-    const listRes = await fetch('https://api.github.com/gists?per_page=50', {
+    const listRes = await fetch('https://api.github.com/gists?per_page=100', {
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'application/vnd.github+json',
@@ -670,19 +694,22 @@ export class SessionCloudSyncService {
       signal: AbortSignal.timeout(10000),
     });
 
-    if (listRes.ok) {
-      const gists = (await listRes.json()) as any[];
-      const match = gists.find(
-        (g) =>
-          g?.files?.[scopedFilename] ||
-          (scopedFilename === GIST_FILENAME &&
-            (g?.files?.[GIST_FILENAME] ||
-              String(g?.description || '').includes('MR ALI MD Multi-Session Encrypted Vault')))
-      );
-      if (match?.id) {
-        this.discoveredGistId = String(match.id);
-        return this.discoveredGistId;
-      }
+    if (!listRes.ok) {
+      const errText = await listRes.text().catch(() => '');
+      throw new Error(`GitHub Gist list failed (${listRes.status}): ${errText.slice(0, 120)}`);
+    }
+
+    const gists = (await listRes.json()) as any[];
+    const match = gists.find(
+      (g) =>
+        g?.files?.[scopedFilename] ||
+        g?.files?.[GIST_FILENAME] ||
+        Object.keys(g?.files || {}).some((fn) => fn.startsWith('mr-ali-md-session-vault') && fn.endsWith('.enc.json')) ||
+        String(g?.description || '').includes('MR ALI MD Multi-Session Encrypted Vault')
+    );
+    if (match?.id) {
+      this.discoveredGistId = String(match.id);
+      return this.discoveredGistId;
     }
 
     if (!createIfMissing) return null;
@@ -915,18 +942,30 @@ export class SessionCloudSyncService {
               const pushed = await this.pushVault(migratedVault);
               this.lastMigratedFrom = 'github-gist';
               this.lastMigratedAt = migratedAt;
+              this.migrationStatus = 'migrated';
               const sessionCount = Object.keys(migratedVault.sessions || {}).length;
               const workerSessionCount = countWorkerVaultSessions(migratedVault.workerVaults);
               const cmdCount = Array.isArray(migratedVault.customCommands)
                 ? migratedVault.customCommands.length
                 : 0;
+              this.migrationMessage = `Migrated ${sessionCount} session(s), ${workerSessionCount} worker session(s) & ${cmdCount} custom command(s) from GitHub Gist to Upstash Redis.`;
               console.log(
                 `[SessionCloudSync] ✅ Auto-migrated ${sessionCount} primary/secondary session(s), ${workerSessionCount} worker session(s), & ${cmdCount} custom command(s) from GitHub Gist → Upstash Redis (${pushed ? 'saved to Redis' : 'will retry Redis push'}).`
               );
               decrypted = { vault: migratedVault, usedSecret: primarySecret };
+            } else {
+              this.migrationStatus = 'no_legacy_gist';
+              this.migrationMessage = legacyDecrypted
+                ? 'Legacy GitHub Gist was empty — Upstash Redis is active.'
+                : 'Could not decrypt legacy GitHub Gist with current keys.';
             }
+          } else {
+            this.migrationStatus = 'no_legacy_gist';
+            this.migrationMessage = 'No previous GitHub Gist vault found — Upstash Redis is ready.';
           }
         } catch (migErr: any) {
+          this.migrationStatus = 'failed';
+          this.migrationMessage = `GitHub Gist check failed: ${migErr?.message || 'Unknown error'}`;
           console.warn(
             `[SessionCloudSync] GitHub Gist → Upstash Redis migration check skipped: ${migErr?.message || migErr}`
           );
@@ -941,6 +980,13 @@ export class SessionCloudSyncService {
           this.migratedFromGistAt = vault.migratedFromGistAt;
           this.lastMigratedFrom = 'github-gist';
           this.lastMigratedAt = vault.migratedFromGistAt;
+          this.migrationStatus = 'migrated';
+          if (!this.migrationMessage) {
+            const sc = Object.keys(vault.sessions || {}).length;
+            const wc = countWorkerVaultSessions(vault.workerVaults);
+            const cc = Array.isArray(vault.customCommands) ? vault.customCommands.length : 0;
+            this.migrationMessage = `Verified in Upstash Redis (${sc} primary/secondary, ${wc} worker session(s), ${cc} custom command(s)).`;
+          }
         }
         if (vault.sessions && typeof vault.sessions === 'object') {
           this.lastKnownSessions = { ...vault.sessions };
@@ -960,6 +1006,150 @@ export class SessionCloudSyncService {
       this.lastError = err?.message || 'Cloud vault pull failed';
       console.warn(`[SessionCloudSync:pull:${provider}] ${this.lastError}`);
       return null;
+    }
+  }
+
+  /**
+   * Live on-demand migration trigger from Admin Panel: pulls any legacy GitHub Gist vault,
+   * merges it safely with the current Upstash Redis vault, saves immediately to Upstash Redis,
+   * and returns the merged vault + human-readable summary.
+   */
+  public async runManualGitHubGistMigration(): Promise<{
+    migrated: boolean;
+    vault: MultiSessionVault | null;
+    sessionCount: number;
+    workerSessionCount: number;
+    commandCount: number;
+    message: string;
+  }> {
+    const provider = this.getProvider();
+    if (provider !== 'upstash') {
+      return {
+        migrated: false,
+        vault: null,
+        sessionCount: 0,
+        workerSessionCount: 0,
+        commandCount: 0,
+        message: 'Upstash Redis is not configured on Server 1 yet. Add UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN first.',
+      };
+    }
+
+    const token = this.getGitHubToken();
+    if (!token) {
+      return {
+        migrated: false,
+        vault: null,
+        sessionCount: 0,
+        workerSessionCount: 0,
+        commandCount: 0,
+        message: 'GITHUB_TOKEN is not set on Server 1. Upstash Redis is already running independently.',
+      };
+    }
+
+    const upstashKey = this.getScopedUpstashKey();
+    const scopedGistFilename = this.getScopedGistFilename();
+    const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, provider);
+
+    try {
+      // 1. Read current Upstash Redis vault (if any)
+      let currentRedisVault: MultiSessionVault | null = null;
+      const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
+      const upstashToken = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
+      const redisRes = await fetch(`${baseUrl}/get/${encodeURIComponent(upstashKey)}`, {
+        headers: { Authorization: `Bearer ${upstashToken}` },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!redisRes.ok) {
+        throw new Error(`Upstash GET failed (${redisRes.status})`);
+      }
+      const redisJson = (await redisRes.json()) as { result?: string | null };
+      if (typeof redisJson?.result === 'string' && redisJson.result.trim() && redisJson.result.trim() !== '{}') {
+        const decRedis = decryptVaultWithFallbackSecrets(redisJson.result, candidateSecrets);
+        if (decRedis) currentRedisVault = decRedis.vault;
+      }
+
+      // 2. Read legacy GitHub Gist vault
+      this.discoveredGistId = null;
+      const legacyRaw = await this.pullRawFromGitHubGist(scopedGistFilename);
+      if (!legacyRaw || !legacyRaw.trim() || legacyRaw.trim() === '{}') {
+        this.migrationStatus = 'no_legacy_gist';
+        this.migrationMessage = 'No previous GitHub Gist vault found for this GitHub token.';
+        return {
+          migrated: false,
+          vault: currentRedisVault,
+          sessionCount: Object.keys(currentRedisVault?.sessions || {}).length,
+          workerSessionCount: countWorkerVaultSessions(currentRedisVault?.workerVaults),
+          commandCount: Array.isArray(currentRedisVault?.customCommands)
+            ? currentRedisVault!.customCommands.length
+            : 0,
+          message: this.migrationMessage,
+        };
+      }
+
+      const legacyDecrypted = decryptVaultWithFallbackSecrets(legacyRaw, candidateSecrets);
+      if (!legacyDecrypted) {
+        this.migrationStatus = 'failed';
+        this.migrationMessage =
+          'Found legacy GitHub Gist, but could not decrypt it (verify ADMIN_PASSWORD or SESSION_ENCRYPTION_KEY matches your previous setup).';
+        return {
+          migrated: false,
+          vault: currentRedisVault,
+          sessionCount: 0,
+          workerSessionCount: 0,
+          commandCount: 0,
+          message: this.migrationMessage,
+        };
+      }
+
+      const migratedAt = Date.now();
+      const mergedVault = mergeLegacyGistVaultIntoRedisVault(
+        currentRedisVault,
+        legacyDecrypted.vault,
+        migratedAt
+      );
+      this.migratedFromGistAt = migratedAt;
+      const pushed = await this.pushVault(mergedVault);
+      if (!pushed) {
+        this.migrationStatus = 'failed';
+        this.migrationMessage = this.lastError || 'Failed to save migrated vault into Upstash Redis.';
+        return {
+          migrated: false,
+          vault: null,
+          sessionCount: 0,
+          workerSessionCount: 0,
+          commandCount: 0,
+          message: this.migrationMessage,
+        };
+      }
+
+      this.lastMigratedFrom = 'github-gist';
+      this.lastMigratedAt = migratedAt;
+      this.migrationStatus = 'migrated';
+      const sessionCount = Object.keys(mergedVault.sessions || {}).length;
+      const workerSessionCount = countWorkerVaultSessions(mergedVault.workerVaults);
+      const commandCount = Array.isArray(mergedVault.customCommands)
+        ? mergedVault.customCommands.length
+        : 0;
+      this.migrationMessage = `Migrated ${sessionCount} session(s), ${workerSessionCount} worker session(s) & ${commandCount} custom command(s) from GitHub Gist to Upstash Redis.`;
+      return {
+        migrated: true,
+        vault: mergedVault,
+        sessionCount,
+        workerSessionCount,
+        commandCount,
+        message: this.migrationMessage,
+      };
+    } catch (err: any) {
+      this.migrationStatus = 'failed';
+      this.migrationMessage = `GitHub Gist migration error: ${err?.message || 'Unknown error'}`;
+      return {
+        migrated: false,
+        vault: null,
+        sessionCount: 0,
+        workerSessionCount: 0,
+        commandCount: 0,
+        message: this.migrationMessage,
+      };
     }
   }
 }

@@ -3,12 +3,16 @@ import {
   MessageSquare,
   Terminal,
   Shield,
+  ShieldCheck,
   Zap,
   Server,
   ArrowUpRight,
   Radio,
   CheckCircle2,
   Cpu,
+  AlertTriangle,
+  Database,
+  Loader2,
 } from 'lucide-react';
 import type { AdminOverviewData } from '../../types.ts';
 import { formatUptime } from '../../utils/format.ts';
@@ -17,15 +21,20 @@ interface AdminOverviewProps {
   data: AdminOverviewData | null;
   onNavigateTab: (tab: string) => void;
   onQuickRestart: () => void;
+  onMigrateFromGist?: () => void;
+  isMigratingGist?: boolean;
 }
 
 export const AdminOverview: React.FC<AdminOverviewProps> = ({
   data,
   onNavigateTab,
   onQuickRestart,
+  onMigrateFromGist,
+  isMigratingGist = false,
 }) => {
   const isConnected = data?.bot.connected ?? false;
   const connectionState = data?.bot.connectionState ?? 'idle';
+  const cv = data?.cloudVault;
 
   return (
     <div className="space-y-4 sm:space-y-6">
@@ -103,6 +112,115 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Cloud Vault & Upstash Redis Migration Status Card */}
+      {cv && (() => {
+        const isUpstash = cv.provider === 'upstash';
+        const isMigrated =
+          cv.lastMigratedFrom === 'github-gist' || cv.migrationStatus === 'migrated';
+        const canTriggerMigration = isUpstash && Boolean(cv.hasLegacyGitHubToken);
+        const providerLabel =
+          cv.provider === 'upstash'
+            ? 'Upstash Redis'
+            : cv.provider === 'github-gist'
+            ? 'GitHub Encrypted Gist'
+            : cv.provider === 'custom-url'
+            ? 'Custom Cloud Vault'
+            : 'Local SQLite Only';
+
+        return (
+          <div
+            className={`rounded-2xl p-4 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+              !cv.configured
+                ? 'bg-amber-50/90 border-amber-200/90 text-amber-950'
+                : 'exec-glass border-emerald-200/80'
+            }`}
+          >
+            <div className="flex items-start sm:items-center gap-3 min-w-0">
+              <div
+                className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+                  !cv.configured
+                    ? 'bg-amber-100 border-amber-300 text-amber-700'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-600'
+                }`}
+              >
+                {cv.configured ? (
+                  <ShieldCheck className="w-5 h-5" />
+                ) : (
+                  <AlertTriangle className="w-5 h-5" />
+                )}
+              </div>
+
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-extrabold text-slate-950 text-xs sm:text-sm">
+                    {cv.configured
+                      ? `Cloud Vault Active (${providerLabel})`
+                      : 'Cloud Vault Not Configured'}
+                  </span>
+
+                  {isMigrated && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300 text-emerald-800 text-[10px] font-extrabold">
+                      <CheckCircle2 className="w-3 h-3 shrink-0" />
+                      <span>Migrated from GitHub Gist</span>
+                    </span>
+                  )}
+
+                  {isUpstash && !isMigrated && cv.hasLegacyGitHubToken && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-[10px] font-bold">
+                      <Database className="w-3 h-3 shrink-0" />
+                      <span>
+                        {cv.migrationStatus === 'failed'
+                          ? 'Gist Migration Retry Needed'
+                          : cv.migrationStatus === 'no_legacy_gist'
+                          ? 'No Legacy Gist Found'
+                          : 'GitHub Gist Ready to Migrate'}
+                      </span>
+                    </span>
+                  )}
+
+                  {isUpstash && !isMigrated && !cv.hasLegacyGitHubToken && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold">
+                      <CheckCircle2 className="w-3 h-3 shrink-0" />
+                      <span>Pure Upstash Redis</span>
+                    </span>
+                  )}
+                </div>
+
+                <p className="text-[11px] text-slate-600 font-medium leading-relaxed">
+                  {cv.migrationMessage
+                    ? cv.migrationMessage
+                    : cv.configured
+                    ? `Server 1 & all connected worker servers automatically sync paired sessions and commands to ${providerLabel}.`
+                    : 'Add UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN on Server 1 so all sessions and custom commands survive Heroku redeploys.'}
+                </p>
+              </div>
+            </div>
+
+            {canTriggerMigration && onMigrateFromGist && (
+              <button
+                type="button"
+                onClick={onMigrateFromGist}
+                disabled={isMigratingGist}
+                className="exec-emerald-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+              >
+                {isMigratingGist ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Database className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {isMigratingGist
+                    ? 'Migrating...'
+                    : isMigrated
+                    ? 'Re-Sync from Gist'
+                    : 'Migrate from Gist Now'}
+                </span>
+              </button>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Two Column Layout: Recent Owner Audit Trail & System Specifications */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-6">

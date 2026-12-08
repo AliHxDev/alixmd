@@ -63,6 +63,7 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
   const [serverFilter, setServerFilter] = useState<string>('all');
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [isBackingUp, setIsBackingUp] = useState(false);
+  const [isMigratingGist, setIsMigratingGist] = useState(false);
   const [vaultFeedback, setVaultFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const handleBackupAllServers = async () => {
@@ -94,6 +95,38 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
       });
     } finally {
       setIsBackingUp(false);
+    }
+  };
+
+  const handleMigrateFromGist = async () => {
+    if (!token) return;
+    setIsMigratingGist(true);
+    setVaultFeedback(null);
+    try {
+      const res = await apiFetch('/api/admin/cluster/migrate-gist', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `Migration failed (HTTP ${res.status}).`);
+      }
+      setVaultFeedback({
+        type: json.migrated ? 'success' : 'error',
+        text: json.message || 'Migration check completed.',
+      });
+      onRefresh();
+    } catch (err: any) {
+      setVaultFeedback({
+        type: 'error',
+        text: err?.message || 'Failed to migrate from GitHub Gist.',
+      });
+    } finally {
+      setIsMigratingGist(false);
     }
   };
 
@@ -246,14 +279,36 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                       Synced {new Date(cv.lastPushAt).toLocaleTimeString()}
                     </span>
                   )}
-                  {cv?.lastMigratedFrom === 'github-gist' && (
-                    <span className="text-[10px] font-bold text-blue-700 bg-blue-50 border border-blue-200/80 px-2 py-0.5 rounded-full">
+                  {(cv?.lastMigratedFrom === 'github-gist' || cv?.migrationStatus === 'migrated') && (
+                    <span className="text-[10px] font-extrabold text-emerald-800 bg-emerald-100 border border-emerald-300 px-2 py-0.5 rounded-full">
                       Migrated from GitHub Gist
                     </span>
                   )}
+                  {cv?.provider === 'upstash' &&
+                    cv?.lastMigratedFrom !== 'github-gist' &&
+                    cv?.migrationStatus !== 'migrated' &&
+                    cv?.hasLegacyGitHubToken && (
+                      <span className="text-[10px] font-bold text-blue-700 bg-blue-50 border border-blue-200/80 px-2 py-0.5 rounded-full">
+                        {cv.migrationStatus === 'failed'
+                          ? 'Gist Migration Retry Needed'
+                          : cv.migrationStatus === 'no_legacy_gist'
+                          ? 'No Legacy Gist Found'
+                          : 'Gist Ready to Migrate'}
+                      </span>
+                    )}
+                  {cv?.provider === 'upstash' &&
+                    cv?.lastMigratedFrom !== 'github-gist' &&
+                    cv?.migrationStatus !== 'migrated' &&
+                    !cv?.hasLegacyGitHubToken && (
+                      <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-full">
+                        Pure Upstash Redis
+                      </span>
+                    )}
                 </div>
                 <span className="text-slate-600 font-medium text-[11px] leading-relaxed block mt-0.5">
-                  {cv && !isConfigured ? (
+                  {cv?.migrationMessage ? (
+                    cv.migrationMessage
+                  ) : cv && !isConfigured ? (
                     <>
                       Heroku wipes local disks on every redeploy. Add{' '}
                       <code className="font-mono font-bold text-slate-900">UPSTASH_REDIS_REST_URL</code> +{' '}
@@ -272,19 +327,42 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
             </div>
 
             {token && (
-              <button
-                type="button"
-                onClick={handleBackupAllServers}
-                disabled={isBackingUp || isLoading}
-                className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 self-start sm:self-center"
-              >
-                {isBackingUp ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
-                ) : (
-                  <CloudUpload className="w-3.5 h-3.5 text-blue-600" />
+              <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-center">
+                {cv?.provider === 'upstash' && cv?.hasLegacyGitHubToken && (
+                  <button
+                    type="button"
+                    onClick={handleMigrateFromGist}
+                    disabled={isMigratingGist || isBackingUp || isLoading}
+                    className="exec-emerald-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {isMigratingGist ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {isMigratingGist
+                        ? 'Migrating...'
+                        : cv.lastMigratedFrom === 'github-gist'
+                        ? 'Re-Sync Gist'
+                        : 'Migrate from Gist'}
+                    </span>
+                  </button>
                 )}
-                <span>{isBackingUp ? 'Backing Up...' : 'Backup All Servers'}</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={handleBackupAllServers}
+                  disabled={isBackingUp || isMigratingGist || isLoading}
+                  className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {isBackingUp ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                  ) : (
+                    <CloudUpload className="w-3.5 h-3.5 text-blue-600" />
+                  )}
+                  <span>{isBackingUp ? 'Backing Up...' : 'Backup All Servers'}</span>
+                </button>
+              </div>
             )}
           </div>
         );
