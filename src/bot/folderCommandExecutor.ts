@@ -211,6 +211,21 @@ const DEFAULT_BAD_WORDS = [
   'bhenchod', 'chutiya', 'gandu', 'randi', 'harami', 'kamina', 'bsdk',
 ];
 
+let onGroupStoreMutatedListener: (() => void) | null = null;
+
+export function setOnGroupStoreMutatedListener(listener: (() => void) | null): void {
+  onGroupStoreMutatedListener = listener;
+}
+
+export function reloadRuntimeDatabaseFromBridge(): void {
+  try {
+    if (!cachedRuntime) return;
+    if (typeof cachedRuntime.database?.reloadFromExternalBridge === 'function') {
+      cachedRuntime.database.reloadFromExternalBridge();
+    }
+  } catch {}
+}
+
 function getRuntime(): RuntimeBundle {
   if (cachedRuntime) return cachedRuntime;
   const runtimeRoot = path.resolve(process.cwd(), 'src', 'bot-runtime');
@@ -254,9 +269,12 @@ function getRuntime(): RuntimeBundle {
           return '';
         }
       },
-      save: (serialized: string) => {
+      save: (serialized: string, meta?: { fromMutation?: boolean }) => {
         try {
           botDb.updateSetting('group_moderation_store_json', serialized);
+          if (meta?.fromMutation && onGroupStoreMutatedListener) {
+            onGroupStoreMutatedListener();
+          }
         } catch {}
       },
     });

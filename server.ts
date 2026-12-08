@@ -398,6 +398,9 @@ async function startServer() {
       console.error('[MR ALI MD] Graceful shutdown error:', err?.message || err);
     }
     try {
+      botDb.close();
+    } catch {}
+    try {
       httpServer.close(() => {
         process.exit(0);
       });

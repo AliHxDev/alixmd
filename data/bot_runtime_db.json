@@ -103,7 +103,8 @@
       "chatbot": false,
       "mute": false,
       "nsfw": false,
-      "autosticker": false
+      "autosticker": false,
+      "_updatedAt": 1796720196325
     },
     "923000000001::120363000000000123@g.us": {
       "antilink": false,
@@ -124,7 +125,8 @@
       "chatbot": false,
       "mute": false,
       "nsfw": false,
-      "autosticker": false
+      "autosticker": false,
+      "_updatedAt": 1796720196479
     },
     "923000000001::120363000000777111@g.us": {
       "antilink": true,
@@ -145,7 +147,8 @@
       "chatbot": false,
       "mute": false,
       "nsfw": false,
-      "autosticker": false
+      "autosticker": false,
+      "_updatedAt": 1796720200861
     },
     "923001111111::120363000099988877@g.us": {
       "antilink": true,
@@ -166,7 +169,8 @@
       "chatbot": false,
       "mute": false,
       "nsfw": false,
-      "autosticker": false
+      "autosticker": false,
+      "_updatedAt": 1796720201053
     },
     "923004444444::120363000099988877@g.us": {
       "antilink": false,
@@ -187,7 +191,8 @@
       "chatbot": false,
       "mute": false,
       "nsfw": false,
-      "autosticker": false
+      "autosticker": false,
+      "_updatedAt": 1796720201177
     },
     "923001119999::120363000777666555@g.us": {
       "antilink": false,
@@ -208,7 +213,8 @@
       "chatbot": false,
       "mute": false,
       "nsfw": false,
-      "autosticker": false
+      "autosticker": false,
+      "_updatedAt": 1796720201282
     },
     "923009998877::120363000999111222@g.us": {
       "antilink": false,
@@ -229,11 +235,42 @@
       "chatbot": false,
       "mute": false,
       "nsfw": false,
-      "autosticker": false
+      "autosticker": false,
+      "_updatedAt": 1796720201955
+    },
+    "923005559988::120363999000111222@g.us": {
+      "antilink": false,
+      "antilinkAction": "delete",
+      "antibadword": false,
+      "antibadwordAction": "delete",
+      "antisticker": true,
+      "antistickerAction": "delete",
+      "antitoxic": false,
+      "antimention": false,
+      "antigroupstatus": false,
+      "antidemote": false,
+      "antipromote": false,
+      "welcome": false,
+      "welcomeMessage": "",
+      "goodbye": false,
+      "goodbyeMessage": "",
+      "chatbot": false,
+      "mute": false,
+      "nsfw": false,
+      "autosticker": false,
+      "_updatedAt": 1796720202259
+    },
+    "923005559988::120363999000999888@g.us": {
+      "antilink": "delete",
+      "antisticker": true,
+      "welcome": true,
+      "goodbye": true,
+      "_updatedAt": 1796720207259
     }
   },
   "chats": {},
   "warnings": {},
   "global": {},
-  "sudo": []
+  "sudo": [],
+  "updatedAt": 1796720202259
 }

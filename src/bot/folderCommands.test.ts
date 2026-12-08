@@ -3752,3 +3752,107 @@ test('Antisticker catches Audio Stickers, Lottie/ephemeral/view-once stickers wi
   }
 });
 
+test('group moderation settings fire mutation listener and hot-reload cleanly when SQLite bridge is restored after RAM cache init', async () => {
+  const {
+    setOnGroupStoreMutatedListener,
+    reloadRuntimeDatabaseFromBridge,
+  } = await import('./folderCommandExecutor.ts');
+  const { botDb } = await import('../server/db.ts');
+
+  const botNum = '923005559988';
+  const groupJid = '120363999000111222@g.us';
+  const adminJid = '923001111111@s.whatsapp.net';
+  const memberJid = '923002222222@s.whatsapp.net';
+  const { sock } = createMockSock(botNum);
+  const originalStore = botDb.getSettings()['group_moderation_store_json'];
+
+  let mutationCalls = 0;
+  setOnGroupStoreMutatedListener(() => {
+    mutationCalls++;
+  });
+
+  try {
+    // 1. Initialize runtime cache first, then toggle .antisticker on via handleCommand
+    await handleCommand('.antisticker on', {
+      sock,
+      senderName: 'Admin',
+      remoteJid: groupJid,
+      senderJid: adminJid,
+      ownerPhone: botNum,
+      rawMessage: {
+        key: { id: 'persist_ast_on', remoteJid: groupJid, participant: adminJid, fromMe: false },
+        message: { conversation: '.antisticker on' },
+      },
+    });
+    assert.ok(mutationCalls >= 1, 'Expected group moderation mutation to trigger Cloud Vault sync listener');
+    const persistedJson = botDb.getSettings()['group_moderation_store_json'];
+    assert.ok(persistedJson && persistedJson.includes('120363999000111222@g.us'));
+
+    // 2. Simulate late Cloud Vault restore writing newer group toggles directly to SQLite AFTER database.cjs RAM cache initialized
+    const lateGroupJid = '120363999000999888@g.us';
+    const baseStore = JSON.parse(persistedJson);
+    baseStore.groups[`${botNum}::${lateGroupJid}`] = {
+      antilink: 'delete',
+      antisticker: true,
+      welcome: true,
+      goodbye: true,
+      _updatedAt: Date.now() + 5000,
+    };
+    botDb.updateSetting('group_moderation_store_json', JSON.stringify(baseStore));
+    const callsBeforeReload = mutationCalls;
+    reloadRuntimeDatabaseFromBridge();
+
+    // Reloading from SQLite bridge must NOT re-trigger outbound Cloud Vault mutation loop
+    assert.equal(mutationCalls, callsBeforeReload);
+
+    // Passive antisticker hook must immediately see late-restored antisticker=true for lateGroupJid!
+    const sentMessages: Array<{ jid: string; content: any; opts: any }> = [];
+    const checkSock: any = {
+      ...sock,
+      sendMessage: async (jid: string, content: any, opts: any = {}) => {
+        sentMessages.push({ jid, content, opts });
+        return { key: { id: `chk_${sentMessages.length}`, remoteJid: jid, fromMe: true } };
+      },
+    };
+    const blocked = await runPassiveFolderHooks({
+      sock: checkSock,
+      ownerPhone: botNum,
+      remoteJid: lateGroupJid,
+      senderJid: memberJid,
+      senderName: 'Member',
+      prefix: '.',
+      botName: 'ALI-MD BOT',
+      ownerName: 'Mr Ali',
+      rawText: '',
+      msg: {
+        key: {
+          id: 'late_restore_stk_1',
+          remoteJid: lateGroupJid,
+          participant: memberJid,
+          fromMe: false,
+        },
+        message: {
+          stickerMessage: { mimetype: 'image/webp' },
+        },
+      },
+    });
+    assert.equal(blocked, true);
+    assert.ok(
+      sentMessages.some((m) => Boolean(m.content?.delete) && m.jid === lateGroupJid),
+      'Expected antisticker protection to enforce immediately after reloadRuntimeDatabaseFromBridge()'
+    );
+  } finally {
+    setOnGroupStoreMutatedListener(null);
+    if (originalStore !== undefined) {
+      botDb.updateSetting('group_moderation_store_json', originalStore);
+    } else {
+      botDb.updateSetting(
+        'group_moderation_store_json',
+        JSON.stringify({ groups: {}, chats: {}, warnings: {}, global: {}, sudo: [] })
+      );
+    }
+    reloadRuntimeDatabaseFromBridge();
+  }
+});
+
+

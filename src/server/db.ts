@@ -26,6 +26,8 @@ export const NODE_LOCAL_SETTING_KEYS = new Set<string>([
   'reset_foreign_channel_jid_v3',
   'master_prompt',
   'master_prompt_generated_at',
+  'group_moderation_store_json',
+  'bot_settings_timestamps_v1',
 ]);
 
 export function isNodeLocalSettingKey(key: string): boolean {
@@ -168,6 +170,7 @@ export class BotDatabase {
   private db: DatabaseSync;
   private dbPath: string;
   private settingsCache: Record<string, string> | null = null;
+  private settingTimestampsCache: Record<string, number> | null = null;
   private sessionPrefsCache = new Map<string, SessionFeaturePrefs>();
   private commandsCache: DynamicCommandRecord[] | null = null;
   private enabledCommandsCache: DynamicCommandRecord[] | null = null;
@@ -176,6 +179,7 @@ export class BotDatabase {
 
   public invalidateSettingsCache(): void {
     this.settingsCache = null;
+    this.settingTimestampsCache = null;
     this.sessionPrefsCache.clear();
     this.deletedCommandsCache = null;
   }
@@ -580,6 +584,7 @@ export class BotDatabase {
       'ALTER TABLE dynamic_commands ADD COLUMN last_error TEXT;',
       'ALTER TABLE dynamic_commands ADD COLUMN last_loaded_at INTEGER;',
       'ALTER TABLE dynamic_commands ADD COLUMN is_js INTEGER DEFAULT 0;',
+      'ALTER TABLE worker_vault_backups ADD COLUMN user_settings_json TEXT;',
     ];
     for (const sql of migrationColumns) {
       try {
@@ -1875,7 +1880,37 @@ export class BotDatabase {
     return { ...this.settingsCache };
   }
 
-  public updateSetting(key: string, value: string): void {
+  public getSettingTimestamps(): Record<string, number> {
+    if (this.settingTimestampsCache) {
+      return { ...this.settingTimestampsCache };
+    }
+    try {
+      const row = this.db
+        .prepare("SELECT value FROM bot_settings WHERE key = 'bot_settings_timestamps_v1'")
+        .get() as { value?: string } | undefined;
+      if (row?.value) {
+        const parsed = JSON.parse(row.value);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const clean: Record<string, number> = {};
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+              clean[k] = v;
+            }
+          }
+          this.settingTimestampsCache = clean;
+          return { ...clean };
+        }
+      }
+    } catch {}
+    this.settingTimestampsCache = {};
+    return {};
+  }
+
+  public updateSetting(
+    key: string,
+    value: string,
+    options?: { timestamp?: number; skipTimestamp?: boolean }
+  ): void {
     this.db.prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)').run(key, value);
     if (this.settingsCache) {
       this.settingsCache[key] = value;
@@ -1883,16 +1918,172 @@ export class BotDatabase {
     if (key.startsWith('session_prefs_')) {
       this.sessionPrefsCache.delete(key);
     }
+    if (!options?.skipTimestamp && key && key !== 'bot_settings_timestamps_v1') {
+      const tsMap = this.getSettingTimestamps();
+      tsMap[key] = typeof options?.timestamp === 'number' && Number.isFinite(options.timestamp)
+        ? options.timestamp
+        : Date.now();
+      const serializedTs = JSON.stringify(tsMap);
+      this.settingTimestampsCache = tsMap;
+      this.db
+        .prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)')
+        .run('bot_settings_timestamps_v1', serializedTs);
+      if (this.settingsCache) {
+        this.settingsCache['bot_settings_timestamps_v1'] = serializedTs;
+      }
+    } else if (key === 'bot_settings_timestamps_v1') {
+      this.settingTimestampsCache = null;
+    }
+  }
+
+  private parseSettingTimestampsJson(raw: string | undefined | null): Record<string, number> {
+    if (!raw || typeof raw !== 'string') return {};
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const out: Record<string, number> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+            out[k] = v;
+          }
+        }
+        return out;
+      }
+    } catch {}
+    return {};
+  }
+
+  private isFactoryDefaultSessionPrefsJson(rawJson: string | undefined | null): boolean {
+    if (!rawJson || typeof rawJson !== 'string') return true;
+    try {
+      const normalized = normalizeSessionFeaturePrefs(JSON.parse(rawJson));
+      const factory = normalizeSessionFeaturePrefs(null);
+      return JSON.stringify(normalized) === JSON.stringify(factory);
+    } catch {
+      return false;
+    }
+  }
+
+  private mergeGroupModerationStoreJson(
+    localJson: string | undefined | null,
+    incomingJson: string
+  ): string {
+    try {
+      const incoming = JSON.parse(incomingJson);
+      if (!incoming || typeof incoming !== 'object') return localJson || incomingJson;
+      if (!localJson) return JSON.stringify(incoming);
+      const local = JSON.parse(localJson);
+      if (!local || typeof local !== 'object') return JSON.stringify(incoming);
+
+      const countGroupNonDefault = (entry: any): number => {
+        if (!entry || typeof entry !== 'object') return 0;
+        let c = 0;
+        for (const [k, v] of Object.entries(entry)) {
+          if (k === '_updatedAt') continue;
+          if (k.endsWith('Action') && v === 'delete') continue;
+          if (v === true || (typeof v === 'string' && v.trim() !== '') || (Array.isArray(v) && v.length > 0)) {
+            c++;
+          }
+        }
+        return c;
+      };
+
+      const mergeDictByUpdatedAt = (curObj: any, incObj: any) => {
+        const out: Record<string, any> = { ...(curObj && typeof curObj === 'object' ? curObj : {}) };
+        if (incObj && typeof incObj === 'object') {
+          for (const [k, incVal] of Object.entries(incObj)) {
+            if (!incVal || typeof incVal !== 'object') continue;
+            const curVal = out[k];
+            if (!curVal || typeof curVal !== 'object') {
+              out[k] = incVal;
+              continue;
+            }
+            const curTs = Number((curVal as any)._updatedAt || 0);
+            const incTs = Number((incVal as any)._updatedAt || 0);
+            if (incTs > curTs) {
+              out[k] = { ...curVal, ...incVal };
+            } else if (curTs > incTs) {
+              out[k] = { ...incVal, ...curVal };
+            } else if (countGroupNonDefault(incVal) > countGroupNonDefault(curVal)) {
+              out[k] = { ...curVal, ...incVal };
+            } else {
+              out[k] = { ...incVal, ...curVal };
+            }
+          }
+        }
+        return out;
+      };
+
+      const mergedWarnings: Record<string, any> = {
+        ...(local.warnings && typeof local.warnings === 'object' ? local.warnings : {}),
+      };
+      if (incoming.warnings && typeof incoming.warnings === 'object') {
+        for (const [k, v] of Object.entries(incoming.warnings)) {
+          const cur = mergedWarnings[k];
+          if (!cur || Number((v as any)?.count || 0) > Number(cur?.count || 0)) {
+            mergedWarnings[k] = v;
+          }
+        }
+      }
+
+      const incGlobalTs = Number(incoming.updatedAt || 0);
+      const curGlobalTs = Number(local.updatedAt || 0);
+      const mergedGlobal =
+        incGlobalTs > curGlobalTs
+          ? { ...(local.global || {}), ...(incoming.global || {}) }
+          : { ...(incoming.global || {}), ...(local.global || {}) };
+
+      const merged = {
+        groups: mergeDictByUpdatedAt(local.groups, incoming.groups),
+        chats: mergeDictByUpdatedAt(local.chats, incoming.chats),
+        warnings: mergedWarnings,
+        global: mergedGlobal,
+        sudo: Array.from(
+          new Set([
+            ...(Array.isArray(incoming.sudo) ? incoming.sudo : []),
+            ...(Array.isArray(local.sudo) ? local.sudo : []),
+          ])
+        ),
+        updatedAt: Math.max(curGlobalTs, incGlobalTs),
+      };
+      return JSON.stringify(merged);
+    } catch {
+      return incomingJson || localJson || '';
+    }
+  }
+
+  private mergeGroupTimeSchedulesJson(
+    localJson: string | undefined | null,
+    incomingJson: string
+  ): string {
+    try {
+      const incoming = JSON.parse(incomingJson);
+      if (!incoming || typeof incoming !== 'object') return localJson || incomingJson;
+      if (!localJson) return JSON.stringify(incoming);
+      const local = JSON.parse(localJson);
+      if (!local || typeof local !== 'object') return JSON.stringify(incoming);
+      const out: Record<string, any> = { ...local };
+      for (const [k, incVal] of Object.entries(incoming)) {
+        if (!incVal || typeof incVal !== 'object') continue;
+        const curVal = out[k];
+        if (!curVal || Number((incVal as any).updatedAt || 0) >= Number((curVal as any).updatedAt || 0)) {
+          out[k] = incVal;
+        }
+      }
+      return JSON.stringify(out);
+    } catch {
+      return incomingJson || localJson || '';
+    }
   }
 
   /**
    * Restores all bot_settings keys from a Cloud Vault snapshot atomically so user-configured
    * settings (bot name, prefix, owner name, forward channel, menu image, keep-alive, modes,
-   * and per-session prefs) survive ephemeral container wipes/redeploys without resetting.
+   * group moderation rules, and per-session prefs) survive ephemeral container wipes/redeploys without resetting.
    */
   public restoreSettingsSnapshot(
     settings: Record<string, string>,
-    options: { uploadsDir?: string } = {}
+    options: { uploadsDir?: string; settingTimestamps?: Record<string, number> } = {}
   ): number {
     if (!settings || typeof settings !== 'object') return 0;
     const localRows = this.db
@@ -1903,22 +2094,83 @@ export class BotDatabase {
       localRaw[r.key] = r.value;
     }
 
+    const localTs = this.parseSettingTimestampsJson(localRaw['bot_settings_timestamps_v1']);
+    const incomingTs = {
+      ...this.parseSettingTimestampsJson(settings['bot_settings_timestamps_v1']),
+      ...(options.settingTimestamps || {}),
+    };
+    const mergedTs: Record<string, number> = { ...localTs };
+
     const upsertStmt = this.db.prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)');
     let applied = 0;
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const [k, v] of Object.entries(settings)) {
-        if (!k || typeof v !== 'string') continue;
-        const isDynamicSessionKey =
-          k.startsWith('session_prefs_') ||
-          k.startsWith('bot_mode_session_') ||
-          k === 'group_time_schedules_v1';
-        if (isDynamicSessionKey && localRaw[k]) {
+        if (!k || typeof v !== 'string' || k === 'bot_settings_timestamps_v1') continue;
+        const kLocalTs = Number(localTs[k] || 0);
+        const kIncTs = Number(incomingTs[k] || 0);
+
+        if (k === 'group_moderation_store_json') {
+          const mergedGroupJson = this.mergeGroupModerationStoreJson(localRaw[k], v);
+          if (mergedGroupJson !== localRaw[k]) {
+            upsertStmt.run(k, mergedGroupJson);
+            mergedTs[k] = Math.max(kLocalTs, kIncTs);
+            applied++;
+          }
+          continue;
+        }
+
+        if (k === 'group_time_schedules_v1') {
+          const mergedSchedJson = this.mergeGroupTimeSchedulesJson(localRaw[k], v);
+          if (mergedSchedJson !== localRaw[k]) {
+            upsertStmt.run(k, mergedSchedJson);
+            mergedTs[k] = Math.max(kLocalTs, kIncTs);
+            applied++;
+          }
+          continue;
+        }
+
+        if (k.startsWith('session_prefs_')) {
+          const hasLocal = Boolean(localRaw[k]);
+          const localIsFactory = this.isFactoryDefaultSessionPrefsJson(localRaw[k]);
+          const incomingIsFactory = this.isFactoryDefaultSessionPrefsJson(v);
+          const shouldTakeIncoming =
+            !hasLocal ||
+            kIncTs > kLocalTs ||
+            (kLocalTs <= 1 && !incomingIsFactory) ||
+            (localIsFactory && !incomingIsFactory && kLocalTs === 0);
+          if (!shouldTakeIncoming) continue;
+          upsertStmt.run(k, v);
+          if (kIncTs > 0) mergedTs[k] = kIncTs;
+          applied++;
+          continue;
+        }
+
+        if (k.startsWith('bot_mode_session_')) {
+          const hasLocal = Boolean(localRaw[k]);
+          const shouldTakeIncoming =
+            !hasLocal ||
+            kIncTs > kLocalTs ||
+            (kLocalTs <= 1 && v !== localRaw[k]) ||
+            (kLocalTs === 0 && localRaw[k] === 'public' && v === 'private');
+          if (!shouldTakeIncoming) continue;
+          upsertStmt.run(k, v);
+          if (kIncTs > 0) mergedTs[k] = kIncTs;
+          applied++;
+          continue;
+        }
+
+        // Standard settings: preserve genuinely newer local mutations when both timestamps exist
+        if (kLocalTs > 0 && kIncTs > 0 && kLocalTs > kIncTs) {
           continue;
         }
         upsertStmt.run(k, v);
+        if (kIncTs > 0) mergedTs[k] = Math.max(kLocalTs, kIncTs);
         applied++;
+      }
+      if (Object.keys(mergedTs).length > 0) {
+        upsertStmt.run('bot_settings_timestamps_v1', JSON.stringify(mergedTs));
       }
       this.db.exec('COMMIT');
     } catch (err) {
@@ -1930,6 +2182,7 @@ export class BotDatabase {
 
     // Invalidate in-memory caches so every subsequent getSettings() call reflects restored values immediately
     this.settingsCache = null;
+    this.settingTimestampsCache = null;
     this.sessionPrefsCache.clear();
 
     // If a custom menu image was uploaded to /uploads/... and persisted as menu_image_data_uri,
@@ -1959,6 +2212,36 @@ export class BotDatabase {
     return applied;
   }
 
+  public getSettingsSnapshotForSettingsVault(): Record<string, string> {
+    const all = this.getSettings();
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(all)) {
+      if (typeof v !== 'string') continue;
+      if (k === 'menu_image_data_uri' && v.length > 32 * 1024) continue;
+      out[k] = v;
+    }
+    return out;
+  }
+
+  public exportUserAndGroupSettingsSnapshot(): Record<string, string> {
+    const all = this.getSettings();
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(all)) {
+      if (typeof v !== 'string') continue;
+      if (
+        k.startsWith('session_prefs_') ||
+        k.startsWith('bot_mode_session_') ||
+        k === 'group_moderation_store_json' ||
+        k === 'group_time_schedules_v1' ||
+        k === 'bot_settings_timestamps_v1' ||
+        k === 'bot_mode'
+      ) {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+
   public getSessionBotMode(sessionPhone?: string | null, isPrimary: boolean = false): 'public' | 'private' {
     const settings = this.getSettings();
     const cleanPhone = String(sessionPhone || '')
@@ -1981,7 +2264,8 @@ export class BotDatabase {
   public setSessionBotMode(
     sessionPhone: string | null | undefined,
     mode: 'public' | 'private',
-    syncGlobal: boolean = false
+    syncGlobal: boolean = false,
+    options?: { timestamp?: number; skipTimestamp?: boolean }
   ): 'public' | 'private' {
     const normalized: 'public' | 'private' = mode === 'private' ? 'private' : 'public';
     const cleanPhone = String(sessionPhone || '')
@@ -1989,10 +2273,10 @@ export class BotDatabase {
       .split(':')[0]
       .replace(/\D/g, '');
     if (cleanPhone) {
-      this.updateSetting(`bot_mode_session_${cleanPhone}`, normalized);
+      this.updateSetting(`bot_mode_session_${cleanPhone}`, normalized, options);
     }
     if (syncGlobal || !cleanPhone) {
-      this.updateSetting('bot_mode', normalized);
+      this.updateSetting('bot_mode', normalized, options);
     }
     return normalized;
   }
@@ -2025,7 +2309,8 @@ export class BotDatabase {
 
   public updateSessionFeaturePrefs(
     sessionPhone: string | null | undefined,
-    patch: Partial<SessionFeaturePrefs>
+    patch: Partial<SessionFeaturePrefs>,
+    options?: { timestamp?: number; skipTimestamp?: boolean }
   ): SessionFeaturePrefs {
     const current = this.getSessionFeaturePrefs(sessionPhone);
     const merged = normalizeSessionFeaturePrefs({ ...current, ...patch });
@@ -2034,7 +2319,7 @@ export class BotDatabase {
       .split(':')[0]
       .replace(/\D/g, '');
     const key = cleanPhone ? `session_prefs_${cleanPhone}` : 'session_prefs_primary';
-    this.updateSetting(key, JSON.stringify(merged));
+    this.updateSetting(key, JSON.stringify(merged), options);
     return merged;
   }
 
@@ -2570,18 +2855,27 @@ export class BotDatabase {
   public upsertWorkerVaultBackup(
     workerUrl: string,
     sessions: Record<string, any>,
-    updatedAt = Date.now()
+    updatedAt = Date.now(),
+    userSettings?: Record<string, string>
   ): void {
     const cleanUrl = String(workerUrl || '').trim().replace(/\/+$/, '').toLowerCase();
     if (!cleanUrl || !sessions || typeof sessions !== 'object') return;
     const count = Object.keys(sessions).length;
     try {
+      const existing = !userSettings ? this.getWorkerVaultBackup(cleanUrl) : null;
+      const effectiveSettings = userSettings || existing?.userSettings || undefined;
       this.db
         .prepare(
-          `INSERT OR REPLACE INTO worker_vault_backups (worker_url, sessions_json, session_count, updated_at)
-           VALUES (?, ?, ?, ?)`
+          `INSERT OR REPLACE INTO worker_vault_backups (worker_url, sessions_json, session_count, updated_at, user_settings_json)
+           VALUES (?, ?, ?, ?, ?)`
         )
-        .run(cleanUrl, JSON.stringify(sessions), count, updatedAt);
+        .run(
+          cleanUrl,
+          JSON.stringify(sessions),
+          count,
+          updatedAt,
+          effectiveSettings ? JSON.stringify(effectiveSettings) : null
+        );
     } catch {
       // non-fatal
     }
@@ -2592,25 +2886,42 @@ export class BotDatabase {
     sessions: Record<string, any>;
     sessionCount: number;
     updatedAt: number;
+    userSettings?: Record<string, string>;
   } | null {
     const cleanUrl = String(workerUrl || '').trim().replace(/\/+$/, '').toLowerCase();
     if (!cleanUrl) return null;
     try {
       const row = this.db
         .prepare(
-          'SELECT worker_url, sessions_json, session_count, updated_at FROM worker_vault_backups WHERE worker_url = ?'
+          'SELECT worker_url, sessions_json, session_count, updated_at, user_settings_json FROM worker_vault_backups WHERE worker_url = ?'
         )
         .get(cleanUrl) as
-        | { worker_url: string; sessions_json: string; session_count: number; updated_at: number }
+        | {
+            worker_url: string;
+            sessions_json: string;
+            session_count: number;
+            updated_at: number;
+            user_settings_json?: string | null;
+          }
         | undefined;
       if (!row?.sessions_json) return null;
       const parsed = JSON.parse(row.sessions_json);
       if (!parsed || typeof parsed !== 'object') return null;
+      let userSettings: Record<string, string> | undefined;
+      if (row.user_settings_json) {
+        try {
+          const parsedSettings = JSON.parse(row.user_settings_json);
+          if (parsedSettings && typeof parsedSettings === 'object') {
+            userSettings = parsedSettings;
+          }
+        } catch {}
+      }
       return {
         workerUrl: row.worker_url,
         sessions: parsed,
         sessionCount: Object.keys(parsed).length,
         updatedAt: row.updated_at,
+        ...(userSettings ? { userSettings } : {}),
       };
     } catch {
       return null;
@@ -2619,26 +2930,48 @@ export class BotDatabase {
 
   public getAllWorkerVaultBackups(): Record<
     string,
-    { workerUrl: string; updatedAt: number; sessions: Record<string, any> }
+    {
+      workerUrl: string;
+      updatedAt: number;
+      sessions: Record<string, any>;
+      userSettings?: Record<string, string>;
+    }
   > {
-    const out: Record<string, { workerUrl: string; updatedAt: number; sessions: Record<string, any> }> = {};
+    const out: Record<
+      string,
+      {
+        workerUrl: string;
+        updatedAt: number;
+        sessions: Record<string, any>;
+        userSettings?: Record<string, string>;
+      }
+    > = {};
     try {
       const rows = this.db
-        .prepare('SELECT worker_url, sessions_json, updated_at FROM worker_vault_backups')
+        .prepare('SELECT worker_url, sessions_json, updated_at, user_settings_json FROM worker_vault_backups')
         .all() as unknown as Array<{
         worker_url: string;
         sessions_json: string;
         updated_at: number;
+        user_settings_json?: string | null;
       }>;
       for (const row of rows) {
         if (!row?.worker_url || !row?.sessions_json) continue;
         try {
           const parsed = JSON.parse(row.sessions_json);
           if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+            let userSettings: Record<string, string> | undefined;
+            if (row.user_settings_json) {
+              try {
+                const ps = JSON.parse(row.user_settings_json);
+                if (ps && typeof ps === 'object') userSettings = ps;
+              } catch {}
+            }
             out[row.worker_url] = {
               workerUrl: row.worker_url,
               updatedAt: row.updated_at || Date.now(),
               sessions: parsed,
+              ...(userSettings ? { userSettings } : {}),
             };
           }
         } catch {}
@@ -2649,7 +2982,15 @@ export class BotDatabase {
 
   public restoreWorkerVaultBackupsSnapshot(
     workerVaults:
-      | Record<string, { workerUrl?: string; updatedAt?: number; sessions?: Record<string, any> }>
+      | Record<
+          string,
+          {
+            workerUrl?: string;
+            updatedAt?: number;
+            sessions?: Record<string, any>;
+            userSettings?: Record<string, string>;
+          }
+        >
       | undefined
       | null
   ): number {
@@ -2659,7 +3000,12 @@ export class BotDatabase {
       const url = String(entry?.workerUrl || key || '').trim().replace(/\/+$/, '').toLowerCase();
       if (!url || !entry?.sessions || typeof entry.sessions !== 'object') continue;
       if (Object.keys(entry.sessions).length === 0) continue;
-      this.upsertWorkerVaultBackup(url, entry.sessions, entry.updatedAt || Date.now());
+      this.upsertWorkerVaultBackup(
+        url,
+        entry.sessions,
+        entry.updatedAt || Date.now(),
+        entry.userSettings
+      );
       count++;
     }
     return count;

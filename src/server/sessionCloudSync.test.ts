@@ -11,7 +11,9 @@ import {
   isVaultOwnedByAnotherNode,
   hasMeaningfulVaultData,
   resolveVaultEncryptionSecret,
+  DEFAULT_FALLBACK_RENDER_URL,
   type MultiSessionVault,
+  type SettingsVault,
 } from './sessionCloudSync.ts';
 
 test('selectEssentialAuthFiles preserves creds, Signal keys, LID mappings, and caps pre-keys cleanly', () => {
@@ -535,6 +537,114 @@ test('runManualGitHubGistMigration triggers live on-demand merge into Upstash Re
     Object.assign(process.env, origEnv);
   }
 });
+
+test('SettingsVault pushes and pulls independently via Upstash Redis, and Primary fallback URL does not falsely flip Primary to Worker', async () => {
+  const realOwnerVault: MultiSessionVault = {
+    version: 1,
+    updatedAt: Date.now(),
+    ownerUrl: 'https://my-custom-primary.herokuapp.com',
+    ownerAppName: 'my-custom-primary',
+    knownWorkerUrls: ['https://worker2-node.herokuapp.com'],
+    primaryPhone: '923001112233',
+    sessions: {},
+  };
+
+  // Primary without APP_URL/HEROKU_APP_NAME using DEFAULT_FALLBACK_RENDER_URL must NOT falsely flip to worker
+  assert.equal(
+    isVaultOwnedByAnotherNode(realOwnerVault, {
+      selfUrl: DEFAULT_FALLBACK_RENDER_URL,
+      selfAppName: null,
+      isWorkerNode: false,
+      isSelfUrlFallback: true,
+    }),
+    false
+  );
+  // Real worker URL MUST still be isolated as worker
+  assert.equal(
+    isVaultOwnedByAnotherNode(realOwnerVault, {
+      selfUrl: 'https://worker2-node.herokuapp.com',
+      selfAppName: 'worker2-node',
+      isWorkerNode: false,
+      isSelfUrlFallback: false,
+    }),
+    true
+  );
+
+  const redisStore = new Map<string, string>();
+  const origFetch = globalThis.fetch;
+  const origEnv = { ...process.env };
+  try {
+    process.env.UPSTASH_REDIS_REST_URL = 'https://settings-vault.upstash.io';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'settings_tok_123';
+    delete process.env.GITHUB_TOKEN;
+    delete process.env.ADMIN_PASSWORD;
+    delete process.env.SESSION_ENCRYPTION_KEY;
+
+    (globalThis as any).fetch = async (url: string, init?: any) => {
+      const target = String(url);
+      if (target.startsWith('https://settings-vault.upstash.io/get/')) {
+        const key = decodeURIComponent(target.split('/get/')[1]);
+        return new Response(JSON.stringify({ result: redisStore.get(key) ?? null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (target.startsWith('https://settings-vault.upstash.io/set/')) {
+        const key = decodeURIComponent(target.split('/set/')[1]);
+        redisStore.set(key, String(init?.body || ''));
+        return new Response(JSON.stringify({ result: 'OK' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${target}`);
+    };
+
+    const svc1 = new SessionCloudSyncService();
+    const sv: SettingsVault = {
+      version: 1,
+      updatedAt: Date.now(),
+      ownerUrl: 'https://my-custom-primary.herokuapp.com',
+      ownerAppName: 'my-custom-primary',
+      knownWorkerUrls: [],
+      botSettings: {
+        bot_name: 'VIP SAVED',
+        prefix: '!',
+        bot_mode_session_923001112233: 'private',
+        session_prefs_923001112233: JSON.stringify({
+          autoViewOnce: true,
+          autoViewOnceTarget: 'dm',
+          autoStatusView: true,
+          autoReact: true,
+        }),
+      },
+      settingTimestamps: {
+        bot_name: 1750000000000,
+        bot_mode_session_923001112233: 1750000000500,
+        session_prefs_923001112233: 1750000000600,
+      },
+    };
+    const pushed = await svc1.pushSettingsVault(sv);
+    assert.equal(pushed, true);
+    assert.ok(redisStore.has('mr_ali_md:session_vault:v1:settings'));
+
+    // Fresh service on simulated container restart pulls SettingsVault cleanly
+    const svc2 = new SessionCloudSyncService();
+    const pulled = await svc2.pullSettingsVault();
+    assert.ok(pulled);
+    assert.equal(svc2.didLastSettingsPullFail(), false);
+    assert.equal(pulled?.botSettings?.bot_name, 'VIP SAVED');
+    assert.equal(pulled?.botSettings?.bot_mode_session_923001112233, 'private');
+    assert.equal(pulled?.settingTimestamps?.session_prefs_923001112233, 1750000000600);
+  } finally {
+    globalThis.fetch = origFetch;
+    for (const k of Object.keys(process.env)) {
+      if (!(k in origEnv)) delete process.env[k];
+    }
+    Object.assign(process.env, origEnv);
+  }
+});
+
 
 
 

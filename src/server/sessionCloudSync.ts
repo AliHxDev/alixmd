@@ -58,6 +58,7 @@ export interface WorkerVaultBackupEntry {
   workerUrl: string;
   updatedAt: number;
   sessions: Record<string, VaultSessionEntry>;
+  userSettings?: Record<string, string>;
 }
 
 export interface MultiSessionVault {
@@ -75,6 +76,16 @@ export interface MultiSessionVault {
   deletedBuiltInCommands?: string[];
   customCategories?: VaultCategoryEntry[];
   migratedFromGistAt?: number | null;
+}
+
+export interface SettingsVault {
+  version: 1;
+  updatedAt: number;
+  ownerUrl?: string | null;
+  ownerAppName?: string | null;
+  knownWorkerUrls?: string[];
+  botSettings: Record<string, string>;
+  settingTimestamps?: Record<string, number>;
 }
 
 export interface EncryptedVaultEnvelope {
@@ -112,8 +123,10 @@ export interface CloudVaultStatus {
 }
 
 const GIST_FILENAME = 'mr-ali-md-session-vault.enc.json';
+const GIST_SETTINGS_FILENAME = 'mr-ali-md-settings-vault.enc.json';
 const GIST_DESCRIPTION = 'MR ALI MD Multi-Session Encrypted Vault (Auto-Managed)';
 const UPSTASH_KEY = 'mr_ali_md:session_vault:v1';
+export const DEFAULT_FALLBACK_RENDER_URL = 'https://aligillani-mdbot-50e58574e195.herokuapp.com';
 
 export function resolveExplicitGistId(env: NodeJS.ProcessEnv = process.env): string {
   return (env.SESSION_GIST_ID || env.GITHUB_GIST_ID || '').trim();
@@ -157,11 +170,12 @@ export function getVaultNodeScope(env: NodeJS.ProcessEnv = process.env): string 
 }
 
 export function isVaultOwnedByAnotherNode(
-  vault: MultiSessionVault | null | undefined,
+  vault: Pick<MultiSessionVault, 'ownerUrl' | 'ownerAppName' | 'knownWorkerUrls'> | null | undefined,
   localCtx: {
     selfUrl?: string | null;
     selfAppName?: string | null;
     isWorkerNode?: boolean;
+    isSelfUrlFallback?: boolean;
   }
 ): boolean {
   if (!vault) return false;
@@ -175,12 +189,18 @@ export function isVaultOwnedByAnotherNode(
   if (selfApp && ownerApp && selfApp !== ownerApp) {
     return true;
   }
-  if (selfKey && ownerKey && selfKey !== ownerKey) {
-    return true;
-  }
   if (selfKey && Array.isArray(vault.knownWorkerUrls)) {
     const workerSet = new Set(vault.knownWorkerUrls.map((u) => normalizeClusterUrlKey(u)).filter(Boolean));
     if (workerSet.has(selfKey) && (!ownerKey || ownerKey !== selfKey)) {
+      return true;
+    }
+  }
+  if (selfKey && ownerKey && selfKey !== ownerKey) {
+    const usingUnconfiguredDefault =
+      Boolean(localCtx.isSelfUrlFallback) &&
+      !selfApp &&
+      selfKey === normalizeClusterUrlKey(DEFAULT_FALLBACK_RENDER_URL);
+    if (!usingUnconfiguredDefault) {
       return true;
     }
   }
@@ -317,6 +337,67 @@ export function decryptVaultPayload(
   }
 }
 
+export async function encryptSettingsVaultAsync(
+  vault: SettingsVault,
+  secret: string
+): Promise<EncryptedVaultEnvelope> {
+  const key = deriveAesKey(secret);
+  const iv = crypto.randomBytes(12);
+  const raw = Buffer.from(JSON.stringify(vault), 'utf8');
+  const compressed = await new Promise<Buffer>((resolve, reject) => {
+    zlib.gzip(raw, { level: 1 }, (err, out) => {
+      if (err) reject(err);
+      else resolve(out);
+    });
+  });
+
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
+  const tag = cipher.getAuthTag();
+
+  return {
+    v: 1,
+    alg: 'aes-256-gcm+gzip',
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    data: encrypted.toString('base64'),
+    updatedAt: vault.updatedAt || Date.now(),
+    sessionCount: 0,
+  };
+}
+
+export function decryptSettingsVaultPayload(
+  envelope: EncryptedVaultEnvelope | string,
+  secret: string
+): SettingsVault | null {
+  try {
+    const parsed: EncryptedVaultEnvelope =
+      typeof envelope === 'string' ? JSON.parse(envelope) : envelope;
+    if (!parsed || parsed.v !== 1 || !parsed.iv || !parsed.tag || !parsed.data) {
+      return null;
+    }
+    const key = deriveAesKey(secret);
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      key,
+      Buffer.from(parsed.iv, 'base64')
+    );
+    decipher.setAuthTag(Buffer.from(parsed.tag, 'base64'));
+    const compressed = Buffer.concat([
+      decipher.update(Buffer.from(parsed.data, 'base64')),
+      decipher.final(),
+    ]);
+    const jsonStr = zlib.gunzipSync(compressed).toString('utf8');
+    const vault = JSON.parse(jsonStr) as SettingsVault;
+    if (!vault || vault.version !== 1 || !vault.botSettings || typeof vault.botSettings !== 'object') {
+      return null;
+    }
+    return vault;
+  } catch {
+    return null;
+  }
+}
+
 export function detectCloudVaultProvider(env: NodeJS.ProcessEnv = process.env): CloudVaultProvider {
   if (env.UPSTASH_REDIS_REST_URL?.trim() && env.UPSTASH_REDIS_REST_TOKEN?.trim()) {
     return 'upstash';
@@ -400,6 +481,7 @@ export function mergeLegacyGistVaultIntoRedisVault(
           workerUrl: normKey,
           updatedAt: entry.updatedAt || Date.now(),
           sessions: { ...entry.sessions },
+          ...(entry.userSettings ? { userSettings: { ...entry.userSettings } } : {}),
         };
       } else {
         const combinedSessions: Record<string, VaultSessionEntry> = { ...existing.sessions };
@@ -410,10 +492,15 @@ export function mergeLegacyGistVaultIntoRedisVault(
             combinedSessions[p] = s;
           }
         }
+        const mergedWorkerSettings =
+          (entry.updatedAt || 0) >= (existing.updatedAt || 0)
+            ? { ...(existing.userSettings || {}), ...(entry.userSettings || {}) }
+            : { ...(entry.userSettings || {}), ...(existing.userSettings || {}) };
         mergedWorkerVaults[normKey] = {
           workerUrl: normKey,
           updatedAt: Math.max(existing.updatedAt || 0, entry.updatedAt || 0),
           sessions: combinedSessions,
+          ...(Object.keys(mergedWorkerSettings).length > 0 ? { userSettings: mergedWorkerSettings } : {}),
         };
       }
     }
@@ -567,14 +654,29 @@ export function decryptVaultWithFallbackSecrets(
   return null;
 }
 
+export function decryptSettingsWithFallbackSecrets(
+  raw: string | EncryptedVaultEnvelope,
+  secrets: string[]
+): { vault: SettingsVault; usedSecret: string } | null {
+  for (const secret of secrets) {
+    const vault = decryptSettingsVaultPayload(raw, secret);
+    if (vault) {
+      return { vault, usedSecret: secret };
+    }
+  }
+  return null;
+}
+
 export class SessionCloudSyncService {
   private lastPushAt: number | null = null;
   private lastPullAt: number | null = null;
   private lastRestoredCount = 0;
   private lastError: string | null = null;
   private lastPullFailed = false;
+  private lastSettingsPullFailed = false;
   private discoveredGistId: string | null = null;
   private pushInFlight: Promise<boolean> | null = null;
+  private settingsPushInFlight: Promise<boolean> | null = null;
   private lastKnownSessions: Record<string, VaultSessionEntry> = {};
   private lastKnownWorkerVaults: Record<string, WorkerVaultBackupEntry> = {};
   private workerNodeFlag = false;
@@ -586,6 +688,10 @@ export class SessionCloudSyncService {
 
   public didLastPullFail(): boolean {
     return this.lastPullFailed;
+  }
+
+  public didLastSettingsPullFail(): boolean {
+    return this.lastSettingsPullFailed;
   }
 
   public setWorkerNodeFlag(isWorker: boolean): void {
@@ -625,11 +731,22 @@ export class SessionCloudSyncService {
     return scope === 'primary' ? UPSTASH_KEY : `${UPSTASH_KEY}:${scope}`;
   }
 
+  private getScopedSettingsUpstashKey(): string {
+    return `${this.getScopedUpstashKey()}:settings`;
+  }
+
   private getScopedGistFilename(): string {
     const scope = this.workerNodeFlag && getVaultNodeScope(process.env) === 'primary'
       ? 'worker'
       : getVaultNodeScope(process.env);
     return scope === 'primary' ? GIST_FILENAME : `mr-ali-md-session-vault.${scope}.enc.json`;
+  }
+
+  private getScopedSettingsGistFilename(): string {
+    const scope = this.workerNodeFlag && getVaultNodeScope(process.env) === 'primary'
+      ? 'worker'
+      : getVaultNodeScope(process.env);
+    return scope === 'primary' ? GIST_SETTINGS_FILENAME : `mr-ali-md-settings-vault.${scope}.enc.json`;
   }
 
   private getSecret(): string {
@@ -1005,6 +1122,165 @@ export class SessionCloudSyncService {
       this.lastPullFailed = true;
       this.lastError = err?.message || 'Cloud vault pull failed';
       console.warn(`[SessionCloudSync:pull:${provider}] ${this.lastError}`);
+      return null;
+    }
+  }
+
+  /**
+   * Pushes a dedicated lightweight (<25KB) encrypted SettingsVault snapshot independently
+   * from heavy Signal session files so settings (autovv, antilink, antisticker, autostatus,
+   * mode, prefix, etc.) always save in <100ms and never get dropped by payload size limits.
+   */
+  public async pushSettingsVault(vault: SettingsVault): Promise<boolean> {
+    const provider = this.getProvider();
+    if (provider === 'none') return false;
+    if (provider === 'custom-url' && !process.env.SESSION_CLOUD_SETTINGS_URL?.trim()) {
+      return false;
+    }
+
+    const upstashSettingsKey = this.getScopedSettingsUpstashKey();
+    const scopedSettingsFilename = this.getScopedSettingsGistFilename();
+
+    const run = async (): Promise<boolean> => {
+      try {
+        const envelope = await encryptSettingsVaultAsync(vault, this.getSecret());
+        const serialized = JSON.stringify(envelope);
+
+        if (provider === 'upstash') {
+          const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
+          const token = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
+          const res = await fetch(`${baseUrl}/set/${encodeURIComponent(upstashSettingsKey)}`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'text/plain',
+            },
+            body: serialized,
+            signal: AbortSignal.timeout(8000),
+          });
+          if (!res.ok) {
+            throw new Error(`Upstash Settings SET failed (${res.status})`);
+          }
+        } else if (provider === 'github-gist') {
+          const gistId = await this.resolveGitHubGistId(true);
+          if (!gistId) throw new Error('Could not resolve GitHub Gist for Settings Vault');
+          const token = this.getGitHubToken();
+          const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+            method: 'PATCH',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Accept: 'application/vnd.github+json',
+              'Content-Type': 'application/json',
+              'User-Agent': 'mr-ali-md-bot',
+            },
+            body: JSON.stringify({
+              description: GIST_DESCRIPTION,
+              files: {
+                [scopedSettingsFilename]: { content: serialized },
+              },
+            }),
+            signal: AbortSignal.timeout(10000),
+          });
+          if (!res.ok) {
+            throw new Error(`GitHub Gist Settings PATCH failed (${res.status})`);
+          }
+        } else if (provider === 'custom-url') {
+          const url = process.env.SESSION_CLOUD_SETTINGS_URL!.trim();
+          const token = (process.env.SESSION_CLOUD_TOKEN || '').trim();
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (token) headers.Authorization = `Bearer ${token}`;
+          const res = await fetch(url, {
+            method: 'PUT',
+            headers,
+            body: serialized,
+            signal: AbortSignal.timeout(8000),
+          });
+          if (!res.ok) {
+            throw new Error(`Custom Cloud Settings PUT failed (${res.status})`);
+          }
+        }
+        return true;
+      } catch (err: any) {
+        console.warn(`[SessionCloudSync:pushSettings:${provider}] ${err?.message || err}`);
+        return false;
+      }
+    };
+
+    const next = this.settingsPushInFlight ? this.settingsPushInFlight.then(() => run()) : run();
+    this.settingsPushInFlight = next.finally(() => {
+      if (this.settingsPushInFlight === next) this.settingsPushInFlight = null;
+    });
+    return next;
+  }
+
+  public async pullSettingsVault(): Promise<SettingsVault | null> {
+    const provider = this.getProvider();
+    if (provider === 'none') return null;
+    if (provider === 'custom-url' && !process.env.SESSION_CLOUD_SETTINGS_URL?.trim()) {
+      return null;
+    }
+
+    const upstashSettingsKey = this.getScopedSettingsUpstashKey();
+    const scopedSettingsFilename = this.getScopedSettingsGistFilename();
+    const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, provider);
+
+    try {
+      let rawEnvelope: string | null = null;
+      if (provider === 'upstash') {
+        const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
+        const token = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
+        const res = await fetch(`${baseUrl}/get/${encodeURIComponent(upstashSettingsKey)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) throw new Error(`Upstash Settings GET failed (${res.status})`);
+        const json = (await res.json()) as { result?: string | null };
+        rawEnvelope = typeof json?.result === 'string' ? json.result : null;
+      } else if (provider === 'github-gist') {
+        const token = this.getGitHubToken();
+        const gistId = await this.resolveGitHubGistId(false);
+        if (token && gistId) {
+          const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Accept: 'application/vnd.github+json',
+              'User-Agent': 'mr-ali-md-bot',
+            },
+            signal: AbortSignal.timeout(10000),
+          });
+          if (!res.ok) throw new Error(`GitHub Gist Settings GET failed (${res.status})`);
+          const gist = (await res.json()) as any;
+          const fileEntry =
+            gist?.files?.[scopedSettingsFilename] || gist?.files?.[GIST_SETTINGS_FILENAME];
+          if (fileEntry?.truncated && fileEntry?.raw_url) {
+            const rawRes = await fetch(fileEntry.raw_url, {
+              headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'mr-ali-md-bot' },
+              signal: AbortSignal.timeout(10000),
+            });
+            if (rawRes.ok) rawEnvelope = await rawRes.text();
+          } else if (typeof fileEntry?.content === 'string') {
+            rawEnvelope = fileEntry.content;
+          }
+        }
+      } else if (provider === 'custom-url') {
+        const url = process.env.SESSION_CLOUD_SETTINGS_URL!.trim();
+        const token = (process.env.SESSION_CLOUD_TOKEN || '').trim();
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const res = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
+        if (!res.ok) throw new Error(`Custom Cloud Settings GET failed (${res.status})`);
+        rawEnvelope = await res.text();
+      }
+
+      this.lastSettingsPullFailed = false;
+      if (!rawEnvelope || !rawEnvelope.trim() || rawEnvelope.trim() === '{}') {
+        return null;
+      }
+      const decrypted = decryptSettingsWithFallbackSecrets(rawEnvelope, candidateSecrets);
+      return decrypted?.vault || null;
+    } catch (err: any) {
+      this.lastSettingsPullFailed = true;
+      console.warn(`[SessionCloudSync:pullSettings:${provider}] ${err?.message || err}`);
       return null;
     }
   }

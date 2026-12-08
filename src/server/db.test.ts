@@ -616,6 +616,142 @@ test('Cluster sync snapshot replicates commands, deleted built-ins, categories &
   }
 });
 
+test('User & group settings (autovv, autostatus, antilink, antisticker, welcome, goodbye, gctime, mode) smart-merge over connect-time defaults and preserve worker userSettings', () => {
+  const dbOldPath = path.join(os.tmpdir(), `ali-md-merge-old-${Date.now()}.sqlite`);
+  const dbNewPath = path.join(os.tmpdir(), `ali-md-merge-new-${Date.now()}.sqlite`);
+
+  try {
+    const dbOld = new BotDatabase(dbOldPath);
+    const tsBase = 1750000000000;
+    dbOld.setSessionBotMode('923001234567', 'private', true, { timestamp: tsBase + 100 });
+    dbOld.updateSessionFeaturePrefs(
+      '923001234567',
+      {
+        autoVv: true,
+        autoVvTarget: 'dm',
+        autoStatusView: true,
+        autoStatusReact: true,
+        antiDelete: true,
+        antiDeleteTarget: 'dm',
+        autoReact: true,
+        alwaysOnline: true,
+        customPrefix: '!',
+      },
+      { timestamp: tsBase + 200 }
+    );
+    dbOld.updateGroupTimeSchedule('923001234567::120363001@g.us', {
+      sessionPhone: '923001234567',
+      closeTime: '23:00',
+      openTime: '07:00',
+    });
+    dbOld.updateSetting(
+      'group_moderation_store_json',
+      JSON.stringify({
+        groups: {
+          '923001234567::120363001@g.us': {
+            antilink: 'delete',
+            antisticker: true,
+            welcome: true,
+            goodbye: true,
+            _updatedAt: tsBase + 300,
+          },
+        },
+        chats: {},
+        warnings: {},
+        global: {},
+        sudo: [],
+        updatedAt: tsBase + 300,
+      }),
+      { timestamp: tsBase + 300 }
+    );
+    // Huge base64 menu banner (>32KB) must be excluded from SettingsVault snapshot while keeping user/group settings
+    dbOld.updateSetting('menu_image_data_uri', 'data:image/jpeg;base64,' + 'A'.repeat(40_000));
+
+    const settingsVaultSnapshot = dbOld.getSettingsSnapshotForSettingsVault();
+    assert.equal(settingsVaultSnapshot.menu_image_data_uri, undefined);
+    const oldTimestamps = dbOld.getSettingTimestamps();
+    const exportedUserSettings = dbOld.exportUserAndGroupSettingsSnapshot();
+    assert.ok(exportedUserSettings['session_prefs_923001234567']);
+    assert.ok(exportedUserSettings['bot_mode_session_923001234567']);
+    assert.ok(exportedUserSettings['group_moderation_store_json']);
+    assert.ok(exportedUserSettings['group_time_schedules_v1']);
+    dbOld.close();
+
+    // Fresh container boots & seeds factory connect-time defaults BEFORE cloud vault restore finishes!
+    const dbNew = new BotDatabase(dbNewPath);
+    dbNew.setSessionBotMode('923001234567', 'public', true, { timestamp: 1 });
+    dbNew.updateSessionFeaturePrefs(
+      '923001234567',
+      { autoTiktok: true, autoTiktokScope: 'all' },
+      { timestamp: 1 }
+    );
+    // And suppose user already enabled moderation in another group on the new container
+    dbNew.updateSetting(
+      'group_moderation_store_json',
+      JSON.stringify({
+        groups: {
+          '923001234567::120363002@g.us': {
+            antilink: 'kick',
+            _updatedAt: tsBase + 999,
+          },
+        },
+        chats: {},
+        warnings: {},
+        global: {},
+        sudo: [],
+        updatedAt: tsBase + 999,
+      }),
+      { timestamp: tsBase + 999 }
+    );
+
+    // Cloud SettingsVault restore runs afterwards -> must overwrite ts:1 factory defaults AND merge group 001 + 002!
+    const applied = dbNew.restoreSettingsSnapshot(settingsVaultSnapshot, {
+      settingTimestamps: oldTimestamps,
+    });
+    assert.ok(applied >= 4);
+
+    assert.equal(dbNew.getSessionBotMode('923001234567', true), 'private');
+    const restoredPrefs = dbNew.getSessionFeaturePrefs('923001234567');
+    assert.equal(restoredPrefs.autoVv, true);
+    assert.equal(restoredPrefs.autoVvTarget, 'dm');
+    assert.equal(restoredPrefs.autoStatusView, true);
+    assert.equal(restoredPrefs.antiDelete, true);
+    assert.equal(restoredPrefs.autoReact, true);
+    assert.equal(restoredPrefs.alwaysOnline, true);
+    assert.equal(restoredPrefs.customPrefix, '!');
+    assert.equal(dbNew.getGroupTimeSchedules()['923001234567::120363001@g.us']?.closeTime, '23:00');
+
+    const mergedGroups = JSON.parse(dbNew.getSettings().group_moderation_store_json);
+    assert.equal(mergedGroups.groups['923001234567::120363001@g.us']?.antilink, 'delete');
+    assert.equal(mergedGroups.groups['923001234567::120363001@g.us']?.antisticker, true);
+    assert.equal(mergedGroups.groups['923001234567::120363001@g.us']?.welcome, true);
+    assert.equal(mergedGroups.groups['923001234567::120363001@g.us']?.goodbye, true);
+    assert.equal(mergedGroups.groups['923001234567::120363002@g.us']?.antilink, 'kick');
+
+    // Verify worker_vault_backups preserves userSettings across snapshot backup/restore
+    dbNew.upsertWorkerVaultBackup(
+      'https://worker-persist.herokuapp.com',
+      { '923001234567': { phone: '923001234567', role: 'primary', files: { 'creds.json': '{"registered":true}' } } },
+      tsBase + 500,
+      exportedUserSettings
+    );
+    const allWorkerBackups = dbNew.getAllWorkerVaultBackups();
+    assert.ok(allWorkerBackups['https://worker-persist.herokuapp.com']?.userSettings?.['session_prefs_923001234567']);
+    dbNew.deleteWorkerVaultBackup('https://worker-persist.herokuapp.com');
+    dbNew.restoreWorkerVaultBackupsSnapshot(allWorkerBackups);
+    const recoveredWorkerBackup = dbNew.getWorkerVaultBackup('https://worker-persist.herokuapp.com');
+    assert.ok(recoveredWorkerBackup?.userSettings?.['group_moderation_store_json']);
+    dbNew.close();
+  } finally {
+    for (const base of [dbOldPath, dbNewPath]) {
+      for (const suffix of ['', '-wal', '-shm']) {
+        if (fs.existsSync(`${base}${suffix}`)) fs.unlinkSync(`${base}${suffix}`);
+      }
+    }
+  }
+});
+
+
 
 
 

@@ -1441,6 +1441,7 @@ class ClusterLoadBalancerService {
     ok: boolean;
     sessions: Record<string, any>;
     registeredCount: number;
+    userSettings?: Record<string, string>;
     error?: string;
   }> {
     const cleanUrl = normalizeWorkerBaseUrl(workerUrl);
@@ -1458,10 +1459,15 @@ class ClusterLoadBalancerService {
       });
       const data = resp.data?.data || resp.data || {};
       const sessions = data.sessions && typeof data.sessions === 'object' ? data.sessions : {};
+      const userSettings =
+        data.userSettings && typeof data.userSettings === 'object' && !Array.isArray(data.userSettings)
+          ? data.userSettings
+          : undefined;
       return {
         ok: true,
         sessions,
         registeredCount: Number(data.registeredCount ?? Object.keys(sessions).length),
+        ...(userSettings ? { userSettings } : {}),
       };
     } catch (err: any) {
       return {
@@ -1476,7 +1482,8 @@ class ClusterLoadBalancerService {
   public async pushWorkerVaultRestore(
     workerUrl: string,
     sessions: Record<string, any>,
-    primaryOrigin?: string | null
+    primaryOrigin?: string | null,
+    userSettings?: Record<string, string>
   ): Promise<{ ok: boolean; restoredCount: number; error?: string }> {
     const cleanUrl = normalizeWorkerBaseUrl(workerUrl);
     if (!cleanUrl) return { ok: false, restoredCount: 0, error: 'Invalid worker URL' };
@@ -1488,6 +1495,7 @@ class ClusterLoadBalancerService {
         {
           sessions,
           ...(primaryOrigin ? { primaryOrigin } : {}),
+          ...(userSettings && typeof userSettings === 'object' ? { userSettings } : {}),
         },
         {
           timeout: 9000,
@@ -1516,7 +1524,8 @@ class ClusterLoadBalancerService {
     primaryUrl: string,
     workerUrl: string | null | undefined,
     sessions: Record<string, any>,
-    timeoutMs = 4000
+    timeoutMs = 4000,
+    userSettings?: Record<string, string>
   ): Promise<boolean> {
     const cleanPrimary = normalizeWorkerBaseUrl(primaryUrl);
     const cleanSelf = normalizeWorkerBaseUrl(workerUrl || '');
@@ -1531,6 +1540,7 @@ class ClusterLoadBalancerService {
           workerUrl: cleanSelf,
           sessions,
           updatedAt: Date.now(),
+          ...(userSettings && typeof userSettings === 'object' ? { userSettings } : {}),
         },
         {
           timeout: Math.max(1000, timeoutMs),
@@ -1551,7 +1561,7 @@ class ClusterLoadBalancerService {
   public async pullWorkerVaultFromPrimary(
     primaryUrl: string,
     workerUrl: string | null | undefined
-  ): Promise<Record<string, any> | null> {
+  ): Promise<{ sessions: Record<string, any>; userSettings?: Record<string, string> } | null> {
     const cleanPrimary = normalizeWorkerBaseUrl(primaryUrl);
     const cleanSelf = normalizeWorkerBaseUrl(workerUrl || '');
     if (!cleanPrimary || !cleanSelf || cleanPrimary === cleanSelf) return null;
@@ -1567,8 +1577,17 @@ class ClusterLoadBalancerService {
           ...authHeaders,
         },
       });
-      const sessions = resp.data?.data?.sessions;
-      return sessions && typeof sessions === 'object' ? sessions : null;
+      const data = resp.data?.data;
+      const sessions = data?.sessions && typeof data.sessions === 'object' ? data.sessions : {};
+      const userSettings =
+        data?.userSettings && typeof data.userSettings === 'object' && !Array.isArray(data.userSettings)
+          ? data.userSettings
+          : undefined;
+      if (Object.keys(sessions).length === 0 && !userSettings) return null;
+      return {
+        sessions,
+        ...(userSettings ? { userSettings } : {}),
+      };
     } catch {
       return null;
     }

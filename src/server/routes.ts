@@ -16,6 +16,7 @@ import {
   parseAutoJoinLink,
 } from '../utils/phone.ts';
 import { botDb } from './db.ts';
+import { reloadRuntimeDatabaseFromBridge } from '../bot/folderCommandExecutor.ts';
 import { validateCommandCode } from './commandRunner.ts';
 import { getMenuMessage } from '../bot/commands.ts';
 import { formatUptime } from '../utils/format.ts';
@@ -61,6 +62,7 @@ const resolvePrimaryPublicUrl = (): string => {
 
 const applyIncomingClusterSnapshot = (payload: any) => {
   const result = botDb.applyClusterSyncSnapshot(payload);
+  reloadRuntimeDatabaseFromBridge();
   invalidateMenuImageCache();
   try {
     const updatedSettings = botDb.getSettings();
@@ -102,7 +104,8 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
         void clusterBalancer.pushWorkerVaultRestore(
           w.url,
           existingBackup.sessions,
-          primaryUrl || undefined
+          primaryUrl || undefined,
+          existingBackup.userSettings
         );
       }
     } else if (reportedCount > 0) {
@@ -117,7 +120,7 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
           .fetchWorkerVaultExport(w.url)
           .then((exported) => {
             if (exported.ok && Object.keys(exported.sessions).length > 0) {
-              botDb.upsertWorkerVaultBackup(wKey, exported.sessions);
+              botDb.upsertWorkerVaultBackup(wKey, exported.sessions, Date.now(), exported.userSettings);
               whatsappService.scheduleCloudVaultSync(2500, true);
             }
           })
@@ -1193,7 +1196,7 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
         if (exported.ok) {
           const count = Object.keys(exported.sessions).length;
           if (count > 0) {
-            botDb.upsertWorkerVaultBackup(w.url, exported.sessions);
+            botDb.upsertWorkerVaultBackup(w.url, exported.sessions, Date.now(), exported.userSettings);
             totalSessionsBackedUp += count;
           }
           backedUpWorkers++;
@@ -1377,12 +1380,14 @@ apiRouter.delete('/cluster/sessions/:id', requireClusterAuth, (req: Request, res
 apiRouter.get('/cluster/vault-export', requireClusterAuth, (_req: Request, res: Response) => {
   try {
     const sessions = whatsappService.exportLocalVaultSessions();
+    const userSettings = botDb.exportUserAndGroupSettingsSnapshot();
     const activeCount = whatsappService.getActiveSessionCount();
     const registeredCount = Math.max(activeCount, Object.keys(sessions).length);
     res.json({
       success: true,
       data: {
         sessions,
+        userSettings,
         activeCount,
         registeredCount,
       },
@@ -1394,13 +1399,17 @@ apiRouter.get('/cluster/vault-export', requireClusterAuth, (_req: Request, res: 
 
 apiRouter.post('/cluster/vault-restore', requireClusterAuth, async (req: Request, res: Response) => {
   try {
-    const { sessions, primaryOrigin } = req.body || {};
+    const { sessions, primaryOrigin, userSettings } = req.body || {};
     if (!sessions || typeof sessions !== 'object' || Array.isArray(sessions)) {
       return res.status(400).json({ success: false, error: 'Invalid sessions payload.' });
     }
     if (typeof primaryOrigin === 'string' && primaryOrigin.trim()) {
       botDb.updateSetting('primary_server_url', primaryOrigin.trim());
       botDb.updateSetting('is_cluster_worker', 'true');
+    }
+    if (userSettings && typeof userSettings === 'object' && !Array.isArray(userSettings)) {
+      botDb.restoreSettingsSnapshot(userSettings);
+      reloadRuntimeDatabaseFromBridge();
     }
     const restoredCount = await whatsappService.importClusterVaultSessions(sessions, true);
     res.json({
@@ -1415,7 +1424,7 @@ apiRouter.post('/cluster/vault-restore', requireClusterAuth, async (req: Request
 
 apiRouter.post('/cluster/worker-vault', requireClusterAuth, (req: Request, res: Response) => {
   try {
-    const { workerUrl, sessions, updatedAt } = req.body || {};
+    const { workerUrl, sessions, updatedAt, userSettings } = req.body || {};
     const authorizedUrl = resolveAuthorizedClusterWorkerUrl(
       typeof workerUrl === 'string' ? workerUrl : undefined
     );
@@ -1425,8 +1434,12 @@ apiRouter.post('/cluster/worker-vault', requireClusterAuth, (req: Request, res: 
     if (!sessions || typeof sessions !== 'object' || Array.isArray(sessions)) {
       return res.status(400).json({ success: false, error: 'Invalid sessions payload.' });
     }
+    const validUserSettings =
+      userSettings && typeof userSettings === 'object' && !Array.isArray(userSettings)
+        ? userSettings
+        : undefined;
     const ts = typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? updatedAt : Date.now();
-    botDb.upsertWorkerVaultBackup(authorizedUrl, sessions, ts);
+    botDb.upsertWorkerVaultBackup(authorizedUrl, sessions, ts, validUserSettings);
     whatsappService.scheduleCloudVaultSync(1500, true);
     res.json({
       success: true,
@@ -2615,6 +2628,8 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
           k.startsWith('session_prefs_') ||
           k.startsWith('bot_mode_session_') ||
           k === 'group_time_schedules_v1' ||
+          k === 'group_moderation_store_json' ||
+          k === 'bot_settings_timestamps_v1' ||
           k === 'cluster_worker_urls' ||
           k === 'cluster_load_balancer_strategy' ||
           k === 'cluster_route_node' ||

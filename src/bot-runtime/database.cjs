@@ -55,25 +55,114 @@ function scopedGroupKey(groupId, sessionOverride) {
   return `${normalizeSessionScopeId(sessionOverride)}::${g}`;
 }
 
+function countNonDefaultKeys(entry, defaults) {
+  if (!entry || typeof entry !== 'object') return 0;
+  let count = 0;
+  for (const [k, v] of Object.entries(entry)) {
+    if (k === '_updatedAt') continue;
+    if (k in defaults) {
+      if (v !== defaults[k]) count++;
+    } else if (v !== undefined && v !== null && v !== '' && v !== false) {
+      count++;
+    }
+  }
+  return count;
+}
+
+function mergeScopedEntry(current, incoming, defaults) {
+  if (!current || typeof current !== 'object') return incoming ? { ...incoming } : undefined;
+  if (!incoming || typeof incoming !== 'object') return { ...current };
+  const curTs = Number(current._updatedAt || 0);
+  const incTs = Number(incoming._updatedAt || 0);
+  if (incTs > curTs) {
+    return { ...current, ...incoming };
+  }
+  if (curTs > incTs) {
+    return { ...incoming, ...current };
+  }
+  const incScore = countNonDefaultKeys(incoming, defaults);
+  const curScore = countNonDefaultKeys(current, defaults);
+  if (incScore > curScore) {
+    return { ...current, ...incoming };
+  }
+  return { ...incoming, ...current };
+}
+
+function mergeStoreWithIncoming(target, incoming) {
+  if (!incoming || typeof incoming !== 'object') return target;
+  target.groups = target.groups && typeof target.groups === 'object' ? target.groups : {};
+  target.chats = target.chats && typeof target.chats === 'object' ? target.chats : {};
+  target.warnings = target.warnings && typeof target.warnings === 'object' ? target.warnings : {};
+  target.global = target.global && typeof target.global === 'object' ? target.global : {};
+  target.sudo = Array.isArray(target.sudo) ? target.sudo : [];
+
+  if (incoming.groups && typeof incoming.groups === 'object') {
+    for (const [k, v] of Object.entries(incoming.groups)) {
+      if (!v || typeof v !== 'object') continue;
+      target.groups[k] = mergeScopedEntry(target.groups[k], v, DEFAULT_GROUP);
+    }
+  }
+  if (incoming.chats && typeof incoming.chats === 'object') {
+    for (const [k, v] of Object.entries(incoming.chats)) {
+      if (!v || typeof v !== 'object') continue;
+      target.chats[k] = mergeScopedEntry(target.chats[k], v, DEFAULT_CHAT);
+    }
+  }
+  if (incoming.warnings && typeof incoming.warnings === 'object') {
+    for (const [k, v] of Object.entries(incoming.warnings)) {
+      if (!v || typeof v !== 'object') continue;
+      const cur = target.warnings[k];
+      if (!cur || Number(v.count || 0) > Number(cur.count || 0)) {
+        target.warnings[k] = v;
+      }
+    }
+  }
+  if (incoming.global && typeof incoming.global === 'object') {
+    const incTs = Number(incoming.updatedAt || 0);
+    const curTs = Number(target.updatedAt || 0);
+    target.global =
+      incTs > curTs
+        ? { ...target.global, ...incoming.global }
+        : { ...incoming.global, ...target.global };
+  }
+  if (Array.isArray(incoming.sudo)) {
+    target.sudo = Array.from(new Set([...incoming.sudo, ...target.sudo]));
+  }
+  if (typeof incoming.updatedAt === 'number') {
+    target.updatedAt = Math.max(Number(target.updatedAt || 0), incoming.updatedAt);
+  }
+  return target;
+}
+
+function readBridgePayload() {
+  if (!externalBridge || typeof externalBridge.load !== 'function') return null;
+  try {
+    const raw = externalBridge.load();
+    if (raw && typeof raw === 'string') {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {}
+  return null;
+}
+
 function setExternalBridge(bridge) {
   externalBridge = bridge;
-  if (externalBridge && typeof externalBridge.load === 'function') {
-    try {
-      const raw = externalBridge.load();
-      if (raw && typeof raw === 'string') {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          const db = ensureStore();
-          db.groups = { ...(parsed.groups || {}), ...(db.groups || {}) };
-          db.chats = { ...(parsed.chats || {}), ...(db.chats || {}) };
-          db.warnings = { ...(parsed.warnings || {}), ...(db.warnings || {}) };
-          db.global = { ...(parsed.global || {}), ...(db.global || {}) };
-          db.sudo = Array.from(new Set([...(Array.isArray(parsed.sudo) ? parsed.sudo : []), ...(db.sudo || [])]));
-          persist();
-        }
-      }
-    } catch {}
+  const parsed = readBridgePayload();
+  if (parsed) {
+    const db = ensureStore();
+    mergeStoreWithIncoming(db, parsed);
+    persist(false);
   }
+}
+
+function reloadFromExternalBridge() {
+  const parsed = readBridgePayload();
+  if (!parsed) return false;
+  const db = ensureStore();
+  mergeStoreWithIncoming(db, parsed);
+  persist(false);
+  return true;
 }
 
 function ensureStore() {
@@ -85,17 +174,6 @@ function ensureStore() {
   } catch {
     cache = null;
   }
-  if ((!cache || typeof cache !== 'object' || Object.keys(cache.groups || {}).length === 0) && externalBridge && typeof externalBridge.load === 'function') {
-    try {
-      const raw = externalBridge.load();
-      if (raw && typeof raw === 'string') {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          cache = parsed;
-        }
-      }
-    } catch {}
-  }
   if (!cache || typeof cache !== 'object') {
     cache = { groups: {}, chats: {}, warnings: {}, global: {}, sudo: [] };
   }
@@ -104,16 +182,24 @@ function ensureStore() {
   cache.warnings = cache.warnings || {};
   cache.global = cache.global || {};
   cache.sudo = Array.isArray(cache.sudo) ? cache.sudo : [];
+
+  const bridgeData = readBridgePayload();
+  if (bridgeData) {
+    mergeStoreWithIncoming(cache, bridgeData);
+  }
   return cache;
 }
 
-function persist() {
+function persist(fromMutation = false) {
   try {
+    if (cache && typeof cache === 'object' && fromMutation) {
+      cache.updatedAt = Date.now();
+    }
     fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
     const serialized = JSON.stringify(cache, null, 2);
     fs.writeFileSync(DB_FILE, serialized);
     if (externalBridge && typeof externalBridge.save === 'function') {
-      externalBridge.save(JSON.stringify(cache));
+      externalBridge.save(JSON.stringify(cache), { fromMutation });
     }
   } catch {}
 }
@@ -130,8 +216,13 @@ function updateGroupSettings(groupId, patch, sessionOverride) {
   const db = ensureStore();
   const key = scopedGroupKey(groupId, sessionOverride);
   if (!key) return { ...DEFAULT_GROUP };
-  db.groups[key] = { ...DEFAULT_GROUP, ...(db.groups[key] || {}), ...(patch || {}) };
-  persist();
+  db.groups[key] = {
+    ...DEFAULT_GROUP,
+    ...(db.groups[key] || {}),
+    ...(patch || {}),
+    _updatedAt: Date.now(),
+  };
+  persist(true);
   return db.groups[key];
 }
 
@@ -143,8 +234,13 @@ function getChatSettings(chatId) {
 
 function updateChatSettings(chatId, patch) {
   const db = ensureStore();
-  db.chats[chatId] = { ...DEFAULT_CHAT, ...(db.chats[chatId] || {}), ...(patch || {}) };
-  persist();
+  db.chats[chatId] = {
+    ...DEFAULT_CHAT,
+    ...(db.chats[chatId] || {}),
+    ...(patch || {}),
+    _updatedAt: Date.now(),
+  };
+  persist(true);
   return db.chats[chatId];
 }
 
@@ -156,7 +252,7 @@ function getGlobalSetting(key, defaultValue = null) {
 function setGlobalSetting(key, value) {
   const db = ensureStore();
   db.global[key] = value;
-  persist();
+  persist(true);
   return value;
 }
 
@@ -170,7 +266,7 @@ function addSudoUser(jid) {
   const clean = String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
   if (clean && !db.sudo.includes(clean)) {
     db.sudo.push(clean);
-    persist();
+    persist(true);
     return true;
   }
   return false;
@@ -182,7 +278,7 @@ function removeSudoUser(jid) {
   const before = db.sudo.length;
   db.sudo = db.sudo.filter((n) => n !== clean);
   if (db.sudo.length !== before) {
-    persist();
+    persist(true);
     return true;
   }
   return false;
@@ -207,7 +303,7 @@ function addWarning(groupId, userId, reason = '', sessionOverride) {
   current.count += 1;
   if (reason) current.reasons.push({ reason, at: Date.now() });
   db.warnings[k] = current;
-  persist();
+  persist(true);
   return current;
 }
 
@@ -215,12 +311,13 @@ function clearWarnings(groupId, userId, sessionOverride) {
   const db = ensureStore();
   const k = warnKey(groupId, userId, sessionOverride);
   delete db.warnings[k];
-  persist();
+  persist(true);
   return true;
 }
 
 module.exports = {
   setExternalBridge,
+  reloadFromExternalBridge,
   getGroupSettings,
   updateGroupSettings,
   getChatSettings,
