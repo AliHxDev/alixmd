@@ -146,6 +146,7 @@ const NEVER_FORWARD_COMMANDS = new Set([
   // Stickers & media conversion (must look native in chat)
   'sticker', 's', 'take', 'takepack', 'steal', 'crop', 'attp', 'ttp', 'toimg', 'simage',
   'stickermaker', 'wm', 'tomp3', 'toptt', 'toaudio', 'tovideo',
+  'audiosticker', 'astick', 'saudio', 'stickeraudio', 'voicesticker', 'vsticker',
   // Privacy, view-once, status, profile pictures, automation & owner controls
   'getpp', 'gettpp', 'dp', 'allpp', 'savepp', 'setpp',
   'vv', 'vv2', 'viewonce', 'viewonce2', 'autovv', 'antiviewonce',
@@ -276,6 +277,12 @@ export function sanitizeOutgoingPayload(
     }
 
     const isMediaPayload = Boolean(next.video || next.image || next.audio || next.document);
+    const preserveMediaAdCard = Boolean(
+      existingCtx.externalAdReply &&
+        (Buffer.isBuffer(existingCtx.externalAdReply.thumbnail) ||
+          existingCtx.externalAdReply.thumbnail instanceof Uint8Array ||
+          existingCtx.externalAdReply.sourceType === 'audio-sticker')
+    );
     if (isMediaPayload) {
       // Downloaded video/image/audio media must NEVER be forwarded from a channel header
       // (`forwardedNewsletterMessageInfo` / `forwardingScore: 999`). Instead, clean any foreign
@@ -283,7 +290,9 @@ export function sanitizeOutgoingPayload(
       delete existingCtx.forwardedNewsletterMessageInfo;
       delete existingCtx.forwardingScore;
       delete existingCtx.isForwarded;
-      delete existingCtx.externalAdReply;
+      if (!preserveMediaAdCard) {
+        delete existingCtx.externalAdReply;
+      }
       if (
         allowChannelForward &&
         (next.video || next.image) &&

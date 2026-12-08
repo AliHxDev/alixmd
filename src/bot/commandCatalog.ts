@@ -206,6 +206,7 @@ const CATALOG_METADATA_OVERRIDES: Record<
   swipemenu: { featured: true, description: 'Open 10-card swipeable carousel menu' },
   ping: { featured: true, description: 'Check live bot speed & response latency' },
   sticker: { featured: true, description: 'Convert image or video to WhatsApp sticker' },
+  audiosticker: { featured: true, description: 'Create playable audio stickers from video, sticker/image + audio, or text' },
   vv: { featured: true, description: 'Reveal replied view-once photo, video or audio' },
   vv2: { featured: true, description: 'Reveal view-once media privately into your DM' },
   save: { featured: true, description: 'Save replied WhatsApp status photo or video' },
@@ -431,6 +432,7 @@ const ADDED_PRO_COMMANDS: FeiCommandSpec[] = [
   { name: 'ss', aliases: ['getstatus'], sectionKey: 'Owner', subGroup: 'VIP Automation & Privacy', subGroupIcon: '⚡', usage: '.ss (reply to status)', description: 'Quick shortcut to save any viewed WhatsApp status photo or video', badge: 'Owner' },
   { name: 'resetprefix', aliases: [], sectionKey: 'Owner', subGroup: 'Bot Mode & Setup', subGroupIcon: '⚙️', usage: '.resetprefix', description: 'Reset personal custom command prefix back to default', badge: 'Owner' },
   { name: 'setownername', aliases: ['myownername'], sectionKey: 'Owner', subGroup: 'Bot Mode & Setup', subGroupIcon: '⚙️', usage: '.setownername <name|reset>', description: 'Customize personal owner display name in menus & cards', badge: 'Owner' },
+  { name: 'audiosticker', aliases: ['astick', 'saudio', 'stickeraudio', 'voicesticker', 'vsticker'], sectionKey: 'General', subGroup: 'Stickers & Media', subGroupIcon: '🎨', usage: '.audiosticker [title|text] (reply to video, audio, or sticker/image)', description: 'Create playable WhatsApp audio stickers from video, sticker/image + audio, or text', badge: 'Core', featured: true },
 ];
 
 export const FEI_MENU_SECTIONS: FeiMenuSection[] = UNIFIED_MENU_SECTIONS;

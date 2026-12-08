@@ -209,6 +209,27 @@
       "mute": false,
       "nsfw": false,
       "autosticker": false
+    },
+    "923009998877::120363000999111222@g.us": {
+      "antilink": false,
+      "antilinkAction": "delete",
+      "antibadword": false,
+      "antibadwordAction": "delete",
+      "antisticker": true,
+      "antistickerAction": "delete",
+      "antitoxic": false,
+      "antimention": false,
+      "antigroupstatus": false,
+      "antidemote": false,
+      "antipromote": false,
+      "welcome": false,
+      "welcomeMessage": "",
+      "goodbye": false,
+      "goodbyeMessage": "",
+      "chatbot": false,
+      "mute": false,
+      "nsfw": false,
+      "autosticker": false
     }
   },
   "chats": {},

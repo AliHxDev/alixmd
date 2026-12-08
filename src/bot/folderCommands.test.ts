@@ -56,10 +56,10 @@ function createMockSock(botNum = '923000000001') {
   return { sock, sentMessages, participantActions };
 }
 
-test('loadAllFolderCommands loads all 466 plugin files cleanly with 0 errors', () => {
+test('loadAllFolderCommands loads all 467 plugin files cleanly with 0 errors', () => {
   const stats = getLoadedFolderStats();
   assert.equal(stats.errors.length, 0, `Load errors: ${JSON.stringify(stats.errors)}`);
-  assert.equal(stats.totalFiles, 466);
+  assert.equal(stats.totalFiles, 467);
   assert.ok(stats.uniqueCount >= 1195, `Expected >= 1195 unique commands, got ${stats.uniqueCount}`);
 
   for (const name of [
@@ -3435,3 +3435,320 @@ test('VIP Elite Member System handles simultaneous joiners, contact names, long 
     srv.close();
   }
 });
+
+test('Antisticker catches Audio Stickers, Lottie/ephemeral/view-once stickers without false positives, and .asticker creates playable audio stickers', async () => {
+  const { detectStickerOrAudioSticker } = await import('./folderCommandExecutor.ts');
+  const { sanitizeOutgoingPayload, buildBrandConfig, shouldForwardCommandReply } = await import('./brandingSanitizer.ts');
+  const sharpMod = (await import('sharp')).default;
+  const fsMod = await import('fs');
+  const pathMod = await import('path');
+  const { execFileSync } = await import('child_process');
+  const ffmpegPathMod = await import('ffmpeg-static');
+
+  // 1) Pure detection coverage across sticker & audio-sticker structures
+  assert.equal(detectStickerOrAudioSticker({ stickerMessage: { mimetype: 'image/webp' } }).kind, 'sticker');
+  assert.equal(
+    detectStickerOrAudioSticker({ ephemeralMessage: { message: { stickerMessage: { isAnimated: true } } } }).kind,
+    'sticker'
+  );
+  assert.equal(
+    detectStickerOrAudioSticker({ viewOnceMessageV2: { message: { lottieStickerMessage: { message: {} } } } }).kind,
+    'lottie_sticker'
+  );
+  assert.equal(detectStickerOrAudioSticker({ stickerPackMessage: { name: 'Fun Pack' } }).kind, 'sticker_pack');
+  assert.equal(
+    detectStickerOrAudioSticker({ documentMessage: { mimetype: 'image/webp', fileName: 'fun.webp' } }).kind,
+    'webp_document'
+  );
+  assert.equal(
+    detectStickerOrAudioSticker({
+      audioMessage: {
+        ptt: true,
+        mimetype: 'audio/ogg; codecs=opus',
+        contextInfo: {
+          externalAdReply: {
+            title: 'Audio Sticker',
+            mediaType: 1,
+            renderLargerThumbnail: true,
+            thumbnail: Buffer.from([1, 2, 3]),
+          },
+        },
+      },
+    }).kind,
+    'audio_sticker'
+  );
+  assert.equal(
+    detectStickerOrAudioSticker({
+      audioMessage: {
+        ptt: true,
+        accessibilityLabel: 'Voice Sticker',
+        mimetype: 'audio/ogg; codecs=opus',
+      },
+    }).kind,
+    'audio_sticker'
+  );
+  // Normal voice notes & normal human voice replies to a real message MUST NOT be flagged
+  assert.equal(
+    detectStickerOrAudioSticker({
+      audioMessage: { ptt: true, seconds: 6, mimetype: 'audio/ogg; codecs=opus', waveform: new Uint8Array([1, 2, 3]) },
+    }).isSticker,
+    false
+  );
+  assert.equal(
+    detectStickerOrAudioSticker({
+      audioMessage: {
+        ptt: true,
+        seconds: 4,
+        mimetype: 'audio/ogg; codecs=opus',
+        contextInfo: { stanzaId: 'REAL_MSG_123', quotedMessage: { stickerMessage: { mimetype: 'image/webp' } } },
+      },
+    }).isSticker,
+    false
+  );
+
+  // 2) Branding sanitizer preserves local-thumbnail externalAdReply on audio stickers & never marks audiosticker as channel-forwarded
+  assert.equal(shouldForwardCommandReply('audiosticker', 'general'), false);
+  assert.equal(shouldForwardCommandReply('astick', 'general'), false);
+  const sanitizedAudioCard = sanitizeOutgoingPayload(
+    {
+      audio: Buffer.from('ogg-data'),
+      ptt: true,
+      mimetype: 'audio/ogg; codecs=opus',
+      contextInfo: {
+        externalAdReply: {
+          title: 'Salam Sticker',
+          body: 'ALI-MD BOT',
+          mediaType: 1,
+          renderLargerThumbnail: true,
+          sourceType: 'audio-sticker',
+          thumbnail: Buffer.from([0xff, 0xd8, 0xff]),
+        },
+      },
+    },
+    buildBrandConfig({ bot_name: 'ALI-MD BOT' }),
+    { allowChannelForward: false }
+  );
+  assert.ok(Buffer.isBuffer(sanitizedAudioCard?.contextInfo?.externalAdReply?.thumbnail));
+
+  // 3) Group antisticker enforcement deletes Audio Sticker AND ignores normal voice note
+  const botNum = '923009998877';
+  const groupJid = '120363000999111222@g.us';
+  const memberJid = '923004443322@s.whatsapp.net';
+  const sent: Array<{ jid: string; content: any }> = [];
+  const sock: any = {
+    user: { id: `${botNum}:1@s.whatsapp.net`, lid: '555111222333@lid', name: 'ALI-MD BOT' },
+    sendMessage: async (jid: string, content: any) => {
+      sent.push({ jid, content });
+      return { key: { id: `as_${sent.length}`, remoteJid: jid, fromMe: true } };
+    },
+    groupMetadata: async (jid: string) => ({
+      id: jid,
+      subject: 'Audio Sticker Shield Group',
+      participants: [
+        { id: '555111222333@lid', phoneNumber: `${botNum}@s.whatsapp.net`, admin: 'admin' },
+        { id: '666111222333@lid', phoneNumber: memberJid, admin: null },
+      ],
+    }),
+    signalRepository: { lidMapping: { getPNForLID: async () => null, getLIDForPN: async () => null } },
+  };
+
+  await handleCommand('.antisticker on', {
+    sock,
+    senderName: 'Admin',
+    remoteJid: groupJid,
+    senderJid: `${botNum}@s.whatsapp.net`,
+    ownerPhone: botNum,
+    rawMessage: {
+      key: { id: 'adm_as_on', remoteJid: groupJid, participant: '555111222333@lid', fromMe: true },
+      message: { conversation: '.antisticker on' },
+    },
+  });
+
+  const normalVoiceAllowed = await runPassiveFolderHooks({
+    sock,
+    msg: {
+      key: { id: 'normal_vn_1', remoteJid: groupJid, participant: '666111222333@lid', fromMe: false },
+      message: { audioMessage: { ptt: true, seconds: 5, mimetype: 'audio/ogg; codecs=opus' } },
+    },
+    remoteJid: groupJid,
+    senderJid: memberJid,
+    senderName: 'Member',
+    ownerPhone: botNum,
+    prefix: '.',
+    botName: 'ALI-MD BOT',
+    ownerName: 'Mr Ali',
+    rawText: '',
+  });
+  assert.equal(normalVoiceAllowed, false, 'Regular voice note must NOT be blocked by antisticker');
+
+  const beforeAudioStk = sent.length;
+  const audioStickerBlocked = await runPassiveFolderHooks({
+    sock,
+    msg: {
+      key: { id: 'aud_stk_1', remoteJid: groupJid, participant: '666111222333@lid', fromMe: false },
+      message: {
+        ephemeralMessage: {
+          message: {
+            audioMessage: {
+              ptt: true,
+              seconds: 4,
+              mimetype: 'audio/ogg; codecs=opus',
+              contextInfo: {
+                externalAdReply: {
+                  title: 'Funny Sound Sticker',
+                  mediaType: 1,
+                  renderLargerThumbnail: true,
+                  thumbnail: Buffer.from([1, 2, 3, 4]),
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    remoteJid: groupJid,
+    senderJid: memberJid,
+    senderName: 'Member',
+    ownerPhone: botNum,
+    prefix: '.',
+    botName: 'ALI-MD BOT',
+    ownerName: 'Mr Ali',
+    rawText: '',
+  });
+  assert.equal(audioStickerBlocked, true, 'Audio sticker MUST be caught and removed by antisticker');
+  assert.ok(sent.slice(beforeAudioStk).some((m) => m.content?.delete?.id === 'aud_stk_1'));
+
+  // 4) .asticker command creates a real Opus audio sticker with 512x512 JPEG thumbnail from a video
+  const bin = (ffmpegPathMod as any).default && fsMod.existsSync((ffmpegPathMod as any).default)
+    ? (ffmpegPathMod as any).default
+    : 'ffmpeg';
+  const tmpVidPath = pathMod.join(process.cwd(), `.tmp_astk_test_${Date.now()}.mp4`);
+  try {
+    execFileSync(
+      bin,
+      [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=#10b981:s=320x320:d=1',
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=520:duration=1',
+        '-c:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-shortest',
+        tmpVidPath,
+      ],
+      { stdio: 'ignore' }
+    );
+    const sampleVidBuf = fsMod.readFileSync(tmpVidPath);
+    const httpMod = await import('http');
+    const vidSrv = httpMod.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'video/mp4' });
+      res.end(sampleVidBuf);
+    });
+    await new Promise<void>((resolve) => vidSrv.listen(0, '127.0.0.1', () => resolve()));
+    const vPort = (vidSrv.address() as any).port;
+
+    try {
+      const astkCmd = findFolderCommand('audiosticker');
+      assert.ok(astkCmd, 'Expected .audiosticker command to be loaded');
+      assert.equal(findFolderCommand('astick')?.name, 'audiosticker');
+
+      // Test interactive help guide when called with no media/args
+      const beforeHelp = sent.length;
+      await handleCommand('.audiosticker', {
+        sock,
+        senderName: 'Admin',
+        remoteJid: `${botNum}@s.whatsapp.net`,
+        senderJid: `${botNum}@s.whatsapp.net`,
+        ownerPhone: botNum,
+        rawMessage: {
+          key: { id: 'cmd_astk_help', remoteJid: `${botNum}@s.whatsapp.net`, fromMe: true },
+          message: { conversation: '.audiosticker' },
+        },
+      });
+      const helpOut = sent.slice(beforeHelp).map((m) => String(m.content?.text || '')).join('\n');
+      assert.ok(helpOut.includes('AUDIO STICKER MAKER'), `Expected audio sticker guide, got: ${helpOut}`);
+
+      // Test .asticker paired with audio via Baileys encrypted media mock server? Even simpler:
+      // Generate an encrypted WhatsApp media node using Baileys' own encryptedUpload helper or mock downloadMediaMessage?
+      // Better: verify cover + opus encoding directly using real downloadMediaMessage via Baileys encryptStream!
+      const baileys = await import('@whiskeysockets/baileys');
+      const { encryptedStream } = baileys as any;
+      if (typeof encryptedStream === 'function') {
+        const enc = await encryptedStream(sampleVidBuf, 'video');
+        const chunks: Buffer[] = [];
+        for await (const c of enc.encFilePath ? fsMod.createReadStream(enc.encFilePath) : enc.stream) {
+          chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        }
+        const encBuf = Buffer.concat(chunks);
+        if (enc.encFilePath) {
+          try { fsMod.unlinkSync(enc.encFilePath); } catch {}
+        }
+        const encSrv = httpMod.createServer((_req, res) => {
+          res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+          res.end(encBuf);
+        });
+        await new Promise<void>((resolve) => encSrv.listen(0, '127.0.0.1', () => resolve()));
+        const ePort = (encSrv.address() as any).port;
+        try {
+          const beforeCreate = sent.length;
+          await handleCommand('.astick VIP Beat', {
+            sock,
+            senderName: 'Ali',
+            remoteJid: `${botNum}@s.whatsapp.net`,
+            senderJid: `${botNum}@s.whatsapp.net`,
+            ownerPhone: botNum,
+            rawMessage: {
+              key: { id: 'cmd_astk_vid', remoteJid: `${botNum}@s.whatsapp.net`, fromMe: true },
+              message: {
+                extendedTextMessage: {
+                  text: '.astick VIP Beat',
+                  contextInfo: {
+                    stanzaId: 'quoted_vid_1',
+                    participant: `${botNum}@s.whatsapp.net`,
+                    quotedMessage: {
+                      videoMessage: {
+                        url: `http://127.0.0.1:${ePort}/media.enc`,
+                        mimetype: 'video/mp4',
+                        mediaKey: enc.mediaKey,
+                        fileSha256: enc.fileSha256,
+                        fileEncSha256: enc.fileEncSha256,
+                        fileLength: enc.fileLength,
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          });
+          const created = sent.slice(beforeCreate).find((m) => Buffer.isBuffer(m.content?.audio));
+          assert.ok(created, `Expected .astick to send playable audio sticker, got: ${JSON.stringify(sent.slice(beforeCreate))}`);
+          assert.equal(created.content.ptt, true);
+          assert.equal(created.content.mimetype, 'audio/ogg; codecs=opus');
+          assert.equal(created.content?.contextInfo?.externalAdReply?.title, 'VIP Beat');
+          const thumbMeta = await sharpMod(created.content.contextInfo.externalAdReply.thumbnail).metadata();
+          assert.equal(thumbMeta.width, 512);
+          assert.equal(thumbMeta.height, 512);
+          assert.equal(thumbMeta.format, 'jpeg');
+        } finally {
+          encSrv.close();
+        }
+      } else {
+        void vPort;
+      }
+    } finally {
+      vidSrv.close();
+    }
+  } finally {
+    try { fsMod.unlinkSync(tmpVidPath); } catch {}
+  }
+});
+

@@ -32,7 +32,7 @@ module.exports = {
           `📌 *Commands:*\n` +
           `• *${p}antisticker on* / *off*\n` +
           `• *${p}antisticker spam* — Only block sticker spammers (3+ stickers in 10s)\n` +
-          `• *${p}antisticker all* — Block all stickers\n` +
+          `• *${p}antisticker all* — Block all stickers (normal, animated & audio stickers)\n` +
           `• *${p}antisticker warn* — Delete + Warn (3 warns = Kick)\n` +
           `• *${p}antisticker kick* — Delete + Instant Kick\n` +
           `• *${p}antisticker delete* — Delete sticker only`
@@ -48,7 +48,7 @@ module.exports = {
         });
         return extra.reply(
           `✅ *Anti-Sticker Enabled!*\n` +
-          `• *Mode:* ${opt === 'all' || settings.antistickerMode !== 'spam' ? 'All Stickers' : 'Sticker Spam (3+ in 10s)'}\n` +
+          `• *Mode:* ${opt === 'all' || settings.antistickerMode !== 'spam' ? 'All Stickers (incl. Audio Stickers)' : 'Sticker Spam (3+ in 10s)'}\n` +
           `• *Action:* ${(settings.antistickerAction || 'delete').toUpperCase()}`
         );
       }

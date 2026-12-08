@@ -338,6 +338,125 @@ function unwrapContainerPreserveViewOnce(raw: any): any {
   return m;
 }
 
+export interface StickerDetectionResult {
+  isSticker: boolean;
+  kind: 'sticker' | 'lottie_sticker' | 'sticker_pack' | 'audio_sticker' | 'webp_document' | null;
+  reason: string;
+}
+
+const STICKER_CONTAINER_KEYS = [
+  'ephemeralMessage',
+  'viewOnceMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension',
+  'deviceSentMessage',
+  'futureProofMessage',
+  'documentWithCaptionMessage',
+  'editedMessage',
+  'associatedChildMessage',
+  'botInvokeMessage',
+  'botForwardedMessage',
+  'groupMentionedMessage',
+  'lottieStickerMessage',
+  'groupStatusMessage',
+  'groupStatusMessageV2',
+] as const;
+
+export function detectStickerOrAudioSticker(rawMessage: any): StickerDetectionResult {
+  if (!rawMessage || typeof rawMessage !== 'object') {
+    return { isSticker: false, kind: null, reason: '' };
+  }
+
+  const queue: any[] = [rawMessage];
+  const visited = new Set<any>();
+
+  while (queue.length > 0 && visited.size < 16) {
+    const node = queue.shift();
+    if (!node || typeof node !== 'object' || visited.has(node)) continue;
+    visited.add(node);
+
+    if (node.stickerMessage && typeof node.stickerMessage === 'object') {
+      return { isSticker: true, kind: 'sticker', reason: 'Stickers are not allowed' };
+    }
+    if (node.lottieStickerMessage && typeof node.lottieStickerMessage === 'object') {
+      return { isSticker: true, kind: 'lottie_sticker', reason: 'Stickers are not allowed' };
+    }
+    if (node.stickerPackMessage && typeof node.stickerPackMessage === 'object') {
+      return { isSticker: true, kind: 'sticker_pack', reason: 'Sticker packs are not allowed' };
+    }
+
+    const doc = node.documentMessage;
+    if (doc && typeof doc === 'object') {
+      const mime = String(doc.mimetype || '').toLowerCase();
+      const fname = String(doc.fileName || doc.title || '').toLowerCase();
+      if (mime.includes('webp') || fname.endsWith('.webp')) {
+        return { isSticker: true, kind: 'webp_document', reason: 'Stickers are not allowed' };
+      }
+    }
+
+    const vid = node.videoMessage || node.ptvMessage;
+    if (vid && typeof vid === 'object') {
+      const vMime = String(vid.mimetype || '').toLowerCase();
+      const vLabel = String(vid.accessibilityLabel || '').toLowerCase();
+      if (vMime.includes('webp') || vMime.includes('sticker') || vLabel.includes('sticker')) {
+        return { isSticker: true, kind: 'sticker', reason: 'Stickers are not allowed' };
+      }
+    }
+
+    const aud = node.audioMessage;
+    if (aud && typeof aud === 'object') {
+      const aMime = String(aud.mimetype || '').toLowerCase();
+      const aLabel = String(aud.accessibilityLabel || '').toLowerCase();
+      const ctx = aud.contextInfo || {};
+      const ad = ctx.externalAdReply;
+      const hasExternalCard = Boolean(
+        ad &&
+          typeof ad === 'object' &&
+          (ad.thumbnail ||
+            ad.jpegThumbnail ||
+            ad.thumbnailUrl ||
+            ad.mediaType === 1 ||
+            ad.mediaType === 2 ||
+            ad.renderLargerThumbnail ||
+            /sticker|audio\s*sticker|voice\s*sticker/i.test(
+              `${ad.title || ''} ${ad.body || ''} ${ad.sourceType || ''}`
+            ))
+      );
+      const hasQuotedStickerWithoutStanza = Boolean(
+        !ctx.stanzaId &&
+          ctx.quotedMessage &&
+          typeof ctx.quotedMessage === 'object' &&
+          (ctx.quotedMessage.stickerMessage || ctx.quotedMessage.lottieStickerMessage)
+      );
+      const hasStickerMarkers = Boolean(
+        hasExternalCard ||
+          ctx.quotedAd ||
+          ctx.isAvatarSticker ||
+          (aud as any).isSticker ||
+          (aud as any).stickerSentTs ||
+          aMime.includes('webp') ||
+          aMime.includes('sticker') ||
+          aLabel.includes('sticker') ||
+          hasQuotedStickerWithoutStanza
+      );
+      if (hasStickerMarkers) {
+        return { isSticker: true, kind: 'audio_sticker', reason: 'Audio stickers are not allowed' };
+      }
+    }
+
+    if (node.protocolMessage?.editedMessage && typeof node.protocolMessage.editedMessage === 'object') {
+      queue.push(node.protocolMessage.editedMessage);
+    }
+    for (const key of STICKER_CONTAINER_KEYS) {
+      if (node[key]?.message && typeof node[key].message === 'object') {
+        queue.push(node[key].message);
+      }
+    }
+  }
+
+  return { isSticker: false, kind: null, reason: '' };
+}
+
 function normalizeMessageForPlugin(msg: any): any {
   if (!msg || typeof msg !== 'object') return msg;
   const unwrapped = unwrapContainerPreserveViewOnce(msg.message);
@@ -1177,8 +1296,11 @@ export async function runPassiveFolderHooks(options: {
               return tryEnforce(gs.antigroupstatusAction || 'delete', 'Group status not allowed');
             }
 
-            // Antisticker & Anti-Sticker Spam
-            if (gs.antisticker && msg?.message?.stickerMessage) {
+            // Antisticker & Anti-Sticker Spam (catches regular, ephemeral/view-once wrapped, Lottie, pack, and audio stickers)
+            const stickerCheck = gs.antisticker
+              ? detectStickerOrAudioSticker(rawMsg?.message || msg?.message)
+              : null;
+            if (gs.antisticker && stickerCheck?.isSticker) {
               const stAction: 'delete' | 'kick' | 'warn' =
                 gs.antistickerAction === 'kick' || gs.antistickerAction === 'warn'
                   ? gs.antistickerAction
@@ -1194,7 +1316,7 @@ export async function runPassiveFolderHooks(options: {
                   return tryEnforce(stAction, 'Sticker spam is not allowed');
                 }
               } else {
-                return tryEnforce(stAction, 'Stickers are not allowed');
+                return tryEnforce(stAction, stickerCheck.reason || 'Stickers are not allowed');
               }
             }
 
