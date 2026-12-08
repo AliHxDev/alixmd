@@ -1698,18 +1698,11 @@ test('ytFallbackAxios normalizes YouTube URLs and routes dead third-party APIs c
       'Expected .yt to send video stream URL returned by fallback'
     );
     const ytMediaMsg = sentMessages.find((m) => m.content?.video?.url === 'https://cdn.example/pasoori.mp4');
+    assert.ok(ytMediaMsg, 'Expected .yt video payload to be sent');
     assert.equal(
-      ytMediaMsg?.content?.contextInfo?.isForwarded,
-      true,
-      'Media downloader (.yt) must keep official channel forwarding badge'
-    );
-    assert.equal(ytMediaMsg?.content?.contextInfo?.forwardingScore, 999);
-    const ytNewsletterJid = ytMediaMsg?.content?.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid;
-    const ytAdUrl = ytMediaMsg?.content?.contextInfo?.externalAdReply?.sourceUrl;
-    assert.ok(
-      (ytNewsletterJid && ytNewsletterJid.endsWith('@newsletter') && ytNewsletterJid !== '120363403978278535@newsletter') ||
-        ytAdUrl === 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
-      `Expected official channel JID or channel URL fallback, got jid=${ytNewsletterJid}, url=${ytAdUrl}`
+      ytMediaMsg?.content?.contextInfo?.forwardedNewsletterMessageInfo,
+      undefined,
+      'Downloaded video payload must not attach raw forwardedNewsletterMessageInfo header'
     );
   } finally {
     axios.get = origGet;
@@ -2537,24 +2530,16 @@ test('ytFallbackAxios rescues PrinceTech fun/img/wallpaper/ttstalk/apk, Shizo me
 });
 
 test('Selective channel forwarding forwards showcase/media/islamic/FX commands and keeps realistic commands direct', async () => {
-  // Showcase, menus, media downloaders, islamic/news/quotes, and logos keep channel forwarding
+  // Showcase, menus, islamic/news/quotes, and channel broadcasts keep channel forwarding
   for (const [cmd, cat] of [
     ['menu', 'General'],
     ['swipemenu', 'General'],
     ['allmenu', 'General'],
-    ['tiktok', 'Download'],
-    ['song', 'Download'],
-    ['video', 'Download'],
-    ['autodl', 'Owner'],
-    ['autotiktok', 'Owner'],
     ['hadith', 'Islamic'],
     ['ayah', 'Islamic'],
     ['prayertime', 'General'],
-    ['yts', 'General'],
-    ['shazam', 'General'],
     ['gnews', 'General'],
     ['quote', 'Fun'],
-    ['neon', 'Textmaker'],
     ['chcast', 'Owner'],
   ] as const) {
     assert.equal(
@@ -2703,6 +2688,264 @@ test('.owner sends verified vCard and stylish bold VIP owner card with +92340274
     'Owner card should include official Google search link'
   );
 });
+
+test('Group commands (.welcome, .goodbye, .setwelcome, .setgoodbye, .antilink, .kick, .promote, .demote, .mute, .unmute, .tagall) and moderation hooks work in pure Baileys v7 @lid groups', async () => {
+  const botNum = '923000000001';
+  const groupJid = '120363000000777111@g.us';
+  const sentMessages: Array<{ jid: string; content: any; opts: any }> = [];
+  const participantUpdates: Array<{ chatId: string; participants: string[]; action: string }> = [];
+  const settingUpdates: Array<{ chatId: string; setting: string }> = [];
+
+  const mockParticipants = [
+    { id: '888888888888@lid', admin: 'superadmin' as string | null },
+    { id: '333333333333@lid', admin: null as string | null },
+  ];
+
+  // Pure @lid group where participants ONLY have @lid IDs (no phoneNumber property) and sock.user.lid is unset
+  const sock: any = {
+    user: { id: `${botNum}:4@s.whatsapp.net`, name: 'MR ALI MD' },
+    sendMessage: async (jid: string, content: any, opts: any = {}) => {
+      sentMessages.push({ jid, content, opts });
+      return { key: { id: `lid_msg_${sentMessages.length}`, remoteJid: jid, fromMe: true } };
+    },
+    groupMetadata: async (jid: string) => ({
+      id: jid,
+      subject: 'VIP LID Group',
+      participants: mockParticipants.map((p) => ({ ...p })),
+    }),
+    groupParticipantsUpdate: async (chatId: string, participants: string[], action: string) => {
+      participantUpdates.push({ chatId, participants, action });
+      for (const pid of participants) {
+        const found = mockParticipants.find((p) => p.id === pid);
+        if (found) {
+          if (action === 'promote') found.admin = 'admin';
+          if (action === 'demote') found.admin = null;
+        }
+      }
+      return [];
+    },
+    groupSettingUpdate: async (chatId: string, setting: string) => {
+      settingUpdates.push({ chatId, setting });
+    },
+    signalRepository: {
+      lidMapping: {
+        getPNForLID: async () => null,
+        getLIDForPN: async () => null,
+      },
+    },
+  };
+
+  const runGrpCmd = async (rawText: string, omitParticipant = false, quotedParticipant?: string) => {
+    const before = sentMessages.length;
+    await handleCommand(rawText, {
+      sock,
+      senderName: 'Owner',
+      remoteJid: groupJid,
+      senderJid: omitParticipant ? groupJid : '888888888888@lid',
+      rawMessage: {
+        key: {
+          id: `cmd_${Date.now()}_${Math.random()}`,
+          remoteJid: groupJid,
+          ...(omitParticipant ? {} : { participant: '888888888888@lid' }),
+          fromMe: true,
+        },
+        message: quotedParticipant
+          ? {
+              extendedTextMessage: {
+                text: rawText,
+                contextInfo: {
+                  stanzaId: 'q_msg_1',
+                  participant: quotedParticipant,
+                  quotedMessage: { conversation: 'hello' },
+                },
+              },
+            }
+          : { conversation: rawText },
+      },
+    });
+    return sentMessages.slice(before);
+  };
+
+  // 1) .welcome on / .welcomeon / .setwelcome (even when msg.key.participant is undefined)
+  const wOn = await runGrpCmd('.welcome on');
+  assert.ok(
+    wOn.some((m) => String(m.content?.text || '').includes('Welcome Messages Enabled')),
+    `Expected .welcome on to succeed in @lid group, got: ${JSON.stringify(wOn)}`
+  );
+
+  const wSet = await runGrpCmd('.setwelcome Assalam-o-Alaikum @user welcome to @group!', true);
+  assert.ok(
+    wSet.some((m) => String(m.content?.text || '').includes('Welcome message updated')),
+    `Expected .setwelcome without msg.key.participant to succeed without crashing, got: ${JSON.stringify(wSet)}`
+  );
+
+  // 2) .goodbye on / .goodbyeon / .setgoodbye (even when msg.key.participant is undefined)
+  const gOn = await runGrpCmd('.goodbyeon');
+  assert.ok(
+    gOn.some((m) => String(m.content?.text || '').includes('Goodbye Messages Enabled')),
+    `Expected .goodbyeon to succeed in @lid group, got: ${JSON.stringify(gOn)}`
+  );
+
+  const gSet = await runGrpCmd('.setgoodbye Allah Hafiz @user from @group!', true);
+  assert.ok(
+    gSet.some((m) => String(m.content?.text || '').includes('Goodbye message updated')),
+    `Expected .setgoodbye without msg.key.participant to succeed without crashing, got: ${JSON.stringify(gSet)}`
+  );
+
+  // 3) Welcome & Goodbye group-participants.update hooks with Baileys v7 object participants [{ id: '... @lid', phoneNumber: '... @s.whatsapp.net' }]
+  const beforeWelcomeHook = sentMessages.length;
+  await runGroupParticipantsHooks({
+    sock,
+    update: {
+      id: groupJid,
+      action: 'add',
+      participants: [{ id: '333333333333@lid', phoneNumber: '923002222222@s.whatsapp.net', admin: null }],
+    },
+    ownerPhone: botNum,
+  });
+  const welcomeHookOut = sentMessages.slice(beforeWelcomeHook);
+  assert.ok(
+    welcomeHookOut.some(
+      (m) =>
+        (Buffer.isBuffer(m.content?.image) || typeof m.content?.text === 'string') &&
+        String(m.content?.caption || m.content?.text || '').includes('@923002222222') &&
+        String(m.content?.caption || m.content?.text || '').includes('VIP LID Group')
+    ),
+    `Expected welcome hook to resolve phoneNumber from Baileys v7 object participant and send welcome card, got: ${JSON.stringify(welcomeHookOut)}`
+  );
+
+  const beforeGoodbyeHook = sentMessages.length;
+  await runGroupParticipantsHooks({
+    sock,
+    update: {
+      id: groupJid,
+      action: 'remove',
+      participants: [{ id: '333333333333@lid', phoneNumber: '923002222222@s.whatsapp.net', admin: null }],
+    },
+    ownerPhone: botNum,
+  });
+  const goodbyeHookOut = sentMessages.slice(beforeGoodbyeHook);
+  assert.ok(
+    goodbyeHookOut.some(
+      (m) =>
+        (Buffer.isBuffer(m.content?.image) || typeof m.content?.text === 'string') &&
+        String(m.content?.caption || m.content?.text || '').includes('@923002222222') &&
+        String(m.content?.caption || m.content?.text || '').includes('Allah Hafiz')
+    ),
+    `Expected goodbye hook to resolve phoneNumber from Baileys v7 object participant after removal, got: ${JSON.stringify(goodbyeHookOut)}`
+  );
+
+  // 4) .antilink on + enforcement in @lid group (both delete and kick actions)
+  await runGrpCmd('.antilink delete');
+  const alOn = await runGrpCmd('.antilink on');
+  assert.ok(
+    alOn.some((m) => /Antilink.*ON|already on/i.test(String(m.content?.text || ''))),
+    `Expected .antilink on to succeed in @lid group, got: ${JSON.stringify(alOn)}`
+  );
+
+  const beforeAlDelete = sentMessages.length;
+  const handledDelete = await runPassiveFolderHooks({
+    sock,
+    msg: {
+      key: {
+        id: 'spam_link_1',
+        remoteJid: groupJid,
+        participant: '333333333333@lid',
+        participantAlt: '923002222222@s.whatsapp.net',
+        fromMe: false,
+      },
+      message: {
+        extendedTextMessage: {
+          text: 'Join my group https://chat.whatsapp.com/ABCdefGHIjkl123456',
+        },
+      },
+    },
+    remoteJid: groupJid,
+    senderJid: '333333333333@lid',
+    senderName: 'Spammer',
+    ownerPhone: botNum,
+    prefix: '.',
+    botName: 'MR ALI MD',
+    ownerName: 'Mr Ali',
+    rawText: 'Join my group https://chat.whatsapp.com/ABCdefGHIjkl123456',
+  });
+  assert.equal(handledDelete, true, 'Expected runPassiveFolderHooks to intercept prohibited group link');
+  const alDeleteOut = sentMessages.slice(beforeAlDelete);
+  assert.ok(
+    alDeleteOut.some((m) => m.content?.delete?.id === 'spam_link_1' && m.content?.delete?.participant === '333333333333@lid'),
+    'Expected antilink delete to send valid delete key with participant'
+  );
+  assert.ok(
+    alDeleteOut.some((m) => String(m.content?.text || '').includes('links are not allowed')),
+    'Expected antilink delete to post a visible warning notice in the group'
+  );
+
+  await runGrpCmd('.antilink kick');
+  const beforeAlKick = participantUpdates.length;
+  const handledKick = await runPassiveFolderHooks({
+    sock,
+    msg: {
+      key: {
+        id: 'spam_link_2',
+        remoteJid: groupJid,
+        participant: '333333333333@lid',
+        participantAlt: '923002222222@s.whatsapp.net',
+        fromMe: false,
+      },
+      message: {
+        conversation: 'https://t.me/some_spam_channel',
+      },
+    },
+    remoteJid: groupJid,
+    senderJid: '333333333333@lid',
+    senderName: 'Spammer',
+    ownerPhone: botNum,
+    prefix: '.',
+    botName: 'MR ALI MD',
+    ownerName: 'Mr Ali',
+    rawText: 'https://t.me/some_spam_channel',
+  });
+  assert.equal(handledKick, true);
+  const kickActions = participantUpdates.slice(beforeAlKick);
+  assert.ok(
+    kickActions.some((u) => u.action === 'remove' && u.participants.includes('333333333333@lid')),
+    `Expected antilink kick to remove member using their @lid group participant ID, got: ${JSON.stringify(kickActions)}`
+  );
+
+  // 5) .promote, .demote, .kick, .mute, .unmute, .tagall in pure @lid group
+  const beforePromote = participantUpdates.length;
+  await runGrpCmd('.promote', false, '333333333333@lid');
+  assert.ok(
+    participantUpdates.slice(beforePromote).some((u) => u.action === 'promote' && u.participants.includes('333333333333@lid')),
+    'Expected .promote to work in pure @lid group'
+  );
+
+  const beforeDemote = participantUpdates.length;
+  await runGrpCmd('.demote', false, '333333333333@lid');
+  assert.ok(
+    participantUpdates.slice(beforeDemote).some((u) => u.action === 'demote' && u.participants.includes('333333333333@lid')),
+    'Expected .demote to work in pure @lid group'
+  );
+
+  const beforeKickCmd = participantUpdates.length;
+  await runGrpCmd('.kick', false, '333333333333@lid');
+  assert.ok(
+    participantUpdates.slice(beforeKickCmd).some((u) => u.action === 'remove' && u.participants.includes('333333333333@lid')),
+    'Expected .kick to work in pure @lid group'
+  );
+
+  await runGrpCmd('.mute');
+  assert.ok(settingUpdates.some((s) => s.setting === 'announcement'), 'Expected .mute to close group');
+  await runGrpCmd('.unmute');
+  assert.ok(settingUpdates.some((s) => s.setting === 'not_announcement'), 'Expected .unmute to open group');
+
+  const tagOut = await runGrpCmd('.tagall Hello everyone');
+  assert.ok(
+    tagOut.some((m) => String(m.content?.text || '').includes('GROUP ANNOUNCEMENT') && Array.isArray(m.content?.mentions)),
+    'Expected .tagall to tag all group members in @lid group'
+  );
+});
+
 
 
 

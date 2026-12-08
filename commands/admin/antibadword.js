@@ -17,7 +17,7 @@ module.exports = {
   usage: '.antibadword <on/off/warn/kick/delete/add/del/list>',
   groupOnly: true,
   adminOnly: true,
-  botAdminNeeded: true,
+  botAdminNeeded: false,
 
   async execute(sock, msg, args, extra) {
     try {

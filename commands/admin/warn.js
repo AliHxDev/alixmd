@@ -13,7 +13,7 @@ module.exports = {
   usage: '.warn @user <reason>',
   groupOnly: true,
   adminOnly: true,
-  botAdminNeeded: true,
+  botAdminNeeded: false,
   async execute(sock, msg, args, extra) {
     try {
       let target;
@@ -29,13 +29,23 @@ module.exports = {
       }
       
       const reason = args.slice(mentioned.length > 0 ? 1 : 0).join(' ') || 'No reason specified';
+      const meta = extra.groupMetadata || (await sock.groupMetadata(extra.from));
+      const participants = meta?.participants || [];
+      const targetNum = String(target || '').split('@')[0].split(':')[0].replace(/\D/g, '');
       
       // Cannot warn admins
-      const foundParticipant = extra.groupMetadata.participants.find(
-        p => (p.id === target || p.lid === target) && (p.admin === 'admin' || p.admin === 'superadmin')
-      );
+      const foundParticipant = participants.find((p) => {
+        const pId = String(p.id || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+        const pPhone = String(p.phoneNumber || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+        const pLid = String(p.lid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+        return (
+          p.id === target ||
+          p.lid === target ||
+          (targetNum && (pId === targetNum || pPhone === targetNum || pLid === targetNum))
+        );
+      });
       
-      if (foundParticipant) {
+      if (foundParticipant && (foundParticipant.admin === 'admin' || foundParticipant.admin === 'superadmin')) {
         return extra.reply('❌ Cannot warn an admin!');
       }
       
@@ -54,10 +64,11 @@ module.exports = {
           mentions: [target]
         }, { quoted: msg });
         
-        if (extra.isBotAdmin) {
-          await sock.groupParticipantsUpdate(extra.from, [target], 'remove');
+        try {
+          const jidToRemove = foundParticipant?.id || target;
+          await sock.groupParticipantsUpdate(extra.from, [jidToRemove], 'remove');
           database.clearWarnings(extra.from, target);
-        }
+        } catch {}
       } else {
         text += `⚠️ Next warning will result in removal!`;
         

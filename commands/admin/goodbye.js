@@ -6,38 +6,119 @@ const db = require('../../database');
 
 module.exports = {
   name: 'goodbye',
-  aliases: ['goodbyeon', 'goodbyeoff'],
+  aliases: ['goodbyeon', 'goodbyeoff', 'left'],
   category: 'admin',
   desc: 'Enable/disable goodbye messages',
-  usage: 'goodbye on/off',
+  usage: '.goodbye <on/off/set>',
   groupOnly: true,
   adminOnly: true,
-  botAdminNeeded: true,
-  execute: async (sock, msg, args) => {
+  botAdminNeeded: false,
+  execute: async (sock, msg, args, extra) => {
     try {
-      const groupId = msg.key.remoteJid;
-      const action = args[0]?.toLowerCase();
-      
-      if (!action || !['on', 'off'].includes(action)) {
+      const groupId = extra?.from || msg?.key?.remoteJid;
+      const p = extra?.prefix || '.';
+      const invokedCmd = String(extra?.commandName || '').toLowerCase();
+      let action = args[0]?.toLowerCase();
+      if (!action && invokedCmd === 'goodbyeon') action = 'on';
+      if (!action && invokedCmd === 'goodbyeoff') action = 'off';
+
+      if (!action) {
         const groupSettings = db.getGroupSettings(groupId);
-        const status = groupSettings.goodbye ? '✅ Enabled' : '❌ Disabled';
-        return await sock.sendMessage(groupId, {
-          text: `👋 *Goodbye Messages*\n\nStatus: ${status}\nMessage: ${groupSettings.goodbyeMessage}\n\nUsage: .goodbye on/off\n\nTo customize: .setgoodbye <message>`
-        }, { quoted: msg });
+        const status = groupSettings.goodbye ? '✅ ON' : '❌ OFF';
+        const currentMsg =
+          groupSettings.goodbyeMessage?.trim() || '👋 Goodbye @user from *@group*.';
+        return await sock.sendMessage(
+          groupId,
+          {
+            text:
+              `╭━━━〔 👋 *GROUP GOODBYE SYSTEM* 〕━━━┈⊷\n` +
+              `┃ 📡 *Status:* ${status}\n` +
+              `┃ 📝 *Message:* ${currentMsg}\n` +
+              `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
+              `📌 *Commands:*\n` +
+              `• *${p}goodbye on* — Enable goodbye card & message\n` +
+              `• *${p}goodbye off* — Disable goodbye messages\n` +
+              `• *${p}goodbye set <text>* — Set custom message (use @user & @group)\n` +
+              `• *${p}setgoodbye <text>* — Set custom goodbye message`,
+          },
+          { quoted: msg }
+        );
       }
-      
-      const enable = action === 'on';
-      db.updateGroupSettings(groupId, { goodbye: enable });
-      
-      await sock.sendMessage(groupId, {
-        text: `✅ Goodbye messages ${enable ? 'enabled' : 'disabled'}!${enable ? '\n\nLeaving members will now receive goodbye messages.' : ''}`
-      }, { quoted: msg });
-      
+
+      if (action === 'on' || action === 'enable' || action === '1' || action === 'true') {
+        db.updateGroupSettings(groupId, { goodbye: true });
+        return await sock.sendMessage(
+          groupId,
+          {
+            text:
+              `✅ *Goodbye Messages Enabled!*\n\n` +
+              `Leaving or removed members will now receive a goodbye card & message.\n` +
+              `💡 Customize text anytime: *${p}setgoodbye Goodbye @user!*`,
+          },
+          { quoted: msg }
+        );
+      }
+
+      if (action === 'off' || action === 'disable' || action === '0' || action === 'false') {
+        db.updateGroupSettings(groupId, { goodbye: false });
+        return await sock.sendMessage(
+          groupId,
+          {
+            text: `❌ *Goodbye Messages Disabled!*`,
+          },
+          { quoted: msg }
+        );
+      }
+
+      if (action === 'set') {
+        const customText = args.slice(1).join(' ').trim();
+        if (!customText) {
+          return await sock.sendMessage(
+            groupId,
+            {
+              text: `Usage: *${p}goodbye set Goodbye @user from @group!*`,
+            },
+            { quoted: msg }
+          );
+        }
+        db.updateGroupSettings(groupId, { goodbye: true, goodbyeMessage: customText });
+        return await sock.sendMessage(
+          groupId,
+          {
+            text: `✅ *Goodbye Message Updated & Enabled!*\n\n📝 *Template:* ${customText}`,
+          },
+          { quoted: msg }
+        );
+      }
+
+      const directCustom = args.join(' ').trim();
+      if (directCustom.length > 3) {
+        db.updateGroupSettings(groupId, { goodbye: true, goodbyeMessage: directCustom });
+        return await sock.sendMessage(
+          groupId,
+          {
+            text: `✅ *Goodbye Message Updated & Enabled!*\n\n📝 *Template:* ${directCustom}`,
+          },
+          { quoted: msg }
+        );
+      }
+
+      return await sock.sendMessage(
+        groupId,
+        {
+          text: `Usage: *${p}goodbye on*, *${p}goodbye off*, or *${p}setgoodbye <message>*`,
+        },
+        { quoted: msg }
+      );
     } catch (error) {
       console.error('Goodbye Error:', error);
-      await sock.sendMessage(msg.key.remoteJid, {
-        text: `❌ Error: ${error.message}`
-      }, { quoted: msg });
+      await sock.sendMessage(
+        extra?.from || msg.key.remoteJid,
+        {
+          text: `❌ Error: ${error.message}`,
+        },
+        { quoted: msg }
+      );
     }
-  }
+  },
 };

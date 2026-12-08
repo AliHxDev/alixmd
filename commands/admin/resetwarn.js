@@ -12,7 +12,7 @@ module.exports = {
   usage: '.resetwarn @user',
   groupOnly: true,
   adminOnly: true,
-  botAdminNeeded: true,
+  botAdminNeeded: false,
   
   async execute(sock, msg, args, extra) {
     try {

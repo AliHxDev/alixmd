@@ -10,13 +10,13 @@ module.exports = {
     usage: '.tagall <message>',
     groupOnly: true,
     adminOnly: true,
-    botAdminNeeded: true,
+    botAdminNeeded: false,
     
     async execute(sock, msg, args, extra) {
       try {
         const message = args.join(' ') || 'Everyone!';
-        
-        const participants = extra.groupMetadata.participants.map(p => p.id);
+        const meta = extra.groupMetadata || (await sock.groupMetadata(extra.from));
+        const participants = (meta?.participants || []).map((p) => p.id || p.lid).filter(Boolean);
         
         let text = `📢 *GROUP ANNOUNCEMENT*\n\n`;
         text += `${message}\n\n`;

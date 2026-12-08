@@ -35,6 +35,28 @@ const DEFAULT_CHAT = {
 };
 
 let cache = null;
+let externalBridge = null;
+
+function setExternalBridge(bridge) {
+  externalBridge = bridge;
+  if (externalBridge && typeof externalBridge.load === 'function') {
+    try {
+      const raw = externalBridge.load();
+      if (raw && typeof raw === 'string') {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          const db = ensureStore();
+          db.groups = { ...(parsed.groups || {}), ...(db.groups || {}) };
+          db.chats = { ...(parsed.chats || {}), ...(db.chats || {}) };
+          db.warnings = { ...(parsed.warnings || {}), ...(db.warnings || {}) };
+          db.global = { ...(parsed.global || {}), ...(db.global || {}) };
+          db.sudo = Array.from(new Set([...(Array.isArray(parsed.sudo) ? parsed.sudo : []), ...(db.sudo || [])]));
+          persist();
+        }
+      }
+    } catch {}
+  }
+}
 
 function ensureStore() {
   if (cache) return cache;
@@ -44,6 +66,17 @@ function ensureStore() {
     }
   } catch {
     cache = null;
+  }
+  if ((!cache || typeof cache !== 'object' || Object.keys(cache.groups || {}).length === 0) && externalBridge && typeof externalBridge.load === 'function') {
+    try {
+      const raw = externalBridge.load();
+      if (raw && typeof raw === 'string') {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          cache = parsed;
+        }
+      }
+    } catch {}
   }
   if (!cache || typeof cache !== 'object') {
     cache = { groups: {}, chats: {}, warnings: {}, global: {}, sudo: [] };
@@ -59,7 +92,11 @@ function ensureStore() {
 function persist() {
   try {
     fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
-    fs.writeFileSync(DB_FILE, JSON.stringify(cache, null, 2));
+    const serialized = JSON.stringify(cache, null, 2);
+    fs.writeFileSync(DB_FILE, serialized);
+    if (externalBridge && typeof externalBridge.save === 'function') {
+      externalBridge.save(JSON.stringify(cache));
+    }
   } catch {}
 }
 
@@ -160,6 +197,7 @@ function clearWarnings(groupId, userId) {
 }
 
 module.exports = {
+  setExternalBridge,
   getGroupSettings,
   updateGroupSettings,
   getChatSettings,

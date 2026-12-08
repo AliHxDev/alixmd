@@ -62,6 +62,27 @@
       "mute": false,
       "nsfw": false,
       "autosticker": false
+    },
+    "120363000000777111@g.us": {
+      "antilink": true,
+      "antilinkAction": "kick",
+      "antibadword": false,
+      "antibadwordAction": "delete",
+      "antisticker": false,
+      "antistickerAction": "delete",
+      "antitoxic": false,
+      "antimention": false,
+      "antigroupstatus": false,
+      "antidemote": false,
+      "antipromote": false,
+      "welcome": true,
+      "welcomeMessage": "Assalam-o-Alaikum @user welcome to @group!",
+      "goodbye": true,
+      "goodbyeMessage": "Allah Hafiz @user from @group!",
+      "chatbot": false,
+      "mute": false,
+      "nsfw": false,
+      "autosticker": false
     }
   },
   "chats": {},

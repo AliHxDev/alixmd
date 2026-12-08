@@ -12,38 +12,60 @@ module.exports = {
   usage: 'setwelcome <message> (use @user for member mention)',
   groupOnly: true,
   adminOnly: true,
-  botAdminNeeded: true,
-  execute: async (sock, msg, args) => {
+  botAdminNeeded: false,
+  execute: async (sock, msg, args, extra) => {
     try {
-      const groupId = msg.key.remoteJid;
-      
+      const groupId = extra?.from || msg.key.remoteJid;
+
       if (!args.length) {
         const groupSettings = db.getGroupSettings(groupId);
-        return await sock.sendMessage(groupId, {
-          text: `📝 *Current Welcome Message*\n\n${groupSettings.welcomeMessage}\n\n*Usage:* .setwelcome <message>\n\n*Tip:* Use @user to mention the new member`
-        }, { quoted: msg });
+        return await sock.sendMessage(
+          groupId,
+          {
+            text: `📝 *Current Welcome Message*\n\n${groupSettings.welcomeMessage || '👋 Welcome @user to *@group*!'}\n\n*Usage:* .setwelcome <message>\n\n*Tip:* Use @user to mention the new member and @group for group name`,
+          },
+          { quoted: msg }
+        );
       }
-      
+
       const welcomeMessage = args.join(' ');
-      
+
       if (welcomeMessage.length > 500) {
-        return await sock.sendMessage(groupId, {
-          text: '❌ Welcome message is too long! Maximum 500 characters.'
-        }, { quoted: msg });
+        return await sock.sendMessage(
+          groupId,
+          {
+            text: '❌ Welcome message is too long! Maximum 500 characters.',
+          },
+          { quoted: msg }
+        );
       }
-      
-      db.updateGroupSettings(groupId, { welcomeMessage });
-      
-      await sock.sendMessage(groupId, {
-        text: `✅ Welcome message updated!\n\n*Preview:*\n${welcomeMessage.replace('@user', '@' + msg.key.participant.split('@')[0])}`,
-        mentions: [msg.key.participant]
-      }, { quoted: msg });
-      
+
+      db.updateGroupSettings(groupId, { welcome: true, welcomeMessage });
+
+      const previewSender =
+        extra?.sender || msg.key?.participant || msg.key?.participantAlt || '';
+      const previewNum = String(previewSender).split('@')[0].split(':')[0] || 'user';
+      const groupName = extra?.groupMetadata?.subject || 'Group';
+
+      await sock.sendMessage(
+        groupId,
+        {
+          text: `✅ *Welcome message updated & enabled!*\n\n*Preview:*\n${welcomeMessage
+            .replace(/@user|\{user\}/gi, '@' + previewNum)
+            .replace(/@group|\{group\}/gi, groupName)}`,
+          ...(previewSender ? { mentions: [previewSender] } : {}),
+        },
+        { quoted: msg }
+      );
     } catch (error) {
       console.error('Set Welcome Error:', error);
-      await sock.sendMessage(msg.key.remoteJid, {
-        text: `❌ Error: ${error.message}`
-      }, { quoted: msg });
+      await sock.sendMessage(
+        extra?.from || msg.key.remoteJid,
+        {
+          text: `❌ Error: ${error.message}`,
+        },
+        { quoted: msg }
+      );
     }
-  }
+  },
 };

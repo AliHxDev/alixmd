@@ -28,6 +28,9 @@ module.exports = {
         usersToKick = mentioned;
       } else if (ctx?.participant && ctx.stanzaId && ctx.quotedMessage) {
         usersToKick = [ctx.participant];
+      } else if (args[0] && /\d{7,16}/.test(args[0])) {
+        const cleanNum = String(args[0]).replace(/\D/g, '');
+        if (cleanNum) usersToKick = [`${cleanNum}@s.whatsapp.net`];
       }
       
       if (usersToKick.length === 0) {
@@ -48,11 +51,11 @@ module.exports = {
         const userPhoneNumber = userId.includes(':') ? userId.split(':')[0] : (userId.includes('@') ? userId.split('@')[0] : userId);
         const userLidNumeric = userId.includes('@lid') ? userId.split('@')[0].split(':')[0] : '';
         
-        const directMatch = (
-          userId === botId ||
-          userId === botLid ||
-          userId === botIdFormatted ||
-          userPhoneNumber === botPhoneNumber ||
+        const directMatch = Boolean(
+          (botId && userId === botId) ||
+          (botLid && userId === botLid) ||
+          (botPhoneNumber && userId === botIdFormatted) ||
+          (botPhoneNumber && userPhoneNumber === botPhoneNumber) ||
           (userLidNumeric && botLidNumeric && userLidNumeric === botLidNumeric)
         );
         
@@ -66,24 +69,24 @@ module.exports = {
           const pFullLid = p.lid || '';
           const pLidNumeric = pLid.includes(':') ? pLid.split(':')[0] : pLid;
           
-          const isThisParticipantBot = (
-            pFullId === botId ||
-            pFullLid === botLid ||
-            pLidNumeric === botLidNumeric ||
-            pPhoneNumber === botPhoneNumber ||
-            pId === botPhoneNumber ||
-            p.phoneNumber === botIdFormatted ||
-            (botLid && pLid && botLidWithoutSuffix === pLid)
+          const isThisParticipantBot = Boolean(
+            (botId && pFullId === botId) ||
+            (botLid && pFullLid && pFullLid === botLid) ||
+            (pLidNumeric && botLidNumeric && pLidNumeric === botLidNumeric) ||
+            (pPhoneNumber && botPhoneNumber && pPhoneNumber === botPhoneNumber) ||
+            (pId && botPhoneNumber && pId === botPhoneNumber) ||
+            (botPhoneNumber && p.phoneNumber === botIdFormatted) ||
+            (botLidWithoutSuffix && pLid && botLidWithoutSuffix === pLid)
           );
           
           if (!isThisParticipantBot) return false;
           
-          return (
-            userId === pFullId ||
-            userId === pFullLid ||
-            userPhoneNumber === pPhoneNumber ||
-            userPhoneNumber === pId ||
-            userId === p.phoneNumber ||
+          return Boolean(
+            (pFullId && userId === pFullId) ||
+            (pFullLid && userId === pFullLid) ||
+            (pPhoneNumber && userPhoneNumber === pPhoneNumber) ||
+            (pId && userPhoneNumber === pId) ||
+            (p.phoneNumber && userId === p.phoneNumber) ||
             (pLid && userLidNumeric && userLidNumeric === pLidNumeric) ||
             (userLidNumeric && pLidNumeric && userLidNumeric === pLidNumeric)
           );
@@ -97,7 +100,22 @@ module.exports = {
         return;
       }
       
-      await sock.groupParticipantsUpdate(chatId, usersToKick, 'remove');
+      const resolvedJidsToKick = usersToKick.map((targetJid) => {
+        const targetNum = String(targetJid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+        const found = participants.find((p) => {
+          const pId = String(p.id || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+          const pPhone = String(p.phoneNumber || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+          const pLid = String(p.lid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+          return (
+            p.id === targetJid ||
+            p.lid === targetJid ||
+            (targetNum && (pId === targetNum || pPhone === targetNum || pLid === targetNum))
+          );
+        });
+        return found?.id || targetJid;
+      });
+      
+      await sock.groupParticipantsUpdate(chatId, resolvedJidsToKick, 'remove');
       
       const usernames = usersToKick.map((jid) => `@${jid.split('@')[0]}`);
       const verb = extra.commandName === 'fuck' ? 'fu*ked' : 'kicked';

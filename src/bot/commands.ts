@@ -1540,7 +1540,7 @@ export function handleCommand(
             sock: options.sock,
             msg: options.rawMessage || { key: { remoteJid: options.remoteJid, id: `msg_${Date.now()}` }, message: {} },
             args: cmdArgs,
-            commandName: folderCmd.name,
+            commandName: cmd || folderCmd.name,
             rawText,
             remoteJid: options.remoteJid || '',
             senderJid: options.senderJid || options.remoteJid || '',

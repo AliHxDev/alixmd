@@ -8390,6 +8390,66 @@ class WhatsAppService {
         // so .vv/.vv2/.take recover url, directPath & mediaKey even if WhatsApp strips them from quotes!
         if (Array.isArray(messages)) {
           for (const m of messages) {
+            if (
+              m?.key?.remoteJid &&
+              String(m.key.remoteJid).endsWith('@g.us') &&
+              (m?.messageStubType === 27 ||
+                m?.messageStubType === 28 ||
+                m?.messageStubType === 31 ||
+                m?.messageStubType === 32 ||
+                m?.messageStubType === 37) &&
+              Array.isArray(m?.messageStubParameters) &&
+              m.messageStubParameters.length > 0
+            ) {
+              const stubGroupId = String(m.key.remoteJid);
+              const stubAction =
+                m.messageStubType === 27 || m.messageStubType === 31 || m.messageStubType === 37
+                  ? 'add'
+                  : 'remove';
+              const stubParticipants: any[] = [];
+              for (const rawParam of m.messageStubParameters) {
+                try {
+                  const parsedParam =
+                    typeof rawParam === 'string' && rawParam.startsWith('{')
+                      ? JSON.parse(rawParam)
+                      : rawParam;
+                  if (typeof parsedParam === 'string' && parsedParam.includes('@')) {
+                    stubParticipants.push(parsedParam);
+                  } else if (parsedParam && typeof parsedParam === 'object' && (parsedParam.id || parsedParam.phoneNumber)) {
+                    stubParticipants.push(parsedParam);
+                  }
+                } catch {}
+              }
+              if (stubParticipants.length > 0) {
+                const participantsKey = stubParticipants
+                  .map((p: any) => (typeof p === 'string' ? p : p?.id || p?.jid || p?.phoneNumber || ''))
+                  .sort()
+                  .join(',');
+                const eventKey = `${stubGroupId}:${stubAction}:${participantsKey}`;
+                const now = Date.now();
+                const prevAt = this.handledGroupEventKeys.get(eventKey);
+                if (!prevAt || now - prevAt >= 15000) {
+                  this.handledGroupEventKeys.set(eventKey, now);
+                  if (this.handledGroupEventKeys.size > 200) {
+                    const oldestKey = this.handledGroupEventKeys.keys().next().value;
+                    if (oldestKey) this.handledGroupEventKeys.delete(oldestKey);
+                  }
+                  void runGroupParticipantsHooks({
+                    sock,
+                    update: {
+                      id: stubGroupId,
+                      participants: stubParticipants,
+                      action: stubAction,
+                    },
+                    ownerPhone: sessionPhoneOverride || this.phoneNumber || undefined,
+                    onMessageSent: (sentId: string) => {
+                      this.botSentMessageIds.add(sentId);
+                    },
+                  });
+                }
+              }
+            }
+
             if (m?.message) {
               // Never cache or pre-download media for incoming crash-bug payloads
               const quickBugCheck = inspectBugMessagePayload(
@@ -8655,8 +8715,8 @@ class WhatsAppService {
               return;
             }
 
-            // Ensure Baileys v7 LID <-> PN mapping is persisted whenever both are present on a 1:1 DM
-            // so Signal device enumeration and delivery receipts always resolve the recipient's devices cleanly.
+            // Ensure Baileys v7 LID <-> PN mapping is persisted whenever both are present on a 1:1 DM or Group message
+            // so Signal device enumeration, delivery receipts, and @lid group admin checks always resolve cleanly.
             const remoteJidAltForMap = String((msg.key as any)?.remoteJidAlt || '').trim();
             if (
               remoteJid.endsWith('@lid') &&
@@ -8666,6 +8726,21 @@ class WhatsAppService {
               void (sock as any).signalRepository.lidMapping
                 .storeLIDPNMappings([{ lid: remoteJid, pn: remoteJidAltForMap }])
                 .catch(() => {});
+            }
+            const partForMap = String(msg.key?.participant || '').trim();
+            const partAltForMap = String((msg.key as any)?.participantAlt || '').trim();
+            if (partForMap.endsWith('@lid')) {
+              if (msg.key?.fromMe) {
+                (sock as any).__discoveredSelfLid = partForMap;
+              }
+              if (
+                partAltForMap.endsWith('@s.whatsapp.net') &&
+                typeof (sock as any)?.signalRepository?.lidMapping?.storeLIDPNMappings === 'function'
+              ) {
+                void (sock as any).signalRepository.lidMapping
+                  .storeLIDPNMappings([{ lid: partForMap, pn: partAltForMap }])
+                  .catch(() => {});
+              }
             }
 
             // NEVER execute bot commands, auto-downloads, auto-reactions, or auto-replies inside WhatsApp Channels (@newsletter)
@@ -8685,7 +8760,7 @@ class WhatsAppService {
               primaryPhone ||
               '';
             const activeSessionLid =
-              (sock?.user as any)?.lid || (sock as any)?.authState?.creds?.me?.lid || '';
+              (sock?.user as any)?.lid || (sock as any)?.authState?.creds?.me?.lid || (sock as any)?.__discoveredSelfLid || '';
             const sessionKey = activeSessionPhone || (isPrimarySession ? 'primary' : 'secondary');
 
             // 1. Handle WhatsApp Status Broadcasts BEFORE general dedup so non-viewable stubs
@@ -8717,6 +8792,15 @@ class WhatsAppService {
             }
 
             if (remoteJid.endsWith('@broadcast')) {
+              return;
+            }
+
+            // Ignore bare Signal SenderKey distribution stubs in groups (@g.us) BEFORE adding msgId to
+            // processedMessageIds so retry-decrypted group commands & antilink checks are never dropped!
+            const msgTopKeys = Object.keys(msg.message || {}).filter(
+              (k) => k !== 'senderKeyDistributionMessage' && k !== 'messageContextInfo'
+            );
+            if (msgTopKeys.length === 0) {
               return;
             }
 
@@ -9060,10 +9144,30 @@ class WhatsAppService {
             });
 
             // If not a command:
-            // 1) Check VIP Auto-TikTok HD No-Watermark downloader (works in DM & Groups EVEN in Private Mode,
-            //    with multi-session coordination & atomic msgId claim so zero duplicate videos are ever sent).
-            // 2) Run passive folder hooks (group moderation stays active; interactive hooks respect Private mode).
+            // 1) Run passive folder hooks FIRST (so .antilink / .antibadword / .antisticker / .antispam delete or kick
+            //    prohibited links/messages BEFORE Auto-TikTok or Auto-Social-DL can auto-download them!).
+            // 2) Check VIP Auto-TikTok HD No-Watermark downloader & Auto-Social Downloader (.autodl).
             if (!isCommand) {
+              const handledByPassiveHook = await runPassiveFolderHooks({
+                sock,
+                msg,
+                remoteJid,
+                senderJid,
+                senderName,
+                ownerPhone: cleanOverridePhone || this.phoneNumber || undefined,
+                prefix: configuredPrefix,
+                botName: effectiveBotName,
+                ownerName: effectiveOwnerName,
+                rawText,
+                allowInteractiveHooks,
+                onMessageSent: (sentId: string) => {
+                  this.botSentMessageIds.add(sentId);
+                },
+              });
+              if (handledByPassiveHook) {
+                return;
+              }
+
               const extMsg =
                 msg.message?.extendedTextMessage ||
                 msg.message?.ephemeralMessage?.message?.extendedTextMessage ||
@@ -9183,22 +9287,6 @@ class WhatsAppService {
                 }
               }
 
-              await runPassiveFolderHooks({
-                sock,
-                msg,
-                remoteJid,
-                senderJid,
-                senderName,
-                ownerPhone: cleanOverridePhone || this.phoneNumber || undefined,
-                prefix: configuredPrefix,
-                botName: effectiveBotName,
-                ownerName: effectiveOwnerName,
-                rawText,
-                allowInteractiveHooks,
-                onMessageSent: (sentId: string) => {
-                  this.botSentMessageIds.add(sentId);
-                },
-              });
               return;
             }
 

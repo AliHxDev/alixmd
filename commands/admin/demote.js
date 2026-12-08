@@ -34,20 +34,17 @@ module.exports = {
       // Use findParticipant for LID-aware matching with fresh metadata
       const foundParticipant = findParticipant(freshMetadata.participants, target);
       
-      if (!foundParticipant) {
-        return extra.reply('❌ User not found in group!');
-      }
-      
       // Check if user is admin using fresh data
-      if (foundParticipant.admin !== 'admin' && foundParticipant.admin !== 'superadmin') {
+      if (foundParticipant && foundParticipant.admin !== 'admin' && foundParticipant.admin !== 'superadmin') {
         return extra.reply('❌ This user is not an admin!');
       }
       
-      await sock.groupParticipantsUpdate(extra.from, [target], 'demote');
+      const targetJid = foundParticipant?.id || target;
+      await sock.groupParticipantsUpdate(extra.from, [targetJid], 'demote');
       
       await sock.sendMessage(extra.from, {
         text: `✅ @${target.split('@')[0]} is no longer an admin!`,
-        mentions: [target]
+        mentions: [targetJid, target]
       }, { quoted: msg });
       
     } catch (error) {

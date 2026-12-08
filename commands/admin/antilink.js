@@ -6,16 +6,19 @@ const database = require('../../database');
 
 module.exports = {
   name: 'antilink',
-  aliases: [],
+  aliases: ['antilinkon', 'antilinkoff'],
   category: 'admin',
-  description: 'Configure antilink protection (delete/kick)',
-  usage: '.antilink <on/off/set/get>',
+  description: 'Configure antilink protection (delete/warn/kick)',
+  usage: '.antilink <on/off/delete/warn/kick/set/get>',
   groupOnly: true,
   adminOnly: true,
-  botAdminNeeded: true,
+  botAdminNeeded: false,
   
   async execute(sock, msg, args, extra) {
     try {
+      const invokedCmd = String(extra?.commandName || '').toLowerCase();
+      if (!args[0] && invokedCmd === 'antilinkon') args = ['on'];
+      if (!args[0] && invokedCmd === 'antilinkoff') args = ['off'];
       if (!args[0]) {
         const settings = database.getGroupSettings(extra.from);
         const status = settings.antilink ? 'ON' : 'OFF';
