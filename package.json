@@ -15,7 +15,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist session",
     "lint": "tsc --noEmit",
-    "test": "node --test"
+    "test": "tsx --test"
   },
   "dependencies": {
     "@bochilteam/scraper": "^5.0.1",

@@ -41,11 +41,14 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const isProd = process.env.NODE_ENV === 'production';
-const isHerokuProd =
-  isProd ||
+const isExplicitHerokuOrApiOnly =
   Boolean(process.env.DYNO) ||
   Boolean(process.env.HEROKU_APP_NAME) ||
   process.env.API_ONLY === 'true';
+const distDir = path.resolve(__dirname, 'dist');
+const hasBuiltDistSpa = fs.existsSync(path.join(distDir, 'index.html'));
+const isHerokuProd =
+  isExplicitHerokuOrApiOnly || (isProd && !hasBuiltDistSpa);
 const cliPortIndex = process.argv.indexOf('--port');
 const cliPortArg =
   cliPortIndex !== -1 && process.argv[cliPortIndex + 1] ? process.argv[cliPortIndex + 1] : undefined;
@@ -352,7 +355,7 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
 }
 
 async function startServer() {
-  if (!isHerokuProd) {
+  if (!isProd && !isExplicitHerokuOrApiOnly) {
     // In local/AI Studio development preview, mount Vite middlewares
     const { createServer } = await import('vite');
     const vite = await createServer({
@@ -364,8 +367,14 @@ async function startServer() {
       appType: 'spa',
     });
     app.use(vite.middlewares);
+  } else if (!isHerokuProd && hasBuiltDistSpa) {
+    // Serve built React SPA in generic/AI Studio production deployments
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
   } else {
-    // On Heroku production: serve lightweight status & direct links to /bot and /bot/admin
+    // On Heroku / API-only production: serve lightweight status & direct links to /bot and /bot/admin
     app.get('*', (req, res) => {
       const host = (req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`) as string;
       const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
