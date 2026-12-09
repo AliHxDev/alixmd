@@ -1019,43 +1019,210 @@ async function fetchChannelPictureUrl(sock, meta, jid) {
   return winner || '';
 }
 
-async function sendChannelInfoCard(sock, chatId, msg, card, meta, jid, fallbackReply) {
-  const picUrl = await fetchChannelPictureUrl(sock, meta, jid);
-
-  if (picUrl && typeof sock?.sendMessage === 'function') {
-    const cachedPic = pictureBufferCache.get(picUrl);
-    if (cachedPic && cachedPic.expiresAt > Date.now() && Buffer.isBuffer(cachedPic.buf)) {
-      try {
-        await sock.sendMessage(chatId, { image: cachedPic.buf, caption: card }, { quoted: msg });
-        return { sentImage: true, picUrl };
-      } catch {}
-    }
-
-    // Fast buffer download (2.4s cap) for crisp delivery on WhatsApp; falls back to URL send immediately
-    try {
-      const axios = require('axios');
-      const imgRes = await axios.get(picUrl, {
-        responseType: 'arraybuffer',
-        timeout: 2400,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
-        },
-      });
-      const contentType = String(imgRes?.headers?.['content-type'] || '').toLowerCase();
-      const buf = Buffer.from(imgRes.data || '');
-      if (buf.length > 256 && (!contentType || contentType.startsWith('image/') || contentType.includes('octet-stream'))) {
-        if (buf.length <= 512 * 1024) {
-          if (pictureBufferCache.size >= MAX_PIC_BUF_CACHE) {
-            const oldest = pictureBufferCache.keys().next().value;
-            if (oldest) pictureBufferCache.delete(oldest);
-          }
-          pictureBufferCache.set(picUrl, { buf, expiresAt: Date.now() + PIC_BUF_CACHE_TTL_MS });
+async function downloadChannelPictureBuffer(picUrl) {
+  if (!picUrl) return null;
+  const cachedPic = pictureBufferCache.get(picUrl);
+  if (cachedPic && cachedPic.expiresAt > Date.now() && Buffer.isBuffer(cachedPic.buf)) {
+    return cachedPic.buf;
+  }
+  try {
+    const axios = require('axios');
+    const imgRes = await axios.get(picUrl, {
+      responseType: 'arraybuffer',
+      timeout: 2400,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+      },
+    });
+    const contentType = String(imgRes?.headers?.['content-type'] || '').toLowerCase();
+    const buf = Buffer.from(imgRes.data || '');
+    if (buf.length > 256 && (!contentType || contentType.startsWith('image/') || contentType.includes('octet-stream'))) {
+      if (buf.length <= 512 * 1024) {
+        if (pictureBufferCache.size >= MAX_PIC_BUF_CACHE) {
+          const oldest = pictureBufferCache.keys().next().value;
+          if (oldest) pictureBufferCache.delete(oldest);
         }
-        await sock.sendMessage(chatId, { image: buf, caption: card }, { quoted: msg });
-        return { sentImage: true, picUrl };
+        pictureBufferCache.set(picUrl, { buf, expiresAt: Date.now() + PIC_BUF_CACHE_TTL_MS });
       }
-    } catch {
-      // Fall through to direct URL image send
+      return buf;
+    }
+  } catch {}
+  return null;
+}
+
+async function sendInteractiveChannelCardWithCopy(sock, chatId, msg, card, targetNewsletterJid, picBuf, picUrl) {
+  if (!targetNewsletterJid || typeof sock?.relayMessage !== 'function') return null;
+
+  let baileys = null;
+  try {
+    const baileysBridge = require('../lib/baileysBridge.cjs');
+    baileys = baileysBridge.getBaileys();
+  } catch {}
+  if (!baileys) {
+    try {
+      baileys = require('@whiskeysockets/baileys');
+    } catch {}
+  }
+
+  const proto = baileys?.proto;
+  const generateWAMessageFromContent = baileys?.generateWAMessageFromContent;
+  const prepareWAMessageMedia = baileys?.prepareWAMessageMedia;
+  if (!proto?.Message?.InteractiveMessage || typeof generateWAMessageFromContent !== 'function') {
+    return null;
+  }
+
+  let headerObj = {
+    title: '',
+    subtitle: '',
+    hasMediaAttachment: false,
+  };
+
+  if (
+    (picBuf || picUrl) &&
+    typeof sock?.waUploadToServer === 'function' &&
+    typeof prepareWAMessageMedia === 'function'
+  ) {
+    try {
+      const prepared = await withTimeout(
+        prepareWAMessageMedia(
+          { image: picBuf || { url: picUrl } },
+          { upload: sock.waUploadToServer, mediaUploadTimeoutMs: 6000 }
+        ),
+        6000,
+        'Interactive channel image upload timeout'
+      );
+      if (prepared?.imageMessage) {
+        headerObj = {
+          title: '',
+          subtitle: '',
+          hasMediaAttachment: true,
+          imageMessage: prepared.imageMessage,
+        };
+      }
+    } catch {}
+  }
+
+  // If the caller's channel card has a profile picture available but waUploadToServer isn't available
+  // (e.g. lightweight mock socket without upload), let caller decide whether to use interactive or image fallback
+  const botName = config.botName || 'ALI-MD BOT';
+  const bodyWithoutFooter = String(card || '')
+    .replace(/\n\n>\s*⚡\s*_?Powered by[^\n]*$/i, '')
+    .trim();
+
+  const copyButtons = [
+    {
+      name: 'cta_copy',
+      buttonParamsJson: JSON.stringify({
+        display_text: '📋 Copy Newsletter JID',
+        id: `copy_cid_${targetNewsletterJid}`,
+        copy_code: targetNewsletterJid,
+      }),
+    },
+  ];
+
+  const interactiveMessage = proto.Message.InteractiveMessage.create({
+    body: proto.Message.InteractiveMessage.Body.create({ text: bodyWithoutFooter || card }),
+    footer: proto.Message.InteractiveMessage.Footer.create({
+      text: `⚡ Powered by ${botName}`,
+    }),
+    header: proto.Message.InteractiveMessage.Header.create(headerObj),
+    nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
+      buttons: copyButtons,
+      messageParamsJson: JSON.stringify({
+        from: 'api',
+        templateId: `cid_${Date.now()}`,
+      }),
+    }),
+  });
+
+  const messageContent = {
+    viewOnceMessage: {
+      message: {
+        messageContextInfo: {
+          deviceListMetadata: {},
+          deviceListMetadataVersion: 2,
+        },
+        interactiveMessage,
+      },
+    },
+  };
+
+  const waMsg = generateWAMessageFromContent(chatId, messageContent, {
+    quoted: msg,
+    userJid: sock.user?.id || '123456789@s.whatsapp.net',
+  });
+
+  await withTimeout(
+    sock.relayMessage(chatId, waMsg.message, {
+      messageId: waMsg.key.id,
+      additionalNodes: [
+        {
+          tag: 'biz',
+          attrs: {},
+          content: [
+            {
+              tag: 'interactive',
+              attrs: { type: 'native_flow', v: '1' },
+              content: [
+                {
+                  tag: 'native_flow',
+                  attrs: { v: '9', name: 'mixed' },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }),
+    5000,
+    'Interactive channel relay timeout'
+  );
+
+  return {
+    sentImage: Boolean(headerObj.hasMediaAttachment),
+    sentInteractive: true,
+    picUrl: picUrl || '',
+    copiedJid: targetNewsletterJid,
+  };
+}
+
+async function sendChannelInfoCard(sock, chatId, msg, card, meta, jid, fallbackReply) {
+  const targetNewsletterJid = String(jid || meta?.jid || meta?.id || '').trim();
+  const picUrl = await fetchChannelPictureUrl(sock, meta, targetNewsletterJid);
+  const picBuf = picUrl ? await downloadChannelPictureBuffer(picUrl) : null;
+
+  // Primary: Native WhatsApp Interactive Card with Channel Profile Picture + One-Tap "Copy Newsletter JID" button!
+  // Only attempt when socket supports relayMessage (and if a picture exists, waUploadToServer so we never drop the DP).
+  const canRelayInteractive =
+    Boolean(targetNewsletterJid) &&
+    typeof sock?.relayMessage === 'function' &&
+    (!picUrl || typeof sock?.waUploadToServer === 'function');
+
+  if (canRelayInteractive) {
+    try {
+      const interactiveResult = await sendInteractiveChannelCardWithCopy(
+        sock,
+        chatId,
+        msg,
+        card,
+        targetNewsletterJid,
+        picBuf,
+        picUrl
+      );
+      if (interactiveResult?.sentInteractive) {
+        return interactiveResult;
+      }
+    } catch {}
+  }
+
+  // Fallback 1: Image + Caption card (when relayMessage isn't supported or interactive relay fails)
+  if (picUrl && typeof sock?.sendMessage === 'function') {
+    if (picBuf) {
+      try {
+        await sock.sendMessage(chatId, { image: picBuf, caption: card }, { quoted: msg });
+        return { sentImage: true, sentInteractive: false, picUrl };
+      } catch {}
     }
 
     try {
@@ -1064,18 +1231,19 @@ async function sendChannelInfoCard(sock, chatId, msg, card, meta, jid, fallbackR
         3000,
         'Channel image send timeout'
       );
-      return { sentImage: true, picUrl };
+      return { sentImage: true, sentInteractive: false, picUrl };
     } catch {
       // Fall through to text reply
     }
   }
 
+  // Fallback 2: Clean text card
   if (typeof fallbackReply === 'function') {
     await fallbackReply(card);
   } else if (typeof sock?.sendMessage === 'function') {
     await sock.sendMessage(chatId, { text: card }, { quoted: msg });
   }
-  return { sentImage: false, picUrl: '' };
+  return { sentImage: false, sentInteractive: false, picUrl: '' };
 }
 
 module.exports = {

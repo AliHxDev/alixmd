@@ -410,13 +410,17 @@ export function sanitizeOutgoingMessageProto(
   // JSON.stringify/parse strips Symbol metadata and corrupts Uint8Array/Buffer media keys.
   const SOUND_STICKER_SYM = Symbol.for('sigma.soundStickerMeta');
   if (
+    options.preserveChannelData ||
     message[SOUND_STICKER_SYM] ||
     message?.stickerMessage?.[SOUND_STICKER_SYM] ||
     message?.audioStickerMessage?.message?.stickerMessage?.audioMessage ||
     message?.stickerMessage?.audioMessage ||
     message?.lottieStickerMessage ||
     message?.stickerMessage ||
-    message?.messageContextInfo?.messageAssociation
+    message?.messageContextInfo?.messageAssociation ||
+    message?.viewOnceMessage?.message?.interactiveMessage?.header?.hasMediaAttachment ||
+    message?.viewOnceMessage?.message?.interactiveMessage?.header?.imageMessage ||
+    message?.viewOnceMessage?.message?.interactiveMessage?.header?.videoMessage
   ) {
     return message;
   }

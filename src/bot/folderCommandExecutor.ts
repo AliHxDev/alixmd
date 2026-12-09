@@ -690,7 +690,12 @@ function wrapSocketForTracking(
             const brand = buildBrandConfig(liveSettings);
             finalMessage = sanitizeOutgoingMessageProto(message, brand, { allowChannelForward, preserveChannelData });
           } catch {}
-          return await target.relayMessage(jid, finalMessage, sendOpts);
+          const relayedId = await target.relayMessage(jid, finalMessage, sendOpts);
+          const effectiveId = sendOpts?.messageId || (typeof relayedId === 'string' ? relayedId : null);
+          if (effectiveId && onMessageSent) {
+            onMessageSent(effectiveId, '[Interactive Response]');
+          }
+          return relayedId;
         };
       }
       if (prop === 'profilePictureUrl' && typeof target.profilePictureUrl === 'function') {

@@ -646,6 +646,109 @@ test('.getcid and .chinfo preserve the looked-up Channel Link and Newsletter JID
   assert.equal(botDb.isCommandDeleted('chinfo'), false);
 });
 
+test('.getcid and .chinfo attach a native WhatsApp Copy Newsletter JID (cta_copy) button alongside the channel profile picture header', async () => {
+  const { handleCommand } = await import('../bot/commands.ts');
+  const http = await import('http');
+  const sharpMod = (await import('sharp')).default;
+
+  // Serve a real tiny PNG locally as the channel's profile picture
+  const tinyPng = await sharpMod({
+    create: { width: 64, height: 64, channels: 4, background: { r: 16, g: 185, b: 129, alpha: 1 } },
+  })
+    .png()
+    .toBuffer();
+
+  const imgSrv = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'image/png' });
+    res.end(tinyPng);
+  });
+  await new Promise<void>((resolve) => imgSrv.listen(0, '127.0.0.1', () => resolve()));
+  const imgPort = (imgSrv.address() as any).port;
+
+  try {
+    const relayed: Array<{ jid: string; message: any; opts: any }> = [];
+    const sentMsgs: Array<{ jid: string; content: any }> = [];
+    const sentIds: string[] = [];
+
+    const mockSock: any = {
+      user: { id: '923001234567:1@s.whatsapp.net' },
+      async newsletterMetadata(type: string, key: string) {
+        if (type === 'invite' && key === '0029VbCopyBtnTest12345') {
+          return {
+            id: '120363409033956049@newsletter',
+            thread_metadata: {
+              name: { text: 'Mr SAQIB 4' },
+              subscribers_count: '5000',
+              invite: '0029VbCopyBtnTest12345',
+              picture: { url: `http://127.0.0.1:${imgPort}/dp.png` },
+            },
+          };
+        }
+        return null;
+      },
+      async waUploadToServer() {
+        return {
+          mediaUrl: 'https://mmg.whatsapp.net/v/t62.7118-24/mock_channel_dp',
+          directPath: '/v/t62.7118-24/mock_channel_dp',
+        };
+      },
+      async relayMessage(jid: string, message: any, opts: any) {
+        relayed.push({ jid, message, opts });
+        return opts?.messageId || `relay_${relayed.length}`;
+      },
+      async sendMessage(jid: string, content: any) {
+        sentMsgs.push({ jid, content });
+        return { key: { id: `m_${sentMsgs.length}` } };
+      },
+    };
+
+    await handleCommand('.getcid https://whatsapp.com/channel/0029VbCopyBtnTest12345', {
+      sock: mockSock,
+      senderName: 'Ali',
+      remoteJid: '923001234567@s.whatsapp.net',
+      senderJid: '923001234567@s.whatsapp.net',
+      ownerPhone: '923001234567',
+      onMessageSent: (id) => sentIds.push(id),
+      rawMessage: {
+        key: { id: 'm_copy_btn_1', remoteJid: '923001234567@s.whatsapp.net', fromMe: true },
+        message: { conversation: '.getcid https://whatsapp.com/channel/0029VbCopyBtnTest12345' },
+      },
+    });
+
+    assert.equal(relayed.length, 1, 'Expected .getcid to relay an interactive card with Copy Newsletter JID button');
+    const interactive = relayed[0].message?.viewOnceMessage?.message?.interactiveMessage;
+    assert.ok(interactive, 'Expected viewOnceMessage.message.interactiveMessage payload');
+    assert.equal(interactive.header?.hasMediaAttachment, true, 'Expected channel profile picture attached to header');
+    assert.ok(
+      interactive.header?.imageMessage?.mediaKey instanceof Uint8Array ||
+        Buffer.isBuffer(interactive.header?.imageMessage?.mediaKey),
+      'Expected binary imageMessage.mediaKey to remain intact (not corrupted by JSON stringify)'
+    );
+
+    const bodyText = String(interactive.body?.text || '');
+    assert.ok(bodyText.includes('Mr SAQIB 4'));
+    assert.ok(bodyText.includes('120363409033956049@newsletter'));
+    assert.ok(bodyText.includes('https://whatsapp.com/channel/0029VbCopyBtnTest12345'));
+
+    const btns = interactive.nativeFlowMessage?.buttons || [];
+    assert.equal(btns.length, 1);
+    assert.equal(btns[0].name, 'cta_copy');
+    const params = JSON.parse(btns[0].buttonParamsJson);
+    assert.equal(params.copy_code, '120363409033956049@newsletter');
+    assert.match(params.display_text, /Copy/i);
+
+    // Verify biz/native_flow additionalNodes required for WhatsApp Android/iOS rendering
+    const bizNode = relayed[0].opts?.additionalNodes?.[0];
+    assert.equal(bizNode?.tag, 'biz');
+    assert.equal(bizNode?.content?.[0]?.tag, 'interactive');
+    assert.equal(bizNode?.content?.[0]?.content?.[0]?.tag, 'native_flow');
+    assert.ok(sentIds.length >= 1, 'Expected relayed interactive message ID to be tracked via onMessageSent');
+  } finally {
+    imgSrv.close();
+  }
+});
+
+
 
 
 
