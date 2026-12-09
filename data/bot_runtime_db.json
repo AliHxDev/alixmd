@@ -236,7 +236,7 @@
       "mute": false,
       "nsfw": false,
       "autosticker": false,
-      "_updatedAt": 1796803922432
+      "_updatedAt": 1796814143329
     },
     "923005559988::120363999000111222@g.us": {
       "antilink": false,
@@ -272,5 +272,5 @@
   "warnings": {},
   "global": {},
   "sudo": [],
-  "updatedAt": 1796803923885
+  "updatedAt": 1796814143329
 }

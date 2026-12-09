@@ -199,6 +199,39 @@ function installSoundStickerProtoPatch(explicitProto = null) {
 }
 
 /**
+ * Detects whether a WebP buffer is animated by inspecting the RIFF/WEBP container
+ * for VP8X animation flag (bit 1 = 0x02) or ANIM/ANMF chunks.
+ */
+function detectAnimatedWebp(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 24) return false;
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WEBP') {
+    return false;
+  }
+  let offset = 12;
+  let anmfCount = 0;
+  let hasAnim = false;
+  while (offset + 8 <= buf.length) {
+    const chunkId = buf.toString('ascii', offset, offset + 4);
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    if (chunkId === 'VP8X' && offset + 12 <= buf.length) {
+      const flags = buf[offset + 8];
+      if ((flags & 0x02) !== 0) {
+        hasAnim = true;
+      }
+    } else if (chunkId === 'ANIM') {
+      hasAnim = true;
+    } else if (chunkId === 'ANMF') {
+      anmfCount += 1;
+      if (anmfCount >= 2) return true;
+    }
+    const step = 8 + chunkSize + (chunkSize & 1);
+    if (step <= 8 || offset + step > buf.length + 1) break;
+    offset += step;
+  }
+  return hasAnim && anmfCount >= 1;
+}
+
+/**
  * Send a WhatsApp native Sound Sticker (field 134 audioStickerMessage).
  * Requires WebP stickerBuffer and clean OGG/Opus audioBuffer ('audio/ogg; codecs=opus', <= ~950KB).
  */
@@ -210,6 +243,7 @@ async function sendSoundStickerMessage(
     audioBuffer,
     durationSec = null,
     emoji = '🎵',
+    isAnimated = undefined,
     quoted = null,
     cacheMessage = null,
   }
@@ -237,8 +271,14 @@ async function sendSoundStickerMessage(
 
   installSoundStickerProtoPatch(proto);
 
+  const animatedSticker =
+    typeof isAnimated === 'boolean' ? isAnimated : detectAnimatedWebp(stickerBuffer);
+
   const [stickerPrep, audioPrep] = await Promise.all([
-    prepareWAMessageMedia({ sticker: stickerBuffer }, { upload: sock.waUploadToServer }),
+    prepareWAMessageMedia(
+      { sticker: stickerBuffer, isAnimated: animatedSticker },
+      { upload: sock.waUploadToServer }
+    ),
     prepareWAMessageMedia(
       { audio: audioBuffer, mimetype: 'audio/ogg; codecs=opus', ptt: false },
       { upload: sock.waUploadToServer }
@@ -258,6 +298,13 @@ async function sendSoundStickerMessage(
   const audioObj = proto.Message.AudioMessage.toObject
     ? proto.Message.AudioMessage.toObject(audioPrep.audioMessage)
     : { ...audioPrep.audioMessage };
+
+  // WhatsApp requires isAnimated=true, width/height=512, and mimetype='image/webp' to animate video sound stickers
+  stickerObj.mimetype = 'image/webp';
+  stickerObj.isAnimated = Boolean(animatedSticker);
+  if (!stickerObj.width) stickerObj.width = 512;
+  if (!stickerObj.height) stickerObj.height = 512;
+  if (!stickerObj.stickerSentTs) stickerObj.stickerSentTs = Date.now();
 
   // WhatsApp strictly checks exact 'audio/ogg; codecs=opus' mimetype and unset ptt for sound stickers
   audioObj.mimetype = 'audio/ogg; codecs=opus';
@@ -309,6 +356,7 @@ async function sendSoundStickerMessage(
 
 module.exports = {
   SOUND_STICKER_SYM,
+  detectAnimatedWebp,
   installSoundStickerProtoPatch,
   sendSoundStickerMessage,
 };

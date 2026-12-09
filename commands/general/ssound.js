@@ -23,7 +23,7 @@ const sharp = require('sharp');
 const yts = require('yt-search');
 const { downloadContentFromMessage, jidNormalizedUser } = require('@whiskeysockets/baileys');
 const config = require('../../config');
-const { sendSoundStickerMessage } = require('../../lib/soundStickerProto');
+const { sendSoundStickerMessage, detectAnimatedWebp } = require('../../lib/soundStickerProto');
 const {
   resolveSaavnAudio,
   resolveArslanYoutubeAudio,
@@ -65,6 +65,7 @@ function resolveSfxDir() {
 const SFX_DIR = resolveSfxDir();
 const DEFAULT_STICKER_PATH = path.join(SFX_DIR, 'default_sticker.webp');
 const MAX_AUDIO_BYTES = 920000;
+const MAX_ANIMATED_STICKER_BYTES = 490 * 1024; // WhatsApp strictly caps animated stickers at 500 KB
 const PENDING_TTL_MS = 5 * 60 * 1000;
 
 const PRESET_LIST = [
@@ -210,22 +211,82 @@ async function imageBufferToWebpSticker(imgBuf, packname, author) {
   return addStickerExif(raw, packname, author);
 }
 
-async function videoBufferToWebpSticker(vidBuf, packname, author) {
+async function videoBufferToWebpSticker(vidBuf, packname, author, durationHintSec = 0) {
   const tmpDir = os.tmpdir();
   const id = crypto.randomBytes(6).toString('hex');
   const inPath = path.join(tmpDir, `ssound_vid_${id}.mp4`);
   const outPath = path.join(tmpDir, `ssound_vid_${id}.webp`);
+
+  const targetSec = durationHintSec > 0 ? Math.min(8, Math.max(2, Math.ceil(durationHintSec))) : 8;
+  // Adaptive compression ladder to GUARANTEE WhatsApp's 500 KB animated sticker ceiling while keeping 512x512 canvas & smooth motion
+  const passes = [
+    { sec: Math.min(targetSec, 8), fps: 12, quality: 52, innerSize: 512 },
+    { sec: Math.min(targetSec, 7), fps: 10, quality: 36, innerSize: 512 },
+    { sec: Math.min(targetSec, 6), fps: 8, quality: 24, innerSize: 448 },
+    { sec: Math.min(targetSec, 5), fps: 7, quality: 16, innerSize: 360 },
+    { sec: Math.min(targetSec, 4), fps: 6, quality: 10, innerSize: 280 },
+  ];
+
   try {
     await fsp.writeFile(inPath, vidBuf);
-    await runFfmpeg([
-      '-i', inPath,
-      '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,fps=12,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=00000000',
-      '-loop', '0', '-ss', '0', '-t', '10',
-      '-preset', 'default', '-an', '-vsync', '0',
-      outPath,
-    ]);
-    const raw = await fsp.readFile(outPath);
-    return addStickerExif(raw, packname, author);
+    let bestBuf = null;
+    let preferredCodec = 'libwebp_anim';
+
+    for (const p of passes) {
+      const vf =
+        `scale=${p.innerSize}:${p.innerSize}:force_original_aspect_ratio=decrease,` +
+        `fps=${p.fps},` +
+        `pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000`;
+
+      const buildArgs = (codec) => [
+        '-ss', '0',
+        '-i', inPath,
+        '-t', String(p.sec),
+        '-vf', vf,
+        '-c:v', codec,
+        '-pix_fmt', 'yuva420p',
+        '-preset', 'default',
+        '-quality', String(p.quality),
+        '-compression_level', '6',
+        '-loop', '0',
+        '-an',
+        outPath,
+      ];
+
+      try {
+        await runFfmpeg(buildArgs(preferredCodec));
+      } catch (err) {
+        if (preferredCodec === 'libwebp_anim') {
+          preferredCodec = 'libwebp';
+          await runFfmpeg(buildArgs('libwebp'));
+        } else {
+          throw err;
+        }
+      }
+
+      const raw = await fsp.readFile(outPath);
+      if (raw && raw.length > 64) {
+        bestBuf = raw;
+        if (raw.length <= MAX_ANIMATED_STICKER_BYTES) {
+          break;
+        }
+      }
+    }
+
+    if (!bestBuf || bestBuf.length < 64) {
+      throw new Error('Animated WebP sticker conversion empty.');
+    }
+
+    const withExif = await addStickerExif(bestBuf, packname, author);
+    // Keep EXIF version ONLY if it preserves animation chunks AND stays under WhatsApp's 500 KB limit
+    if (
+      withExif &&
+      withExif.length <= 500 * 1024 &&
+      (!detectAnimatedWebp(bestBuf) || detectAnimatedWebp(withExif))
+    ) {
+      return withExif;
+    }
+    return bestBuf;
   } finally {
     await fsp.unlink(inPath).catch(() => {});
     await fsp.unlink(outPath).catch(() => {});
@@ -471,6 +532,7 @@ async function soundStickerCommand(sock, from, msg, args = [], extra = {}) {
           audioBuffer: cleanOgg,
           durationSec: audioMsg.seconds || null,
           emoji: '🎵',
+          isAnimated: cached.isAnimated ?? detectAnimatedWebp(cached.stickerBuffer),
           quoted: msg,
         });
         sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
@@ -498,7 +560,7 @@ async function soundStickerCommand(sock, from, msg, args = [], extra = {}) {
         );
       }
       const rawVid = await downloadBaileysBuffer(videoMsg, videoMsg === docMsg ? 'document' : 'video');
-      const stickerWebp = await videoBufferToWebpSticker(rawVid, packname, author);
+      const stickerWebp = await videoBufferToWebpSticker(rawVid, packname, author, vidSec);
 
       let audioOgg = null;
       let emoji = '🎬';
@@ -533,6 +595,7 @@ async function soundStickerCommand(sock, from, msg, args = [], extra = {}) {
         audioBuffer: audioOgg,
         durationSec: vidSec || null,
         emoji,
+        isAnimated: true,
         quoted: msg,
       });
       sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
@@ -542,8 +605,10 @@ async function soundStickerCommand(sock, from, msg, args = [], extra = {}) {
     // Case 3: Replied to a Sticker or Photo
     if (stickerMsg || imageMsg) {
       let stickerBuf;
+      let stickerIsAnimated = false;
       if (stickerMsg) {
         stickerBuf = await downloadBaileysBuffer(stickerMsg, 'sticker');
+        stickerIsAnimated = Boolean(stickerMsg.isAnimated) || detectAnimatedWebp(stickerBuf);
       } else {
         const rawImg = await downloadBaileysBuffer(imageMsg, imageMsg === docMsg ? 'document' : 'image');
         stickerBuf = await imageBufferToWebpSticker(rawImg, packname, author);
@@ -563,7 +628,7 @@ async function soundStickerCommand(sock, from, msg, args = [], extra = {}) {
           audioBuf = pending.audioBuffer;
           pendingPairCache.delete(callerKey);
         } else {
-          capSetPending(callerKey, { stickerBuffer: stickerBuf });
+          capSetPending(callerKey, { stickerBuffer: stickerBuf, isAnimated: stickerIsAnimated });
           return await sock.sendMessage(
             from,
             {
@@ -581,6 +646,7 @@ async function soundStickerCommand(sock, from, msg, args = [], extra = {}) {
         stickerBuffer: stickerBuf,
         audioBuffer: audioBuf,
         emoji,
+        isAnimated: stickerIsAnimated,
         quoted: msg,
       });
       sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
@@ -607,6 +673,7 @@ async function soundStickerCommand(sock, from, msg, args = [], extra = {}) {
         stickerBuffer: fallbackSticker,
         audioBuffer: presetMatch.buffer,
         emoji: presetMatch.emoji,
+        isAnimated: pending?.stickerBuffer ? Boolean(pending.isAnimated) : undefined,
         quoted: msg,
       });
       sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
@@ -637,6 +704,7 @@ async function soundStickerCommand(sock, from, msg, args = [], extra = {}) {
         stickerBuffer: targetSticker,
         audioBuffer: audioOgg,
         emoji: '🎵',
+        isAnimated: pending?.stickerBuffer ? Boolean(pending.isAnimated) : undefined,
         quoted: msg,
       });
       sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});

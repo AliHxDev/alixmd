@@ -3728,10 +3728,22 @@ test('Antisticker catches Audio Stickers, Lottie/ephemeral/view-once stickers wi
     const decodedDirect = proto.Message.decode(sigmaRelay.encodedBytes);
     assert.ok(decodedDirect?.audioStickerMessage?.message?.stickerMessage, 'Decoded Field 134 audioStickerMessage missing');
     assert.equal(decodedDirect.stickerMessage?.emojis, '🗿');
+    assert.equal(decodedDirect.stickerMessage?.mimetype, 'image/webp');
+    assert.equal(Boolean(decodedDirect.stickerMessage?.isAnimated), false, 'Static preset sound sticker must not be marked animated');
+    assert.equal(decodedDirect.stickerMessage?.width, 512);
+    assert.equal(decodedDirect.stickerMessage?.height, 512);
     assert.equal(decodedDirect.stickerMessage?.audioMessage?.mimetype, 'audio/ogg; codecs=opus');
     assert.equal(Boolean(decodedDirect.stickerMessage?.audioMessage?.ptt), false, 'Sound sticker audio ptt must be unset');
     // Also verify detectStickerOrAudioSticker catches decoded native Field 134 Sound Stickers!
     assert.equal(detectStickerOrAudioSticker(decodedDirect).kind, 'audio_sticker');
+
+    const soundStickerProtoMod: any = await import('../bot-runtime/lib/soundStickerProto.cjs');
+    const detectAnimatedWebp = soundStickerProtoMod.detectAnimatedWebp || soundStickerProtoMod.default?.detectAnimatedWebp;
+    assert.equal(
+      detectAnimatedWebp(fsMod.readFileSync(pathMod.join(sfxDir, 'default_sticker.webp'))),
+      false,
+      'Static default_sticker.webp must not be detected as animated'
+    );
 
     // Verify nested deviceSentMessage (Self-DM) encode + decode round-trip!
     const wrappedBytes = proto.Message.encode({
@@ -3801,6 +3813,20 @@ test('Antisticker catches Audio Stickers, Lottie/ephemeral/view-once stickers wi
         const decodedVidStk = proto.Message.decode(relayed[relayed.length - 1].encodedBytes);
         assert.equal(decodedVidStk?.stickerMessage?.audioMessage?.mimetype, 'audio/ogg; codecs=opus');
         assert.equal(decodedVidStk?.stickerMessage?.emojis, '🎬');
+        assert.equal(decodedVidStk?.stickerMessage?.isAnimated, true, 'Video sound sticker MUST set isAnimated=true');
+        assert.equal(
+          decodedVidStk?.audioStickerMessage?.message?.stickerMessage?.isAnimated,
+          true,
+          'Inner Field 134 video stickerMessage MUST preserve isAnimated=true'
+        );
+        assert.equal(decodedVidStk?.stickerMessage?.mimetype, 'image/webp');
+        assert.equal(decodedVidStk?.stickerMessage?.width, 512);
+        assert.equal(decodedVidStk?.stickerMessage?.height, 512);
+        const rawVidStickerBytes = Number(decodedVidStk?.stickerMessage?.fileLength || 0);
+        assert.ok(
+          rawVidStickerBytes > 100 && rawVidStickerBytes <= 500 * 1024,
+          `Animated video sound sticker must stay under WhatsApp 500KB limit (got ${rawVidStickerBytes} bytes)`
+        );
       } finally {
         encSrv.close();
       }
