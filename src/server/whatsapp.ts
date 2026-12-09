@@ -61,6 +61,9 @@ import {
   findMatchingAutoReactRule,
   extractNewsletterPostInfo,
   boostChannelPostAcrossSessions,
+  mergeBoostResults,
+  normalizeNewsletterJidStrict,
+  type BoostPostResult,
   type LiveBoostSession,
 } from '../bot/channelAutoReact.ts';
 import { findFeiCommand } from '../bot/commandCatalog.ts';
@@ -175,6 +178,7 @@ import {
 } from '../utils/mediaCache.ts';
 import {
   clusterBalancer,
+  normalizeWorkerBaseUrl,
   parseClusterWorkerUrls,
   resolveEffectiveClusterWorkerUrls,
   resolveEffectiveLocalMaxSessions,
@@ -6549,8 +6553,125 @@ class WhatsAppService {
   }
 
   /**
+   * Collects every currently connected local WhatsApp socket on this server
+   * (primary session + all connected secondary sessions).
+   */
+  public getLocalLiveBoostSessions(): LiveBoostSession[] {
+    const sessions: LiveBoostSession[] = [];
+    if (this.sock && this.connectionState === 'open') {
+      sessions.push({
+        number: this.phoneNumber || 'primary',
+        sock: this.sock,
+      });
+    }
+    for (const [phone, info] of this.secondarySessions.entries()) {
+      if (info?.sock) {
+        sessions.push({ number: phone, sock: info.sock });
+      }
+    }
+    return sessions;
+  }
+
+  /**
+   * Boosts a WhatsApp Channel post using all connected sessions on THIS server node.
+   * Called both locally and via authenticated POST /api/cluster/channel/boost from peer servers.
+   */
+  public async boostLocalSessionsForChannel(params: {
+    jid: string;
+    serverId: string;
+    emojis?: string[];
+    sessionOffset?: number;
+    minDelayMs?: number;
+    maxDelayMs?: number;
+    skipDedup?: boolean;
+    fallbackSock?: WASocket;
+  }): Promise<BoostPostResult> {
+    const jid = normalizeNewsletterJidStrict(params.jid);
+    const serverId = String(params.serverId || '').trim();
+    if (!jid || !serverId) {
+      return {
+        jid,
+        serverId,
+        totalSessions: 0,
+        reactedCount: 0,
+        emojiBreakdown: {},
+        errors: [],
+      };
+    }
+
+    if (!params.skipDedup) {
+      const now = Date.now();
+      const dedupKey = `${jid}:${serverId}`;
+      const prevTs = this.channelAutoReactDedup.get(dedupKey) || 0;
+      if (prevTs && now - prevTs < 10 * 60_000) {
+        return {
+          jid,
+          serverId,
+          totalSessions: 0,
+          reactedCount: 0,
+          emojiBreakdown: {},
+          errors: [],
+        };
+      }
+      this.channelAutoReactDedup.set(dedupKey, now);
+      if (this.channelAutoReactDedup.size > 500) {
+        const oldestKey = this.channelAutoReactDedup.keys().next().value;
+        if (oldestKey) this.channelAutoReactDedup.delete(oldestKey);
+      }
+    }
+
+    const sessions = this.getLocalLiveBoostSessions();
+    if (sessions.length === 0 && params.fallbackSock) {
+      const trigPhone =
+        String((params.fallbackSock as any)?.__sessionPhoneOverride || params.fallbackSock?.user?.id || 'primary')
+          .split(':')[0]
+          .split('@')[0]
+          .replace(/\D/g, '') || 'primary';
+      sessions.push({ number: trigPhone, sock: params.fallbackSock });
+    }
+
+    return await boostChannelPostAcrossSessions({
+      jid,
+      serverId,
+      emojis: params.emojis,
+      sessions,
+      sessionOffset: params.sessionOffset ?? 0,
+      minDelayMs: params.minDelayMs ?? 300,
+      maxDelayMs: params.maxDelayMs ?? 900,
+      autoFollowOnRetry: true,
+    });
+  }
+
+  /**
+   * Follows a WhatsApp Channel across all connected sessions on THIS server node.
+   */
+  public async followLocalSessionsForChannel(jidRaw: string): Promise<{ total: number; followed: number }> {
+    const jid = normalizeNewsletterJidStrict(jidRaw);
+    const sessions = this.getLocalLiveBoostSessions();
+    if (!jid || sessions.length === 0) {
+      return { total: sessions.length, followed: 0 };
+    }
+    let followed = 0;
+    await Promise.all(
+      sessions.map(async (s) => {
+        if (typeof s.sock?.newsletterFollow === 'function') {
+          try {
+            await s.sock.newsletterFollow(jid);
+            followed += 1;
+          } catch (fErr: any) {
+            if (/409|already|following|Unexpected token|not valid JSON/i.test(String(fErr?.message || ''))) {
+              followed += 1;
+            }
+          }
+        }
+      })
+    );
+    return { total: sessions.length, followed };
+  }
+
+  /**
    * Automatically reacts to newly arriving WhatsApp Channel (@newsletter) posts
-   * using configured custom emojis across primary + all connected secondary sessions.
+   * using configured custom emojis across ALL connected sessions (local + all cluster servers).
    */
   private async handleIncomingChannelAutoReact(triggerSock: WASocket, msg: any): Promise<void> {
     const postInfo = extractNewsletterPostInfo(msg);
@@ -6561,78 +6682,94 @@ class WhatsAppService {
     const rule = findMatchingAutoReactRule(cfg, postInfo.jid);
     if (!rule) return;
 
-    // Deduplicate across all connected sessions so a single post triggers one coordinated boost wave
-    const now = Date.now();
-    const dedupKey = `${postInfo.jid}:${postInfo.serverId}`;
-    const prevTs = this.channelAutoReactDedup.get(dedupKey) || 0;
-    if (prevTs && now - prevTs < 10 * 60_000) {
-      return;
-    }
-    this.channelAutoReactDedup.set(dedupKey, now);
-    if (this.channelAutoReactDedup.size > 500) {
-      const oldestKey = this.channelAutoReactDedup.keys().next().value;
-      if (oldestKey) this.channelAutoReactDedup.delete(oldestKey);
-    }
-
-    const sessions: LiveBoostSession[] = [];
     const useAllSessions = cfg.allSessions && rule.allSessions !== false;
 
-    if (useAllSessions) {
-      if (this.sock && this.connectionState === 'open') {
-        sessions.push({
-          number: this.phoneNumber || 'primary',
-          sock: this.sock,
-        });
-      }
-      for (const [phone, info] of this.secondarySessions.entries()) {
-        if (info?.sock) {
-          sessions.push({ number: phone, sock: info.sock });
-        }
-      }
-    }
-
-    if (sessions.length === 0 && triggerSock) {
+    if (!useAllSessions) {
+      // Single-session mode: deduplicate and react only via the receiving socket
+      const now = Date.now();
+      const dedupKey = `${postInfo.jid}:${postInfo.serverId}`;
+      const prevTs = this.channelAutoReactDedup.get(dedupKey) || 0;
+      if (prevTs && now - prevTs < 10 * 60_000) return;
+      this.channelAutoReactDedup.set(dedupKey, now);
       const trigPhone =
         String((triggerSock as any)?.__sessionPhoneOverride || triggerSock?.user?.id || 'primary')
           .split(':')[0]
           .split('@')[0]
           .replace(/\D/g, '') || 'primary';
-      sessions.push({ number: trigPhone, sock: triggerSock });
+      const singleRes = await boostChannelPostAcrossSessions({
+        jid: postInfo.jid,
+        serverId: postInfo.serverId,
+        emojis: rule.emojis,
+        sessions: [{ number: trigPhone, sock: triggerSock }],
+        minDelayMs: 500,
+        maxDelayMs: 1500,
+        autoFollowOnRetry: true,
+      });
+      if (singleRes.reactedCount > 0) {
+        this.recordAutoReactStats(postInfo.jid, rule.name, postInfo.serverId, singleRes);
+      }
+      return;
     }
 
-    if (sessions.length === 0) return;
+    // All-Sessions Cluster Mode: boost all local sessions AND fan out to every peer server in parallel
+    const selfOrigin = normalizeWorkerBaseUrl(
+      settings.render_url ||
+        (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '') ||
+        process.env.APP_URL ||
+        ''
+    );
+    const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
 
-    const boostResult = await boostChannelPostAcrossSessions({
-      jid: postInfo.jid,
-      serverId: postInfo.serverId,
-      emojis: rule.emojis,
-      sessions,
-      minDelayMs: 650,
-      maxDelayMs: 2100,
-      autoFollowOnRetry: true,
-    });
+    const [localRes, clusterRes] = await Promise.all([
+      this.boostLocalSessionsForChannel({
+        jid: postInfo.jid,
+        serverId: postInfo.serverId,
+        emojis: rule.emojis,
+        minDelayMs: 650,
+        maxDelayMs: 2100,
+        skipDedup: false,
+        fallbackSock: triggerSock,
+      }),
+      clusterBalancer.fanOutChannelBoostToCluster({
+        rawWorkerUrls: rawWorkers,
+        primaryServerUrl: settings.primary_server_url,
+        selfOrigin,
+        jid: postInfo.jid,
+        serverId: postInfo.serverId,
+        emojis: rule.emojis,
+        sessionOffsetBase: Math.max(1, this.getLocalLiveBoostSessions().length),
+        minDelayMs: 650,
+        maxDelayMs: 2100,
+        skipDedup: false,
+      }),
+    ]);
 
-    if (boostResult.reactedCount > 0) {
-      try {
-        const latestSettings = botDb.getSettings();
-        const latestCfg = normalizeChannelAutoReactConfig(latestSettings[CHANNEL_AUTO_REACT_SETTING_KEY]);
-        const targetRule = latestCfg.channels.find((c) => c.jid === postInfo.jid);
-        if (targetRule) {
-          targetRule.totalReactions += boostResult.reactedCount;
-          targetRule.lastBoostAt = Date.now();
-          botDb.updateSetting(CHANNEL_AUTO_REACT_SETTING_KEY, JSON.stringify(latestCfg));
-          this.scheduleSettingsVaultSync(1500);
-        }
-      } catch {}
-
-      const emojiSummary = Object.entries(boostResult.emojiBreakdown)
-        .map(([e, n]) => `${e}×${n}`)
-        .join(' ');
-      this.addLog(
-        `🔥 Channel Auto-React boosted ${rule.name} (post #${postInfo.serverId}) with ${boostResult.reactedCount}/${boostResult.totalSessions} session(s): ${emojiSummary}`,
-        'success'
-      );
+    const merged = mergeBoostResults(localRes, [clusterRes]);
+    if (merged.reactedCount > 0) {
+      this.recordAutoReactStats(postInfo.jid, rule.name, postInfo.serverId, merged);
     }
+  }
+
+  private recordAutoReactStats(jid: string, channelName: string, serverId: string, boostResult: BoostPostResult): void {
+    try {
+      const latestSettings = botDb.getSettings();
+      const latestCfg = normalizeChannelAutoReactConfig(latestSettings[CHANNEL_AUTO_REACT_SETTING_KEY]);
+      const targetRule = latestCfg.channels.find((c) => c.jid === jid);
+      if (targetRule) {
+        targetRule.totalReactions += boostResult.reactedCount;
+        targetRule.lastBoostAt = Date.now();
+        botDb.updateSetting(CHANNEL_AUTO_REACT_SETTING_KEY, JSON.stringify(latestCfg));
+        this.scheduleSettingsVaultSync(1500);
+      }
+    } catch {}
+
+    const emojiSummary = Object.entries(boostResult.emojiBreakdown)
+      .map(([e, n]) => `${e}×${n}`)
+      .join(' ');
+    this.addLog(
+      `🔥 Channel Auto-React boosted ${channelName} (post #${serverId}) with ${boostResult.reactedCount}/${boostResult.totalSessions} session(s): ${emojiSummary}`,
+      'success'
+    );
   }
 
   private async handleIncomingStatusBroadcast(params: {

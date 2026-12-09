@@ -313,6 +313,7 @@ export async function boostChannelPostAcrossSessions(params: {
   serverId: string;
   emojis?: string[];
   sessions: LiveBoostSession[];
+  sessionOffset?: number;
   minDelayMs?: number;
   maxDelayMs?: number;
   autoFollowOnRetry?: boolean;
@@ -321,6 +322,7 @@ export async function boostChannelPostAcrossSessions(params: {
   const serverId = String(params.serverId || '').trim();
   const pool = parseEmojiList(params.emojis);
   const effectiveEmojis = pool.length > 0 ? pool : [...DEFAULT_BOOST_EMOJIS];
+  const sessionOffset = Math.max(0, Math.floor(Number(params.sessionOffset || 0)));
   const minDelayMs = Math.max(0, Number(params.minDelayMs ?? 450));
   const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs ?? 1400));
   const autoFollow = params.autoFollowOnRetry !== false;
@@ -354,7 +356,7 @@ export async function boostChannelPostAcrossSessions(params: {
 
   for (let i = 0; i < uniqueSessions.length; i++) {
     const sess = uniqueSessions[i];
-    const emoji = pickDistributedEmoji(effectiveEmojis, i, serverId);
+    const emoji = pickDistributedEmoji(effectiveEmojis, i + sessionOffset, serverId);
 
     if (i > 0 && maxDelayMs > 0) {
       const waitMs = minDelayMs + Math.floor(Math.random() * (maxDelayMs - minDelayMs + 1));
@@ -399,15 +401,57 @@ export async function boostChannelPostAcrossSessions(params: {
   return result;
 }
 
+export function mergeBoostResults(
+  local: BoostPostResult,
+  remotes: Array<Partial<BoostPostResult> | null | undefined>
+): BoostPostResult {
+  const merged: BoostPostResult = {
+    jid: local.jid,
+    serverId: local.serverId,
+    totalSessions: Number(local.totalSessions || 0),
+    reactedCount: Number(local.reactedCount || 0),
+    emojiBreakdown: { ...(local.emojiBreakdown || {}) },
+    errors: [...(local.errors || [])],
+  };
+
+  for (const r of remotes || []) {
+    if (!r) continue;
+    merged.totalSessions += Math.max(0, Number(r.totalSessions || 0));
+    merged.reactedCount += Math.max(0, Number(r.reactedCount || 0));
+    if (r.emojiBreakdown && typeof r.emojiBreakdown === 'object') {
+      for (const [em, cnt] of Object.entries(r.emojiBreakdown)) {
+        const n = Number(cnt || 0);
+        if (n > 0) {
+          merged.emojiBreakdown[em] = (merged.emojiBreakdown[em] || 0) + n;
+        }
+      }
+    }
+    if (Array.isArray(r.errors)) {
+      for (const e of r.errors) {
+        if (e && typeof e === 'object') {
+          merged.errors.push({
+            session: String(e.session || 'remote'),
+            error: String(e.error || 'Reaction failed').slice(0, 120),
+          });
+        }
+      }
+    }
+  }
+
+  return merged;
+}
+
 export function formatAutoReactStatusCard(
   config: ChannelAutoReactConfig,
   liveSessionCount: number,
   prefix = '.',
-  botName = 'ALI-MD BOT'
+  botName = 'ALI-MD BOT',
+  activeServerCount = 1
 ): string {
   const statusBadge = config.enabled ? '🟢 ACTIVE (24/7)' : '🔴 OFF';
+  const serverTag = activeServerCount > 1 ? ` • ${activeServerCount} servers` : '';
   const modeLabel = config.allSessions
-    ? `⚡ All Connected Sessions (${liveSessionCount} live)`
+    ? `⚡ All Connected Sessions (${liveSessionCount} live${serverTag})`
     : '👤 Single Session Mode';
 
   const lines: string[] = [

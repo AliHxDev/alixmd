@@ -345,3 +345,83 @@ test('end-to-end handleCommand: .autochreact CRUD and .chreactboost instant mult
   });
   assert.ok(typeof rmOut === 'string' && rmOut.includes('Removed'));
 });
+
+test('cluster fan-out boosts all 15 sessions (4 local + 11 remote worker sessions) in one command', async () => {
+  const { clusterBalancer } = await import('../server/clusterBalancer');
+  const origFanOut = clusterBalancer.fanOutChannelBoostToCluster.bind(clusterBalancer);
+
+  try {
+    const localReactions: string[] = [];
+    const makeLocalSock = (num: string): any => ({
+      user: { id: `${num}:1@s.whatsapp.net` },
+      newsletterMetadata: async () => ({
+        id: '120363409033956049@newsletter',
+        name: 'ALI-MD Official',
+        invite: '0029Vb78kB48kyyJDcRGII1m',
+      }),
+      newsletterReactMessage: async (_jid: string, _sid: string, emoji: string) => {
+        localReactions.push(`${num}:${emoji}`);
+      },
+    });
+
+    const localSocks = [
+      { number: '923000000001', sock: makeLocalSock('923000000001') },
+      { number: '923000000002', sock: makeLocalSock('923000000002') },
+      { number: '923000000003', sock: makeLocalSock('923000000003') },
+      { number: '923000000004', sock: makeLocalSock('923000000004') },
+    ];
+
+    setRuntimeSessionBridge({
+      getLiveSessions: () =>
+        localSocks.map((s) => ({
+          number: s.number,
+          sock: s.sock,
+          getSock: () => s.sock,
+        })),
+    } as any);
+
+    // Mock 9 remote worker servers hosting the remaining 11 connected sessions
+    (clusterBalancer as any).fanOutChannelBoostToCluster = async () => ({
+      totalSessions: 11,
+      reactedCount: 11,
+      emojiBreakdown: { '🔥': 3, '❤️': 3, '👑': 3, '⚡': 2 },
+      errors: [],
+      serversAttempted: 9,
+      serversReached: 9,
+      outdatedWorkers: 0,
+    });
+
+    const out = await handleCommand('.chreactboost 🔥❤️👑⚡', {
+      senderName: 'Ali',
+      sock: localSocks[0].sock,
+      remoteJid: '923000000001@s.whatsapp.net',
+      rawMessage: {
+        key: { remoteJid: '923000000001@s.whatsapp.net', id: 'cmd_cluster_15' },
+        message: {
+          extendedTextMessage: {
+            text: '.chreactboost 🔥❤️👑⚡',
+            contextInfo: {
+              quotedMessage: {
+                extendedTextMessage: {
+                  text: 'Channel post',
+                  contextInfo: {
+                    forwardedNewsletterMessageInfo: {
+                      newsletterJid: '120363409033956049@newsletter',
+                      newsletterName: 'ALI-MD Official',
+                      serverMessageId: 999,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    assert.equal(localReactions.length, 4, 'All 4 local sessions must react');
+    assert.ok(typeof out === 'string' && out.includes('15 / 15 live session(s) (10 servers)'));
+  } finally {
+    (clusterBalancer as any).fanOutChannelBoostToCluster = origFanOut;
+  }
+});

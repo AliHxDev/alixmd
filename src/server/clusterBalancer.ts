@@ -1801,6 +1801,335 @@ class ClusterLoadBalancerService {
   public getStickyPhoneMap(): Map<string, string> {
     return this.stickyPhoneToWorker;
   }
+
+  /**
+   * Returns cached remote online session & server count from known cluster workers
+   * (non-blocking, used for instant status summaries like .autochreact).
+   */
+  public getCachedRemoteOnlineSummary(
+    rawWorkerUrls: string,
+    selfOrigin?: string | null
+  ): { remoteSessions: number; remoteServers: number } {
+    const urls = parseClusterWorkerUrls(rawWorkerUrls, selfOrigin);
+    let remoteSessions = 0;
+    let remoteServers = 0;
+    for (const url of urls) {
+      const clean = normalizeWorkerBaseUrl(url);
+      if (!clean) continue;
+      remoteServers += 1;
+      const cached = this.workerCache.get(clean.toLowerCase());
+      if (cached?.online) {
+        remoteSessions += Math.max(0, Number(cached.activeSessions || 0));
+      }
+    }
+    return { remoteSessions, remoteServers };
+  }
+
+  /**
+   * Fans out a WhatsApp Channel post reaction boost across all peer servers in the cluster:
+   * - On Primary (has `rawWorkerUrls`): calls POST /api/cluster/channel/boost on every worker in parallel.
+   * - On a Worker (no `rawWorkerUrls`, has `primaryServerUrl`): relays once to Primary with `relayToCluster: true`
+   *   so Primary boosts its own sessions and fans out to all remaining sibling workers (excluding `selfOrigin`).
+   */
+  public async fanOutChannelBoostToCluster(params: {
+    rawWorkerUrls?: string | null;
+    primaryServerUrl?: string | null;
+    selfOrigin?: string | null;
+    excludeOrigin?: string | null;
+    jid: string;
+    serverId: string;
+    emojis: string[];
+    sessionOffsetBase?: number;
+    minDelayMs?: number;
+    maxDelayMs?: number;
+    skipDedup?: boolean;
+  }): Promise<{
+    totalSessions: number;
+    reactedCount: number;
+    emojiBreakdown: Record<string, number>;
+    errors: Array<{ session: string; error: string }>;
+    serversAttempted: number;
+    serversReached: number;
+    outdatedWorkers: number;
+  }> {
+    const cleanSelf = normalizeWorkerBaseUrl(params.selfOrigin || '');
+    const cleanExclude = normalizeWorkerBaseUrl(params.excludeOrigin || '');
+    const workerUrls = parseClusterWorkerUrls(params.rawWorkerUrls || '', cleanSelf || null).filter(
+      (u) => !cleanExclude || u.toLowerCase() !== cleanExclude.toLowerCase()
+    );
+
+    const reqPath = '/api/cluster/channel/boost';
+    const baseOffset = Math.max(0, Math.floor(Number(params.sessionOffsetBase || 0)));
+
+    // Case 1: Primary node (or node with configured worker URLs) -> fan out directly to every worker
+    if (workerUrls.length > 0) {
+      const tasks = workerUrls.map(async (url, idx) => {
+        const cleanUrl = normalizeWorkerBaseUrl(url);
+        if (!cleanUrl) {
+          return {
+            reached: false,
+            outdated: false,
+            totalSessions: 0,
+            reactedCount: 0,
+            emojiBreakdown: {} as Record<string, number>,
+            errors: [] as Array<{ session: string; error: string }>,
+          };
+        }
+        try {
+          const authHeaders = createClusterAuthHeaders('POST', reqPath);
+          const resp = await axios.post(
+            `${cleanUrl}${reqPath}`,
+            {
+              jid: params.jid,
+              serverId: params.serverId,
+              emojis: params.emojis,
+              sessionOffset: baseOffset + (idx + 1) * 3,
+              minDelayMs: params.minDelayMs ?? 200,
+              maxDelayMs: params.maxDelayMs ?? 650,
+              skipDedup: Boolean(params.skipDedup),
+              relayToCluster: false,
+            },
+            {
+              timeout: 28_000,
+              headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+                ...authHeaders,
+              },
+            }
+          );
+          const data = resp.data?.data || {};
+          return {
+            reached: true,
+            outdated: false,
+            totalSessions: Math.max(0, Number(data.totalSessions || 0)),
+            reactedCount: Math.max(0, Number(data.reactedCount || 0)),
+            emojiBreakdown: (data.emojiBreakdown && typeof data.emojiBreakdown === 'object'
+              ? data.emojiBreakdown
+              : {}) as Record<string, number>,
+            errors: Array.isArray(data.errors) ? data.errors : [],
+          };
+        } catch (err: any) {
+          const status = err?.response?.status;
+          const isOutdated = status === 404;
+          return {
+            reached: false,
+            outdated: isOutdated,
+            totalSessions: 0,
+            reactedCount: 0,
+            emojiBreakdown: {} as Record<string, number>,
+            errors: [
+              {
+                session: `server_${idx + 2}`,
+                error: isOutdated
+                  ? 'Worker needs latest code deploy (/api/cluster/channel/boost)'
+                  : String(err?.response?.data?.error || err?.message || 'Worker boost failed').slice(0, 120),
+              },
+            ],
+          };
+        }
+      });
+
+      const results = await Promise.all(tasks);
+      let totalSessions = 0;
+      let reactedCount = 0;
+      let serversReached = 0;
+      let outdatedWorkers = 0;
+      const emojiBreakdown: Record<string, number> = {};
+      const errors: Array<{ session: string; error: string }> = [];
+
+      for (const r of results) {
+        if (r.reached) serversReached += 1;
+        if (r.outdated) outdatedWorkers += 1;
+        totalSessions += r.totalSessions;
+        reactedCount += r.reactedCount;
+        for (const [em, cnt] of Object.entries(r.emojiBreakdown)) {
+          const n = Number(cnt || 0);
+          if (n > 0) emojiBreakdown[em] = (emojiBreakdown[em] || 0) + n;
+        }
+        errors.push(...r.errors);
+      }
+
+      return {
+        totalSessions,
+        reactedCount,
+        emojiBreakdown,
+        errors,
+        serversAttempted: workerUrls.length,
+        serversReached,
+        outdatedWorkers,
+      };
+    }
+
+    // Case 2: Worker node -> relay once to Primary so Primary boosts itself + all sibling workers
+    const cleanPrimary = normalizeWorkerBaseUrl(params.primaryServerUrl || '');
+    if (
+      cleanPrimary &&
+      (!cleanSelf || cleanPrimary.toLowerCase() !== cleanSelf.toLowerCase()) &&
+      (!cleanExclude || cleanPrimary.toLowerCase() !== cleanExclude.toLowerCase())
+    ) {
+      try {
+        const authHeaders = createClusterAuthHeaders('POST', reqPath);
+        const resp = await axios.post(
+          `${cleanPrimary}${reqPath}`,
+          {
+            jid: params.jid,
+            serverId: params.serverId,
+            emojis: params.emojis,
+            sessionOffset: baseOffset + 2,
+            minDelayMs: params.minDelayMs ?? 200,
+            maxDelayMs: params.maxDelayMs ?? 650,
+            skipDedup: Boolean(params.skipDedup),
+            relayToCluster: true,
+            originUrl: cleanSelf || undefined,
+          },
+          {
+            timeout: 32_000,
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+              ...authHeaders,
+            },
+          }
+        );
+        const data = resp.data?.data || {};
+        return {
+          totalSessions: Math.max(0, Number(data.totalSessions || 0)),
+          reactedCount: Math.max(0, Number(data.reactedCount || 0)),
+          emojiBreakdown: (data.emojiBreakdown && typeof data.emojiBreakdown === 'object'
+            ? data.emojiBreakdown
+            : {}) as Record<string, number>,
+          errors: Array.isArray(data.errors) ? data.errors : [],
+          serversAttempted: Math.max(1, Number(data.serversAttempted || 1)),
+          serversReached: Math.max(1, Number(data.serversReached || 1)),
+          outdatedWorkers: Math.max(0, Number(data.outdatedWorkers || 0)),
+        };
+      } catch (err: any) {
+        const isOutdated = err?.response?.status === 404;
+        return {
+          totalSessions: 0,
+          reactedCount: 0,
+          emojiBreakdown: {},
+          errors: [
+            {
+              session: 'primary',
+              error: isOutdated
+                ? 'Primary needs latest code deploy (/api/cluster/channel/boost)'
+                : String(err?.response?.data?.error || err?.message || 'Primary relay failed').slice(0, 120),
+            },
+          ],
+          serversAttempted: 1,
+          serversReached: 0,
+          outdatedWorkers: isOutdated ? 1 : 0,
+        };
+      }
+    }
+
+    return {
+      totalSessions: 0,
+      reactedCount: 0,
+      emojiBreakdown: {},
+      errors: [],
+      serversAttempted: 0,
+      serversReached: 0,
+      outdatedWorkers: 0,
+    };
+  }
+
+  /**
+   * Fans out a WhatsApp Channel follow across all peer servers so every session in the cluster
+   * receives real-time posts and can react immediately.
+   */
+  public async fanOutChannelFollowToCluster(params: {
+    rawWorkerUrls?: string | null;
+    primaryServerUrl?: string | null;
+    selfOrigin?: string | null;
+    excludeOrigin?: string | null;
+    jid: string;
+  }): Promise<{ totalSessions: number; followedSessions: number; serversReached: number; serversAttempted: number }> {
+    const cleanSelf = normalizeWorkerBaseUrl(params.selfOrigin || '');
+    const cleanExclude = normalizeWorkerBaseUrl(params.excludeOrigin || '');
+    const workerUrls = parseClusterWorkerUrls(params.rawWorkerUrls || '', cleanSelf || null).filter(
+      (u) => !cleanExclude || u.toLowerCase() !== cleanExclude.toLowerCase()
+    );
+    const reqPath = '/api/cluster/channel/follow';
+
+    if (workerUrls.length > 0) {
+      const results = await Promise.all(
+        workerUrls.map(async (url) => {
+          const cleanUrl = normalizeWorkerBaseUrl(url);
+          if (!cleanUrl) return { total: 0, followed: 0, reached: false };
+          try {
+            const authHeaders = createClusterAuthHeaders('POST', reqPath);
+            const resp = await axios.post(
+              `${cleanUrl}${reqPath}`,
+              { jid: params.jid, relayToCluster: false },
+              {
+                timeout: 16_000,
+                headers: {
+                  'Content-Type': 'application/json',
+                  Accept: 'application/json',
+                  'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+                  ...authHeaders,
+                },
+              }
+            );
+            const data = resp.data?.data || {};
+            return {
+              total: Math.max(0, Number(data.total || 0)),
+              followed: Math.max(0, Number(data.followed || 0)),
+              reached: true,
+            };
+          } catch {
+            return { total: 0, followed: 0, reached: false };
+          }
+        })
+      );
+      return {
+        totalSessions: results.reduce((acc, r) => acc + r.total, 0),
+        followedSessions: results.reduce((acc, r) => acc + r.followed, 0),
+        serversReached: results.filter((r) => r.reached).length,
+        serversAttempted: workerUrls.length,
+      };
+    }
+
+    const cleanPrimary = normalizeWorkerBaseUrl(params.primaryServerUrl || '');
+    if (
+      cleanPrimary &&
+      (!cleanSelf || cleanPrimary.toLowerCase() !== cleanSelf.toLowerCase()) &&
+      (!cleanExclude || cleanPrimary.toLowerCase() !== cleanExclude.toLowerCase())
+    ) {
+      try {
+        const authHeaders = createClusterAuthHeaders('POST', reqPath);
+        const resp = await axios.post(
+          `${cleanPrimary}${reqPath}`,
+          { jid: params.jid, relayToCluster: true, originUrl: cleanSelf || undefined },
+          {
+            timeout: 20_000,
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+              ...authHeaders,
+            },
+          }
+        );
+        const data = resp.data?.data || {};
+        return {
+          totalSessions: Math.max(0, Number(data.total || 0)),
+          followedSessions: Math.max(0, Number(data.followed || 0)),
+          serversReached: Math.max(1, Number(data.serversReached || 1)),
+          serversAttempted: Math.max(1, Number(data.serversAttempted || 1)),
+        };
+      } catch {
+        return { totalSessions: 0, followedSessions: 0, serversReached: 0, serversAttempted: 1 };
+      }
+    }
+
+    return { totalSessions: 0, followedSessions: 0, serversReached: 0, serversAttempted: 0 };
+  }
 }
 
 export const clusterBalancer = new ClusterLoadBalancerService();

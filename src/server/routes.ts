@@ -19,6 +19,7 @@ import { botDb } from './db.ts';
 import { reloadRuntimeDatabaseFromBridge } from '../bot/folderCommandExecutor.ts';
 import { validateCommandCode } from './commandRunner.ts';
 import { getMenuMessage } from '../bot/commands.ts';
+import { mergeBoostResults, normalizeNewsletterJidStrict } from '../bot/channelAutoReact.ts';
 import { formatUptime } from '../utils/format.ts';
 import { generateMasterPrompt } from './masterPrompt.ts';
 import {
@@ -1533,6 +1534,114 @@ apiRouter.post('/cluster/commands/notify', requireClusterAuth, async (req: Reque
     res.status(500).json({
       success: false,
       error: err?.message || 'Failed to dispatch command notification on worker',
+    });
+  }
+});
+
+apiRouter.post('/cluster/channel/boost', requireClusterAuth, async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const jid = normalizeNewsletterJidStrict(body.jid);
+    const serverId = String(body.serverId || '').trim();
+    if (!jid || !/^\d{1,12}$/.test(serverId)) {
+      return res.status(400).json({ success: false, error: 'Valid @newsletter jid and numeric serverId required.' });
+    }
+
+    const emojis = Array.isArray(body.emojis) ? body.emojis.map((e: any) => String(e)) : undefined;
+    const sessionOffset = Math.max(0, Math.floor(Number(body.sessionOffset || 0)));
+    const minDelayMs = Number.isFinite(Number(body.minDelayMs)) ? Number(body.minDelayMs) : 200;
+    const maxDelayMs = Number.isFinite(Number(body.maxDelayMs)) ? Number(body.maxDelayMs) : 650;
+    const skipDedup = Boolean(body.skipDedup);
+    const relayToCluster = Boolean(body.relayToCluster);
+    const originUrl = typeof body.originUrl === 'string' ? body.originUrl : undefined;
+
+    const settings = botDb.getSettings();
+    const rawWorkers = relayToCluster ? resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls) : '';
+    const selfOrigin = resolvePrimaryPublicUrl();
+
+    const [localRes, relayedRes] = await Promise.all([
+      whatsappService.boostLocalSessionsForChannel({
+        jid,
+        serverId,
+        emojis,
+        sessionOffset,
+        minDelayMs,
+        maxDelayMs,
+        skipDedup,
+      }),
+      relayToCluster && rawWorkers
+        ? clusterBalancer.fanOutChannelBoostToCluster({
+            rawWorkerUrls: rawWorkers,
+            selfOrigin,
+            excludeOrigin: originUrl,
+            jid,
+            serverId,
+            emojis: emojis || [],
+            sessionOffsetBase: sessionOffset + Math.max(1, whatsappService.getLocalLiveBoostSessions().length),
+            minDelayMs,
+            maxDelayMs,
+            skipDedup,
+          })
+        : Promise.resolve(null),
+    ]);
+
+    const merged = relayedRes ? mergeBoostResults(localRes, [relayedRes]) : localRes;
+    res.json({
+      success: true,
+      data: {
+        ...merged,
+        serversAttempted: 1 + Number(relayedRes?.serversAttempted || 0),
+        serversReached: 1 + Number(relayedRes?.serversReached || 0),
+        outdatedWorkers: Number(relayedRes?.outdatedWorkers || 0),
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to boost channel post on cluster node',
+    });
+  }
+});
+
+apiRouter.post('/cluster/channel/follow', requireClusterAuth, async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const jid = normalizeNewsletterJidStrict(body.jid);
+    if (!jid) {
+      return res.status(400).json({ success: false, error: 'Valid @newsletter jid required.' });
+    }
+    const relayToCluster = Boolean(body.relayToCluster);
+    const originUrl = typeof body.originUrl === 'string' ? body.originUrl : undefined;
+
+    const settings = botDb.getSettings();
+    const rawWorkers = relayToCluster ? resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls) : '';
+    const selfOrigin = resolvePrimaryPublicUrl();
+
+    const [localRes, relayedRes] = await Promise.all([
+      whatsappService.followLocalSessionsForChannel(jid),
+      relayToCluster && rawWorkers
+        ? clusterBalancer.fanOutChannelFollowToCluster({
+            rawWorkerUrls: rawWorkers,
+            selfOrigin,
+            excludeOrigin: originUrl,
+            jid,
+          })
+        : Promise.resolve(null),
+    ]);
+
+    res.json({
+      success: true,
+      data: {
+        total: localRes.total + Number(relayedRes?.totalSessions || 0),
+        followed: localRes.followed + Number(relayedRes?.followedSessions || 0),
+        serversAttempted: 1 + Number(relayedRes?.serversAttempted || 0),
+        serversReached: 1 + Number(relayedRes?.serversReached || 0),
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to follow channel on cluster node',
     });
   }
 });

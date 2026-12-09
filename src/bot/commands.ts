@@ -10,6 +10,8 @@ import { validatePhoneNumber, sanitizePairingCode, formatPairingCode } from '../
 import { executeJsCommand } from '../server/commandRunner.ts';
 import {
   clusterBalancer,
+  normalizeWorkerBaseUrl,
+  resolveEffectiveClusterWorkerUrls,
   resolveEffectiveLocalMaxSessions,
 } from '../server/clusterBalancer.ts';
 import { evaluateMemoryPressureLevel } from './runtimeResilience.ts';
@@ -28,6 +30,7 @@ import {
   upsertChannelAutoReactRule,
   removeChannelAutoReactRule,
   boostChannelPostAcrossSessions,
+  mergeBoostResults,
   formatAutoReactStatusCard,
   type ChannelAutoReactConfig,
   type LiveBoostSession,
@@ -1607,7 +1610,10 @@ export function handleCommand(
     cmd === 'chboost' ||
     cmd === 'channelboost' ||
     cmd === 'boostch' ||
-    cmd === 'creactboost';
+    cmd === 'creactboost' ||
+    cmd === 'chreacts' ||
+    cmd === 'channelreacts' ||
+    cmd === 'creacts';
 
   if (isAutoChReactCmd || isChReactBoostCmd) {
     return (async () => {
@@ -1618,11 +1624,31 @@ export function handleCommand(
 
         const { triggerSettingsVaultSync, getRuntimeLiveSessions } = await import('./folderCommandExecutor.ts');
 
+        const getClusterContext = () => {
+          const curSettings = botDb.getSettings();
+          const selfOrigin = normalizeWorkerBaseUrl(
+            curSettings.render_url ||
+              (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '') ||
+              process.env.APP_URL ||
+              ''
+          );
+          const rawWorkerUrls = resolveEffectiveClusterWorkerUrls(curSettings.cluster_worker_urls);
+          const primaryServerUrl = curSettings.primary_server_url || '';
+          const remoteSummary = clusterBalancer.getCachedRemoteOnlineSummary(rawWorkerUrls, selfOrigin);
+          return { selfOrigin, rawWorkerUrls, primaryServerUrl, remoteSummary };
+        };
+
         const loadAutoCfg = (): ChannelAutoReactConfig =>
           normalizeChannelAutoReactConfig(botDb.getSettings()[CHANNEL_AUTO_REACT_SETTING_KEY]);
         const saveAutoCfg = (nextCfg: ChannelAutoReactConfig) => {
           botDb.updateSetting(CHANNEL_AUTO_REACT_SETTING_KEY, JSON.stringify(nextCfg));
           triggerSettingsVaultSync();
+          const ctx = getClusterContext();
+          if (ctx.rawWorkerUrls) {
+            void clusterBalancer
+              .syncStateToAllWorkers({ rawWorkerUrls: ctx.rawWorkerUrls, selfOrigin: ctx.selfOrigin })
+              .catch(() => {});
+          }
         };
 
         const collectLiveSessions = (useAll: boolean): LiveBoostSession[] => {
@@ -1678,6 +1704,9 @@ export function handleCommand(
 
         const cfg = loadAutoCfg();
         const liveSessionsAll = collectLiveSessions(true);
+        const clusterCtx = getClusterContext();
+        const totalClusterLiveSessions = liveSessionsAll.length + clusterCtx.remoteSummary.remoteSessions;
+        const totalClusterServers = 1 + clusterCtx.remoteSummary.remoteServers;
         const msgObj = options.rawMessage || {
           key: { remoteJid: options.remoteJid || '', id: `msg_${Date.now()}` },
           message: {},
@@ -1690,7 +1719,13 @@ export function handleCommand(
 
           // Status / list / empty args
           if (!sub || sub === 'status' || sub === 'list' || sub === 'info' || sub === 'help') {
-            return formatAutoReactStatusCard(cfg, liveSessionsAll.length, configuredPrefix, botName);
+            return formatAutoReactStatusCard(
+              cfg,
+              totalClusterLiveSessions,
+              configuredPrefix,
+              botName,
+              totalClusterServers
+            );
           }
 
           // Toggle ON
@@ -1717,7 +1752,7 @@ export function handleCommand(
             }
             return (
               `✅ *Channel Auto-React is now ACTIVE (24/7)!*\n` +
-              `📢 Watching *${cfg.channels.filter((c) => c.enabled).length}* channel(s) across *${cfg.allSessions ? liveSessionsAll.length : 1}* live session(s).`
+              `📢 Watching *${cfg.channels.filter((c) => c.enabled).length}* channel(s) across *${cfg.allSessions ? totalClusterLiveSessions : 1}* live session(s).`
             );
           }
 
@@ -1744,7 +1779,7 @@ export function handleCommand(
             if (modeVal === 'all' || modeVal === 'multi' || modeVal === 'boost') {
               cfg.allSessions = true;
               saveAutoCfg(cfg);
-              return `⚡ *Mode switched to ALL CONNECTED SESSIONS (${liveSessionsAll.length} live)!*\nEvery connected session will auto-react to new channel posts with distributed emojis.`;
+              return `⚡ *Mode switched to ALL CONNECTED SESSIONS (${totalClusterLiveSessions} live)!*\nEvery connected session across all servers will auto-react to new channel posts with distributed emojis.`;
             }
             if (modeVal === 'single' || modeVal === 'one' || modeVal === 'primary') {
               cfg.allSessions = false;
@@ -1885,39 +1920,59 @@ export function handleCommand(
             });
             saveAutoCfg(nextCfg);
 
-            // Auto-follow channel across live sessions in background so real-time posts start arriving immediately
+            // Auto-follow channel across ALL live sessions (local + all cluster servers) so real-time posts arrive everywhere
             let followedSessions = 0;
             const sessionsToFollow = nextCfg.allSessions ? liveSessionsAll : collectLiveSessions(false);
-            await Promise.all(
-              sessionsToFollow.map(async (s) => {
-                if (typeof s.sock?.newsletterFollow === 'function') {
-                  try {
-                    await s.sock.newsletterFollow(resolvedJid);
-                    followedSessions += 1;
-                  } catch (fErr: any) {
-                    if (/409|already|following|Unexpected token|not valid JSON/i.test(String(fErr?.message || ''))) {
+            const [, clusterFollow] = await Promise.all([
+              Promise.all(
+                sessionsToFollow.map(async (s) => {
+                  if (typeof s.sock?.newsletterFollow === 'function') {
+                    try {
+                      await s.sock.newsletterFollow(resolvedJid);
                       followedSessions += 1;
+                    } catch (fErr: any) {
+                      if (/409|already|following|Unexpected token|not valid JSON/i.test(String(fErr?.message || ''))) {
+                        followedSessions += 1;
+                      }
                     }
                   }
-                }
-              })
-            );
+                })
+              ),
+              nextCfg.allSessions
+                ? clusterBalancer.fanOutChannelFollowToCluster({
+                    rawWorkerUrls: clusterCtx.rawWorkerUrls,
+                    primaryServerUrl: clusterCtx.primaryServerUrl,
+                    selfOrigin: clusterCtx.selfOrigin,
+                    jid: resolvedJid,
+                  })
+                : Promise.resolve({ totalSessions: 0, followedSessions: 0, serversReached: 0, serversAttempted: 0 }),
+            ]);
+
+            const totalConnectedCount = sessionsToFollow.length + Number(clusterFollow?.totalSessions || 0);
+            const totalSyncedCount = followedSessions + Number(clusterFollow?.followedSessions || 0);
+            const activeServersCount = 1 + Number(clusterFollow?.serversReached || 0);
 
             return [
               `╭───〔 🔥 *CHANNEL AUTO-REACT ${isNew ? 'ADDED' : 'UPDATED'}* 〕`,
               `│ 📢 *Channel:* ${rule.name}`,
               `│ 🆔 *JID:* \`${rule.jid}\``,
               `│ 🎭 *Emojis:* ${rule.emojis.join(' ')}`,
-              `│ 📡 *Live Sessions:* ${sessionsToFollow.length} connected${followedSessions > 0 ? ` (${followedSessions} synced)` : ''}`,
+              `│ 📡 *Live Sessions:* ${totalConnectedCount} connected${totalSyncedCount > 0 ? ` (${totalSyncedCount} synced)` : ''}${activeServersCount > 1 ? ` • ${activeServersCount} servers` : ''}`,
               `│ ⚡ *Status:* 🟢 ACTIVE (24/7)`,
               `╰────────────────────────`,
               ``,
-              `✨ _Har nayi post aane par bot automatically in emojis se react kar dega!_`,
+              `✨ _Har nayi post aane par saare connected sessions automatically in emojis se react kar denge!_`,
               `💡 _Instant boost ke liye:_ \`${configuredPrefix}chreactboost <post-link> 🔥❤️👑⚡\``,
             ].join('\n');
           }
 
-          return formatAutoReactStatusCard(cfg, liveSessionsAll.length, configuredPrefix, botName);
+          return formatAutoReactStatusCard(
+            cfg,
+            totalClusterLiveSessions,
+            configuredPrefix,
+            botName,
+            totalClusterServers
+          );
         }
 
         // ─── B. .chreactboost (Instant Multi-Session Multi-Emoji Post Booster) ───
@@ -1991,16 +2046,47 @@ export function handleCommand(
             ? matchingRule.emojis
             : cfg.defaultEmojis;
 
-        const sessionsToUse = collectLiveSessions(cfg.allSessions !== false);
-        const boostResult = await boostChannelPostAcrossSessions({
-          jid,
-          serverId,
-          emojis: boostEmojis,
-          sessions: sessionsToUse,
-          minDelayMs: 250,
-          maxDelayMs: 750,
-          autoFollowOnRetry: true,
-        });
+        const useAll = cfg.allSessions !== false;
+        const sessionsToUse = collectLiveSessions(useAll);
+
+        // Execute local boost AND fan out across all cluster worker/primary servers in parallel!
+        const [localBoostResult, clusterBoostResult] = await Promise.all([
+          boostChannelPostAcrossSessions({
+            jid,
+            serverId,
+            emojis: boostEmojis,
+            sessions: sessionsToUse,
+            sessionOffset: 0,
+            minDelayMs: 200,
+            maxDelayMs: 650,
+            autoFollowOnRetry: true,
+          }),
+          useAll
+            ? clusterBalancer.fanOutChannelBoostToCluster({
+                rawWorkerUrls: clusterCtx.rawWorkerUrls,
+                primaryServerUrl: clusterCtx.primaryServerUrl,
+                selfOrigin: clusterCtx.selfOrigin,
+                jid,
+                serverId,
+                emojis: boostEmojis,
+                sessionOffsetBase: Math.max(1, sessionsToUse.length),
+                minDelayMs: 200,
+                maxDelayMs: 650,
+                skipDedup: true,
+              })
+            : Promise.resolve({
+                totalSessions: 0,
+                reactedCount: 0,
+                emojiBreakdown: {} as Record<string, number>,
+                errors: [] as Array<{ session: string; error: string }>,
+                serversAttempted: 0,
+                serversReached: 0,
+                outdatedWorkers: 0,
+              }),
+        ]);
+
+        const boostResult = mergeBoostResults(localBoostResult, [clusterBoostResult]);
+        const activeServersCount = 1 + Number(clusterBoostResult?.serversReached || 0);
 
         // Update stats if channel is registered in Auto-React config
         if (boostResult.reactedCount > 0 && matchingRule) {
@@ -2027,15 +2113,19 @@ export function handleCommand(
           `╭───〔 🚀 *CHANNEL POST BOOSTED!* 〕`,
           `│ 📢 *Channel:* ${channelDisplayName}`,
           `│ 🆔 *Post ID:* #${serverId}`,
-          `│ ⚡ *Boosted:* ${boostResult.reactedCount} / ${boostResult.totalSessions} live session(s)`,
+          `│ ⚡ *Boosted:* ${boostResult.reactedCount} / ${boostResult.totalSessions} live session(s)${activeServersCount > 1 ? ` (${activeServersCount} servers)` : ''}`,
           `│ 🎭 *Reactions:* ${breakdownLine}`,
           `╰────────────────────────`,
         ];
 
-        if (boostResult.totalSessions === 1) {
+        if (Number(clusterBoostResult?.outdatedWorkers || 0) > 0) {
+          lines.push(
+            `⚠️ _${clusterBoostResult.outdatedWorkers} worker server(s) need the latest code re-deployed to join cluster boosts._`
+          );
+        } else if (boostResult.totalSessions === 1) {
           lines.push(``, `💡 _Tip: Connect more sessions via \`${configuredPrefix}pair\` to boost every post with multiple accounts at once!_`);
         }
-        if (boostResult.errors.length > 0) {
+        if (boostResult.errors.length > 0 && Number(clusterBoostResult?.outdatedWorkers || 0) === 0) {
           lines.push(`⚠️ _${boostResult.errors.length} session(s) could not react (e.g. session reconnecting)._`);
         }
         lines.push(``, `> ⚡ _Powered by ${botName}_`);
