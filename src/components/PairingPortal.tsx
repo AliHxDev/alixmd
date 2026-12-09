@@ -44,7 +44,7 @@ import {
 } from '../utils/pairingPortal';
 import type { BotStatus } from '../types';
 import { apiFetch } from '../config/backendUrl';
-import { sanitizePairingCode, normalizePairingCodeDraft, formatPairingCode } from '../utils/phone';
+import { sanitizePairingCode, normalizePairingCodeDraft, formatPairingCode, validatePhoneNumber } from '../utils/phone';
 import { CommandsDirectoryPage } from './CommandsDirectoryPage';
 import { Pairing2DScene } from './Pairing2DScene';
 import { WhatsAppMenuCarousel } from './WhatsAppMenuCarousel';
@@ -473,12 +473,16 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
 
   // Request real 8-digit Baileys pairing code
   const handleRequestPairingCode = async () => {
-    const cleanPhone = phoneInput.replace(/\D/g, '');
-    if (cleanPhone.length < 8 || cleanPhone.length > 15) {
-      showToast('Enter a valid number with country code (e.g. 923001234567).', 'warn');
+    const phoneValidation = validatePhoneNumber(phoneInput);
+    if (!phoneValidation.valid || !phoneValidation.normalized) {
+      showToast(
+        phoneValidation.error || 'Enter a valid number with country code (e.g. 92..., 91..., 44..., 1..., 971...).',
+        'warn'
+      );
       phoneInputRef.current?.focus();
       return;
     }
+    const cleanPhone = phoneValidation.normalized;
 
     // Pre-check manual server capacity before calling backend
     if (selectedNodeId && selectedNodeId !== 'auto') {

@@ -2,55 +2,83 @@
  * Utility functions for validating and normalizing phone numbers for WhatsApp Baileys pairing.
  */
 
-// List of common country dial codes to correctly detect when users enter full international numbers
-const KNOWN_COUNTRY_CODES = [
-  '92', // Pakistan
-  '91', // India
-  '1',  // US / Canada
-  '44', // UK
-  '234', // Nigeria
-  '62', // Indonesia
-  '55', // Brazil
-  '27', // South Africa
-  '971', // UAE
-  '966', // Saudi Arabia
-  '880', // Bangladesh
-  '20',  // Egypt
-  '60',  // Malaysia
-  '63',  // Philippines
-  '49',  // Germany
-  '33',  // France
-  '39',  // Italy
-  '34',  // Spain
-  '7',   // Russia / Kazakhstan
-  '90',  // Turkey
+// Comprehensive ITU-T E.164 international calling codes (sorted longest-first for unambiguous prefix matching)
+const ALL_E164_COUNTRY_CODES: readonly string[] = [
+  // 3-digit codes
+  '211', '212', '213', '216', '218', '220', '221', '222', '223', '224', '225', '226', '227', '228', '229',
+  '230', '231', '232', '233', '234', '235', '236', '237', '238', '239', '240', '241', '242', '243', '244',
+  '245', '246', '247', '248', '249', '250', '251', '252', '253', '254', '255', '256', '257', '258', '260',
+  '261', '262', '263', '264', '265', '266', '267', '268', '269', '290', '291', '297', '298', '299',
+  '350', '351', '352', '353', '354', '355', '356', '357', '358', '359',
+  '370', '371', '372', '373', '374', '375', '376', '377', '378', '380', '381', '382', '383', '385', '386', '387', '389',
+  '420', '421', '423',
+  '500', '501', '502', '503', '504', '505', '506', '507', '508', '509',
+  '590', '591', '592', '593', '594', '595', '596', '597', '598', '599',
+  '670', '672', '673', '674', '675', '676', '677', '678', '679', '680', '681', '682', '683', '685', '686', '687', '688', '689', '690', '691', '692',
+  '850', '852', '853', '855', '856', '880', '886',
+  '960', '961', '962', '963', '964', '965', '966', '967', '968',
+  '970', '971', '972', '973', '974', '975', '976', '977',
+  '992', '993', '994', '995', '996', '998',
+  // 2-digit codes
+  '20', '27', '30', '31', '32', '33', '34', '36', '39', '40', '41', '43', '44', '45', '46', '47', '48', '49',
+  '51', '52', '53', '54', '55', '56', '57', '58', '60', '61', '62', '63', '64', '65', '66',
+  '81', '82', '84', '86', '90', '91', '92', '93', '94', '95', '98',
+  // 1-digit codes
+  '1', '7',
 ];
+
+// Countries where national dialing uses a leading trunk '0' that users often accidentally keep after the country code
+// (Sorted longest-first; deliberately excludes countries like Italy '39', US/Canada '1', Russia '7')
+const TRUNK_ZERO_COUNTRY_CODES: readonly string[] = [
+  '212', '213', '233', '234', '254', '255', '256', '263',
+  '353', '358', '380', '880', '886',
+  '962', '964', '966', '970', '971', '972', '977',
+  '20', '27', '31', '32', '33', '36', '40', '41', '43', '44', '46', '49',
+  '51', '54', '58', '60', '61', '62', '63', '64', '66',
+  '81', '82', '84', '90', '91', '92', '93', '94', '95', '98',
+];
+
+export function detectCountryDialCode(digits: string): string {
+  const clean = String(digits || '').replace(/\D/g, '');
+  if (!clean || clean.startsWith('0')) return '';
+  for (const cc of ALL_E164_COUNTRY_CODES) {
+    if (clean.startsWith(cc)) return cc;
+  }
+  return '';
+}
 
 /**
  * Normalizes phone numbers handling country codes, leading zeros, and international prefixes.
+ *
+ * IMPORTANT: When `selectedCountryCode` is omitted or empty (default `''`), this function
+ * treats input as a full international E.164 number and NEVER forces `+92` onto other countries.
+ *
  * Examples:
  * - "+92 317 7348529" -> "923177348529"
- * - "+92 0300 1234567" -> "923001234567" (strips accidental 0 after country code!)
- * - "0317 7348529" with country "+92" -> "923177348529" (strips local trunk 0)
- * - "923177348529" with country "+92" -> "923177348529" (prevents duplicate 9292...)
- * - "00923177348529" -> "923177348529" (strips 00 international exit prefix)
- * - "07123 456789" with country "+44" -> "447123456789"
+ * - "+92 0300 1234567" -> "923001234567" (strips accidental trunk 0 after country code)
+ * - "97455123456" -> "97455123456" (Qatar — preserved cleanly!)
+ * - "254712345678" -> "254712345678" (Kenya — preserved cleanly!)
+ * - "93701234567" -> "93701234567" (Afghanistan — preserved cleanly!)
+ * - "0317 7348529" with selectedCountryCode "+92" -> "923177348529"
+ * - "00971501234567" -> "971501234567" (strips 00 international exit prefix)
+ * - "07123 456789" with selectedCountryCode "+44" -> "447123456789"
  */
 export function normalizePhoneNumber(
   raw: string,
-  selectedCountryCode: string = '+92'
+  selectedCountryCode: string = ''
 ): string {
   if (!raw || typeof raw !== 'string') return '';
 
   let str = raw.trim();
+  if (!str) return '';
 
-  // If user included international exit code 00 (e.g. 0092...), replace with +
+  // Convert international exit prefix "00..." (e.g. 0092..., 0044..., 00974...) into "+..."
   if (str.startsWith('00')) {
     str = '+' + str.slice(2);
   }
 
-  // Country code digits (e.g. "+92" -> "92")
-  const ccDigits = selectedCountryCode.replace(/\D/g, '');
+  // Optional country code digits from an explicit UI selector (e.g. "+92" -> "92")
+  const ccDigits = String(selectedCountryCode || '').replace(/\D/g, '');
 
   let digits: string;
 
@@ -58,36 +86,32 @@ export function normalizePhoneNumber(
     // Explicit full international number provided by user
     digits = str.replace(/\D/g, '');
   } else {
-    // User entered digits without a leading '+'
     const rawDigits = str.replace(/\D/g, '');
+    if (!rawDigits) return '';
 
-    // Check if the user already typed a full international number with a known country code
-    let matchedPrefix = '';
-    for (const prefix of KNOWN_COUNTRY_CODES) {
-      if (rawDigits.startsWith(prefix) && rawDigits.length >= 10) {
-        matchedPrefix = prefix;
-        break;
-      }
-    }
-
-    if (matchedPrefix && (ccDigits === matchedPrefix || rawDigits.length >= 11)) {
+    if (!ccDigits) {
+      // International auto-detect mode (e.g. .pair command, API routes, JID extraction):
+      // NEVER prepend +92 or any hardcoded country code!
+      digits = rawDigits;
+    } else if (rawDigits.startsWith('0')) {
+      // Local national number with leading trunk '0' paired with an explicit country dropdown
+      digits = `${ccDigits}${rawDigits.slice(1)}`;
+    } else if (rawDigits.startsWith(ccDigits) && rawDigits.length >= ccDigits.length + 7) {
+      // Already includes the selected country code (prevents duplicate 9292...)
+      digits = rawDigits;
+    } else if (rawDigits.length >= 11 && detectCountryDialCode(rawDigits)) {
+      // User pasted a full international number from another country even while a dropdown country was selected
       digits = rawDigits;
     } else {
-      // User entered a local number
-      let localDigits = rawDigits;
-      // In national dialing, a leading '0' is the national trunk prefix (e.g. 0300... in Pakistan, 07... in UK)
-      if (localDigits.startsWith('0')) {
-        localDigits = localDigits.slice(1);
-      }
-      digits = `${ccDigits}${localDigits}`;
+      // Local number without leading '0' paired with an explicit country dropdown
+      digits = `${ccDigits}${rawDigits}`;
     }
   }
 
-  // CRITICAL FIX FOR "INCORRECT CODE" ERROR:
-  // If there is an accidental trunk '0' right after the country code (e.g. 9203001234567 or 4407123456789),
-  // strip that '0'! WhatsApp numbers NEVER have a 0 after the country code.
-  for (const cc of KNOWN_COUNTRY_CODES) {
-    if (digits.startsWith(cc + '0')) {
+  // Strip accidental national trunk '0' placed immediately after a country code (e.g. +92 0300..., +44 07123..., 25407...)
+  // Only applies to countries that use trunk '0' AND when remaining length is a valid mobile/phone length.
+  for (const cc of TRUNK_ZERO_COUNTRY_CODES) {
+    if (digits.startsWith(cc + '0') && digits.length >= cc.length + 9 && digits.length <= 16) {
       digits = cc + digits.slice(cc.length + 1);
       break;
     }
@@ -98,7 +122,7 @@ export function normalizePhoneNumber(
 
 export function validatePhoneNumber(
   raw: string,
-  selectedCountryCode: string = '+92'
+  selectedCountryCode: string = ''
 ): {
   valid: boolean;
   error?: string;
@@ -114,6 +138,15 @@ export function validatePhoneNumber(
     return { valid: false, error: 'Please enter a valid phone number' };
   }
 
+  // E.164 international phone numbers NEVER start with '0'
+  if (normalized.startsWith('0')) {
+    return {
+      valid: false,
+      error:
+        'Please include your country code without a leading 0 (e.g. 923001234567, 919876543210, 447911123456, 14155552671, 971501234567).',
+    };
+  }
+
   // International phone numbers typically range from 8 to 15 digits (E.164 standard)
   if (normalized.length < 8) {
     return {
@@ -126,6 +159,13 @@ export function validatePhoneNumber(
     return {
       valid: false,
       error: 'Phone number is too long (maximum 15 digits according to international standard).',
+    };
+  }
+
+  if (!detectCountryDialCode(normalized)) {
+    return {
+      valid: false,
+      error: 'Unrecognized country code. Please enter a valid international number with country code (e.g. 92..., 91..., 44..., 1..., 971...).',
     };
   }
 

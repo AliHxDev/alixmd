@@ -878,6 +878,12 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
       const restDigits = tokens.slice(0, -1).join('').replace(/\D/g, '');
       const hasLetter = /[A-Z]/.test(cleanLast);
 
+      const isLikelyPhoneTailGroup =
+        !hasLetter &&
+        cleanLast.length >= 1 &&
+        cleanLast.length <= 4 &&
+        restDigits.length + cleanLast.length <= 15;
+
       if (
         cleanLast.length === 8 &&
         restDigits.length >= 8 &&
@@ -887,6 +893,7 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
         explicitCodeCandidate = cleanLast;
       } else if (
         cleanLast.length > 0 &&
+        !isLikelyPhoneTailGroup &&
         ((hasLetter && restDigits.length >= 8) || restDigits.length >= 10)
       ) {
         // User clearly appended a custom code token after a full phone number, but it's not 8 chars

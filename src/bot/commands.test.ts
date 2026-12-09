@@ -606,4 +606,79 @@ test('extractSenderPhoneForPair and .pair auto-pair sender number when no number
   assert.equal(explicitPairRes?.includes('+923112233445'), false);
 });
 
+test('parsePairCommandArgs and extractSenderPhoneForPair support worldwide country codes without forcing +92', () => {
+  // Countries previously corrupted by +92 prefixing
+  const qatar = parsePairCommandArgs('97455123456');
+  assert.equal(qatar.valid, true);
+  assert.equal(qatar.phone, '97455123456');
+
+  const kenya = parsePairCommandArgs('254712345678 business');
+  assert.equal(kenya.valid, true);
+  assert.equal(kenya.phone, '254712345678');
+  assert.equal(kenya.companionMode, 'smb_android');
+
+  const afghan = parsePairCommandArgs('+93 70 123 4567 wa');
+  assert.equal(afghan.valid, true);
+  assert.equal(afghan.phone, '93701234567');
+  assert.equal(afghan.companionMode, 'android');
+
+  const germanySpaced = parsePairCommandArgs('+49 1512 3456 789');
+  assert.equal(germanySpaced.valid, true);
+  assert.equal(germanySpaced.phone, '4915123456789');
+
+  const singapore = parsePairCommandArgs('6591234567');
+  assert.equal(singapore.valid, true);
+  assert.equal(singapore.phone, '6591234567');
+
+  const ukTrunkZero = parsePairCommandArgs('+44 07911 123456');
+  assert.equal(ukTrunkZero.valid, true);
+  assert.equal(ukTrunkZero.phone, '447911123456');
+
+  const uaeDoubleZero = parsePairCommandArgs('00971501234567');
+  assert.equal(uaeDoubleZero.valid, true);
+  assert.equal(uaeDoubleZero.phone, '971501234567');
+
+  // Local number starting with 0 must return a helpful country-code error instead of forcing +92
+  const leadingZero = parsePairCommandArgs('03001234567');
+  assert.equal(leadingZero.valid, false);
+  assert.ok(leadingZero.error?.toLowerCase().includes('country code'));
+
+  // Auto-detect sender phone from non-Pakistan WhatsApp JIDs (never prepend 92!)
+  assert.equal(
+    extractSenderPhoneForPair({
+      fromMe: false,
+      remoteJid: '97455123456@s.whatsapp.net',
+      senderJid: '97455123456@s.whatsapp.net',
+    }),
+    '97455123456'
+  );
+  assert.equal(
+    extractSenderPhoneForPair({
+      fromMe: false,
+      remoteJid: '254712345678@s.whatsapp.net',
+      senderJid: '254712345678@s.whatsapp.net',
+    }),
+    '254712345678'
+  );
+  assert.equal(
+    extractSenderPhoneForPair({
+      fromMe: false,
+      remoteJid: '93701234567@s.whatsapp.net',
+      senderJid: '93701234567@s.whatsapp.net',
+    }),
+    '93701234567'
+  );
+
+  // Full handleCommand `.pair` flow with foreign numbers
+  const foreignPairRes = handleCommand('.pair 254712345678', {
+    senderName: 'John',
+    remoteJid: '254712345678@s.whatsapp.net',
+    senderJid: '254712345678@s.whatsapp.net',
+    customCommands: [],
+  });
+  assert.ok(foreignPairRes?.includes('+254712345678'));
+  assert.equal(foreignPairRes?.includes('+92254'), false);
+});
+
+
 
