@@ -315,13 +315,24 @@ export function getLoadedFolderStats() {
   return getRuntime().loader.loadAllFolderCommands();
 }
 
-export function findFolderCommand(nameOrAlias: string): FolderLoadedCommand | undefined {
+let lastFolderReloadAt = 0;
+
+export function findFolderCommand(
+  nameOrAlias: string,
+  allowRefresh = false
+): FolderLoadedCommand | undefined {
   const clean = String(nameOrAlias || '')
     .trim()
     .toLowerCase()
     .replace(/^[\.\!\#\/\u06d4]+/, '');
   if (!clean) return undefined;
-  return getRuntime().loader.loadAllFolderCommands().commandsMap.get(clean);
+  const loader = getRuntime().loader;
+  let found = loader.loadAllFolderCommands().commandsMap.get(clean);
+  if (!found && allowRefresh && Date.now() - lastFolderReloadAt > 30_000) {
+    lastFolderReloadAt = Date.now();
+    found = loader.loadAllFolderCommands(true).commandsMap.get(clean);
+  }
+  return found;
 }
 
 function normalizeNum(jidOrPhone: string | undefined | null): string {

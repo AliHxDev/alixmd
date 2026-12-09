@@ -8,23 +8,31 @@ module.exports = {
   name: 'getcid',
   aliases: ['getchannelid', 'cid', 'channelid'],
   category: 'utility',
+  ownerOnly: false,
   description: '📢 Get WhatsApp Channel Info, Profile Picture & Newsletter JID from invite link or forwarded post',
   usage: '.getcid <channel-invite-link> (or reply to forwarded channel post)',
 
   async execute(sock, msg, args, extra) {
     const { reply, react } = extra;
     const chatId = extra.from || msg.key.remoteJid;
+    const prefix = extra.prefix || '.';
     const argsText = Array.isArray(args) ? args.join(' ').trim() : String(args || '').trim();
     const target = channelTools.extractChannelTarget(msg, argsText);
 
-    if (!target && !argsText) {
-      return reply(`❌ Please provide a channel invite link or reply to a forwarded channel post.\nExample: ${this.usage}`);
+    if (!target) {
+      const saved = argsText ? channelTools.loadSaved()[argsText.toLowerCase()] : null;
+      if (!saved) {
+        return reply(channelTools.formatMissingChannelLinkPrompt(extra.commandName || 'getcid', prefix, Boolean(argsText)));
+      }
     }
 
     try {
-      await react('⏳').catch(() => {});
+      if (typeof react === 'function') void react('⏳').catch(() => {});
       const lookupInput = target?.inviteCode || target?.jid || argsText;
-      const { jid, serverId, meta } = await channelTools.resolve(sock, lookupInput, { needMeta: true });
+      const { jid, serverId, meta } = await channelTools.resolve(sock, lookupInput, {
+        needMeta: true,
+        requireInput: true,
+      });
 
       if (!jid) {
         throw new Error('No channel information found.');
@@ -42,11 +50,11 @@ module.exports = {
       });
 
       await channelTools.sendChannelInfoCard(sock, chatId, msg, card, meta, jid, reply);
-      await react('✅').catch(() => {});
+      if (typeof react === 'function') void react('✅').catch(() => {});
     } catch (error) {
       console.error('Get channel ID error:', error);
-      await reply(`❌ Failed to get channel ID: ${error.message || 'Unknown error'}`);
-      await react('❌').catch(() => {});
+      await reply(`❌ Failed to get channel info: ${error.message || 'Unknown error'}`);
+      if (typeof react === 'function') void react('❌').catch(() => {});
     }
   }
 };

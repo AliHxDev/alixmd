@@ -3,7 +3,7 @@ const axios = require('axios');
 
 cmd({
     pattern: "wstalk",
-    alias: ["channelstalk", "chinfo"],
+    alias: ["channelstalk"],
     desc: "Get WhatsApp channel information",
     category: "utility",
     react: "🔍",

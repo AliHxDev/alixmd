@@ -1669,7 +1669,18 @@ export function handleCommand(
     return (async () => {
       try {
         const { findFolderCommand, executeFolderCommand } = await import('./folderCommandExecutor.ts');
-        const folderCmd = findFolderCommand(cmd);
+        let folderCmd = findFolderCommand(cmd, true);
+        if (
+          !folderCmd &&
+          (cmd === 'getcid' ||
+            cmd === 'cid' ||
+            cmd === 'getchannelid' ||
+            cmd === 'channelid' ||
+            cmd === 'chinfo' ||
+            cmd === 'channelstats')
+        ) {
+          folderCmd = findFolderCommand('chinfo') || findFolderCommand('getcid');
+        }
         if (
           folderCmd &&
           !dynamicCmd &&

@@ -271,7 +271,102 @@ function withTimeout(promise, ms, label = 'Timeout') {
   ]).finally(() => clearTimeout(timer));
 }
 
-async function runSafeMexQuery(sock, queryId, variables, timeoutMs = 4500) {
+const META_CACHE_TTL_MS = 5 * 60 * 1000;
+const PIC_BUF_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_META_CACHE_PER_SOCK = 150;
+const MAX_PIC_BUF_CACHE = 40;
+const sockMetaCaches = new WeakMap();
+const pictureBufferCache = new Map();
+
+function getSockCache(sock) {
+  if (!sock || typeof sock !== 'object') return null;
+  let cache = sockMetaCaches.get(sock);
+  if (!cache) {
+    cache = new Map();
+    sockMetaCaches.set(sock, cache);
+  }
+  return cache;
+}
+
+function readCachedMeta(sock, key) {
+  const cache = getSockCache(sock);
+  if (!cache || !key) return null;
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    cache.delete(key);
+    return null;
+  }
+  return { ...entry.value };
+}
+
+function writeCachedMeta(sock, meta, inviteCode = '') {
+  const cache = getSockCache(sock);
+  if (!cache || !meta || !meta.jid) return;
+  const expiresAt = Date.now() + META_CACHE_TTL_MS;
+  const snapshot = { ...meta };
+  const keys = [`jid:${String(meta.jid).toLowerCase()}`];
+  const inv = String(inviteCode || meta.invite || '').trim().toLowerCase();
+  if (inv) keys.push(`invite:${inv}`);
+
+  for (const k of keys) {
+    if (cache.size >= MAX_META_CACHE_PER_SOCK) {
+      const oldest = cache.keys().next().value;
+      if (oldest) cache.delete(oldest);
+    }
+    cache.set(k, { value: snapshot, expiresAt });
+  }
+}
+
+function clearCache(sock) {
+  if (sock && typeof sock === 'object') {
+    sockMetaCaches.delete(sock);
+  }
+  pictureBufferCache.clear();
+}
+
+/**
+ * Resolves immediately with the FIRST value matching `isPreferred(val)`.
+ * If none match `isPreferred`, falls back to the first value matching `isAcceptable(val)`.
+ * Never rejects; returns null if all promises fail or return falsy.
+ */
+function raceBest(promises, isPreferred, isAcceptable = Boolean) {
+  if (!Array.isArray(promises) || promises.length === 0) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let remaining = promises.length;
+    let settled = false;
+    let fallbackVal = null;
+
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    for (const p of promises) {
+      Promise.resolve(p)
+        .then((val) => {
+          if (settled) return;
+          if (val && isPreferred(val)) {
+            finish(val);
+            return;
+          }
+          if (!fallbackVal && val && isAcceptable(val)) {
+            fallbackVal = val;
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          remaining -= 1;
+          if (!settled && remaining <= 0) {
+            finish(fallbackVal);
+          }
+        });
+    }
+  });
+}
+
+async function runSafeMexQuery(sock, queryId, variables, timeoutMs = 2400) {
   if (typeof sock?.query !== 'function') return null;
   const msgTag =
     typeof sock.generateMessageTag === 'function'
@@ -312,96 +407,143 @@ async function runSafeMexQuery(sock, queryId, variables, timeoutMs = 4500) {
   return iq;
 }
 
+const MEX_CHANNEL_QUERY_IDS = ['6620195908089573', '6563316087068696', '29204558215804877'];
+
+function isRichMeta(parsed) {
+  return Boolean(parsed?.jid && (parsed.name || parsed.subscribers > 0 || parsed.invite));
+}
+
 async function metaByJid(sock, jid) {
   const cleanJid = String(jid || '').trim().toLowerCase();
   if (!cleanJid || !cleanJid.endsWith('@newsletter')) return null;
 
-  // Strategy 1: Baileys built-in newsletterMetadata('jid', jid)
+  const cached = readCachedMeta(sock, `jid:${cleanJid}`);
+  if (cached && isRichMeta(cached)) return cached;
+
+  // Strategy 1: Baileys built-in newsletterMetadata('jid', jid) (fast path)
   if (typeof sock?.newsletterMetadata === 'function') {
     try {
-      const raw = await withTimeout(sock.newsletterMetadata('jid', cleanJid), 4500, 'newsletterMetadata jid timeout');
+      const raw = await withTimeout(sock.newsletterMetadata('jid', cleanJid), 2400, 'newsletterMetadata jid timeout');
       const parsed = flat(raw, '', cleanJid);
-      if (parsed?.jid) return parsed;
+      if (parsed?.jid) {
+        writeCachedMeta(sock, parsed);
+        if (parsed.name || parsed.subscribers > 0) return parsed;
+      }
     } catch {}
   }
 
-  // Strategy 2: Direct binary-safe w:mex metadata lookup by JID
-  for (const qid of ['6620195908089573', '6563316087068696', '29204558215804877']) {
-    try {
-      const raw = await runSafeMexQuery(sock, qid, {
-        input: { key: cleanJid, type: 'JID' },
-        fetch_creation_time: true,
-        fetch_full_image: true,
-        fetch_viewer_metadata: true,
-      });
-      const parsed = flat(raw, '', cleanJid);
-      if (parsed?.jid && (parsed.name || parsed.subscribers > 0 || parsed.invite)) return parsed;
-    } catch {}
+  // Strategy 2: Parallel binary-safe w:mex metadata lookup by JID (first rich hit wins immediately)
+  if (typeof sock?.query === 'function') {
+    const mexTasks = MEX_CHANNEL_QUERY_IDS.map((qid) =>
+      runSafeMexQuery(
+        sock,
+        qid,
+        {
+          input: { key: cleanJid, type: 'JID' },
+          fetch_creation_time: true,
+          fetch_full_image: true,
+          fetch_viewer_metadata: true,
+        },
+        2400
+      )
+        .then((raw) => flat(raw, '', cleanJid))
+        .catch(() => null)
+    );
+    const winner = await raceBest(mexTasks, isRichMeta, (p) => Boolean(p?.jid));
+    if (winner?.jid) {
+      writeCachedMeta(sock, winner);
+      return winner;
+    }
   }
 
-  return null;
+  return cached || null;
 }
 
 async function resolveByInviteMultiStrategy(sock, code) {
   const cleanCode = String(code || '').trim();
   if (!cleanCode) return null;
 
-  let bestMeta = null;
+  const cached = readCachedMeta(sock, `invite:${cleanCode.toLowerCase()}`);
+  if (cached && isRichMeta(cached)) return cached;
 
-  // Strategy 1: Baileys built-in newsletterMetadata('invite', code)
+  let bestMeta = cached || null;
+
+  // Strategy 1: Baileys built-in newsletterMetadata('invite', code) (fast path ~300-600ms)
   if (typeof sock?.newsletterMetadata === 'function') {
     try {
-      const raw = await withTimeout(sock.newsletterMetadata('invite', cleanCode), 4500, 'newsletterMetadata invite timeout');
+      const raw = await withTimeout(sock.newsletterMetadata('invite', cleanCode), 2400, 'newsletterMetadata invite timeout');
       const parsed = flat(raw, cleanCode);
       if (parsed?.jid) {
         bestMeta = parsed;
-        if (parsed.name || parsed.subscribers > 0) return parsed;
+        if (parsed.name || parsed.subscribers > 0) {
+          writeCachedMeta(sock, parsed, cleanCode);
+          return parsed;
+        }
       }
     } catch {}
   }
 
-  // Strategy 2: Direct binary-safe w:mex invite lookup with rotated query IDs
-  for (const qid of ['6620195908089573', '6563316087068696', '29204558215804877']) {
-    try {
-      const raw = await runSafeMexQuery(sock, qid, {
-        input: { key: cleanCode, type: 'INVITE' },
-        fetch_creation_time: true,
-        fetch_full_image: true,
-        fetch_viewer_metadata: true,
-      });
-      const parsed = flat(raw, cleanCode);
-      if (parsed?.jid) {
-        bestMeta = parsed;
-        if (parsed.name || parsed.subscribers > 0) return parsed;
+  // Strategy 2: Run all binary-safe w:mex query IDs IN PARALLEL (2.4s cap instead of 13.5s sequential!)
+  if (typeof sock?.query === 'function') {
+    const mexTasks = MEX_CHANNEL_QUERY_IDS.map((qid) =>
+      runSafeMexQuery(
+        sock,
+        qid,
+        {
+          input: { key: cleanCode, type: 'INVITE' },
+          fetch_creation_time: true,
+          fetch_full_image: true,
+          fetch_viewer_metadata: true,
+        },
+        2400
+      )
+        .then((raw) => flat(raw, cleanCode))
+        .catch(() => null)
+    );
+    const mexWinner = await raceBest(
+      mexTasks,
+      (p) => Boolean(p?.jid && (p.name || p.subscribers > 0)),
+      (p) => Boolean(p?.jid)
+    );
+    if (mexWinner?.jid) {
+      bestMeta = bestMeta ? { ...bestMeta, ...mexWinner, invite: mexWinner.invite || bestMeta.invite || cleanCode } : mexWinner;
+      if (bestMeta.name || bestMeta.subscribers > 0) {
+        writeCachedMeta(sock, bestMeta, cleanCode);
+        return bestMeta;
       }
-    } catch {}
+    }
   }
 
-  // Strategy 3: newsletterFetchMessages('invite', code, 1) XML IQ fallback
-  if (!bestMeta?.jid && typeof sock?.newsletterFetchMessages === 'function') {
-    try {
-      const xmlRes = await withTimeout(sock.newsletterFetchMessages('invite', cleanCode, 1), 4000, 'newsletterFetchMessages timeout');
-      const parsed = flat(xmlRes, cleanCode);
-      if (parsed?.jid) bestMeta = parsed;
-    } catch {}
-  }
-
-  // Strategy 4: Classic XML newsletter IQ fallback
-  if (!bestMeta?.jid && typeof sock?.query === 'function') {
-    try {
-      const msgTag = typeof sock.generateMessageTag === 'function' ? sock.generateMessageTag() : `nl_${Date.now()}`;
-      const iq = await withTimeout(
-        sock.query({
-          tag: 'iq',
-          attrs: { id: msgTag, type: 'get', to: 's.whatsapp.net', xmlns: 'newsletter' },
-          content: [{ tag: 'query', attrs: { type: 'invite', key: cleanCode } }],
-        }),
-        3500,
-        'XML newsletter IQ timeout'
+  // Strategy 3 & 4 IN PARALLEL: newsletterFetchMessages + Classic XML newsletter IQ (only if JID still unknown)
+  if (!bestMeta?.jid) {
+    const fallbackTasks = [];
+    if (typeof sock?.newsletterFetchMessages === 'function') {
+      fallbackTasks.push(
+        withTimeout(sock.newsletterFetchMessages('invite', cleanCode, 1), 2200, 'newsletterFetchMessages timeout')
+          .then((xmlRes) => flat(xmlRes, cleanCode))
+          .catch(() => null)
       );
-      const parsed = flat(iq, cleanCode);
-      if (parsed?.jid) bestMeta = parsed;
-    } catch {}
+    }
+    if (typeof sock?.query === 'function') {
+      const msgTag = typeof sock.generateMessageTag === 'function' ? sock.generateMessageTag() : `nl_${Date.now()}`;
+      fallbackTasks.push(
+        withTimeout(
+          sock.query({
+            tag: 'iq',
+            attrs: { id: msgTag, type: 'get', to: 's.whatsapp.net', xmlns: 'newsletter' },
+            content: [{ tag: 'query', attrs: { type: 'invite', key: cleanCode } }],
+          }),
+          2200,
+          'XML newsletter IQ timeout'
+        )
+          .then((iq) => flat(iq, cleanCode))
+          .catch(() => null)
+      );
+    }
+    if (fallbackTasks.length > 0) {
+      const fbWinner = await raceBest(fallbackTasks, (p) => Boolean(p?.jid && p.name), (p) => Boolean(p?.jid));
+      if (fbWinner?.jid) bestMeta = fbWinner;
+    }
   }
 
   // Enrich minimal binary/XML JID result with JID metadata lookup
@@ -416,6 +558,10 @@ async function resolveByInviteMultiStrategy(sock, code) {
         };
       }
     } catch {}
+  }
+
+  if (bestMeta?.jid) {
+    writeCachedMeta(sock, bestMeta, cleanCode);
   }
 
   return bestMeta;
@@ -568,6 +714,15 @@ function extractChannelTarget(msg, argsText = '') {
   return null;
 }
 
+function formatMissingChannelLinkPrompt(commandName = 'getcid', prefix = '.', invalidLink = false) {
+  const p = String(prefix || '.');
+  const cmd = String(commandName || 'getcid').replace(/^\./, '');
+  const header = invalidLink
+    ? '❌ *Invalid link! Please enter a valid WhatsApp Channel link.*'
+    : '❌ *Please enter a WhatsApp Channel link!*';
+  return `${header}\n\n📌 *Usage:*\n• \`${p}${cmd} https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m\`\n• Or reply to a forwarded channel post with \`${p}${cmd}\``;
+}
+
 async function resolve(sock, input, opts = {}) {
   const clean = String(input || '').trim();
   let jid = null;
@@ -588,11 +743,11 @@ async function resolve(sock, input, opts = {}) {
     jid = meta?.jid || null;
   } else if (clean && loadSaved()[clean.toLowerCase()]) {
     jid = loadSaved()[clean.toLowerCase()].jid;
-  } else if (!clean) {
+  } else if (!clean && !opts.requireInput) {
     jid = config.newsletterJid;
   }
 
-  if (!jid) throw new Error('Could not resolve channel JID. Please verify the channel link and try again.');
+  if (!jid) throw new Error('Could not resolve channel JID. Please enter a valid WhatsApp channel link and try again.');
 
   if (opts.needMeta && (!meta || !meta.name)) {
     try {
@@ -677,56 +832,78 @@ async function fetchChannelPictureUrl(sock, meta, jid) {
     return String(meta.pictureUrl).trim();
   }
 
+  const tasks = [];
   const targetJid = String(jid || meta?.jid || meta?.id || '').trim();
   if (targetJid && typeof sock?.profilePictureUrl === 'function') {
-    for (const type of ['image', 'preview']) {
-      try {
-        const url = await withTimeout(sock.profilePictureUrl(targetJid, type), 3500, 'profilePictureUrl timeout');
-        if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) {
-          return url.trim();
-        }
-      } catch {}
-    }
+    tasks.push(
+      withTimeout(sock.profilePictureUrl(targetJid, 'image'), 2000, 'profilePictureUrl image timeout')
+        .then((u) => (typeof u === 'string' && /^https?:\/\//i.test(u.trim()) ? u.trim() : ''))
+        .catch(() => '')
+    );
+    tasks.push(
+      withTimeout(sock.profilePictureUrl(targetJid, 'preview'), 2000, 'profilePictureUrl preview timeout')
+        .then((u) => (typeof u === 'string' && /^https?:\/\//i.test(u.trim()) ? u.trim() : ''))
+        .catch(() => '')
+    );
   }
 
   const invite = String(meta?.invite || '').trim();
   if (invite) {
-    try {
-      const axios = require('axios');
-      const res = await axios.get(`https://whatsapp.com/channel/${encodeURIComponent(invite)}`, {
-        timeout: 4000,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
-          Accept: 'text/html',
-        },
-        responseType: 'text',
-      });
-      const html = String(res?.data || '');
-      const ogMatch =
-        html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
-        html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
-      if (ogMatch && ogMatch[1]) {
-        const decoded = ogMatch[1].replace(/&amp;/g, '&').trim();
-        if (/^https?:\/\//i.test(decoded) && !decoded.includes('static.whatsapp.net/rsrc.php')) {
-          return decoded;
-        }
-      }
-    } catch {}
+    tasks.push(
+      (async () => {
+        try {
+          const axios = require('axios');
+          const res = await axios.get(`https://whatsapp.com/channel/${encodeURIComponent(invite)}`, {
+            timeout: 2200,
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+              Accept: 'text/html',
+            },
+            responseType: 'text',
+          });
+          const html = String(res?.data || '');
+          const ogMatch =
+            html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
+            html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
+          if (ogMatch && ogMatch[1]) {
+            const decoded = ogMatch[1].replace(/&amp;/g, '&').trim();
+            if (/^https?:\/\//i.test(decoded) && !decoded.includes('static.whatsapp.net/rsrc.php')) {
+              return decoded;
+            }
+          }
+        } catch {}
+        return '';
+      })()
+    );
   }
 
-  return '';
+  if (tasks.length === 0) return '';
+  const winner = await raceBest(tasks, (u) => typeof u === 'string' && /^https?:\/\//i.test(u));
+  if (winner && meta && !meta.pictureUrl) {
+    meta.pictureUrl = winner;
+    writeCachedMeta(sock, meta, invite);
+  }
+  return winner || '';
 }
 
 async function sendChannelInfoCard(sock, chatId, msg, card, meta, jid, fallbackReply) {
   const picUrl = await fetchChannelPictureUrl(sock, meta, jid);
 
   if (picUrl && typeof sock?.sendMessage === 'function') {
-    // Try downloading image buffer first for highest delivery reliability on WhatsApp
+    const cachedPic = pictureBufferCache.get(picUrl);
+    if (cachedPic && cachedPic.expiresAt > Date.now() && Buffer.isBuffer(cachedPic.buf)) {
+      try {
+        await sock.sendMessage(chatId, { image: cachedPic.buf, caption: card }, { quoted: msg });
+        return { sentImage: true, picUrl };
+      } catch {}
+    }
+
+    // Fast buffer download (2.4s cap) for crisp delivery on WhatsApp; falls back to URL send immediately
     try {
       const axios = require('axios');
       const imgRes = await axios.get(picUrl, {
         responseType: 'arraybuffer',
-        timeout: 7000,
+        timeout: 2400,
         headers: {
           'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
         },
@@ -734,6 +911,13 @@ async function sendChannelInfoCard(sock, chatId, msg, card, meta, jid, fallbackR
       const contentType = String(imgRes?.headers?.['content-type'] || '').toLowerCase();
       const buf = Buffer.from(imgRes.data || '');
       if (buf.length > 256 && (!contentType || contentType.startsWith('image/') || contentType.includes('octet-stream'))) {
+        if (buf.length <= 512 * 1024) {
+          if (pictureBufferCache.size >= MAX_PIC_BUF_CACHE) {
+            const oldest = pictureBufferCache.keys().next().value;
+            if (oldest) pictureBufferCache.delete(oldest);
+          }
+          pictureBufferCache.set(picUrl, { buf, expiresAt: Date.now() + PIC_BUF_CACHE_TTL_MS });
+        }
         await sock.sendMessage(chatId, { image: buf, caption: card }, { quoted: msg });
         return { sentImage: true, picUrl };
       }
@@ -742,7 +926,11 @@ async function sendChannelInfoCard(sock, chatId, msg, card, meta, jid, fallbackR
     }
 
     try {
-      await sock.sendMessage(chatId, { image: { url: picUrl }, caption: card }, { quoted: msg });
+      await withTimeout(
+        sock.sendMessage(chatId, { image: { url: picUrl }, caption: card }, { quoted: msg }),
+        3000,
+        'Channel image send timeout'
+      );
       return { sentImage: true, picUrl };
     } catch {
       // Fall through to text reply
@@ -770,12 +958,15 @@ module.exports = {
   postsOf,
   loadSaved,
   saveSaved,
+  clearCache,
   metaByJid,
   resolveByInviteMultiStrategy,
   extractChannelTarget,
+  formatMissingChannelLinkPrompt,
   resolve,
   formatChannelInfoCard,
   fetchChannelPictureUrl,
   sendChannelInfoCard,
 };
+
 

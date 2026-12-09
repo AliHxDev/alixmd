@@ -11948,8 +11948,7 @@
     {
       "name": "wstalk",
       "aliases": [
-        "channelstalk",
-        "chinfo"
+        "channelstalk"
       ],
       "sectionKey": "Utility",
       "usage": ".wstalk",

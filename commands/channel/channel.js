@@ -23,9 +23,18 @@ const needArg = (args, extra, usage) => { if (!args.length) { extra.reply(`Use: 
 module.exports = [
   cmd({ name: 'chinfo', aliases: ['channelstats'], description: 'Details of a channel (name, newsletter JID, profile picture, followers, link)', usage: '.chinfo <link|id|name> (or reply to forwarded channel post)', ownerOnly: false,
     async run(sock, msg, args, extra) {
-      const target = T.extractChannelTarget(msg, args.join(' '));
-      const input = target?.inviteCode || target?.jid || args[0] || '';
-      const { jid, serverId, meta } = await T.resolve(sock, input, { needMeta: true });
+      const prefix = extra.prefix || P() || '.';
+      const argsText = Array.isArray(args) ? args.join(' ').trim() : String(args || '').trim();
+      const target = T.extractChannelTarget(msg, argsText);
+      if (!target) {
+        const saved = argsText ? T.loadSaved()[argsText.toLowerCase()] : null;
+        if (!saved) {
+          return extra.reply(T.formatMissingChannelLinkPrompt(extra.commandName || 'chinfo', prefix, Boolean(argsText)));
+        }
+      }
+      if (typeof extra.react === 'function') void extra.react('⏳').catch(() => {});
+      const input = target?.inviteCode || target?.jid || argsText;
+      const { jid, serverId, meta } = await T.resolve(sock, input, { needMeta: true, requireInput: true });
       if (!meta && !jid) throw new Error('Could not read that channel.');
       if (meta && !meta.name && target?.forwardedName) {
         meta.name = target.forwardedName;
@@ -37,6 +46,7 @@ module.exports = [
         fallbackName: target?.forwardedName || 'WhatsApp Channel',
       });
       await T.sendChannelInfoCard(sock, extra.from || msg.key.remoteJid, msg, card, meta, jid, extra.reply);
+      if (typeof extra.react === 'function') void extra.react('✅').catch(() => {});
     } }),
   cmd({ name: 'chid', aliases: ['channeljid', 'chjid'], description: 'Get the id (…@newsletter) of a channel link or forwarded post', usage: '.chid <channel link> (or reply to forwarded post)', ownerOnly: false,
     async run(sock, msg, args, extra) {

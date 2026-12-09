@@ -408,4 +408,124 @@ test('.getcid and .chinfo both send channel profile picture (from picture direct
   assert.match(fallbackImgMsg.content.caption, /120363401234123412@newsletter/);
 });
 
+test('.getcid and .chinfo immediately ask to enter a channel link when run without a link, and route cleanly via handleCommand', async () => {
+  const { handleCommand } = await import('../bot/commands');
+
+  for (const rawCmd of ['.getcid', '.chinfo', '.getcid randomtext', '.chinfo randomtext']) {
+    const sent: any[] = [];
+    let metadataCalls = 0;
+    const mockSock: any = {
+      user: { id: '923000000001@s.whatsapp.net', name: 'ALI-MD TEST' },
+      async sendMessage(jid: string, content: any) {
+        sent.push({ jid, content });
+        return { key: { id: `e_${sent.length}`, remoteJid: jid, fromMe: true } };
+      },
+      async newsletterMetadata() {
+        metadataCalls++;
+        throw new Error('Should NOT query newsletterMetadata when no valid link is given');
+      },
+    };
+
+    const start = Date.now();
+    const res = await handleCommand(rawCmd, {
+      senderName: 'Test User',
+      sock: mockSock,
+      remoteJid: '923001234567@s.whatsapp.net',
+      senderJid: '923001234567@s.whatsapp.net',
+      ownerPhone: '923000000001',
+      prefixOverride: '.',
+      rawMessage: {
+        key: { remoteJid: '923001234567@s.whatsapp.net', fromMe: false, id: 'm_empty' },
+        message: { conversation: rawCmd },
+      },
+    });
+    const elapsed = Date.now() - start;
+
+    assert.equal(metadataCalls, 0, `Expected 0 metadata calls for "${rawCmd}"`);
+    assert.ok(elapsed < 500, `Expected instant response for "${rawCmd}", took ${elapsed}ms`);
+
+    const replyText =
+      (typeof res === 'string' ? res : '') ||
+      sent.find((s) => typeof s.content?.text === 'string')?.content?.text ||
+      '';
+    assert.equal(/not recognized|command not found/i.test(replyText), false, `Command "${rawCmd}" was rejected: ${replyText}`);
+    assert.match(replyText, /enter a.*WhatsApp Channel link/i, `Expected enter-link prompt for "${rawCmd}", got: ${replyText}`);
+  }
+});
+
+test('channelTools races MEX queries in parallel and caches per socket for ultra-fast .chinfo / .getcid responses', async () => {
+  const channelTools = require('../bot-runtime/utils/channelTools.cjs');
+  let queryCount = 0;
+  const mockSock: any = {
+    generateMessageTag: () => `tag_${++queryCount}`,
+    async newsletterMetadata() {
+      throw new SyntaxError('Unexpected token binary');
+    },
+    async query(iq: any) {
+      const qid = iq?.content?.[0]?.attrs?.query_id;
+      if (qid === '6620195908089573') {
+        // Simulate a hanging/slow first query ID that used to block for 4.5s sequentially
+        await new Promise((r) => setTimeout(r, 1800));
+        return null;
+      }
+      if (qid === '6563316087068696') {
+        // Second query ID responds fast in 20ms — parallel race must win immediately!
+        await new Promise((r) => setTimeout(r, 20));
+        return {
+          tag: 'iq',
+          attrs: { type: 'result' },
+          content: [
+            {
+              tag: 'result',
+              content: Buffer.from(
+                JSON.stringify({
+                  data: {
+                    xwa2_newsletter: {
+                      id: '120363409998887776@newsletter',
+                      thread_metadata: {
+                        name: { text: 'Fast Parallel Channel' },
+                        subscribers_count: '42000',
+                        invite: '0029VaFastParallelTest1',
+                      },
+                    },
+                  },
+                }),
+                'utf8'
+              ),
+            },
+          ],
+        };
+      }
+      return null;
+    },
+  };
+
+  const t1 = Date.now();
+  const first = await channelTools.resolve(mockSock, 'https://whatsapp.com/channel/0029VaFastParallelTest1', {
+    needMeta: true,
+    requireInput: true,
+  });
+  const firstMs = Date.now() - t1;
+
+  assert.equal(first.jid, '120363409998887776@newsletter');
+  assert.equal(first.meta.name, 'Fast Parallel Channel');
+  assert.equal(first.meta.subscribers, 42000);
+  assert.ok(firstMs < 800, `Expected parallel race to finish in <800ms instead of waiting for 1800ms slow query, took ${firstMs}ms`);
+
+  // Second call on same socket must return from per-socket cache in <10ms with 0 extra queries
+  const queriesBeforeCacheHit = queryCount;
+  const t2 = Date.now();
+  const second = await channelTools.resolve(mockSock, 'https://whatsapp.com/channel/0029VaFastParallelTest1', {
+    needMeta: true,
+    requireInput: true,
+  });
+  const secondMs = Date.now() - t2;
+
+  assert.equal(second.jid, '120363409998887776@newsletter');
+  assert.equal(second.meta.name, 'Fast Parallel Channel');
+  assert.equal(queryCount, queriesBeforeCacheHit, 'Expected cached lookup to issue 0 extra queries');
+  assert.ok(secondMs < 50, `Expected cached lookup to be instant, took ${secondMs}ms`);
+});
+
+
 

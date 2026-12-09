@@ -130,9 +130,9 @@ function walkJsFiles(dir) {
 
 let cachedResult = null;
 
-// Intentional fast-engine aliases from commands/download/song.js and commands/download/videos.js
-// that should keep priority over legacy duplicates in commands/media/.
-const PROTECTED_FAST_ALIASES = new Set(['song', 'play', 'music', 'mp3', 'ytv', 'video']);
+// Intentional fast-engine aliases from commands/download/song.js, commands/download/videos.js,
+// and native channel lookup commands that should keep priority over legacy duplicates.
+const PROTECTED_FAST_ALIASES = new Set(['song', 'play', 'music', 'mp3', 'ytv', 'video', 'chinfo', 'getcid']);
 
 function loadAllFolderCommands(force = false) {
   if (cachedResult && !force) return cachedResult;
@@ -192,6 +192,12 @@ function loadAllFolderCommands(force = false) {
     gettpp: 'getpp',
     getdp: 'getpp',
     dp: 'getpp',
+    getcid: 'chinfo',
+    cid: 'getcid',
+    getchannelid: 'getcid',
+    channelid: 'getcid',
+    chinfo: 'getcid',
+    channelstats: 'chinfo',
   };
   for (const [alias, targetName] of Object.entries(FALLBACK_ALIASES)) {
     if (!commandsMap.has(alias) && commandsMap.has(targetName)) {
