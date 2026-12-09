@@ -52,21 +52,6 @@ test('BotDatabase initializes schema, seeds defaults, and performs command CRUD'
   assert.equal(deleted, true);
   assert.equal(db.getCommandByName('customcmd'), null);
 
-  // Test Inbox messages
-  db.saveMessage({
-    id: 'msg-123',
-    sessionId: '923402748529',
-    remoteJid: '923001234567@s.whatsapp.net',
-    senderName: 'TestUser',
-    text: 'Hello world test message',
-    direction: 'in',
-    isCommand: false,
-  });
-
-  const inbox = db.getInbox({ sessionId: '923402748529' });
-  assert.equal(inbox.total, 1);
-  assert.equal(inbox.messages[0].text, 'Hello world test message');
-
   // Test Audit logs
   db.logAudit('TEST_ACTION', 'Unit test audit event', '127.0.0.1');
   const logs = db.getAuditLogs(10);

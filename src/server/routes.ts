@@ -1590,7 +1590,6 @@ apiRouter.get('/admin/overview', requireAdminAuth, async (_req: Request, res: Re
     if (commands[i].enabled) enabledCommandsCount++;
   }
   const categories = botDb.getCategories();
-  const inbox = botDb.getInbox({ limit: 1 });
   const recentLogs = botDb.getAuditLogs(10);
   const memory = process.memoryUsage();
   const localDetails = whatsappService.getAllLocalSessionDetails();
@@ -1622,7 +1621,6 @@ apiRouter.get('/admin/overview', requireAdminAuth, async (_req: Request, res: Re
       totalCommands: commands.length,
       enabledCommands: enabledCommandsCount,
       totalCategories: categories.length,
-      totalInboxMessages: inbox.total,
       totalConnectedAccounts,
       onlineSessionsCount,
       clusterTotalServers: 1 + workers.length,
@@ -2480,45 +2478,6 @@ apiRouter.post('/admin/messages/broadcast', requireAdminAuth, async (req: Reques
       error: err.message || 'Failed to send broadcast.',
     });
   }
-});
-
-// ==========================================
-// INBOX ENDPOINTS
-// ==========================================
-
-// Retrieve stored inbox messages with search & pagination
-apiRouter.get('/admin/inbox', requireAdminAuth, (req: Request, res: Response) => {
-  const search = typeof req.query.search === 'string' ? req.query.search : undefined;
-  const direction = typeof req.query.direction === 'string' ? req.query.direction : undefined;
-  const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
-  const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 25;
-  const offset = req.query.offset ? parseInt(req.query.offset as string, 10) : 0;
-
-  const result = botDb.getInbox({
-    search,
-    direction,
-    sessionId,
-    limit,
-    offset,
-  });
-
-  res.json({
-    success: true,
-    data: result,
-  });
-});
-
-// Clear inbox messages
-apiRouter.delete('/admin/inbox', requireAdminAuth, (req: Request, res: Response) => {
-  const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
-  const deletedCount = botDb.clearInbox(sessionId);
-  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
-  botDb.logAudit('CLEAR_INBOX', `Purged ${deletedCount} messages from inbox`, ip);
-
-  res.json({
-    success: true,
-    message: `Cleared ${deletedCount} messages from inbox.`,
-  });
 });
 
 // ==========================================

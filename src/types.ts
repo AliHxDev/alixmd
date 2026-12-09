@@ -54,18 +54,6 @@ export interface CategoryItem {
   command_count?: number;
 }
 
-export interface InboxMessage {
-  id: string;
-  session_id: string;
-  remote_jid: string;
-  chat_name: string;
-  sender_name: string;
-  text: string;
-  direction: 'in' | 'out';
-  is_command: number;
-  timestamp: number;
-}
-
 export interface AuditLog {
   id: number;
   action: string;
@@ -133,7 +121,6 @@ export interface AdminOverviewData {
   totalCommands: number;
   enabledCommands: number;
   totalCategories?: number;
-  totalInboxMessages: number;
   totalConnectedAccounts?: number;
   onlineSessionsCount?: number;
   clusterTotalServers?: number;

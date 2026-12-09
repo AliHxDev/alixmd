@@ -1074,10 +1074,6 @@ export function getPreviousTextForEditedMessage(
   if (initialText && (!cleanNew || initialText !== cleanNew)) {
     return initialText;
   }
-  const dbText = botDb.getInboxMessageTextById(cleanId);
-  if (dbText && (!cleanNew || dbText !== cleanNew)) {
-    return dbText;
-  }
   return null;
 }
 
@@ -1142,7 +1138,6 @@ export function cacheIncomingMessage(msg: any): void {
       prevText =
         editedMessageHistoryStore.get(targetId) ||
         initialMessageTextStore.get(targetId) ||
-        botDb.getInboxMessageTextById(targetId) ||
         '';
     }
     if (prevText && prevText !== editDetails.newText) {

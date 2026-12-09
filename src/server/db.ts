@@ -91,18 +91,6 @@ export interface CategoryRecord {
   command_count?: number;
 }
 
-export interface InboxMessageRecord {
-  id: string;
-  session_id: string;
-  remote_jid: string;
-  chat_name: string;
-  sender_name: string;
-  text: string;
-  direction: 'in' | 'out';
-  is_command: number;
-  timestamp: number;
-}
-
 export interface AuditLogRecord {
   id: number;
   action: string;
@@ -472,20 +460,7 @@ export class BotDatabase {
         created_at INTEGER NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS inbox_messages (
-        id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL,
-        remote_jid TEXT NOT NULL,
-        chat_name TEXT,
-        sender_name TEXT,
-        text TEXT NOT NULL,
-        direction TEXT NOT NULL,
-        is_command INTEGER DEFAULT 0,
-        timestamp INTEGER NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_inbox_timestamp ON inbox_messages(timestamp DESC);
-      CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_messages(session_id);
+      DROP TABLE IF EXISTS inbox_messages;
 
       CREATE TABLE IF NOT EXISTS audit_logs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1636,119 +1611,6 @@ export class BotDatabase {
       restoredAutoJoins,
       syncHash: this.getClusterConfigSyncHash(),
     };
-  }
-
-  // --- Inbox Messages ---
-  public saveMessage(msg: {
-    id: string;
-    sessionId: string;
-    remoteJid: string;
-    chatName?: string;
-    senderName?: string;
-    text: string;
-    direction: 'in' | 'out';
-    isCommand?: boolean;
-    timestamp?: number;
-  }): void {
-    const stmt = this.db.prepare(`
-      INSERT OR REPLACE INTO inbox_messages (id, session_id, remote_jid, chat_name, sender_name, text, direction, is_command, timestamp)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    stmt.run(
-      msg.id,
-      msg.sessionId,
-      msg.remoteJid,
-      msg.chatName || msg.remoteJid.replace('@s.whatsapp.net', ''),
-      msg.senderName || 'Unknown',
-      msg.text,
-      msg.direction,
-      msg.isCommand ? 1 : 0,
-      msg.timestamp || Date.now()
-    );
-  }
-
-  public getInboxMessageTextById(id: string): string | null {
-    const cleanId = String(id || '').trim();
-    if (!cleanId) return null;
-    try {
-      const stmt = this.db.prepare('SELECT text FROM inbox_messages WHERE id = ? LIMIT 1');
-      const row = stmt.get(cleanId) as { text?: string } | undefined;
-      return row?.text ? String(row.text).trim() : null;
-    } catch {
-      return null;
-    }
-  }
-
-  public getInbox(options: {
-    search?: string;
-    direction?: string;
-    sessionId?: string;
-    limit?: number;
-    offset?: number;
-  } = {}): { messages: InboxMessageRecord[]; total: number } {
-    const limit = options.limit || 50;
-    const offset = options.offset || 0;
-
-    let whereClause = '1=1';
-    const params: any[] = [];
-
-    if (options.sessionId) {
-      whereClause += ' AND session_id = ?';
-      params.push(options.sessionId);
-    }
-
-    if (options.direction && (options.direction === 'in' || options.direction === 'out')) {
-      whereClause += ' AND direction = ?';
-      params.push(options.direction);
-    }
-
-    if (options.search) {
-      whereClause += ' AND (text LIKE ? OR sender_name LIKE ? OR remote_jid LIKE ?)';
-      const term = `%${options.search}%`;
-      params.push(term, term, term);
-    }
-
-    // Count total
-    const countStmt = this.db.prepare(`SELECT COUNT(*) as total FROM inbox_messages WHERE ${whereClause}`);
-    const countResult: any = countStmt.get(...params);
-    const total = countResult ? countResult.total : 0;
-
-    // Get messages
-    const dataStmt = this.db.prepare(`
-      SELECT * FROM inbox_messages
-      WHERE ${whereClause}
-      ORDER BY timestamp DESC
-      LIMIT ? OFFSET ?
-    `);
-    const messages = dataStmt.all(...params, limit, offset) as unknown as InboxMessageRecord[];
-
-    return { messages, total };
-  }
-
-  public clearInbox(sessionId?: string): number {
-    if (sessionId) {
-      const stmt = this.db.prepare('DELETE FROM inbox_messages WHERE session_id = ?');
-      return Number(stmt.run(sessionId).changes ?? 0);
-    } else {
-      const stmt = this.db.prepare('DELETE FROM inbox_messages');
-      return Number(stmt.run().changes ?? 0);
-    }
-  }
-
-  public getDistinctContacts(): { remoteJid: string; chatName: string }[] {
-    try {
-      const stmt = this.db.prepare(`
-        SELECT remote_jid as remoteJid, chat_name as chatName, MAX(timestamp) as lastSeen
-        FROM inbox_messages
-        WHERE remote_jid != 'status@broadcast' AND remote_jid NOT LIKE '%@broadcast'
-        GROUP BY remote_jid
-        ORDER BY lastSeen DESC
-      `);
-      return stmt.all() as unknown as { remoteJid: string; chatName: string }[];
-    } catch {
-      return [];
-    }
   }
 
   // --- Audit Logs ---

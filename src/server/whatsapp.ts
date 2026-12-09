@@ -9356,25 +9356,6 @@ class WhatsAppService {
               }
             }
 
-            // Save incoming message asynchronously in background so command processing is never blocked
-            setImmediate(() => {
-              try {
-                botDb.saveMessage({
-                  id: msgId || `in_${Date.now()}_${Math.random()}`,
-                  sessionId: cleanOverridePhone || this.phoneNumber || 'primary',
-                  remoteJid,
-                  chatName: remoteJid.endsWith('@g.us') ? 'Group Chat' : senderName,
-                  senderName,
-                  text: rawText,
-                  direction: 'in',
-                  isCommand,
-                  timestamp: Date.now(),
-                });
-              } catch (saveErr: any) {
-                console.warn(`[saveMessage:in] ${saveErr?.message}`);
-              }
-            });
-
             // If not a command:
             // 1) Run passive folder hooks FIRST (so .antilink / .antibadword / .antisticker / .antispam delete or kick
             //    prohibited links/messages BEFORE Auto-TikTok or Auto-Social-DL can auto-download them!).
@@ -9748,29 +9729,12 @@ class WhatsAppService {
                     prefixOverride: configuredPrefix,
                     botNameOverride: effectiveBotName,
                     ownerNameOverride: effectiveOwnerName,
-                    onMessageSent: (sentId: string, text: string) => {
+                    onMessageSent: (sentId: string) => {
                       this.botSentMessageIds.add(sentId);
                       if (this.botSentMessageIds.size > 500) {
                         const oldest = this.botSentMessageIds.values().next().value;
                         if (oldest) this.botSentMessageIds.delete(oldest);
                       }
-                      setImmediate(() => {
-                        try {
-                          botDb.saveMessage({
-                            id: sentId,
-                            sessionId: cleanOverridePhone || this.phoneNumber || 'primary',
-                            remoteJid,
-                            chatName: chatDisplay,
-                            senderName: 'ALI-MD BOT',
-                            text,
-                            direction: 'out',
-                            isCommand: true,
-                            timestamp: Date.now(),
-                          });
-                        } catch (err: any) {
-                          console.warn(`[saveMessage:onSent] ${err?.message}`);
-                        }
-                      });
                       this.executedCommandsCount++;
                       this.addLog(
                         `⚡ Executed "${cmdName}" for ${senderName} in ${chatDisplay}`,
@@ -10204,24 +10168,6 @@ class WhatsAppService {
               if (sent?.key?.id) {
                 deliveredReply = true;
                 this.botSentMessageIds.add(sent.key.id);
-                // Save outgoing command response into database asynchronously
-                setImmediate(() => {
-                  try {
-                    botDb.saveMessage({
-                      id: sent.key.id,
-                      sessionId: this.phoneNumber || 'primary',
-                      remoteJid,
-                      chatName: chatDisplay,
-                      senderName: 'ALI-MD BOT',
-                      text: hasImageAttachment ? `[🖼️ Menu Picture Attached]\n${responseText}` : responseText,
-                      direction: 'out',
-                      isCommand: true,
-                      timestamp: Date.now(),
-                    });
-                  } catch (saveErr: any) {
-                    console.warn(`[saveMessage:out] ${saveErr?.message}`);
-                  }
-                });
                 if (this.botSentMessageIds.size > 2000) {
                   const first = this.botSentMessageIds.values().next().value;
                   if (first) this.botSentMessageIds.delete(first);
@@ -10248,23 +10194,6 @@ class WhatsAppService {
                 if (sent?.key?.id) {
                   deliveredReply = true;
                   this.botSentMessageIds.add(sent.key.id);
-                  setImmediate(() => {
-                    try {
-                      botDb.saveMessage({
-                        id: sent.key.id,
-                        sessionId: this.phoneNumber || 'primary',
-                        remoteJid,
-                        chatName: chatDisplay,
-                        senderName: 'ALI-MD BOT',
-                        text: hasImageAttachment ? `[🖼️ Menu Picture Attached]\n${responseText}` : responseText,
-                        direction: 'out',
-                        isCommand: true,
-                        timestamp: Date.now(),
-                      });
-                    } catch (saveErr: any) {
-                      console.warn(`[saveMessage:fallbackOut] ${saveErr?.message}`);
-                    }
-                  });
                 }
               } catch (innerErr: any) {
                 this.addLog(`Failed to send command response: ${innerErr.message}`, 'error');
@@ -11806,22 +11735,6 @@ class WhatsAppService {
         `⚡ Executed "${configuredPrefix}pair ${parsed.phone} (${selectedAppLabel})" -> [${formattedDisplay}] for ${senderName}`,
         'success'
       );
-
-      setImmediate(() => {
-        try {
-          botDb.saveMessage({
-            id: sentCard?.key?.id || `pair_${Date.now()}`,
-            sessionId,
-            remoteJid,
-            chatName: chatDisplay,
-            senderName: 'ALI-MD BOT',
-            text: bodyText,
-            direction: 'out',
-            isCommand: true,
-            timestamp: Date.now(),
-          });
-        } catch {}
-      });
     } catch (err: any) {
       const errMsg = err?.message || 'Unable to generate pairing code right now.';
       this.addLog(`WhatsApp .pair failed for +${parsed.phone}: ${errMsg}`, 'error');
@@ -12103,18 +12016,6 @@ class WhatsAppService {
       }
       this.lastActivityAt = Date.now();
 
-      botDb.saveMessage({
-        id: msgId,
-        sessionId: this.phoneNumber || 'primary',
-        remoteJid: targetJid,
-        chatName: `+${clean}`,
-        senderName: 'Owner (Admin Panel)',
-        text: text.trim(),
-        direction: 'out',
-        isCommand: false,
-        timestamp: Date.now(),
-      });
-
       this.addLog(`Dispatched message to +${clean} via admin message center`, 'success');
       return { success: true, messageId: msgId };
     } catch (err: any) {
@@ -12127,20 +12028,7 @@ class WhatsAppService {
     const list: { jid: string; name: string; isGroup: boolean }[] = [];
     const seen = new Set<string>();
 
-    // 1. Fetch distinct contacts from SQLite inbox
-    const dbContacts = botDb.getDistinctContacts();
-    for (const c of dbContacts) {
-      if (c.remoteJid && !seen.has(c.remoteJid)) {
-        seen.add(c.remoteJid);
-        list.push({
-          jid: c.remoteJid,
-          name: c.chatName || (c.remoteJid.endsWith('@g.us') ? 'Group Chat' : c.remoteJid.replace('@s.whatsapp.net', '')),
-          isGroup: c.remoteJid.endsWith('@g.us'),
-        });
-      }
-    }
-
-    // 2. Fetch participating groups from live Baileys socket if connected
+    // Fetch participating groups from live Baileys socket if connected
     if (this.sock && this.connectionState === 'open') {
       try {
         const groups = await this.sock.groupFetchAllParticipating();
@@ -12212,18 +12100,6 @@ class WhatsAppService {
         if (sentResult?.key?.id) {
           this.botSentMessageIds.add(sentResult.key.id);
         }
-
-        botDb.saveMessage({
-          id: msgId,
-          sessionId: this.phoneNumber || 'primary',
-          remoteJid: target.jid,
-          chatName: target.name,
-          senderName: 'Broadcast (Admin)',
-          text: text.trim(),
-          direction: 'out',
-          isCommand: false,
-          timestamp: Date.now(),
-        });
 
         sent++;
         this.lastActivityAt = Date.now();
@@ -12373,18 +12249,6 @@ class WhatsAppService {
         if (sentResult?.key?.id) {
           this.botSentMessageIds.add(sentResult.key.id);
         }
-
-        botDb.saveMessage({
-          id: sentResult?.key?.id || `cmd_notify_${Date.now()}_${Math.random()}`,
-          sessionId: target.sessionId,
-          remoteJid: target.selfJid,
-          chatName: 'You (Self DM)',
-          senderName: botName,
-          text: announcementText,
-          direction: 'out',
-          isCommand: false,
-          timestamp: Date.now(),
-        });
 
         sent++;
         this.lastActivityAt = Date.now();

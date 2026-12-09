@@ -3,7 +3,6 @@ import {
   LayoutDashboard,
   Smartphone,
   Terminal,
-  Inbox,
   Send,
   Zap,
   Settings,
@@ -20,7 +19,6 @@ import {
 import { AdminOverview } from './AdminOverview.tsx';
 import { ConnectedSessions } from './ConnectedSessions.tsx';
 import { CommandManager } from './CommandManager.tsx';
-import { InboxView } from './InboxView.tsx';
 import { MessageCenter } from './MessageCenter.tsx';
 import { BotControls } from './BotControls.tsx';
 import { BotSettings } from './BotSettings.tsx';
@@ -33,7 +31,6 @@ import type {
   AdminOverviewData,
   ConnectedSessionClusterSummary,
   DynamicCommand,
-  InboxMessage,
   RestartEvent,
   LogEntry,
   BotStatus,
@@ -50,7 +47,6 @@ export type AdminTab =
   | 'overview'
   | 'sessions'
   | 'commands'
-  | 'inbox'
   | 'autojoin'
   | 'send'
   | 'controls'
@@ -71,15 +67,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [restartHistory, setRestartHistory] = useState<RestartEvent[]>([]);
   const [recentLogs, setRecentLogs] = useState<LogEntry[]>([]);
 
-  // Inbox pagination and filters
-  const [inboxMessages, setInboxMessages] = useState<InboxMessage[]>([]);
-  const [inboxTotal, setInboxTotal] = useState(0);
-  const [inboxPage, setInboxPage] = useState(1);
-  const [inboxSearch, setInboxSearch] = useState('');
-  const [inboxDirection, setInboxDirection] = useState<string | undefined>(undefined);
-
   // Refs to keep callbacks stable and avoid redundant full-dashboard reloads
-  const inboxParamsRef = useRef({ page: 1, search: '', direction: undefined as string | undefined });
   const activeTabRef = useRef<AdminTab>('overview');
   const loadedTabsRef = useRef<Set<AdminTab>>(new Set());
 
@@ -137,9 +125,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const json = await res.json();
         if (json.success && json.data) {
           setOverviewData(json.data);
-          if (typeof json.data.totalInboxMessages === 'number') {
-            setInboxTotal((prev) => (prev === 0 ? json.data.totalInboxMessages : prev));
-          }
         }
       }
     } catch {
@@ -179,47 +164,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       // Handled
     }
   }, [authFetch]);
-
-  // Fetch Inbox Messages (stable dependency list via inboxParamsRef)
-  const fetchInbox = useCallback(
-    async (page?: number, search?: string, direction?: string | null) => {
-      const targetPage = page ?? inboxParamsRef.current.page;
-      const targetSearch = search ?? inboxParamsRef.current.search;
-      const targetDirection =
-        direction === undefined
-          ? inboxParamsRef.current.direction
-          : direction === null
-            ? undefined
-            : direction;
-      inboxParamsRef.current = {
-        page: targetPage,
-        search: targetSearch,
-        direction: targetDirection,
-      };
-      try {
-        const limit = 20;
-        const offset = (targetPage - 1) * limit;
-        const params = new URLSearchParams({
-          limit: String(limit),
-          offset: String(offset),
-        });
-        if (targetSearch) params.append('search', targetSearch);
-        if (targetDirection) params.append('direction', targetDirection);
-
-        const res = await authFetch(`/api/admin/inbox?${params.toString()}`);
-        if (res.ok) {
-          const json = await res.json();
-          if (json.success && json.data) {
-            setInboxMessages(json.data.messages || []);
-            setInboxTotal(json.data.total || 0);
-          }
-        }
-      } catch {
-        // Handled
-      }
-    },
-    [authFetch]
-  );
 
   // Fetch Logs & Restart History in parallel
   const fetchLogs = useCallback(async () => {
@@ -295,9 +239,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           case 'commands':
             await fetchCommands();
             break;
-          case 'inbox':
-            await fetchInbox();
-            break;
           case 'controls':
             await fetchLogs();
             break;
@@ -314,7 +255,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
       }
     },
-    [fetchOverview, fetchSessions, fetchCommands, fetchInbox, fetchLogs, fetchSettings]
+    [fetchOverview, fetchSessions, fetchCommands, fetchLogs, fetchSettings]
   );
 
   // Fast targeted refresh (Overview + currently active tab only)
@@ -324,12 +265,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const tasks: Promise<unknown>[] = [fetchOverview()];
     if (current === 'sessions') tasks.push(fetchSessions());
     else if (current === 'commands') tasks.push(fetchCommands());
-    else if (current === 'inbox') tasks.push(fetchInbox());
     else if (current === 'controls') tasks.push(fetchLogs());
     else if (current === 'settings') tasks.push(fetchSettings());
     await Promise.all(tasks);
     setIsLoading(false);
-  }, [fetchOverview, fetchSessions, fetchCommands, fetchInbox, fetchLogs, fetchSettings]);
+  }, [fetchOverview, fetchSessions, fetchCommands, fetchLogs, fetchSettings]);
 
   // Initial fast boot: fetch ONLY overview + settings in parallel (2 tiny calls instead of 7)
   useEffect(() => {
@@ -538,9 +478,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       throw new Error(json.error || 'Failed to send WhatsApp message');
     }
     addToast('success', `Message dispatched to +${recipient}!`);
-    if (loadedTabsRef.current.has('inbox')) {
-      fetchInbox();
-    }
     fetchOverview();
     return json.data;
   };
@@ -561,23 +498,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       'success',
       `Broadcast completed! Sent: ${json.data.sent}, Failed: ${json.data.failed}`
     );
-    if (loadedTabsRef.current.has('inbox')) {
-      fetchInbox();
-    }
     fetchOverview();
     return json.data;
-  };
-
-  const handleClearInbox = async () => {
-    const res = await authFetch('/api/admin/inbox', {
-      method: 'DELETE',
-    });
-    const json = await res.json();
-    if (!res.ok || !json.success) {
-      throw new Error(json.error || 'Failed to clear inbox');
-    }
-    addToast('info', json.message || 'Inbox cleared.');
-    await Promise.all([fetchInbox(), fetchOverview()]);
   };
 
   const handleSaveSetting = async (key: string, value: string) => {
@@ -634,7 +556,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     sessions.length > 0
       ? sessions.filter((s) => s.connectionStatus === 'open').length
       : (overviewData?.onlineSessionsCount ?? (isConnected ? 1 : 0));
-  const displayInboxTotal = inboxTotal || (overviewData?.totalInboxMessages ?? 0);
 
   const navItems: Array<{
     id: AdminTab;
@@ -657,13 +578,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       icon: Smartphone,
       activeIconColor: 'text-indigo-400',
       count: totalSessionsCount,
-    },
-    {
-      id: 'inbox',
-      label: 'Inbox',
-      icon: Inbox,
-      activeIconColor: 'text-emerald-400',
-      count: displayInboxTotal,
     },
     { id: 'autojoin', label: 'Channels', icon: Radio, activeIconColor: 'text-sky-400' },
     { id: 'send', label: 'Dispatch', icon: Send, activeIconColor: 'text-emerald-400' },
@@ -822,17 +736,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </button>
 
-          {/* KPI 2: Message Traffic / Inbox (Emerald) */}
+          {/* KPI 2: Executed Commands Traffic (Emerald) */}
           <button
             type="button"
-            onClick={() => setActiveTab('inbox')}
+            onClick={() => setActiveTab('overview')}
             className={`exec-glass exec-glass-interactive rounded-2xl p-3 sm:p-5 text-left flex flex-col justify-between gap-2.5 sm:gap-4 cursor-pointer min-w-0 ${
-              activeTab === 'inbox' ? 'ring-2 ring-emerald-600/35 !border-emerald-400' : ''
+              activeTab === 'overview' ? 'ring-2 ring-emerald-600/35 !border-emerald-400' : ''
             }`}
           >
             <div className="flex items-center justify-between gap-1.5 w-full min-w-0">
               <span className="text-[10px] font-bold uppercase tracking-wider sm:tracking-widest text-slate-500 truncate">
-                Messages
+                Commands Run
               </span>
               <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl bg-emerald-50 border border-emerald-200/70 text-emerald-600 flex items-center justify-center shrink-0">
                 <Activity className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
@@ -840,10 +754,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
             <div className="flex flex-wrap items-end justify-between gap-1.5 w-full">
               <span className="text-xl sm:text-3xl font-extrabold text-slate-950 tabular-nums tracking-tight leading-none">
-                {overviewData?.bot.processedMessagesCount ?? displayInboxTotal}
+                {overviewData?.bot.executedCommandsCount ?? 0}
               </span>
               <span className="px-1.5 sm:px-2 py-0.5 rounded-md sm:rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200/60 text-[10px] font-bold tabular-nums whitespace-nowrap">
-                {displayInboxTotal} Logged
+                {overviewData?.bot.processedMessagesCount ?? 0} Processed
               </span>
             </div>
           </button>
@@ -1029,7 +943,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           {tabLoading === activeTab &&
           ((activeTab === 'commands' && commands.length === 0) ||
             (activeTab === 'sessions' && sessions.length === 0) ||
-            (activeTab === 'inbox' && inboxMessages.length === 0) ||
             (activeTab === 'controls' &&
               restartHistory.length === 0 &&
               recentLogs.length === 0)) ? (
@@ -1081,32 +994,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onDownloadAllCommandsZip={handleDownloadAllCommandsZip}
                   isDownloadingCommandsZip={isDownloadingCommandsZip}
                   token={token}
-                />
-              )}
-
-              {activeTab === 'inbox' && (
-                <InboxView
-                  messages={inboxMessages}
-                  total={displayInboxTotal}
-                  currentPage={inboxPage}
-                  pageSize={20}
-                  onPageChange={(page) => {
-                    setInboxPage(page);
-                    fetchInbox(page, inboxSearch, inboxDirection ?? null);
-                  }}
-                  onSearchChange={(search) => {
-                    setInboxSearch(search);
-                    setInboxPage(1);
-                    fetchInbox(1, search, inboxDirection ?? null);
-                  }}
-                  onDirectionFilter={(dir) => {
-                    setInboxDirection(dir);
-                    setInboxPage(1);
-                    fetchInbox(1, inboxSearch, dir ?? null);
-                  }}
-                  onClearInbox={handleClearInbox}
-                  onRefresh={() => fetchInbox(inboxPage, inboxSearch, inboxDirection ?? null)}
-                  isLoading={isLoading || tabLoading === 'inbox'}
                 />
               )}
 
