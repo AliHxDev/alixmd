@@ -56,6 +56,7 @@ export interface TenantPageCustomization {
   page_heading: string;
   page_description: string;
   logo_url: string;
+  wallpaper_url?: string;
   show_channel_banner: number;
   updated_at: number;
 }
@@ -176,10 +177,12 @@ export const TENANT_THEME_PRESETS: TenantThemePreset[] = [
 
 const RESERVED_SLUGS = new Set([
   'admin',
+  'admindemohx',
   'api',
   'bot',
   'create',
   'dashboard',
+  'studio',
   'login',
   'signup',
   'register',
@@ -499,6 +502,7 @@ export function sanitizePageCustomization(
         .slice(0, 280) ||
       'Link your WhatsApp account in seconds using an official 8-digit companion pairing code.',
     logo_url: String(input.logo_url || '').trim(),
+    wallpaper_url: String(input.wallpaper_url || '').trim(),
     show_channel_banner:
       input.show_channel_banner === 0 || (input.show_channel_banner as any) === false ? 0 : 1,
     updated_at: Date.now(),
@@ -582,6 +586,7 @@ export class TenantPlatformService {
         page_heading TEXT DEFAULT '',
         page_description TEXT DEFAULT '',
         logo_url TEXT DEFAULT '',
+        wallpaper_url TEXT DEFAULT '',
         show_channel_banner INTEGER DEFAULT 1,
         updated_at INTEGER NOT NULL
       );
@@ -598,6 +603,11 @@ export class TenantPlatformService {
         updated_at INTEGER NOT NULL
       );
     `);
+    try {
+      this.db.exec(`ALTER TABLE page_customizations ADD COLUMN wallpaper_url TEXT DEFAULT ''`);
+    } catch {
+      // column already exists
+    }
   }
 
   private invalidateCacheAndNotify(): void {
@@ -1142,13 +1152,20 @@ export class TenantPlatformService {
       cfg?.bot_name || 'Custom MD Bot'
     );
 
+    if (input.wallpaper_url !== undefined && String(input.wallpaper_url).trim()) {
+      const wpVal = validateAndDecodeLogoUpload(String(input.wallpaper_url));
+      if (!wpVal.valid) {
+        throw new Error(wpVal.error || 'Invalid wallpaper image format.');
+      }
+    }
+
     this.db
       .prepare(
         `INSERT OR REPLACE INTO page_customizations (
           user_id, theme_mode, preset_name, primary_color, secondary_color, accent_color,
           background_style, font_family, button_style, button_label,
-          page_title, page_heading, page_description, logo_url, show_channel_banner, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          page_title, page_heading, page_description, logo_url, wallpaper_url, show_channel_banner, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         userId,
@@ -1165,6 +1182,7 @@ export class TenantPlatformService {
         merged.page_heading,
         merged.page_description,
         merged.logo_url,
+        merged.wallpaper_url || '',
         merged.show_channel_banner,
         merged.updated_at
       );
@@ -1444,8 +1462,8 @@ export class TenantPlatformService {
           `INSERT OR REPLACE INTO page_customizations (
             user_id, theme_mode, preset_name, primary_color, secondary_color, accent_color,
             background_style, font_family, button_style, button_label,
-            page_title, page_heading, page_description, logo_url, show_channel_banner, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            page_title, page_heading, page_description, logo_url, wallpaper_url, show_channel_banner, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
         for (const p of parsed.pages) {
           if (!p?.user_id) continue;
@@ -1464,6 +1482,7 @@ export class TenantPlatformService {
             p.page_heading || '',
             p.page_description || '',
             p.logo_url || '',
+            p.wallpaper_url || '',
             p.show_channel_banner ?? 1,
             p.updated_at || Date.now()
           );
@@ -1633,6 +1652,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       ...pageCustomization,
       preset_key: pageCustomization.preset_name,
       custom_logo_url: pageCustomization.logo_url,
+      wallpaper_url: pageCustomization.wallpaper_url || '',
     };
 
     return {
@@ -2004,6 +2024,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         page_heading: b.pageHeading ?? b.page_heading,
         page_description: b.pageDescription ?? b.page_description,
         logo_url: b.customLogoUrl ?? b.logoUrl ?? b.logo_url,
+        wallpaper_url: b.wallpaperUrl ?? b.wallpaper_url ?? b.backgroundImageUrl,
         show_channel_banner: b.showChannelBanner ?? b.show_channel_banner,
       });
       deps.syncClusterState();
@@ -2289,6 +2310,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
             page_heading: page.page_heading || `Connect to ${cfg.bot_name}`,
             page_description: page.page_description || cfg.description,
             custom_logo_url: page.logo_url || '',
+            wallpaper_url: page.wallpaper_url || '',
             show_channel_banner: page.show_channel_banner !== 0 ? 1 : 0,
           },
         },

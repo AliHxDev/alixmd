@@ -32,6 +32,7 @@ export interface PublicTenantCustomization {
   theme_mode: 'dark' | 'light';
   preset_key: string;
   custom_logo_url: string;
+  wallpaper_url?: string;
   show_channel_banner: number;
 }
 
@@ -325,6 +326,21 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
       style={bgCanvasStyle}
       className={`${isLivePreview ? 'min-h-[620px] rounded-2xl' : 'min-h-screen'} flex flex-col justify-between transition-colors duration-200 relative overflow-x-hidden`}
     >
+      {c.wallpaper_url && (
+        <>
+          <img
+            src={c.wallpaper_url}
+            alt="Pairing Site Background Wallpaper"
+            className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none z-0 opacity-35"
+          />
+          <div
+            aria-hidden="true"
+            className={`absolute inset-0 pointer-events-none z-0 ${
+              isLight ? 'bg-white/75 backdrop-blur-[2px]' : 'bg-[#090A0F]/75 backdrop-blur-[2px]'
+            }`}
+          />
+        </>
+      )}
       {/* Top Navbar */}
       <header
         className={`border-b ${

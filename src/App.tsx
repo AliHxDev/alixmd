@@ -44,7 +44,12 @@ function getInitialViewMode(): ViewMode {
   if (path.startsWith('/pair/') || params.get('pair')) {
     return 'tenant-pair';
   }
-  if (path.startsWith('/dashboard') || params.get('view') === 'dashboard') {
+  if (
+    path.startsWith('/dashboard') ||
+    path.startsWith('/admindemohx') ||
+    path.startsWith('/studio') ||
+    params.get('view') === 'dashboard'
+  ) {
     return 'tenant-dashboard';
   }
   if (
@@ -100,6 +105,7 @@ export default function App() {
     return typeof window !== 'undefined' ? localStorage.getItem(TENANT_AUTH_TOKEN_KEY) : null;
   });
   const [tenantBundle, setTenantBundle] = useState<any>(null);
+  const [forceWizardMode, setForceWizardMode] = useState(false);
 
   const navigateRoute = useCallback((nextMode: ViewMode, urlPath?: string, nextSlug?: string) => {
     if (nextSlug !== undefined) {
@@ -515,11 +521,11 @@ export default function App() {
     );
   }
 
-  // MULTI-TENANT PRIVATE ADMIN DASHBOARD (/dashboard)
+  // MULTI-TENANT PRIVATE ADMIN DASHBOARD (/dashboard, /admindemohx, /studio)
   if (viewMode === 'tenant-dashboard') {
     if (!tenantToken || !tenantBundle) {
       return (
-        <div className="min-h-screen flex flex-col bg-[#090A0F]">
+        <div className="min-h-screen flex flex-col bg-[#F0F7FF]">
           {renderDeploySetupBar()}
           {renderDeployModal()}
           <TenantCreatorWizard
@@ -535,13 +541,14 @@ export default function App() {
             onOpenDashboard={() => navigateRoute('tenant-dashboard', '/dashboard')}
             onOpenPublicPair={(slug) => navigateRoute('tenant-pair', `/pair/${slug}`, slug)}
             onBackToMainPortal={() => navigateRoute('portal', '/bot')}
+            onLogout={handleTenantLogout}
           />
         </div>
       );
     }
 
     return (
-      <div className="min-h-screen flex flex-col bg-[#090A0F]">
+      <div className="min-h-screen flex flex-col bg-[#F0F7FF]">
         {renderDeploySetupBar()}
         {renderDeployModal()}
         <TenantDashboard
@@ -550,7 +557,10 @@ export default function App() {
           onBundleUpdated={(nextBundle) => setTenantBundle(nextBundle)}
           onLogout={handleTenantLogout}
           onOpenPublicPair={(slug) => navigateRoute('tenant-pair', `/pair/${slug}`, slug)}
-          onOpenWizard={() => navigateRoute('tenant-create', '/create')}
+          onOpenWizard={() => {
+            setForceWizardMode(true);
+            navigateRoute('tenant-create', '/create?wizard=1');
+          }}
           onBackToMainPortal={() => navigateRoute('portal', '/bot')}
         />
       </div>
@@ -563,19 +573,33 @@ export default function App() {
       typeof window !== 'undefined' && window.location.pathname.toLowerCase().startsWith('/login')
         ? 'login'
         : 'signup';
+    const hasWizardQuery =
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('wizard') === '1';
     return (
-      <div className="min-h-screen flex flex-col bg-[#090A0F]">
+      <div className="min-h-screen flex flex-col bg-[#F0F7FF]">
         {renderDeploySetupBar()}
         {renderDeployModal()}
         <TenantCreatorWizard
           token={tenantToken}
           initialBundle={tenantBundle}
           initialAuthTab={initialTab}
-          onAuthSuccess={handleTenantAuthSuccess}
-          onWizardCompleted={(bundle) => setTenantBundle(bundle)}
-          onOpenDashboard={() => navigateRoute('tenant-dashboard', '/dashboard')}
+          forceWizard={forceWizardMode || hasWizardQuery}
+          onAuthSuccess={(tk, bundle) => {
+            setForceWizardMode(!bundle?.botConfig?.wizard_completed);
+            handleTenantAuthSuccess(tk, bundle);
+          }}
+          onWizardCompleted={(bundle) => {
+            setForceWizardMode(false);
+            setTenantBundle(bundle);
+          }}
+          onOpenDashboard={() => {
+            setForceWizardMode(false);
+            navigateRoute('tenant-dashboard', '/dashboard');
+          }}
           onOpenPublicPair={(slug) => navigateRoute('tenant-pair', `/pair/${slug}`, slug)}
           onBackToMainPortal={() => navigateRoute('portal', '/bot')}
+          onLogout={handleTenantLogout}
         />
       </div>
     );

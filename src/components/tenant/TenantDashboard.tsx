@@ -1,32 +1,28 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   AlertCircle,
-  ArrowLeft,
   Bot,
   Check,
   CheckCircle2,
   Copy,
   ExternalLink,
   Eye,
+  EyeOff,
+  Gift,
   Image as ImageIcon,
   KeyRound,
   LayoutDashboard,
-  Link2,
   Loader2,
-  Lock,
   LogOut,
-  Mail,
   MessageSquare,
+  Moon,
   Palette,
-  Phone,
   Power,
   RefreshCw,
   Save,
   Settings,
   ShieldCheck,
-  Sparkles,
   Sun,
-  Moon,
   Trash2,
   Upload,
   User,
@@ -150,6 +146,8 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
   const [activeSection, setActiveSection] = useState<DashboardSection>('overview');
   const [toast, setToast] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [shakeSection, setShakeSection] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
   // Bot Settings Form State
   const [botName, setBotName] = useState<string>(bundle?.botConfig?.bot_name || '');
@@ -203,6 +201,9 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
   const [customLogoUrl, setCustomLogoUrl] = useState<string>(
     bundle?.customization?.custom_logo_url || bundle?.customization?.logo_url || ''
   );
+  const [wallpaperUrl, setWallpaperUrl] = useState<string>(
+    bundle?.customization?.wallpaper_url || ''
+  );
   const [showChannelBanner, setShowChannelBanner] = useState<boolean>(
     bundle?.customization?.show_channel_banner !== 0
   );
@@ -222,27 +223,48 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
   );
   const [connPairCode, setConnPairCode] = useState<string | null>(null);
   const [connLoading, setConnLoading] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Account Settings State
   const [profileUsername, setProfileUsername] = useState<string>(bundle?.user?.username || '');
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showCurrentPassword, setShowCurrentPassword] = useState(false);
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [showConfirmNewPassword, setShowConfirmNewPassword] = useState(false);
+
   const [newEmailInput, setNewEmailInput] = useState('');
   const [emailVerifyPassword, setEmailVerifyPassword] = useState('');
+  const [showEmailVerifyPassword, setShowEmailVerifyPassword] = useState(false);
   const [emailVerifyCode, setEmailVerifyCode] = useState('');
   const [emailCodeHint, setEmailCodeHint] = useState<string | null>(null);
   const [emailStep, setEmailStep] = useState<'request' | 'confirm'>('request');
+
   const [showDeleteAccountModal, setShowDeleteAccountModal] = useState(false);
   const [deleteAccountPassword, setDeleteAccountPassword] = useState('');
+  const [showDeletePassword, setShowDeletePassword] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const botLogoInputRef = useRef<HTMLInputElement | null>(null);
   const pageLogoInputRef = useRef<HTMLInputElement | null>(null);
+  const wallpaperInputRef = useRef<HTMLInputElement | null>(null);
 
   const showNotice = (text: string, type: 'success' | 'error' = 'success') => {
     setToast({ text, type });
-    setTimeout(() => setToast(null), 4000);
+    setTimeout(() => setToast(null), 3800);
+  };
+
+  const triggerShake = () => {
+    setShakeSection(false);
+    requestAnimationFrame(() => setShakeSection(true));
+    setTimeout(() => setShakeSection(false), 380);
+  };
+
+  const copyWithFeedback = (text: string, key: string, message: string) => {
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedId(key);
+    showNotice(message, 'success');
+    setTimeout(() => setCopiedId(null), 2000);
   };
 
   // Sync local state when bundle prop updates
@@ -277,6 +299,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
       setCustomLogoUrl(
         bundle.customization.custom_logo_url || bundle.customization.logo_url || ''
       );
+      setWallpaperUrl(bundle.customization.wallpaper_url || '');
       setShowChannelBanner(bundle.customization.show_channel_banner !== 0);
     }
     if (bundle.connectionRecord) {
@@ -334,6 +357,21 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
   // Save Bot Settings
   const handleSaveBotSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    const errors: Record<string, string> = {};
+    if (botName.trim().length < 2) errors.botName = 'Enter a Bot Name (at least 2 characters).';
+    if (ownerName.trim().length < 2) errors.ownerName = 'Enter an Owner Name (at least 2 characters).';
+    if (whatsappNumber.replace(/[^\d]/g, '').length < 8) {
+      errors.whatsappNumber = 'Enter a valid WhatsApp number with country code.';
+    }
+    if (customSlug.trim().length < 3) {
+      errors.customSlug = 'Custom URL slug must be at least 3 characters.';
+    }
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
+      triggerShake();
+      return;
+    }
+    setFieldErrors({});
     setSaving(true);
     try {
       const res = await apiFetch('/api/tenants/bot-settings', {
@@ -343,12 +381,12 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          botName,
-          ownerName,
-          description,
-          whatsappNumber,
+          botName: botName.trim(),
+          ownerName: ownerName.trim(),
+          description: description.trim(),
+          whatsappNumber: whatsappNumber.replace(/[^\d]/g, ''),
           logoUrl,
-          customSlug,
+          customSlug: customSlug.trim(),
         }),
       });
       const json = await res.json().catch(() => ({}));
@@ -359,6 +397,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
       showNotice('Bot settings saved and isolated branding updated.');
     } catch (err: any) {
       showNotice(err?.message || 'Error saving bot settings.', 'error');
+      triggerShake();
     } finally {
       setSaving(false);
     }
@@ -401,17 +440,19 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
           themeMode,
           presetKey,
           customLogoUrl,
+          wallpaperUrl,
           showChannelBanner,
         }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Failed to save customization.');
+        throw new Error(json.message || 'Failed to save web settings.');
       }
       onBundleUpdated(json.data);
-      showNotice('Public pairing website customization published!');
+      showNotice('Web settings and pairing site published!');
     } catch (err: any) {
-      showNotice(err?.message || 'Error saving customization.', 'error');
+      showNotice(err?.message || 'Error saving web settings.', 'error');
+      triggerShake();
     } finally {
       setSaving(false);
     }
@@ -419,7 +460,11 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
 
   // Validate & Save Channel Settings
   const handleValidateChannel = async () => {
-    if (!channelUrl.trim()) return;
+    if (!channelUrl.trim()) {
+      setFieldErrors((p) => ({ ...p, channelUrl: 'Enter a WhatsApp Channel URL first.' }));
+      triggerShake();
+      return;
+    }
     setValidatingChannel(true);
     try {
       const res = await apiFetch('/api/tenants/validate-channel', {
@@ -434,11 +479,13 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
       if (!res.ok || !json.success) {
         throw new Error(json.message || 'Invalid channel URL.');
       }
+      setFieldErrors((p) => ({ ...p, channelUrl: '' }));
       setChannelPreview(json.data);
       setChannelUrl(json.data.normalizedUrl);
       showNotice(`Verified channel: ${json.data.name}`);
     } catch (err: any) {
       showNotice(err?.message || 'Channel validation failed.', 'error');
+      triggerShake();
     } finally {
       setValidatingChannel(false);
     }
@@ -467,12 +514,13 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
       showNotice('WhatsApp Channel configuration updated!');
     } catch (err: any) {
       showNotice(err?.message || 'Error updating channel settings.', 'error');
+      triggerShake();
     } finally {
       setSaving(false);
     }
   };
 
-  // Connection Actions (Pair / Reconnect / Disconnect)
+  // Connection Actions
   const handleGenerateOwnerPairCode = async () => {
     setConnLoading(true);
     setConnPairCode(null);
@@ -496,6 +544,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
       void fetchLiveConnectionStatus();
     } catch (err: any) {
       showNotice(err?.message || 'Connection attempt failed.', 'error');
+      triggerShake();
     } finally {
       setConnLoading(false);
     }
@@ -529,6 +578,12 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
   // Account Settings Actions
   const handleUpdateProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!/^[a-zA-Z0-9_-]{3,28}$/.test(profileUsername.trim())) {
+      setFieldErrors({ profileUsername: 'Username must be 3-28 characters.' });
+      triggerShake();
+      return;
+    }
+    setFieldErrors({});
     setSaving(true);
     try {
       const res = await apiFetch('/api/tenants/account/profile', {
@@ -547,6 +602,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
       showNotice('Profile username updated!');
     } catch (err: any) {
       showNotice(err?.message || 'Could not update profile.', 'error');
+      triggerShake();
     } finally {
       setSaving(false);
     }
@@ -554,6 +610,16 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    const errors: Record<string, string> = {};
+    if (!currentPassword) errors.currentPassword = 'Enter your current password.';
+    if (newPassword.length < 6) errors.newPassword = 'New password must be at least 6 characters.';
+    if (confirmNewPassword !== newPassword) errors.confirmNewPassword = 'Passwords do not match.';
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
+      triggerShake();
+      return;
+    }
+    setFieldErrors({});
     setSaving(true);
     try {
       const res = await apiFetch('/api/tenants/account/password', {
@@ -578,6 +644,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
       showNotice('Account password updated securely.');
     } catch (err: any) {
       showNotice(err?.message || 'Could not update password.', 'error');
+      triggerShake();
     } finally {
       setSaving(false);
     }
@@ -585,6 +652,21 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
 
   const handleEmailChangeFlow = async (e: React.FormEvent) => {
     e.preventDefault();
+    const errors: Record<string, string> = {};
+    if (emailStep === 'request') {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(newEmailInput.trim())) {
+        errors.newEmailInput = 'Enter a valid email address.';
+      }
+      if (!emailVerifyPassword) errors.emailVerifyPassword = 'Enter your current password.';
+    } else if (!emailVerifyCode.trim()) {
+      errors.emailVerifyCode = 'Enter the 6-digit verification code.';
+    }
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
+      triggerShake();
+      return;
+    }
+    setFieldErrors({});
     setSaving(true);
     try {
       if (emailStep === 'request') {
@@ -634,12 +716,14 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
       }
     } catch (err: any) {
       showNotice(err?.message || 'Email update error.', 'error');
+      triggerShake();
     } finally {
       setSaving(false);
     }
   };
 
   const handleDeleteAccount = async () => {
+    if (!deleteAccountPassword) return;
     setSaving(true);
     try {
       const res = await apiFetch('/api/tenants/account', {
@@ -666,12 +750,16 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
   const isLiveConnected =
     connStatus?.liveConnected === true || connStatus?.status === 'connected';
 
-  const slug = customSlug || bundle?.botConfig?.custom_slug || bundle?.user?.username || 'bot';
+  const usernameHandle = bundle?.user?.username || 'creator';
+  const slug = customSlug || bundle?.botConfig?.custom_slug || usernameHandle || 'bot';
   const originUrl =
-    typeof window !== 'undefined' ? window.location.origin : 'https://yourdomain.com';
+    typeof window !== 'undefined' ? window.location.origin : 'https://botmd.site';
   const publicPairUrl = `${originUrl}/pair/${slug}`;
+  const studioUrl = `${originUrl}/dashboard`;
+  const referralCreateUrl = `${originUrl}/create?ref=${encodeURIComponent(usernameHandle)}`;
+  const referralPairUrl = `${originUrl}/pair/${slug}?ref=${encodeURIComponent(usernameHandle)}`;
 
-  // Construct live preview payload for Section C
+  // Construct live preview payload for Web Settings
   const livePreviewPayload: PublicTenantPayload = {
     slug,
     botName: botName || 'Custom Bot',
@@ -697,6 +785,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
       theme_mode: themeMode,
       preset_key: presetKey,
       custom_logo_url: customLogoUrl,
+      wallpaper_url: wallpaperUrl,
       show_channel_banner: showChannelBanner ? 1 : 0,
     },
   };
@@ -706,491 +795,956 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     label: string;
     icon: React.ReactNode;
   }> = [
-    { id: 'overview', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4" /> },
+    { id: 'overview', label: 'Bots & Referrals', icon: <LayoutDashboard className="w-4 h-4" /> },
     { id: 'bot-settings', label: 'Bot Settings', icon: <Settings className="w-4 h-4" /> },
-    {
-      id: 'customization',
-      label: 'Pairing Website Studio',
-      icon: <Palette className="w-4 h-4" />,
-    },
-    {
-      id: 'channel',
-      label: 'Channel Settings',
-      icon: <MessageSquare className="w-4 h-4" />,
-    },
-    {
-      id: 'connection',
-      label: 'Connection Management',
-      icon: <Wifi className="w-4 h-4" />,
-    },
-    { id: 'account', label: 'Account Settings', icon: <User className="w-4 h-4" /> },
+    { id: 'customization', label: 'Web Settings', icon: <Palette className="w-4 h-4" /> },
+    { id: 'channel', label: 'Channel', icon: <MessageSquare className="w-4 h-4" /> },
+    { id: 'connection', label: 'Connections', icon: <Wifi className="w-4 h-4" /> },
+    { id: 'account', label: 'Account', icon: <User className="w-4 h-4" /> },
   ];
 
+  const activeTabIndex = Math.max(
+    0,
+    navItems.findIndex((n) => n.id === activeSection)
+  );
+
   return (
-    <div className="min-h-screen bg-[#090A0F] text-slate-100 flex flex-col selection:bg-emerald-500 selection:text-slate-950">
-      {/* Toast Notification */}
+    <div className="sigma-studio-canvas min-h-screen text-[#0F172A] flex flex-col selection:bg-[#2563EB] selection:text-white">
+      {/* Subtle Ambient Floating Spheres */}
+      <div className="fixed inset-0 pointer-events-none overflow-hidden z-0" aria-hidden="true">
+        <div
+          className="sigma-sphere-a absolute -top-24 -left-16 w-80 h-80 rounded-full opacity-50"
+          style={{
+            background:
+              'radial-gradient(circle at 35% 35%, rgba(37, 99, 235, 0.2), rgba(8, 145, 178, 0.05) 65%, transparent 75%)',
+          }}
+        />
+        <div
+          className="sigma-sphere-b absolute top-1/3 -right-24 w-96 h-96 rounded-full opacity-45"
+          style={{
+            background:
+              'radial-gradient(circle at 40% 40%, rgba(8, 145, 178, 0.18), rgba(16, 185, 129, 0.05) 65%, transparent 75%)',
+          }}
+        />
+      </div>
+
+      {/* Top-Right Toast Notification */}
       {toast && (
         <div
-          className={`fixed top-20 right-4 sm:right-6 z-50 px-4 py-3 rounded-xl border shadow-2xl text-xs font-bold flex items-center gap-2.5 animate-fadeIn max-w-[calc(100vw-2rem)] ${
+          role="status"
+          aria-live="polite"
+          className={`fixed top-5 right-5 z-50 px-4 py-3 rounded-xl border shadow-xl text-xs font-bold flex items-center gap-2.5 sigma-panel-enter max-w-[calc(100vw-2.5rem)] ${
             toast.type === 'error'
-              ? 'bg-rose-950/95 border-rose-500/40 text-rose-200'
-              : 'bg-emerald-950/95 border-emerald-500/40 text-emerald-200'
+              ? 'bg-white border-rose-200 text-rose-700'
+              : 'bg-white border-emerald-200 text-[#0F172A]'
           }`}
         >
           {toast.type === 'error' ? (
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
           ) : (
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
           )}
           <span>{toast.text}</span>
         </div>
       )}
 
-      {/* Top Header */}
-      <header className="sticky top-0 z-30 border-b border-white/10 bg-[#0D0F17]/90 backdrop-blur-md">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+      {/* Floating Header Bar (Aligned to exact max-w-5xl container as Studio tabs & body) */}
+      <header className="sticky top-0 z-30 pt-3 sm:pt-4 max-w-5xl mx-auto w-full px-4 sm:px-6">
+        <nav
+          aria-label="SIGMA MINI Studio Header"
+          className="sigma-glass-nav w-full rounded-2xl px-4 sm:px-5 min-h-16 py-2.5 flex items-center justify-between gap-3"
+        >
           <div className="flex items-center gap-3 min-w-0">
-            {logoUrl ? (
-              <img
-                src={logoUrl}
-                alt={botName}
-                className="w-9 h-9 rounded-xl object-cover border border-white/15 shrink-0"
-              />
-            ) : (
-              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-400 to-cyan-500 flex items-center justify-center text-slate-950 font-black shrink-0">
-                <Bot className="w-5 h-5" />
-              </div>
-            )}
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="font-extrabold text-sm sm:text-base text-white truncate">
-                  {botName || 'My Bot Workspace'}
-                </span>
-                <span className="hidden sm:inline-flex px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono text-[10px] font-bold">
-                  @{bundle?.user?.username}
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-400 truncate">
-                Tenant Owner Console • Isolated Configuration
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => onOpenPublicPair(slug)}
-              className="px-3.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition"
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">/pair/{slug}</span>
-              <span className="sm:hidden">Public Site</span>
-            </button>
             <button
               type="button"
               onClick={onBackToMainPortal}
-              className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-300 inline-flex items-center gap-1.5 cursor-pointer transition"
+              className="flex items-center gap-2.5 text-left cursor-pointer min-h-[44px] min-w-0"
+              aria-label="SIGMA MINI Studio Home"
             >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">Main Hub</span>
+              {logoUrl ? (
+                <img
+                  src={logoUrl}
+                  alt={botName || 'Bot Logo'}
+                  className="w-9 h-9 rounded-xl object-cover border border-slate-200 shrink-0"
+                />
+              ) : (
+                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#2563EB] to-[#0891B2] flex items-center justify-center text-white font-extrabold text-base shadow-md shrink-0">
+                  Σ
+                </div>
+              )}
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="font-extrabold text-sm sm:text-base tracking-tight text-[#0F172A] truncate">
+                    SIGMA MINI
+                  </span>
+                  <span className="hidden md:inline-block text-xs font-semibold text-[#64748B]">
+                    Studio
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#64748B] truncate">
+                  {botName || 'My Bot Workspace'}
+                </p>
+              </div>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="hidden sm:inline-flex items-center px-3 min-h-[38px] rounded-xl bg-[#F1F5F9] border border-[#CBD5E1] text-xs font-bold text-[#0F172A]">
+              @{usernameHandle}
+            </span>
+            <button
+              type="button"
+              onClick={() => onOpenPublicPair(slug)}
+              className="sigma-primary-btn px-3.5 sm:px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Pair Site</span>
             </button>
             <button
               type="button"
               onClick={onLogout}
-              className="px-3 py-2 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-300 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition"
+              className="sigma-secondary-btn px-3 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              aria-label="Logout"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Logout</span>
             </button>
           </div>
-        </div>
-
-        {/* Mobile Horizontal Section Switcher */}
-        <div className="lg:hidden border-t border-white/10 px-3 py-2 flex items-center gap-2 overflow-x-auto no-scrollbar">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setActiveSection(item.id)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition ${
-                activeSection === item.id
-                  ? 'bg-emerald-500 text-slate-950'
-                  : 'bg-white/5 text-slate-300 hover:bg-white/10'
-              }`}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-            </button>
-          ))}
-        </div>
+        </nav>
       </header>
 
-      {/* Main Layout with Sidebar */}
-      <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Desktop Sidebar */}
-        <aside className="hidden lg:block lg:col-span-3 sticky top-24 space-y-4">
-          <div className="rounded-2xl bg-[#11131C] border border-white/10 p-3 space-y-1">
-            {navItems.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveSection(item.id)}
-                className={`w-full px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-3 transition cursor-pointer ${
-                  activeSection === item.id
-                    ? 'bg-emerald-500 text-slate-950 shadow-md'
-                    : 'text-slate-300 hover:bg-white/5 hover:text-white'
-                }`}
-              >
-                {item.icon}
-                <span>{item.label}</span>
-              </button>
-            ))}
+      {/* Main Centered Studio Container (max-w-5xl mx-auto w-full) */}
+      <main className="relative z-10 flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 pt-5 pb-12 space-y-6">
+        {/* Centered Studio Tabs with Sliding Pill Indicator on Desktop */}
+        <div className="sigma-glass-card rounded-2xl p-1.5">
+          {/* Desktop 6-Column Sliding Pill Bar */}
+          <div
+            role="tablist"
+            aria-label="Studio Sections"
+            className="hidden md:grid md:grid-cols-6 relative"
+          >
+            <div
+              aria-hidden="true"
+              className="absolute top-0 bottom-0 left-0 w-1/6 rounded-xl bg-[#0F172A] shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
+              style={{ transform: `translateX(${activeTabIndex * 100}%)` }}
+            />
+            {navItems.map((item) => {
+              const isActive = activeSection === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={() => {
+                    setActiveSection(item.id);
+                    setFieldErrors({});
+                  }}
+                  className={`relative z-10 min-h-[44px] px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors duration-200 cursor-pointer whitespace-nowrap ${
+                    isActive ? 'text-white' : 'text-[#334155] hover:text-[#0F172A]'
+                  }`}
+                >
+                  {item.icon}
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
           </div>
 
-          {/* Quick Public Pairing Link Box */}
-          <div className="rounded-2xl bg-[#11131C] border border-white/10 p-4 space-y-3">
-            <div className="text-[11px] font-mono uppercase tracking-wider text-slate-400 font-bold">
-              Your Public Pairing Link
-            </div>
-            <div className="text-xs font-mono text-emerald-400 break-all">{publicPairUrl}</div>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  navigator.clipboard.writeText(publicPairUrl);
-                  setCopiedKey('sidebar');
-                  setTimeout(() => setCopiedKey(null), 2000);
-                }}
-                className="py-2 px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                {copiedKey === 'sidebar' ? (
-                  <>
-                    <Check className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Copied</span>
-                  </>
+          {/* Mobile Responsive 2-Col / 3-Col Pill Grid (Zero Horizontal Overflow) */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 md:hidden">
+            {navItems.map((item) => {
+              const isActive = activeSection === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveSection(item.id);
+                    setFieldErrors({});
+                  }}
+                  className={`min-h-[44px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                    isActive
+                      ? 'bg-[#0F172A] text-white shadow-sm'
+                      : 'bg-white/70 text-[#334155] hover:bg-white'
+                  }`}
+                >
+                  {item.icon}
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* ================= TAB 1: BOTS & REFERRALS ================= */}
+        {activeSection === 'overview' && (
+          <div key="tab-overview" className="space-y-6 sigma-panel-enter">
+            {/* Hero Bot Summary Card */}
+            <div className="sigma-glass-card rounded-3xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-4 min-w-0">
+                {logoUrl ? (
+                  <img
+                    src={logoUrl}
+                    alt={botName}
+                    className="w-16 h-16 rounded-2xl object-cover border border-slate-200 shrink-0"
+                  />
                 ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5" />
-                    <span>Copy</span>
-                  </>
+                  <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-[#2563EB] to-[#0891B2] flex items-center justify-center text-white font-extrabold shrink-0 shadow-md">
+                    <Bot className="w-8 h-8" />
+                  </div>
                 )}
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenPublicPair(slug)}
-                className="py-2 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <span>Open</span>
-                <ExternalLink className="w-3.5 h-3.5" />
-              </button>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h1 className="text-xl sm:text-2xl font-extrabold text-[#0F172A] truncate">
+                      {botName || 'My WhatsApp Bot'}
+                    </h1>
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border whitespace-nowrap shrink-0 ${
+                        isLiveConnected
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                          : 'bg-blue-50 border-blue-200 text-[#2563EB]'
+                      }`}
+                    >
+                      {isLiveConnected ? 'Online & Connected' : 'Ready to Pair'}
+                    </span>
+                  </div>
+                  <p className="text-xs sm:text-sm text-[#334155] mt-1">
+                    Owner: <span className="font-semibold text-[#0F172A]">{ownerName}</span> •{' '}
+                    WhatsApp:{' '}
+                    <span className="font-semibold text-[#2563EB]">
+                      +{whatsappNumber || 'Not configured'}
+                    </span>
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setActiveSection('customization')}
+                  className="sigma-primary-btn px-4 min-h-[44px] rounded-xl font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Palette className="w-3.5 h-3.5" />
+                  <span>Customize Web Settings</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenWizard}
+                  className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  Setup Wizard
+                </button>
+              </div>
+            </div>
+
+            {/* 4 KPI Cards */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="sigma-glass-card rounded-2xl p-4 space-y-1">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+                  Connection Status
+                </div>
+                <div className="text-base font-extrabold text-[#0F172A]">
+                  {isLiveConnected ? 'Online & Active' : 'Standby / Ready'}
+                </div>
+                <div className="text-xs text-[#334155]">
+                  {connStatus?.connected_phone
+                    ? `+${connStatus.connected_phone}`
+                    : 'Awaiting device link'}
+                </div>
+              </div>
+
+              <div className="sigma-glass-card rounded-2xl p-4 space-y-1">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+                  Public Pairing Slug
+                </div>
+                <div className="text-base font-extrabold text-[#2563EB] truncate">
+                  /pair/{slug}
+                </div>
+                <div className="text-xs text-[#334155]">Theme: {presetKey}</div>
+              </div>
+
+              <div className="sigma-glass-card rounded-2xl p-4 space-y-1">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+                  WhatsApp Channel
+                </div>
+                <div className="text-base font-extrabold text-[#0F172A] truncate">
+                  {channelUrl ? 'Configured' : 'Not Linked'}
+                </div>
+                <div className="text-xs text-[#334155] truncate">
+                  {bundle?.botConfig?.channel_name || 'Optional channel badge'}
+                </div>
+              </div>
+
+              <div className="sigma-glass-card rounded-2xl p-4 space-y-1">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+                  Workspace Scope
+                </div>
+                <div className="text-base font-extrabold text-emerald-700">100% Isolated</div>
+                <div className="text-xs text-[#334155]">Dedicated branding &amp; sessions</div>
+              </div>
+            </div>
+
+            {/* Personalized Links + Dynamic Referral Card */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="sigma-glass-card rounded-2xl p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="px-2.5 py-1 rounded-md bg-blue-50 border border-blue-200 text-[#2563EB] text-[11px] font-bold">
+                    PUBLIC PAIRING WEBSITE
+                  </span>
+                  <ExternalLink className="w-4 h-4 text-[#64748B]" />
+                </div>
+                <div className="text-sm font-bold text-[#0F172A] break-all">{publicPairUrl}</div>
+                <p className="text-xs text-[#334155]">
+                  Share this link with users to let them pair with your branded WhatsApp bot portal.
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    aria-label="Copy Public Pairing Link"
+                    onClick={() =>
+                      copyWithFeedback(publicPairUrl, 'pair-link', 'Public pairing link copied!')
+                    }
+                    className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedId === 'pair-link' ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>Copy Pair URL</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenPublicPair(slug)}
+                    className="sigma-primary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <span>Open Pair Site</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Dynamic Referral Program Card */}
+              <div className="sigma-glass-card rounded-2xl p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold inline-flex items-center gap-1.5">
+                    <Gift className="w-3.5 h-3.5" />
+                    <span>CREATOR REFERRAL LINK</span>
+                  </span>
+                  <ShieldCheck className="w-4 h-4 text-[#0891B2]" />
+                </div>
+                <div className="text-sm font-bold text-[#0F172A] break-all">
+                  {referralCreateUrl}
+                </div>
+                <p className="text-xs text-[#334155]">
+                  Invite creators to launch their own bot under your referral handle{' '}
+                  <strong className="text-[#0F172A]">@{usernameHandle}</strong>.
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    aria-label="Copy Referral Link"
+                    onClick={() =>
+                      copyWithFeedback(
+                        referralCreateUrl,
+                        'ref-link',
+                        'Referral link copied!'
+                      )
+                    }
+                    className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedId === 'ref-link' ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>Copy Link</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      copyWithFeedback(
+                        referralPairUrl,
+                        'ref-pair-link',
+                        'Pair referral link copied!'
+                      )
+                    }
+                    className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy Pair Referral</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      copyWithFeedback(studioUrl, 'studio-link', 'Studio URL copied!')
+                    }
+                    className="sigma-secondary-btn px-3 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <span>Studio URL</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
-        </aside>
+        )}
 
-        {/* Section Content Area */}
-        <section className="lg:col-span-9 space-y-6">
-          {/* ================= SECTION A: OVERVIEW ================= */}
-          {activeSection === 'overview' && (
-            <div className="space-y-6">
-              <div className="rounded-2xl bg-[#11131C] border border-white/10 p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="flex items-center gap-4">
-                  {logoUrl ? (
-                    <img
-                      src={logoUrl}
-                      alt={botName}
-                      className="w-16 h-16 rounded-2xl object-cover border border-emerald-500/40"
-                    />
-                  ) : (
-                    <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-emerald-400 to-cyan-500 flex items-center justify-center text-slate-950 font-black">
-                      <Bot className="w-8 h-8" />
-                    </div>
-                  )}
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h1 className="text-xl sm:text-2xl font-extrabold text-white">{botName}</h1>
-                      <span
-                        className={`px-2.5 py-0.5 rounded-md text-[10px] font-mono font-bold border whitespace-nowrap shrink-0 ${
-                          isLiveConnected
-                            ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                            : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                        }`}
-                      >
-                        {isLiveConnected ? 'CONNECTED' : 'READY TO PAIR'}
-                      </span>
-                    </div>
-                    <p className="text-xs sm:text-sm text-slate-400 mt-1">
-                      Owner: <span className="text-slate-200 font-semibold">{ownerName}</span> •
-                      WhatsApp: <span className="font-mono text-emerald-400">+{whatsappNumber || 'Not set'}</span>
-                    </p>
+        {/* ================= TAB 2: BOT SETTINGS ================= */}
+        {activeSection === 'bot-settings' && (
+          <form
+            key="tab-bot-settings"
+            noValidate
+            onSubmit={handleSaveBotSettings}
+            className={`sigma-glass-card rounded-3xl p-6 sm:p-8 space-y-6 sigma-panel-enter ${
+              shakeSection ? 'sigma-shake' : ''
+            }`}
+          >
+            <div>
+              <h2 className="text-xl font-extrabold text-[#0F172A]">
+                Bot Identity &amp; Settings
+              </h2>
+              <p className="text-xs sm:text-sm text-[#334155] mt-1">
+                Update your bot name, owner name, WhatsApp number, logo, and public slug. Changes
+                apply across your public pairing portal and active bot sessions.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="dash-bot-name"
+                  className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                >
+                  Bot Name
+                </label>
+                <input
+                  id="dash-bot-name"
+                  type="text"
+                  value={botName}
+                  onChange={(e) => {
+                    setBotName(e.target.value);
+                    if (fieldErrors.botName) setFieldErrors((p) => ({ ...p, botName: '' }));
+                  }}
+                  className={`sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm ${
+                    fieldErrors.botName ? 'sigma-input-error' : ''
+                  }`}
+                />
+                {fieldErrors.botName && (
+                  <p className="text-xs font-medium text-rose-600">{fieldErrors.botName}</p>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="dash-owner-name"
+                  className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                >
+                  Owner Name
+                </label>
+                <input
+                  id="dash-owner-name"
+                  type="text"
+                  value={ownerName}
+                  onChange={(e) => {
+                    setOwnerName(e.target.value);
+                    if (fieldErrors.ownerName) setFieldErrors((p) => ({ ...p, ownerName: '' }));
+                  }}
+                  className={`sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm ${
+                    fieldErrors.ownerName ? 'sigma-input-error' : ''
+                  }`}
+                />
+                {fieldErrors.ownerName && (
+                  <p className="text-xs font-medium text-rose-600">{fieldErrors.ownerName}</p>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="dash-wa-number"
+                  className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                >
+                  Owner WhatsApp Number
+                </label>
+                <input
+                  id="dash-wa-number"
+                  type="tel"
+                  value={whatsappNumber}
+                  onChange={(e) => {
+                    setWhatsappNumber(e.target.value);
+                    if (fieldErrors.whatsappNumber) {
+                      setFieldErrors((p) => ({ ...p, whatsappNumber: '' }));
+                    }
+                  }}
+                  placeholder="e.g. 923001234567"
+                  className={`sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm ${
+                    fieldErrors.whatsappNumber ? 'sigma-input-error' : ''
+                  }`}
+                />
+                {fieldErrors.whatsappNumber && (
+                  <p className="text-xs font-medium text-rose-600">{fieldErrors.whatsappNumber}</p>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="dash-custom-slug"
+                  className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                >
+                  Custom URL Slug (/pair/:slug)
+                </label>
+                <input
+                  id="dash-custom-slug"
+                  type="text"
+                  value={customSlug}
+                  onChange={(e) => {
+                    setCustomSlug(
+                      e.target.value
+                        .toLowerCase()
+                        .replace(/[^a-z0-9_-]/g, '-')
+                        .slice(0, 32)
+                    );
+                    if (fieldErrors.customSlug) setFieldErrors((p) => ({ ...p, customSlug: '' }));
+                  }}
+                  className={`sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm font-semibold text-[#2563EB] ${
+                    fieldErrors.customSlug ? 'sigma-input-error' : ''
+                  }`}
+                />
+                {fieldErrors.customSlug && (
+                  <p className="text-xs font-medium text-rose-600">{fieldErrors.customSlug}</p>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="dash-description"
+                className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+              >
+                Bot Description
+              </label>
+              <textarea
+                id="dash-description"
+                rows={3}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                className="sigma-input w-full px-4 py-3 rounded-xl text-sm"
+              />
+            </div>
+
+            {/* Bot Logo Upload */}
+            <div className="space-y-2">
+              <span className="block text-xs font-bold uppercase tracking-wider text-[#334155]">
+                Bot Logo (PNG, JPG, JPEG, WEBP)
+              </span>
+              <input
+                ref={botLogoInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/jpg,image/webp"
+                onChange={(e) => handleImageFileSelect(e, (url) => setLogoUrl(url))}
+                className="hidden"
+              />
+              <div className="flex flex-wrap items-center gap-4 p-4 rounded-2xl bg-white border border-slate-200">
+                {logoUrl ? (
+                  <img
+                    src={logoUrl}
+                    alt="Bot Logo"
+                    className="w-16 h-16 rounded-xl object-cover border border-slate-200"
+                  />
+                ) : (
+                  <div className="w-16 h-16 rounded-xl bg-[#F1F5F9] border border-slate-200 flex items-center justify-center text-[#64748B]">
+                    <ImageIcon className="w-6 h-6" />
                   </div>
-                </div>
-
+                )}
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setActiveSection('customization')}
-                    className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                    onClick={() => botLogoInputRef.current?.click()}
+                    className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <Palette className="w-3.5 h-3.5" />
-                    <span>Customize Pairing Website</span>
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{logoUrl ? 'Change Logo' : 'Upload Logo'}</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={onOpenWizard}
-                    className="px-3.5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 cursor-pointer"
-                  >
-                    Re-run Setup Wizard
-                  </button>
-                </div>
-              </div>
-
-              {/* 4 KPI Cards */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                <div className="rounded-2xl bg-[#11131C] border border-white/10 p-4 space-y-1">
-                  <div className="text-[11px] font-mono uppercase text-slate-400">
-                    Connection Status
-                  </div>
-                  <div className="text-base font-extrabold text-emerald-400">
-                    {isLiveConnected ? 'Online & Active' : 'Standby / Ready'}
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    {connStatus?.connected_phone
-                      ? `+${connStatus.connected_phone}`
-                      : 'Awaiting device link'}
-                  </div>
-                </div>
-
-                <div className="rounded-2xl bg-[#11131C] border border-white/10 p-4 space-y-1">
-                  <div className="text-[11px] font-mono uppercase text-slate-400">
-                    Public Pairing Slug
-                  </div>
-                  <div className="text-base font-mono font-extrabold text-white truncate">
-                    /pair/{slug}
-                  </div>
-                  <div className="text-[11px] text-slate-500">Theme: {presetKey}</div>
-                </div>
-
-                <div className="rounded-2xl bg-[#11131C] border border-white/10 p-4 space-y-1">
-                  <div className="text-[11px] font-mono uppercase text-slate-400">
-                    WhatsApp Channel
-                  </div>
-                  <div className="text-base font-extrabold text-white truncate">
-                    {channelUrl ? 'Configured' : 'Not Linked'}
-                  </div>
-                  <div className="text-[11px] text-slate-500 truncate">
-                    {bundle?.botConfig?.channel_name || 'Optional newsletter badge'}
-                  </div>
-                </div>
-
-                <div className="rounded-2xl bg-[#11131C] border border-white/10 p-4 space-y-1">
-                  <div className="text-[11px] font-mono uppercase text-slate-400">
-                    Tenant Isolation
-                  </div>
-                  <div className="text-base font-extrabold text-cyan-400">100% Isolated</div>
-                  <div className="text-[11px] text-slate-500">
-                    Dedicated branding &amp; session scope
-                  </div>
-                </div>
-              </div>
-
-              {/* Two Personalized Links Card */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="rounded-2xl bg-[#11131C] border border-white/10 p-5 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="px-2.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono text-[10px] font-bold">
-                      LINK 1 • PUBLIC PAIRING WEBSITE
-                    </span>
-                    <ExternalLink className="w-4 h-4 text-slate-400" />
-                  </div>
-                  <div className="text-sm font-mono font-bold text-emerald-400 break-all">
-                    {publicPairUrl}
-                  </div>
-                  <p className="text-xs text-slate-400">
-                    Share this link with users to let them pair with your branded bot portal.
-                  </p>
-                  <div className="flex items-center gap-2 pt-1">
+                  {logoUrl && (
                     <button
                       type="button"
-                      onClick={() => {
-                        navigator.clipboard.writeText(publicPairUrl);
-                        showNotice('Public pairing link copied!');
-                      }}
-                      className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                      onClick={() => setLogoUrl('')}
+                      className="px-4 min-h-[44px] rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-xs font-bold text-rose-700 inline-flex items-center gap-1.5 cursor-pointer"
                     >
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>Copy Link</span>
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Remove</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => onOpenPublicPair(slug)}
-                      className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <span>Visit Site</span>
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="rounded-2xl bg-[#11131C] border border-white/10 p-5 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="px-2.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 font-mono text-[10px] font-bold">
-                      LINK 2 • PRIVATE ADMIN DASHBOARD
-                    </span>
-                    <ShieldCheck className="w-4 h-4 text-cyan-400" />
-                  </div>
-                  <div className="text-sm font-mono font-bold text-cyan-400 break-all">
-                    {originUrl}/dashboard
-                  </div>
-                  <p className="text-xs text-slate-400">
-                    Your private owner console. Protected by your authenticated account session.
-                  </p>
-                  <div className="flex items-center gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard.writeText(`${originUrl}/dashboard`);
-                        showNotice('Dashboard URL copied!');
-                      }}
-                      className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>Copy Dashboard URL</span>
-                    </button>
-                  </div>
+                  )}
                 </div>
               </div>
             </div>
-          )}
 
-          {/* ================= SECTION B: BOT SETTINGS ================= */}
-          {activeSection === 'bot-settings' && (
+            <div className="pt-2 flex justify-end">
+              <button
+                type="submit"
+                disabled={saving}
+                className="sigma-primary-btn px-6 min-h-[46px] rounded-xl font-bold text-xs sm:text-sm inline-flex items-center gap-2 cursor-pointer"
+              >
+                {saving ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Save className="w-4 h-4" />
+                )}
+                <span>Save Bot Settings</span>
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* ================= TAB 3: WEB SETTINGS + WALLPAPER + LIVE PREVIEW ================= */}
+        {activeSection === 'customization' && (
+          <div key="tab-web-settings" className="space-y-6 sigma-panel-enter">
             <form
-              onSubmit={handleSaveBotSettings}
-              className="rounded-2xl bg-[#11131C] border border-white/10 p-6 space-y-5"
+              noValidate
+              onSubmit={handleSaveCustomization}
+              className={`sigma-glass-card rounded-3xl p-6 sm:p-8 space-y-6 ${
+                shakeSection ? 'sigma-shake' : ''
+              }`}
             >
-              <div>
-                <h2 className="text-lg font-extrabold text-white">Bot Identity &amp; Settings</h2>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Update your bot name, owner name, WhatsApp number, logo, and public slug. Changes
-                  automatically apply to all WhatsApp commands (<code className="font-mono">.menu</code>,
-                  captions, footers) for your connected session.
-                </p>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-xl font-extrabold text-[#0F172A]">
+                    Web Settings &amp; Pairing Site Studio
+                  </h2>
+                  <p className="text-xs sm:text-sm text-[#334155] mt-1">
+                    Customize every visual detail of{' '}
+                    <span className="font-semibold text-[#2563EB]">/pair/{slug}</span> and inspect
+                    the Live Preview below.
+                  </p>
+                </div>
+
+                {/* Theme Mode Switch */}
+                <div className="inline-flex rounded-xl bg-[#F1F5F9] border border-[#CBD5E1] p-1">
+                  <button
+                    type="button"
+                    onClick={() => setThemeMode('dark')}
+                    className={`px-3.5 min-h-[40px] rounded-lg text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition ${
+                      themeMode === 'dark'
+                        ? 'bg-[#0F172A] text-white shadow-sm'
+                        : 'text-[#334155] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    <Moon className="w-3.5 h-3.5" />
+                    <span>Dark Mode</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setThemeMode('light')}
+                    className={`px-3.5 min-h-[40px] rounded-lg text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition ${
+                      themeMode === 'light'
+                        ? 'bg-[#0F172A] text-white shadow-sm'
+                        : 'text-[#334155] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    <Sun className="w-3.5 h-3.5" />
+                    <span>Light Mode</span>
+                  </button>
+                </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                    Bot Name
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={botName}
-                    onChange={(e) => setBotName(e.target.value)}
-                    className="w-full px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm text-white"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                    Owner Name
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={ownerName}
-                    onChange={(e) => setOwnerName(e.target.value)}
-                    className="w-full px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm text-white"
-                  />
+              {/* Preset Themes Grid */}
+              <div className="space-y-2">
+                <span className="block text-xs font-bold uppercase tracking-wider text-[#334155]">
+                  Preset Themes
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {DEFAULT_PRESETS.map((preset) => (
+                    <button
+                      key={preset.key}
+                      type="button"
+                      onClick={() => handleApplyPreset(preset)}
+                      className={`p-3.5 min-h-[56px] rounded-xl border text-left transition cursor-pointer flex items-center justify-between ${
+                        presetKey === preset.key
+                          ? 'bg-blue-50 border-[#2563EB] text-[#0F172A] shadow-sm'
+                          : 'bg-white border-slate-200 text-[#334155] hover:border-slate-300'
+                      }`}
+                    >
+                      <div>
+                        <div className="text-xs font-extrabold text-[#0F172A]">{preset.name}</div>
+                        <div className="text-[11px] text-[#64748B] uppercase mt-0.5">
+                          {preset.theme_mode} • {preset.font_family}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span
+                          style={{ backgroundColor: preset.primary_color }}
+                          className="w-4 h-4 rounded-full border border-slate-300"
+                        />
+                        <span
+                          style={{ backgroundColor: preset.secondary_color }}
+                          className="w-4 h-4 rounded-full border border-slate-300"
+                        />
+                      </div>
+                    </button>
+                  ))}
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {/* Text & Headings */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                    Owner WhatsApp Number
+                  <label
+                    htmlFor="web-page-title"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                  >
+                    Website Navbar Title
                   </label>
                   <input
-                    type="tel"
-                    required
-                    value={whatsappNumber}
-                    onChange={(e) => setWhatsappNumber(e.target.value)}
-                    placeholder="e.g. 923001234567"
-                    className="w-full px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm font-mono text-white"
+                    id="web-page-title"
+                    type="text"
+                    value={pageTitle}
+                    onChange={(e) => setPageTitle(e.target.value)}
+                    placeholder="e.g. SIGMA MINI PAIRING"
+                    className="sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm"
                   />
                 </div>
-
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                    Custom URL Slug (/pair/:slug)
+                  <label
+                    htmlFor="web-page-heading"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                  >
+                    Hero Heading
                   </label>
                   <input
+                    id="web-page-heading"
                     type="text"
-                    required
-                    value={customSlug}
-                    onChange={(e) =>
-                      setCustomSlug(
-                        e.target.value
-                          .toLowerCase()
-                          .replace(/[^a-z0-9_-]/g, '-')
-                          .slice(0, 32)
-                      )
-                    }
-                    className="w-full px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm font-mono text-emerald-400"
+                    value={pageHeading}
+                    onChange={(e) => setPageHeading(e.target.value)}
+                    placeholder="e.g. Connect to SIGMA MINI"
+                    className="sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm"
                   />
                 </div>
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  Bot Description
+                <label
+                  htmlFor="web-page-desc"
+                  className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                >
+                  Hero Description
                 </label>
                 <textarea
-                  rows={3}
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  className="w-full px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm text-white"
+                  id="web-page-desc"
+                  rows={2}
+                  value={pageDescription}
+                  onChange={(e) => setPageDescription(e.target.value)}
+                  className="sigma-input w-full px-4 py-3 rounded-xl text-sm"
                 />
               </div>
 
-              {/* Bot Logo Upload */}
-              <div className="space-y-2">
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  Bot Logo (PNG, JPG, JPEG, WEBP)
-                </label>
+              {/* Color Pickers */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="web-primary-color"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                  >
+                    Primary Color
+                  </label>
+                  <div className="flex items-center gap-2 bg-white border border-[#CBD5E1] rounded-xl px-3 min-h-[46px]">
+                    <input
+                      id="web-primary-color"
+                      type="color"
+                      value={primaryColor}
+                      onChange={(e) => setPrimaryColor(e.target.value)}
+                      className="w-7 h-7 rounded cursor-pointer bg-transparent border-0"
+                    />
+                    <input
+                      type="text"
+                      aria-label="Primary Color Hex"
+                      value={primaryColor}
+                      onChange={(e) => setPrimaryColor(e.target.value)}
+                      className="flex-1 bg-transparent text-xs font-semibold text-[#0F172A] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="web-secondary-color"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                  >
+                    Secondary Color
+                  </label>
+                  <div className="flex items-center gap-2 bg-white border border-[#CBD5E1] rounded-xl px-3 min-h-[46px]">
+                    <input
+                      id="web-secondary-color"
+                      type="color"
+                      value={secondaryColor}
+                      onChange={(e) => setSecondaryColor(e.target.value)}
+                      className="w-7 h-7 rounded cursor-pointer bg-transparent border-0"
+                    />
+                    <input
+                      type="text"
+                      aria-label="Secondary Color Hex"
+                      value={secondaryColor}
+                      onChange={(e) => setSecondaryColor(e.target.value)}
+                      className="flex-1 bg-transparent text-xs font-semibold text-[#0F172A] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="web-accent-color"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                  >
+                    Custom Accent Color
+                  </label>
+                  <div className="flex items-center gap-2 bg-white border border-[#CBD5E1] rounded-xl px-3 min-h-[46px]">
+                    <input
+                      id="web-accent-color"
+                      type="color"
+                      value={accentColor}
+                      onChange={(e) => setAccentColor(e.target.value)}
+                      className="w-7 h-7 rounded cursor-pointer bg-transparent border-0"
+                    />
+                    <input
+                      type="text"
+                      aria-label="Accent Color Hex"
+                      value={accentColor}
+                      onChange={(e) => setAccentColor(e.target.value)}
+                      className="flex-1 bg-transparent text-xs font-semibold text-[#0F172A] focus:outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Background, Button Style, Font & Button Label */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="web-bg-style"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                  >
+                    Background Style
+                  </label>
+                  <select
+                    id="web-bg-style"
+                    value={backgroundStyle}
+                    onChange={(e) => setBackgroundStyle(e.target.value)}
+                    className="sigma-input w-full px-3 min-h-[46px] rounded-xl text-xs font-semibold"
+                  >
+                    <option value="mesh-dark">Mesh Gradient</option>
+                    <option value="radial-glow">Top Radial Glow</option>
+                    <option value="cyber-grid">Cyber Grid Matrix</option>
+                    <option value="grid-carbon">Carbon Minimal</option>
+                    <option value="clean-light">Daylight Soft</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="web-button-style"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                  >
+                    Button Style
+                  </label>
+                  <select
+                    id="web-button-style"
+                    value={buttonStyle}
+                    onChange={(e) => setButtonStyle(e.target.value)}
+                    className="sigma-input w-full px-3 min-h-[46px] rounded-xl text-xs font-semibold"
+                  >
+                    <option value="rounded-gradient">Rounded Gradient</option>
+                    <option value="pill-glow">Pill Neon Glow</option>
+                    <option value="sharp-minimal">Sharp Executive</option>
+                    <option value="outline-glass">Glass Outline</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="web-font-family"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                  >
+                    Typography Font
+                  </label>
+                  <select
+                    id="web-font-family"
+                    value={fontFamily}
+                    onChange={(e) => setFontFamily(e.target.value)}
+                    className="sigma-input w-full px-3 min-h-[46px] rounded-xl text-xs font-semibold"
+                  >
+                    <option value="Plus Jakarta Sans">Plus Jakarta Sans</option>
+                    <option value="Inter">Inter</option>
+                    <option value="Space Grotesk">Space Grotesk</option>
+                    <option value="Outfit">Outfit</option>
+                    <option value="JetBrains Mono">JetBrains Mono</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="web-button-label"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                  >
+                    Action Button Text
+                  </label>
+                  <input
+                    id="web-button-label"
+                    type="text"
+                    value={buttonLabel}
+                    onChange={(e) => setButtonLabel(e.target.value)}
+                    className="sigma-input w-full px-3 min-h-[46px] rounded-xl text-xs font-semibold"
+                  />
+                </div>
+              </div>
+
+              {/* Pairing Site Background Wallpaper Upload */}
+              <div className="space-y-2 pt-2 border-t border-slate-200/80">
+                <span className="block text-xs font-bold uppercase tracking-wider text-[#334155]">
+                  Pairing Site Background Wallpaper
+                </span>
                 <input
-                  ref={botLogoInputRef}
+                  ref={wallpaperInputRef}
                   type="file"
                   accept="image/png,image/jpeg,image/jpg,image/webp"
-                  onChange={(e) => handleImageFileSelect(e, (url) => setLogoUrl(url))}
+                  onChange={(e) => handleImageFileSelect(e, (url) => setWallpaperUrl(url))}
                   className="hidden"
                 />
-                <div className="flex flex-wrap items-center gap-4 p-4 rounded-xl bg-[#090A0F] border border-white/10">
-                  {logoUrl ? (
-                    <img
-                      src={logoUrl}
-                      alt="Bot Logo"
-                      className="w-16 h-16 rounded-xl object-cover border border-white/15"
-                    />
-                  ) : (
-                    <div className="w-16 h-16 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center text-slate-500">
-                      <ImageIcon className="w-6 h-6" />
+                <div className="rounded-2xl bg-white border border-dashed border-slate-300 p-5 flex flex-col sm:flex-row items-center justify-between gap-4">
+                  <div className="flex items-center gap-4 min-w-0">
+                    {wallpaperUrl ? (
+                      <img
+                        src={wallpaperUrl}
+                        alt="Pairing Site Background Wallpaper Preview"
+                        className="w-20 h-14 rounded-xl object-cover border border-slate-200 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-14 h-14 rounded-xl bg-[#F1F5F9] border border-slate-200 flex items-center justify-center text-[#64748B] shrink-0">
+                        <ImageIcon className="w-6 h-6" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-[#0F172A]">
+                        Click or tap to upload Pairing Site Background Wallpaper
+                      </div>
+                      <div className="text-xs text-[#64748B] mt-0.5">
+                        Supports PNG, JPG, JPEG, and WEBP (max 5 MB). Rendered softly behind your
+                        pairing card.
+                      </div>
                     </div>
-                  )}
-                  <div className="flex flex-wrap items-center gap-2">
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => botLogoInputRef.current?.click()}
-                      className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                      onClick={() => wallpaperInputRef.current?.click()}
+                      className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <Upload className="w-3.5 h-3.5" />
-                      <span>{logoUrl ? 'Change Logo' : 'Upload Logo'}</span>
+                      <span>{wallpaperUrl ? 'Change Wallpaper' : 'Upload Wallpaper'}</span>
                     </button>
-                    {logoUrl && (
+                    {wallpaperUrl && (
                       <button
                         type="button"
-                        onClick={() => setLogoUrl('')}
-                        className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-xs font-bold text-rose-300 inline-flex items-center gap-1.5 cursor-pointer"
+                        onClick={() => setWallpaperUrl('')}
+                        className="px-4 min-h-[44px] rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-xs font-bold text-rose-700 inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         <span>Remove</span>
@@ -1200,807 +1754,751 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 </div>
               </div>
 
-              <div className="pt-2 flex justify-end">
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs inline-flex items-center gap-2 cursor-pointer transition"
-                >
-                  {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                  <span>Save Bot Settings</span>
-                </button>
-              </div>
-            </form>
-          )}
-
-          {/* ================= SECTION C: PAIRING WEBSITE CUSTOMIZATION + LIVE PREVIEW ================= */}
-          {activeSection === 'customization' && (
-            <div className="space-y-6">
-              <form
-                onSubmit={handleSaveCustomization}
-                className="rounded-2xl bg-[#11131C] border border-white/10 p-6 space-y-6"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-lg font-extrabold text-white">
-                      Public Pairing Website Studio
-                    </h2>
-                    <p className="text-xs text-slate-400 mt-0.5">
-                      Customize every visual detail of <code className="font-mono text-emerald-400">/pair/{slug}</code> and inspect the Live Preview below.
-                    </p>
-                  </div>
-
-                  {/* Theme Mode Switch */}
-                  <div className="inline-flex rounded-xl bg-[#090A0F] border border-white/10 p-1">
-                    <button
-                      type="button"
-                      onClick={() => setThemeMode('dark')}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer ${
-                        themeMode === 'dark'
-                          ? 'bg-emerald-500 text-slate-950'
-                          : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      <Moon className="w-3.5 h-3.5" />
-                      <span>Dark Mode</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setThemeMode('light')}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer ${
-                        themeMode === 'light'
-                          ? 'bg-emerald-500 text-slate-950'
-                          : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      <Sun className="w-3.5 h-3.5" />
-                      <span>Light Mode</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Preset Themes Grid */}
-                <div className="space-y-2">
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                    Professional Preset Themes
-                  </label>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                    {DEFAULT_PRESETS.map((preset) => (
-                      <button
-                        key={preset.key}
-                        type="button"
-                        onClick={() => handleApplyPreset(preset)}
-                        className={`p-3 rounded-xl border text-left transition cursor-pointer flex items-center justify-between ${
-                          presetKey === preset.key
-                            ? 'bg-emerald-500/10 border-emerald-500 text-white'
-                            : 'bg-[#090A0F] border-white/10 text-slate-300 hover:border-white/25'
-                        }`}
-                      >
-                        <div>
-                          <div className="text-xs font-bold">{preset.name}</div>
-                          <div className="text-[10px] text-slate-400 uppercase font-mono mt-0.5">
-                            {preset.theme_mode} • {preset.font_family}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <span
-                            style={{ backgroundColor: preset.primary_color }}
-                            className="w-3.5 h-3.5 rounded-full border border-white/20"
-                          />
-                          <span
-                            style={{ backgroundColor: preset.secondary_color }}
-                            className="w-3.5 h-3.5 rounded-full border border-white/20"
-                          />
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Text & Headings */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Website Navbar Title
-                    </label>
-                    <input
-                      type="text"
-                      value={pageTitle}
-                      onChange={(e) => setPageTitle(e.target.value)}
-                      placeholder="e.g. SAQIB MD PAIRING"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-sm text-white"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Hero Heading
-                    </label>
-                    <input
-                      type="text"
-                      value={pageHeading}
-                      onChange={(e) => setPageHeading(e.target.value)}
-                      placeholder="e.g. Connect to SAQIB MD"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-sm text-white"
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                    Hero Description
-                  </label>
-                  <textarea
-                    rows={2}
-                    value={pageDescription}
-                    onChange={(e) => setPageDescription(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-sm text-white"
-                  />
-                </div>
-
-                {/* Color Pickers */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Primary Color
-                    </label>
-                    <div className="flex items-center gap-2 bg-[#090A0F] border border-white/15 rounded-xl px-3 py-2">
-                      <input
-                        type="color"
-                        value={primaryColor}
-                        onChange={(e) => setPrimaryColor(e.target.value)}
-                        className="w-7 h-7 rounded cursor-pointer bg-transparent border-0"
-                      />
-                      <input
-                        type="text"
-                        value={primaryColor}
-                        onChange={(e) => setPrimaryColor(e.target.value)}
-                        className="flex-1 bg-transparent font-mono text-xs text-white focus:outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Secondary Color
-                    </label>
-                    <div className="flex items-center gap-2 bg-[#090A0F] border border-white/15 rounded-xl px-3 py-2">
-                      <input
-                        type="color"
-                        value={secondaryColor}
-                        onChange={(e) => setSecondaryColor(e.target.value)}
-                        className="w-7 h-7 rounded cursor-pointer bg-transparent border-0"
-                      />
-                      <input
-                        type="text"
-                        value={secondaryColor}
-                        onChange={(e) => setSecondaryColor(e.target.value)}
-                        className="flex-1 bg-transparent font-mono text-xs text-white focus:outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Custom Accent Color
-                    </label>
-                    <div className="flex items-center gap-2 bg-[#090A0F] border border-white/15 rounded-xl px-3 py-2">
-                      <input
-                        type="color"
-                        value={accentColor}
-                        onChange={(e) => setAccentColor(e.target.value)}
-                        className="w-7 h-7 rounded cursor-pointer bg-transparent border-0"
-                      />
-                      <input
-                        type="text"
-                        value={accentColor}
-                        onChange={(e) => setAccentColor(e.target.value)}
-                        className="flex-1 bg-transparent font-mono text-xs text-white focus:outline-none"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Background, Button Style, Font & Button Label */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Background Style
-                    </label>
-                    <select
-                      value={backgroundStyle}
-                      onChange={(e) => setBackgroundStyle(e.target.value)}
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-xs text-white"
-                    >
-                      <option value="mesh-dark">Mesh Gradient</option>
-                      <option value="radial-glow">Top Radial Glow</option>
-                      <option value="cyber-grid">Cyber Grid Matrix</option>
-                      <option value="grid-carbon">Carbon Minimal</option>
-                      <option value="clean-light">Daylight Soft</option>
-                    </select>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Button Style
-                    </label>
-                    <select
-                      value={buttonStyle}
-                      onChange={(e) => setButtonStyle(e.target.value)}
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-xs text-white"
-                    >
-                      <option value="rounded-gradient">Rounded Gradient</option>
-                      <option value="pill-glow">Pill Neon Glow</option>
-                      <option value="sharp-minimal">Sharp Executive</option>
-                      <option value="outline-glass">Glass Outline</option>
-                    </select>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Typography Font
-                    </label>
-                    <select
-                      value={fontFamily}
-                      onChange={(e) => setFontFamily(e.target.value)}
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-xs text-white"
-                    >
-                      <option value="Plus Jakarta Sans">Plus Jakarta Sans</option>
-                      <option value="Inter">Inter</option>
-                      <option value="Space Grotesk">Space Grotesk</option>
-                      <option value="Outfit">Outfit</option>
-                      <option value="JetBrains Mono">JetBrains Mono</option>
-                    </select>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Action Button Text
-                    </label>
-                    <input
-                      type="text"
-                      value={buttonLabel}
-                      onChange={(e) => setButtonLabel(e.target.value)}
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-xs text-white"
-                    />
-                  </div>
-                </div>
-
-                {/* Page Logo Override + Channel Banner Toggle */}
-                <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-white/10">
-                  <div className="flex items-center gap-3">
-                    <input
-                      ref={pageLogoInputRef}
-                      type="file"
-                      accept="image/png,image/jpeg,image/jpg,image/webp"
-                      onChange={(e) => handleImageFileSelect(e, (url) => setCustomLogoUrl(url))}
-                      className="hidden"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => pageLogoInputRef.current?.click()}
-                      className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>
-                        {customLogoUrl ? 'Change Page Logo Override' : 'Upload Page Logo Override'}
-                      </span>
-                    </button>
-                    {customLogoUrl && (
-                      <button
-                        type="button"
-                        onClick={() => setCustomLogoUrl('')}
-                        className="text-xs text-rose-400 hover:underline cursor-pointer"
-                      >
-                        Reset to Bot Logo
-                      </button>
-                    )}
-                  </div>
-
-                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={showChannelBanner}
-                      onChange={(e) => setShowChannelBanner(e.target.checked)}
-                      className="rounded accent-emerald-500"
-                    />
-                    <span>Show WhatsApp Channel Banner on Public Page</span>
-                  </label>
-                </div>
-
-                <div className="flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={saving}
-                    className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs inline-flex items-center gap-2 cursor-pointer transition shadow-lg shadow-emerald-500/20"
-                  >
-                    {saving ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Save className="w-4 h-4" />
-                    )}
-                    <span>Publish Pairing Website Customization</span>
-                  </button>
-                </div>
-              </form>
-
-              {/* REAL-TIME INTERACTIVE LIVE PREVIEW */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="inline-flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-emerald-400 font-bold">
-                    <Eye className="w-4 h-4" />
-                    <span>Interactive Live Preview — /pair/{slug}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onOpenPublicPair(slug)}
-                    className="text-xs text-slate-300 hover:text-white inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <span>Open Full Tab</span>
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                <div className="rounded-2xl border-2 border-emerald-500/35 overflow-hidden shadow-2xl">
-                  <TenantPublicPairPage
-                    slug={slug}
-                    previewOverride={livePreviewPayload}
-                    isLivePreview={true}
-                  />
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* ================= SECTION D: CHANNEL SETTINGS ================= */}
-          {activeSection === 'channel' && (
-            <form
-              onSubmit={handleSaveChannelSettings}
-              className="rounded-2xl bg-[#11131C] border border-white/10 p-6 space-y-5"
-            >
-              <div>
-                <h2 className="text-lg font-extrabold text-white">WhatsApp Channel Settings</h2>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Configure your official WhatsApp Channel URL and control whether your bot menus
-                  include your channel forwarding badge.
-                </p>
-              </div>
-
-              <div className="space-y-2">
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  WhatsApp Channel Link
-                </label>
-                <div className="flex flex-col sm:flex-row gap-2.5">
+              {/* Page Logo Override + Channel Banner Toggle */}
+              <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-slate-200/80">
+                <div className="flex items-center gap-3">
                   <input
-                    type="url"
-                    value={channelUrl}
-                    onChange={(e) => setChannelUrl(e.target.value)}
-                    placeholder="https://whatsapp.com/channel/0029Va..."
-                    className="flex-1 px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-sm font-mono text-white"
+                    ref={pageLogoInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/jpg,image/webp"
+                    onChange={(e) => handleImageFileSelect(e, (url) => setCustomLogoUrl(url))}
+                    className="hidden"
                   />
                   <button
                     type="button"
-                    disabled={validatingChannel || !channelUrl.trim()}
-                    onClick={handleValidateChannel}
-                    className="px-4 py-2.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    onClick={() => pageLogoInputRef.current?.click()}
+                    className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    {validatingChannel ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                    )}
-                    <span>Validate Channel URL</span>
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>
+                      {customLogoUrl ? 'Change Page Logo Override' : 'Upload Page Logo Override'}
+                    </span>
                   </button>
+                  {customLogoUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setCustomLogoUrl('')}
+                      className="text-xs font-bold text-rose-600 hover:underline cursor-pointer min-h-[44px] px-2"
+                    >
+                      Reset to Bot Logo
+                    </button>
+                  )}
                 </div>
+
+                <label className="inline-flex items-center gap-2.5 text-xs font-semibold text-[#334155] cursor-pointer min-h-[44px]">
+                  <input
+                    type="checkbox"
+                    checked={showChannelBanner}
+                    onChange={(e) => setShowChannelBanner(e.target.checked)}
+                    className="w-4 h-4 rounded accent-[#2563EB]"
+                  />
+                  <span>Show WhatsApp Channel Banner on Public Page</span>
+                </label>
               </div>
-
-              {(channelPreview || bundle?.botConfig?.channel_url) && (
-                <div className="p-4 rounded-xl bg-[#090A0F] border border-white/10 flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-xs font-bold text-white">
-                      {channelPreview?.name ||
-                        bundle?.botConfig?.channel_name ||
-                        'Configured WhatsApp Channel'}
-                    </div>
-                    <div className="text-[11px] font-mono text-slate-400 mt-0.5">
-                      Invite Code:{' '}
-                      {channelPreview?.inviteCode ||
-                        bundle?.botConfig?.channel_invite_code ||
-                        'Verified'}
-                    </div>
-                  </div>
-                  <span className="px-2.5 py-1 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono text-[10px] font-bold">
-                    ACTIVE SOURCE
-                  </span>
-                </div>
-              )}
-
-              <label className="flex items-start gap-3 p-4 rounded-xl bg-[#090A0F] border border-white/10 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={channelForwarding}
-                  onChange={(e) => setChannelForwarding(e.target.checked)}
-                  className="mt-1 rounded accent-emerald-500"
-                />
-                <div>
-                  <div className="text-xs font-bold text-white">
-                    Enable Supported Channel Badge &amp; Forwarding on Bot Replies
-                  </div>
-                  <div className="text-[11px] text-slate-400 mt-0.5">
-                    When enabled, showcase and menu replies sent by your bot session include your
-                    official WhatsApp Channel link and CTA button.
-                  </div>
-                </div>
-              </label>
 
               <div className="flex justify-end">
                 <button
                   type="submit"
                   disabled={saving}
-                  className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs inline-flex items-center gap-2 cursor-pointer"
+                  className="sigma-primary-btn px-6 min-h-[46px] rounded-xl font-bold text-xs sm:text-sm inline-flex items-center gap-2 cursor-pointer"
                 >
-                  <Save className="w-4 h-4" />
-                  <span>Save Channel Settings</span>
+                  {saving ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Save className="w-4 h-4" />
+                  )}
+                  <span>Save Web Settings</span>
                 </button>
               </div>
             </form>
-          )}
 
-          {/* ================= SECTION E: CONNECTION MANAGEMENT ================= */}
-          {activeSection === 'connection' && (
-            <div className="rounded-2xl bg-[#11131C] border border-white/10 p-6 space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-lg font-extrabold text-white">
-                    WhatsApp Connection Management
-                  </h2>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Monitor your live WhatsApp session status, generate an 8-digit pairing code,
-                    reconnect, or disconnect safely.
-                  </p>
+            {/* REAL-TIME INTERACTIVE LIVE PREVIEW */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="inline-flex items-center gap-2 text-xs uppercase tracking-wider text-[#2563EB] font-extrabold">
+                  <Eye className="w-4 h-4" />
+                  <span>Interactive Live Preview — /pair/{slug}</span>
                 </div>
                 <button
                   type="button"
-                  onClick={fetchLiveConnectionStatus}
-                  className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-300 inline-flex items-center gap-1.5 cursor-pointer"
+                  onClick={() => onOpenPublicPair(slug)}
+                  className="sigma-secondary-btn px-3.5 min-h-[40px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Refresh Status</span>
+                  <span>Open Full Tab</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="rounded-3xl border border-slate-200 overflow-hidden shadow-xl">
+                <TenantPublicPairPage
+                  slug={slug}
+                  previewOverride={livePreviewPayload}
+                  isLivePreview={true}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ================= TAB 4: CHANNEL SETTINGS ================= */}
+        {activeSection === 'channel' && (
+          <form
+            key="tab-channel"
+            noValidate
+            onSubmit={handleSaveChannelSettings}
+            className={`sigma-glass-card rounded-3xl p-6 sm:p-8 space-y-5 sigma-panel-enter ${
+              shakeSection ? 'sigma-shake' : ''
+            }`}
+          >
+            <div>
+              <h2 className="text-xl font-extrabold text-[#0F172A]">WhatsApp Channel Settings</h2>
+              <p className="text-xs sm:text-sm text-[#334155] mt-1">
+                Configure your official WhatsApp Channel URL and control whether your bot menus
+                include your channel forwarding badge.
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <label
+                htmlFor="dash-channel-url"
+                className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+              >
+                WhatsApp Channel Link
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  id="dash-channel-url"
+                  type="url"
+                  value={channelUrl}
+                  onChange={(e) => {
+                    setChannelUrl(e.target.value);
+                    if (fieldErrors.channelUrl) setFieldErrors((p) => ({ ...p, channelUrl: '' }));
+                  }}
+                  placeholder="https://whatsapp.com/channel/0029Va..."
+                  className={`sigma-input flex-1 px-4 min-h-[46px] rounded-xl text-sm ${
+                    fieldErrors.channelUrl ? 'sigma-input-error' : ''
+                  }`}
+                />
+                <button
+                  type="button"
+                  disabled={validatingChannel || !channelUrl.trim()}
+                  onClick={handleValidateChannel}
+                  className="sigma-secondary-btn px-4 min-h-[46px] rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {validatingChannel ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#2563EB]" />
+                  )}
+                  <span>Validate Channel URL</span>
+                </button>
+              </div>
+              {fieldErrors.channelUrl && (
+                <p className="text-xs font-medium text-rose-600">{fieldErrors.channelUrl}</p>
+              )}
+            </div>
+
+            {(channelPreview || bundle?.botConfig?.channel_url) && (
+              <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-extrabold text-[#0F172A]">
+                    {channelPreview?.name ||
+                      bundle?.botConfig?.channel_name ||
+                      'Configured WhatsApp Channel'}
+                  </div>
+                  <div className="text-xs text-[#334155] mt-0.5">
+                    Invite Code:{' '}
+                    {channelPreview?.inviteCode ||
+                      bundle?.botConfig?.channel_invite_code ||
+                      'Verified'}
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 rounded-md bg-emerald-100 text-emerald-800 text-[11px] font-bold">
+                  ACTIVE SOURCE
+                </span>
+              </div>
+            )}
+
+            <label className="flex items-start gap-3 p-4 rounded-2xl bg-white border border-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={channelForwarding}
+                onChange={(e) => setChannelForwarding(e.target.checked)}
+                className="mt-1 w-4 h-4 rounded accent-[#2563EB]"
+              />
+              <div>
+                <div className="text-xs font-bold text-[#0F172A]">
+                  Enable Supported Channel Badge &amp; Forwarding on Bot Replies
+                </div>
+                <div className="text-xs text-[#334155] mt-0.5">
+                  When enabled, showcase and menu replies sent by your bot session include your
+                  official WhatsApp Channel link and CTA button.
+                </div>
+              </div>
+            </label>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={saving}
+                className="sigma-primary-btn px-6 min-h-[46px] rounded-xl font-bold text-xs sm:text-sm inline-flex items-center gap-2 cursor-pointer"
+              >
+                <Save className="w-4 h-4" />
+                <span>Save Channel Settings</span>
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* ================= TAB 5: CONNECTION MANAGEMENT ================= */}
+        {activeSection === 'connection' && (
+          <div
+            key="tab-connection"
+            className="sigma-glass-card rounded-3xl p-6 sm:p-8 space-y-6 sigma-panel-enter"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-xl font-extrabold text-[#0F172A]">
+                  WhatsApp Connection Management
+                </h2>
+                <p className="text-xs sm:text-sm text-[#334155] mt-1">
+                  Monitor your live WhatsApp session status, generate an 8-digit pairing code,
+                  reconnect, or disconnect safely.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={fetchLiveConnectionStatus}
+                className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Refresh Status</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="p-4 rounded-2xl bg-white border border-slate-200">
+                <div className="text-[11px] font-bold uppercase text-[#64748B]">Session Status</div>
+                <div
+                  className={`text-sm font-extrabold mt-1 flex items-center gap-1.5 ${
+                    isLiveConnected ? 'text-emerald-700' : 'text-[#2563EB]'
+                  }`}
+                >
+                  {isLiveConnected ? (
+                    <>
+                      <Wifi className="w-4 h-4" />
+                      <span>Connected &amp; Online</span>
+                    </>
+                  ) : (
+                    <>
+                      <WifiOff className="w-4 h-4" />
+                      <span>{connStatus?.status || 'Standby / Ready'}</span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-white border border-slate-200">
+                <div className="text-[11px] font-bold uppercase text-[#64748B]">
+                  Linked WhatsApp Account
+                </div>
+                <div className="text-sm font-bold text-[#0F172A] mt-1">
+                  {connStatus?.connected_phone
+                    ? `+${connStatus.connected_phone}`
+                    : whatsappNumber
+                    ? `+${whatsappNumber}`
+                    : 'None'}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-white border border-slate-200">
+                <div className="text-[11px] font-bold uppercase text-[#64748B]">
+                  Assigned Cluster Node
+                </div>
+                <div className="text-sm font-bold text-[#0891B2] mt-1 truncate">
+                  {connStatus?.node_id || 'Smart Auto Cluster'}
+                </div>
+              </div>
+            </div>
+
+            {connStatus?.last_error && (
+              <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-bold">Last Connection Diagnostic</div>
+                  <div className="mt-0.5">{connStatus.last_error}</div>
+                </div>
+              </div>
+            )}
+
+            <div className="p-5 rounded-2xl bg-white border border-slate-200 space-y-4">
+              <div className="text-xs font-extrabold text-[#0F172A] uppercase tracking-wider">
+                Pair or Reconnect Owner WhatsApp Account
+              </div>
+              <div className="flex flex-col md:flex-row gap-3">
+                <input
+                  type="tel"
+                  aria-label="Owner WhatsApp Number for Pairing"
+                  value={connPhoneInput}
+                  onChange={(e) => setConnPhoneInput(e.target.value)}
+                  placeholder="Owner WhatsApp number (e.g. 923001234567)"
+                  className="sigma-input flex-1 px-4 min-h-[46px] rounded-xl text-sm"
+                />
+                <button
+                  type="button"
+                  disabled={connLoading}
+                  onClick={handleGenerateOwnerPairCode}
+                  className="sigma-primary-btn px-5 min-h-[46px] rounded-xl font-bold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {connLoading ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <KeyRound className="w-4 h-4" />
+                  )}
+                  <span>Generate 8-Digit Pairing Code</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={connLoading}
+                  onClick={handleDisconnectAccount}
+                  className="px-4 min-h-[46px] rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 font-bold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Power className="w-4 h-4" />
+                  <span>Disconnect</span>
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="p-4 rounded-xl bg-[#090A0F] border border-white/10">
-                  <div className="text-[11px] font-mono uppercase text-slate-400">
-                    Session Status
+              {connPairCode && (
+                <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 text-center space-y-2">
+                  <div className="text-xs font-bold uppercase text-[#2563EB]">
+                    Enter This 8-Digit Code in WhatsApp → Linked Devices
                   </div>
-                  <div
-                    className={`text-sm font-extrabold mt-1 flex items-center gap-1.5 ${
-                      isLiveConnected ? 'text-emerald-400' : 'text-amber-300'
-                    }`}
-                  >
-                    {isLiveConnected ? (
-                      <>
-                        <Wifi className="w-4 h-4" />
-                        <span>Connected &amp; Online</span>
-                      </>
-                    ) : (
-                      <>
-                        <WifiOff className="w-4 h-4" />
-                        <span>{connStatus?.status || 'Disconnected / Standby'}</span>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                <div className="p-4 rounded-xl bg-[#090A0F] border border-white/10">
-                  <div className="text-[11px] font-mono uppercase text-slate-400">
-                    Linked WhatsApp Account
-                  </div>
-                  <div className="text-sm font-mono font-bold text-white mt-1">
-                    {connStatus?.connected_phone
-                      ? `+${connStatus.connected_phone}`
-                      : whatsappNumber
-                      ? `+${whatsappNumber}`
-                      : 'None'}
-                  </div>
-                </div>
-
-                <div className="p-4 rounded-xl bg-[#090A0F] border border-white/10">
-                  <div className="text-[11px] font-mono uppercase text-slate-400">
-                    Assigned Cluster Node
-                  </div>
-                  <div className="text-sm font-mono font-bold text-cyan-400 mt-1 truncate">
-                    {connStatus?.node_id || 'Smart Auto Cluster'}
-                  </div>
-                </div>
-              </div>
-
-              {connStatus?.last_error && (
-                <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300 flex items-start gap-2.5">
-                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                  <div>
-                    <div className="font-bold">Last Connection Diagnostic</div>
-                    <div className="mt-0.5">{connStatus.last_error}</div>
+                  <div className="text-2xl font-mono font-black tracking-widest text-[#0F172A]">
+                    {connPairCode}
                   </div>
                 </div>
               )}
-
-              {/* Direct Owner Pairing / Reconnect Box */}
-              <div className="p-5 rounded-2xl bg-[#090A0F] border border-white/10 space-y-4">
-                <div className="text-xs font-bold text-white uppercase tracking-wider font-mono">
-                  Pair or Reconnect Owner WhatsApp Account
-                </div>
-                <div className="flex flex-col sm:flex-row gap-3">
-                  <input
-                    type="tel"
-                    value={connPhoneInput}
-                    onChange={(e) => setConnPhoneInput(e.target.value)}
-                    placeholder="Owner WhatsApp number (e.g. 923001234567)"
-                    className="flex-1 px-4 py-2.5 rounded-xl bg-[#11131C] border border-white/15 text-sm font-mono text-white"
-                  />
-                  <button
-                    type="button"
-                    disabled={connLoading}
-                    onClick={handleGenerateOwnerPairCode}
-                    className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    {connLoading ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <KeyRound className="w-4 h-4" />
-                    )}
-                    <span>Generate 8-Digit Pairing Code</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={connLoading}
-                    onClick={handleDisconnectAccount}
-                    className="px-4 py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 font-bold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    <Power className="w-4 h-4" />
-                    <span>Disconnect</span>
-                  </button>
-                </div>
-
-                {connPairCode && (
-                  <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/35 text-center space-y-2">
-                    <div className="text-[11px] font-mono uppercase text-emerald-300 font-bold">
-                      Enter This 8-Digit Code in WhatsApp → Linked Devices
-                    </div>
-                    <div className="text-2xl font-mono font-black tracking-widest text-white">
-                      {connPairCode}
-                    </div>
-                  </div>
-                )}
-              </div>
             </div>
-          )}
+          </div>
+        )}
 
-          {/* ================= SECTION F: ACCOUNT SETTINGS ================= */}
-          {activeSection === 'account' && (
-            <div className="space-y-6">
-              {/* Profile Username */}
-              <form
-                onSubmit={handleUpdateProfile}
-                className="rounded-2xl bg-[#11131C] border border-white/10 p-6 space-y-4"
-              >
-                <h2 className="text-lg font-extrabold text-white">Profile Management</h2>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Username
-                    </label>
-                    <input
-                      type="text"
-                      value={profileUsername}
-                      onChange={(e) =>
-                        setProfileUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, ''))
+        {/* ================= TAB 6: ACCOUNT SETTINGS ================= */}
+        {activeSection === 'account' && (
+          <div
+            key="tab-account"
+            className={`space-y-6 sigma-panel-enter ${shakeSection ? 'sigma-shake' : ''}`}
+          >
+            {/* Profile Username */}
+            <form
+              noValidate
+              onSubmit={handleUpdateProfile}
+              className="sigma-glass-card rounded-3xl p-6 space-y-4"
+            >
+              <h2 className="text-lg font-extrabold text-[#0F172A]">Profile Management</h2>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="acc-username"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                  >
+                    Username
+                  </label>
+                  <input
+                    id="acc-username"
+                    type="text"
+                    value={profileUsername}
+                    onChange={(e) => {
+                      setProfileUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, ''));
+                      if (fieldErrors.profileUsername) {
+                        setFieldErrors((p) => ({ ...p, profileUsername: '' }));
                       }
-                      className="w-full px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-sm font-mono text-white"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Current Registered Email
-                    </label>
-                    <input
-                      type="text"
-                      disabled
-                      value={bundle?.user?.email || ''}
-                      className="w-full px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/10 text-sm text-slate-400"
-                    />
-                  </div>
-                </div>
-                <div className="flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={saving}
-                    className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs cursor-pointer"
-                  >
-                    Save Profile
-                  </button>
-                </div>
-              </form>
-
-              {/* Change Password */}
-              <form
-                onSubmit={handleChangePassword}
-                className="rounded-2xl bg-[#11131C] border border-white/10 p-6 space-y-4"
-              >
-                <h2 className="text-lg font-extrabold text-white">Change Password</h2>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Current Password
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      value={currentPassword}
-                      onChange={(e) => setCurrentPassword(e.target.value)}
-                      className="w-full px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-sm text-white"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      New Password
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      value={newPassword}
-                      onChange={(e) => setNewPassword(e.target.value)}
-                      className="w-full px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-sm text-white"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Confirm New Password
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      value={confirmNewPassword}
-                      onChange={(e) => setConfirmNewPassword(e.target.value)}
-                      className="w-full px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-sm text-white"
-                    />
-                  </div>
-                </div>
-                <div className="flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={saving}
-                    className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs cursor-pointer"
-                  >
-                    Update Password
-                  </button>
-                </div>
-              </form>
-
-              {/* Update Email with Verification */}
-              <form
-                onSubmit={handleEmailChangeFlow}
-                className="rounded-2xl bg-[#11131C] border border-white/10 p-6 space-y-4"
-              >
-                <h2 className="text-lg font-extrabold text-white">
-                  Update Email Address (Verified)
-                </h2>
-                {emailStep === 'request' ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div className="space-y-1.5">
-                      <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                        New Email Address
-                      </label>
-                      <input
-                        type="email"
-                        required
-                        value={newEmailInput}
-                        onChange={(e) => setNewEmailInput(e.target.value)}
-                        placeholder="new-email@example.com"
-                        className="w-full px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-sm text-white"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                        Current Account Password
-                      </label>
-                      <input
-                        type="password"
-                        required
-                        value={emailVerifyPassword}
-                        onChange={(e) => setEmailVerifyPassword(e.target.value)}
-                        className="w-full px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-sm text-white"
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    {emailCodeHint && (
-                      <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs font-mono text-emerald-300">
-                        Verification Code for {newEmailInput}: <strong>{emailCodeHint}</strong>
-                      </div>
-                    )}
-                    <div className="space-y-1.5">
-                      <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                        Enter 6-Digit Verification Code
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        value={emailVerifyCode}
-                        onChange={(e) => setEmailVerifyCode(e.target.value)}
-                        className="w-full px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-sm font-mono text-white"
-                      />
-                    </div>
-                  </div>
-                )}
-                <div className="flex justify-end gap-2">
-                  {emailStep === 'confirm' && (
-                    <button
-                      type="button"
-                      onClick={() => setEmailStep('request')}
-                      className="px-4 py-2 rounded-xl bg-white/5 text-xs text-slate-300 cursor-pointer"
-                    >
-                      Cancel
-                    </button>
+                    }}
+                    className={`sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm ${
+                      fieldErrors.profileUsername ? 'sigma-input-error' : ''
+                    }`}
+                  />
+                  {fieldErrors.profileUsername && (
+                    <p className="text-xs font-medium text-rose-600">
+                      {fieldErrors.profileUsername}
+                    </p>
                   )}
-                  <button
-                    type="submit"
-                    disabled={saving}
-                    className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs cursor-pointer"
+                </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="acc-email"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
                   >
-                    {emailStep === 'request'
-                      ? 'Send Verification Code'
-                      : 'Confirm & Update Email'}
-                  </button>
+                    Current Registered Email
+                  </label>
+                  <input
+                    id="acc-email"
+                    type="text"
+                    disabled
+                    value={bundle?.user?.email || ''}
+                    className="sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm bg-slate-100 text-[#64748B]"
+                  />
                 </div>
-              </form>
-
-              {/* Danger Zone: Logout & Delete Account */}
-              <div className="rounded-2xl bg-rose-950/20 border border-rose-500/30 p-6 flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <h3 className="text-sm font-extrabold text-rose-300">
-                    Delete Tenant Account &amp; Configuration
-                  </h3>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Permanently removes your bot configuration, public pairing slug, and account
-                    records.
-                  </p>
-                </div>
+              </div>
+              <div className="flex justify-end">
                 <button
-                  type="button"
-                  onClick={() => setShowDeleteAccountModal(true)}
-                  className="px-4 py-2.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  type="submit"
+                  disabled={saving}
+                  className="sigma-primary-btn px-5 min-h-[44px] rounded-xl font-bold text-xs cursor-pointer"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete Account</span>
+                  Save Profile
                 </button>
               </div>
+            </form>
+
+            {/* Change Password */}
+            <form
+              noValidate
+              onSubmit={handleChangePassword}
+              className="sigma-glass-card rounded-3xl p-6 space-y-4"
+            >
+              <h2 className="text-lg font-extrabold text-[#0F172A]">Change Password</h2>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="acc-cur-pw"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                  >
+                    Current Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="acc-cur-pw"
+                      type={showCurrentPassword ? 'text' : 'password'}
+                      value={currentPassword}
+                      onChange={(e) => {
+                        setCurrentPassword(e.target.value);
+                        if (fieldErrors.currentPassword) {
+                          setFieldErrors((p) => ({ ...p, currentPassword: '' }));
+                        }
+                      }}
+                      className={`sigma-input w-full pl-4 pr-11 min-h-[46px] rounded-xl text-sm ${
+                        fieldErrors.currentPassword ? 'sigma-input-error' : ''
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCurrentPassword((v) => !v)}
+                      aria-label={
+                        showCurrentPassword ? 'Hide current password' : 'Show current password'
+                      }
+                      className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                    >
+                      {showCurrentPassword ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                  {fieldErrors.currentPassword && (
+                    <p className="text-xs font-medium text-rose-600">
+                      {fieldErrors.currentPassword}
+                    </p>
+                  )}
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="acc-new-pw"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                  >
+                    New Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="acc-new-pw"
+                      type={showNewPassword ? 'text' : 'password'}
+                      value={newPassword}
+                      onChange={(e) => {
+                        setNewPassword(e.target.value);
+                        if (fieldErrors.newPassword) {
+                          setFieldErrors((p) => ({ ...p, newPassword: '' }));
+                        }
+                      }}
+                      className={`sigma-input w-full pl-4 pr-11 min-h-[46px] rounded-xl text-sm ${
+                        fieldErrors.newPassword ? 'sigma-input-error' : ''
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPassword((v) => !v)}
+                      aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
+                      className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                    >
+                      {showNewPassword ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                  {fieldErrors.newPassword && (
+                    <p className="text-xs font-medium text-rose-600">{fieldErrors.newPassword}</p>
+                  )}
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="acc-conf-pw"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                  >
+                    Confirm New Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="acc-conf-pw"
+                      type={showConfirmNewPassword ? 'text' : 'password'}
+                      value={confirmNewPassword}
+                      onChange={(e) => {
+                        setConfirmNewPassword(e.target.value);
+                        if (fieldErrors.confirmNewPassword) {
+                          setFieldErrors((p) => ({ ...p, confirmNewPassword: '' }));
+                        }
+                      }}
+                      className={`sigma-input w-full pl-4 pr-11 min-h-[46px] rounded-xl text-sm ${
+                        fieldErrors.confirmNewPassword ? 'sigma-input-error' : ''
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowConfirmNewPassword((v) => !v)}
+                      aria-label={
+                        showConfirmNewPassword
+                          ? 'Hide confirm new password'
+                          : 'Show confirm new password'
+                      }
+                      className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                    >
+                      {showConfirmNewPassword ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                  {fieldErrors.confirmNewPassword && (
+                    <p className="text-xs font-medium text-rose-600">
+                      {fieldErrors.confirmNewPassword}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="sigma-primary-btn px-5 min-h-[44px] rounded-xl font-bold text-xs cursor-pointer"
+                >
+                  Update Password
+                </button>
+              </div>
+            </form>
+
+            {/* Update Email with Verification */}
+            <form
+              noValidate
+              onSubmit={handleEmailChangeFlow}
+              className="sigma-glass-card rounded-3xl p-6 space-y-4"
+            >
+              <h2 className="text-lg font-extrabold text-[#0F172A]">
+                Update Email Address (Verified)
+              </h2>
+              {emailStep === 'request' ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="acc-new-email"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
+                      New Email Address
+                    </label>
+                    <input
+                      id="acc-new-email"
+                      type="email"
+                      value={newEmailInput}
+                      onChange={(e) => {
+                        setNewEmailInput(e.target.value);
+                        if (fieldErrors.newEmailInput) {
+                          setFieldErrors((p) => ({ ...p, newEmailInput: '' }));
+                        }
+                      }}
+                      placeholder="new-email@example.com"
+                      className={`sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm ${
+                        fieldErrors.newEmailInput ? 'sigma-input-error' : ''
+                      }`}
+                    />
+                    {fieldErrors.newEmailInput && (
+                      <p className="text-xs font-medium text-rose-600">
+                        {fieldErrors.newEmailInput}
+                      </p>
+                    )}
+                  </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="acc-email-pw"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
+                      Current Account Password
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="acc-email-pw"
+                        type={showEmailVerifyPassword ? 'text' : 'password'}
+                        value={emailVerifyPassword}
+                        onChange={(e) => {
+                          setEmailVerifyPassword(e.target.value);
+                          if (fieldErrors.emailVerifyPassword) {
+                            setFieldErrors((p) => ({ ...p, emailVerifyPassword: '' }));
+                          }
+                        }}
+                        className={`sigma-input w-full pl-4 pr-11 min-h-[46px] rounded-xl text-sm ${
+                          fieldErrors.emailVerifyPassword ? 'sigma-input-error' : ''
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowEmailVerifyPassword((v) => !v)}
+                        aria-label={
+                          showEmailVerifyPassword ? 'Hide password' : 'Show password'
+                        }
+                        className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                      >
+                        {showEmailVerifyPassword ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                    {fieldErrors.emailVerifyPassword && (
+                      <p className="text-xs font-medium text-rose-600">
+                        {fieldErrors.emailVerifyPassword}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {emailCodeHint && (
+                    <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
+                      Verification Code for {newEmailInput}: <strong>{emailCodeHint}</strong>
+                    </div>
+                  )}
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="acc-email-code"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
+                      Enter 6-Digit Verification Code
+                    </label>
+                    <input
+                      id="acc-email-code"
+                      type="text"
+                      value={emailVerifyCode}
+                      onChange={(e) => setEmailVerifyCode(e.target.value)}
+                      className={`sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm ${
+                        fieldErrors.emailVerifyCode ? 'sigma-input-error' : ''
+                      }`}
+                    />
+                    {fieldErrors.emailVerifyCode && (
+                      <p className="text-xs font-medium text-rose-600">
+                        {fieldErrors.emailVerifyCode}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+              <div className="flex justify-end gap-2">
+                {emailStep === 'confirm' && (
+                  <button
+                    type="button"
+                    onClick={() => setEmailStep('request')}
+                    className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="sigma-primary-btn px-5 min-h-[44px] rounded-xl font-bold text-xs cursor-pointer"
+                >
+                  {emailStep === 'request' ? 'Send Verification Code' : 'Confirm & Update Email'}
+                </button>
+              </div>
+            </form>
+
+            {/* Danger Zone */}
+            <div className="rounded-3xl bg-rose-50/90 border border-rose-200 p-6 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-extrabold text-rose-800">
+                  Delete Tenant Account &amp; Configuration
+                </h3>
+                <p className="text-xs text-rose-700 mt-0.5">
+                  Permanently removes your bot configuration, public pairing slug, and account
+                  records.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDeleteAccountModal(true)}
+                className="px-4 min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Account</span>
+              </button>
             </div>
-          )}
-        </section>
-      </div>
+          </div>
+        )}
+      </main>
 
       {/* Delete Account Confirmation Modal */}
       {showDeleteAccountModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-2xl bg-[#12151F] border border-rose-500/40 p-6 space-y-4 shadow-2xl">
-            <h3 className="text-lg font-extrabold text-white">Confirm Account Deletion</h3>
-            <p className="text-xs text-slate-300">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-modal-title"
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md rounded-3xl bg-white border border-rose-200 p-6 space-y-4 shadow-2xl sigma-panel-enter">
+            <h3 id="delete-modal-title" className="text-lg font-extrabold text-[#0F172A]">
+              Confirm Account Deletion
+            </h3>
+            <p className="text-xs sm:text-sm text-[#334155]">
               Enter your current password to permanently delete your account and release{' '}
-              <code className="font-mono text-rose-400">/pair/{slug}</code>.
+              <span className="font-bold text-rose-700">/pair/{slug}</span>.
             </p>
-            <input
-              type="password"
-              value={deleteAccountPassword}
-              onChange={(e) => setDeleteAccountPassword(e.target.value)}
-              placeholder="Enter your password"
-              className="w-full px-4 py-2.5 rounded-xl bg-[#090A0F] border border-white/15 text-sm text-white"
-            />
+            <div className="relative">
+              <input
+                type={showDeletePassword ? 'text' : 'password'}
+                aria-label="Password to confirm deletion"
+                value={deleteAccountPassword}
+                onChange={(e) => setDeleteAccountPassword(e.target.value)}
+                placeholder="Enter your password"
+                className="sigma-input w-full pl-4 pr-11 min-h-[46px] rounded-xl text-sm"
+              />
+              <button
+                type="button"
+                onClick={() => setShowDeletePassword((v) => !v)}
+                aria-label={showDeletePassword ? 'Hide password' : 'Show password'}
+                className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+              >
+                {showDeletePassword ? (
+                  <EyeOff className="w-4 h-4" />
+                ) : (
+                  <Eye className="w-4 h-4" />
+                )}
+              </button>
+            </div>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setShowDeleteAccountModal(false)}
-                className="px-4 py-2 rounded-xl bg-white/5 text-xs font-semibold text-slate-300 cursor-pointer"
+                className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold cursor-pointer"
               >
                 Cancel
               </button>
@@ -2008,7 +2506,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 type="button"
                 disabled={!deleteAccountPassword || saving}
                 onClick={handleDeleteAccount}
-                className="px-4 py-2 rounded-xl bg-rose-500 hover:bg-rose-400 text-slate-950 font-extrabold text-xs cursor-pointer disabled:opacity-50"
+                className="px-4 min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs cursor-pointer disabled:opacity-50"
               >
                 Permanently Delete
               </button>

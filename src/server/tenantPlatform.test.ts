@@ -25,6 +25,8 @@ test('validators enforce strict slug, email, channel URL, and PNG/WEBP magic byt
   assert.equal(validateTenantUsername('ali_md-01').valid, true);
   assert.equal(validateTenantSlug('Ali_MD-01').valid, true);
   assert.equal(validateTenantSlug('admin').valid, false); // reserved
+  assert.equal(validateTenantSlug('admindemohx').valid, false); // reserved
+  assert.equal(validateTenantSlug('studio').valid, false); // reserved
 
   assert.equal(validateTenantEmail('User@Example.com').valid, true);
   assert.equal(validateTenantEmail('invalid-email').valid, false);
@@ -104,12 +106,15 @@ test('Multi-tenant isolation across 3 users (ALI MD, SAQIB MD, HASSAN MD)', () =
     wizard_completed: true,
   });
 
-  // Update theme customization for User B independently
+  // Update theme customization + wallpaper_url for User B independently
+  const sampleWallpaper =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
   tenantPlatform.updatePageCustomization(userB.user.id, {
     preset_name: 'linear-indigo',
     primary_color: '#6366f1',
     theme_mode: 'dark',
     page_heading: 'Connect to SAQIB MD Cloud',
+    wallpaper_url: sampleWallpaper,
   });
 
   // Verify slug lookup & page customization isolation
@@ -125,7 +130,9 @@ test('Multi-tenant isolation across 3 users (ALI MD, SAQIB MD, HASSAN MD)', () =
   const pageA = tenantPlatform.getPageCustomization(userA.user.id);
   const pageB = tenantPlatform.getPageCustomization(userB.user.id);
   assert.equal(pageB.primary_color, '#6366f1');
+  assert.equal(pageB.wallpaper_url, sampleWallpaper);
   assert.equal(pageA.primary_color, '#10b981');
+  assert.equal(pageA.wallpaper_url || '', '');
 
   // Verify runtime phone -> tenant brand isolation
   const brandA = tenantPlatform.resolveTenantBrandByPhone(phoneA);

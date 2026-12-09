@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -8,12 +8,16 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
+  HelpCircle,
   Image as ImageIcon,
   KeyRound,
   LayoutDashboard,
   Link2,
   Loader2,
   Lock,
+  LogOut,
   Mail,
   MessageSquare,
   Phone,
@@ -22,7 +26,9 @@ import {
   Trash2,
   Upload,
   User,
+  UserPlus,
   Wand2,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '../../config/backendUrl';
 
@@ -35,8 +41,10 @@ interface TenantCreatorWizardProps {
   onOpenDashboard: () => void;
   onOpenPublicPair: (slug: string) => void;
   onBackToMainPortal: () => void;
+  onLogout?: () => void;
   initialBundle?: any;
   initialAuthTab?: 'signup' | 'login';
+  forceWizard?: boolean;
 }
 
 export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
@@ -46,28 +54,50 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
   onOpenDashboard,
   onOpenPublicPair,
   onBackToMainPortal,
+  onLogout,
   initialBundle,
   initialAuthTab = 'signup',
+  forceWizard = false,
 }) => {
-  // Auth state
+  // Navigation & UI states
   const [authTab, setAuthTab] = useState<'signup' | 'login' | 'forgot'>(initialAuthTab);
-  const [username, setUsername] = useState('');
-  const [email, setEmail] = useState('');
-  const [identifier, setIdentifier] = useState('');
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showSwitchAccountForm, setShowSwitchAccountForm] = useState(false);
+  const [showHelpModal, setShowHelpModal] = useState(false);
+  const [toast, setToast] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+  const [shakeCard, setShakeCard] = useState(false);
+
+  // Strictly isolated Sign Up state (never shares state with Login)
+  const [signupUsername, setSignupUsername] = useState('');
+  const [signupEmail, setSignupEmail] = useState('');
+  const [signupPassword, setSignupPassword] = useState('');
+  const [signupConfirmPassword, setSignupConfirmPassword] = useState('');
+  const [showSignupPassword, setShowSignupPassword] = useState(false);
+  const [showSignupConfirmPassword, setShowSignupConfirmPassword] = useState(false);
+
+  // Strictly isolated Login state
+  const [loginIdentifier, setLoginIdentifier] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
+
+  // Strictly isolated Forgot Password state
+  const [forgotEmail, setForgotEmail] = useState('');
   const [resetCode, setResetCode] = useState('');
+  const [forgotNewPassword, setForgotNewPassword] = useState('');
+  const [forgotConfirmPassword, setForgotConfirmPassword] = useState('');
+  const [showForgotNewPassword, setShowForgotNewPassword] = useState(false);
+  const [showForgotConfirmPassword, setShowForgotConfirmPassword] = useState(false);
   const [demoResetCodeHint, setDemoResetCodeHint] = useState<string | null>(null);
   const [resetStage, setResetStage] = useState<'request' | 'confirm'>('request');
+
+  // Auth feedback & field errors
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSuccessMsg, setAuthSuccessMsg] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
   // 5-Step Wizard state
   const [wizardStep, setWizardStep] = useState<1 | 2 | 3 | 4 | 5>(1);
-  const [botName, setBotName] = useState<string>(
-    initialBundle?.botConfig?.bot_name || ''
-  );
+  const [botName, setBotName] = useState<string>(initialBundle?.botConfig?.bot_name || '');
   const [ownerName, setOwnerName] = useState<string>(
     initialBundle?.botConfig?.owner_name || initialBundle?.user?.username || ''
   );
@@ -84,12 +114,8 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
   const [connectionMode, setConnectionMode] = useState<string>(
     initialBundle?.botConfig?.connection_mode || 'companion_pairing'
   );
-  const [logoUrl, setLogoUrl] = useState<string>(
-    initialBundle?.botConfig?.logo_url || ''
-  );
-  const [channelUrl, setChannelUrl] = useState<string>(
-    initialBundle?.botConfig?.channel_url || ''
-  );
+  const [logoUrl, setLogoUrl] = useState<string>(initialBundle?.botConfig?.logo_url || '');
+  const [channelUrl, setChannelUrl] = useState<string>(initialBundle?.botConfig?.channel_url || '');
   const [channelPreview, setChannelPreview] = useState<{
     valid: boolean;
     normalizedUrl: string;
@@ -124,6 +150,37 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  useEffect(() => {
+    setAuthTab(initialAuthTab);
+  }, [initialAuthTab]);
+
+  useEffect(() => {
+    if (initialBundle?.botConfig && !showSwitchAccountForm) {
+      setBotName(initialBundle.botConfig.bot_name || '');
+      setOwnerName(initialBundle.botConfig.owner_name || initialBundle?.user?.username || '');
+      setDescription(
+        initialBundle.botConfig.description ||
+          'Enterprise multi-device WhatsApp automation assistant.'
+      );
+      setCustomSlug(initialBundle.botConfig.custom_slug || initialBundle?.user?.username || '');
+      setWhatsappNumber(initialBundle.botConfig.whatsapp_number || '');
+      setConnectionMode(initialBundle.botConfig.connection_mode || 'companion_pairing');
+      setLogoUrl(initialBundle.botConfig.logo_url || '');
+      setChannelUrl(initialBundle.botConfig.channel_url || '');
+    }
+  }, [initialBundle, showSwitchAccountForm]);
+
+  const showNotice = (text: string, type: 'success' | 'error' = 'success') => {
+    setToast({ text, type });
+    setTimeout(() => setToast(null), 3500);
+  };
+
+  const triggerShake = () => {
+    setShakeCard(false);
+    requestAnimationFrame(() => setShakeCard(true));
+    setTimeout(() => setShakeCard(false), 380);
+  };
+
   const sanitizeSlugDraft = (val: string) =>
     val
       .toLowerCase()
@@ -132,21 +189,52 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
       .replace(/^-|-$/g, '')
       .slice(0, 32);
 
-  // Auth Submit Handlers
+  const switchAuthTab = (nextTab: 'signup' | 'login' | 'forgot') => {
+    setAuthTab(nextTab);
+    setAuthError(null);
+    setAuthSuccessMsg(null);
+    setFieldErrors({});
+  };
+
+  // Sign Up Submit Handler with custom inline validation
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
     setAuthSuccessMsg(null);
+    const errors: Record<string, string> = {};
+
+    const cleanUsername = signupUsername.trim();
+    const cleanEmail = signupEmail.trim();
+    if (!/^[a-zA-Z0-9_-]{3,28}$/.test(cleanUsername)) {
+      errors.signupUsername = 'Username must be 3-28 characters (letters, numbers, _ or -).';
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      errors.signupEmail = 'Please enter a valid email address.';
+    }
+    if (signupPassword.length < 6) {
+      errors.signupPassword = 'Password must be at least 6 characters.';
+    }
+    if (signupConfirmPassword !== signupPassword || !signupConfirmPassword) {
+      errors.signupConfirmPassword = 'Passwords do not match.';
+    }
+
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
+      triggerShake();
+      return;
+    }
+
+    setFieldErrors({});
     setAuthLoading(true);
     try {
       const res = await apiFetch('/api/tenants/auth/signup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          username: username.trim(),
-          email: email.trim(),
-          password,
-          confirmPassword,
+          username: cleanUsername,
+          email: cleanEmail,
+          password: signupPassword,
+          confirmPassword: signupConfirmPassword,
         }),
       });
       const json = await res.json().catch(() => ({}));
@@ -155,29 +243,51 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
       }
       const newToken = json.data.token;
       const bundle = json.data.bundle;
-      setBotName(bundle?.botConfig?.bot_name || `${username.trim().toUpperCase()} MD`);
-      setOwnerName(bundle?.botConfig?.owner_name || username.trim());
-      setCustomSlug(bundle?.botConfig?.custom_slug || sanitizeSlugDraft(username.trim()));
+      setBotName(bundle?.botConfig?.bot_name || `${cleanUsername.toUpperCase()} MD`);
+      setOwnerName(bundle?.botConfig?.owner_name || cleanUsername);
+      setCustomSlug(bundle?.botConfig?.custom_slug || sanitizeSlugDraft(cleanUsername));
+      setShowSwitchAccountForm(false);
+      setCreatedLinks(null);
+      setWizardStep(1);
       onAuthSuccess(newToken, bundle);
+      showNotice('Account created! Complete the 5-step setup wizard.');
     } catch (err: any) {
       setAuthError(err?.message || 'Sign up failed.');
+      triggerShake();
     } finally {
       setAuthLoading(false);
     }
   };
 
+  // Login Submit Handler with custom inline validation
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
     setAuthSuccessMsg(null);
+    const errors: Record<string, string> = {};
+
+    if (!loginIdentifier.trim()) {
+      errors.loginIdentifier = 'Enter your email address or username.';
+    }
+    if (!loginPassword) {
+      errors.loginPassword = 'Enter your account password.';
+    }
+
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
+      triggerShake();
+      return;
+    }
+
+    setFieldErrors({});
     setAuthLoading(true);
     try {
       const res = await apiFetch('/api/tenants/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          identifier: identifier.trim(),
-          password,
+          identifier: loginIdentifier.trim(),
+          password: loginPassword,
         }),
       });
       const json = await res.json().catch(() => ({}));
@@ -195,25 +305,53 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
         setLogoUrl(bundle.botConfig.logo_url || '');
         setChannelUrl(bundle.botConfig.channel_url || '');
       }
+      setShowSwitchAccountForm(false);
       onAuthSuccess(newToken, bundle);
+      showNotice(`Welcome back, @${bundle?.user?.username || 'creator'}!`);
     } catch (err: any) {
       setAuthError(err?.message || 'Login failed.');
+      triggerShake();
     } finally {
       setAuthLoading(false);
     }
   };
 
+  // Forgot Password Handler with custom inline validation
   const handleForgotPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
     setAuthSuccessMsg(null);
+    const errors: Record<string, string> = {};
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(forgotEmail.trim())) {
+      errors.forgotEmail = 'Enter your registered email address.';
+    }
+    if (resetStage === 'confirm') {
+      if (!resetCode.trim()) {
+        errors.resetCode = 'Enter the 6-digit verification code.';
+      }
+      if (forgotNewPassword.length < 6) {
+        errors.forgotNewPassword = 'New password must be at least 6 characters.';
+      }
+      if (forgotConfirmPassword !== forgotNewPassword) {
+        errors.forgotConfirmPassword = 'Passwords do not match.';
+      }
+    }
+
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
+      triggerShake();
+      return;
+    }
+
+    setFieldErrors({});
     setAuthLoading(true);
     try {
       if (resetStage === 'request') {
         const res = await apiFetch('/api/tenants/auth/forgot-password', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: email.trim() }),
+          body: JSON.stringify({ email: forgotEmail.trim() }),
         });
         const json = await res.json().catch(() => ({}));
         if (!res.ok || !json.success) {
@@ -230,23 +368,24 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            email: email.trim(),
+            email: forgotEmail.trim(),
             code: resetCode.trim(),
-            newPassword: password,
-            confirmPassword,
+            newPassword: forgotNewPassword,
+            confirmPassword: forgotConfirmPassword,
           }),
         });
         const json = await res.json().catch(() => ({}));
         if (!res.ok || !json.success) {
           throw new Error(json.message || 'Password reset failed.');
         }
-        setAuthSuccessMsg('Password updated! You can now log in.');
+        setAuthSuccessMsg('Password updated! You can now sign in.');
         setAuthTab('login');
-        setIdentifier(email.trim());
+        setLoginIdentifier(forgotEmail.trim());
         setResetStage('request');
       }
     } catch (err: any) {
       setAuthError(err?.message || 'Password reset error.');
+      triggerShake();
     } finally {
       setAuthLoading(false);
     }
@@ -299,8 +438,10 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
       setChannelPreview(json.data);
       setChannelUrl(json.data.normalizedUrl);
       setIsEditingChannel(false);
+      showNotice('WhatsApp Channel link verified.');
     } catch (err: any) {
       setWizardError(err?.message || 'Could not validate WhatsApp Channel link.');
+      triggerShake();
     } finally {
       setValidatingChannel(false);
     }
@@ -309,20 +450,26 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
   // Step Navigation Validation
   const handleNextStep = () => {
     setWizardError(null);
+    const errors: Record<string, string> = {};
+
     if (wizardStep === 1) {
       if (botName.trim().length < 2) {
-        setWizardError('Please enter a custom Bot Name (at least 2 characters).');
-        return;
+        errors.botName = 'Enter a custom Bot Name (at least 2 characters).';
       }
       if (ownerName.trim().length < 2) {
-        setWizardError('Please enter the Owner Name (at least 2 characters).');
-        return;
+        errors.ownerName = 'Enter the Owner Name (at least 2 characters).';
       }
-      const slug = sanitizeSlugDraft(customSlug || username || botName);
+      const slug = sanitizeSlugDraft(customSlug || signupUsername || botName);
       if (slug.length < 3) {
-        setWizardError('Custom slug must be at least 3 characters (letters, numbers, hyphens).');
+        errors.customSlug = 'Custom slug must be at least 3 characters (letters, numbers, hyphens).';
+      }
+      if (Object.keys(errors).length > 0) {
+        setFieldErrors(errors);
+        setWizardError('Please fix the highlighted fields before continuing.');
+        triggerShake();
         return;
       }
+      setFieldErrors({});
       setCustomSlug(slug);
       setWizardStep(2);
       return;
@@ -331,17 +478,22 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
     if (wizardStep === 2) {
       const digits = whatsappNumber.replace(/[^\d]/g, '');
       if (digits.length < 8 || digits.length > 15) {
-        setWizardError(
-          'Enter a valid owner WhatsApp number including country code (8–15 digits, e.g. 923001234567).'
-        );
+        setFieldErrors({
+          whatsappNumber:
+            'Enter a valid owner WhatsApp number including country code (8-15 digits, e.g. 923001234567).',
+        });
+        setWizardError('Valid owner WhatsApp number is required.');
+        triggerShake();
         return;
       }
+      setFieldErrors({});
       setWhatsappNumber(digits);
       setWizardStep(3);
       return;
     }
 
     if (wizardStep === 3) {
+      setFieldErrors({});
       setWizardStep(4);
       return;
     }
@@ -352,14 +504,16 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
           .trim()
           .match(/^(?:https?:\/\/)?(?:www\.)?whatsapp\.com\/channel\/([A-Za-z0-9_-]{10,64})/i);
         if (!match) {
-          setWizardError(
-            'Enter a valid WhatsApp Channel URL (https://whatsapp.com/channel/...) or leave blank.'
-          );
+          setFieldErrors({
+            channelUrl: 'Enter a valid WhatsApp Channel URL (https://whatsapp.com/channel/...) or leave blank.',
+          });
+          setWizardError('Invalid WhatsApp Channel URL.');
+          triggerShake();
           return;
         }
       }
+      setFieldErrors({});
       setWizardStep(5);
-      return;
     }
   };
 
@@ -399,141 +553,305 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
         slug,
       });
       onWizardCompleted(bundle);
+      showNotice('Your bot platform is live!');
     } catch (err: any) {
       setShowConfirmModal(false);
       setWizardError(err?.message || 'Failed to finalize bot configuration.');
+      triggerShake();
     } finally {
       setIsCreatingBot(false);
     }
   };
 
   const originUrl =
-    typeof window !== 'undefined' ? window.location.origin : 'https://yourdomain.com';
+    typeof window !== 'undefined' ? window.location.origin : 'https://botmd.site';
+
+  const isExistingCompletedAccount =
+    Boolean(token) &&
+    Boolean(initialBundle?.user) &&
+    Boolean(initialBundle?.botConfig?.wizard_completed) &&
+    !forceWizard &&
+    !createdLinks &&
+    !showSwitchAccountForm;
+
+  const shouldShowAuthForms = !token || showSwitchAccountForm;
+
+  const activeUserHandle = initialBundle?.user?.username || 'creator';
+  const activeSlug =
+    initialBundle?.botConfig?.custom_slug || initialBundle?.user?.username || 'bot';
 
   return (
-    <div className="min-h-screen bg-[#090A0F] text-slate-100 flex flex-col justify-between selection:bg-emerald-500 selection:text-slate-950">
-      {/* Ambient Radial Backdrop */}
-      <div
-        className="fixed inset-0 pointer-events-none z-0"
-        style={{
-          background:
-            'radial-gradient(circle at 20% 10%, rgba(16, 185, 129, 0.11), transparent 45%), radial-gradient(circle at 80% 85%, rgba(99, 102, 241, 0.1), transparent 45%)',
-        }}
-      />
+    <div className="sigma-studio-canvas min-h-screen flex flex-col justify-between text-[#0F172A] selection:bg-[#2563EB] selection:text-white">
+      {/* Subtle Ambient Floating Spheres */}
+      <div className="fixed inset-0 pointer-events-none overflow-hidden z-0" aria-hidden="true">
+        <div
+          className="sigma-sphere-a absolute -top-24 -left-16 w-80 h-80 rounded-full opacity-55"
+          style={{
+            background:
+              'radial-gradient(circle at 35% 35%, rgba(37, 99, 235, 0.22), rgba(8, 145, 178, 0.06) 65%, transparent 75%)',
+          }}
+        />
+        <div
+          className="sigma-sphere-b absolute top-1/3 -right-24 w-96 h-96 rounded-full opacity-50"
+          style={{
+            background:
+              'radial-gradient(circle at 40% 40%, rgba(8, 145, 178, 0.2), rgba(16, 185, 129, 0.06) 65%, transparent 75%)',
+          }}
+        />
+      </div>
 
-      {/* Top Header */}
-      <header className="sticky top-0 z-30 border-b border-white/10 bg-[#090A0F]/85 backdrop-blur-md">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-400 to-cyan-500 flex items-center justify-center text-slate-950 font-black shadow-md">
-              <Bot className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="font-extrabold text-sm sm:text-base tracking-tight text-white">
-                  BOTMD STUDIO
-                </span>
-                <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono text-[10px] font-bold">
-                  MULTI-TENANT CLOUD
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-400 hidden sm:block">
-                Create &amp; host your own personalized WhatsApp Bot instance
-              </p>
-            </div>
-          </div>
+      {/* Top-Right Toast Notification */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed top-5 right-5 z-50 px-4 py-3 rounded-xl border shadow-xl text-xs font-bold flex items-center gap-2.5 sigma-panel-enter max-w-[calc(100vw-2.5rem)] ${
+            toast.type === 'error'
+              ? 'bg-white border-rose-200 text-rose-700'
+              : 'bg-white border-emerald-200 text-[#0F172A]'
+          }`}
+        >
+          {toast.type === 'error' ? (
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          )}
+          <span>{toast.text}</span>
+        </div>
+      )}
 
-          <div className="flex items-center gap-2">
-            {token && (
-              <button
-                type="button"
-                onClick={onOpenDashboard}
-                className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-slate-200 inline-flex items-center gap-1.5 cursor-pointer transition"
-              >
-                <LayoutDashboard className="w-3.5 h-3.5 text-emerald-400" />
-                <span>My Dashboard</span>
-              </button>
-            )}
+      {/* Floating Top Navbar */}
+      <header className="sticky top-0 z-30 pt-3 sm:pt-4 px-4 sm:px-6">
+        <nav
+          aria-label="SIGMA MINI Header Navigation"
+          className="sigma-glass-nav max-w-5xl mx-auto rounded-2xl px-4 sm:px-5 min-h-16 py-2.5 flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={onBackToMainPortal}
-              className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-300 inline-flex items-center gap-1.5 cursor-pointer transition"
+              className="flex items-center gap-2.5 text-left cursor-pointer group min-h-[44px]"
+              aria-label="SIGMA MINI Home"
             >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Main Pairing Hub</span>
+              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#2563EB] to-[#0891B2] flex items-center justify-center text-white font-extrabold text-base shadow-md shrink-0">
+                Σ
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="font-extrabold text-sm sm:text-base tracking-tight text-[#0F172A] truncate">
+                    SIGMA MINI
+                  </span>
+                  <span className="hidden md:inline-block text-xs font-semibold text-[#64748B]">
+                    botmd.site
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#64748B] hidden sm:block truncate">
+                  Multi-Tenant WhatsApp Bot Platform
+                </p>
+              </div>
             </button>
           </div>
-        </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {token && initialBundle?.user ? (
+              <>
+                <span className="hidden sm:inline-flex items-center px-3 min-h-[38px] rounded-xl bg-[#F1F5F9] border border-[#CBD5E1] text-xs font-bold text-[#0F172A]">
+                  @{activeUserHandle}
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenDashboard}
+                  className="sigma-primary-btn px-3.5 sm:px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <LayoutDashboard className="w-3.5 h-3.5" />
+                  <span>Open Studio</span>
+                </button>
+                {onLogout && (
+                  <button
+                    type="button"
+                    onClick={onLogout}
+                    className="sigma-secondary-btn px-3 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    aria-label="Logout"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Logout</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => switchAuthTab('login')}
+                  className="sigma-secondary-btn px-3.5 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span>Login</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowHelpModal(true)}
+                  className="sigma-secondary-btn px-3.5 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <HelpCircle className="w-3.5 h-3.5 text-[#2563EB]" />
+                  <span>Help</span>
+                </button>
+              </>
+            )}
+          </div>
+        </nav>
       </header>
 
-      {/* Main Content */}
-      <main className="relative z-10 flex-1 max-w-3xl w-full mx-auto px-4 sm:px-6 py-8 sm:py-12">
-        {!token ? (
-          /* ================= AUTHENTICATION SCREEN ================= */
-          <div className="space-y-6">
-            <div className="text-center space-y-2">
-              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-mono font-semibold">
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>WHATSAPP BOT CREATOR PLATFORM</span>
-              </div>
-              <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-white">
-                Launch Your Own WhatsApp Bot
+      {/* Main Content — anchored consistently to top offset so tab switches never jump */}
+      <main className="relative z-10 flex-1 max-w-3xl w-full mx-auto px-4 sm:px-6 pt-8 sm:pt-12 pb-12">
+        {isExistingCompletedAccount ? (
+          /* ================= CLEAN LOGGED-IN ACTIVE SESSION CARD ================= */
+          <div className="sigma-glass-card rounded-3xl p-6 sm:p-10 space-y-6 text-center sigma-panel-enter">
+            <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-[#2563EB] to-[#0891B2] flex items-center justify-center mx-auto text-white shadow-lg">
+              <Bot className="w-7 h-7" />
+            </div>
+
+            <div className="space-y-2">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F1F5F9] border border-[#CBD5E1] text-xs font-bold text-[#0F172A]">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Active Session • @{activeUserHandle}</span>
+              </span>
+              <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[#0F172A]">
+                {initialBundle?.botConfig?.bot_name || 'Your Bot Workspace'}
               </h1>
-              <p className="text-sm text-slate-400 max-w-lg mx-auto">
-                Register an account to configure your custom bot branding, logo, WhatsApp channel,
-                public pairing link, and private management dashboard.
+              <p className="text-sm text-[#334155] max-w-md mx-auto">
+                Your isolated WhatsApp bot instance is active and ready at{' '}
+                <span className="font-semibold text-[#2563EB]">/pair/{activeSlug}</span>.
               </p>
             </div>
 
-            <div className="rounded-2xl bg-[#11131C]/95 border border-white/10 p-6 sm:p-8 shadow-2xl space-y-6">
-              {/* Tabs */}
-              <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#090A0F] border border-white/10">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3 pt-1">
+              <button
+                type="button"
+                onClick={onOpenDashboard}
+                className="sigma-primary-btn px-6 min-h-[46px] rounded-xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <LayoutDashboard className="w-4 h-4" />
+                <span>Open Studio</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenPublicPair(activeSlug)}
+                className="sigma-secondary-btn px-6 min-h-[46px] rounded-xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <ExternalLink className="w-4 h-4" />
+                <span>Pair Site</span>
+              </button>
+            </div>
+
+            <div className="pt-4 border-t border-slate-200/80 flex flex-wrap items-center justify-center gap-4 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSwitchAccountForm(true);
+                  switchAuthTab('signup');
+                }}
+                className="inline-flex items-center gap-1.5 font-semibold text-[#2563EB] hover:text-[#1D4ED8] min-h-[44px] px-2 cursor-pointer transition-colors"
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>Create another account or switch account</span>
+              </button>
+            </div>
+          </div>
+        ) : shouldShowAuthForms ? (
+          /* ================= AUTHENTICATION SCREEN (CREATE ACCOUNT / LOGIN) ================= */
+          <div className="space-y-6">
+            <div className="text-center space-y-2">
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/85 border border-slate-200 text-[#2563EB] text-xs font-bold shadow-sm">
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>SIGMA MINI BOT STUDIO</span>
+              </div>
+              <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-[#0F172A]">
+                Launch Your Own WhatsApp Bot
+              </h1>
+              <p className="text-sm text-[#334155] max-w-lg mx-auto">
+                Create an account to configure your custom bot branding, logo, WhatsApp channel,
+                public pairing portal, and private management Studio.
+              </p>
+            </div>
+
+            <div
+              className={`sigma-glass-card rounded-3xl p-6 sm:p-8 space-y-6 min-h-[500px] ${
+                shakeCard ? 'sigma-shake' : ''
+              }`}
+            >
+              {token && showSwitchAccountForm && (
+                <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[#F1F5F9] border border-[#CBD5E1] text-xs text-[#334155]">
+                  <span>
+                    Currently signed in as{' '}
+                    <strong className="text-[#0F172A]">@{activeUserHandle}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowSwitchAccountForm(false)}
+                    className="font-bold text-[#2563EB] hover:underline cursor-pointer min-h-[36px]"
+                  >
+                    Back to Active Session
+                  </button>
+                </div>
+              )}
+
+              {/* Sliding Pill Segmented Tabs */}
+              <div
+                role="tablist"
+                aria-label="Authentication Mode"
+                className="relative grid grid-cols-2 p-1 rounded-xl bg-[#F1F5F9] border border-[#CBD5E1]"
+              >
+                <div
+                  aria-hidden="true"
+                  className={`absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-lg bg-[#0F172A] shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+                    authTab === 'login' || authTab === 'forgot'
+                      ? 'translate-x-full'
+                      : 'translate-x-0'
+                  }`}
+                />
                 <button
                   type="button"
-                  onClick={() => {
-                    setAuthTab('signup');
-                    setAuthError(null);
-                    setAuthSuccessMsg(null);
-                  }}
-                  className={`py-2.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-                    authTab === 'signup'
-                      ? 'bg-emerald-500 text-slate-950 shadow'
-                      : 'text-slate-400 hover:text-white'
+                  role="tab"
+                  aria-selected={authTab === 'signup'}
+                  onClick={() => switchAuthTab('signup')}
+                  className={`relative z-10 min-h-[44px] rounded-lg text-xs sm:text-sm font-bold transition-colors duration-200 cursor-pointer ${
+                    authTab === 'signup' ? 'text-white' : 'text-[#334155] hover:text-[#0F172A]'
                   }`}
                 >
                   Create Account
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setAuthTab('login');
-                    setAuthError(null);
-                    setAuthSuccessMsg(null);
-                  }}
-                  className={`py-2.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                  role="tab"
+                  aria-selected={authTab === 'login' || authTab === 'forgot'}
+                  onClick={() => switchAuthTab('login')}
+                  className={`relative z-10 min-h-[44px] rounded-lg text-xs sm:text-sm font-bold transition-colors duration-200 cursor-pointer ${
                     authTab === 'login' || authTab === 'forgot'
-                      ? 'bg-emerald-500 text-slate-950 shadow'
-                      : 'text-slate-400 hover:text-white'
+                      ? 'text-white'
+                      : 'text-[#334155] hover:text-[#0F172A]'
                   }`}
                 >
-                  Login to Account
+                  Login
                 </button>
               </div>
 
               {authError && (
-                <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2.5">
-                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <div
+                  role="alert"
+                  className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-start gap-2.5 sigma-panel-enter"
+                >
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                   <span>{authError}</span>
                 </div>
               )}
 
               {authSuccessMsg && (
-                <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex items-start gap-2.5">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium flex items-start gap-2.5 sigma-panel-enter">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                   <div>
                     <div>{authSuccessMsg}</div>
                     {demoResetCodeHint && (
-                      <div className="mt-1 font-mono font-bold text-emerald-200">
+                      <div className="mt-1 font-bold text-emerald-900">
                         Verification Code: {demoResetCodeHint}
                       </div>
                     )}
@@ -541,92 +859,192 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                 </div>
               )}
 
+              {/* CREATE ACCOUNT FORM */}
               {authTab === 'signup' && (
-                <form onSubmit={handleSignup} className="space-y-4">
+                <form
+                  key="tab-signup"
+                  noValidate
+                  autoComplete="off"
+                  onSubmit={handleSignup}
+                  className="space-y-4 sigma-panel-enter"
+                >
                   <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Username (@handle)
+                    <label
+                      htmlFor="signup-username"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
+                      Username
                     </label>
                     <div className="relative">
-                      <User className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <User className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
+                        id="signup-username"
+                        name="signup_username"
                         type="text"
-                        required
-                        value={username}
-                        onChange={(e) =>
-                          setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, ''))
-                        }
-                        placeholder="e.g. alimd"
-                        className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm font-mono text-white"
+                        autoComplete="off"
+                        value={signupUsername}
+                        onChange={(e) => {
+                          setSignupUsername(
+                            e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, '')
+                          );
+                          if (fieldErrors.signupUsername) {
+                            setFieldErrors((prev) => ({ ...prev, signupUsername: '' }));
+                          }
+                        }}
+                        placeholder="your username"
+                        className={`sigma-input w-full pl-10 pr-4 min-h-[46px] rounded-xl text-sm ${
+                          fieldErrors.signupUsername ? 'sigma-input-error' : ''
+                        }`}
                       />
                     </div>
-                    <p className="text-[11px] text-slate-500">
-                      Your public pairing page will be at{' '}
-                      <code className="text-emerald-400 font-mono">
-                        /pair/{username || 'username'}
-                      </code>
-                    </p>
+                    {fieldErrors.signupUsername ? (
+                      <p className="text-xs font-medium text-rose-600">
+                        {fieldErrors.signupUsername}
+                      </p>
+                    ) : (
+                      <p className="text-xs text-[#64748B]">
+                        Your public pairing page will be hosted at{' '}
+                        <span className="font-semibold text-[#2563EB]">
+                          /pair/{signupUsername || 'username'}
+                        </span>
+                      </p>
+                    )}
                   </div>
 
                   <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                    <label
+                      htmlFor="signup-email"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
                       Email Address
                     </label>
                     <div className="relative">
-                      <Mail className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <Mail className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
+                        id="signup-email"
+                        name="signup_email"
                         type="email"
-                        required
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
+                        autoComplete="off"
+                        value={signupEmail}
+                        onChange={(e) => {
+                          setSignupEmail(e.target.value);
+                          if (fieldErrors.signupEmail) {
+                            setFieldErrors((prev) => ({ ...prev, signupEmail: '' }));
+                          }
+                        }}
                         placeholder="you@example.com"
-                        className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm text-white"
+                        className={`sigma-input w-full pl-10 pr-4 min-h-[46px] rounded-xl text-sm ${
+                          fieldErrors.signupEmail ? 'sigma-input-error' : ''
+                        }`}
                       />
                     </div>
+                    {fieldErrors.signupEmail && (
+                      <p className="text-xs font-medium text-rose-600">{fieldErrors.signupEmail}</p>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="space-y-1.5">
-                      <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                      <label
+                        htmlFor="signup-password"
+                        className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                      >
                         Password
                       </label>
                       <div className="relative">
-                        <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <Lock className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                         <input
-                          type="password"
-                          required
-                          minLength={6}
-                          value={password}
-                          onChange={(e) => setPassword(e.target.value)}
+                          id="signup-password"
+                          name="signup_password"
+                          type={showSignupPassword ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          value={signupPassword}
+                          onChange={(e) => {
+                            setSignupPassword(e.target.value);
+                            if (fieldErrors.signupPassword) {
+                              setFieldErrors((prev) => ({ ...prev, signupPassword: '' }));
+                            }
+                          }}
                           placeholder="Min. 6 characters"
-                          className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm text-white"
+                          className={`sigma-input w-full pl-10 pr-11 min-h-[46px] rounded-xl text-sm ${
+                            fieldErrors.signupPassword ? 'sigma-input-error' : ''
+                          }`}
                         />
+                        <button
+                          type="button"
+                          onClick={() => setShowSignupPassword((v) => !v)}
+                          aria-label={showSignupPassword ? 'Hide password' : 'Show password'}
+                          className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                        >
+                          {showSignupPassword ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
                       </div>
+                      {fieldErrors.signupPassword && (
+                        <p className="text-xs font-medium text-rose-600">
+                          {fieldErrors.signupPassword}
+                        </p>
+                      )}
                     </div>
 
                     <div className="space-y-1.5">
-                      <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                      <label
+                        htmlFor="signup-confirm-password"
+                        className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                      >
                         Confirm Password
                       </label>
                       <div className="relative">
-                        <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <Lock className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                         <input
-                          type="password"
-                          required
-                          minLength={6}
-                          value={confirmPassword}
-                          onChange={(e) => setConfirmPassword(e.target.value)}
+                          id="signup-confirm-password"
+                          name="signup_confirm_password"
+                          type={showSignupConfirmPassword ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          value={signupConfirmPassword}
+                          onChange={(e) => {
+                            setSignupConfirmPassword(e.target.value);
+                            if (fieldErrors.signupConfirmPassword) {
+                              setFieldErrors((prev) => ({ ...prev, signupConfirmPassword: '' }));
+                            }
+                          }}
                           placeholder="Re-enter password"
-                          className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm text-white"
+                          className={`sigma-input w-full pl-10 pr-11 min-h-[46px] rounded-xl text-sm ${
+                            fieldErrors.signupConfirmPassword ? 'sigma-input-error' : ''
+                          }`}
                         />
+                        <button
+                          type="button"
+                          onClick={() => setShowSignupConfirmPassword((v) => !v)}
+                          aria-label={
+                            showSignupConfirmPassword
+                              ? 'Hide confirm password'
+                              : 'Show confirm password'
+                          }
+                          className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                        >
+                          {showSignupConfirmPassword ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
                       </div>
+                      {fieldErrors.signupConfirmPassword && (
+                        <p className="text-xs font-medium text-rose-600">
+                          {fieldErrors.signupConfirmPassword}
+                        </p>
+                      )}
                     </div>
                   </div>
 
                   <button
                     type="submit"
                     disabled={authLoading}
-                    className="w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-slate-950 font-extrabold text-sm flex items-center justify-center gap-2 transition shadow-lg shadow-emerald-500/20 disabled:opacity-50 cursor-pointer"
+                    className="sigma-primary-btn w-full min-h-[48px] px-5 rounded-xl font-bold text-sm flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
                   >
                     {authLoading ? (
                       <>
@@ -635,67 +1053,129 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                       </>
                     ) : (
                       <>
-                        <span>Create Account &amp; Start Setup Wizard</span>
+                        <span>Continue to Bot Setup</span>
                         <ArrowRight className="w-4 h-4" />
                       </>
                     )}
                   </button>
+
+                  {/* Quick 5-step overview pills inside form footer so auth height matches neatly */}
+                  <div className="pt-3 border-t border-slate-200/80 grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
+                    {['1. Identity', '2. WhatsApp', '3. Logo', '4. Channel', '5. Launch'].map(
+                      (label) => (
+                        <div
+                          key={label}
+                          className="py-1.5 px-2 rounded-lg bg-[#F1F5F9] text-[11px] font-semibold text-[#334155]"
+                        >
+                          {label}
+                        </div>
+                      )
+                    )}
+                  </div>
                 </form>
               )}
 
+              {/* LOGIN FORM */}
               {authTab === 'login' && (
-                <form onSubmit={handleLogin} className="space-y-4">
+                <form
+                  key="tab-login"
+                  noValidate
+                  onSubmit={handleLogin}
+                  className="space-y-4 sigma-panel-enter"
+                >
                   <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                    <label
+                      htmlFor="login-identifier"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
                       Email or Username
                     </label>
                     <div className="relative">
-                      <User className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <User className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
+                        id="login-identifier"
+                        name="login_identifier"
                         type="text"
-                        required
-                        value={identifier}
-                        onChange={(e) => setIdentifier(e.target.value)}
-                        placeholder="you@example.com or @username"
-                        className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm text-white"
+                        autoComplete="username"
+                        value={loginIdentifier}
+                        onChange={(e) => {
+                          setLoginIdentifier(e.target.value);
+                          if (fieldErrors.loginIdentifier) {
+                            setFieldErrors((prev) => ({ ...prev, loginIdentifier: '' }));
+                          }
+                        }}
+                        placeholder="you@example.com or username"
+                        className={`sigma-input w-full pl-10 pr-4 min-h-[46px] rounded-xl text-sm ${
+                          fieldErrors.loginIdentifier ? 'sigma-input-error' : ''
+                        }`}
                       />
                     </div>
+                    {fieldErrors.loginIdentifier && (
+                      <p className="text-xs font-medium text-rose-600">
+                        {fieldErrors.loginIdentifier}
+                      </p>
+                    )}
                   </div>
 
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
-                      <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                      <label
+                        htmlFor="login-password"
+                        className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                      >
                         Password
                       </label>
                       <button
                         type="button"
-                        onClick={() => {
-                          setAuthTab('forgot');
-                          setAuthError(null);
-                          setAuthSuccessMsg(null);
-                        }}
-                        className="text-xs text-emerald-400 hover:underline cursor-pointer"
+                        onClick={() => switchAuthTab('forgot')}
+                        className="text-xs font-semibold text-[#2563EB] hover:text-[#1D4ED8] hover:underline cursor-pointer"
                       >
-                        Forgot password?
+                        Forgot Password?
                       </button>
                     </div>
                     <div className="relative">
-                      <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <Lock className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
-                        type="password"
-                        required
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
+                        id="login-password"
+                        name="login_password"
+                        type={showLoginPassword ? 'text' : 'password'}
+                        autoComplete="current-password"
+                        value={loginPassword}
+                        onChange={(e) => {
+                          setLoginPassword(e.target.value);
+                          if (fieldErrors.loginPassword) {
+                            setFieldErrors((prev) => ({ ...prev, loginPassword: '' }));
+                          }
+                        }}
                         placeholder="Enter your password"
-                        className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm text-white"
+                        className={`sigma-input w-full pl-10 pr-11 min-h-[46px] rounded-xl text-sm ${
+                          fieldErrors.loginPassword ? 'sigma-input-error' : ''
+                        }`}
                       />
+                      <button
+                        type="button"
+                        onClick={() => setShowLoginPassword((v) => !v)}
+                        aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                      >
+                        {showLoginPassword ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
                     </div>
+                    {fieldErrors.loginPassword && (
+                      <p className="text-xs font-medium text-rose-600">
+                        {fieldErrors.loginPassword}
+                      </p>
+                    )}
                   </div>
 
                   <button
                     type="submit"
                     disabled={authLoading}
-                    className="w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-slate-950 font-extrabold text-sm flex items-center justify-center gap-2 transition shadow-lg shadow-emerald-500/20 disabled:opacity-50 cursor-pointer"
+                    className="sigma-primary-btn w-full min-h-[48px] px-5 rounded-xl font-bold text-sm flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
                   >
                     {authLoading ? (
                       <>
@@ -704,7 +1184,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                       </>
                     ) : (
                       <>
-                        <span>Login to Bot Studio</span>
+                        <span>Sign In to Studio</span>
                         <ArrowRight className="w-4 h-4" />
                       </>
                     )}
@@ -712,64 +1192,140 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                 </form>
               )}
 
+              {/* FORGOT PASSWORD FORM */}
               {authTab === 'forgot' && (
-                <form onSubmit={handleForgotPassword} className="space-y-4">
+                <form
+                  key="tab-forgot"
+                  noValidate
+                  onSubmit={handleForgotPassword}
+                  className="space-y-4 sigma-panel-enter"
+                >
                   <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                    <label
+                      htmlFor="forgot-email"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
                       Registered Email Address
                     </label>
                     <input
+                      id="forgot-email"
                       type="email"
-                      required
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
+                      value={forgotEmail}
+                      onChange={(e) => setForgotEmail(e.target.value)}
                       placeholder="you@example.com"
-                      className="w-full px-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm text-white"
+                      className={`sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm ${
+                        fieldErrors.forgotEmail ? 'sigma-input-error' : ''
+                      }`}
                     />
+                    {fieldErrors.forgotEmail && (
+                      <p className="text-xs font-medium text-rose-600">{fieldErrors.forgotEmail}</p>
+                    )}
                   </div>
 
                   {resetStage === 'confirm' && (
                     <>
                       <div className="space-y-1.5">
-                        <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                        <label
+                          htmlFor="reset-code"
+                          className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                        >
                           6-Digit Verification Code
                         </label>
                         <input
+                          id="reset-code"
                           type="text"
-                          required
                           value={resetCode}
                           onChange={(e) => setResetCode(e.target.value)}
                           placeholder="123456"
-                          className="w-full px-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm font-mono text-white"
+                          className={`sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm ${
+                            fieldErrors.resetCode ? 'sigma-input-error' : ''
+                          }`}
                         />
+                        {fieldErrors.resetCode && (
+                          <p className="text-xs font-medium text-rose-600">
+                            {fieldErrors.resetCode}
+                          </p>
+                        )}
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         <div className="space-y-1.5">
-                          <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                          <label
+                            htmlFor="forgot-new-password"
+                            className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                          >
                             New Password
                           </label>
-                          <input
-                            type="password"
-                            required
-                            value={password}
-                            onChange={(e) => setPassword(e.target.value)}
-                            placeholder="Min. 6 characters"
-                            className="w-full px-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm text-white"
-                          />
+                          <div className="relative">
+                            <input
+                              id="forgot-new-password"
+                              type={showForgotNewPassword ? 'text' : 'password'}
+                              value={forgotNewPassword}
+                              onChange={(e) => setForgotNewPassword(e.target.value)}
+                              placeholder="Min. 6 characters"
+                              className={`sigma-input w-full pl-4 pr-11 min-h-[46px] rounded-xl text-sm ${
+                                fieldErrors.forgotNewPassword ? 'sigma-input-error' : ''
+                              }`}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowForgotNewPassword((v) => !v)}
+                              aria-label={
+                                showForgotNewPassword ? 'Hide password' : 'Show password'
+                              }
+                              className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                            >
+                              {showForgotNewPassword ? (
+                                <EyeOff className="w-4 h-4" />
+                              ) : (
+                                <Eye className="w-4 h-4" />
+                              )}
+                            </button>
+                          </div>
+                          {fieldErrors.forgotNewPassword && (
+                            <p className="text-xs font-medium text-rose-600">
+                              {fieldErrors.forgotNewPassword}
+                            </p>
+                          )}
                         </div>
                         <div className="space-y-1.5">
-                          <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                          <label
+                            htmlFor="forgot-confirm-password"
+                            className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                          >
                             Confirm New Password
                           </label>
-                          <input
-                            type="password"
-                            required
-                            value={confirmPassword}
-                            onChange={(e) => setConfirmPassword(e.target.value)}
-                            placeholder="Re-enter password"
-                            className="w-full px-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm text-white"
-                          />
+                          <div className="relative">
+                            <input
+                              id="forgot-confirm-password"
+                              type={showForgotConfirmPassword ? 'text' : 'password'}
+                              value={forgotConfirmPassword}
+                              onChange={(e) => setForgotConfirmPassword(e.target.value)}
+                              placeholder="Re-enter password"
+                              className={`sigma-input w-full pl-4 pr-11 min-h-[46px] rounded-xl text-sm ${
+                                fieldErrors.forgotConfirmPassword ? 'sigma-input-error' : ''
+                              }`}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowForgotConfirmPassword((v) => !v)}
+                              aria-label={
+                                showForgotConfirmPassword ? 'Hide password' : 'Show password'
+                              }
+                              className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                            >
+                              {showForgotConfirmPassword ? (
+                                <EyeOff className="w-4 h-4" />
+                              ) : (
+                                <Eye className="w-4 h-4" />
+                              )}
+                            </button>
+                          </div>
+                          {fieldErrors.forgotConfirmPassword && (
+                            <p className="text-xs font-medium text-rose-600">
+                              {fieldErrors.forgotConfirmPassword}
+                            </p>
+                          )}
                         </div>
                       </div>
                     </>
@@ -779,17 +1335,17 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setAuthTab('login');
+                        switchAuthTab('login');
                         setResetStage('request');
                       }}
-                      className="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 text-xs font-semibold text-slate-300 cursor-pointer"
+                      className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold cursor-pointer"
                     >
                       Back to Login
                     </button>
                     <button
                       type="submit"
                       disabled={authLoading}
-                      className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs cursor-pointer"
+                      className="sigma-primary-btn px-5 min-h-[44px] rounded-xl font-bold text-xs cursor-pointer"
                     >
                       {resetStage === 'request' ? 'Send Reset Code' : 'Reset Password'}
                     </button>
@@ -800,38 +1356,36 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
           </div>
         ) : createdLinks ? (
           /* ================= TWO PERSONALIZED LINKS SUCCESS SCREEN ================= */
-          <div className="rounded-2xl bg-[#11131C]/95 border border-emerald-500/35 p-6 sm:p-8 shadow-2xl space-y-6 animate-fadeIn">
+          <div className="sigma-glass-card rounded-3xl p-6 sm:p-8 space-y-6 sigma-panel-enter">
             <div className="text-center space-y-2">
-              <div className="w-14 h-14 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center mx-auto text-emerald-400">
+              <div className="w-14 h-14 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-center mx-auto text-emerald-600">
                 <CheckCircle2 className="w-8 h-8" />
               </div>
-              <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
+              <h1 className="text-2xl sm:text-3xl font-extrabold text-[#0F172A] tracking-tight">
                 Your Bot Platform Is Live!
               </h1>
-              <p className="text-sm text-slate-400 max-w-md mx-auto">
-                <span className="text-white font-semibold">{botName}</span> has been provisioned with
+              <p className="text-sm text-[#334155] max-w-md mx-auto">
+                <span className="font-bold text-[#0F172A]">{botName}</span> has been provisioned with
                 isolated multi-tenant settings. Save your two personalized links below:
               </p>
             </div>
 
             <div className="grid grid-cols-1 gap-4">
               {/* LINK 1: PUBLIC PAIRING WEBSITE */}
-              <div className="rounded-2xl bg-[#090A0F] border border-white/10 p-5 space-y-3">
+              <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3 shadow-sm">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="px-2.5 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono text-[10px] font-bold">
-                      LINK 1 • PUBLIC PAIRING WEBSITE
-                    </span>
-                  </div>
-                  <span className="text-[11px] text-slate-400">Share with your users</span>
+                  <span className="px-2.5 py-1 rounded-md bg-blue-50 border border-blue-200 text-[#2563EB] text-[11px] font-bold">
+                    LINK 1 • PUBLIC PAIRING WEBSITE
+                  </span>
+                  <span className="text-xs text-[#64748B]">Share with visitors</span>
                 </div>
-                <div className="text-sm sm:text-base font-mono font-bold text-emerald-400 break-all">
+                <div className="text-sm sm:text-base font-bold text-[#0F172A] break-all">
                   {originUrl}
                   {createdLinks.publicPairPath}
                 </div>
-                <p className="text-xs text-slate-400">
+                <p className="text-xs text-[#334155]">
                   Your branded public page where visitors can view your custom bot name, logo,
-                  theme, and connect their WhatsApp account.
+                  theme, and link their WhatsApp device.
                 </p>
                 <div className="flex flex-wrap items-center gap-2.5 pt-1">
                   <button
@@ -839,13 +1393,14 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                     onClick={() => {
                       navigator.clipboard.writeText(`${originUrl}${createdLinks.publicPairPath}`);
                       setCopiedKey('pair');
+                      showNotice('Public pairing link copied!');
                       setTimeout(() => setCopiedKey(null), 2000);
                     }}
-                    className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer transition"
+                    className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     {copiedKey === 'pair' ? (
                       <>
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
                         <span>Copied Pairing URL</span>
                       </>
                     ) : (
@@ -858,29 +1413,29 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                   <button
                     type="button"
                     onClick={() => onOpenPublicPair(createdLinks.slug)}
-                    className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer transition"
+                    className="sigma-primary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <span>Open Public Pairing Site</span>
+                    <span>Open Pair Site</span>
                     <ExternalLink className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
 
-              {/* LINK 2: PRIVATE ADMIN PANEL */}
-              <div className="rounded-2xl bg-[#090A0F] border border-white/10 p-5 space-y-3">
+              {/* LINK 2: PRIVATE STUDIO DASHBOARD */}
+              <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3 shadow-sm">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="px-2.5 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/35 text-cyan-300 font-mono text-[10px] font-bold">
-                    LINK 2 • PRIVATE ADMIN DASHBOARD
+                  <span className="px-2.5 py-1 rounded-md bg-slate-100 border border-slate-200 text-[#0F172A] text-[11px] font-bold">
+                    LINK 2 • PRIVATE STUDIO DASHBOARD
                   </span>
-                  <span className="text-[11px] text-slate-400">Owner access only</span>
+                  <span className="text-xs text-[#64748B]">Owner access only</span>
                 </div>
-                <div className="text-sm sm:text-base font-mono font-bold text-cyan-400 break-all">
+                <div className="text-sm sm:text-base font-bold text-[#0F172A] break-all">
                   {originUrl}
                   {createdLinks.dashboardPath}
                 </div>
-                <p className="text-xs text-slate-400">
-                  Your private control center to customize your pairing website theme, manage
-                  connections, update your WhatsApp channel, and edit bot settings.
+                <p className="text-xs text-[#334155]">
+                  Your private Studio to customize your pairing site theme, wallpaper, referrals,
+                  WhatsApp channel, and bot settings.
                 </p>
                 <div className="flex flex-wrap items-center gap-2.5 pt-1">
                   <button
@@ -888,29 +1443,30 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                     onClick={() => {
                       navigator.clipboard.writeText(`${originUrl}${createdLinks.dashboardPath}`);
                       setCopiedKey('dash');
+                      showNotice('Studio URL copied!');
                       setTimeout(() => setCopiedKey(null), 2000);
                     }}
-                    className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer transition"
+                    className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     {copiedKey === 'dash' ? (
                       <>
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
-                        <span>Copied Dashboard URL</span>
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Copied Studio URL</span>
                       </>
                     ) : (
                       <>
                         <Copy className="w-3.5 h-3.5" />
-                        <span>Copy Dashboard URL</span>
+                        <span>Copy Studio URL</span>
                       </>
                     )}
                   </button>
                   <button
                     type="button"
                     onClick={onOpenDashboard}
-                    className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer transition"
+                    className="sigma-primary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <LayoutDashboard className="w-3.5 h-3.5" />
-                    <span>Open Private Admin Dashboard</span>
+                    <span>Open Studio</span>
                   </button>
                 </div>
               </div>
@@ -920,12 +1476,12 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
           /* ================= 5-STEP BOT CREATION WIZARD ================= */
           <div className="space-y-6">
             {/* Stepper Progress Header */}
-            <div className="rounded-2xl bg-[#11131C]/95 border border-white/10 p-5">
+            <div className="sigma-glass-card rounded-2xl p-5">
               <div className="flex items-center justify-between mb-3">
-                <span className="text-xs font-mono uppercase tracking-wider text-emerald-400 font-bold">
-                  STEP {wizardStep} OF 5
+                <span className="text-xs uppercase tracking-wider text-[#2563EB] font-extrabold">
+                  Step {wizardStep} of 5
                 </span>
-                <span className="text-xs text-slate-400 font-semibold">
+                <span className="text-xs text-[#334155] font-bold">
                   {wizardStep === 1 && 'Bot Information'}
                   {wizardStep === 2 && 'WhatsApp Configuration'}
                   {wizardStep === 3 && 'Bot Logo Branding'}
@@ -941,10 +1497,10 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                     onClick={() => {
                       if (step < wizardStep) setWizardStep(step as any);
                     }}
-                    className={`h-2 rounded-full transition-all ${
+                    className={`h-2.5 rounded-full transition-all duration-200 ${
                       step <= wizardStep
-                        ? 'bg-gradient-to-r from-emerald-400 to-cyan-400 cursor-pointer'
-                        : 'bg-white/10'
+                        ? 'bg-gradient-to-r from-[#2563EB] to-[#0891B2] cursor-pointer'
+                        : 'bg-slate-200'
                     }`}
                     aria-label={`Go to step ${step}`}
                   />
@@ -953,22 +1509,29 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
             </div>
 
             {/* Wizard Body Card */}
-            <div className="rounded-2xl bg-[#11131C]/95 border border-white/10 p-6 sm:p-8 shadow-2xl space-y-6">
+            <div
+              className={`sigma-glass-card rounded-3xl p-6 sm:p-8 space-y-6 ${
+                shakeCard ? 'sigma-shake' : ''
+              }`}
+            >
               {wizardError && (
-                <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2.5">
-                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <div
+                  role="alert"
+                  className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-start gap-2.5 sigma-panel-enter"
+                >
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                   <span>{wizardError}</span>
                 </div>
               )}
 
               {/* STEP 1: BOT INFORMATION */}
               {wizardStep === 1 && (
-                <div className="space-y-5">
+                <div key="wizard-step-1" className="space-y-5 sigma-panel-enter">
                   <div>
-                    <h2 className="text-xl font-extrabold text-white">
+                    <h2 className="text-xl font-extrabold text-[#0F172A]">
                       Step 1 — Bot Information
                     </h2>
-                    <p className="text-xs sm:text-sm text-slate-400 mt-1">
+                    <p className="text-xs sm:text-sm text-[#334155] mt-1">
                       Define your custom bot identity, owner display name, and public pairing URL
                       slug.
                     </p>
@@ -976,60 +1539,108 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="space-y-1.5">
-                      <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                      <label
+                        htmlFor="wiz-bot-name"
+                        className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                      >
                         Custom Bot Name *
                       </label>
                       <input
+                        id="wiz-bot-name"
                         type="text"
                         value={botName}
-                        onChange={(e) => setBotName(e.target.value)}
-                        placeholder="e.g. SAQIB MD BOT"
-                        className="w-full px-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm text-white"
+                        onChange={(e) => {
+                          setBotName(e.target.value);
+                          if (fieldErrors.botName) {
+                            setFieldErrors((p) => ({ ...p, botName: '' }));
+                          }
+                        }}
+                        placeholder="e.g. SIGMA MINI BOT"
+                        className={`sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm ${
+                          fieldErrors.botName ? 'sigma-input-error' : ''
+                        }`}
                       />
+                      {fieldErrors.botName && (
+                        <p className="text-xs font-medium text-rose-600">{fieldErrors.botName}</p>
+                      )}
                     </div>
 
                     <div className="space-y-1.5">
-                      <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                      <label
+                        htmlFor="wiz-owner-name"
+                        className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                      >
                         Owner Name *
                       </label>
                       <input
+                        id="wiz-owner-name"
                         type="text"
                         value={ownerName}
-                        onChange={(e) => setOwnerName(e.target.value)}
-                        placeholder="e.g. Saqib Khan"
-                        className="w-full px-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm text-white"
+                        onChange={(e) => {
+                          setOwnerName(e.target.value);
+                          if (fieldErrors.ownerName) {
+                            setFieldErrors((p) => ({ ...p, ownerName: '' }));
+                          }
+                        }}
+                        placeholder="e.g. Alex Carter"
+                        className={`sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm ${
+                          fieldErrors.ownerName ? 'sigma-input-error' : ''
+                        }`}
                       />
+                      {fieldErrors.ownerName && (
+                        <p className="text-xs font-medium text-rose-600">{fieldErrors.ownerName}</p>
+                      )}
                     </div>
                   </div>
 
                   <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Username / Custom Pairing Slug *
+                    <label
+                      htmlFor="wiz-custom-slug"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
+                      Custom Pairing Slug *
                     </label>
-                    <div className="flex items-center rounded-xl bg-[#090A0F] border border-white/15 focus-within:border-emerald-500 overflow-hidden">
-                      <span className="px-3.5 py-3 text-xs font-mono text-slate-400 bg-white/5 border-r border-white/10 select-none">
+                    <div
+                      className={`flex items-center rounded-xl bg-white border overflow-hidden focus-within:border-[#2563EB] ${
+                        fieldErrors.customSlug ? 'border-rose-500' : 'border-[#CBD5E1]'
+                      }`}
+                    >
+                      <span className="px-3.5 min-h-[46px] flex items-center text-xs font-bold text-[#64748B] bg-[#F1F5F9] border-r border-[#CBD5E1] select-none">
                         /pair/
                       </span>
                       <input
+                        id="wiz-custom-slug"
                         type="text"
                         value={customSlug}
-                        onChange={(e) => setCustomSlug(sanitizeSlugDraft(e.target.value))}
+                        onChange={(e) => {
+                          setCustomSlug(sanitizeSlugDraft(e.target.value));
+                          if (fieldErrors.customSlug) {
+                            setFieldErrors((p) => ({ ...p, customSlug: '' }));
+                          }
+                        }}
                         placeholder="your-custom-slug"
-                        className="flex-1 px-3.5 py-3 bg-transparent focus:outline-none text-sm font-mono text-emerald-400"
+                        className="flex-1 px-3.5 min-h-[46px] bg-transparent focus:outline-none text-sm font-semibold text-[#2563EB]"
                       />
                     </div>
+                    {fieldErrors.customSlug && (
+                      <p className="text-xs font-medium text-rose-600">{fieldErrors.customSlug}</p>
+                    )}
                   </div>
 
                   <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                    <label
+                      htmlFor="wiz-description"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
                       Bot Description
                     </label>
                     <textarea
+                      id="wiz-description"
                       rows={3}
                       value={description}
                       onChange={(e) => setDescription(e.target.value)}
                       placeholder="Describe what your WhatsApp bot does for visitors on your pairing page..."
-                      className="w-full px-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm text-white"
+                      className="sigma-input w-full px-4 py-3 rounded-xl text-sm"
                     />
                   </div>
                 </div>
@@ -1037,90 +1648,107 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
 
               {/* STEP 2: WHATSAPP CONFIGURATION */}
               {wizardStep === 2 && (
-                <div className="space-y-5">
+                <div key="wizard-step-2" className="space-y-5 sigma-panel-enter">
                   <div>
-                    <h2 className="text-xl font-extrabold text-white">
+                    <h2 className="text-xl font-extrabold text-[#0F172A]">
                       Step 2 — WhatsApp Configuration
                     </h2>
-                    <p className="text-xs sm:text-sm text-slate-400 mt-1">
-                      Enter the owner's WhatsApp number including country code and select your
-                      supported connection method.
+                    <p className="text-xs sm:text-sm text-[#334155] mt-1">
+                      Enter the owner WhatsApp number including country code and select your
+                      connection method.
                     </p>
                   </div>
 
                   <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                    <label
+                      htmlFor="wiz-wa-number"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
                       Owner WhatsApp Number (With Country Code) *
                     </label>
                     <div className="relative">
-                      <Phone className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <Phone className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
+                        id="wiz-wa-number"
                         type="tel"
                         value={whatsappNumber}
-                        onChange={(e) => setWhatsappNumber(e.target.value)}
+                        onChange={(e) => {
+                          setWhatsappNumber(e.target.value);
+                          if (fieldErrors.whatsappNumber) {
+                            setFieldErrors((p) => ({ ...p, whatsappNumber: '' }));
+                          }
+                        }}
                         placeholder="e.g. 923001234567"
-                        className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm font-mono text-white"
+                        className={`sigma-input w-full pl-10 pr-4 min-h-[46px] rounded-xl text-sm ${
+                          fieldErrors.whatsappNumber ? 'sigma-input-error' : ''
+                        }`}
                       />
                     </div>
-                    <p className="text-[11px] text-slate-400">
-                      Include country code without <code className="font-mono">+</code> or spaces
-                      (e.g. <code className="font-mono text-emerald-400">923001234567</code>).
-                    </p>
+                    {fieldErrors.whatsappNumber ? (
+                      <p className="text-xs font-medium text-rose-600">
+                        {fieldErrors.whatsappNumber}
+                      </p>
+                    ) : (
+                      <p className="text-xs text-[#64748B]">
+                        Include country code without + or spaces (e.g. 923001234567).
+                      </p>
+                    )}
                   </div>
 
                   <div className="space-y-2">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                    <span className="block text-xs font-bold uppercase tracking-wider text-[#334155]">
                       Authorized Connection Method
-                    </label>
+                    </span>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <button
                         type="button"
                         onClick={() => setConnectionMode('companion_pairing')}
-                        className={`p-4 rounded-xl border text-left transition cursor-pointer ${
+                        className={`p-4 rounded-2xl border text-left transition cursor-pointer ${
                           connectionMode === 'companion_pairing'
-                            ? 'bg-emerald-500/10 border-emerald-500 text-white'
-                            : 'bg-[#090A0F] border-white/10 text-slate-300 hover:border-white/25'
+                            ? 'bg-blue-50/90 border-[#2563EB] text-[#0F172A] shadow-sm'
+                            : 'bg-white border-slate-200 text-[#334155] hover:border-slate-300'
                         }`}
                       >
                         <div className="flex items-center justify-between">
-                          <span className="text-xs font-extrabold">
+                          <span className="text-xs font-extrabold text-[#0F172A]">
                             8-Digit Companion Pairing
                           </span>
-                          <KeyRound className="w-4 h-4 text-emerald-400" />
+                          <KeyRound className="w-4 h-4 text-[#2563EB]" />
                         </div>
-                        <p className="text-[11px] text-slate-400 mt-1.5">
-                          Official WhatsApp Linked Devices 8-digit pairing code handshake via your
-                          personalized <code className="font-mono">/pair/{customSlug}</code> portal.
+                        <p className="text-xs text-[#334155] mt-1.5">
+                          Official WhatsApp Linked Devices 8-digit pairing handshake via your{' '}
+                          <span className="font-semibold text-[#2563EB]">/pair/{customSlug}</span>{' '}
+                          portal.
                         </p>
                       </button>
 
                       <button
                         type="button"
                         onClick={() => setConnectionMode('cloud_api')}
-                        className={`p-4 rounded-xl border text-left transition cursor-pointer ${
+                        className={`p-4 rounded-2xl border text-left transition cursor-pointer ${
                           connectionMode === 'cloud_api'
-                            ? 'bg-emerald-500/10 border-emerald-500 text-white'
-                            : 'bg-[#090A0F] border-white/10 text-slate-300 hover:border-white/25'
+                            ? 'bg-blue-50/90 border-[#2563EB] text-[#0F172A] shadow-sm'
+                            : 'bg-white border-slate-200 text-[#334155] hover:border-slate-300'
                         }`}
                       >
                         <div className="flex items-center justify-between">
-                          <span className="text-xs font-extrabold">
+                          <span className="text-xs font-extrabold text-[#0F172A]">
                             WhatsApp Business Cloud Mode
                           </span>
-                          <ShieldCheck className="w-4 h-4 text-cyan-400" />
+                          <ShieldCheck className="w-4 h-4 text-[#0891B2]" />
                         </div>
-                        <p className="text-[11px] text-slate-400 mt-1.5">
+                        <p className="text-xs text-[#334155] mt-1.5">
                           Authorized WhatsApp Business integration with isolated session routing.
                         </p>
                       </button>
                     </div>
                   </div>
 
-                  <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200 flex items-start gap-3">
-                    <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+                  <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 text-xs text-[#0F172A] flex items-start gap-3">
+                    <ShieldCheck className="w-5 h-5 text-[#2563EB] shrink-0 mt-0.5" />
                     <div>
                       <div className="font-bold">Zero-Credential Security Guarantee</div>
-                      <div className="text-emerald-200/80 mt-0.5">
+                      <div className="text-[#334155] mt-0.5">
                         We never collect SMS OTPs, personal passwords, or raw session tokens in
                         setup forms. Account linking happens strictly through WhatsApp Linked
                         Devices.
@@ -1132,10 +1760,10 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
 
               {/* STEP 3: BOT LOGO */}
               {wizardStep === 3 && (
-                <div className="space-y-5">
+                <div key="wizard-step-3" className="space-y-5 sigma-panel-enter">
                   <div>
-                    <h2 className="text-xl font-extrabold text-white">Step 3 — Bot Logo</h2>
-                    <p className="text-xs sm:text-sm text-slate-400 mt-1">
+                    <h2 className="text-xl font-extrabold text-[#0F172A]">Step 3 — Bot Logo</h2>
+                    <p className="text-xs sm:text-sm text-[#334155] mt-1">
                       Upload a custom logo for your bot menus and public pairing website (PNG, JPG,
                       JPEG, WEBP up to 5 MB).
                     </p>
@@ -1149,19 +1777,19 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                     className="hidden"
                   />
 
-                  <div className="rounded-2xl bg-[#090A0F] border border-dashed border-white/20 p-6 flex flex-col items-center justify-center text-center space-y-4">
+                  <div className="rounded-2xl bg-white border border-dashed border-slate-300 p-6 flex flex-col items-center justify-center text-center space-y-4">
                     {logoUrl ? (
                       <>
                         <img
                           src={logoUrl}
                           alt="Bot Logo Preview"
-                          className="w-28 h-28 rounded-2xl object-cover border-2 border-emerald-500/50 shadow-xl"
+                          className="w-28 h-28 rounded-2xl object-cover border-2 border-[#2563EB] shadow-md"
                         />
                         <div className="flex flex-wrap items-center justify-center gap-2.5">
                           <button
                             type="button"
                             onClick={() => fileInputRef.current?.click()}
-                            className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                            className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                           >
                             <Upload className="w-3.5 h-3.5" />
                             <span>Change Logo</span>
@@ -1172,7 +1800,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                               setLogoUrl('');
                               if (fileInputRef.current) fileInputRef.current.value = '';
                             }}
-                            className="px-4 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-bold text-rose-300 inline-flex items-center gap-1.5 cursor-pointer"
+                            className="px-4 min-h-[44px] rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-xs font-bold text-rose-700 inline-flex items-center gap-1.5 cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                             <span>Remove Logo</span>
@@ -1181,14 +1809,14 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                       </>
                     ) : (
                       <>
-                        <div className="w-16 h-16 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-slate-400">
+                        <div className="w-16 h-16 rounded-2xl bg-[#F1F5F9] border border-slate-200 flex items-center justify-center text-[#64748B]">
                           <ImageIcon className="w-8 h-8" />
                         </div>
                         <div className="space-y-1">
-                          <div className="text-sm font-bold text-white">
+                          <div className="text-sm font-bold text-[#0F172A]">
                             Upload your Bot Logo image
                           </div>
-                          <div className="text-xs text-slate-400">
+                          <div className="text-xs text-[#64748B]">
                             Supports PNG, JPG, JPEG, and WEBP (max 5 MB)
                           </div>
                         </div>
@@ -1196,7 +1824,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                           <button
                             type="button"
                             onClick={() => fileInputRef.current?.click()}
-                            className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                            className="sigma-primary-btn px-4 min-h-[44px] rounded-xl font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
                           >
                             <Upload className="w-3.5 h-3.5" />
                             <span>Choose Image File</span>
@@ -1204,9 +1832,9 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                           <button
                             type="button"
                             onClick={() => setWizardStep(4)}
-                            className="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-300 cursor-pointer"
+                            className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold cursor-pointer"
                           >
-                            Skip This Step →
+                            Skip This Step
                           </button>
                         </div>
                       </>
@@ -1217,41 +1845,50 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
 
               {/* STEP 4: WHATSAPP CHANNEL */}
               {wizardStep === 4 && (
-                <div className="space-y-5">
+                <div key="wizard-step-4" className="space-y-5 sigma-panel-enter">
                   <div>
-                    <h2 className="text-xl font-extrabold text-white">
+                    <h2 className="text-xl font-extrabold text-[#0F172A]">
                       Step 4 — WhatsApp Channel
                     </h2>
-                    <p className="text-xs sm:text-sm text-slate-400 mt-1">
+                    <p className="text-xs sm:text-sm text-[#334155] mt-1">
                       Link your official WhatsApp Channel URL for channel badge forwarding and your
                       public pairing page banner.
                     </p>
                   </div>
 
                   <div className="space-y-2">
-                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      WhatsApp Channel URL
+                    <label
+                      htmlFor="wiz-channel-url"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
+                      WhatsApp Channel URL (Optional)
                     </label>
                     <div className="flex flex-col sm:flex-row gap-2.5">
                       <div className="relative flex-1">
-                        <Link2 className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <Link2 className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                         <input
+                          id="wiz-channel-url"
                           type="url"
                           disabled={!isEditingChannel && Boolean(channelPreview?.valid)}
                           value={channelUrl}
                           onChange={(e) => {
                             setChannelUrl(e.target.value);
                             setChannelPreview(null);
+                            if (fieldErrors.channelUrl) {
+                              setFieldErrors((p) => ({ ...p, channelUrl: '' }));
+                            }
                           }}
                           placeholder="https://whatsapp.com/channel/0029Va..."
-                          className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#090A0F] border border-white/15 focus:border-emerald-500 focus:outline-none text-sm font-mono text-white disabled:opacity-60"
+                          className={`sigma-input w-full pl-10 pr-4 min-h-[46px] rounded-xl text-sm disabled:opacity-60 ${
+                            fieldErrors.channelUrl ? 'sigma-input-error' : ''
+                          }`}
                         />
                       </div>
                       {!isEditingChannel && channelPreview?.valid ? (
                         <button
                           type="button"
                           onClick={() => setIsEditingChannel(true)}
-                          className="px-4 py-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-white shrink-0 cursor-pointer"
+                          className="sigma-secondary-btn px-4 min-h-[46px] rounded-xl text-xs font-bold shrink-0 cursor-pointer"
                         >
                           Edit Channel Link
                         </button>
@@ -1260,7 +1897,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                           type="button"
                           disabled={validatingChannel || !channelUrl.trim()}
                           onClick={handleValidateChannel}
-                          className="px-4 py-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-xs font-bold shrink-0 inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                          className="sigma-secondary-btn px-4 min-h-[46px] rounded-xl text-xs font-bold shrink-0 inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
                         >
                           {validatingChannel ? (
                             <>
@@ -1269,32 +1906,34 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                             </>
                           ) : (
                             <>
-                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <CheckCircle2 className="w-3.5 h-3.5 text-[#2563EB]" />
                               <span>Validate &amp; Preview</span>
                             </>
                           )}
                         </button>
                       )}
                     </div>
+                    {fieldErrors.channelUrl && (
+                      <p className="text-xs font-medium text-rose-600">{fieldErrors.channelUrl}</p>
+                    )}
                   </div>
 
-                  {/* Channel Live Preview Card */}
                   {channelPreview && channelPreview.valid && (
-                    <div className="rounded-2xl bg-[#090A0F] border border-emerald-500/35 p-4 flex items-center justify-between gap-4">
+                    <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 flex items-center justify-between gap-4">
                       <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
+                        <div className="w-10 h-10 rounded-xl bg-white border border-emerald-200 flex items-center justify-center text-emerald-600 shrink-0">
                           <MessageSquare className="w-5 h-5" />
                         </div>
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs font-bold text-white truncate">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-bold text-[#0F172A] truncate">
                               {channelPreview.name}
                             </span>
-                            <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono text-[10px] font-bold">
+                            <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">
                               Verified Link
                             </span>
                           </div>
-                          <div className="text-[11px] font-mono text-slate-400 truncate mt-0.5">
+                          <div className="text-xs text-[#334155] truncate mt-0.5">
                             Invite Code: {channelPreview.inviteCode}
                             {channelPreview.jid ? ` • JID: ${channelPreview.jid}` : ''}
                           </div>
@@ -1303,7 +1942,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                       <button
                         type="button"
                         onClick={() => setIsEditingChannel(true)}
-                        className="text-xs text-emerald-400 hover:underline font-semibold shrink-0 cursor-pointer"
+                        className="text-xs text-[#2563EB] hover:underline font-bold shrink-0 cursor-pointer"
                       >
                         Edit
                       </button>
@@ -1314,26 +1953,26 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
 
               {/* STEP 5: REVIEW AND CREATE */}
               {wizardStep === 5 && (
-                <div className="space-y-5">
+                <div key="wizard-step-5" className="space-y-5 sigma-panel-enter">
                   <div>
-                    <h2 className="text-xl font-extrabold text-white">
+                    <h2 className="text-xl font-extrabold text-[#0F172A]">
                       Step 5 — Review and Create
                     </h2>
-                    <p className="text-xs sm:text-sm text-slate-400 mt-1">
+                    <p className="text-xs sm:text-sm text-[#334155] mt-1">
                       Verify your complete bot configuration summary before provisioning your
-                      personalized dashboard and pairing site.
+                      personalized Studio and pairing site.
                     </p>
                   </div>
 
-                  <div className="rounded-2xl bg-[#090A0F] border border-white/10 divide-y divide-white/10">
+                  <div className="rounded-2xl bg-white border border-slate-200 divide-y divide-slate-200">
                     <div className="p-4 flex items-center justify-between gap-4">
                       <div>
-                        <div className="text-[11px] font-mono uppercase text-slate-400">
+                        <div className="text-[11px] uppercase font-bold text-[#64748B]">
                           Bot Name &amp; Slug
                         </div>
-                        <div className="text-sm font-bold text-white mt-0.5">
+                        <div className="text-sm font-bold text-[#0F172A] mt-0.5">
                           {botName}{' '}
-                          <span className="text-xs font-mono text-emerald-400">
+                          <span className="text-xs font-semibold text-[#2563EB]">
                             (/pair/{customSlug})
                           </span>
                         </div>
@@ -1341,7 +1980,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                       <button
                         type="button"
                         onClick={() => setWizardStep(1)}
-                        className="text-xs text-emerald-400 hover:underline cursor-pointer"
+                        className="text-xs font-bold text-[#2563EB] hover:underline cursor-pointer min-h-[36px] px-2"
                       >
                         Edit
                       </button>
@@ -1349,15 +1988,15 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
 
                     <div className="p-4 flex items-center justify-between gap-4">
                       <div>
-                        <div className="text-[11px] font-mono uppercase text-slate-400">
+                        <div className="text-[11px] uppercase font-bold text-[#64748B]">
                           Owner Name
                         </div>
-                        <div className="text-sm font-bold text-white mt-0.5">{ownerName}</div>
+                        <div className="text-sm font-bold text-[#0F172A] mt-0.5">{ownerName}</div>
                       </div>
                       <button
                         type="button"
                         onClick={() => setWizardStep(1)}
-                        className="text-xs text-emerald-400 hover:underline cursor-pointer"
+                        className="text-xs font-bold text-[#2563EB] hover:underline cursor-pointer min-h-[36px] px-2"
                       >
                         Edit
                       </button>
@@ -1365,31 +2004,29 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
 
                     <div className="p-4 flex items-center justify-between gap-4">
                       <div>
-                        <div className="text-[11px] font-mono uppercase text-slate-400">
+                        <div className="text-[11px] uppercase font-bold text-[#64748B]">
                           Owner WhatsApp Number
                         </div>
-                        <div className="text-sm font-mono font-bold text-emerald-400 mt-0.5">
+                        <div className="text-sm font-bold text-[#0F172A] mt-0.5">
                           +{whatsappNumber}
                         </div>
                       </div>
                       <button
                         type="button"
                         onClick={() => setWizardStep(2)}
-                        className="text-xs text-emerald-400 hover:underline cursor-pointer"
+                        className="text-xs font-bold text-[#2563EB] hover:underline cursor-pointer min-h-[36px] px-2"
                       >
                         Edit
                       </button>
                     </div>
 
                     <div className="p-4 flex items-center justify-between gap-4">
-                      <div className="flex items-center gap-3">
-                        <div>
-                          <div className="text-[11px] font-mono uppercase text-slate-400">
-                            Bot Logo
-                          </div>
-                          <div className="text-xs text-slate-300 mt-0.5">
-                            {logoUrl ? 'Custom Logo Uploaded' : 'Default Dynamic Emblem'}
-                          </div>
+                      <div>
+                        <div className="text-[11px] uppercase font-bold text-[#64748B]">
+                          Bot Logo
+                        </div>
+                        <div className="text-xs font-medium text-[#334155] mt-0.5">
+                          {logoUrl ? 'Custom Logo Uploaded' : 'Default Dynamic Emblem'}
                         </div>
                       </div>
                       <div className="flex items-center gap-3">
@@ -1397,13 +2034,13 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                           <img
                             src={logoUrl}
                             alt="Bot Logo"
-                            className="w-10 h-10 rounded-xl object-cover border border-white/15"
+                            className="w-10 h-10 rounded-xl object-cover border border-slate-200"
                           />
                         )}
                         <button
                           type="button"
                           onClick={() => setWizardStep(3)}
-                          className="text-xs text-emerald-400 hover:underline cursor-pointer"
+                          className="text-xs font-bold text-[#2563EB] hover:underline cursor-pointer min-h-[36px] px-2"
                         >
                           Edit
                         </button>
@@ -1412,17 +2049,17 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
 
                     <div className="p-4 flex items-center justify-between gap-4">
                       <div className="min-w-0">
-                        <div className="text-[11px] font-mono uppercase text-slate-400">
+                        <div className="text-[11px] uppercase font-bold text-[#64748B]">
                           WhatsApp Channel URL
                         </div>
-                        <div className="text-xs font-mono text-slate-200 truncate mt-0.5">
+                        <div className="text-xs font-medium text-[#334155] truncate mt-0.5">
                           {channelUrl || 'Not configured (can be added later)'}
                         </div>
                       </div>
                       <button
                         type="button"
                         onClick={() => setWizardStep(4)}
-                        className="text-xs text-emerald-400 hover:underline shrink-0 cursor-pointer"
+                        className="text-xs font-bold text-[#2563EB] hover:underline shrink-0 cursor-pointer min-h-[36px] px-2"
                       >
                         Edit
                       </button>
@@ -1432,12 +2069,12 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
               )}
 
               {/* Bottom Wizard Navigation Buttons */}
-              <div className="pt-4 border-t border-white/10 flex items-center justify-between gap-3">
+              <div className="pt-4 border-t border-slate-200/80 flex items-center justify-between gap-3">
                 {wizardStep > 1 ? (
                   <button
                     type="button"
                     onClick={() => setWizardStep((s) => Math.max(1, s - 1) as any)}
-                    className="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-slate-200 inline-flex items-center gap-1.5 cursor-pointer transition"
+                    className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
                     <span>Previous Step</span>
@@ -1450,7 +2087,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                   <button
                     type="button"
                     onClick={handleNextStep}
-                    className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer transition shadow-lg shadow-emerald-500/20"
+                    className="sigma-primary-btn px-5 min-h-[44px] rounded-xl font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <span>Continue to Step {wizardStep + 1}</span>
                     <ArrowRight className="w-3.5 h-3.5" />
@@ -1459,7 +2096,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                   <button
                     type="button"
                     onClick={() => setShowConfirmModal(true)}
-                    className="px-6 py-3 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-slate-950 font-extrabold text-xs sm:text-sm inline-flex items-center gap-2 cursor-pointer transition shadow-lg shadow-emerald-500/25"
+                    className="sigma-primary-btn px-6 min-h-[46px] rounded-xl font-bold text-xs sm:text-sm inline-flex items-center gap-2 cursor-pointer"
                   >
                     <Wand2 className="w-4 h-4" />
                     <span>Finish &amp; Create Bot</span>
@@ -1471,23 +2108,28 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
         )}
       </main>
 
-      {/* STEP 5 CONFIRMATION POPUP MODAL: "Your Bot Configuration Is Ready!" */}
+      {/* STEP 5 CONFIRMATION MODAL */}
       {showConfirmModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-2xl bg-[#12151F] border border-emerald-500/40 p-6 sm:p-7 shadow-2xl space-y-5 text-center animate-fadeIn">
-            <div className="w-12 h-12 rounded-2xl bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center mx-auto text-emerald-400">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-modal-title"
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md rounded-3xl bg-white border border-slate-200 p-6 sm:p-7 shadow-2xl space-y-5 text-center sigma-panel-enter">
+            <div className="w-12 h-12 rounded-2xl bg-blue-50 border border-blue-200 flex items-center justify-center mx-auto text-[#2563EB]">
               <Sparkles className="w-6 h-6" />
             </div>
 
             <div className="space-y-1.5">
-              <h3 className="text-xl font-extrabold text-white">
+              <h3 id="confirm-modal-title" className="text-xl font-extrabold text-[#0F172A]">
                 Your Bot Configuration Is Ready!
               </h3>
-              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                We are ready to provision <span className="font-bold text-white">{botName}</span>{' '}
-                under owner <span className="font-bold text-white">{ownerName}</span> and generate
-                your public pairing portal at{' '}
-                <code className="font-mono text-emerald-400">/pair/{customSlug}</code>.
+              <p className="text-xs sm:text-sm text-[#334155] leading-relaxed">
+                We are ready to provision <span className="font-bold text-[#0F172A]">{botName}</span>{' '}
+                under owner <span className="font-bold text-[#0F172A]">{ownerName}</span> and
+                generate your public pairing site at{' '}
+                <span className="font-semibold text-[#2563EB]">/pair/{customSlug}</span>.
               </p>
             </div>
 
@@ -1496,7 +2138,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                 type="button"
                 disabled={isCreatingBot}
                 onClick={() => setShowConfirmModal(false)}
-                className="py-3 px-4 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-slate-200 cursor-pointer transition"
+                className="sigma-secondary-btn min-h-[46px] px-4 rounded-xl text-xs font-bold cursor-pointer"
               >
                 Go Back
               </button>
@@ -1504,7 +2146,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                 type="button"
                 disabled={isCreatingBot}
                 onClick={handleConfirmCreateBot}
-                className="py-3 px-4 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-slate-950 font-extrabold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition shadow-lg shadow-emerald-500/25"
+                className="sigma-primary-btn min-h-[46px] px-4 rounded-xl font-bold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 {isCreatingBot ? (
                   <>
@@ -1520,9 +2162,58 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
         </div>
       )}
 
-      {/* Footer */}
-      <footer className="relative z-10 border-t border-white/10 py-4 px-4 sm:px-6 text-xs text-slate-500 text-center">
-        Multi-Tenant WhatsApp Bot Creator &amp; Hosting Platform • End-to-End Isolated Workspace
+      {/* HELP / QUICK START MODAL */}
+      {showHelpModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="help-modal-title"
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md rounded-3xl bg-white border border-slate-200 p-6 shadow-2xl space-y-4 sigma-panel-enter">
+            <div className="flex items-center justify-between">
+              <h3 id="help-modal-title" className="text-lg font-extrabold text-[#0F172A]">
+                SIGMA MINI Quick Guide
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowHelpModal(false)}
+                aria-label="Close help dialog"
+                className="min-w-[40px] min-h-[40px] rounded-xl hover:bg-slate-100 flex items-center justify-center text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-3 text-xs sm:text-sm text-[#334155]">
+              <p>
+                <strong className="text-[#0F172A]">1. Create an Account:</strong> Register with a
+                unique username and email to isolate your bot configuration.
+              </p>
+              <p>
+                <strong className="text-[#0F172A]">2. Complete the 5-Step Wizard:</strong> Set your
+                bot name, WhatsApp number, logo, and optional WhatsApp Channel URL.
+              </p>
+              <p>
+                <strong className="text-[#0F172A]">3. Customize in Studio:</strong> Tailor your
+                public pairing website colors, typography, and background wallpaper in real time.
+              </p>
+            </div>
+            <div className="pt-2 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowHelpModal(false)}
+                className="sigma-primary-btn px-5 min-h-[44px] rounded-xl text-xs font-bold cursor-pointer"
+              >
+                Got It
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clean Footer */}
+      <footer className="relative z-10 border-t border-slate-200/80 py-4 px-4 sm:px-6 text-xs text-[#64748B] text-center bg-white/50">
+        SIGMA MINI • Multi-Tenant WhatsApp Bot Creator &amp; Hosting Studio
       </footer>
     </div>
   );
