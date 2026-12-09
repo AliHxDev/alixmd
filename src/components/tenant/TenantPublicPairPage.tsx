@@ -16,7 +16,7 @@ import {
   AlertCircle,
   ArrowLeft,
 } from 'lucide-react';
-import { apiFetch } from '../../config/backendUrl';
+import { apiFetch, buildMountedPath } from '../../config/backendUrl';
 
 export interface PublicTenantCustomization {
   page_title: string;
@@ -238,7 +238,7 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
           </div>
           <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
             <a
-              href="/create"
+              href={buildMountedPath('/create')}
               onClick={(e) => {
                 if (onNavigateCreate) {
                   e.preventDefault();
@@ -837,10 +837,19 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
           </div>
           {!isLivePreview && (
             <div className="flex items-center gap-4">
-              <a href="/create" className="hover:underline font-semibold">
+              <a
+                href={buildMountedPath('/create')}
+                onClick={(e) => {
+                  if (onNavigateCreate) {
+                    e.preventDefault();
+                    onNavigateCreate();
+                  }
+                }}
+                className="hover:underline font-semibold"
+              >
                 Create Your Own Bot
               </a>
-              <a href="/dashboard" className="hover:underline font-semibold">
+              <a href={buildMountedPath('/dashboard')} className="hover:underline font-semibold">
                 Owner Dashboard
               </a>
             </div>

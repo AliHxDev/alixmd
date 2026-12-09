@@ -30,7 +30,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { apiFetch } from '../../config/backendUrl';
+import { apiFetch, buildMountedPath } from '../../config/backendUrl';
 
 export const TENANT_AUTH_TOKEN_KEY = 'ali_md_tenant_token';
 
@@ -548,8 +548,8 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
       const bundle = json.data.bundle;
       const slug = bundle?.botConfig?.custom_slug || sanitizeSlugDraft(customSlug);
       setCreatedLinks({
-        publicPairPath: json.data.links?.publicPairPath || `/pair/${slug}`,
-        dashboardPath: json.data.links?.dashboardPath || '/dashboard',
+        publicPairPath: buildMountedPath(json.data.links?.publicPairPath || `/pair/${slug}`),
+        dashboardPath: buildMountedPath(json.data.links?.dashboardPath || '/dashboard'),
         slug,
       });
       onWizardCompleted(bundle);

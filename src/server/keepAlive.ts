@@ -474,6 +474,13 @@ export class KeepAliveService {
       return;
     }
     const cleanUrl = renderUrl.replace(/\/+$/, '');
+    if (
+      cleanUrl.includes('test-bot-deploy.onrender.com') ||
+      process.argv.some((a) => a.includes('.test.'))
+    ) {
+      return;
+    }
+
     const vercelConfig = {
       framework: 'vite',
       rewrites: [
@@ -491,12 +498,60 @@ export class KeepAliveService {
     const rootVercelConfig = {
       $schema: 'https://openapi.vercel.sh/vercel.json',
       framework: 'vite',
-      buildCommand: 'cd vercel-pairing-site && npm install && npm run build',
-      outputDirectory: 'vercel-pairing-site/dist',
+      buildCommand: 'npm run build',
+      outputDirectory: 'dist',
       rewrites: [
         {
           source: '/api/:path*',
           destination: `${cleanUrl}/api/:path*`,
+        },
+        {
+          source: '/uploads/:path*',
+          destination: `${cleanUrl}/uploads/:path*`,
+        },
+        {
+          source: '/bot/admin',
+          destination: '/bot/admin/index.html',
+        },
+        {
+          source: '/bot/admin/',
+          destination: '/bot/admin/index.html',
+        },
+        {
+          source: '/bot',
+          destination: '/bot/index.html',
+        },
+        {
+          source: '/bot/',
+          destination: '/bot/index.html',
+        },
+        {
+          source: '/bot/create',
+          destination: '/bot/index.html',
+        },
+        {
+          source: '/bot/signup',
+          destination: '/bot/index.html',
+        },
+        {
+          source: '/bot/login',
+          destination: '/bot/index.html',
+        },
+        {
+          source: '/bot/dashboard',
+          destination: '/bot/index.html',
+        },
+        {
+          source: '/bot/admindemohx',
+          destination: '/bot/index.html',
+        },
+        {
+          source: '/bot/studio',
+          destination: '/bot/index.html',
+        },
+        {
+          source: '/bot/pair/:slug*',
+          destination: '/bot/index.html',
         },
         {
           source: '/(.*)',

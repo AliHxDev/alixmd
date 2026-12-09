@@ -11,8 +11,10 @@ import { TenantPublicPairPage } from './components/tenant/TenantPublicPairPage';
 import {
   RENDER_BACKEND_URL,
   apiFetch,
+  buildMountedPath,
   getBackendBaseUrl,
   setSavedBackendBaseUrl,
+  stripMountPrefix,
 } from './config/backendUrl';
 import type { BotStatus } from './types';
 
@@ -29,7 +31,8 @@ type ViewMode =
 
 function parsePairSlugFromPath(): string {
   if (typeof window === 'undefined') return '';
-  const match = window.location.pathname.match(/^\/pair\/([a-zA-Z0-9_-]+)/);
+  const cleanPath = stripMountPrefix(window.location.pathname);
+  const match = cleanPath.match(/^\/pair\/([a-zA-Z0-9_-]+)/);
   if (match && match[1]) return match[1].toLowerCase();
   const params = new URLSearchParams(window.location.search);
   return (params.get('pair') || '').toLowerCase();
@@ -37,7 +40,8 @@ function parsePairSlugFromPath(): string {
 
 function getInitialViewMode(): ViewMode {
   if (typeof window === 'undefined') return 'portal';
-  const path = window.location.pathname.toLowerCase();
+  const rawPath = window.location.pathname.toLowerCase();
+  const path = stripMountPrefix(rawPath).toLowerCase();
   const hash = window.location.hash.toLowerCase();
   const params = new URLSearchParams(window.location.search);
 
@@ -60,7 +64,7 @@ function getInitialViewMode(): ViewMode {
   ) {
     return 'tenant-create';
   }
-  if (path.startsWith('/bot/admin') || path.startsWith('/admin') || hash.includes('admin')) {
+  if (rawPath.startsWith('/bot/admin') || path.startsWith('/admin') || hash.includes('admin')) {
     return 'admin';
   }
   if (path.startsWith('/api-status') || hash.includes('api-status')) {
@@ -114,7 +118,10 @@ export default function App() {
     setViewMode(nextMode);
     if (typeof window !== 'undefined' && urlPath) {
       try {
-        window.history.pushState({}, '', urlPath);
+        const targetPath = urlPath.startsWith('/bot')
+          ? urlPath
+          : buildMountedPath(urlPath);
+        window.history.pushState({}, '', targetPath);
       } catch {
         // ignore history error in restricted iframe contexts
       }
@@ -569,10 +576,9 @@ export default function App() {
 
   // MULTI-TENANT 5-STEP BOT CREATOR WIZARD (/create, /signup, /login)
   if (viewMode === 'tenant-create') {
-    const initialTab =
-      typeof window !== 'undefined' && window.location.pathname.toLowerCase().startsWith('/login')
-        ? 'login'
-        : 'signup';
+    const cleanCreatePath =
+      typeof window !== 'undefined' ? stripMountPrefix(window.location.pathname).toLowerCase() : '';
+    const initialTab = cleanCreatePath.startsWith('/login') ? 'login' : 'signup';
     const hasWizardQuery =
       typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('wizard') === '1';

@@ -1,12 +1,83 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "vite",
-  "buildCommand": "cd vercel-pairing-site && npm install && npm run build",
-  "outputDirectory": "vercel-pairing-site/dist",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "headers": [
+    {
+      "source": "/bot",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+        { "key": "CDN-Cache-Control", "value": "no-store" }
+      ]
+    },
+    {
+      "source": "/bot/admin",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+        { "key": "CDN-Cache-Control", "value": "no-store" }
+      ]
+    },
+    {
+      "source": "/bot/config.js",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+        { "key": "CDN-Cache-Control", "value": "no-store" }
+      ]
+    }
+  ],
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://test-bot-deploy.onrender.com/api/:path*"
+      "destination": "https://aligillani-mdbot-50e58574e195.herokuapp.com/api/:path*"
+    },
+    {
+      "source": "/uploads/:path*",
+      "destination": "https://aligillani-mdbot-50e58574e195.herokuapp.com/uploads/:path*"
+    },
+    {
+      "source": "/bot/admin",
+      "destination": "/bot/admin/index.html"
+    },
+    {
+      "source": "/bot/admin/",
+      "destination": "/bot/admin/index.html"
+    },
+    {
+      "source": "/bot",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/bot/",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/bot/create",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/bot/signup",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/bot/login",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/bot/dashboard",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/bot/admindemohx",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/bot/studio",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/bot/pair/:slug*",
+      "destination": "/bot/index.html"
     },
     {
       "source": "/(.*)",
@@ -14,3 +85,4 @@
     }
   ]
 }
+

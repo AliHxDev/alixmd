@@ -29,7 +29,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { apiFetch } from '../../config/backendUrl';
+import { apiFetch, buildMountedPath } from '../../config/backendUrl';
 import {
   TenantPublicPairPage,
   type PublicTenantPayload,
@@ -754,10 +754,10 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
   const slug = customSlug || bundle?.botConfig?.custom_slug || usernameHandle || 'bot';
   const originUrl =
     typeof window !== 'undefined' ? window.location.origin : 'https://botmd.site';
-  const publicPairUrl = `${originUrl}/pair/${slug}`;
-  const studioUrl = `${originUrl}/dashboard`;
-  const referralCreateUrl = `${originUrl}/create?ref=${encodeURIComponent(usernameHandle)}`;
-  const referralPairUrl = `${originUrl}/pair/${slug}?ref=${encodeURIComponent(usernameHandle)}`;
+  const publicPairUrl = `${originUrl}${buildMountedPath(`/pair/${slug}`)}`;
+  const studioUrl = `${originUrl}${buildMountedPath('/dashboard')}`;
+  const referralCreateUrl = `${originUrl}${buildMountedPath('/create')}?ref=${encodeURIComponent(usernameHandle)}`;
+  const referralPairUrl = `${originUrl}${buildMountedPath(`/pair/${slug}`)}?ref=${encodeURIComponent(usernameHandle)}`;
 
   // Construct live preview payload for Web Settings
   const livePreviewPayload: PublicTenantPayload = {

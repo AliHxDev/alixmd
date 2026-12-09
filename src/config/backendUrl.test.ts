@@ -2,8 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   LIVE_RENDER_BACKEND_URL,
+  buildMountedPath,
+  getMountPrefixFromLocation,
   isInvalidOrPreviewBackendUrl,
   resolveEffectiveBackendBaseUrl,
+  stripMountPrefix,
 } from './backendUrl';
 
 test('rejects ephemeral AI Studio preview URLs and legacy Render URLs on external domains', () => {
@@ -71,3 +74,26 @@ test('direct Heroku, localhost, and Cloud Run preview hosts default to same-orig
     ''
   );
 });
+
+test('mount prefix helpers strip /bot and keep aligillani.dev routes inside /bot/*', () => {
+  assert.equal(getMountPrefixFromLocation('/bot/create', 'aligillani.dev'), '/bot');
+  assert.equal(getMountPrefixFromLocation('/bot', 'localhost'), '/bot');
+  assert.equal(getMountPrefixFromLocation('/bot-static/admin', 'localhost'), '/bot-static');
+  assert.equal(getMountPrefixFromLocation('/create', 'aligillani.dev'), '/bot');
+  assert.equal(getMountPrefixFromLocation('/create', 'aligillani-mdbot-50e58574e195.herokuapp.com'), '');
+
+  assert.equal(stripMountPrefix('/bot'), '/');
+  assert.equal(stripMountPrefix('/bot/'), '/');
+  assert.equal(stripMountPrefix('/bot/create'), '/create');
+  assert.equal(stripMountPrefix('/bot/admindemohx'), '/admindemohx');
+  assert.equal(stripMountPrefix('/bot/pair/sigma-bot'), '/pair/sigma-bot');
+  assert.equal(stripMountPrefix('/bot-static/admin'), '/admin');
+  assert.equal(stripMountPrefix('/create'), '/create');
+
+  assert.equal(buildMountedPath('/create', '/bot', 'aligillani.dev'), '/bot/create');
+  assert.equal(buildMountedPath('/dashboard', '/bot', 'aligillani.dev'), '/bot/dashboard');
+  assert.equal(buildMountedPath('/pair/mybot', '/bot', 'aligillani.dev'), '/bot/pair/mybot');
+  assert.equal(buildMountedPath('/bot', '/bot/create', 'aligillani.dev'), '/bot');
+  assert.equal(buildMountedPath('/create', '/create', 'localhost'), '/create');
+});
+

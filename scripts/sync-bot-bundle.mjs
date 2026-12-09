@@ -26,21 +26,22 @@ const sourceHash = computeFrontendSourceHash(rootDir);
 
 function buildHtml({ title, viewMode, isSubdirAdmin }) {
   const defaultAssetBase = isSubdirAdmin ? '../assets' : './assets';
-  const configSrc = `/bot/config.js?v=${bundleVersion}`;
+  const defaultConfigBase = isSubdirAdmin ? '../config.js' : './config.js';
   return `<!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#f6f8fc" />
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
   <title>${title}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@500;600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mono:wght@600&text=%E2%95%AD%E2%94%81%E3%80%94%E3%80%95%E2%95%AE%E2%94%83%E2%95%B0%E2%95%AF&display=swap" rel="stylesheet">
   <style>${cssContent}</style>
-  <script src="${configSrc}"></script>
   <script>
     // ============================================================================
     // ⚡ HEROKU BACKEND API URL CONFIGURATION (Auto same-origin on Heroku)
@@ -54,8 +55,23 @@ function buildHtml({ title, viewMode, isSubdirAdmin }) {
     window.__INITIAL_VIEW_MODE__ = "${viewMode}";
     window.__HIDE_DEPLOY_BAR__ = true;
   </script>
+  <script>
+    (function() {
+      var p = window.location.pathname || '';
+      var v = '?v=${bundleVersion}';
+      var cfgSrc = '${defaultConfigBase}' + v;
+      if (p.indexOf('/bot-static') === 0) {
+        cfgSrc = '/bot-static/config.js' + v;
+      } else if (p.indexOf('/bot') === 0) {
+        cfgSrc = '/bot/config.js' + v;
+      } else {
+        cfgSrc = '/bot/config.js' + v;
+      }
+      document.write('<script src="' + cfgSrc + '"><\\/script>');
+    })();
+  </script>
 </head>
-<body class="bg-[#050811] text-slate-100 antialiased">
+<body class="antialiased">
   <div id="root"></div>
   <script>
     (function() {

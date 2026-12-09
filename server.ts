@@ -179,12 +179,14 @@ function resolveBotBundleDir(): string {
 
 const sendNoCacheHtml = (res: express.Response, filePath: string) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.setHeader('CDN-Cache-Control', 'no-store');
+  res.setHeader('Vercel-CDN-Cache-Control', 'no-store');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Expires', '0');
   res.sendFile(filePath);
 };
 
-// Direct handlers for /bot/admin and /bot so Vercel/Cloudflare proxies never cache stale HTML or 301s
+// Direct handlers for /bot/admin, /bot, and all /bot/* SPA sub-routes so Vercel/Cloudflare proxies never cache stale HTML or 404
 for (const mountPath of ['/bot', '/bot-static']) {
   app.get([`${mountPath}/admin`, `${mountPath}/admin/`], (_req, res, next) => {
     const filePath = path.join(resolveBotBundleDir(), 'admin', 'index.html');
@@ -192,30 +194,79 @@ for (const mountPath of ['/bot', '/bot-static']) {
     next();
   });
 
-  app.get([mountPath, `${mountPath}/`], (_req, res, next) => {
-    const filePath = path.join(resolveBotBundleDir(), 'index.html');
-    if (fs.existsSync(filePath)) return sendNoCacheHtml(res, filePath);
+  app.get(`${mountPath}/config.js`, (_req, res, next) => {
+    const filePath = path.join(resolveBotBundleDir(), 'config.js');
+    if (fs.existsSync(filePath)) {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('CDN-Cache-Control', 'no-store');
+      res.setHeader('Vercel-CDN-Cache-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+      return res.sendFile(filePath);
+    }
     next();
   });
 
+  app.get(
+    [
+      mountPath,
+      `${mountPath}/`,
+      `${mountPath}/create`,
+      `${mountPath}/create/`,
+      `${mountPath}/signup`,
+      `${mountPath}/signup/`,
+      `${mountPath}/login`,
+      `${mountPath}/login/`,
+      `${mountPath}/dashboard`,
+      `${mountPath}/dashboard/`,
+      `${mountPath}/admindemohx`,
+      `${mountPath}/admindemohx/`,
+      `${mountPath}/studio`,
+      `${mountPath}/studio/`,
+      `${mountPath}/pair/:slug`,
+      `${mountPath}/pair/:slug/`,
+    ],
+    (_req, res, next) => {
+      const filePath = path.join(resolveBotBundleDir(), 'index.html');
+      if (fs.existsSync(filePath)) return sendNoCacheHtml(res, filePath);
+      next();
+    }
+  );
+
   app.use(mountPath, (req, res, next) => {
+    const hasVersionParam = typeof req.query?.v === 'string' && req.query.v.length > 0;
     express.static(resolveBotBundleDir(), {
       etag: true,
       lastModified: true,
       setHeaders: (resp, filePath) => {
-        if (filePath.endsWith('.html')) {
+        if (filePath.endsWith('.html') || filePath.endsWith('config.js')) {
           resp.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          resp.setHeader('CDN-Cache-Control', 'no-store');
+          resp.setHeader('Vercel-CDN-Cache-Control', 'no-store');
           resp.setHeader('Pragma', 'no-cache');
           resp.setHeader('Expires', '0');
         } else if (filePath.endsWith('.js') || filePath.endsWith('.css')) {
-          resp.setHeader('Cache-Control', 'public, max-age=3600');
+          if (hasVersionParam) {
+            resp.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else {
+            resp.setHeader('Cache-Control', 'no-cache, must-revalidate');
+          }
         }
       },
-    })(req, res, next);
+    })(req, res, (err?: any) => {
+      if (err) return next(err);
+      // SPA fallback for any clean sub-route under /bot/* unless requesting a missing static asset file
+      const reqPath = (req.path || '').toLowerCase();
+      if (!/\.(js|css|map|png|jpg|jpeg|webp|svg|ico|json|txt|woff2?)$/i.test(reqPath)) {
+        const filePath = path.join(resolveBotBundleDir(), 'index.html');
+        if (fs.existsSync(filePath)) return sendNoCacheHtml(res, filePath);
+      }
+      next();
+    });
   });
 }
 
-// Serve Multi-Tenant Platform routes (/create, /signup, /login, /dashboard, /pair/:slug) in production / Heroku
+// Serve Multi-Tenant Platform routes (/create, /signup, /login, /dashboard, /admindemohx, /studio, /pair/:slug) in production / Heroku
 if (isProd || isExplicitHerokuOrApiOnly) {
   app.get(
     [
@@ -227,6 +278,10 @@ if (isProd || isExplicitHerokuOrApiOnly) {
       '/login/',
       '/dashboard',
       '/dashboard/',
+      '/admindemohx',
+      '/admindemohx/',
+      '/studio',
+      '/studio/',
       '/pair/:slug',
       '/pair/:slug/',
     ],

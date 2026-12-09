@@ -243,3 +243,82 @@ export function installBackendFetchInterceptor(): void {
     // Safe fallback in sandboxed iframes
   }
 }
+
+/**
+ * Resolves the active sub-path mount prefix ('/bot', '/bot-static', or '')
+ * so multi-tenant links and SPA navigation stay inside '/bot/*' when hosted
+ * under a sub-path (like https://aligillani.dev/bot).
+ */
+export function getMountPrefixFromLocation(
+  pathname?: string,
+  hostname?: string
+): '' | '/bot' | '/bot-static' {
+  const path = String(
+    pathname !== undefined
+      ? pathname
+      : typeof window !== 'undefined'
+      ? window.location.pathname || ''
+      : ''
+  ).toLowerCase();
+
+  if (path === '/bot-static' || path.startsWith('/bot-static/')) {
+    return '/bot-static';
+  }
+  if (path === '/bot' || path.startsWith('/bot/')) {
+    return '/bot';
+  }
+
+  const host = String(
+    hostname !== undefined
+      ? hostname
+      : typeof window !== 'undefined'
+      ? window.location.hostname || ''
+      : ''
+  ).toLowerCase();
+
+  if (host === 'aligillani.dev' || host.endsWith('.aligillani.dev')) {
+    return '/bot';
+  }
+
+  return '';
+}
+
+/**
+ * Strips any leading '/bot' or '/bot-static' mount prefix from a pathname
+ * so route matching works identically at '/create' and '/bot/create'.
+ */
+export function stripMountPrefix(pathname: string): string {
+  const raw = String(pathname || '/').trim() || '/';
+  const lower = raw.toLowerCase();
+  if (lower === '/bot-static' || lower === '/bot-static/') return '/';
+  if (lower.startsWith('/bot-static/')) return raw.slice('/bot-static'.length) || '/';
+  if (lower === '/bot' || lower === '/bot/') return '/';
+  if (lower.startsWith('/bot/')) return raw.slice('/bot'.length) || '/';
+  return raw;
+}
+
+/**
+ * Converts a logical app path (e.g. '/create', '/dashboard', '/pair/mybot', '/bot')
+ * into a URL path respecting the active mount prefix ('/bot' on aligillani.dev).
+ */
+export function buildMountedPath(
+  logicalPath: string,
+  pathname?: string,
+  hostname?: string
+): string {
+  const clean = logicalPath.startsWith('/') ? logicalPath : `/${logicalPath}`;
+  const prefix = getMountPrefixFromLocation(pathname, hostname);
+
+  if (!prefix) {
+    return clean;
+  }
+
+  if (clean === '/' || clean === '/bot' || clean === '/bot/') {
+    return prefix;
+  }
+  if (clean.startsWith('/bot/') || clean.startsWith('/bot-static/')) {
+    return clean;
+  }
+  return `${prefix}${clean}`;
+}
+

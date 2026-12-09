@@ -43,7 +43,7 @@ import {
   type PairedEventSnapshot,
 } from '../utils/pairingPortal';
 import type { BotStatus } from '../types';
-import { apiFetch } from '../config/backendUrl';
+import { apiFetch, buildMountedPath } from '../config/backendUrl';
 import { sanitizePairingCode, normalizePairingCodeDraft, formatPairingCode, validatePhoneNumber } from '../utils/phone';
 import { CommandsDirectoryPage } from './CommandsDirectoryPage';
 import { Pairing2DScene } from './Pairing2DScene';
@@ -952,7 +952,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                   All {FEI_COMMANDS_CATALOG.length} Commands →
                 </button>
                 <a
-                  href="/create"
+                  href={buildMountedPath('/create')}
                   onClick={(e) => {
                     if (onOpenCreateBot) {
                       e.preventDefault();
@@ -979,7 +979,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                 Live Servers
               </a>
               <a
-                href="/create"
+                href={buildMountedPath('/create')}
                 onClick={(e) => {
                   if (onOpenCreateBot) {
                     e.preventDefault();
