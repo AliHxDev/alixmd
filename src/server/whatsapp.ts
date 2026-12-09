@@ -11991,10 +11991,124 @@ class WhatsAppService {
     return { qr: qrString, expiresIn: 60, companionMode };
   }
 
-  public async sendMessage(recipient: string, text: string): Promise<{ success: boolean; messageId: string }> {
-    if (!this.sock || this.connectionState !== 'open') {
-      throw new Error('WhatsApp is not currently connected. Please ensure the bot is online.');
+  /**
+   * Resolves a connected socket's own authenticated WhatsApp phone number & Self-DM JID
+   * strictly from its paired credentials (`authState.creds.me.id` / `sock.user.id`).
+   * Guarantees that `sock.sendMessage(selfJid, ...)` can ONLY ever deliver into that
+   * user's own private Self-DM ("You" / Message Yourself) and NEVER from one user's number to another.
+   */
+  private resolveSocketAuthenticatedSelf(
+     candidateSock: WASocket | null | undefined
+  ): { phone: string; selfJid: string; displayName: string } | null {
+    if (!candidateSock || typeof candidateSock.sendMessage !== 'function') return null;
+    const ws = (candidateSock as any).ws;
+    const wsState = ws?.readyState;
+    if (wsState === 2 || wsState === 3 || ws?.isOpen === false) return null;
+
+    const creds = (candidateSock as any)?.authState?.creds;
+    if (creds && !this.isCredsPaired(creds)) {
+      return null;
     }
+
+    const rawMeId = String(creds?.me?.id || candidateSock.user?.id || '').trim();
+    if (!rawMeId || rawMeId.endsWith('@lid')) {
+      return null;
+    }
+
+    const cleanPhone = rawMeId.split(':')[0].split('@')[0].replace(/\D/g, '');
+    if (!/^\d{7,16}$/.test(cleanPhone)) {
+      return null;
+    }
+
+    const rawName = String(creds?.me?.name || candidateSock.user?.name || '').trim();
+    const displayName = rawName && rawName !== '~' ? rawName : `+${cleanPhone}`;
+
+    return {
+      phone: cleanPhone,
+      selfJid: `${cleanPhone}@s.whatsapp.net`,
+      displayName,
+    };
+  }
+
+  /**
+   * Collects every live, authenticated WhatsApp session on this server keyed by
+   * its own verified phone number.
+   */
+  public getLiveSelfSessionMap(): Map<
+    string,
+    { phone: string; selfJid: string; displayName: string; sock: WASocket; isPrimary: boolean }
+  > {
+    const liveSelfSessions = new Map<
+      string,
+      { phone: string; selfJid: string; displayName: string; sock: WASocket; isPrimary: boolean }
+    >();
+
+    const accountsByPhone = new Map<string, string>();
+    try {
+      for (const acc of botDb.getConnectedAccounts()) {
+        const cleanAcc = String(acc.phone_number || '').replace(/\D/g, '');
+        if (cleanAcc && acc.display_name && acc.display_name !== '~') {
+          accountsByPhone.set(cleanAcc, acc.display_name);
+        }
+      }
+    } catch {}
+
+    // 1. Primary connected session -> delivers strictly to primary's own "You" Self-DM
+    if (this.sock && this.connectionState === 'open') {
+      const selfInfo = this.resolveSocketAuthenticatedSelf(this.sock);
+      if (selfInfo) {
+        const dbName = accountsByPhone.get(selfInfo.phone);
+        liveSelfSessions.set(selfInfo.phone, {
+          phone: selfInfo.phone,
+          selfJid: selfInfo.selfJid,
+          displayName:
+            selfInfo.displayName !== `+${selfInfo.phone}`
+              ? selfInfo.displayName
+              : dbName || selfInfo.displayName,
+          sock: this.sock,
+          isPrimary: true,
+        });
+      }
+    }
+
+    // 2. Every live secondary/paired user session -> delivers strictly from their OWN socket into their OWN "You" Self-DM
+    for (const [, info] of this.secondarySessions.entries()) {
+      if (!info?.sock) continue;
+      const selfInfo = this.resolveSocketAuthenticatedSelf(info.sock);
+      if (!selfInfo) continue;
+      if (liveSelfSessions.has(selfInfo.phone)) continue;
+
+      const dbName = accountsByPhone.get(selfInfo.phone);
+      liveSelfSessions.set(selfInfo.phone, {
+        phone: selfInfo.phone,
+        selfJid: selfInfo.selfJid,
+        displayName:
+          selfInfo.displayName !== `+${selfInfo.phone}`
+            ? selfInfo.displayName
+            : dbName || selfInfo.displayName,
+        sock: info.sock,
+        isPrimary: false,
+      });
+    }
+
+    return liveSelfSessions;
+  }
+
+  public hasLiveSelfSession(phone: string): boolean {
+    const cleanPhone = normalizePhoneNumber(phone).replace(/\D/g, '');
+    if (!cleanPhone) return false;
+    return this.getLiveSelfSessionMap().has(cleanPhone);
+  }
+
+  /**
+   * Dispatches a direct admin message strictly into the target connected user's OWN private
+   * Self-DM ("You" / Private Inbox) using that user's own connected session socket.
+   * NEVER sends from another user's phone number.
+   */
+  public async sendMessage(
+    recipient: string,
+    text: string
+  ): Promise<{ success: boolean; messageId: string; phone: string; selfJid: string }> {
     if (!recipient || !recipient.trim()) {
       throw new Error('Recipient number is required.');
     }
@@ -12005,125 +12119,162 @@ class WhatsAppService {
       throw new Error('Message length exceeds the 4096 character limit.');
     }
 
-    const clean = normalizePhoneNumber(recipient);
-    const targetJid = clean.includes('@') ? clean : `${clean}@s.whatsapp.net`;
+    const cleanPhone = normalizePhoneNumber(recipient).replace(/\D/g, '');
+    if (!cleanPhone || !/^\d{7,16}$/.test(cleanPhone)) {
+      throw new Error('Invalid recipient phone number.');
+    }
+
+    const liveSessions = this.getLiveSelfSessionMap();
+    const targetSession = liveSessions.get(cleanPhone);
+    if (!targetSession) {
+      const notConnectedErr: any = new Error(
+        `Number +${cleanPhone} is not currently connected to the bot. Messages are only delivered into connected users' private inbox (Self-DM) using their own session so no message ever goes from another person's number.`
+      );
+      notConnectedErr.code = 'USER_NOT_CONNECTED_LOCALLY';
+      throw notConnectedErr;
+    }
 
     try {
-      const sent = await this.sock.sendMessage(targetJid, { text: text.trim() });
-      const msgId = sent?.key?.id || `out_${Date.now()}`;
+      const sent = await withTimeout(
+        targetSession.sock.sendMessage(targetSession.selfJid, { text: text.trim() }),
+        15_000,
+        `Private Self-DM send timed out for +${cleanPhone}`
+      );
+      const msgId = sent?.key?.id || `self_out_${Date.now()}`;
       if (sent?.key?.id) {
         this.botSentMessageIds.add(sent.key.id);
       }
       this.lastActivityAt = Date.now();
 
-      this.addLog(`Dispatched message to +${clean} via admin message center`, 'success');
-      return { success: true, messageId: msgId };
+      this.addLog(
+        `Dispatched message into +${cleanPhone}'s private inbox (Self-DM) via their own session`,
+        'success'
+      );
+      return {
+        success: true,
+        messageId: msgId,
+        phone: cleanPhone,
+        selfJid: targetSession.selfJid,
+      };
     } catch (err: any) {
-      this.addLog(`Failed to dispatch message to +${clean}: ${err.message}`, 'error');
-      throw new Error(`WhatsApp API rejected message: ${err.message}`);
+      this.addLog(`Failed to dispatch private Self-DM to +${cleanPhone}: ${err.message}`, 'error');
+      throw new Error(`WhatsApp API rejected private inbox message: ${err.message}`);
     }
   }
 
-  public async getBroadcastRecipients(): Promise<{ jid: string; name: string; isGroup: boolean }[]> {
-    const list: { jid: string; name: string; isGroup: boolean }[] = [];
-    const seen = new Set<string>();
+  /**
+   * Lists all live connected WhatsApp user numbers on this server eligible for
+   * Private Inbox (Self-DM) dispatch.
+   */
+  public async getBroadcastRecipients(): Promise<
+    { phone: string; jid: string; name: string; isGroup: boolean; isPrimary: boolean }[]
+  > {
+    const liveSessions = this.getLiveSelfSessionMap();
+    const list: { phone: string; jid: string; name: string; isGroup: boolean; isPrimary: boolean }[] = [];
 
-    // Fetch participating groups from live Baileys socket if connected
-    if (this.sock && this.connectionState === 'open') {
-      try {
-        const groups = await this.sock.groupFetchAllParticipating();
-        for (const [gid, meta] of Object.entries(groups)) {
-          if (!seen.has(gid)) {
-            seen.add(gid);
-            list.push({
-              jid: gid,
-              name: (meta as any).subject || 'Group Chat',
-              isGroup: true,
-            });
-          }
-        }
-      } catch {
-        // ignore
-      }
+    for (const session of liveSessions.values()) {
+      list.push({
+        phone: session.phone,
+        jid: session.selfJid,
+        name: session.displayName || `+${session.phone}`,
+        isGroup: false,
+        isPrimary: session.isPrimary,
+      });
     }
 
     return list;
   }
 
+  /**
+   * Broadcasts an announcement message strictly into EVERY connected user's own private
+   * Self-DM ("You" / Private Inbox) using each user's own connected session socket.
+   * NEVER sends from one user's phone number to other numbers.
+   */
   public async broadcastMessage(
     text: string,
-    options?: { targetType?: 'all' | 'groups' | 'contacts'; customJids?: string[] }
-  ): Promise<{ total: number; sent: number; failed: number; errors: string[] }> {
-    if (!this.sock || this.connectionState !== 'open') {
-      throw new Error('WhatsApp is not currently connected. Please link your session first.');
+    options?: {
+      targetType?: 'all' | 'groups' | 'contacts';
+      customJids?: string[];
+      allowEmpty?: boolean;
     }
+  ): Promise<{ total: number; sent: number; failed: number; recipients: string[]; errors: string[] }> {
     if (!text || !text.trim()) {
       throw new Error('Broadcast message text cannot be empty.');
     }
+    if (text.length > 4096) {
+      throw new Error('Message length exceeds the 4096 character limit.');
+    }
 
-    let targets: { jid: string; name: string; isGroup: boolean }[] = [];
+    const liveSessions = this.getLiveSelfSessionMap();
+    let targets = Array.from(liveSessions.values());
 
     if (options?.customJids && options.customJids.length > 0) {
-      targets = options.customJids.map((j) => {
-        const clean = normalizePhoneNumber(j);
-        return {
-          jid: j.includes('@') ? j : `${clean}@s.whatsapp.net`,
-          name: `+${clean}`,
-          isGroup: j.endsWith('@g.us'),
-        };
-      });
-    } else {
-      const all = await this.getBroadcastRecipients();
-      if (options?.targetType === 'groups') {
-        targets = all.filter((x) => x.isGroup);
-      } else if (options?.targetType === 'contacts') {
-        targets = all.filter((x) => !x.isGroup);
-      } else {
-        targets = all;
-      }
+      const wantedPhones = new Set(
+        options.customJids
+          .map((j) => normalizePhoneNumber(String(j || '')).replace(/\D/g, ''))
+          .filter(Boolean)
+      );
+      targets = targets.filter((t) => wantedPhones.has(t.phone));
     }
 
     if (targets.length === 0) {
-      throw new Error('No contacts or chats found in bot memory to broadcast to. You can send to an individual number or enter custom numbers.');
+      if (options?.allowEmpty) {
+        return { total: 0, sent: 0, failed: 0, recipients: [], errors: [] };
+      }
+      throw new Error(
+        'No connected WhatsApp numbers are currently online to receive the broadcast.'
+      );
     }
 
     let sent = 0;
     let failed = 0;
+    const recipients: string[] = [];
     const errors: string[] = [];
 
-    this.addLog(`Broadcasting message to ${targets.length} recipients...`, 'info');
+    this.addLog(
+      `Broadcasting message into ${targets.length} connected user(s)' own private inbox (Self-DM)...`,
+      'info'
+    );
 
     for (const target of targets) {
       try {
-        const sentResult = await this.sock.sendMessage(target.jid, { text: text.trim() });
-        const msgId = sentResult?.key?.id || `bcast_${Date.now()}_${Math.random()}`;
+        const sentResult = await withTimeout(
+          target.sock.sendMessage(target.selfJid, { text: text.trim() }),
+          15_000,
+          `Private Self-DM broadcast timed out for +${target.phone}`
+        );
         if (sentResult?.key?.id) {
           this.botSentMessageIds.add(sentResult.key.id);
         }
 
         sent++;
+        recipients.push(target.selfJid);
         this.lastActivityAt = Date.now();
 
-        // Safe delay to stay below WhatsApp anti-spam triggers
-        await new Promise((r) => setTimeout(r, 400));
+        // Safe delay between sessions
+        await new Promise((r) => setTimeout(r, 250));
       } catch (err: any) {
         failed++;
-        errors.push(`${target.name}: ${err.message}`);
+        errors.push(`+${target.phone}: ${err?.message || 'Socket error'}`);
       }
     }
 
-    this.addLog(`Broadcast dispatch completed: ${sent} sent, ${failed} failed (Total: ${targets.length})`, 'success');
+    this.addLog(
+      `Private inbox broadcast completed: ${sent} sent, ${failed} failed (Total: ${targets.length})`,
+      'success'
+    );
     return {
       total: targets.length,
       sent,
       failed,
+      recipients,
       errors: errors.slice(0, 5),
     };
   }
 
   /**
-   * Send WhatsApp notification directly inside each connected number's own Self-DM ("You")
-   * using that user's own live WhatsApp session socket (never sent from the host number to other users).
+   * Send WhatsApp notification directly inside each connected number's own Self-DM ("You" / Private Inbox)
+   * using that user's own live authenticated WhatsApp session socket (never sent from another number).
    */
   public async notifyNewCommand(command: {
     name: string;
@@ -12135,62 +12286,10 @@ class WhatsAppService {
     const defaultPrefix = settings.prefix || '.';
     const defaultBotName = settings.bot_name || 'ALI-MD BOT';
 
-    // Collect every live connected session so each user receives the alert in their own "You" DM
-    const liveSelfSessions = new Map<
-      string,
-      { phone: string; selfJid: string; sock: WASocket; sessionId: string }
-    >();
-
-    const isSocketOpen = (candidateSock: any): boolean => {
-      if (!candidateSock || typeof candidateSock.sendMessage !== 'function') return false;
-      const ws = candidateSock.ws;
-      const wsState = ws?.readyState;
-      if (wsState === 2 || wsState === 3 || ws?.isOpen === false) return false;
-      return true;
-    };
-
-    // 1. Primary connected session -> delivers to primary's own "You" DM
-    if (this.sock && this.connectionState === 'open' && isSocketOpen(this.sock)) {
-      const sockPhone = String((this.sock as any)?.user?.id || '')
-        .split(':')[0]
-        .split('@')[0]
-        .replace(/\D/g, '');
-      const cleanPhone = sockPhone || String(this.phoneNumber || '').replace(/\D/g, '');
-      const selfJid = cleanPhone ? `${cleanPhone}@s.whatsapp.net` : this.userJid || '';
-      if (selfJid) {
-        const key = cleanPhone || selfJid;
-        liveSelfSessions.set(key, {
-          phone: cleanPhone || 'primary',
-          selfJid,
-          sock: this.sock,
-          sessionId: cleanPhone || 'primary',
-        });
-      }
-    }
-
-    // 2. Every live secondary/paired user session -> delivers from their OWN socket into their OWN "You" DM
-    for (const [phoneKey, info] of this.secondarySessions.entries()) {
-      if (!info?.sock || !isSocketOpen(info.sock)) continue;
-      const sockPhone = String((info.sock as any)?.user?.id || '')
-        .split(':')[0]
-        .split('@')[0]
-        .replace(/\D/g, '');
-      const cleanPhone = sockPhone || String(phoneKey || '').replace(/\D/g, '');
-      if (!cleanPhone) continue;
-      if (liveSelfSessions.has(cleanPhone)) continue;
-
-      liveSelfSessions.set(cleanPhone, {
-        phone: cleanPhone,
-        selfJid: `${cleanPhone}@s.whatsapp.net`,
-        sock: info.sock,
-        sessionId: cleanPhone,
-      });
-    }
-
-    const targets = Array.from(liveSelfSessions.values());
+    const targets = Array.from(this.getLiveSelfSessionMap().values());
     if (targets.length === 0) {
       this.addLog(
-        `Command notification skipped for .${command.name}: No live connected WhatsApp sessions found.`,
+        `Command notification skipped for .${command.name}: No live connected WhatsApp sessions found on this node.`,
         'info'
       );
       return { total: 0, sent: 0, failed: 0, recipients: [] };
@@ -12201,7 +12300,7 @@ class WhatsAppService {
     const recipientList: string[] = [];
 
     this.addLog(
-      `📢 Dispatching new command .${command.name} notification to ${targets.length} connected session(s) in their own "You" DM...`,
+      `📢 Dispatching new command .${command.name} notification to ${targets.length} connected session(s) in their own private "You" Self-DM...`,
       'info'
     );
 

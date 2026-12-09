@@ -1476,6 +1476,96 @@ apiRouter.get('/cluster/worker-vault', requireClusterAuth, async (req: Request, 
   }
 });
 
+apiRouter.post('/cluster/messages/send', requireClusterAuth, async (req: Request, res: Response) => {
+  try {
+    const { recipient, message } = req.body || {};
+    const result = await whatsappService.sendMessage(String(recipient || ''), String(message || ''));
+    res.json({
+      success: true,
+      data: result,
+    });
+  } catch (err: any) {
+    const isNotConnected = err?.code === 'USER_NOT_CONNECTED_LOCALLY';
+    res.status(isNotConnected ? 404 : 500).json({
+      success: false,
+      code: err?.code,
+      error: err?.message || 'Failed to send private Self-DM on worker',
+    });
+  }
+});
+
+apiRouter.post('/cluster/messages/broadcast', requireClusterAuth, async (req: Request, res: Response) => {
+  try {
+    const { message, customRecipients } = req.body || {};
+    const result = await whatsappService.broadcastMessage(String(message || ''), {
+      customJids: Array.isArray(customRecipients) ? customRecipients : undefined,
+      allowEmpty: true,
+    });
+    res.json({
+      success: true,
+      data: result,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to broadcast private Self-DM on worker',
+    });
+  }
+});
+
+apiRouter.post('/cluster/commands/notify', requireClusterAuth, async (req: Request, res: Response) => {
+  try {
+    const { command } = req.body || {};
+    if (!command || typeof command !== 'object' || !command.name) {
+      return res.status(400).json({ success: false, error: 'Valid command object required.' });
+    }
+    const result = await whatsappService.notifyNewCommand({
+      name: String(command.name),
+      description: String(command.description || ''),
+      category: String(command.category || 'General'),
+      aliases: command.aliases ? String(command.aliases) : undefined,
+    });
+    res.json({
+      success: true,
+      data: result,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to dispatch command notification on worker',
+    });
+  }
+});
+
+async function dispatchNewCommandNotificationAcrossCluster(command: {
+  name: string;
+  description: string;
+  category: string;
+  aliases?: string;
+}): Promise<{ total: number; sent: number; failed: number; recipients: string[] }> {
+  const settings = botDb.getSettings();
+  const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+  const selfOrigin = resolvePrimaryPublicUrl();
+
+  const [localRes, remoteRes] = await Promise.all([
+    whatsappService.notifyNewCommand(command),
+    rawWorkers
+      ? clusterBalancer.broadcastCommandNotifyToWorkers({
+          rawWorkerUrls: rawWorkers,
+          selfOrigin,
+          command,
+        })
+      : Promise.resolve({ total: 0, sent: 0, failed: 0, recipients: [] as string[] }),
+  ]);
+
+  return {
+    total: localRes.total + remoteRes.total,
+    sent: localRes.sent + remoteRes.sent,
+    failed: localRes.failed + remoteRes.failed,
+    recipients: [...localRes.recipients, ...remoteRes.recipients],
+  };
+}
+
 // Reset session and delete credentials
 apiRouter.post('/bot/reset', async (_req: Request, res: Response) => {
   try {
@@ -1930,11 +2020,11 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
     whatsappService.scheduleCloudVaultSync(1500, true);
     scheduleClusterPushSync();
 
-    // If user selected the option to notify connected numbers, send WhatsApp announcement
+    // If user selected the option to notify connected numbers, send WhatsApp announcement into each user's private Self-DM
     let notificationResult: any = null;
     if (notifyUsers === true) {
       try {
-        notificationResult = await whatsappService.notifyNewCommand({
+        notificationResult = await dispatchNewCommandNotificationAcrossCluster({
           name: cmd.name,
           description: cmd.description,
           category: cmd.category,
@@ -1943,7 +2033,7 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
         if (notificationResult && notificationResult.sent > 0) {
           botDb.logAudit(
             'NOTIFY_NEW_COMMAND',
-            `Sent WhatsApp announcement for new command .${cmd.name} to ${notificationResult.sent} connected numbers`,
+            `Sent private Self-DM announcement for new command .${cmd.name} to ${notificationResult.sent} connected numbers`,
             ip
           );
         }
@@ -1957,7 +2047,7 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
       data: cmd,
       notification: notificationResult,
       message: notificationResult && notificationResult.sent > 0
-        ? `Command .${cmd.name} created and announcement sent to ${notificationResult.sent} connected users!`
+        ? `Command .${cmd.name} created and announcement sent to ${notificationResult.sent} connected users' private inbox!`
         : `Command .${cmd.name} created successfully.`,
     });
   } catch (err: any) {
@@ -1965,7 +2055,7 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
   }
 });
 
-// Broadcast WhatsApp notification for an existing command to all connected numbers
+// Broadcast WhatsApp notification for an existing command to all connected numbers' private Self-DM
 apiRouter.post('/admin/commands/:id/notify', requireAdminAuth, async (req: Request, res: Response) => {
   const id = parseInt(req.params.id, 10);
   if (isNaN(id)) {
@@ -1978,7 +2068,7 @@ apiRouter.post('/admin/commands/:id/notify', requireAdminAuth, async (req: Reque
   }
 
   try {
-    const result = await whatsappService.notifyNewCommand({
+    const result = await dispatchNewCommandNotificationAcrossCluster({
       name: cmd.name,
       description: cmd.description,
       category: cmd.category,
@@ -1988,14 +2078,14 @@ apiRouter.post('/admin/commands/:id/notify', requireAdminAuth, async (req: Reque
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
       'MANUAL_COMMAND_NOTIFY',
-      `Broadcasted announcement for .${cmd.name} to ${result.sent} recipients (${result.failed} failed)`,
+      `Broadcasted private Self-DM announcement for .${cmd.name} to ${result.sent} connected users (${result.failed} failed)`,
       ip
     );
 
     res.json({
       success: true,
       data: result,
-      message: `Announcement for .${cmd.name} sent to ${result.sent} connected recipients!`,
+      message: `Announcement for .${cmd.name} sent to ${result.sent} connected users' private inbox!`,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Failed to dispatch command notification' });
@@ -2192,7 +2282,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
     let notificationResult: any = null;
     if (notifyUsers === true) {
       try {
-        notificationResult = await whatsappService.notifyNewCommand({
+        notificationResult = await dispatchNewCommandNotificationAcrossCluster({
           name: updated.name,
           description: updated.description,
           category: updated.category,
@@ -2206,7 +2296,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
     return res.json({
       success: true,
       message: notificationResult && notificationResult.sent > 0
-        ? `Command .${name} updated and announcement sent to ${notificationResult.sent} connected users!`
+        ? `Command .${name} updated and announcement sent to ${notificationResult.sent} connected users' private inbox!`
         : `Command .${name} successfully updated and re-registered!`,
       data: updated,
       notification: notificationResult,
@@ -2237,7 +2327,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
     let notificationResult: any = null;
     if (notifyUsers === true) {
       try {
-        notificationResult = await whatsappService.notifyNewCommand({
+        notificationResult = await dispatchNewCommandNotificationAcrossCluster({
           name: cmd.name,
           description: cmd.description,
           category: cmd.category,
@@ -2251,7 +2341,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
     res.json({
       success: true,
       message: notificationResult && notificationResult.sent > 0
-        ? `Command .${name} added to menu and announcement sent to ${notificationResult.sent} connected users!`
+        ? `Command .${name} added to menu and announcement sent to ${notificationResult.sent} connected users' private inbox!`
         : `Command .${name} successfully validated, registered, and added to the menu!`,
       data: cmd,
       notification: notificationResult,
@@ -2382,10 +2472,10 @@ apiRouter.post('/admin/master-prompt/generate', requireAdminAuth, (req: Request,
 });
 
 // ==========================================
-// MESSAGE CENTER ENDPOINTS
+// MESSAGE CENTER ENDPOINTS (Private Self-DM Inbox Only)
 // ==========================================
 
-// Send WhatsApp message to explicit recipient
+// Send WhatsApp message directly into a single connected user's own private Self-DM ("You" inbox)
 apiRouter.post('/admin/messages/send', requireAdminAuth, async (req: Request, res: Response) => {
   const { recipient, message } = req.body || {};
 
@@ -2404,38 +2494,139 @@ apiRouter.post('/admin/messages/send', requireAdminAuth, async (req: Request, re
     });
   }
 
+  const targetPhone = validation.normalized;
+  const trimmedMsg = message.trim();
+  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+
   try {
-    const result = await whatsappService.sendMessage(validation.normalized, message.trim());
-    return res.json({
-      success: true,
-      data: {
-        messageId: result.messageId,
-        recipient: validation.normalized,
-        sentAt: Date.now(),
-      },
+    // 1. If user is connected locally on Server 1, dispatch via their own local socket into their own Self-DM
+    if (whatsappService.hasLiveSelfSession(targetPhone)) {
+      const result = await whatsappService.sendMessage(targetPhone, trimmedMsg);
+      botDb.logAudit(
+        'SEND_PRIVATE_MESSAGE',
+        `Dispatched message into +${targetPhone}'s private inbox (Server 1)`,
+        ip
+      );
+      return res.json({
+        success: true,
+        data: {
+          messageId: result.messageId,
+          recipient: targetPhone,
+          selfJid: result.selfJid,
+          serverName: 'Server 1 (Primary)',
+          sentAt: Date.now(),
+        },
+      });
+    }
+
+    // 2. Otherwise check online remote worker servers (Server 2, Server 3, ...)
+    const settings = botDb.getSettings();
+    const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+    const selfOrigin = resolvePrimaryPublicUrl();
+    const workers = rawWorkers
+      ? await clusterBalancer.getOrProbeWorkers(rawWorkers, selfOrigin, false, 15_000)
+      : [];
+    const onlineWorkers = workers.filter((w) => w.online && w.url);
+
+    for (let i = 0; i < onlineWorkers.length; i++) {
+      const w = onlineWorkers[i];
+      const forwarded = await clusterBalancer.forwardPrivateMessageToWorker({
+        workerUrl: w.url,
+        recipient: targetPhone,
+        message: trimmedMsg,
+      });
+      if (forwarded.ok) {
+        botDb.logAudit(
+          'SEND_PRIVATE_MESSAGE',
+          `Dispatched message into +${targetPhone}'s private inbox (${w.name})`,
+          ip
+        );
+        return res.json({
+          success: true,
+          data: {
+            messageId: forwarded.messageId || `worker_self_${Date.now()}`,
+            recipient: targetPhone,
+            selfJid: forwarded.selfJid || `${targetPhone}@s.whatsapp.net`,
+            serverName: w.name,
+            sentAt: Date.now(),
+          },
+        });
+      }
+    }
+
+    return res.status(404).json({
+      success: false,
+      error: `Number +${targetPhone} is not currently connected to the bot. Messages are only delivered into connected users' private inbox (Self-DM) using their own session so no message ever goes from someone else's number.`,
     });
   } catch (err: any) {
     return res.status(500).json({
       success: false,
-      error: err.message || 'Failed to dispatch message to WhatsApp servers.',
+      error: err.message || 'Failed to dispatch message to user private inbox.',
     });
   }
 });
 
-// Get broadcast recipients count and audience preview
+// Get all live connected numbers across Server 1 + all online Worker Servers for private inbox dispatch
 apiRouter.get('/admin/messages/recipients', requireAdminAuth, async (_req: Request, res: Response) => {
   try {
-    const recipients = await whatsappService.getBroadcastRecipients();
-    const groups = recipients.filter((r) => r.isGroup);
-    const contacts = recipients.filter((r) => !r.isGroup);
+    const localRecipients = await whatsappService.getBroadcastRecipients();
+    const combined: Array<{
+      phone: string;
+      jid: string;
+      name: string;
+      isGroup: boolean;
+      serverId: string;
+      serverName: string;
+    }> = [];
+    const seenPhones = new Set<string>();
+
+    for (const r of localRecipients) {
+      const clean = String(r.phone || r.jid.split('@')[0]).replace(/\D/g, '');
+      if (!clean || seenPhones.has(clean)) continue;
+      seenPhones.add(clean);
+      combined.push({
+        phone: clean,
+        jid: r.jid,
+        name: r.name || `+${clean}`,
+        isGroup: false,
+        serverId: '1',
+        serverName: 'Server 1 (Primary)',
+      });
+    }
+
+    const settings = botDb.getSettings();
+    const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+    const selfOrigin = resolvePrimaryPublicUrl();
+    if (rawWorkers) {
+      const workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, selfOrigin, false, 15_000);
+      const remoteResults = workers.length > 0 ? await clusterBalancer.fetchAllClusterSessions(workers) : [];
+      for (const workerRes of remoteResults) {
+        if (!workerRes.online) continue;
+        for (const s of workerRes.sessions || []) {
+          if (s.connectionStatus !== 'open') continue;
+          const clean = String(s.phoneNumber || '').replace(/\D/g, '');
+          if (!clean || !/^\d{7,16}$/.test(clean) || seenPhones.has(clean)) continue;
+          seenPhones.add(clean);
+          combined.push({
+            phone: clean,
+            jid: `${clean}@s.whatsapp.net`,
+            name: s.displayName && s.displayName !== '~' ? s.displayName : `+${clean}`,
+            isGroup: false,
+            serverId: workerRes.serverId,
+            serverName: workerRes.serverName,
+          });
+        }
+      }
+    }
 
     return res.json({
       success: true,
       data: {
-        total: recipients.length,
-        groupsCount: groups.length,
-        contactsCount: contacts.length,
-        recipients: recipients.slice(0, 50),
+        total: combined.length,
+        groupsCount: 0,
+        contactsCount: combined.length,
+        connectedNumbersCount: combined.length,
+        recipients: combined,
       },
     });
   } catch (err: any) {
@@ -2443,7 +2634,7 @@ apiRouter.get('/admin/messages/recipients', requireAdminAuth, async (_req: Reque
   }
 });
 
-// Broadcast message to all chats, groups, or audience
+// Broadcast message into ALL connected numbers' own private Self-DM ("You" inbox) across Server 1 + Worker Servers
 apiRouter.post('/admin/messages/broadcast', requireAdminAuth, async (req: Request, res: Response) => {
   const { message, targetType, customRecipients } = req.body || {};
 
@@ -2460,17 +2651,61 @@ apiRouter.post('/admin/messages/broadcast', requireAdminAuth, async (req: Reques
       customJids = customRecipients;
     }
 
-    const result = await whatsappService.broadcastMessage(message.trim(), {
-      targetType: targetType || 'all',
-      customJids,
-    });
+    const settings = botDb.getSettings();
+    const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+    const selfOrigin = resolvePrimaryPublicUrl();
+
+    const [localRes, remoteRes] = await Promise.all([
+      whatsappService.broadcastMessage(message.trim(), {
+        targetType: targetType || 'all',
+        customJids,
+        allowEmpty: true,
+      }),
+      rawWorkers
+        ? clusterBalancer.broadcastPrivateMessageToWorkers({
+            rawWorkerUrls: rawWorkers,
+            selfOrigin,
+            message: message.trim(),
+            customRecipients: customJids,
+          })
+        : Promise.resolve({
+            total: 0,
+            sent: 0,
+            failed: 0,
+            recipients: [] as string[],
+            errors: [] as string[],
+          }),
+    ]);
+
+    const total = localRes.total + remoteRes.total;
+    const sent = localRes.sent + remoteRes.sent;
+    const failed = localRes.failed + remoteRes.failed;
+    const recipients = [...localRes.recipients, ...remoteRes.recipients];
+    const errors = [...localRes.errors, ...remoteRes.errors].slice(0, 5);
+
+    if (total === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'No connected WhatsApp numbers are currently online to receive the broadcast.',
+      });
+    }
 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
-    botDb.logAudit('BROADCAST_MESSAGE', `Dispatched broadcast to ${result.sent} recipients (${result.failed} failed)`, ip);
+    botDb.logAudit(
+      'BROADCAST_PRIVATE_MESSAGE',
+      `Dispatched private Self-DM broadcast to ${sent}/${total} connected numbers (${failed} failed)`,
+      ip
+    );
 
     return res.json({
       success: true,
-      data: result,
+      data: {
+        total,
+        sent,
+        failed,
+        recipients,
+        errors,
+      },
     });
   } catch (err: any) {
     return res.status(500).json({

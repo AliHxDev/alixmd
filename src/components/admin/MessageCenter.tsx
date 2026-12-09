@@ -2,7 +2,6 @@ import React, { useState, useEffect, useCallback } from 'react';
 import {
   Send,
   Smartphone,
-  MessageSquare,
   AlertCircle,
   CheckCircle2,
   Loader2,
@@ -11,10 +10,9 @@ import {
   User,
   Radio,
   Clock,
-  Filter,
   Sparkles,
-  Check,
   RefreshCw,
+  Lock,
 } from 'lucide-react';
 import { validatePhoneNumber } from '../../utils/phone.ts';
 import { apiFetch } from '../../config/backendUrl';
@@ -27,15 +25,21 @@ interface MessageCenterProps {
   onBroadcastMessage?: (message: string, targetType: 'all' | 'groups' | 'contacts') => Promise<any>;
 }
 
+interface ConnectedRecipient {
+  phone?: string;
+  jid: string;
+  name?: string;
+  isGroup: boolean;
+  isPrimary?: boolean;
+  serverId?: string;
+  serverName?: string;
+}
+
 interface RecipientStats {
   total: number;
   groupsCount: number;
   contactsCount: number;
-  recipients: Array<{
-    jid: string;
-    name?: string;
-    isGroup: boolean;
-  }>;
+  recipients: ConnectedRecipient[];
 }
 
 export const MessageCenter: React.FC<MessageCenterProps> = ({
@@ -45,14 +49,13 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
   onSendMessage,
   onBroadcastMessage,
 }) => {
-  // Mode: 'single' (Single Phone Number) or 'broadcast' (All Contacts / Groups)
+  // Mode: 'single' (Single Connected User Private Inbox) or 'broadcast' (All Connected Numbers Private Inbox)
   const [mode, setMode] = useState<'single' | 'broadcast'>('single');
 
   // Single recipient state
   const [recipient, setRecipient] = useState('');
 
-  // Broadcast state
-  const [broadcastTarget, setBroadcastTarget] = useState<'all' | 'groups' | 'contacts'>('all');
+  // Connected numbers audience state
   const [recipientStats, setRecipientStats] = useState<RecipientStats | null>(null);
   const [isLoadingRecipients, setIsLoadingRecipients] = useState(false);
   const [confirmBroadcast, setConfirmBroadcast] = useState(false);
@@ -73,7 +76,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
     };
   } | null>(null);
 
-  // Fetch recipients audience stats
+  // Fetch connected numbers from Server 1 + all online Cluster Workers
   const fetchRecipients = useCallback(async () => {
     setIsLoadingRecipients(true);
     try {
@@ -90,7 +93,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
         }
       }
     } catch (err) {
-      console.warn('[MESSAGE CENTER] Could not fetch audience recipients:', err);
+      console.warn('[MESSAGE CENTER] Could not fetch connected user sessions:', err);
     } finally {
       setIsLoadingRecipients(false);
     }
@@ -100,26 +103,14 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
     fetchRecipients();
   }, [fetchRecipients]);
 
-  // Determine audience count based on selected target
-  const getTargetAudienceCount = () => {
-    if (!recipientStats) return 0;
-    if (broadcastTarget === 'groups') return recipientStats.groupsCount;
-    if (broadcastTarget === 'contacts') return recipientStats.contactsCount;
-    return recipientStats.total;
-  };
+  const connectedRecipients = recipientStats?.recipients || [];
+  const totalConnectedUsers = recipientStats?.total ?? (isConnected ? 1 : 0);
+  const hasAnyActiveSession = isConnected || totalConnectedUsers > 0;
 
-  // Submit Single Message
+  // Submit Single User Private Inbox Message
   const handleSingleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setStatusResult(null);
-
-    if (!isConnected) {
-      setStatusResult({
-        type: 'error',
-        message: 'WhatsApp session is in Standby mode. An active linked session is required to dispatch messages.',
-      });
-      return;
-    }
 
     const validation = validatePhoneNumber(recipient);
     if (!validation.valid || !validation.normalized) {
@@ -143,32 +134,27 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
       const res = await onSendMessage(validation.normalized, messageText.trim());
       setStatusResult({
         type: 'success',
-        message: `Message dispatched successfully to +${validation.normalized}!`,
-        details: res?.messageId ? `Message ID: ${res.messageId}` : undefined,
+        message: `Message delivered directly to +${validation.normalized}'s private inbox (Self-DM)!`,
+        details: res?.messageId
+          ? `Message ID: ${res.messageId} • Sent via user's own session (never from another number)`
+          : "Delivered into user's own private Self-DM inbox",
       });
       setMessageText('');
+      fetchRecipients();
     } catch (err: any) {
       setStatusResult({
         type: 'error',
-        message: err.message || 'Failed to dispatch message.',
+        message: err.message || 'Failed to dispatch private inbox message.',
       });
     } finally {
       setIsSending(false);
     }
   };
 
-  // Submit Broadcast to All
+  // Submit Broadcast to All Connected Numbers (Private Self-DM Inbox)
   const handleBroadcastSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setStatusResult(null);
-
-    if (!isConnected) {
-      setStatusResult({
-        type: 'error',
-        message: 'WhatsApp session is in Standby mode. Please link an active WhatsApp account first.',
-      });
-      return;
-    }
 
     if (!messageText.trim()) {
       setStatusResult({
@@ -178,11 +164,11 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
       return;
     }
 
-    const count = getTargetAudienceCount();
-    if (count === 0) {
+    const count = recipientStats?.total ?? 0;
+    if (count === 0 && !isConnected) {
       setStatusResult({
         type: 'error',
-        message: 'No audience recipients found yet. Chats will populate automatically as messages are received.',
+        message: 'No connected WhatsApp numbers are currently online to receive the broadcast.',
       });
       return;
     }
@@ -191,7 +177,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
     try {
       let result;
       if (onBroadcastMessage) {
-        result = await onBroadcastMessage(messageText.trim(), broadcastTarget);
+        result = await onBroadcastMessage(messageText.trim(), 'all');
       } else {
         const res = await apiFetch('/api/admin/messages/broadcast', {
           method: 'POST',
@@ -202,7 +188,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
           },
           body: JSON.stringify({
             message: messageText.trim(),
-            targetType: broadcastTarget,
+            targetType: 'all',
           }),
         });
         const json = await res.json();
@@ -214,8 +200,11 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
 
       setStatusResult({
         type: 'success',
-        message: `Broadcast successfully sent to ${result?.sent ?? 0} recipient(s)!`,
-        details: result?.failed > 0 ? `${result.failed} recipient(s) failed or were unreachable.` : 'All messages delivered without errors.',
+        message: `Private inbox broadcast delivered to ${result?.sent ?? 0} connected number(s)!`,
+        details:
+          result?.failed > 0
+            ? `${result.failed} session(s) could not be reached.`
+            : "Every connected user received the message inside their own private Self-DM ('You') inbox.",
         broadcastStats: {
           sent: result?.sent ?? 0,
           failed: result?.failed ?? 0,
@@ -224,66 +213,71 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
       });
       setMessageText('');
       setConfirmBroadcast(false);
-      // Refresh audience stats
       fetchRecipients();
     } catch (err: any) {
       setStatusResult({
         type: 'error',
-        message: err.message || 'Failed to dispatch broadcast.',
+        message: err.message || 'Failed to dispatch broadcast to connected numbers.',
       });
     } finally {
       setIsSending(false);
     }
   };
 
+  const normalizedTypedPhone = recipient.replace(/\D/g, '');
+
   return (
     <div className="space-y-6 max-w-3xl mx-auto">
       {/* Top Header */}
       <div>
         <h2 className="text-xl font-extrabold text-slate-950 tracking-tight">
-          Message Dispatch Center
+          Private Inbox Message Dispatch
         </h2>
         <p className="text-xs font-medium text-slate-600 mt-0.5">
-          Send direct single WhatsApp messages or broadcast announcements to all contacts and groups.
+          Send a message to a single connected user or broadcast to all connected numbers directly inside each user&apos;s own private Self-DM inbox — never sent from another user&apos;s number.
         </p>
       </div>
 
-      {/* Sending Identity & Session Status Card */}
+      {/* Private Self-DM Routing & Connected Numbers Card */}
       <div className="glass-panel rounded-2xl p-4 sm:p-5 border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-center space-x-3.5">
           <div className="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-cyan-400 flex items-center justify-center shrink-0">
-            <Smartphone className="w-5 h-5" />
+            <Lock className="w-5 h-5" />
           </div>
           <div>
-            <span className="text-[10px] text-slate-400 uppercase tracking-wider font-bold block">
-              Sending Identity
+            <span className="text-[10px] text-cyan-400 uppercase tracking-wider font-bold block">
+              Private Self-DM Routing (No Cross-Number Sending)
             </span>
-            <span className="text-base font-extrabold text-white font-mono">
-              {connectedNumber ? `+${connectedNumber}` : 'Ready for Connection'}
+            <span className="text-sm sm:text-base font-extrabold text-white">
+              Each user receives messages in their own &ldquo;You&rdquo; Private Inbox
+            </span>
+            <span className="text-[11px] text-slate-400 block mt-0.5">
+              {connectedNumber
+                ? `Primary Node: +${connectedNumber} • ${totalConnectedUsers} Connected Number(s) Online`
+                : `${totalConnectedUsers} Connected Number(s) Online Across Cluster`}
             </span>
           </div>
         </div>
 
-        {/* Status Badge without any Disconnected/Offline words */}
-        <div className="flex items-center space-x-2">
+        {/* Status Badge */}
+        <div className="flex items-center space-x-2 shrink-0">
           <span
             className={`px-3 py-1 rounded-full text-xs font-bold border flex items-center space-x-1.5 ${
-              isConnected
+              hasAnyActiveSession
                 ? 'bg-emerald-950/80 border-emerald-500/50 text-emerald-300'
                 : 'bg-slate-900 border-cyan-500/30 text-cyan-300'
             }`}
           >
-            {isConnected ? (
-              <>
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                <span>Session Active</span>
-              </>
-            ) : (
-              <>
-                <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
-                <span>Standby / Ready</span>
-              </>
-            )}
+            <span
+              className={`w-2 h-2 rounded-full animate-pulse ${
+                hasAnyActiveSession ? 'bg-emerald-400' : 'bg-cyan-400'
+              }`}
+            />
+            <span>
+              {hasAnyActiveSession
+                ? `${totalConnectedUsers} Connected`
+                : 'Standby / Ready'}
+            </span>
           </span>
         </div>
       </div>
@@ -303,7 +297,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
           }`}
         >
           <User className={`w-4 h-4 ${mode === 'single' ? 'text-blue-400' : 'text-slate-500'}`} />
-          <span>Single Number</span>
+          <span>Single User (Private Inbox)</span>
         </button>
 
         <button
@@ -320,16 +314,14 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
           }`}
         >
           <Users className={`w-4 h-4 ${mode === 'broadcast' ? 'text-emerald-400' : 'text-slate-500'}`} />
-          <span>Broadcast to All</span>
-          {recipientStats && recipientStats.total > 0 && (
-            <span
-              className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold tabular-nums ${
-                mode === 'broadcast' ? 'bg-white/15 text-white' : 'bg-slate-200/80 text-slate-700'
-              }`}
-            >
-              {recipientStats.total}
-            </span>
-          )}
+          <span>All Connected Numbers</span>
+          <span
+            className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold tabular-nums ${
+              mode === 'broadcast' ? 'bg-white/15 text-white' : 'bg-slate-200/80 text-slate-700'
+            }`}
+          >
+            {recipientStats?.total ?? 0}
+          </span>
         </button>
       </div>
 
@@ -355,7 +347,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
             {statusResult.broadcastStats && (
               <div className="pt-2 flex items-center gap-4 text-[11px] font-mono">
                 <span className="text-emerald-300">
-                  ✓ Delivered: {statusResult.broadcastStats.sent}
+                  ✓ Delivered to Private Inbox: {statusResult.broadcastStats.sent}
                 </span>
                 {statusResult.broadcastStats.failed > 0 && (
                   <span className="text-rose-300">
@@ -363,7 +355,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
                   </span>
                 )}
                 <span className="text-slate-400">
-                  Total Target: {statusResult.broadcastStats.total}
+                  Total Connected Target: {statusResult.broadcastStats.total}
                 </span>
               </div>
             )}
@@ -371,12 +363,63 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
         </div>
       )}
 
-      {/* MODE 1: SINGLE RECIPIENT FORM */}
+      {/* MODE 1: SINGLE CONNECTED USER PRIVATE INBOX FORM */}
       {mode === 'single' && (
         <div className="glass-panel-glow rounded-2xl p-6 sm:p-7 border-slate-800 space-y-5">
-          <div className="flex items-center space-x-2 text-cyan-400 text-xs font-bold uppercase tracking-wider">
-            <User className="w-4 h-4" />
-            <span>Direct WhatsApp Message Dispatch</span>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center space-x-2 text-cyan-400 text-xs font-bold uppercase tracking-wider">
+              <User className="w-4 h-4" />
+              <span>Single Connected User (Private Self-DM Inbox)</span>
+            </div>
+
+            <button
+              type="button"
+              onClick={fetchRecipients}
+              disabled={isLoadingRecipients}
+              className="inline-flex items-center space-x-1.5 text-xs text-slate-400 hover:text-cyan-400 transition-colors cursor-pointer self-start sm:self-auto"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingRecipients ? 'animate-spin' : ''}`} />
+              <span>Refresh Connected Numbers ({connectedRecipients.length})</span>
+            </button>
+          </div>
+
+          {/* Quick-Select Connected Numbers Pills */}
+          <div className="space-y-2">
+            <span className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider">
+              Quick-Select Connected User
+            </span>
+            {connectedRecipients.length > 0 ? (
+              <div className="flex flex-wrap gap-2 max-h-36 overflow-y-auto p-2.5 rounded-xl bg-slate-950/80 border border-slate-800">
+                {connectedRecipients.map((item) => {
+                  const cleanPhone = (item.phone || item.jid.split('@')[0]).replace(/\D/g, '');
+                  const isSelected = normalizedTypedPhone === cleanPhone;
+                  return (
+                    <button
+                      key={cleanPhone}
+                      type="button"
+                      onClick={() => setRecipient(`+${cleanPhone}`)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold border transition-all flex items-center gap-1.5 cursor-pointer ${
+                        isSelected
+                          ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200 shadow-xs'
+                          : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:border-cyan-500/40 hover:text-white'
+                      }`}
+                    >
+                      <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                      <span>+{cleanPhone}</span>
+                      {item.serverName && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-sans">
+                          {item.serverName}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 text-xs text-slate-400">
+                No active connected sessions detected right now. Once a user pairs their number, it will appear here for instant private inbox delivery.
+              </div>
+            )}
           </div>
 
           <form onSubmit={handleSingleSubmit} className="space-y-4">
@@ -385,7 +428,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
                 htmlFor="single-recipient-input"
                 className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5"
               >
-                Recipient WhatsApp Number
+                Connected User WhatsApp Number
               </label>
               <div className="relative">
                 <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
@@ -396,16 +439,14 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
                   type="tel"
                   value={recipient}
                   onChange={(e) => setRecipient(e.target.value)}
-                  placeholder="e.g. +923177348529 or 923001234567"
+                  placeholder="Select above or enter connected number (e.g. +923001234567)"
                   required
-                  disabled={isSending || !isConnected}
+                  disabled={isSending}
                   className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 disabled:opacity-50"
                 />
               </div>
               <p className="text-[11px] text-slate-400 mt-1">
-                Enter phone number with international country code (e.g.{' '}
-                <code className="text-cyan-300 font-mono">+92300...</code> or{' '}
-                <code className="text-cyan-300 font-mono">+1...</code>).
+                The message will be delivered inside this user&apos;s own private WhatsApp inbox (&ldquo;You&rdquo; / Message Yourself) using their own connected session — never from another number.
               </p>
             </div>
 
@@ -415,7 +456,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
                   htmlFor="single-message-input"
                   className="block text-xs font-bold text-slate-300 uppercase tracking-wider"
                 >
-                  Message Text
+                  Private Inbox Message Text
                 </label>
                 <span className="text-[10px] text-slate-400 font-mono">
                   {messageText.length} / 4096 characters
@@ -427,27 +468,27 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
                 onChange={(e) => setMessageText(e.target.value)}
                 rows={5}
                 maxLength={4096}
-                placeholder="Type your WhatsApp message here..."
+                placeholder="Type the message to deliver to this connected user's private inbox..."
                 required
-                disabled={isSending || !isConnected}
+                disabled={isSending}
                 className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 disabled:opacity-50 font-sans"
               />
             </div>
 
             <button
               type="submit"
-              disabled={isSending || !isConnected || !recipient.trim() || !messageText.trim()}
+              disabled={isSending || !recipient.trim() || !messageText.trim()}
               className="exec-sapphire-btn w-full py-3.5 px-4 rounded-2xl font-bold text-xs sm:text-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer"
             >
               {isSending ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Dispatching Message...</span>
+                  <span>Delivering to User&apos;s Private Inbox...</span>
                 </>
               ) : (
                 <>
                   <Send className="w-4 h-4" />
-                  <span>Send WhatsApp Message</span>
+                  <span>Send to User&apos;s Private Inbox (Self-DM)</span>
                 </>
               )}
             </button>
@@ -457,20 +498,20 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
           <div className="pt-4 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-500">
             <span className="flex items-center space-x-1">
               <ShieldCheck className="w-3.5 h-3.5 text-cyan-400" />
-              <span>Encrypted WhatsApp Protocol</span>
+              <span>100% Self-Session Delivery • Never Sent From Another Number</span>
             </span>
             <span>Recorded in Server Audit Log</span>
           </div>
         </div>
       )}
 
-      {/* MODE 2: BROADCAST TO ALL FORM */}
+      {/* MODE 2: BROADCAST TO ALL CONNECTED NUMBERS (PRIVATE INBOX) */}
       {mode === 'broadcast' && (
         <div className="glass-panel-glow rounded-2xl p-6 sm:p-7 border-cyan-500/30 space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="flex items-center space-x-2 text-cyan-300 text-xs font-bold uppercase tracking-wider">
               <Radio className="w-4 h-4 text-cyan-400 animate-pulse" />
-              <span>Mass Broadcast Dispatch Engine</span>
+              <span>Broadcast to All Connected Numbers (Private Inbox)</span>
             </div>
 
             <button
@@ -480,85 +521,51 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
               className="inline-flex items-center space-x-1.5 text-xs text-slate-400 hover:text-cyan-400 transition-colors cursor-pointer self-start sm:self-auto"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isLoadingRecipients ? 'animate-spin' : ''}`} />
-              <span>Refresh Audience Count</span>
+              <span>Refresh Connected Numbers</span>
             </button>
           </div>
 
-          {/* Audience Filter Selector */}
-          <div className="space-y-2">
-            <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
-              Target Audience
-            </label>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              {/* All */}
-              <button
-                type="button"
-                onClick={() => setBroadcastTarget('all')}
-                className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between space-y-1 ${
-                  broadcastTarget === 'all'
-                    ? 'bg-cyan-950/60 border-cyan-400 text-white shadow-sm shadow-cyan-500/20'
-                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold">All Chats & Contacts</span>
-                  <Users className="w-4 h-4 text-cyan-400" />
-                </div>
-                <div className="text-lg font-mono font-extrabold text-cyan-300">
-                  {recipientStats?.total ?? 0}
-                </div>
-                <span className="text-[10px] text-slate-400">Total discovered chats</span>
-              </button>
-
-              {/* Only Groups */}
-              <button
-                type="button"
-                onClick={() => setBroadcastTarget('groups')}
-                className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between space-y-1 ${
-                  broadcastTarget === 'groups'
-                    ? 'bg-cyan-950/60 border-cyan-400 text-white shadow-sm shadow-cyan-500/20'
-                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold">Only Group Chats</span>
-                  <MessageSquare className="w-4 h-4 text-emerald-400" />
-                </div>
-                <div className="text-lg font-mono font-extrabold text-emerald-300">
-                  {recipientStats?.groupsCount ?? 0}
-                </div>
-                <span className="text-[10px] text-slate-400">WhatsApp groups</span>
-              </button>
-
-              {/* Only Contacts */}
-              <button
-                type="button"
-                onClick={() => setBroadcastTarget('contacts')}
-                className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between space-y-1 ${
-                  broadcastTarget === 'contacts'
-                    ? 'bg-cyan-950/60 border-cyan-400 text-white shadow-sm shadow-cyan-500/20'
-                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold">Only Direct DMs</span>
-                  <User className="w-4 h-4 text-indigo-400" />
-                </div>
-                <div className="text-lg font-mono font-extrabold text-indigo-300">
-                  {recipientStats?.contactsCount ?? 0}
-                </div>
-                <span className="text-[10px] text-slate-400">Private direct numbers</span>
-              </button>
+          {/* Connected Numbers Summary Card */}
+          <div className="p-4 rounded-xl bg-slate-950 border border-cyan-500/30 space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <span className="text-xs font-bold text-white block">
+                  All Active Connected WhatsApp Numbers
+                </span>
+                <span className="text-[11px] text-slate-400">
+                  Each connected number receives the broadcast in their own private Self-DM (&ldquo;You&rdquo;) inbox via their own session.
+                </span>
+              </div>
+              <div className="text-2xl font-mono font-extrabold text-cyan-300 tabular-nums">
+                {recipientStats?.total ?? 0}
+              </div>
             </div>
+
+            {connectedRecipients.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-2 border-t border-slate-800/80 max-h-28 overflow-y-auto">
+                {connectedRecipients.map((item) => {
+                  const cleanPhone = (item.phone || item.jid.split('@')[0]).replace(/\D/g, '');
+                  return (
+                    <span
+                      key={cleanPhone}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-[11px] font-mono text-emerald-300"
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                      <span>+{cleanPhone}</span>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
-          {/* Anti-spam safe notice */}
+          {/* Safe Private Self-DM Delivery Notice */}
           <div className="p-3.5 rounded-xl bg-slate-950/90 border border-cyan-900/40 text-xs flex items-start space-x-2.5 text-slate-300">
             <Clock className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
             <div className="space-y-0.5">
-              <p className="font-bold text-white">Safe Anti-Ban Rate Limiting</p>
+              <p className="font-bold text-white">Zero Cross-Number Leaks & Anti-Ban Pacing</p>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Messages are dispatched with a built-in 400ms jitter delay between each send to prevent WhatsApp rate-limit restrictions and temporary account flags.
+                Every message is dispatched exclusively through each user&apos;s own authenticated WhatsApp socket directly into their private inbox, with safe pacing across Server 1 and all cluster workers.
               </p>
             </div>
           </div>
@@ -571,7 +578,7 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
                   htmlFor="broadcast-message-input"
                   className="block text-xs font-bold text-slate-300 uppercase tracking-wider"
                 >
-                  Broadcast Announcement Message
+                  Broadcast Message for All Connected Numbers
                 </label>
                 <span className="text-[10px] text-slate-400 font-mono">
                   {messageText.length} / 4096 characters
@@ -583,9 +590,9 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
                 onChange={(e) => setMessageText(e.target.value)}
                 rows={6}
                 maxLength={4096}
-                placeholder="Type your official broadcast announcement to be dispatched to ALL recipients..."
+                placeholder="Type your announcement to deliver into the private inbox of ALL connected numbers..."
                 required
-                disabled={isSending || !isConnected}
+                disabled={isSending}
                 className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 disabled:opacity-50 font-sans"
               />
             </div>
@@ -597,16 +604,16 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
                 type="checkbox"
                 checked={confirmBroadcast}
                 onChange={(e) => setConfirmBroadcast(e.target.checked)}
-                disabled={isSending || !isConnected}
+                disabled={isSending}
                 className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-cyan-500 focus:ring-cyan-400 cursor-pointer"
               />
               <label
                 htmlFor="confirm-broadcast-checkbox"
                 className="text-xs text-slate-300 cursor-pointer font-medium select-none"
               >
-                I confirm sending this broadcast to all{' '}
+                I confirm sending this message to the private inbox of all{' '}
                 <strong className="text-cyan-300 font-mono">
-                  {getTargetAudienceCount()} recipient(s)
+                  {recipientStats?.total ?? 0} connected number(s)
                 </strong>
                 .
               </label>
@@ -616,23 +623,24 @@ export const MessageCenter: React.FC<MessageCenterProps> = ({
               type="submit"
               disabled={
                 isSending ||
-                !isConnected ||
                 !messageText.trim() ||
                 !confirmBroadcast ||
-                getTargetAudienceCount() === 0
+                (recipientStats?.total ?? 0) === 0
               }
               className="exec-emerald-btn w-full py-3.5 px-4 rounded-2xl font-bold text-xs sm:text-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer"
             >
               {isSending ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Broadcasting to {getTargetAudienceCount()} Recipient(s)...</span>
+                  <span>
+                    Delivering to {recipientStats?.total ?? 0} Connected Private Inbox(es)...
+                  </span>
                 </>
               ) : (
                 <>
                   <Radio className="w-4 h-4" />
                   <span>
-                    Send Broadcast to All ({getTargetAudienceCount()} Recipients)
+                    Send to All Connected Numbers ({recipientStats?.total ?? 0} Private Inboxes)
                   </span>
                 </>
               )}

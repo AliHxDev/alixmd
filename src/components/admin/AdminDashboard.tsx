@@ -1009,7 +1009,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <MessageCenter
                   token={token}
                   connectedNumber={connectedNumber}
-                  isConnected={isConnected}
+                  isConnected={isConnected || openSessionsCount > 0}
                   onSendMessage={handleSendMessage}
                   onBroadcastMessage={handleBroadcastMessage}
                 />

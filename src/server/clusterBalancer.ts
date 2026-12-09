@@ -1593,6 +1593,211 @@ class ClusterLoadBalancerService {
     }
   }
 
+  public async forwardPrivateMessageToWorker(params: {
+    workerUrl: string;
+    recipient: string;
+    message: string;
+  }): Promise<{
+    ok: boolean;
+    messageId?: string;
+    phone?: string;
+    selfJid?: string;
+    notConnected?: boolean;
+    error?: string;
+  }> {
+    const cleanUrl = normalizeWorkerBaseUrl(params.workerUrl);
+    if (!cleanUrl) {
+      return { ok: false, error: 'Invalid worker URL' };
+    }
+    const reqPath = '/api/cluster/messages/send';
+    try {
+      const authHeaders = createClusterAuthHeaders('POST', reqPath);
+      const resp = await axios.post(
+        `${cleanUrl}${reqPath}`,
+        {
+          recipient: params.recipient,
+          message: params.message,
+        },
+        {
+          timeout: 18_000,
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+            ...authHeaders,
+          },
+        }
+      );
+      const data = resp.data?.data || resp.data || {};
+      return {
+        ok: Boolean(resp.data?.success),
+        messageId: data.messageId,
+        phone: data.phone || params.recipient,
+        selfJid: data.selfJid,
+      };
+    } catch (err: any) {
+      const status = err?.response?.status;
+      const code = err?.response?.data?.code;
+      const errMsg = err?.response?.data?.error || err?.message || 'Worker message dispatch failed';
+      return {
+        ok: false,
+        notConnected: status === 404 || code === 'USER_NOT_CONNECTED_LOCALLY',
+        error: errMsg,
+      };
+    }
+  }
+
+  public async broadcastPrivateMessageToWorkers(params: {
+    rawWorkerUrls: string;
+    selfOrigin?: string | null;
+    message: string;
+    customRecipients?: string[];
+  }): Promise<{
+    total: number;
+    sent: number;
+    failed: number;
+    recipients: string[];
+    errors: string[];
+  }> {
+    const urls = parseClusterWorkerUrls(params.rawWorkerUrls, params.selfOrigin);
+    if (urls.length === 0) {
+      return { total: 0, sent: 0, failed: 0, recipients: [], errors: [] };
+    }
+
+    const reqPath = '/api/cluster/messages/broadcast';
+    const tasks = urls.map(async (url, idx) => {
+      const cleanUrl = normalizeWorkerBaseUrl(url);
+      if (!cleanUrl) return { total: 0, sent: 0, failed: 0, recipients: [] as string[], errors: [] as string[] };
+      const cached = this.workerCache.get(cleanUrl.toLowerCase());
+      if (cached && !cached.online) {
+        return { total: 0, sent: 0, failed: 0, recipients: [] as string[], errors: [] as string[] };
+      }
+      try {
+        const authHeaders = createClusterAuthHeaders('POST', reqPath);
+        const resp = await axios.post(
+          `${cleanUrl}${reqPath}`,
+          {
+            message: params.message,
+            ...(params.customRecipients ? { customRecipients: params.customRecipients } : {}),
+          },
+          {
+            timeout: 25_000,
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+              ...authHeaders,
+            },
+          }
+        );
+        const data = resp.data?.data || {};
+        return {
+          total: Number(data.total || 0),
+          sent: Number(data.sent || 0),
+          failed: Number(data.failed || 0),
+          recipients: Array.isArray(data.recipients) ? data.recipients : [],
+          errors: Array.isArray(data.errors) ? data.errors : [],
+        };
+      } catch (err: any) {
+        return {
+          total: 0,
+          sent: 0,
+          failed: 0,
+          recipients: [] as string[],
+          errors: [`Server ${idx + 2}: ${err?.response?.data?.error || err?.message || 'Broadcast failed'}`],
+        };
+      }
+    });
+
+    const results = await Promise.all(tasks);
+    let total = 0;
+    let sent = 0;
+    let failed = 0;
+    const recipients: string[] = [];
+    const errors: string[] = [];
+
+    for (const r of results) {
+      total += r.total;
+      sent += r.sent;
+      failed += r.failed;
+      recipients.push(...r.recipients);
+      errors.push(...r.errors);
+    }
+
+    return { total, sent, failed, recipients, errors };
+  }
+
+  public async broadcastCommandNotifyToWorkers(params: {
+    rawWorkerUrls: string;
+    selfOrigin?: string | null;
+    command: {
+      name: string;
+      description: string;
+      category: string;
+      aliases?: string;
+    };
+  }): Promise<{
+    total: number;
+    sent: number;
+    failed: number;
+    recipients: string[];
+  }> {
+    const urls = parseClusterWorkerUrls(params.rawWorkerUrls, params.selfOrigin);
+    if (urls.length === 0) {
+      return { total: 0, sent: 0, failed: 0, recipients: [] };
+    }
+
+    const reqPath = '/api/cluster/commands/notify';
+    const tasks = urls.map(async (url) => {
+      const cleanUrl = normalizeWorkerBaseUrl(url);
+      if (!cleanUrl) return { total: 0, sent: 0, failed: 0, recipients: [] as string[] };
+      const cached = this.workerCache.get(cleanUrl.toLowerCase());
+      if (cached && !cached.online) {
+        return { total: 0, sent: 0, failed: 0, recipients: [] as string[] };
+      }
+      try {
+        const authHeaders = createClusterAuthHeaders('POST', reqPath);
+        const resp = await axios.post(
+          `${cleanUrl}${reqPath}`,
+          { command: params.command },
+          {
+            timeout: 25_000,
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+              ...authHeaders,
+            },
+          }
+        );
+        const data = resp.data?.data || {};
+        return {
+          total: Number(data.total || 0),
+          sent: Number(data.sent || 0),
+          failed: Number(data.failed || 0),
+          recipients: Array.isArray(data.recipients) ? data.recipients : [],
+        };
+      } catch {
+        return { total: 0, sent: 0, failed: 0, recipients: [] as string[] };
+      }
+    });
+
+    const results = await Promise.all(tasks);
+    let total = 0;
+    let sent = 0;
+    let failed = 0;
+    const recipients: string[] = [];
+
+    for (const r of results) {
+      total += r.total;
+      sent += r.sent;
+      failed += r.failed;
+      recipients.push(...r.recipients);
+    }
+
+    return { total, sent, failed, recipients };
+  }
+
   public getStickyPhoneMap(): Map<string, string> {
     return this.stickyPhoneToWorker;
   }

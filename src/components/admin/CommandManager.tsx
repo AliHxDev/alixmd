@@ -1517,7 +1517,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
                       Notify Connected WhatsApp Numbers / اطلاع رسانی
                     </label>
                     <p className="text-[11px] text-slate-400 leading-relaxed mt-0.5">
-                      Automatically send a WhatsApp announcement message to all connected numbers and active user chats about this new command.
+                      Automatically send a WhatsApp announcement directly into each connected user&apos;s own private inbox (Self-DM) using their own session — never from another user&apos;s number.
                     </p>
                   </div>
                 </div>
@@ -1824,7 +1824,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
                         Notify Connected WhatsApp Numbers / اطلاع رسانی
                       </label>
                       <p className="text-[11px] text-slate-400 leading-relaxed mt-0.5">
-                        Automatically send a WhatsApp announcement message to all connected numbers and active user chats about this new command.
+                        Automatically send a WhatsApp announcement directly into each connected user&apos;s own private inbox (Self-DM) using their own session — never from another user&apos;s number.
                       </p>
                     </div>
                   </div>
