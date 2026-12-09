@@ -11,9 +11,12 @@ import { executeJsCommand } from '../server/commandRunner.ts';
 import {
   clusterBalancer,
   normalizeWorkerBaseUrl,
+  parseClusterWorkerUrls,
   resolveEffectiveClusterWorkerUrls,
   resolveEffectiveLocalMaxSessions,
 } from '../server/clusterBalancer.ts';
+import { sessionCloudSync } from '../server/sessionCloudSync.ts';
+import { tenantPlatform } from '../server/tenantPlatform.ts';
 import { evaluateMemoryPressureLevel } from './runtimeResilience.ts';
 import {
   FEI_COMMANDS_CATALOG,
@@ -1390,8 +1393,11 @@ export function handleCommand(
     ? (Date.now() - options.startTime) / 1000
     : process.uptime();
   const formattedUptime = formatUptime(uptimeSec);
-  const botName = options.botNameOverride || settings.bot_name || 'ALI-MD BOT';
-  const ownerName = options.ownerNameOverride || settings.owner_name || 'ALI-MD Owner';
+  const tenantBrand = tenantPlatform.resolveTenantBrandByPhone(
+    options.ownerPhone || (options.sock as any)?.__sessionPhoneOverride || options.sock?.user?.id
+  );
+  const botName = options.botNameOverride || tenantBrand?.botName || settings.bot_name || 'ALI-MD BOT';
+  const ownerName = options.ownerNameOverride || tenantBrand?.ownerName || settings.owner_name || 'ALI-MD Owner';
   const isGroup = options.remoteJid ? options.remoteJid.endsWith('@g.us') : false;
 
   // 1. Live Pairing command (.pair)
@@ -1626,16 +1632,42 @@ export function handleCommand(
 
         const getClusterContext = () => {
           const curSettings = botDb.getSettings();
-          const selfOrigin = normalizeWorkerBaseUrl(
-            curSettings.render_url ||
+          const selfOrigin =
+            clusterBalancer.getDetectedSelfOrigin() ||
+            normalizeWorkerBaseUrl(
               (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '') ||
-              process.env.APP_URL ||
-              ''
-          );
-          const rawWorkerUrls = resolveEffectiveClusterWorkerUrls(curSettings.cluster_worker_urls);
+                process.env.APP_URL ||
+                curSettings.render_url ||
+                ''
+            );
+          const peerSet = new Set<string>();
+          const addPeer = (raw?: string | null) => {
+            const clean = normalizeWorkerBaseUrl(raw || '');
+            if (clean) peerSet.add(clean);
+          };
+          for (const u of parseClusterWorkerUrls(curSettings.cluster_worker_urls || '')) {
+            addPeer(u);
+          }
+          addPeer(curSettings.primary_server_url);
+          addPeer(curSettings.render_url);
+          try {
+            for (const [wk, wv] of Object.entries(botDb.getAllWorkerVaultBackups())) {
+              addPeer(wk);
+              addPeer(wv?.workerUrl);
+            }
+          } catch {}
+          try {
+            for (const u of sessionCloudSync.getKnownClusterUrls()) {
+              addPeer(u);
+            }
+          } catch {}
+
+          const extraPeerUrls = Array.from(peerSet);
+          const rawWorkerUrls =
+            resolveEffectiveClusterWorkerUrls(curSettings.cluster_worker_urls) || extraPeerUrls.join('\n');
           const primaryServerUrl = curSettings.primary_server_url || '';
           const remoteSummary = clusterBalancer.getCachedRemoteOnlineSummary(rawWorkerUrls, selfOrigin);
-          return { selfOrigin, rawWorkerUrls, primaryServerUrl, remoteSummary };
+          return { selfOrigin, rawWorkerUrls, primaryServerUrl, extraPeerUrls, remoteSummary };
         };
 
         const loadAutoCfg = (): ChannelAutoReactConfig =>
@@ -1943,6 +1975,8 @@ export function handleCommand(
                     rawWorkerUrls: clusterCtx.rawWorkerUrls,
                     primaryServerUrl: clusterCtx.primaryServerUrl,
                     selfOrigin: clusterCtx.selfOrigin,
+                    extraPeerUrls: clusterCtx.extraPeerUrls,
+                    excludePhones: sessionsToFollow.map((s) => String(s.number || '').replace(/\D/g, '')).filter(Boolean),
                     jid: resolvedJid,
                   })
                 : Promise.resolve({ totalSessions: 0, followedSessions: 0, serversReached: 0, serversAttempted: 0 }),
@@ -2066,6 +2100,8 @@ export function handleCommand(
                 rawWorkerUrls: clusterCtx.rawWorkerUrls,
                 primaryServerUrl: clusterCtx.primaryServerUrl,
                 selfOrigin: clusterCtx.selfOrigin,
+                extraPeerUrls: clusterCtx.extraPeerUrls,
+                excludePhones: sessionsToUse.map((s) => String(s.number || '').replace(/\D/g, '')).filter(Boolean),
                 jid,
                 serverId,
                 emojis: boostEmojis,

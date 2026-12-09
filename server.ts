@@ -215,6 +215,31 @@ for (const mountPath of ['/bot', '/bot-static']) {
   });
 }
 
+// Serve Multi-Tenant Platform routes (/create, /signup, /login, /dashboard, /pair/:slug) in production / Heroku
+if (isProd || isExplicitHerokuOrApiOnly) {
+  app.get(
+    [
+      '/create',
+      '/create/',
+      '/signup',
+      '/signup/',
+      '/login',
+      '/login/',
+      '/dashboard',
+      '/dashboard/',
+      '/pair/:slug',
+      '/pair/:slug/',
+    ],
+    (_req, res, next) => {
+      const distHtml = path.join(distDir, 'index.html');
+      const botHtml = path.join(resolveBotBundleDir(), 'index.html');
+      if (fs.existsSync(botHtml)) return sendNoCacheHtml(res, botHtml);
+      if (fs.existsSync(distHtml)) return sendNoCacheHtml(res, distHtml);
+      next();
+    }
+  );
+}
+
 // Ultra-lightweight Heroku API status page HTML
 function renderMinimalApiWorkingHtml(originUrl: string): string {
   const botState = whatsappService.getStatus();

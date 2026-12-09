@@ -52,6 +52,7 @@ import { WhatsAppMenuCarousel } from './WhatsAppMenuCarousel';
 interface PairingPortalProps {
   status: BotStatus | null;
   onOpenAdmin: () => void;
+  onOpenCreateBot?: () => void;
   isAdminAuthenticated: boolean;
   activePage?: 'home' | 'commands';
   onNavigatePage?: (page: 'home' | 'commands') => void;
@@ -82,6 +83,7 @@ type PopularFilterTab = (typeof POPULAR_FILTER_TABS)[number];
 export const PairingPortal: React.FC<PairingPortalProps> = ({
   status,
   onOpenAdmin,
+  onOpenCreateBot,
   isAdminAuthenticated,
   activePage,
   onNavigatePage,
@@ -949,6 +951,19 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                 >
                   All {FEI_COMMANDS_CATALOG.length} Commands →
                 </button>
+                <a
+                  href="/create"
+                  onClick={(e) => {
+                    if (onOpenCreateBot) {
+                      e.preventDefault();
+                      onOpenCreateBot();
+                    }
+                  }}
+                  className="px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-blue-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shadow-sm"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Create Your Bot</span>
+                </a>
               </nav>
             </div>
 
@@ -963,8 +978,17 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
               <a href="#cluster" className="hover:text-blue-700 whitespace-nowrap shrink-0 py-0.5">
                 Live Servers
               </a>
-              <a href="#commands" className="hover:text-blue-700 whitespace-nowrap shrink-0 py-0.5">
-                Commands
+              <a
+                href="/create"
+                onClick={(e) => {
+                  if (onOpenCreateBot) {
+                    e.preventDefault();
+                    onOpenCreateBot();
+                  }
+                }}
+                className="text-emerald-700 font-extrabold whitespace-nowrap shrink-0 py-0.5"
+              >
+                ✨ Create Bot
               </a>
               <button
                 type="button"

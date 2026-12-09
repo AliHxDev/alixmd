@@ -1,0 +1,2400 @@
+import fs from 'fs';
+import path from 'path';
+import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { Router, Request, Response, NextFunction } from 'express';
+import { botDb } from './db.ts';
+import { validatePhoneNumber, sanitizePairingCode } from '../utils/phone.ts';
+
+export const MULTI_TENANT_SNAPSHOT_SETTING_KEY = 'multi_tenant_platform_snapshot_v1';
+
+export interface TenantUserRecord {
+  id: string;
+  username: string;
+  email: string;
+  password_hash: string;
+  reset_code_hash: string | null;
+  reset_expires_at: number | null;
+  pending_email: string | null;
+  email_verify_code: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface TenantBotConfigRecord {
+  id: string;
+  user_id: string;
+  bot_name: string;
+  owner_name: string;
+  description: string;
+  logo_url: string;
+  whatsapp_number: string;
+  connection_method: 'cloud_companion' | 'cloud_api';
+  whatsapp_config_json: string;
+  channel_url: string;
+  channel_jid: string;
+  channel_name: string;
+  channel_forwarding_enabled: number;
+  custom_slug: string;
+  wizard_completed: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface TenantPageCustomization {
+  user_id: string;
+  theme_mode: 'dark' | 'light';
+  preset_name: string;
+  primary_color: string;
+  secondary_color: string;
+  accent_color: string;
+  background_style: 'obsidian' | 'midnight-grid' | 'carbon-mesh' | 'aurora-glass' | 'alabaster-clean';
+  font_family: 'Plus Jakarta Sans' | 'Outfit' | 'Inter' | 'Space Grotesk' | 'JetBrains Mono';
+  button_style: 'rounded' | 'sharp' | 'cyber' | 'outline-glow';
+  button_label: string;
+  page_title: string;
+  page_heading: string;
+  page_description: string;
+  logo_url: string;
+  show_channel_banner: number;
+  updated_at: number;
+}
+
+export interface TenantConnectionRecord {
+  id: string;
+  user_id: string;
+  connection_status: 'connected' | 'pairing' | 'disconnected' | 'error';
+  provider_account_id: string;
+  connected_phone: string;
+  routed_node: string;
+  last_error: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface TenantRuntimeBrand {
+  userId: string;
+  slug: string;
+  botName: string;
+  ownerName: string;
+  description: string;
+  logoUrl: string;
+  whatsappNumber: string;
+  channelUrl: string;
+  channelJid: string;
+  channelName: string;
+  channelForwardingEnabled: boolean;
+}
+
+export interface TenantThemePreset {
+  id: string;
+  name: string;
+  tagline: string;
+  theme_mode: 'dark' | 'light';
+  primary_color: string;
+  secondary_color: string;
+  accent_color: string;
+  background_style: TenantPageCustomization['background_style'];
+  font_family: TenantPageCustomization['font_family'];
+  button_style: TenantPageCustomization['button_style'];
+}
+
+export const TENANT_THEME_PRESETS: TenantThemePreset[] = [
+  {
+    id: 'obsidian-emerald',
+    name: 'Obsidian Emerald',
+    tagline: 'Signature dark carbon with precision emerald telemetry accents',
+    theme_mode: 'dark',
+    primary_color: '#10b981',
+    secondary_color: '#06b6d4',
+    accent_color: '#34d399',
+    background_style: 'obsidian',
+    font_family: 'Plus Jakarta Sans',
+    button_style: 'rounded',
+  },
+  {
+    id: 'linear-indigo',
+    name: 'Linear Indigo',
+    tagline: 'Deep slate command surface with electric indigo highlights',
+    theme_mode: 'dark',
+    primary_color: '#6366f1',
+    secondary_color: '#8b5cf6',
+    accent_color: '#818cf8',
+    background_style: 'midnight-grid',
+    font_family: 'Plus Jakarta Sans',
+    button_style: 'rounded',
+  },
+  {
+    id: 'vercel-monochrome',
+    name: 'Vercel Monochrome',
+    tagline: 'High-contrast pure black & crisp white architectural minimalism',
+    theme_mode: 'dark',
+    primary_color: '#f8fafc',
+    secondary_color: '#94a3b8',
+    accent_color: '#38bdf8',
+    background_style: 'carbon-mesh',
+    font_family: 'Inter',
+    button_style: 'sharp',
+  },
+  {
+    id: 'cyber-cyan',
+    name: 'Cyber Cyan',
+    tagline: 'High-frequency terminal cyan with technical grid geometry',
+    theme_mode: 'dark',
+    primary_color: '#06b6d4',
+    secondary_color: '#3b82f6',
+    accent_color: '#22d3ee',
+    background_style: 'aurora-glass',
+    font_family: 'Space Grotesk',
+    button_style: 'cyber',
+  },
+  {
+    id: 'crimson-forge',
+    name: 'Crimson Forge',
+    tagline: 'Tactical obsidian shell with high-energy ruby & amber accents',
+    theme_mode: 'dark',
+    primary_color: '#f43f5e',
+    secondary_color: '#f97316',
+    accent_color: '#fb7185',
+    background_style: 'obsidian',
+    font_family: 'Outfit',
+    button_style: 'outline-glow',
+  },
+  {
+    id: 'daylight-clean',
+    name: 'Daylight Clean',
+    tagline: 'Crisp alabaster light theme with emerald enterprise clarity',
+    theme_mode: 'light',
+    primary_color: '#059669',
+    secondary_color: '#0284c7',
+    accent_color: '#10b981',
+    background_style: 'alabaster-clean',
+    font_family: 'Plus Jakarta Sans',
+    button_style: 'rounded',
+  },
+];
+
+const RESERVED_SLUGS = new Set([
+  'admin',
+  'api',
+  'bot',
+  'create',
+  'dashboard',
+  'login',
+  'signup',
+  'register',
+  'pair',
+  'health',
+  'status',
+  'uploads',
+  'assets',
+  'settings',
+  'root',
+  'system',
+  'support',
+  'help',
+  'null',
+  'undefined',
+]);
+
+// ==========================================
+// 1. PURE SECURITY & VALIDATION HELPERS
+// ==========================================
+
+export function hashTenantPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(password || ''), salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+export function verifyTenantPassword(password: string, storedHash: string): boolean {
+  if (!password || !storedHash || typeof storedHash !== 'string') return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, hexHash] = parts;
+  if (!salt || !hexHash) return false;
+  try {
+    const derived = crypto.scryptSync(String(password), salt, 64);
+    const expected = Buffer.from(hexHash, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+export function validateTenantUsername(raw: string): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^@+/, '');
+  if (!cleaned) {
+    return { valid: false, normalized: '', error: 'Username is required.' };
+  }
+  if (cleaned.length < 3 || cleaned.length > 30) {
+    return {
+      valid: false,
+      normalized: cleaned,
+      error: 'Username must be between 3 and 30 characters.',
+    };
+  }
+  if (!/^[a-z0-9][a-z0-9_-]{1,28}[a-z0-9]$/.test(cleaned)) {
+    return {
+      valid: false,
+      normalized: cleaned,
+      error: 'Username may only contain lowercase letters, numbers, hyphens, and underscores.',
+    };
+  }
+  if (RESERVED_SLUGS.has(cleaned)) {
+    return {
+      valid: false,
+      normalized: cleaned,
+      error: `Username "${cleaned}" is reserved. Please choose another username.`,
+    };
+  }
+  return { valid: true, normalized: cleaned };
+}
+
+export function validateTenantSlug(raw: string): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^[@/]+/, '')
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+  if (!cleaned || cleaned.length < 3 || cleaned.length > 32) {
+    return {
+      valid: false,
+      normalized: cleaned,
+      error: 'Custom slug must be 3 to 32 characters (letters, numbers, hyphens, underscores).',
+    };
+  }
+  if (!/^[a-z0-9][a-z0-9_-]{1,30}[a-z0-9]$/.test(cleaned)) {
+    return {
+      valid: false,
+      normalized: cleaned,
+      error: 'Custom slug must start and end with a letter or number.',
+    };
+  }
+  if (RESERVED_SLUGS.has(cleaned)) {
+    return {
+      valid: false,
+      normalized: cleaned,
+      error: `The URL slug "${cleaned}" is reserved. Please pick a unique slug.`,
+    };
+  }
+  return { valid: true, normalized: cleaned };
+}
+
+export function validateTenantEmail(raw: string): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const cleaned = String(raw || '').trim().toLowerCase();
+  if (!cleaned) {
+    return { valid: false, normalized: '', error: 'Email address is required.' };
+  }
+  if (cleaned.length > 160 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleaned)) {
+    return { valid: false, normalized: cleaned, error: 'Please enter a valid email address.' };
+  }
+  return { valid: true, normalized: cleaned };
+}
+
+export function validateWhatsAppChannelUrl(raw: string): {
+  valid: boolean;
+  normalizedUrl: string;
+  inviteCode: string;
+  error?: string;
+} {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) {
+    return { valid: true, normalizedUrl: '', inviteCode: '' };
+  }
+  const match = trimmed.match(
+    /^(?:https?:\/\/)?(?:www\.)?(?:whatsapp\.com|wa\.me)\/channel\/([a-zA-Z0-9_-]{8,64})(?:\/\d+)?\/?(?:\?.*)?$/i
+  );
+  if (!match) {
+    return {
+      valid: false,
+      normalizedUrl: '',
+      inviteCode: '',
+      error:
+        'Please enter a valid WhatsApp Channel URL (e.g. https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m).',
+    };
+  }
+  const inviteCode = match[1];
+  return {
+    valid: true,
+    normalizedUrl: `https://whatsapp.com/channel/${inviteCode}`,
+    inviteCode,
+  };
+}
+
+export function validateHexColor(raw: string | undefined | null, fallback: string): string {
+  const cleaned = String(raw || '').trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(cleaned)) {
+    return cleaned.toLowerCase();
+  }
+  return fallback;
+}
+
+export function validateAndDecodeLogoUpload(dataUrlInput: string): {
+  valid: boolean;
+  mimeType?: 'image/png' | 'image/jpeg' | 'image/webp';
+  extension?: 'png' | 'jpg' | 'webp';
+  buffer?: Buffer;
+  dataUrl?: string;
+  error?: string;
+} {
+  const raw = String(dataUrlInput || '').trim();
+  if (!raw) {
+    return { valid: false, error: 'No image data provided.' };
+  }
+  const match = raw.match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=\r\n]+)$/i);
+  if (!match) {
+    return {
+      valid: false,
+      error: 'Unsupported image format. Only PNG, JPG, JPEG, and WEBP images are allowed.',
+    };
+  }
+  const declaredMime = match[1].toLowerCase();
+  const b64 = match[2].replace(/[\r\n]/g, '');
+  const buf = Buffer.from(b64, 'base64');
+
+  if (buf.length < 32) {
+    return { valid: false, error: 'Uploaded image file is empty or corrupted.' };
+  }
+  if (buf.length > 5 * 1024 * 1024) {
+    return { valid: false, error: 'Logo image exceeds the 5 MB maximum file size.' };
+  }
+
+  // Verify magic bytes so non-image payloads can never be disguised as images
+  const isPng =
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47;
+  const isJpeg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isWebp =
+    buf.length >= 12 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP';
+
+  if (!isPng && !isJpeg && !isWebp) {
+    return {
+      valid: false,
+      error: 'File signature check failed. Please upload a valid PNG, JPG, JPEG, or WEBP image.',
+    };
+  }
+
+  const mimeType: 'image/png' | 'image/jpeg' | 'image/webp' = isPng
+    ? 'image/png'
+    : isWebp
+    ? 'image/webp'
+    : 'image/jpeg';
+  const extension: 'png' | 'jpg' | 'webp' = isPng ? 'png' : isWebp ? 'webp' : 'jpg';
+  const normalizedDataUrl = `data:${ declaredMime === 'image/jpg' ? 'image/jpeg' : mimeType };base64,${b64}`;
+
+  return {
+    valid: true,
+    mimeType,
+    extension,
+    buffer: buf,
+    dataUrl: normalizedDataUrl,
+  };
+}
+
+export function sanitizePageCustomization(
+  input: Partial<TenantPageCustomization>,
+  userId: string,
+  fallbackBotName = 'Custom WhatsApp Bot'
+): TenantPageCustomization {
+  const preset = TENANT_THEME_PRESETS.find((p) => p.id === input.preset_name);
+  const validBgStyles = new Set([
+    'obsidian',
+    'midnight-grid',
+    'carbon-mesh',
+    'aurora-glass',
+    'alabaster-clean',
+    'mesh-dark',
+    'radial-glow',
+    'cyber-grid',
+    'grid-carbon',
+    'clean-light',
+  ]);
+  const validFonts = new Set([
+    'Plus Jakarta Sans',
+    'Outfit',
+    'Inter',
+    'Space Grotesk',
+    'JetBrains Mono',
+  ]);
+  const validButtonStyles = new Set([
+    'rounded',
+    'sharp',
+    'cyber',
+    'outline-glow',
+    'rounded-gradient',
+    'pill-glow',
+    'sharp-minimal',
+    'outline-glass',
+  ]);
+
+  const themeMode: 'dark' | 'light' =
+    input.theme_mode === 'light' || input.theme_mode === 'dark'
+      ? input.theme_mode
+      : preset?.theme_mode || 'dark';
+
+  const bgStyle = validBgStyles.has(String(input.background_style || ''))
+    ? (input.background_style as TenantPageCustomization['background_style'])
+    : preset?.background_style || 'obsidian';
+
+  const fontFamily = validFonts.has(String(input.font_family || ''))
+    ? (input.font_family as TenantPageCustomization['font_family'])
+    : preset?.font_family || 'Plus Jakarta Sans';
+
+  const buttonStyle = validButtonStyles.has(String(input.button_style || ''))
+    ? (input.button_style as TenantPageCustomization['button_style'])
+    : preset?.button_style || 'rounded';
+
+  return {
+    user_id: userId,
+    theme_mode: themeMode,
+    preset_name: preset?.id || String(input.preset_name || 'obsidian-emerald').slice(0, 40),
+    primary_color: validateHexColor(input.primary_color, preset?.primary_color || '#10b981'),
+    secondary_color: validateHexColor(input.secondary_color, preset?.secondary_color || '#06b6d4'),
+    accent_color: validateHexColor(input.accent_color, preset?.accent_color || '#34d399'),
+    background_style: bgStyle,
+    font_family: fontFamily,
+    button_style: buttonStyle,
+    button_label:
+      String(input.button_label || 'Generate 8-Digit Pairing Code')
+        .trim()
+        .slice(0, 60) || 'Generate 8-Digit Pairing Code',
+    page_title:
+      String(input.page_title || `${fallbackBotName} — Official Pairing Portal`)
+        .trim()
+        .slice(0, 90) || `${fallbackBotName} — Official Pairing Portal`,
+    page_heading:
+      String(input.page_heading || `Connect to ${fallbackBotName}`)
+        .trim()
+        .slice(0, 90) || `Connect to ${fallbackBotName}`,
+    page_description:
+      String(
+        input.page_description ||
+          'Link your WhatsApp account in seconds using an official 8-digit companion pairing code.'
+      )
+        .trim()
+        .slice(0, 280) ||
+      'Link your WhatsApp account in seconds using an official 8-digit companion pairing code.',
+    logo_url: String(input.logo_url || '').trim(),
+    show_channel_banner:
+      input.show_channel_banner === 0 || (input.show_channel_banner as any) === false ? 0 : 1,
+    updated_at: Date.now(),
+  };
+}
+
+// ==========================================
+// 2. MULTI-TENANT PLATFORM DATABASE SERVICE
+// ==========================================
+
+export class TenantPlatformService {
+  private db: DatabaseSync;
+  private phoneToTenantCache = new Map<string, TenantRuntimeBrand>();
+  private cacheBuilt = false;
+  private onMutateCallback: (() => void) | null = null;
+
+  constructor(customDb?: DatabaseSync) {
+    this.db = customDb || botDb.getRawDatabase();
+    this.ensureTablesExist();
+  }
+
+  public setOnMutate(cb: () => void): void {
+    this.onMutateCallback = cb;
+  }
+
+  private ensureTablesExist(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS tenant_users (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        reset_code_hash TEXT,
+        reset_expires_at INTEGER,
+        pending_email TEXT,
+        email_verify_code TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tenant_sessions (
+        token TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        ip_address TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS bot_configurations (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL UNIQUE,
+        bot_name TEXT NOT NULL,
+        owner_name TEXT NOT NULL,
+        description TEXT DEFAULT '',
+        logo_url TEXT DEFAULT '',
+        whatsapp_number TEXT DEFAULT '',
+        connection_method TEXT DEFAULT 'cloud_companion',
+        whatsapp_config_json TEXT DEFAULT '{}',
+        channel_url TEXT DEFAULT '',
+        channel_jid TEXT DEFAULT '',
+        channel_name TEXT DEFAULT '',
+        channel_forwarding_enabled INTEGER DEFAULT 1,
+        custom_slug TEXT NOT NULL UNIQUE,
+        wizard_completed INTEGER DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS page_customizations (
+        user_id TEXT PRIMARY KEY,
+        theme_mode TEXT DEFAULT 'dark',
+        preset_name TEXT DEFAULT 'obsidian-emerald',
+        primary_color TEXT DEFAULT '#10b981',
+        secondary_color TEXT DEFAULT '#06b6d4',
+        accent_color TEXT DEFAULT '#34d399',
+        background_style TEXT DEFAULT 'obsidian',
+        font_family TEXT DEFAULT 'Plus Jakarta Sans',
+        button_style TEXT DEFAULT 'rounded',
+        button_label TEXT DEFAULT 'Generate 8-Digit Pairing Code',
+        page_title TEXT DEFAULT '',
+        page_heading TEXT DEFAULT '',
+        page_description TEXT DEFAULT '',
+        logo_url TEXT DEFAULT '',
+        show_channel_banner INTEGER DEFAULT 1,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS connection_records (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL UNIQUE,
+        connection_status TEXT DEFAULT 'disconnected',
+        provider_account_id TEXT DEFAULT '',
+        connected_phone TEXT DEFAULT '',
+        routed_node TEXT DEFAULT '',
+        last_error TEXT DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+  }
+
+  private invalidateCacheAndNotify(): void {
+    this.cacheBuilt = false;
+    this.phoneToTenantCache.clear();
+    if (this.onMutateCallback) {
+      try {
+        this.onMutateCallback();
+      } catch {}
+    }
+  }
+
+  private rebuildPhoneToTenantCache(): void {
+    this.phoneToTenantCache.clear();
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT b.*, c.connected_phone, c.provider_account_id
+           FROM bot_configurations b
+           LEFT JOIN connection_records c ON c.user_id = b.user_id`
+        )
+        .all() as unknown as Array<TenantBotConfigRecord & { connected_phone?: string; provider_account_id?: string }>;
+
+      for (const row of rows) {
+        const brand: TenantRuntimeBrand = {
+          userId: row.user_id,
+          slug: row.custom_slug,
+          botName: row.bot_name || 'Custom MD Bot',
+          ownerName: row.owner_name || 'Bot Owner',
+          description: row.description || '',
+          logoUrl: row.logo_url || '',
+          whatsappNumber: row.whatsapp_number || '',
+          channelUrl: row.channel_url || '',
+          channelJid: row.channel_jid || '',
+          channelName: row.channel_name || row.bot_name || 'Official Channel',
+          channelForwardingEnabled: row.channel_forwarding_enabled !== 0,
+        };
+
+        const ownerPhone = String(row.whatsapp_number || '').replace(/\D/g, '');
+        if (ownerPhone) {
+          this.phoneToTenantCache.set(ownerPhone, brand);
+        }
+        const connectedPhone = String(row.connected_phone || '').replace(/\D/g, '');
+        if (connectedPhone) {
+          this.phoneToTenantCache.set(connectedPhone, brand);
+        }
+        // Any additional visitor phones paired through this tenant's /pair/:slug portal
+        try {
+          const cfgJson = JSON.parse(row.whatsapp_config_json || '{}');
+          if (Array.isArray(cfgJson?.pairedPhones)) {
+            for (const p of cfgJson.pairedPhones) {
+              const cleanP = String(p || '').replace(/\D/g, '');
+              if (cleanP) {
+                this.phoneToTenantCache.set(cleanP, brand);
+              }
+            }
+          }
+        } catch {}
+      }
+      this.cacheBuilt = true;
+    } catch {
+      this.cacheBuilt = true;
+    }
+  }
+
+  /**
+   * Fast O(1) lookup used by the WhatsApp command handler & message formatter so each
+   * tenant's WhatsApp session uses strictly their own bot name, owner name, logo, and channel!
+   */
+  public resolveTenantBrandByPhone(phone?: string | null): TenantRuntimeBrand | null {
+    const cleanPhone = String(phone || '')
+      .split('@')[0]
+      .split(':')[0]
+      .replace(/\D/g, '');
+    if (!cleanPhone) return null;
+    if (!this.cacheBuilt) {
+      this.rebuildPhoneToTenantCache();
+    }
+    return this.phoneToTenantCache.get(cleanPhone) || null;
+  }
+
+  // --- Authentication & Users ---
+
+  public registerUser(params: {
+    username: string;
+    email: string;
+    password: string;
+  }): { user: Omit<TenantUserRecord, 'password_hash'>; token: string } {
+    const uVal = validateTenantUsername(params.username);
+    if (!uVal.valid) throw new Error(uVal.error);
+
+    const eVal = validateTenantEmail(params.email);
+    if (!eVal.valid) throw new Error(eVal.error);
+
+    const rawPassword = String(params.password || '');
+    if (rawPassword.length < 6) {
+      throw new Error('Password must be at least 6 characters long.');
+    }
+
+    const existingUsername = this.db
+      .prepare('SELECT id FROM tenant_users WHERE LOWER(username) = ?')
+      .get(uVal.normalized) as { id: string } | undefined;
+    if (existingUsername) {
+      throw new Error(`Username "@${uVal.normalized}" is already taken.`);
+    }
+
+    const existingEmail = this.db
+      .prepare('SELECT id FROM tenant_users WHERE LOWER(email) = ?')
+      .get(eVal.normalized) as { id: string } | undefined;
+    if (existingEmail) {
+      throw new Error('An account with this email address already exists.');
+    }
+
+    const existingSlug = this.db
+      .prepare('SELECT id FROM bot_configurations WHERE LOWER(custom_slug) = ?')
+      .get(uVal.normalized) as { id: string } | undefined;
+    const defaultSlug = existingSlug
+      ? `${uVal.normalized}-${crypto.randomBytes(2).toString('hex')}`
+      : uVal.normalized;
+
+    const now = Date.now();
+    const userId = `usr_${crypto.randomBytes(10).toString('hex')}`;
+    const configId = `cfg_${crypto.randomBytes(10).toString('hex')}`;
+    const connId = `con_${crypto.randomBytes(10).toString('hex')}`;
+    const passwordHash = hashTenantPassword(rawPassword);
+    const defaultBotName = `${uVal.normalized.toUpperCase()} MD`;
+    const defaultOwnerName = uVal.normalized;
+
+    const defaultPage = sanitizePageCustomization(
+      { preset_name: 'obsidian-emerald' },
+      userId,
+      defaultBotName
+    );
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO tenant_users (id, username, email, password_hash, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(userId, uVal.normalized, eVal.normalized, passwordHash, now, now);
+
+      this.db
+        .prepare(
+          `INSERT INTO bot_configurations (
+            id, user_id, bot_name, owner_name, description, logo_url,
+            whatsapp_number, connection_method, whatsapp_config_json,
+            channel_url, channel_jid, channel_name, channel_forwarding_enabled,
+            custom_slug, wizard_completed, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, '', '', 'cloud_companion', '{}', '', '', '', 1, ?, 0, ?, ?)`
+        )
+        .run(
+          configId,
+          userId,
+          defaultBotName,
+          defaultOwnerName,
+          `Official multi-device WhatsApp automation bot powered by ${defaultBotName}.`,
+          defaultSlug,
+          now,
+          now
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO page_customizations (
+            user_id, theme_mode, preset_name, primary_color, secondary_color, accent_color,
+            background_style, font_family, button_style, button_label,
+            page_title, page_heading, page_description, logo_url, show_channel_banner, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          userId,
+          defaultPage.theme_mode,
+          defaultPage.preset_name,
+          defaultPage.primary_color,
+          defaultPage.secondary_color,
+          defaultPage.accent_color,
+          defaultPage.background_style,
+          defaultPage.font_family,
+          defaultPage.button_style,
+          defaultPage.button_label,
+          defaultPage.page_title,
+          defaultPage.page_heading,
+          defaultPage.page_description,
+          defaultPage.logo_url,
+          defaultPage.show_channel_banner,
+          now
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO connection_records (
+            id, user_id, connection_status, provider_account_id, connected_phone, routed_node, last_error, created_at, updated_at
+          ) VALUES (?, ?, 'disconnected', '', '', '', '', ?, ?)`
+        )
+        .run(connId, userId, now, now);
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+
+    const token = this.createSession(userId);
+    this.invalidateCacheAndNotify();
+    const user = this.getUserById(userId)!;
+    return { user, token };
+  }
+
+  public loginUser(params: {
+    identifier: string;
+    password: string;
+    ip?: string;
+  }): { user: Omit<TenantUserRecord, 'password_hash'>; token: string } {
+    const cleanId = String(params.identifier || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^@+/, '');
+    if (!cleanId || !params.password) {
+      throw new Error('Email/username and password are required.');
+    }
+
+    const row = this.db
+      .prepare('SELECT * FROM tenant_users WHERE LOWER(email) = ? OR LOWER(username) = ? LIMIT 1')
+      .get(cleanId, cleanId) as unknown as TenantUserRecord | undefined;
+
+    if (!row || !verifyTenantPassword(params.password, row.password_hash)) {
+      throw new Error('Invalid email/username or password.');
+    }
+
+    const token = this.createSession(row.id, params.ip);
+    const { password_hash: _ph, ...safeUser } = row;
+    return { user: safeUser, token };
+  }
+
+  public createSession(userId: string, ip = '127.0.0.1'): string {
+    const now = Date.now();
+    const token = `tnt_${crypto.randomBytes(32).toString('hex')}`;
+    const expiresAt = now + 30 * 24 * 60 * 60 * 1000; // 30 days
+    this.db
+      .prepare(
+        `INSERT INTO tenant_sessions (token, user_id, expires_at, ip_address, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(token, userId, expiresAt, ip, now);
+    return token;
+  }
+
+  public verifySessionToken(token?: string | null): Omit<TenantUserRecord, 'password_hash'> | null {
+    const clean = String(token || '').trim();
+    if (!clean) return null;
+    const now = Date.now();
+    const session = this.db
+      .prepare('SELECT * FROM tenant_sessions WHERE token = ? LIMIT 1')
+      .get(clean) as { token: string; user_id: string; expires_at: number } | undefined;
+    if (!session) return null;
+    if (session.expires_at <= now) {
+      this.db.prepare('DELETE FROM tenant_sessions WHERE token = ?').run(clean);
+      return null;
+    }
+    return this.getUserById(session.user_id);
+  }
+
+  public revokeSession(token?: string | null): void {
+    const clean = String(token || '').trim();
+    if (!clean) return;
+    this.db.prepare('DELETE FROM tenant_sessions WHERE token = ?').run(clean);
+  }
+
+  public getUserById(userId: string): Omit<TenantUserRecord, 'password_hash'> | null {
+    const row = this.db
+      .prepare('SELECT * FROM tenant_users WHERE id = ? LIMIT 1')
+      .get(userId) as unknown as TenantUserRecord | undefined;
+    if (!row) return null;
+    const { password_hash: _ph, ...safe } = row;
+    return safe;
+  }
+
+  public requestPasswordReset(emailOrUsername: string): { resetCode: string; email: string } {
+    const clean = String(emailOrUsername || '').trim().toLowerCase().replace(/^@+/, '');
+    const row = this.db
+      .prepare('SELECT * FROM tenant_users WHERE LOWER(email) = ? OR LOWER(username) = ? LIMIT 1')
+      .get(clean, clean) as unknown as TenantUserRecord | undefined;
+    if (!row) {
+      throw new Error('No account found matching that email or username.');
+    }
+    const resetCode = String(crypto.randomInt(100000, 999999));
+    const resetHash = hashTenantPassword(resetCode);
+    const expiresAt = Date.now() + 15 * 60 * 1000;
+    this.db
+      .prepare('UPDATE tenant_users SET reset_code_hash = ?, reset_expires_at = ?, updated_at = ? WHERE id = ?')
+      .run(resetHash, expiresAt, Date.now(), row.id);
+    this.invalidateCacheAndNotify();
+    return { resetCode, email: row.email };
+  }
+
+  public confirmPasswordReset(params: {
+    identifier: string;
+    resetCode: string;
+    newPassword: string;
+  }): void {
+    const clean = String(params.identifier || '').trim().toLowerCase().replace(/^@+/, '');
+    const row = this.db
+      .prepare('SELECT * FROM tenant_users WHERE LOWER(email) = ? OR LOWER(username) = ? LIMIT 1')
+      .get(clean, clean) as unknown as TenantUserRecord | undefined;
+    if (!row || !row.reset_code_hash || !row.reset_expires_at) {
+      throw new Error('Invalid or expired password reset request.');
+    }
+    if (Date.now() > row.reset_expires_at) {
+      throw new Error('Reset code has expired. Please request a new code.');
+    }
+    if (!verifyTenantPassword(String(params.resetCode || '').trim(), row.reset_code_hash)) {
+      throw new Error('Invalid 6-digit verification code.');
+    }
+    if (String(params.newPassword || '').length < 6) {
+      throw new Error('New password must be at least 6 characters.');
+    }
+    const newHash = hashTenantPassword(params.newPassword);
+    this.db
+      .prepare(
+        `UPDATE tenant_users
+         SET password_hash = ?, reset_code_hash = NULL, reset_expires_at = NULL, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(newHash, Date.now(), row.id);
+    this.invalidateCacheAndNotify();
+  }
+
+  // --- Bot Configuration & 5-Step Wizard ---
+
+  public getBotConfigByUserId(userId: string): TenantBotConfigRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM bot_configurations WHERE user_id = ? LIMIT 1')
+      .get(userId) as unknown as TenantBotConfigRecord | undefined;
+    return row || null;
+  }
+
+  public getBotConfigBySlug(slug: string): TenantBotConfigRecord | null {
+    const clean = String(slug || '').trim().toLowerCase();
+    if (!clean) return null;
+    const row = this.db
+      .prepare('SELECT * FROM bot_configurations WHERE LOWER(custom_slug) = ? LIMIT 1')
+      .get(clean) as unknown as TenantBotConfigRecord | undefined;
+    return row || null;
+  }
+
+  public getPageCustomization(userId: string): TenantPageCustomization {
+    const row = this.db
+      .prepare('SELECT * FROM page_customizations WHERE user_id = ? LIMIT 1')
+      .get(userId) as unknown as TenantPageCustomization | undefined;
+    if (row) return row;
+    const cfg = this.getBotConfigByUserId(userId);
+    return sanitizePageCustomization({}, userId, cfg?.bot_name || 'Custom MD Bot');
+  }
+
+  public getConnectionRecord(userId: string): TenantConnectionRecord {
+    const row = this.db
+      .prepare('SELECT * FROM connection_records WHERE user_id = ? LIMIT 1')
+      .get(userId) as unknown as TenantConnectionRecord | undefined;
+    if (row) return row;
+    const now = Date.now();
+    return {
+      id: `con_${userId}`,
+      user_id: userId,
+      connection_status: 'disconnected',
+      provider_account_id: '',
+      connected_phone: '',
+      routed_node: '',
+      last_error: '',
+      created_at: now,
+      updated_at: now,
+    };
+  }
+
+  public upsertBotConfiguration(
+    userId: string,
+    updates: {
+      bot_name?: string;
+      owner_name?: string;
+      description?: string;
+      logo_url?: string;
+      whatsapp_number?: string;
+      connection_method?: 'cloud_companion' | 'cloud_api';
+      channel_url?: string;
+      channel_jid?: string;
+      channel_name?: string;
+      channel_forwarding_enabled?: boolean | number;
+      custom_slug?: string;
+      wizard_completed?: boolean | number;
+    }
+  ): TenantBotConfigRecord {
+    const current = this.getBotConfigByUserId(userId);
+    if (!current) {
+      throw new Error('Bot configuration record not found for user.');
+    }
+
+    const botName =
+      updates.bot_name !== undefined
+        ? String(updates.bot_name || '').trim().slice(0, 60)
+        : current.bot_name;
+    if (!botName) {
+      throw new Error('Bot Name is required.');
+    }
+
+    const ownerName =
+      updates.owner_name !== undefined
+        ? String(updates.owner_name || '').trim().slice(0, 60)
+        : current.owner_name;
+    if (!ownerName) {
+      throw new Error('Owner Name is required.');
+    }
+
+    const description =
+      updates.description !== undefined
+        ? String(updates.description || '').trim().slice(0, 400)
+        : current.description;
+
+    let customSlug = current.custom_slug;
+    if (updates.custom_slug !== undefined && updates.custom_slug.trim() !== current.custom_slug) {
+      const slugVal = validateTenantSlug(updates.custom_slug);
+      if (!slugVal.valid) throw new Error(slugVal.error);
+      const conflict = this.db
+        .prepare('SELECT user_id FROM bot_configurations WHERE LOWER(custom_slug) = ? AND user_id != ? LIMIT 1')
+        .get(slugVal.normalized, userId) as { user_id: string } | undefined;
+      if (conflict) {
+        throw new Error(`The public link slug "/pair/${slugVal.normalized}" is already in use by another user.`);
+      }
+      customSlug = slugVal.normalized;
+    }
+
+    let whatsappNumber = current.whatsapp_number;
+    if (updates.whatsapp_number !== undefined) {
+      const rawPhone = String(updates.whatsapp_number || '').trim();
+      if (!rawPhone) {
+        whatsappNumber = '';
+      } else {
+        const pVal = validatePhoneNumber(rawPhone);
+        if (!pVal.valid || !pVal.normalized) {
+          throw new Error(pVal.error || 'Please enter a valid WhatsApp number with country code.');
+        }
+        whatsappNumber = pVal.normalized;
+      }
+    }
+
+    let channelUrl = current.channel_url;
+    if (updates.channel_url !== undefined) {
+      const cVal = validateWhatsAppChannelUrl(updates.channel_url);
+      if (!cVal.valid) {
+        throw new Error(cVal.error);
+      }
+      channelUrl = cVal.normalizedUrl;
+    }
+
+    const channelJid =
+      updates.channel_jid !== undefined ? String(updates.channel_jid || '').trim() : current.channel_jid;
+    const channelName =
+      updates.channel_name !== undefined ? String(updates.channel_name || '').trim().slice(0, 90) : current.channel_name;
+    const channelForwardingEnabled =
+      updates.channel_forwarding_enabled !== undefined
+        ? updates.channel_forwarding_enabled
+          ? 1
+          : 0
+        : current.channel_forwarding_enabled;
+
+    const logoUrl =
+      updates.logo_url !== undefined ? String(updates.logo_url || '').trim() : current.logo_url;
+    const connectionMethod: 'cloud_companion' | 'cloud_api' =
+      updates.connection_method === 'cloud_api' ? 'cloud_api' : 'cloud_companion';
+    const wizardCompleted =
+      updates.wizard_completed !== undefined
+        ? updates.wizard_completed
+          ? 1
+          : 0
+        : current.wizard_completed;
+
+    const now = Date.now();
+    this.db
+      .prepare(
+        `UPDATE bot_configurations
+         SET bot_name = ?, owner_name = ?, description = ?, logo_url = ?,
+             whatsapp_number = ?, connection_method = ?,
+             channel_url = ?, channel_jid = ?, channel_name = ?, channel_forwarding_enabled = ?,
+             custom_slug = ?, wizard_completed = ?, updated_at = ?
+         WHERE user_id = ?`
+      )
+      .run(
+        botName,
+        ownerName,
+        description,
+        logoUrl,
+        whatsappNumber,
+        connectionMethod,
+        channelUrl,
+        channelJid,
+        channelName,
+        channelForwardingEnabled,
+        customSlug,
+        wizardCompleted,
+        now,
+        userId
+      );
+
+    // Keep pairing page customization defaults aligned if still using initial placeholders
+    const page = this.getPageCustomization(userId);
+    const shouldSyncLogo = updates.logo_url !== undefined && (!page.logo_url || page.logo_url === current.logo_url);
+    const shouldSyncTitle =
+      !page.page_title || page.page_title === `${current.bot_name} — Official Pairing Portal`;
+    const shouldSyncHeading =
+      !page.page_heading || page.page_heading === `Connect to ${current.bot_name}`;
+    if (shouldSyncLogo || shouldSyncTitle || shouldSyncHeading) {
+      this.db
+        .prepare(
+          `UPDATE page_customizations
+           SET logo_url = ?, page_title = ?, page_heading = ?, updated_at = ?
+           WHERE user_id = ?`
+        )
+        .run(
+          shouldSyncLogo ? logoUrl : page.logo_url,
+          shouldSyncTitle ? `${botName} — Official Pairing Portal` : page.page_title,
+          shouldSyncHeading ? `Connect to ${botName}` : page.page_heading,
+          now,
+          userId
+        );
+    }
+
+    this.invalidateCacheAndNotify();
+    return this.getBotConfigByUserId(userId)!;
+  }
+
+  public updatePageCustomization(
+    userId: string,
+    input: Partial<TenantPageCustomization>
+  ): TenantPageCustomization {
+    const cfg = this.getBotConfigByUserId(userId);
+    const current = this.getPageCustomization(userId);
+    const merged = sanitizePageCustomization(
+      { ...current, ...input },
+      userId,
+      cfg?.bot_name || 'Custom MD Bot'
+    );
+
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO page_customizations (
+          user_id, theme_mode, preset_name, primary_color, secondary_color, accent_color,
+          background_style, font_family, button_style, button_label,
+          page_title, page_heading, page_description, logo_url, show_channel_banner, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        userId,
+        merged.theme_mode,
+        merged.preset_name,
+        merged.primary_color,
+        merged.secondary_color,
+        merged.accent_color,
+        merged.background_style,
+        merged.font_family,
+        merged.button_style,
+        merged.button_label,
+        merged.page_title,
+        merged.page_heading,
+        merged.page_description,
+        merged.logo_url,
+        merged.show_channel_banner,
+        merged.updated_at
+      );
+
+    this.invalidateCacheAndNotify();
+    return this.getPageCustomization(userId);
+  }
+
+  public updateConnectionRecord(
+    userId: string,
+    updates: Partial<Pick<TenantConnectionRecord, 'connection_status' | 'provider_account_id' | 'connected_phone' | 'routed_node' | 'last_error'>>
+  ): TenantConnectionRecord {
+    const current = this.getConnectionRecord(userId);
+    const now = Date.now();
+    const next: TenantConnectionRecord = {
+      ...current,
+      connection_status: updates.connection_status ?? current.connection_status,
+      provider_account_id: updates.provider_account_id ?? current.provider_account_id,
+      connected_phone:
+        updates.connected_phone !== undefined
+          ? String(updates.connected_phone || '').replace(/\D/g, '')
+          : current.connected_phone,
+      routed_node: updates.routed_node ?? current.routed_node,
+      last_error: updates.last_error ?? current.last_error,
+      updated_at: now,
+    };
+
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO connection_records (
+          id, user_id, connection_status, provider_account_id, connected_phone, routed_node, last_error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        next.id,
+        userId,
+        next.connection_status,
+        next.provider_account_id,
+        next.connected_phone,
+        next.routed_node,
+        next.last_error,
+        next.created_at || now,
+        now
+      );
+
+    this.invalidateCacheAndNotify();
+    return this.getConnectionRecord(userId);
+  }
+
+  /**
+   * Associates a phone number paired on a tenant's public `/pair/:slug` page with that tenant's
+   * configuration so that phone's bot responses carry the tenant's branding.
+   */
+  public recordPhonePairedForTenant(userId: string, phoneNumber: string, routedNode = 'Server 1'): void {
+    const cleanPhone = String(phoneNumber || '').replace(/\D/g, '');
+    if (!cleanPhone) return;
+    const cfg = this.getBotConfigByUserId(userId);
+    if (!cfg) return;
+
+    let parsed: { pairedPhones?: string[] } = {};
+    try {
+      parsed = JSON.parse(cfg.whatsapp_config_json || '{}') || {};
+    } catch {
+      parsed = {};
+    }
+    const list = new Set<string>(Array.isArray(parsed.pairedPhones) ? parsed.pairedPhones : []);
+    list.add(cleanPhone);
+    parsed.pairedPhones = Array.from(list).slice(-200);
+
+    this.db
+      .prepare('UPDATE bot_configurations SET whatsapp_config_json = ?, updated_at = ? WHERE user_id = ?')
+      .run(JSON.stringify(parsed), Date.now(), userId);
+
+    const conn = this.getConnectionRecord(userId);
+    if (!conn.connected_phone || conn.connected_phone === cleanPhone || cfg.whatsapp_number === cleanPhone) {
+      this.updateConnectionRecord(userId, {
+        connection_status: 'pairing',
+        connected_phone: cleanPhone,
+        routed_node: routedNode,
+        last_error: '',
+      });
+    } else {
+      this.invalidateCacheAndNotify();
+    }
+  }
+
+  // --- Account Management ---
+
+  public updateAccountProfile(userId: string, updates: { username?: string }): Omit<TenantUserRecord, 'password_hash'> {
+    const user = this.getUserById(userId);
+    if (!user) throw new Error('Account not found.');
+
+    if (updates.username !== undefined && updates.username.trim().toLowerCase() !== user.username) {
+      const uVal = validateTenantUsername(updates.username);
+      if (!uVal.valid) throw new Error(uVal.error);
+      const conflict = this.db
+        .prepare('SELECT id FROM tenant_users WHERE LOWER(username) = ? AND id != ? LIMIT 1')
+        .get(uVal.normalized, userId) as { id: string } | undefined;
+      if (conflict) {
+        throw new Error(`Username "@${uVal.normalized}" is already taken.`);
+      }
+      this.db
+        .prepare('UPDATE tenant_users SET username = ?, updated_at = ? WHERE id = ?')
+        .run(uVal.normalized, Date.now(), userId);
+      this.invalidateCacheAndNotify();
+    }
+
+    return this.getUserById(userId)!;
+  }
+
+  public changeAccountPassword(userId: string, currentPassword: string, newPassword: string): void {
+    const row = this.db
+      .prepare('SELECT * FROM tenant_users WHERE id = ? LIMIT 1')
+      .get(userId) as unknown as TenantUserRecord | undefined;
+    if (!row) throw new Error('Account not found.');
+    if (!verifyTenantPassword(currentPassword, row.password_hash)) {
+      throw new Error('Current password is incorrect.');
+    }
+    if (String(newPassword || '').length < 6) {
+      throw new Error('New password must be at least 6 characters.');
+    }
+    const nextHash = hashTenantPassword(newPassword);
+    this.db
+      .prepare('UPDATE tenant_users SET password_hash = ?, updated_at = ? WHERE id = ?')
+      .run(nextHash, Date.now(), userId);
+    this.invalidateCacheAndNotify();
+  }
+
+  public requestEmailChange(userId: string, newEmailRaw: string): { verificationCode: string; pendingEmail: string } {
+    const eVal = validateTenantEmail(newEmailRaw);
+    if (!eVal.valid) throw new Error(eVal.error);
+
+    const conflict = this.db
+      .prepare('SELECT id FROM tenant_users WHERE LOWER(email) = ? AND id != ? LIMIT 1')
+      .get(eVal.normalized, userId) as { id: string } | undefined;
+    if (conflict) {
+      throw new Error('That email address is already registered to another account.');
+    }
+
+    const code = String(crypto.randomInt(100000, 999999));
+    this.db
+      .prepare('UPDATE tenant_users SET pending_email = ?, email_verify_code = ?, updated_at = ? WHERE id = ?')
+      .run(eVal.normalized, code, Date.now(), userId);
+    this.invalidateCacheAndNotify();
+    return { verificationCode: code, pendingEmail: eVal.normalized };
+  }
+
+  public verifyEmailChange(userId: string, verificationCode: string): Omit<TenantUserRecord, 'password_hash'> {
+    const row = this.db
+      .prepare('SELECT * FROM tenant_users WHERE id = ? LIMIT 1')
+      .get(userId) as unknown as TenantUserRecord | undefined;
+    if (!row || !row.pending_email || !row.email_verify_code) {
+      throw new Error('No pending email verification request found.');
+    }
+    if (String(verificationCode || '').trim() !== row.email_verify_code) {
+      throw new Error('Invalid email verification code.');
+    }
+    this.db
+      .prepare(
+        `UPDATE tenant_users
+         SET email = ?, pending_email = NULL, email_verify_code = NULL, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(row.pending_email, Date.now(), userId);
+    this.invalidateCacheAndNotify();
+    return this.getUserById(userId)!;
+  }
+
+  public deleteAccount(userId: string): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM tenant_sessions WHERE user_id = ?').run(userId);
+      this.db.prepare('DELETE FROM connection_records WHERE user_id = ?').run(userId);
+      this.db.prepare('DELETE FROM page_customizations WHERE user_id = ?').run(userId);
+      this.db.prepare('DELETE FROM bot_configurations WHERE user_id = ?').run(userId);
+      this.db.prepare('DELETE FROM tenant_users WHERE id = ?').run(userId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+    this.invalidateCacheAndNotify();
+  }
+
+  // --- Cloud Vault & Cluster Snapshot Persistence ---
+
+  public exportPlatformSnapshotJson(): string {
+    const users = this.db.prepare('SELECT * FROM tenant_users').all() as unknown as TenantUserRecord[];
+    const configs = this.db.prepare('SELECT * FROM bot_configurations').all() as unknown as TenantBotConfigRecord[];
+    const pages = this.db.prepare('SELECT * FROM page_customizations').all() as unknown as TenantPageCustomization[];
+    const connections = this.db.prepare('SELECT * FROM connection_records').all() as unknown as TenantConnectionRecord[];
+    return JSON.stringify({
+      v: 1,
+      updatedAt: Date.now(),
+      users,
+      configs,
+      pages,
+      connections,
+    });
+  }
+
+  public restorePlatformSnapshotJson(rawJson?: string | null): number {
+    if (!rawJson || typeof rawJson !== 'string') return 0;
+    let parsed: any = null;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      return 0;
+    }
+    if (!parsed || typeof parsed !== 'object') return 0;
+
+    let restored = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (Array.isArray(parsed.users)) {
+        const stmt = this.db.prepare(
+          `INSERT OR REPLACE INTO tenant_users (
+            id, username, email, password_hash, reset_code_hash, reset_expires_at,
+            pending_email, email_verify_code, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const u of parsed.users) {
+          if (!u?.id || !u?.username || !u?.email || !u?.password_hash) continue;
+          stmt.run(
+            u.id,
+            u.username,
+            u.email,
+            u.password_hash,
+            u.reset_code_hash || null,
+            u.reset_expires_at || null,
+            u.pending_email || null,
+            u.email_verify_code || null,
+            u.created_at || Date.now(),
+            u.updated_at || Date.now()
+          );
+          restored++;
+        }
+      }
+
+      if (Array.isArray(parsed.configs)) {
+        const stmt = this.db.prepare(
+          `INSERT OR REPLACE INTO bot_configurations (
+            id, user_id, bot_name, owner_name, description, logo_url,
+            whatsapp_number, connection_method, whatsapp_config_json,
+            channel_url, channel_jid, channel_name, channel_forwarding_enabled,
+            custom_slug, wizard_completed, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const c of parsed.configs) {
+          if (!c?.id || !c?.user_id || !c?.custom_slug) continue;
+          stmt.run(
+            c.id,
+            c.user_id,
+            c.bot_name || 'Custom MD Bot',
+            c.owner_name || 'Owner',
+            c.description || '',
+            c.logo_url || '',
+            c.whatsapp_number || '',
+            c.connection_method || 'cloud_companion',
+            c.whatsapp_config_json || '{}',
+            c.channel_url || '',
+            c.channel_jid || '',
+            c.channel_name || '',
+            c.channel_forwarding_enabled ?? 1,
+            c.custom_slug,
+            c.wizard_completed ?? 0,
+            c.created_at || Date.now(),
+            c.updated_at || Date.now()
+          );
+        }
+      }
+
+      if (Array.isArray(parsed.pages)) {
+        const stmt = this.db.prepare(
+          `INSERT OR REPLACE INTO page_customizations (
+            user_id, theme_mode, preset_name, primary_color, secondary_color, accent_color,
+            background_style, font_family, button_style, button_label,
+            page_title, page_heading, page_description, logo_url, show_channel_banner, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const p of parsed.pages) {
+          if (!p?.user_id) continue;
+          stmt.run(
+            p.user_id,
+            p.theme_mode || 'dark',
+            p.preset_name || 'obsidian-emerald',
+            p.primary_color || '#10b981',
+            p.secondary_color || '#06b6d4',
+            p.accent_color || '#34d399',
+            p.background_style || 'obsidian',
+            p.font_family || 'Plus Jakarta Sans',
+            p.button_style || 'rounded',
+            p.button_label || 'Generate 8-Digit Pairing Code',
+            p.page_title || '',
+            p.page_heading || '',
+            p.page_description || '',
+            p.logo_url || '',
+            p.show_channel_banner ?? 1,
+            p.updated_at || Date.now()
+          );
+        }
+      }
+
+      if (Array.isArray(parsed.connections)) {
+        const stmt = this.db.prepare(
+          `INSERT OR REPLACE INTO connection_records (
+            id, user_id, connection_status, provider_account_id, connected_phone, routed_node, last_error, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const cn of parsed.connections) {
+          if (!cn?.id || !cn?.user_id) continue;
+          stmt.run(
+            cn.id,
+            cn.user_id,
+            cn.connection_status || 'disconnected',
+            cn.provider_account_id || '',
+            cn.connected_phone || '',
+            cn.routed_node || '',
+            cn.last_error || '',
+            cn.created_at || Date.now(),
+            cn.updated_at || Date.now()
+          );
+        }
+      }
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+
+    this.cacheBuilt = false;
+    this.phoneToTenantCache.clear();
+    return restored;
+  }
+}
+
+export const tenantPlatform = new TenantPlatformService();
+
+// Wire automatic Cloud Vault & Cluster sync persistence for tenant accounts & configurations
+try {
+  const existingSnapshot = botDb.getSettings()[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
+  if (existingSnapshot) {
+    tenantPlatform.restorePlatformSnapshotJson(existingSnapshot);
+  }
+  botDb.setOnTenantSnapshotRestored((json) => {
+    tenantPlatform.restorePlatformSnapshotJson(json);
+  });
+  tenantPlatform.setOnMutate(() => {
+    try {
+      const snap = tenantPlatform.exportPlatformSnapshotJson();
+      botDb.updateSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY, snap);
+    } catch {}
+  });
+} catch {}
+
+// ==========================================
+// 3. EXPRESS ROUTER (/api/tenants/*)
+// ==========================================
+
+const authRateLimitMap = new Map<string, { count: number; resetAt: number }>();
+
+function checkTenantRateLimit(ip: string, limit = 25, windowMs = 60_000): boolean {
+  const now = Date.now();
+  const entry = authRateLimitMap.get(ip);
+  if (!entry || now > entry.resetAt) {
+    authRateLimitMap.set(ip, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  entry.count += 1;
+  return entry.count <= limit;
+}
+
+function extractTenantBearerToken(req: Request): string {
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  const headerToken = req.headers['x-tenant-token'];
+  if (typeof headerToken === 'string') {
+    return headerToken.trim();
+  }
+  return '';
+}
+
+export interface TenantAuthedRequest extends Request {
+  tenantUser?: Omit<TenantUserRecord, 'password_hash'>;
+  tenantToken?: string;
+}
+
+export function requireTenantAuth(req: TenantAuthedRequest, res: Response, next: NextFunction) {
+  const token = extractTenantBearerToken(req);
+  const user = tenantPlatform.verifySessionToken(token);
+  if (!user) {
+    return res.status(401).json({
+      success: false,
+      error: 'Authentication required. Please log in to your creator account.',
+    });
+  }
+  req.tenantUser = user;
+  req.tenantToken = token;
+  next();
+}
+
+export interface TenantRouterDependencies {
+  syncClusterState: () => void;
+  pairWhatsAppPhone: (params: {
+    phone: string;
+    customCode?: string;
+  }) => Promise<{
+    pairingCode: string;
+    formattedCode: string;
+    phone: string;
+    node: string;
+    routedNodeId: string;
+  }>;
+  checkPhoneLiveStatus: (phone: string) => Promise<{
+    connected: boolean;
+    serverName?: string;
+  }>;
+  disconnectPhoneSession: (phone: string) => Promise<void>;
+  reconnectPhoneSession: (phone: string) => Promise<void>;
+  fetchChannelPreview: (channelUrl: string) => Promise<{
+    name: string;
+    subscribers: string | null;
+    description: string;
+    imageUrl: string | null;
+    inviteCode: string;
+    resolvedJid?: string;
+  }>;
+}
+
+export function createTenantRouter(deps: TenantRouterDependencies): Router {
+  const router = Router();
+
+  const buildTenantBundle = async (userId: string) => {
+    const user = tenantPlatform.getUserById(userId);
+    const botConfig = tenantPlatform.getBotConfigByUserId(userId);
+    const pageCustomization = tenantPlatform.getPageCustomization(userId);
+    let connection = tenantPlatform.getConnectionRecord(userId);
+
+    const targetPhone = connection.connected_phone || botConfig?.whatsapp_number || '';
+    if (targetPhone) {
+      try {
+        const live = await deps.checkPhoneLiveStatus(targetPhone);
+        if (live.connected && connection.connection_status !== 'connected') {
+          connection = tenantPlatform.updateConnectionRecord(userId, {
+            connection_status: 'connected',
+            connected_phone: targetPhone,
+            routed_node: live.serverName || connection.routed_node || 'Server 1',
+            last_error: '',
+          });
+        } else if (!live.connected && connection.connection_status === 'connected') {
+          connection = tenantPlatform.updateConnectionRecord(userId, {
+            connection_status: 'disconnected',
+          });
+        }
+      } catch {}
+    }
+
+    const normalizedCustomization = {
+      ...pageCustomization,
+      preset_key: pageCustomization.preset_name,
+      custom_logo_url: pageCustomization.logo_url,
+    };
+
+    return {
+      user,
+      botConfig,
+      pageCustomization: normalizedCustomization,
+      customization: normalizedCustomization,
+      connection,
+      connectionRecord: connection,
+      presets: TENANT_THEME_PRESETS,
+    };
+  };
+
+  // --- Auth Endpoints ---
+
+  router.post('/auth/signup', async (req: Request, res: Response) => {
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || '127.0.0.1';
+    if (!checkTenantRateLimit(ip, 15, 60_000)) {
+      return res.status(429).json({
+        success: false,
+        error: 'Too many registration attempts. Please wait a minute and try again.',
+      });
+    }
+    try {
+      const { username, email, password, confirmPassword } = req.body || {};
+      if (confirmPassword !== undefined && password !== confirmPassword) {
+        return res.status(400).json({
+          success: false,
+          error: 'Password and confirmation password do not match.',
+        });
+      }
+      const { token, user } = tenantPlatform.registerUser({ username, email, password });
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(user.id);
+      return res.status(201).json({
+        success: true,
+        token,
+        data: {
+          ...bundle,
+          token,
+          bundle,
+        },
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Registration failed.',
+        error: err?.message || 'Registration failed.',
+      });
+    }
+  });
+
+  router.post('/auth/login', async (req: Request, res: Response) => {
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || '127.0.0.1';
+    if (!checkTenantRateLimit(ip, 20, 60_000)) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many login attempts. Please wait a minute and try again.',
+        error: 'Too many login attempts. Please wait a minute and try again.',
+      });
+    }
+    try {
+      const { identifier, email, username, password } = req.body || {};
+      const loginId = identifier || email || username || '';
+      const { token, user } = tenantPlatform.loginUser({ identifier: loginId, password, ip });
+      const bundle = await buildTenantBundle(user.id);
+      return res.json({
+        success: true,
+        token,
+        data: {
+          ...bundle,
+          token,
+          bundle,
+        },
+      });
+    } catch (err: any) {
+      return res.status(401).json({
+        success: false,
+        message: err?.message || 'Invalid credentials.',
+        error: err?.message || 'Invalid credentials.',
+      });
+    }
+  });
+
+  router.post('/auth/forgot-password', (req: Request, res: Response) => {
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || '127.0.0.1';
+    if (!checkTenantRateLimit(ip, 10, 60_000)) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many reset requests. Please try again shortly.',
+        error: 'Too many reset requests. Please try again shortly.',
+      });
+    }
+    try {
+      const { identifier, email } = req.body || {};
+      const result = tenantPlatform.requestPasswordReset(identifier || email || '');
+      deps.syncClusterState();
+      return res.json({
+        success: true,
+        message: 'Verification code generated for your account.',
+        data: {
+          email: result.email,
+          verificationCode: result.resetCode,
+        },
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to initiate password reset.',
+        error: err?.message || 'Failed to initiate password reset.',
+      });
+    }
+  });
+
+  router.post('/auth/reset-password', (req: Request, res: Response) => {
+    try {
+      const { identifier, email, resetCode, code, newPassword } = req.body || {};
+      tenantPlatform.confirmPasswordReset({
+        identifier: identifier || email || '',
+        resetCode: String(resetCode || code || ''),
+        newPassword: String(newPassword || ''),
+      });
+      deps.syncClusterState();
+      return res.json({
+        success: true,
+        message: 'Your password has been reset. You can now sign in.',
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Password reset failed.',
+        error: err?.message || 'Password reset failed.',
+      });
+    }
+  });
+
+  router.post('/auth/logout', requireTenantAuth, (req: TenantAuthedRequest, res: Response) => {
+    tenantPlatform.revokeSession(req.tenantToken);
+    return res.json({ success: true, message: 'Logged out successfully.' });
+  });
+
+  router.get(['/me', '/auth/me'], requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const bundle = await buildTenantBundle(req.tenantUser!.id);
+      return res.json({ success: true, data: bundle });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Failed to load tenant profile.',
+        error: err?.message || 'Failed to load tenant profile.',
+      });
+    }
+  });
+
+  // --- 5-Step Wizard & Bot Configuration ---
+
+  router.post('/wizard/complete', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const body = req.body || {};
+      const updatedConfig = tenantPlatform.upsertBotConfiguration(userId, {
+        bot_name: body.botName ?? body.bot_name,
+        owner_name: body.ownerName ?? body.owner_name,
+        description: body.description,
+        custom_slug: body.customSlug ?? body.custom_slug,
+        whatsapp_number: body.whatsappNumber ?? body.whatsapp_number,
+        connection_method: body.connectionMethod ?? body.connection_method,
+        logo_url: body.logoUrl ?? body.logo_url,
+        channel_url: body.channelUrl ?? body.channel_url,
+        channel_jid: body.channelJid ?? body.channel_jid,
+        channel_name: body.channelName ?? body.channel_name,
+        channel_forwarding_enabled:
+          body.channelForwardingEnabled ?? body.channel_forwarding_enabled ?? true,
+        wizard_completed: true,
+      });
+
+      if (updatedConfig.whatsapp_number) {
+        tenantPlatform.updateConnectionRecord(userId, {
+          connected_phone: updatedConfig.whatsapp_number,
+        });
+      }
+
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(userId);
+      const slug = updatedConfig.custom_slug;
+      return res.json({
+        success: true,
+        message: 'Your Bot Configuration Is Ready!',
+        data: {
+          ...bundle,
+          bundle,
+          links: {
+            publicPairPath: `/pair/${slug}`,
+            dashboardPath: '/dashboard',
+          },
+        },
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to save bot configuration.',
+        error: err?.message || 'Failed to save bot configuration.',
+      });
+    }
+  });
+
+  router.put(['/bot-config', '/bot-settings', '/channel-settings'], requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const body = req.body || {};
+      tenantPlatform.upsertBotConfiguration(userId, {
+        bot_name: body.botName ?? body.bot_name,
+        owner_name: body.ownerName ?? body.owner_name,
+        description: body.description,
+        custom_slug: body.customSlug ?? body.custom_slug,
+        whatsapp_number: body.whatsappNumber ?? body.whatsapp_number,
+        connection_method: body.connectionMethod ?? body.connectionMode ?? body.connection_method,
+        logo_url: body.logoUrl ?? body.logo_url,
+        channel_url: body.channelUrl ?? body.channel_url,
+        channel_jid: body.channelJid ?? body.channel_jid,
+        channel_name: body.channelName ?? body.channel_name,
+        channel_forwarding_enabled:
+          body.channelForwardingEnabled ?? body.channel_forwarding_enabled,
+        wizard_completed: body.wizardCompleted ?? body.wizard_completed,
+      });
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        message: 'Bot configuration updated.',
+        data: bundle,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to update bot configuration.',
+        error: err?.message || 'Failed to update bot configuration.',
+      });
+    }
+  });
+
+  // --- Logo Upload & Removal ---
+
+  router.post('/logo', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const { dataUrl } = req.body || {};
+      const check = validateAndDecodeLogoUpload(dataUrl);
+      if (!check.valid || !check.buffer || !check.dataUrl) {
+        return res.status(400).json({
+          success: false,
+          error: check.error || 'Invalid image upload.',
+        });
+      }
+
+      // Persist file to /data/uploads for local static serving AND store compact dataUrl if <350KB
+      const uploadsDir = path.resolve(process.cwd(), 'data', 'uploads');
+      fs.mkdirSync(uploadsDir, { recursive: true });
+      const fileName = `tenant_${userId.replace(/[^a-zA-Z0-9_-]/g, '')}_${Date.now()}.${check.extension}`;
+      const filePath = path.join(uploadsDir, fileName);
+      fs.writeFileSync(filePath, check.buffer);
+
+      const finalLogoUrl = check.buffer.length <= 350 * 1024 ? check.dataUrl : `/uploads/${fileName}`;
+      tenantPlatform.upsertBotConfiguration(userId, { logo_url: finalLogoUrl });
+      tenantPlatform.updatePageCustomization(userId, { logo_url: finalLogoUrl });
+      deps.syncClusterState();
+
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        logoUrl: finalLogoUrl,
+        data: bundle,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        error: err?.message || 'Logo upload failed.',
+      });
+    }
+  });
+
+  router.delete('/logo', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      tenantPlatform.upsertBotConfiguration(userId, { logo_url: '' });
+      tenantPlatform.updatePageCustomization(userId, { logo_url: '' });
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        message: 'Bot logo removed.',
+        data: bundle,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to remove logo.',
+      });
+    }
+  });
+
+  // --- WhatsApp Channel Validation & Preview ---
+
+  router.post('/validate-channel', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const { channelUrl } = req.body || {};
+      const val = validateWhatsAppChannelUrl(channelUrl);
+      if (!val.valid) {
+        return res.status(400).json({
+          success: false,
+          error: val.error,
+        });
+      }
+      if (!val.normalizedUrl) {
+        return res.json({
+          success: true,
+          data: {
+            valid: true,
+            normalizedUrl: '',
+            inviteCode: '',
+            name: '',
+            subscribers: null,
+            description: '',
+            imageUrl: null,
+            resolvedJid: '',
+          },
+        });
+      }
+
+      const preview = await deps.fetchChannelPreview(val.normalizedUrl);
+      return res.json({
+        success: true,
+        data: {
+          valid: true,
+          normalizedUrl: val.normalizedUrl,
+          inviteCode: val.inviteCode,
+          name: preview.name || 'Verified WhatsApp Channel',
+          subscribers: preview.subscribers,
+          description: preview.description || '',
+          imageUrl: preview.imageUrl,
+          resolvedJid: preview.resolvedJid || '',
+        },
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        error: err?.message || 'Could not validate WhatsApp Channel link.',
+      });
+    }
+  });
+
+  // --- Pairing Website Customization ---
+
+  router.put(['/page-customization', '/customization'], requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const b = req.body || {};
+      tenantPlatform.updatePageCustomization(userId, {
+        theme_mode: b.themeMode ?? b.theme_mode,
+        preset_name: b.presetKey ?? b.presetName ?? b.preset_name,
+        primary_color: b.primaryColor ?? b.primary_color,
+        secondary_color: b.secondaryColor ?? b.secondary_color,
+        accent_color: b.accentColor ?? b.accent_color,
+        background_style: b.backgroundStyle ?? b.background_style,
+        font_family: b.fontFamily ?? b.font_family,
+        button_style: b.buttonStyle ?? b.button_style,
+        button_label: b.buttonLabel ?? b.button_label,
+        page_title: b.pageTitle ?? b.page_title,
+        page_heading: b.pageHeading ?? b.page_heading,
+        page_description: b.pageDescription ?? b.page_description,
+        logo_url: b.customLogoUrl ?? b.logoUrl ?? b.logo_url,
+        show_channel_banner: b.showChannelBanner ?? b.show_channel_banner,
+      });
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        message: 'Pairing page customization saved.',
+        data: bundle,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to save page customization.',
+        error: err?.message || 'Failed to save page customization.',
+      });
+    }
+  });
+
+  // --- Connection Management (Owner Dashboard) ---
+
+  router.get('/connection/status', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const bundle = await buildTenantBundle(userId);
+      const conn = bundle.connection;
+      return res.json({
+        success: true,
+        data: {
+          ...conn,
+          status: conn.connection_status,
+          liveConnected: conn.connection_status === 'connected',
+          node_id: conn.routed_node || 'Smart Auto Cluster',
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Could not check connection status.',
+        error: err?.message || 'Could not check connection status.',
+      });
+    }
+  });
+
+  router.post(['/connection/pair', '/connection/reconnect'], requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const cfg = tenantPlatform.getBotConfigByUserId(userId);
+      const conn = tenantPlatform.getConnectionRecord(userId);
+      const rawPhone = String(
+        req.body?.phoneNumber || req.body?.phone || conn.connected_phone || cfg?.whatsapp_number || ''
+      ).trim();
+      const phoneVal = validatePhoneNumber(rawPhone);
+      if (!phoneVal.valid || !phoneVal.normalized) {
+        return res.status(400).json({
+          success: false,
+          message: phoneVal.error || 'Enter a valid WhatsApp number with country code.',
+          error: phoneVal.error || 'Enter a valid WhatsApp number with country code.',
+        });
+      }
+      const customCode = req.body?.customCode
+        ? sanitizePairingCode(String(req.body.customCode)) || undefined
+        : undefined;
+
+      const pairRes = await deps.pairWhatsAppPhone({
+        phone: phoneVal.normalized,
+        customCode,
+      });
+
+      tenantPlatform.upsertBotConfiguration(userId, {
+        whatsapp_number: phoneVal.normalized,
+      });
+      tenantPlatform.recordPhonePairedForTenant(userId, phoneVal.normalized, pairRes.node);
+      deps.syncClusterState();
+
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        code: pairRes.pairingCode,
+        pairingCode: pairRes.pairingCode,
+        formattedCode: pairRes.formattedCode,
+        phone: pairRes.phone,
+        node: pairRes.node,
+        data: {
+          ...bundle,
+          code: pairRes.pairingCode,
+          pairingCode: pairRes.pairingCode,
+        },
+      });
+    } catch (err: any) {
+      tenantPlatform.updateConnectionRecord(req.tenantUser!.id, {
+        connection_status: 'error',
+        last_error: err?.message || 'Pairing request failed',
+      });
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to generate pairing code.',
+        error: err?.message || 'Failed to generate pairing code.',
+      });
+    }
+  });
+
+  router.post('/connection/disconnect', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const conn = tenantPlatform.getConnectionRecord(userId);
+      const cfg = tenantPlatform.getBotConfigByUserId(userId);
+      const targetPhone = conn.connected_phone || cfg?.whatsapp_number || '';
+      if (targetPhone) {
+        await deps.disconnectPhoneSession(targetPhone);
+      }
+      tenantPlatform.updateConnectionRecord(userId, {
+        connection_status: 'disconnected',
+        last_error: '',
+      });
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        message: 'WhatsApp session disconnected.',
+        data: bundle,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Failed to disconnect session.',
+        error: err?.message || 'Failed to disconnect session.',
+      });
+    }
+  });
+
+  // --- Account Settings ---
+
+  router.put('/account/profile', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      tenantPlatform.updateAccountProfile(userId, { username: req.body?.username });
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        message: 'Account profile updated.',
+        data: bundle,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to update profile.',
+        error: err?.message || 'Failed to update profile.',
+      });
+    }
+  });
+
+  router.put('/account/password', requireTenantAuth, (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const { currentPassword, newPassword } = req.body || {};
+      tenantPlatform.changeAccountPassword(userId, String(currentPassword || ''), String(newPassword || ''));
+      deps.syncClusterState();
+      return res.json({
+        success: true,
+        message: 'Password updated successfully.',
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to change password.',
+        error: err?.message || 'Failed to change password.',
+      });
+    }
+  });
+
+  router.post(['/account/email-request', '/account/email/request-change'], requireTenantAuth, (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const { newEmail } = req.body || {};
+      const result = tenantPlatform.requestEmailChange(userId, String(newEmail || ''));
+      deps.syncClusterState();
+      return res.json({
+        success: true,
+        message: 'Verification code generated for your new email.',
+        data: result,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to initiate email change.',
+        error: err?.message || 'Failed to initiate email change.',
+      });
+    }
+  });
+
+  router.post(['/account/email-verify', '/account/email/confirm-change'], requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const { verificationCode } = req.body || {};
+      tenantPlatform.verifyEmailChange(userId, String(verificationCode || ''));
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        message: 'Email address verified and updated.',
+        data: bundle,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Email verification failed.',
+        error: err?.message || 'Email verification failed.',
+      });
+    }
+  });
+
+  router.delete('/account', requireTenantAuth, (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      tenantPlatform.deleteAccount(userId);
+      deps.syncClusterState();
+      return res.json({
+        success: true,
+        message: 'Your account and bot configuration have been permanently deleted.',
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Failed to delete account.',
+        error: err?.message || 'Failed to delete account.',
+      });
+    }
+  });
+
+  // --- Public Pairing Website Endpoints (/api/tenants/public/:slug) ---
+
+  router.get('/public/:slug', async (req: Request, res: Response) => {
+    try {
+      const slug = String(req.params.slug || '').trim().toLowerCase();
+      const cfg = tenantPlatform.getBotConfigBySlug(slug);
+      if (!cfg) {
+        return res.status(404).json({
+          success: false,
+          error: 'No bot pairing page found for this link.',
+        });
+      }
+      const page = tenantPlatform.getPageCustomization(cfg.user_id);
+      const conn = tenantPlatform.getConnectionRecord(cfg.user_id);
+      const ownerPhone = conn.connected_phone || cfg.whatsapp_number || '';
+      let isBotOnline = conn.connection_status === 'connected';
+      if (ownerPhone) {
+        try {
+          const live = await deps.checkPhoneLiveStatus(ownerPhone);
+          isBotOnline = live.connected;
+        } catch {}
+      }
+
+      // Strictly sanitized public payload: NEVER expose email, user_id, password_hash, tokens, or private phone numbers
+      return res.json({
+        success: true,
+        data: {
+          slug: cfg.custom_slug,
+          botName: cfg.bot_name,
+          ownerName: cfg.owner_name,
+          description: cfg.description,
+          logoUrl: page.logo_url || cfg.logo_url || '',
+          channelUrl: cfg.channel_url || '',
+          channelName: cfg.channel_name || cfg.bot_name,
+          channelVerified: Boolean(cfg.channel_url),
+          channelForwardingEnabled: cfg.channel_forwarding_enabled !== 0,
+          connectionMethod: cfg.connection_method,
+          connectionMode: cfg.connection_method,
+          connectionStatus: isBotOnline ? 'connected' : 'ready',
+          botOnline: isBotOnline,
+          customization: {
+            theme_mode: page.theme_mode,
+            preset_name: page.preset_name,
+            preset_key: page.preset_name,
+            primary_color: page.primary_color,
+            secondary_color: page.secondary_color,
+            accent_color: page.accent_color,
+            background_style: page.background_style,
+            font_family: page.font_family,
+            button_style: page.button_style,
+            button_label: page.button_label,
+            page_title: page.page_title || `${cfg.bot_name} — Pairing Portal`,
+            page_heading: page.page_heading || `Connect to ${cfg.bot_name}`,
+            page_description: page.page_description || cfg.description,
+            custom_logo_url: page.logo_url || '',
+            show_channel_banner: page.show_channel_banner !== 0 ? 1 : 0,
+          },
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load public pairing page.',
+      });
+    }
+  });
+
+  router.post('/public/:slug/pair', async (req: Request, res: Response) => {
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || '127.0.0.1';
+    if (!checkTenantRateLimit(`pair:${ip}`, 10, 60_000)) {
+      return res.status(429).json({
+        success: false,
+        error: 'Rate limit exceeded. Please wait a minute before requesting another pairing code.',
+      });
+    }
+    try {
+      const slug = String(req.params.slug || '').trim().toLowerCase();
+      const cfg = tenantPlatform.getBotConfigBySlug(slug);
+      if (!cfg) {
+        return res.status(404).json({
+          success: false,
+          error: 'Bot pairing portal not found.',
+        });
+      }
+
+      const rawPhone = String(req.body?.phoneNumber || req.body?.phone || '').trim();
+      const phoneVal = validatePhoneNumber(rawPhone);
+      if (!phoneVal.valid || !phoneVal.normalized) {
+        return res.status(400).json({
+          success: false,
+          message: phoneVal.error || 'Please enter a valid WhatsApp phone number with country code.',
+          error: phoneVal.error || 'Please enter a valid WhatsApp phone number with country code.',
+        });
+      }
+
+      const customCode = req.body?.customCode
+        ? sanitizePairingCode(String(req.body.customCode)) || undefined
+        : undefined;
+      const pairRes = await deps.pairWhatsAppPhone({
+        phone: phoneVal.normalized,
+        customCode,
+      });
+
+      // Bind this phone number to this tenant's custom bot branding
+      tenantPlatform.recordPhonePairedForTenant(cfg.user_id, phoneVal.normalized, pairRes.node);
+      deps.syncClusterState();
+
+      return res.json({
+        success: true,
+        code: pairRes.pairingCode,
+        data: {
+          code: pairRes.pairingCode,
+          pairingCode: pairRes.pairingCode,
+          formattedCode: pairRes.formattedCode,
+          phone: pairRes.phone,
+          node: pairRes.node,
+          botName: cfg.bot_name,
+          expiresInSeconds: 60,
+          instructions:
+            'Open WhatsApp > Settings > Linked Devices > Link a Device > Link with phone number instead, then enter this 8-digit code.',
+        },
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Could not generate pairing code. Please try again.',
+        error: err?.message || 'Could not generate pairing code. Please try again.',
+      });
+    }
+  });
+
+  router.get('/public/:slug/status', async (req: Request, res: Response) => {
+    try {
+      const slug = String(req.params.slug || '').trim().toLowerCase();
+      const cfg = tenantPlatform.getBotConfigBySlug(slug);
+      if (!cfg) {
+        return res.status(404).json({ success: false, error: 'Bot not found.' });
+      }
+      const rawPhone = String(req.query.phone || '').replace(/\D/g, '');
+      if (!rawPhone) {
+        return res.json({ success: true, data: { connected: false } });
+      }
+      const live = await deps.checkPhoneLiveStatus(rawPhone);
+      if (live.connected && (cfg.whatsapp_number === rawPhone || !cfg.whatsapp_number)) {
+        tenantPlatform.updateConnectionRecord(cfg.user_id, {
+          connection_status: 'connected',
+          connected_phone: rawPhone,
+          routed_node: live.serverName || 'Server 1',
+        });
+      }
+      return res.json({
+        success: true,
+        data: {
+          connected: live.connected,
+          serverName: live.serverName || 'Server 1',
+        },
+      });
+    } catch {
+      return res.json({ success: true, data: { connected: false } });
+    }
+  });
+
+  return router;
+}

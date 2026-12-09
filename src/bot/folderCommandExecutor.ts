@@ -3,6 +3,7 @@ import path from 'path';
 import axios from 'axios';
 import * as baileysModule from '@whiskeysockets/baileys';
 import { botDb } from '../server/db.ts';
+import { tenantPlatform } from '../server/tenantPlatform.ts';
 import { formatUptime } from '../utils/format.ts';
 import {
   buildBrandConfig,
@@ -676,7 +677,21 @@ function wrapSocketForTracking(
           let finalContent = content;
           try {
             const liveSettings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
-            const brand = buildBrandConfig(liveSettings);
+            const baseBrand = buildBrandConfig(liveSettings);
+            const tBrand = tenantPlatform.resolveTenantBrandByPhone(
+              target?.__sessionPhoneOverride || target?.user?.id || sock?.__sessionPhoneOverride || sock?.user?.id
+            );
+            const brand = tBrand
+              ? {
+                  ...baseBrand,
+                  botName: tBrand.botName || baseBrand.botName,
+                  ownerName: tBrand.ownerName || baseBrand.ownerName,
+                  channelLink: tBrand.channelUrl || baseBrand.channelLink,
+                  newsletterJid: tBrand.channelJid || (tBrand.channelUrl ? '' : baseBrand.newsletterJid),
+                  channelName: tBrand.channelName || tBrand.botName || baseBrand.channelName,
+                  forwardEnabled: tBrand.channelForwardingEnabled,
+                }
+              : baseBrand;
             finalContent = sanitizeOutgoingPayload(content, brand, { allowChannelForward, preserveChannelData });
           } catch {}
           let effectiveSendOpts = sendOpts;
@@ -706,7 +721,21 @@ function wrapSocketForTracking(
           let finalMessage = message;
           try {
             const liveSettings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
-            const brand = buildBrandConfig(liveSettings);
+            const baseBrand = buildBrandConfig(liveSettings);
+            const tBrand = tenantPlatform.resolveTenantBrandByPhone(
+              target?.__sessionPhoneOverride || target?.user?.id || sock?.__sessionPhoneOverride || sock?.user?.id
+            );
+            const brand = tBrand
+              ? {
+                  ...baseBrand,
+                  botName: tBrand.botName || baseBrand.botName,
+                  ownerName: tBrand.ownerName || baseBrand.ownerName,
+                  channelLink: tBrand.channelUrl || baseBrand.channelLink,
+                  newsletterJid: tBrand.channelJid || (tBrand.channelUrl ? '' : baseBrand.newsletterJid),
+                  channelName: tBrand.channelName || tBrand.botName || baseBrand.channelName,
+                  forwardEnabled: tBrand.channelForwardingEnabled,
+                }
+              : baseBrand;
             finalMessage = sanitizeOutgoingMessageProto(message, brand, { allowChannelForward, preserveChannelData });
           } catch {}
           const relayedId = await target.relayMessage(jid, finalMessage, sendOpts);

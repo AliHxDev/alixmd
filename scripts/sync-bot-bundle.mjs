@@ -66,6 +66,8 @@ function buildHtml({ title, viewMode, isSubdirAdmin }) {
         src = '/bot-static/assets/app.js' + v;
       } else if (p.indexOf('/bot') === 0) {
         src = '/bot/assets/app.js' + v;
+      } else {
+        src = '/bot/assets/app.js' + v;
       }
       var s = document.createElement('script');
       s.type = 'module';
@@ -73,7 +75,7 @@ function buildHtml({ title, viewMode, isSubdirAdmin }) {
       s.onerror = function() {
         var fallback = document.createElement('script');
         fallback.type = 'module';
-        fallback.src = '/bot/assets/app.js' + v;
+        fallback.src = '${defaultAssetBase}/app.js' + v;
         document.body.appendChild(fallback);
       };
       document.body.appendChild(s);

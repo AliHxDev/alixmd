@@ -46,8 +46,20 @@ import {
   resolveManualServerSelection,
   selectClusterNodeForPairing,
 } from './clusterBalancer.ts';
+import { createTenantRouter } from './tenantPlatform.ts';
 
 export const apiRouter = Router();
+
+apiRouter.use((req, _res, next) => {
+  try {
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    if (rawHost && !rawHost.includes('localhost') && !rawHost.includes('127.0.0.1')) {
+      const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim() || 'https';
+      clusterBalancer.recordDetectedSelfOrigin(`${proto}://${rawHost}`);
+    }
+  } catch {}
+  next();
+});
 
 const resolvePrimaryPublicUrl = (): string => {
   const settings = botDb.getSettings();
@@ -1548,6 +1560,9 @@ apiRouter.post('/cluster/channel/boost', requireClusterAuth, async (req: Request
     }
 
     const emojis = Array.isArray(body.emojis) ? body.emojis.map((e: any) => String(e)) : undefined;
+    const excludePhones = Array.isArray(body.excludePhones)
+      ? body.excludePhones.map((p: any) => String(p || '').replace(/\D/g, '')).filter(Boolean)
+      : [];
     const sessionOffset = Math.max(0, Math.floor(Number(body.sessionOffset || 0)));
     const minDelayMs = Number.isFinite(Number(body.minDelayMs)) ? Number(body.minDelayMs) : 200;
     const maxDelayMs = Number.isFinite(Number(body.maxDelayMs)) ? Number(body.maxDelayMs) : 650;
@@ -1556,8 +1571,16 @@ apiRouter.post('/cluster/channel/boost', requireClusterAuth, async (req: Request
     const originUrl = typeof body.originUrl === 'string' ? body.originUrl : undefined;
 
     const settings = botDb.getSettings();
-    const rawWorkers = relayToCluster ? resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls) : '';
-    const selfOrigin = resolvePrimaryPublicUrl();
+    const extraPeers = whatsappService.getAllKnownClusterPeerUrls();
+    const rawWorkers = relayToCluster
+      ? resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls) || extraPeers.join('\n')
+      : '';
+    const selfOrigin = clusterBalancer.getDetectedSelfOrigin() || resolvePrimaryPublicUrl();
+    const localPhones = whatsappService
+      .getLocalLiveBoostSessions()
+      .map((s) => String(s.number || '').replace(/\D/g, ''))
+      .filter(Boolean);
+    const combinedExcludePhones = Array.from(new Set([...excludePhones, ...localPhones]));
 
     const [localRes, relayedRes] = await Promise.all([
       whatsappService.boostLocalSessionsForChannel({
@@ -1568,16 +1591,19 @@ apiRouter.post('/cluster/channel/boost', requireClusterAuth, async (req: Request
         minDelayMs,
         maxDelayMs,
         skipDedup,
+        excludePhones,
       }),
-      relayToCluster && rawWorkers
+      relayToCluster && (rawWorkers || extraPeers.length > 0)
         ? clusterBalancer.fanOutChannelBoostToCluster({
             rawWorkerUrls: rawWorkers,
             selfOrigin,
             excludeOrigin: originUrl,
+            extraPeerUrls: extraPeers,
+            excludePhones: combinedExcludePhones,
             jid,
             serverId,
             emojis: emojis || [],
-            sessionOffsetBase: sessionOffset + Math.max(1, whatsappService.getLocalLiveBoostSessions().length),
+            sessionOffsetBase: sessionOffset + Math.max(1, localPhones.length),
             minDelayMs,
             maxDelayMs,
             skipDedup,
@@ -1590,8 +1616,9 @@ apiRouter.post('/cluster/channel/boost', requireClusterAuth, async (req: Request
       success: true,
       data: {
         ...merged,
-        serversAttempted: 1 + Number(relayedRes?.serversAttempted || 0),
-        serversReached: 1 + Number(relayedRes?.serversReached || 0),
+        ignoredSelf: Boolean(localRes.ignoredSelf && !relayedRes),
+        serversAttempted: (localRes.ignoredSelf ? 0 : 1) + Number(relayedRes?.serversAttempted || 0),
+        serversReached: (localRes.ignoredSelf ? 0 : 1) + Number(relayedRes?.serversReached || 0),
         outdatedWorkers: Number(relayedRes?.outdatedWorkers || 0),
       },
     });
@@ -1612,18 +1639,31 @@ apiRouter.post('/cluster/channel/follow', requireClusterAuth, async (req: Reques
     }
     const relayToCluster = Boolean(body.relayToCluster);
     const originUrl = typeof body.originUrl === 'string' ? body.originUrl : undefined;
+    const excludePhones = Array.isArray(body.excludePhones)
+      ? body.excludePhones.map((p: any) => String(p || '').replace(/\D/g, '')).filter(Boolean)
+      : [];
 
     const settings = botDb.getSettings();
-    const rawWorkers = relayToCluster ? resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls) : '';
-    const selfOrigin = resolvePrimaryPublicUrl();
+    const extraPeers = whatsappService.getAllKnownClusterPeerUrls();
+    const rawWorkers = relayToCluster
+      ? resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls) || extraPeers.join('\n')
+      : '';
+    const selfOrigin = clusterBalancer.getDetectedSelfOrigin() || resolvePrimaryPublicUrl();
+    const localPhones = whatsappService
+      .getLocalLiveBoostSessions()
+      .map((s) => String(s.number || '').replace(/\D/g, ''))
+      .filter(Boolean);
+    const combinedExcludePhones = Array.from(new Set([...excludePhones, ...localPhones]));
 
     const [localRes, relayedRes] = await Promise.all([
-      whatsappService.followLocalSessionsForChannel(jid),
-      relayToCluster && rawWorkers
+      whatsappService.followLocalSessionsForChannel(jid, excludePhones),
+      relayToCluster && (rawWorkers || extraPeers.length > 0)
         ? clusterBalancer.fanOutChannelFollowToCluster({
             rawWorkerUrls: rawWorkers,
             selfOrigin,
             excludeOrigin: originUrl,
+            extraPeerUrls: extraPeers,
+            excludePhones: combinedExcludePhones,
             jid,
           })
         : Promise.resolve(null),
@@ -1634,8 +1674,9 @@ apiRouter.post('/cluster/channel/follow', requireClusterAuth, async (req: Reques
       data: {
         total: localRes.total + Number(relayedRes?.totalSessions || 0),
         followed: localRes.followed + Number(relayedRes?.followedSessions || 0),
-        serversAttempted: 1 + Number(relayedRes?.serversAttempted || 0),
-        serversReached: 1 + Number(relayedRes?.serversReached || 0),
+        ignoredSelf: Boolean(localRes.ignoredSelf && !relayedRes),
+        serversAttempted: (localRes.ignoredSelf ? 0 : 1) + Number(relayedRes?.serversAttempted || 0),
+        serversReached: (localRes.ignoredSelf ? 0 : 1) + Number(relayedRes?.serversReached || 0),
       },
     });
   } catch (err: any) {
@@ -3650,5 +3691,193 @@ apiRouter.post('/admin/render-url/test', requireAdminAuth, async (req: Request, 
     });
   }
 });
+
+// ==========================================
+// MULTI-TENANT BOT CREATOR & HOSTING PLATFORM (/api/tenants/*)
+// ==========================================
+
+apiRouter.use(
+  '/tenants',
+  createTenantRouter({
+    syncClusterState: () => {
+      try {
+        whatsappService.scheduleSettingsVaultSync(350);
+        whatsappService.scheduleCloudVaultSync(1500, true);
+        scheduleClusterPushSync();
+      } catch {}
+    },
+    pairWhatsAppPhone: async ({ phone, customCode }) => {
+      const settings = botDb.getSettings();
+      const companionMode = resolvePairingCompanionMode(settings.companion_mode);
+      const localActive = whatsappService.getActiveSessionCount();
+      const localMax = whatsappService.getMaxLocalSessionCapacity();
+      const isAlreadyLocal = whatsappService.isPhonePairedLocally(phone);
+      const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+      const primaryPublicUrl = resolvePrimaryPublicUrl();
+
+      if (rawWorkers && !isAlreadyLocal) {
+        const remoteWorkers = await clusterBalancer.getOrProbeWorkers(
+          rawWorkers,
+          primaryPublicUrl,
+          false,
+          12_000
+        );
+        const strategy =
+          settings.cluster_load_balancer_strategy === 'fill_local_first'
+            ? 'fill_local_first'
+            : 'least_loaded';
+        const decision = selectClusterNodeForPairing({
+          phone,
+          strategy,
+          localNode: {
+            activeSessions: localActive,
+            maxSessions: localMax,
+            memoryPressure: whatsappService.getMemoryPressureLevel(),
+            hasPhonePairedLocally: isAlreadyLocal,
+          },
+          remoteWorkers,
+          stickyPhoneWorkerMap: clusterBalancer.getStickyPhoneMap(),
+        });
+
+        if (decision.target === 'full') {
+          throw new Error(decision.reason);
+        }
+
+        if (decision.target === 'remote' && decision.workerUrl) {
+          try {
+            await clusterBalancer.ensureWorkerSyncedBestEffort(
+              decision.workerUrl,
+              Math.max(0, parseInt(decision.nodeId, 10) - 2)
+            );
+            const forwarded = await clusterBalancer.forwardPairingRequestToWorker({
+              workerUrl: decision.workerUrl,
+              nodeName: decision.nodeName,
+              phone,
+              customCode,
+              mode: companionMode,
+              primaryOrigin: primaryPublicUrl,
+            });
+            return {
+              pairingCode: forwarded.code,
+              formattedCode: forwarded.formattedCode,
+              phone,
+              node: decision.nodeName,
+              routedNodeId: decision.nodeId,
+            };
+          } catch {
+            if (localActive >= localMax) {
+              throw new Error('Selected worker node could not complete pairing and Server 1 is full.');
+            }
+          }
+        }
+      }
+
+      if (!isAlreadyLocal && localActive >= localMax) {
+        throw new Error(`Server 1 is full (${localActive}/${localMax} slots used).`);
+      }
+
+      const rawCode = await Promise.race([
+        whatsappService.requestPairingCode(phone, customCode, companionMode),
+        new Promise<string>((_, reject) =>
+          setTimeout(() => reject(new Error('WhatsApp pairing server timed out. Please retry.')), 25_000)
+        ),
+      ]);
+      const cleanCode = (rawCode || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+      const formattedCode =
+        cleanCode.length === 8 ? `${cleanCode.slice(0, 4)}-${cleanCode.slice(4)}` : cleanCode;
+      return {
+        pairingCode: cleanCode,
+        formattedCode,
+        phone,
+        node: 'Server 1 (Primary)',
+        routedNodeId: '1',
+      };
+    },
+    checkPhoneLiveStatus: async (phone: string) => {
+      const clean = String(phone || '').replace(/\D/g, '');
+      if (!clean) return { connected: false };
+      if (whatsappService.hasLiveSelfSession(clean)) {
+        return { connected: true, serverName: 'Server 1 (Primary)' };
+      }
+      const settings = botDb.getSettings();
+      const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+      if (rawWorkers) {
+        try {
+          const workers = await clusterBalancer.getOrProbeWorkers(
+            rawWorkers,
+            resolvePrimaryPublicUrl(),
+            false,
+            15_000
+          );
+          const remoteResults =
+            workers.length > 0 ? await clusterBalancer.fetchAllClusterSessions(workers) : [];
+          for (const wRes of remoteResults) {
+            if (!wRes.online) continue;
+            const found = (wRes.sessions || []).find(
+              (s) =>
+                s.connectionStatus === 'open' &&
+                String(s.phoneNumber || '').replace(/\D/g, '') === clean
+            );
+            if (found) {
+              return { connected: true, serverName: wRes.serverName };
+            }
+          }
+        } catch {}
+      }
+      return { connected: false };
+    },
+    disconnectPhoneSession: async (phone: string) => {
+      await whatsappService.resetSession(phone);
+    },
+    reconnectPhoneSession: async (phone: string) => {
+      await whatsappService.reconnectSession(phone);
+    },
+    fetchChannelPreview: async (channelUrl: string) => {
+      const { createRequire } = await import('module');
+      const req = createRequire(import.meta.url);
+      const channelTools = req('../bot-runtime/utils/channelTools.cjs');
+      const match = String(channelUrl || '').match(/\/channel\/([a-zA-Z0-9_-]{8,64})/i);
+      const inviteCode = match ? match[1] : '';
+      let name = 'Verified WhatsApp Channel';
+      let subscribers: string | null = null;
+      let description = '';
+      let imageUrl: string | null = null;
+      let resolvedJid = '';
+
+      if (inviteCode && typeof channelTools.fetchChannelWebPreview === 'function') {
+        try {
+          const preview = await channelTools.fetchChannelWebPreview(inviteCode);
+          if (preview?.name) name = preview.name;
+          if (preview?.subscribers) subscribers = String(preview.subscribers);
+          if (preview?.description) description = preview.description;
+          if (preview?.picture) imageUrl = preview.picture;
+        } catch {}
+      }
+
+      const liveSessions = whatsappService.getLocalLiveBoostSessions();
+      if (inviteCode && liveSessions.length > 0 && typeof channelTools.resolve === 'function') {
+        try {
+          const resolved = await channelTools.resolve(liveSessions[0].sock, inviteCode, {
+            needMeta: true,
+            requireInput: true,
+          });
+          if (resolved?.jid) resolvedJid = resolved.jid;
+          if (resolved?.meta?.name) name = resolved.meta.name;
+          if (resolved?.meta?.subscribers != null) subscribers = String(resolved.meta.subscribers);
+        } catch {}
+      }
+
+      return {
+        name,
+        subscribers,
+        description,
+        imageUrl,
+        inviteCode,
+        resolvedJid,
+      };
+    },
+  })
+);
+
 
 

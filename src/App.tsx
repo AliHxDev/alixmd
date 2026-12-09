@@ -3,6 +3,12 @@ import { PairingPortal } from './components/PairingPortal';
 import { AdminLogin } from './components/admin/AdminLogin';
 import { AdminDashboard } from './components/admin/AdminDashboard';
 import {
+  TenantCreatorWizard,
+  TENANT_AUTH_TOKEN_KEY,
+} from './components/tenant/TenantCreatorWizard';
+import { TenantDashboard } from './components/tenant/TenantDashboard';
+import { TenantPublicPairPage } from './components/tenant/TenantPublicPairPage';
+import {
   RENDER_BACKEND_URL,
   apiFetch,
   getBackendBaseUrl,
@@ -12,21 +18,53 @@ import type { BotStatus } from './types';
 
 const ADMIN_TOKEN_KEY = 'ali_md_admin_token';
 
-type ViewMode = 'api-status' | 'portal' | 'commands' | 'admin';
+type ViewMode =
+  | 'api-status'
+  | 'portal'
+  | 'commands'
+  | 'admin'
+  | 'tenant-create'
+  | 'tenant-dashboard'
+  | 'tenant-pair';
+
+function parsePairSlugFromPath(): string {
+  if (typeof window === 'undefined') return '';
+  const match = window.location.pathname.match(/^\/pair\/([a-zA-Z0-9_-]+)/);
+  if (match && match[1]) return match[1].toLowerCase();
+  const params = new URLSearchParams(window.location.search);
+  return (params.get('pair') || '').toLowerCase();
+}
 
 function getInitialViewMode(): ViewMode {
   if (typeof window === 'undefined') return 'portal';
-  const forced = (window as any).__INITIAL_VIEW_MODE__;
-  if (forced === 'admin' || forced === 'portal' || forced === 'api-status') {
-    return forced;
-  }
   const path = window.location.pathname.toLowerCase();
   const hash = window.location.hash.toLowerCase();
+  const params = new URLSearchParams(window.location.search);
+
+  if (path.startsWith('/pair/') || params.get('pair')) {
+    return 'tenant-pair';
+  }
+  if (path.startsWith('/dashboard') || params.get('view') === 'dashboard') {
+    return 'tenant-dashboard';
+  }
+  if (
+    path.startsWith('/create') ||
+    path.startsWith('/signup') ||
+    path.startsWith('/login') ||
+    params.get('view') === 'create'
+  ) {
+    return 'tenant-create';
+  }
   if (path.startsWith('/bot/admin') || path.startsWith('/admin') || hash.includes('admin')) {
     return 'admin';
   }
   if (path.startsWith('/api-status') || hash.includes('api-status')) {
     return 'api-status';
+  }
+
+  const forced = (window as any).__INITIAL_VIEW_MODE__;
+  if (forced === 'admin' || forced === 'portal' || forced === 'api-status') {
+    return forced;
   }
   return 'portal';
 }
@@ -41,8 +79,8 @@ function formatUptime(seconds?: number): string {
 
 export default function App() {
   const [status, setStatus] = useState<BotStatus | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>(getInitialViewMode);
+  const [pairSlug, setPairSlug] = useState<string>(parsePairSlugFromPath);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
   // Render Backend URL modal & live indicator
@@ -50,12 +88,76 @@ export default function App() {
   const [showDeployModal, setShowDeployModal] = useState(false);
   const [backendInput, setBackendInput] = useState<string>(() => getBackendBaseUrl());
 
-  // Admin Auth State
+  // Master Admin Auth State
   const [adminToken, setAdminToken] = useState<string | null>(() => {
     return typeof window !== 'undefined' ? localStorage.getItem(ADMIN_TOKEN_KEY) : null;
   });
   const [isAdminConfigured, setIsAdminConfigured] = useState(true);
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState(false);
+
+  // Multi-Tenant Creator Platform Auth State
+  const [tenantToken, setTenantToken] = useState<string | null>(() => {
+    return typeof window !== 'undefined' ? localStorage.getItem(TENANT_AUTH_TOKEN_KEY) : null;
+  });
+  const [tenantBundle, setTenantBundle] = useState<any>(null);
+
+  const navigateRoute = useCallback((nextMode: ViewMode, urlPath?: string, nextSlug?: string) => {
+    if (nextSlug !== undefined) {
+      setPairSlug(nextSlug);
+    }
+    setViewMode(nextMode);
+    if (typeof window !== 'undefined' && urlPath) {
+      try {
+        window.history.pushState({}, '', urlPath);
+      } catch {
+        // ignore history error in restricted iframe contexts
+      }
+      window.scrollTo(0, 0);
+    }
+  }, []);
+
+  // Sync browser Back/Forward navigation
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      setPairSlug(parsePairSlugFromPath());
+      setViewMode(getInitialViewMode());
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  // Verify Tenant Session
+  const checkTenantAuth = useCallback(
+    async (tokenToCheck?: string | null) => {
+      const tk = tokenToCheck !== undefined ? tokenToCheck : tenantToken;
+      if (!tk) {
+        setTenantBundle(null);
+        return;
+      }
+      try {
+        const res = await apiFetch('/api/tenants/auth/me', {
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${tk}`,
+          },
+        });
+        if (!res.ok) {
+          localStorage.removeItem(TENANT_AUTH_TOKEN_KEY);
+          setTenantToken(null);
+          setTenantBundle(null);
+          return;
+        }
+        const json = await res.json();
+        if (json.success && json.data) {
+          setTenantBundle(json.data);
+        }
+      } catch {
+        // ignore transient network error
+      }
+    },
+    [tenantToken]
+  );
 
   // Check Admin Auth Status with Server
   const checkAdminAuth = useCallback(
@@ -109,6 +211,7 @@ export default function App() {
     const controller = new AbortController();
     fetchStatus(controller.signal);
     checkAdminAuth();
+    checkTenantAuth();
 
     const interval = setInterval(() => {
       fetchStatus(controller.signal);
@@ -118,7 +221,7 @@ export default function App() {
       controller.abort();
       clearInterval(interval);
     };
-  }, [fetchStatus, checkAdminAuth]);
+  }, [fetchStatus, checkAdminAuth, checkTenantAuth]);
 
   const handleSaveBackendUrl = (e: React.FormEvent) => {
     e.preventDefault();
@@ -128,20 +231,44 @@ export default function App() {
     setShowDeployModal(false);
     fetchStatus();
     checkAdminAuth();
+    checkTenantAuth();
   };
 
-  // Admin Login success
+  // Master Admin Login/Logout
   const handleAdminLoginSuccess = (token: string) => {
     localStorage.setItem(ADMIN_TOKEN_KEY, token);
     setAdminToken(token);
     setIsAdminAuthenticated(true);
   };
 
-  // Admin Logout
   const handleAdminLogout = () => {
     localStorage.removeItem(ADMIN_TOKEN_KEY);
     setAdminToken(null);
     setIsAdminAuthenticated(false);
+  };
+
+  // Tenant Auth Login/Logout
+  const handleTenantAuthSuccess = (newToken: string, bundle: any) => {
+    localStorage.setItem(TENANT_AUTH_TOKEN_KEY, newToken);
+    setTenantToken(newToken);
+    setTenantBundle(bundle);
+  };
+
+  const handleTenantLogout = async () => {
+    if (tenantToken) {
+      try {
+        await apiFetch('/api/tenants/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tenantToken}` },
+        });
+      } catch {
+        // ignore
+      }
+    }
+    localStorage.removeItem(TENANT_AUTH_TOKEN_KEY);
+    setTenantToken(null);
+    setTenantBundle(null);
+    navigateRoute('tenant-create', '/login');
   };
 
   const currentOrigin =
@@ -157,7 +284,6 @@ export default function App() {
     return (
       <div className="min-h-screen bg-[#050811] text-slate-100 flex flex-col items-center justify-center p-4 selection:bg-emerald-500 selection:text-slate-950">
         <div className="w-full max-w-lg rounded-2xl bg-[#0b1120] border border-emerald-500/35 p-6 sm:p-8 shadow-2xl space-y-6 text-center">
-          {/* Status Pill */}
           <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-extrabold tracking-wide">
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shadow-[0_0_10px_#10b981]" />
             <span>API WORKING • 24/7 HEROKU ENGINE ACTIVE</span>
@@ -172,7 +298,6 @@ export default function App() {
             </p>
           </div>
 
-          {/* 4 Quick Live Stats */}
           <div className="grid grid-cols-2 gap-3 text-left">
             <div className="p-3.5 rounded-xl bg-[#050811] border border-slate-800">
               <div className="text-[11px] uppercase font-semibold text-slate-500">API & Socket</div>
@@ -198,7 +323,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* Copyable Heroku API Base URL */}
           <div className="p-3 rounded-xl bg-[#050811] border border-slate-800 flex items-center justify-between gap-2 text-left">
             <div className="min-w-0">
               <div className="text-[10px] uppercase font-semibold text-slate-500">
@@ -219,14 +343,20 @@ export default function App() {
             </button>
           </div>
 
-          {/* Primary Action */}
           <div className="pt-4 border-t border-slate-800/90 flex flex-wrap items-center justify-center gap-3 text-xs text-slate-400">
             <button
               type="button"
-              onClick={() => setViewMode('portal')}
+              onClick={() => navigateRoute('portal', '/bot')}
               className="px-4 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-bold cursor-pointer transition-colors"
             >
               📱 Open Pairing Portal
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateRoute('tenant-create', '/create')}
+              className="px-4 py-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-300 font-bold cursor-pointer transition-colors"
+            >
+              ✨ Create Your Bot
             </button>
           </div>
         </div>
@@ -243,12 +373,12 @@ export default function App() {
   const renderDeploySetupBar = () => {
     if (isStandaloneVercelPortal) return null;
     return (
-      <div className="bg-slate-950/95 border-b border-emerald-500/25 px-3 sm:px-6 py-2 text-xs flex flex-wrap items-center justify-between gap-2 z-40">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="bg-slate-950/95 border-b border-emerald-500/25 px-3 sm:px-6 py-2 text-xs flex items-center justify-between gap-2 z-40 overflow-x-auto no-scrollbar">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => setViewMode('portal')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border font-mono font-semibold text-[11px] cursor-pointer ${
+            onClick={() => navigateRoute('portal', '/bot')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border font-mono font-semibold text-[11px] whitespace-nowrap shrink-0 cursor-pointer ${
               viewMode === 'portal' || viewMode === 'commands'
                 ? 'bg-emerald-500 text-slate-950 border-emerald-400'
                 : 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/30 text-emerald-300'
@@ -258,28 +388,50 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setViewMode('admin')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border font-mono font-semibold text-[11px] cursor-pointer ${
+            onClick={() => navigateRoute('tenant-create', '/create')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border font-mono font-semibold text-[11px] whitespace-nowrap shrink-0 cursor-pointer ${
+              viewMode === 'tenant-create'
+                ? 'bg-emerald-400 text-slate-950 border-emerald-300'
+                : 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/30 text-emerald-200'
+            }`}
+          >
+            ✨ Create Bot (/create)
+          </button>
+          <button
+            type="button"
+            onClick={() => navigateRoute('tenant-dashboard', '/dashboard')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border font-mono font-semibold text-[11px] whitespace-nowrap shrink-0 cursor-pointer ${
+              viewMode === 'tenant-dashboard'
+                ? 'bg-indigo-400 text-slate-950 border-indigo-300'
+                : 'bg-indigo-500/15 hover:bg-indigo-500/25 border-indigo-500/30 text-indigo-300'
+            }`}
+          >
+            🎛️ Bot Dashboard (/dashboard)
+          </button>
+          <button
+            type="button"
+            onClick={() => navigateRoute('admin', '/bot/admin')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border font-mono font-semibold text-[11px] whitespace-nowrap shrink-0 cursor-pointer ${
               viewMode === 'admin'
                 ? 'bg-cyan-500 text-slate-950 border-cyan-400'
                 : 'bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-500/30 text-cyan-300'
             }`}
           >
-            🛡️ Admin Panel (/bot/admin)
+            🛡️ Master Admin (/bot/admin)
           </button>
           <button
             type="button"
-            onClick={() => setViewMode('api-status')}
-            className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-mono font-semibold text-[11px] cursor-pointer"
+            onClick={() => navigateRoute('api-status', '/api-status')}
+            className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-mono font-semibold text-[11px] whitespace-nowrap shrink-0 cursor-pointer"
           >
             🟢 Heroku API View
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <a
             href="/api/download/bot-folder"
-            className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-[11px] transition"
+            className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-[11px] whitespace-nowrap transition"
           >
             📥 Download /bot Folder
           </a>
@@ -289,7 +441,7 @@ export default function App() {
               setBackendInput(getBackendBaseUrl() || RENDER_BACKEND_URL);
               setShowDeployModal(true);
             }}
-            className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-mono text-[11px] transition cursor-pointer"
+            className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-mono text-[11px] whitespace-nowrap transition cursor-pointer"
           >
             ⚙️ Heroku URL
           </button>
@@ -349,6 +501,86 @@ export default function App() {
       </div>
     ) : null;
 
+  // MULTI-TENANT PUBLIC PAIRING PAGE (/pair/:slug)
+  if (viewMode === 'tenant-pair') {
+    return (
+      <div className="min-h-screen flex flex-col">
+        {renderDeploySetupBar()}
+        {renderDeployModal()}
+        <TenantPublicPairPage
+          slug={pairSlug}
+          onNavigateCreate={() => navigateRoute('tenant-create', '/create')}
+        />
+      </div>
+    );
+  }
+
+  // MULTI-TENANT PRIVATE ADMIN DASHBOARD (/dashboard)
+  if (viewMode === 'tenant-dashboard') {
+    if (!tenantToken || !tenantBundle) {
+      return (
+        <div className="min-h-screen flex flex-col bg-[#090A0F]">
+          {renderDeploySetupBar()}
+          {renderDeployModal()}
+          <TenantCreatorWizard
+            token={null}
+            initialAuthTab="login"
+            onAuthSuccess={(tk, bundle) => {
+              handleTenantAuthSuccess(tk, bundle);
+              navigateRoute('tenant-dashboard', '/dashboard');
+            }}
+            onWizardCompleted={(bundle) => {
+              setTenantBundle(bundle);
+            }}
+            onOpenDashboard={() => navigateRoute('tenant-dashboard', '/dashboard')}
+            onOpenPublicPair={(slug) => navigateRoute('tenant-pair', `/pair/${slug}`, slug)}
+            onBackToMainPortal={() => navigateRoute('portal', '/bot')}
+          />
+        </div>
+      );
+    }
+
+    return (
+      <div className="min-h-screen flex flex-col bg-[#090A0F]">
+        {renderDeploySetupBar()}
+        {renderDeployModal()}
+        <TenantDashboard
+          token={tenantToken}
+          bundle={tenantBundle}
+          onBundleUpdated={(nextBundle) => setTenantBundle(nextBundle)}
+          onLogout={handleTenantLogout}
+          onOpenPublicPair={(slug) => navigateRoute('tenant-pair', `/pair/${slug}`, slug)}
+          onOpenWizard={() => navigateRoute('tenant-create', '/create')}
+          onBackToMainPortal={() => navigateRoute('portal', '/bot')}
+        />
+      </div>
+    );
+  }
+
+  // MULTI-TENANT 5-STEP BOT CREATOR WIZARD (/create, /signup, /login)
+  if (viewMode === 'tenant-create') {
+    const initialTab =
+      typeof window !== 'undefined' && window.location.pathname.toLowerCase().startsWith('/login')
+        ? 'login'
+        : 'signup';
+    return (
+      <div className="min-h-screen flex flex-col bg-[#090A0F]">
+        {renderDeploySetupBar()}
+        {renderDeployModal()}
+        <TenantCreatorWizard
+          token={tenantToken}
+          initialBundle={tenantBundle}
+          initialAuthTab={initialTab}
+          onAuthSuccess={handleTenantAuthSuccess}
+          onWizardCompleted={(bundle) => setTenantBundle(bundle)}
+          onOpenDashboard={() => navigateRoute('tenant-dashboard', '/dashboard')}
+          onOpenPublicPair={(slug) => navigateRoute('tenant-pair', `/pair/${slug}`, slug)}
+          onBackToMainPortal={() => navigateRoute('portal', '/bot')}
+        />
+      </div>
+    );
+  }
+
   if (viewMode === 'portal' || viewMode === 'commands') {
     return (
       <div className="min-h-screen flex flex-col bg-[#050811]">
@@ -356,7 +588,8 @@ export default function App() {
         {renderDeployModal()}
         <PairingPortal
           status={status}
-          onOpenAdmin={() => setViewMode('admin')}
+          onOpenAdmin={() => navigateRoute('admin', '/bot/admin')}
+          onOpenCreateBot={() => navigateRoute('tenant-create', '/create')}
           isAdminAuthenticated={isAdminAuthenticated}
           activePage={viewMode === 'commands' ? 'commands' : 'home'}
           onNavigatePage={(page) => setViewMode(page === 'commands' ? 'commands' : 'portal')}
@@ -375,17 +608,18 @@ export default function App() {
           token={adminToken}
           onLogout={handleAdminLogout}
           publicStatus={status}
-          onBackToPublic={() => setViewMode('portal')}
+          onBackToPublic={() => navigateRoute('portal', '/bot')}
         />
       ) : (
         <main className="flex-1 w-full flex items-center justify-center px-4 sm:px-6 py-10 relative z-10">
           <AdminLogin
             onLoginSuccess={handleAdminLoginSuccess}
             isConfigured={isAdminConfigured}
-            onBackToPublic={() => setViewMode('portal')}
+            onBackToPublic={() => navigateRoute('portal', '/bot')}
           />
         </main>
       )}
     </div>
   );
 }
+

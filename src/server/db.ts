@@ -550,6 +550,82 @@ export class BotDatabase {
         session_count INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS tenant_users (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        reset_code_hash TEXT,
+        reset_expires_at INTEGER,
+        pending_email TEXT,
+        email_verify_code TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tenant_sessions (
+        token TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        ip_address TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_tenant_sessions_user ON tenant_sessions(user_id);
+
+      CREATE TABLE IF NOT EXISTS bot_configurations (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL UNIQUE,
+        bot_name TEXT NOT NULL,
+        owner_name TEXT NOT NULL,
+        description TEXT DEFAULT '',
+        logo_url TEXT DEFAULT '',
+        whatsapp_number TEXT DEFAULT '',
+        connection_method TEXT DEFAULT 'cloud_companion',
+        whatsapp_config_json TEXT DEFAULT '{}',
+        channel_url TEXT DEFAULT '',
+        channel_jid TEXT DEFAULT '',
+        channel_name TEXT DEFAULT '',
+        channel_forwarding_enabled INTEGER DEFAULT 1,
+        custom_slug TEXT NOT NULL UNIQUE,
+        wizard_completed INTEGER DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_config_slug ON bot_configurations(custom_slug);
+      CREATE INDEX IF NOT EXISTS idx_bot_config_phone ON bot_configurations(whatsapp_number);
+
+      CREATE TABLE IF NOT EXISTS page_customizations (
+        user_id TEXT PRIMARY KEY,
+        theme_mode TEXT DEFAULT 'dark',
+        preset_name TEXT DEFAULT 'obsidian-emerald',
+        primary_color TEXT DEFAULT '#10b981',
+        secondary_color TEXT DEFAULT '#06b6d4',
+        accent_color TEXT DEFAULT '#34d399',
+        background_style TEXT DEFAULT 'obsidian',
+        font_family TEXT DEFAULT 'Plus Jakarta Sans',
+        button_style TEXT DEFAULT 'rounded',
+        button_label TEXT DEFAULT 'Generate 8-Digit Pairing Code',
+        page_title TEXT DEFAULT '',
+        page_heading TEXT DEFAULT '',
+        page_description TEXT DEFAULT '',
+        logo_url TEXT DEFAULT '',
+        show_channel_banner INTEGER DEFAULT 1,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS connection_records (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL UNIQUE,
+        connection_status TEXT DEFAULT 'disconnected',
+        provider_account_id TEXT DEFAULT '',
+        connected_phone TEXT DEFAULT '',
+        routed_node TEXT DEFAULT '',
+        last_error TEXT DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_conn_records_phone ON connection_records(connected_phone);
     `);
 
     // Migration columns for existing database
@@ -2090,6 +2166,12 @@ export class BotDatabase {
       // Non-fatal: resolveImageBuffer still falls back to menu_image_data_uri directly
     }
 
+    if (typeof settings.multi_tenant_platform_snapshot_v1 === 'string' && this.onTenantSnapshotRestored) {
+      try {
+        this.onTenantSnapshotRestored(settings.multi_tenant_platform_snapshot_v1);
+      } catch {}
+    }
+
     return applied;
   }
 
@@ -2898,6 +2980,16 @@ export class BotDatabase {
     try {
       this.db.prepare('DELETE FROM worker_vault_backups WHERE worker_url = ?').run(cleanUrl);
     } catch {}
+  }
+
+  private onTenantSnapshotRestored: ((snapshotJson: string) => void) | null = null;
+
+  public setOnTenantSnapshotRestored(cb: (snapshotJson: string) => void): void {
+    this.onTenantSnapshotRestored = cb;
+  }
+
+  public getRawDatabase(): DatabaseSync {
+    return this.db;
   }
 
   public close(): void {

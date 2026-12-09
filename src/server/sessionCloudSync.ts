@@ -679,6 +679,8 @@ export class SessionCloudSyncService {
   private settingsPushInFlight: Promise<boolean> | null = null;
   private lastKnownSessions: Record<string, VaultSessionEntry> = {};
   private lastKnownWorkerVaults: Record<string, WorkerVaultBackupEntry> = {};
+  private lastKnownOwnerUrl: string | null = null;
+  private lastKnownWorkerUrls: string[] = [];
   private workerNodeFlag = false;
   private lastMigratedFrom: CloudVaultProvider | null = null;
   private lastMigratedAt: number | null = null;
@@ -708,6 +710,61 @@ export class SessionCloudSyncService {
 
   public getLastKnownWorkerVaults(): Record<string, WorkerVaultBackupEntry> {
     return { ...this.lastKnownWorkerVaults };
+  }
+
+  public recordClusterTopology(meta?: {
+    ownerUrl?: string | null;
+    knownWorkerUrls?: string[] | null;
+    workerVaults?: Record<string, WorkerVaultBackupEntry> | null;
+    botSettings?: Record<string, string> | null;
+  } | null): void {
+    if (!meta) return;
+    if (meta.ownerUrl && typeof meta.ownerUrl === 'string' && meta.ownerUrl.trim()) {
+      this.lastKnownOwnerUrl = meta.ownerUrl.trim().replace(/\/+$/, '');
+    }
+    const urls = new Set<string>(this.lastKnownWorkerUrls);
+    if (Array.isArray(meta.knownWorkerUrls)) {
+      for (const u of meta.knownWorkerUrls) {
+        const clean = normalizeClusterUrlKey(u);
+        if (clean) urls.add(clean);
+      }
+    }
+    if (meta.workerVaults && typeof meta.workerVaults === 'object') {
+      for (const [wk, wv] of Object.entries(meta.workerVaults)) {
+        const c1 = normalizeClusterUrlKey(wk);
+        const c2 = normalizeClusterUrlKey(wv?.workerUrl);
+        if (c1) urls.add(c1);
+        if (c2) urls.add(c2);
+      }
+    }
+    if (meta.botSettings?.cluster_worker_urls) {
+      for (const part of String(meta.botSettings.cluster_worker_urls).split(/[\r\n,;]+/)) {
+        const c = normalizeClusterUrlKey(part);
+        if (c) urls.add(c);
+      }
+    }
+    if (urls.size > 0) {
+      this.lastKnownWorkerUrls = Array.from(urls);
+    }
+  }
+
+  public getKnownClusterUrls(): string[] {
+    const urls = new Set<string>();
+    if (this.lastKnownOwnerUrl) {
+      const cleanOwner = normalizeClusterUrlKey(this.lastKnownOwnerUrl);
+      if (cleanOwner) urls.add(cleanOwner);
+    }
+    for (const u of this.lastKnownWorkerUrls) {
+      const clean = normalizeClusterUrlKey(u);
+      if (clean) urls.add(clean);
+    }
+    for (const [wk, wv] of Object.entries(this.lastKnownWorkerVaults)) {
+      const c1 = normalizeClusterUrlKey(wk);
+      const c2 = normalizeClusterUrlKey(wv?.workerUrl);
+      if (c1) urls.add(c1);
+      if (c2) urls.add(c2);
+    }
+    return Array.from(urls);
   }
 
   public recordKnownSessions(sessions: Record<string, VaultSessionEntry>): void {
@@ -1111,6 +1168,7 @@ export class SessionCloudSyncService {
         if (vault.workerVaults && typeof vault.workerVaults === 'object') {
           this.lastKnownWorkerVaults = { ...vault.workerVaults };
         }
+        this.recordClusterTopology(vault);
         // Self-healing key upgrade: if Redis vault was previously encrypted with a legacy secret
         // (e.g. old GITHUB_TOKEN), re-encrypt in place with the canonical Redis secret!
         if (provider === 'upstash' && decrypted && decrypted.usedSecret !== primarySecret) {
@@ -1277,6 +1335,9 @@ export class SessionCloudSyncService {
         return null;
       }
       const decrypted = decryptSettingsWithFallbackSecrets(rawEnvelope, candidateSecrets);
+      if (decrypted?.vault) {
+        this.recordClusterTopology(decrypted.vault);
+      }
       return decrypted?.vault || null;
     } catch (err: any) {
       this.lastSettingsPullFailed = true;

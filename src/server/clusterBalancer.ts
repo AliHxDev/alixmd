@@ -625,11 +625,38 @@ class ClusterLoadBalancerService {
   private stickyPhoneToWorker = new Map<string, string>();
   private lastProbeAt = 0;
   private isProbing = false;
+  private detectedSelfOrigin = '';
   private syncSnapshotProvider: (() => any) | null = null;
   private clusterSyncApplier:
     | ((payload: any) => { restoredCommands?: number; syncHash?: string })
     | null = null;
   private onWorkersProbedCallback: ((workers: ClusterWorkerNodeStatus[]) => void | Promise<void>) | null = null;
+
+  public recordDetectedSelfOrigin(rawOrigin?: string | null): void {
+    const clean = normalizeWorkerBaseUrl(rawOrigin || '');
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    if (
+      lower.includes('localhost') ||
+      lower.includes('127.0.0.1') ||
+      lower.includes('0.0.0.0') ||
+      lower.includes('.run.app')
+    ) {
+      return;
+    }
+    this.detectedSelfOrigin = clean;
+  }
+
+  public getDetectedSelfOrigin(): string {
+    if (this.detectedSelfOrigin) return this.detectedSelfOrigin;
+    if (process.env.HEROKU_APP_NAME?.trim()) {
+      return normalizeWorkerBaseUrl(`https://${process.env.HEROKU_APP_NAME.trim()}.herokuapp.com`);
+    }
+    if (process.env.APP_URL?.trim()) {
+      return normalizeWorkerBaseUrl(process.env.APP_URL.trim());
+    }
+    return '';
+  }
   private lastPullAttemptAt = 0;
   private inFlightPullPromise: Promise<{
     synced: boolean;
@@ -1836,6 +1863,8 @@ class ClusterLoadBalancerService {
     primaryServerUrl?: string | null;
     selfOrigin?: string | null;
     excludeOrigin?: string | null;
+    extraPeerUrls?: string[];
+    excludePhones?: string[];
     jid: string;
     serverId: string;
     emojis: string[];
@@ -1852,22 +1881,59 @@ class ClusterLoadBalancerService {
     serversReached: number;
     outdatedWorkers: number;
   }> {
-    const cleanSelf = normalizeWorkerBaseUrl(params.selfOrigin || '');
+    const verifiedSelf = this.getDetectedSelfOrigin();
+    const cleanSelf = normalizeWorkerBaseUrl(verifiedSelf || params.selfOrigin || '');
     const cleanExclude = normalizeWorkerBaseUrl(params.excludeOrigin || '');
-    const workerUrls = parseClusterWorkerUrls(params.rawWorkerUrls || '', cleanSelf || null).filter(
-      (u) => !cleanExclude || u.toLowerCase() !== cleanExclude.toLowerCase()
-    );
+    const cleanPrimary = normalizeWorkerBaseUrl(params.primaryServerUrl || '');
+    const cleanExcludePhones = Array.isArray(params.excludePhones)
+      ? params.excludePhones.map((p) => String(p || '').replace(/\D/g, '')).filter(Boolean)
+      : [];
 
+    // Build deduplicated target URL list across configured workers, primary server, and Cloud Vault topology
+    const targetUrlSet = new Map<string, string>();
+    const addCandidate = (raw?: string | null) => {
+      const clean = normalizeWorkerBaseUrl(raw || '');
+      if (!clean) return;
+      const lower = clean.toLowerCase();
+      if (cleanExclude && lower === cleanExclude.toLowerCase()) return;
+      // Only filter by verifiedSelf (from actual HTTP Host / HEROKU_APP_NAME) so a worker whose DB render_url
+      // still holds Primary's default URL never mistakenly skips calling Primary!
+      if (verifiedSelf && lower === verifiedSelf.toLowerCase()) return;
+      if (!targetUrlSet.has(lower)) {
+        targetUrlSet.set(lower, clean);
+      }
+    };
+
+    for (const u of parseClusterWorkerUrls(params.rawWorkerUrls || '')) {
+      addCandidate(u);
+    }
+    if (Array.isArray(params.extraPeerUrls)) {
+      for (const u of params.extraPeerUrls) {
+        addCandidate(u);
+      }
+    }
+    if (cleanPrimary) {
+      addCandidate(cleanPrimary);
+    }
+
+    // If verifiedSelf wasn't available and we have multiple URLs, drop cleanSelf only if it leaves >= 1 peer
+    if (!verifiedSelf && cleanSelf && targetUrlSet.size > 1) {
+      targetUrlSet.delete(cleanSelf.toLowerCase());
+    }
+
+    const peerUrls = Array.from(targetUrlSet.values());
     const reqPath = '/api/cluster/channel/boost';
     const baseOffset = Math.max(0, Math.floor(Number(params.sessionOffsetBase || 0)));
 
-    // Case 1: Primary node (or node with configured worker URLs) -> fan out directly to every worker
-    if (workerUrls.length > 0) {
-      const tasks = workerUrls.map(async (url, idx) => {
+    if (peerUrls.length > 0) {
+      // If we only know a single peer (e.g., Worker only knows Primary), ask that peer to relay to the rest of the cluster
+      const shouldRelayOnTarget = peerUrls.length === 1;
+      const tasks = peerUrls.map(async (url, idx) => {
         const cleanUrl = normalizeWorkerBaseUrl(url);
         if (!cleanUrl) {
           return {
             reached: false,
+            ignoredSelf: false,
             outdated: false,
             totalSessions: 0,
             reactedCount: 0,
@@ -1887,7 +1953,9 @@ class ClusterLoadBalancerService {
               minDelayMs: params.minDelayMs ?? 200,
               maxDelayMs: params.maxDelayMs ?? 650,
               skipDedup: Boolean(params.skipDedup),
-              relayToCluster: false,
+              relayToCluster: shouldRelayOnTarget,
+              originUrl: verifiedSelf || undefined,
+              excludePhones: cleanExcludePhones,
             },
             {
               timeout: 28_000,
@@ -1900,8 +1968,10 @@ class ClusterLoadBalancerService {
             }
           );
           const data = resp.data?.data || {};
+          const ignoredSelf = Boolean(data.ignoredSelf);
           return {
-            reached: true,
+            reached: !ignoredSelf,
+            ignoredSelf,
             outdated: false,
             totalSessions: Math.max(0, Number(data.totalSessions || 0)),
             reactedCount: Math.max(0, Number(data.reactedCount || 0)),
@@ -1915,6 +1985,7 @@ class ClusterLoadBalancerService {
           const isOutdated = status === 404;
           return {
             reached: false,
+            ignoredSelf: false,
             outdated: isOutdated,
             totalSessions: 0,
             reactedCount: 0,
@@ -1936,10 +2007,15 @@ class ClusterLoadBalancerService {
       let reactedCount = 0;
       let serversReached = 0;
       let outdatedWorkers = 0;
+      let selfCallsIgnored = 0;
       const emojiBreakdown: Record<string, number> = {};
       const errors: Array<{ session: string; error: string }> = [];
 
       for (const r of results) {
+        if (r.ignoredSelf) {
+          selfCallsIgnored += 1;
+          continue;
+        }
         if (r.reached) serversReached += 1;
         if (r.outdated) outdatedWorkers += 1;
         totalSessions += r.totalSessions;
@@ -1956,75 +2032,10 @@ class ClusterLoadBalancerService {
         reactedCount,
         emojiBreakdown,
         errors,
-        serversAttempted: workerUrls.length,
+        serversAttempted: Math.max(0, peerUrls.length - selfCallsIgnored),
         serversReached,
         outdatedWorkers,
       };
-    }
-
-    // Case 2: Worker node -> relay once to Primary so Primary boosts itself + all sibling workers
-    const cleanPrimary = normalizeWorkerBaseUrl(params.primaryServerUrl || '');
-    if (
-      cleanPrimary &&
-      (!cleanSelf || cleanPrimary.toLowerCase() !== cleanSelf.toLowerCase()) &&
-      (!cleanExclude || cleanPrimary.toLowerCase() !== cleanExclude.toLowerCase())
-    ) {
-      try {
-        const authHeaders = createClusterAuthHeaders('POST', reqPath);
-        const resp = await axios.post(
-          `${cleanPrimary}${reqPath}`,
-          {
-            jid: params.jid,
-            serverId: params.serverId,
-            emojis: params.emojis,
-            sessionOffset: baseOffset + 2,
-            minDelayMs: params.minDelayMs ?? 200,
-            maxDelayMs: params.maxDelayMs ?? 650,
-            skipDedup: Boolean(params.skipDedup),
-            relayToCluster: true,
-            originUrl: cleanSelf || undefined,
-          },
-          {
-            timeout: 32_000,
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-              'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
-              ...authHeaders,
-            },
-          }
-        );
-        const data = resp.data?.data || {};
-        return {
-          totalSessions: Math.max(0, Number(data.totalSessions || 0)),
-          reactedCount: Math.max(0, Number(data.reactedCount || 0)),
-          emojiBreakdown: (data.emojiBreakdown && typeof data.emojiBreakdown === 'object'
-            ? data.emojiBreakdown
-            : {}) as Record<string, number>,
-          errors: Array.isArray(data.errors) ? data.errors : [],
-          serversAttempted: Math.max(1, Number(data.serversAttempted || 1)),
-          serversReached: Math.max(1, Number(data.serversReached || 1)),
-          outdatedWorkers: Math.max(0, Number(data.outdatedWorkers || 0)),
-        };
-      } catch (err: any) {
-        const isOutdated = err?.response?.status === 404;
-        return {
-          totalSessions: 0,
-          reactedCount: 0,
-          emojiBreakdown: {},
-          errors: [
-            {
-              session: 'primary',
-              error: isOutdated
-                ? 'Primary needs latest code deploy (/api/cluster/channel/boost)'
-                : String(err?.response?.data?.error || err?.message || 'Primary relay failed').slice(0, 120),
-            },
-          ],
-          serversAttempted: 1,
-          serversReached: 0,
-          outdatedWorkers: isOutdated ? 1 : 0,
-        };
-      }
     }
 
     return {
@@ -2047,25 +2058,64 @@ class ClusterLoadBalancerService {
     primaryServerUrl?: string | null;
     selfOrigin?: string | null;
     excludeOrigin?: string | null;
+    extraPeerUrls?: string[];
+    excludePhones?: string[];
     jid: string;
   }): Promise<{ totalSessions: number; followedSessions: number; serversReached: number; serversAttempted: number }> {
-    const cleanSelf = normalizeWorkerBaseUrl(params.selfOrigin || '');
+    const verifiedSelf = this.getDetectedSelfOrigin();
+    const cleanSelf = normalizeWorkerBaseUrl(verifiedSelf || params.selfOrigin || '');
     const cleanExclude = normalizeWorkerBaseUrl(params.excludeOrigin || '');
-    const workerUrls = parseClusterWorkerUrls(params.rawWorkerUrls || '', cleanSelf || null).filter(
-      (u) => !cleanExclude || u.toLowerCase() !== cleanExclude.toLowerCase()
-    );
+    const cleanPrimary = normalizeWorkerBaseUrl(params.primaryServerUrl || '');
+    const cleanExcludePhones = Array.isArray(params.excludePhones)
+      ? params.excludePhones.map((p) => String(p || '').replace(/\D/g, '')).filter(Boolean)
+      : [];
+
+    const targetUrlSet = new Map<string, string>();
+    const addCandidate = (raw?: string | null) => {
+      const clean = normalizeWorkerBaseUrl(raw || '');
+      if (!clean) return;
+      const lower = clean.toLowerCase();
+      if (cleanExclude && lower === cleanExclude.toLowerCase()) return;
+      if (verifiedSelf && lower === verifiedSelf.toLowerCase()) return;
+      if (!targetUrlSet.has(lower)) {
+        targetUrlSet.set(lower, clean);
+      }
+    };
+
+    for (const u of parseClusterWorkerUrls(params.rawWorkerUrls || '')) {
+      addCandidate(u);
+    }
+    if (Array.isArray(params.extraPeerUrls)) {
+      for (const u of params.extraPeerUrls) {
+        addCandidate(u);
+      }
+    }
+    if (cleanPrimary) {
+      addCandidate(cleanPrimary);
+    }
+    if (!verifiedSelf && cleanSelf && targetUrlSet.size > 1) {
+      targetUrlSet.delete(cleanSelf.toLowerCase());
+    }
+
+    const peerUrls = Array.from(targetUrlSet.values());
     const reqPath = '/api/cluster/channel/follow';
 
-    if (workerUrls.length > 0) {
+    if (peerUrls.length > 0) {
+      const shouldRelayOnTarget = peerUrls.length === 1;
       const results = await Promise.all(
-        workerUrls.map(async (url) => {
+        peerUrls.map(async (url) => {
           const cleanUrl = normalizeWorkerBaseUrl(url);
-          if (!cleanUrl) return { total: 0, followed: 0, reached: false };
+          if (!cleanUrl) return { total: 0, followed: 0, reached: false, ignoredSelf: false };
           try {
             const authHeaders = createClusterAuthHeaders('POST', reqPath);
             const resp = await axios.post(
               `${cleanUrl}${reqPath}`,
-              { jid: params.jid, relayToCluster: false },
+              {
+                jid: params.jid,
+                relayToCluster: shouldRelayOnTarget,
+                originUrl: verifiedSelf || undefined,
+                excludePhones: cleanExcludePhones,
+              },
               {
                 timeout: 16_000,
                 headers: {
@@ -2077,55 +2127,25 @@ class ClusterLoadBalancerService {
               }
             );
             const data = resp.data?.data || {};
+            const ignoredSelf = Boolean(data.ignoredSelf);
             return {
               total: Math.max(0, Number(data.total || 0)),
               followed: Math.max(0, Number(data.followed || 0)),
-              reached: true,
+              reached: !ignoredSelf,
+              ignoredSelf,
             };
           } catch {
-            return { total: 0, followed: 0, reached: false };
+            return { total: 0, followed: 0, reached: false, ignoredSelf: false };
           }
         })
       );
+      const selfIgnored = results.filter((r) => r.ignoredSelf).length;
       return {
-        totalSessions: results.reduce((acc, r) => acc + r.total, 0),
-        followedSessions: results.reduce((acc, r) => acc + r.followed, 0),
-        serversReached: results.filter((r) => r.reached).length,
-        serversAttempted: workerUrls.length,
+        totalSessions: results.reduce((acc, r) => acc + (r.ignoredSelf ? 0 : r.total), 0),
+        followedSessions: results.reduce((acc, r) => acc + (r.ignoredSelf ? 0 : r.followed), 0),
+        serversReached: results.filter((r) => r.reached && !r.ignoredSelf).length,
+        serversAttempted: Math.max(0, peerUrls.length - selfIgnored),
       };
-    }
-
-    const cleanPrimary = normalizeWorkerBaseUrl(params.primaryServerUrl || '');
-    if (
-      cleanPrimary &&
-      (!cleanSelf || cleanPrimary.toLowerCase() !== cleanSelf.toLowerCase()) &&
-      (!cleanExclude || cleanPrimary.toLowerCase() !== cleanExclude.toLowerCase())
-    ) {
-      try {
-        const authHeaders = createClusterAuthHeaders('POST', reqPath);
-        const resp = await axios.post(
-          `${cleanPrimary}${reqPath}`,
-          { jid: params.jid, relayToCluster: true, originUrl: cleanSelf || undefined },
-          {
-            timeout: 20_000,
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-              'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
-              ...authHeaders,
-            },
-          }
-        );
-        const data = resp.data?.data || {};
-        return {
-          totalSessions: Math.max(0, Number(data.total || 0)),
-          followedSessions: Math.max(0, Number(data.followed || 0)),
-          serversReached: Math.max(1, Number(data.serversReached || 1)),
-          serversAttempted: Math.max(1, Number(data.serversAttempted || 1)),
-        };
-      } catch {
-        return { totalSessions: 0, followedSessions: 0, serversReached: 0, serversAttempted: 1 };
-      }
     }
 
     return { totalSessions: 0, followedSessions: 0, serversReached: 0, serversAttempted: 0 };

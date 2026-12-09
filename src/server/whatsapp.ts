@@ -211,6 +211,7 @@ import {
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 import { keepAliveService } from './keepAlive.ts';
+import { tenantPlatform } from './tenantPlatform.ts';
 
 // Optimize libvips (Sharp) native memory footprint for 512MB Render containers
 sharp.cache(false);
@@ -1276,29 +1277,68 @@ class WhatsAppService {
           sessionCloudSync.setWorkerNodeFlag(true);
           if (ownerVaultMeta?.ownerUrl && typeof ownerVaultMeta.ownerUrl === 'string' && ownerVaultMeta.ownerUrl.trim()) {
             const ownerNorm = normalizeClusterUrlKey(ownerVaultMeta.ownerUrl);
-            const selfNorm = normalizeClusterUrlKey(selfUrl);
-            if (ownerNorm && (!selfNorm || ownerNorm !== selfNorm)) {
+            if (ownerNorm) {
               botDb.updateSetting('primary_server_url', ownerVaultMeta.ownerUrl.trim().replace(/\/+$/, ''));
               botDb.updateSetting('is_cluster_worker', 'true');
             }
           }
         }
 
+        const sanitizeVaultSettingsForNode = (rawSettings: Record<string, string>) => {
+          if (!foreignVault) return rawSettings;
+          const copy = { ...rawSettings };
+          delete copy.render_url;
+          delete copy.primary_server_url;
+          delete copy.is_cluster_worker;
+          return copy;
+        };
+
         let restoredSettingsTotal = 0;
         if (vault?.botSettings && typeof vault.botSettings === 'object') {
           try {
-            restoredSettingsTotal += botDb.restoreSettingsSnapshot(vault.botSettings);
+            restoredSettingsTotal += botDb.restoreSettingsSnapshot(
+              sanitizeVaultSettingsForNode(vault.botSettings)
+            );
           } catch (settingsRestoreErr: any) {
             console.warn('[CloudVault:restoreSettings]', settingsRestoreErr?.message || settingsRestoreErr);
           }
         }
         if (settingsVault?.botSettings && typeof settingsVault.botSettings === 'object') {
           try {
-            restoredSettingsTotal += botDb.restoreSettingsSnapshot(settingsVault.botSettings, {
-              settingTimestamps: settingsVault.settingTimestamps,
-            });
+            restoredSettingsTotal += botDb.restoreSettingsSnapshot(
+              sanitizeVaultSettingsForNode(settingsVault.botSettings),
+              {
+                settingTimestamps: settingsVault.settingTimestamps,
+              }
+            );
           } catch (settingsRestoreErr: any) {
             console.warn('[SettingsVault:restoreSettings]', settingsRestoreErr?.message || settingsRestoreErr);
+          }
+        }
+        // Re-assert primary_server_url on worker nodes after settings restore
+        if (foreignVault && ownerVaultMeta?.ownerUrl?.trim()) {
+          botDb.updateSetting('primary_server_url', ownerVaultMeta.ownerUrl.trim().replace(/\/+$/, ''));
+          botDb.updateSetting('is_cluster_worker', 'true');
+        }
+        // Auto-recover cluster_worker_urls from Cloud Vault topology if empty after restart
+        if (!botDb.getSettings().cluster_worker_urls) {
+          const recoveredWorkerUrls = new Set<string>();
+          for (const u of vault?.knownWorkerUrls || []) {
+            const clean = normalizeWorkerBaseUrl(u);
+            if (clean) recoveredWorkerUrls.add(clean);
+          }
+          for (const u of settingsVault?.knownWorkerUrls || []) {
+            const clean = normalizeWorkerBaseUrl(u);
+            if (clean) recoveredWorkerUrls.add(clean);
+          }
+          for (const [wk, wv] of Object.entries(vault?.workerVaults || {})) {
+            const c1 = normalizeWorkerBaseUrl(wk);
+            const c2 = normalizeWorkerBaseUrl(wv?.workerUrl || '');
+            if (c1) recoveredWorkerUrls.add(c1);
+            if (c2) recoveredWorkerUrls.add(c2);
+          }
+          if (recoveredWorkerUrls.size > 0) {
+            botDb.updateSetting('cluster_worker_urls', Array.from(recoveredWorkerUrls).join('\n'));
           }
         }
         if (restoredSettingsTotal > 0) {
@@ -1340,10 +1380,10 @@ class WhatsAppService {
           }
         }
 
-        if (vault && !foreignVault && vault.workerVaults) {
+        if (vault && vault.workerVaults) {
           try {
             const restoredWorkerCount = botDb.restoreWorkerVaultBackupsSnapshot(vault.workerVaults);
-            if (restoredWorkerCount > 0) {
+            if (restoredWorkerCount > 0 && !foreignVault) {
               this.addLog(
                 `☁️ Restored session backups for ${restoredWorkerCount} worker server(s) from Cloud Vault.`,
                 'info'
@@ -6573,6 +6613,31 @@ class WhatsAppService {
   }
 
   /**
+   * Returns all known peer server URLs across Primary, configured workers, worker vault backups, and Cloud Vault.
+   */
+  public getAllKnownClusterPeerUrls(): string[] {
+    const settings = botDb.getSettings();
+    const urls = new Set<string>();
+    const add = (raw?: string | null) => {
+      const clean = normalizeWorkerBaseUrl(raw || '');
+      if (clean) urls.add(clean);
+    };
+    for (const u of parseClusterWorkerUrls(settings.cluster_worker_urls || '')) {
+      add(u);
+    }
+    add(settings.primary_server_url);
+    add(settings.render_url);
+    for (const [wk, wv] of Object.entries(botDb.getAllWorkerVaultBackups())) {
+      add(wk);
+      add(wv?.workerUrl);
+    }
+    for (const u of sessionCloudSync.getKnownClusterUrls()) {
+      add(u);
+    }
+    return Array.from(urls);
+  }
+
+  /**
    * Boosts a WhatsApp Channel post using all connected sessions on THIS server node.
    * Called both locally and via authenticated POST /api/cluster/channel/boost from peer servers.
    */
@@ -6585,7 +6650,8 @@ class WhatsAppService {
     maxDelayMs?: number;
     skipDedup?: boolean;
     fallbackSock?: WASocket;
-  }): Promise<BoostPostResult> {
+    excludePhones?: string[];
+  }): Promise<BoostPostResult & { ignoredSelf?: boolean }> {
     const jid = normalizeNewsletterJidStrict(params.jid);
     const serverId = String(params.serverId || '').trim();
     if (!jid || !serverId) {
@@ -6596,6 +6662,37 @@ class WhatsAppService {
         reactedCount: 0,
         emojiBreakdown: {},
         errors: [],
+      };
+    }
+
+    const excludeSet = new Set(
+      (params.excludePhones || []).map((p) => String(p || '').replace(/\D/g, '')).filter(Boolean)
+    );
+    const allLocalSessions = this.getLocalLiveBoostSessions();
+    if (allLocalSessions.length === 0 && params.fallbackSock) {
+      const trigPhone =
+        String((params.fallbackSock as any)?.__sessionPhoneOverride || params.fallbackSock?.user?.id || 'primary')
+          .split(':')[0]
+          .split('@')[0]
+          .replace(/\D/g, '') || 'primary';
+      allLocalSessions.push({ number: trigPhone, sock: params.fallbackSock });
+    }
+
+    const sessions =
+      excludeSet.size > 0
+        ? allLocalSessions.filter((s) => !excludeSet.has(String(s.number || '').replace(/\D/g, '')))
+        : allLocalSessions;
+
+    // If every local session on this server was already boosted by the caller, this was a self-loop call
+    if (allLocalSessions.length > 0 && sessions.length === 0 && excludeSet.size > 0) {
+      return {
+        jid,
+        serverId,
+        totalSessions: 0,
+        reactedCount: 0,
+        emojiBreakdown: {},
+        errors: [],
+        ignoredSelf: true,
       };
     }
 
@@ -6620,16 +6717,6 @@ class WhatsAppService {
       }
     }
 
-    const sessions = this.getLocalLiveBoostSessions();
-    if (sessions.length === 0 && params.fallbackSock) {
-      const trigPhone =
-        String((params.fallbackSock as any)?.__sessionPhoneOverride || params.fallbackSock?.user?.id || 'primary')
-          .split(':')[0]
-          .split('@')[0]
-          .replace(/\D/g, '') || 'primary';
-      sessions.push({ number: trigPhone, sock: params.fallbackSock });
-    }
-
     return await boostChannelPostAcrossSessions({
       jid,
       serverId,
@@ -6645,9 +6732,22 @@ class WhatsAppService {
   /**
    * Follows a WhatsApp Channel across all connected sessions on THIS server node.
    */
-  public async followLocalSessionsForChannel(jidRaw: string): Promise<{ total: number; followed: number }> {
+  public async followLocalSessionsForChannel(
+    jidRaw: string,
+    excludePhones?: string[]
+  ): Promise<{ total: number; followed: number; ignoredSelf?: boolean }> {
     const jid = normalizeNewsletterJidStrict(jidRaw);
-    const sessions = this.getLocalLiveBoostSessions();
+    const excludeSet = new Set(
+      (excludePhones || []).map((p) => String(p || '').replace(/\D/g, '')).filter(Boolean)
+    );
+    const allLocal = this.getLocalLiveBoostSessions();
+    const sessions =
+      excludeSet.size > 0
+        ? allLocal.filter((s) => !excludeSet.has(String(s.number || '').replace(/\D/g, '')))
+        : allLocal;
+    if (allLocal.length > 0 && sessions.length === 0 && excludeSet.size > 0) {
+      return { total: 0, followed: 0, ignoredSelf: true };
+    }
     if (!jid || sessions.length === 0) {
       return { total: sessions.length, followed: 0 };
     }
@@ -6712,13 +6812,17 @@ class WhatsAppService {
     }
 
     // All-Sessions Cluster Mode: boost all local sessions AND fan out to every peer server in parallel
-    const selfOrigin = normalizeWorkerBaseUrl(
-      settings.render_url ||
+    const selfOrigin =
+      clusterBalancer.getDetectedSelfOrigin() ||
+      normalizeWorkerBaseUrl(
         (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '') ||
-        process.env.APP_URL ||
-        ''
-    );
+          process.env.APP_URL ||
+          settings.render_url ||
+          ''
+      );
     const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+    const localSessions = this.getLocalLiveBoostSessions();
+    const localPhones = localSessions.map((s) => String(s.number || '').replace(/\D/g, '')).filter(Boolean);
 
     const [localRes, clusterRes] = await Promise.all([
       this.boostLocalSessionsForChannel({
@@ -6734,10 +6838,12 @@ class WhatsAppService {
         rawWorkerUrls: rawWorkers,
         primaryServerUrl: settings.primary_server_url,
         selfOrigin,
+        extraPeerUrls: this.getAllKnownClusterPeerUrls(),
+        excludePhones: localPhones,
         jid: postInfo.jid,
         serverId: postInfo.serverId,
         emojis: rule.emojis,
-        sessionOffsetBase: Math.max(1, this.getLocalLiveBoostSessions().length),
+        sessionOffsetBase: Math.max(1, localSessions.length),
         minDelayMs: 650,
         maxDelayMs: 2100,
         skipDedup: false,
@@ -9318,9 +9424,18 @@ class WhatsAppService {
 
             const globalSettings = botDb.getSettings();
             const sessionPrefs = botDb.getSessionFeaturePrefs(activeSessionPhone);
+            const tenantBrand = tenantPlatform.resolveTenantBrandByPhone(activeSessionPhone);
             let configuredPrefix = sessionPrefs.customPrefix || globalSettings.prefix || '.';
-            let effectiveBotName = sessionPrefs.customBotName || globalSettings.bot_name || 'MR ALI MD';
-            let effectiveOwnerName = sessionPrefs.customOwnerName || globalSettings.owner_name || 'ALI-MD Owner';
+            let effectiveBotName =
+              sessionPrefs.customBotName ||
+              tenantBrand?.botName ||
+              globalSettings.bot_name ||
+              'MR ALI MD';
+            let effectiveOwnerName =
+              sessionPrefs.customOwnerName ||
+              tenantBrand?.ownerName ||
+              globalSettings.owner_name ||
+              'ALI-MD Owner';
 
             // 2. Intercept WhatsApp "Delete for Everyone" (REVOKE) for Anti-Delete recovery
             const protoType = msg.message?.protocolMessage?.type;
@@ -10045,10 +10160,17 @@ class WhatsAppService {
             const matchedCatalogSpec = findFeiCommand(bareCommandName);
             const currentSettings = botDb.getSettings();
             const menuImageEnabled = currentSettings.menu_image_enabled !== 'false';
-            const menuImageUrl = (currentSettings.menu_image_url || DEFAULT_MENU_IMAGE_URL).trim();
+            const menuImageUrl = (
+              tenantBrand?.logoUrl ||
+              currentSettings.menu_image_url ||
+              DEFAULT_MENU_IMAGE_URL
+            ).trim();
 
             // Official Channel / Newsletter Forwarding context (selective: showcase/menus/media/feeds only!)
-            const forwardChannelEnabled = currentSettings.menu_forward_channel_enabled !== 'false';
+            const forwardChannelEnabled =
+              tenantBrand != null
+                ? tenantBrand.channelForwardingEnabled
+                : currentSettings.menu_forward_channel_enabled !== 'false';
             const allowChannelForwardForReply =
               forwardChannelEnabled &&
               (isMenu ||
@@ -10056,17 +10178,24 @@ class WhatsAppService {
                 Boolean(matchedSubmenuSection) ||
                 shouldForwardCommandReply(bareCommandName, matchedCatalogSpec?.sectionKey));
 
-            let channelJid = (currentSettings.menu_forward_channel_jid || '').trim();
+            let channelJid = (
+              (tenantBrand ? tenantBrand.channelJid : currentSettings.menu_forward_channel_jid) || ''
+            ).trim();
             if (channelJid === '120363403978278535@newsletter') {
               channelJid = '';
             }
             let channelName = (
-              currentSettings.menu_forward_channel_name ||
-              currentSettings.bot_name ||
+              (tenantBrand
+                ? tenantBrand.channelName || tenantBrand.botName
+                : currentSettings.menu_forward_channel_name || currentSettings.bot_name) ||
               'Official WhatsApp Channel'
             ).trim();
 
-            if (allowChannelForwardForReply && (!channelJid || !channelJid.endsWith('@newsletter'))) {
+            if (
+              !tenantBrand &&
+              allowChannelForwardForReply &&
+              (!channelJid || !channelJid.endsWith('@newsletter'))
+            ) {
               void this.ensureForwardChannelResolved(sock, 2500).catch(() => {});
             }
 
@@ -10080,8 +10209,9 @@ class WhatsAppService {
 
             // Attach official channel forwarding ONLY on showcase/media/feed commands; keep realistic commands direct
             let contextInfo: any = undefined;
+            const effectiveChannelUrl = (tenantBrand?.channelUrl || this.getPrimaryChannelUrl()).trim();
             if (allowChannelForwardForReply) {
-              const primaryChannelUrl = this.getPrimaryChannelUrl();
+              const primaryChannelUrl = effectiveChannelUrl;
               if (channelJid && channelJid.endsWith('@newsletter')) {
                 contextInfo = {
                   forwardingScore: 999,
@@ -10127,7 +10257,7 @@ class WhatsAppService {
                 // Show clean structured category menu with Switch Category selector, Swipe Menu, All Menu & WA Channel buttons!
                 const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
                 hasImageAttachment = Boolean(imageBuffer && imageBuffer.length > 0);
-                const waChannelUrl = this.getPrimaryChannelUrl();
+                const waChannelUrl = effectiveChannelUrl;
                 const { FEI_MENU_SECTIONS, FEI_COMMANDS_CATALOG } = await import('../bot/commandCatalog.ts');
 
                 const switchRows = FEI_MENU_SECTIONS.map((sec, idx) => {
@@ -10236,7 +10366,7 @@ class WhatsAppService {
                 // User typed .menu: send interactive greeting card with menu image banner (and guaranteed image fallback)
                 const imageBuffer = menuImageEnabled && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
                 hasImageAttachment = Boolean(imageBuffer && imageBuffer.length > 0);
-                const waChannelUrl = this.getPrimaryChannelUrl();
+                const waChannelUrl = effectiveChannelUrl;
                 const { FEI_MENU_SECTIONS, FEI_COMMANDS_CATALOG } = await import('../bot/commandCatalog.ts');
 
                 const categoryRows = FEI_MENU_SECTIONS.map((sec, idx) => {
