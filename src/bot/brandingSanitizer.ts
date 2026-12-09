@@ -56,7 +56,11 @@ export function buildBrandConfig(settings: Record<string, string | undefined> = 
  * Scrubs third-party bot credits, foreign owner names, and foreign WhatsApp channel links
  * from outgoing plugin messages, replacing them with the user's own branding.
  */
-export function sanitizeBrandText(raw: string, brand: BrandConfig): string {
+export function sanitizeBrandText(
+  raw: string,
+  brand: BrandConfig,
+  opts: { preserveChannelData?: boolean } = {}
+): string {
   if (!raw || typeof raw !== 'string') return raw;
   const bot = brand.botName || 'MR ALI MD';
   const owner = brand.ownerName || bot;
@@ -115,19 +119,21 @@ export function sanitizeBrandText(raw: string, brand: BrandConfig): string {
     out = out.replace(pattern, replacement);
   }
 
-  // Replace foreign WhatsApp channel links (keep user's own link intact)
-  out = out.replace(/https?:\/\/whatsapp\.com\/channel\/[A-Za-z0-9@._-]+/gi, (match) => {
-    if (match.toLowerCase() === chLink.toLowerCase()) return match;
-    if (/\/(?:xxxx+|code|example)$/i.test(match)) return chLink;
-    return chLink;
-  });
-
-  // Replace foreign hardcoded newsletter JIDs in raw text if any (only when a valid replacement JID is known)
-  if (brand.newsletterJid && brand.newsletterJid.endsWith('@newsletter')) {
-    out = out.replace(/\b\d{12,}@newsletter\b/gi, (match) => {
-      if (match === brand.newsletterJid) return match;
-      return brand.newsletterJid;
+  if (!opts.preserveChannelData) {
+    // Replace foreign WhatsApp channel links (keep user's own link intact)
+    out = out.replace(/https?:\/\/whatsapp\.com\/channel\/[A-Za-z0-9@._-]+/gi, (match) => {
+      if (match.toLowerCase() === chLink.toLowerCase()) return match;
+      if (/\/(?:xxxx+|code|example)$/i.test(match)) return chLink;
+      return chLink;
     });
+
+    // Replace foreign hardcoded newsletter JIDs in raw text if any (only when a valid replacement JID is known)
+    if (brand.newsletterJid && brand.newsletterJid.endsWith('@newsletter')) {
+      out = out.replace(/\b\d{12,}@newsletter\b/gi, (match) => {
+        if (match === brand.newsletterJid) return match;
+        return brand.newsletterJid;
+      });
+    }
   }
 
   return out;
@@ -140,6 +146,27 @@ export interface SanitizeOutgoingOptions {
    * When true or omitted, command responses carry official channel forwarding if enabled.
    */
   allowChannelForward?: boolean;
+  /**
+   * When true, preserves looked-up WhatsApp Channel invite links and @newsletter JIDs
+   * in output text/captions (required for .getcid, .chinfo, .jid, .chid, etc.).
+   */
+  preserveChannelData?: boolean;
+}
+
+const PRESERVE_CHANNEL_DATA_COMMANDS = new Set([
+  'getcid', 'cid', 'getchannelid', 'channelid',
+  'chinfo', 'channelstats', 'jid', 'chid', 'chlink', 'chlinks',
+  'chlist', 'chfind', 'chsubs', 'chposts', 'chadmins', 'chtop',
+  'chexport', 'chfollow', 'chunfollow', 'chmute', 'chunmute',
+  'chsave', 'chdel', 'chrename', 'chcount', 'wstalk',
+]);
+
+export function shouldPreserveChannelData(commandName?: string): boolean {
+  const cmd = String(commandName || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^[\.\!\#\/\u06d4]+/, '');
+  return Boolean(cmd && PRESERVE_CHANNEL_DATA_COMMANDS.has(cmd));
 }
 
 const NEVER_FORWARD_COMMANDS = new Set([
@@ -167,6 +194,9 @@ const NEVER_FORWARD_COMMANDS = new Set([
   // Core status & realistic daily utilities
   'ping', 'ping2', 'alive', 'uptime', 'runtime', 'server', 'speed', 'bot', 'info', 'weather', 'forecast',
   'translate', 'tr', 'tts', 'qr', 'createqr', 'readqr', 'ssweb', 'webshot', 'checknum', 'jid',
+  'getcid', 'cid', 'getchannelid', 'channelid', 'chinfo', 'channelstats',
+  'chid', 'chlink', 'chlinks', 'chlist', 'chfind', 'chsubs', 'chposts', 'chadmins', 'chtop', 'chexport',
+  'chfollow', 'chunfollow', 'chmute', 'chunmute', 'chsave', 'chdel', 'chrename', 'chcount',
   'inbox', 'tempmail', 'wiki', 'recipe', 'firstmessage', 'ocr', 'fetch', 'tool-fetch', 'pastebin',
   'shorturl', 'tinylink', 'github', 'gitstalk', 'ttstalk', 'igstalk', 'pubgstalk', 'wstalk', 'npm',
   'calc', 'math', 'currency', 'fx', 'crypto', 'btc', 'bmi',
@@ -249,16 +279,18 @@ export function sanitizeOutgoingPayload(
   }
 
   const allowChannelForward = options.allowChannelForward !== false;
+  const preserveChannelData = Boolean(options.preserveChannelData);
+  const textOpts = { preserveChannelData };
   const next: Record<string, any> = { ...content };
 
   if (typeof next.text === 'string') {
-    next.text = sanitizeBrandText(next.text, brand);
+    next.text = sanitizeBrandText(next.text, brand, textOpts);
   }
   if (typeof next.caption === 'string') {
-    next.caption = sanitizeBrandText(next.caption, brand);
+    next.caption = sanitizeBrandText(next.caption, brand, textOpts);
   }
   if (typeof next.footer === 'string') {
-    next.footer = sanitizeBrandText(next.footer, brand);
+    next.footer = sanitizeBrandText(next.footer, brand, textOpts);
   }
 
   const hasContentBody = Boolean(
@@ -276,9 +308,9 @@ export function sanitizeOutgoingPayload(
 
     if (existingCtx.externalAdReply && typeof existingCtx.externalAdReply === 'object') {
       const ad = { ...existingCtx.externalAdReply };
-      if (typeof ad.title === 'string') ad.title = sanitizeBrandText(ad.title, brand);
-      if (typeof ad.body === 'string') ad.body = sanitizeBrandText(ad.body, brand);
-      if (typeof ad.sourceUrl === 'string' && /whatsapp\.com\/channel\//i.test(ad.sourceUrl)) {
+      if (typeof ad.title === 'string') ad.title = sanitizeBrandText(ad.title, brand, textOpts);
+      if (typeof ad.body === 'string') ad.body = sanitizeBrandText(ad.body, brand, textOpts);
+      if (!preserveChannelData && typeof ad.sourceUrl === 'string' && /whatsapp\.com\/channel\//i.test(ad.sourceUrl)) {
         ad.sourceUrl = brand.channelLink;
       }
       existingCtx.externalAdReply = ad;
@@ -389,13 +421,14 @@ export function sanitizeOutgoingMessageProto(
     return message;
   }
   const allowChannelForward = options.allowChannelForward !== false;
+  const preserveChannelData = Boolean(options.preserveChannelData);
   const clone = JSON.parse(JSON.stringify(message));
 
   const sanitizeSub = (node: any) => {
     if (!node || typeof node !== 'object') return;
     for (const k of Object.keys(node)) {
       if (typeof node[k] === 'string') {
-        node[k] = sanitizeBrandText(node[k], brand);
+        node[k] = sanitizeBrandText(node[k], brand, { preserveChannelData });
       } else if (typeof node[k] === 'object') {
         sanitizeSub(node[k]);
       }

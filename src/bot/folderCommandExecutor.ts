@@ -9,6 +9,7 @@ import {
   sanitizeOutgoingPayload,
   sanitizeOutgoingMessageProto,
   shouldForwardCommandReply,
+  shouldPreserveChannelData,
 } from './brandingSanitizer.ts';
 import { containsProhibitedGroupLink } from './sessionFeatures.ts';
 import { generateWelcomeCard, generateGoodbyeCard } from './welcomeCard.ts';
@@ -609,7 +610,8 @@ function wrapSocketForTracking(
   onMessageSent?: (sentId: string, text: string) => void,
   participants: any[] = [],
   msgKey?: any,
-  allowChannelForward: boolean = true
+  allowChannelForward: boolean = true,
+  preserveChannelData: boolean = false
 ) {
   if (!sock) return sock;
   return new Proxy(sock, {
@@ -656,7 +658,7 @@ function wrapSocketForTracking(
           try {
             const liveSettings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
             const brand = buildBrandConfig(liveSettings);
-            finalContent = sanitizeOutgoingPayload(content, brand, { allowChannelForward });
+            finalContent = sanitizeOutgoingPayload(content, brand, { allowChannelForward, preserveChannelData });
           } catch {}
           let effectiveSendOpts = sendOpts;
           if (
@@ -686,7 +688,7 @@ function wrapSocketForTracking(
           try {
             const liveSettings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
             const brand = buildBrandConfig(liveSettings);
-            finalMessage = sanitizeOutgoingMessageProto(message, brand, { allowChannelForward });
+            finalMessage = sanitizeOutgoingMessageProto(message, brand, { allowChannelForward, preserveChannelData });
           } catch {}
           return await target.relayMessage(jid, finalMessage, sendOpts);
         };
@@ -898,8 +900,17 @@ export async function executeFolderCommand(
     }
   }
 
-  const allowChannelForward = shouldForwardCommandReply(commandName || cmd.name, cmd.category);
-  const proxiedSock = wrapSocketForTracking(sock, onMessageSent, participants, msg?.key, allowChannelForward);
+  const effectiveCmdName = commandName || cmd.name;
+  const allowChannelForward = shouldForwardCommandReply(effectiveCmdName, cmd.category);
+  const preserveChannelData = shouldPreserveChannelData(effectiveCmdName) || shouldPreserveChannelData(cmd.name);
+  const proxiedSock = wrapSocketForTracking(
+    sock,
+    onMessageSent,
+    participants,
+    msg?.key,
+    allowChannelForward,
+    preserveChannelData
+  );
 
   let capturedText: string | null = null;
 

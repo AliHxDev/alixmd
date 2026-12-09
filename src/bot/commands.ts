@@ -1679,7 +1679,45 @@ export function handleCommand(
             cmd === 'chinfo' ||
             cmd === 'channelstats')
         ) {
-          folderCmd = findFolderCommand('chinfo') || findFolderCommand('getcid');
+          folderCmd = findFolderCommand('getcid') || findFolderCommand('chinfo');
+          if (!folderCmd) {
+            const { createRequire } = await import('module');
+            const req = createRequire(import.meta.url);
+            const channelTools = req('../bot-runtime/utils/channelTools.cjs');
+            folderCmd = {
+              name: cmd === 'chinfo' || cmd === 'channelstats' ? 'chinfo' : 'getcid',
+              aliases: ['cid', 'getchannelid', 'channelid', 'chinfo', 'channelstats'],
+              category: 'utility',
+              description: 'Get WhatsApp Channel Info, Profile Picture & Newsletter JID',
+              usage: `.${cmd} <channel-invite-link>`,
+              execute: async (s: any, m: any, a: string[], ex: any) => {
+                const argsText = Array.isArray(a) ? a.join(' ').trim() : String(a || '').trim();
+                const target = channelTools.extractChannelTarget(m, argsText);
+                if (!target) {
+                  const saved = argsText ? channelTools.loadSaved()[argsText.toLowerCase()] : null;
+                  if (!saved) {
+                    return ex.reply(
+                      channelTools.formatMissingChannelLinkPrompt(ex.commandName || cmd, ex.prefix || '.', Boolean(argsText))
+                    );
+                  }
+                }
+                const lookupInput = target?.inviteCode || target?.jid || argsText;
+                const { jid, serverId, meta } = await channelTools.resolve(s, lookupInput, {
+                  needMeta: true,
+                  requireInput: true,
+                });
+                if (!jid) throw new Error('No channel information found.');
+                if (meta && !meta.name && target?.forwardedName) meta.name = target.forwardedName;
+                const card = channelTools.formatChannelInfoCard(meta, {
+                  jid,
+                  inviteCode: target?.inviteCode || meta?.invite || '',
+                  serverId: target?.serverId || serverId || null,
+                  fallbackName: target?.forwardedName || 'WhatsApp Channel',
+                });
+                await channelTools.sendChannelInfoCard(s, ex.from || m.key.remoteJid, m, card, meta, jid, ex.reply);
+              },
+            };
+          }
         }
         if (
           folderCmd &&

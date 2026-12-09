@@ -527,5 +527,115 @@ test('channelTools races MEX queries in parallel and caches per socket for ultra
   assert.ok(secondMs < 50, `Expected cached lookup to be instant, took ${secondMs}ms`);
 });
 
+test('parseChannelWebHtml extracts real channel Name, Followers, Description, and og:image from public channel HTML', () => {
+  const channelTools = require('../bot-runtime/utils/channelTools.cjs');
+  const html = `<!doctype html><html><head>
+    <title>Mr SAQIB 4 - WhatsApp channel</title>
+    <meta name="description" content="Follow Mr SAQIB 4&#039;s WhatsApp Channel. Uuy. Join 5K followers for the latest updates." />
+    <meta property="og:title" content="Mr SAQIB 4" />
+    <meta property="og:description" content="Channel &#x2022; 5K followers &#x2022; Uuy" />
+    <meta property="og:image" content="https://mmg.whatsapp.net/m1/v/t24/pic.jpg?a=1&amp;b=2" />
+  </head></html>`;
+
+  const parsed = channelTools.parseChannelWebHtml(html);
+  assert.ok(parsed);
+  assert.equal(parsed.name, 'Mr SAQIB 4');
+  assert.equal(parsed.followersText, '5K');
+  assert.equal(parsed.subscribers, 5000);
+  assert.equal(parsed.description, 'Uuy');
+  assert.equal(parsed.pictureUrl, 'https://mmg.whatsapp.net/m1/v/t24/pic.jpg?a=1&b=2');
+
+  const card = channelTools.formatChannelInfoCard(
+    {
+      jid: '120363409033956049@newsletter',
+      invite: '0029Vb9UwP7BVJl6dLfckI1I',
+      ...parsed,
+    },
+    { jid: '120363409033956049@newsletter', inviteCode: '0029Vb9UwP7BVJl6dLfckI1I' }
+  );
+  assert.match(card, /Name:\* Mr SAQIB 4/);
+  assert.match(card, /Followers:\* 5K/);
+  assert.match(card, /https:\/\/whatsapp\.com\/channel\/0029Vb9UwP7BVJl6dLfckI1I/);
+});
+
+test('.getcid and .chinfo preserve the looked-up Channel Link and Newsletter JID without brandingSanitizer overwriting them', async () => {
+  const { handleCommand } = await import('../bot/commands.ts');
+  const { buildBrandConfig, sanitizeOutgoingPayload, shouldPreserveChannelData, shouldForwardCommandReply } =
+    await import('../bot/brandingSanitizer.ts');
+
+  assert.equal(shouldPreserveChannelData('getcid'), true);
+  assert.equal(shouldPreserveChannelData('chinfo'), true);
+  assert.equal(shouldForwardCommandReply('getcid', 'utility'), false);
+  assert.equal(shouldForwardCommandReply('chinfo', 'channel'), false);
+
+  // Even when the bot has its OWN official channel JID & link configured, preserveChannelData must keep looked-up channel data intact
+  const brand = buildBrandConfig({
+    bot_name: 'ALI-MD BOT',
+    menu_forward_channel_link: 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+    menu_forward_channel_jid: '120363403978278535@newsletter',
+  });
+  const sanitized = sanitizeOutgoingPayload(
+    {
+      caption:
+        '📢 *CHANNEL INFO & JID*\n🆔 *Newsletter JID:* `120363409033956049@newsletter`\n🔗 *Channel Link:* https://whatsapp.com/channel/0029Vb9UwP7BVJl6dLfckI1I\n🔑 *Invite Code:* `0029Vb9UwP7BVJl6dLfckI1I`',
+      image: Buffer.from([1, 2, 3]),
+    },
+    brand,
+    { allowChannelForward: false, preserveChannelData: true }
+  );
+  assert.ok(sanitized.caption.includes('https://whatsapp.com/channel/0029Vb9UwP7BVJl6dLfckI1I'));
+  assert.ok(sanitized.caption.includes('120363409033956049@newsletter'));
+  assert.equal(sanitized.caption.includes('0029Vb78kB48kyyJDcRGII1m'), false);
+  assert.equal(sanitized.caption.includes('120363403978278535@newsletter'), false);
+
+  // End-to-end through handleCommand('.getcid https://whatsapp.com/channel/0029Vb9UwP7BVJl6dLfckI1I')
+  const sent: Array<{ jid: string; content: any }> = [];
+  const mockSock: any = {
+    user: { id: '923001234567:1@s.whatsapp.net' },
+    async newsletterMetadata(type: string, key: string) {
+      if (type === 'invite' && key === '0029Vb9UwP7BVJl6dLfckI1I') {
+        return {
+          id: '120363409033956049@newsletter',
+          thread_metadata: {
+            name: { text: 'Mr SAQIB 4' },
+            subscribers_count: '5000',
+            invite: '0029Vb9UwP7BVJl6dLfckI1I',
+            picture: { url: 'https://pps.whatsapp.net/v/t61.24694-24/mock.jpg' },
+          },
+        };
+      }
+      return null;
+    },
+    async sendMessage(jid: string, content: any) {
+      sent.push({ jid, content });
+      return { key: { id: `m_${sent.length}` } };
+    },
+  };
+
+  await handleCommand('.getcid https://whatsapp.com/channel/0029Vb9UwP7BVJl6dLfckI1I', {
+    sock: mockSock,
+    senderName: 'Ali',
+    remoteJid: '923001234567@s.whatsapp.net',
+    senderJid: '923001234567@s.whatsapp.net',
+    ownerPhone: '923001234567',
+    rawMessage: {
+      key: { id: 'm_getcid_live', remoteJid: '923001234567@s.whatsapp.net', fromMe: true },
+      message: { conversation: '.getcid https://whatsapp.com/channel/0029Vb9UwP7BVJl6dLfckI1I' },
+    },
+  });
+
+  const outMsg = sent.find((m) => typeof m.content?.caption === 'string' || typeof m.content?.text === 'string');
+  assert.ok(outMsg, 'Expected .getcid to send channel info card');
+  const cardText = String(outMsg!.content?.caption || outMsg!.content?.text || '');
+  assert.ok(cardText.includes('Mr SAQIB 4'), `Expected real channel name, got: ${cardText}`);
+  assert.ok(cardText.includes('120363409033956049@newsletter'), `Expected real newsletter JID, got: ${cardText}`);
+  assert.ok(
+    cardText.includes('https://whatsapp.com/channel/0029Vb9UwP7BVJl6dLfckI1I'),
+    `Expected real channel link (not overwritten by bot default!), got: ${cardText}`
+  );
+  assert.equal(cardText.includes('0029Vb78kB48kyyJDcRGII1m'), false, 'Bot default link must NOT overwrite looked-up channel link');
+});
+
+
 
 

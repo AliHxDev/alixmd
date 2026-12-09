@@ -275,8 +275,148 @@ const META_CACHE_TTL_MS = 5 * 60 * 1000;
 const PIC_BUF_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_META_CACHE_PER_SOCK = 150;
 const MAX_PIC_BUF_CACHE = 40;
+const MAX_WEB_PREVIEW_CACHE = 100;
 const sockMetaCaches = new WeakMap();
 const pictureBufferCache = new Map();
+const webPreviewCache = new Map();
+
+function decodeHtmlEntities(str) {
+  return String(str || '')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&apos;|&#0?39;|&#x0?27;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+    });
+}
+
+function parseFollowersNumber(rawText) {
+  const m = String(rawText || '').match(/([\d.,]+)\s*([KMB])?\s+followers?/i);
+  if (!m) return { followersText: '', subscribers: 0 };
+  const numPart = m[1];
+  const suffix = (m[2] || '').toUpperCase();
+  const display = `${numPart}${suffix}`;
+  const base = parseFloat(numPart.replace(/,/g, ''));
+  if (!Number.isFinite(base)) return { followersText: display, subscribers: 0 };
+  const mult = suffix === 'B' ? 1e9 : suffix === 'M' ? 1e6 : suffix === 'K' ? 1e3 : 1;
+  return { followersText: display, subscribers: Math.round(base * mult) };
+}
+
+function extractMetaTagContent(html, attrName, attrVal) {
+  const escaped = attrVal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re1 = new RegExp(`<meta[^>]+${attrName}=["']${escaped}["'][^>]+content=["']([^"']+)["']`, 'i');
+  const re2 = new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+${attrName}=["']${escaped}["']`, 'i');
+  const match = html.match(re1) || html.match(re2);
+  return match && match[1] ? decodeHtmlEntities(match[1]).trim() : '';
+}
+
+function parseChannelWebHtml(html) {
+  const raw = String(html || '');
+  if (!raw) return null;
+
+  let name = extractMetaTagContent(raw, 'property', 'og:title');
+  if (!name) {
+    const tMatch = raw.match(/<title[^>]*>([^<]+)<\/title>/i);
+    if (tMatch && tMatch[1]) {
+      name = decodeHtmlEntities(tMatch[1]).replace(/\s*[-|•]\s*WhatsApp\s*channel\s*$/i, '').trim();
+    }
+  }
+  if (/^(?:whatsapp|whatsapp\s+channel)$/i.test(name)) {
+    name = '';
+  }
+
+  const ogDesc = extractMetaTagContent(raw, 'property', 'og:description');
+  const metaDesc = extractMetaTagContent(raw, 'name', 'description');
+  const followersInfo = parseFollowersNumber(ogDesc) || { followersText: '', subscribers: 0 };
+  const resolvedFollowers = followersInfo.followersText
+    ? followersInfo
+    : parseFollowersNumber(metaDesc);
+
+  let description = '';
+  if (ogDesc) {
+    const parts = ogDesc
+      .split(/\s*[•·|]\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const cleanedParts = parts.filter(
+      (p) => !/^channel$/i.test(p) && !/^[\d.,]+\s*[KMB]?\s+followers?$/i.test(p)
+    );
+    description = cleanedParts.join(' • ').trim();
+  }
+
+  let pictureUrl = extractMetaTagContent(raw, 'property', 'og:image');
+  if (pictureUrl && (!/^https?:\/\//i.test(pictureUrl) || pictureUrl.includes('static.whatsapp.net/rsrc.php'))) {
+    pictureUrl = '';
+  }
+
+  if (!name && !resolvedFollowers.followersText && !pictureUrl && !description) {
+    return null;
+  }
+
+  return {
+    name,
+    description,
+    subscribers: resolvedFollowers.subscribers,
+    followersText: resolvedFollowers.followersText,
+    pictureUrl,
+  };
+}
+
+async function fetchChannelWebPreview(inviteCode) {
+  const clean = String(inviteCode || '').trim();
+  if (!clean) return null;
+  const cacheKey = clean.toLowerCase();
+  const cached = webPreviewCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value ? { ...cached.value } : null;
+  }
+
+  try {
+    const axios = require('axios');
+    const res = await axios.get(`https://whatsapp.com/channel/${encodeURIComponent(clean)}`, {
+      timeout: 2400,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+        Accept: 'text/html',
+      },
+      responseType: 'text',
+    });
+    const parsed = parseChannelWebHtml(res?.data || '');
+    if (webPreviewCache.size >= MAX_WEB_PREVIEW_CACHE) {
+      const oldest = webPreviewCache.keys().next().value;
+      if (oldest) webPreviewCache.delete(oldest);
+    }
+    webPreviewCache.set(cacheKey, { value: parsed, expiresAt: Date.now() + META_CACHE_TTL_MS });
+    return parsed ? { ...parsed } : null;
+  } catch {
+    return null;
+  }
+}
+
+function mergeWebPreviewIntoMeta(meta, preview, inviteCode = '') {
+  if (!meta) return meta;
+  if (!preview) return meta;
+  return {
+    ...meta,
+    name: meta.name || preview.name || '',
+    description: meta.description || preview.description || '',
+    subscribers: meta.subscribers > 0 ? meta.subscribers : preview.subscribers || 0,
+    followersText:
+      meta.subscribers > 0
+        ? ''
+        : meta.followersText || preview.followersText || '',
+    pictureUrl: meta.pictureUrl || preview.pictureUrl || '',
+    invite: meta.invite || inviteCode || '',
+  };
+}
 
 function getSockCache(sock) {
   if (!sock || typeof sock !== 'object') return null;
@@ -323,6 +463,7 @@ function clearCache(sock) {
     sockMetaCaches.delete(sock);
   }
   pictureBufferCache.clear();
+  webPreviewCache.clear();
 }
 
 /**
@@ -464,9 +605,11 @@ async function resolveByInviteMultiStrategy(sock, code) {
   if (!cleanCode) return null;
 
   const cached = readCachedMeta(sock, `invite:${cleanCode.toLowerCase()}`);
-  if (cached && isRichMeta(cached)) return cached;
+  if (cached && isRichMeta(cached) && cached.name) return cached;
 
   let bestMeta = cached || null;
+  // Run WhatsApp public channel web preview in parallel so binary MEX responses immediately get Name, Followers, Description & Profile Pic!
+  const webPreviewPromise = fetchChannelWebPreview(cleanCode).catch(() => null);
 
   // Strategy 1: Baileys built-in newsletterMetadata('invite', code) (fast path ~300-600ms)
   if (typeof sock?.newsletterMetadata === 'function') {
@@ -475,7 +618,7 @@ async function resolveByInviteMultiStrategy(sock, code) {
       const parsed = flat(raw, cleanCode);
       if (parsed?.jid) {
         bestMeta = parsed;
-        if (parsed.name || parsed.subscribers > 0) {
+        if (parsed.name && (parsed.subscribers > 0 || parsed.pictureUrl)) {
           writeCachedMeta(sock, parsed, cleanCode);
           return parsed;
         }
@@ -484,7 +627,7 @@ async function resolveByInviteMultiStrategy(sock, code) {
   }
 
   // Strategy 2: Run all binary-safe w:mex query IDs IN PARALLEL (2.4s cap instead of 13.5s sequential!)
-  if (typeof sock?.query === 'function') {
+  if (typeof sock?.query === 'function' && (!bestMeta?.jid || !bestMeta.name)) {
     const mexTasks = MEX_CHANNEL_QUERY_IDS.map((qid) =>
       runSafeMexQuery(
         sock,
@@ -507,7 +650,7 @@ async function resolveByInviteMultiStrategy(sock, code) {
     );
     if (mexWinner?.jid) {
       bestMeta = bestMeta ? { ...bestMeta, ...mexWinner, invite: mexWinner.invite || bestMeta.invite || cleanCode } : mexWinner;
-      if (bestMeta.name || bestMeta.subscribers > 0) {
+      if (bestMeta.name && (bestMeta.subscribers > 0 || bestMeta.pictureUrl)) {
         writeCachedMeta(sock, bestMeta, cleanCode);
         return bestMeta;
       }
@@ -546,18 +689,24 @@ async function resolveByInviteMultiStrategy(sock, code) {
     }
   }
 
-  // Enrich minimal binary/XML JID result with JID metadata lookup
-  if (bestMeta?.jid && !bestMeta.name) {
-    try {
-      const enriched = await metaByJid(sock, bestMeta.jid);
-      if (enriched) {
-        bestMeta = {
-          ...bestMeta,
-          ...enriched,
-          invite: enriched.invite || bestMeta.invite || cleanCode,
-        };
-      }
-    } catch {}
+  // Enrich minimal binary/XML JID result in parallel with JID metadata lookup + web preview (Name, Followers, DP)
+  if (bestMeta?.jid && (!bestMeta.name || !bestMeta.subscribers || !bestMeta.pictureUrl)) {
+    const [enriched, webPreview] = await Promise.all([
+      !bestMeta.name ? metaByJid(sock, bestMeta.jid).catch(() => null) : Promise.resolve(null),
+      webPreviewPromise,
+    ]);
+    if (enriched) {
+      bestMeta = {
+        ...bestMeta,
+        ...enriched,
+        name: enriched.name || bestMeta.name || '',
+        description: enriched.description || bestMeta.description || '',
+        subscribers: enriched.subscribers > 0 ? enriched.subscribers : bestMeta.subscribers || 0,
+        pictureUrl: enriched.pictureUrl || bestMeta.pictureUrl || '',
+        invite: enriched.invite || bestMeta.invite || cleanCode,
+      };
+    }
+    bestMeta = mergeWebPreviewIntoMeta(bestMeta, webPreview, cleanCode);
   }
 
   if (bestMeta?.jid) {
@@ -786,7 +935,12 @@ function formatChannelInfoCard(meta, opts = {}) {
   const jid = m.jid || m.id || opts.jid || 'N/A';
   const name = m.name || opts.fallbackName || 'WhatsApp Channel';
   const verifiedBadge = m.verified ? '✅ Verified' : 'Standard';
-  const followers = typeof m.subscribers === 'number' && m.subscribers > 0 ? num(m.subscribers) : 'N/A';
+  const followers =
+    m.followersText
+      ? m.followersText
+      : typeof m.subscribers === 'number' && m.subscribers > 0
+      ? num(m.subscribers)
+      : 'N/A';
   const inviteCode = m.invite || opts.inviteCode || '';
   const inviteUrl = inviteCode ? `https://whatsapp.com/channel/${inviteCode}` : '';
   const createdStr = m.created ? `${formatDate(m.created)} (${ago(m.created)})` : '';
@@ -850,30 +1004,9 @@ async function fetchChannelPictureUrl(sock, meta, jid) {
   const invite = String(meta?.invite || '').trim();
   if (invite) {
     tasks.push(
-      (async () => {
-        try {
-          const axios = require('axios');
-          const res = await axios.get(`https://whatsapp.com/channel/${encodeURIComponent(invite)}`, {
-            timeout: 2200,
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
-              Accept: 'text/html',
-            },
-            responseType: 'text',
-          });
-          const html = String(res?.data || '');
-          const ogMatch =
-            html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
-            html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
-          if (ogMatch && ogMatch[1]) {
-            const decoded = ogMatch[1].replace(/&amp;/g, '&').trim();
-            if (/^https?:\/\//i.test(decoded) && !decoded.includes('static.whatsapp.net/rsrc.php')) {
-              return decoded;
-            }
-          }
-        } catch {}
-        return '';
-      })()
+      fetchChannelWebPreview(invite)
+        .then((p) => p?.pictureUrl || '')
+        .catch(() => '')
     );
   }
 
@@ -964,6 +1097,9 @@ module.exports = {
   extractChannelTarget,
   formatMissingChannelLinkPrompt,
   resolve,
+  decodeHtmlEntities,
+  parseChannelWebHtml,
+  fetchChannelWebPreview,
   formatChannelInfoCard,
   fetchChannelPictureUrl,
   sendChannelInfoCard,
