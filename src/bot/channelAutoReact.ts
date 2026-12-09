@@ -1,0 +1,451 @@
+/**
+ * Channel Auto-React & Multi-Emoji Booster Engine
+ * =================================================
+ * Powers:
+ *  - .autochreact  -> Automatic 24/7 custom-emoji reactions on every new post in configured WhatsApp Channels
+ *  - .chreactboost -> Instant multi-session multi-emoji boost on any channel post (link, latest post, or forwarded reply)
+ *
+ * Pure logic + socket-agnostic execution helpers so everything is 100% unit-testable.
+ */
+
+export const CHANNEL_AUTO_REACT_SETTING_KEY = 'channel_auto_react_config_v1';
+export const DEFAULT_BOOST_EMOJIS = ['🔥', '❤️', '👑', '⚡'] as const;
+export const MAX_CHANNEL_RULES = 40;
+export const MAX_EMOJIS_PER_RULE = 16;
+
+export interface ChannelAutoReactRule {
+  jid: string;
+  name: string;
+  inviteCode: string;
+  emojis: string[];
+  enabled: boolean;
+  allSessions: boolean;
+  totalReactions: number;
+  lastBoostAt: number;
+  addedAt: number;
+}
+
+export interface ChannelAutoReactConfig {
+  enabled: boolean;
+  allSessions: boolean;
+  defaultEmojis: string[];
+  channels: ChannelAutoReactRule[];
+}
+
+export interface LiveBoostSession {
+  number: string;
+  sock: any;
+}
+
+export interface BoostPostResult {
+  jid: string;
+  serverId: string;
+  totalSessions: number;
+  reactedCount: number;
+  emojiBreakdown: Record<string, number>;
+  errors: Array<{ session: string; error: string }>;
+}
+
+const NEWSLETTER_JID_RE = /^(?:120363\d{8,20}|\d{14,22})@newsletter$/i;
+
+/**
+ * Splits packed or spaced/comma-separated emoji input (e.g. "🔥❤️👑⚡" or "🔥, ❤️ 👑 ⚡")
+ * into a clean, deduplicated array of valid emoji graphemes.
+ */
+export function parseEmojiList(raw: string | string[] | null | undefined): string[] {
+  const input = Array.isArray(raw) ? raw.join(' ') : String(raw || '');
+  const trimmed = input.trim();
+  if (!trimmed) return [];
+
+  const cleaned = trimmed.replace(/[\s,|/]+/g, '');
+  if (!cleaned) return [];
+
+  let graphemes: string[] = [];
+  if (typeof Intl !== 'undefined' && typeof (Intl as any).Segmenter === 'function') {
+    const seg = new (Intl as any).Segmenter('en', { granularity: 'grapheme' });
+    for (const part of seg.segment(cleaned)) {
+      if (part?.segment) graphemes.push(part.segment);
+    }
+  } else {
+    graphemes = Array.from(cleaned);
+  }
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const g of graphemes) {
+    const token = String(g || '').trim();
+    if (!token) continue;
+    // Must contain an Extended_Pictographic / Emoji code point (never plain ASCII letters/digits/symbols)
+    if (!/\p{Extended_Pictographic}/u.test(token)) continue;
+    if (seen.has(token)) continue;
+    seen.add(token);
+    out.push(token);
+    if (out.length >= MAX_EMOJIS_PER_RULE) break;
+  }
+  return out;
+}
+
+export function normalizeNewsletterJidStrict(raw: string | null | undefined): string {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (!clean) return '';
+  if (NEWSLETTER_JID_RE.test(clean)) return clean;
+  const m = clean.match(/(120363\d{8,20}@newsletter|\d{14,22}@newsletter)/i);
+  return m ? m[1].toLowerCase() : '';
+}
+
+export function createDefaultChannelAutoReactConfig(): ChannelAutoReactConfig {
+  return {
+    enabled: false,
+    allSessions: true,
+    defaultEmojis: [...DEFAULT_BOOST_EMOJIS],
+    channels: [],
+  };
+}
+
+export function normalizeChannelAutoReactConfig(raw: unknown): ChannelAutoReactConfig {
+  const base = createDefaultChannelAutoReactConfig();
+  if (!raw) return base;
+
+  let obj: any = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return base;
+    }
+  }
+  if (!obj || typeof obj !== 'object') return base;
+
+  const parsedDefaults = parseEmojiList(obj.defaultEmojis);
+  const defaultEmojis = parsedDefaults.length > 0 ? parsedDefaults : [...DEFAULT_BOOST_EMOJIS];
+
+  const channels: ChannelAutoReactRule[] = [];
+  const seenJids = new Set<string>();
+  if (Array.isArray(obj.channels)) {
+    for (const item of obj.channels) {
+      if (!item || typeof item !== 'object') continue;
+      const jid = normalizeNewsletterJidStrict(item.jid);
+      if (!jid || seenJids.has(jid)) continue;
+      seenJids.add(jid);
+      const emojis = parseEmojiList(item.emojis);
+      channels.push({
+        jid,
+        name: String(item.name || '').trim().slice(0, 120) || 'WhatsApp Channel',
+        inviteCode: String(item.inviteCode || '').trim().slice(0, 80),
+        emojis: emojis.length > 0 ? emojis : [...defaultEmojis],
+        enabled: item.enabled !== false,
+        allSessions: item.allSessions !== false,
+        totalReactions: Number.isFinite(Number(item.totalReactions)) ? Math.max(0, Math.floor(Number(item.totalReactions))) : 0,
+        lastBoostAt: Number.isFinite(Number(item.lastBoostAt)) ? Math.max(0, Math.floor(Number(item.lastBoostAt))) : 0,
+        addedAt: Number.isFinite(Number(item.addedAt)) && Number(item.addedAt) > 0 ? Math.floor(Number(item.addedAt)) : Date.now(),
+      });
+      if (channels.length >= MAX_CHANNEL_RULES) break;
+    }
+  }
+
+  return {
+    enabled: Boolean(obj.enabled),
+    allSessions: obj.allSessions !== false,
+    defaultEmojis,
+    channels,
+  };
+}
+
+export function upsertChannelAutoReactRule(
+  config: ChannelAutoReactConfig,
+  input: {
+    jid: string;
+    name?: string;
+    inviteCode?: string;
+    emojis?: string[];
+    enabled?: boolean;
+    allSessions?: boolean;
+  }
+): { config: ChannelAutoReactConfig; rule: ChannelAutoReactRule; isNew: boolean } {
+  const jid = normalizeNewsletterJidStrict(input.jid);
+  if (!jid) {
+    throw new Error('Invalid @newsletter JID.');
+  }
+
+  const next = normalizeChannelAutoReactConfig(config);
+  const existingIdx = next.channels.findIndex((c) => c.jid === jid);
+  const parsedEmojis = input.emojis && input.emojis.length > 0 ? parseEmojiList(input.emojis) : [];
+
+  if (existingIdx >= 0) {
+    const prev = next.channels[existingIdx];
+    const updated: ChannelAutoReactRule = {
+      ...prev,
+      name: String(input.name || '').trim() || prev.name || 'WhatsApp Channel',
+      inviteCode: String(input.inviteCode || '').trim() || prev.inviteCode,
+      emojis: parsedEmojis.length > 0 ? parsedEmojis : prev.emojis,
+      enabled: typeof input.enabled === 'boolean' ? input.enabled : true,
+      allSessions: typeof input.allSessions === 'boolean' ? input.allSessions : prev.allSessions,
+    };
+    next.channels[existingIdx] = updated;
+    next.enabled = true;
+    return { config: next, rule: updated, isNew: false };
+  }
+
+  if (next.channels.length >= MAX_CHANNEL_RULES) {
+    throw new Error(`Maximum ${MAX_CHANNEL_RULES} auto-react channels reached. Remove one first.`);
+  }
+
+  const rule: ChannelAutoReactRule = {
+    jid,
+    name: String(input.name || '').trim() || 'WhatsApp Channel',
+    inviteCode: String(input.inviteCode || '').trim(),
+    emojis: parsedEmojis.length > 0 ? parsedEmojis : [...next.defaultEmojis],
+    enabled: input.enabled !== false,
+    allSessions: input.allSessions !== false,
+    totalReactions: 0,
+    lastBoostAt: 0,
+    addedAt: Date.now(),
+  };
+  next.channels.push(rule);
+  next.enabled = true;
+  return { config: next, rule, isNew: true };
+}
+
+export function removeChannelAutoReactRule(
+  config: ChannelAutoReactConfig,
+  jidOrIndex: string | number
+): { config: ChannelAutoReactConfig; removed: ChannelAutoReactRule | null } {
+  const next = normalizeChannelAutoReactConfig(config);
+  let idx = -1;
+
+  if (typeof jidOrIndex === 'number' || /^\d{1,3}$/.test(String(jidOrIndex || '').trim())) {
+    const oneBased = Number(jidOrIndex);
+    if (Number.isInteger(oneBased) && oneBased >= 1 && oneBased <= next.channels.length) {
+      idx = oneBased - 1;
+    }
+  }
+  if (idx === -1) {
+    const needle = String(jidOrIndex || '').trim().toLowerCase();
+    const normJid = normalizeNewsletterJidStrict(needle);
+    idx = next.channels.findIndex(
+      (c) =>
+        (normJid && c.jid === normJid) ||
+        (c.inviteCode && c.inviteCode.toLowerCase() === needle) ||
+        c.name.toLowerCase() === needle
+    );
+  }
+
+  if (idx === -1) {
+    return { config: next, removed: null };
+  }
+  const [removed] = next.channels.splice(idx, 1);
+  return { config: next, removed };
+}
+
+export function findMatchingAutoReactRule(
+  config: ChannelAutoReactConfig,
+  jid: string | null | undefined
+): ChannelAutoReactRule | null {
+  if (!config?.enabled) return null;
+  const norm = normalizeNewsletterJidStrict(jid);
+  if (!norm) return null;
+  const hit = config.channels.find((c) => c.jid === norm && c.enabled !== false);
+  return hit || null;
+}
+
+/**
+ * Extracts `{ jid, serverId }` from an incoming `@newsletter` Baileys message.
+ * Returns `null` for reactions, revokes, protocol notices, or messages without a numeric post server_id
+ * so auto-react NEVER reacts to a reaction or deletion event.
+ */
+export function extractNewsletterPostInfo(msg: any): { jid: string; serverId: string } | null {
+  if (!msg || typeof msg !== 'object') return null;
+  const remoteJid = normalizeNewsletterJidStrict(msg.key?.remoteJid);
+  if (!remoteJid) return null;
+
+  const content = msg.message || {};
+  // Skip reactions, protocol deletes/edits, and empty stub notices
+  if (content.reactionMessage || content.encReactionMessage) return null;
+  if (content.protocolMessage && !content.conversation && !content.extendedTextMessage && !content.imageMessage && !content.videoMessage) {
+    return null;
+  }
+
+  // Baileys 7.x sets `key.server_id` on decoded newsletter stanzas and `key.id` on plaintext newsletter updates
+  const rawServerId =
+    msg.key?.server_id ??
+    msg.key?.serverId ??
+    msg.server_id ??
+    msg.serverId ??
+    (/^\d{1,12}$/.test(String(msg.key?.id || '').trim()) ? msg.key.id : '');
+
+  const serverId = String(rawServerId || '').trim();
+  if (!serverId || !/^\d{1,12}$/.test(serverId)) return null;
+
+  return { jid: remoteJid, serverId };
+}
+
+/**
+ * Picks an emoji cleanly across the custom emoji pool so:
+ * - Multiple sessions distribute reactions evenly across all chosen emojis (🔥, ❤️, 👑, ⚡, ...)
+ * - A single session rotates through emojis naturally across sequential posts using `postSeed`
+ */
+export function pickDistributedEmoji(
+  emojis: string[],
+  sessionIndex: number,
+  postSeed: string | number = 0
+): string {
+  const pool = emojis && emojis.length > 0 ? emojis : [...DEFAULT_BOOST_EMOJIS];
+  const seedStr = String(postSeed || '0');
+  let hash = 0;
+  for (let i = 0; i < seedStr.length; i++) {
+    hash = (hash * 31 + seedStr.charCodeAt(i)) >>> 0;
+  }
+  const idx = (hash + Math.max(0, sessionIndex)) % pool.length;
+  return pool[idx] || DEFAULT_BOOST_EMOJIS[0];
+}
+
+function isBenignFollowErr(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || '');
+  return /409|already|following|Unexpected token|not valid JSON/i.test(msg);
+}
+
+/**
+ * Fires multi-session, multi-emoji reactions on a WhatsApp Channel post with human-like stagger.
+ * Automatically retries once after `newsletterFollow(jid)` if a session wasn't subscribed yet.
+ */
+export async function boostChannelPostAcrossSessions(params: {
+  jid: string;
+  serverId: string;
+  emojis?: string[];
+  sessions: LiveBoostSession[];
+  minDelayMs?: number;
+  maxDelayMs?: number;
+  autoFollowOnRetry?: boolean;
+}): Promise<BoostPostResult> {
+  const jid = normalizeNewsletterJidStrict(params.jid);
+  const serverId = String(params.serverId || '').trim();
+  const pool = parseEmojiList(params.emojis);
+  const effectiveEmojis = pool.length > 0 ? pool : [...DEFAULT_BOOST_EMOJIS];
+  const minDelayMs = Math.max(0, Number(params.minDelayMs ?? 450));
+  const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs ?? 1400));
+  const autoFollow = params.autoFollowOnRetry !== false;
+
+  // Deduplicate live sessions by normalized phone number / socket object
+  const uniqueSessions: LiveBoostSession[] = [];
+  const seenNumbers = new Set<string>();
+  const seenSocks = new Set<any>();
+  for (const s of params.sessions || []) {
+    if (!s?.sock || typeof s.sock.newsletterReactMessage !== 'function') continue;
+    const cleanNum = String(s.number || '').replace(/\D/g, '');
+    if (cleanNum && seenNumbers.has(cleanNum)) continue;
+    if (seenSocks.has(s.sock)) continue;
+    if (cleanNum) seenNumbers.add(cleanNum);
+    seenSocks.add(s.sock);
+    uniqueSessions.push({ number: cleanNum || `session_${uniqueSessions.length + 1}`, sock: s.sock });
+  }
+
+  const result: BoostPostResult = {
+    jid,
+    serverId,
+    totalSessions: uniqueSessions.length,
+    reactedCount: 0,
+    emojiBreakdown: {},
+    errors: [],
+  };
+
+  if (!jid || !serverId || uniqueSessions.length === 0) {
+    return result;
+  }
+
+  for (let i = 0; i < uniqueSessions.length; i++) {
+    const sess = uniqueSessions[i];
+    const emoji = pickDistributedEmoji(effectiveEmojis, i, serverId);
+
+    if (i > 0 && maxDelayMs > 0) {
+      const waitMs = minDelayMs + Math.floor(Math.random() * (maxDelayMs - minDelayMs + 1));
+      if (waitMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+    }
+
+    try {
+      await sess.sock.newsletterReactMessage(jid, serverId, emoji);
+      result.reactedCount += 1;
+      result.emojiBreakdown[emoji] = (result.emojiBreakdown[emoji] || 0) + 1;
+    } catch (firstErr: any) {
+      let recovered = false;
+      let errorRecorded = false;
+      if (autoFollow && typeof sess.sock.newsletterFollow === 'function') {
+        try {
+          await sess.sock.newsletterFollow(jid).catch((fErr: any) => {
+            if (!isBenignFollowErr(fErr)) throw fErr;
+          });
+          await sess.sock.newsletterReactMessage(jid, serverId, emoji);
+          result.reactedCount += 1;
+          result.emojiBreakdown[emoji] = (result.emojiBreakdown[emoji] || 0) + 1;
+          recovered = true;
+        } catch (retryErr: any) {
+          errorRecorded = true;
+          result.errors.push({
+            session: sess.number,
+            error: String(retryErr?.message || firstErr?.message || 'Reaction failed').slice(0, 120),
+          });
+        }
+      }
+      if (!recovered && !errorRecorded) {
+        result.errors.push({
+          session: sess.number,
+          error: String(firstErr?.message || 'Reaction failed').slice(0, 120),
+        });
+      }
+    }
+  }
+
+  return result;
+}
+
+export function formatAutoReactStatusCard(
+  config: ChannelAutoReactConfig,
+  liveSessionCount: number,
+  prefix = '.',
+  botName = 'ALI-MD BOT'
+): string {
+  const statusBadge = config.enabled ? '🟢 ACTIVE (24/7)' : '🔴 OFF';
+  const modeLabel = config.allSessions
+    ? `⚡ All Connected Sessions (${liveSessionCount} live)`
+    : '👤 Single Session Mode';
+
+  const lines: string[] = [
+    `╭───〔 🔥 *CHANNEL AUTO-REACT & BOOSTER* 〕`,
+    `│ ⚡ *Status:* ${statusBadge}`,
+    `│ 📡 *Mode:* ${modeLabel}`,
+    `│ 🎯 *Default Emojis:* ${config.defaultEmojis.join(' ')}`,
+    `│ 📢 *Active Channels:* ${config.channels.length}`,
+  ];
+
+  if (config.channels.length > 0) {
+    lines.push(`├────────────────────────`);
+    config.channels.forEach((ch, idx) => {
+      const icon = ch.enabled ? '🟢' : '⚪';
+      lines.push(
+        `│ ${idx + 1}. ${icon} *${ch.name}*`,
+        `│    🆔 \`${ch.jid}\``,
+        `│    🎭 ${ch.emojis.join(' ')}  •  🔥 ${ch.totalReactions} boosts`
+      );
+    });
+  } else {
+    lines.push(`│ _No channels added yet._`);
+  }
+
+  lines.push(
+    `╰────────────────────────`,
+    ``,
+    `📌 *Quick Commands:*`,
+    `• \`${prefix}autochreact add <channel-link> 🔥❤️👑⚡\``,
+    `• \`${prefix}autochreact emojis <1|link> 🔥😍💯🚀\``,
+    `• \`${prefix}autochreact on\` / \`${prefix}autochreact off\``,
+    `• \`${prefix}autochreact remove <1|link>\``,
+    `• \`${prefix}autochreact mode all\` / \`single\``,
+    `• \`${prefix}chreactboost <post-link> 🔥❤️👑⚡\` _(Instant Boost!)_`,
+    `• _Or reply to any forwarded channel post with \`${prefix}chreactboost\`_`,
+    ``,
+    `> ⚡ _Powered by ${botName}_`
+  );
+
+  return lines.join('\n');
+}

@@ -159,6 +159,8 @@ const PRESERVE_CHANNEL_DATA_COMMANDS = new Set([
   'chlist', 'chfind', 'chsubs', 'chposts', 'chadmins', 'chtop',
   'chexport', 'chfollow', 'chunfollow', 'chmute', 'chunmute',
   'chsave', 'chdel', 'chrename', 'chcount', 'wstalk',
+  'autochreact', 'autochannelreact', 'chautoreact', 'channelautoreact', 'autochanreact',
+  'chreactboost', 'chboost', 'channelboost', 'boostch', 'creactboost',
 ]);
 
 export function shouldPreserveChannelData(commandName?: string): boolean {
@@ -197,6 +199,8 @@ const NEVER_FORWARD_COMMANDS = new Set([
   'getcid', 'cid', 'getchannelid', 'channelid', 'chinfo', 'channelstats',
   'chid', 'chlink', 'chlinks', 'chlist', 'chfind', 'chsubs', 'chposts', 'chadmins', 'chtop', 'chexport',
   'chfollow', 'chunfollow', 'chmute', 'chunmute', 'chsave', 'chdel', 'chrename', 'chcount',
+  'autochreact', 'autochannelreact', 'chautoreact', 'channelautoreact', 'autochanreact',
+  'chreactboost', 'chboost', 'channelboost', 'boostch', 'creactboost',
   'inbox', 'tempmail', 'wiki', 'recipe', 'firstmessage', 'ocr', 'fetch', 'tool-fetch', 'pastebin',
   'shorturl', 'tinylink', 'github', 'gitstalk', 'ttstalk', 'igstalk', 'pubgstalk', 'wstalk', 'npm',
   'calc', 'math', 'currency', 'fx', 'crypto', 'btc', 'bmi',

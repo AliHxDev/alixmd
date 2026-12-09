@@ -20,6 +20,18 @@ import {
   findFeiCommand,
   normalizeSectionKey,
 } from './commandCatalog.ts';
+import {
+  CHANNEL_AUTO_REACT_SETTING_KEY,
+  parseEmojiList,
+  normalizeNewsletterJidStrict,
+  normalizeChannelAutoReactConfig,
+  upsertChannelAutoReactRule,
+  removeChannelAutoReactRule,
+  boostChannelPostAcrossSessions,
+  formatAutoReactStatusCard,
+  type ChannelAutoReactConfig,
+  type LiveBoostSession,
+} from './channelAutoReact.ts';
 
 export { formatUptime, FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS, normalizeSectionKey };
 
@@ -1580,6 +1592,460 @@ export function handleCommand(
       ? '❌ *Invalid link! Please enter a valid WhatsApp Channel link.*'
       : '❌ *Please enter a WhatsApp Channel link!*';
     return `${header}\n\n📌 *Usage:*\n• \`${configuredPrefix}${cmd} https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m\`\n• Or reply to a forwarded channel post with \`${configuredPrefix}${cmd}\``;
+  }
+
+  // 1d. Built-in Channel Auto-React & Multi-Emoji Booster (.autochreact / .chreactboost)
+  // Core first-class commands so Cloud Vault deleted flags or cold folder caches can NEVER reject them.
+  const isAutoChReactCmd =
+    cmd === 'autochreact' ||
+    cmd === 'autochannelreact' ||
+    cmd === 'chautoreact' ||
+    cmd === 'channelautoreact' ||
+    cmd === 'autochanreact';
+  const isChReactBoostCmd =
+    cmd === 'chreactboost' ||
+    cmd === 'chboost' ||
+    cmd === 'channelboost' ||
+    cmd === 'boostch' ||
+    cmd === 'creactboost';
+
+  if (isAutoChReactCmd || isChReactBoostCmd) {
+    return (async () => {
+      try {
+        const { createRequire } = await import('module');
+        const req = createRequire(import.meta.url);
+        const channelTools = req('../bot-runtime/utils/channelTools.cjs');
+
+        const { triggerSettingsVaultSync, getRuntimeLiveSessions } = await import('./folderCommandExecutor.ts');
+
+        const loadAutoCfg = (): ChannelAutoReactConfig =>
+          normalizeChannelAutoReactConfig(botDb.getSettings()[CHANNEL_AUTO_REACT_SETTING_KEY]);
+        const saveAutoCfg = (nextCfg: ChannelAutoReactConfig) => {
+          botDb.updateSetting(CHANNEL_AUTO_REACT_SETTING_KEY, JSON.stringify(nextCfg));
+          triggerSettingsVaultSync();
+        };
+
+        const collectLiveSessions = (useAll: boolean): LiveBoostSession[] => {
+          const out: LiveBoostSession[] = [];
+          if (useAll) {
+            try {
+              const bridgeSessions = getRuntimeLiveSessions();
+              for (const s of bridgeSessions) {
+                const realSock = typeof s?.getSock === 'function' ? s.getSock() : s?.sock;
+                if (realSock) {
+                  out.push({ number: String(s.number || 'session'), sock: realSock });
+                }
+              }
+            } catch {}
+          }
+          if (options.sock) {
+            const alreadyPresent = out.some((s) => s.sock === options.sock);
+            if (!alreadyPresent) {
+              const fallbackNum =
+                String(options.ownerPhone || options.sock?.user?.id || 'primary')
+                  .split(':')[0]
+                  .split('@')[0]
+                  .replace(/\D/g, '') || 'primary';
+              out.unshift({ number: fallbackNum, sock: options.sock });
+            }
+          }
+          return out;
+        };
+
+        const extractInviteFromArg = (val: string): string => {
+          const m = String(val || '').match(/(?:whatsapp\.com|wa\.me)\/channel\/([a-zA-Z0-9_-]{8,})/i);
+          return m ? m[1] : '';
+        };
+
+        const findRuleIndex = (cfg: ChannelAutoReactConfig, selector: string): number => {
+          const clean = String(selector || '').trim();
+          if (!clean) return -1;
+          if (/^\d{1,3}$/.test(clean)) {
+            const n = Number(clean);
+            if (n >= 1 && n <= cfg.channels.length) return n - 1;
+          }
+          const normJid = normalizeNewsletterJidStrict(clean);
+          const invite = extractInviteFromArg(clean).toLowerCase();
+          const lower = clean.toLowerCase();
+          return cfg.channels.findIndex(
+            (c) =>
+              (normJid && c.jid === normJid) ||
+              (invite && c.inviteCode.toLowerCase() === invite) ||
+              (c.inviteCode && c.inviteCode.toLowerCase() === lower) ||
+              c.name.toLowerCase() === lower
+          );
+        };
+
+        const cfg = loadAutoCfg();
+        const liveSessionsAll = collectLiveSessions(true);
+        const msgObj = options.rawMessage || {
+          key: { remoteJid: options.remoteJid || '', id: `msg_${Date.now()}` },
+          message: {},
+        };
+
+        // ─── A. .autochreact (24/7 Automatic Channel Post Booster Manager) ───
+        if (isAutoChReactCmd) {
+          const firstRaw = String(cmdArgs[0] || '').trim();
+          const sub = firstRaw.toLowerCase();
+
+          // Status / list / empty args
+          if (!sub || sub === 'status' || sub === 'list' || sub === 'info' || sub === 'help') {
+            return formatAutoReactStatusCard(cfg, liveSessionsAll.length, configuredPrefix, botName);
+          }
+
+          // Toggle ON
+          if (sub === 'on' || sub === 'enable' || sub === 'start') {
+            const selector = cmdArgs.slice(1).join(' ').trim();
+            if (selector) {
+              const idx = findRuleIndex(cfg, selector);
+              if (idx === -1) {
+                return `❌ Channel \`${selector}\` not found in your auto-react list.\nType \`${configuredPrefix}autochreact\` to view saved channels.`;
+              }
+              cfg.channels[idx].enabled = true;
+              cfg.enabled = true;
+              saveAutoCfg(cfg);
+              return `✅ *Channel Auto-React ENABLED* for *${cfg.channels[idx].name}*!\n🎭 Emojis: ${cfg.channels[idx].emojis.join(' ')}`;
+            }
+            cfg.enabled = true;
+            saveAutoCfg(cfg);
+            if (cfg.channels.length === 0) {
+              return (
+                `✅ *Channel Auto-React is now ON!*\n\n` +
+                `📌 Now add your WhatsApp Channel:\n` +
+                `\`${configuredPrefix}autochreact add https://whatsapp.com/channel/YOUR_LINK 🔥❤️👑⚡\``
+              );
+            }
+            return (
+              `✅ *Channel Auto-React is now ACTIVE (24/7)!*\n` +
+              `📢 Watching *${cfg.channels.filter((c) => c.enabled).length}* channel(s) across *${cfg.allSessions ? liveSessionsAll.length : 1}* live session(s).`
+            );
+          }
+
+          // Toggle OFF
+          if (sub === 'off' || sub === 'disable' || sub === 'stop') {
+            const selector = cmdArgs.slice(1).join(' ').trim();
+            if (selector) {
+              const idx = findRuleIndex(cfg, selector);
+              if (idx === -1) {
+                return `❌ Channel \`${selector}\` not found in your auto-react list.`;
+              }
+              cfg.channels[idx].enabled = false;
+              saveAutoCfg(cfg);
+              return `⏸️ *Channel Auto-React PAUSED* for *${cfg.channels[idx].name}*.`;
+            }
+            cfg.enabled = false;
+            saveAutoCfg(cfg);
+            return `🔴 *Channel Auto-React is now OFF.*\nTurn it back on anytime with \`${configuredPrefix}autochreact on\`.`;
+          }
+
+          // Switch Session Mode (all vs single)
+          if (sub === 'mode' || sub === 'sessions') {
+            const modeVal = String(cmdArgs[1] || '').trim().toLowerCase();
+            if (modeVal === 'all' || modeVal === 'multi' || modeVal === 'boost') {
+              cfg.allSessions = true;
+              saveAutoCfg(cfg);
+              return `⚡ *Mode switched to ALL CONNECTED SESSIONS (${liveSessionsAll.length} live)!*\nEvery connected session will auto-react to new channel posts with distributed emojis.`;
+            }
+            if (modeVal === 'single' || modeVal === 'one' || modeVal === 'primary') {
+              cfg.allSessions = false;
+              saveAutoCfg(cfg);
+              return `👤 *Mode switched to SINGLE SESSION.*\nOnly the receiving session will auto-react to new channel posts.`;
+            }
+            return `📌 *Usage:*\n• \`${configuredPrefix}autochreact mode all\` _(All connected sessions)_\n• \`${configuredPrefix}autochreact mode single\` _(Single session only)_`;
+          }
+
+          // Remove channel rule
+          if (sub === 'remove' || sub === 'del' || sub === 'delete' || sub === 'rm') {
+            const selectorRaw = cmdArgs.slice(1).join(' ').trim();
+            if (!selectorRaw) {
+              return `❌ Specify which channel to remove.\n📌 Example: \`${configuredPrefix}autochreact remove 1\``;
+            }
+            const inviteKey = extractInviteFromArg(selectorRaw) || selectorRaw;
+            const { config: nextCfg, removed } = removeChannelAutoReactRule(cfg, inviteKey);
+            if (!removed) {
+              return `❌ No auto-react channel matched \`${selectorRaw}\`.\nType \`${configuredPrefix}autochreact\` to check channel numbers.`;
+            }
+            saveAutoCfg(nextCfg);
+            return `🗑️ Removed *${removed.name}* (\`${removed.jid}\`) from Channel Auto-React.`;
+          }
+
+          // Update custom emojis (for default or specific channel)
+          if (sub === 'emojis' || sub === 'emoji' || sub === 'setemojis' || sub === 'set') {
+            const rest = cmdArgs.slice(1);
+            if (rest.length === 0) {
+              return `📌 *Usage:*\n• \`${configuredPrefix}autochreact emojis 1 🔥❤️👑⚡\`\n• \`${configuredPrefix}autochreact emojis default 🔥😍💯🚀\``;
+            }
+            const targetArg = rest[0];
+            const firstIsDefault = targetArg.toLowerCase() === 'default';
+            const matchedIdx = firstIsDefault ? -1 : findRuleIndex(cfg, targetArg);
+
+            if (firstIsDefault) {
+              const newEmojis = parseEmojiList(rest.slice(1).join(' '));
+              if (newEmojis.length === 0) {
+                return `❌ Please provide valid emojis.\n📌 Example: \`${configuredPrefix}autochreact emojis default 🔥❤️👑⚡\``;
+              }
+              cfg.defaultEmojis = newEmojis;
+              saveAutoCfg(cfg);
+              return `✅ *Default Boost Emojis Updated:*\n🎭 ${newEmojis.join(' ')}`;
+            }
+
+            if (matchedIdx >= 0) {
+              const newEmojis = parseEmojiList(rest.slice(1).join(' '));
+              if (newEmojis.length === 0) {
+                return `❌ Please provide valid emojis after the channel selector.\n📌 Example: \`${configuredPrefix}autochreact emojis ${matchedIdx + 1} 🔥❤️👑⚡\``;
+              }
+              cfg.channels[matchedIdx].emojis = newEmojis;
+              saveAutoCfg(cfg);
+              return `✅ *Updated Emojis for ${cfg.channels[matchedIdx].name}:*\n🎭 ${newEmojis.join(' ')}`;
+            }
+
+            // If user wrote `.autochreact emojis 🔥❤️👑⚡` directly
+            const directEmojis = parseEmojiList(rest.join(' '));
+            if (directEmojis.length > 0) {
+              cfg.defaultEmojis = directEmojis;
+              if (cfg.channels.length === 1) {
+                cfg.channels[0].emojis = directEmojis;
+              }
+              saveAutoCfg(cfg);
+              return cfg.channels.length === 1
+                ? `✅ *Updated Emojis for ${cfg.channels[0].name} & Default Pool:*\n🎭 ${directEmojis.join(' ')}`
+                : `✅ *Default Boost Emojis Updated:*\n🎭 ${directEmojis.join(' ')}\n_Tip: Use \`${configuredPrefix}autochreact emojis 1 🔥❤️👑⚡\` to customize a specific channel._`;
+            }
+
+            return `❌ Could not find channel \`${targetArg}\` or valid emojis.\n📌 Example: \`${configuredPrefix}autochreact emojis 1 🔥❤️👑⚡\``;
+          }
+
+          // Add / update channel (explicit `add` or direct link/JID shorthand)
+          const looksLikeChannelInput =
+            /(?:whatsapp\.com|wa\.me)\/channel\//i.test(firstRaw) ||
+            /@newsletter$/i.test(firstRaw);
+          if (sub === 'add' || sub === 'setchannel' || looksLikeChannelInput) {
+            const payloadArgs = looksLikeChannelInput ? cmdArgs : cmdArgs.slice(1);
+            const joinedPayload = payloadArgs.join(' ').trim();
+            const target = channelTools.extractChannelTarget(msgObj, joinedPayload);
+
+            // Separate channel reference token from optional custom emojis
+            let lookupInput = target?.inviteCode || target?.jid || '';
+            let emojiSource = '';
+            if (payloadArgs.length > 0) {
+              const firstTok = payloadArgs[0];
+              const isFirstChannelRef =
+                /(?:whatsapp\.com|wa\.me)\/channel\//i.test(firstTok) ||
+                /@newsletter$/i.test(firstTok) ||
+                Boolean(channelTools.loadSaved()[firstTok.toLowerCase()]);
+              if (isFirstChannelRef) {
+                if (!lookupInput) lookupInput = firstTok;
+                emojiSource = payloadArgs.slice(1).join(' ');
+              } else {
+                // User replied to a forwarded channel post and passed emojis directly: `.autochreact add 🔥❤️👑⚡`
+                emojiSource = joinedPayload;
+              }
+            }
+
+            if (!lookupInput) {
+              return (
+                `❌ *Please enter a WhatsApp Channel link or reply to a forwarded channel post!*\n\n` +
+                `📌 *Example:*\n` +
+                `• \`${configuredPrefix}autochreact add https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m 🔥❤️👑⚡\`\n` +
+                `• _Or reply to a forwarded channel post with \`${configuredPrefix}autochreact add 🔥❤️👑⚡\`_`
+              );
+            }
+
+            let resolvedJid = normalizeNewsletterJidStrict(lookupInput);
+            let resolvedName = target?.forwardedName || '';
+            let resolvedInvite = target?.inviteCode || extractInviteFromArg(lookupInput);
+
+            if (options.sock) {
+              try {
+                const resolved = await channelTools.resolve(options.sock, lookupInput, {
+                  needMeta: true,
+                  requireInput: true,
+                });
+                if (resolved?.jid) resolvedJid = normalizeNewsletterJidStrict(resolved.jid) || resolvedJid;
+                if (resolved?.meta?.name) resolvedName = resolved.meta.name;
+                if (resolved?.meta?.invite) resolvedInvite = resolved.meta.invite;
+              } catch (resolveErr: any) {
+                if (!resolvedJid) {
+                  return `❌ Could not resolve that WhatsApp Channel: ${resolveErr?.message || 'Invalid channel link'}`;
+                }
+              }
+            }
+
+            if (!resolvedJid) {
+              return `❌ Could not resolve Newsletter JID for that link. Please check the WhatsApp Channel link and try again.`;
+            }
+
+            const customEmojis = parseEmojiList(emojiSource);
+            const { config: nextCfg, rule, isNew } = upsertChannelAutoReactRule(cfg, {
+              jid: resolvedJid,
+              name: resolvedName || 'WhatsApp Channel',
+              inviteCode: resolvedInvite,
+              emojis: customEmojis.length > 0 ? customEmojis : undefined,
+              enabled: true,
+            });
+            saveAutoCfg(nextCfg);
+
+            // Auto-follow channel across live sessions in background so real-time posts start arriving immediately
+            let followedSessions = 0;
+            const sessionsToFollow = nextCfg.allSessions ? liveSessionsAll : collectLiveSessions(false);
+            await Promise.all(
+              sessionsToFollow.map(async (s) => {
+                if (typeof s.sock?.newsletterFollow === 'function') {
+                  try {
+                    await s.sock.newsletterFollow(resolvedJid);
+                    followedSessions += 1;
+                  } catch (fErr: any) {
+                    if (/409|already|following|Unexpected token|not valid JSON/i.test(String(fErr?.message || ''))) {
+                      followedSessions += 1;
+                    }
+                  }
+                }
+              })
+            );
+
+            return [
+              `╭───〔 🔥 *CHANNEL AUTO-REACT ${isNew ? 'ADDED' : 'UPDATED'}* 〕`,
+              `│ 📢 *Channel:* ${rule.name}`,
+              `│ 🆔 *JID:* \`${rule.jid}\``,
+              `│ 🎭 *Emojis:* ${rule.emojis.join(' ')}`,
+              `│ 📡 *Live Sessions:* ${sessionsToFollow.length} connected${followedSessions > 0 ? ` (${followedSessions} synced)` : ''}`,
+              `│ ⚡ *Status:* 🟢 ACTIVE (24/7)`,
+              `╰────────────────────────`,
+              ``,
+              `✨ _Har nayi post aane par bot automatically in emojis se react kar dega!_`,
+              `💡 _Instant boost ke liye:_ \`${configuredPrefix}chreactboost <post-link> 🔥❤️👑⚡\``,
+            ].join('\n');
+          }
+
+          return formatAutoReactStatusCard(cfg, liveSessionsAll.length, configuredPrefix, botName);
+        }
+
+        // ─── B. .chreactboost (Instant Multi-Session Multi-Emoji Post Booster) ───
+        const target = channelTools.extractChannelTarget(msgObj, argString);
+        const firstTok = String(cmdArgs[0] || '').trim();
+        const savedMatch = firstTok ? channelTools.loadSaved()[firstTok.toLowerCase()] : null;
+
+        if (!target && !savedMatch) {
+          return [
+            `╭───〔 🚀 *CHANNEL MULTI-EMOJI BOOSTER* 〕`,
+            `│ Instant boost any WhatsApp Channel post across`,
+            `│ all connected bot sessions with custom emojis!`,
+            `╰────────────────────────`,
+            ``,
+            `📌 *Usage:*`,
+            `• \`${configuredPrefix}chreactboost https://whatsapp.com/channel/<code/postId> 🔥❤️👑⚡\``,
+            `• \`${configuredPrefix}chreactboost https://whatsapp.com/channel/<code> 🔥❤️👑⚡\` _(boosts latest post)_`,
+            `• _Or reply to any forwarded channel post with \`${configuredPrefix}chreactboost 🔥❤️👑⚡\`_`,
+            ``,
+            `🔥 *24/7 Auto-React Setup:* \`${configuredPrefix}autochreact\``,
+          ].join('\n');
+        }
+
+        if (!options.sock) {
+          return `⚠️ WhatsApp session is not connected right now. Connect your bot first to boost channel posts.`;
+        }
+
+        const lookupInput = target?.inviteCode || target?.jid || (savedMatch ? savedMatch.jid : firstTok);
+        const resolved = await channelTools.resolve(options.sock, lookupInput, {
+          needMeta: true,
+          requireInput: true,
+        });
+        const jid = normalizeNewsletterJidStrict(resolved?.jid || target?.jid);
+        if (!jid) {
+          return `❌ Could not resolve that WhatsApp Channel. Please double-check the post or channel link.`;
+        }
+
+        // Determine post serverId (from link, forwarded post, second numeric arg, or latest fetched post)
+        let serverId = String(target?.serverId || resolved?.serverId || '').trim();
+        if (!serverId && cmdArgs.length >= 2 && /^\d{1,12}$/.test(String(cmdArgs[1]).trim())) {
+          serverId = String(cmdArgs[1]).trim();
+        }
+        if (!serverId && typeof options.sock.newsletterFetchMessages === 'function') {
+          try {
+            const recent = await options.sock.newsletterFetchMessages('jid', jid, 5);
+            const posts = channelTools.postsOf(recent);
+            for (const p of posts) {
+              const sid = String(p?.server_id || p?.serverId || p?.key?.server_id || '').trim();
+              if (/^\d{1,12}$/.test(sid)) {
+                serverId = sid;
+                break;
+              }
+            }
+          } catch {}
+        }
+
+        if (!serverId) {
+          return (
+            `❌ *Post ID not found!*\n\n` +
+            `Please copy a specific *Channel Post Link* (ending with \`/123\`) or *reply to a forwarded channel post* and run \`${configuredPrefix}chreactboost 🔥❤️👑⚡\`.`
+          );
+        }
+
+        // Parse custom emojis from args, or fall back to channel rule / defaults
+        const parsedUserEmojis = parseEmojiList(argString);
+        const matchingRule = cfg.channels.find((c) => c.jid === jid);
+        const boostEmojis =
+          parsedUserEmojis.length > 0
+            ? parsedUserEmojis
+            : matchingRule?.emojis?.length
+            ? matchingRule.emojis
+            : cfg.defaultEmojis;
+
+        const sessionsToUse = collectLiveSessions(cfg.allSessions !== false);
+        const boostResult = await boostChannelPostAcrossSessions({
+          jid,
+          serverId,
+          emojis: boostEmojis,
+          sessions: sessionsToUse,
+          minDelayMs: 250,
+          maxDelayMs: 750,
+          autoFollowOnRetry: true,
+        });
+
+        // Update stats if channel is registered in Auto-React config
+        if (boostResult.reactedCount > 0 && matchingRule) {
+          matchingRule.totalReactions += boostResult.reactedCount;
+          matchingRule.lastBoostAt = Date.now();
+          saveAutoCfg(cfg);
+        }
+
+        const channelDisplayName = resolved?.meta?.name || target?.forwardedName || matchingRule?.name || 'WhatsApp Channel';
+        if (boostResult.reactedCount === 0) {
+          const errDetail = boostResult.errors[0]?.error || 'WhatsApp rejected the reaction';
+          return (
+            `❌ *Boost Failed* for *${channelDisplayName}* (Post #${serverId})\n` +
+            `⚠️ Reason: ${errDetail}\n` +
+            `💡 _Make sure the channel allows reactions and the post link is valid._`
+          );
+        }
+
+        const breakdownLine = Object.entries(boostResult.emojiBreakdown)
+          .map(([em, count]) => `${em}×${count}`)
+          .join('  ');
+
+        const lines = [
+          `╭───〔 🚀 *CHANNEL POST BOOSTED!* 〕`,
+          `│ 📢 *Channel:* ${channelDisplayName}`,
+          `│ 🆔 *Post ID:* #${serverId}`,
+          `│ ⚡ *Boosted:* ${boostResult.reactedCount} / ${boostResult.totalSessions} live session(s)`,
+          `│ 🎭 *Reactions:* ${breakdownLine}`,
+          `╰────────────────────────`,
+        ];
+
+        if (boostResult.totalSessions === 1) {
+          lines.push(``, `💡 _Tip: Connect more sessions via \`${configuredPrefix}pair\` to boost every post with multiple accounts at once!_`);
+        }
+        if (boostResult.errors.length > 0) {
+          lines.push(`⚠️ _${boostResult.errors.length} session(s) could not react (e.g. session reconnecting)._`);
+        }
+        lines.push(``, `> ⚡ _Powered by ${botName}_`);
+        return lines.join('\n');
+      } catch (err: any) {
+        const errMsg = err?.message || 'Channel booster failed';
+        console.error(`[ChannelAutoReact:${cmd}]`, errMsg, err?.stack || '');
+        return `❌ Channel Booster error: ${errMsg}`;
+      }
+    })();
   }
 
   // 2. Carousel Swipe Menu (.swipemenu) & Main Overview / Category Submenus (.menu, .menu <1..28|cat>)

@@ -1126,6 +1126,16 @@ export class BotDatabase {
     'channelid',
     'chinfo',
     'channelstats',
+    'autochreact',
+    'autochannelreact',
+    'chautoreact',
+    'channelautoreact',
+    'autochanreact',
+    'chreactboost',
+    'chboost',
+    'channelboost',
+    'boostch',
+    'creactboost',
   ]);
 
   public getDeletedCommandNamesSet(): Set<string> {

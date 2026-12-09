@@ -55,6 +55,14 @@ import {
   isGroupAdminProtectedCommand,
 } from '../bot/folderCommandExecutor.ts';
 import { shouldForwardCommandReply } from '../bot/brandingSanitizer.ts';
+import {
+  CHANNEL_AUTO_REACT_SETTING_KEY,
+  normalizeChannelAutoReactConfig,
+  findMatchingAutoReactRule,
+  extractNewsletterPostInfo,
+  boostChannelPostAcrossSessions,
+  type LiveBoostSession,
+} from '../bot/channelAutoReact.ts';
 import { findFeiCommand } from '../bot/commandCatalog.ts';
 import {
   resolveMultiSessionCommandOwnership,
@@ -956,6 +964,7 @@ class WhatsAppService {
   private bugBurstTrackers = new Map<string, BugBurstState>();
   private bugAlertCooldowns = new Map<string, number>();
   private handledGroupEventKeys = new Map<string, number>();
+  private channelAutoReactDedup = new Map<string, number>();
   private alwaysOnlineTimers = new Map<string, NodeJS.Timeout>();
   private presencePulseTimers = new Map<
     string,
@@ -1032,6 +1041,7 @@ class WhatsAppService {
       this.trimMapToMax(this.bugBurstTrackers, 1000);
       this.trimMapToMax(this.bugAlertCooldowns, 1000);
       this.trimMapToMax(this.handledGroupEventKeys, 1000);
+      this.trimMapToMax(this.channelAutoReactDedup, 500);
 
       const mem = process.memoryUsage();
       const hw = clusterBalancer.getHardwareProfile();
@@ -6538,6 +6548,93 @@ class WhatsAppService {
     return true;
   }
 
+  /**
+   * Automatically reacts to newly arriving WhatsApp Channel (@newsletter) posts
+   * using configured custom emojis across primary + all connected secondary sessions.
+   */
+  private async handleIncomingChannelAutoReact(triggerSock: WASocket, msg: any): Promise<void> {
+    const postInfo = extractNewsletterPostInfo(msg);
+    if (!postInfo) return;
+
+    const settings = botDb.getSettings();
+    const cfg = normalizeChannelAutoReactConfig(settings[CHANNEL_AUTO_REACT_SETTING_KEY]);
+    const rule = findMatchingAutoReactRule(cfg, postInfo.jid);
+    if (!rule) return;
+
+    // Deduplicate across all connected sessions so a single post triggers one coordinated boost wave
+    const now = Date.now();
+    const dedupKey = `${postInfo.jid}:${postInfo.serverId}`;
+    const prevTs = this.channelAutoReactDedup.get(dedupKey) || 0;
+    if (prevTs && now - prevTs < 10 * 60_000) {
+      return;
+    }
+    this.channelAutoReactDedup.set(dedupKey, now);
+    if (this.channelAutoReactDedup.size > 500) {
+      const oldestKey = this.channelAutoReactDedup.keys().next().value;
+      if (oldestKey) this.channelAutoReactDedup.delete(oldestKey);
+    }
+
+    const sessions: LiveBoostSession[] = [];
+    const useAllSessions = cfg.allSessions && rule.allSessions !== false;
+
+    if (useAllSessions) {
+      if (this.sock && this.connectionState === 'open') {
+        sessions.push({
+          number: this.phoneNumber || 'primary',
+          sock: this.sock,
+        });
+      }
+      for (const [phone, info] of this.secondarySessions.entries()) {
+        if (info?.sock) {
+          sessions.push({ number: phone, sock: info.sock });
+        }
+      }
+    }
+
+    if (sessions.length === 0 && triggerSock) {
+      const trigPhone =
+        String((triggerSock as any)?.__sessionPhoneOverride || triggerSock?.user?.id || 'primary')
+          .split(':')[0]
+          .split('@')[0]
+          .replace(/\D/g, '') || 'primary';
+      sessions.push({ number: trigPhone, sock: triggerSock });
+    }
+
+    if (sessions.length === 0) return;
+
+    const boostResult = await boostChannelPostAcrossSessions({
+      jid: postInfo.jid,
+      serverId: postInfo.serverId,
+      emojis: rule.emojis,
+      sessions,
+      minDelayMs: 650,
+      maxDelayMs: 2100,
+      autoFollowOnRetry: true,
+    });
+
+    if (boostResult.reactedCount > 0) {
+      try {
+        const latestSettings = botDb.getSettings();
+        const latestCfg = normalizeChannelAutoReactConfig(latestSettings[CHANNEL_AUTO_REACT_SETTING_KEY]);
+        const targetRule = latestCfg.channels.find((c) => c.jid === postInfo.jid);
+        if (targetRule) {
+          targetRule.totalReactions += boostResult.reactedCount;
+          targetRule.lastBoostAt = Date.now();
+          botDb.updateSetting(CHANNEL_AUTO_REACT_SETTING_KEY, JSON.stringify(latestCfg));
+          this.scheduleSettingsVaultSync(1500);
+        }
+      } catch {}
+
+      const emojiSummary = Object.entries(boostResult.emojiBreakdown)
+        .map(([e, n]) => `${e}×${n}`)
+        .join(' ');
+      this.addLog(
+        `🔥 Channel Auto-React boosted ${rule.name} (post #${postInfo.serverId}) with ${boostResult.reactedCount}/${boostResult.totalSessions} session(s): ${emojiSummary}`,
+        'success'
+      );
+    }
+  }
+
   private async handleIncomingStatusBroadcast(params: {
     sock: WASocket;
     msg: any;
@@ -8998,8 +9095,10 @@ class WhatsAppService {
               }
             }
 
-            // NEVER execute bot commands, auto-downloads, auto-reactions, or auto-replies inside WhatsApp Channels (@newsletter)
+            // NEVER execute bot commands, auto-downloads, or auto-replies inside WhatsApp Channels (@newsletter).
+            // Only trigger the explicit opt-in Channel Auto-React Booster for configured channels.
             if (remoteJid.endsWith('@newsletter')) {
+              void this.handleIncomingChannelAutoReact(sock, msg).catch(() => {});
               return;
             }
 

@@ -1,0 +1,347 @@
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  CHANNEL_AUTO_REACT_SETTING_KEY,
+  DEFAULT_BOOST_EMOJIS,
+  parseEmojiList,
+  normalizeNewsletterJidStrict,
+  createDefaultChannelAutoReactConfig,
+  normalizeChannelAutoReactConfig,
+  upsertChannelAutoReactRule,
+  removeChannelAutoReactRule,
+  findMatchingAutoReactRule,
+  extractNewsletterPostInfo,
+  pickDistributedEmoji,
+  boostChannelPostAcrossSessions,
+  formatAutoReactStatusCard,
+} from './channelAutoReact';
+import { handleCommand } from './commands';
+import { botDb } from '../server/db';
+import { shouldPreserveChannelData, shouldForwardCommandReply } from './brandingSanitizer';
+import { setRuntimeSessionBridge } from './folderCommandExecutor';
+
+const originalAutoReactSetting = botDb.getSettings()[CHANNEL_AUTO_REACT_SETTING_KEY];
+
+after(() => {
+  botDb.updateSetting(CHANNEL_AUTO_REACT_SETTING_KEY, originalAutoReactSetting || '');
+  setRuntimeSessionBridge(null as any);
+});
+
+test('parseEmojiList splits packed, spaced, and compound emojis while filtering plain text', () => {
+  assert.deepEqual(parseEmojiList('🔥❤️👑⚡'), ['🔥', '❤️', '👑', '⚡']);
+  assert.deepEqual(parseEmojiList('🔥, ❤️ | 👑   ⚡ 🔥'), ['🔥', '❤️', '👑', '⚡']);
+  assert.deepEqual(parseEmojiList('hello 123 🔥 world 💯!!'), ['🔥', '💯']);
+  assert.deepEqual(parseEmojiList('no emojis here 123'), []);
+});
+
+test('normalizeNewsletterJidStrict validates and extracts clean @newsletter JIDs', () => {
+  assert.equal(
+    normalizeNewsletterJidStrict('120363409033956049@newsletter'),
+    '120363409033956049@newsletter'
+  );
+  assert.equal(
+    normalizeNewsletterJidStrict('Channel: 120363409033956049@NEWSLETTER'),
+    '120363409033956049@newsletter'
+  );
+  assert.equal(normalizeNewsletterJidStrict('923001234567@s.whatsapp.net'), '');
+  assert.equal(normalizeNewsletterJidStrict('invalid'), '');
+});
+
+test('config CRUD: upsert, match, update, and remove channel auto-react rules', () => {
+  const base = createDefaultChannelAutoReactConfig();
+  assert.equal(base.enabled, false);
+  assert.equal(base.allSessions, true);
+  assert.deepEqual(base.defaultEmojis, [...DEFAULT_BOOST_EMOJIS]);
+
+  const added = upsertChannelAutoReactRule(base, {
+    jid: '120363409033956049@newsletter',
+    name: 'ALI-MD Official',
+    inviteCode: '0029Vb78kB48kyyJDcRGII1m',
+    emojis: ['🔥', '👑'],
+  });
+  assert.equal(added.isNew, true);
+  assert.equal(added.config.enabled, true);
+  assert.equal(added.config.channels.length, 1);
+  assert.deepEqual(added.rule.emojis, ['🔥', '👑']);
+
+  // Matching enabled rule
+  const matched = findMatchingAutoReactRule(added.config, '120363409033956049@newsletter');
+  assert.ok(matched);
+  assert.equal(matched?.name, 'ALI-MD Official');
+
+  // Disabled globally returns null
+  assert.equal(
+    findMatchingAutoReactRule({ ...added.config, enabled: false }, '120363409033956049@newsletter'),
+    null
+  );
+
+  // JSON roundtrip normalization
+  const roundtrip = normalizeChannelAutoReactConfig(JSON.stringify(added.config));
+  assert.equal(roundtrip.channels.length, 1);
+  assert.equal(roundtrip.channels[0].jid, '120363409033956049@newsletter');
+
+  // Removal by 1-based index
+  const removed = removeChannelAutoReactRule(roundtrip, 1);
+  assert.ok(removed.removed);
+  assert.equal(removed.config.channels.length, 0);
+});
+
+test('extractNewsletterPostInfo extracts valid channel posts and ignores reactions/protocols', () => {
+  // Standard Baileys 7.x decoded newsletter message with server_id
+  const validPost = extractNewsletterPostInfo({
+    key: {
+      remoteJid: '120363409033956049@newsletter',
+      id: '3EB0ABCDEF',
+      server_id: '245',
+    },
+    message: { conversation: 'New update live!' },
+  });
+  assert.deepEqual(validPost, { jid: '120363409033956049@newsletter', serverId: '245' });
+
+  // Plaintext newsletter update where numeric server_id is in key.id
+  const numericIdPost = extractNewsletterPostInfo({
+    key: {
+      remoteJid: '120363409033956049@newsletter',
+      id: '310',
+    },
+    message: { imageMessage: { caption: 'Hello' } },
+  });
+  assert.deepEqual(numericIdPost, { jid: '120363409033956049@newsletter', serverId: '310' });
+
+  // Must ignore incoming reactions so bot never reacts to reactions
+  assert.equal(
+    extractNewsletterPostInfo({
+      key: { remoteJid: '120363409033956049@newsletter', server_id: '245' },
+      message: { reactionMessage: { text: '🔥' } },
+    }),
+    null
+  );
+
+  // Must ignore protocol deletes
+  assert.equal(
+    extractNewsletterPostInfo({
+      key: { remoteJid: '120363409033956049@newsletter', server_id: '245' },
+      message: { protocolMessage: { type: 0 } },
+    }),
+    null
+  );
+
+  // Must ignore normal chats/groups
+  assert.equal(
+    extractNewsletterPostInfo({
+      key: { remoteJid: '120363409033956049@g.us', server_id: '245' },
+      message: { conversation: 'hi' },
+    }),
+    null
+  );
+});
+
+test('pickDistributedEmoji distributes cleanly across sessions and rotates per post', () => {
+  const pool = ['🔥', '❤️', '👑', '⚡'];
+  const wave = [0, 1, 2, 3].map((idx) => pickDistributedEmoji(pool, idx, '101'));
+  assert.equal(new Set(wave).size, 4, 'All 4 emojis should be used across 4 sessions');
+});
+
+test('boostChannelPostAcrossSessions boosts across all live sessions with auto-follow retry', async () => {
+  const calls: Array<{ session: string; action: string; jid: string; serverId?: string; emoji?: string }> = [];
+
+  const sock1 = {
+    newsletterReactMessage: async (jid: string, serverId: string, emoji: string) => {
+      calls.push({ session: 's1', action: 'react', jid, serverId, emoji });
+    },
+  };
+
+  let s2FirstAttempt = true;
+  const sock2 = {
+    newsletterFollow: async (jid: string) => {
+      calls.push({ session: 's2', action: 'follow', jid });
+    },
+    newsletterReactMessage: async (jid: string, serverId: string, emoji: string) => {
+      if (s2FirstAttempt) {
+        s2FirstAttempt = false;
+        throw new Error('not following newsletter');
+      }
+      calls.push({ session: 's2', action: 'react', jid, serverId, emoji });
+    },
+  };
+
+  const sock3 = {
+    newsletterReactMessage: async () => {
+      throw new Error('session disconnected');
+    },
+  };
+
+  const result = await boostChannelPostAcrossSessions({
+    jid: '120363409033956049@newsletter',
+    serverId: '512',
+    emojis: ['🔥', '👑'],
+    sessions: [
+      { number: '923001111111', sock: sock1 },
+      { number: '923002222222', sock: sock2 },
+      { number: '923003333333', sock: sock3 },
+    ],
+    minDelayMs: 0,
+    maxDelayMs: 0,
+    autoFollowOnRetry: true,
+  });
+
+  assert.equal(result.totalSessions, 3);
+  assert.equal(result.reactedCount, 2);
+  assert.equal(result.errors.length, 1);
+  assert.equal(result.errors[0].session, '923003333333');
+  assert.equal(calls.some((c) => c.session === 's2' && c.action === 'follow'), true);
+  assert.equal(Object.values(result.emojiBreakdown).reduce((a, b) => a + b, 0), 2);
+});
+
+test('branding & DB protection: autochreact & chreactboost preserve channel data and are never deleted', () => {
+  assert.equal(shouldPreserveChannelData('autochreact'), true);
+  assert.equal(shouldPreserveChannelData('chreactboost'), true);
+  assert.equal(shouldForwardCommandReply('autochreact'), false);
+  assert.equal(shouldForwardCommandReply('chreactboost'), false);
+  assert.equal(botDb.isCommandDeleted('autochreact'), false);
+  assert.equal(botDb.isCommandDeleted('chreactboost'), false);
+});
+
+test('end-to-end handleCommand: .autochreact CRUD and .chreactboost instant multi-session boost', async () => {
+  // Start with a clean auto-react config
+  botDb.updateSetting(CHANNEL_AUTO_REACT_SETTING_KEY, '');
+
+  const reactedCalls: Array<{ session: string; jid: string; serverId: string; emoji: string }> = [];
+  const followedCalls: Array<{ session: string; jid: string }> = [];
+
+  const mockPrimarySock: any = {
+    user: { id: '923001111111:1@s.whatsapp.net' },
+    newsletterMetadata: async (_type: string, key: string) => ({
+      id: '120363409033956049@newsletter',
+      name: 'ALI-MD Official',
+      invite: key.includes('@') ? '0029Vb78kB48kyyJDcRGII1m' : key,
+      subscribers: 1500,
+    }),
+    newsletterFollow: async (jid: string) => {
+      followedCalls.push({ session: 'primary', jid });
+    },
+    newsletterReactMessage: async (jid: string, serverId: string, emoji: string) => {
+      reactedCalls.push({ session: 'primary', jid, serverId, emoji });
+    },
+  };
+
+  const mockSecondarySock: any = {
+    user: { id: '923002222222:1@s.whatsapp.net' },
+    newsletterFollow: async (jid: string) => {
+      followedCalls.push({ session: 'secondary', jid });
+    },
+    newsletterReactMessage: async (jid: string, serverId: string, emoji: string) => {
+      reactedCalls.push({ session: 'secondary', jid, serverId, emoji });
+    },
+  };
+
+  setRuntimeSessionBridge({
+    getLiveSessions: () => [
+      { number: '923001111111', sock: mockPrimarySock, getSock: () => mockPrimarySock },
+      { number: '923002222222', sock: mockSecondarySock, getSock: () => mockSecondarySock },
+    ],
+  } as any);
+
+  // 1. .autochreact status card (empty)
+  const statusOut = await handleCommand('.autochreact', {
+    senderName: 'Ali',
+    sock: mockPrimarySock,
+    remoteJid: '923001111111@s.whatsapp.net',
+  });
+  assert.ok(typeof statusOut === 'string' && statusOut.includes('CHANNEL AUTO-REACT'));
+
+  // 2. .autochreact add <@newsletter> 🔥❤️👑⚡
+  const addOut = await handleCommand(
+    '.autochreact add 120363409033956049@newsletter 🔥❤️👑⚡',
+    {
+      senderName: 'Ali',
+      sock: mockPrimarySock,
+      remoteJid: '923001111111@s.whatsapp.net',
+    }
+  );
+  assert.ok(typeof addOut === 'string' && addOut.includes('CHANNEL AUTO-REACT ADDED'));
+  assert.ok(addOut.includes('120363409033956049@newsletter'));
+  assert.equal(followedCalls.length, 2, 'Both live sessions should auto-follow added channel');
+
+  // Verify persisted config
+  const savedAfterAdd = normalizeChannelAutoReactConfig(
+    botDb.getSettings()[CHANNEL_AUTO_REACT_SETTING_KEY]
+  );
+  assert.equal(savedAfterAdd.enabled, true);
+  assert.equal(savedAfterAdd.channels.length, 1);
+  assert.deepEqual(savedAfterAdd.channels[0].emojis, ['🔥', '❤️', '👑', '⚡']);
+
+  // 3. .autochreact emojis 1 💯🚀👑
+  const emojisOut = await handleCommand('.autochreact emojis 1 💯🚀👑', {
+    senderName: 'Ali',
+    sock: mockPrimarySock,
+    remoteJid: '923001111111@s.whatsapp.net',
+  });
+  assert.ok(typeof emojisOut === 'string' && emojisOut.includes('💯 🚀 👑'));
+
+  // 4. .chreactboost with no args shows usage prompt
+  const boostUsageOut = await handleCommand('.chreactboost', {
+    senderName: 'Ali',
+    sock: mockPrimarySock,
+    remoteJid: '923001111111@s.whatsapp.net',
+  });
+  assert.ok(typeof boostUsageOut === 'string' && boostUsageOut.includes('CHANNEL MULTI-EMOJI BOOSTER'));
+
+  // 5. .chreactboost replying to a forwarded channel post with custom emojis
+  const boostOut = await handleCommand('.chreactboost 🔥👑', {
+    senderName: 'Ali',
+    sock: mockPrimarySock,
+    remoteJid: '923001111111@s.whatsapp.net',
+    rawMessage: {
+      key: { remoteJid: '923001111111@s.whatsapp.net', id: 'cmd_1' },
+      message: {
+        extendedTextMessage: {
+          text: '.chreactboost 🔥👑',
+          contextInfo: {
+            quotedMessage: {
+              extendedTextMessage: {
+                text: 'Forwarded post',
+                contextInfo: {
+                  forwardedNewsletterMessageInfo: {
+                    newsletterJid: '120363409033956049@newsletter',
+                    newsletterName: 'ALI-MD Official',
+                    serverMessageId: 888,
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+  assert.ok(typeof boostOut === 'string' && boostOut.includes('CHANNEL POST BOOSTED'));
+  assert.ok(boostOut.includes('2 / 2 live session(s)'));
+  assert.equal(reactedCalls.length, 2);
+  assert.equal(reactedCalls[0].serverId, '888');
+  assert.equal(reactedCalls[1].serverId, '888');
+  assert.notEqual(reactedCalls[0].emoji, reactedCalls[1].emoji, 'Two sessions should spread different emojis');
+
+  // Verify status card shows updated boost count
+  const updatedCfg = normalizeChannelAutoReactConfig(
+    botDb.getSettings()[CHANNEL_AUTO_REACT_SETTING_KEY]
+  );
+  assert.equal(updatedCfg.channels[0].totalReactions, 2);
+  const card = formatAutoReactStatusCard(updatedCfg, 2);
+  assert.ok(card.includes('2 boosts'));
+
+  // 6. .autochreact off & remove
+  const offOut = await handleCommand('.autochreact off', {
+    senderName: 'Ali',
+    sock: mockPrimarySock,
+    remoteJid: '923001111111@s.whatsapp.net',
+  });
+  assert.ok(typeof offOut === 'string' && offOut.includes('OFF'));
+
+  const rmOut = await handleCommand('.autochreact remove 1', {
+    senderName: 'Ali',
+    sock: mockPrimarySock,
+    remoteJid: '923001111111@s.whatsapp.net',
+  });
+  assert.ok(typeof rmOut === 'string' && rmOut.includes('Removed'));
+});

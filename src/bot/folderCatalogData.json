@@ -2047,6 +2047,33 @@
       "featured": false
     },
     {
+      "name": "autochreact",
+      "aliases": [
+        "autochannelreact",
+        "chautoreact",
+        "channelautoreact"
+      ],
+      "sectionKey": "Channel",
+      "usage": ".autochreact add <channel link> 🔥❤️👑⚡",
+      "description": "Auto-react to every new channel post with custom multi-emojis across all live sessions",
+      "badge": "Channel",
+      "featured": true
+    },
+    {
+      "name": "chreactboost",
+      "aliases": [
+        "chboost",
+        "channelboost",
+        "boostch",
+        "creactboost"
+      ],
+      "sectionKey": "Channel",
+      "usage": ".chreactboost <post link> 🔥❤️👑⚡",
+      "description": "Instantly boost any channel post with multi-emoji reactions across all connected sessions",
+      "badge": "Channel",
+      "featured": true
+    },
+    {
       "name": "chreactall",
       "aliases": [],
       "sectionKey": "Channel",

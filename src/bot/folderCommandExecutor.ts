@@ -218,6 +218,12 @@ export function setOnGroupStoreMutatedListener(listener: (() => void) | null): v
   onGroupStoreMutatedListener = listener;
 }
 
+export function triggerSettingsVaultSync(): void {
+  try {
+    onGroupStoreMutatedListener?.();
+  } catch {}
+}
+
 export function reloadRuntimeDatabaseFromBridge(): void {
   try {
     if (!cachedRuntime) return;
@@ -310,6 +316,19 @@ export function setRuntimeSessionBridge(bridge: {
     const rt = getRuntime();
     rt.sessionManager.setLiveBridge(bridge);
   } catch {}
+}
+
+export function getRuntimeLiveSessions(): Array<{ number: string; sock: any; getSock?: () => any }> {
+  try {
+    const rt = getRuntime();
+    if (typeof rt?.sessionManager?.liveSessions === 'function') {
+      return rt.sessionManager.liveSessions() || [];
+    }
+    if (typeof rt?.sessionManager?.getLiveSessions === 'function') {
+      return rt.sessionManager.getLiveSessions() || [];
+    }
+  } catch {}
+  return [];
 }
 
 export function getLoadedFolderStats() {
