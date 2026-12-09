@@ -29,13 +29,14 @@ import {
 import { FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS } from './commandCatalog.ts';
 import { buildUniformSwipeMenuCards, packCommandsIntoCompactLines } from './swipeMenuBuilder.ts';
 
-test('FEI_COMMANDS_CATALOG unifies into 10 VIP categories covering all 1,225 active commands (.menu, .swipemenu, .pair + folder plugins + VIP automation)', () => {
+test('FEI_COMMANDS_CATALOG unifies into 10 VIP categories covering all 1,231 active commands (.menu, .swipemenu, .pair + folder plugins + VIP automation)', () => {
   assert.equal(FEI_MENU_SECTIONS.length, 10);
-  assert.equal(FEI_COMMANDS_CATALOG.length, 1225);
+  assert.equal(FEI_COMMANDS_CATALOG.length, 1231);
 
   const names = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name));
   for (const name of [
     'menu', 'swipemenu', 'pair', 'calc', 'b64enc', 'kick', 'audio', 'ssound',
+    'saqib', 'saveprem', 'prs', 'sts', 'rs', 'stssend',
     'hadith', 'ayah', 'namaz', 'crypto', 'fx', 'imdb', 'tvshow', 'recipe', 'gnews', 'wordinfo', 'askai', 'flux',
     'mindfact', 'nasa', 'country', 'wisdom', 'tinylink', 'pun', 'dns', 'createqr',
     'qibla', 'netspeed', 'vipbio', 'rizzline', 'colorinfo', 'textstats', 'pomodoro', 'ghprofile',
@@ -420,7 +421,7 @@ test('Strict custom prefix: changing . -> , -> ! immediately disables old prefix
   assert.equal(resolveIncomingCommand('⚡ Open AI', ','), ',menu ai');
 });
 
-test('buildUniformSwipeMenuCards renders 10 uniform-height cards matching all 10 categories 1-to-1 and covering all 1,225 commands', () => {
+test('buildUniformSwipeMenuCards renders 10 uniform-height cards matching all 10 categories 1-to-1 and covering all 1,231 commands', () => {
   const cards = buildUniformSwipeMenuCards({
     prefix: '.',
     ownerName: 'MR ALI MD',
@@ -440,7 +441,7 @@ test('buildUniformSwipeMenuCards renders 10 uniform-height cards matching all 10
   }
 
   const totalCommandsInCards = cards.reduce((acc, c) => acc + c.commands.length, 0);
-  assert.equal(totalCommandsInCards, 1225);
+  assert.equal(totalCommandsInCards, 1231);
   assert.equal(resolveSectionFromMenuQuery('.menu 1', '.'), 'General');
   assert.equal(resolveSectionFromMenuQuery('.menu admin', '.'), 'Group');
   assert.equal(resolveSectionFromMenuQuery('.menu utility', '.'), 'General');

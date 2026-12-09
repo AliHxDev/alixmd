@@ -1,0 +1,55 @@
+{
+  "_version": 2,
+  "users": {
+    "923001112233": {
+      "canonicalId": "923001112233",
+      "stickers": {
+        "mylottie": {
+          "name": "mylottie",
+          "url": "https://mmg.whatsapp.net/v/t62.15575-24/794216400_2681851755606780_6350216626531860890_n.enc?ccb=11-4&oh=01_Q5Aa6AFI7CtaCTex7vSp7AlDdsdj8W2YSMYAms_0gHHTx_1OyA&oe=6B275890&_nc_sid=5e03e0&mms3=true",
+          "fileSha256": "dGTbwUdXJ/LwvvA3aJHZb0wX7k4dAONvAnfqpJwXcz0=",
+          "fileEncSha256": "RJC8mqwEwC5tsNUWLiXe2/OF2Du4BTuEaZF/P9vtBXo=",
+          "mediaKey": "QyeKmO8jYOnjHf6aWLFbRaC2aQm8PNAe8XS/ff4Vd+8=",
+          "fileLength": 203306,
+          "height": 64,
+          "width": 64,
+          "mimetype": "application/was",
+          "directPath": "/v/t62.15575-24/794216400_2681851755606780_6350216626531860890_n.enc?ccb=11-4&oh=01_Q5Aa6AFI7CtaCTex7vSp7AlDdsdj8W2YSMYAms_0gHHTx_1OyA&oe=6B275890&_nc_sid=5e03e0",
+          "isAnimated": true,
+          "isAvatar": false,
+          "isLottie": true,
+          "premium": 1,
+          "savedAt": 1796806476702,
+          "savedBy": "923001112233",
+          "savedByDigits": "923001112233"
+        },
+        "fire": {
+          "name": "fire",
+          "url": "https://mmg.whatsapp.net/v/t62.15575-24/fire_webp.enc",
+          "fileSha256": "ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY=",
+          "fileEncSha256": "Z2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2c=",
+          "mediaKey": "aGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGg=",
+          "fileLength": 18432,
+          "height": 512,
+          "width": 512,
+          "mimetype": "image/webp",
+          "directPath": "/v/t62.15575-24/fire_webp.enc",
+          "isAnimated": true,
+          "isAvatar": false,
+          "isLottie": false,
+          "premium": 0,
+          "savedAt": 1796806476791,
+          "localFile": "923001112233_fire.webp",
+          "savedByDigits": "923001112233",
+          "savedByPhone": "923001112233@s.whatsapp.net",
+          "savedByLid": "",
+          "savedByPushName": ""
+        }
+      },
+      "latest": "fire",
+      "phone": "923001112233@s.whatsapp.net",
+      "lid": ""
+    }
+  },
+  "identityMap": {}
+}

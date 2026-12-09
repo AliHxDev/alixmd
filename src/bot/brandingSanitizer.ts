@@ -149,6 +149,12 @@ const NEVER_FORWARD_COMMANDS = new Set([
   'audiosticker', 'astick', 'saudio', 'stickeraudio', 'voicesticker', 'vsticker',
   'ssound', 'stickersound', 'soundsticker', 'stikersound', 'sfxsticker', 'stksound',
   'sfx', 'sounds', 'soundstk', 'addsound',
+  'saqib', 'saq', 'saqibsticker', 'saqsticker', 'saqibsend', 'saqsend', 'sendlottie',
+  'saqibdirect', 'saqdirect', 'saqibreact', 'saqreact', 'saqibofc', 'lottie2', 'was2',
+  'premiumsticker', 'lottiesticker', 'saveprem', 'sprem', 'setprem', 'saveprs', 'premsave',
+  'prs', 'prs1', 'prs2', 'prs3', 'prs4', 'prs5', 'prs6', 'prs7', 'prs8', 'prs9', 'prs10',
+  'prem', 'prem1', 'prem2', 'prem3', 'prem4', 'prem5', 'prem6', 'prem7', 'prem8', 'prem9', 'prem10',
+  'sts', 'savesticker', 'rs', 'rs10', 'sreact', 'was', 'stssend', 'getsticker', 'sendsts',
   // Privacy, view-once, status, profile pictures, automation & owner controls
   'getpp', 'gettpp', 'dp', 'allpp', 'savepp', 'setpp',
   'vv', 'vv2', 'viewonce', 'viewonce2', 'autovv', 'antiviewonce',
@@ -368,14 +374,17 @@ export function sanitizeOutgoingMessageProto(
   options: SanitizeOutgoingOptions = {}
 ): any {
   if (!message || typeof message !== 'object') return message;
-  // Preserve WhatsApp native Sound Sticker (Field 134 audioStickerMessage) untouched:
-  // JSON.stringify/parse would strip Symbol metadata and corrupt Uint8Array/Buffer media keys.
+  // Preserve WhatsApp native Sound Stickers, Lottie Stickers, and Sticker Reactions untouched:
+  // JSON.stringify/parse strips Symbol metadata and corrupts Uint8Array/Buffer media keys.
   const SOUND_STICKER_SYM = Symbol.for('sigma.soundStickerMeta');
   if (
     message[SOUND_STICKER_SYM] ||
     message?.stickerMessage?.[SOUND_STICKER_SYM] ||
     message?.audioStickerMessage?.message?.stickerMessage?.audioMessage ||
-    message?.stickerMessage?.audioMessage
+    message?.stickerMessage?.audioMessage ||
+    message?.lottieStickerMessage ||
+    message?.stickerMessage ||
+    message?.messageContextInfo?.messageAssociation
   ) {
     return message;
   }

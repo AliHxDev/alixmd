@@ -81,9 +81,9 @@ test('filterPortalCommands filters by category and returns all for All', () => {
   assert.equal(aiOnly[0].cmd, '.ai <prompt>');
 });
 
-test('FEI_COMMANDS_CATALOG contains all 10 unified categories and 1,225 commands including VIP automation & aliases', () => {
+test('FEI_COMMANDS_CATALOG contains all 10 unified categories and 1,231 commands including VIP automation & aliases', () => {
   assert.equal(FEI_MENU_SECTIONS.length, 10);
-  assert.equal(FEI_COMMANDS_CATALOG.length, 1225);
+  assert.equal(FEI_COMMANDS_CATALOG.length, 1231);
 
   assert.equal(findFeiCommand('.menu')?.name, 'menu');
   assert.equal(findFeiCommand('.swipemenu')?.name, 'swipemenu');
@@ -116,6 +116,19 @@ test('FEI_COMMANDS_CATALOG contains all 10 unified categories and 1,225 commands
   assert.equal(findFeiCommand('.ssound')?.name, 'ssound');
   assert.equal(findFeiCommand('.audiosticker')?.name, 'ssound');
   assert.equal(findFeiCommand('.soundsticker')?.name, 'ssound');
+  assert.equal(findFeiCommand('.saqib')?.name, 'saqib');
+  assert.equal(findFeiCommand('.saqibsend')?.name, 'saqib');
+  assert.equal(findFeiCommand('.saqibreact')?.name, 'saqib');
+  assert.equal(findFeiCommand('.premiumsticker')?.name, 'saqib');
+  assert.equal(findFeiCommand('.saveprem')?.name, 'saveprem');
+  assert.equal(findFeiCommand('.sprem')?.name, 'saveprem');
+  assert.equal(findFeiCommand('.prs')?.name, 'prs');
+  assert.equal(findFeiCommand('.prs1')?.name, 'prs');
+  assert.equal(findFeiCommand('.prem10')?.name, 'prs');
+  assert.equal(findFeiCommand('.sts')?.name, 'sts');
+  assert.equal(findFeiCommand('.rs')?.name, 'rs');
+  assert.equal(findFeiCommand('.was')?.name, 'rs');
+  assert.equal(findFeiCommand('.stssend')?.name, 'stssend');
   assert.equal(findFeiCommand('.qibla')?.name, 'qibla');
   assert.equal(findFeiCommand('.netspeed')?.name, 'netspeed');
   assert.equal(findFeiCommand('.vipbio')?.name, 'vipbio');
@@ -132,9 +145,9 @@ test('FEI_COMMANDS_CATALOG contains all 10 unified categories and 1,225 commands
   assert.equal(findFeiCommand('.gctime')?.sectionKey, 'Group');
 });
 
-test('filterAndSearchFeiCommands filters by unified or legacy section and searches across 1,225 commands', () => {
+test('filterAndSearchFeiCommands filters by unified or legacy section and searches across 1,231 commands', () => {
   const all = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'All', '');
-  assert.equal(all.length, 1225);
+  assert.equal(all.length, 1231);
 
   const ai = filterAndSearchFeiCommands(FEI_COMMANDS_CATALOG, 'AI', '');
   assert.ok(ai.length >= 70);

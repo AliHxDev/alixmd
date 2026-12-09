@@ -1,0 +1,37 @@
+{
+  "_version": 1,
+  "users": {
+    "923001112233": {
+      "canonicalId": "923001112233",
+      "slots": {
+        "2": {
+          "slot": 2,
+          "url": "https://mmg.whatsapp.net/v/t62.15575-24/slot2_lottie.enc",
+          "fileSha256": "c3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3M=",
+          "fileEncSha256": "dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHQ=",
+          "mediaKey": "dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXU=",
+          "fileLength": 18432,
+          "height": 64,
+          "width": 64,
+          "mimetype": "application/was",
+          "directPath": "/v/t62.15575-24/slot2_lottie.enc",
+          "isAnimated": true,
+          "isLottie": true,
+          "isAvatar": false,
+          "premium": 1,
+          "mediaKeyTimestamp": 1795153103,
+          "contextInfo": {
+            "mediaDomainInfo": {
+              "mediaKeyDomain": 1,
+              "e2EeMediaKey": "dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXU="
+            }
+          },
+          "stickerSentTs": "1796806476710",
+          "localFile": "prem_923001112233_slot2.was",
+          "savedAt": 1796806476763
+        }
+      },
+      "updatedAt": 1796806476763
+    }
+  }
+}
