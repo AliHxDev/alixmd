@@ -1499,6 +1499,89 @@ export function handleCommand(
     return lines.join('\n');
   }
 
+  // 1c. Built-in WhatsApp Channel Info & Newsletter JID lookup (.getcid, .chinfo, .cid, .channelid, .getchannelid, .channelstats)
+  // Handled directly as a core built-in (like .pair / .ram / .menu) so Cloud Vault deleted-command flags
+  // or cold folder caches can NEVER reject .getcid / .chinfo as "not recognized".
+  if (
+    cmd === 'getcid' ||
+    cmd === 'cid' ||
+    cmd === 'getchannelid' ||
+    cmd === 'channelid' ||
+    cmd === 'chinfo' ||
+    cmd === 'channelstats'
+  ) {
+    if (options.sock) {
+      return (async () => {
+        try {
+          const { findFolderCommand, executeFolderCommand } = await import('./folderCommandExecutor.ts');
+          let channelCmd = findFolderCommand(cmd, true) || findFolderCommand('getcid') || findFolderCommand('chinfo');
+          if (!channelCmd) {
+            const { createRequire } = await import('module');
+            const req = createRequire(import.meta.url);
+            const channelTools = req('../bot-runtime/utils/channelTools.cjs');
+            channelCmd = {
+              name: cmd === 'chinfo' || cmd === 'channelstats' ? 'chinfo' : 'getcid',
+              aliases: ['cid', 'getchannelid', 'channelid', 'chinfo', 'channelstats'],
+              category: 'utility',
+              description: 'Get WhatsApp Channel Info, Profile Picture & Newsletter JID',
+              usage: `.${cmd} <channel-invite-link>`,
+              execute: async (s: any, m: any, a: string[], ex: any) => {
+                const argsText = Array.isArray(a) ? a.join(' ').trim() : String(a || '').trim();
+                const target = channelTools.extractChannelTarget(m, argsText);
+                if (!target) {
+                  const saved = argsText ? channelTools.loadSaved()[argsText.toLowerCase()] : null;
+                  if (!saved) {
+                    return ex.reply(
+                      channelTools.formatMissingChannelLinkPrompt(ex.commandName || cmd, ex.prefix || '.', Boolean(argsText))
+                    );
+                  }
+                }
+                const lookupInput = target?.inviteCode || target?.jid || argsText;
+                const { jid, serverId, meta } = await channelTools.resolve(s, lookupInput, {
+                  needMeta: true,
+                  requireInput: true,
+                });
+                if (!jid) throw new Error('No channel information found.');
+                if (meta && !meta.name && target?.forwardedName) meta.name = target.forwardedName;
+                const card = channelTools.formatChannelInfoCard(meta, {
+                  jid,
+                  inviteCode: target?.inviteCode || meta?.invite || '',
+                  serverId: target?.serverId || serverId || null,
+                  fallbackName: target?.forwardedName || 'WhatsApp Channel',
+                });
+                await channelTools.sendChannelInfoCard(s, ex.from || m.key.remoteJid, m, card, meta, jid, ex.reply);
+              },
+            };
+          }
+          return await executeFolderCommand(channelCmd, {
+            sock: options.sock,
+            msg: options.rawMessage || { key: { remoteJid: options.remoteJid, id: `msg_${Date.now()}` }, message: {} },
+            args: cmdArgs,
+            commandName: cmd,
+            rawText,
+            remoteJid: options.remoteJid || '',
+            senderJid: options.senderJid || options.remoteJid || '',
+            senderName: userName,
+            ownerPhone: options.ownerPhone,
+            prefix: configuredPrefix,
+            botName,
+            ownerName,
+            uptimeSec,
+            onMessageSent: options.onMessageSent,
+          });
+        } catch (err: any) {
+          const errMsg = err?.message || 'Channel lookup failed';
+          console.error(`[ChannelCmd:${cmd}]`, errMsg, err?.stack || '');
+          return `❌ Failed to get channel info: ${errMsg}`;
+        }
+      })();
+    }
+    const header = argString
+      ? '❌ *Invalid link! Please enter a valid WhatsApp Channel link.*'
+      : '❌ *Please enter a WhatsApp Channel link!*';
+    return `${header}\n\n📌 *Usage:*\n• \`${configuredPrefix}${cmd} https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m\`\n• Or reply to a forwarded channel post with \`${configuredPrefix}${cmd}\``;
+  }
+
   // 2. Carousel Swipe Menu (.swipemenu) & Main Overview / Category Submenus (.menu, .menu <1..28|cat>)
   if (cmd === 'swipemenu' || cmd === 'cardsmenu') {
     return getMenuMessage(userName, options.customCommands, {
@@ -1669,56 +1752,7 @@ export function handleCommand(
     return (async () => {
       try {
         const { findFolderCommand, executeFolderCommand } = await import('./folderCommandExecutor.ts');
-        let folderCmd = findFolderCommand(cmd, true);
-        if (
-          !folderCmd &&
-          (cmd === 'getcid' ||
-            cmd === 'cid' ||
-            cmd === 'getchannelid' ||
-            cmd === 'channelid' ||
-            cmd === 'chinfo' ||
-            cmd === 'channelstats')
-        ) {
-          folderCmd = findFolderCommand('getcid') || findFolderCommand('chinfo');
-          if (!folderCmd) {
-            const { createRequire } = await import('module');
-            const req = createRequire(import.meta.url);
-            const channelTools = req('../bot-runtime/utils/channelTools.cjs');
-            folderCmd = {
-              name: cmd === 'chinfo' || cmd === 'channelstats' ? 'chinfo' : 'getcid',
-              aliases: ['cid', 'getchannelid', 'channelid', 'chinfo', 'channelstats'],
-              category: 'utility',
-              description: 'Get WhatsApp Channel Info, Profile Picture & Newsletter JID',
-              usage: `.${cmd} <channel-invite-link>`,
-              execute: async (s: any, m: any, a: string[], ex: any) => {
-                const argsText = Array.isArray(a) ? a.join(' ').trim() : String(a || '').trim();
-                const target = channelTools.extractChannelTarget(m, argsText);
-                if (!target) {
-                  const saved = argsText ? channelTools.loadSaved()[argsText.toLowerCase()] : null;
-                  if (!saved) {
-                    return ex.reply(
-                      channelTools.formatMissingChannelLinkPrompt(ex.commandName || cmd, ex.prefix || '.', Boolean(argsText))
-                    );
-                  }
-                }
-                const lookupInput = target?.inviteCode || target?.jid || argsText;
-                const { jid, serverId, meta } = await channelTools.resolve(s, lookupInput, {
-                  needMeta: true,
-                  requireInput: true,
-                });
-                if (!jid) throw new Error('No channel information found.');
-                if (meta && !meta.name && target?.forwardedName) meta.name = target.forwardedName;
-                const card = channelTools.formatChannelInfoCard(meta, {
-                  jid,
-                  inviteCode: target?.inviteCode || meta?.invite || '',
-                  serverId: target?.serverId || serverId || null,
-                  fallbackName: target?.forwardedName || 'WhatsApp Channel',
-                });
-                await channelTools.sendChannelInfoCard(s, ex.from || m.key.remoteJid, m, card, meta, jid, ex.reply);
-              },
-            };
-          }
-        }
+        const folderCmd = findFolderCommand(cmd, true);
         if (
           folderCmd &&
           !dynamicCmd &&

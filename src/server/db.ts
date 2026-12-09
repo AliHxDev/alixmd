@@ -1119,6 +1119,15 @@ export class BotDatabase {
     this.invalidateCommandCache();
   }
 
+  private readonly protectedCoreChannelCommands = new Set([
+    'getcid',
+    'cid',
+    'getchannelid',
+    'channelid',
+    'chinfo',
+    'channelstats',
+  ]);
+
   public getDeletedCommandNamesSet(): Set<string> {
     if (this.deletedCommandsCache) {
       return this.deletedCommandsCache;
@@ -1133,7 +1142,7 @@ export class BotDatabase {
         if (Array.isArray(parsed)) {
           for (const item of parsed) {
             const clean = String(item || '').toLowerCase().trim().replace(/^\./, '');
-            if (clean) set.add(clean);
+            if (clean && !this.protectedCoreChannelCommands.has(clean)) set.add(clean);
           }
         }
       }
@@ -1148,7 +1157,7 @@ export class BotDatabase {
 
   public isCommandDeleted(nameOrAlias: string): boolean {
     const clean = String(nameOrAlias || '').toLowerCase().trim().replace(/^\./, '');
-    if (!clean) return false;
+    if (!clean || this.protectedCoreChannelCommands.has(clean)) return false;
     return this.getDeletedCommandNamesSet().has(clean);
   }
 

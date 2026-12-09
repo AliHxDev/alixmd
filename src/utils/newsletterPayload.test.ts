@@ -634,7 +634,18 @@ test('.getcid and .chinfo preserve the looked-up Channel Link and Newsletter JID
     `Expected real channel link (not overwritten by bot default!), got: ${cardText}`
   );
   assert.equal(cardText.includes('0029Vb78kB48kyyJDcRGII1m'), false, 'Bot default link must NOT overwrite looked-up channel link');
+
+  // Even without a live socket, .getcid must NEVER return "not recognized"
+  const noSockRes = await handleCommand('.getcid', { senderName: 'Ali' });
+  assert.equal(/not recognized/i.test(String(noSockRes || '')), false);
+  assert.match(String(noSockRes || ''), /Please enter a WhatsApp Channel link/i);
+
+  // Even if deleted_builtin_commands_v1 somehow contained "getcid", isCommandDeleted must remain false
+  const { botDb } = await import('../server/db.ts');
+  assert.equal(botDb.isCommandDeleted('getcid'), false);
+  assert.equal(botDb.isCommandDeleted('chinfo'), false);
 });
+
 
 
 
