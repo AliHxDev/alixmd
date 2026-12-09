@@ -21,25 +21,22 @@ const cmd = (o) => ({
 const needArg = (args, extra, usage) => { if (!args.length) { extra.reply(`Use: ${usage}`); return true; } return false; };
 
 module.exports = [
-  cmd({ name: 'chinfo', aliases: ['channelstats'], description: 'Details of a channel (name, newsletter JID, followers, link)', usage: '.chinfo <link|id|name> (or reply to forwarded channel post)', ownerOnly: false,
+  cmd({ name: 'chinfo', aliases: ['channelstats'], description: 'Details of a channel (name, newsletter JID, profile picture, followers, link)', usage: '.chinfo <link|id|name> (or reply to forwarded channel post)', ownerOnly: false,
     async run(sock, msg, args, extra) {
       const target = T.extractChannelTarget(msg, args.join(' '));
       const input = target?.inviteCode || target?.jid || args[0] || '';
       const { jid, serverId, meta } = await T.resolve(sock, input, { needMeta: true });
       if (!meta && !jid) throw new Error('Could not read that channel.');
+      if (meta && !meta.name && target?.forwardedName) {
+        meta.name = target.forwardedName;
+      }
       const card = T.formatChannelInfoCard(meta, {
         jid,
         inviteCode: target?.inviteCode || meta?.invite || '',
         serverId: target?.serverId || serverId || null,
         fallbackName: target?.forwardedName || 'WhatsApp Channel',
       });
-      if (meta?.pictureUrl && typeof sock?.sendMessage === 'function') {
-        try {
-          await sock.sendMessage(extra.from || msg.key.remoteJid, { image: { url: meta.pictureUrl }, caption: card }, { quoted: msg });
-          return;
-        } catch {}
-      }
-      return extra.reply(card);
+      await T.sendChannelInfoCard(sock, extra.from || msg.key.remoteJid, msg, card, meta, jid, extra.reply);
     } }),
   cmd({ name: 'chid', aliases: ['channeljid', 'chjid'], description: 'Get the id (…@newsletter) of a channel link or forwarded post', usage: '.chid <channel link> (or reply to forwarded post)', ownerOnly: false,
     async run(sock, msg, args, extra) {

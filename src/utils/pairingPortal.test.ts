@@ -116,10 +116,10 @@ test('FEI_COMMANDS_CATALOG contains all 10 unified categories and 1,231 commands
   assert.equal(findFeiCommand('.ssound')?.name, 'ssound');
   assert.equal(findFeiCommand('.audiosticker')?.name, 'ssound');
   assert.equal(findFeiCommand('.soundsticker')?.name, 'ssound');
-  assert.equal(findFeiCommand('.saqib')?.name, 'saqib');
-  assert.equal(findFeiCommand('.saqibsend')?.name, 'saqib');
-  assert.equal(findFeiCommand('.saqibreact')?.name, 'saqib');
-  assert.equal(findFeiCommand('.premiumsticker')?.name, 'saqib');
+  assert.equal(findFeiCommand('.ali')?.name, 'ali');
+  assert.equal(findFeiCommand('.alisend')?.name, 'ali');
+  assert.equal(findFeiCommand('.alireact')?.name, 'ali');
+  assert.equal(findFeiCommand('.premiumsticker')?.name, 'ali');
   assert.equal(findFeiCommand('.saveprem')?.name, 'saveprem');
   assert.equal(findFeiCommand('.sprem')?.name, 'saveprem');
   assert.equal(findFeiCommand('.prs')?.name, 'prs');
@@ -127,6 +127,7 @@ test('FEI_COMMANDS_CATALOG contains all 10 unified categories and 1,231 commands
   assert.equal(findFeiCommand('.prem10')?.name, 'prs');
   assert.equal(findFeiCommand('.sts')?.name, 'sts');
   assert.equal(findFeiCommand('.rs')?.name, 'rs');
+  assert.equal(findFeiCommand('.rs20')?.name, 'rs');
   assert.equal(findFeiCommand('.was')?.name, 'rs');
   assert.equal(findFeiCommand('.stssend')?.name, 'stssend');
   assert.equal(findFeiCommand('.qibla')?.name, 'qibla');

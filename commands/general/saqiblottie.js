@@ -1,9 +1,9 @@
 /**
- * ALI-MD BOT :: SAQIB Lottie Animated Sticker, Premium Sticker Vault (Slots 1-10)
- * & Personal Sticker React Command Suite
+ * ALI-MD BOT :: ALI Premium Lottie Animated Sticker, Premium Sticker Vault (Slots 1-10)
+ * & Personal Sticker React Command Suite (with automatic trigger message cleanup)
  */
 
-const { saqibLottieCommand } = require('../../lib/saqibLottieEngine');
+const { aliLottieCommand } = require('../../lib/saqibLottieEngine');
 const { savePremiumCommand, reactPremiumCommand } = require('../../lib/premiumStickerEngine');
 const {
   saveStickerCommand,
@@ -13,31 +13,29 @@ const {
 
 module.exports = [
   {
-    name: 'saqib',
+    name: 'ali',
     aliases: [
-      'saq',
-      'saqibsticker',
-      'saqsticker',
-      'saqibsend',
-      'saqsend',
-      'sendlottie',
-      'saqibdirect',
-      'saqdirect',
-      'saqibreact',
-      'saqreact',
-      'saqibofc',
+      'alisticker',
+      'alisend',
+      'alireact',
+      'alidirect',
+      'alilottie',
+      'aliprem',
+      'aliofc',
+      'lottie',
       'lottie2',
       'was2',
       'premiumsticker',
       'lottiesticker',
+      'sendlottie',
     ],
     category: 'general',
-    description: 'Send or react with SAQIB Premium Lottie Animated Sticker (standalone, reply react, direct number, or save to vault)',
-    usage: '.saqib [save <name> | info | <phone>] | .saqibsend | .saqibreact',
+    description: 'Send or react with ALI Premium Lottie Animated Sticker (auto-deletes trigger command)',
+    usage: '.ali [save <name> | info | <phone>] | .alisend | .alireact',
     async execute(sock, msg, args, extra) {
       const from = extra?.from || msg?.key?.remoteJid;
-      const invoked = String(extra?.commandName || 'saqib').toLowerCase();
-      return saqibLottieCommand(sock, from, msg, args, invoked);
+      const invoked = String(extra?.commandName || 'ali').toLowerCase();
+      return aliLottieCommand(sock, from, msg, args, invoked);
     },
   },
   {
@@ -77,7 +75,7 @@ module.exports = [
       'prem10',
     ],
     category: 'general',
-    description: 'React or send from your private Premium Sticker Slots 1-10 (Slot 1 defaults to SAQIB Lottie)',
+    description: 'React or send from your private Premium Sticker Slots 1-10 (Slot 1 defaults to ALI Lottie)',
     usage: '.prs [1-10 | list | del <slot>] | .prs1 .. .prs10 | .prem1 .. .prem10',
     async execute(sock, msg, args, extra) {
       const from = extra?.from || msg?.key?.remoteJid;
@@ -98,10 +96,10 @@ module.exports = [
   },
   {
     name: 'rs',
-    aliases: ['rs10', 'sreact', 'was'],
+    aliases: ['rs10', 'rs20', 'sreact', 'was'],
     category: 'general',
-    description: 'React to a replied message with your saved personal stickers (supports repeat count up to 10)',
-    usage: '.rs [name|num] [count 1-10] | .was [name] | .rs10 (reply to message)',
+    description: 'React to a replied message with your saved personal stickers (supports repeat count up to 20)',
+    usage: '.rs [name|num] [count 1-20] | .was [name] | .rs10 | .rs20 (reply to message)',
     async execute(sock, msg, args, extra) {
       const from = extra?.from || msg?.key?.remoteJid;
       const invoked = String(extra?.commandName || 'rs').toLowerCase();

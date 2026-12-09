@@ -26,6 +26,7 @@ const {
   unwrapMessageContent,
   getContextInfoFromMsg,
   getStoragePaths,
+  autoDeleteCommandMessage,
 } = require('./stickerReactEngine.cjs');
 const { getStickerSpec } = require('./saqibLottieEngine.cjs');
 
@@ -149,7 +150,7 @@ async function listPremiumSlots(sock, from, msg, userRec) {
       const t = item.isLottie ? '🔮 Lottie (.was)' : item.isAnimated ? '✨ Animated' : '🖼️ Static';
       text += `┃ 🔹 *Slot ${i}:* [ ${t} ] ➜ \`.prs${i}\`\n`;
     } else if (i === 1) {
-      text += `┃ 🔹 *Slot 1:* [ 👑 Default Saqib Lottie ] ➜ \`.prs1\`\n`;
+      text += `┃ 🔹 *Slot 1:* [ 👑 Default ALI Lottie ] ➜ \`.prs1\`\n`;
     } else {
       text += `┃ ▫️ *Slot ${i}:* _Khali (Use .saveprem ${i})_\n`;
     }
@@ -441,8 +442,6 @@ async function reactPremiumCommand(sock, from, msg, args = [], commandName = 'pr
     });
     const hasQuoted = Boolean(stanzaId && (quoted || participant));
 
-    await sock.sendMessage(from, { react: { text: '⚡', key: msg.key } }).catch(() => {});
-
     const isLottie = Boolean(item.isLottie || item.mimetype === 'application/was');
     const e2eKey = item.contextInfo?.mediaDomainInfo?.e2EeMediaKey || item.mediaKey;
 
@@ -532,6 +531,9 @@ async function reactPremiumCommand(sock, from, msg, args = [], commandName = 'pr
           {}
         );
       }
+      if (stanzaId) {
+        await autoDeleteCommandMessage(sock, from, msg);
+      }
       return;
     }
 
@@ -560,6 +562,8 @@ async function reactPremiumCommand(sock, from, msg, args = [], commandName = 'pr
         await sock.relayMessage(from, { stickerMessage: stickerObj }, {});
       }
     }
+
+    await autoDeleteCommandMessage(sock, from, msg);
   } catch (err) {
     console.error('[reactPremiumCommand Error]:', err);
     await sock

@@ -1,15 +1,15 @@
 'use strict';
 
 /**
- * SAQIB PREMIUM LOTTIE ANIMATED STICKER ENGINE
+ * ALI PREMIUM LOTTIE ANIMATED STICKER ENGINE
  * ============================================================================
  * Official WhatsApp Vector Animated Lottie Sticker (application/was, isLottie: true)
  *
  * Commands:
- *  - .saqib / .saq / .saqibsticker / .saqsticker
- *  - .saqibsend / .saqsend / .sendlottie / .saqibdirect / .saqdirect
- *  - .saqibreact / .saqreact / .saqibofc
- *  - .lottie2 / .was2 / .premiumsticker / .lottiesticker
+ *  - .ali / .alisticker / .alilottie / .aliprem / .aliofc
+ *  - .alisend / .sendlottie / .alidirect
+ *  - .alireact
+ *  - .lottie / .lottie2 / .was2 / .premiumsticker / .lottiesticker
  * ============================================================================
  */
 
@@ -25,6 +25,7 @@ const {
   ensureBuffer,
   getContextInfoFromMsg,
   getStoragePaths,
+  autoDeleteCommandMessage,
 } = require('./stickerReactEngine.cjs');
 
 const BACKUP_PAYLOAD_PATH = path.resolve(process.cwd(), 'data', 'famofc_sticker_payload.js');
@@ -101,19 +102,18 @@ function buildStickerMessageObject(spec) {
   };
 }
 
-async function saqibLottieCommand(sock, from, msg, args = [], commandName = 'saqib') {
+async function aliLottieCommand(sock, from, msg, args = [], commandName = 'ali') {
   try {
-    const cmd = String(commandName || 'saqib').toLowerCase().trim();
+    const cmd = String(commandName || 'ali').toLowerCase().trim();
     const sub = String(args[0] || '').toLowerCase().trim();
     const contextInfo = getContextInfoFromMsg(msg);
     const quoted = contextInfo?.quotedMessage;
     const stanzaId = contextInfo?.stanzaId;
     const participant = contextInfo?.participant;
 
-    await sock.sendMessage(from, { react: { text: '✨', key: msg.key } }).catch(() => {});
-
     // 1. INFO / HELP Subcommand
     if (sub === 'info' || sub === 'help' || sub === 'specs') {
+      await sock.sendMessage(from, { react: { text: '✨', key: msg.key } }).catch(() => {});
       const spec = getStickerSpec();
       const { stickersDir } = getStoragePaths();
       const localWasFile = path.join(stickersDir, 'famofc_lottie.was');
@@ -122,7 +122,7 @@ async function saqibLottieCommand(sock, from, msg, args = [], commandName = 'saq
       const botName = config.botName || 'MR ALI MD';
 
       const card =
-        `╭━━━〔 🌟 *SAQIB LOTTIE ANIMATED STICKER* 〕━━━┈⊷\n` +
+        `╭━━━〔 🌟 *ALI LOTTIE ANIMATED STICKER* 〕━━━┈⊷\n` +
         `┃ 🎭 *Format:* WhatsApp Native Vector Lottie (\`.was\`)\n` +
         `┃ 💎 *MIME:* \`${spec.mimetype}\`\n` +
         `┃ ⚡ *Engine:* Airbnb Lottie v2 (Vector Scalable)\n` +
@@ -132,15 +132,15 @@ async function saqibLottieCommand(sock, from, msg, args = [], commandName = 'saq
         `┃ 🎨 *Dimensions:* ${spec.width}x${spec.height} (Infinite Vector DPI)\n` +
         `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┈⊷\n` +
         `╭━━━〔 🚀 *AVAILABLE COMMANDS* 〕━━━┈⊷\n` +
-        `┃ 🔹 *.saqib* / *.saq* : Send standalone animated Lottie sticker\n` +
-        `┃ 🔹 *.saqreact* / *.saqibreact* (or reply to any message with *.saqib*):\n` +
+        `┃ 🔹 *.ali* / *.alilottie* : Send standalone animated Lottie sticker\n` +
+        `┃ 🔹 *.alireact* (or reply to any message with *.ali*):\n` +
         `┃    Attach Lottie sticker as reaction on that message!\n` +
-        `┃ 🔹 *.saqibsend* / *.saqsend* / *.sendlottie* / *.saqibsticker* :\n` +
+        `┃ 🔹 *.alisend* / *.sendlottie* / *.alisticker* / *.alidirect* :\n` +
         `┃    Direct standalone animated Lottie sticker send karein (reply par bhi send hoga!)\n` +
-        `┃ 🔹 *.saqib send* : Force standalone send even in reply\n` +
-        `┃ 🔹 *.saqib save [name]* : Save into your personal \`.sts\` collection\n` +
-        `┃ 🔹 *.saqib <number>* : Forward sticker to specific contact\n` +
-        `┃ 🔹 *.lottie2* / *.was2* / *.premiumsticker* : Quick aliases\n` +
+        `┃ 🔹 *.ali send* : Force standalone send even in reply\n` +
+        `┃ 🔹 *.ali save [name]* : Save into your personal \`.sts\` collection\n` +
+        `┃ 🔹 *.ali <number>* : Forward sticker to specific contact\n` +
+        `┃ 🔹 *.lottie* / *.lottie2* / *.was2* / *.premiumsticker* : Quick aliases\n` +
         `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┈⊷\n` +
         `> ⚡ _Powered by ${botName}_`;
 
@@ -149,7 +149,8 @@ async function saqibLottieCommand(sock, from, msg, args = [], commandName = 'saq
 
     // 2. SAVE Subcommand: Save into caller's private personal sticker pool
     if (sub === 'save' || sub === 'sts' || sub === 'add') {
-      const customName = String(args[1] || 'saqib').toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'saqib';
+      await sock.sendMessage(from, { react: { text: '✨', key: msg.key } }).catch(() => {});
+      const customName = String(args[1] || 'ali').toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'ali';
       const spec = getStickerSpec();
       const store = loadSavedStickers();
       const userIds = await extractUserIdentifiers(sock, from, msg, store);
@@ -183,7 +184,7 @@ async function saqibLottieCommand(sock, from, msg, args = [], commandName = 'saq
         from,
         {
           text:
-            `✅ *Saqib Lottie Sticker Saved Successfully!*\n\n` +
+            `✅ *ALI Lottie Sticker Saved Successfully!*\n\n` +
             `🏷️ *Name:* \`${customName}\`\n` +
             `💎 *Format:* WhatsApp Native Animated Lottie (\`.was\`)\n\n` +
             `💡 *How to use:*\n` +
@@ -194,7 +195,7 @@ async function saqibLottieCommand(sock, from, msg, args = [], commandName = 'saq
       );
     }
 
-    // 3. TARGET DESTINATION Subcommand (e.g. .saqib 923001234567)
+    // 3. TARGET DESTINATION Subcommand (e.g. .ali 923001234567)
     let targetDestination = from;
     const potentialNum = sub.replace(/[^0-9]/g, '');
     if (potentialNum.length >= 10 && potentialNum.length <= 15) {
@@ -203,24 +204,20 @@ async function saqibLottieCommand(sock, from, msg, args = [], commandName = 'saq
 
     const stickerObj = buildStickerMessageObject();
 
-    // 4. REACTION MODE (Quoted message present OR user called .saqreact / .saqibreact)
+    // 4. REACTION MODE (Quoted message present OR user called .alireact)
     const isExplicitSend =
       sub === 'send' ||
       sub === 's' ||
-      cmd === 'saqsticker' ||
-      cmd === 'saqibsticker' ||
-      cmd === 'saqibsend' ||
-      cmd === 'saqsend' ||
+      cmd === 'alisticker' ||
+      cmd === 'alisend' ||
       cmd === 'sendlottie' ||
-      cmd === 'saqibdirect' ||
-      cmd === 'saqdirect';
+      cmd === 'alidirect';
 
     const isExplicitReact =
       sub === 'react' ||
       sub === 'r' ||
       sub === 'reaction' ||
-      cmd === 'saqreact' ||
-      cmd === 'saqibreact';
+      cmd === 'alireact';
 
     const hasQuoted = Boolean(stanzaId && (quoted || participant));
 
@@ -275,6 +272,11 @@ async function saqibLottieCommand(sock, from, msg, args = [], commandName = 'saq
           {}
         );
       }
+
+      // Auto-delete trigger command message if reacting to a quoted message (don't delete if reacting onto own trigger msg)
+      if (stanzaId) {
+        await autoDeleteCommandMessage(sock, from, msg);
+      }
       return;
     }
 
@@ -297,17 +299,19 @@ async function saqibLottieCommand(sock, from, msg, args = [], commandName = 'saq
       await sock
         .sendMessage(
           from,
-          { text: `✅ *Saqib Lottie Sticker forwarded to:* +${potentialNum}` },
+          { text: `✅ *ALI Lottie Sticker forwarded to:* +${potentialNum}` },
           { quoted: msg }
         )
         .catch(() => {});
     }
+
+    await autoDeleteCommandMessage(sock, from, msg);
   } catch (err) {
-    console.error('[SaqibLottie Command Error]:', err);
+    console.error('[AliLottie Command Error]:', err);
     await sock
       .sendMessage(
         from,
-        { text: `❌ *Saqib Sticker Error:* ${err.message}\n\n💡 Try *.saqib info* for help.` },
+        { text: `❌ *ALI Sticker Error:* ${err.message}\n\n💡 Try *.ali info* for help.` },
         { quoted: msg }
       )
       .catch(() => {});
@@ -315,7 +319,8 @@ async function saqibLottieCommand(sock, from, msg, args = [], commandName = 'saq
 }
 
 module.exports = {
-  saqibLottieCommand,
+  aliLottieCommand,
+  saqibLottieCommand: aliLottieCommand,
   getStickerSpec,
   buildStickerMessageObject,
   DEFAULT_LOTTIE_DATA,

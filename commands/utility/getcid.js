@@ -30,6 +30,10 @@ module.exports = {
         throw new Error('No channel information found.');
       }
 
+      if (meta && !meta.name && target?.forwardedName) {
+        meta.name = target.forwardedName;
+      }
+
       const card = channelTools.formatChannelInfoCard(meta, {
         jid,
         inviteCode: target?.inviteCode || meta?.invite || '',

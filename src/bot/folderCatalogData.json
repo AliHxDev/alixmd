@@ -1851,8 +1851,8 @@
         "channelstats"
       ],
       "sectionKey": "Channel",
-      "usage": ".chinfo <link|id|name>",
-      "description": "Details of a channel",
+      "usage": ".chinfo <link|id|name> (or reply to forwarded channel post)",
+      "description": "Get WhatsApp Channel Info, Profile Picture & Newsletter JID",
       "badge": "Channel",
       "featured": false
     },
@@ -6226,13 +6226,12 @@
     {
       "name": "jid",
       "aliases": [
-        "getjid",
         "jidinfo",
         "getnewsletter",
         "newsletterjid"
       ],
       "sectionKey": "General",
-      "usage": ".getjid [channel link | @newsletter | reply to forwarded post / user / @mention]",
+      "usage": ".jid [reply / @mention / channel link | @newsletter]",
       "description": "Get WhatsApp JID of any user, group, or Channel Info + Newsletter JID",
       "badge": "Core",
       "featured": false
@@ -11456,8 +11455,8 @@
         "channelid"
       ],
       "sectionKey": "Utility",
-      "usage": ".getcid <channel-invite-link>",
-      "description": "📢 Get WhatsApp Channel ID from invite link",
+      "usage": ".getcid <channel-invite-link> (or reply to forwarded channel post)",
+      "description": "📢 Get WhatsApp Channel Info, Profile Picture & Newsletter JID",
       "badge": "Tools",
       "featured": false
     },

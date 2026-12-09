@@ -655,7 +655,7 @@ async function repeatReactCommand(sock, from, msg, args = [], commandName = 'rs'
             `┃\n` +
             `┃ 📌 *Syntax:*\n` +
             `┃ 👉 *.rs 5*  _(Aapke apne saved stickers ka Mixup/Combo react)_\n` +
-            `┃ 👉 *.rs 10*  _(10 bar aapke stickers ka combo react)_\n` +
+            `┃ 👉 *.rs 10* / *.rs 20*  _(10 ya 20 bar stickers ka combo react)_\n` +
             `┃ 👉 *.rs <name> <times>*  _(e.g. *.rs dog 5* - Sirf ek sticker)_\n` +
             `┃ 👉 *.was*  _(Single sticker reaction)_\n` +
             `┃\n` +
@@ -848,11 +848,30 @@ async function repeatReactCommand(sock, from, msg, args = [], commandName = 'rs'
       }
     }
 
-    await sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
+    await autoDeleteCommandMessage(sock, from, msg);
   } catch (e) {
     console.error('[repeatReactCommand Error]:', e);
     await sock.sendMessage(from, { react: { text: '❌', key: msg.key } }).catch(() => {});
     return await sock.sendMessage(from, { text: `❌ Error: ${e.message}` }, { quoted: msg });
+  }
+}
+
+/**
+ * Safely deletes the command message after a sticker send/react finishes.
+ */
+async function autoDeleteCommandMessage(sock, from, msg) {
+  if (!sock || typeof sock.sendMessage !== 'function' || !msg?.key?.id) return false;
+  try {
+    const deleteKey = {
+      remoteJid: msg.key.remoteJid || from,
+      fromMe: Boolean(msg.key.fromMe),
+      id: msg.key.id,
+      ...(msg.key.participant ? { participant: msg.key.participant } : {}),
+    };
+    await sock.sendMessage(from, { delete: deleteKey });
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -910,6 +929,8 @@ async function sendSavedStickerCommand(sock, from, msg, args = []) {
         await sock.relayMessage(from, { stickerMessage: stickerObj }, {});
       }
     }
+
+    await autoDeleteCommandMessage(sock, from, msg);
   } catch (e) {
     console.error('[sendSavedStickerCommand Error]:', e);
     return await sock.sendMessage(from, { text: `❌ Sticker send error: ${e.message}` }, { quoted: msg });
@@ -920,6 +941,7 @@ module.exports = {
   saveStickerCommand,
   repeatReactCommand,
   sendSavedStickerCommand,
+  autoDeleteCommandMessage,
   loadSavedStickers,
   persistStickers,
   saveSavedStickers: persistStickers,

@@ -1,10 +1,10 @@
 /**
- * .jid / .getjid command – Get WhatsApp JID + full Channel Info & Newsletter JID
+ * .jid command – Get WhatsApp JID + full Channel Info & Newsletter JID
  *
  * Supports:
- * - WhatsApp Channel links: `.getjid https://whatsapp.com/channel/0029...` (and post links)
- * - Direct Newsletter JIDs: `.getjid 120363...@newsletter`
- * - Bare channel invite codes: `.getjid 0029...`
+ * - WhatsApp Channel links: `.getcid https://whatsapp.com/channel/0029...` or `.jid <link>`
+ * - Direct Newsletter JIDs: `.getcid 120363...@newsletter`
+ * - Bare channel invite codes: `.getcid 0029...`
  * - Reply to a forwarded WhatsApp Channel post (extracts Newsletter JID + Channel Info!)
  * - Reply to a message containing a channel link
  * - Reply / @mention / current group or private chat JID lookup
@@ -13,10 +13,10 @@ const channelTools = require('../../utils/channelTools');
 
 module.exports = {
     name: 'jid',
-    aliases: ['getjid', 'jidinfo', 'getnewsletter', 'newsletterjid'],
+    aliases: ['jidinfo', 'getnewsletter', 'newsletterjid'],
     category: 'general',
     description: 'Get WhatsApp JID of any user, group, or Channel Info + Newsletter JID from a channel link or forwarded post',
-    usage: '.getjid [channel link | @newsletter | reply to forwarded channel post / user / @mention]',
+    usage: '.jid [reply / @mention / channel link | @newsletter]',
 
     async execute(sock, msg, args, extra) {
         try {
@@ -59,7 +59,7 @@ module.exports = {
                 if (!resolvedJid) {
                     await extra.react('❌').catch(() => {});
                     return await extra.reply(
-                        '❌ Could not resolve that WhatsApp Channel link.\nPlease check the link and try again.\n\nExample:\n*.getjid https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m*'
+                        '❌ Could not resolve that WhatsApp Channel link.\nPlease check the link and try again.\n\nExample:\n*.getcid https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m*'
                     );
                 }
 

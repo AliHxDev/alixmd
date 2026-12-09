@@ -107,11 +107,13 @@ test('patched Baileys executeWMexQuery never throws SyntaxError on binary newsle
   assert.equal(res.__binaryResult, true);
 });
 
-test('.getjid / .jid command resolves full Channel Info + Newsletter JID from channel link even when newsletterMetadata throws JSON error', async () => {
+test('.getcid replaces .getjid and resolves full Channel Info + Newsletter JID from channel link even when newsletterMetadata throws JSON error', async () => {
   const { findFolderCommand, executeFolderCommand } = await import('../bot/folderCommandExecutor');
-  const foundGetJid = findFolderCommand('getjid');
-  assert.ok(foundGetJid);
-  assert.equal(foundGetJid.name, 'jid');
+  assert.equal(findFolderCommand('getjid'), undefined, 'Expected .getjid to be removed in favor of .getcid');
+  const foundGetCid = findFolderCommand('getcid');
+  assert.ok(foundGetCid);
+  assert.equal(foundGetCid.name, 'getcid');
+  assert.ok(findFolderCommand('jid'));
   assert.ok(findFolderCommand('getnewsletter'));
   assert.ok(findFolderCommand('chinfo'));
   assert.ok(findFolderCommand('chid'));
@@ -163,15 +165,15 @@ test('.getjid / .jid command resolves full Channel Info + Newsletter JID from ch
 
   const mockMsg: any = {
     key: { remoteJid: '923001234567@s.whatsapp.net', fromMe: false, id: 'm1' },
-    message: { conversation: '.getjid https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/142' },
+    message: { conversation: '.getcid https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/142' },
   };
 
-  await executeFolderCommand(foundGetJid, {
+  await executeFolderCommand(foundGetCid, {
     sock: mockSock,
     msg: mockMsg,
     args: ['https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/142'],
-    commandName: 'getjid',
-    rawText: '.getjid https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/142',
+    commandName: 'getcid',
+    rawText: '.getcid https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/142',
     remoteJid: '923001234567@s.whatsapp.net',
     senderJid: '923001234567@s.whatsapp.net',
     senderName: 'Test User',
@@ -192,10 +194,14 @@ test('.getjid / .jid command resolves full Channel Info + Newsletter JID from ch
   assert.match(textReply, /https:\/\/whatsapp\.com\/channel\/0029Vb78kB48kyyJDcRGII1m/);
 });
 
-test('.getjid extracts Newsletter JID & Channel Info when replying to a forwarded channel post, and preserves normal chat JID lookup', async () => {
+test('.getcid and .chinfo extract Newsletter JID & Channel Info from forwarded channel post, and .jid preserves normal chat JID lookup', async () => {
   const { findFolderCommand, executeFolderCommand } = await import('../bot/folderCommandExecutor');
-  const getJidCmd = findFolderCommand('getjid');
-  assert.ok(getJidCmd);
+  const getCidCmd = findFolderCommand('getcid');
+  const chInfoCmd = findFolderCommand('chinfo');
+  const jidCmd = findFolderCommand('jid');
+  assert.ok(getCidCmd);
+  assert.ok(chInfoCmd);
+  assert.ok(jidCmd);
 
   const sentFwd: any[] = [];
   const mockSock: any = {
@@ -218,12 +224,12 @@ test('.getjid extracts Newsletter JID & Channel Info when replying to a forwarde
     },
   };
 
-  // Case A: Reply to a forwarded WhatsApp Channel post
+  // Case A: Reply to a forwarded WhatsApp Channel post with .getcid
   const fwdMsg: any = {
     key: { remoteJid: '120363000000000000@g.us', fromMe: false, id: 'm2' },
     message: {
       extendedTextMessage: {
-        text: '.getjid',
+        text: '.getcid',
         contextInfo: {
           quotedMessage: {
             extendedTextMessage: {
@@ -242,12 +248,12 @@ test('.getjid extracts Newsletter JID & Channel Info when replying to a forwarde
     },
   };
 
-  await executeFolderCommand(getJidCmd, {
+  await executeFolderCommand(getCidCmd, {
     sock: mockSock,
     msg: fwdMsg,
     args: [],
-    commandName: 'getjid',
-    rawText: '.getjid',
+    commandName: 'getcid',
+    rawText: '.getcid',
     remoteJid: '120363000000000000@g.us',
     senderJid: '923001234567@s.whatsapp.net',
     senderName: 'Test User',
@@ -263,7 +269,7 @@ test('.getjid extracts Newsletter JID & Channel Info when replying to a forwarde
   assert.match(fwdText, /Ali Updates/);
   assert.match(fwdText, /#55/);
 
-  // Case B: Regular group chat with no channel context still returns group JID cleanly
+  // Case B: Regular group chat with .jid still returns group JID cleanly
   const sentPlain: any[] = [];
   const plainSock: any = {
     user: { id: '923000000001@s.whatsapp.net', name: 'ALI-MD TEST' },
@@ -274,14 +280,14 @@ test('.getjid extracts Newsletter JID & Channel Info when replying to a forwarde
   };
   const plainMsg: any = {
     key: { remoteJid: '120363000000000000@g.us', fromMe: false, id: 'm3' },
-    message: { conversation: '.getjid' },
+    message: { conversation: '.jid' },
   };
-  await executeFolderCommand(getJidCmd, {
+  await executeFolderCommand(jidCmd, {
     sock: plainSock,
     msg: plainMsg,
     args: [],
-    commandName: 'getjid',
-    rawText: '.getjid',
+    commandName: 'jid',
+    rawText: '.jid',
     remoteJid: '120363000000000000@g.us',
     senderJid: '923001234567@s.whatsapp.net',
     senderName: 'Test User',
@@ -295,10 +301,12 @@ test('.getjid extracts Newsletter JID & Channel Info when replying to a forwarde
   assert.equal(plainText, '120363000000000000@g.us');
 });
 
-test('.getcid sends channel profile picture (from picture direct_path or profilePictureUrl fallback) with Channel Info & Newsletter JID caption', async () => {
+test('.getcid and .chinfo both send channel profile picture (from picture direct_path or profilePictureUrl fallback) with Channel Info & Newsletter JID caption', async () => {
   const { findFolderCommand, executeFolderCommand } = await import('../bot/folderCommandExecutor');
   const getCidCmd = findFolderCommand('getcid');
+  const chInfoCmd = findFolderCommand('chinfo');
   assert.ok(getCidCmd);
+  assert.ok(chInfoCmd);
 
   const sent: any[] = [];
   const mockSock: any = {
@@ -352,7 +360,7 @@ test('.getcid sends channel profile picture (from picture direct_path or profile
   assert.match(imgMsg.content.caption, /MR ALI OFFICIAL/);
   assert.match(imgMsg.content.caption, /24,500/);
 
-  // Also test fallback to sock.profilePictureUrl when metadata omits picture
+  // Also test .chinfo with profilePictureUrl fallback when metadata omits picture
   const sentFallback: any[] = [];
   const fallbackSock: any = {
     user: { id: '923000000001@s.whatsapp.net', name: 'ALI-MD TEST' },
@@ -375,15 +383,15 @@ test('.getcid sends channel profile picture (from picture direct_path or profile
     },
   };
 
-  await executeFolderCommand(getCidCmd, {
+  await executeFolderCommand(chInfoCmd, {
     sock: fallbackSock,
     msg: {
-      key: { remoteJid: '923001234567@s.whatsapp.net', fromMe: false, id: 'm_cid_2' },
-      message: { conversation: '.getcid 120363401234123412@newsletter' },
+      key: { remoteJid: '923001234567@s.whatsapp.net', fromMe: false, id: 'm_chinfo_2' },
+      message: { conversation: '.chinfo 120363401234123412@newsletter' },
     },
     args: ['120363401234123412@newsletter'],
-    commandName: 'getcid',
-    rawText: '.getcid 120363401234123412@newsletter',
+    commandName: 'chinfo',
+    rawText: '.chinfo 120363401234123412@newsletter',
     remoteJid: '923001234567@s.whatsapp.net',
     senderJid: '923001234567@s.whatsapp.net',
     senderName: 'Test User',
@@ -395,8 +403,9 @@ test('.getcid sends channel profile picture (from picture direct_path or profile
   });
 
   const fallbackImgMsg = sentFallback.find((s) => s.content?.image);
-  assert.ok(fallbackImgMsg, 'Expected .getcid to fall back to profilePictureUrl when metadata omits picture');
+  assert.ok(fallbackImgMsg, 'Expected .chinfo to fall back to profilePictureUrl when metadata omits picture');
   assert.equal(fallbackImgMsg.content.image.url, 'https://pps.whatsapp.net/v/t61.24694-24/fallback-dp.jpg');
   assert.match(fallbackImgMsg.content.caption, /120363401234123412@newsletter/);
 });
+
 

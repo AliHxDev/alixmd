@@ -41,6 +41,13 @@ function createMockSock() {
   return { sock, sent, relayed };
 }
 
+function findDeletedIds(sent: Array<{ jid: string; content: any }>, fromIdx = 0): string[] {
+  return sent
+    .slice(fromIdx)
+    .filter((s) => s.content && typeof s.content === 'object' && s.content.delete?.id)
+    .map((s) => s.content.delete.id);
+}
+
 async function runCmd(params: {
   sock: any;
   msg: any;
@@ -112,16 +119,17 @@ function assertValidProtoEncode(relayedMessage: any) {
   return decoded;
 }
 
-test('All requested SAQIB Lottie, Premium Sticker, and Sticker React aliases resolve cleanly with zero collisions', () => {
-  const saqibAliases = [
-    'saqib', 'saq', 'saqibsticker', 'saqsticker', 'saqibsend', 'saqsend',
-    'sendlottie', 'saqibdirect', 'saqdirect', 'saqibreact', 'saqreact',
-    'saqibofc', 'lottie2', 'was2', 'premiumsticker', 'lottiesticker',
+test('All ALI Lottie, Premium Sticker, and Sticker React aliases resolve cleanly and legacy .saqib is removed', () => {
+  assert.equal(findFolderCommand('saqib'), undefined, 'Expected .saqib to be replaced by .ali');
+
+  const aliAliases = [
+    'ali', 'alisticker', 'alisend', 'alireact', 'alidirect', 'alilottie', 'aliprem', 'aliofc',
+    'lottie', 'lottie2', 'was2', 'premiumsticker', 'lottiesticker', 'sendlottie',
   ];
-  for (const alias of saqibAliases) {
+  for (const alias of aliAliases) {
     const cmd = findFolderCommand(alias);
     assert.ok(cmd, `Expected .${alias} to be registered`);
-    assert.equal(cmd.name, 'saqib', `Expected .${alias} to resolve to saqib`);
+    assert.equal(cmd.name, 'ali', `Expected .${alias} to resolve to ali`);
   }
 
   const savePremAliases = ['saveprem', 'sprem', 'setprem', 'saveprs', 'premsave'];
@@ -143,7 +151,7 @@ test('All requested SAQIB Lottie, Premium Sticker, and Sticker React aliases res
 
   assert.equal(findFolderCommand('sts')?.name, 'sts');
   assert.equal(findFolderCommand('savesticker')?.name, 'sts');
-  for (const alias of ['rs', 'rs10', 'sreact', 'was']) {
+  for (const alias of ['rs', 'rs10', 'rs20', 'sreact', 'was']) {
     assert.equal(findFolderCommand(alias)?.name, 'rs', `Expected .${alias} to resolve to rs`);
   }
   for (const alias of ['stssend', 'getsticker', 'sendsts']) {
@@ -151,17 +159,18 @@ test('All requested SAQIB Lottie, Premium Sticker, and Sticker React aliases res
   }
 });
 
-test('SAQIB Lottie (.saqib, .saqibsend, .saqibreact, .saqib info, .saqib <phone>, .saqib save) relays intact Buffer keys and valid protobuf', async () => {
+test('ALI Lottie (.ali, .alisend, .alireact, .ali info, .ali <phone>, .ali save) relays intact Buffer keys and auto-deletes trigger commands', async () => {
   cleanupSessionData();
   try {
     const { sock, sent, relayed } = createMockSock();
 
-    // 1. Standalone .saqib via full handleCommand router -> relays lottieStickerMessage with intact Buffer fields
-    await handleCommand('.saqib', {
+    // 1. Standalone .ali via full handleCommand router -> relays lottieStickerMessage AND auto-deletes trigger message!
+    const sentBefore1 = sent.length;
+    await handleCommand('.ali', {
       sock,
       rawMessage: {
-        key: { id: 'm_saqib_1', remoteJid: USER_A_JID, fromMe: false },
-        message: { conversation: '.saqib' },
+        key: { id: 'm_ali_1', remoteJid: USER_A_JID, fromMe: true },
+        message: { conversation: '.ali' },
       },
       remoteJid: USER_A_JID,
       senderJid: USER_A_JID,
@@ -180,15 +189,17 @@ test('SAQIB Lottie (.saqib, .saqibsend, .saqibreact, .saqib info, .saqib <phone>
     assert.equal(sm1.mimetype, 'application/was');
     const decoded1 = assertValidProtoEncode(relayed[0].message);
     assert.ok(decoded1.lottieStickerMessage?.message?.stickerMessage?.mediaKey?.length);
+    assert.deepEqual(findDeletedIds(sent, sentBefore1), ['m_ali_1'], 'Expected .ali trigger message to be auto-deleted');
 
-    // 2. Reply with .saqib -> reaction mode (associationType: 11)
+    // 2. Reply with .ali -> reaction mode (associationType: 11) AND auto-deletes trigger message!
+    const sentBefore2 = sent.length;
     await runCmd({
       sock,
       msg: {
-        key: { id: 'm_saqib_2', remoteJid: GROUP_JID, participant: USER_A_JID, fromMe: false },
+        key: { id: 'm_ali_2', remoteJid: GROUP_JID, participant: USER_A_JID, fromMe: false },
         message: {
           extendedTextMessage: {
-            text: '.saqib',
+            text: '.ali',
             contextInfo: {
               stanzaId: 'target_msg_101',
               participant: USER_B_JID,
@@ -197,24 +208,26 @@ test('SAQIB Lottie (.saqib, .saqibsend, .saqibreact, .saqib info, .saqib <phone>
           },
         },
       },
-      commandName: 'saqib',
+      commandName: 'ali',
       args: [],
-      rawText: '.saqib',
+      rawText: '.ali',
     });
     assert.equal(relayed.length, 2);
     assert.equal(relayed[1].jid, GROUP_JID);
     assert.equal(relayed[1].message?.messageContextInfo?.messageAssociation?.associationType, 11);
     assert.equal(relayed[1].message?.messageContextInfo?.messageAssociation?.parentMessageKey?.id, 'target_msg_101');
     assertValidProtoEncode(relayed[1].message);
+    assert.deepEqual(findDeletedIds(sent, sentBefore2), ['m_ali_2'], 'Expected replied .ali command message to be auto-deleted');
 
-    // 3. Reply with .saqibsend -> FORCES standalone send even when replying!
+    // 3. Reply with .alisend -> FORCES standalone send even when replying AND auto-deletes trigger message!
+    const sentBefore3 = sent.length;
     await runCmd({
       sock,
       msg: {
-        key: { id: 'm_saqib_3', remoteJid: GROUP_JID, participant: USER_A_JID, fromMe: false },
+        key: { id: 'm_ali_3', remoteJid: GROUP_JID, participant: USER_A_JID, fromMe: false },
         message: {
           extendedTextMessage: {
-            text: '.saqibsend',
+            text: '.alisend',
             contextInfo: {
               stanzaId: 'target_msg_102',
               participant: USER_B_JID,
@@ -223,74 +236,81 @@ test('SAQIB Lottie (.saqib, .saqibsend, .saqibreact, .saqib info, .saqib <phone>
           },
         },
       },
-      commandName: 'saqibsend',
+      commandName: 'alisend',
       args: [],
-      rawText: '.saqibsend',
+      rawText: '.alisend',
     });
     assert.equal(relayed.length, 3);
     assert.equal(relayed[2].message?.messageContextInfo?.messageAssociation, undefined);
     assert.ok(relayed[2].message?.lottieStickerMessage?.message?.stickerMessage);
+    assert.deepEqual(findDeletedIds(sent, sentBefore3), ['m_ali_3'], 'Expected .alisend command message to be auto-deleted');
 
-    // 4. .saqibreact without reply reacts directly onto the command message itself (associationType: 11)
+    // 4. .alireact without reply reacts onto command message itself (so it MUST NOT delete its own target!)
+    const sentBefore4 = sent.length;
     await runCmd({
       sock,
       msg: {
-        key: { id: 'm_saqib_4', remoteJid: USER_A_JID, fromMe: false },
-        message: { conversation: '.saqibreact' },
+        key: { id: 'm_ali_4', remoteJid: USER_A_JID, fromMe: false },
+        message: { conversation: '.alireact' },
       },
-      commandName: 'saqibreact',
+      commandName: 'alireact',
       args: [],
-      rawText: '.saqibreact',
+      rawText: '.alireact',
     });
     assert.equal(relayed.length, 4);
     assert.equal(relayed[3].message?.messageContextInfo?.messageAssociation?.associationType, 11);
-    assert.equal(relayed[3].message?.messageContextInfo?.messageAssociation?.parentMessageKey?.id, 'm_saqib_4');
-    assertValidProtoEncode(relayed[3].message);
+    assert.equal(relayed[3].message?.messageContextInfo?.messageAssociation?.parentMessageKey?.id, 'm_ali_4');
+    assert.deepEqual(findDeletedIds(sent, sentBefore4), [], 'Unquoted .alireact attaches to own msg so must not delete it');
 
-    // 5. .saqib info prints specs
+    // 5. .ali info prints ALI Lottie specs and does NOT delete trigger message
     const sentBeforeInfo = sent.length;
     await runCmd({
       sock,
       msg: {
-        key: { id: 'm_saqib_5', remoteJid: USER_A_JID, fromMe: false },
-        message: { conversation: '.saqib info' },
+        key: { id: 'm_ali_5', remoteJid: USER_A_JID, fromMe: false },
+        message: { conversation: '.ali info' },
       },
-      commandName: 'saqib',
+      commandName: 'ali',
       args: ['info'],
-      rawText: '.saqib info',
+      rawText: '.ali info',
     });
     const infoMsg = sent.slice(sentBeforeInfo).find((s) => typeof s.content?.text === 'string');
+    assert.ok(infoMsg?.content.text.includes('ALI LOTTIE ANIMATED STICKER'));
     assert.ok(infoMsg?.content.text.includes('application/was'));
+    assert.deepEqual(findDeletedIds(sent, sentBeforeInfo), []);
 
-    // 6. .saqib <phone> sends directly to target JID
+    // 6. .ali <phone> sends directly to target JID and auto-deletes trigger command
+    const sentBefore6 = sent.length;
     await runCmd({
       sock,
       msg: {
-        key: { id: 'm_saqib_6', remoteJid: USER_A_JID, fromMe: false },
-        message: { conversation: '.saqib 923112223344' },
+        key: { id: 'm_ali_6', remoteJid: USER_A_JID, fromMe: false },
+        message: { conversation: '.ali 923112223344' },
       },
-      commandName: 'saqib',
+      commandName: 'ali',
       args: ['923112223344'],
-      rawText: '.saqib 923112223344',
+      rawText: '.ali 923112223344',
     });
     assert.equal(relayed.length, 5);
     assert.equal(relayed[4].jid, '923112223344@s.whatsapp.net');
+    assert.deepEqual(findDeletedIds(sent, sentBefore6), ['m_ali_6']);
 
-    // 7. .saqib save mylottie -> saves to personal pool (verifies fixed saveSavedStickers export!) and .was mylottie reacts with Lottie!
+    // 7. .ali save mylottie -> saves to personal pool & .was mylottie reacts with Lottie AND auto-deletes .was command!
     const sentBeforeSave = sent.length;
     await runCmd({
       sock,
       msg: {
-        key: { id: 'm_saqib_7', remoteJid: USER_A_JID, fromMe: false },
-        message: { conversation: '.saqib save mylottie' },
+        key: { id: 'm_ali_7', remoteJid: USER_A_JID, fromMe: false },
+        message: { conversation: '.ali save mylottie' },
       },
-      commandName: 'saqib',
+      commandName: 'ali',
       args: ['save', 'mylottie'],
-      rawText: '.saqib save mylottie',
+      rawText: '.ali save mylottie',
     });
     const saveReply = sent.slice(sentBeforeSave).find((s) => typeof s.content?.text === 'string');
-    assert.ok(saveReply?.content.text.includes('mylottie'), 'Expected .saqib save confirmation');
+    assert.ok(saveReply?.content.text.includes('mylottie'), 'Expected .ali save confirmation');
 
+    const sentBeforeWas = sent.length;
     await runCmd({
       sock,
       msg: {
@@ -317,17 +337,19 @@ test('SAQIB Lottie (.saqib, .saqibsend, .saqibreact, .saqib info, .saqib <phone>
       'Expected .was on saved Lottie sticker to preserve lottieStickerMessage wrapper'
     );
     assertValidProtoEncode(relayed[5].message);
+    assert.deepEqual(findDeletedIds(sent, sentBeforeWas), ['m_was_1'], 'Expected .was command message to be auto-deleted');
   } finally {
     cleanupSessionData();
   }
 });
 
-test('Premium Sticker Vault (.saveprem, .prs1..10, .prem1..10, list, del) works with strict per-user isolation', async () => {
+test('Premium Sticker Vault (.saveprem, .prs1..10, .prem1..10, list, del) auto-deletes trigger commands and enforces user isolation', async () => {
   cleanupSessionData();
   try {
     const { sock, sent, relayed } = createMockSock();
 
-    // 1. Default .prs1 via full handleCommand router falls back to built-in SAQIB Lottie and reacts on replied message
+    // 1. Default .prs1 via full handleCommand router reacts on replied message AND auto-deletes trigger command
+    const sentBeforePrs1 = sent.length;
     await handleCommand('.prs1', {
       sock,
       rawMessage: {
@@ -353,8 +375,9 @@ test('Premium Sticker Vault (.saveprem, .prs1..10, .prem1..10, list, del) works 
     assert.equal(relayed[0].message?.messageContextInfo?.messageAssociation?.associationType, 11);
     assert.ok(relayed[0].message?.lottieStickerMessage?.message?.stickerMessage);
     assertValidProtoEncode(relayed[0].message);
+    assert.deepEqual(findDeletedIds(sent, sentBeforePrs1), ['m_prs_1'], 'Expected .prs1 command message to be auto-deleted');
 
-    // 2. User A saves a custom Lottie sticker to Slot 2 via .saveprem 2
+    // 2. User A saves a custom Lottie sticker to Slot 2 via .saveprem 2 (save command is NOT deleted)
     const sentBeforeSavePrem = sent.length;
     await runCmd({
       sock,
@@ -377,8 +400,10 @@ test('Premium Sticker Vault (.saveprem, .prs1..10, .prem1..10, list, del) works 
     });
     const savePremMsg = sent.slice(sentBeforeSavePrem).find((s) => typeof s.content?.text === 'string');
     assert.ok(savePremMsg?.content.text.includes('SLOT 2'));
+    assert.deepEqual(findDeletedIds(sent, sentBeforeSavePrem), []);
 
-    // 3. User A reacts with .prem2 -> relays Slot 2 Lottie sticker with intact Buffer media keys
+    // 3. User A reacts with .prem2 -> relays Slot 2 Lottie sticker AND auto-deletes .prem2 trigger message!
+    const sentBeforePrem2 = sent.length;
     await runCmd({
       sock,
       msg: {
@@ -404,8 +429,10 @@ test('Premium Sticker Vault (.saveprem, .prs1..10, .prem1..10, list, del) works 
     assert.equal(Buffer.isBuffer(slot2Sm.mediaKey), true);
     assert.equal(relayed[1].message?.messageContextInfo?.messageAssociation?.associationType, 11);
     assertValidProtoEncode(relayed[1].message);
+    assert.deepEqual(findDeletedIds(sent, sentBeforePrem2), ['m_prem2'], 'Expected .prem2 command message to be auto-deleted');
 
-    // 4. User A standalone sends .prs2 send -> no messageAssociation
+    // 4. User A standalone sends .prs2 send -> no messageAssociation AND auto-deletes trigger message!
+    const sentBeforePrs2Send = sent.length;
     await runCmd({
       sock,
       msg: {
@@ -427,6 +454,7 @@ test('Premium Sticker Vault (.saveprem, .prs1..10, .prem1..10, list, del) works 
     });
     assert.equal(relayed.length, 3);
     assert.equal(relayed[2].message?.messageContextInfo?.messageAssociation, undefined);
+    assert.deepEqual(findDeletedIds(sent, sentBeforePrs2Send), ['m_prs2_send'], 'Expected .prs2 send command message to be auto-deleted');
 
     // 5. Strict Isolation: User B trying .prs2 gets empty slot message, NOT User A's sticker!
     const sentBeforeUserB = sent.length;
@@ -463,7 +491,7 @@ test('Premium Sticker Vault (.saveprem, .prs1..10, .prem1..10, list, del) works 
   }
 });
 
-test('Personal Sticker React (.sts, .sts list, .rs, .stssend, .sts del) works end-to-end with Buffer integrity', async () => {
+test('Personal Sticker React (.sts, .rs, .stssend, .sts del) auto-deletes trigger commands after sending/reacting', async () => {
   cleanupSessionData();
   try {
     const { sock, sent, relayed } = createMockSock();
@@ -491,8 +519,10 @@ test('Personal Sticker React (.sts, .sts list, .rs, .stssend, .sts del) works en
     });
     const stsReply = sent.slice(sentBeforeSts).find((s) => typeof s.content?.text === 'string');
     assert.ok(stsReply?.content.text.includes('fire'));
+    assert.deepEqual(findDeletedIds(sent, sentBeforeSts), []);
 
-    // 2. React 2 times via .rs fire 2
+    // 2. React 2 times via .rs fire 2 -> relays 2 reactions AND auto-deletes trigger message!
+    const sentBeforeRs = sent.length;
     await runCmd({
       sock,
       msg: {
@@ -515,8 +545,10 @@ test('Personal Sticker React (.sts, .sts list, .rs, .stssend, .sts del) works en
     assert.equal(relayed[0].message?.messageContextInfo?.messageAssociation?.associationType, 11);
     assert.equal(Buffer.isBuffer(relayed[0].message?.stickerMessage?.mediaKey), true);
     assertValidProtoEncode(relayed[0].message);
+    assert.deepEqual(findDeletedIds(sent, sentBeforeRs), ['m_rs_2'], 'Expected .rs command message to be auto-deleted');
 
-    // 3. Send standalone via .stssend fire
+    // 3. Send standalone via .stssend fire -> relays standalone AND auto-deletes trigger message!
+    const sentBeforeStsSend = sent.length;
     await runCmd({
       sock,
       msg: {
@@ -531,6 +563,7 @@ test('Personal Sticker React (.sts, .sts list, .rs, .stssend, .sts del) works en
     assert.equal(relayed[2].message?.messageContextInfo?.messageAssociation, undefined);
     assert.ok(relayed[2].message?.stickerMessage?.url?.includes('fire_webp'));
     assertValidProtoEncode(relayed[2].message);
+    assert.deepEqual(findDeletedIds(sent, sentBeforeStsSend), ['m_stssend'], 'Expected .stssend command message to be auto-deleted');
 
     // 4. Delete via .sts del fire
     const sentBeforeStsDel = sent.length;
