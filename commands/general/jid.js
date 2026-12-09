@@ -1,79 +1,132 @@
 /**
- * .jid command – Get JID from reply / mention / current chat
+ * .jid / .getjid command – Get WhatsApp JID + full Channel Info & Newsletter JID
+ *
+ * Supports:
+ * - WhatsApp Channel links: `.getjid https://whatsapp.com/channel/0029...` (and post links)
+ * - Direct Newsletter JIDs: `.getjid 120363...@newsletter`
+ * - Bare channel invite codes: `.getjid 0029...`
+ * - Reply to a forwarded WhatsApp Channel post (extracts Newsletter JID + Channel Info!)
+ * - Reply to a message containing a channel link
+ * - Reply / @mention / current group or private chat JID lookup
  */
+const channelTools = require('../../utils/channelTools');
 
 module.exports = {
     name: 'jid',
-    aliases: ['getjid', 'jidinfo'],
+    aliases: ['getjid', 'jidinfo', 'getnewsletter', 'newsletterjid'],
     category: 'general',
-    description: 'Get WhatsApp JID of a user, group, or channel',
-    usage: '.jid (reply to message / @mention / direct)',
+    description: 'Get WhatsApp JID of any user, group, or Channel Info + Newsletter JID from a channel link or forwarded post',
+    usage: '.getjid [channel link | @newsletter | reply to forwarded channel post / user / @mention]',
 
     async execute(sock, msg, args, extra) {
         try {
+            const argsText = Array.isArray(args) ? args.join(' ').trim() : String(args || '').trim();
+
+            // ── 1. WhatsApp Channel / Newsletter detection (link, JID, invite code, forwarded post, or channel chat) ──
+            const channelTarget = channelTools.extractChannelTarget(msg, argsText);
+            if (channelTarget) {
+                await extra.react('🔍').catch(() => {});
+
+                let resolvedJid = channelTarget.jid || null;
+                let serverId = channelTarget.serverId || null;
+                let meta = null;
+
+                if (channelTarget.inviteCode) {
+                    const resolved = await channelTools.resolve(sock, channelTarget.inviteCode, { needMeta: true });
+                    resolvedJid = resolved.jid;
+                    meta = resolved.meta;
+                } else if (resolvedJid) {
+                    meta = await channelTools.metaByJid(sock, resolvedJid).catch(() => null);
+                    if (!meta) {
+                        meta = {
+                            id: resolvedJid,
+                            jid: resolvedJid,
+                            name: channelTarget.forwardedName || 'WhatsApp Channel',
+                            description: '',
+                            subscribers: 0,
+                            invite: '',
+                            verified: false,
+                            created: 0,
+                            role: '',
+                            pictureUrl: '',
+                            state: 'ACTIVE',
+                        };
+                    } else if (!meta.name && channelTarget.forwardedName) {
+                        meta.name = channelTarget.forwardedName;
+                    }
+                }
+
+                if (!resolvedJid) {
+                    await extra.react('❌').catch(() => {});
+                    return await extra.reply(
+                        '❌ Could not resolve that WhatsApp Channel link.\nPlease check the link and try again.\n\nExample:\n*.getjid https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m*'
+                    );
+                }
+
+                const card = channelTools.formatChannelInfoCard(meta, {
+                    jid: resolvedJid,
+                    inviteCode: channelTarget.inviteCode || meta?.invite || '',
+                    serverId,
+                    fallbackName: channelTarget.forwardedName || 'WhatsApp Channel',
+                });
+
+                // Send with channel profile image when available, with automatic text fallback
+                if (meta?.pictureUrl && typeof sock?.sendMessage === 'function') {
+                    try {
+                        await sock.sendMessage(
+                            extra.from || msg.key.remoteJid,
+                            {
+                                image: { url: meta.pictureUrl },
+                                caption: card,
+                            },
+                            { quoted: msg }
+                        );
+                        await extra.react('✅').catch(() => {});
+                        return;
+                    } catch {
+                        // Fall through to clean text reply
+                    }
+                }
+
+                await extra.reply(card);
+                await extra.react('✅').catch(() => {});
+                return;
+            }
+
+            // ── 2. Standard User / Group / Mention / Reply JID lookup ──
             let targetJid = null;
             let sourceType = '';
 
-            // 1. Priority: Quoted message (reply)
-            const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-            if (quoted) {
-                // Get the original message key from context
-                const quotedKey = msg.message.extendedTextMessage.contextInfo;
-                if (quotedKey.participant) {
-                    targetJid = quotedKey.participant; // Group participant who sent quoted msg
+            const ctx = msg.message?.extendedTextMessage?.contextInfo;
+            if (ctx?.quotedMessage) {
+                if (ctx.participant) {
+                    targetJid = ctx.participant;
                     sourceType = 'Reply (Sender)';
-                } else if (quotedKey.remoteJid) {
-                    targetJid = quotedKey.remoteJid;
+                } else if (ctx.remoteJid) {
+                    targetJid = ctx.remoteJid;
                     sourceType = targetJid.endsWith('@g.us') ? 'Reply (Group)' : 'Reply (User)';
                 }
             }
 
-            // 2. Next: Mentions (@user)
             if (!targetJid) {
-                const mentions = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
+                const mentions = ctx?.mentionedJid || [];
                 if (mentions.length > 0) {
-                    targetJid = mentions[0]; // First mentioned user
+                    targetJid = mentions[0];
                     sourceType = 'Mention';
                 }
             }
 
-            // 3. Fallback: Current chat
             if (!targetJid) {
                 targetJid = msg.key.remoteJid;
                 sourceType = targetJid.endsWith('@g.us') ? 'Current Group' : 'Private Chat';
             }
 
-            // Determine JID type and format info
-            const jidType = getJidType(targetJid);
-            const normalizedNumber = targetJid.split('@')[0].replace(/[^0-9]/g, '') || 'N/A';
-            const server = targetJid.split('@')[1] || 'unknown';
-
-            const response = `${targetJid}`;
-
-            
-
-            await extra.reply(response);
-            await extra.react('✅');
-
+            await extra.reply(`${targetJid}`);
+            await extra.react('✅').catch(() => {});
         } catch (error) {
             console.error('jid command error:', error);
-            await extra.reply(`❌ Error: ${error.message}`);
-            await extra.react('❌');
+            await extra.reply(`❌ Error: ${error.message || 'Could not fetch JID / channel info.'}`);
+            await extra.react('❌').catch(() => {});
         }
     }
 };
-
-/**
- * Determine human-readable JID type
- */
-function getJidType(jid) {
-    if (!jid) return 'Unknown';
-    if (jid === 'status@broadcast') return 'Status Broadcast';
-    if (jid.includes('@broadcast')) return 'Broadcast';
-    if (jid.includes('@newsletter')) return 'Newsletter';
-    if (jid.includes('@g.us')) return 'Group';
-    if (jid.includes('@s.whatsapp.net')) return 'User (WhatsApp)';
-    if (jid.includes('@lid')) return 'LID (Linked Device)';
-    if (jid.includes('@hosted')) return 'Hosted';
-    return 'Other';
-        }

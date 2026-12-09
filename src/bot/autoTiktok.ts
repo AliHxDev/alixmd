@@ -419,11 +419,23 @@ export function extractNewsletterFromMexPayload(
 
   const collect = (node: any, depth: number) => {
     if (!node || depth > 10) return;
+    if (Buffer.isBuffer(node) || node instanceof Uint8Array) {
+      const decoded = Buffer.isBuffer(node)
+        ? node.toString('utf8')
+        : Buffer.from(node.buffer, node.byteOffset, node.byteLength).toString('utf8');
+      collect(decoded, depth + 1);
+      return;
+    }
     if (typeof node === 'string') {
-      const m = node.match(/\b(120363\d{10,}@newsletter)\b/i);
-      if (m && m[1] && !seenJids.has(m[1])) {
-        seenJids.add(m[1]);
-        entries.push({ jid: m[1] });
+      const matches = node.match(/(120363\d{8,20}@newsletter|\d{14,22}@newsletter)/gi);
+      if (matches) {
+        for (const rawMatch of matches) {
+          const jid = rawMatch.toLowerCase();
+          if (jid && !seenJids.has(jid)) {
+            seenJids.add(jid);
+            entries.push({ jid });
+          }
+        }
       }
       return;
     }
@@ -435,7 +447,7 @@ export function extractNewsletterFromMexPayload(
 
     const rawId = node.id || node.jid || node.attrs?.jid || node.attrs?.id;
     const jid = normalizeNewsletterJid(typeof rawId === 'string' ? rawId : '');
-    if (jid && jid !== LEGACY_REMOVED_CHANNEL_JID && !seenJids.has(jid)) {
+    if (jid && (jid !== LEGACY_REMOVED_CHANNEL_JID || !cleanInvite) && !seenJids.has(jid)) {
       const thread = node.thread_metadata || node.metadata || node;
       const name = String(
         thread?.name?.text ||

@@ -6,32 +6,231 @@ const sessionContext = require('../lib/sessionContext.cjs');
 const gapMin = 2500;
 const gapMax = 5500;
 
+const NEWSLETTER_JID_REGEX = /(120363\d{8,20}@newsletter|\d{14,22}@newsletter)/i;
+const CHANNEL_LINK_REGEX = /(?:https?:\/\/)?(?:www\.)?(?:whatsapp\.com|wa\.me)\/channel\/([a-zA-Z0-9_-]{8,})(?:\/(\d+))?/i;
+
 function num(n) {
   return Number(n || 0).toLocaleString('en-US');
 }
 
 function ago(ts) {
   if (!ts) return '-';
-  const sec = Math.floor(Date.now() / 1000) - Number(ts);
+  const numTs = Number(ts);
+  if (!Number.isFinite(numTs) || numTs <= 0) return '-';
+  const secVal = numTs > 1e12 ? Math.floor(numTs / 1000) : numTs;
+  const sec = Math.floor(Date.now() / 1000) - secVal;
   if (sec < 60) return `${Math.max(0, sec)}s ago`;
   if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
   if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`;
   return `${Math.floor(sec / 86400)}d ago`;
 }
 
-function flat(m) {
-  if (!m) return null;
-  const tm = m.thread_metadata || m;
+function formatDate(ts) {
+  const numTs = Number(ts);
+  if (!Number.isFinite(numTs) || numTs <= 0) return '';
+  const ms = numTs > 1e12 ? numTs : numTs * 1000;
+  try {
+    return new Date(ms).toLocaleDateString('en-GB', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  } catch {
+    return '';
+  }
+}
+
+function decodeContentToUtf8(content) {
+  if (content === null || content === undefined) return '';
+  if (typeof content === 'string') return content;
+  if (Buffer.isBuffer(content)) return content.toString('utf8');
+  if (content instanceof Uint8Array) {
+    return Buffer.from(content.buffer, content.byteOffset, content.byteLength).toString('utf8');
+  }
+  if (content instanceof ArrayBuffer) {
+    return Buffer.from(content).toString('utf8');
+  }
+  if (ArrayBuffer.isView(content)) {
+    return Buffer.from(content.buffer, content.byteOffset, content.byteLength).toString('utf8');
+  }
+  return String(content);
+}
+
+function parseMexPayloadSafely(content) {
+  const rawText = decodeContentToUtf8(content);
+  const trimmed = rawText.trim();
+  if (!trimmed) return { data: null, rawText, isBinaryFallback: false, extractedJid: null };
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const data = JSON.parse(trimmed);
+      const jidMatch = rawText.match(NEWSLETTER_JID_REGEX);
+      return {
+        data,
+        rawText,
+        isBinaryFallback: false,
+        extractedJid: jidMatch ? jidMatch[1].toLowerCase() : null,
+      };
+    } catch {}
+  }
+
+  const firstBrace = rawText.indexOf('{');
+  const lastBrace = rawText.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      const data = JSON.parse(rawText.slice(firstBrace, lastBrace + 1));
+      const jidMatch = rawText.match(NEWSLETTER_JID_REGEX);
+      return {
+        data,
+        rawText,
+        isBinaryFallback: false,
+        extractedJid: jidMatch ? jidMatch[1].toLowerCase() : null,
+      };
+    } catch {}
+  }
+
+  const jidMatch = rawText.match(NEWSLETTER_JID_REGEX);
   return {
-    id: m.id || m.jid,
-    jid: m.id || m.jid,
-    name: tm.name?.text || tm.name || m.name || '',
-    description: tm.description?.text || tm.description || m.description || '',
-    subscribers: Number(tm.subscribers_count || m.subscribers || 0),
-    invite: tm.invite || m.invite || '',
-    verified: tm.verification === 'VERIFIED' || Boolean(m.verified),
-    created: tm.creation_time || m.created || 0,
-    role: m.viewer_metadata?.role || m.role || '',
+    data: null,
+    rawText,
+    isBinaryFallback: true,
+    extractedJid: jidMatch ? jidMatch[1].toLowerCase() : null,
+  };
+}
+
+function resolvePictureUrl(rawPicture, rawPreview) {
+  for (const item of [rawPicture, rawPreview]) {
+    if (!item) continue;
+    if (typeof item === 'string') {
+      const s = item.trim();
+      if (/^https?:\/\//i.test(s)) return s;
+      if (s.startsWith('/')) return `https://pps.whatsapp.net${s}`;
+    } else if (typeof item === 'object') {
+      const url = item.url || item.fullUrl || item.preview;
+      if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) return url.trim();
+      const dp = item.direct_path || item.directPath;
+      if (typeof dp === 'string' && dp.trim()) {
+        return dp.startsWith('http') ? dp.trim() : `https://pps.whatsapp.net${dp.startsWith('/') ? '' : '/'}${dp.trim()}`;
+      }
+    }
+  }
+  return '';
+}
+
+function flat(m, fallbackInvite = '', fallbackJid = '') {
+  if (!m && !fallbackJid) return null;
+
+  if (typeof m === 'string' || Buffer.isBuffer(m) || m instanceof Uint8Array) {
+    const parsed = parseMexPayloadSafely(m);
+    if (parsed.data) return flat(parsed.data, fallbackInvite, fallbackJid);
+    const jid = parsed.extractedJid || (/@newsletter$/i.test(String(fallbackJid)) ? String(fallbackJid).toLowerCase() : '');
+    if (!jid) return null;
+    return {
+      id: jid,
+      jid,
+      name: '',
+      description: '',
+      subscribers: 0,
+      invite: String(fallbackInvite || '').trim(),
+      verified: false,
+      created: 0,
+      role: '',
+      pictureUrl: '',
+      state: 'ACTIVE',
+    };
+  }
+
+  // Walk nested objects (e.g. MEX GraphQL { data: { xwa2_newsletter: { ... } } } or XML IQ)
+  let bestNode = null;
+  let bestScore = -1;
+  let discoveredJid = '';
+
+  const walk = (node, depth) => {
+    if (!node || depth > 10) return;
+    if (typeof node === 'string') {
+      if (!discoveredJid) {
+        const jm = node.match(NEWSLETTER_JID_REGEX);
+        if (jm) discoveredJid = jm[1].toLowerCase();
+      }
+      return;
+    }
+    if (Buffer.isBuffer(node) || node instanceof Uint8Array) {
+      if (!discoveredJid) {
+        const jm = decodeContentToUtf8(node).match(NEWSLETTER_JID_REGEX);
+        if (jm) discoveredJid = jm[1].toLowerCase();
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    if (typeof node !== 'object') return;
+
+    const rawId = node.id || node.jid || node.newsletter_id || node.attrs?.jid || node.attrs?.id;
+    const jid = typeof rawId === 'string' && /@newsletter$/i.test(rawId.trim()) ? rawId.trim().toLowerCase() : '';
+    const tm = node.thread_metadata || node.metadata || node;
+    const hasName = Boolean(tm?.name?.text || (typeof tm?.name === 'string' && tm.name.trim()));
+    const hasDesc = Boolean(tm?.description?.text || (typeof tm?.description === 'string' && tm.description.trim()));
+    const hasSubs = tm?.subscribers_count !== undefined || node.subscribers !== undefined || node.subscriberCount !== undefined;
+    const hasInvite = Boolean(tm?.invite || node.invite);
+
+    if (jid) {
+      if (!discoveredJid) discoveredJid = jid;
+      const score = 10 + (hasName ? 4 : 0) + (hasDesc ? 2 : 0) + (hasSubs ? 3 : 0) + (hasInvite ? 2 : 0) + (node.thread_metadata ? 3 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        bestNode = node;
+      }
+    }
+
+    for (const val of Object.values(node)) {
+      if (val && (typeof val === 'object' || typeof val === 'string')) walk(val, depth + 1);
+    }
+  };
+
+  walk(m, 0);
+
+  const target = bestNode || (m && typeof m === 'object' ? m : {});
+  const tm = target.thread_metadata || target.metadata || target;
+  const rawId = target.id || target.jid || target.newsletter_id || target.attrs?.jid || target.attrs?.id || discoveredJid || fallbackJid || '';
+  let id = '';
+  if (typeof rawId === 'string' && /@newsletter$/i.test(rawId.trim())) {
+    id = rawId.trim().toLowerCase();
+  } else {
+    const jm = String(rawId || '').match(NEWSLETTER_JID_REGEX);
+    if (jm) id = jm[1].toLowerCase();
+  }
+  if (!id) return null;
+
+  const subsRaw = tm?.subscribers_count ?? target.subscribers ?? target.subscriberCount ?? 0;
+  const createdRaw = tm?.creation_time ?? target.creation_time ?? target.creationTime ?? target.created ?? 0;
+  const verRaw = String(tm?.verification || target.verification || '').toUpperCase();
+
+  return {
+    id,
+    jid: id,
+    name: String(
+      tm?.name?.text ||
+        (typeof tm?.name === 'string' ? tm.name : '') ||
+        target.name?.text ||
+        (typeof target.name === 'string' ? target.name : '') ||
+        ''
+    ).trim(),
+    description: String(
+      tm?.description?.text ||
+        (typeof tm?.description === 'string' ? tm.description : '') ||
+        target.description?.text ||
+        (typeof target.description === 'string' ? target.description : '') ||
+        ''
+    ).trim(),
+    subscribers: Number.isFinite(Number(subsRaw)) ? Number(subsRaw) : 0,
+    invite: String(tm?.invite || target.invite || target.attrs?.invite || fallbackInvite || '').trim(),
+    verified: verRaw === 'VERIFIED' || Boolean(target.verified),
+    created: Number.isFinite(Number(createdRaw)) ? Number(createdRaw) : 0,
+    role: String(target.viewer_metadata?.role || target.role || '').trim(),
+    pictureUrl: resolvePictureUrl(tm?.picture || target.picture || target.image, tm?.preview || target.preview),
+    state: String(target.state?.type || target.state || 'ACTIVE').trim(),
   };
 }
 
@@ -62,10 +261,311 @@ function saveSaved(obj) {
   } catch {}
 }
 
+function withTimeout(promise, ms, label = 'Timeout') {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(label)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+async function runSafeMexQuery(sock, queryId, variables, timeoutMs = 4500) {
+  if (typeof sock?.query !== 'function') return null;
+  const msgTag =
+    typeof sock.generateMessageTag === 'function'
+      ? sock.generateMessageTag()
+      : `mex_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const iq = await withTimeout(
+    sock.query({
+      tag: 'iq',
+      attrs: {
+        id: msgTag,
+        type: 'get',
+        to: 's.whatsapp.net',
+        xmlns: 'w:mex',
+      },
+      content: [
+        {
+          tag: 'query',
+          attrs: { query_id: queryId },
+          content: Buffer.from(JSON.stringify({ variables }), 'utf-8'),
+        },
+      ],
+    }),
+    timeoutMs,
+    'MEX channel query timeout'
+  );
+  const children = Array.isArray(iq?.content) ? iq.content : [];
+  const resultNode = children.find((c) => c?.tag === 'result');
+  if (resultNode?.content) {
+    const parsed = parseMexPayloadSafely(resultNode.content);
+    if (parsed.data) return parsed.data;
+    return {
+      id: parsed.extractedJid,
+      jid: parsed.extractedJid,
+      __rawText: parsed.rawText,
+      iq,
+    };
+  }
+  return iq;
+}
+
 async function metaByJid(sock, jid) {
-  if (!sock?.newsletterMetadata) return null;
-  const raw = await sock.newsletterMetadata('jid', jid);
-  return flat(raw);
+  const cleanJid = String(jid || '').trim().toLowerCase();
+  if (!cleanJid || !cleanJid.endsWith('@newsletter')) return null;
+
+  // Strategy 1: Baileys built-in newsletterMetadata('jid', jid)
+  if (typeof sock?.newsletterMetadata === 'function') {
+    try {
+      const raw = await withTimeout(sock.newsletterMetadata('jid', cleanJid), 4500, 'newsletterMetadata jid timeout');
+      const parsed = flat(raw, '', cleanJid);
+      if (parsed?.jid) return parsed;
+    } catch {}
+  }
+
+  // Strategy 2: Direct binary-safe w:mex metadata lookup by JID
+  for (const qid of ['6620195908089573', '6563316087068696', '29204558215804877']) {
+    try {
+      const raw = await runSafeMexQuery(sock, qid, {
+        input: { key: cleanJid, type: 'JID' },
+        fetch_creation_time: true,
+        fetch_full_image: true,
+        fetch_viewer_metadata: true,
+      });
+      const parsed = flat(raw, '', cleanJid);
+      if (parsed?.jid && (parsed.name || parsed.subscribers > 0 || parsed.invite)) return parsed;
+    } catch {}
+  }
+
+  return null;
+}
+
+async function resolveByInviteMultiStrategy(sock, code) {
+  const cleanCode = String(code || '').trim();
+  if (!cleanCode) return null;
+
+  let bestMeta = null;
+
+  // Strategy 1: Baileys built-in newsletterMetadata('invite', code)
+  if (typeof sock?.newsletterMetadata === 'function') {
+    try {
+      const raw = await withTimeout(sock.newsletterMetadata('invite', cleanCode), 4500, 'newsletterMetadata invite timeout');
+      const parsed = flat(raw, cleanCode);
+      if (parsed?.jid) {
+        bestMeta = parsed;
+        if (parsed.name || parsed.subscribers > 0) return parsed;
+      }
+    } catch {}
+  }
+
+  // Strategy 2: Direct binary-safe w:mex invite lookup with rotated query IDs
+  for (const qid of ['6620195908089573', '6563316087068696', '29204558215804877']) {
+    try {
+      const raw = await runSafeMexQuery(sock, qid, {
+        input: { key: cleanCode, type: 'INVITE' },
+        fetch_creation_time: true,
+        fetch_full_image: true,
+        fetch_viewer_metadata: true,
+      });
+      const parsed = flat(raw, cleanCode);
+      if (parsed?.jid) {
+        bestMeta = parsed;
+        if (parsed.name || parsed.subscribers > 0) return parsed;
+      }
+    } catch {}
+  }
+
+  // Strategy 3: newsletterFetchMessages('invite', code, 1) XML IQ fallback
+  if (!bestMeta?.jid && typeof sock?.newsletterFetchMessages === 'function') {
+    try {
+      const xmlRes = await withTimeout(sock.newsletterFetchMessages('invite', cleanCode, 1), 4000, 'newsletterFetchMessages timeout');
+      const parsed = flat(xmlRes, cleanCode);
+      if (parsed?.jid) bestMeta = parsed;
+    } catch {}
+  }
+
+  // Strategy 4: Classic XML newsletter IQ fallback
+  if (!bestMeta?.jid && typeof sock?.query === 'function') {
+    try {
+      const msgTag = typeof sock.generateMessageTag === 'function' ? sock.generateMessageTag() : `nl_${Date.now()}`;
+      const iq = await withTimeout(
+        sock.query({
+          tag: 'iq',
+          attrs: { id: msgTag, type: 'get', to: 's.whatsapp.net', xmlns: 'newsletter' },
+          content: [{ tag: 'query', attrs: { type: 'invite', key: cleanCode } }],
+        }),
+        3500,
+        'XML newsletter IQ timeout'
+      );
+      const parsed = flat(iq, cleanCode);
+      if (parsed?.jid) bestMeta = parsed;
+    } catch {}
+  }
+
+  // Enrich minimal binary/XML JID result with JID metadata lookup
+  if (bestMeta?.jid && !bestMeta.name) {
+    try {
+      const enriched = await metaByJid(sock, bestMeta.jid);
+      if (enriched) {
+        bestMeta = {
+          ...bestMeta,
+          ...enriched,
+          invite: enriched.invite || bestMeta.invite || cleanCode,
+        };
+      }
+    } catch {}
+  }
+
+  return bestMeta;
+}
+
+/**
+ * Extracts channel intent (link, @newsletter JID, invite code, or forwarded channel post info)
+ * from command arguments and/or replied message context.
+ */
+function extractChannelTarget(msg, argsText = '') {
+  const cleanArgs = String(argsText || '').trim();
+
+  // 1. Channel link in args
+  const argLink = cleanArgs.match(CHANNEL_LINK_REGEX);
+  if (argLink) {
+    return {
+      source: 'link',
+      inviteCode: argLink[1],
+      serverId: argLink[2] || null,
+      jid: null,
+      forwardedName: '',
+    };
+  }
+
+  // 2. Direct @newsletter JID in args
+  const argJid = cleanArgs.match(NEWSLETTER_JID_REGEX);
+  if (argJid) {
+    return {
+      source: 'jid',
+      inviteCode: null,
+      serverId: null,
+      jid: argJid[1].toLowerCase(),
+      forwardedName: '',
+    };
+  }
+
+  // 3. Bare channel invite code (starts with 0029...)
+  if (/^0029[a-zA-Z0-9_-]{10,30}$/.test(cleanArgs)) {
+    return {
+      source: 'code',
+      inviteCode: cleanArgs,
+      serverId: null,
+      jid: null,
+      forwardedName: '',
+    };
+  }
+
+  // 4. Replied message context (forwarded channel post OR channel link inside replied message)
+  const msgContent = msg?.message || {};
+  const ctx =
+    msgContent?.extendedTextMessage?.contextInfo ||
+    msgContent?.imageMessage?.contextInfo ||
+    msgContent?.videoMessage?.contextInfo ||
+    msgContent?.documentMessage?.contextInfo ||
+    null;
+
+  if (ctx?.quotedMessage) {
+    const q = ctx.quotedMessage;
+    const qInner =
+      q.ephemeralMessage?.message ||
+      q.viewOnceMessage?.message ||
+      q.viewOnceMessageV2?.message ||
+      q;
+
+    // 4a. Check forwardedNewsletterMessageInfo on quoted message itself
+    const qNodes = [
+      qInner?.extendedTextMessage,
+      qInner?.imageMessage,
+      qInner?.videoMessage,
+      qInner?.audioMessage,
+      qInner?.documentMessage,
+      qInner?.stickerMessage,
+      qInner?.newsletterAdminInviteMessage,
+    ];
+    for (const node of qNodes) {
+      const fwd = node?.contextInfo?.forwardedNewsletterMessageInfo;
+      if (fwd?.newsletterJid) {
+        return {
+          source: 'forwarded',
+          inviteCode: null,
+          serverId: fwd.serverMessageId ? String(fwd.serverMessageId) : null,
+          jid: String(fwd.newsletterJid).trim().toLowerCase(),
+          forwardedName: String(fwd.newsletterName || '').trim(),
+        };
+      }
+      if (node?.newsletterJid) {
+        return {
+          source: 'invite_card',
+          inviteCode: null,
+          serverId: null,
+          jid: String(node.newsletterJid).trim().toLowerCase(),
+          forwardedName: String(node.newsletterName || '').trim(),
+        };
+      }
+    }
+
+    // 4b. Check text/caption of quoted message for a channel link or @newsletter JID
+    const qText = String(
+      qInner?.conversation ||
+        qInner?.extendedTextMessage?.text ||
+        qInner?.imageMessage?.caption ||
+        qInner?.videoMessage?.caption ||
+        qInner?.documentMessage?.caption ||
+        ''
+    );
+    const qLink = qText.match(CHANNEL_LINK_REGEX);
+    if (qLink) {
+      return {
+        source: 'quoted_link',
+        inviteCode: qLink[1],
+        serverId: qLink[2] || null,
+        jid: null,
+        forwardedName: '',
+      };
+    }
+    const qJid = qText.match(NEWSLETTER_JID_REGEX);
+    if (qJid) {
+      return {
+        source: 'quoted_jid',
+        inviteCode: null,
+        serverId: null,
+        jid: qJid[1].toLowerCase(),
+        forwardedName: '',
+      };
+    }
+  }
+
+  // 5. Command sent inside a channel or with forwardedNewsletterMessageInfo on the command msg itself
+  const ownFwd = ctx?.forwardedNewsletterMessageInfo;
+  if (ownFwd?.newsletterJid) {
+    return {
+      source: 'forwarded',
+      inviteCode: null,
+      serverId: ownFwd.serverMessageId ? String(ownFwd.serverMessageId) : null,
+      jid: String(ownFwd.newsletterJid).trim().toLowerCase(),
+      forwardedName: String(ownFwd.newsletterName || '').trim(),
+    };
+  }
+
+  if (typeof msg?.key?.remoteJid === 'string' && msg.key.remoteJid.endsWith('@newsletter')) {
+    return {
+      source: 'current_channel',
+      inviteCode: null,
+      serverId: null,
+      jid: msg.key.remoteJid.toLowerCase(),
+      forwardedName: '',
+    };
+  }
+
+  return null;
 }
 
 async function resolve(sock, input, opts = {}) {
@@ -74,29 +574,102 @@ async function resolve(sock, input, opts = {}) {
   let serverId = null;
   let meta = null;
 
-  const linkMatch = clean.match(/whatsapp\.com\/channel\/([\w-]+)(?:\/(\d+))?/i);
+  const linkMatch = clean.match(CHANNEL_LINK_REGEX);
   if (linkMatch) {
     const code = linkMatch[1];
     serverId = linkMatch[2] || null;
-    if (sock?.newsletterMetadata) {
-      meta = flat(await sock.newsletterMetadata('invite', code));
-      jid = meta?.jid || null;
-    }
-  } else if (/@newsletter$/i.test(clean)) {
-    jid = clean.toLowerCase();
+    meta = await resolveByInviteMultiStrategy(sock, code);
+    jid = meta?.jid || null;
+  } else if (NEWSLETTER_JID_REGEX.test(clean)) {
+    const jm = clean.match(NEWSLETTER_JID_REGEX);
+    jid = jm[1].toLowerCase();
+  } else if (/^0029[a-zA-Z0-9_-]{10,30}$/.test(clean)) {
+    meta = await resolveByInviteMultiStrategy(sock, clean);
+    jid = meta?.jid || null;
   } else if (clean && loadSaved()[clean.toLowerCase()]) {
     jid = loadSaved()[clean.toLowerCase()].jid;
   } else if (!clean) {
     jid = config.newsletterJid;
   }
 
-  if (!jid) throw new Error('Could not resolve channel JID.');
-  if (opts.needMeta && !meta) {
+  if (!jid) throw new Error('Could not resolve channel JID. Please verify the channel link and try again.');
+
+  if (opts.needMeta && (!meta || !meta.name)) {
     try {
-      meta = await metaByJid(sock, jid);
+      const fetched = await metaByJid(sock, jid);
+      if (fetched) {
+        meta = {
+          ...(meta || {}),
+          ...fetched,
+          invite: fetched.invite || meta?.invite || (linkMatch ? linkMatch[1] : ''),
+        };
+      }
     } catch {}
   }
+
+  if (!meta) {
+    meta = {
+      id: jid,
+      jid,
+      name: '',
+      description: '',
+      subscribers: 0,
+      invite: linkMatch ? linkMatch[1] : '',
+      verified: false,
+      created: 0,
+      role: '',
+      pictureUrl: '',
+      state: 'ACTIVE',
+    };
+  }
+
   return { jid, serverId, meta };
+}
+
+function formatChannelInfoCard(meta, opts = {}) {
+  const m = meta || {};
+  const jid = m.jid || m.id || opts.jid || 'N/A';
+  const name = m.name || opts.fallbackName || 'WhatsApp Channel';
+  const verifiedBadge = m.verified ? '✅ Verified' : 'Standard';
+  const followers = typeof m.subscribers === 'number' && m.subscribers > 0 ? num(m.subscribers) : 'N/A';
+  const inviteCode = m.invite || opts.inviteCode || '';
+  const inviteUrl = inviteCode ? `https://whatsapp.com/channel/${inviteCode}` : '';
+  const createdStr = m.created ? `${formatDate(m.created)} (${ago(m.created)})` : '';
+  const postId = opts.serverId || '';
+  const desc = m.description ? String(m.description).trim().slice(0, 450) : '';
+  const botName = config.botName || 'MR ALI MD';
+
+  const lines = [
+    `╭───〔 📢 *CHANNEL INFO & JID* 〕`,
+    `│ 🏷️ *Name:* ${name}`,
+    `│ 🆔 *Newsletter JID:* \`${jid}\``,
+    `│ 👥 *Followers:* ${followers}`,
+    `│ 🛡️ *Status:* ${verifiedBadge}${m.state && m.state !== 'ACTIVE' ? ` (${m.state})` : ''}`,
+  ];
+
+  if (inviteUrl) {
+    lines.push(`│ 🔗 *Channel Link:* ${inviteUrl}`);
+  }
+  if (inviteCode) {
+    lines.push(`│ 🔑 *Invite Code:* \`${inviteCode}\``);
+  }
+  if (postId) {
+    lines.push(`│ 📰 *Post ID:* #${postId}`);
+  }
+  if (createdStr) {
+    lines.push(`│ 📅 *Created:* ${createdStr}`);
+  }
+  if (m.role) {
+    lines.push(`│ 👤 *Your Role:* ${m.role}`);
+  }
+  lines.push(`╰────────────────────────`);
+
+  if (desc) {
+    lines.push('', `📝 *Description:*\n${desc}`);
+  }
+
+  lines.push('', `> ⚡ _Powered by ${botName}_`);
+  return lines.join('\n');
 }
 
 module.exports = {
@@ -104,10 +677,17 @@ module.exports = {
   gapMax,
   num,
   ago,
+  formatDate,
+  decodeContentToUtf8,
+  parseMexPayloadSafely,
+  resolvePictureUrl,
   flat,
   postsOf,
   loadSaved,
   saveSaved,
   metaByJid,
+  resolveByInviteMultiStrategy,
+  extractChannelTarget,
   resolve,
+  formatChannelInfoCard,
 };

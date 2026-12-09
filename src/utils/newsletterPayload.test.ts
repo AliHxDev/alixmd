@@ -1,0 +1,295 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import {
+  decodeBinaryContentToUtf8,
+  parseMexPayloadSafely,
+  extractRichNewsletterMeta,
+  isBenignNewsletterFollowError,
+} from './newsletterPayload';
+import { extractNewsletterFromMexPayload } from '../bot/autoTiktok';
+
+const require = createRequire(import.meta.url);
+
+test('parseMexPayloadSafely handles binary protobuf payload starting with control byte + ":12036340..." without throwing SyntaxError', () => {
+  // Exact failure shape reported by user: Unexpected token ' ', " :12036340"... is not valid JSON
+  const binaryBuf = Buffer.from('\x12:120363403978278535@newsletter\x1a\x0bMR ALI TEST', 'utf8');
+  const res = parseMexPayloadSafely(binaryBuf);
+
+  assert.equal(res.isBinaryFallback, true);
+  assert.equal(res.data, null);
+  assert.equal(res.extractedJid, '120363403978278535@newsletter');
+});
+
+test('parseMexPayloadSafely handles Uint8Array JSON and binary-prefixed JSON slices safely', () => {
+  const jsonBytes = new Uint8Array(
+    Buffer.from(
+      JSON.stringify({
+        data: {
+          xwa2_newsletter: {
+            id: '120363409988776655@newsletter',
+            thread_metadata: {
+              name: { text: 'Ali Tech Channel' },
+              subscribers_count: '4210',
+              verification: 'VERIFIED',
+              invite: '0029Vb78kB48kyyJDcRGII1m',
+            },
+          },
+        },
+      }),
+      'utf8'
+    )
+  );
+  const parsed = parseMexPayloadSafely(jsonBytes);
+  assert.equal(parsed.isBinaryFallback, false);
+  assert.equal(parsed.extractedJid, '120363409988776655@newsletter');
+  assert.equal(parsed.data?.data?.xwa2_newsletter?.id, '120363409988776655@newsletter');
+
+  // Leading binary framing bytes before valid JSON
+  const framed = Buffer.from('\x01\x02{"id":"120363401122334455@newsletter","name":"Framed"}\x00', 'utf8');
+  const framedRes = parseMexPayloadSafely(framed);
+  assert.equal(framedRes.isBinaryFallback, false);
+  assert.equal(framedRes.data?.id, '120363401122334455@newsletter');
+
+  // Rich metadata extraction from nested MEX payload
+  const rich = extractRichNewsletterMeta(parsed.data);
+  assert.ok(rich);
+  assert.equal(rich.jid, '120363409988776655@newsletter');
+  assert.equal(rich.name, 'Ali Tech Channel');
+  assert.equal(rich.subscribers, 4210);
+  assert.equal(rich.verified, true);
+  assert.equal(rich.invite, '0029Vb78kB48kyyJDcRGII1m');
+});
+
+test('extractNewsletterFromMexPayload decodes raw Buffer/Uint8Array binary responses containing @newsletter', () => {
+  const binaryBuf = Buffer.from('\x0a:120363405566778899@newsletter\x12\x05hello', 'utf8');
+  const extracted = extractNewsletterFromMexPayload(binaryBuf, '0029Vb78kB48kyyJDcRGII1m');
+  assert.ok(extracted);
+  assert.equal(extracted.jid, '120363405566778899@newsletter');
+
+  const uint8 = new Uint8Array(binaryBuf);
+  assert.equal(decodeBinaryContentToUtf8(uint8).includes('120363405566778899@newsletter'), true);
+});
+
+test('isBenignNewsletterFollowError recognizes both 409 already-following and binary JSON.parse errors', () => {
+  assert.equal(isBenignNewsletterFollowError(new Error('already subscribed (409)')), true);
+  assert.equal(
+    isBenignNewsletterFollowError(new SyntaxError(`Unexpected token '\x12', "\x12:12036340"... is not valid JSON`)),
+    true
+  );
+  assert.equal(isBenignNewsletterFollowError(new Error('Network connection reset')), false);
+});
+
+test('patched Baileys executeWMexQuery never throws SyntaxError on binary newsletter result node', async () => {
+  const mexMod = await import('@whiskeysockets/baileys/lib/Socket/mex.js');
+  const binaryNode = {
+    tag: 'iq',
+    attrs: { type: 'result' },
+    content: [
+      {
+        tag: 'result',
+        attrs: {},
+        content: Buffer.from('\x12:120363403978278535@newsletter\x1a\x04join', 'utf8'),
+      },
+    ],
+  };
+
+  const res: any = await mexMod.executeWMexQuery(
+    { newsletter_id: '120363403978278535@newsletter' },
+    '24404358912487870',
+    'xwa2_newsletter_join_v2',
+    async () => binaryNode,
+    () => 'tag_1'
+  );
+
+  assert.equal(res.id, '120363403978278535@newsletter');
+  assert.equal(res.__binaryResult, true);
+});
+
+test('.getjid / .jid command resolves full Channel Info + Newsletter JID from channel link even when newsletterMetadata throws JSON error', async () => {
+  const { findFolderCommand, executeFolderCommand } = await import('../bot/folderCommandExecutor');
+  const foundGetJid = findFolderCommand('getjid');
+  assert.ok(foundGetJid);
+  assert.equal(foundGetJid.name, 'jid');
+  assert.ok(findFolderCommand('getnewsletter'));
+  assert.ok(findFolderCommand('chinfo'));
+  assert.ok(findFolderCommand('chid'));
+
+  const sent: any[] = [];
+
+  // Mock socket where newsletterMetadata('invite') throws the exact binary JSON error,
+  // forcing fallback to safe w:mex query + JID metadata enrichment!
+  const mockSock: any = {
+    user: { id: '923000000001@s.whatsapp.net', name: 'ALI-MD TEST' },
+    generateMessageTag: () => 't1',
+    async sendMessage(jid: string, content: any) {
+      sent.push({ jid, content });
+      return { key: { id: `m_${sent.length}`, remoteJid: jid, fromMe: true } };
+    },
+    async newsletterMetadata(type: string, key: string) {
+      if (type === 'invite') {
+        throw new SyntaxError(`Unexpected token ' ', " :12036340"... is not valid JSON`);
+      }
+      if (type === 'jid' && key === '120363409876543210@newsletter') {
+        return {
+          id: '120363409876543210@newsletter',
+          thread_metadata: {
+            name: { text: 'MR ALI OFFICIAL' },
+            description: { text: 'Official bot updates & tools' },
+            subscribers_count: '15840',
+            verification: 'VERIFIED',
+            invite: '0029Vb78kB48kyyJDcRGII1m',
+            creation_time: '1710000000',
+          },
+        };
+      }
+      return null;
+    },
+    async query() {
+      return {
+        tag: 'iq',
+        attrs: { type: 'result' },
+        content: [
+          {
+            tag: 'result',
+            attrs: {},
+            content: Buffer.from('\x12:120363409876543210@newsletter', 'utf8'),
+          },
+        ],
+      };
+    },
+  };
+
+  const mockMsg: any = {
+    key: { remoteJid: '923001234567@s.whatsapp.net', fromMe: false, id: 'm1' },
+    message: { conversation: '.getjid https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/142' },
+  };
+
+  await executeFolderCommand(foundGetJid, {
+    sock: mockSock,
+    msg: mockMsg,
+    args: ['https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/142'],
+    commandName: 'getjid',
+    rawText: '.getjid https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/142',
+    remoteJid: '923001234567@s.whatsapp.net',
+    senderJid: '923001234567@s.whatsapp.net',
+    senderName: 'Test User',
+    ownerPhone: '923000000001',
+    prefix: '.',
+    botName: 'MR ALI MD',
+    ownerName: 'MR ALI',
+    uptimeSec: 120,
+  });
+
+  const textReply = sent.find((s) => typeof s.content?.text === 'string')?.content?.text || '';
+  assert.match(textReply, /MR ALI OFFICIAL/);
+  assert.match(textReply, /120363409876543210@newsletter/);
+  assert.match(textReply, /15,840/);
+  assert.match(textReply, /Verified/);
+  assert.match(textReply, /#142/);
+  assert.match(textReply, /https:\/\/whatsapp\.com\/channel\/0029Vb78kB48kyyJDcRGII1m/);
+});
+
+test('.getjid extracts Newsletter JID & Channel Info when replying to a forwarded channel post, and preserves normal chat JID lookup', async () => {
+  const { findFolderCommand, executeFolderCommand } = await import('../bot/folderCommandExecutor');
+  const getJidCmd = findFolderCommand('getjid');
+  assert.ok(getJidCmd);
+
+  const sentFwd: any[] = [];
+  const mockSock: any = {
+    user: { id: '923000000001@s.whatsapp.net', name: 'ALI-MD TEST' },
+    async sendMessage(jid: string, content: any) {
+      sentFwd.push({ jid, content });
+      return { key: { id: `f_${sentFwd.length}`, remoteJid: jid, fromMe: true } };
+    },
+    async newsletterMetadata(type: string, key: string) {
+      if (type === 'jid' && key === '120363401111222233@newsletter') {
+        return {
+          id: '120363401111222233@newsletter',
+          name: 'Ali Updates',
+          subscribers: 920,
+          invite: '0029VaTestCode12345',
+          description: 'Daily updates',
+        };
+      }
+      return null;
+    },
+  };
+
+  // Case A: Reply to a forwarded WhatsApp Channel post
+  const fwdMsg: any = {
+    key: { remoteJid: '120363000000000000@g.us', fromMe: false, id: 'm2' },
+    message: {
+      extendedTextMessage: {
+        text: '.getjid',
+        contextInfo: {
+          quotedMessage: {
+            extendedTextMessage: {
+              text: 'Hello subscribers!',
+              contextInfo: {
+                forwardedNewsletterMessageInfo: {
+                  newsletterJid: '120363401111222233@newsletter',
+                  newsletterName: 'Ali Updates',
+                  serverMessageId: 55,
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+
+  await executeFolderCommand(getJidCmd, {
+    sock: mockSock,
+    msg: fwdMsg,
+    args: [],
+    commandName: 'getjid',
+    rawText: '.getjid',
+    remoteJid: '120363000000000000@g.us',
+    senderJid: '923001234567@s.whatsapp.net',
+    senderName: 'Test User',
+    ownerPhone: '923000000001',
+    prefix: '.',
+    botName: 'MR ALI MD',
+    ownerName: 'MR ALI',
+    uptimeSec: 120,
+  });
+
+  const fwdText = sentFwd.find((s) => typeof s.content?.text === 'string')?.content?.text || '';
+  assert.match(fwdText, /120363401111222233@newsletter/);
+  assert.match(fwdText, /Ali Updates/);
+  assert.match(fwdText, /#55/);
+
+  // Case B: Regular group chat with no channel context still returns group JID cleanly
+  const sentPlain: any[] = [];
+  const plainSock: any = {
+    user: { id: '923000000001@s.whatsapp.net', name: 'ALI-MD TEST' },
+    async sendMessage(jid: string, content: any) {
+      sentPlain.push({ jid, content });
+      return { key: { id: `p_${sentPlain.length}`, remoteJid: jid, fromMe: true } };
+    },
+  };
+  const plainMsg: any = {
+    key: { remoteJid: '120363000000000000@g.us', fromMe: false, id: 'm3' },
+    message: { conversation: '.getjid' },
+  };
+  await executeFolderCommand(getJidCmd, {
+    sock: plainSock,
+    msg: plainMsg,
+    args: [],
+    commandName: 'getjid',
+    rawText: '.getjid',
+    remoteJid: '120363000000000000@g.us',
+    senderJid: '923001234567@s.whatsapp.net',
+    senderName: 'Test User',
+    ownerPhone: '923000000001',
+    prefix: '.',
+    botName: 'MR ALI MD',
+    ownerName: 'MR ALI',
+    uptimeSec: 120,
+  });
+  const plainText = sentPlain.find((s) => typeof s.content?.text === 'string')?.content?.text || '';
+  assert.equal(plainText, '120363000000000000@g.us');
+});

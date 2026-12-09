@@ -1,105 +1,63 @@
-// commands/idch.js
-const axios = require('axios');
+/**
+ * .idch command — Get WhatsApp Channel Info & Newsletter JID safely via multi-strategy resolver
+ */
+const channelTools = require('../../utils/channelTools');
 
 async function idchCommand(sock, from, msg, args) {
     try {
-        // ── Check if URL is provided ──
-        if (!args || args.length === 0) {
+        const argsText = Array.isArray(args) ? args.join(' ').trim() : String(args || '').trim();
+        const target = channelTools.extractChannelTarget(msg, argsText);
+
+        if (!target && !argsText) {
             return await sock.sendMessage(from, {
                 text:
-`‎*╭┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉━┈᛭*
-‎*┇•* ❌ ᴜsᴀɢᴇ: .ɪᴅᴄʜ <ᴄʜᴀɴɴᴇʟ ʟɪɴᴋ>
-‎*┇•* ᴇxᴀᴍᴘʟᴇ: .ɪᴅᴄʜ https://whatsapp.com/channel/xxxxx
-‎*╰┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉━┈᛭*`
+`╭───〔 📢 *CHANNEL INFO* 〕
+│ ❌ *Usage:* .idch <channel link>
+│ 💡 *Example:* .idch https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m
+│ 💡 Or reply to a forwarded channel post with *.idch*
+╰────────────────────────`
             }, { quoted: msg });
         }
 
-        // ── Extract channel invite code from URL ──
-        let text = args.join(' ').trim();
-        let code = '';
-        if (text.includes('https://whatsapp.com/channel/')) {
-            code = text.split('https://whatsapp.com/channel/')[1] || '';
-            code = code.split(/[\s/\n]/)[0].trim();
-        } else {
-            code = text;
-        }
-
-        if (!code) {
-            return await sock.sendMessage(from, {
-                text:
-`‎*╭┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉━┈᛭*
-‎*┇•* ❌ ɪɴᴠᴀʟɪᴅ ᴄʜᴀɴɴᴇʟ ʟɪɴᴋ ᴏʀ ᴄᴏᴅᴇ.
-‎*┇•* 💡 ᴜsᴇ ᴀ ᴠᴀʟɪᴅ ʟɪɴᴋ ʟɪᴋᴇ: https://whatsapp.com/channel/xxxxx
-‎*╰┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉━┈᛭*`
-            }, { quoted: msg });
-        }
-
-        // ── React with search emoji ──
         await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } }).catch(() => {});
 
-        // ── Fetch channel metadata ──
-        const res = await sock.newsletterMetadata('invite', code);
-        if (!res) {
-            throw new Error('Channel not found');
-        }
+        const lookupInput = target?.inviteCode || target?.jid || argsText;
+        const { jid, serverId, meta } = await channelTools.resolve(sock, lookupInput, { needMeta: true });
 
-        const name = res.name || 'N/A';
-        const id = res.id || 'N/A';
-        const subscribers = res.subscribers ?? 'N/A';
-        const verified = res.verification === 'VERIFIED' ? '✅ Yᴇs' : '❌ Nᴏ';
-        const description = res.description || '';
-        const picture = res.picture || '';
+        const infoText = channelTools.formatChannelInfoCard(meta, {
+            jid,
+            inviteCode: target?.inviteCode || meta?.invite || '',
+            serverId: target?.serverId || serverId || null,
+            fallbackName: target?.forwardedName || 'WhatsApp Channel',
+        });
 
-        // ── Build info text ──
-        let infoText =
-`‎*╭┉┉┉┉◉◉◉┉┉┉┉┉┉┉┉┉┉━┈⍟*
-‎*┋* *_ᴄʜᴀɴɴᴇʟ ɪɴғᴏʀᴍᴀᴛɪᴏɴ_* 📢
-‎*┋┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉━•⟢*
-‎*┇•* 🗒️ *ɴᴀᴍᴇ:* ${name}
-‎*┇•* 🆔 *ɪᴅ:* ${id}
-‎*┇•* 👥 *sᴜʙsᴄʀɪʙᴇʀs:* ${subscribers}
-‎*┇•* ✅ *ᴠᴇʀɪғɪᴇᴅ:* ${verified}
-‎*┇•* 🔗 *ɪɴᴠɪᴛᴇ:* https://whatsapp.com/channel/${code}`;
-
-        if (description) {
-            infoText += `\n‎*┇•* 📝 *ᴅᴇsᴄʀɪᴘᴛɪᴏɴ:* ${description}`;
-        }
-
-        infoText +=
-`\n‎*┇•* 
-‎*┇•*  ᴘᴏᴡᴇʀᴇᴅ ʙʏ ${require('../../config').botName}
-‎*╰┉┉┉┉◉◉◉┉┉┉┉┉┉┉┉┉━┈┈⍟*`;
-
-        // ── Send picture if available ──
-        if (picture) {
+        if (meta?.pictureUrl) {
             try {
-                const thumbRes = await axios.get(picture, { responseType: 'arraybuffer', timeout: 10000 });
                 await sock.sendMessage(from, {
-                    image: Buffer.from(thumbRes.data),
+                    image: { url: meta.pictureUrl },
                     caption: infoText
                 }, { quoted: msg });
-            } catch (e) {
+            } catch {
                 await sock.sendMessage(from, { text: infoText }, { quoted: msg });
             }
         } else {
             await sock.sendMessage(from, { text: infoText }, { quoted: msg });
         }
 
-        // ── Success reaction ──
         await sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
-
     } catch (err) {
         console.error('[idch] Error:', err);
         await sock.sendMessage(from, {
-            text:
-`‎*╭┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉━┈᛭*
-‎*┇•* ❌ ғᴀɪʟᴇᴅ ᴛᴏ ғᴇᴛᴄʜ ᴄʜᴀɴɴᴇʟ: ${err.message}
-‎*┇•* 💡 ᴘʟᴇᴀsᴇ ᴄʜᴇᴄᴋ ᴛʜᴇ ʟɪɴᴋ ᴀɴᴅ ᴛʀʏ ᴀɢᴀɪɴ.
-‎*╰┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉━┈᛭*`
+            text: `❌ Failed to fetch channel info: ${err.message || 'Please check the link and try again.'}`
         }, { quoted: msg }).catch(() => {});
         await sock.sendMessage(from, { react: { text: '❌', key: msg.key } }).catch(() => {});
     }
 }
 
-
-module.exports = require('../../utils/adapter').legacy(idchCommand, {"name":"idch","aliases":[],"category":"utility","access":"public","sig":"args"});
+module.exports = require('../../utils/adapter').legacy(idchCommand, {
+    name: 'idch',
+    aliases: [],
+    category: 'utility',
+    access: 'public',
+    sig: 'args'
+});

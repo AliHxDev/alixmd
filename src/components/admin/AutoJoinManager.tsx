@@ -50,6 +50,20 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
   // Live parsed preview of input
   const parsedPreview = linkInput.trim() ? parseAutoJoinLink(linkInput) : null;
 
+  const safeReadJson = async (res: Response): Promise<any> => {
+    const rawText = await res.text();
+    if (!rawText || !rawText.trim()) return {};
+    try {
+      return JSON.parse(rawText);
+    } catch {
+      throw new Error(
+        res.ok
+          ? 'Server returned an unexpected response format. Please refresh and try again.'
+          : `Request failed (HTTP ${res.status}). Please try again.`
+      );
+    }
+  };
+
   const fetchItems = async () => {
     setIsLoading(true);
     try {
@@ -60,7 +74,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
         },
       });
       if (res.ok) {
-        const json = await res.json();
+        const json = await safeReadJson(res);
         if (json.success && json.data) {
           setItems(json.data.items || []);
           setAutoJoinEnabled(json.data.autoJoinEnabled !== false);
@@ -105,7 +119,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
         }),
       });
 
-      const json = await res.json();
+      const json = await safeReadJson(res);
       if (!res.ok || !json.success) {
         throw new Error(json.error || 'Failed to add item');
       }
@@ -175,7 +189,7 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
           Authorization: `Bearer ${token}`,
         },
       });
-      const json = await res.json();
+      const json = await safeReadJson(res);
       if (!res.ok || !json.success) {
         throw new Error(json.error || 'Failed to execute auto-join');
       }
@@ -497,10 +511,20 @@ export const AutoJoinManager: React.FC<AutoJoinManagerProps> = ({
                       {/* Target Status & Link */}
                       <div className="flex flex-wrap items-center gap-2">
                         {item.resolved_jid ? (
-                          <span className="text-[11px] font-medium text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded-lg border border-emerald-500/30 flex items-center gap-1">
-                            <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                            <span>Target Verified</span>
-                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyJid(item.id, item.resolved_jid!)}
+                            title="Copy resolved JID"
+                            className="text-[11px] font-mono font-medium text-emerald-400 bg-emerald-950/60 hover:bg-emerald-900/70 px-2 py-0.5 rounded-lg border border-emerald-500/30 flex items-center gap-1.5 cursor-pointer transition-colors"
+                          >
+                            <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                            <span>{item.resolved_jid}</span>
+                            {copiedId === item.id ? (
+                              <Check className="w-3 h-3 text-emerald-300 shrink-0" />
+                            ) : (
+                              <Copy className="w-3 h-3 text-emerald-400/80 shrink-0" />
+                            )}
+                          </button>
                         ) : (
                           <span className="text-[10px] text-amber-400 font-mono bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20 flex items-center gap-1">
                             <Clock className="w-3 h-3" /> Ready for connection

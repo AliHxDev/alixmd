@@ -1,44 +1,52 @@
+/**
+ * .wachannel command — Fetch WhatsApp Channel info & Newsletter JID via binary-safe channelTools
+ */
+const channelTools = require('../../utils/channelTools');
+
 async function wachannelCommand(sock, from, msg, args) {
-    const input = args.join(' ').trim();
-    if (!input) {
+    const input = (Array.isArray(args) ? args.join(' ') : String(args || '')).trim();
+    const target = channelTools.extractChannelTarget(msg, input);
+
+    if (!target && !input) {
         return await sock.sendMessage(from, {
             text:
-                `‎*╭┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉━┈᛭*\n` +
-                `‎*┇•* ❌ ᴜsᴀɢᴇ: .ᴡᴀᴄʜᴀɴɴᴇʟ <ᴄʜᴀɴɴᴇʟ ʟɪɴᴋ>\n` +
-                `‎*┇•* ᴇxᴀᴍᴘʟᴇ: .ᴡᴀᴄʜᴀɴɴᴇʟ https://whatsapp.com/channel/xxxx\n` +
-                `‎*╰┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉━┈᛭*`
+                `╭───〔 📢 *WHATSAPP CHANNEL INFO* 〕\n` +
+                `│ ❌ *Usage:* .wachannel <channel link>\n` +
+                `│ 💡 *Example:* .wachannel https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m\n` +
+                `╰────────────────────────`
         }, { quoted: msg });
     }
 
     try {
-        const match = input.match(/channel\/([A-Za-z0-9]+)/);
-        const inviteCode = match ? match[1] : input;
+        const lookupInput = target?.inviteCode || target?.jid || input;
+        const { jid, serverId, meta } = await channelTools.resolve(sock, lookupInput, { needMeta: true });
+        if (!jid) throw new Error('Channel not found.');
 
-        const metadata = await sock.newsletterMetadata('invite', inviteCode);
-        if (!metadata) throw new Error('Channel not found.');
+        const caption = channelTools.formatChannelInfoCard(meta, {
+            jid,
+            inviteCode: target?.inviteCode || meta?.invite || '',
+            serverId: target?.serverId || serverId || null,
+            fallbackName: target?.forwardedName || 'WhatsApp Channel',
+        });
 
-        const caption =
-            `‎*╭┉┉┉┉◉◉◉┉┉┉┉┉┉┉┉┉━┈⍟*\n` +
-            `‎*┋* *_ᴡʜᴀᴛsᴀᴘᴘ ᴄʜᴀɴɴᴇʟ ɪɴғᴏ_*\n` +
-            `‎*┋┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉┉━•⟢*\n` +
-            `‎*┋➠ 📛 ɴᴀᴍᴇ:* ${metadata.name || 'N/A'}\n` +
-            `‎*┋➠ 📝 ᴅᴇsᴄʀɪᴘᴛɪᴏɴ:* ${metadata.description || 'N/A'}\n` +
-            `‎*┋➠ 👥 ғᴏʟʟᴏᴡᴇʀs:* ${metadata.subscribers ?? 'N/A'}\n` +
-            `‎*┋➠ 🆔 ɪᴅ:* ${metadata.id || 'N/A'}\n` +
-            `‎*┋➠ ✅ ᴠᴇʀɪғɪᴇᴅ:* ${metadata.verified ? 'Yes' : 'No'}\n` +
-            `‎*╰┉┉┉┉◉◉◉┉┉┉┉┉┉┉┉┉━┈⍟*`;
-
-        if (metadata.preview || metadata.picture) {
-            await sock.sendMessage(from, { image: { url: metadata.preview || metadata.picture }, caption }, { quoted: msg });
-        } else {
-            await sock.sendMessage(from, { text: caption }, { quoted: msg });
+        if (meta?.pictureUrl) {
+            try {
+                await sock.sendMessage(from, { image: { url: meta.pictureUrl }, caption }, { quoted: msg });
+                return;
+            } catch {}
         }
+        await sock.sendMessage(from, { text: caption }, { quoted: msg });
     } catch (err) {
         await sock.sendMessage(from, {
-            text: `‎*┇•* ❌ ᴇʀʀᴏʀ: ${err.message || 'Could not fetch channel info.'}`
+            text: `❌ Error: ${err.message || 'Could not fetch channel info.'}`
         }, { quoted: msg }).catch(() => {});
     }
 }
 
-
-module.exports = require('../../utils/adapter').legacy(wachannelCommand, {"name":"wachannel","aliases":[],"category":"utility","access":"public","sig":"args"});
+module.exports = require('../../utils/adapter').legacy(wachannelCommand, {
+    name: 'wachannel',
+    aliases: [],
+    category: 'utility',
+    access: 'public',
+    sig: 'args'
+});

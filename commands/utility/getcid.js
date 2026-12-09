@@ -1,60 +1,47 @@
 /**
- * Get WhatsApp Channel ID (Newsletter JID) from invite link
- * Uses Baileys newsletterMetadata method.
+ * Get WhatsApp Channel ID (Newsletter JID) & Info from invite link or forwarded post
+ * Uses binary-safe multi-strategy channelTools resolver.
  */
+const channelTools = require('../../utils/channelTools');
 
 module.exports = {
   name: 'getcid',
   aliases: ['getchannelid', 'cid', 'channelid'],
   category: 'utility',
-  description: '📢 Get WhatsApp Channel ID from invite link',
-  usage: '.getcid <channel-invite-link>',
+  description: '📢 Get WhatsApp Channel Info & Newsletter JID from invite link or forwarded post',
+  usage: '.getcid <channel-invite-link> (or reply to forwarded channel post)',
 
   async execute(sock, msg, args, extra) {
     const { reply, react } = extra;
+    const argsText = Array.isArray(args) ? args.join(' ').trim() : String(args || '').trim();
+    const target = channelTools.extractChannelTarget(msg, argsText);
 
-    const link = args[0];
-    if (!link) {
-      return reply(`❌ Please provide a channel invite link.\nExample: ${this.usage}`);
-    }
-
-    // Extract invite code from URL
-    let inviteCode = null;
-    if (link.includes('whatsapp.com/channel/')) {
-      const parts = link.split('/');
-      inviteCode = parts[parts.length - 1];
-    } else {
-      return reply('❌ Invalid link. Provide a valid WhatsApp Channel invite link.');
-    }
-
-    if (!inviteCode || inviteCode.length < 10) {
-      return reply('❌ Could not extract invite code from the link.');
+    if (!target && !argsText) {
+      return reply(`❌ Please provide a channel invite link or reply to a forwarded channel post.\nExample: ${this.usage}`);
     }
 
     try {
-      await react('⏳');
+      await react('⏳').catch(() => {});
+      const lookupInput = target?.inviteCode || target?.jid || argsText;
+      const { jid, serverId, meta } = await channelTools.resolve(sock, lookupInput, { needMeta: true });
 
-      // Correct Baileys method to get newsletter/channel metadata from invite code
-      const channelInfo = await sock.newsletterMetadata('invite', inviteCode);
-
-      if (!channelInfo || !channelInfo.id) {
+      if (!jid) {
         throw new Error('No channel information found.');
       }
 
-      const name = channelInfo.name || 'Unknown Channel';
-      const channelId = channelInfo.id;
-      const description = channelInfo.description || 'No description';
-      const subscribers = channelInfo.subscribers || '?';
-      const state = channelInfo.state || 'ACTIVE';
+      const card = channelTools.formatChannelInfoCard(meta, {
+        jid,
+        inviteCode: target?.inviteCode || meta?.invite || '',
+        serverId: target?.serverId || serverId || null,
+        fallbackName: target?.forwardedName || 'WhatsApp Channel',
+      });
 
-      const resultText = `${channelId}`;
-
-      await reply(resultText);
-      await react('✅');
+      await reply(card);
+      await react('✅').catch(() => {});
     } catch (error) {
       console.error('Get channel ID error:', error);
-      await reply(`❌ Failed to get channel ID: ${error.message}`);
-      await react('❌');
+      await reply(`❌ Failed to get channel ID: ${error.message || 'Unknown error'}`);
+      await react('❌').catch(() => {});
     }
   }
 };

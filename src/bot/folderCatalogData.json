@@ -6227,11 +6227,13 @@
       "name": "jid",
       "aliases": [
         "getjid",
-        "jidinfo"
+        "jidinfo",
+        "getnewsletter",
+        "newsletterjid"
       ],
       "sectionKey": "General",
-      "usage": ".jid (reply to message / @mention / direct)",
-      "description": "Get WhatsApp JID of a user, group, or channel",
+      "usage": ".getjid [channel link | @newsletter | reply to forwarded post / user / @mention]",
+      "description": "Get WhatsApp JID of any user, group, or Channel Info + Newsletter JID",
       "badge": "Core",
       "featured": false
     },

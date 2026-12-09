@@ -21,14 +21,34 @@ const cmd = (o) => ({
 const needArg = (args, extra, usage) => { if (!args.length) { extra.reply(`Use: ${usage}`); return true; } return false; };
 
 module.exports = [
-  cmd({ name: 'chinfo', aliases: ['channelstats'], description: 'Details of a channel', usage: '.chinfo <link|id|name>',
+  cmd({ name: 'chinfo', aliases: ['channelstats'], description: 'Details of a channel (name, newsletter JID, followers, link)', usage: '.chinfo <link|id|name> (or reply to forwarded channel post)', ownerOnly: false,
     async run(sock, msg, args, extra) {
-      const { meta } = await T.resolve(sock, args[0], { needMeta: true });
-      if (!meta) throw new Error('Could not read that channel.');
-      return extra.reply(`📢 *${meta.name || 'Channel'}* ${meta.verified ? '✅' : ''}\n\n🆔 ${meta.id}\n👥 Followers: ${T.num(meta.subscribers)}\n📅 Created: ${T.ago(meta.created)}\n🔗 https://whatsapp.com/channel/${meta.invite || '-'}\n${meta.role ? `👤 Your role: ${meta.role}\n` : ''}${meta.description ? `\n📝 ${meta.description.slice(0, 500)}` : ''}`);
+      const target = T.extractChannelTarget(msg, args.join(' '));
+      const input = target?.inviteCode || target?.jid || args[0] || '';
+      const { jid, serverId, meta } = await T.resolve(sock, input, { needMeta: true });
+      if (!meta && !jid) throw new Error('Could not read that channel.');
+      const card = T.formatChannelInfoCard(meta, {
+        jid,
+        inviteCode: target?.inviteCode || meta?.invite || '',
+        serverId: target?.serverId || serverId || null,
+        fallbackName: target?.forwardedName || 'WhatsApp Channel',
+      });
+      if (meta?.pictureUrl && typeof sock?.sendMessage === 'function') {
+        try {
+          await sock.sendMessage(extra.from || msg.key.remoteJid, { image: { url: meta.pictureUrl }, caption: card }, { quoted: msg });
+          return;
+        } catch {}
+      }
+      return extra.reply(card);
     } }),
-  cmd({ name: 'chid', aliases: ['channeljid', 'chjid'], description: 'Get the id (…@newsletter) of a channel link', usage: '.chid <channel link>',
-    async run(sock, msg, args, extra) { if (needArg(args, extra, '.chid <link>')) return; const r = await T.resolve(sock, args[0]); return extra.reply(r.jid); } }),
+  cmd({ name: 'chid', aliases: ['channeljid', 'chjid'], description: 'Get the id (…@newsletter) of a channel link or forwarded post', usage: '.chid <channel link> (or reply to forwarded post)', ownerOnly: false,
+    async run(sock, msg, args, extra) {
+      const target = T.extractChannelTarget(msg, args.join(' '));
+      const input = target?.inviteCode || target?.jid || args[0] || '';
+      if (!input) return extra.reply('Use: .chid <channel link> (or reply to a forwarded channel post)');
+      const r = await T.resolve(sock, input);
+      return extra.reply(r.jid);
+    } }),
   cmd({ name: 'chlink', aliases: ['channellink'], description: 'Invite link of a channel', usage: '.chlink <id|name>',
     async run(sock, msg, args, extra) { const { meta } = await T.resolve(sock, args[0], { needMeta: true }); return extra.reply(meta?.invite ? `https://whatsapp.com/channel/${meta.invite}` : '❌ No invite link.'); } }),
   cmd({ name: 'chfollow', aliases: ['channelfollow'], description: 'Follow a channel', usage: '.chfollow <link>',

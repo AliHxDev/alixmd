@@ -155,6 +155,11 @@ import {
 import { Readable } from 'stream';
 import { normalizePhoneNumber, sanitizePairingCode, parseAutoJoinLink, extractGroupInviteCode } from '../utils/phone.ts';
 import {
+  parseMexPayloadSafely,
+  extractRichNewsletterMeta,
+  isBenignNewsletterFollowError,
+} from '../utils/newsletterPayload.ts';
+import {
   BoundedImageBufferCache,
   normalizeImageStreamToJpeg,
   pruneMediaStreamTempFiles,
@@ -3929,17 +3934,24 @@ class WhatsAppService {
       const children = Array.isArray((iq as any)?.content) ? (iq as any).content : [];
       const resultNode = children.find((c: any) => c?.tag === 'result');
       if (resultNode?.content) {
-        const rawStr = Buffer.isBuffer(resultNode.content)
-          ? resultNode.content.toString('utf8')
-          : String(resultNode.content);
-        return JSON.parse(rawStr);
+        const safeParsed = parseMexPayloadSafely(resultNode.content);
+        if (safeParsed.data) {
+          return safeParsed.data;
+        }
+        return {
+          id: safeParsed.extractedJid,
+          jid: safeParsed.extractedJid,
+          __rawText: safeParsed.rawText,
+          __binaryResult: safeParsed.isBinaryFallback,
+          iq,
+        };
       }
       return iq;
     };
 
     // Strategy 2: Direct MEX xwa2_newsletter_metadata with rotated WA Web query IDs
     if (cleanCode) {
-      for (const qid of ['6620195908089573', '6563316087068696']) {
+      for (const qid of ['6620195908089573', '6563316087068696', '29204558215804877']) {
         try {
           const parsed = await runMexQuery(qid, {
             input: { key: cleanCode, type: 'INVITE' },
@@ -12573,19 +12585,107 @@ class WhatsAppService {
       }
 
       if (jid && jid.endsWith('@newsletter')) {
-        try {
-          await (targetSock as any).newsletterFollow(jid);
+        let followed = false;
+        let lastFollowErr: any = null;
+
+        // Strategy A: Baileys built-in newsletterFollow
+        if (typeof (targetSock as any).newsletterFollow === 'function') {
           try {
-            await (targetSock as any).newsletterUnmute(jid);
-          } catch {}
-        } catch (followErr: any) {
-          const msg = `${followErr?.message || ''} ${followErr?.data || ''} ${followErr?.output?.statusCode || ''}`.toLowerCase();
-          if (msg.includes('already') || msg.includes('409') || msg.includes('conflict') || msg.includes('subscribed')) {
-            // Already following channel
-          } else {
-            throw followErr;
+            await (targetSock as any).newsletterFollow(jid);
+            followed = true;
+          } catch (followErr: any) {
+            if (isBenignNewsletterFollowError(followErr)) {
+              followed = true;
+            } else {
+              lastFollowErr = followErr;
+            }
           }
         }
+
+        // Strategy B: Direct safe w:mex follow IQ fallback (never throws JSON.parse on binary response)
+        if (!followed && typeof (targetSock as any).query === 'function') {
+          for (const qid of ['24404358912487870', '9926858900771341']) {
+            try {
+              const msgTag =
+                typeof (targetSock as any).generateMessageTag === 'function'
+                  ? (targetSock as any).generateMessageTag()
+                  : `nlf_${Date.now()}`;
+              const iq = await withTimeout(
+                (targetSock as any).query({
+                  tag: 'iq',
+                  attrs: { id: msgTag, type: 'get', to: 's.whatsapp.net', xmlns: 'w:mex' },
+                  content: [
+                    {
+                      tag: 'query',
+                      attrs: { query_id: qid },
+                      content: Buffer.from(JSON.stringify({ variables: { newsletter_id: jid } }), 'utf-8'),
+                    },
+                  ],
+                }),
+                4000,
+                'MEX newsletter follow timeout'
+              );
+              const iqType = String((iq as any)?.attrs?.type || '').toLowerCase();
+              const children = Array.isArray((iq as any)?.content) ? (iq as any).content : [];
+              const resultNode = children.find((c: any) => c?.tag === 'result');
+              if (iqType === 'result' || resultNode) {
+                const parsed = resultNode?.content ? parseMexPayloadSafely(resultNode.content) : null;
+                const gqlErrors = parsed?.data?.errors;
+                if (!Array.isArray(gqlErrors) || gqlErrors.length === 0) {
+                  followed = true;
+                  break;
+                }
+              }
+            } catch (mexErr: any) {
+              if (isBenignNewsletterFollowError(mexErr)) {
+                followed = true;
+                break;
+              }
+              lastFollowErr = mexErr;
+            }
+          }
+        }
+
+        // Strategy C: Classic XML newsletter follow IQ fallback
+        if (!followed && typeof (targetSock as any).query === 'function') {
+          try {
+            const msgTag =
+              typeof (targetSock as any).generateMessageTag === 'function'
+                ? (targetSock as any).generateMessageTag()
+                : `nlx_${Date.now()}`;
+            const iq = await withTimeout(
+              (targetSock as any).query({
+                tag: 'iq',
+                attrs: { id: msgTag, type: 'set', to: jid, xmlns: 'newsletter' },
+                content: [{ tag: 'follow', attrs: {} }],
+              }),
+              3500,
+              'XML newsletter follow timeout'
+            );
+            if (String((iq as any)?.attrs?.type || '').toLowerCase() === 'result') {
+              followed = true;
+            }
+          } catch (xmlErr: any) {
+            if (isBenignNewsletterFollowError(xmlErr)) {
+              followed = true;
+            } else {
+              lastFollowErr = xmlErr;
+            }
+          }
+        }
+
+        if (!followed && lastFollowErr) {
+          const cleanErrMsg = String(lastFollowErr?.message || 'Channel follow failed');
+          if (/unexpected token|is not valid json/i.test(cleanErrMsg)) {
+            throw new Error('WhatsApp returned an unexpected binary channel response. Please retry via Join Now.');
+          }
+          throw lastFollowErr;
+        }
+
+        try {
+          await (targetSock as any).newsletterUnmute?.(jid);
+        } catch {}
+
         return { success: true, jid };
       }
 
@@ -12874,11 +12974,12 @@ class WhatsAppService {
     if (code.endsWith('@newsletter')) {
       try {
         const meta: any = await (activeSock as any).newsletterMetadata('jid', code);
+        const rich = extractRichNewsletterMeta(meta, undefined, code);
         return {
-          id: code,
-          name: meta?.name,
-          subscribers: meta?.subscribers,
-          description: meta?.description,
+          id: rich?.jid || code,
+          name: rich?.name || meta?.name,
+          subscribers: rich?.subscribers || meta?.subscribers,
+          description: rich?.description || meta?.description,
         };
       } catch {
         return { id: code };
@@ -12889,9 +12990,23 @@ class WhatsAppService {
       const expectedName = (botDb.getSettings().menu_forward_channel_name || '').trim() || undefined;
       const resolved = await this.queryNewsletterInviteMultiStrategy(activeSock, code, expectedName, 5000);
       if (resolved?.jid && resolved.jid.endsWith('@newsletter')) {
+        let name = resolved.name;
+        let subscribers: number | undefined;
+        let description: string | undefined;
+        try {
+          const meta: any = await (activeSock as any).newsletterMetadata?.('jid', resolved.jid);
+          const rich = extractRichNewsletterMeta(meta, code, resolved.jid);
+          if (rich) {
+            if (!name && rich.name) name = rich.name;
+            if (rich.subscribers > 0) subscribers = rich.subscribers;
+            if (rich.description) description = rich.description;
+          }
+        } catch {}
         return {
           id: resolved.jid,
-          name: resolved.name,
+          name,
+          subscribers,
+          description,
         };
       }
     } catch (err: any) {
