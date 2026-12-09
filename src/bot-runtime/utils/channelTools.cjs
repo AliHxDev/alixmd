@@ -672,6 +672,91 @@ function formatChannelInfoCard(meta, opts = {}) {
   return lines.join('\n');
 }
 
+async function fetchChannelPictureUrl(sock, meta, jid) {
+  if (meta?.pictureUrl && /^https?:\/\//i.test(String(meta.pictureUrl).trim())) {
+    return String(meta.pictureUrl).trim();
+  }
+
+  const targetJid = String(jid || meta?.jid || meta?.id || '').trim();
+  if (targetJid && typeof sock?.profilePictureUrl === 'function') {
+    for (const type of ['image', 'preview']) {
+      try {
+        const url = await withTimeout(sock.profilePictureUrl(targetJid, type), 3500, 'profilePictureUrl timeout');
+        if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) {
+          return url.trim();
+        }
+      } catch {}
+    }
+  }
+
+  const invite = String(meta?.invite || '').trim();
+  if (invite) {
+    try {
+      const axios = require('axios');
+      const res = await axios.get(`https://whatsapp.com/channel/${encodeURIComponent(invite)}`, {
+        timeout: 4000,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+          Accept: 'text/html',
+        },
+        responseType: 'text',
+      });
+      const html = String(res?.data || '');
+      const ogMatch =
+        html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
+        html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
+      if (ogMatch && ogMatch[1]) {
+        const decoded = ogMatch[1].replace(/&amp;/g, '&').trim();
+        if (/^https?:\/\//i.test(decoded) && !decoded.includes('static.whatsapp.net/rsrc.php')) {
+          return decoded;
+        }
+      }
+    } catch {}
+  }
+
+  return '';
+}
+
+async function sendChannelInfoCard(sock, chatId, msg, card, meta, jid, fallbackReply) {
+  const picUrl = await fetchChannelPictureUrl(sock, meta, jid);
+
+  if (picUrl && typeof sock?.sendMessage === 'function') {
+    // Try downloading image buffer first for highest delivery reliability on WhatsApp
+    try {
+      const axios = require('axios');
+      const imgRes = await axios.get(picUrl, {
+        responseType: 'arraybuffer',
+        timeout: 7000,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+        },
+      });
+      const contentType = String(imgRes?.headers?.['content-type'] || '').toLowerCase();
+      const buf = Buffer.from(imgRes.data || '');
+      if (buf.length > 256 && (!contentType || contentType.startsWith('image/') || contentType.includes('octet-stream'))) {
+        await sock.sendMessage(chatId, { image: buf, caption: card }, { quoted: msg });
+        return { sentImage: true, picUrl };
+      }
+    } catch {
+      // Fall through to direct URL image send
+    }
+
+    try {
+      await sock.sendMessage(chatId, { image: { url: picUrl }, caption: card }, { quoted: msg });
+      return { sentImage: true, picUrl };
+    } catch {
+      // Fall through to text reply
+    }
+  }
+
+  if (typeof fallbackReply === 'function') {
+    await fallbackReply(card);
+  } else if (typeof sock?.sendMessage === 'function') {
+    await sock.sendMessage(chatId, { text: card }, { quoted: msg });
+  }
+  return { sentImage: false, picUrl: '' };
+}
+
 module.exports = {
   gapMin,
   gapMax,
@@ -690,4 +775,7 @@ module.exports = {
   extractChannelTarget,
   resolve,
   formatChannelInfoCard,
+  fetchChannelPictureUrl,
+  sendChannelInfoCard,
 };
+

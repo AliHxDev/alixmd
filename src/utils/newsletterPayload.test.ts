@@ -182,7 +182,8 @@ test('.getjid / .jid command resolves full Channel Info + Newsletter JID from ch
     uptimeSec: 120,
   });
 
-  const textReply = sent.find((s) => typeof s.content?.text === 'string')?.content?.text || '';
+  const msgPayload = sent.find((s) => typeof s.content?.caption === 'string' || typeof s.content?.text === 'string');
+  const textReply = msgPayload?.content?.caption || msgPayload?.content?.text || '';
   assert.match(textReply, /MR ALI OFFICIAL/);
   assert.match(textReply, /120363409876543210@newsletter/);
   assert.match(textReply, /15,840/);
@@ -293,3 +294,109 @@ test('.getjid extracts Newsletter JID & Channel Info when replying to a forwarde
   const plainText = sentPlain.find((s) => typeof s.content?.text === 'string')?.content?.text || '';
   assert.equal(plainText, '120363000000000000@g.us');
 });
+
+test('.getcid sends channel profile picture (from picture direct_path or profilePictureUrl fallback) with Channel Info & Newsletter JID caption', async () => {
+  const { findFolderCommand, executeFolderCommand } = await import('../bot/folderCommandExecutor');
+  const getCidCmd = findFolderCommand('getcid');
+  assert.ok(getCidCmd);
+
+  const sent: any[] = [];
+  const mockSock: any = {
+    user: { id: '923000000001@s.whatsapp.net', name: 'ALI-MD TEST' },
+    async sendMessage(jid: string, content: any) {
+      sent.push({ jid, content });
+      return { key: { id: `c_${sent.length}`, remoteJid: jid, fromMe: true } };
+    },
+    async newsletterMetadata(type: string, key: string) {
+      if (type === 'invite' && key === '0029Vb78kB48kyyJDcRGII1m') {
+        return {
+          id: '120363409876543210@newsletter',
+          thread_metadata: {
+            name: { text: 'MR ALI OFFICIAL' },
+            subscribers_count: '24500',
+            verification: 'VERIFIED',
+            invite: '0029Vb78kB48kyyJDcRGII1m',
+            picture: { direct_path: '/v/t61.24694-24/channel-dp-sample.jpg' },
+          },
+        };
+      }
+      return null;
+    },
+  };
+
+  const mockMsg: any = {
+    key: { remoteJid: '923001234567@s.whatsapp.net', fromMe: false, id: 'm_cid_1' },
+    message: { conversation: '.getcid https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m' },
+  };
+
+  await executeFolderCommand(getCidCmd, {
+    sock: mockSock,
+    msg: mockMsg,
+    args: ['https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m'],
+    commandName: 'getcid',
+    rawText: '.getcid https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+    remoteJid: '923001234567@s.whatsapp.net',
+    senderJid: '923001234567@s.whatsapp.net',
+    senderName: 'Test User',
+    ownerPhone: '923000000001',
+    prefix: '.',
+    botName: 'MR ALI MD',
+    ownerName: 'MR ALI',
+    uptimeSec: 120,
+  });
+
+  const imgMsg = sent.find((s) => s.content?.image);
+  assert.ok(imgMsg, 'Expected .getcid to send an image message with the channel profile picture');
+  assert.equal(imgMsg.content.image.url, 'https://pps.whatsapp.net/v/t61.24694-24/channel-dp-sample.jpg');
+  assert.match(imgMsg.content.caption, /120363409876543210@newsletter/);
+  assert.match(imgMsg.content.caption, /MR ALI OFFICIAL/);
+  assert.match(imgMsg.content.caption, /24,500/);
+
+  // Also test fallback to sock.profilePictureUrl when metadata omits picture
+  const sentFallback: any[] = [];
+  const fallbackSock: any = {
+    user: { id: '923000000001@s.whatsapp.net', name: 'ALI-MD TEST' },
+    async sendMessage(jid: string, content: any) {
+      sentFallback.push({ jid, content });
+      return { key: { id: `cf_${sentFallback.length}`, remoteJid: jid, fromMe: true } };
+    },
+    async newsletterMetadata() {
+      return {
+        id: '120363401234123412@newsletter',
+        name: 'Fallback DP Channel',
+        subscribers: 500,
+      };
+    },
+    async profilePictureUrl(jid: string) {
+      if (jid === '120363401234123412@newsletter') {
+        return 'https://pps.whatsapp.net/v/t61.24694-24/fallback-dp.jpg';
+      }
+      return '';
+    },
+  };
+
+  await executeFolderCommand(getCidCmd, {
+    sock: fallbackSock,
+    msg: {
+      key: { remoteJid: '923001234567@s.whatsapp.net', fromMe: false, id: 'm_cid_2' },
+      message: { conversation: '.getcid 120363401234123412@newsletter' },
+    },
+    args: ['120363401234123412@newsletter'],
+    commandName: 'getcid',
+    rawText: '.getcid 120363401234123412@newsletter',
+    remoteJid: '923001234567@s.whatsapp.net',
+    senderJid: '923001234567@s.whatsapp.net',
+    senderName: 'Test User',
+    ownerPhone: '923000000001',
+    prefix: '.',
+    botName: 'MR ALI MD',
+    ownerName: 'MR ALI',
+    uptimeSec: 120,
+  });
+
+  const fallbackImgMsg = sentFallback.find((s) => s.content?.image);
+  assert.ok(fallbackImgMsg, 'Expected .getcid to fall back to profilePictureUrl when metadata omits picture');
+  assert.equal(fallbackImgMsg.content.image.url, 'https://pps.whatsapp.net/v/t61.24694-24/fallback-dp.jpg');
+  assert.match(fallbackImgMsg.content.caption, /120363401234123412@newsletter/);
+});
+

@@ -70,25 +70,8 @@ module.exports = {
                     fallbackName: channelTarget.forwardedName || 'WhatsApp Channel',
                 });
 
-                // Send with channel profile image when available, with automatic text fallback
-                if (meta?.pictureUrl && typeof sock?.sendMessage === 'function') {
-                    try {
-                        await sock.sendMessage(
-                            extra.from || msg.key.remoteJid,
-                            {
-                                image: { url: meta.pictureUrl },
-                                caption: card,
-                            },
-                            { quoted: msg }
-                        );
-                        await extra.react('✅').catch(() => {});
-                        return;
-                    } catch {
-                        // Fall through to clean text reply
-                    }
-                }
-
-                await extra.reply(card);
+                const chatId = extra.from || msg.key.remoteJid;
+                await channelTools.sendChannelInfoCard(sock, chatId, msg, card, meta, resolvedJid, extra.reply);
                 await extra.react('✅').catch(() => {});
                 return;
             }

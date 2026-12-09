@@ -1,5 +1,5 @@
 /**
- * Get WhatsApp Channel ID (Newsletter JID) & Info from invite link or forwarded post
+ * Get WhatsApp Channel ID (Newsletter JID), Info & Channel Profile Picture
  * Uses binary-safe multi-strategy channelTools resolver.
  */
 const channelTools = require('../../utils/channelTools');
@@ -8,11 +8,12 @@ module.exports = {
   name: 'getcid',
   aliases: ['getchannelid', 'cid', 'channelid'],
   category: 'utility',
-  description: '📢 Get WhatsApp Channel Info & Newsletter JID from invite link or forwarded post',
+  description: '📢 Get WhatsApp Channel Info, Profile Picture & Newsletter JID from invite link or forwarded post',
   usage: '.getcid <channel-invite-link> (or reply to forwarded channel post)',
 
   async execute(sock, msg, args, extra) {
     const { reply, react } = extra;
+    const chatId = extra.from || msg.key.remoteJid;
     const argsText = Array.isArray(args) ? args.join(' ').trim() : String(args || '').trim();
     const target = channelTools.extractChannelTarget(msg, argsText);
 
@@ -36,7 +37,7 @@ module.exports = {
         fallbackName: target?.forwardedName || 'WhatsApp Channel',
       });
 
-      await reply(card);
+      await channelTools.sendChannelInfoCard(sock, chatId, msg, card, meta, jid, reply);
       await react('✅').catch(() => {});
     } catch (error) {
       console.error('Get channel ID error:', error);
