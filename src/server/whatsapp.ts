@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { createRequire } from 'module';
 import pino from 'pino';
 import axios from 'axios';
 import sharp from 'sharp';
@@ -199,6 +200,16 @@ sharp.cache(false);
 sharp.concurrency(1);
 
 const makeWASocket: any = (baileysPkg as any).default || baileysPkg;
+
+// Ensure WhatsApp Native Sound Sticker (Field 134 audioStickerMessage) proto encode/decode
+// patch is active immediately on boot for both incoming & outgoing sound stickers.
+try {
+  const _req = createRequire(import.meta.url);
+  const _soundStickerProto = _req(path.resolve(process.cwd(), 'src', 'bot-runtime', 'lib', 'soundStickerProto.cjs'));
+  _soundStickerProto.installSoundStickerProtoPatch(proto);
+} catch (err) {
+  console.warn('[SoundStickerProto] Early proto patch skipped:', (err as any)?.message || err);
+}
 
 export type CompanionMode = 'android' | 'smb_android' | 'chrome';
 

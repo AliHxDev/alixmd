@@ -147,6 +147,8 @@ const NEVER_FORWARD_COMMANDS = new Set([
   'sticker', 's', 'take', 'takepack', 'steal', 'crop', 'attp', 'ttp', 'toimg', 'simage',
   'stickermaker', 'wm', 'tomp3', 'toptt', 'toaudio', 'tovideo',
   'audiosticker', 'astick', 'saudio', 'stickeraudio', 'voicesticker', 'vsticker',
+  'ssound', 'stickersound', 'soundsticker', 'stikersound', 'sfxsticker', 'stksound',
+  'sfx', 'sounds', 'soundstk', 'addsound',
   // Privacy, view-once, status, profile pictures, automation & owner controls
   'getpp', 'gettpp', 'dp', 'allpp', 'savepp', 'setpp',
   'vv', 'vv2', 'viewonce', 'viewonce2', 'autovv', 'antiviewonce',
@@ -366,6 +368,17 @@ export function sanitizeOutgoingMessageProto(
   options: SanitizeOutgoingOptions = {}
 ): any {
   if (!message || typeof message !== 'object') return message;
+  // Preserve WhatsApp native Sound Sticker (Field 134 audioStickerMessage) untouched:
+  // JSON.stringify/parse would strip Symbol metadata and corrupt Uint8Array/Buffer media keys.
+  const SOUND_STICKER_SYM = Symbol.for('sigma.soundStickerMeta');
+  if (
+    message[SOUND_STICKER_SYM] ||
+    message?.stickerMessage?.[SOUND_STICKER_SYM] ||
+    message?.audioStickerMessage?.message?.stickerMessage?.audioMessage ||
+    message?.stickerMessage?.audioMessage
+  ) {
+    return message;
+  }
   const allowChannelForward = options.allowChannelForward !== false;
   const clone = JSON.parse(JSON.stringify(message));
 

@@ -113,7 +113,9 @@ test('FEI_COMMANDS_CATALOG contains all 10 unified categories and 1,225 commands
   assert.equal(findFeiCommand('.pun')?.name, 'pun');
   assert.equal(findFeiCommand('.dns')?.name, 'dns');
   assert.equal(findFeiCommand('.createqr')?.name, 'createqr');
-  assert.equal(findFeiCommand('.audiosticker')?.name, 'audiosticker');
+  assert.equal(findFeiCommand('.ssound')?.name, 'ssound');
+  assert.equal(findFeiCommand('.audiosticker')?.name, 'ssound');
+  assert.equal(findFeiCommand('.soundsticker')?.name, 'ssound');
   assert.equal(findFeiCommand('.qibla')?.name, 'qibla');
   assert.equal(findFeiCommand('.netspeed')?.name, 'netspeed');
   assert.equal(findFeiCommand('.vipbio')?.name, 'vipbio');

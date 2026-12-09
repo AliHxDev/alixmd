@@ -35,7 +35,7 @@ test('FEI_COMMANDS_CATALOG unifies into 10 VIP categories covering all 1,225 act
 
   const names = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name));
   for (const name of [
-    'menu', 'swipemenu', 'pair', 'calc', 'b64enc', 'kick', 'audio', 'audiosticker',
+    'menu', 'swipemenu', 'pair', 'calc', 'b64enc', 'kick', 'audio', 'ssound',
     'hadith', 'ayah', 'namaz', 'crypto', 'fx', 'imdb', 'tvshow', 'recipe', 'gnews', 'wordinfo', 'askai', 'flux',
     'mindfact', 'nasa', 'country', 'wisdom', 'tinylink', 'pun', 'dns', 'createqr',
     'qibla', 'netspeed', 'vipbio', 'rizzline', 'colorinfo', 'textstats', 'pomodoro', 'ghprofile',

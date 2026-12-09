@@ -3618,7 +3618,7 @@ test('Antisticker catches Audio Stickers, Lottie/ephemeral/view-once stickers wi
   assert.equal(audioStickerBlocked, true, 'Audio sticker MUST be caught and removed by antisticker');
   assert.ok(sent.slice(beforeAudioStk).some((m) => m.content?.delete?.id === 'aud_stk_1'));
 
-  // 4) .asticker command creates a real Opus audio sticker with 512x512 JPEG thumbnail from a video
+  // 4) Native Sound Sticker (.ssound / .stickersound / .audiosticker) end-to-end verification
   const bin = (ffmpegPathMod as any).default && fsMod.existsSync((ffmpegPathMod as any).default)
     ? (ffmpegPathMod as any).default
     : 'ffmpeg';
@@ -3648,104 +3648,292 @@ test('Antisticker catches Audio Stickers, Lottie/ephemeral/view-once stickers wi
       { stdio: 'ignore' }
     );
     const sampleVidBuf = fsMod.readFileSync(tmpVidPath);
-    const httpMod = await import('http');
-    const vidSrv = httpMod.createServer((_req, res) => {
-      res.writeHead(200, { 'Content-Type': 'video/mp4' });
-      res.end(sampleVidBuf);
+    const baileys = await import('@whiskeysockets/baileys');
+    const { proto, encryptedStream } = baileys as any;
+
+    // Verify all 14 requested aliases + legacy aliases resolve to ssound
+    const ssoundCmd = findFolderCommand('ssound');
+    assert.ok(ssoundCmd, 'Expected .ssound command to be loaded');
+    for (const alias of [
+      'stickersound', 'soundsticker', 'stikersound', 'stickeraudio', 'saudio',
+      'sfxsticker', 'stksound', 'sfx', 'sounds', 'soundstk', 'addsound',
+      'audiosticker', 'voicesticker', 'astick',
+    ]) {
+      assert.equal(findFolderCommand(alias)?.name, 'ssound', `Expected .${alias} to resolve to ssound`);
+    }
+
+    // Verify all 10 built-in SFX presets & default_sticker.webp exist and are valid
+    const sfxDir = pathMod.resolve(process.cwd(), 'assets', 'sfx');
+    for (const presetFile of [
+      'sigma.ogg', 'malik.ogg', 'famofc.ogg', 'bondo.ogg', 'boom.ogg',
+      'bruh.ogg', 'fah.ogg', 'ding.ogg', 'sad.ogg', 'pad.ogg', 'default_sticker.webp',
+    ]) {
+      const fp = pathMod.join(sfxDir, presetFile);
+      assert.ok(fsMod.existsSync(fp) && fsMod.statSync(fp).size > 1000, `Missing or empty SFX asset: ${presetFile}`);
+    }
+
+    // Track relayed Field 134 Sound Sticker payloads & mock waUploadToServer
+    const relayed: Array<{ jid: string; message: any; opts: any; encodedBytes: Uint8Array }> = [];
+    const uploadedBuffers: Buffer[] = [];
+    sock.waUploadToServer = async (filePathOrStream: any, opts: any) => {
+      const idx = uploadedBuffers.length;
+      const chunks: Buffer[] = [];
+      if (typeof filePathOrStream === 'string' && fsMod.existsSync(filePathOrStream)) {
+        chunks.push(fsMod.readFileSync(filePathOrStream));
+      }
+      uploadedBuffers.push(Buffer.concat(chunks));
+      return {
+        mediaUrl: `https://mmg.whatsapp.net/v/t62.15575-24/mock_${opts?.mediaType || 'media'}_${idx}`,
+        directPath: `/v/t62.15575-24/mock_${opts?.mediaType || 'media'}_${idx}`,
+      };
+    };
+    sock.relayMessage = async (jid: string, message: any, opts: any) => {
+      const encodedBytes = proto.Message.encode(message).finish();
+      relayed.push({ jid, message, opts, encodedBytes });
+      return opts?.messageId || `relay_${relayed.length}`;
+    };
+
+    // 4a) Test interactive usage guide when called with no media/args
+    const beforeHelp = sent.length;
+    await handleCommand('.ssound', {
+      sock,
+      senderName: 'Admin',
+      remoteJid: `${botNum}@s.whatsapp.net`,
+      senderJid: `${botNum}@s.whatsapp.net`,
+      ownerPhone: botNum,
+      rawMessage: {
+        key: { id: 'cmd_ssound_help', remoteJid: `${botNum}@s.whatsapp.net`, fromMe: true },
+        message: { conversation: '.ssound' },
+      },
     });
-    await new Promise<void>((resolve) => vidSrv.listen(0, '127.0.0.1', () => resolve()));
-    const vPort = (vidSrv.address() as any).port;
+    const helpOut = sent.slice(beforeHelp).map((m) => String(m.content?.text || '')).join('\n');
+    assert.ok(helpOut.includes('STICKER SOUND EFFECTS'), `Expected sound sticker guide, got: ${helpOut}`);
+    assert.ok(helpOut.includes('.ssound sigma'), 'Expected built-in presets list in guide');
 
-    try {
-      const astkCmd = findFolderCommand('audiosticker');
-      assert.ok(astkCmd, 'Expected .audiosticker command to be loaded');
-      assert.equal(findFolderCommand('astick')?.name, 'audiosticker');
+    // 4b) Test direct preset (.ssound sigma) -> native Field 134 Sound Sticker encode + decode round-trip!
+    const beforePreset = relayed.length;
+    await handleCommand('.ssound sigma', {
+      sock,
+      senderName: 'Ali',
+      remoteJid: `${botNum}@s.whatsapp.net`,
+      senderJid: `${botNum}@s.whatsapp.net`,
+      ownerPhone: botNum,
+      rawMessage: {
+        key: { id: 'cmd_ssound_sigma', remoteJid: `${botNum}@s.whatsapp.net`, fromMe: true },
+        message: { conversation: '.ssound sigma' },
+      },
+    });
+    assert.equal(relayed.length, beforePreset + 1, 'Expected .ssound sigma to relay a Field 134 Sound Sticker');
+    const sigmaRelay = relayed[relayed.length - 1];
+    const decodedDirect = proto.Message.decode(sigmaRelay.encodedBytes);
+    assert.ok(decodedDirect?.audioStickerMessage?.message?.stickerMessage, 'Decoded Field 134 audioStickerMessage missing');
+    assert.equal(decodedDirect.stickerMessage?.emojis, '🗿');
+    assert.equal(decodedDirect.stickerMessage?.audioMessage?.mimetype, 'audio/ogg; codecs=opus');
+    assert.equal(Boolean(decodedDirect.stickerMessage?.audioMessage?.ptt), false, 'Sound sticker audio ptt must be unset');
+    // Also verify detectStickerOrAudioSticker catches decoded native Field 134 Sound Stickers!
+    assert.equal(detectStickerOrAudioSticker(decodedDirect).kind, 'audio_sticker');
 
-      // Test interactive help guide when called with no media/args
-      const beforeHelp = sent.length;
-      await handleCommand('.audiosticker', {
-        sock,
-        senderName: 'Admin',
-        remoteJid: `${botNum}@s.whatsapp.net`,
-        senderJid: `${botNum}@s.whatsapp.net`,
-        ownerPhone: botNum,
-        rawMessage: {
-          key: { id: 'cmd_astk_help', remoteJid: `${botNum}@s.whatsapp.net`, fromMe: true },
-          message: { conversation: '.audiosticker' },
-        },
+    // Verify nested deviceSentMessage (Self-DM) encode + decode round-trip!
+    const wrappedBytes = proto.Message.encode({
+      deviceSentMessage: {
+        destinationJid: `${botNum}@s.whatsapp.net`,
+        message: sigmaRelay.message,
+      },
+    }).finish();
+    const decodedWrapped = proto.Message.decode(wrappedBytes);
+    assert.equal(
+      decodedWrapped?.deviceSentMessage?.message?.stickerMessage?.audioMessage?.mimetype,
+      'audio/ogg; codecs=opus',
+      'Nested Self-DM deviceSentMessage must preserve Field 134 Sound Sticker audio'
+    );
+
+    // 4c) Test short video reply (.ssound) -> animated WebP + Opus OGG Sound Sticker
+    const httpMod = await import('http');
+    if (typeof encryptedStream === 'function') {
+      const enc = await encryptedStream(sampleVidBuf, 'video');
+      const chunks: Buffer[] = [];
+      for await (const c of enc.encFilePath ? fsMod.createReadStream(enc.encFilePath) : enc.stream) {
+        chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      }
+      const encBuf = Buffer.concat(chunks);
+      if (enc.encFilePath) {
+        try { fsMod.unlinkSync(enc.encFilePath); } catch {}
+      }
+      const encSrv = httpMod.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(encBuf);
       });
-      const helpOut = sent.slice(beforeHelp).map((m) => String(m.content?.text || '')).join('\n');
-      assert.ok(helpOut.includes('AUDIO STICKER MAKER'), `Expected audio sticker guide, got: ${helpOut}`);
-
-      // Test .asticker paired with audio via Baileys encrypted media mock server? Even simpler:
-      // Generate an encrypted WhatsApp media node using Baileys' own encryptedUpload helper or mock downloadMediaMessage?
-      // Better: verify cover + opus encoding directly using real downloadMediaMessage via Baileys encryptStream!
-      const baileys = await import('@whiskeysockets/baileys');
-      const { encryptedStream } = baileys as any;
-      if (typeof encryptedStream === 'function') {
-        const enc = await encryptedStream(sampleVidBuf, 'video');
-        const chunks: Buffer[] = [];
-        for await (const c of enc.encFilePath ? fsMod.createReadStream(enc.encFilePath) : enc.stream) {
-          chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-        }
-        const encBuf = Buffer.concat(chunks);
-        if (enc.encFilePath) {
-          try { fsMod.unlinkSync(enc.encFilePath); } catch {}
-        }
-        const encSrv = httpMod.createServer((_req, res) => {
-          res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
-          res.end(encBuf);
-        });
-        await new Promise<void>((resolve) => encSrv.listen(0, '127.0.0.1', () => resolve()));
-        const ePort = (encSrv.address() as any).port;
-        try {
-          const beforeCreate = sent.length;
-          await handleCommand('.astick VIP Beat', {
-            sock,
-            senderName: 'Ali',
-            remoteJid: `${botNum}@s.whatsapp.net`,
-            senderJid: `${botNum}@s.whatsapp.net`,
-            ownerPhone: botNum,
-            rawMessage: {
-              key: { id: 'cmd_astk_vid', remoteJid: `${botNum}@s.whatsapp.net`, fromMe: true },
-              message: {
-                extendedTextMessage: {
-                  text: '.astick VIP Beat',
-                  contextInfo: {
-                    stanzaId: 'quoted_vid_1',
-                    participant: `${botNum}@s.whatsapp.net`,
-                    quotedMessage: {
-                      videoMessage: {
-                        url: `http://127.0.0.1:${ePort}/media.enc`,
-                        mimetype: 'video/mp4',
-                        mediaKey: enc.mediaKey,
-                        fileSha256: enc.fileSha256,
-                        fileEncSha256: enc.fileEncSha256,
-                        fileLength: enc.fileLength,
-                      },
+      await new Promise<void>((resolve) => encSrv.listen(0, '127.0.0.1', () => resolve()));
+      const ePort = (encSrv.address() as any).port;
+      try {
+        const beforeVid = relayed.length;
+        await handleCommand('.ssound', {
+          sock,
+          senderName: 'Ali',
+          remoteJid: `${botNum}@s.whatsapp.net`,
+          senderJid: `${botNum}@s.whatsapp.net`,
+          ownerPhone: botNum,
+          rawMessage: {
+            key: { id: 'cmd_ssound_vid', remoteJid: `${botNum}@s.whatsapp.net`, fromMe: true },
+            message: {
+              extendedTextMessage: {
+                text: '.ssound',
+                contextInfo: {
+                  stanzaId: 'quoted_vid_1',
+                  participant: `${botNum}@s.whatsapp.net`,
+                  quotedMessage: {
+                    videoMessage: {
+                      url: `http://127.0.0.1:${ePort}/media.enc`,
+                      mimetype: 'video/mp4',
+                      seconds: 1,
+                      mediaKey: enc.mediaKey,
+                      fileSha256: enc.fileSha256,
+                      fileEncSha256: enc.fileEncSha256,
+                      fileLength: enc.fileLength,
                     },
                   },
                 },
               },
             },
-          });
-          const created = sent.slice(beforeCreate).find((m) => Buffer.isBuffer(m.content?.audio));
-          assert.ok(created, `Expected .astick to send playable audio sticker, got: ${JSON.stringify(sent.slice(beforeCreate))}`);
-          assert.equal(created.content.ptt, true);
-          assert.equal(created.content.mimetype, 'audio/ogg; codecs=opus');
-          assert.equal(created.content?.contextInfo?.externalAdReply?.title, 'VIP Beat');
-          const thumbMeta = await sharpMod(created.content.contextInfo.externalAdReply.thumbnail).metadata();
-          assert.equal(thumbMeta.width, 512);
-          assert.equal(thumbMeta.height, 512);
-          assert.equal(thumbMeta.format, 'jpeg');
-        } finally {
-          encSrv.close();
-        }
-      } else {
-        void vPort;
+          },
+        });
+        assert.equal(relayed.length, beforeVid + 1, 'Expected .ssound on video to relay Field 134 Sound Sticker');
+        const decodedVidStk = proto.Message.decode(relayed[relayed.length - 1].encodedBytes);
+        assert.equal(decodedVidStk?.stickerMessage?.audioMessage?.mimetype, 'audio/ogg; codecs=opus');
+        assert.equal(decodedVidStk?.stickerMessage?.emojis, '🎬');
+      } finally {
+        encSrv.close();
       }
-    } finally {
-      vidSrv.close();
+
+      // 4d) Two-step pairing (reply audio -> reply photo) + .ssound get extraction from decoded Field 134 Sound Sticker
+      const oggBuf = fsMod.readFileSync(pathMod.join(sfxDir, 'boom.ogg'));
+      const pngBuf = await sharpMod({
+        create: { width: 128, height: 128, channels: 4, background: { r: 16, g: 185, b: 129, alpha: 1 } },
+      })
+        .png()
+        .toBuffer();
+
+      const encryptMedia = async (rawBuf: Buffer, kind: string) => {
+        const res = await encryptedStream(rawBuf, kind);
+        const bufChunks: Buffer[] = [];
+        for await (const c of res.encFilePath ? fsMod.createReadStream(res.encFilePath) : res.stream) {
+          bufChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        }
+        if (res.encFilePath) {
+          try { fsMod.unlinkSync(res.encFilePath); } catch {}
+        }
+        return { meta: res, data: Buffer.concat(bufChunks) };
+      };
+
+      const encAud = await encryptMedia(oggBuf, 'audio');
+      const encImg = await encryptMedia(pngBuf, 'image');
+      const pairSrv = httpMod.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(req.url === '/aud' ? encAud.data : encImg.data);
+      });
+      await new Promise<void>((resolve) => pairSrv.listen(0, '127.0.0.1', () => resolve()));
+      const pPort = (pairSrv.address() as any).port;
+      try {
+        const beforePairStep1 = sent.length;
+        await handleCommand('.ssound', {
+          sock,
+          senderName: 'Ali',
+          remoteJid: `${botNum}@s.whatsapp.net`,
+          senderJid: `${botNum}@s.whatsapp.net`,
+          ownerPhone: botNum,
+          rawMessage: {
+            key: { id: 'cmd_ssound_pair1', remoteJid: `${botNum}@s.whatsapp.net`, fromMe: true },
+            message: {
+              extendedTextMessage: {
+                text: '.ssound',
+                contextInfo: {
+                  quotedMessage: {
+                    audioMessage: {
+                      url: `http://127.0.0.1:${pPort}/aud`,
+                      mimetype: 'audio/ogg; codecs=opus',
+                      seconds: 2,
+                      mediaKey: encAud.meta.mediaKey,
+                      fileSha256: encAud.meta.fileSha256,
+                      fileEncSha256: encAud.meta.fileEncSha256,
+                      fileLength: encAud.meta.fileLength,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        });
+        assert.ok(
+          sent.slice(beforePairStep1).some((m) => String(m.content?.text || '').includes('Audio saved!')),
+          'Expected Step 1 audio reply to confirm Audio saved!'
+        );
+
+        const beforePairStep2 = relayed.length;
+        await handleCommand('.stickersound', {
+          sock,
+          senderName: 'Ali',
+          remoteJid: `${botNum}@s.whatsapp.net`,
+          senderJid: `${botNum}@s.whatsapp.net`,
+          ownerPhone: botNum,
+          rawMessage: {
+            key: { id: 'cmd_ssound_pair2', remoteJid: `${botNum}@s.whatsapp.net`, fromMe: true },
+            message: {
+              extendedTextMessage: {
+                text: '.stickersound',
+                contextInfo: {
+                  quotedMessage: {
+                    imageMessage: {
+                      url: `http://127.0.0.1:${pPort}/img`,
+                      mimetype: 'image/png',
+                      mediaKey: encImg.meta.mediaKey,
+                      fileSha256: encImg.meta.fileSha256,
+                      fileEncSha256: encImg.meta.fileEncSha256,
+                      fileLength: encImg.meta.fileLength,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        });
+        assert.equal(relayed.length, beforePairStep2 + 1, 'Expected 2-step pairing to relay Field 134 Sound Sticker');
+
+        // Extract audio back out of an incoming decoded Field 134 Sound Sticker via .ssound get
+        const incomingSoundSticker = proto.Message.decode(relayed[relayed.length - 1].encodedBytes);
+        delete incomingSoundSticker.stickerMessage.audioMessage.directPath;
+        incomingSoundSticker.stickerMessage.audioMessage.url = `http://127.0.0.1:${pPort}/aud`;
+        incomingSoundSticker.stickerMessage.audioMessage.mediaKey = encAud.meta.mediaKey;
+        incomingSoundSticker.stickerMessage.audioMessage.fileSha256 = encAud.meta.fileSha256;
+        incomingSoundSticker.stickerMessage.audioMessage.fileEncSha256 = encAud.meta.fileEncSha256;
+        incomingSoundSticker.stickerMessage.audioMessage.fileLength = encAud.meta.fileLength;
+
+        const beforeExtract = sent.length;
+        await handleCommand('.ssound get', {
+          sock,
+          senderName: 'Ali',
+          remoteJid: `${botNum}@s.whatsapp.net`,
+          senderJid: `${botNum}@s.whatsapp.net`,
+          ownerPhone: botNum,
+          rawMessage: {
+            key: { id: 'cmd_ssound_get', remoteJid: `${botNum}@s.whatsapp.net`, fromMe: true },
+            message: {
+              extendedTextMessage: {
+                text: '.ssound get',
+                contextInfo: {
+                  quotedMessage: incomingSoundSticker,
+                },
+              },
+            },
+          },
+        });
+        const extractedAudio = sent.slice(beforeExtract).find((m) => Buffer.isBuffer(m.content?.audio));
+        assert.ok(
+          extractedAudio && extractedAudio.content.audio.length === oggBuf.length,
+          'Expected .ssound get to extract exact audio buffer from incoming Field 134 Sound Sticker'
+        );
+      } finally {
+        pairSrv.close();
+      }
     }
   } finally {
     try { fsMod.unlinkSync(tmpVidPath); } catch {}

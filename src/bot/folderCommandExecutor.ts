@@ -231,6 +231,12 @@ function getRuntime(): RuntimeBundle {
   const runtimeRoot = path.resolve(process.cwd(), 'src', 'bot-runtime');
   const baileysBridge = require(path.join(runtimeRoot, 'lib', 'baileysBridge.cjs'));
   baileysBridge.setBaileys(baileysModule);
+  try {
+    const soundStickerProto = require(path.join(runtimeRoot, 'lib', 'soundStickerProto.cjs'));
+    if (typeof soundStickerProto?.installSoundStickerProtoPatch === 'function') {
+      soundStickerProto.installSoundStickerProtoPatch((baileysModule as any).proto);
+    }
+  } catch {}
   const messageCacheBridge = require(path.join(runtimeRoot, 'lib', 'messageCacheBridge.cjs'));
   messageCacheBridge.setMessageCacheApi({
     getCachedMessage,
@@ -393,7 +399,13 @@ export function detectStickerOrAudioSticker(rawMessage: any): StickerDetectionRe
     if (!node || typeof node !== 'object' || visited.has(node)) continue;
     visited.add(node);
 
+    if (node.audioStickerMessage && typeof node.audioStickerMessage === 'object') {
+      return { isSticker: true, kind: 'audio_sticker', reason: 'Audio stickers are not allowed' };
+    }
     if (node.stickerMessage && typeof node.stickerMessage === 'object') {
+      if ((node.stickerMessage as any).audioMessage) {
+        return { isSticker: true, kind: 'audio_sticker', reason: 'Audio stickers are not allowed' };
+      }
       return { isSticker: true, kind: 'sticker', reason: 'Stickers are not allowed' };
     }
     if (node.lottieStickerMessage && typeof node.lottieStickerMessage === 'object') {
