@@ -18,11 +18,18 @@ const DEFAULT_OWNER_PROFILE_IMAGE_URL =
   '/assets/aistudio/media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp';
 
 export function getOwnerProfileImageUrl(): string {
-  if (typeof window !== 'undefined' && window.location && window.location.pathname) {
-    if (window.location.pathname.startsWith('/bot-static')) {
+  if (typeof window !== 'undefined' && window.location) {
+    const pathname = window.location.pathname || '';
+    const hostname = (window.location.hostname || '').toLowerCase();
+    if (pathname.startsWith('/bot-static')) {
       return '/bot-static/assets/owner-avatar.webp';
     }
-    if (window.location.pathname.startsWith('/bot')) {
+    if (
+      pathname.startsWith('/bot') ||
+      Boolean((window as any).__HIDE_DEPLOY_BAR__) ||
+      hostname.includes('alixbot.site') ||
+      hostname.includes('aligillani.dev')
+    ) {
       return '/bot/assets/owner-avatar.webp';
     }
   }

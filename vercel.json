@@ -5,7 +5,21 @@
   "outputDirectory": "dist",
   "headers": [
     {
+      "source": "/",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+        { "key": "CDN-Cache-Control", "value": "no-store" }
+      ]
+    },
+    {
       "source": "/bot",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+        { "key": "CDN-Cache-Control", "value": "no-store" }
+      ]
+    },
+    {
+      "source": "/admin",
       "headers": [
         { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
         { "key": "CDN-Cache-Control", "value": "no-store" }
@@ -36,12 +50,52 @@
       "destination": "https://aligillani-mdbot-50e58574e195.herokuapp.com/uploads/:path*"
     },
     {
+      "source": "/admin",
+      "destination": "/bot/admin/index.html"
+    },
+    {
+      "source": "/admin/",
+      "destination": "/bot/admin/index.html"
+    },
+    {
       "source": "/bot/admin",
       "destination": "/bot/admin/index.html"
     },
     {
       "source": "/bot/admin/",
       "destination": "/bot/admin/index.html"
+    },
+    {
+      "source": "/",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/create",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/signup",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/login",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/dashboard",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/admindemohx",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/studio",
+      "destination": "/bot/index.html"
+    },
+    {
+      "source": "/pair/:slug*",
+      "destination": "/bot/index.html"
     },
     {
       "source": "/bot",
@@ -81,8 +135,7 @@
     },
     {
       "source": "/(.*)",
-      "destination": "/index.html"
+      "destination": "/bot/index.html"
     }
   ]
 }
-

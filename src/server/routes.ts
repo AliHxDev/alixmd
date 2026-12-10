@@ -3667,6 +3667,19 @@ function buildBotFolderZipBuffer(req: Request): Buffer {
 
   addRecursive(sourceDir, 'bot');
 
+  // Also place index.html, config.js, robots.txt, and sitemap.xml at the root of the ZIP so https://alixbot.site/ works even without rewrites
+  for (const rootFile of ['index.html', 'config.js', 'robots.txt', 'sitemap.xml']) {
+    const candidate = path.join(sourceDir, rootFile);
+    if (fs.existsSync(candidate)) {
+      const raw = fs.readFileSync(candidate, 'utf8');
+      const injected = raw.replace(
+        /BACKEND_API_URL:\s*"[^"]*"/g,
+        `BACKEND_API_URL: "${activeBackendUrl}"`
+      );
+      zip.addFile(rootFile, Buffer.from(injected, 'utf8'));
+    }
+  }
+
   const vercelJsonSnippet = JSON.stringify(
     {
       cleanUrls: true,
@@ -3674,6 +3687,9 @@ function buildBotFolderZipBuffer(req: Request): Buffer {
       rewrites: [
         { source: '/api/:path*', destination: `${activeBackendUrl}/api/:path*` },
         { source: '/uploads/:path*', destination: `${activeBackendUrl}/uploads/:path*` },
+        { source: '/', destination: '/bot/index.html' },
+        { source: '/admin', destination: '/bot/admin/index.html' },
+        { source: '/admin/', destination: '/bot/admin/index.html' },
         { source: '/bot', destination: '/bot/index.html' },
         { source: '/bot/', destination: '/bot/index.html' },
         { source: '/bot/admin', destination: '/bot/admin/index.html' },
@@ -3686,10 +3702,13 @@ function buildBotFolderZipBuffer(req: Request): Buffer {
         { source: '/bot/studio', destination: '/bot/index.html' },
         { source: '/bot/pair/:slug*', destination: '/bot/index.html' },
         { source: '/create', destination: '/bot/index.html' },
+        { source: '/signup', destination: '/bot/index.html' },
+        { source: '/login', destination: '/bot/index.html' },
         { source: '/dashboard', destination: '/bot/index.html' },
         { source: '/admindemohx', destination: '/bot/index.html' },
         { source: '/studio', destination: '/bot/index.html' },
         { source: '/pair/:slug*', destination: '/bot/index.html' },
+        { source: '/(.*)', destination: '/bot/index.html' },
       ],
     },
     null,

@@ -276,8 +276,26 @@ for (const mountPath of ['/bot', '/bot-static']) {
   });
 }
 
-// Serve Multi-Tenant Platform routes (/create, /signup, /login, /dashboard, /admindemohx, /studio, /pair/:slug) in production / Heroku
+// Serve Multi-Tenant Platform routes (/admin, /create, /signup, /login, /dashboard, /admindemohx, /studio, /pair/:slug, /config.js) in production / Heroku
 if (isProd || isExplicitHerokuOrApiOnly) {
+  app.get('/config.js', (_req, res, next) => {
+    const filePath = path.join(resolveBotBundleDir(), 'config.js');
+    if (fs.existsSync(filePath)) {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+      return res.sendFile(filePath);
+    }
+    next();
+  });
+
+  app.get(['/admin', '/admin/'], (_req, res, next) => {
+    const adminHtml = path.join(resolveBotBundleDir(), 'admin', 'index.html');
+    const distHtml = path.join(distDir, 'index.html');
+    if (fs.existsSync(adminHtml)) return sendNoCacheHtml(res, adminHtml);
+    if (fs.existsSync(distHtml)) return sendNoCacheHtml(res, distHtml);
+    next();
+  });
+
   app.get(
     [
       '/create',
