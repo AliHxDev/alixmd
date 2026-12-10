@@ -4034,6 +4034,26 @@ apiRouter.use(
     reconnectPhoneSession: async (phone: string) => {
       await whatsappService.reconnectSession(phone);
     },
+    requestTenantQrSession: async ({ userId, companionMode: reqCompanionMode, tenantBrand }) => {
+      const settings = botDb.getSettings();
+      const companionMode = reqCompanionMode || resolvePairingCompanionMode(settings.companion_mode);
+      const localActive = whatsappService.getActiveSessionCount();
+      const localMax = whatsappService.getMaxLocalSessionCapacity();
+      if (localActive >= localMax) {
+        throw new Error(`Server 1 is full (${localActive}/${localMax} slots used). Please retry shortly.`);
+      }
+      const qrResult = await whatsappService.requestQrSession(companionMode, {
+        tenantUserId: userId,
+        tenantBrand: tenantBrand || null,
+      });
+      return {
+        qr: qrResult.qr,
+        expiresIn: qrResult.expiresIn,
+        companionMode: qrResult.companionMode || companionMode,
+        node: 'Server 1 (Primary)',
+        routedNodeId: '1',
+      };
+    },
     fetchChannelPreview: async (channelUrl: string) => {
       const { createRequire } = await import('module');
       const req = createRequire(import.meta.url);

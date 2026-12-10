@@ -1,5 +1,7 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import QRCode from 'qrcode';
 import {
+  AlertCircle,
   Bot,
   Check,
   CheckCircle2,
@@ -9,18 +11,18 @@ import {
   Loader2,
   MessageSquare,
   Phone,
+  QrCode,
   RefreshCw,
   ShieldCheck,
   Sparkles,
-  Wifi,
-  AlertCircle,
-  ArrowLeft,
+  Smartphone,
 } from 'lucide-react';
 import { apiFetch, buildMountedPath } from '../../config/backendUrl';
 import {
   sanitizePairingCode,
   normalizePairingCodeDraft,
 } from '../../utils/phone';
+import { getContrastTextForHex } from '../../utils/tenantPresets';
 
 export interface PublicTenantCustomization {
   page_title: string;
@@ -89,6 +91,145 @@ function formatEightCharCode(raw: string): string {
   return clean || '— — — —';
 }
 
+interface TemplateAtmosphere {
+  baseBg: string;
+  cardBg: string;
+  cardBorder: string;
+  subCardBg: string;
+  headerBg: string;
+  backdropImage?: string;
+  backdropSize?: string;
+  orbOneColor: string;
+  orbTwoColor: string;
+  showGridOverlay: boolean;
+}
+
+function resolveTemplateAtmosphere(
+  bgStyle: string,
+  isLight: boolean,
+  primaryColor: string,
+  secondaryColor: string
+): TemplateAtmosphere {
+  if (isLight || bgStyle === 'clean-light' || bgStyle === 'alabaster-clean' || bgStyle === 'arctic-crystal') {
+    const isArctic = bgStyle === 'arctic-crystal';
+    return {
+      baseBg: isArctic ? '#EFF6FF' : '#F8FAFC',
+      cardBg: isArctic ? 'rgba(255, 255, 255, 0.90)' : 'rgba(255, 255, 255, 0.96)',
+      cardBorder: isArctic ? 'rgba(37, 99, 235, 0.16)' : 'rgba(15, 23, 42, 0.10)',
+      subCardBg: isArctic ? 'rgba(241, 245, 249, 0.85)' : '#F1F5F9',
+      headerBg: 'rgba(255, 255, 255, 0.88)',
+      backdropImage: isArctic
+        ? `radial-gradient(50rem 32rem at 12% 0%, ${primaryColor}1A 0%, transparent 60%), radial-gradient(44rem 30rem at 90% 95%, ${secondaryColor}18 0%, transparent 60%)`
+        : `radial-gradient(52rem 30rem at 50% -5%, ${primaryColor}14 0%, transparent 62%), radial-gradient(circle at 1px 1px, rgba(15, 23, 42, 0.045) 1px, transparent 0)`,
+      backdropSize: isArctic ? 'auto' : 'auto, 26px 26px',
+      orbOneColor: `${primaryColor}22`,
+      orbTwoColor: `${secondaryColor}1C`,
+      showGridOverlay: false,
+    };
+  }
+
+  switch (bgStyle) {
+    case 'cyber-grid':
+    case 'midnight-grid':
+      return {
+        baseBg: '#060B14',
+        cardBg: 'rgba(10, 18, 34, 0.90)',
+        cardBorder: `${primaryColor}38`,
+        subCardBg: 'rgba(15, 28, 52, 0.72)',
+        headerBg: 'rgba(6, 11, 20, 0.85)',
+        backdropImage: `linear-gradient(to right, ${primaryColor}14 1px, transparent 1px), linear-gradient(to bottom, ${primaryColor}14 1px, transparent 1px), radial-gradient(ellipse at top, ${primaryColor}26 0%, transparent 60%)`,
+        backdropSize: '34px 34px, 34px 34px, auto',
+        orbOneColor: `${primaryColor}2A`,
+        orbTwoColor: `${secondaryColor}24`,
+        showGridOverlay: true,
+      };
+
+    case 'royal-vault':
+      return {
+        baseBg: '#090806',
+        cardBg: 'rgba(20, 17, 13, 0.92)',
+        cardBorder: 'rgba(245, 158, 11, 0.28)',
+        subCardBg: 'rgba(32, 26, 18, 0.78)',
+        headerBg: 'rgba(12, 10, 8, 0.86)',
+        backdropImage: `radial-gradient(48rem 30rem at 18% 8%, rgba(245, 158, 11, 0.16) 0%, transparent 60%), radial-gradient(42rem 28rem at 85% 90%, rgba(234, 179, 8, 0.12) 0%, transparent 60%)`,
+        orbOneColor: 'rgba(245, 158, 11, 0.22)',
+        orbTwoColor: 'rgba(234, 179, 8, 0.16)',
+        showGridOverlay: false,
+      };
+
+    case 'nebula-stars':
+    case 'radial-glow':
+      return {
+        baseBg: '#070914',
+        cardBg: 'rgba(15, 19, 38, 0.88)',
+        cardBorder: 'rgba(129, 140, 248, 0.24)',
+        subCardBg: 'rgba(24, 29, 58, 0.72)',
+        headerBg: 'rgba(8, 11, 24, 0.84)',
+        backdropImage: `radial-gradient(ellipse at 20% 0%, ${primaryColor}2E 0%, transparent 55%), radial-gradient(ellipse at 85% 90%, ${secondaryColor}28 0%, transparent 55%)`,
+        orbOneColor: `${primaryColor}2C`,
+        orbTwoColor: `${secondaryColor}24`,
+        showGridOverlay: false,
+      };
+
+    case 'whatsapp-matrix':
+      return {
+        baseBg: '#05110B',
+        cardBg: 'rgba(10, 26, 18, 0.90)',
+        cardBorder: 'rgba(37, 211, 102, 0.28)',
+        subCardBg: 'rgba(14, 38, 27, 0.78)',
+        headerBg: 'rgba(6, 18, 12, 0.86)',
+        backdropImage: `radial-gradient(circle at 15% 15%, rgba(37, 211, 102, 0.18) 0%, transparent 48%), radial-gradient(circle at 88% 82%, rgba(18, 140, 126, 0.18) 0%, transparent 48%)`,
+        orbOneColor: 'rgba(37, 211, 102, 0.22)',
+        orbTwoColor: 'rgba(18, 140, 126, 0.20)',
+        showGridOverlay: false,
+      };
+
+    case 'sunset-aura':
+    case 'aurora-glass':
+      return {
+        baseBg: '#100712',
+        cardBg: 'rgba(26, 13, 30, 0.88)',
+        cardBorder: 'rgba(236, 72, 153, 0.26)',
+        subCardBg: 'rgba(42, 18, 46, 0.72)',
+        headerBg: 'rgba(16, 7, 18, 0.85)',
+        backdropImage: `radial-gradient(48rem 32rem at 10% 12%, ${primaryColor}2A 0%, transparent 58%), radial-gradient(48rem 32rem at 92% 88%, ${secondaryColor}26 0%, transparent 58%)`,
+        orbOneColor: `${primaryColor}2A`,
+        orbTwoColor: `${secondaryColor}24`,
+        showGridOverlay: false,
+      };
+
+    case 'grid-carbon':
+    case 'carbon-mesh':
+      return {
+        baseBg: '#09090B',
+        cardBg: 'rgba(17, 17, 21, 0.94)',
+        cardBorder: 'rgba(255, 255, 255, 0.12)',
+        subCardBg: 'rgba(26, 26, 32, 0.85)',
+        headerBg: 'rgba(9, 9, 11, 0.88)',
+        backdropImage: `linear-gradient(to right, rgba(255,255,255,0.045) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.045) 1px, transparent 1px)`,
+        backdropSize: '28px 28px',
+        orbOneColor: 'rgba(148, 163, 184, 0.14)',
+        orbTwoColor: 'rgba(56, 189, 248, 0.12)',
+        showGridOverlay: true,
+      };
+
+    case 'obsidian':
+    case 'mesh-dark':
+    default:
+      return {
+        baseBg: '#080B12',
+        cardBg: 'rgba(16, 20, 31, 0.90)',
+        cardBorder: 'rgba(255, 255, 255, 0.11)',
+        subCardBg: 'rgba(24, 30, 46, 0.78)',
+        headerBg: 'rgba(9, 12, 20, 0.85)',
+        backdropImage: `radial-gradient(circle at 14% 14%, ${primaryColor}24 0%, transparent 46%), radial-gradient(circle at 86% 84%, ${secondaryColor}20 0%, transparent 46%)`,
+        orbOneColor: `${primaryColor}26`,
+        orbTwoColor: `${secondaryColor}20`,
+        showGridOverlay: false,
+      };
+  }
+}
+
 export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
   slug,
   previewOverride = null,
@@ -98,19 +239,33 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
   const [tenant, setTenant] = useState<PublicTenantPayload | null>(previewOverride);
   const [loading, setLoading] = useState<boolean>(!previewOverride);
   const [notFoundError, setNotFoundError] = useState<string | null>(null);
+  const [logoFailed, setLogoFailed] = useState(false);
 
-  // Pairing form state
-  const [phoneInput, setPhoneInput] = useState('');
+  // Segmented Pairing Mode: 8-Digit Code vs Scan QR Code
+  const [pairMethodTab, setPairMethodTab] = useState<'code' | 'qr'>('code');
   const [companionApp, setCompanionApp] = useState<'android' | 'smb_android'>('android');
+
+  // 8-Digit Code State
+  const [phoneInput, setPhoneInput] = useState('');
   const [customCode, setCustomCode] = useState('');
   const [showCustomCode, setShowCustomCode] = useState(false);
-  const [isRequesting, setIsRequesting] = useState(false);
+  const [isRequestingCode, setIsRequestingCode] = useState(false);
   const [pairCode, setPairCode] = useState<string | null>(null);
+  const [codeCountdown, setCodeCountdown] = useState<number>(0);
   const [pairedPhone, setPairedPhone] = useState<string | null>(null);
+
+  // Live QR Scan State
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+  const [isRequestingQr, setIsRequestingQr] = useState(false);
+  const [qrCountdown, setQrCountdown] = useState<number>(0);
+  const [qrRequestedAt, setQrRequestedAt] = useState<number>(0);
+
+  // Shared Status & Feedback
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [liveConnected, setLiveConnected] = useState(false);
+  const [connectedPhoneLabel, setConnectedPhoneLabel] = useState<string | null>(null);
 
   const fetchTenantProfile = useCallback(async () => {
     if (previewOverride) {
@@ -123,11 +278,14 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
       const res = await apiFetch(`/api/tenants/public/${encodeURIComponent(slug)}`);
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success || !json.data) {
-        setNotFoundError(json.message || json.error || `No bot configuration found for /pair/${slug}`);
+        setNotFoundError(
+          json.message || json.error || `No bot configuration found for /pair/${slug}`
+        );
         setLoading(false);
         return;
       }
       setTenant(json.data);
+      setLogoFailed(false);
       setNotFoundError(null);
       if (json.data.connectionStatus === 'connected') {
         setLiveConnected(true);
@@ -146,38 +304,82 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
   useEffect(() => {
     if (previewOverride) {
       setTenant(previewOverride);
+      setLogoFailed(false);
       setLoading(false);
     }
   }, [previewOverride]);
 
-  // Poll connection status when user has requested a pairing code
+  // Generate sample preview QR when user switches to QR tab inside Studio Live Preview
   useEffect(() => {
-    if (isLivePreview || !slug || (!pairedPhone && !tenant)) return;
+    if (!isLivePreview || pairMethodTab !== 'qr' || !tenant) return;
+    let cancelled = false;
+    QRCode.toDataURL(`https://alixbot.site/pair/${tenant.slug}?mode=qr-preview`, {
+      width: 260,
+      margin: 1.5,
+      color: { dark: '#0F172A', light: '#FFFFFF' },
+    })
+      .then((url) => {
+        if (!cancelled) {
+          setQrDataUrl(url);
+          setQrCountdown(58);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isLivePreview, pairMethodTab, tenant]);
+
+  // Countdown tick for active code or QR
+  useEffect(() => {
+    if (codeCountdown <= 0 && qrCountdown <= 0) return;
+    const interval = setInterval(() => {
+      setCodeCountdown((prev) => (prev > 0 ? prev - 1 : 0));
+      setQrCountdown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [codeCountdown, qrCountdown]);
+
+  // Poll connection status (supports both phone pairing code & live QR scan!)
+  useEffect(() => {
+    if (isLivePreview || !slug) return;
+    const isPollingQr = pairMethodTab === 'qr' && qrRequestedAt > 0 && !liveConnected;
+    const isPollingPhone = Boolean(pairedPhone) && !liveConnected;
+    if (!isPollingQr && !isPollingPhone) return;
+
     const poll = async () => {
       try {
-        const query = pairedPhone ? `?phone=${encodeURIComponent(pairedPhone)}` : '';
-        const res = await apiFetch(`/api/tenants/public/${encodeURIComponent(slug)}/status${query}`);
+        const query = isPollingQr
+          ? `?qr=1&since=${encodeURIComponent(String(qrRequestedAt))}`
+          : `?phone=${encodeURIComponent(pairedPhone || '')}`;
+        const res = await apiFetch(
+          `/api/tenants/public/${encodeURIComponent(slug)}/status${query}`
+        );
         if (!res.ok) return;
         const json = await res.json().catch(() => ({}));
-        if (json.success && json.data) {
-          if (json.data.connected) {
-            setLiveConnected(true);
+        if (json.success && json.data?.connected) {
+          setLiveConnected(true);
+          if (json.data.phone) {
+            setConnectedPhoneLabel(String(json.data.phone));
           }
         }
       } catch {
-        // ignore transient poll errors
+        // ignore transient poll failures
       }
     };
-    const timer = setInterval(poll, 4500);
+
+    const timer = setInterval(poll, 3500);
     return () => clearInterval(timer);
-  }, [slug, pairedPhone, tenant, isLivePreview]);
+  }, [slug, pairedPhone, pairMethodTab, qrRequestedAt, liveConnected, isLivePreview]);
 
   const handleRequestPairCode = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     const digits = phoneInput.replace(/[^\d]/g, '');
     if (digits.length < 8 || digits.length > 15) {
-      setErrorMsg('Enter a valid WhatsApp number with country code (e.g., 923001234567).');
+      setErrorMsg(
+        'Enter a valid WhatsApp number including country code (8–15 digits, e.g. 923001234567).'
+      );
       return;
     }
 
@@ -187,17 +389,19 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
           ? sanitizePairingCode(customCode.trim())
           : tenant?.customPairingCode
           ? sanitizePairingCode(tenant.customPairingCode)
-          : 'B8TM2826';
+          : 'AL1XMD24';
       setPairCode(previewCode);
+      setCodeCountdown(120);
       setPairedPhone(digits);
       return;
     }
 
-    setIsRequesting(true);
+    setIsRequestingCode(true);
     try {
-      const trimmedCustom = showCustomCode && customCode.trim()
-        ? sanitizePairingCode(customCode.trim())
-        : undefined;
+      const trimmedCustom =
+        showCustomCode && customCode.trim()
+          ? sanitizePairingCode(customCode.trim())
+          : undefined;
       const res = await apiFetch(`/api/tenants/public/${encodeURIComponent(slug)}/pair`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -209,25 +413,94 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
-        throw new Error(json.message || json.error || 'Failed to generate pairing code. Please try again.');
+        throw new Error(
+          json.message || json.error || 'Failed to generate pairing code. Please try again.'
+        );
       }
       const code = json.data?.code || json.code || '';
       if (!code) {
-        throw new Error('Server did not return a pairing code. Check number and try again.');
+        throw new Error('Server did not return a pairing code. Check your number and try again.');
       }
       setPairCode(code);
+      setCodeCountdown(120);
       setPairedPhone(digits);
       setLiveConnected(false);
+      setConnectedPhoneLabel(null);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Connection request failed.');
     } finally {
-      setIsRequesting(false);
+      setIsRequestingCode(false);
     }
   };
 
+  const handleGenerateQrCode = async () => {
+    setErrorMsg(null);
+    if (isLivePreview) {
+      if (tenant) {
+        const url = await QRCode.toDataURL(
+          `https://alixbot.site/pair/${tenant.slug}?t=${Date.now()}`,
+          {
+            width: 260,
+            margin: 1.5,
+            color: { dark: '#0F172A', light: '#FFFFFF' },
+          }
+        );
+        setQrDataUrl(url);
+        setQrCountdown(60);
+      }
+      return;
+    }
+
+    setIsRequestingQr(true);
+    try {
+      const requestedTs = Date.now();
+      const res = await apiFetch(`/api/tenants/public/${encodeURIComponent(slug)}/qr`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ companionApp }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(
+          json.message || json.error || 'Unable to create live QR code right now.'
+        );
+      }
+      const rawQr = json.data?.qr || json.qr || '';
+      if (!rawQr) {
+        throw new Error('WhatsApp server did not return a QR payload. Please retry.');
+      }
+      const dataUrl = await QRCode.toDataURL(rawQr, {
+        width: 280,
+        margin: 1.5,
+        color: { dark: '#0F172A', light: '#FFFFFF' },
+      });
+      setQrDataUrl(dataUrl);
+      setQrCountdown(Number(json.data?.expiresIn || json.expiresIn || 60));
+      setQrRequestedAt(requestedTs);
+      setLiveConnected(false);
+      setConnectedPhoneLabel(null);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Could not generate QR session. Please try again.');
+    } finally {
+      setIsRequestingQr(false);
+    }
+  };
+
+  const customization = tenant?.customization;
+  const isLight = customization?.theme_mode === 'light';
+  const primaryColor = customization?.primary_color || '#10b981';
+  const secondaryColor = customization?.secondary_color || '#06b6d4';
+  const accentColor = customization?.accent_color || '#34d399';
+  const bgStyleKey = customization?.background_style || 'obsidian';
+
+  const atmosphere = useMemo(
+    () => resolveTemplateAtmosphere(bgStyleKey, isLight, primaryColor, secondaryColor),
+    [bgStyleKey, isLight, primaryColor, secondaryColor]
+  );
+
   if (loading) {
     return (
-      <div className="min-h-screen bg-[#090A0F] text-slate-100 flex items-center justify-center p-6">
+      <div className="min-h-screen bg-[#080B12] text-slate-100 flex items-center justify-center p-6">
         <div className="flex flex-col items-center gap-3">
           <Loader2 className="w-8 h-8 text-emerald-400 animate-spin" />
           <p className="text-xs font-mono uppercase tracking-widest text-slate-400">
@@ -240,8 +513,8 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
 
   if (notFoundError || !tenant) {
     return (
-      <div className="min-h-screen bg-[#090A0F] text-slate-100 flex items-center justify-center p-6">
-        <div className="w-full max-w-md rounded-2xl bg-[#11131A] border border-white/10 p-6 sm:p-8 text-center space-y-5 shadow-2xl">
+      <div className="min-h-screen bg-[#080B12] text-slate-100 flex items-center justify-center p-6">
+        <div className="w-full max-w-md rounded-2xl bg-[#10141F] border border-white/10 p-6 sm:p-8 text-center space-y-5 shadow-2xl">
           <div className="w-12 h-12 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-center justify-center mx-auto text-rose-400">
             <AlertCircle className="w-6 h-6" />
           </div>
@@ -260,13 +533,13 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
                   onNavigateCreate();
                 }
               }}
-              className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition"
+              className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition whitespace-nowrap"
             >
               Create Your Own Bot
             </a>
             <a
-              href="/bot"
-              className="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 font-semibold text-xs transition"
+              href={buildMountedPath('/')}
+              className="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 font-semibold text-xs transition whitespace-nowrap"
             >
               Main Pairing Hub
             </a>
@@ -277,140 +550,147 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
   }
 
   const c = tenant.customization;
-  const isLight = c.theme_mode === 'light';
-  const primaryColor = c.primary_color || '#10b981';
-  const secondaryColor = c.secondary_color || '#06b6d4';
-  const accentColor = c.accent_color || '#34d399';
-  const logoToUse = c.custom_logo_url || tenant.logoUrl;
+  const logoToUse = !logoFailed ? c.custom_logo_url || tenant.logoUrl : '';
   const fontCss = getFontFamilyCss(c.font_family);
+  const ctaTextColor = getContrastTextForHex(primaryColor);
+  const accentTextOnSurface = isLight
+    ? getContrastTextForHex(primaryColor) === '#061018'
+      ? '#0F172A'
+      : primaryColor
+    : accentColor;
+  const isConnectedNow = liveConnected || tenant.connectionStatus === 'connected';
 
-  // Compute background canvas style
-  const bgCanvasStyle: React.CSSProperties = {
-    fontFamily: fontCss,
-    backgroundColor: isLight ? '#F8FAFC' : '#090A0F',
-    color: isLight ? '#0F172A' : '#F8FAFC',
-    backgroundImage:
-      c.background_style === 'mesh-dark' || c.background_style === 'obsidian'
-        ? `radial-gradient(circle at 15% 15%, ${primaryColor}22 0%, transparent 45%), radial-gradient(circle at 85% 80%, ${secondaryColor}1e 0%, transparent 45%)`
-        : c.background_style === 'radial-glow' || c.background_style === 'midnight-grid'
-        ? `radial-gradient(ellipse at top, ${primaryColor}28 0%, transparent 65%)`
-        : c.background_style === 'cyber-grid' || c.background_style === 'aurora-glass'
-        ? `linear-gradient(to right, ${primaryColor}10 1px, transparent 1px), linear-gradient(to bottom, ${primaryColor}10 1px, transparent 1px)`
-        : c.background_style === 'clean-light' || c.background_style === 'alabaster-clean'
-        ? `radial-gradient(circle at 50% 0%, ${primaryColor}15 0%, transparent 60%)`
-        : undefined,
-    backgroundSize:
-      c.background_style === 'cyber-grid' || c.background_style === 'aurora-glass'
-        ? '36px 36px'
-        : undefined,
-  };
-
-  // Compute button style
   const getButtonStyle = (): React.CSSProperties => {
     const radius =
       c.button_style === 'pill-glow' || c.button_style === 'cyber'
         ? '9999px'
         : c.button_style === 'sharp-minimal' || c.button_style === 'sharp'
-        ? '6px'
+        ? '8px'
         : '12px';
 
     if (c.button_style === 'outline-glass' || c.button_style === 'outline-glow') {
       return {
         borderRadius: radius,
-        backgroundColor: `${primaryColor}1A`,
+        backgroundColor: `${primaryColor}1E`,
         border: `1.5px solid ${primaryColor}`,
         color: isLight ? '#0F172A' : '#FFFFFF',
-        boxShadow: `0 8px 25px -6px ${primaryColor}45`,
+        boxShadow: `0 10px 26px -10px ${primaryColor}55`,
       };
     }
+
     return {
       borderRadius: radius,
       backgroundImage: `linear-gradient(135deg, ${primaryColor}, ${secondaryColor})`,
-      color: isLight && primaryColor.toLowerCase() === '#18181b' ? '#FFFFFF' : '#06110C',
-      boxShadow: `0 10px 28px -6px ${primaryColor}55`,
+      color: ctaTextColor,
+      boxShadow: `0 12px 28px -10px ${primaryColor}65`,
     };
   };
 
   const shareUrl =
     typeof window !== 'undefined'
       ? `${window.location.origin}/pair/${tenant.slug}`
-      : `https://yourdomain.com/pair/${tenant.slug}`;
+      : `https://alixbot.site/pair/${tenant.slug}`;
+
+  const cleanCodeChars = pairCode
+    ? pairCode.replace(/[^A-Z0-9]/gi, '').toUpperCase().slice(0, 8).split('')
+    : [];
 
   return (
     <div
-      style={bgCanvasStyle}
-      className={`${isLivePreview ? 'min-h-[620px] rounded-2xl' : 'min-h-screen'} flex flex-col justify-between transition-colors duration-200 relative overflow-x-hidden`}
+      style={{
+        fontFamily: fontCss,
+        backgroundColor: atmosphere.baseBg,
+        color: isLight ? '#0F172A' : '#F8FAFC',
+        backgroundImage: atmosphere.backdropImage,
+        backgroundSize: atmosphere.backdropSize,
+      }}
+      className={`${
+        isLivePreview ? 'min-h-[640px] rounded-2xl' : 'min-h-screen'
+      } flex flex-col justify-between transition-colors duration-300 relative overflow-x-clip isolate`}
     >
+      {/* Ambient Floating 2D Aura Orbs (compositor-only animation) */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 overflow-hidden z-0"
+      >
+        <div
+          style={{ background: atmosphere.orbOneColor }}
+          className="anim-2d-bg-shape-1 absolute -top-28 -left-24 w-80 h-80 rounded-full blur-3xl opacity-75"
+        />
+        <div
+          style={{ background: atmosphere.orbTwoColor }}
+          className="anim-2d-bg-shape-2 absolute -bottom-24 -right-20 w-96 h-96 rounded-full blur-3xl opacity-70"
+        />
+      </div>
+
+      {/* Optional Uploaded Background Wallpaper with Readability Scrim */}
       {c.wallpaper_url && (
         <>
           <img
             src={c.wallpaper_url}
             alt="Pairing Site Background Wallpaper"
-            className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none z-0 opacity-35"
+            referrerPolicy="no-referrer"
+            className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none z-0 opacity-30"
           />
           <div
             aria-hidden="true"
             className={`absolute inset-0 pointer-events-none z-0 ${
-              isLight ? 'bg-white/75 backdrop-blur-[2px]' : 'bg-[#090A0F]/75 backdrop-blur-[2px]'
+              isLight ? 'bg-white/78 backdrop-blur-[3px]' : 'bg-[#080B12]/78 backdrop-blur-[3px]'
             }`}
           />
         </>
       )}
-      {/* Top Navbar */}
+
+      {/* Top Navigation Bar */}
       <header
-        className={`border-b ${
-          isLight ? 'border-slate-200/90 bg-white/85' : 'border-white/10 bg-[#0D0F17]/80'
-        } backdrop-blur-md sticky top-0 z-20`}
+        style={{
+          backgroundColor: atmosphere.headerBg,
+          borderColor: atmosphere.cardBorder,
+        }}
+        className="border-b backdrop-blur-md sticky top-0 z-20"
       >
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 min-h-16 py-2.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 sm:gap-3">
-          <div className="flex items-center gap-3 min-w-0 flex-1 basis-[220px]">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 min-h-16 py-2.5 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
             {logoToUse ? (
               <img
                 src={logoToUse}
                 alt={tenant.botName}
+                referrerPolicy="no-referrer"
+                onError={() => setLogoFailed(true)}
                 className="w-10 h-10 rounded-xl object-cover border border-white/15 shrink-0 bg-slate-900"
               />
             ) : (
               <div
                 style={{
-                  background: `linear-gradient(135deg, ${primaryColor}, ${secondaryColor})`,
+                  backgroundImage: `linear-gradient(135deg, ${primaryColor}, ${secondaryColor})`,
+                  color: ctaTextColor,
                 }}
-                className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-950 font-black shrink-0 shadow-sm"
+                className="w-10 h-10 rounded-xl flex items-center justify-center font-black shrink-0 shadow-sm"
               >
                 <Bot className="w-5 h-5" />
               </div>
             )}
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="font-extrabold text-sm sm:text-base tracking-tight truncate">
-                  {c.page_title || tenant.botName}
-                </span>
-                <span
-                  style={{
-                    backgroundColor: `${primaryColor}1F`,
-                    color: accentColor,
-                    borderColor: `${primaryColor}45`,
-                  }}
-                  className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border shrink-0"
-                >
-                  /{tenant.slug}
-                </span>
+            <div className="min-w-0">
+              <div className="text-sm sm:text-base font-extrabold tracking-tight truncate">
+                {c.page_title || tenant.botName}
               </div>
-              <p
+              <div
                 className={`text-[11px] truncate ${
-                  isLight ? 'text-slate-500' : 'text-slate-400'
+                  isLight ? 'text-slate-600' : 'text-slate-400'
                 }`}
               >
-                Managed by {tenant.ownerName}
-              </p>
+                Managed by {tenant.ownerName} · <span className="font-mono">/{tenant.slug}</span>
+              </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0 ml-auto">
+          <div className="flex items-center gap-2.5 shrink-0">
             <div
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border ${
-                liveConnected || tenant.connectionStatus === 'connected'
-                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400'
+              className={`hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border whitespace-nowrap ${
+                isConnectedNow
+                  ? isLight
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                    : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                   : isLight
                   ? 'bg-slate-100 border-slate-200 text-slate-700'
                   : 'bg-white/5 border-white/10 text-slate-300'
@@ -418,33 +698,25 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
             >
               <span
                 className={`w-2 h-2 rounded-full ${
-                  liveConnected || tenant.connectionStatus === 'connected'
-                    ? 'bg-emerald-400 animate-pulse'
-                    : 'bg-amber-400'
+                  isConnectedNow ? 'bg-emerald-500' : 'bg-amber-400'
                 }`}
               />
-              <span>
-                {liveConnected || tenant.connectionStatus === 'connected'
-                  ? 'Gateway Active'
-                  : 'Ready to Pair'}
-              </span>
+              <span>{isConnectedNow ? 'Gateway Active' : 'Ready to Pair'}</span>
             </div>
 
             {!isLivePreview && (
               <button
                 type="button"
                 onClick={() => {
-                  navigator.clipboard.writeText(shareUrl);
+                  navigator.clipboard?.writeText(shareUrl).catch(() => {});
                   setCopiedLink(true);
                   setTimeout(() => setCopiedLink(false), 2000);
                 }}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer ${
-                  isLight
-                    ? 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
-                    : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-200'
-                }`}
+                style={getButtonStyle()}
+                className="px-3.5 py-2 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition active:scale-[0.98]"
               >
-                {copiedLink ? 'Copied URL' : 'Share Link'}
+                {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedLink ? 'Copied Link' : 'Share Link'}</span>
               </button>
             )}
           </div>
@@ -452,106 +724,178 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-8 sm:py-12 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-        {/* Left Column: Brand Hero + Instructions + Channel Banner */}
-        <div className="lg:col-span-6 space-y-6">
-          <div className="space-y-3">
-            <div
-              style={{
-                backgroundColor: `${primaryColor}18`,
-                borderColor: `${primaryColor}40`,
-                color: isLight ? primaryColor : accentColor,
-              }}
-              className="inline-flex items-center gap-2 px-3 py-1 rounded-md border text-xs font-mono font-semibold"
-            >
-              <ShieldCheck className="w-3.5 h-3.5" />
-              <span>OFFICIAL WHATSAPP COMPANION PAIRING</span>
-            </div>
-
-            <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight leading-tight">
-              {c.page_heading || `Connect to ${tenant.botName}`}
-            </h1>
-
-            <p
-              className={`text-sm sm:text-base leading-relaxed ${
-                isLight ? 'text-slate-600' : 'text-slate-300'
-              }`}
-            >
-              {c.page_description ||
-                tenant.description ||
-                'Link your WhatsApp account securely using an 8-digit multi-device pairing code.'}
-            </p>
+      <main className="relative z-10 flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-10 grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-7 lg:gap-9 items-start">
+        {/* Hero Headline Block (Top-left on desktop, first on mobile) */}
+        <div className="lg:col-span-6 lg:col-start-1 lg:row-start-1 order-1 space-y-2.5 sm:space-y-3 anim-2d-enter">
+          <div
+            style={{ color: accentTextOnSurface }}
+            className="inline-flex items-center gap-2 text-xs font-mono font-bold tracking-wider uppercase"
+          >
+            <ShieldCheck className="w-4 h-4 shrink-0" />
+            <span>Multi-Device Cloud Pairing</span>
           </div>
 
-          {/* Step-by-Step Connection Instructions */}
-          <div
-            className={`rounded-2xl border p-5 space-y-4 ${
-              isLight
-                ? 'bg-white border-slate-200/90 shadow-sm'
-                : 'bg-[#12151F]/90 border-white/10'
+          <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight leading-tight alix-headline-balance">
+            {c.page_heading || `Connect to ${tenant.botName}`}
+          </h1>
+
+          <p
+            className={`text-sm sm:text-base leading-relaxed ${
+              isLight ? 'text-slate-600' : 'text-slate-300'
             }`}
           >
+            {c.page_description ||
+              tenant.description ||
+              'Link your WhatsApp securely via 8-digit pairing code or instant QR scan.'}
+          </p>
+        </div>
+
+        {/* Info / Visual Bridge / Guide / Channel Column (Under headline on desktop, after Pairing Card on mobile) */}
+        <div className="lg:col-span-6 lg:col-start-1 lg:row-start-2 order-3 space-y-5 anim-2d-enter anim-2d-delay-1">
+          {/* Animated 2D Phone ↔ Bot Handshake Illustration */}
+          <div
+            style={{
+              backgroundColor: atmosphere.cardBg,
+              borderColor: atmosphere.cardBorder,
+            }}
+            className="rounded-2xl border p-4 sm:p-5 backdrop-blur-md shadow-lg"
+          >
+            <div className="flex items-center justify-between gap-2">
+              {/* Left Node: Phone */}
+              <div className="flex items-center gap-2.5 min-w-0 anim-2d-float-phone">
+                <div
+                  style={{
+                    backgroundColor: `${primaryColor}20`,
+                    borderColor: `${primaryColor}45`,
+                    color: accentTextOnSurface,
+                  }}
+                  className="w-11 h-11 rounded-xl border flex items-center justify-center shrink-0"
+                >
+                  <Smartphone className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-extrabold truncate">Your WhatsApp</div>
+                  <div
+                    className={`text-[11px] truncate ${
+                      isLight ? 'text-slate-500' : 'text-slate-400'
+                    }`}
+                  >
+                    Code or QR Scan
+                  </div>
+                </div>
+              </div>
+
+              {/* Animated SVG Packet Flow Bridge */}
+              <div className="flex-1 px-2 flex items-center justify-center" aria-hidden="true">
+                <svg viewBox="0 0 120 24" className="w-full max-w-[110px] h-6 overflow-visible">
+                  <line
+                    x1="4"
+                    y1="12"
+                    x2="116"
+                    y2="12"
+                    stroke={primaryColor}
+                    strokeOpacity="0.45"
+                    strokeWidth="2"
+                    strokeDasharray="6 6"
+                    className="anim-2d-dash"
+                  />
+                  <circle cx="60" cy="12" r="4" fill={secondaryColor} />
+                </svg>
+              </div>
+
+              {/* Right Node: Cloud Bot */}
+              <div className="flex items-center gap-2.5 min-w-0 anim-2d-float-bot">
+                <div className="min-w-0 text-right">
+                  <div className="text-xs font-extrabold truncate">{tenant.botName}</div>
+                  <div
+                    className={`text-[11px] truncate ${
+                      isLight ? 'text-slate-500' : 'text-slate-400'
+                    }`}
+                  >
+                    24/7 Cloud Bot
+                  </div>
+                </div>
+                <div
+                  style={{
+                    backgroundImage: `linear-gradient(135deg, ${primaryColor}, ${secondaryColor})`,
+                    color: ctaTextColor,
+                  }}
+                  className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0 shadow-sm"
+                >
+                  <Bot className="w-5 h-5" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 3-Step Guide */}
+          <div
+            style={{
+              backgroundColor: atmosphere.cardBg,
+              borderColor: atmosphere.cardBorder,
+            }}
+            className="rounded-2xl border p-5 space-y-3.5 backdrop-blur-md shadow-lg"
+          >
             <div className="flex items-center justify-between">
-              <h2 className="text-xs font-mono uppercase tracking-wider font-bold opacity-80">
-                How to Connect Your WhatsApp
+              <h2 className="text-xs font-mono uppercase tracking-wider font-bold opacity-85">
+                Quick Pairing Guide
               </h2>
-              <span className="text-[11px] font-mono opacity-60">3 Steps</span>
+              <span className="text-[11px] font-mono opacity-65">3 Easy Steps</span>
             </div>
 
             <ol className="space-y-3 text-xs sm:text-sm">
               <li className="flex items-start gap-3">
                 <span
-                  style={{ backgroundColor: `${primaryColor}25`, color: accentColor }}
-                  className="w-6 h-6 rounded-lg font-mono font-bold text-xs flex items-center justify-center shrink-0 mt-0.5"
+                  style={{ backgroundColor: `${primaryColor}22`, color: accentTextOnSurface }}
+                  className="w-6 h-6 rounded-lg font-mono font-bold text-xs flex items-center justify-center shrink-0 mt-0.5 tabular-nums"
                 >
                   1
                 </span>
                 <div>
-                  <span className="font-semibold">Enter your WhatsApp number</span> including your
-                  country code (without <code className="font-mono">+</code> or leading zeros) and
-                  request an 8-digit pairing code.
+                  Choose <span className="font-semibold">8-Digit Code</span> (enter number with
+                  country code) or <span className="font-semibold">Scan QR Code</span>.
                 </div>
               </li>
               <li className="flex items-start gap-3">
                 <span
-                  style={{ backgroundColor: `${primaryColor}25`, color: accentColor }}
-                  className="w-6 h-6 rounded-lg font-mono font-bold text-xs flex items-center justify-center shrink-0 mt-0.5"
+                  style={{ backgroundColor: `${primaryColor}22`, color: accentTextOnSurface }}
+                  className="w-6 h-6 rounded-lg font-mono font-bold text-xs flex items-center justify-center shrink-0 mt-0.5 tabular-nums"
                 >
                   2
                 </span>
                 <div>
-                  Open WhatsApp on your phone → tap <span className="font-semibold">Menu / Settings</span> →{' '}
-                  <span className="font-semibold">Linked Devices</span> →{' '}
-                  <span className="font-semibold">Link a Device</span>.
+                  Open WhatsApp on your phone → <span className="font-semibold">Linked Devices</span>{' '}
+                  → tap <span className="font-semibold">Link a Device</span>.
                 </div>
               </li>
               <li className="flex items-start gap-3">
                 <span
-                  style={{ backgroundColor: `${primaryColor}25`, color: accentColor }}
-                  className="w-6 h-6 rounded-lg font-mono font-bold text-xs flex items-center justify-center shrink-0 mt-0.5"
+                  style={{ backgroundColor: `${primaryColor}22`, color: accentTextOnSurface }}
+                  className="w-6 h-6 rounded-lg font-mono font-bold text-xs flex items-center justify-center shrink-0 mt-0.5 tabular-nums"
                 >
                   3
                 </span>
                 <div>
-                  Tap <span className="font-semibold">"Link with phone number instead"</span> at the
-                  bottom of your screen and enter the 8-digit code shown here.
+                  Point your camera at the QR code or tap{' '}
+                  <span className="font-semibold">"Link with phone number instead"</span> and
+                  enter the 8-digit code.
                 </div>
               </li>
             </ol>
           </div>
 
-          {/* Optional Official WhatsApp Channel Card */}
+          {/* Optional Channel Banner */}
           {Boolean(c.show_channel_banner) && tenant.channelUrl && (
             <div
-              className={`rounded-2xl border p-4 sm:p-5 flex items-center justify-between gap-4 ${
-                isLight
-                  ? 'bg-white border-slate-200/90 shadow-sm'
-                  : 'bg-[#12151F]/90 border-white/10'
-              }`}
+              style={{
+                backgroundColor: atmosphere.cardBg,
+                borderColor: atmosphere.cardBorder,
+              }}
+              className="rounded-2xl border p-4 sm:p-5 flex items-center justify-between gap-4 backdrop-blur-md shadow-lg"
             >
-              <div className="flex items-center gap-3.5 min-w-0">
+              <div className="flex items-center gap-3 min-w-0">
                 <div
-                  style={{ backgroundColor: `${primaryColor}20`, color: accentColor }}
+                  style={{ backgroundColor: `${primaryColor}22`, color: accentTextOnSurface }}
                   className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
                 >
                   <MessageSquare className="w-5 h-5" />
@@ -562,7 +906,7 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
                       {tenant.channelName || `${tenant.botName} Channel`}
                     </span>
                     {tenant.channelVerified && (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
                     )}
                   </div>
                   <p
@@ -570,7 +914,7 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
                       isLight ? 'text-slate-500' : 'text-slate-400'
                     }`}
                   >
-                    Follow official updates and announcements
+                    Official bot updates &amp; announcements
                   </p>
                 </div>
               </div>
@@ -580,10 +924,10 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
                 target="_blank"
                 rel="noopener noreferrer"
                 style={{
-                  borderColor: `${primaryColor}50`,
-                  color: isLight ? primaryColor : accentColor,
+                  borderColor: `${primaryColor}55`,
+                  color: accentTextOnSurface,
                 }}
-                className="px-3.5 py-2 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 hover:opacity-90 transition"
+                className="px-3.5 py-2 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 hover:opacity-85 transition whitespace-nowrap"
               >
                 <span>Open Channel</span>
                 <ExternalLink className="w-3.5 h-3.5" />
@@ -592,55 +936,127 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
           )}
         </div>
 
-        {/* Right Column: Interactive Pairing Studio Card */}
-        <div className="lg:col-span-6">
+        {/* Interactive Dual-Mode Pairing Card (Right column on desktop, above fold on mobile) */}
+        <div className="lg:col-span-6 lg:col-start-7 lg:row-start-1 lg:row-span-2 order-2 anim-2d-enter">
           <div
-            className={`rounded-2xl border p-6 sm:p-7 space-y-6 shadow-2xl ${
-              isLight
-                ? 'bg-white border-slate-200/90'
-                : 'bg-[#12151F]/95 border-white/10'
-            }`}
+            style={{
+              backgroundColor: atmosphere.cardBg,
+              borderColor: atmosphere.cardBorder,
+            }}
+            className="rounded-2xl border p-5 sm:p-7 space-y-5 shadow-2xl backdrop-blur-md"
           >
             {/* Card Header */}
-            <div className="flex items-center justify-between border-b pb-4 border-current/10">
-              <div className="flex items-center gap-3">
+            <div
+              style={{ borderColor: atmosphere.cardBorder }}
+              className="flex items-center justify-between border-b pb-4 gap-3"
+            >
+              <div className="flex items-center gap-3 min-w-0">
                 {logoToUse ? (
                   <img
                     src={logoToUse}
                     alt={tenant.botName}
-                    className="w-11 h-11 rounded-xl object-cover border border-white/15"
+                    referrerPolicy="no-referrer"
+                    onError={() => setLogoFailed(true)}
+                    className="w-11 h-11 rounded-xl object-cover border border-white/15 shrink-0"
                   />
                 ) : (
                   <div
                     style={{
-                      background: `linear-gradient(135deg, ${primaryColor}, ${secondaryColor})`,
+                      backgroundImage: `linear-gradient(135deg, ${primaryColor}, ${secondaryColor})`,
+                      color: ctaTextColor,
                     }}
-                    className="w-11 h-11 rounded-xl flex items-center justify-center text-slate-950 font-black"
+                    className="w-11 h-11 rounded-xl flex items-center justify-center font-black shrink-0"
                   >
                     <KeyRound className="w-5 h-5" />
                   </div>
                 )}
-                <div>
-                  <h2 className="text-base sm:text-lg font-extrabold tracking-tight">
+                <div className="min-w-0">
+                  <h2 className="text-base sm:text-lg font-extrabold tracking-tight truncate">
                     {tenant.botName} Pairing
                   </h2>
                   <p
-                    className={`text-xs ${
+                    className={`text-xs truncate ${
                       isLight ? 'text-slate-500' : 'text-slate-400'
                     }`}
                   >
-                    Owner: {tenant.ownerName} • Instant 8-Digit Handshake
+                    Owner: {tenant.ownerName} · Encrypted MD Session
                   </p>
                 </div>
               </div>
-              <Wifi style={{ color: accentColor }} className="w-5 h-5 shrink-0" />
+            </div>
+
+            {/* Method Segmented Tabs: 8-Digit Code vs Scan QR Code */}
+            <div
+              role="tablist"
+              aria-label="WhatsApp pairing method"
+              style={{
+                backgroundColor: atmosphere.subCardBg,
+                borderColor: atmosphere.cardBorder,
+              }}
+              className="grid grid-cols-2 gap-1.5 p-1 rounded-xl border"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={pairMethodTab === 'code'}
+                onClick={() => {
+                  setPairMethodTab('code');
+                  setErrorMsg(null);
+                }}
+                style={
+                  pairMethodTab === 'code'
+                    ? {
+                        backgroundImage: `linear-gradient(135deg, ${primaryColor}, ${secondaryColor})`,
+                        color: ctaTextColor,
+                      }
+                    : undefined
+                }
+                className={`min-h-[42px] px-3 rounded-lg text-xs font-extrabold inline-flex items-center justify-center gap-2 transition cursor-pointer whitespace-nowrap ${
+                  pairMethodTab === 'code'
+                    ? 'shadow-sm'
+                    : isLight
+                    ? 'text-slate-600 hover:text-slate-900'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                <span>8-Digit Code</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={pairMethodTab === 'qr'}
+                onClick={() => {
+                  setPairMethodTab('qr');
+                  setErrorMsg(null);
+                }}
+                style={
+                  pairMethodTab === 'qr'
+                    ? {
+                        backgroundImage: `linear-gradient(135deg, ${primaryColor}, ${secondaryColor})`,
+                        color: ctaTextColor,
+                      }
+                    : undefined
+                }
+                className={`min-h-[42px] px-3 rounded-lg text-xs font-extrabold inline-flex items-center justify-center gap-2 transition cursor-pointer whitespace-nowrap ${
+                  pairMethodTab === 'qr'
+                    ? 'shadow-sm'
+                    : isLight
+                    ? 'text-slate-600 hover:text-slate-900'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <QrCode className="w-3.5 h-3.5 shrink-0" />
+                <span>Scan QR Code</span>
+              </button>
             </div>
 
             {/* App Type Switcher */}
             <div className="space-y-2">
-              <label className="block text-xs font-semibold uppercase tracking-wider opacity-75">
+              <span className="block text-xs font-bold uppercase tracking-wider opacity-75">
                 Select Your WhatsApp App
-              </label>
+              </span>
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
@@ -649,20 +1065,20 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
                     companionApp === 'android'
                       ? {
                           borderColor: primaryColor,
-                          backgroundColor: `${primaryColor}18`,
+                          backgroundColor: `${primaryColor}1A`,
                         }
-                      : undefined
+                      : { borderColor: atmosphere.cardBorder }
                   }
-                  className={`px-3.5 py-2.5 rounded-xl border text-xs font-bold text-left transition cursor-pointer ${
+                  className={`px-3.5 py-2.5 rounded-xl border text-xs text-left transition cursor-pointer ${
                     companionApp === 'android'
-                      ? ''
+                      ? 'font-bold'
                       : isLight
-                      ? 'border-slate-200 bg-slate-50 text-slate-700'
-                      : 'border-white/10 bg-white/5 text-slate-300'
+                      ? 'bg-slate-50 text-slate-700 hover:bg-slate-100'
+                      : 'bg-white/5 text-slate-300 hover:bg-white/10'
                   }`}
                 >
-                  <div className="font-extrabold">WhatsApp Messenger</div>
-                  <div className="text-[10px] opacity-70 mt-0.5">Standard Personal Account</div>
+                  <div className="font-extrabold">WhatsApp</div>
+                  <div className="text-[10px] opacity-70 mt-0.5">Personal Messenger</div>
                 </button>
                 <button
                   type="button"
@@ -671,204 +1087,377 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
                     companionApp === 'smb_android'
                       ? {
                           borderColor: primaryColor,
-                          backgroundColor: `${primaryColor}18`,
+                          backgroundColor: `${primaryColor}1A`,
                         }
-                      : undefined
+                      : { borderColor: atmosphere.cardBorder }
                   }
-                  className={`px-3.5 py-2.5 rounded-xl border text-xs font-bold text-left transition cursor-pointer ${
+                  className={`px-3.5 py-2.5 rounded-xl border text-xs text-left transition cursor-pointer ${
                     companionApp === 'smb_android'
-                      ? ''
+                      ? 'font-bold'
                       : isLight
-                      ? 'border-slate-200 bg-slate-50 text-slate-700'
-                      : 'border-white/10 bg-white/5 text-slate-300'
+                      ? 'bg-slate-50 text-slate-700 hover:bg-slate-100'
+                      : 'bg-white/5 text-slate-300 hover:bg-white/10'
                   }`}
                 >
-                  <div className="font-extrabold">WhatsApp Business</div>
-                  <div className="text-[10px] opacity-70 mt-0.5">Official Business App</div>
+                  <div className="font-extrabold">WA Business</div>
+                  <div className="text-[10px] opacity-70 mt-0.5">Business App</div>
                 </button>
               </div>
             </div>
 
-            {/* Form */}
-            <form onSubmit={handleRequestPairCode} className="space-y-4">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-semibold uppercase tracking-wider opacity-80">
-                  WhatsApp Number (With Country Code)
-                </label>
-                <div className="relative">
-                  <Phone className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 opacity-50" />
-                  <input
-                    type="tel"
-                    value={phoneInput}
-                    onChange={(e) => setPhoneInput(e.target.value)}
-                    placeholder="e.g. 923001234567"
-                    className={`w-full pl-10 pr-4 py-3 rounded-xl border text-sm font-mono focus:outline-none transition ${
-                      isLight
-                        ? 'bg-slate-50 border-slate-300 text-slate-900 focus:border-slate-900'
-                        : 'bg-[#090A0F] border-white/15 text-white focus:border-white/40'
-                    }`}
-                  />
-                </div>
-                <p className="text-[11px] opacity-60">
-                  Never enter OTPs or personal passwords. Only your public phone number is used to
-                  request an official Linked Device code.
-                </p>
-              </div>
-
-              {/* Creator Custom Code Active Indicator */}
-              {(tenant.customPairingCode || tenant.hasCustomPairingCode) && (
-                <div
-                  style={{
-                    borderColor: `${primaryColor}45`,
-                    backgroundColor: `${primaryColor}14`,
-                  }}
-                  className="px-3.5 py-2.5 rounded-xl border text-xs flex items-center justify-between gap-2"
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <KeyRound style={{ color: accentColor }} className="w-4 h-4 shrink-0" />
-                    <span className="font-semibold truncate">
-                      Creator Custom Code Active
-                    </span>
+            {/* TAB 1: 8-DIGIT PAIRING CODE */}
+            {pairMethodTab === 'code' && (
+              <div key="tab-panel-code" className="space-y-4 sigma-panel-enter">
+                <form noValidate onSubmit={handleRequestPairCode} className="space-y-4">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="tenant-pair-phone"
+                      className="block text-xs font-bold uppercase tracking-wider opacity-80"
+                    >
+                      WhatsApp Number (With Country Code)
+                    </label>
+                    <div className="relative">
+                      <Phone className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 opacity-50 pointer-events-none" />
+                      <input
+                        id="tenant-pair-phone"
+                        type="tel"
+                        value={phoneInput}
+                        onChange={(e) => {
+                          setPhoneInput(e.target.value);
+                          if (errorMsg) setErrorMsg(null);
+                        }}
+                        placeholder="e.g. 923001234567"
+                        className={`w-full pl-10 pr-4 min-h-[48px] rounded-xl border text-sm font-mono focus:outline-none transition ${
+                          isLight
+                            ? 'bg-white border-slate-300 text-slate-900 focus:border-slate-900'
+                            : 'bg-[#080B12] border-white/15 text-white focus:border-white/45'
+                        }`}
+                      />
+                    </div>
+                    <p className="text-[11px] opacity-65">
+                      Include country code without + or leading zero. No OTP or password required.
+                    </p>
                   </div>
-                  {tenant.customPairingCode && (
-                    <span className="font-mono font-extrabold tracking-wider shrink-0">
-                      {formatEightCharCode(tenant.customPairingCode)}
-                    </span>
-                  )}
-                </div>
-              )}
 
-              {/* Optional Custom 8-Char Code Toggle */}
-              <div>
-                <button
-                  type="button"
-                  onClick={() => setShowCustomCode((v) => !v)}
-                  className="text-xs font-semibold underline opacity-75 hover:opacity-100 cursor-pointer"
-                >
-                  {showCustomCode
-                    ? 'Hide custom 8-character code'
-                    : tenant.customPairingCode
-                    ? 'Override creator pairing code (optional)'
-                    : 'Use custom 8-character pairing code (optional)'}
-                </button>
-                {showCustomCode && (
-                  <div className="mt-2 space-y-1.5">
-                    <input
-                      type="text"
-                      maxLength={8}
-                      value={customCode}
-                      onChange={(e) =>
-                        setCustomCode(
-                          e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
-                        )
-                      }
-                      placeholder={
-                        tenant.customPairingCode
-                          ? `Default: ${tenant.customPairingCode} (enter override)`
-                          : 'e.g. AL1XBOT1 (8 letters/digits)'
-                      }
-                      className={`w-full px-3.5 py-2.5 rounded-xl border text-xs font-mono uppercase ${
-                        isLight
-                          ? 'bg-slate-50 border-slate-300 text-slate-900'
-                          : 'bg-[#090A0F] border-white/15 text-white'
-                      }`}
-                    />
-                    {normalizePairingCodeDraft(customCode).adjusted && (
-                      <p className="text-[11px] opacity-75">
-                        WhatsApp keypad auto-maps I → 1, 0/O → 8, U → V (Preview:{' '}
-                        <span className="font-mono font-bold">
-                          {formatEightCharCode(sanitizePairingCode(customCode))}
+                  {/* Creator Custom Code Active Indicator */}
+                  {(tenant.customPairingCode || tenant.hasCustomPairingCode) && (
+                    <div
+                      style={{
+                        borderColor: `${primaryColor}45`,
+                        backgroundColor: `${primaryColor}14`,
+                      }}
+                      className="px-3.5 py-2.5 rounded-xl border text-xs flex items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <KeyRound style={{ color: accentTextOnSurface }} className="w-4 h-4 shrink-0" />
+                        <span className="font-semibold truncate">Creator Custom Code Active</span>
+                      </div>
+                      {tenant.customPairingCode && (
+                        <span className="font-mono font-extrabold tracking-wider shrink-0">
+                          {formatEightCharCode(tenant.customPairingCode)}
                         </span>
-                        ).
-                      </p>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Optional Custom Code Override Toggle */}
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => setShowCustomCode((v) => !v)}
+                      className="text-xs font-semibold underline opacity-75 hover:opacity-100 cursor-pointer"
+                    >
+                      {showCustomCode
+                        ? 'Hide custom 8-character code'
+                        : tenant.customPairingCode
+                        ? 'Override creator pairing code (optional)'
+                        : 'Use custom 8-character pairing code (optional)'}
+                    </button>
+                    {showCustomCode && (
+                      <div className="mt-2 space-y-1.5">
+                        <input
+                          type="text"
+                          maxLength={8}
+                          value={customCode}
+                          onChange={(e) =>
+                            setCustomCode(
+                              e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
+                            )
+                          }
+                          placeholder={
+                            tenant.customPairingCode
+                              ? `Default: ${tenant.customPairingCode}`
+                              : 'e.g. AL1XBOT1 (8 letters/digits)'
+                          }
+                          className={`w-full px-3.5 min-h-[44px] rounded-xl border text-xs font-mono uppercase ${
+                            isLight
+                              ? 'bg-white border-slate-300 text-slate-900'
+                              : 'bg-[#080B12] border-white/15 text-white'
+                          }`}
+                        />
+                        {normalizePairingCodeDraft(customCode).adjusted && (
+                          <p className="text-[11px] opacity-75">
+                            Auto-maps I → 1, 0/O → 8, U → V (Preview:{' '}
+                            <span className="font-mono font-bold">
+                              {formatEightCharCode(sanitizePairingCode(customCode))}
+                            </span>
+                            ).
+                          </p>
+                        )}
+                      </div>
                     )}
                   </div>
-                )}
-              </div>
 
-              {errorMsg && (
-                <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs flex items-start gap-2.5">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{errorMsg}</span>
-                </div>
-              )}
+                  {errorMsg && (
+                    <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-400 text-xs flex items-start gap-2.5">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{errorMsg}</span>
+                    </div>
+                  )}
 
-              <button
-                type="submit"
-                disabled={isRequesting}
-                style={getButtonStyle()}
-                className="w-full py-3.5 px-5 font-extrabold text-sm flex items-center justify-center gap-2 transition hover:opacity-95 disabled:opacity-50 cursor-pointer"
-              >
-                {isRequesting ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Generating 8-Digit Code...</span>
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="w-4 h-4" />
-                    <span>{c.button_label || 'Generate 8-Digit Pairing Code'}</span>
-                  </>
-                )}
-              </button>
-            </form>
-
-            {/* Generated Pairing Code Display */}
-            {pairCode && (
-              <div
-                style={{
-                  borderColor: `${primaryColor}55`,
-                  backgroundColor: `${primaryColor}12`,
-                }}
-                className="rounded-2xl border p-5 space-y-3 text-center animate-fadeIn"
-              >
-                <div className="text-[11px] font-mono uppercase tracking-widest font-bold opacity-80">
-                  Your 8-Digit WhatsApp Pairing Code
-                </div>
-                <div className="text-2xl sm:text-3xl font-mono font-black tracking-widest select-all">
-                  {formatEightCharCode(pairCode)}
-                </div>
-                <div className="flex items-center justify-center gap-2 pt-1">
                   <button
-                    type="button"
-                    onClick={() => {
-                      const rawClean = pairCode.replace(/[^A-Z0-9]/gi, '');
-                      navigator.clipboard.writeText(rawClean);
-                      setCopiedCode(true);
-                      setTimeout(() => setCopiedCode(false), 2000);
-                    }}
-                    className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition"
+                    type="submit"
+                    disabled={isRequestingCode}
+                    style={getButtonStyle()}
+                    className="btn-2d-shimmer w-full min-h-[48px] px-5 font-extrabold text-sm flex items-center justify-center gap-2 transition hover:opacity-95 disabled:opacity-55 cursor-pointer active:scale-[0.985]"
                   >
-                    {copiedCode ? (
+                    {isRequestingCode ? (
                       <>
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
-                        <span>Copied Code!</span>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Generating 8-Digit Code...</span>
                       </>
                     ) : (
                       <>
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>Copy 8-Digit Code</span>
+                        <Sparkles className="w-4 h-4" />
+                        <span>{c.button_label || 'Generate 8-Digit Pairing Code'}</span>
                       </>
                     )}
                   </button>
+                </form>
+
+                {/* Animated 8-Digit Pairing Code Tile Display */}
+                {pairCode && (
+                  <div
+                    style={{
+                      borderColor: `${primaryColor}55`,
+                      backgroundColor: `${primaryColor}12`,
+                    }}
+                    className="rounded-2xl border p-5 space-y-4 text-center anim-2d-enter"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono font-bold uppercase tracking-wider opacity-85">
+                      <span>Your 8-Digit Code</span>
+                      <span className="tabular-nums">
+                        {codeCountdown > 0 ? `Expires in ${codeCountdown}s` : 'Refresh if needed'}
+                      </span>
+                    </div>
+
+                    {/* 8 Animated Monospace Tiles */}
+                    <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
+                      {cleanCodeChars.slice(0, 4).map((ch, idx) => (
+                        <span
+                          key={`c1-${idx}`}
+                          style={{
+                            borderColor: `${primaryColor}50`,
+                            backgroundColor: isLight ? '#FFFFFF' : 'rgba(8, 11, 18, 0.85)',
+                          }}
+                          className="w-9 h-11 sm:w-10 sm:h-12 rounded-xl border font-mono text-lg sm:text-xl font-black flex items-center justify-center shadow-sm tabular-nums"
+                        >
+                          {ch}
+                        </span>
+                      ))}
+                      <span className="font-mono font-black text-lg px-0.5 opacity-60">-</span>
+                      {cleanCodeChars.slice(4, 8).map((ch, idx) => (
+                        <span
+                          key={`c2-${idx}`}
+                          style={{
+                            borderColor: `${primaryColor}50`,
+                            backgroundColor: isLight ? '#FFFFFF' : 'rgba(8, 11, 18, 0.85)',
+                          }}
+                          className="w-9 h-11 sm:w-10 sm:h-12 rounded-xl border font-mono text-lg sm:text-xl font-black flex items-center justify-center shadow-sm tabular-nums"
+                        >
+                          {ch}
+                        </span>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const rawClean = pairCode.replace(/[^A-Z0-9]/gi, '');
+                          navigator.clipboard?.writeText(rawClean).catch(() => {});
+                          setCopiedCode(true);
+                          setTimeout(() => setCopiedCode(false), 2000);
+                        }}
+                        className={`px-4 min-h-[40px] rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition ${
+                          isLight
+                            ? 'bg-white hover:bg-slate-50 border-slate-300 text-slate-900'
+                            : 'bg-white/10 hover:bg-white/15 border-white/15 text-white'
+                        }`}
+                      >
+                        {copiedCode ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-500" />
+                            <span>Copied Code!</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copy 8-Digit Code</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                    <p className="text-[11px] opacity-75 leading-relaxed">
+                      Enter this code in WhatsApp → Linked Devices → Link with phone number. If you
+                      get an error on WhatsApp, tap Generate Code again or try Scan QR Code.
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* TAB 2: LIVE SCAN QR CODE */}
+            {pairMethodTab === 'qr' && (
+              <div key="tab-panel-qr" className="space-y-4 text-center sigma-panel-enter">
+                <div
+                  style={{
+                    borderColor: `${primaryColor}45`,
+                    backgroundColor: '#FFFFFF',
+                  }}
+                  className="relative overflow-hidden mx-auto w-56 h-56 sm:w-60 sm:h-60 rounded-2xl border-2 grid place-items-center p-3.5 shadow-lg"
+                >
+                  {/* 2D Optical Viewfinder Corner Brackets */}
+                  <span
+                    style={{ borderColor: primaryColor }}
+                    className="pointer-events-none absolute top-2.5 left-2.5 h-5 w-5 border-t-[3px] border-l-[3px] rounded-tl-md z-20"
+                    aria-hidden="true"
+                  />
+                  <span
+                    style={{ borderColor: primaryColor }}
+                    className="pointer-events-none absolute top-2.5 right-2.5 h-5 w-5 border-t-[3px] border-r-[3px] rounded-tr-md z-20"
+                    aria-hidden="true"
+                  />
+                  <span
+                    style={{ borderColor: primaryColor }}
+                    className="pointer-events-none absolute bottom-2.5 left-2.5 h-5 w-5 border-b-[3px] border-l-[3px] rounded-bl-md z-20"
+                    aria-hidden="true"
+                  />
+                  <span
+                    style={{ borderColor: primaryColor }}
+                    className="pointer-events-none absolute bottom-2.5 right-2.5 h-5 w-5 border-b-[3px] border-r-[3px] rounded-br-md z-20"
+                    aria-hidden="true"
+                  />
+
+                  {/* Animated Laser Scanner Beam */}
+                  <div
+                    className="pointer-events-none absolute left-2.5 right-2.5 top-4 h-11 flex items-center anim-2d-qr-laser z-10"
+                    aria-hidden="true"
+                  >
+                    <div
+                      style={{
+                        background: `linear-gradient(to bottom, transparent, ${primaryColor}30, transparent)`,
+                      }}
+                      className="w-full h-11 flex items-center"
+                    >
+                      <div
+                        style={{
+                          background: `linear-gradient(to right, transparent, ${primaryColor}, transparent)`,
+                          boxShadow: `0 0 12px ${primaryColor}`,
+                        }}
+                        className="w-full h-[3px] rounded-full"
+                      />
+                    </div>
+                  </div>
+
+                  {qrDataUrl ? (
+                    <img
+                      src={qrDataUrl}
+                      alt={`Live WhatsApp Pairing QR Code for ${tenant.botName}`}
+                      className="relative z-0 w-full h-full object-contain rounded-lg"
+                    />
+                  ) : (
+                    <div className="relative z-0 space-y-2.5 px-3 text-slate-800">
+                      <div className="h-12 w-12 rounded-2xl bg-slate-100 border border-slate-200 grid place-items-center mx-auto">
+                        <QrCode className="w-7 h-7 text-slate-700" />
+                      </div>
+                      <p className="text-xs font-medium text-slate-600 leading-relaxed">
+                        Tap below to generate a live QR code for{' '}
+                        <span className="font-bold text-slate-900">
+                          {companionApp === 'smb_android' ? 'WhatsApp Business' : 'WhatsApp'}
+                        </span>
+                        .
+                      </p>
+                    </div>
+                  )}
                 </div>
-                <p className="text-[11px] opacity-75">
-                  Enter this code inside WhatsApp → Linked Devices → Link with phone number.
+
+                {qrDataUrl && (
+                  <div className="text-xs font-mono font-semibold opacity-80 tabular-nums">
+                    {qrCountdown > 0
+                      ? `QR active · expires in ${qrCountdown}s`
+                      : 'QR expired · tap Refresh QR Code below'}
+                  </div>
+                )}
+
+                {errorMsg && (
+                  <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-400 text-xs flex items-start gap-2.5 text-left">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{errorMsg}</span>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={isRequestingQr}
+                  onClick={handleGenerateQrCode}
+                  style={getButtonStyle()}
+                  className="btn-2d-shimmer w-full min-h-[48px] px-5 font-extrabold text-sm flex items-center justify-center gap-2 transition hover:opacity-95 disabled:opacity-55 cursor-pointer active:scale-[0.985]"
+                >
+                  {isRequestingQr ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Generating Live QR...</span>
+                    </>
+                  ) : qrDataUrl ? (
+                    <>
+                      <RefreshCw className="w-4 h-4" />
+                      <span>Refresh Live QR Code</span>
+                    </>
+                  ) : (
+                    <>
+                      <QrCode className="w-4 h-4" />
+                      <span>Generate Live QR Code</span>
+                    </>
+                  )}
+                </button>
+
+                <p className="text-[11px] opacity-70 leading-relaxed">
+                  Open WhatsApp → Linked Devices → Link a Device and point your phone camera at
+                  the QR frame above.
                 </p>
               </div>
             )}
 
             {/* Live Connected Confirmation Banner */}
-            {liveConnected && (
-              <div className="p-4 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs flex items-center gap-3">
-                <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+            {isConnectedNow && (
+              <div
+                className={`p-4 rounded-xl border text-xs flex items-center gap-3 anim-2d-enter ${
+                  isLight
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                }`}
+              >
+                <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0" />
                 <div>
-                  <div className="font-bold text-sm text-emerald-200">
-                    WhatsApp Connected to {tenant.botName}!
+                  <div className="font-bold text-sm">
+                    WhatsApp Connected to {tenant.botName}
+                    {connectedPhoneLabel ? ` (+${connectedPhoneLabel})` : ''}!
                   </div>
                   <div className="opacity-85 mt-0.5">
-                    Send <code className="font-mono font-bold">.menu</code> in any chat to open your
-                    personalized bot menu.
+                    Send <code className="font-mono font-bold">.menu</code> in any WhatsApp chat to
+                    open your personalized bot menu.
                   </div>
                 </div>
               </div>
@@ -879,16 +1468,17 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
 
       {/* Footer */}
       <footer
-        className={`border-t py-4 px-4 sm:px-6 text-xs ${
-          isLight
-            ? 'border-slate-200/80 text-slate-500 bg-white/60'
-            : 'border-white/10 text-slate-400 bg-[#090A0F]/60'
+        style={{
+          borderColor: atmosphere.cardBorder,
+          backgroundColor: atmosphere.headerBg,
+        }}
+        className={`relative z-10 border-t py-4 px-4 sm:px-6 text-xs ${
+          isLight ? 'text-slate-600' : 'text-slate-400'
         }`}
       >
         <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2">
           <div>
-            <span className="font-bold">{tenant.botName}</span> • Powered by Multi-Tenant Bot
-            Platform
+            <span className="font-bold">{tenant.botName}</span> · Powered by AliXBot (alixbot.site)
           </div>
           {!isLivePreview && (
             <div className="flex items-center gap-4">
@@ -905,7 +1495,7 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
                 Create Your Own Bot
               </a>
               <a href={buildMountedPath('/dashboard')} className="hover:underline font-semibold">
-                Owner Dashboard
+                Owner Studio
               </a>
             </div>
           )}

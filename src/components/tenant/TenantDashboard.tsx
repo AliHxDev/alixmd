@@ -46,6 +46,12 @@ import {
   TenantPublicPairPage,
   type PublicTenantPayload,
 } from './TenantPublicPairPage';
+import {
+  TENANT_STUDIO_PRESETS,
+  TENANT_BACKGROUND_STYLE_OPTIONS,
+  normalizePresetKey,
+  type TenantThemePresetDefinition,
+} from '../../utils/tenantPresets';
 import type {
   TenantBotBehaviorConfig,
   TenantBotTemplatesConfig,
@@ -72,86 +78,9 @@ type DashboardSection =
   | 'connection'
   | 'account';
 
-interface ThemePreset {
-  key: string;
-  name: string;
-  theme_mode: 'dark' | 'light';
-  primary_color: string;
-  secondary_color: string;
-  accent_color: string;
-  background_style: string;
-  button_style: string;
-  font_family: string;
-}
+type ThemePreset = TenantThemePresetDefinition;
 
-const DEFAULT_PRESETS: ThemePreset[] = [
-  {
-    key: 'obsidian-emerald',
-    name: 'Obsidian Emerald',
-    theme_mode: 'dark',
-    primary_color: '#10b981',
-    secondary_color: '#06b6d4',
-    accent_color: '#34d399',
-    background_style: 'mesh-dark',
-    button_style: 'rounded-gradient',
-    font_family: 'Plus Jakarta Sans',
-  },
-  {
-    key: 'linear-indigo',
-    name: 'Linear Indigo',
-    theme_mode: 'dark',
-    primary_color: '#6366f1',
-    secondary_color: '#8b5cf6',
-    accent_color: '#818cf8',
-    background_style: 'radial-glow',
-    button_style: 'sharp-minimal',
-    font_family: 'Inter',
-  },
-  {
-    key: 'vercel-mono',
-    name: 'Vercel Monochrome',
-    theme_mode: 'dark',
-    primary_color: '#f8fafc',
-    secondary_color: '#94a3b8',
-    accent_color: '#38bdf8',
-    background_style: 'grid-carbon',
-    button_style: 'sharp-minimal',
-    font_family: 'Space Grotesk',
-  },
-  {
-    key: 'cyber-cyan',
-    name: 'Cyber Cyan',
-    theme_mode: 'dark',
-    primary_color: '#06b6d4',
-    secondary_color: '#3b82f6',
-    accent_color: '#22d3ee',
-    background_style: 'cyber-grid',
-    button_style: 'pill-glow',
-    font_family: 'JetBrains Mono',
-  },
-  {
-    key: 'crimson-forge',
-    name: 'Crimson Forge',
-    theme_mode: 'dark',
-    primary_color: '#f43f5e',
-    secondary_color: '#fb923c',
-    accent_color: '#fb7185',
-    background_style: 'mesh-dark',
-    button_style: 'rounded-gradient',
-    font_family: 'Outfit',
-  },
-  {
-    key: 'daylight-clean',
-    name: 'Daylight Clean',
-    theme_mode: 'light',
-    primary_color: '#059669',
-    secondary_color: '#0284c7',
-    accent_color: '#10b981',
-    background_style: 'clean-light',
-    button_style: 'rounded-gradient',
-    font_family: 'Plus Jakarta Sans',
-  },
-];
+const DEFAULT_PRESETS: ThemePreset[] = TENANT_STUDIO_PRESETS;
 
 const DEFAULT_BEHAVIOR_STATE: TenantBotBehaviorConfig = {
   prefix: '.',
@@ -260,9 +189,11 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     bundle?.customization?.theme_mode === 'light' ? 'light' : 'dark'
   );
   const [presetKey, setPresetKey] = useState<string>(
-    bundle?.customization?.preset_key ||
-      bundle?.customization?.preset_name ||
-      'obsidian-emerald'
+    normalizePresetKey(
+      bundle?.customization?.preset_key ||
+        bundle?.customization?.preset_name ||
+        'obsidian-emerald'
+    )
   );
   const [customLogoUrl, setCustomLogoUrl] = useState<string>(
     bundle?.customization?.custom_logo_url || bundle?.customization?.logo_url || ''
@@ -374,9 +305,11 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
       setFontFamily(bundle.customization.font_family || 'Plus Jakarta Sans');
       setThemeMode(bundle.customization.theme_mode === 'light' ? 'light' : 'dark');
       setPresetKey(
-        bundle.customization.preset_key ||
-          bundle.customization.preset_name ||
-          'obsidian-emerald'
+        normalizePresetKey(
+          bundle.customization.preset_key ||
+            bundle.customization.preset_name ||
+            'obsidian-emerald'
+        )
       );
       setCustomLogoUrl(
         bundle.customization.custom_logo_url || bundle.customization.logo_url || ''
@@ -2430,37 +2363,44 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 </div>
               </div>
 
-              {/* Preset Themes Grid */}
-              <div className="space-y-2">
-                <span className="block text-xs font-bold uppercase tracking-wider text-[#334155]">
-                  Preset Themes
-                </span>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {/* Preset Themes Grid (10 Animated Templates) */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="block text-xs font-bold uppercase tracking-wider text-[#334155]">
+                    Animated Website Templates (10 Presets)
+                  </span>
+                  <span className="text-[11px] font-semibold text-[#64748B]">
+                    Click any template to preview live
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   {DEFAULT_PRESETS.map((preset) => (
                     <button
                       key={preset.key}
                       type="button"
                       onClick={() => handleApplyPreset(preset)}
-                      className={`p-3.5 min-h-[56px] rounded-xl border text-left transition cursor-pointer flex items-center justify-between ${
+                      className={`p-3.5 min-h-[64px] rounded-xl border text-left transition cursor-pointer flex items-center justify-between gap-2.5 ${
                         presetKey === preset.key
-                          ? 'bg-indigo-50 border-[#4338CA] text-[#0F172A] shadow-sm'
+                          ? 'bg-indigo-50 border-[#4338CA] text-[#0F172A] shadow-sm ring-1 ring-[#4338CA]/30'
                           : 'bg-white border-slate-200 text-[#334155] hover:border-slate-300'
                       }`}
                     >
-                      <div>
-                        <div className="text-xs font-extrabold text-[#0F172A]">{preset.name}</div>
-                        <div className="text-[11px] text-[#64748B] uppercase mt-0.5">
-                          {preset.theme_mode} • {preset.font_family}
+                      <div className="min-w-0">
+                        <div className="text-xs font-extrabold text-[#0F172A] truncate">
+                          {preset.name}
+                        </div>
+                        <div className="text-[11px] text-[#64748B] truncate mt-0.5">
+                          {preset.theme_mode === 'light' ? 'Light' : 'Dark'} · {preset.font_family}
                         </div>
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-1 shrink-0">
                         <span
                           style={{ backgroundColor: preset.primary_color }}
-                          className="w-4 h-4 rounded-full border border-slate-300"
+                          className="w-4 h-4 rounded-full border border-slate-300 shadow-xs"
                         />
                         <span
                           style={{ backgroundColor: preset.secondary_color }}
-                          className="w-4 h-4 rounded-full border border-slate-300"
+                          className="w-4 h-4 rounded-full border border-slate-300 shadow-xs"
                         />
                       </div>
                     </button>
@@ -2613,11 +2553,11 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                     onChange={(e) => setBackgroundStyle(e.target.value)}
                     className="sigma-input w-full px-3 min-h-[46px] rounded-xl text-xs font-semibold"
                   >
-                    <option value="mesh-dark">Mesh Gradient</option>
-                    <option value="radial-glow">Top Radial Glow</option>
-                    <option value="cyber-grid">Cyber Grid Matrix</option>
-                    <option value="grid-carbon">Carbon Minimal</option>
-                    <option value="clean-light">Daylight Soft</option>
+                    {TENANT_BACKGROUND_STYLE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
 

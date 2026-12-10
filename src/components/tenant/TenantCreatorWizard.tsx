@@ -38,6 +38,7 @@ import {
   normalizePairingCodeDraft,
   formatPairingCode,
 } from '../../utils/phone';
+import { TENANT_STUDIO_PRESETS, getPresetByKey } from '../../utils/tenantPresets';
 
 export const TENANT_AUTH_TOKEN_KEY = 'ali_md_tenant_token';
 
@@ -125,6 +126,11 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
     initialBundle?.botConfig?.custom_pairing_code || ''
   );
   const [logoUrl, setLogoUrl] = useState<string>(initialBundle?.botConfig?.logo_url || '');
+  const [selectedPresetKey, setSelectedPresetKey] = useState<string>(
+    initialBundle?.customization?.preset_key ||
+      initialBundle?.customization?.preset_name ||
+      'obsidian-emerald'
+  );
   const [channelUrl, setChannelUrl] = useState<string>(initialBundle?.botConfig?.channel_url || '');
   const [channelPreview, setChannelPreview] = useState<{
     valid: boolean;
@@ -586,6 +592,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
             ? sanitizePairingCode(customPairingCode.trim())
             : '',
           logoUrl,
+          presetKey: selectedPresetKey,
           channelUrl: channelUrl.trim(),
           channelJid: channelPreview?.resolvedJid || channelPreview?.jid || undefined,
           channelName: channelPreview?.name || undefined,
@@ -2076,6 +2083,57 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                       </>
                     )}
                   </div>
+
+                  {/* Pairing Website Design Template Picker */}
+                  <div className="space-y-2.5 pt-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-extrabold text-[#0F172A]">
+                          Choose Your Pairing Website Template
+                        </h3>
+                        <p className="text-xs text-[#64748B]">
+                          Visitors on /pair/{customSlug || 'your-bot'} get animated QR scan &amp;
+                          8-digit code pairing in this style.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {TENANT_STUDIO_PRESETS.map((preset) => {
+                        const selected = selectedPresetKey === preset.key;
+                        return (
+                          <button
+                            key={preset.key}
+                            type="button"
+                            onClick={() => setSelectedPresetKey(preset.key)}
+                            className={`p-3 rounded-xl border text-left transition cursor-pointer flex items-center justify-between gap-2.5 ${
+                              selected
+                                ? 'bg-indigo-50/90 border-[#4338CA] text-[#0F172A] shadow-sm ring-1 ring-[#4338CA]/30'
+                                : 'bg-white border-slate-200 text-[#334155] hover:border-slate-300'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-extrabold text-[#0F172A] truncate">
+                                {preset.name}
+                              </div>
+                              <div className="text-[11px] text-[#64748B] truncate mt-0.5">
+                                {preset.theme_mode === 'light' ? 'Light' : 'Dark'} · {preset.tagline}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <span
+                                style={{ backgroundColor: preset.primary_color }}
+                                className="w-4 h-4 rounded-full border border-slate-300"
+                              />
+                              <span
+                                style={{ backgroundColor: preset.secondary_color }}
+                                className="w-4 h-4 rounded-full border border-slate-300"
+                              />
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -2279,10 +2337,13 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                     <div className="p-4 flex items-center justify-between gap-4">
                       <div>
                         <div className="text-[11px] uppercase font-bold text-[#64748B]">
-                          Bot Logo
+                          Bot Logo &amp; Website Template
                         </div>
                         <div className="text-xs font-medium text-[#334155] mt-0.5">
-                          {logoUrl ? 'Custom Logo Uploaded' : 'Default Dynamic Emblem'}
+                          {logoUrl ? 'Custom Logo Uploaded' : 'Default Dynamic Emblem'} ·{' '}
+                          <span className="font-bold text-[#4338CA]">
+                            {getPresetByKey(selectedPresetKey).name}
+                          </span>
                         </div>
                       </div>
                       <div className="flex items-center gap-3">

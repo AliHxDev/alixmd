@@ -48,9 +48,9 @@ export interface TenantPageCustomization {
   primary_color: string;
   secondary_color: string;
   accent_color: string;
-  background_style: 'obsidian' | 'midnight-grid' | 'carbon-mesh' | 'aurora-glass' | 'alabaster-clean';
+  background_style: string;
   font_family: 'Plus Jakarta Sans' | 'Outfit' | 'Inter' | 'Space Grotesk' | 'JetBrains Mono';
-  button_style: 'rounded' | 'sharp' | 'cyber' | 'outline-glow';
+  button_style: string;
   button_label: string;
   page_title: string;
   page_heading: string;
@@ -355,75 +355,123 @@ export interface TenantThemePreset {
 export const TENANT_THEME_PRESETS: TenantThemePreset[] = [
   {
     id: 'obsidian-emerald',
-    name: 'Obsidian Emerald',
-    tagline: 'Signature dark carbon with precision emerald telemetry accents',
+    name: 'Obsidian Cyber Emerald',
+    tagline: 'Signature dark carbon with glowing emerald & cyan aurora orbs',
     theme_mode: 'dark',
     primary_color: '#10b981',
     secondary_color: '#06b6d4',
     accent_color: '#34d399',
     background_style: 'obsidian',
     font_family: 'Plus Jakarta Sans',
-    button_style: 'rounded',
-  },
-  {
-    id: 'linear-indigo',
-    name: 'Linear Indigo',
-    tagline: 'Deep slate command surface with electric indigo highlights',
-    theme_mode: 'dark',
-    primary_color: '#6366f1',
-    secondary_color: '#8b5cf6',
-    accent_color: '#818cf8',
-    background_style: 'midnight-grid',
-    font_family: 'Plus Jakarta Sans',
-    button_style: 'rounded',
-  },
-  {
-    id: 'vercel-monochrome',
-    name: 'Vercel Monochrome',
-    tagline: 'High-contrast pure black & crisp white architectural minimalism',
-    theme_mode: 'dark',
-    primary_color: '#f8fafc',
-    secondary_color: '#94a3b8',
-    accent_color: '#38bdf8',
-    background_style: 'carbon-mesh',
-    font_family: 'Inter',
-    button_style: 'sharp',
+    button_style: 'rounded-gradient',
   },
   {
     id: 'cyber-cyan',
-    name: 'Cyber Cyan',
-    tagline: 'High-frequency terminal cyan with technical grid geometry',
+    name: 'Cyber Matrix HUD',
+    tagline: 'High-frequency terminal cyan with animated laser matrix grid',
     theme_mode: 'dark',
     primary_color: '#06b6d4',
     secondary_color: '#3b82f6',
     accent_color: '#22d3ee',
-    background_style: 'aurora-glass',
-    font_family: 'Space Grotesk',
-    button_style: 'cyber',
+    background_style: 'cyber-grid',
+    font_family: 'JetBrains Mono',
+    button_style: 'pill-glow',
+  },
+  {
+    id: 'royal-gold',
+    name: 'Royal Gold VIP',
+    tagline: 'Luxury onyx black with 24K liquid gold shimmer & VIP frame',
+    theme_mode: 'dark',
+    primary_color: '#f59e0b',
+    secondary_color: '#eab308',
+    accent_color: '#fbbf24',
+    background_style: 'royal-vault',
+    font_family: 'Outfit',
+    button_style: 'rounded-gradient',
+  },
+  {
+    id: 'linear-indigo',
+    name: 'Cosmic Aurora Glass',
+    tagline: 'Deep space indigo & violet nebula with frosted crystal cards',
+    theme_mode: 'dark',
+    primary_color: '#6366f1',
+    secondary_color: '#8b5cf6',
+    accent_color: '#818cf8',
+    background_style: 'nebula-stars',
+    font_family: 'Plus Jakarta Sans',
+    button_style: 'rounded-gradient',
+  },
+  {
+    id: 'whatsapp-native',
+    name: 'WhatsApp Emerald Pro',
+    tagline: 'Authentic WhatsApp dark forest with vibrant #25D366 neon accents',
+    theme_mode: 'dark',
+    primary_color: '#25d366',
+    secondary_color: '#128c7e',
+    accent_color: '#4ade80',
+    background_style: 'whatsapp-matrix',
+    font_family: 'Plus Jakarta Sans',
+    button_style: 'pill-glow',
   },
   {
     id: 'crimson-forge',
-    name: 'Crimson Forge',
-    tagline: 'Tactical obsidian shell with high-energy ruby & amber accents',
+    name: 'Crimson Esports Pro',
+    tagline: 'Tactical esports shell with blazing ruby & fiery orange aura',
     theme_mode: 'dark',
     primary_color: '#f43f5e',
     secondary_color: '#f97316',
     accent_color: '#fb7185',
-    background_style: 'obsidian',
+    background_style: 'mesh-dark',
     font_family: 'Outfit',
-    button_style: 'outline-glow',
+    button_style: 'rounded-gradient',
+  },
+  {
+    id: 'sunset-glass',
+    name: 'Sunset Neon Rose',
+    tagline: 'Vibrant magenta, rose & warm coral gradient mesh with luminous glass',
+    theme_mode: 'dark',
+    primary_color: '#ec4899',
+    secondary_color: '#f43f5e',
+    accent_color: '#f472b6',
+    background_style: 'sunset-aura',
+    font_family: 'Space Grotesk',
+    button_style: 'pill-glow',
+  },
+  {
+    id: 'vercel-monochrome',
+    name: 'Titanium Monochrome',
+    tagline: 'High-contrast pure carbon black & crisp silver architectural grid',
+    theme_mode: 'dark',
+    primary_color: '#f8fafc',
+    secondary_color: '#94a3b8',
+    accent_color: '#38bdf8',
+    background_style: 'grid-carbon',
+    font_family: 'Space Grotesk',
+    button_style: 'sharp-minimal',
+  },
+  {
+    id: 'arctic-frost',
+    name: 'Arctic Frost Crystal',
+    tagline: 'Crisp daylight frosted glass with sapphire & ice-blue highlights',
+    theme_mode: 'light',
+    primary_color: '#2563eb',
+    secondary_color: '#0891b2',
+    accent_color: '#0284c7',
+    background_style: 'arctic-crystal',
+    font_family: 'Plus Jakarta Sans',
+    button_style: 'rounded-gradient',
   },
   {
     id: 'daylight-clean',
-    name: 'Daylight Clean',
+    name: 'Emerald Studio Light',
     tagline: 'Crisp alabaster light theme with emerald enterprise clarity',
     theme_mode: 'light',
     primary_color: '#059669',
     secondary_color: '#0284c7',
     accent_color: '#10b981',
-    background_style: 'alabaster-clean',
+    background_style: 'clean-light',
     font_family: 'Plus Jakarta Sans',
-    button_style: 'rounded',
+    button_style: 'rounded-gradient',
   },
 ];
 
@@ -675,7 +723,9 @@ export function sanitizePageCustomization(
   userId: string,
   fallbackBotName = 'Custom WhatsApp Bot'
 ): TenantPageCustomization {
-  const preset = TENANT_THEME_PRESETS.find((p) => p.id === input.preset_name);
+  const normalizedPresetKey =
+    input.preset_name === 'vercel-mono' ? 'vercel-monochrome' : input.preset_name;
+  const preset = TENANT_THEME_PRESETS.find((p) => p.id === normalizedPresetKey);
   const validBgStyles = new Set([
     'obsidian',
     'midnight-grid',
@@ -687,6 +737,11 @@ export function sanitizePageCustomization(
     'cyber-grid',
     'grid-carbon',
     'clean-light',
+    'royal-vault',
+    'nebula-stars',
+    'whatsapp-matrix',
+    'sunset-aura',
+    'arctic-crystal',
   ]);
   const validFonts = new Set([
     'Plus Jakarta Sans',
@@ -769,6 +824,7 @@ export class TenantPlatformService {
   private db: DatabaseSync;
   private phoneToTenantCache = new Map<string, TenantRuntimeBrand>();
   private externalPhoneBrands = new Map<string, TenantRuntimeBrand>();
+  private recentQrPairEvents = new Map<string, { phone: string; serverName: string; pairedAt: number }>();
   private cacheBuilt = false;
   private onMutateCallback: (() => void) | null = null;
 
@@ -1883,6 +1939,29 @@ export class TenantPlatformService {
     this.syncTenantBehaviorToSessionPrefs(userId);
   }
 
+  public recordTenantQrScanCompleted(userId: string, phoneNumber: string, routedNode = 'Server 1'): void {
+    const cleanPhone = String(phoneNumber || '').replace(/\D/g, '');
+    if (!cleanPhone || !userId) return;
+    this.recordPhonePairedForTenant(userId, cleanPhone, routedNode);
+    this.recentQrPairEvents.set(userId, {
+      phone: cleanPhone,
+      serverName: routedNode || 'Server 1',
+      pairedAt: Date.now(),
+    });
+  }
+
+  public getRecentQrPairedEvent(
+    userId: string,
+    sinceTimestamp = 0
+  ): { phone: string; serverName: string; pairedAt: number } | null {
+    const evt = this.recentQrPairEvents.get(userId);
+    if (!evt) return null;
+    if (sinceTimestamp > 0 && evt.pairedAt < sinceTimestamp - 2000) {
+      return null;
+    }
+    return evt;
+  }
+
   public getTenantPairedPhones(userId: string): string[] {
     const cfg = this.getBotConfigByUserId(userId);
     if (!cfg) return [];
@@ -2622,6 +2701,18 @@ export interface TenantRouterDependencies {
   } | null;
   disconnectPhoneSession: (phone: string) => Promise<void>;
   reconnectPhoneSession: (phone: string) => Promise<void>;
+  requestTenantQrSession?: (params: {
+    userId: string;
+    slug: string;
+    companionMode?: 'android' | 'smb_android';
+    tenantBrand?: TenantRuntimeBrand | null;
+  }) => Promise<{
+    qr: string;
+    expiresIn: number;
+    companionMode: 'android' | 'smb_android' | 'chrome';
+    node: string;
+    routedNodeId: string;
+  }>;
   fetchChannelPreview: (channelUrl: string) => Promise<{
     name: string;
     subscribers: string | null;
@@ -2977,6 +3068,24 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         tenantPlatform.updateConnectionRecord(userId, {
           connected_phone: updatedConfig.whatsapp_number,
         });
+      }
+
+      const rawPresetKey = String(body.presetKey || body.preset_name || '').trim();
+      if (rawPresetKey) {
+        const normalizedKey = rawPresetKey === 'vercel-mono' ? 'vercel-monochrome' : rawPresetKey;
+        const selectedPreset = TENANT_THEME_PRESETS.find((p) => p.id === normalizedKey);
+        if (selectedPreset) {
+          tenantPlatform.updatePageCustomization(userId, {
+            preset_name: selectedPreset.id,
+            theme_mode: selectedPreset.theme_mode,
+            primary_color: selectedPreset.primary_color,
+            secondary_color: selectedPreset.secondary_color,
+            accent_color: selectedPreset.accent_color,
+            background_style: selectedPreset.background_style,
+            font_family: selectedPreset.font_family,
+            button_style: selectedPreset.button_style,
+          });
+        }
       }
 
       deps.syncClusterState();
@@ -3888,6 +3997,84 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
     }
   });
 
+  router.post('/public/:slug/qr', async (req: Request, res: Response) => {
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || '127.0.0.1';
+    if (!checkTenantRateLimit(`qr:${ip}`, 10, 60_000)) {
+      const msg = 'Rate limit exceeded. Please wait a minute before requesting another QR code.';
+      return res.status(429).json({
+        success: false,
+        message: msg,
+        error: msg,
+      });
+    }
+    try {
+      const slug = String(req.params.slug || '').trim().toLowerCase();
+      const cfg = tenantPlatform.getBotConfigBySlug(slug);
+      if (!cfg) {
+        return res.status(404).json({
+          success: false,
+          message: 'Bot pairing portal not found.',
+          error: 'Bot pairing portal not found.',
+        });
+      }
+
+      const allowance = tenantPlatform.checkTenantPairingAllowance(cfg.user_id, '');
+      if (!allowance.allowed) {
+        return res.status(403).json({
+          success: false,
+          message: allowance.reason || 'Device limit reached for this bot.',
+          error: allowance.reason || 'Device limit reached for this bot.',
+        });
+      }
+
+      const rawCompanion = String(
+        req.body?.companionApp || req.body?.companionMode || req.body?.mode || ''
+      )
+        .trim()
+        .toLowerCase();
+      const companionMode: 'android' | 'smb_android' =
+        rawCompanion === 'business' || rawCompanion === 'smb' || rawCompanion === 'smb_android'
+          ? 'smb_android'
+          : 'android';
+
+      const brandForSlug = tenantPlatform.getRuntimeBrandByUserId(cfg.user_id);
+
+      if (!deps.requestTenantQrSession) {
+        throw new Error('QR code pairing is not enabled on this server.');
+      }
+
+      const qrRes = await deps.requestTenantQrSession({
+        userId: cfg.user_id,
+        slug: cfg.custom_slug,
+        companionMode,
+        tenantBrand: brandForSlug,
+      });
+
+      return res.json({
+        success: true,
+        qr: qrRes.qr,
+        expiresIn: qrRes.expiresIn,
+        companionMode: qrRes.companionMode,
+        node: qrRes.node,
+        botName: cfg.bot_name,
+        data: {
+          qr: qrRes.qr,
+          expiresIn: qrRes.expiresIn,
+          companionMode: qrRes.companionMode,
+          node: qrRes.node,
+          routedNodeId: qrRes.routedNodeId,
+          botName: cfg.bot_name,
+        },
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Could not generate QR session. Please try again.',
+        error: err?.message || 'Could not generate QR session. Please try again.',
+      });
+    }
+  });
+
   router.get('/public/:slug/status', async (req: Request, res: Response) => {
     try {
       const slug = String(req.params.slug || '').trim().toLowerCase();
@@ -3899,6 +4086,32 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
           error: 'Bot not found.',
         });
       }
+      const isQrMode = req.query.qr === '1' || req.query.mode === 'qr';
+      if (isQrMode) {
+        const sinceTs = Number(req.query.since || 0) || 0;
+        const recentQr = tenantPlatform.getRecentQrPairedEvent(cfg.user_id, sinceTs);
+        if (recentQr && recentQr.phone) {
+          const live = await deps.checkPhoneLiveStatus(recentQr.phone);
+          const isConnected = live.connected || Date.now() - recentQr.pairedAt < 25_000;
+          if (isConnected && (cfg.whatsapp_number === recentQr.phone || !cfg.whatsapp_number)) {
+            tenantPlatform.updateConnectionRecord(cfg.user_id, {
+              connection_status: 'connected',
+              connected_phone: recentQr.phone,
+              routed_node: live.serverName || recentQr.serverName || 'Server 1',
+            });
+          }
+          return res.json({
+            success: true,
+            data: {
+              connected: isConnected,
+              phone: recentQr.phone,
+              serverName: live.serverName || recentQr.serverName || 'Server 1',
+            },
+          });
+        }
+        return res.json({ success: true, data: { connected: false } });
+      }
+
       const rawPhone = String(req.query.phone || '').replace(/\D/g, '');
       if (!rawPhone) {
         return res.json({ success: true, data: { connected: false } });
@@ -3915,6 +4128,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         success: true,
         data: {
           connected: live.connected,
+          phone: rawPhone,
           serverName: live.serverName || 'Server 1',
         },
       });

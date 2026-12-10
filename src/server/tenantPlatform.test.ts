@@ -5,6 +5,8 @@ import http from 'node:http';
 import {
   tenantPlatform,
   createTenantRouter,
+  TENANT_THEME_PRESETS,
+  sanitizePageCustomization,
   extractTenantCustomPairingCode,
   hashTenantPassword,
   verifyTenantPassword,
@@ -14,6 +16,12 @@ import {
   validateWhatsAppChannelUrl,
   validateAndDecodeLogoUpload,
 } from './tenantPlatform.ts';
+import {
+  TENANT_STUDIO_PRESETS,
+  TENANT_BACKGROUND_STYLE_OPTIONS,
+  normalizePresetKey,
+  getContrastTextForHex,
+} from '../utils/tenantPresets.ts';
 import { sanitizePairingCode } from '../utils/phone.ts';
 import {
   handleCommand,
@@ -1150,6 +1158,166 @@ test('Referral tracking unlocks +1 bonus slot per referral and Admin Plan contro
   const expiredCheck = tenantPlatform.checkTenantPairingAllowance(referrer.user.id, hostPhone4);
   assert.equal(expiredCheck.allowed, false);
   assert.match(expiredCheck.reason || '', /expired/i);
+});
+
+test('10 animated theme presets sync between server and client and WCAG contrast helper picks readable CTA foreground', () => {
+  assert.equal(TENANT_THEME_PRESETS.length, 10);
+  assert.equal(TENANT_STUDIO_PRESETS.length, 10);
+  assert.equal(TENANT_BACKGROUND_STYLE_OPTIONS.length, 10);
+
+  for (const studioPreset of TENANT_STUDIO_PRESETS) {
+    const serverPreset = TENANT_THEME_PRESETS.find((p) => p.id === studioPreset.key);
+    assert.ok(serverPreset, `Missing server preset for key ${studioPreset.key}`);
+    assert.equal(serverPreset.background_style, studioPreset.background_style);
+    assert.equal(serverPreset.theme_mode, studioPreset.theme_mode);
+
+    const sanitized = sanitizePageCustomization(
+      {
+        preset_name: studioPreset.key,
+        background_style: studioPreset.background_style,
+      },
+      'user_preset_test',
+      'PRESET BOT'
+    );
+    assert.equal(sanitized.preset_name, studioPreset.key);
+    assert.equal(sanitized.background_style, studioPreset.background_style);
+  }
+
+  // Legacy preset alias normalization
+  assert.equal(normalizePresetKey('vercel-mono'), 'vercel-monochrome');
+  const legacySanitized = sanitizePageCustomization(
+    { preset_name: 'vercel-mono' },
+    'user_preset_legacy',
+    'LEGACY BOT'
+  );
+  assert.equal(legacySanitized.preset_name, 'vercel-monochrome');
+  assert.equal(legacySanitized.background_style, 'grid-carbon');
+
+  // WCAG luminance contrast helper: light & amber gold surfaces get dark slate text; deep indigo gets white
+  assert.equal(getContrastTextForHex('#f8fafc'), '#061018');
+  assert.equal(getContrastTextForHex('#f59e0b'), '#061018');
+  assert.equal(getContrastTextForHex('#25d366'), '#061018');
+  assert.equal(getContrastTextForHex('#4338ca'), '#FFFFFF');
+  assert.equal(getContrastTextForHex('#f43f5e'), '#FFFFFF');
+});
+
+test('Public tenant QR pairing endpoint, status?qr=1 polling, and wizard presetKey persist cleanly', async () => {
+  const suffix = `${Date.now().toString().slice(-5)}q`;
+  const creator = tenantPlatform.registerUser({
+    username: `qrcreator_${suffix}`,
+    email: `qrcreator_${suffix}@example.com`,
+    password: 'PasswordQr123!',
+  });
+
+  const slug = `qr-portal-${suffix}`;
+  const scannedPhone = `92341${suffix.slice(0, 5)}88`;
+  let liveConnected = false;
+  const qrCalls: Array<{ userId: string; slug: string; companionMode?: string }> = [];
+
+  const router = createTenantRouter({
+    syncClusterState: () => {},
+    pairWhatsAppPhone: async ({ phone }) => ({
+      phone,
+      pairingCode: '22334455',
+      formattedCode: '2233-4455',
+      node: 'Server 1',
+      routedNodeId: 'local',
+    }),
+    requestTenantQrSession: async ({ userId, slug: s, companionMode }) => {
+      qrCalls.push({ userId, slug: s, companionMode });
+      return {
+        qr: `2@MOCK_QR_TOKEN_${suffix},pub,identity,key`,
+        expiresIn: 60,
+        companionMode: companionMode || 'android',
+        node: 'Server 1',
+        routedNodeId: 'local',
+      };
+    },
+    checkPhoneLiveStatus: async (phone) => ({
+      connected: liveConnected && phone === scannedPhone,
+      serverName: 'Server 1',
+    }),
+    disconnectPhoneSession: async () => {},
+    reconnectPhoneSession: async () => {},
+    fetchChannelPreview: async (url) => ({
+      name: 'QR Channel',
+      subscribers: null,
+      description: '',
+      imageUrl: null,
+      inviteCode: url.split('/').pop() || '',
+    }),
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/tenants', router);
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const baseUrl = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}/api/tenants`;
+
+  try {
+    // 1. Complete 5-step wizard with presetKey = 'royal-gold'
+    const wizRes = await fetch(`${baseUrl}/wizard/complete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${creator.token}`,
+      },
+      body: JSON.stringify({
+        botName: 'ROYAL QR BOT',
+        ownerName: 'Royal Owner',
+        customSlug: slug,
+        whatsappNumber: `92340${suffix.slice(0, 5)}11`,
+        presetKey: 'royal-gold',
+      }),
+    });
+    assert.equal(wizRes.status, 200);
+    const wizJson = await wizRes.json();
+    assert.equal(wizJson.data?.customization?.preset_name, 'royal-gold');
+    assert.equal(wizJson.data?.customization?.background_style, 'royal-vault');
+
+    // 2. Request QR session on public portal
+    const qrStartTs = Date.now() - 500;
+    const qrRes = await fetch(`${baseUrl}/public/${slug}/qr`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ companionMode: 'smb_android' }),
+    });
+    assert.equal(qrRes.status, 200);
+    const qrJson = await qrRes.json();
+    assert.match(String(qrJson.qr || ''), /^2@MOCK_QR_TOKEN_/);
+    assert.equal(qrJson.expiresIn, 60);
+    assert.equal(qrCalls.length, 1);
+    assert.equal(qrCalls[0].companionMode, 'smb_android');
+
+    // 3. Before scan, status?qr=1 reports connected: false
+    const statusBefore = await (await fetch(`${baseUrl}/public/${slug}/status?qr=1&since=${qrStartTs}`)).json();
+    assert.equal(statusBefore.data?.connected, false);
+
+    // 4. Simulate QR scan completion bound to creator tenant
+    liveConnected = true;
+    tenantPlatform.recordTenantQrScanCompleted(creator.user.id, scannedPhone, 'Server 1');
+
+    const statusAfter = await (await fetch(`${baseUrl}/public/${slug}/status?qr=1&since=${qrStartTs}`)).json();
+    assert.equal(statusAfter.data?.connected, true);
+    assert.equal(statusAfter.data?.phone, scannedPhone);
+    assert.equal(tenantPlatform.isPhonePairedForTenant(creator.user.id, scannedPhone), true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('resolvePairingHandshakeMode aligns 8-digit pairing code sockets to Chrome Web while preserving companion prefs', async () => {
+  const { resolvePairingHandshakeMode, resolvePairingCompanionMode, getBrowserForCompanionMode } = await import('./whatsapp.ts');
+  assert.equal(resolvePairingHandshakeMode('android'), 'chrome');
+  assert.equal(resolvePairingHandshakeMode('smb_android'), 'chrome');
+  assert.equal(resolvePairingHandshakeMode(undefined), 'chrome');
+
+  // Companion mode preference resolver stays intact for device metadata/reporting
+  assert.equal(resolvePairingCompanionMode('android'), 'android');
+  assert.equal(resolvePairingCompanionMode('smb_android'), 'smb_android');
+  assert.deepEqual(getBrowserForCompanionMode('chrome')[1], 'Chrome');
 });
 
 
