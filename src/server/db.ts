@@ -2230,14 +2230,17 @@ export class BotDatabase {
     }
   }
 
-  public getSettingsSnapshotForSettingsVault(): Record<string, string> {
+  public getSettingsSnapshotForSettingsVault(allowLargePayload = false): Record<string, string> {
     const all = this.getSettings();
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(all)) {
       if (typeof v !== 'string') continue;
-      if (k === 'menu_image_data_uri' && v.length > 32 * 1024) continue;
+      if (k === 'menu_image_data_uri' && !allowLargePayload && v.length > 32 * 1024) continue;
       if (k === 'multi_tenant_platform_snapshot_v1') {
-        out[k] = this.compactTenantSnapshotForVault(v);
+        out[k] = this.compactTenantSnapshotForVault(
+          v,
+          allowLargePayload ? 8 * 1024 * 1024 : 120 * 1024
+        );
         continue;
       }
       out[k] = v;

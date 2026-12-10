@@ -18,6 +18,8 @@ import {
   Upload,
   ShieldCheck,
   AlertTriangle,
+  Database,
+  Copy,
 } from 'lucide-react';
 import { apiFetch } from '../../config/backendUrl';
 import type { CloudVaultStatusInfo } from '../../types.ts';
@@ -207,6 +209,73 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
       setFeedback({
         type: 'error',
         text: err?.message || 'Could not migrate from GitHub Gist.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleMigrateToSupabase = async () => {
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch('/api/admin/cluster/migrate-supabase', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `Failed to migrate data to Supabase (HTTP ${res.status}).`);
+      }
+      if (json.data?.cluster) {
+        setCluster(json.data.cluster);
+      }
+      setFeedback({
+        type: json.migrated ? 'success' : 'error',
+        text: json.message || 'Supabase migration completed.',
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Could not migrate data to Supabase.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleCopySupabaseSql = async () => {
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch('/api/admin/cluster/supabase-setup', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success || !json.data?.sql) {
+        throw new Error(json.error || 'Could not load Supabase Setup SQL.');
+      }
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(json.data.sql);
+      }
+      const health = json.data.health;
+      setFeedback({
+        type: 'success',
+        text: health?.connected && !health?.needsTableSetup
+          ? `Supabase connected (${health.latencyMs}ms) & Setup SQL copied!`
+          : 'Supabase Setup SQL copied! Paste & Run once in Supabase -> SQL Editor, then click Migrate / Backup.',
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Could not copy Supabase Setup SQL.',
       });
     } finally {
       setIsBusy(false);
@@ -513,6 +582,34 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
               <span>Sync Commands</span>
             </button>
           )}
+          {cluster?.cloudVault?.provider === 'supabase' &&
+            (cluster.cloudVault.hasLegacyUpstashRedis || cluster.cloudVault.hasLegacyGitHubToken) && (
+              <button
+                type="button"
+                onClick={handleMigrateToSupabase}
+                disabled={isBusy || isLoading}
+                className="exec-emerald-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span>
+                  {cluster.cloudVault.lastMigratedFrom === 'upstash'
+                    ? 'Re-Sync Redis → Supabase'
+                    : 'Migrate Redis → Supabase'}
+                </span>
+              </button>
+            )}
+          {cluster?.cloudVault?.provider === 'supabase' && (
+            <button
+              type="button"
+              onClick={handleCopySupabaseSql}
+              disabled={isBusy || isLoading}
+              className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+              title="Copy 1-click Supabase table SQL & test live Supabase connection"
+            >
+              <Copy className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Supabase SQL</span>
+            </button>
+          )}
           {cluster?.cloudVault?.provider === 'upstash' &&
             cluster.cloudVault.hasLegacyGitHubToken && (
               <button
@@ -553,7 +650,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
             type="button"
             onClick={handleExportBackup}
             disabled={isBusy || isLoading}
-            className="exec-util-btn px-3 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+            className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
             title="Download full JSON backup of settings, servers, commands, tenants & sessions"
           >
             <Download className="w-3.5 h-3.5 text-slate-700" />
@@ -563,7 +660,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
             type="button"
             onClick={() => backupFileInputRef.current?.click()}
             disabled={isBusy || isLoading}
-            className="exec-util-btn px-3 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+            className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
             title="Restore settings, servers, commands, tenants & sessions from a backup JSON file"
           >
             <Upload className="w-3.5 h-3.5 text-slate-700" />
@@ -593,24 +690,31 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
       {cluster?.cloudVault && (() => {
         const cv = cluster.cloudVault;
         const isMigrated =
-          cv.lastMigratedFrom === 'github-gist' || cv.migrationStatus === 'migrated';
+          cv.lastMigratedFrom === 'upstash' ||
+          cv.lastMigratedFrom === 'github-gist' ||
+          cv.migrationStatus === 'migrated';
+        const migratedFromLabel =
+          cv.lastMigratedFrom === 'upstash' ? 'Upstash Redis' : 'GitHub Gist';
         const providerLabel =
-          cv.provider === 'upstash'
+          cv.provider === 'supabase'
+            ? 'Supabase PostgreSQL'
+            : cv.provider === 'upstash'
             ? 'Upstash Redis'
             : cv.provider === 'github-gist'
             ? 'GitHub Gist'
             : cv.provider === 'custom-url'
             ? 'Custom Cloud Vault'
             : cv.provider;
+        const needsSetupWarning = cv.provider === 'supabase' && cv.supabaseNeedsTable;
         return (
           <div
             className={`p-3 rounded-xl border text-[11px] flex items-start sm:items-center gap-2.5 ${
-              cv.configured
+              cv.configured && !needsSetupWarning
                 ? 'bg-emerald-50/80 border-emerald-200/80 text-emerald-900'
                 : 'bg-amber-50/90 border-amber-200/90 text-amber-900'
             }`}
           >
-            {cv.configured ? (
+            {cv.configured && !needsSetupWarning ? (
               <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
             ) : (
               <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
@@ -619,14 +723,29 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
               {cv.configured ? (
                 <>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-extrabold">Redeploy Protection Active ({providerLabel}):</span>
+                    <span className="font-extrabold">
+                      {needsSetupWarning
+                        ? 'Supabase Table Setup Needed:'
+                        : `Redeploy Protection Active (${providerLabel}):`}
+                    </span>
                     <span>
-                      Server 1 + all worker server sessions ({cluster.backedUpWorkerSessions ?? 0} worker session(s) backed up)
-                      auto-restore cleanly on every code deploy.
+                      {needsSetupWarning
+                        ? 'Click "Supabase SQL" above, paste & run it once in Supabase -> SQL Editor, then click Backup All Servers.'
+                        : `Server 1 + all worker server sessions (${cluster.backedUpWorkerSessions ?? 0} worker session(s) backed up), custom commands & user accounts auto-restore cleanly on every code deploy.`}
                     </span>
                     {isMigrated && (
                       <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300/80 text-emerald-800 text-[10px] font-extrabold">
-                        Migrated from GitHub Gist
+                        Migrated from {migratedFromLabel}
+                      </span>
+                    )}
+                    {cv.provider === 'supabase' && !isMigrated && cv.hasLegacyUpstashRedis && !needsSetupWarning && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-[10px] font-bold">
+                        Redis Ready to Migrate
+                      </span>
+                    )}
+                    {cv.provider === 'supabase' && !isMigrated && !cv.hasLegacyUpstashRedis && !needsSetupWarning && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100/70 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
+                        Pure Supabase (500MB)
                       </span>
                     )}
                     {cv.provider === 'upstash' && !isMigrated && cv.hasLegacyGitHubToken && (
@@ -653,9 +772,10 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
               ) : (
                 <span>
                   <span className="font-extrabold">Cloud Vault Not Configured on Server 1:</span>{' '}
-                  Set <code className="font-mono font-bold">UPSTASH_REDIS_REST_URL</code> +{' '}
-                  <code className="font-mono font-bold">UPSTASH_REDIS_REST_TOKEN</code> (or{' '}
-                  <code className="font-mono font-bold">GITHUB_TOKEN</code>) in Server 1 Heroku Config Vars so all servers never disconnect on redeploy.
+                  Set <code className="font-mono font-bold">SUPABASE_URL</code> +{' '}
+                  <code className="font-mono font-bold">SUPABASE_SERVICE_ROLE_KEY</code> (recommended, 500MB free) or{' '}
+                  <code className="font-mono font-bold">UPSTASH_REDIS_REST_URL</code> +{' '}
+                  <code className="font-mono font-bold">UPSTASH_REDIS_REST_TOKEN</code> in Server 1 Config Vars so all commands, accounts &amp; sessions stay safe forever.
                 </span>
               )}
             </div>

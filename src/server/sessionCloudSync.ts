@@ -5,12 +5,21 @@
  * This zero-dependency module packs ALL paired WhatsApp sessions (primary + all secondary users),
  * compresses them with gzip, encrypts them with AES-256-GCM, and mirrors them to whichever
  * persistent cloud backend is configured via environment variables:
- *   1. Upstash Redis REST (`UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN`)
- *   2. GitHub Private Gist (`GITHUB_TOKEN` + optional `SESSION_GIST_ID`)
- *   3. Custom Cloud KV URL (`SESSION_CLOUD_URL` + optional `SESSION_CLOUD_TOKEN`)
+ *   1. Supabase PostgreSQL REST (`SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY`) — 500MB free, zero 1MB cap
+ *   2. Upstash Redis REST (`UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN`)
+ *   3. GitHub Private Gist (`GITHUB_TOKEN` + optional `SESSION_GIST_ID`)
+ *   4. Custom Cloud KV URL (`SESSION_CLOUD_URL` + optional `SESSION_CLOUD_TOKEN`)
  */
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
+import {
+  isSupabaseConfigured,
+  resolveSupabaseServiceKey,
+  supabaseGetVaultPayload,
+  supabaseUpsertVaultPayload,
+  mirrorCustomCommandsToSupabase,
+  mirrorTenantAccountsToSupabase,
+} from './supabaseVault.ts';
 
 export interface VaultSessionEntry {
   phone: string;
@@ -76,6 +85,7 @@ export interface MultiSessionVault {
   deletedBuiltInCommands?: string[];
   customCategories?: VaultCategoryEntry[];
   migratedFromGistAt?: number | null;
+  migratedFromUpstashAt?: number | null;
 }
 
 export interface SettingsVault {
@@ -98,12 +108,13 @@ export interface EncryptedVaultEnvelope {
   sessionCount: number;
 }
 
-export type CloudVaultProvider = 'upstash' | 'github-gist' | 'custom-url' | 'none';
+export type CloudVaultProvider = 'supabase' | 'upstash' | 'github-gist' | 'custom-url' | 'none';
 
 export type CloudVaultMigrationStatus =
   | 'migrated'
   | 'pending'
   | 'no_legacy_gist'
+  | 'no_legacy_redis'
   | 'failed'
   | 'not_needed';
 
@@ -118,6 +129,8 @@ export interface CloudVaultStatus {
   lastMigratedFrom?: CloudVaultProvider | null;
   lastMigratedAt?: number | null;
   hasLegacyGitHubToken?: boolean;
+  hasLegacyUpstashRedis?: boolean;
+  supabaseNeedsTable?: boolean;
   migrationStatus?: CloudVaultMigrationStatus;
   migrationMessage?: string | null;
 }
@@ -512,6 +525,9 @@ export function decryptSettingsVaultPayload(
 }
 
 export function detectCloudVaultProvider(env: NodeJS.ProcessEnv = process.env): CloudVaultProvider {
+  if (isSupabaseConfigured(env)) {
+    return 'supabase';
+  }
   if (env.UPSTASH_REDIS_REST_URL?.trim() && env.UPSTASH_REDIS_REST_TOKEN?.trim()) {
     return 'upstash';
   }
@@ -707,6 +723,11 @@ export function resolveVaultEncryptionSecret(
   const adminPass = env.ADMIN_PASSWORD?.trim();
   if (adminPass) return adminPass;
 
+  // CRITICAL: Each provider uses its own independent token fallback so deleting legacy
+  // Upstash Redis or GitHub env vars after migrating to Supabase NEVER breaks decryption!
+  if (provider === 'supabase') {
+    return resolveSupabaseServiceKey(env) || 'mr-ali-md-default-vault-key-v1';
+  }
   if (provider === 'upstash') {
     return env.UPSTASH_REDIS_REST_TOKEN?.trim() || 'mr-ali-md-default-vault-key-v1';
   }
@@ -717,6 +738,7 @@ export function resolveVaultEncryptionSecret(
     return env.SESSION_CLOUD_TOKEN?.trim() || 'mr-ali-md-default-vault-key-v1';
   }
   return (
+    resolveSupabaseServiceKey(env) ||
     env.GITHUB_TOKEN?.trim() ||
     env.GH_TOKEN?.trim() ||
     env.UPSTASH_REDIS_REST_TOKEN?.trim() ||
@@ -726,8 +748,7 @@ export function resolveVaultEncryptionSecret(
 
 /**
  * Ordered deduplicated candidate secrets used during decryption / auto-migration
- * (e.g. decrypting an older GitHub Gist vault encrypted with `GITHUB_TOKEN` while
- * migrating to Upstash Redis).
+ * (e.g. decrypting an older Upstash Redis or GitHub Gist vault while migrating to Supabase).
  */
 export function getCandidateVaultDecryptionSecrets(
   env: NodeJS.ProcessEnv = process.env,
@@ -737,9 +758,10 @@ export function getCandidateVaultDecryptionSecrets(
     resolveVaultEncryptionSecret(env, provider),
     env.SESSION_ENCRYPTION_KEY?.trim(),
     env.ADMIN_PASSWORD?.trim(),
+    resolveSupabaseServiceKey(env),
+    env.UPSTASH_REDIS_REST_TOKEN?.trim(),
     env.GITHUB_TOKEN?.trim(),
     env.GH_TOKEN?.trim(),
-    env.UPSTASH_REDIS_REST_TOKEN?.trim(),
     env.SESSION_CLOUD_TOKEN?.trim(),
     'mr-ali-md-default-vault-key-v1',
   ];
@@ -798,6 +820,8 @@ export class SessionCloudSyncService {
   private lastMigratedFrom: CloudVaultProvider | null = null;
   private lastMigratedAt: number | null = null;
   private migratedFromGistAt: number | null = null;
+  private migratedFromUpstashAt: number | null = null;
+  private supabaseNeedsTable = false;
   private migrationStatus: CloudVaultMigrationStatus | null = null;
   private migrationMessage: string | null = null;
 
@@ -934,11 +958,19 @@ export class SessionCloudSyncService {
   public getStatus(): CloudVaultStatus {
     const provider = this.getProvider();
     const hasLegacyGitHubToken = Boolean(this.getGitHubToken());
+    const hasLegacyUpstashRedis = this.hasLegacyUpstashRedis();
     let derivedMigrationStatus: CloudVaultMigrationStatus = 'not_needed';
-    if (this.lastMigratedFrom === 'github-gist' || this.migratedFromGistAt) {
+    if (
+      this.lastMigratedFrom === 'upstash' ||
+      this.migratedFromUpstashAt ||
+      this.lastMigratedFrom === 'github-gist' ||
+      this.migratedFromGistAt
+    ) {
       derivedMigrationStatus = 'migrated';
     } else if (this.migrationStatus) {
       derivedMigrationStatus = this.migrationStatus;
+    } else if (provider === 'supabase' && (hasLegacyUpstashRedis || hasLegacyGitHubToken)) {
+      derivedMigrationStatus = 'pending';
     } else if (provider === 'upstash' && hasLegacyGitHubToken) {
       derivedMigrationStatus = 'pending';
     }
@@ -953,6 +985,8 @@ export class SessionCloudSyncService {
       lastMigratedFrom: this.lastMigratedFrom,
       lastMigratedAt: this.lastMigratedAt,
       hasLegacyGitHubToken,
+      hasLegacyUpstashRedis,
+      supabaseNeedsTable: provider === 'supabase' ? this.supabaseNeedsTable : false,
       migrationStatus: derivedMigrationStatus,
       migrationMessage: this.migrationMessage,
     };
@@ -960,6 +994,25 @@ export class SessionCloudSyncService {
 
   private getGitHubToken(): string {
     return (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim();
+  }
+
+  private hasLegacyUpstashRedis(): boolean {
+    return Boolean(
+      process.env.UPSTASH_REDIS_REST_URL?.trim() && process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
+    );
+  }
+
+  private async pullRawFromUpstash(key: string, timeoutMs = 12000): Promise<string | null> {
+    if (!this.hasLegacyUpstashRedis()) return null;
+    const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
+    const token = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
+    const res = await fetch(`${baseUrl}/get/${encodeURIComponent(key)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new Error(`Upstash GET failed (${res.status})`);
+    const json = (await res.json()) as { result?: string | null };
+    return typeof json?.result === 'string' ? json.result : null;
   }
 
   private async resolveGitHubGistId(createIfMissing: boolean): Promise<string | null> {
@@ -1041,14 +1094,40 @@ export class SessionCloudSyncService {
 
     const run = async (): Promise<boolean> => {
       try {
-        const vaultToPush: MultiSessionVault =
-          this.migratedFromGistAt && !vault.migratedFromGistAt
-            ? { ...vault, migratedFromGistAt: this.migratedFromGistAt }
-            : vault;
+        const vaultToPush: MultiSessionVault = {
+          ...vault,
+          ...(this.migratedFromGistAt && !vault.migratedFromGistAt
+            ? { migratedFromGistAt: this.migratedFromGistAt }
+            : {}),
+          ...(this.migratedFromUpstashAt && !vault.migratedFromUpstashAt
+            ? { migratedFromUpstashAt: this.migratedFromUpstashAt }
+            : {}),
+        };
         const envelope = await encryptVaultPayloadAsync(vaultToPush, this.getSecret());
         const serialized = JSON.stringify(envelope);
 
-        if (provider === 'upstash') {
+        if (provider === 'supabase') {
+          const itemCount =
+            Object.keys(vaultToPush.sessions || {}).length +
+            (Array.isArray(vaultToPush.customCommands) ? vaultToPush.customCommands.length : 0);
+          const upRes = await supabaseUpsertVaultPayload(upstashKey, serialized, {
+            kind: 'vault',
+            itemCount,
+            updatedAt: vaultToPush.updatedAt || Date.now(),
+          });
+          this.supabaseNeedsTable = upRes.needsTableSetup;
+          if (!upRes.ok) {
+            throw new Error(upRes.error || 'Supabase vault UPSERT failed');
+          }
+          // Non-blocking best-effort mirrors so custom commands & created bot accounts
+          // are also browsable directly inside Supabase Table Editor
+          if (Array.isArray(vaultToPush.customCommands) && vaultToPush.customCommands.length > 0) {
+            void mirrorCustomCommandsToSupabase(vaultToPush.customCommands);
+          }
+          if (vaultToPush.botSettings?.multi_tenant_platform_snapshot_v1) {
+            void mirrorTenantAccountsToSupabase(vaultToPush.botSettings.multi_tenant_platform_snapshot_v1);
+          }
+        } else if (provider === 'upstash') {
           const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
           const token = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
           const res = await fetch(`${baseUrl}/set/${encodeURIComponent(upstashKey)}`, {
@@ -1165,16 +1244,16 @@ export class SessionCloudSyncService {
     try {
       let rawEnvelope: string | null = null;
 
-      if (provider === 'upstash') {
-        const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
-        const token = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
-        const res = await fetch(`${baseUrl}/get/${encodeURIComponent(upstashKey)}`, {
-          headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(12000),
-        });
-        if (!res.ok) throw new Error(`Upstash GET failed (${res.status})`);
-        const json = (await res.json()) as { result?: string | null };
-        rawEnvelope = typeof json?.result === 'string' ? json.result : null;
+      if (provider === 'supabase') {
+        const sbRes = await supabaseGetVaultPayload(upstashKey);
+        this.supabaseNeedsTable = sbRes.needsTableSetup;
+        if (sbRes.needsTableSetup) {
+          this.lastError =
+            'Supabase table "alix_cloud_vault" not created yet — run the Setup SQL in Supabase SQL Editor once.';
+        }
+        rawEnvelope = sbRes.payload;
+      } else if (provider === 'upstash') {
+        rawEnvelope = await this.pullRawFromUpstash(upstashKey, 12000);
       } else if (provider === 'github-gist') {
         rawEnvelope = await this.pullRawFromGitHubGist(scopedGistFilename);
       } else if (provider === 'custom-url') {
@@ -1207,13 +1286,113 @@ export class SessionCloudSyncService {
         }
       }
 
-      // Automatic zero-loss migration: if Upstash Redis is active, a legacy GITHUB_TOKEN is still
-      // configured, and this Redis vault has not yet completed a one-time GitHub Gist merge
-      // (even if Redis already held default settings or a partial snapshot!), pull the legacy
-      // GitHub Gist vault ONCE, merge all primary sessions, worker server sessions, custom commands,
-      // categories, auto-joins & settings cleanly, stamp migratedFromGistAt, and save into Upstash Redis!
+      // Automatic zero-loss migration: Upstash Redis -> Supabase (carries ALL sessions, worker vaults,
+      // custom commands, categories, auto-joins, settings & created tenant bot accounts into Supabase
+      // so the owner can safely delete Upstash Redis afterwards!).
       if (
-        provider === 'upstash' &&
+        provider === 'supabase' &&
+        !this.supabaseNeedsTable &&
+        !this.lastPullFailed &&
+        !decrypted?.vault?.migratedFromUpstashAt &&
+        this.hasLegacyUpstashRedis()
+      ) {
+        try {
+          const settingsKey = this.getScopedSettingsUpstashKey();
+          const [legacyRaw, legacySettingsRaw] = await Promise.all([
+            this.pullRawFromUpstash(upstashKey, 12000),
+            this.pullRawFromUpstash(settingsKey, 8000).catch(() => null),
+          ]);
+          const legacyDecrypted =
+            legacyRaw && legacyRaw.trim() && legacyRaw.trim() !== '{}'
+              ? decryptVaultWithFallbackSecrets(legacyRaw, candidateSecrets)
+              : null;
+          const legacySettingsDecrypted =
+            legacySettingsRaw && legacySettingsRaw.trim() && legacySettingsRaw.trim() !== '{}'
+              ? decryptSettingsWithFallbackSecrets(legacySettingsRaw, candidateSecrets)
+              : null;
+
+          const baseLegacyVault: MultiSessionVault | null = legacyDecrypted?.vault
+            ? {
+                ...legacyDecrypted.vault,
+                botSettings: {
+                  ...(legacyDecrypted.vault.botSettings || {}),
+                  ...(legacySettingsDecrypted?.vault?.botSettings || {}),
+                },
+              }
+            : legacySettingsDecrypted?.vault
+            ? {
+                version: 1,
+                updatedAt: legacySettingsDecrypted.vault.updatedAt || Date.now(),
+                primaryPhone: null,
+                ownerUrl: legacySettingsDecrypted.vault.ownerUrl || null,
+                ownerAppName: legacySettingsDecrypted.vault.ownerAppName || null,
+                knownWorkerUrls: legacySettingsDecrypted.vault.knownWorkerUrls,
+                sessions: {},
+                botSettings: legacySettingsDecrypted.vault.botSettings,
+              }
+            : null;
+
+          const legacyHasAnyData =
+            baseLegacyVault &&
+            (hasMeaningfulVaultData(baseLegacyVault) ||
+              (baseLegacyVault.botSettings && Object.keys(baseLegacyVault.botSettings).length > 0));
+
+          if (baseLegacyVault && legacyHasAnyData) {
+            const migratedAt = Date.now();
+            const merged = mergeLegacyGistVaultIntoRedisVault(
+              decrypted?.vault,
+              baseLegacyVault,
+              migratedAt
+            );
+            const migratedVault: MultiSessionVault = {
+              ...merged,
+              migratedFromGistAt: decrypted?.vault?.migratedFromGistAt || baseLegacyVault.migratedFromGistAt || null,
+              migratedFromUpstashAt: migratedAt,
+            };
+            this.migratedFromUpstashAt = migratedAt;
+            const pushed = await this.pushVault(migratedVault);
+            if (legacySettingsDecrypted?.vault) {
+              await this.pushSettingsVault(legacySettingsDecrypted.vault);
+            } else if (migratedVault.botSettings && Object.keys(migratedVault.botSettings).length > 0) {
+              await this.pushSettingsVault({
+                version: 1,
+                updatedAt: migratedAt,
+                ownerUrl: migratedVault.ownerUrl || null,
+                ownerAppName: migratedVault.ownerAppName || null,
+                knownWorkerUrls: migratedVault.knownWorkerUrls,
+                botSettings: migratedVault.botSettings,
+              });
+            }
+            this.lastMigratedFrom = 'upstash';
+            this.lastMigratedAt = migratedAt;
+            this.migrationStatus = 'migrated';
+            const sessionCount = Object.keys(migratedVault.sessions || {}).length;
+            const workerSessionCount = countWorkerVaultSessions(migratedVault.workerVaults);
+            const cmdCount = Array.isArray(migratedVault.customCommands)
+              ? migratedVault.customCommands.length
+              : 0;
+            this.migrationMessage = `Migrated ${sessionCount} session(s), ${workerSessionCount} worker session(s) & ${cmdCount} custom command(s) from Upstash Redis to Supabase (safe to delete Redis now).`;
+            console.log(
+              `[SessionCloudSync] ✅ Auto-migrated ${sessionCount} session(s), ${workerSessionCount} worker session(s), & ${cmdCount} custom command(s) from Upstash Redis → Supabase (${pushed ? 'saved to Supabase' : 'will retry'}).`
+            );
+            decrypted = { vault: migratedVault, usedSecret: primarySecret };
+          } else {
+            this.migrationStatus = 'no_legacy_redis';
+            this.migrationMessage = 'No previous Upstash Redis vault data found — Supabase is active.';
+          }
+        } catch (migErr: any) {
+          this.migrationStatus = 'failed';
+          this.migrationMessage = `Upstash Redis → Supabase check failed: ${migErr?.message || 'Unknown error'}`;
+          console.warn(
+            `[SessionCloudSync] Upstash Redis → Supabase migration check skipped: ${migErr?.message || migErr}`
+          );
+        }
+      }
+
+      // Automatic zero-loss migration: legacy GitHub Gist -> active target (Upstash Redis OR Supabase)
+      if (
+        (provider === 'upstash' || (provider === 'supabase' && !this.supabaseNeedsTable)) &&
+        !this.lastPullFailed &&
         !decrypted?.vault?.migratedFromGistAt &&
         this.getGitHubToken()
       ) {
@@ -1234,28 +1413,34 @@ export class SessionCloudSyncService {
                 legacyDecrypted.vault,
                 migratedAt
               );
+              if (this.migratedFromUpstashAt) {
+                migratedVault.migratedFromUpstashAt = this.migratedFromUpstashAt;
+              }
               this.migratedFromGistAt = migratedAt;
               const pushed = await this.pushVault(migratedVault);
-              this.lastMigratedFrom = 'github-gist';
-              this.lastMigratedAt = migratedAt;
+              if (!this.lastMigratedFrom) {
+                this.lastMigratedFrom = 'github-gist';
+                this.lastMigratedAt = migratedAt;
+              }
               this.migrationStatus = 'migrated';
+              const targetLabel = provider === 'supabase' ? 'Supabase' : 'Upstash Redis';
               const sessionCount = Object.keys(migratedVault.sessions || {}).length;
               const workerSessionCount = countWorkerVaultSessions(migratedVault.workerVaults);
               const cmdCount = Array.isArray(migratedVault.customCommands)
                 ? migratedVault.customCommands.length
                 : 0;
-              this.migrationMessage = `Migrated ${sessionCount} session(s), ${workerSessionCount} worker session(s) & ${cmdCount} custom command(s) from GitHub Gist to Upstash Redis.`;
+              this.migrationMessage = `Migrated ${sessionCount} session(s), ${workerSessionCount} worker session(s) & ${cmdCount} custom command(s) from GitHub Gist to ${targetLabel}.`;
               console.log(
-                `[SessionCloudSync] ✅ Auto-migrated ${sessionCount} primary/secondary session(s), ${workerSessionCount} worker session(s), & ${cmdCount} custom command(s) from GitHub Gist → Upstash Redis (${pushed ? 'saved to Redis' : 'will retry Redis push'}).`
+                `[SessionCloudSync] ✅ Auto-migrated ${sessionCount} primary/secondary session(s), ${workerSessionCount} worker session(s), & ${cmdCount} custom command(s) from GitHub Gist → ${targetLabel} (${pushed ? 'saved' : 'will retry'}).`
               );
               decrypted = { vault: migratedVault, usedSecret: primarySecret };
             } else {
               this.migrationStatus = 'no_legacy_gist';
               this.migrationMessage = legacyDecrypted
-                ? 'Legacy GitHub Gist was empty — Upstash Redis is active.'
+                ? `Legacy GitHub Gist was empty — ${provider === 'supabase' ? 'Supabase' : 'Upstash Redis'} is active.`
                 : 'Could not decrypt legacy GitHub Gist with current keys.';
             }
-          } else {
+          } else if (provider === 'upstash') {
             this.migrationStatus = 'no_legacy_gist';
             this.migrationMessage = 'No previous GitHub Gist vault found — Upstash Redis is ready.';
           }
@@ -1263,7 +1448,7 @@ export class SessionCloudSyncService {
           this.migrationStatus = 'failed';
           this.migrationMessage = `GitHub Gist check failed: ${migErr?.message || 'Unknown error'}`;
           console.warn(
-            `[SessionCloudSync] GitHub Gist → Upstash Redis migration check skipped: ${migErr?.message || migErr}`
+            `[SessionCloudSync] GitHub Gist migration check skipped: ${migErr?.message || migErr}`
           );
         }
       }
@@ -1272,7 +1457,18 @@ export class SessionCloudSyncService {
       if (vault) {
         this.lastRestoredCount = Object.keys(vault.sessions || {}).length;
         this.lastError = null;
-        if (vault.migratedFromGistAt && !this.migratedFromGistAt) {
+        if (vault.migratedFromUpstashAt && !this.migratedFromUpstashAt) {
+          this.migratedFromUpstashAt = vault.migratedFromUpstashAt;
+          this.lastMigratedFrom = 'upstash';
+          this.lastMigratedAt = vault.migratedFromUpstashAt;
+          this.migrationStatus = 'migrated';
+          if (!this.migrationMessage) {
+            const sc = Object.keys(vault.sessions || {}).length;
+            const wc = countWorkerVaultSessions(vault.workerVaults);
+            const cc = Array.isArray(vault.customCommands) ? vault.customCommands.length : 0;
+            this.migrationMessage = `Verified in Supabase (${sc} primary/secondary, ${wc} worker session(s), ${cc} custom command(s)).`;
+          }
+        } else if (vault.migratedFromGistAt && !this.migratedFromGistAt) {
           this.migratedFromGistAt = vault.migratedFromGistAt;
           this.lastMigratedFrom = 'github-gist';
           this.lastMigratedAt = vault.migratedFromGistAt;
@@ -1281,7 +1477,8 @@ export class SessionCloudSyncService {
             const sc = Object.keys(vault.sessions || {}).length;
             const wc = countWorkerVaultSessions(vault.workerVaults);
             const cc = Array.isArray(vault.customCommands) ? vault.customCommands.length : 0;
-            this.migrationMessage = `Verified in Upstash Redis (${sc} primary/secondary, ${wc} worker session(s), ${cc} custom command(s)).`;
+            const targetLabel = provider === 'supabase' ? 'Supabase' : 'Upstash Redis';
+            this.migrationMessage = `Verified in ${targetLabel} (${sc} primary/secondary, ${wc} worker session(s), ${cc} custom command(s)).`;
           }
         }
         if (vault.sessions && typeof vault.sessions === 'object') {
@@ -1291,9 +1488,9 @@ export class SessionCloudSyncService {
           this.lastKnownWorkerVaults = { ...vault.workerVaults };
         }
         this.recordClusterTopology(vault);
-        // Self-healing key upgrade: if Redis vault was previously encrypted with a legacy secret
-        // (e.g. old GITHUB_TOKEN), re-encrypt in place with the canonical Redis secret!
-        if (provider === 'upstash' && decrypted && decrypted.usedSecret !== primarySecret) {
+        // Self-healing key upgrade: if vault was encrypted with a legacy secret (e.g. old UPSTASH or GITHUB token),
+        // re-encrypt in place with the canonical provider secret!
+        if ((provider === 'supabase' || provider === 'upstash') && decrypted && decrypted.usedSecret !== primarySecret) {
           void this.pushVault(vault);
         }
       }
@@ -1326,7 +1523,20 @@ export class SessionCloudSyncService {
         const envelope = await encryptSettingsVaultAsync(vault, this.getSecret());
         const serialized = JSON.stringify(envelope);
 
-        if (provider === 'upstash') {
+        if (provider === 'supabase') {
+          const upRes = await supabaseUpsertVaultPayload(upstashSettingsKey, serialized, {
+            kind: 'settings',
+            itemCount: Object.keys(vault.botSettings || {}).length,
+            updatedAt: vault.updatedAt || Date.now(),
+          });
+          this.supabaseNeedsTable = upRes.needsTableSetup;
+          if (!upRes.ok) {
+            throw new Error(upRes.error || 'Supabase Settings UPSERT failed');
+          }
+          if (vault.botSettings?.multi_tenant_platform_snapshot_v1) {
+            void mirrorTenantAccountsToSupabase(vault.botSettings.multi_tenant_platform_snapshot_v1);
+          }
+        } else if (provider === 'upstash') {
           const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
           const token = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
           const res = await fetch(`${baseUrl}/set/${encodeURIComponent(upstashSettingsKey)}`, {
@@ -1406,16 +1616,28 @@ export class SessionCloudSyncService {
 
     try {
       let rawEnvelope: string | null = null;
-      if (provider === 'upstash') {
-        const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
-        const token = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
-        const res = await fetch(`${baseUrl}/get/${encodeURIComponent(upstashSettingsKey)}`, {
-          headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(8000),
-        });
-        if (!res.ok) throw new Error(`Upstash Settings GET failed (${res.status})`);
-        const json = (await res.json()) as { result?: string | null };
-        rawEnvelope = typeof json?.result === 'string' ? json.result : null;
+      if (provider === 'supabase') {
+        const sbRes = await supabaseGetVaultPayload(upstashSettingsKey, process.env, 8000);
+        this.supabaseNeedsTable = sbRes.needsTableSetup;
+        rawEnvelope = sbRes.payload;
+        // Zero-loss fallback: if Supabase Settings Vault is empty and Upstash Redis is still configured,
+        // pull Settings Vault from Upstash Redis and copy it directly into Supabase!
+        if ((!rawEnvelope || !rawEnvelope.trim()) && !sbRes.needsTableSetup && this.hasLegacyUpstashRedis()) {
+          try {
+            const legacyRaw = await this.pullRawFromUpstash(upstashSettingsKey, 8000);
+            if (legacyRaw && legacyRaw.trim() && legacyRaw.trim() !== '{}') {
+              const legacyDec = decryptSettingsWithFallbackSecrets(legacyRaw, candidateSecrets);
+              if (legacyDec?.vault) {
+                this.recordClusterTopology(legacyDec.vault);
+                void this.pushSettingsVault(legacyDec.vault);
+                this.lastSettingsPullFailed = false;
+                return legacyDec.vault;
+              }
+            }
+          } catch {}
+        }
+      } else if (provider === 'upstash') {
+        rawEnvelope = await this.pullRawFromUpstash(upstashSettingsKey, 8000);
       } else if (provider === 'github-gist') {
         const token = this.getGitHubToken();
         const gistId = await this.resolveGitHubGistId(false);
@@ -1614,6 +1836,245 @@ export class SessionCloudSyncService {
         sessionCount: 0,
         workerSessionCount: 0,
         commandCount: 0,
+        message: this.migrationMessage,
+      };
+    }
+  }
+
+  /**
+   * Live on-demand migration trigger from Admin Panel: pulls ALL data from Upstash Redis
+   * (and legacy GitHub Gist if configured) — including custom commands, custom categories,
+   * deleted built-in commands, auto-joins, settings, worker vaults, sessions, and created
+   * tenant bot accounts — merges losslessly with any existing Supabase vault, and saves
+   * everything into Supabase so Upstash Redis can be safely deleted afterwards.
+   */
+  public async runManualMigrationToSupabase(): Promise<{
+    migrated: boolean;
+    vault: MultiSessionVault | null;
+    sessionCount: number;
+    workerSessionCount: number;
+    commandCount: number;
+    tenantCount: number;
+    message: string;
+  }> {
+    const provider = this.getProvider();
+    if (provider !== 'supabase') {
+      return {
+        migrated: false,
+        vault: null,
+        sessionCount: 0,
+        workerSessionCount: 0,
+        commandCount: 0,
+        tenantCount: 0,
+        message:
+          'Supabase is not configured on Server 1 yet. Add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY first.',
+      };
+    }
+
+    const hasRedis = this.hasLegacyUpstashRedis();
+    const hasGist = Boolean(this.getGitHubToken());
+    if (!hasRedis && !hasGist) {
+      return {
+        migrated: false,
+        vault: null,
+        sessionCount: 0,
+        workerSessionCount: 0,
+        commandCount: 0,
+        tenantCount: 0,
+        message:
+          'No legacy Upstash Redis or GitHub Gist config vars found — Supabase is already running independently.',
+      };
+    }
+
+    const upstashKey = this.getScopedUpstashKey();
+    const settingsKey = this.getScopedSettingsUpstashKey();
+    const scopedGistFilename = this.getScopedGistFilename();
+    const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, provider);
+
+    try {
+      // 1. Read existing Supabase vault (also verifies table exists!)
+      const sbMain = await supabaseGetVaultPayload(upstashKey);
+      this.supabaseNeedsTable = sbMain.needsTableSetup;
+      if (sbMain.needsTableSetup) {
+        this.migrationStatus = 'failed';
+        this.migrationMessage =
+          'Supabase table "alix_cloud_vault" does not exist yet. Copy and run the Setup SQL in Supabase SQL Editor first.';
+        return {
+          migrated: false,
+          vault: null,
+          sessionCount: 0,
+          workerSessionCount: 0,
+          commandCount: 0,
+          tenantCount: 0,
+          message: this.migrationMessage,
+        };
+      }
+
+      let currentTargetVault: MultiSessionVault | null = null;
+      if (sbMain.payload && sbMain.payload.trim() && sbMain.payload.trim() !== '{}') {
+        const decSb = decryptVaultWithFallbackSecrets(sbMain.payload, candidateSecrets);
+        if (decSb) currentTargetVault = decSb.vault;
+      }
+
+      const migratedAt = Date.now();
+      let workingVault: MultiSessionVault | null = currentTargetVault;
+      let mergedSettingsVault: SettingsVault | null = null;
+      const sourcesMigrated: string[] = [];
+
+      // 2. Pull & merge Upstash Redis (Main Vault + Settings Vault)
+      if (hasRedis) {
+        const [redisMainRaw, redisSettingsRaw] = await Promise.all([
+          this.pullRawFromUpstash(upstashKey, 12000),
+          this.pullRawFromUpstash(settingsKey, 8000).catch(() => null),
+        ]);
+        const decRedisMain =
+          redisMainRaw && redisMainRaw.trim() && redisMainRaw.trim() !== '{}'
+            ? decryptVaultWithFallbackSecrets(redisMainRaw, candidateSecrets)
+            : null;
+        const decRedisSettings =
+          redisSettingsRaw && redisSettingsRaw.trim() && redisSettingsRaw.trim() !== '{}'
+            ? decryptSettingsWithFallbackSecrets(redisSettingsRaw, candidateSecrets)
+            : null;
+
+        if (decRedisSettings?.vault) {
+          mergedSettingsVault = decRedisSettings.vault;
+        }
+
+        const redisCombined: MultiSessionVault | null = decRedisMain?.vault
+          ? {
+              ...decRedisMain.vault,
+              botSettings: {
+                ...(decRedisMain.vault.botSettings || {}),
+                ...(decRedisSettings?.vault?.botSettings || {}),
+              },
+            }
+          : decRedisSettings?.vault
+          ? {
+              version: 1,
+              updatedAt: decRedisSettings.vault.updatedAt || migratedAt,
+              primaryPhone: null,
+              ownerUrl: decRedisSettings.vault.ownerUrl || null,
+              ownerAppName: decRedisSettings.vault.ownerAppName || null,
+              knownWorkerUrls: decRedisSettings.vault.knownWorkerUrls,
+              sessions: {},
+              botSettings: decRedisSettings.vault.botSettings,
+            }
+          : null;
+
+        if (
+          redisCombined &&
+          (hasMeaningfulVaultData(redisCombined) ||
+            (redisCombined.botSettings && Object.keys(redisCombined.botSettings).length > 0))
+        ) {
+          workingVault = mergeLegacyGistVaultIntoRedisVault(workingVault, redisCombined, migratedAt);
+          workingVault.migratedFromUpstashAt = migratedAt;
+          sourcesMigrated.push('Upstash Redis');
+        }
+      }
+
+      // 3. Also pull & merge legacy GitHub Gist if configured
+      if (hasGist) {
+        try {
+          this.discoveredGistId = null;
+          const gistRaw = await this.pullRawFromGitHubGist(scopedGistFilename);
+          if (gistRaw && gistRaw.trim() && gistRaw.trim() !== '{}') {
+            const decGist = decryptVaultWithFallbackSecrets(gistRaw, candidateSecrets);
+            if (decGist?.vault && hasMeaningfulVaultData(decGist.vault)) {
+              workingVault = mergeLegacyGistVaultIntoRedisVault(workingVault, decGist.vault, migratedAt);
+              workingVault.migratedFromGistAt = migratedAt;
+              if (sourcesMigrated.includes('Upstash Redis')) {
+                workingVault.migratedFromUpstashAt = migratedAt;
+              }
+              sourcesMigrated.push('GitHub Gist');
+            }
+          }
+        } catch {}
+      }
+
+      if (!workingVault || sourcesMigrated.length === 0) {
+        this.migrationStatus = hasRedis ? 'no_legacy_redis' : 'no_legacy_gist';
+        this.migrationMessage =
+          'No legacy data found in Upstash Redis / GitHub Gist — Supabase is already up to date.';
+        return {
+          migrated: false,
+          vault: currentTargetVault,
+          sessionCount: Object.keys(currentTargetVault?.sessions || {}).length,
+          workerSessionCount: countWorkerVaultSessions(currentTargetVault?.workerVaults),
+          commandCount: Array.isArray(currentTargetVault?.customCommands)
+            ? currentTargetVault!.customCommands.length
+            : 0,
+          tenantCount: 0,
+          message: this.migrationMessage,
+        };
+      }
+
+      this.migratedFromUpstashAt = workingVault.migratedFromUpstashAt || migratedAt;
+      const pushed = await this.pushVault(workingVault);
+      if (!pushed) {
+        this.migrationStatus = 'failed';
+        this.migrationMessage = this.lastError || 'Failed to save migrated vault into Supabase.';
+        return {
+          migrated: false,
+          vault: null,
+          sessionCount: 0,
+          workerSessionCount: 0,
+          commandCount: 0,
+          tenantCount: 0,
+          message: this.migrationMessage,
+        };
+      }
+
+      if (mergedSettingsVault) {
+        await this.pushSettingsVault(mergedSettingsVault);
+      } else if (workingVault.botSettings && Object.keys(workingVault.botSettings).length > 0) {
+        await this.pushSettingsVault({
+          version: 1,
+          updatedAt: migratedAt,
+          ownerUrl: workingVault.ownerUrl || null,
+          ownerAppName: workingVault.ownerAppName || null,
+          knownWorkerUrls: workingVault.knownWorkerUrls,
+          botSettings: workingVault.botSettings,
+        });
+      }
+
+      let tenantCount = 0;
+      try {
+        const snap = workingVault.botSettings?.multi_tenant_platform_snapshot_v1;
+        if (snap) {
+          const parsed = JSON.parse(snap);
+          if (Array.isArray(parsed?.users)) tenantCount = parsed.users.length;
+        }
+      } catch {}
+
+      this.lastMigratedFrom = sourcesMigrated.includes('Upstash Redis') ? 'upstash' : 'github-gist';
+      this.lastMigratedAt = migratedAt;
+      this.migrationStatus = 'migrated';
+      const sessionCount = Object.keys(workingVault.sessions || {}).length;
+      const workerSessionCount = countWorkerVaultSessions(workingVault.workerVaults);
+      const commandCount = Array.isArray(workingVault.customCommands)
+        ? workingVault.customCommands.length
+        : 0;
+      this.migrationMessage = `Migrated ${sessionCount} session(s), ${workerSessionCount} worker session(s), ${commandCount} custom command(s) & ${tenantCount} user account(s) from ${sourcesMigrated.join(' + ')} to Supabase — safe to delete Redis now!`;
+
+      return {
+        migrated: true,
+        vault: workingVault,
+        sessionCount,
+        workerSessionCount,
+        commandCount,
+        tenantCount,
+        message: this.migrationMessage,
+      };
+    } catch (err: any) {
+      this.migrationStatus = 'failed';
+      this.migrationMessage = `Supabase migration error: ${err?.message || 'Unknown error'}`;
+      return {
+        migrated: false,
+        vault: null,
+        sessionCount: 0,
+        workerSessionCount: 0,
+        commandCount: 0,
+        tenantCount: 0,
         message: this.migrationMessage,
       };
     }

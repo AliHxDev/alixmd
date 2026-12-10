@@ -98,7 +98,9 @@ export interface CloudVaultStatusInfo {
   lastMigratedFrom?: string | null;
   lastMigratedAt?: number | null;
   hasLegacyGitHubToken?: boolean;
-  migrationStatus?: 'migrated' | 'pending' | 'no_legacy_gist' | 'failed' | 'not_needed';
+  hasLegacyUpstashRedis?: boolean;
+  supabaseNeedsTable?: boolean;
+  migrationStatus?: 'migrated' | 'pending' | 'no_legacy_gist' | 'no_legacy_redis' | 'failed' | 'not_needed';
   migrationMessage?: string | null;
 }
 

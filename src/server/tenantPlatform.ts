@@ -510,6 +510,16 @@ export function hashTenantPassword(password: string): string {
   return `scrypt$${salt}$${derived}`;
 }
 
+export function hashTenantPasswordAsync(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(String(password || ''), salt, 64, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(`scrypt$${salt}$${derivedKey.toString('hex')}`);
+    });
+  });
+}
+
 export function verifyTenantPassword(password: string, storedHash: string): boolean {
   if (!password || !storedHash || typeof storedHash !== 'string') return false;
   const parts = storedHash.split('$');
@@ -518,6 +528,27 @@ export function verifyTenantPassword(password: string, storedHash: string): bool
   if (!salt || !hexHash) return false;
   try {
     const derived = crypto.scryptSync(String(password), salt, 64);
+    const expected = Buffer.from(hexHash, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyTenantPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+  if (!password || !storedHash || typeof storedHash !== 'string') return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, hexHash] = parts;
+  if (!salt || !hexHash) return false;
+  try {
+    const derived = await new Promise<Buffer>((resolve, reject) => {
+      crypto.scrypt(String(password), salt, 64, (err, key) => {
+        if (err) reject(err);
+        else resolve(key);
+      });
+    });
     const expected = Buffer.from(hexHash, 'hex');
     if (derived.length !== expected.length) return false;
     return crypto.timingSafeEqual(derived, expected);
@@ -859,6 +890,10 @@ export class TenantPlatformService {
         ip_address TEXT,
         created_at INTEGER NOT NULL
       );
+
+      CREATE INDEX IF NOT EXISTS idx_tenant_users_lower_username ON tenant_users (LOWER(username));
+      CREATE INDEX IF NOT EXISTS idx_tenant_users_lower_email ON tenant_users (LOWER(email));
+      CREATE INDEX IF NOT EXISTS idx_tenant_sessions_user_id ON tenant_sessions (user_id);
 
       CREATE TABLE IF NOT EXISTS bot_configurations (
         id TEXT PRIMARY KEY,
@@ -1283,6 +1318,179 @@ export class TenantPlatformService {
     return { user, token };
   }
 
+  public async registerUserAsync(params: {
+    username: string;
+    email: string;
+    password: string;
+    referredBy?: string;
+  }): Promise<{ user: Omit<TenantUserRecord, 'password_hash'>; token: string }> {
+    const uVal = validateTenantUsername(params.username);
+    if (!uVal.valid) throw new Error(uVal.error);
+
+    const eVal = validateTenantEmail(params.email);
+    if (!eVal.valid) throw new Error(eVal.error);
+
+    const rawPassword = String(params.password || '');
+    if (rawPassword.length < 6) {
+      throw new Error('Password must be at least 6 characters long.');
+    }
+
+    const existingUsername = this.db
+      .prepare('SELECT id FROM tenant_users WHERE LOWER(username) = ?')
+      .get(uVal.normalized) as { id: string } | undefined;
+    if (existingUsername) {
+      throw new Error(`Username "@${uVal.normalized}" is already taken.`);
+    }
+
+    const existingEmail = this.db
+      .prepare('SELECT id FROM tenant_users WHERE LOWER(email) = ?')
+      .get(eVal.normalized) as { id: string } | undefined;
+    if (existingEmail) {
+      throw new Error('An account with this email address already exists.');
+    }
+
+    const passwordHash = await hashTenantPasswordAsync(rawPassword);
+
+    // Re-check uniqueness after async hash to avoid race duplicates
+    const existingUsernameAfter = this.db
+      .prepare('SELECT id FROM tenant_users WHERE LOWER(username) = ?')
+      .get(uVal.normalized) as { id: string } | undefined;
+    if (existingUsernameAfter) {
+      throw new Error(`Username "@${uVal.normalized}" is already taken.`);
+    }
+    const existingEmailAfter = this.db
+      .prepare('SELECT id FROM tenant_users WHERE LOWER(email) = ?')
+      .get(eVal.normalized) as { id: string } | undefined;
+    if (existingEmailAfter) {
+      throw new Error('An account with this email address already exists.');
+    }
+
+    const existingSlug = this.db
+      .prepare('SELECT id FROM bot_configurations WHERE LOWER(custom_slug) = ?')
+      .get(uVal.normalized) as { id: string } | undefined;
+    const defaultSlug = existingSlug
+      ? `${uVal.normalized}-${crypto.randomBytes(2).toString('hex')}`
+      : uVal.normalized;
+
+    let validReferrerUsername = '';
+    const candidateRef = String(params.referredBy || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^@+/, '');
+    if (candidateRef && candidateRef !== uVal.normalized) {
+      const refUser = this.db
+        .prepare(
+          `SELECT u.username FROM tenant_users u
+           LEFT JOIN bot_configurations b ON b.user_id = u.id
+           WHERE LOWER(u.username) = ? OR LOWER(b.custom_slug) = ?
+           LIMIT 1`
+        )
+        .get(candidateRef, candidateRef) as { username?: string } | undefined;
+      if (refUser?.username && refUser.username.toLowerCase() !== uVal.normalized) {
+        validReferrerUsername = refUser.username.toLowerCase();
+      }
+    }
+
+    const initialConfigJson = JSON.stringify({
+      ...(validReferrerUsername ? { referredBy: validReferrerUsername } : {}),
+      behavior: DEFAULT_TENANT_BEHAVIOR,
+      templates: DEFAULT_TENANT_TEMPLATES,
+      autoReplyRules: [],
+      plan: DEFAULT_TENANT_PLAN,
+    });
+
+    const now = Date.now();
+    const userId = `usr_${crypto.randomBytes(10).toString('hex')}`;
+    const configId = `cfg_${crypto.randomBytes(10).toString('hex')}`;
+    const connId = `con_${crypto.randomBytes(10).toString('hex')}`;
+    const defaultBotName = `${uVal.normalized.toUpperCase()} MD`;
+    const defaultOwnerName = uVal.normalized;
+
+    const defaultPage = sanitizePageCustomization(
+      { preset_name: 'obsidian-emerald' },
+      userId,
+      defaultBotName
+    );
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO tenant_users (id, username, email, password_hash, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(userId, uVal.normalized, eVal.normalized, passwordHash, now, now);
+
+      this.db
+        .prepare(
+          `INSERT INTO bot_configurations (
+            id, user_id, bot_name, owner_name, description, logo_url,
+            whatsapp_number, connection_method, whatsapp_config_json,
+            channel_url, channel_jid, channel_name, channel_forwarding_enabled,
+            custom_slug, wizard_completed, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, '', '', 'cloud_companion', ?, '', '', '', 1, ?, 0, ?, ?)`
+        )
+        .run(
+          configId,
+          userId,
+          defaultBotName,
+          defaultOwnerName,
+          `Official multi-device WhatsApp automation bot powered by ${defaultBotName}.`,
+          initialConfigJson,
+          defaultSlug,
+          now,
+          now
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO page_customizations (
+            user_id, theme_mode, preset_name, primary_color, secondary_color, accent_color,
+            background_style, font_family, button_style, button_label,
+            page_title, page_heading, page_description, logo_url, show_channel_banner, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          userId,
+          defaultPage.theme_mode,
+          defaultPage.preset_name,
+          defaultPage.primary_color,
+          defaultPage.secondary_color,
+          defaultPage.accent_color,
+          defaultPage.background_style,
+          defaultPage.font_family,
+          defaultPage.button_style,
+          defaultPage.button_label,
+          defaultPage.page_title,
+          defaultPage.page_heading,
+          defaultPage.page_description,
+          defaultPage.logo_url,
+          defaultPage.show_channel_banner,
+          now
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO connection_records (
+            id, user_id, connection_status, provider_account_id, connected_phone, routed_node, last_error, created_at, updated_at
+          ) VALUES (?, ?, 'disconnected', '', '', '', '', ?, ?)`
+        )
+        .run(connId, userId, now, now);
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+
+    const token = this.createSession(userId);
+    this.invalidateCacheAndNotify();
+    const user = this.getUserById(userId)!;
+    return { user, token };
+  }
+
   public loginUser(params: {
     identifier: string;
     password: string;
@@ -1301,6 +1509,32 @@ export class TenantPlatformService {
       .get(cleanId, cleanId) as unknown as TenantUserRecord | undefined;
 
     if (!row || !verifyTenantPassword(params.password, row.password_hash)) {
+      throw new Error('Invalid email/username or password.');
+    }
+
+    const token = this.createSession(row.id, params.ip);
+    const { password_hash: _ph, ...safeUser } = row;
+    return { user: safeUser, token };
+  }
+
+  public async loginUserAsync(params: {
+    identifier: string;
+    password: string;
+    ip?: string;
+  }): Promise<{ user: Omit<TenantUserRecord, 'password_hash'>; token: string }> {
+    const cleanId = String(params.identifier || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^@+/, '');
+    if (!cleanId || !params.password) {
+      throw new Error('Email/username and password are required.');
+    }
+
+    const row = this.db
+      .prepare('SELECT * FROM tenant_users WHERE LOWER(email) = ? OR LOWER(username) = ? LIMIT 1')
+      .get(cleanId, cleanId) as unknown as TenantUserRecord | undefined;
+
+    if (!row || !(await verifyTenantPasswordAsync(params.password, row.password_hash))) {
       throw new Error('Invalid email/username or password.');
     }
 
@@ -2636,11 +2870,18 @@ try {
   botDb.setOnTenantSnapshotRestored((json) => {
     tenantPlatform.restorePlatformSnapshotJson(json);
   });
+  let tenantSnapshotSyncPending = false;
   tenantPlatform.setOnMutate(() => {
-    try {
-      const snap = tenantPlatform.exportPlatformSnapshotJson();
-      botDb.updateSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY, snap);
-    } catch {}
+    if (tenantSnapshotSyncPending) return;
+    tenantSnapshotSyncPending = true;
+    // Defer full-table JSON snapshot export off the HTTP hot path so signup/login/saves reply in <30ms
+    setImmediate(() => {
+      tenantSnapshotSyncPending = false;
+      try {
+        const snap = tenantPlatform.exportPlatformSnapshotJson();
+        botDb.updateSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY, snap);
+      } catch {}
+    });
   });
 } catch {}
 
@@ -2747,53 +2988,64 @@ export interface TenantRouterDependencies {
 export function createTenantRouter(deps: TenantRouterDependencies): Router {
   const router = Router();
 
-  const buildPairedDevicesList = async (userId: string): Promise<TenantPairedDeviceDetail[]> => {
+  const buildPairedDevicesList = async (
+    userId: string,
+    liveStatusCache?: Map<string, { connected: boolean; serverName?: string }>
+  ): Promise<TenantPairedDeviceDetail[]> => {
     const cfg = tenantPlatform.getBotConfigByUserId(userId);
     const conn = tenantPlatform.getConnectionRecord(userId);
     const ownerPhone = String(cfg?.whatsapp_number || '').replace(/\D/g, '');
     const phones = tenantPlatform.getTenantPairedPhones(userId);
-    const devices: TenantPairedDeviceDetail[] = [];
+    if (phones.length === 0) return [];
 
-    for (const phone of phones) {
-      let connected = false;
-      let serverName = conn.routed_node || 'Server 1';
-      try {
-        const live = await deps.checkPhoneLiveStatus(phone);
-        connected = Boolean(live.connected);
-        if (live.serverName) serverName = live.serverName;
-      } catch {}
-      const detail = deps.getPhoneSessionDetails ? deps.getPhoneSessionDetails(phone) : null;
-      if (detail?.connected !== undefined) {
-        connected = connected || Boolean(detail.connected);
-      }
-      if (detail?.serverName) {
-        serverName = detail.serverName;
-      }
-      devices.push({
-        phoneNumber: phone,
-        isOwnerPhone: Boolean(ownerPhone && phone === ownerPhone),
-        connected,
-        connectionStatus: connected ? 'connected' : detail?.connectionStatus || 'standby',
-        routedNode: serverName,
-        processedMessagesCount: Number(detail?.processedMessagesCount || 0),
-        executedCommandsCount: Number(detail?.executedCommandsCount || 0),
-        lastActivityAt: detail?.lastActivityAt ?? null,
-        connectedAt: detail?.connectedAt ?? null,
-      });
-    }
-    return devices;
+    // Probe all paired phones in parallel (deduplicating against liveStatusCache)
+    return Promise.all(
+      phones.map(async (phone) => {
+        let connected = false;
+        let serverName = conn.routed_node || 'Server 1';
+        try {
+          let live = liveStatusCache?.get(phone);
+          if (!live) {
+            live = await deps.checkPhoneLiveStatus(phone);
+            liveStatusCache?.set(phone, live);
+          }
+          connected = Boolean(live.connected);
+          if (live.serverName) serverName = live.serverName;
+        } catch {}
+        const detail = deps.getPhoneSessionDetails ? deps.getPhoneSessionDetails(phone) : null;
+        if (detail?.connected !== undefined) {
+          connected = connected || Boolean(detail.connected);
+        }
+        if (detail?.serverName) {
+          serverName = detail.serverName;
+        }
+        return {
+          phoneNumber: phone,
+          isOwnerPhone: Boolean(ownerPhone && phone === ownerPhone),
+          connected,
+          connectionStatus: connected ? 'connected' : detail?.connectionStatus || 'standby',
+          routedNode: serverName,
+          processedMessagesCount: Number(detail?.processedMessagesCount || 0),
+          executedCommandsCount: Number(detail?.executedCommandsCount || 0),
+          lastActivityAt: detail?.lastActivityAt ?? null,
+          connectedAt: detail?.connectedAt ?? null,
+        };
+      })
+    );
   };
 
-  const buildTenantBundle = async (userId: string) => {
+  const buildTenantBundle = async (userId: string, options?: { skipLiveProbe?: boolean }) => {
     const user = tenantPlatform.getUserById(userId);
     const botConfig = tenantPlatform.getBotConfigByUserId(userId);
     const pageCustomization = tenantPlatform.getPageCustomization(userId);
     let connection = tenantPlatform.getConnectionRecord(userId);
+    const liveStatusCache = new Map<string, { connected: boolean; serverName?: string }>();
 
     const targetPhone = connection.connected_phone || botConfig?.whatsapp_number || '';
-    if (targetPhone) {
+    if (targetPhone && !options?.skipLiveProbe) {
       try {
         const live = await deps.checkPhoneLiveStatus(targetPhone);
+        liveStatusCache.set(targetPhone, live);
         if (live.connected && connection.connection_status !== 'connected') {
           connection = tenantPlatform.updateConnectionRecord(userId, {
             connection_status: 'connected',
@@ -2817,7 +3069,9 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
     };
 
     const botControls = tenantPlatform.getTenantBotControls(userId);
-    const pairedDevices = await buildPairedDevicesList(userId);
+    const pairedDevices = options?.skipLiveProbe
+      ? []
+      : await buildPairedDevicesList(userId, liveStatusCache);
 
     return {
       user,
@@ -2861,14 +3115,18 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
           error: 'Password and confirmation password do not match.',
         });
       }
-      const { token, user } = tenantPlatform.registerUser({
+      const { token, user } = await tenantPlatform.registerUserAsync({
         username,
         email,
         password,
         referredBy: referredBy || ref || '',
       });
-      deps.syncClusterState();
-      const bundle = await buildTenantBundle(user.id);
+      setImmediate(() => {
+        try {
+          deps.syncClusterState();
+        } catch {}
+      });
+      const bundle = await buildTenantBundle(user.id, { skipLiveProbe: true });
       return res.status(201).json({
         success: true,
         token,
@@ -2899,7 +3157,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
     try {
       const { identifier, email, username, password } = req.body || {};
       const loginId = identifier || email || username || '';
-      const { token, user } = tenantPlatform.loginUser({ identifier: loginId, password, ip });
+      const { token, user } = await tenantPlatform.loginUserAsync({ identifier: loginId, password, ip });
       const bundle = await buildTenantBundle(user.id);
       return res.json({
         success: true,

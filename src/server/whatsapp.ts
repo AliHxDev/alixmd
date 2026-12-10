@@ -2993,7 +2993,8 @@ class WhatsAppService {
   }
 
   private buildSettingsVaultSnapshot(): SettingsVault {
-    const currentSettings = botDb.getSettingsSnapshotForSettingsVault();
+    const isSupabase = sessionCloudSync.getProvider() === 'supabase';
+    const currentSettings = botDb.getSettingsSnapshotForSettingsVault(isSupabase);
     const settingTimestamps = botDb.getSettingTimestamps();
     const selfUrl = keepAliveService.getStatus().renderUrl || currentSettings.render_url || null;
     const knownWorkerUrls = parseClusterWorkerUrls(
@@ -3460,6 +3461,66 @@ class WhatsAppService {
         } catch {}
       }
       this.addLog(`☁️ ${result.message}`, 'success');
+    }
+    return {
+      ...result,
+      cloudVault: this.getCloudVaultStatus(),
+    };
+  }
+
+  public async runManualMigrationToSupabase() {
+    const result = await sessionCloudSync.runManualMigrationToSupabase();
+    const vault = result.vault;
+    if (result.migrated && vault) {
+      this.isApplyingVaultRestore = true;
+      try {
+        if (vault.botSettings && typeof vault.botSettings === 'object') {
+          try {
+            botDb.restoreSettingsSnapshot(vault.botSettings);
+            invalidateMenuImageCache();
+            reloadRuntimeDatabaseFromBridge();
+            try {
+              keepAliveService.reloadFromDb();
+            } catch {}
+          } catch {}
+        }
+        if (Array.isArray(vault.autoJoins)) {
+          try {
+            botDb.restoreAutoJoinPersistenceSnapshot(vault.autoJoins);
+          } catch {}
+        }
+        if (
+          Array.isArray(vault.customCommands) ||
+          Array.isArray(vault.deletedBuiltInCommands) ||
+          Array.isArray(vault.customCategories)
+        ) {
+          try {
+            botDb.restoreCommandPersistenceSnapshot({
+              customCommands: vault.customCommands,
+              deletedBuiltInCommands: vault.deletedBuiltInCommands,
+              customCategories: vault.customCategories,
+            });
+          } catch {}
+        }
+        if (vault.workerVaults && !sessionCloudSync.isWorkerNode()) {
+          try {
+            botDb.restoreWorkerVaultBackupsSnapshot(vault.workerVaults);
+          } catch {}
+        }
+        if (vault.sessions && Object.keys(vault.sessions).length > 0 && !sessionCloudSync.isWorkerNode()) {
+          try {
+            await this.importClusterVaultSessions(vault.sessions, true);
+          } catch {}
+        }
+      } finally {
+        this.isApplyingVaultRestore = false;
+      }
+      this.addLog(`☁️ ${result.message}`, 'success');
+    } else if (sessionCloudSync.getProvider() === 'supabase' && !this.getCloudVaultStatus().supabaseNeedsTable) {
+      // Even if Upstash had no extra data, ensure all current local commands, tenants & sessions are backed up to Supabase!
+      try {
+        await this.syncAdminStateToCloudVault(6000);
+      } catch {}
     }
     return {
       ...result,

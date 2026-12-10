@@ -48,6 +48,7 @@ import {
   selectClusterNodeForPairing,
 } from './clusterBalancer.ts';
 import { createTenantRouter, tenantPlatform } from './tenantPlatform.ts';
+import { SUPABASE_SETUP_SQL, testSupabaseVaultConnection } from './supabaseVault.ts';
 
 export const apiRouter = Router();
 
@@ -1199,6 +1200,12 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
     await whatsappService.waitForCloudVaultBootstrap(3000);
     const preStatus = whatsappService.getCloudVaultStatus();
     if (
+      preStatus.provider === 'supabase' &&
+      (preStatus.hasLegacyUpstashRedis || preStatus.hasLegacyGitHubToken) &&
+      preStatus.lastMigratedFrom !== 'upstash'
+    ) {
+      await whatsappService.runManualMigrationToSupabase();
+    } else if (
       preStatus.provider === 'upstash' &&
       preStatus.hasLegacyGitHubToken &&
       preStatus.lastMigratedFrom !== 'github-gist'
@@ -1287,6 +1294,49 @@ apiRouter.post('/admin/cluster/migrate-gist', requireAdminAuth, async (req: Requ
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to migrate GitHub Gist to Upstash Redis' });
+  }
+});
+
+// Live on-demand Upstash Redis / GitHub Gist -> Supabase migration trigger from Admin Panel
+apiRouter.post('/admin/cluster/migrate-supabase', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    await whatsappService.waitForCloudVaultBootstrap(3000);
+    const result = await whatsappService.runManualMigrationToSupabase();
+    const cluster = await buildAdminClusterSnapshot(false);
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('CLOUD_VAULT_MIGRATE_SUPABASE', result.message, ip);
+    res.json({
+      success: true,
+      migrated: result.migrated,
+      message: result.message,
+      data: {
+        migrated: result.migrated,
+        sessionCount: result.sessionCount,
+        workerSessionCount: result.workerSessionCount,
+        commandCount: result.commandCount,
+        tenantCount: result.tenantCount,
+        cloudVault: result.cloudVault,
+        cluster,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to migrate data to Supabase' });
+  }
+});
+
+// Supabase live connection probe + 1-click Setup SQL for Admin Console
+apiRouter.get('/admin/cluster/supabase-setup', requireAdminAuth, async (_req: Request, res: Response) => {
+  try {
+    const health = await testSupabaseVaultConnection();
+    res.json({
+      success: true,
+      data: {
+        health,
+        sql: SUPABASE_SETUP_SQL,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to check Supabase setup' });
   }
 });
 
