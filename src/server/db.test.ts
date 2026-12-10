@@ -768,3 +768,57 @@ test('Untimestamped or older vault.botSettings snapshots never revert newer user
     }
   }
 });
+
+test('exportFullBackupSnapshot and importFullBackupSnapshot restore settings, servers, auto-joins, and custom commands cleanly and bump commandsRevision', () => {
+  const srcPath = path.join(os.tmpdir(), `ali-md-export-src-${Date.now()}.sqlite`);
+  const dstPath = path.join(os.tmpdir(), `ali-md-export-dst-${Date.now()}.sqlite`);
+  try {
+    const dbSrc = new BotDatabase(srcPath);
+    const revBefore = dbSrc.getCommandsRevision();
+    dbSrc.updateSetting('bot_name', 'ALIX PRO CUSTOM');
+    dbSrc.updateSetting('prefix', '!');
+    dbSrc.updateSetting('cluster_worker_urls', 'https://node-a.herokuapp.com\nhttps://node-b.herokuapp.com');
+    dbSrc.createAutoJoin({
+      type: 'channel',
+      original_link: 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+      invite_code: '0029Vb78kB48kyyJDcRGII1m',
+      title: 'VIP Channel',
+    });
+    dbSrc.createCommand({
+      name: 'fastcheck',
+      category: 'Utility',
+      description: 'Fast test command',
+      response: 'Instant reply!',
+    });
+    assert.ok(dbSrc.getCommandsRevision() > revBefore, 'Creating a command must increment commandsRevision');
+
+    const backup = dbSrc.exportFullBackupSnapshot();
+    assert.equal(backup.version, 1);
+    assert.equal(backup.botSettings.bot_name, 'ALIX PRO CUSTOM');
+    assert.equal(backup.botSettings.prefix, '!');
+    assert.ok(backup.customCommands.some((c) => c.name === 'fastcheck'));
+
+    const dbDst = new BotDatabase(dstPath);
+    const imported = dbDst.importFullBackupSnapshot(backup);
+    assert.ok(imported.restoredSettings > 0);
+    assert.ok(imported.restoredAutoJoins >= 1);
+    assert.ok(imported.restoredCommands >= 1);
+    assert.equal(dbDst.getSettings().bot_name, 'ALIX PRO CUSTOM');
+    assert.equal(dbDst.getSettings().prefix, '!');
+    assert.equal(
+      dbDst.getSettings().cluster_worker_urls,
+      'https://node-a.herokuapp.com\nhttps://node-b.herokuapp.com'
+    );
+    assert.equal(dbDst.getCommandByName('fastcheck')?.response, 'Instant reply!');
+
+    dbSrc.close();
+    dbDst.close();
+  } finally {
+    for (const base of [srcPath, dstPath]) {
+      for (const suffix of ['', '-wal', '-shm']) {
+        if (fs.existsSync(`${base}${suffix}`)) fs.unlinkSync(`${base}${suffix}`);
+      }
+    }
+  }
+});
+

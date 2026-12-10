@@ -62,6 +62,7 @@ interface RuntimeBundle {
       commandsMap: Map<string, FolderLoadedCommand>;
       errors: Array<{ file: string; error: string }>;
     };
+    findFolderCommandFast?: (nameOrAlias: string, allowRefresh?: boolean) => FolderLoadedCommand | undefined;
   };
   config: any;
   adapter: any;
@@ -77,9 +78,11 @@ const spamTracker = new Map<string, { timestamps: number[]; lastText: string; re
 const stickerSpamTracker = new Map<string, number[]>();
 const claimedGroupEventDeliveries = new Map<string, { sessionNumber: string; at: number }>();
 const claimedGroupModerationMsgs = new Map<string, { sessionNumber: string; at: number }>();
-const GROUP_METADATA_TTL_MS = 30_000;
-const MAX_GROUP_METADATA_CACHE = 100;
-const groupMetadataCache = new Map<string, { data: any; expiresAt: number }>();
+const GROUP_METADATA_TTL_MS = 300_000; // 5 min fresh TTL (invalidated automatically on participant updates)
+const GROUP_METADATA_STALE_TTL_MS = 1_200_000; // Serve stale immediately up to 20 min while refreshing in background
+const MAX_GROUP_METADATA_CACHE = 250;
+const groupMetadataCache = new Map<string, { data: any; expiresAt: number; staleUntil: number }>();
+const groupMetadataInFlight = new Map<string, Promise<any>>();
 
 function claimCrossSessionDelivery(
   store: Map<string, { sessionNumber: string; at: number }>,
@@ -172,6 +175,55 @@ export function invalidateGroupMetadataCache(groupId?: string): void {
   groupMetadataCache.delete(groupId);
 }
 
+async function fetchAndCacheGroupMetadata(sock: any, groupId: string): Promise<any> {
+  const existing = groupMetadataInFlight.get(groupId);
+  if (existing) return existing;
+
+  const task = (async () => {
+    const fresh = await withTimeout(
+      Promise.resolve(sock.groupMetadata(groupId)),
+      8000,
+      'Group metadata lookup timed out'
+    );
+    if (fresh && typeof fresh === 'object') {
+      const lidMap = sock?.signalRepository?.lidMapping;
+      if (Array.isArray(fresh.participants) && lidMap && typeof lidMap.getPNForLID === 'function') {
+        await Promise.all(
+          fresh.participants.map(async (p: any) => {
+            if (p && !p.phoneNumber && typeof p.id === 'string' && p.id.endsWith('@lid')) {
+              try {
+                const pn = await lidMap.getPNForLID(p.id);
+                if (pn) {
+                  const pnNum = normalizeNum(pn);
+                  if (pnNum) p.phoneNumber = `${pnNum}@s.whatsapp.net`;
+                }
+              } catch {}
+            }
+          })
+        );
+      }
+      const nowTs = Date.now();
+      if (groupMetadataCache.size >= MAX_GROUP_METADATA_CACHE) {
+        const oldest = groupMetadataCache.keys().next().value;
+        if (oldest) groupMetadataCache.delete(oldest);
+      }
+      groupMetadataCache.set(groupId, {
+        data: fresh,
+        expiresAt: nowTs + GROUP_METADATA_TTL_MS,
+        staleUntil: nowTs + GROUP_METADATA_STALE_TTL_MS,
+      });
+    }
+    return fresh;
+  })().finally(() => {
+    if (groupMetadataInFlight.get(groupId) === task) {
+      groupMetadataInFlight.delete(groupId);
+    }
+  });
+
+  groupMetadataInFlight.set(groupId, task);
+  return task;
+}
+
 async function getCachedGroupMetadata(sock: any, groupId: string): Promise<any> {
   if (!groupId || !sock || typeof sock.groupMetadata !== 'function') return null;
   const now = Date.now();
@@ -179,35 +231,12 @@ async function getCachedGroupMetadata(sock: any, groupId: string): Promise<any> 
   if (cached && cached.expiresAt > now) {
     return cached.data;
   }
-  const fresh = await withTimeout(
-    Promise.resolve(sock.groupMetadata(groupId)),
-    8000,
-    'Group metadata lookup timed out'
-  );
-  if (fresh && typeof fresh === 'object') {
-    const lidMap = sock?.signalRepository?.lidMapping;
-    if (Array.isArray(fresh.participants) && lidMap && typeof lidMap.getPNForLID === 'function') {
-      await Promise.all(
-        fresh.participants.map(async (p: any) => {
-          if (p && !p.phoneNumber && typeof p.id === 'string' && p.id.endsWith('@lid')) {
-            try {
-              const pn = await lidMap.getPNForLID(p.id);
-              if (pn) {
-                const pnNum = normalizeNum(pn);
-                if (pnNum) p.phoneNumber = `${pnNum}@s.whatsapp.net`;
-              }
-            } catch {}
-          }
-        })
-      );
-    }
-    if (groupMetadataCache.size >= MAX_GROUP_METADATA_CACHE) {
-      const oldest = groupMetadataCache.keys().next().value;
-      if (oldest) groupMetadataCache.delete(oldest);
-    }
-    groupMetadataCache.set(groupId, { data: fresh, expiresAt: now + GROUP_METADATA_TTL_MS });
+  // Stale-while-revalidate: return cached metadata immediately (0ms!) and refresh in background
+  if (cached && cached.staleUntil > now) {
+    void fetchAndCacheGroupMetadata(sock, groupId).catch(() => {});
+    return cached.data;
   }
-  return fresh;
+  return fetchAndCacheGroupMetadata(sock, groupId);
 }
 
 const DEFAULT_BAD_WORDS = [
@@ -350,6 +379,9 @@ export function findFolderCommand(
     .replace(/^[\.\!\#\/\u06d4]+/, '');
   if (!clean) return undefined;
   const loader = getRuntime().loader;
+  if (typeof loader.findFolderCommandFast === 'function') {
+    return loader.findFolderCommandFast(clean, allowRefresh);
+  }
   let found = loader.loadAllFolderCommands().commandsMap.get(clean);
   if (!found && allowRefresh && Date.now() - lastFolderReloadAt > 30_000) {
     lastFolderReloadAt = Date.now();
@@ -1340,11 +1372,9 @@ export async function runPassiveFolderHooks(options: {
           .filter(Boolean)
           .join(' ')
           .trim();
-        const commandsMap = rt.loader.loadAllFolderCommands().commandsMap;
-
         // 1. TicTacToe in-game moves (1-9 or surrender)
         if (allowInteractiveHooks && (/^[1-9]$/.test(cleanTrim) || /^(surrender|give up)$/i.test(cleanTrim))) {
-          const ttt = commandsMap.get('tictactoe');
+          const ttt = findFolderCommand('tictactoe');
           if (ttt && typeof ttt.handleTicTacToeMove === 'function') {
             const moved = await ttt.handleTicTacToeMove(proxiedSock, msg, extra);
             if (moved) return true;
@@ -1509,14 +1539,16 @@ export async function runPassiveFolderHooks(options: {
 
           // Chatbot (reply or @mention of bot)
           if (allowInteractiveHooks && gs.chatbot && cleanTrim) {
-            const cb = commandsMap.get('chatbot');
             const ctx = msg?.message?.extendedTextMessage?.contextInfo;
             const mentioned = ctx?.mentionedJid || [];
             const botMentioned = mentioned.some((j: string) => normalizeNum(j) === botNum || j === sock?.user?.lid);
             const repliedToBot = ctx?.participant && (normalizeNum(ctx.participant) === botNum || ctx.participant === sock?.user?.lid);
-            if ((botMentioned || repliedToBot) && cb && typeof cb.handleChat === 'function') {
-              await withTimeout(Promise.resolve(cb.handleChat(proxiedSock, msg, cleanTrim, senderJid)), 15_000, 'Chatbot hook timeout');
-              return true;
+            if (botMentioned || repliedToBot) {
+              const cb = findFolderCommand('chatbot');
+              if (cb && typeof cb.handleChat === 'function') {
+                await withTimeout(Promise.resolve(cb.handleChat(proxiedSock, msg, cleanTrim, senderJid)), 15_000, 'Chatbot hook timeout');
+                return true;
+              }
             }
           }
         }
@@ -1525,21 +1557,22 @@ export async function runPassiveFolderHooks(options: {
         if (allowInteractiveHooks) {
           const triggers = rt.database.getGlobalSetting('autoreply_triggers');
           if (triggers && Object.keys(triggers).length > 0) {
-            const ar = commandsMap.get('autoreply');
+            const ar = findFolderCommand('autoreply');
             if (ar && typeof ar.handleMessage === 'function') {
               await withTimeout(Promise.resolve(ar.handleMessage(proxiedSock, msg, extra)), 12_000, 'Autoreply hook timeout');
             }
           }
 
           // 4. First-message auto-responder (private chat when configured)
-          const fm = commandsMap.get('firstmessage');
-          if (!isGroup && fm && typeof fm.handleMessage === 'function' && rt.database.getGlobalSetting('firstmessage_enabled')) {
-            await withTimeout(Promise.resolve(fm.handleMessage(proxiedSock, msg, extra)), 12_000, 'Firstmessage hook timeout');
+          if (!isGroup && rt.database.getGlobalSetting('firstmessage_enabled')) {
+            const fm = findFolderCommand('firstmessage');
+            if (fm && typeof fm.handleMessage === 'function') {
+              await withTimeout(Promise.resolve(fm.handleMessage(proxiedSock, msg, extra)), 12_000, 'Firstmessage hook timeout');
+            }
           }
         }
 
         // 5. Anti-viewonce auto-forward
-        const avo = commandsMap.get('antiviewonce');
         const hasVo = Boolean(
           msg?.message?.viewOnceMessage ||
             msg?.message?.viewOnceMessageV2 ||
@@ -1548,8 +1581,11 @@ export async function runPassiveFolderHooks(options: {
             msg?.message?.videoMessage?.viewOnce ||
             msg?.message?.audioMessage?.viewOnce
         );
-        if (avo && typeof avo.handleMessage === 'function' && hasVo) {
-          await withTimeout(Promise.resolve(avo.handleMessage(proxiedSock, msg, extra)), 15_000, 'Anti-viewonce hook timeout');
+        if (hasVo) {
+          const avo = findFolderCommand('antiviewonce');
+          if (avo && typeof avo.handleMessage === 'function') {
+            await withTimeout(Promise.resolve(avo.handleMessage(proxiedSock, msg, extra)), 15_000, 'Anti-viewonce hook timeout');
+          }
         }
 
         return false;
@@ -1940,7 +1976,7 @@ export async function runGroupParticipantsHooks(options: {
       { number: sessionNumber, sock: proxiedSock, getSock: () => proxiedSock },
       async () => {
         if (isJoinAction && gs.antifake) {
-          const af = rt.loader.loadAllFolderCommands().commandsMap.get('antifake');
+          const af = findFolderCommand('antifake');
           if (af && typeof af.handleGroupUpdate === 'function') {
             await af.handleGroupUpdate(proxiedSock, update, { groupMetadata });
           }

@@ -195,6 +195,7 @@ import {
   sessionCloudSync,
   selectEssentialAuthFiles,
   isVaultOwnedByAnotherNode,
+  evaluateCloudVaultPushSafety,
   normalizeClusterUrlKey,
   DEFAULT_FALLBACK_RENDER_URL,
   type MultiSessionVault,
@@ -1022,6 +1023,8 @@ class WhatsAppService {
   private hasPendingAdminMutation = false;
   private workerVaultPushTimer: NodeJS.Timeout | null = null;
   private cloudVaultBootstrapPromise: Promise<void> = Promise.resolve();
+  private cloudVaultBootstrapSettled = false;
+  private isApplyingVaultRestore = false;
   private cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
   private phoneNumber: string | null = null;
   private userJid: string | null = null;
@@ -1306,6 +1309,7 @@ class WhatsAppService {
    * and (if configured) encrypted Cloud Vault on every server restart or Render redeploy.
    */
   private async bootstrapAllSessionsOnStartup(): Promise<void> {
+    this.isApplyingVaultRestore = true;
     try {
       // 1. Try local disk + SQLite restore for primary session first
       let hasLocalPrimary = this.restoreSessionIfNeeded();
@@ -1722,6 +1726,9 @@ class WhatsAppService {
       }
     } catch (err: any) {
       this.addLog(`Startup session bootstrap notice: ${err?.message || err}`, 'warn');
+    } finally {
+      this.isApplyingVaultRestore = false;
+      this.cloudVaultBootstrapSettled = true;
     }
   }
 
@@ -2966,8 +2973,12 @@ class WhatsAppService {
    * Waits for the initial startup Cloud Vault pull/restore to settle (with a bounded timeout)
    * so early admin reads or writes right after a Render redeploy never see or push factory defaults.
    */
+  public isCloudVaultBootstrapSettled(): boolean {
+    return this.cloudVaultBootstrapSettled || !sessionCloudSync.isConfigured();
+  }
+
   public async waitForCloudVaultBootstrap(timeoutMs = 5000): Promise<void> {
-    if (!sessionCloudSync.isConfigured()) return;
+    if (!sessionCloudSync.isConfigured() || this.cloudVaultBootstrapSettled) return;
     try {
       await Promise.race([
         this.cloudVaultBootstrapPromise,
@@ -3001,7 +3012,7 @@ class WhatsAppService {
   }
 
   public scheduleSettingsVaultSync(delayMs = 500): void {
-    if (!sessionCloudSync.isConfigured() || this.isShuttingDown) return;
+    if (!sessionCloudSync.isConfigured() || this.isShuttingDown || this.isApplyingVaultRestore) return;
     if (this.isFlushingSettingsVault) {
       this.settingsVaultDirtyAfterFlush = true;
       return;
@@ -3017,9 +3028,12 @@ class WhatsAppService {
   }
 
   public async flushSettingsVaultNow(): Promise<boolean> {
-    if (!sessionCloudSync.isConfigured()) return false;
+    if (!sessionCloudSync.isConfigured() || this.isApplyingVaultRestore) return false;
     if (!this.isShuttingDown) {
       await this.waitForCloudVaultBootstrap(5000);
+    }
+    if (!this.cloudVaultBootstrapSettled && !this.isResetting) {
+      return false;
     }
     if (this.isFlushingSettingsVault) {
       this.settingsVaultDirtyAfterFlush = true;
@@ -3038,15 +3052,28 @@ class WhatsAppService {
 
     const runSettingsFlush = async (): Promise<boolean> => {
       try {
-        // If startup settings pull failed transiently, try merging remote before pushing so remote keys aren't overwritten
+        // If startup settings pull failed (network or decryption key mismatch), attempt a safe merge first;
+        // if it STILL fails, refuse to overwrite the remote Settings Vault with local defaults!
         if (sessionCloudSync.didLastSettingsPullFail()) {
           const recovered = await sessionCloudSync.pullSettingsVault().catch(() => null);
+          if (sessionCloudSync.didLastSettingsPullFail()) {
+            this.addLog(
+              '🛡️ Skipped Settings Vault write to protect existing remote settings after pull/decryption failure.',
+              'warn'
+            );
+            return false;
+          }
           if (recovered?.botSettings && typeof recovered.botSettings === 'object') {
-            const merged = botDb.restoreSettingsSnapshot(recovered.botSettings, {
-              settingTimestamps: recovered.settingTimestamps,
-            });
-            if (merged > 0) {
-              reloadRuntimeDatabaseFromBridge();
+            this.isApplyingVaultRestore = true;
+            try {
+              const merged = botDb.restoreSettingsSnapshot(recovered.botSettings, {
+                settingTimestamps: recovered.settingTimestamps,
+              });
+              if (merged > 0) {
+                reloadRuntimeDatabaseFromBridge();
+              }
+            } finally {
+              this.isApplyingVaultRestore = false;
             }
           }
         }
@@ -3108,7 +3135,7 @@ class WhatsAppService {
   }
 
   public scheduleCloudVaultSync(delayMs = 4500, urgent = false): void {
-    if (!sessionCloudSync.isConfigured() || this.isShuttingDown) return;
+    if (!sessionCloudSync.isConfigured() || this.isShuttingDown || this.isApplyingVaultRestore) return;
     if (urgent) {
       this.hasPendingAdminMutation = true;
     }
@@ -3177,29 +3204,55 @@ class WhatsAppService {
         const vault = await this.buildMultiSessionVaultAsync();
         const sessionCount = Object.keys(vault.sessions || {}).length;
         const workerVaultCount = Object.keys(vault.workerVaults || {}).length;
-        const hasCommandsOrDeletions =
+        const hasCommandsOrDeletions = Boolean(
           (vault.customCommands && vault.customCommands.length > 0) ||
-          (vault.deletedBuiltInCommands && vault.deletedBuiltInCommands.length > 0);
-        const hasExplicitAdminChange = allowEmptySessions || this.hasPendingAdminMutation;
+            (vault.deletedBuiltInCommands && vault.deletedBuiltInCommands.length > 0)
+        );
 
-        // Never overwrite a remote vault with a fresh empty DB if startup pull failed transiently
-        if (
-          sessionCloudSync.didLastPullFail() &&
-          sessionCount === 0 &&
-          workerVaultCount === 0 &&
-          !this.isResetting
-        ) {
+        const safety = evaluateCloudVaultPushSafety({
+          bootstrapSettled: this.cloudVaultBootstrapSettled,
+          isShuttingDown: this.isShuttingDown,
+          lastPullFailed: sessionCloudSync.didLastPullFail(),
+          isResetting: this.isResetting,
+          allowEmptySessions,
+          hasPendingAdminMutation: this.hasPendingAdminMutation,
+          sessionCount,
+          workerVaultCount,
+          hasCommandsOrDeletions,
+        });
+
+        if (!safety.allowPush) {
+          if (safety.reason === 'initial_pull_failed_empty_local') {
+            this.addLog(
+              '🛡️ Blocked Cloud Vault overwrite after pull/decryption failure to protect remote sessions & settings.',
+              'warn'
+            );
+          }
           return false;
         }
 
-        if (
-          !hasExplicitAdminChange &&
-          !hasCommandsOrDeletions &&
-          sessionCount === 0 &&
-          workerVaultCount === 0
-        ) {
-          return false;
+        // Preserve existing remote sessions & workerVaults when saving settings while 0 local sessions are active
+        if (safety.shouldPreserveRemoteSessions && sessionCount === 0 && !sessionCloudSync.isWorkerNode()) {
+          const remoteSnapshot = await sessionCloudSync.pullVault().catch(() => null);
+          if (sessionCloudSync.didLastPullFail()) {
+            return false;
+          }
+          if (remoteSnapshot?.sessions && Object.keys(remoteSnapshot.sessions).length > 0) {
+            vault.sessions = { ...remoteSnapshot.sessions };
+            if (!vault.primaryPhone && remoteSnapshot.primaryPhone) {
+              vault.primaryPhone = remoteSnapshot.primaryPhone;
+            }
+          }
+          if (remoteSnapshot?.workerVaults && Object.keys(remoteSnapshot.workerVaults).length > 0) {
+            vault.workerVaults = { ...remoteSnapshot.workerVaults, ...(vault.workerVaults || {}) };
+          }
+          if (Array.isArray(remoteSnapshot?.knownWorkerUrls) && remoteSnapshot.knownWorkerUrls.length > 0) {
+            vault.knownWorkerUrls = Array.from(
+              new Set([...(remoteSnapshot.knownWorkerUrls || []), ...(vault.knownWorkerUrls || [])])
+            );
+          }
         }
+
         this.cloudVaultSyncThrottle.markSynced('vault');
         const ok = await sessionCloudSync.pushVault(vault);
         if (ok) {
@@ -3315,13 +3368,26 @@ class WhatsAppService {
       botDb.checkpointWal('TRUNCATE');
     } catch {}
 
-    // Push encrypted Settings Vault + Full Cloud Vault + Worker Backup Vault to Primary in parallel with a 4.5s hard ceiling
+    // Push encrypted Settings Vault + Full Cloud Vault + Worker Backup Vault ONLY when bootstrap
+    // settled cleanly and we actually hold real local sessions or pending admin mutations.
     const shutdownFlushTasks: Promise<unknown>[] = [
       this.pushWorkerVaultToPrimaryNow(3500).catch(() => false),
     ];
-    if (sessionCloudSync.isConfigured()) {
-      shutdownFlushTasks.push(this.flushSettingsVaultNow().catch(() => false));
-      shutdownFlushTasks.push(this.flushCloudVaultNow(true).catch(() => false));
+    const hasLocalSessionsForShutdown =
+      this.hasRegisteredSession() ||
+      this.secondarySessions.size > 0 ||
+      Object.keys(botDb.getAllWorkerVaultBackups()).length > 0;
+    if (
+      sessionCloudSync.isConfigured() &&
+      this.cloudVaultBootstrapSettled &&
+      (hasLocalSessionsForShutdown || this.hasPendingAdminMutation)
+    ) {
+      if (!sessionCloudSync.didLastSettingsPullFail()) {
+        shutdownFlushTasks.push(this.flushSettingsVaultNow().catch(() => false));
+      }
+      if (!sessionCloudSync.didLastPullFail()) {
+        shutdownFlushTasks.push(this.flushCloudVaultNow(this.hasPendingAdminMutation).catch(() => false));
+      }
     }
     try {
       await Promise.race([
@@ -3398,6 +3464,182 @@ class WhatsAppService {
     return {
       ...result,
       cloudVault: this.getCloudVaultStatus(),
+    };
+  }
+
+  /**
+   * On-demand Cloud Vault Restore triggered from Admin Panel: pulls both encrypted Cloud Vault
+   * and Settings Vault, recovers settings, worker server URLs, custom commands, auto-joins,
+   * multi-tenant bots, and WhatsApp sessions without overwriting newer local changes.
+   */
+  public async forceRestoreFromCloudVault(): Promise<{
+    restored: boolean;
+    restoredSettings: number;
+    restoredSessions: number;
+    restoredAutoJoins: number;
+    restoredCommands: number;
+    restoredWorkerVaults: number;
+    message: string;
+    cloudVault: ReturnType<WhatsAppService['getCloudVaultStatus']>;
+  }> {
+    if (!sessionCloudSync.isConfigured()) {
+      return {
+        restored: false,
+        restoredSettings: 0,
+        restoredSessions: 0,
+        restoredAutoJoins: 0,
+        restoredCommands: 0,
+        restoredWorkerVaults: 0,
+        message: 'Cloud Vault is not configured (set UPSTASH_REDIS_REST_URL/TOKEN or GITHUB_TOKEN).',
+        cloudVault: this.getCloudVaultStatus(),
+      };
+    }
+
+    this.isApplyingVaultRestore = true;
+    try {
+      const [vault, settingsVault] = await Promise.all([
+        sessionCloudSync.pullVault(),
+        sessionCloudSync.pullSettingsVault(),
+      ]);
+
+      if (!vault && !settingsVault) {
+        return {
+          restored: false,
+          restoredSettings: 0,
+          restoredSessions: 0,
+          restoredAutoJoins: 0,
+          restoredCommands: 0,
+          restoredWorkerVaults: 0,
+          message:
+            sessionCloudSync.getStatus().lastError ||
+            'No Cloud Vault backup was found for this server.',
+          cloudVault: this.getCloudVaultStatus(),
+        };
+      }
+
+      let restoredSettings = 0;
+      let restoredSessions = 0;
+      let restoredAutoJoins = 0;
+      let restoredCommands = 0;
+      let restoredWorkerVaults = 0;
+
+      if (vault?.botSettings && typeof vault.botSettings === 'object') {
+        restoredSettings += botDb.restoreSettingsSnapshot(vault.botSettings, {
+          allowUntimestampedOverwrite: true,
+        });
+      }
+      if (settingsVault?.botSettings && typeof settingsVault.botSettings === 'object') {
+        restoredSettings += botDb.restoreSettingsSnapshot(settingsVault.botSettings, {
+          settingTimestamps: settingsVault.settingTimestamps,
+          allowUntimestampedOverwrite: true,
+        });
+      }
+      if (!botDb.getSettings().cluster_worker_urls) {
+        const urls = new Set<string>();
+        for (const u of [...(vault?.knownWorkerUrls || []), ...(settingsVault?.knownWorkerUrls || [])]) {
+          const clean = normalizeWorkerBaseUrl(u);
+          if (clean) urls.add(clean);
+        }
+        for (const [wk, wv] of Object.entries(vault?.workerVaults || {})) {
+          const c1 = normalizeWorkerBaseUrl(wk);
+          const c2 = normalizeWorkerBaseUrl(wv?.workerUrl || '');
+          if (c1) urls.add(c1);
+          if (c2) urls.add(c2);
+        }
+        if (urls.size > 0) {
+          botDb.updateSetting('cluster_worker_urls', Array.from(urls).join('\n'));
+          restoredSettings++;
+        }
+      }
+
+      if (Array.isArray(vault?.autoJoins)) {
+        restoredAutoJoins = botDb.restoreAutoJoinPersistenceSnapshot(vault.autoJoins);
+      }
+      if (
+        vault &&
+        (Array.isArray(vault.customCommands) ||
+          Array.isArray(vault.deletedBuiltInCommands) ||
+          Array.isArray(vault.customCategories))
+      ) {
+        botDb.restoreCommandPersistenceSnapshot({
+          customCommands: vault.customCommands,
+          deletedBuiltInCommands: vault.deletedBuiltInCommands,
+          customCategories: vault.customCategories,
+        });
+        restoredCommands = Array.isArray(vault.customCommands) ? vault.customCommands.length : 0;
+      }
+      if (vault?.workerVaults && !sessionCloudSync.isWorkerNode()) {
+        restoredWorkerVaults = botDb.restoreWorkerVaultBackupsSnapshot(vault.workerVaults);
+      }
+      if (vault?.sessions && Object.keys(vault.sessions).length > 0 && !sessionCloudSync.isWorkerNode()) {
+        restoredSessions = await this.importClusterVaultSessions(vault.sessions, true);
+      }
+
+      if (restoredSettings > 0) {
+        invalidateMenuImageCache();
+        reloadRuntimeDatabaseFromBridge();
+        try {
+          keepAliveService.reloadFromDb();
+        } catch {}
+      }
+
+      const message = `Restored ${restoredSettings} setting(s), ${restoredSessions} session(s), ${restoredAutoJoins} auto-join(s), ${restoredCommands} custom command(s), and ${restoredWorkerVaults} worker vault(s) from Cloud Vault.`;
+      this.addLog(`☁️ ${message}`, 'success');
+      return {
+        restored: true,
+        restoredSettings,
+        restoredSessions,
+        restoredAutoJoins,
+        restoredCommands,
+        restoredWorkerVaults,
+        message,
+        cloudVault: this.getCloudVaultStatus(),
+      };
+    } finally {
+      this.isApplyingVaultRestore = false;
+    }
+  }
+
+  public async exportFullAdminBackup() {
+    const localSessions = this.exportLocalVaultSessions();
+    const knownSessions = sessionCloudSync.getLastKnownSessions();
+    const mergedSessions = { ...knownSessions, ...localSessions };
+    return botDb.exportFullBackupSnapshot(mergedSessions);
+  }
+
+  public async importFullAdminBackup(backup: any): Promise<{
+    restoredSettings: number;
+    restoredSessions: number;
+    restoredAutoJoins: number;
+    restoredCommands: number;
+    restoredWorkerVaults: number;
+  }> {
+    this.isApplyingVaultRestore = true;
+    let dbRes = {
+      restoredSettings: 0,
+      restoredAutoJoins: 0,
+      restoredCommands: 0,
+      restoredWorkerVaults: 0,
+    };
+    let restoredSessions = 0;
+    try {
+      dbRes = botDb.importFullBackupSnapshot(backup);
+      if (backup?.sessions && typeof backup.sessions === 'object' && Object.keys(backup.sessions).length > 0) {
+        restoredSessions = await this.importClusterVaultSessions(backup.sessions, true);
+      }
+      invalidateMenuImageCache();
+      reloadRuntimeDatabaseFromBridge();
+      try {
+        keepAliveService.reloadFromDb();
+      } catch {}
+    } finally {
+      this.isApplyingVaultRestore = false;
+    }
+    this.hasPendingAdminMutation = true;
+    void this.syncAdminStateToCloudVault(5000).catch(() => {});
+    return {
+      ...dbRes,
+      restoredSessions,
     };
   }
 
@@ -10354,27 +10596,18 @@ class WhatsAppService {
             let featureCmd = parseSessionFeatureCommand(rawText, configuredPrefix);
             let isCommand = featureCmd.matched || isBotCommand(rawText, configuredPrefix);
 
-            // On Worker Servers, if a message starts with a command symbol that does not match
-            // our cached prefix, check Primary once in case the global prefix changed on Server 1.
+            // On Worker Servers, refresh global prefix asynchronously in background (0ms block on incoming messages!)
             if (
               !isCommand &&
               hasConfiguredPrimary &&
               !sessionPrefs.customPrefix &&
               /^[.!#/$?~*+\-,;][a-zA-Z0-9]/.test(trimmed)
             ) {
-              const refreshedPrefix = await this.syncFromPrimaryIfNeeded({
+              void this.syncFromPrimaryIfNeeded({
                 force: false,
-                minIntervalMs: 20_000,
-                maxWaitMs: 1800,
-              });
-              if (refreshedPrefix) {
-                const updatedSettings = botDb.getSettings();
-                configuredPrefix = updatedSettings.prefix || '.';
-                effectiveBotName = sessionPrefs.customBotName || updatedSettings.bot_name || 'MR ALI MD';
-                effectiveOwnerName = sessionPrefs.customOwnerName || updatedSettings.owner_name || 'ALI-MD Owner';
-                featureCmd = parseSessionFeatureCommand(rawText, configuredPrefix);
-                isCommand = featureCmd.matched || isBotCommand(rawText, configuredPrefix);
-              }
+                minIntervalMs: 30_000,
+                maxWaitMs: 1200,
+              }).catch(() => {});
             }
 
             // If not a command:
@@ -10561,27 +10794,13 @@ class WhatsAppService {
               }
             }
 
-            // Route command through the command parser (with dynamic JS & template support)
+            // Trigger background Primary config refresh on Worker nodes WITHOUT blocking command execution (0ms latency!)
             if (hasConfiguredPrimary) {
-              const refreshedOnCmd = await this.syncFromPrimaryIfNeeded({
+              void this.syncFromPrimaryIfNeeded({
                 force: false,
-                minIntervalMs: 25_000,
-                maxWaitMs: 1600,
-              });
-              if (refreshedOnCmd) {
-                const updatedSettings = botDb.getSettings();
-                configuredPrefix = sessionPrefs.customPrefix || updatedSettings.prefix || '.';
-                effectiveBotName =
-                  sessionPrefs.customBotName ||
-                  tenantBrand?.botName ||
-                  updatedSettings.bot_name ||
-                  'MR ALI MD';
-                effectiveOwnerName =
-                  sessionPrefs.customOwnerName ||
-                  tenantBrand?.ownerName ||
-                  updatedSettings.owner_name ||
-                  'ALI-MD Owner';
-              }
+                minIntervalMs: 30_000,
+                maxWaitMs: 1200,
+              }).catch(() => {});
             }
 
             const cmdName = trimmed.split(/\s+/)[0];
@@ -10822,8 +11041,8 @@ class WhatsAppService {
             ) {
               const refreshedOnMiss = await this.syncFromPrimaryIfNeeded({
                 force: true,
-                minIntervalMs: 3000,
-                maxWaitMs: 3000,
+                minIntervalMs: 5000,
+                maxWaitMs: 900,
               });
               if (refreshedOnMiss) {
                 const updatedSettings = botDb.getSettings();

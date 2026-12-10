@@ -1,6 +1,7 @@
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 import dotenv from 'dotenv';
@@ -164,6 +165,35 @@ app.get('/ping', (_req, res) => res.json(healthResponse()));
 app.get('/api/health', (_req, res) => res.json(healthResponse()));
 app.get('/api/ping', (_req, res) => res.json(healthResponse()));
 app.get('/api', (_req, res) => res.json(healthResponse()));
+
+// Lightweight gzip compression for JSON/text API responses >= 1KB (shrinks 480KB commands list to ~22KB)
+app.use('/api', (req, res, next) => {
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  if (!acceptEncoding.includes('gzip')) {
+    return next();
+  }
+  const origJson = res.json.bind(res);
+  res.json = ((body: any) => {
+    try {
+      if (res.headersSent || res.getHeader('Content-Encoding')) {
+        return origJson(body);
+      }
+      const rawStr = JSON.stringify(body);
+      if (!rawStr || rawStr.length < 1024) {
+        return origJson(body);
+      }
+      const gz = zlib.gzipSync(Buffer.from(rawStr, 'utf8'), { level: 1 });
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Length', String(gz.length));
+      return res.send(gz);
+    } catch {
+      return origJson(body);
+    }
+  }) as any;
+  next();
+});
 
 // API endpoints
 app.use('/api', apiRouter);

@@ -164,6 +164,11 @@ export class BotDatabase {
   private enabledCommandsCache: DynamicCommandRecord[] | null = null;
   private commandNameLookup: Map<string, DynamicCommandRecord> | null = null;
   private deletedCommandsCache: Set<string> | null = null;
+  private commandsRevision = 1;
+
+  public getCommandsRevision(): number {
+    return this.commandsRevision;
+  }
 
   public invalidateSettingsCache(): void {
     this.settingsCache = null;
@@ -177,6 +182,7 @@ export class BotDatabase {
     this.enabledCommandsCache = null;
     this.commandNameLookup = null;
     this.deletedCommandsCache = null;
+    this.commandsRevision++;
   }
 
   constructor(customPath?: string) {
@@ -2202,12 +2208,38 @@ export class BotDatabase {
     return applied;
   }
 
+  private compactTenantSnapshotForVault(rawJson: string, maxBytes = 120 * 1024): string {
+    if (!rawJson || rawJson.length <= maxBytes) return rawJson;
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (!parsed || typeof parsed !== 'object') return rawJson;
+      if (Array.isArray(parsed.configs)) {
+        for (const cfg of parsed.configs) {
+          if (!cfg || typeof cfg !== 'object') continue;
+          if (typeof cfg.logo_url === 'string' && cfg.logo_url.startsWith('data:') && cfg.logo_url.length > 4096) {
+            cfg.logo_url = '';
+          }
+          if (typeof cfg.background_image_url === 'string' && cfg.background_image_url.startsWith('data:') && cfg.background_image_url.length > 4096) {
+            cfg.background_image_url = '';
+          }
+        }
+      }
+      return JSON.stringify(parsed);
+    } catch {
+      return rawJson;
+    }
+  }
+
   public getSettingsSnapshotForSettingsVault(): Record<string, string> {
     const all = this.getSettings();
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(all)) {
       if (typeof v !== 'string') continue;
       if (k === 'menu_image_data_uri' && v.length > 32 * 1024) continue;
+      if (k === 'multi_tenant_platform_snapshot_v1') {
+        out[k] = this.compactTenantSnapshotForVault(v);
+        continue;
+      }
       out[k] = v;
     }
     return out;
@@ -3064,6 +3096,137 @@ export class BotDatabase {
 
   public setOnTenantSnapshotRestored(cb: (snapshotJson: string) => void): void {
     this.onTenantSnapshotRestored = cb;
+  }
+
+  /**
+   * Exports a complete portable JSON backup of all bot settings, worker server list,
+   * auto-join channels/groups, custom commands/categories, deleted built-in commands,
+   * multi-tenant accounts/configs, and worker vault backups.
+   */
+  public exportFullBackupSnapshot(sessions?: Record<string, any>): {
+    version: 1;
+    exportedAt: number;
+    botSettings: Record<string, string>;
+    settingTimestamps: Record<string, number>;
+    autoJoins: Array<{
+      type: 'channel' | 'group';
+      original_link: string;
+      invite_code?: string | null;
+      resolved_jid?: string | null;
+      title?: string | null;
+      enabled: number;
+    }>;
+    customCommands: Array<{
+      name: string;
+      description: string;
+      category: string;
+      response: string;
+      aliases: string;
+      enabled: number;
+      source_code: string | null;
+      file_name: string | null;
+      is_js: number;
+      updated_at: number;
+    }>;
+    deletedBuiltInCommands: string[];
+    customCategories: Array<{ name: string; description: string }>;
+    workerVaults: Record<
+      string,
+      {
+        workerUrl: string;
+        updatedAt: number;
+        sessions: Record<string, any>;
+        userSettings?: Record<string, string>;
+      }
+    >;
+    sessions?: Record<string, any>;
+  } {
+    const cmdSnap = this.getCommandPersistenceSnapshot();
+    return {
+      version: 1,
+      exportedAt: Date.now(),
+      botSettings: this.getSettings(),
+      settingTimestamps: this.getSettingTimestamps(),
+      autoJoins: this.getAutoJoinPersistenceSnapshot(),
+      customCommands: cmdSnap.customCommands,
+      deletedBuiltInCommands: cmdSnap.deletedBuiltInCommands,
+      customCategories: cmdSnap.customCategories,
+      workerVaults: this.getAllWorkerVaultBackups(),
+      ...(sessions && Object.keys(sessions).length > 0 ? { sessions } : {}),
+    };
+  }
+
+  /**
+   * Restores a portable JSON backup cleanly into SQLite without losing existing newer data.
+   */
+  public importFullBackupSnapshot(backup: {
+    botSettings?: Record<string, string>;
+    settingTimestamps?: Record<string, number>;
+    autoJoins?: Array<{
+      type: 'channel' | 'group';
+      original_link: string;
+      invite_code?: string | null;
+      resolved_jid?: string | null;
+      title?: string | null;
+      enabled?: number;
+    }>;
+    customCommands?: Array<{
+      name: string;
+      description?: string;
+      category?: string;
+      response?: string;
+      aliases?: string;
+      enabled?: number;
+      source_code?: string | null;
+      file_name?: string | null;
+      is_js?: number;
+      updated_at?: number;
+    }>;
+    deletedBuiltInCommands?: string[];
+    customCategories?: Array<{ name: string; description?: string }>;
+    workerVaults?: Record<string, any>;
+  }): {
+    restoredSettings: number;
+    restoredAutoJoins: number;
+    restoredCommands: number;
+    restoredWorkerVaults: number;
+  } {
+    let restoredSettings = 0;
+    let restoredAutoJoins = 0;
+    let restoredCommands = 0;
+    let restoredWorkerVaults = 0;
+
+    if (backup?.botSettings && typeof backup.botSettings === 'object') {
+      restoredSettings = this.restoreSettingsSnapshot(backup.botSettings, {
+        settingTimestamps: backup.settingTimestamps,
+        allowUntimestampedOverwrite: true,
+      });
+    }
+    if (Array.isArray(backup?.autoJoins)) {
+      restoredAutoJoins = this.restoreAutoJoinPersistenceSnapshot(backup.autoJoins);
+    }
+    if (
+      Array.isArray(backup?.customCommands) ||
+      Array.isArray(backup?.deletedBuiltInCommands) ||
+      Array.isArray(backup?.customCategories)
+    ) {
+      this.restoreCommandPersistenceSnapshot({
+        customCommands: backup.customCommands,
+        deletedBuiltInCommands: backup.deletedBuiltInCommands,
+        customCategories: backup.customCategories,
+      });
+      restoredCommands = Array.isArray(backup.customCommands) ? backup.customCommands.length : 0;
+    }
+    if (backup?.workerVaults && typeof backup.workerVaults === 'object') {
+      restoredWorkerVaults = this.restoreWorkerVaultBackupsSnapshot(backup.workerVaults);
+    }
+    this.checkpointWal('PASSIVE');
+    return {
+      restoredSettings,
+      restoredAutoJoins,
+      restoredCommands,
+      restoredWorkerVaults,
+    };
   }
 
   public getRawDatabase(): DatabaseSync {

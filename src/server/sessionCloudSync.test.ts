@@ -766,6 +766,84 @@ test('evaluateCloudVaultPushSafety blocks empty vault overwrites during boot, sh
   assert.equal(settingsSaveWithNoLocalSessions.shouldPreserveRemoteSessions, true);
 });
 
+test('pullVault and pullSettingsVault mark pull failed when remote encrypted envelope cannot be decrypted (never overwriting populated vaults)', async () => {
+  const prevUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const prevToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const prevEncKey = process.env.SESSION_ENCRYPTION_KEY;
+  const prevAdminPass = process.env.ADMIN_PASSWORD;
+  const prevFetch = globalThis.fetch;
+
+  try {
+    process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.example.test';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'upstash-token-new';
+    process.env.SESSION_ENCRYPTION_KEY = 'new-wrong-key-after-change';
+    process.env.ADMIN_PASSWORD = 'different-password';
+
+    const originalVault = encryptVaultPayload(
+      {
+        version: 1,
+        updatedAt: Date.now(),
+        primaryPhone: '923001112233',
+        sessions: {
+          '923001112233': {
+            phone: '923001112233',
+            role: 'primary',
+            updatedAt: Date.now(),
+            files: { 'creds.json': '{"registered":true}' },
+          },
+        },
+        botSettings: { bot_name: 'MY SAVED BOT', cluster_worker_urls: 'https://w1.herokuapp.com' },
+      },
+      'old-secret-before-change'
+    );
+
+    globalThis.fetch = (async () =>
+      ({
+        ok: true,
+        status: 200,
+        json: async () => ({ result: JSON.stringify(originalVault) }),
+        text: async () => JSON.stringify(originalVault),
+      }) as any) as typeof fetch;
+
+    const svc = new SessionCloudSyncService();
+    const pulled = await svc.pullVault();
+    assert.equal(pulled, null);
+    assert.equal(svc.didLastPullFail(), true, 'Must flag lastPullFailed=true on undecryptable remote vault');
+
+    const pulledSettings = await svc.pullSettingsVault();
+    assert.equal(pulledSettings, null);
+    assert.equal(
+      svc.didLastSettingsPullFail(),
+      true,
+      'Must flag lastSettingsPullFailed=true on undecryptable remote settings vault'
+    );
+
+    const decision = evaluateCloudVaultPushSafety({
+      bootstrapSettled: true,
+      isShuttingDown: false,
+      lastPullFailed: svc.didLastPullFail(),
+      isResetting: false,
+      allowEmptySessions: true,
+      hasPendingAdminMutation: true,
+      sessionCount: 0,
+      workerVaultCount: 0,
+      hasCommandsOrDeletions: false,
+    });
+    assert.equal(decision.allowPush, false);
+    assert.equal(decision.reason, 'initial_pull_failed_empty_local');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL;
+    else process.env.UPSTASH_REDIS_REST_URL = prevUrl;
+    if (prevToken === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    else process.env.UPSTASH_REDIS_REST_TOKEN = prevToken;
+    if (prevEncKey === undefined) delete process.env.SESSION_ENCRYPTION_KEY;
+    else process.env.SESSION_ENCRYPTION_KEY = prevEncKey;
+    if (prevAdminPass === undefined) delete process.env.ADMIN_PASSWORD;
+    else process.env.ADMIN_PASSWORD = prevAdminPass;
+  }
+});
+
 
 
 

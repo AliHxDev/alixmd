@@ -295,15 +295,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setIsLoading(false);
   }, [fetchOverview, fetchSessions, fetchCreatedBots, fetchCommands, fetchLogs, fetchSettings]);
 
-  // Initial fast boot: fetch ONLY overview + settings in parallel (2 tiny calls instead of 7)
+  // Initial fast boot: fetch ONLY overview + settings in parallel, then silently warm commands cache in background
   useEffect(() => {
     let cancelled = false;
+    let prefetchTimer: number | null = null;
     setIsLoading(true);
     Promise.all([fetchOverview(), fetchSettings()]).finally(() => {
       if (!cancelled) {
         loadedTabsRef.current.add('overview');
         loadedTabsRef.current.add('settings');
         setIsLoading(false);
+        prefetchTimer = window.setTimeout(() => {
+          if (!cancelled && !loadedTabsRef.current.has('commands')) {
+            void fetchCommands().then(() => {
+              if (!cancelled) loadedTabsRef.current.add('commands');
+            });
+          }
+        }, 350);
       }
     });
 
@@ -327,10 +335,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     return () => {
       cancelled = true;
+      if (prefetchTimer !== null) window.clearTimeout(prefetchTimer);
       clearInterval(interval);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [fetchOverview, fetchSettings, fetchSessions, fetchCreatedBots]);
+  }, [fetchOverview, fetchSettings, fetchSessions, fetchCreatedBots, fetchCommands]);
 
   // Lazy-load tab data on first visit (cached on subsequent switches for instant navigation)
   useEffect(() => {

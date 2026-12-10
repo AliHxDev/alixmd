@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import AdmZip from 'adm-zip';
 import { Router, Request, Response } from 'express';
 import {
@@ -1412,6 +1413,30 @@ apiRouter.post('/cluster/sync', requireClusterAuth, (req: Request, res: Response
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return res.status(400).json({ success: false, error: 'Invalid cluster sync payload.' });
     }
+    // Guard: never allow an incoming cluster sync push to overwrite a Primary node's own settings/servers
+    const curSettings = botDb.getSettings();
+    const selfUrl = resolvePrimaryPublicUrl();
+    const isPrimaryNode =
+      curSettings.is_cluster_worker !== 'true' &&
+      !process.env.PRIMARY_SERVER_URL?.trim() &&
+      !curSettings.primary_server_url?.trim();
+    if (
+      isPrimaryNode &&
+      (!payload.primaryUrl ||
+        (selfUrl && payload.primaryUrl.trim().replace(/\/+$/, '').toLowerCase() === selfUrl.toLowerCase()))
+    ) {
+      return res.json({
+        success: true,
+        skipped: true,
+        message: 'Primary node skipped self/redundant cluster sync overwrite.',
+        data: {
+          restoredSettings: 0,
+          restoredCommands: 0,
+          restoredAutoJoins: 0,
+          syncHash: botDb.getClusterConfigSyncHash(),
+        },
+      });
+    }
     const result = applyIncomingClusterSnapshot(payload);
     res.json({
       success: true,
@@ -2274,11 +2299,51 @@ apiRouter.get('/admin/restart-history', requireAdminAuth, (_req: Request, res: R
 // COMMAND MANAGER ENDPOINTS
 // ==========================================
 
-// Get all dynamic commands
-apiRouter.get('/admin/commands', requireAdminAuth, async (_req: Request, res: Response) => {
-  await whatsappService.waitForCloudVaultBootstrap(300);
+// Pre-serialized + pre-gzipped cache for GET /api/admin/commands (instant <1ms response & 304 ETag)
+let cachedAdminCommandsPayload: {
+  revision: number;
+  etag: string;
+  jsonBuf: Buffer;
+  gzipBuf: Buffer;
+} | null = null;
+
+function getAdminCommandsCachedPayload() {
+  const revision = botDb.getCommandsRevision();
+  if (cachedAdminCommandsPayload && cachedAdminCommandsPayload.revision === revision) {
+    return cachedAdminCommandsPayload;
+  }
   const commands = botDb.getCommands();
-  res.json({ success: true, data: commands });
+  const jsonBuf = Buffer.from(JSON.stringify({ success: true, data: commands }), 'utf8');
+  const gzipBuf = zlib.gzipSync(jsonBuf, { level: 1 });
+  const etag = `"cmds-v${revision}-${jsonBuf.length}"`;
+  cachedAdminCommandsPayload = { revision, etag, jsonBuf, gzipBuf };
+  return cachedAdminCommandsPayload;
+}
+
+// Get all dynamic commands (instant pre-compressed + ETag cached response)
+apiRouter.get('/admin/commands', requireAdminAuth, async (req: Request, res: Response) => {
+  if (!whatsappService.isCloudVaultBootstrapSettled()) {
+    await whatsappService.waitForCloudVaultBootstrap(300);
+  }
+  const cached = getAdminCommandsCachedPayload();
+  res.setHeader('ETag', cached.etag);
+  res.setHeader('Cache-Control', 'private, no-cache');
+  res.setHeader('Vary', 'Accept-Encoding');
+
+  const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
+  if (ifNoneMatch && ifNoneMatch === cached.etag) {
+    return res.status(304).end();
+  }
+
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  if (acceptEncoding.includes('gzip')) {
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Content-Length', String(cached.gzipBuf.length));
+    return res.send(cached.gzipBuf);
+  }
+  res.setHeader('Content-Length', String(cached.jsonBuf.length));
+  return res.send(cached.jsonBuf);
 });
 
 // Export all bot commands (A to Z) as a single downloadable .ZIP archive

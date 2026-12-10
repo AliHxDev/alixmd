@@ -188,6 +188,85 @@ function isEphemeralPreviewOrPlaceholderUrl(rawUrl: string | null | undefined): 
   );
 }
 
+function isPlatformBackendHost(rawUrl: string | null | undefined): boolean {
+  const key = normalizeClusterUrlKey(rawUrl);
+  if (!key) return false;
+  return (
+    key.endsWith('.herokuapp.com') ||
+    key.endsWith('.onrender.com') ||
+    key.endsWith('.railway.app') ||
+    key.endsWith('.fly.dev') ||
+    key.endsWith('.koyeb.app')
+  );
+}
+
+export interface CloudVaultPushSafetyInput {
+  bootstrapSettled: boolean;
+  isShuttingDown: boolean;
+  lastPullFailed: boolean;
+  isResetting: boolean;
+  allowEmptySessions: boolean;
+  hasPendingAdminMutation: boolean;
+  sessionCount: number;
+  workerVaultCount: number;
+  hasCommandsOrDeletions: boolean;
+}
+
+export interface CloudVaultPushSafetyDecision {
+  allowPush: boolean;
+  shouldPreserveRemoteSessions: boolean;
+  reason: string;
+}
+
+/**
+ * Pure safety gate preventing a freshly booted, shutting-down, or transiently failed server
+ * from overwriting a populated remote Cloud Vault with empty local state or factory defaults.
+ */
+export function evaluateCloudVaultPushSafety(
+  input: CloudVaultPushSafetyInput
+): CloudVaultPushSafetyDecision {
+  if (!input.bootstrapSettled && !input.isResetting) {
+    return {
+      allowPush: false,
+      shouldPreserveRemoteSessions: false,
+      reason: 'bootstrap_not_settled',
+    };
+  }
+
+  const hasLocalSessionsOrWorkers = input.sessionCount > 0 || input.workerVaultCount > 0;
+  const hasExplicitAdminChange = Boolean(input.allowEmptySessions && input.hasPendingAdminMutation);
+
+  if (input.lastPullFailed && !hasLocalSessionsOrWorkers && !input.isResetting) {
+    return {
+      allowPush: false,
+      shouldPreserveRemoteSessions: false,
+      reason: 'initial_pull_failed_empty_local',
+    };
+  }
+
+  if (input.isShuttingDown && !hasLocalSessionsOrWorkers && !input.hasPendingAdminMutation && !input.isResetting) {
+    return {
+      allowPush: false,
+      shouldPreserveRemoteSessions: false,
+      reason: 'shutdown_with_empty_local_state',
+    };
+  }
+
+  if (!hasLocalSessionsOrWorkers && !input.hasCommandsOrDeletions && !hasExplicitAdminChange && !input.isResetting) {
+    return {
+      allowPush: false,
+      shouldPreserveRemoteSessions: false,
+      reason: 'empty_local_state_no_mutation',
+    };
+  }
+
+  return {
+    allowPush: true,
+    shouldPreserveRemoteSessions: !hasLocalSessionsOrWorkers && !input.isResetting,
+    reason: 'allowed',
+  };
+}
+
 export function isVaultOwnedByAnotherNode(
   vault: Pick<MultiSessionVault, 'ownerUrl' | 'ownerAppName' | 'knownWorkerUrls'> | null | undefined,
   localCtx: {
@@ -222,7 +301,14 @@ export function isVaultOwnedByAnotherNode(
   if (selfApp && ownerApp && selfApp !== ownerApp) {
     return true;
   }
+
+  // Only treat URL mismatch as a separate worker server if selfUrl is a distinct platform dyno host
+  // (e.g. a second *.herokuapp.com or *.onrender.com app). Custom domains like https://alixbot.site
+  // pointing at Primary must NEVER flip Primary into isolated Worker mode and wipe settings/sessions!
   if (selfKey && ownerKey && selfKey !== ownerKey) {
+    if (!isPlatformBackendHost(localCtx.selfUrl)) {
+      return false;
+    }
     const usingUnconfiguredDefault =
       Boolean(localCtx.isSelfUrlFallback) &&
       !selfApp &&
@@ -1108,8 +1194,17 @@ export class SessionCloudSyncService {
       this.lastPullFailed = false;
 
       let decrypted: { vault: MultiSessionVault; usedSecret: string } | null = null;
-      if (rawEnvelope && rawEnvelope.trim() && rawEnvelope.trim() !== '{}') {
-        decrypted = decryptVaultWithFallbackSecrets(rawEnvelope, candidateSecrets);
+      const hasNonEmptyRemoteEnvelope = Boolean(rawEnvelope && rawEnvelope.trim() && rawEnvelope.trim() !== '{}');
+      if (hasNonEmptyRemoteEnvelope) {
+        decrypted = decryptVaultWithFallbackSecrets(rawEnvelope!, candidateSecrets);
+        if (!decrypted) {
+          // CRITICAL: Remote vault EXISTS with encrypted data, but could not be decrypted with current keys!
+          // Flag lastPullFailed = true so subsequent pushes REFUSE to overwrite the populated remote vault with empty defaults.
+          this.lastPullFailed = true;
+          this.lastError =
+            'Remote Cloud Vault exists but could not be decrypted with current ADMIN_PASSWORD / SESSION_ENCRYPTION_KEY — write protection active.';
+          console.warn(`[SessionCloudSync:pull:${provider}] ${this.lastError}`);
+        }
       }
 
       // Automatic zero-loss migration: if Upstash Redis is active, a legacy GITHUB_TOKEN is still
@@ -1362,10 +1457,17 @@ export class SessionCloudSyncService {
         return null;
       }
       const decrypted = decryptSettingsWithFallbackSecrets(rawEnvelope, candidateSecrets);
-      if (decrypted?.vault) {
+      if (!decrypted) {
+        this.lastSettingsPullFailed = true;
+        console.warn(
+          `[SessionCloudSync:pullSettings:${provider}] Remote Settings Vault exists but could not be decrypted — write protection active.`
+        );
+        return null;
+      }
+      if (decrypted.vault) {
         this.recordClusterTopology(decrypted.vault);
       }
-      return decrypted?.vault || null;
+      return decrypted.vault || null;
     } catch (err: any) {
       this.lastSettingsPullFailed = true;
       console.warn(`[SessionCloudSync:pullSettings:${provider}] ${err?.message || err}`);
