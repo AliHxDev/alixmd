@@ -884,6 +884,7 @@ class ClusterLoadBalancerService {
     customCode?: string;
     mode?: 'android' | 'smb_android' | 'chrome';
     primaryOrigin?: string | null;
+    tenantBrand?: Record<string, any> | null;
   }): Promise<{
     code: string;
     formattedCode: string;
@@ -900,6 +901,7 @@ class ClusterLoadBalancerService {
         ...(params.customCode ? { customCode: params.customCode } : {}),
         ...(params.mode ? { mode: params.mode } : {}),
         ...(cleanPrimary ? { primaryOrigin: cleanPrimary } : {}),
+        ...(params.tenantBrand ? { tenantBrand: params.tenantBrand } : {}),
         forwardedByCluster: true,
       },
       {

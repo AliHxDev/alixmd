@@ -553,11 +553,15 @@ export function formatAutoTikTokCaption(
     omitFooter?: boolean;
     channelUrl?: string | null;
     channelName?: string | null;
+    isTenantBrand?: boolean;
   } = {}
 ): string {
   const botName = (options.botName || 'MR ALI MD').toUpperCase();
   const prefix = options.prefix || '.';
-  const channelUrl = String(options.channelUrl || DEFAULT_OFFICIAL_CHANNEL_URL).trim() || DEFAULT_OFFICIAL_CHANNEL_URL;
+  const rawChannelUrl = typeof options.channelUrl === 'string' ? options.channelUrl.trim() : '';
+  const channelUrl = options.isTenantBrand
+    ? rawChannelUrl
+    : rawChannelUrl || DEFAULT_OFFICIAL_CHANNEL_URL;
   const channelLabel = String(options.channelName || options.botName || 'Official Channel').trim();
   const qualityBadge = options.isSlideshow
     ? `📸 HD Slideshow (${options.slideCount || media.images?.length || 1} Photos)`
@@ -584,13 +588,17 @@ export function formatAutoTikTokCaption(
   lines.push(`┃ ✨ *Quality:* ${qualityBadge}`);
   if (creator) lines.push(`┃ 👤 *Creator:* ${creator}`);
   if (statParts.length > 0) lines.push(`┃ 📊 ${statParts.join('  •  ')}`);
-  lines.push(`┃ 📢 *Channel:* ${channelLabel}`);
+  if (channelUrl || channelLabel) {
+    lines.push(`┃ 📢 *Channel:* ${channelLabel}`);
+  }
   lines.push(`╰━━━━━━━━━━━━━━━━━━┈⊷`);
 
   if (shortTitle) {
     lines.push(`\n📝 ${shortTitle}`);
   }
-  lines.push(`\n🟢 *Follow Channel:* ${channelUrl}`);
+  if (channelUrl) {
+    lines.push(`\n🟢 *Follow Channel:* ${channelUrl}`);
+  }
   if (!options.omitFooter) {
     lines.push(`_⚡ Auto TikTok HD • Turn off: ${prefix}autotiktok off_`);
   }

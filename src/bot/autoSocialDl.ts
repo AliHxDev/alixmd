@@ -988,6 +988,7 @@ export function formatAutoSocialCaption(params: {
   omitFooter?: boolean;
   channelUrl?: string | null;
   channelName?: string | null;
+  isTenantBrand?: boolean;
 }): string {
   const {
     platform,
@@ -999,8 +1000,12 @@ export function formatAutoSocialCaption(params: {
     omitFooter = false,
     channelUrl = 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
     channelName,
+    isTenantBrand = false,
   } = params;
-  const cleanChannelUrl = String(channelUrl || 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m').trim();
+  const rawChannelUrl = typeof channelUrl === 'string' ? channelUrl.trim() : '';
+  const cleanChannelUrl = isTenantBrand
+    ? rawChannelUrl
+    : rawChannelUrl || 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m';
   const cleanChannelName = String(channelName || botName || 'Official Channel').trim();
   const platformBadge =
     platform === 'instagram'
@@ -1021,7 +1026,9 @@ export function formatAutoSocialCaption(params: {
   if (sizeBytes && sizeBytes > 0) {
     lines.push(`┃ 📦 *Size:* ${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`);
   }
-  lines.push(`┃ 📢 *Channel:* ${cleanChannelName}`);
+  if (cleanChannelUrl || cleanChannelName) {
+    lines.push(`┃ 📢 *Channel:* ${cleanChannelName}`);
+  }
   lines.push(`╰━━━━━━━━━━━━━━━━━━┈⊷`);
 
   const cleanTitle = (media.title || '').replace(/\s+/g, ' ').trim();
@@ -1030,7 +1037,9 @@ export function formatAutoSocialCaption(params: {
     lines.push(`\n📝 ${clipped}`);
   }
 
-  lines.push(`\n🟢 *Follow Channel:* ${cleanChannelUrl}`);
+  if (cleanChannelUrl) {
+    lines.push(`\n🟢 *Follow Channel:* ${cleanChannelUrl}`);
+  }
   if (!omitFooter) {
     lines.push(`_💡 Turn off anytime: *${prefix}autodl off*_`);
   }

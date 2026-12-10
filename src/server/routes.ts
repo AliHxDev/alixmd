@@ -46,7 +46,7 @@ import {
   resolveManualServerSelection,
   selectClusterNodeForPairing,
 } from './clusterBalancer.ts';
-import { createTenantRouter } from './tenantPlatform.ts';
+import { createTenantRouter, tenantPlatform } from './tenantPlatform.ts';
 
 export const apiRouter = Router();
 
@@ -406,7 +406,7 @@ apiRouter.get('/pairing/status', async (req: Request, res: Response) => {
 
 // Request real Baileys pairing code (supports both /pair and /pairing/request + Multi-Server Cluster Load Balancing)
 const handlePairingRequest = async (req: Request, res: Response) => {
-  const { phone, phoneNumber, customCode, forwardedByCluster, mode: requestedMode } = req.body || {};
+  const { phone, phoneNumber, customCode, forwardedByCluster, mode: requestedMode, tenantBrand } = req.body || {};
   const companionMode = resolvePairingCompanionMode(requestedMode);
   const targetPhone = phone || phoneNumber;
 
@@ -429,6 +429,9 @@ const handlePairingRequest = async (req: Request, res: Response) => {
     );
 
     const isForwarded = Boolean(forwardedByCluster || req.headers['x-cluster-forwarded'] === '1');
+    if (isForwarded && tenantBrand && typeof tenantBrand === 'object') {
+      tenantPlatform.registerExternalPhoneBrand(validation.normalized, tenantBrand);
+    }
     const primaryPublicUrl = resolvePrimaryPublicUrl();
     if (isForwarded && typeof req.body?.primaryOrigin === 'string' && req.body.primaryOrigin.trim()) {
       const incomingPrimary = normalizeWorkerBaseUrl(req.body.primaryOrigin);
@@ -486,6 +489,8 @@ const handlePairingRequest = async (req: Request, res: Response) => {
               manual.workerUrl,
               Math.max(0, parseInt(manual.nodeId, 10) - 2)
             );
+            const resolvedPhoneBrand =
+              tenantBrand || tenantPlatform.resolveTenantBrandByPhone(validation.normalized);
             const forwarded = await clusterBalancer.forwardPairingRequestToWorker({
               workerUrl: manual.workerUrl,
               nodeName: manual.nodeName,
@@ -493,6 +498,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
               customCode: requestedCode,
               mode: companionMode,
               primaryOrigin: primaryPublicUrl,
+              tenantBrand: resolvedPhoneBrand,
             });
             return res.json({
               success: true,
@@ -561,6 +567,8 @@ const handlePairingRequest = async (req: Request, res: Response) => {
               decision.workerUrl,
               Math.max(0, parseInt(decision.nodeId, 10) - 2)
             );
+            const resolvedAutoBrand =
+              tenantBrand || tenantPlatform.resolveTenantBrandByPhone(validation.normalized);
             const forwarded = await clusterBalancer.forwardPairingRequestToWorker({
               workerUrl: decision.workerUrl,
               nodeName: decision.nodeName,
@@ -568,6 +576,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
               customCode: requestedCode,
               mode: companionMode,
               primaryOrigin: primaryPublicUrl,
+              tenantBrand: resolvedAutoBrand,
             });
             return res.json({
               success: true,
@@ -3718,14 +3727,15 @@ apiRouter.use(
         scheduleClusterPushSync();
       } catch {}
     },
-    pairWhatsAppPhone: async ({ phone, customCode }) => {
+    pairWhatsAppPhone: async ({ phone, customCode, companionMode: reqCompanionMode, tenantBrand }) => {
       const settings = botDb.getSettings();
-      const companionMode = resolvePairingCompanionMode(settings.companion_mode);
+      const companionMode = reqCompanionMode || resolvePairingCompanionMode(settings.companion_mode);
       const localActive = whatsappService.getActiveSessionCount();
       const localMax = whatsappService.getMaxLocalSessionCapacity();
       const isAlreadyLocal = whatsappService.isPhonePairedLocally(phone);
       const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
       const primaryPublicUrl = resolvePrimaryPublicUrl();
+      const effectiveBrand = tenantBrand || tenantPlatform.resolveTenantBrandByPhone(phone);
 
       if (rawWorkers && !isAlreadyLocal) {
         const remoteWorkers = await clusterBalancer.getOrProbeWorkers(
@@ -3768,6 +3778,7 @@ apiRouter.use(
               customCode,
               mode: companionMode,
               primaryOrigin: primaryPublicUrl,
+              tenantBrand: effectiveBrand,
             });
             return {
               pairingCode: forwarded.code,

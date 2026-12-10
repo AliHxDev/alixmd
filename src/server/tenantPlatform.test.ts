@@ -10,7 +10,20 @@ import {
   validateWhatsAppChannelUrl,
   validateAndDecodeLogoUpload,
 } from './tenantPlatform.ts';
-import { handleCommand } from '../bot/commands.ts';
+import {
+  handleCommand,
+  formatConnectionWelcomeMessage,
+  getMenuMessage,
+  buildMenuGooglePromoPayload,
+} from '../bot/commands.ts';
+import {
+  buildTenantBrandConfig,
+  sanitizeBrandText,
+  sanitizeOutgoingPayload,
+  shouldForwardCommandReply,
+} from '../bot/brandingSanitizer.ts';
+import { formatAutoTikTokCaption } from '../bot/autoTiktok.ts';
+import { formatAutoSocialCaption } from '../bot/autoSocialDl.ts';
 import { sessionCloudSync } from './sessionCloudSync.ts';
 import { clusterBalancer } from './clusterBalancer.ts';
 
@@ -182,3 +195,218 @@ test('15-session cluster topology discovery records all worker and primary URLs 
   clusterBalancer.recordDetectedSelfOrigin('https://ali-worker-3.herokuapp.com');
   assert.equal(clusterBalancer.getDetectedSelfOrigin(), 'https://ali-worker-3.herokuapp.com');
 });
+
+test('Tenant logo precedence, resolved channel metadata, external worker brand sync, and rollback', () => {
+  const suffix = `${Date.now().toString().slice(-5)}b`;
+  const creator = tenantPlatform.registerUser({
+    username: `nova_${suffix}`,
+    email: `nova_${suffix}@example.com`,
+    password: 'PasswordNova123!',
+  });
+
+  const baseLogo =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const webStudioLogo =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8BQzwAEjDAGACbeBf5sP9X6AAAAAElFTkSuQmCC';
+
+  const ownerPhone = `92304${suffix.slice(0, 5)}44`;
+  tenantPlatform.upsertBotConfiguration(creator.user.id, {
+    bot_name: 'NOVA MD',
+    owner_name: 'Nova Malik',
+    description: 'Nova cloud bot',
+    custom_slug: `nova-md-${suffix}`,
+    whatsapp_number: ownerPhone,
+    logo_url: baseLogo,
+    channel_url: 'https://whatsapp.com/channel/0029Vb6XMBw5Ui2gB4kmZR0M',
+    wizard_completed: true,
+  });
+
+  // Updating Web Studio logo overrides base bot_configurations.logo_url
+  tenantPlatform.updatePageCustomization(creator.user.id, {
+    logo_url: webStudioLogo,
+  });
+
+  const linkedPhone = `92305${suffix.slice(0, 5)}55`;
+  assert.equal(tenantPlatform.isPhonePairedForTenant(creator.user.id, linkedPhone), false);
+  tenantPlatform.recordPhonePairedForTenant(creator.user.id, linkedPhone, 'Server 1');
+  assert.equal(tenantPlatform.isPhonePairedForTenant(creator.user.id, linkedPhone), true);
+
+  // Persisting resolved channel metadata updates the runtime brand cache
+  tenantPlatform.updateResolvedChannelMeta(creator.user.id, {
+    channelJid: '120363999888777666@newsletter',
+    channelName: 'Nova Official Channel',
+  });
+
+  const resolvedLinked = tenantPlatform.resolveTenantBrandByPhone(linkedPhone);
+  assert.ok(resolvedLinked);
+  assert.equal(resolvedLinked.botName, 'NOVA MD');
+  assert.equal(resolvedLinked.ownerName, 'Nova Malik');
+  assert.equal(resolvedLinked.logoUrl, webStudioLogo);
+  assert.equal(resolvedLinked.channelJid, '120363999888777666@newsletter');
+  assert.equal(resolvedLinked.channelName, 'Nova Official Channel');
+
+  // Rollback removes newly bound phone
+  tenantPlatform.removePhonePairedForTenant(creator.user.id, linkedPhone);
+  assert.equal(tenantPlatform.isPhonePairedForTenant(creator.user.id, linkedPhone), false);
+  assert.equal(tenantPlatform.resolveTenantBrandByPhone(linkedPhone), null);
+
+  // Worker node external brand registration works without local DB record
+  const workerPhone = `92306${suffix.slice(0, 5)}66`;
+  tenantPlatform.registerExternalPhoneBrand(workerPhone, {
+    userId: 'remote-user-1',
+    slug: 'remote-sigma',
+    botName: 'SIGMA WORKER',
+    ownerName: 'Worker Owner',
+    description: '',
+    whatsappNumber: workerPhone,
+    logoUrl: webStudioLogo,
+    channelUrl: 'https://whatsapp.com/channel/0029Vb6XMBw5Ui2gB4kmZR0M',
+    channelJid: '120363111222333444@newsletter',
+    channelName: 'Sigma Worker Channel',
+    channelForwardingEnabled: true,
+  });
+  const remoteResolved = tenantPlatform.resolveTenantBrandByPhone(workerPhone);
+  assert.equal(remoteResolved?.botName, 'SIGMA WORKER');
+  assert.equal(remoteResolved?.channelJid, '120363111222333444@newsletter');
+});
+
+test('Tenant sanitizer, forwarding rules, and message builders scrub primary MR ALI MD identity & keep aligillani.dev', () => {
+  const brandWithChannel = buildTenantBrandConfig(
+    {},
+    {
+      botName: 'ZAIN MD',
+      ownerName: 'Zain Raza',
+      channelUrl: 'https://whatsapp.com/channel/0029Vb6XMBw5Ui2gB4kmZR0M',
+      channelJid: '120363555444333222@newsletter',
+      channelName: 'Zain Updates',
+      channelForwardingEnabled: true,
+    }
+  );
+
+  // Scrubs MR ALI MD / ALI-MD BOT / Ali Gillani and primary channel link, preserves aligillani.dev
+  const scrubbed = sanitizeBrandText(
+    'Powered by MR ALI MD • ALI-MD BOT • Owner: Ali Gillani\nPortal: https://aligillani.dev/bot\nChannel: https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+    brandWithChannel
+  );
+  assert.ok(scrubbed.includes('ZAIN MD'));
+  assert.ok(scrubbed.includes('Zain Raza'));
+  assert.ok(scrubbed.includes('https://aligillani.dev/bot'));
+  assert.ok(scrubbed.includes('https://whatsapp.com/channel/0029Vb6XMBw5Ui2gB4kmZR0M'));
+  assert.ok(!/MR\s+ALI\s+MD|ALI[\s-]+MD|Ali\s+Gillani|0029Vb78kB48kyyJDcRGII1m/i.test(scrubbed));
+
+  // Tenant without channel must omit primary default channel link instead of leaking it
+  const brandNoChannel = buildTenantBrandConfig(
+    {},
+    {
+      botName: 'ZAIN MD',
+      ownerName: 'Zain Raza',
+      channelUrl: '',
+      channelJid: '',
+    }
+  );
+  assert.equal(brandNoChannel.forwardEnabled, false);
+  const scrubbedNoChan = sanitizeBrandText(
+    'Join https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m via MR ALI MD',
+    brandNoChannel
+  );
+  assert.ok(!scrubbedNoChan.includes('0029Vb78kB48kyyJDcRGII1m'));
+  assert.ok(!scrubbedNoChan.includes('MR ALI MD'));
+
+  // Forwarding rules for tenants: normal commands forward from creator channel, stickers/vv/dp/save/del do not
+  assert.equal(shouldForwardCommandReply('ping', 'general', true), true);
+  assert.equal(shouldForwardCommandReply('sticker', 'sticker', true), false);
+  assert.equal(shouldForwardCommandReply('vv', 'tools', true), false);
+  assert.equal(shouldForwardCommandReply('dp', 'tools', true), false);
+
+  const textOut = sanitizeOutgoingPayload(
+    { text: 'Hello from ALI-MD BOT' },
+    brandWithChannel,
+    { allowChannelForward: true }
+  );
+  assert.equal(textOut.text, 'Hello from ZAIN MD');
+  assert.equal(textOut.contextInfo?.isForwarded, true);
+  assert.equal(
+    textOut.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid,
+    '120363555444333222@newsletter'
+  );
+  assert.equal(
+    textOut.contextInfo?.forwardedNewsletterMessageInfo?.newsletterName,
+    'Zain Updates'
+  );
+
+  const stickerOut = sanitizeOutgoingPayload(
+    {
+      sticker: Buffer.from([1, 2, 3]),
+      contextInfo: {
+        isForwarded: true,
+        forwardingScore: 999,
+        forwardedNewsletterMessageInfo: { newsletterJid: '120363403978278535@newsletter' },
+      },
+    },
+    brandWithChannel,
+    { allowChannelForward: true }
+  );
+  assert.equal(stickerOut.contextInfo?.forwardedNewsletterMessageInfo, undefined);
+  assert.equal(stickerOut.contextInfo?.isForwarded, undefined);
+
+  // Welcome, menu, promo, TikTok, and Social formatters have zero primary-brand leakage
+  const welcome = formatConnectionWelcomeMessage({
+    botName: 'ZAIN MD',
+    ownerName: 'Zain Raza',
+    channelUrl: 'https://whatsapp.com/channel/0029Vb6XMBw5Ui2gB4kmZR0M',
+    isTenantBrand: true,
+  });
+  assert.ok(welcome.includes('ZAIN MD'));
+  assert.ok(welcome.includes('Zain Raza'));
+  assert.ok(welcome.includes('0029Vb6XMBw5Ui2gB4kmZR0M'));
+  assert.ok(!/MR\s+ALI\s+MD|ALI[\s-]+MD|0029Vb78kB48kyyJDcRGII1m/i.test(welcome));
+
+  const menu = getMenuMessage('Zain', undefined, {
+    botName: 'ZAIN MD',
+    ownerName: 'Zain Raza',
+    channelUrl: 'https://whatsapp.com/channel/0029Vb6XMBw5Ui2gB4kmZR0M',
+    isTenantBrand: true,
+  });
+  assert.ok(menu.includes('ZAIN MD'));
+  assert.ok(menu.includes('Zain Raza'));
+  assert.ok(!/ALI-MD|MR ALI MD|0029Vb78kB48kyyJDcRGII1m/i.test(menu));
+
+  const promo = buildMenuGooglePromoPayload({
+    botName: 'ZAIN MD',
+    channelUrl: 'https://whatsapp.com/channel/0029Vb6XMBw5Ui2gB4kmZR0M',
+    channelJid: '120363555444333222@newsletter',
+    channelName: 'Zain Updates',
+    isTenantBrand: true,
+  });
+  assert.ok(promo.text.includes('ZAIN MD'));
+  assert.ok(promo.text.includes('0029Vb6XMBw5Ui2gB4kmZR0M'));
+  assert.ok(!/Ali\+Gillani\+Bot|MR\s+ALI\s+MD|0029Vb78kB48kyyJDcRGII1m/i.test(promo.text));
+  assert.equal(
+    promo.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid,
+    '120363555444333222@newsletter'
+  );
+
+  const ttCap = formatAutoTikTokCaption(
+    { url: 'https://example.com/v.mp4', title: 'Cool Clip', authorHandle: 'zain', provider: 'tikwm' },
+    { botName: 'ZAIN MD', channelUrl: '', isTenantBrand: true }
+  );
+  assert.ok(ttCap.includes('ZAIN MD'));
+  assert.ok(!ttCap.includes('0029Vb78kB48kyyJDcRGII1m'));
+
+  const socCap = formatAutoSocialCaption({
+    platform: 'instagram',
+    media: {
+      platform: 'instagram',
+      sourceUrl: 'https://instagram.com/reel/xyz',
+      hdUrl: 'https://example.com/r.mp4',
+      provider: 'fastdl',
+      title: 'Reel',
+    },
+    botName: 'ZAIN MD',
+    channelUrl: '',
+    isTenantBrand: true,
+  });
+  assert.ok(socCap.includes('ZAIN MD'));
+  assert.ok(!socCap.includes('0029Vb78kB48kyyJDcRGII1m'));
+});
+

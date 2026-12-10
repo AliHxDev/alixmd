@@ -15,6 +15,13 @@ import os from 'node:os';
 import assert from 'node:assert';
 import zlib from 'node:zlib';
 import pino from 'pino';
+import {
+  buildBrandConfig,
+  sanitizeBrandText,
+  sanitizeOutgoingPayload,
+  sanitizeOutgoingMessageProto,
+  type BrandConfig,
+} from '../bot/brandingSanitizer.ts';
 
 const hostRequire = createRequire(import.meta.url);
 
@@ -1700,6 +1707,9 @@ export async function executeJsCommand(
     ownerName: string;
     uptimeSec: number;
     formattedUptime: string;
+    brandConfig?: BrandConfig | null;
+    allowChannelForward?: boolean;
+    preserveChannelData?: boolean;
     onMessageSent?: (sentId: string, text: string) => void;
   }
 ): Promise<string | null> {
@@ -1738,16 +1748,28 @@ export async function executeJsCommand(
     }
   };
 
+  const activeBrand: BrandConfig =
+    botContext.brandConfig ||
+    buildBrandConfig({
+      bot_name: botContext.botName,
+      owner_name: botContext.ownerName,
+    });
+  const sanitizeOpts = {
+    allowChannelForward: botContext.allowChannelForward !== false,
+    preserveChannelData: Boolean(botContext.preserveChannelData),
+  };
+
   // Safe wrapper for sock to avoid leaking private credentials while supporting all Baileys features
   const safeSock = new Proxy(sock, {
     get(target, prop: string | symbol, receiver) {
       if (prop === 'sendMessage') {
         return async (jid: string, content: any, options: any = {}) => {
           alreadySent = true;
-          if (content && typeof content.text === 'string') {
-            sentText = content.text;
-          } else if (content && typeof content.caption === 'string') {
-            sentText = content.caption;
+          const sanitizedContent = sanitizeOutgoingPayload(content, activeBrand, sanitizeOpts);
+          if (sanitizedContent && typeof sanitizedContent.text === 'string') {
+            sentText = sanitizedContent.text;
+          } else if (sanitizedContent && typeof sanitizedContent.caption === 'string') {
+            sentText = sanitizedContent.caption;
           }
 
           const actualOptions = { ...options };
@@ -1756,12 +1778,20 @@ export async function executeJsCommand(
             actualOptions.quoted = (actualOptions.quoted as any).raw;
           }
 
-          const sent = await target.sendMessage(jid, content, actualOptions);
+          const sent = await target.sendMessage(jid, sanitizedContent, actualOptions);
           if (sent?.key?.id && botContext.onMessageSent) {
             const preview =
-              content?.text ||
-              content?.caption ||
-              (content?.image ? '[Image]' : content?.video ? '[Video]' : content?.audio ? '[Audio]' : content?.document ? '[Document]' : '[Media]');
+              sanitizedContent?.text ||
+              sanitizedContent?.caption ||
+              (sanitizedContent?.image
+                ? '[Image]'
+                : sanitizedContent?.video
+                ? '[Video]'
+                : sanitizedContent?.audio
+                ? '[Audio]'
+                : sanitizedContent?.document
+                ? '[Document]'
+                : '[Media]');
             botContext.onMessageSent(sent.key.id, preview);
           }
           return sent;
@@ -1770,11 +1800,12 @@ export async function executeJsCommand(
       if (prop === 'relayMessage') {
         return async (jid: string, msgProto: any, relayOpts: any = {}) => {
           alreadySent = true;
+          const sanitizedProto = sanitizeOutgoingMessageProto(msgProto, activeBrand, sanitizeOpts);
           const sentId = relayOpts?.messageId || `relay_${Date.now()}`;
           if (botContext.onMessageSent) {
             botContext.onMessageSent(sentId, sentText || '[Interactive Buttons]');
           }
-          return await target.relayMessage(jid, msgProto, relayOpts);
+          return await target.relayMessage(jid, sanitizedProto, relayOpts);
         };
       }
       if (prop === 'user') {

@@ -21,6 +21,7 @@ import baileysPkg, {
 import {
   CONNECTION_WELCOME_MESSAGE,
   CONNECTION_WELCOME_IMAGE_URL,
+  formatConnectionWelcomeMessage,
   extractMessageContentText,
   handleCommand,
   isMenuCommand,
@@ -54,7 +55,13 @@ import {
   isBotGroupAdmin,
   isGroupAdminProtectedCommand,
 } from '../bot/folderCommandExecutor.ts';
-import { shouldForwardCommandReply } from '../bot/brandingSanitizer.ts';
+import {
+  buildTenantBrandConfig,
+  sanitizeBrandText,
+  sanitizeOutgoingPayload,
+  shouldForwardCommandReply,
+  shouldPreserveChannelData,
+} from '../bot/brandingSanitizer.ts';
 import {
   CHANNEL_AUTO_REACT_SETTING_KEY,
   normalizeChannelAutoReactConfig,
@@ -211,7 +218,7 @@ import {
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 import { keepAliveService } from './keepAlive.ts';
-import { tenantPlatform } from './tenantPlatform.ts';
+import { tenantPlatform, type TenantRuntimeBrand } from './tenantPlatform.ts';
 
 // Optimize libvips (Sharp) native memory footprint for 512MB Render containers
 sharp.cache(false);
@@ -3776,13 +3783,246 @@ class WhatsAppService {
     );
   }
 
-  private async sendInstantWelcomeMessage(sock: WASocket, targetJid: string): Promise<void> {
-    const configuredWelcomeImg = (botDb.getSettings().menu_image_url || CONNECTION_WELCOME_IMAGE_URL).trim();
+  private getMenuImageCacheKey(rawSrc: string): string {
+    const clean = String(rawSrc || '').trim();
+    if (!clean) return 'default';
+    if (clean.startsWith('data:') || clean.length > 180) {
+      const digest = crypto.createHash('sha1').update(clean).digest('hex').slice(0, 14);
+      return `img_${digest}`;
+    }
+    return clean;
+  }
+
+  private resolveSessionBranding(phoneOverride?: string | null, sock?: WASocket | null) {
+    const cleanPhone =
+      String(
+        phoneOverride ||
+          (sock as any)?.__sessionPhoneOverride ||
+          (sock?.user?.id ? sock.user.id.split(':')[0].split('@')[0] : '') ||
+          this.phoneNumber ||
+          ''
+      ).replace(/\D/g, '') || '';
+    const globalSettings = botDb.getSettings();
+    const sessionPrefs = botDb.getSessionFeaturePrefs(cleanPhone);
+    const tenantBrand = cleanPhone ? tenantPlatform.resolveTenantBrandByPhone(cleanPhone) : null;
+    const effectivePrefix = sessionPrefs.customPrefix || globalSettings.prefix || '.';
+    const effectiveBotName =
+      sessionPrefs.customBotName ||
+      tenantBrand?.botName ||
+      globalSettings.bot_name ||
+      'MR ALI MD';
+    const effectiveOwnerName =
+      sessionPrefs.customOwnerName ||
+      tenantBrand?.ownerName ||
+      globalSettings.owner_name ||
+      'ALI-MD Owner';
+    const effectiveMenuImageUrl = tenantBrand
+      ? (tenantBrand.logoUrl || DEFAULT_MENU_IMAGE_URL).trim()
+      : (globalSettings.menu_image_url || DEFAULT_MENU_IMAGE_URL).trim();
+    const effectiveChannelUrl = tenantBrand
+      ? (tenantBrand.channelUrl || '').trim()
+      : this.getPrimaryChannelUrl();
+    let effectiveChannelJid = normalizeNewsletterJid(
+      tenantBrand ? tenantBrand.channelJid : globalSettings.menu_forward_channel_jid
+    );
+    if (effectiveChannelJid === '120363403978278535@newsletter') {
+      effectiveChannelJid = '';
+    }
+    const effectiveChannelName = (
+      (tenantBrand
+        ? tenantBrand.channelName || tenantBrand.botName
+        : globalSettings.menu_forward_channel_name || globalSettings.bot_name) ||
+      effectiveBotName ||
+      'Official WhatsApp Channel'
+    ).trim();
+    const channelForwardingEnabled = tenantBrand
+      ? Boolean(tenantBrand.channelForwardingEnabled && (effectiveChannelUrl || effectiveChannelJid))
+      : globalSettings.menu_forward_channel_enabled !== 'false';
+
+    return {
+      cleanPhone,
+      globalSettings,
+      sessionPrefs,
+      tenantBrand,
+      effectivePrefix,
+      effectiveBotName,
+      effectiveOwnerName,
+      effectiveMenuImageUrl,
+      effectiveChannelUrl,
+      effectiveChannelJid,
+      effectiveChannelName,
+      channelForwardingEnabled,
+    };
+  }
+
+  private async ensureTenantChannelResolved(
+    sock: WASocket | null | undefined,
+    tenantBrand: TenantRuntimeBrand,
+    timeoutMs: number = 4500
+  ): Promise<{ channelJid: string; channelName: string; channelUrl: string }> {
+    const channelUrl = (tenantBrand.channelUrl || '').trim();
+    let channelJid = normalizeNewsletterJid(tenantBrand.channelJid);
+    if (channelJid === '120363403978278535@newsletter') {
+      channelJid = '';
+    }
+    let channelName = (tenantBrand.channelName || tenantBrand.botName || 'Official WhatsApp Channel').trim();
+
+    if (channelJid && channelJid.endsWith('@newsletter')) {
+      return { channelJid, channelName, channelUrl };
+    }
+    if (!channelUrl) {
+      return { channelJid: '', channelName, channelUrl: '' };
+    }
+
+    try {
+      const parsedLink = parseAutoJoinLink(channelUrl);
+      const parsedResolvedJid = normalizeNewsletterJid(parsedLink.resolvedJid);
+      if (
+        parsedLink.valid &&
+        parsedResolvedJid &&
+        parsedResolvedJid !== '120363403978278535@newsletter'
+      ) {
+        channelJid = parsedResolvedJid;
+        tenantPlatform.updateResolvedChannelMeta(tenantBrand.userId, { channelJid, channelName });
+        return { channelJid, channelName, channelUrl };
+      }
+
+      const candidateSockets: WASocket[] = [];
+      const seenSocks = new Set<WASocket>();
+      const pushSock = (s?: WASocket | null) => {
+        if (s && !seenSocks.has(s)) {
+          seenSocks.add(s);
+          candidateSockets.push(s);
+        }
+      };
+      pushSock(sock);
+      for (const live of this.getAllLiveConnectedSockets()) {
+        pushSock(live.sock);
+      }
+      pushSock(this.getAnyOpenNewsletterSocket(sock));
+
+      if (candidateSockets.length > 0 && parsedLink.valid && parsedLink.inviteCode) {
+        for (const candidateSock of candidateSockets) {
+          const resolved = await this.queryNewsletterInviteMultiStrategy(
+            candidateSock,
+            parsedLink.inviteCode,
+            channelName,
+            timeoutMs
+          );
+          if (resolved?.jid && resolved.jid.endsWith('@newsletter')) {
+            channelJid = resolved.jid;
+            if (resolved.name) {
+              channelName = resolved.name;
+            }
+            tenantPlatform.updateResolvedChannelMeta(tenantBrand.userId, {
+              channelJid,
+              channelName,
+            });
+            void (candidateSock as any).newsletterFollow?.(channelJid).catch(() => {});
+            return { channelJid, channelName, channelUrl };
+          }
+        }
+      }
+    } catch {}
+
+    return { channelJid, channelName, channelUrl };
+  }
+
+  private buildBrandForwardContextInfo(params: {
+    channelJid?: string | null;
+    channelName?: string | null;
+    channelUrl?: string | null;
+    botName?: string | null;
+    serverMessageId?: number;
+  }): any {
+    const cleanJid = normalizeNewsletterJid(params.channelJid || '');
+    const cleanUrl = String(params.channelUrl || '').trim();
+    const cleanName = String(params.channelName || params.botName || 'Official WhatsApp Channel').trim();
+    const cleanBot = String(params.botName || cleanName).trim();
+
+    if (cleanJid && cleanJid.endsWith('@newsletter')) {
+      return {
+        forwardingScore: 999,
+        isForwarded: true,
+        forwardedNewsletterMessageInfo: {
+          newsletterJid: cleanJid,
+          newsletterName: cleanName,
+          serverMessageId: params.serverMessageId || 100,
+          contentType: 1,
+        },
+      };
+    }
+
+    if (cleanUrl) {
+      return {
+        forwardingScore: 999,
+        isForwarded: true,
+        externalAdReply: {
+          title: cleanName,
+          body: cleanBot,
+          sourceUrl: cleanUrl,
+          mediaType: 1,
+        },
+      };
+    }
+
+    return undefined;
+  }
+
+  private async sendInstantWelcomeMessage(
+    sock: WASocket,
+    targetJid: string,
+    phoneOverride?: string
+  ): Promise<void> {
+    const branding = this.resolveSessionBranding(phoneOverride, sock);
+    const tenantBrand = branding.tenantBrand;
+    const configuredWelcomeImg = tenantBrand
+      ? (tenantBrand.logoUrl || CONNECTION_WELCOME_IMAGE_URL).trim()
+      : (branding.globalSettings.menu_image_url || CONNECTION_WELCOME_IMAGE_URL).trim();
+    const welcomeCaption = tenantBrand
+      ? formatConnectionWelcomeMessage({
+          botName: branding.effectiveBotName,
+          ownerName: branding.effectiveOwnerName,
+          prefix: branding.effectivePrefix,
+          channelUrl: branding.effectiveChannelUrl,
+          isTenantBrand: true,
+        })
+      : branding.effectiveBotName !== 'MR ALI MD' || branding.effectivePrefix !== '.'
+        ? formatConnectionWelcomeMessage({
+            botName: branding.effectiveBotName,
+            ownerName: branding.effectiveOwnerName,
+            prefix: branding.effectivePrefix,
+          })
+        : CONNECTION_WELCOME_MESSAGE;
+
+    let welcomeContextInfo: any = undefined;
+    if (branding.channelForwardingEnabled) {
+      if (tenantBrand) {
+        let resolvedChannelJid = branding.effectiveChannelJid;
+        let resolvedChannelName = branding.effectiveChannelName;
+        if ((!resolvedChannelJid || !resolvedChannelJid.endsWith('@newsletter')) && branding.effectiveChannelUrl) {
+          const resolved = await this.ensureTenantChannelResolved(sock, tenantBrand, 2500).catch(() => null);
+          if (resolved?.channelJid) {
+            resolvedChannelJid = resolved.channelJid;
+            resolvedChannelName = resolved.channelName || resolvedChannelName;
+          }
+        }
+        welcomeContextInfo = this.buildBrandForwardContextInfo({
+          channelJid: resolvedChannelJid,
+          channelName: resolvedChannelName,
+          channelUrl: branding.effectiveChannelUrl,
+          botName: branding.effectiveBotName,
+        });
+      } else {
+        welcomeContextInfo = this.getChannelForwardContextInfo(branding.effectiveBotName);
+      }
+    }
+
     let welcomeImgBuffer: Buffer | null = null;
     try {
       welcomeImgBuffer = await withTimeout(
         resolveImageBuffer(configuredWelcomeImg),
-        2000,
+        2500,
         'Welcome image resolve timeout'
       );
     } catch {
@@ -3794,8 +4034,9 @@ class WhatsAppService {
         const sentWelcome = await withTimeout(
           this.sendCachedBannerReply(sock, targetJid, {
             imageBuffer: welcomeImgBuffer,
-            cacheKey: configuredWelcomeImg,
-            caption: CONNECTION_WELCOME_MESSAGE,
+            cacheKey: this.getMenuImageCacheKey(configuredWelcomeImg),
+            caption: welcomeCaption,
+            ...(welcomeContextInfo ? { contextInfo: welcomeContextInfo } : {}),
           }),
           7500,
           'Welcome image send timeout'
@@ -3810,7 +4051,10 @@ class WhatsAppService {
     }
 
     const sentText = await withTimeout(
-      sock.sendMessage(targetJid, { text: CONNECTION_WELCOME_MESSAGE }),
+      sock.sendMessage(targetJid, {
+        text: welcomeCaption,
+        ...(welcomeContextInfo ? { contextInfo: welcomeContextInfo } : {}),
+      }),
       8000,
       'Welcome text send timeout'
     );
@@ -3819,7 +4063,7 @@ class WhatsAppService {
     }
   }
 
-  private warmUpSocketForInstantMenu(sock: WASocket): void {
+  private warmUpSocketForInstantMenu(sock: WASocket, phoneOverride?: string): void {
     // 1. Immediately flush Baileys initial event buffer so live commands & welcomes are never held back
     for (const delay of [50, 450]) {
       const flushTimer = setTimeout(() => {
@@ -3832,16 +4076,23 @@ class WhatsAppService {
 
     // 2. Pre-warm configured menu banner & resolve official WhatsApp channel JID after welcome send
     const warmTimer = setTimeout(async () => {
+      const branding = this.resolveSessionBranding(phoneOverride, sock);
       try {
-        await this.ensureForwardChannelResolved(sock, 5000);
+        if (branding.tenantBrand) {
+          if (branding.tenantBrand.channelUrl && !branding.effectiveChannelJid) {
+            await this.ensureTenantChannelResolved(sock, branding.tenantBrand, 5000);
+          }
+        } else {
+          await this.ensureForwardChannelResolved(sock, 5000);
+        }
       } catch {}
       try {
-        const settings = botDb.getSettings();
-        if (settings.menu_image_enabled === 'false') return;
-        const menuUrl = (settings.menu_image_url || DEFAULT_MENU_IMAGE_URL).trim();
+        const hasTenantLogo = Boolean(branding.tenantBrand?.logoUrl);
+        if (!hasTenantLogo && branding.globalSettings.menu_image_enabled === 'false') return;
+        const menuUrl = branding.effectiveMenuImageUrl;
         const buf = await resolveImageBuffer(menuUrl);
         if (buf && buf.length > 0) {
-          await this.getOrPrepareImageMessage(sock, buf, menuUrl);
+          await this.getOrPrepareImageMessage(sock, buf, this.getMenuImageCacheKey(menuUrl));
         }
       } catch {}
     }, 1500);
@@ -3850,9 +4101,16 @@ class WhatsAppService {
     // 3. Secondary retry at 6.5s in case MEX was not yet ready at 1.5s post-connect
     const retryChannelTimer = setTimeout(async () => {
       try {
-        const curJid = normalizeNewsletterJid(botDb.getSettings().menu_forward_channel_jid);
-        if (!curJid || curJid === '120363403978278535@newsletter') {
-          await this.ensureForwardChannelResolved(sock, 5000);
+        const branding = this.resolveSessionBranding(phoneOverride, sock);
+        if (branding.tenantBrand) {
+          if (branding.tenantBrand.channelUrl && !branding.effectiveChannelJid) {
+            await this.ensureTenantChannelResolved(sock, branding.tenantBrand, 5000);
+          }
+        } else {
+          const curJid = normalizeNewsletterJid(botDb.getSettings().menu_forward_channel_jid);
+          if (!curJid || curJid === '120363403978278535@newsletter') {
+            await this.ensureForwardChannelResolved(sock, 5000);
+          }
         }
       } catch {}
     }, 6500);
@@ -4394,6 +4652,8 @@ class WhatsAppService {
       prefix: string;
       imageBuffer?: Buffer | null;
       imageCacheKey?: string;
+      channelUrl?: string;
+      isTenantBrand?: boolean;
       contextInfo?: any;
       quoted?: any;
     }
@@ -4407,7 +4667,7 @@ class WhatsAppService {
         sharedImageMsg = await this.getOrPrepareImageMessage(
           sock,
           options.imageBuffer,
-          options.imageCacheKey
+          this.getMenuImageCacheKey(options.imageCacheKey || '')
         );
       }
 
@@ -4418,7 +4678,9 @@ class WhatsAppService {
         customCommands: customCmds,
       });
 
-      const waChannelUrl = this.getPrimaryChannelUrl();
+      const waChannelUrl = options.isTenantBrand
+        ? String(options.channelUrl || '').trim()
+        : String(options.channelUrl || this.getPrimaryChannelUrl()).trim();
       const cards = uniformCards.map((card) => {
         const headerObj: any = sharedImageMsg
           ? {
@@ -4433,6 +4695,33 @@ class WhatsAppService {
               hasMediaAttachment: false,
             };
 
+        const cardButtons: any[] = [
+          {
+            name: 'quick_reply',
+            buttonParamsJson: JSON.stringify({
+              display_text: card.buttonLabel,
+              id: card.buttonId,
+            }),
+          },
+          {
+            name: 'quick_reply',
+            buttonParamsJson: JSON.stringify({
+              display_text: '📚 All Menu',
+              id: `${options.prefix}menu`,
+            }),
+          },
+        ];
+        if (waChannelUrl) {
+          cardButtons.push({
+            name: 'cta_url',
+            buttonParamsJson: JSON.stringify({
+              display_text: '🟢 WA Channel',
+              url: waChannelUrl,
+              merchant_url: waChannelUrl,
+            }),
+          });
+        }
+
         return proto.Message.InteractiveMessage.create({
           header: proto.Message.InteractiveMessage.Header.create(headerObj),
           body: proto.Message.InteractiveMessage.Body.create({
@@ -4442,30 +4731,7 @@ class WhatsAppService {
             text: card.footerText,
           }),
           nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
-            buttons: [
-              {
-                name: 'quick_reply',
-                buttonParamsJson: JSON.stringify({
-                  display_text: card.buttonLabel,
-                  id: card.buttonId,
-                }),
-              },
-              {
-                name: 'quick_reply',
-                buttonParamsJson: JSON.stringify({
-                  display_text: '📚 All Menu',
-                  id: `${options.prefix}menu`,
-                }),
-              },
-              {
-                name: 'cta_url',
-                buttonParamsJson: JSON.stringify({
-                  display_text: '🟢 WA Channel',
-                  url: waChannelUrl,
-                  merchant_url: waChannelUrl,
-                }),
-              },
-            ],
+            buttons: cardButtons,
           }),
         });
       });
@@ -4745,7 +5011,7 @@ class WhatsAppService {
           this.addLog('Your bot is successfully connected and operational 24/7! ✅', 'success');
 
           // Immediately flush initial event buffer & pre-warm menu banner upload for 0ms first .menu!
-          this.warmUpSocketForInstantMenu(sock);
+          this.warmUpSocketForInstantMenu(sock, this.phoneNumber || cleanMePhone || undefined);
           scheduleSessionBackupSync(true);
 
           // Send automatic connection message once per session (non-blocking so commands are never queued behind it)
@@ -4766,9 +5032,10 @@ class WhatsAppService {
               );
             }
             const targetWelcomeJid = this.userJid;
+            const welcomePhone = this.phoneNumber || cleanMePhone || undefined;
             void (async () => {
               try {
-                await this.sendInstantWelcomeMessage(sock, targetWelcomeJid);
+                await this.sendInstantWelcomeMessage(sock, targetWelcomeJid, welcomePhone);
                 this.addLog('Automatic welcome message with portrait image sent to paired WhatsApp account.', 'success');
               } catch (err: any) {
                 this.addLog(`Welcome message notice: ${err.message}`, 'warn');
@@ -5402,6 +5669,7 @@ class WhatsAppService {
     effectiveBotName: string;
     configuredPrefix: string;
     senderName: string;
+    sessionPhone?: string;
     notifyOnError?: boolean;
   }): Promise<void> {
     const {
@@ -5412,6 +5680,7 @@ class WhatsAppService {
       effectiveBotName,
       configuredPrefix,
       senderName,
+      sessionPhone,
       notifyOnError = false,
     } = params;
 
@@ -5420,16 +5689,21 @@ class WhatsAppService {
 
       const result = await this.mediaDownloadLimiter.run(() => resolveAndDownloadTikTok(tiktokUrl));
       const { media } = result;
-      const settings = botDb.getSettings();
-      const channelUrl = this.getPrimaryChannelUrl();
-      const channelName =
-        (settings.menu_forward_channel_name || '').trim() ||
-        effectiveBotName ||
-        'Ali Gillani Official';
-      const channelButtons = [
-        buildViewChannelInteractiveButton(channelUrl, '🟢 Follow Channel'),
-        buildViewChannelInteractiveButton(channelUrl, '📢 View Channel'),
-      ];
+      const branding = this.resolveSessionBranding(sessionPhone, sock);
+      const settings = branding.globalSettings;
+      const isTenant = Boolean(branding.tenantBrand);
+      const channelUrl = branding.effectiveChannelUrl;
+      const channelName = isTenant
+        ? (branding.tenantBrand?.channelName || branding.tenantBrand?.botName || effectiveBotName).trim()
+        : (settings.menu_forward_channel_name || '').trim() ||
+          effectiveBotName ||
+          'Ali Gillani Official';
+      const channelButtons = channelUrl
+        ? [
+            buildViewChannelInteractiveButton(channelUrl, '🟢 Follow Channel'),
+            buildViewChannelInteractiveButton(channelUrl, '📢 View Channel'),
+          ]
+        : [];
 
       // Handle TikTok Photo Slideshow posts with Follow/View Channel buttons attached directly to the photo post
       if (result.kind === 'slideshow' && result.images && result.images.length > 0) {
@@ -5441,6 +5715,7 @@ class WhatsAppService {
           omitFooter: true,
           channelUrl,
           channelName,
+          isTenantBrand: isTenant,
         });
         const fullCaption = formatAutoTikTokCaption(media, {
           botName: effectiveBotName,
@@ -5449,12 +5724,13 @@ class WhatsAppService {
           slideCount: result.images.length,
           channelUrl,
           channelName,
+          isTenantBrand: isTenant,
         });
         const footerText = `⚡ Auto TikTok Slideshow • Turn off: ${configuredPrefix}autotiktok off`;
 
         for (let i = 0; i < result.images.length; i++) {
           let sent: any = null;
-          if (i === 0) {
+          if (i === 0 && channelButtons.length > 0) {
             sent = await this.sendInteractiveMessage(sock, remoteJid, {
               bodyText: interactiveCaption,
               footer: footerText,
@@ -5502,18 +5778,22 @@ class WhatsAppService {
           omitFooter: true,
           channelUrl,
           channelName,
+          isTenantBrand: isTenant,
         });
         const footerText = `⚡ Auto TikTok ${vid.isHd ? 'HD' : 'SD'} • Turn off: ${configuredPrefix}autotiktok off`;
 
-        const interactiveSent = await this.sendInteractiveMessage(sock, remoteJid, {
-          bodyText: interactiveCaption,
-          footer: footerText,
-          videoBuffer: vid.buffer,
-          videoMimetype: 'video/mp4',
-          requireMedia: true,
-          buttons: channelButtons,
-          quoted: msg,
-        });
+        const interactiveSent =
+          channelButtons.length > 0
+            ? await this.sendInteractiveMessage(sock, remoteJid, {
+                bodyText: interactiveCaption,
+                footer: footerText,
+                videoBuffer: vid.buffer,
+                videoMimetype: 'video/mp4',
+                requireMedia: true,
+                buttons: channelButtons,
+                quoted: msg,
+              })
+            : null;
         if (interactiveSent?.key?.id) {
           return interactiveSent;
         }
@@ -5524,6 +5804,7 @@ class WhatsAppService {
           isHd: vid.isHd,
           channelUrl,
           channelName,
+          isTenantBrand: isTenant,
         });
         const basePayload: any = {
           video: vid.buffer,
@@ -5589,6 +5870,7 @@ class WhatsAppService {
     effectiveBotName: string;
     configuredPrefix: string;
     senderName: string;
+    sessionPhone?: string;
     notifyOnError?: boolean;
   }): Promise<void> {
     const {
@@ -5599,22 +5881,28 @@ class WhatsAppService {
       effectiveBotName,
       configuredPrefix,
       senderName,
+      sessionPhone,
       notifyOnError = false,
     } = params;
     try {
       await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
       const result = await this.mediaDownloadLimiter.run(() => resolveAndDownloadSocialMedia(socialMatch));
-      const settings = botDb.getSettings();
-      const channelUrl = this.getPrimaryChannelUrl();
-      const channelName =
-        (settings.menu_forward_channel_name || '').trim() ||
-        effectiveBotName ||
-        'Ali Gillani Official';
-      const channelButtons = [
-        buildViewChannelInteractiveButton(channelUrl, '🟢 Follow Channel'),
-        buildViewChannelInteractiveButton(channelUrl, '📢 View Channel'),
-      ];
+      const branding = this.resolveSessionBranding(sessionPhone, sock);
+      const settings = branding.globalSettings;
+      const isTenant = Boolean(branding.tenantBrand);
+      const channelUrl = branding.effectiveChannelUrl;
+      const channelName = isTenant
+        ? (branding.tenantBrand?.channelName || branding.tenantBrand?.botName || effectiveBotName).trim()
+        : (settings.menu_forward_channel_name || '').trim() ||
+          effectiveBotName ||
+          'Ali Gillani Official';
+      const channelButtons = channelUrl
+        ? [
+            buildViewChannelInteractiveButton(channelUrl, '🟢 Follow Channel'),
+            buildViewChannelInteractiveButton(channelUrl, '📢 View Channel'),
+          ]
+        : [];
 
       const interactiveCaption = formatAutoSocialCaption({
         platform: result.platform,
@@ -5626,6 +5914,7 @@ class WhatsAppService {
         omitFooter: true,
         channelUrl,
         channelName,
+        isTenantBrand: isTenant,
       });
       const fullCaption = formatAutoSocialCaption({
         platform: result.platform,
@@ -5636,13 +5925,14 @@ class WhatsAppService {
         sizeBytes: result.video?.sizeBytes,
         channelUrl,
         channelName,
+        isTenantBrand: isTenant,
       });
       const footerText = `⚡ Auto-DL • Turn off: ${configuredPrefix}autodl off`;
 
       if (result.kind === 'images' && result.images && result.images.length > 0) {
         for (let i = 0; i < result.images.length; i++) {
           let sent: any = null;
-          if (i === 0) {
+          if (i === 0 && channelButtons.length > 0) {
             sent = await this.sendInteractiveMessage(sock, remoteJid, {
               bodyText: interactiveCaption,
               footer: footerText,
@@ -5684,15 +5974,18 @@ class WhatsAppService {
         ? result.video.buffer
         : { url: result.video.streamUrl };
 
-      let sent: any = await this.sendInteractiveMessage(sock, remoteJid, {
-        bodyText: interactiveCaption,
-        footer: footerText,
-        videoBuffer: videoSource,
-        videoMimetype: 'video/mp4',
-        requireMedia: true,
-        buttons: channelButtons,
-        quoted: msg,
-      });
+      let sent: any =
+        channelButtons.length > 0
+          ? await this.sendInteractiveMessage(sock, remoteJid, {
+              bodyText: interactiveCaption,
+              footer: footerText,
+              videoBuffer: videoSource,
+              videoMimetype: 'video/mp4',
+              requireMedia: true,
+              buttons: channelButtons,
+              quoted: msg,
+            })
+          : null;
 
       if (!sent?.key?.id) {
         const basePayload: any = {
@@ -7073,8 +7366,12 @@ class WhatsAppService {
           const posterDisplay = msg.pushName ? `${msg.pushName} (${posterLabel})` : posterLabel;
           const posterMentionJid = pnPoster && posterDigits ? `${posterDigits}@s.whatsapp.net` : undefined;
           const mentions = posterMentionJid ? [posterMentionJid] : [];
+          const tenantBrand = tenantPlatform.resolveTenantBrandByPhone(ownerPhone);
           const botNameForCard =
-            sessionPrefs.customBotName || botDb.getSettings().bot_name || 'MR ALI MD';
+            sessionPrefs.customBotName ||
+            tenantBrand?.botName ||
+            botDb.getSettings().bot_name ||
+            'MR ALI MD';
           const timeStr = formatBotLocalTime(new Date());
 
           let media = msg.key?.id ? getCachedGeneralMediaBuffer(msg.key.id) : null;
@@ -7205,6 +7502,7 @@ class WhatsAppService {
     effectivePrefix: string;
     effectiveBotName: string;
     effectiveOwnerName: string;
+    tenantBrand?: TenantRuntimeBrand | null;
     parsed: ParsedSessionFeatureCommand;
   }): Promise<void> {
     const {
@@ -7220,6 +7518,7 @@ class WhatsAppService {
       effectivePrefix: p,
       effectiveBotName,
       effectiveOwnerName,
+      tenantBrand,
       parsed,
     } = params;
 
@@ -7235,9 +7534,32 @@ class WhatsAppService {
     };
     const reply = async (text: string) => {
       try {
+        let finalText = text;
+        let featureCtx: any = undefined;
+        if (tenantBrand) {
+          const brandConfig = buildTenantBrandConfig(botDb.getSettings(), tenantBrand, sessionPrefs);
+          finalText = sanitizeBrandText(text, brandConfig);
+          if (tenantBrand.channelForwardingEnabled && (tenantBrand.channelUrl || tenantBrand.channelJid)) {
+            let resolvedJid = normalizeNewsletterJid(tenantBrand.channelJid);
+            let resolvedName = tenantBrand.channelName || effectiveBotName;
+            if ((!resolvedJid || !resolvedJid.endsWith('@newsletter')) && tenantBrand.channelUrl) {
+              const resolved = await this.ensureTenantChannelResolved(sock, tenantBrand, 1800).catch(() => null);
+              if (resolved?.channelJid) {
+                resolvedJid = resolved.channelJid;
+                resolvedName = resolved.channelName || resolvedName;
+              }
+            }
+            featureCtx = this.buildBrandForwardContextInfo({
+              channelJid: resolvedJid,
+              channelName: resolvedName,
+              channelUrl: tenantBrand.channelUrl,
+              botName: effectiveBotName,
+            });
+          }
+        }
         const sent = await sock.sendMessage(
           remoteJid,
-          { text },
+          { text: finalText, ...(featureCtx ? { contextInfo: featureCtx } : {}) },
           { quoted: msg }
         );
         if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
@@ -7284,6 +7606,7 @@ class WhatsAppService {
             effectiveBotName,
             configuredPrefix: p,
             senderName,
+            sessionPhone: activeSessionPhone,
             notifyOnError: true,
           });
           return;
@@ -7299,6 +7622,7 @@ class WhatsAppService {
             effectiveBotName,
             configuredPrefix: p,
             senderName,
+            sessionPhone: activeSessionPhone,
             notifyOnError: true,
           });
           return;
@@ -8487,7 +8811,7 @@ class WhatsAppService {
         }
         if (rawVal.toLowerCase() === 'reset' || rawVal.toLowerCase() === 'default') {
           savePrefs({ customBotName: '' });
-          const defName = botDb.getSettings().bot_name || 'MR ALI MD';
+          const defName = tenantBrand?.botName || botDb.getSettings().bot_name || 'MR ALI MD';
           await reply(`✅ Your bot name has been reset to default: *${defName}*`);
           return;
         }
@@ -8604,7 +8928,9 @@ class WhatsAppService {
               const prefs = botDb.getSessionFeaturePrefs(activePhone);
               if (!prefs.antiCall) return;
 
-              const effectiveBotName = prefs.customBotName || botDb.getSettings().bot_name || 'MR ALI MD';
+              const callTenantBrand = activePhone ? tenantPlatform.resolveTenantBrandByPhone(activePhone) : null;
+              const effectiveBotName =
+                prefs.customBotName || callTenantBrand?.botName || botDb.getSettings().bot_name || 'MR ALI MD';
               const ownerSelfJid = activePhone ? `${activePhone}@s.whatsapp.net` : '';
 
               for (const call of calls) {
@@ -8911,8 +9237,14 @@ class WhatsAppService {
               if (editDetails && editDetails.isEdit && u.key.remoteJid) {
                 const globalSettings = botDb.getSettings();
                 const sessionPrefs = botDb.getSessionFeaturePrefs(activeSessionPhone);
+                const editTenantBrand = activeSessionPhone
+                  ? tenantPlatform.resolveTenantBrandByPhone(activeSessionPhone)
+                  : null;
                 const effectiveBotName =
-                  sessionPrefs.customBotName || globalSettings.bot_name || 'MR ALI MD';
+                  sessionPrefs.customBotName ||
+                  editTenantBrand?.botName ||
+                  globalSettings.bot_name ||
+                  'MR ALI MD';
                 void this.handleIncomingMessageEdit({
                   sock,
                   msg: syntheticMsg,
@@ -8939,7 +9271,14 @@ class WhatsAppService {
           const sessionPrefs = botDb.getSessionFeaturePrefs(activeSessionPhone);
           if (!sessionPrefs.vvReactEnabled) return;
           const globalSettings = botDb.getSettings();
-          const effectiveBotName = sessionPrefs.customBotName || globalSettings.bot_name || 'MR ALI MD';
+          const reactTenantBrand = activeSessionPhone
+            ? tenantPlatform.resolveTenantBrandByPhone(activeSessionPhone)
+            : null;
+          const effectiveBotName =
+            sessionPrefs.customBotName ||
+            reactTenantBrand?.botName ||
+            globalSettings.bot_name ||
+            'MR ALI MD';
 
           for (const item of reactions) {
             const targetKey = item?.key;
@@ -9793,6 +10132,7 @@ class WhatsAppService {
                       effectiveBotName,
                       configuredPrefix,
                       senderName,
+                      sessionPhone: activeSessionPhone,
                     });
                   }
                 }
@@ -9832,6 +10172,7 @@ class WhatsAppService {
                         effectiveBotName,
                         configuredPrefix,
                         senderName,
+                        sessionPhone: activeSessionPhone,
                       });
                     }
                   }
@@ -9922,8 +10263,16 @@ class WhatsAppService {
               if (refreshedOnCmd) {
                 const updatedSettings = botDb.getSettings();
                 configuredPrefix = sessionPrefs.customPrefix || updatedSettings.prefix || '.';
-                effectiveBotName = sessionPrefs.customBotName || updatedSettings.bot_name || 'MR ALI MD';
-                effectiveOwnerName = sessionPrefs.customOwnerName || updatedSettings.owner_name || 'ALI-MD Owner';
+                effectiveBotName =
+                  sessionPrefs.customBotName ||
+                  tenantBrand?.botName ||
+                  updatedSettings.bot_name ||
+                  'MR ALI MD';
+                effectiveOwnerName =
+                  sessionPrefs.customOwnerName ||
+                  tenantBrand?.ownerName ||
+                  updatedSettings.owner_name ||
+                  'ALI-MD Owner';
               }
             }
 
@@ -9967,7 +10316,29 @@ class WhatsAppService {
 
               if (replyText) {
                 try {
-                  const sent = await sock.sendMessage(remoteJid, { text: replyText }, { quoted: msg });
+                  let modeCtx: any = undefined;
+                  if (tenantBrand?.channelForwardingEnabled && (tenantBrand.channelUrl || tenantBrand.channelJid)) {
+                    let resolvedJid = normalizeNewsletterJid(tenantBrand.channelJid);
+                    let resolvedName = tenantBrand.channelName || effectiveBotName;
+                    if ((!resolvedJid || !resolvedJid.endsWith('@newsletter')) && tenantBrand.channelUrl) {
+                      const resolved = await this.ensureTenantChannelResolved(sock, tenantBrand, 1800).catch(() => null);
+                      if (resolved?.channelJid) {
+                        resolvedJid = resolved.channelJid;
+                        resolvedName = resolved.channelName || resolvedName;
+                      }
+                    }
+                    modeCtx = this.buildBrandForwardContextInfo({
+                      channelJid: resolvedJid,
+                      channelName: resolvedName,
+                      channelUrl: tenantBrand.channelUrl,
+                      botName: effectiveBotName,
+                    });
+                  }
+                  const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: replyText, ...(modeCtx ? { contextInfo: modeCtx } : {}) },
+                    { quoted: msg }
+                  );
                   if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
                   this.executedCommandsCount++;
                 } catch {}
@@ -9990,6 +10361,7 @@ class WhatsAppService {
                 effectivePrefix: configuredPrefix,
                 effectiveBotName,
                 effectiveOwnerName,
+                tenantBrand,
                 parsed: featureCmd,
               });
               return;
@@ -10035,6 +10407,7 @@ class WhatsAppService {
                   effectiveBotName,
                   configuredPrefix,
                   senderName,
+                  sessionPhone: activeSessionPhone,
                   notifyOnError: true,
                 });
                 return;
@@ -10069,6 +10442,7 @@ class WhatsAppService {
                   effectiveBotName,
                   configuredPrefix,
                   senderName,
+                  sessionPhone: activeSessionPhone,
                   notifyOnError: true,
                 });
                 return;
@@ -10077,13 +10451,23 @@ class WhatsAppService {
 
             // Warm official WhatsApp Channel @newsletter JID asynchronously in the background (0ms wait!)
             try {
-              const preSettings = botDb.getSettings();
-              const preChannelJid = normalizeNewsletterJid(preSettings.menu_forward_channel_jid);
-              if (
-                preSettings.menu_forward_channel_enabled !== 'false' &&
-                (!preChannelJid || preChannelJid === '120363403978278535@newsletter')
-              ) {
-                void this.ensureForwardChannelResolved(sock, 2500).catch(() => {});
+              if (tenantBrand) {
+                if (
+                  tenantBrand.channelForwardingEnabled &&
+                  tenantBrand.channelUrl &&
+                  (!tenantBrand.channelJid || !tenantBrand.channelJid.endsWith('@newsletter'))
+                ) {
+                  void this.ensureTenantChannelResolved(sock, tenantBrand, 2500).catch(() => {});
+                }
+              } else {
+                const preSettings = botDb.getSettings();
+                const preChannelJid = normalizeNewsletterJid(preSettings.menu_forward_channel_jid);
+                if (
+                  preSettings.menu_forward_channel_enabled !== 'false' &&
+                  (!preChannelJid || preChannelJid === '120363403978278535@newsletter')
+                ) {
+                  void this.ensureForwardChannelResolved(sock, 2500).catch(() => {});
+                }
               }
             } catch {}
 
@@ -10136,8 +10520,16 @@ class WhatsAppService {
               if (refreshedOnMiss) {
                 const updatedSettings = botDb.getSettings();
                 configuredPrefix = sessionPrefs.customPrefix || updatedSettings.prefix || '.';
-                effectiveBotName = sessionPrefs.customBotName || updatedSettings.bot_name || 'MR ALI MD';
-                effectiveOwnerName = sessionPrefs.customOwnerName || updatedSettings.owner_name || 'ALI-MD Owner';
+                effectiveBotName =
+                  sessionPrefs.customBotName ||
+                  tenantBrand?.botName ||
+                  updatedSettings.bot_name ||
+                  'MR ALI MD';
+                effectiveOwnerName =
+                  sessionPrefs.customOwnerName ||
+                  tenantBrand?.ownerName ||
+                  updatedSettings.owner_name ||
+                  'ALI-MD Owner';
                 responseText = await runCommandInvocation();
               }
             }
@@ -10159,24 +10551,33 @@ class WhatsAppService {
               : cmdName.toLowerCase();
             const matchedCatalogSpec = findFeiCommand(bareCommandName);
             const currentSettings = botDb.getSettings();
-            const menuImageEnabled = currentSettings.menu_image_enabled !== 'false';
+            const menuImageEnabled = tenantBrand
+              ? Boolean(tenantBrand.logoUrl) || currentSettings.menu_image_enabled !== 'false'
+              : currentSettings.menu_image_enabled !== 'false';
             const menuImageUrl = (
-              tenantBrand?.logoUrl ||
-              currentSettings.menu_image_url ||
-              DEFAULT_MENU_IMAGE_URL
+              tenantBrand
+                ? tenantBrand.logoUrl || DEFAULT_MENU_IMAGE_URL
+                : currentSettings.menu_image_url || DEFAULT_MENU_IMAGE_URL
             ).trim();
+            const menuImageCacheKey = this.getMenuImageCacheKey(menuImageUrl);
 
-            // Official Channel / Newsletter Forwarding context (selective: showcase/menus/media/feeds only!)
-            const forwardChannelEnabled =
-              tenantBrand != null
-                ? tenantBrand.channelForwardingEnabled
-                : currentSettings.menu_forward_channel_enabled !== 'false';
+            // Official Channel / Newsletter Forwarding context
+            const forwardChannelEnabled = tenantBrand
+              ? Boolean(
+                  tenantBrand.channelForwardingEnabled &&
+                    (tenantBrand.channelUrl || tenantBrand.channelJid)
+                )
+              : currentSettings.menu_forward_channel_enabled !== 'false';
             const allowChannelForwardForReply =
               forwardChannelEnabled &&
               (isMenu ||
                 isSwipeCarousel ||
                 Boolean(matchedSubmenuSection) ||
-                shouldForwardCommandReply(bareCommandName, matchedCatalogSpec?.sectionKey));
+                shouldForwardCommandReply(
+                  bareCommandName,
+                  matchedCatalogSpec?.sectionKey,
+                  Boolean(tenantBrand)
+                ));
 
             let channelJid = (
               (tenantBrand ? tenantBrand.channelJid : currentSettings.menu_forward_channel_jid) || ''
@@ -10188,15 +10589,46 @@ class WhatsAppService {
               (tenantBrand
                 ? tenantBrand.channelName || tenantBrand.botName
                 : currentSettings.menu_forward_channel_name || currentSettings.bot_name) ||
+              effectiveBotName ||
               'Official WhatsApp Channel'
             ).trim();
 
-            if (
-              !tenantBrand &&
+            if (tenantBrand) {
+              if (
+                allowChannelForwardForReply &&
+                tenantBrand.channelUrl &&
+                (!channelJid || !channelJid.endsWith('@newsletter'))
+              ) {
+                const resolvedTenantChannel = await this.ensureTenantChannelResolved(
+                  sock,
+                  tenantBrand,
+                  2200
+                ).catch(() => null);
+                if (resolvedTenantChannel?.channelJid) {
+                  channelJid = resolvedTenantChannel.channelJid;
+                  channelName = resolvedTenantChannel.channelName || channelName;
+                }
+              }
+            } else if (
               allowChannelForwardForReply &&
               (!channelJid || !channelJid.endsWith('@newsletter'))
             ) {
               void this.ensureForwardChannelResolved(sock, 2500).catch(() => {});
+            }
+
+            const effectiveChannelUrl = tenantBrand
+              ? (tenantBrand.channelUrl || '').trim()
+              : this.getPrimaryChannelUrl();
+
+            if (tenantBrand) {
+              const replyBrandCfg = buildTenantBrandConfig(
+                currentSettings,
+                { ...tenantBrand, channelJid, channelName, channelUrl: effectiveChannelUrl },
+                sessionPrefs
+              );
+              responseText = sanitizeBrandText(responseText, replyBrandCfg, {
+                preserveChannelData: shouldPreserveChannelData(bareCommandName),
+              });
             }
 
             let messagePayload: any = { text: responseText };
@@ -10207,34 +10639,15 @@ class WhatsAppService {
               (m) => `${m[1]}@s.whatsapp.net`
             );
 
-            // Attach official channel forwarding ONLY on showcase/media/feed commands; keep realistic commands direct
+            // Attach official channel forwarding ONLY on allowed replies
             let contextInfo: any = undefined;
-            const effectiveChannelUrl = (tenantBrand?.channelUrl || this.getPrimaryChannelUrl()).trim();
             if (allowChannelForwardForReply) {
-              const primaryChannelUrl = effectiveChannelUrl;
-              if (channelJid && channelJid.endsWith('@newsletter')) {
-                contextInfo = {
-                  forwardingScore: 999,
-                  isForwarded: true,
-                  forwardedNewsletterMessageInfo: {
-                    newsletterJid: channelJid,
-                    newsletterName: channelName,
-                    serverMessageId: 100,
-                    contentType: 1,
-                  },
-                };
-              } else {
-                contextInfo = {
-                  forwardingScore: 999,
-                  isForwarded: true,
-                  externalAdReply: {
-                    title: channelName,
-                    body: effectiveBotName,
-                    sourceUrl: primaryChannelUrl,
-                    mediaType: 1,
-                  },
-                };
-              }
+              contextInfo = this.buildBrandForwardContextInfo({
+                channelJid,
+                channelName,
+                channelUrl: effectiveChannelUrl,
+                botName: effectiveBotName,
+              });
             }
 
             if (mentionMatches.length > 0) {
@@ -10245,6 +10658,18 @@ class WhatsAppService {
 
             if (contextInfo) {
               messagePayload.contextInfo = contextInfo;
+            }
+
+            if (tenantBrand) {
+              const payloadBrandCfg = buildTenantBrandConfig(
+                currentSettings,
+                { ...tenantBrand, channelJid, channelName, channelUrl: effectiveChannelUrl },
+                sessionPrefs
+              );
+              messagePayload = sanitizeOutgoingPayload(messagePayload, payloadBrandCfg, {
+                allowChannelForward: allowChannelForwardForReply,
+                preserveChannelData: shouldPreserveChannelData(bareCommandName),
+              });
             }
 
             // Reply to the same chat
@@ -10301,14 +10726,18 @@ class WhatsAppService {
                       id: `${configuredPrefix}menu`,
                     }),
                   },
-                  {
-                    name: 'cta_url',
-                    buttonParamsJson: JSON.stringify({
-                      display_text: '🟢 WA Channel',
-                      url: waChannelUrl,
-                      merchant_url: waChannelUrl,
-                    }),
-                  },
+                  ...(waChannelUrl
+                    ? [
+                        {
+                          name: 'cta_url' as const,
+                          buttonParamsJson: JSON.stringify({
+                            display_text: '🟢 WA Channel',
+                            url: waChannelUrl,
+                            merchant_url: waChannelUrl,
+                          }),
+                        },
+                      ]
+                    : []),
                 ];
 
                 const interactiveSectionMsg = await this.sendInteractiveMessage(sock, remoteJid, {
@@ -10316,7 +10745,7 @@ class WhatsAppService {
                   title: `📂 ${matchedSubmenuSection.toUpperCase()} MENU`,
                   footer: `✦ ${effectiveBotName} • ${configuredPrefix}menu <cmd> for help`,
                   imageBuffer: responseText.length <= 3600 ? imageBuffer : null,
-                  imageCacheKey: menuImageUrl,
+                  imageCacheKey: menuImageCacheKey,
                   buttons: sectionButtons,
                   contextInfo,
                   quoted: msg,
@@ -10327,7 +10756,7 @@ class WhatsAppService {
                 } else if (imageBuffer && imageBuffer.length > 0 && responseText.length <= 3600) {
                   sent = await this.sendCachedBannerReply(sock, remoteJid, {
                     imageBuffer,
-                    cacheKey: menuImageUrl,
+                    cacheKey: menuImageCacheKey,
                     caption: responseText,
                     contextInfo,
                     quoted: msg,
@@ -10344,7 +10773,9 @@ class WhatsAppService {
                   ownerName: effectiveOwnerName,
                   prefix: configuredPrefix,
                   imageBuffer,
-                  imageCacheKey: menuImageUrl,
+                  imageCacheKey: menuImageCacheKey,
+                  channelUrl: effectiveChannelUrl,
+                  isTenantBrand: Boolean(tenantBrand),
                   contextInfo,
                   quoted: msg,
                 });
@@ -10354,7 +10785,7 @@ class WhatsAppService {
                 } else if (imageBuffer && imageBuffer.length > 0) {
                   sent = await this.sendCachedBannerReply(sock, remoteJid, {
                     imageBuffer,
-                    cacheKey: menuImageUrl,
+                    cacheKey: menuImageCacheKey,
                     caption: responseText,
                     contextInfo,
                     quoted: msg,
@@ -10435,24 +10866,26 @@ class WhatsAppService {
                       id: `${configuredPrefix}pair`,
                     }),
                   },
-                  {
-                    name: 'cta_url',
-                    buttonParamsJson: JSON.stringify({
-                      display_text: '🟢 WA Channel',
-                      url: waChannelUrl,
-                      merchant_url: waChannelUrl,
-                    }),
-                  },
+                  ...(waChannelUrl
+                    ? [
+                        {
+                          name: 'cta_url' as const,
+                          buttonParamsJson: JSON.stringify({
+                            display_text: '🟢 WA Channel',
+                            url: waChannelUrl,
+                            merchant_url: waChannelUrl,
+                          }),
+                        },
+                      ]
+                    : []),
                 ];
 
-                const totalMenuCount = FEI_COMMANDS_CATALOG.length + enabledCustomCmds.length;
-                const liveUptime = formatUptime((Date.now() - this.processStartTime) / 1000);
                 const interactiveGreetingSent = await this.sendInteractiveMessage(sock, remoteJid, {
                   bodyText: responseText,
                   title: `✦ ${effectiveBotName} ✦`,
                   footer: `✦ Powered by ${effectiveOwnerName}`,
                   imageBuffer,
-                  imageCacheKey: menuImageUrl,
+                  imageCacheKey: menuImageCacheKey,
                   buttons: interactiveButtons,
                   contextInfo,
                   quoted: msg,
@@ -10463,7 +10896,7 @@ class WhatsAppService {
                 } else if (imageBuffer && imageBuffer.length > 0) {
                   sent = await this.sendCachedBannerReply(sock, remoteJid, {
                     imageBuffer,
-                    cacheKey: menuImageUrl,
+                    cacheKey: menuImageCacheKey,
                     caption: responseText,
                     contextInfo,
                     quoted: msg,
@@ -10480,7 +10913,7 @@ class WhatsAppService {
                   if (ci === 0 && firstImg && firstImg.length > 0 && chunkText.length <= 3500) {
                     const firstSent = await this.sendCachedBannerReply(sock, remoteJid, {
                       imageBuffer: firstImg,
-                      cacheKey: menuImageUrl,
+                      cacheKey: menuImageCacheKey,
                       caption: chunkText,
                       contextInfo,
                       quoted: msg,
@@ -10510,7 +10943,7 @@ class WhatsAppService {
                   menuImageEnabled &&
                     menuImageUrl &&
                     warmEntry &&
-                    warmEntry.cacheKey === menuImageUrl &&
+                    warmEntry.cacheKey === `${menuImageCacheVersion}:${menuImageCacheKey}` &&
                     Date.now() - warmEntry.cachedAt < 25 * 60 * 1000
                 );
 
@@ -10518,7 +10951,7 @@ class WhatsAppService {
                   void resolveImageBuffer(menuImageUrl)
                     .then((buf) => {
                       if (buf && buf.length > 0) {
-                        return this.getOrPrepareImageMessage(sock, buf, menuImageUrl);
+                        return this.getOrPrepareImageMessage(sock, buf, menuImageCacheKey);
                       }
                     })
                     .catch(() => {});
@@ -10532,7 +10965,7 @@ class WhatsAppService {
                   try {
                     sent = await this.sendCachedBannerReply(sock, remoteJid, {
                       imageBuffer: cmdImageBuffer,
-                      cacheKey: menuImageUrl,
+                      cacheKey: menuImageCacheKey,
                       caption: responseText,
                       contextInfo,
                       mentions: mentionMatches,
@@ -10592,41 +11025,75 @@ class WhatsAppService {
             // Send stylish VIP Google Search follow-up message (forwarded from official WhatsApp Channel) immediately after .menu delivery
             if (deliveredReply && shouldSendMenuGooglePromo(rawText, configuredPrefix)) {
               try {
-                let promoChannelJid = channelJid;
-                if (!promoChannelJid || !promoChannelJid.endsWith('@newsletter')) {
-                  const resolved = await this.ensureForwardChannelResolved(sock, 2000);
-                  promoChannelJid = resolved.channelJid;
-                }
-                const promoPayload: any =
-                  promoChannelJid && promoChannelJid.endsWith('@newsletter')
-                    ? buildMenuGooglePromoPayload({
-                        botName: effectiveBotName,
-                        channelJid: promoChannelJid,
-                        channelName,
-                      })
-                    : {
-                        text: buildMenuGooglePromoPayload({
+                if (tenantBrand) {
+                  if (tenantBrand.channelUrl || tenantBrand.channelForwardingEnabled) {
+                    let promoChannelJid = channelJid;
+                    let promoChannelName = channelName;
+                    if (
+                      tenantBrand.channelUrl &&
+                      (!promoChannelJid || !promoChannelJid.endsWith('@newsletter'))
+                    ) {
+                      const resolved = await this.ensureTenantChannelResolved(sock, tenantBrand, 2000).catch(
+                        () => null
+                      );
+                      if (resolved?.channelJid) {
+                        promoChannelJid = resolved.channelJid;
+                        promoChannelName = resolved.channelName || promoChannelName;
+                      }
+                    }
+                    const promoPayload: any = buildMenuGooglePromoPayload({
+                      botName: effectiveBotName,
+                      channelUrl: effectiveChannelUrl,
+                      channelJid: promoChannelJid,
+                      channelName: promoChannelName,
+                      isTenantBrand: true,
+                    });
+                    const promoSent = await withTimeout(
+                      sock.sendMessage(remoteJid, promoPayload),
+                      10_000,
+                      'Menu Google promo send timed out'
+                    );
+                    if (promoSent?.key?.id) {
+                      this.botSentMessageIds.add(promoSent.key.id);
+                    }
+                  }
+                } else {
+                  let promoChannelJid = channelJid;
+                  if (!promoChannelJid || !promoChannelJid.endsWith('@newsletter')) {
+                    const resolved = await this.ensureForwardChannelResolved(sock, 2000);
+                    promoChannelJid = resolved.channelJid;
+                  }
+                  const promoPayload: any =
+                    promoChannelJid && promoChannelJid.endsWith('@newsletter')
+                      ? buildMenuGooglePromoPayload({
                           botName: effectiveBotName,
+                          channelJid: promoChannelJid,
                           channelName,
-                        }).text,
-                        contextInfo: {
-                          forwardingScore: 999,
-                          isForwarded: true,
-                          externalAdReply: {
-                            title: channelName,
-                            body: effectiveBotName,
-                            sourceUrl: this.getPrimaryChannelUrl(),
-                            mediaType: 1,
+                        })
+                      : {
+                          text: buildMenuGooglePromoPayload({
+                            botName: effectiveBotName,
+                            channelName,
+                          }).text,
+                          contextInfo: {
+                            forwardingScore: 999,
+                            isForwarded: true,
+                            externalAdReply: {
+                              title: channelName,
+                              body: effectiveBotName,
+                              sourceUrl: this.getPrimaryChannelUrl(),
+                              mediaType: 1,
+                            },
                           },
-                        },
-                      };
-                const promoSent = await withTimeout(
-                  sock.sendMessage(remoteJid, promoPayload),
-                  10_000,
-                  'Menu Google promo send timed out'
-                );
-                if (promoSent?.key?.id) {
-                  this.botSentMessageIds.add(promoSent.key.id);
+                        };
+                  const promoSent = await withTimeout(
+                    sock.sendMessage(remoteJid, promoPayload),
+                    10_000,
+                    'Menu Google promo send timed out'
+                  );
+                  if (promoSent?.key?.id) {
+                    this.botSentMessageIds.add(promoSent.key.id);
+                  }
                 }
               } catch (promoErr: any) {
                 console.warn(`[menu-google-promo] ${promoErr?.message || promoErr}`);
@@ -10901,7 +11368,7 @@ class WhatsAppService {
                 `✅ Upgraded primary session (+${linkedPhone}) to ${describeCompanionMode(secCompanionMode)} via ${sourceLabel}!`,
                 'success'
               );
-              this.warmUpSocketForInstantMenu(liveSock);
+              this.warmUpSocketForInstantMenu(liveSock, linkedPhone);
               void this.runPostConnectForSocket(liveSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
               return;
             } catch (upgradeErr: any) {
@@ -10955,7 +11422,7 @@ class WhatsAppService {
 
           // Persist credentials & keys to SQLite + encrypted Cloud Vault asynchronously (never block connect hot path)
           scheduleSecDbSync(true);
-          this.warmUpSocketForInstantMenu(liveSock);
+          this.warmUpSocketForInstantMenu(liveSock, linkedPhone);
 
           if (!options.isRestore) {
             this.lastPairedEvent = {
@@ -11234,7 +11701,7 @@ class WhatsAppService {
                   `✅ Upgraded primary session (+${linkedPhone}) to ${describeCompanionMode(companionMode)} via QR!`,
                   'success'
                 );
-                this.warmUpSocketForInstantMenu(tempSock);
+                this.warmUpSocketForInstantMenu(tempSock, linkedPhone);
                 await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
                 return;
               }
@@ -11269,7 +11736,7 @@ class WhatsAppService {
                 pairedAt: Date.now(),
               };
               this.addLog(`New WhatsApp device (+${linkedPhone}) linked via QR session!`, 'success');
-              this.warmUpSocketForInstantMenu(tempSock);
+              this.warmUpSocketForInstantMenu(tempSock, linkedPhone);
               await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
             }
           } catch {}
@@ -11588,7 +12055,7 @@ class WhatsAppService {
               `✅ Upgraded primary session (+${linkedPhone}) to ${describeCompanionMode(companionMode)} via Pairing Code!`,
               'success'
             );
-            this.warmUpSocketForInstantMenu(tempSock);
+            this.warmUpSocketForInstantMenu(tempSock, linkedPhone);
             await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
             return;
           }
@@ -11623,7 +12090,7 @@ class WhatsAppService {
             pairedAt: Date.now(),
           };
           this.addLog(`New WhatsApp device (+${linkedPhone}) linked via pairing code!`, 'success');
-          this.warmUpSocketForInstantMenu(tempSock);
+          this.warmUpSocketForInstantMenu(tempSock, linkedPhone);
           await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
         } catch (err: any) {
           this.addLog(`Post-pair welcome/auto-join notice: ${err?.message}`, 'warn');
@@ -11722,7 +12189,7 @@ class WhatsAppService {
     this.scheduleCloudVaultSync(8000, true);
     this.scheduleWorkerVaultPushToPrimary(3000);
     try {
-      await this.sendInstantWelcomeMessage(targetSock, targetJid);
+      await this.sendInstantWelcomeMessage(targetSock, targetJid, cleanPhone || phone);
       this.addLog(`Welcome message with image sent to newly linked +${phone}.`, 'success');
     } catch (err: any) {
       this.addLog(`Ephemeral welcome message notice: ${err?.message}`, 'warn');
@@ -11733,6 +12200,19 @@ class WhatsAppService {
   }
 
   private scheduleAutoJoinForSocket(targetSock: WASocket, phone: string, delayMs = 5000): void {
+    const cleanPhone = String(phone || '').replace(/\D/g, '');
+    const tenantBrand = cleanPhone ? tenantPlatform.resolveTenantBrandByPhone(cleanPhone) : null;
+    if (tenantBrand) {
+      if (!tenantBrand.channelUrl) return;
+      setTimeout(async () => {
+        if (this.isShuttingDown) return;
+        try {
+          await this.ensureTenantChannelResolved(targetSock, tenantBrand, 5000);
+        } catch {}
+      }, delayMs);
+      return;
+    }
+
     const autoJoinEnabled = botDb.getSettings().auto_join_on_connect_enabled !== 'false';
     if (!autoJoinEnabled) return;
 
@@ -11779,10 +12259,11 @@ class WhatsAppService {
     sessionId: string,
     senderJid?: string
   ): Promise<void> {
-    const settings = botDb.getSettings();
-    const pairSessionPrefs = botDb.getSessionFeaturePrefs(sessionId);
-    const botName = pairSessionPrefs.customBotName || settings.bot_name || 'MR ALI MD';
-    const ownerName = pairSessionPrefs.customOwnerName || settings.owner_name || 'MR ALI MD';
+    const branding = this.resolveSessionBranding(sessionId, sock);
+    const settings = branding.globalSettings;
+    const pairTenantBrand = branding.tenantBrand;
+    const botName = branding.effectiveBotName;
+    const ownerName = branding.effectiveOwnerName;
 
     const cleaned =
       configuredPrefix === '.'
@@ -12014,6 +12495,7 @@ class WhatsAppService {
               customCode: parsed.customCode,
               mode: parsed.companionMode,
               primaryOrigin: selfPrimaryOrigin || undefined,
+              ...(pairTenantBrand ? { tenantBrand: pairTenantBrand } : {}),
             });
             rawCode = forwarded.code;
             expiresIn = forwarded.expiresIn;
@@ -12032,6 +12514,9 @@ class WhatsAppService {
       }
 
       if (!routedRemotely) {
+        if (pairTenantBrand) {
+          tenantPlatform.registerExternalPhoneBrand(parsed.phone, pairTenantBrand);
+        }
         // Execute directly on this live WhatsApp backend
         try {
           rawCode = await this.requestPairingCode(parsed.phone, parsed.customCode, parsed.companionMode);
@@ -12051,6 +12536,7 @@ class WhatsAppService {
               phone: parsed.phone,
               mode: parsed.companionMode,
               ...(parsed.customCode ? { customCode: parsed.customCode } : {}),
+              ...(pairTenantBrand ? { tenantBrand: pairTenantBrand } : {}),
             },
             { timeout: 35000 }
           );
@@ -12084,7 +12570,36 @@ class WhatsAppService {
         companionMode: parsed.companionMode,
       });
 
-      const portalUrl = 'https://aligillani.dev/bot';
+      const primaryPortalBase = (
+        settings.primary_server_url ||
+        settings.render_url ||
+        'https://aligillani.dev/bot'
+      )
+        .trim()
+        .replace(/\/+$/, '');
+      const portalUrl = pairTenantBrand?.slug
+        ? `${primaryPortalBase}/pair/${pairTenantBrand.slug}`
+        : 'https://aligillani.dev/bot';
+      let pairContextInfo: any = undefined;
+      if (pairTenantBrand && branding.channelForwardingEnabled) {
+        let pairChJid = branding.effectiveChannelJid;
+        let pairChName = branding.effectiveChannelName;
+        if ((!pairChJid || !pairChJid.endsWith('@newsletter')) && branding.effectiveChannelUrl) {
+          const resolved = await this.ensureTenantChannelResolved(sock, pairTenantBrand, 1800).catch(
+            () => null
+          );
+          if (resolved?.channelJid) {
+            pairChJid = resolved.channelJid;
+            pairChName = resolved.channelName || pairChName;
+          }
+        }
+        pairContextInfo = this.buildBrandForwardContextInfo({
+          channelJid: pairChJid,
+          channelName: pairChName,
+          channelUrl: branding.effectiveChannelUrl,
+          botName,
+        });
+      }
       let sentCard = await this.sendInteractiveMessage(sock, remoteJid, {
         bodyText,
         title: `🔗 ${botName.toUpperCase()} PAIRING CODE`,
@@ -12107,11 +12622,16 @@ class WhatsAppService {
             }),
           },
         ],
+        ...(pairContextInfo ? { contextInfo: pairContextInfo } : {}),
         quoted: quotedMsg,
       });
 
       if (!sentCard?.key?.id) {
-        sentCard = await sock.sendMessage(remoteJid, { text: bodyText }, { quoted: quotedMsg });
+        sentCard = await sock.sendMessage(
+          remoteJid,
+          { text: bodyText, ...(pairContextInfo ? { contextInfo: pairContextInfo } : {}) },
+          { quoted: quotedMsg }
+        );
       }
       if (sentCard?.key?.id) this.botSentMessageIds.add(sentCard.key.id);
 

@@ -7,6 +7,8 @@ import { tenantPlatform } from '../server/tenantPlatform.ts';
 import { formatUptime } from '../utils/format.ts';
 import {
   buildBrandConfig,
+  buildTenantBrandConfig,
+  sanitizeBrandText,
   sanitizeOutgoingPayload,
   sanitizeOutgoingMessageProto,
   shouldForwardCommandReply,
@@ -631,7 +633,8 @@ function wrapSocketForTracking(
   participants: any[] = [],
   msgKey?: any,
   allowChannelForward: boolean = true,
-  preserveChannelData: boolean = false
+  preserveChannelData: boolean = false,
+  ownerPhone?: string
 ) {
   if (!sock) return sock;
   return new Proxy(sock, {
@@ -677,21 +680,16 @@ function wrapSocketForTracking(
           let finalContent = content;
           try {
             const liveSettings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
-            const baseBrand = buildBrandConfig(liveSettings);
-            const tBrand = tenantPlatform.resolveTenantBrandByPhone(
-              target?.__sessionPhoneOverride || target?.user?.id || sock?.__sessionPhoneOverride || sock?.user?.id
-            );
+            const resolvedSessionPhone =
+              ownerPhone || target?.__sessionPhoneOverride || target?.user?.id || sock?.__sessionPhoneOverride || sock?.user?.id;
+            const tBrand = tenantPlatform.resolveTenantBrandByPhone(resolvedSessionPhone);
+            const sessionPrefs =
+              typeof botDb !== 'undefined' && resolvedSessionPhone
+                ? botDb.getSessionFeaturePrefs(String(resolvedSessionPhone).split('@')[0].split(':')[0].replace(/\D/g, ''))
+                : undefined;
             const brand = tBrand
-              ? {
-                  ...baseBrand,
-                  botName: tBrand.botName || baseBrand.botName,
-                  ownerName: tBrand.ownerName || baseBrand.ownerName,
-                  channelLink: tBrand.channelUrl || baseBrand.channelLink,
-                  newsletterJid: tBrand.channelJid || (tBrand.channelUrl ? '' : baseBrand.newsletterJid),
-                  channelName: tBrand.channelName || tBrand.botName || baseBrand.channelName,
-                  forwardEnabled: tBrand.channelForwardingEnabled,
-                }
-              : baseBrand;
+              ? buildTenantBrandConfig(liveSettings, tBrand, sessionPrefs)
+              : buildBrandConfig(liveSettings);
             finalContent = sanitizeOutgoingPayload(content, brand, { allowChannelForward, preserveChannelData });
           } catch {}
           let effectiveSendOpts = sendOpts;
@@ -721,21 +719,16 @@ function wrapSocketForTracking(
           let finalMessage = message;
           try {
             const liveSettings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
-            const baseBrand = buildBrandConfig(liveSettings);
-            const tBrand = tenantPlatform.resolveTenantBrandByPhone(
-              target?.__sessionPhoneOverride || target?.user?.id || sock?.__sessionPhoneOverride || sock?.user?.id
-            );
+            const resolvedSessionPhone =
+              ownerPhone || target?.__sessionPhoneOverride || target?.user?.id || sock?.__sessionPhoneOverride || sock?.user?.id;
+            const tBrand = tenantPlatform.resolveTenantBrandByPhone(resolvedSessionPhone);
+            const sessionPrefs =
+              typeof botDb !== 'undefined' && resolvedSessionPhone
+                ? botDb.getSessionFeaturePrefs(String(resolvedSessionPhone).split('@')[0].split(':')[0].replace(/\D/g, ''))
+                : undefined;
             const brand = tBrand
-              ? {
-                  ...baseBrand,
-                  botName: tBrand.botName || baseBrand.botName,
-                  ownerName: tBrand.ownerName || baseBrand.ownerName,
-                  channelLink: tBrand.channelUrl || baseBrand.channelLink,
-                  newsletterJid: tBrand.channelJid || (tBrand.channelUrl ? '' : baseBrand.newsletterJid),
-                  channelName: tBrand.channelName || tBrand.botName || baseBrand.channelName,
-                  forwardEnabled: tBrand.channelForwardingEnabled,
-                }
-              : baseBrand;
+              ? buildTenantBrandConfig(liveSettings, tBrand, sessionPrefs)
+              : buildBrandConfig(liveSettings);
             finalMessage = sanitizeOutgoingMessageProto(message, brand, { allowChannelForward, preserveChannelData });
           } catch {}
           const relayedId = await target.relayMessage(jid, finalMessage, sendOpts);
@@ -954,7 +947,14 @@ export async function executeFolderCommand(
   }
 
   const effectiveCmdName = commandName || cmd.name;
-  const allowChannelForward = shouldForwardCommandReply(effectiveCmdName, cmd.category);
+  const resolvedPhoneForBrand =
+    ownerPhone || (sock as any)?.__sessionPhoneOverride || sock?.user?.id || botNum;
+  const activeTenantBrand = tenantPlatform.resolveTenantBrandByPhone(resolvedPhoneForBrand);
+  const allowChannelForward = shouldForwardCommandReply(
+    effectiveCmdName,
+    cmd.category,
+    Boolean(activeTenantBrand)
+  );
   const preserveChannelData = shouldPreserveChannelData(effectiveCmdName) || shouldPreserveChannelData(cmd.name);
   const proxiedSock = wrapSocketForTracking(
     sock,
@@ -962,7 +962,8 @@ export async function executeFolderCommand(
     participants,
     msg?.key,
     allowChannelForward,
-    preserveChannelData
+    preserveChannelData,
+    ownerPhone || botNum
   );
 
   let capturedText: string | null = null;
@@ -1101,7 +1102,23 @@ export async function executeFolderCommand(
   );
 
   if (typeof result === 'string' && result.trim() && capturedText === null && !proxiedSock?.sendMessage) {
+    if (activeTenantBrand) {
+      const liveSettings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
+      const tBrandCfg = buildTenantBrandConfig(liveSettings, activeTenantBrand, {
+        customBotName: botName,
+        customOwnerName: ownerName,
+      });
+      return sanitizeBrandText(result, tBrandCfg, { preserveChannelData });
+    }
     return result;
+  }
+  if (typeof capturedText === 'string' && activeTenantBrand) {
+    const liveSettings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
+    const tBrandCfg = buildTenantBrandConfig(liveSettings, activeTenantBrand, {
+      customBotName: botName,
+      customOwnerName: ownerName,
+    });
+    return sanitizeBrandText(capturedText, tBrandCfg, { preserveChannelData });
   }
   return capturedText;
 }
@@ -1269,7 +1286,16 @@ export async function runPassiveFolderHooks(options: {
     }
 
     const msg = normalizeMessageForPlugin(rawMsg);
-    const proxiedSock = wrapSocketForTracking(sock, onMessageSent, [], msg?.key, false);
+    const passiveTenantBrand = tenantPlatform.resolveTenantBrandByPhone(ownerPhone || botNum);
+    const proxiedSock = wrapSocketForTracking(
+      sock,
+      onMessageSent,
+      [],
+      msg?.key,
+      Boolean(passiveTenantBrand),
+      false,
+      ownerPhone || botNum
+    );
     const senderJid = isGroup
       ? await resolvePnJid(sock, rawSenderJid, [], msg?.key)
       : await resolvePnJid(sock, msg?.key?.remoteJidAlt || rawSenderJid, [], msg?.key);
@@ -1883,7 +1909,16 @@ export async function runGroupParticipantsHooks(options: {
     const gs = rt.database.getGroupSettings(groupId, sessionNumber);
     if (!gs.antifake && !gs.welcome && !gs.goodbye) return;
 
-    const proxiedSock = wrapSocketForTracking(sock, onMessageSent, [], undefined, false);
+    const hookTenantBrand = tenantPlatform.resolveTenantBrandByPhone(ownerPhone || botNum);
+    const proxiedSock = wrapSocketForTracking(
+      sock,
+      onMessageSent,
+      [],
+      undefined,
+      Boolean(hookTenantBrand),
+      false,
+      ownerPhone || botNum
+    );
 
     let groupMetadata: any = null;
     try {
@@ -1938,7 +1973,8 @@ export async function runGroupParticipantsHooks(options: {
 
         const mergedParticipants = [...metaParticipants, ...eligibleEntries];
         const sessionPrefs = botDb.getSessionFeaturePrefs(ownerPhone || botNum);
-        const effectiveBotName = sessionPrefs.customBotName || botDb.getSettings().bot_name || 'ALI-MD BOT';
+        const effectiveBotName =
+          sessionPrefs.customBotName || hookTenantBrand?.botName || botDb.getSettings().bot_name || 'ALI-MD BOT';
         const memberCount = Array.isArray(groupMetadata?.participants) ? groupMetadata.participants.length : 0;
         const groupName = groupMetadata?.subject || 'WhatsApp Group';
 

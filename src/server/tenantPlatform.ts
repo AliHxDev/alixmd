@@ -516,6 +516,7 @@ export function sanitizePageCustomization(
 export class TenantPlatformService {
   private db: DatabaseSync;
   private phoneToTenantCache = new Map<string, TenantRuntimeBrand>();
+  private externalPhoneBrands = new Map<string, TenantRuntimeBrand>();
   private cacheBuilt = false;
   private onMutateCallback: (() => void) | null = null;
 
@@ -625,20 +626,28 @@ export class TenantPlatformService {
     try {
       const rows = this.db
         .prepare(
-          `SELECT b.*, c.connected_phone, c.provider_account_id
+          `SELECT b.*, c.connected_phone, c.provider_account_id, p.logo_url AS page_logo_url
            FROM bot_configurations b
-           LEFT JOIN connection_records c ON c.user_id = b.user_id`
+           LEFT JOIN connection_records c ON c.user_id = b.user_id
+           LEFT JOIN page_customizations p ON p.user_id = b.user_id`
         )
-        .all() as unknown as Array<TenantBotConfigRecord & { connected_phone?: string; provider_account_id?: string }>;
+        .all() as unknown as Array<
+          TenantBotConfigRecord & {
+            connected_phone?: string;
+            provider_account_id?: string;
+            page_logo_url?: string;
+          }
+        >;
 
       for (const row of rows) {
+        const effectiveLogoUrl = String(row.page_logo_url || row.logo_url || '').trim();
         const brand: TenantRuntimeBrand = {
           userId: row.user_id,
           slug: row.custom_slug,
           botName: row.bot_name || 'Custom MD Bot',
           ownerName: row.owner_name || 'Bot Owner',
           description: row.description || '',
-          logoUrl: row.logo_url || '',
+          logoUrl: effectiveLogoUrl,
           whatsappNumber: row.whatsapp_number || '',
           channelUrl: row.channel_url || '',
           channelJid: row.channel_jid || '',
@@ -667,10 +676,92 @@ export class TenantPlatformService {
           }
         } catch {}
       }
+      for (const [extPhone, extBrand] of this.externalPhoneBrands.entries()) {
+        if (!this.phoneToTenantCache.has(extPhone)) {
+          this.phoneToTenantCache.set(extPhone, extBrand);
+        }
+      }
       this.cacheBuilt = true;
     } catch {
       this.cacheBuilt = true;
     }
+  }
+
+  /**
+   * Returns the complete runtime brand payload for a specific creator userId (prioritizing uploaded Studio logo).
+   */
+  public getRuntimeBrandByUserId(userId: string): TenantRuntimeBrand | null {
+    const row = this.getBotConfigByUserId(userId);
+    if (!row) return null;
+    const page = this.getPageCustomization(userId);
+    return {
+      userId: row.user_id,
+      slug: row.custom_slug,
+      botName: row.bot_name || 'Custom MD Bot',
+      ownerName: row.owner_name || 'Bot Owner',
+      description: row.description || '',
+      logoUrl: String(page?.logo_url || row.logo_url || '').trim(),
+      whatsappNumber: row.whatsapp_number || '',
+      channelUrl: row.channel_url || '',
+      channelJid: row.channel_jid || '',
+      channelName: row.channel_name || row.bot_name || 'Official Channel',
+      channelForwardingEnabled: row.channel_forwarding_enabled !== 0,
+    };
+  }
+
+  /**
+   * Registers a phone->tenant brand override received from a cluster pairing forward before snapshot sync completes.
+   */
+  public registerExternalPhoneBrand(phoneNumber: string, brand: TenantRuntimeBrand): void {
+    const cleanPhone = String(phoneNumber || '')
+      .split('@')[0]
+      .split(':')[0]
+      .replace(/\D/g, '');
+    if (!cleanPhone || !brand || !brand.botName) return;
+    const normalized: TenantRuntimeBrand = {
+      userId: String(brand.userId || ''),
+      slug: String(brand.slug || ''),
+      botName: String(brand.botName || 'Custom MD Bot').trim(),
+      ownerName: String(brand.ownerName || brand.botName || 'Bot Owner').trim(),
+      description: String(brand.description || ''),
+      logoUrl: String(brand.logoUrl || '').trim(),
+      whatsappNumber: String(brand.whatsappNumber || ''),
+      channelUrl: String(brand.channelUrl || '').trim(),
+      channelJid: String(brand.channelJid || '').trim(),
+      channelName: String(brand.channelName || brand.botName || 'Official Channel').trim(),
+      channelForwardingEnabled: brand.channelForwardingEnabled !== false,
+    };
+    this.externalPhoneBrands.set(cleanPhone, normalized);
+    this.phoneToTenantCache.set(cleanPhone, normalized);
+  }
+
+  /**
+   * Updates resolved @newsletter JID and channel name on a tenant config once live socket discovery resolves it.
+   */
+  public updateResolvedChannelMeta(
+    userId: string,
+    meta: { channelJid?: string; channelName?: string }
+  ): void {
+    if (!userId) return;
+    const current = this.getBotConfigByUserId(userId);
+    if (!current) return;
+    const nextJid =
+      meta.channelJid && meta.channelJid.endsWith('@newsletter')
+        ? meta.channelJid.trim()
+        : current.channel_jid;
+    const nextName =
+      meta.channelName && meta.channelName.trim()
+        ? meta.channelName.trim().slice(0, 90)
+        : current.channel_name;
+    if (nextJid === current.channel_jid && nextName === current.channel_name) {
+      return;
+    }
+    this.db
+      .prepare(
+        'UPDATE bot_configurations SET channel_jid = ?, channel_name = ?, updated_at = ? WHERE user_id = ?'
+      )
+      .run(nextJid, nextName, Date.now(), userId);
+    this.invalidateCacheAndNotify();
   }
 
   /**
@@ -686,7 +777,7 @@ export class TenantPlatformService {
     if (!this.cacheBuilt) {
       this.rebuildPhoneToTenantCache();
     }
-    return this.phoneToTenantCache.get(cleanPhone) || null;
+    return this.phoneToTenantCache.get(cleanPhone) || this.externalPhoneBrands.get(cleanPhone) || null;
   }
 
   // --- Authentication & Users ---
@@ -1232,6 +1323,46 @@ export class TenantPlatformService {
     return this.getConnectionRecord(userId);
   }
 
+  public isPhonePairedForTenant(userId: string, phoneNumber: string): boolean {
+    const cleanPhone = String(phoneNumber || '').replace(/\D/g, '');
+    if (!cleanPhone) return false;
+    const cfg = this.getBotConfigByUserId(userId);
+    if (!cfg) return false;
+    if (String(cfg.whatsapp_number || '').replace(/\D/g, '') === cleanPhone) return true;
+    try {
+      const parsed = JSON.parse(cfg.whatsapp_config_json || '{}') || {};
+      return Array.isArray(parsed.pairedPhones) && parsed.pairedPhones.includes(cleanPhone);
+    } catch {
+      return false;
+    }
+  }
+
+  public removePhonePairedForTenant(userId: string, phoneNumber: string): void {
+    const cleanPhone = String(phoneNumber || '').replace(/\D/g, '');
+    if (!cleanPhone) return;
+    const cfg = this.getBotConfigByUserId(userId);
+    if (!cfg) return;
+    try {
+      const parsed = JSON.parse(cfg.whatsapp_config_json || '{}') || {};
+      if (Array.isArray(parsed.pairedPhones)) {
+        parsed.pairedPhones = parsed.pairedPhones.filter((p: string) => p !== cleanPhone);
+        this.db
+          .prepare('UPDATE bot_configurations SET whatsapp_config_json = ?, updated_at = ? WHERE user_id = ?')
+          .run(JSON.stringify(parsed), Date.now(), userId);
+      }
+    } catch {}
+    const conn = this.getConnectionRecord(userId);
+    if (String(conn.connected_phone || '').replace(/\D/g, '') === cleanPhone) {
+      this.db
+        .prepare(
+          'UPDATE connection_records SET connected_phone = ?, connection_status = ?, updated_at = ? WHERE user_id = ?'
+        )
+        .run('', 'disconnected', Date.now(), userId);
+    }
+    this.externalPhoneBrands.delete(cleanPhone);
+    this.invalidateCacheAndNotify();
+  }
+
   /**
    * Associates a phone number paired on a tenant's public `/pair/:slug` page with that tenant's
    * configuration so that phone's bot responses carry the tenant's branding.
@@ -1597,6 +1728,8 @@ export interface TenantRouterDependencies {
   pairWhatsAppPhone: (params: {
     phone: string;
     customCode?: string;
+    companionMode?: 'android' | 'smb_android';
+    tenantBrand?: TenantRuntimeBrand | null;
   }) => Promise<{
     pairingCode: string;
     formattedCode: string;
@@ -2084,18 +2217,46 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
           error: phoneVal.error || 'Enter a valid WhatsApp number with country code.',
         });
       }
+      const rawCompanion = String(
+        req.body?.companionApp || req.body?.companionMode || req.body?.mode || ''
+      )
+        .trim()
+        .toLowerCase();
+      const companionMode: 'android' | 'smb_android' | undefined =
+        rawCompanion === 'business' || rawCompanion === 'smb' || rawCompanion === 'smb_android'
+          ? 'smb_android'
+          : rawCompanion === 'simple' ||
+              rawCompanion === 'regular' ||
+              rawCompanion === 'wa' ||
+              rawCompanion === 'android' ||
+              rawCompanion === 'whatsapp'
+            ? 'android'
+            : undefined;
       const customCode = req.body?.customCode
         ? sanitizePairingCode(String(req.body.customCode)) || undefined
         : undefined;
-
-      const pairRes = await deps.pairWhatsAppPhone({
-        phone: phoneVal.normalized,
-        customCode,
-      });
-
+      const tenantBrand = tenantPlatform.getRuntimeBrandByUserId(userId);
+      const wasAlreadyPaired = tenantPlatform.isPhonePairedForTenant(userId, phoneVal.normalized);
       tenantPlatform.upsertBotConfiguration(userId, {
         whatsapp_number: phoneVal.normalized,
       });
+      tenantPlatform.recordPhonePairedForTenant(userId, phoneVal.normalized, 'Pending');
+
+      let pairRes;
+      try {
+        pairRes = await deps.pairWhatsAppPhone({
+          phone: phoneVal.normalized,
+          customCode,
+          companionMode,
+          tenantBrand,
+        });
+      } catch (pairErr) {
+        if (!wasAlreadyPaired) {
+          tenantPlatform.removePhonePairedForTenant(userId, phoneVal.normalized);
+        }
+        throw pairErr;
+      }
+
       tenantPlatform.recordPhonePairedForTenant(userId, phoneVal.normalized, pairRes.node);
       deps.syncClusterState();
 
@@ -2354,12 +2515,45 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       const customCode = req.body?.customCode
         ? sanitizePairingCode(String(req.body.customCode)) || undefined
         : undefined;
-      const pairRes = await deps.pairWhatsAppPhone({
-        phone: phoneVal.normalized,
-        customCode,
-      });
+      const rawCompanion = String(
+        req.body?.companionApp || req.body?.companionMode || req.body?.mode || ''
+      )
+        .trim()
+        .toLowerCase();
+      const companionMode: 'android' | 'smb_android' | undefined =
+        rawCompanion === 'business' || rawCompanion === 'smb' || rawCompanion === 'smb_android'
+          ? 'smb_android'
+          : rawCompanion === 'simple' ||
+              rawCompanion === 'regular' ||
+              rawCompanion === 'wa' ||
+              rawCompanion === 'android' ||
+              rawCompanion === 'whatsapp'
+            ? 'android'
+            : undefined;
+      const brandForSlug = tenantPlatform.getRuntimeBrandByUserId(cfg.user_id);
+      const wasAlreadyPaired = tenantPlatform.isPhonePairedForTenant(cfg.user_id, phoneVal.normalized);
 
-      // Bind this phone number to this tenant's custom bot branding
+      // Pre-bind this phone to the creator's tenant brand BEFORE requesting the pairing code
+      // so the immediate on-connect welcome portrait, menu warmup, and channel resolution
+      // already use the creator's branding when WhatsApp opens.
+      tenantPlatform.recordPhonePairedForTenant(cfg.user_id, phoneVal.normalized, 'Pending');
+
+      let pairRes;
+      try {
+        pairRes = await deps.pairWhatsAppPhone({
+          phone: phoneVal.normalized,
+          customCode,
+          companionMode,
+          tenantBrand: brandForSlug,
+        });
+      } catch (pairErr) {
+        if (!wasAlreadyPaired) {
+          tenantPlatform.removePhonePairedForTenant(cfg.user_id, phoneVal.normalized);
+        }
+        throw pairErr;
+      }
+
+      // Persist routed node assignment & sync across cluster workers
       tenantPlatform.recordPhonePairedForTenant(cfg.user_id, phoneVal.normalized, pairRes.node);
       deps.syncClusterState();
 

@@ -17,6 +17,12 @@ import {
 } from '../server/clusterBalancer.ts';
 import { sessionCloudSync } from '../server/sessionCloudSync.ts';
 import { tenantPlatform } from '../server/tenantPlatform.ts';
+import {
+  buildTenantBrandConfig,
+  sanitizeBrandText,
+  shouldForwardCommandReply,
+  shouldPreserveChannelData,
+} from './brandingSanitizer.ts';
 import { evaluateMemoryPressureLevel } from './runtimeResilience.ts';
 import {
   FEI_COMMANDS_CATALOG,
@@ -60,6 +66,43 @@ export const CONNECTION_WELCOME_MESSAGE = `╭───〔 ✦ *MR ALI MD* ✦ �
 
 ➤ Type *.menu* • *.swipemenu* • *.pair* • *.mode*
 ✦ _Powered by MR ALI MD_`;
+
+export function formatConnectionWelcomeMessage(options: {
+  botName?: string;
+  ownerName?: string;
+  prefix?: string;
+  channelUrl?: string;
+  isTenantBrand?: boolean;
+} = {}): string {
+  const botName = (options.botName || 'MR ALI MD').trim() || 'MR ALI MD';
+  const ownerName = (options.ownerName || botName).trim() || botName;
+  const p = options.prefix || '.';
+  const cleanChannelUrl = (options.channelUrl || '').trim();
+  const isTenant = Boolean(options.isTenantBrand);
+
+  if (!isTenant && botName === 'MR ALI MD' && p === '.' && !cleanChannelUrl) {
+    return CONNECTION_WELCOME_MESSAGE;
+  }
+
+  const lines = [
+    `╭───〔 ✦ *${botName.toUpperCase()}* ✦ 〕`,
+    `│ 🟢 *Status:* Connected`,
+    `│ 👑 *Owner:* ${ownerName}`,
+    `│ 🌐 *Mode:* Public (change via *${p}private* / *${p}public*)`,
+    `│ ⚙️ *System:* Active 24/7`,
+    `│ 📦 *Commands:* ${FEI_COMMANDS_CATALOG.length} Ready`,
+  ];
+  if (cleanChannelUrl) {
+    lines.push(`│ 📢 *Channel:* ${cleanChannelUrl}`);
+  }
+  lines.push(
+    `╰─────────────────`,
+    ``,
+    `➤ Type *${p}menu* • *${p}swipemenu* • *${p}pair* • *${p}mode*`,
+    `✦ _Powered by ${botName}_`
+  );
+  return lines.join('\n');
+}
 
 const CATEGORY_ICONS: Record<string, string> = (() => {
   const map: Record<string, string> = { custom: '📦' };
@@ -216,6 +259,8 @@ export function getMenuMessage(
     uptime?: string;
     status?: string;
     footer?: string;
+    channelUrl?: string;
+    isTenantBrand?: boolean;
   } = {}
 ): string {
   const settings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
@@ -223,7 +268,9 @@ export function getMenuMessage(
   const botName = options.botName || settings.bot_name || 'ALI-MD BOT';
   const ownerName = options.ownerName || settings.owner_name || 'ALI-MD Owner';
   const uptime = options.uptime || '0s';
-  const footer = options.footer || settings.response_footer || '⚡ Powered by ALI-MD BOT';
+  const footer =
+    options.footer ||
+    (options.isTenantBrand ? `⚡ Powered by ${botName}` : settings.response_footer || '⚡ Powered by ALI-MD BOT');
   const now = new Date();
   const dateStr = formatBotLocalDate(now);
   const timeStr = formatBotLocalTime(now, { includeSeconds: true });
@@ -334,14 +381,20 @@ export function getMenuMessage(
   menu += `│ ▸ *${prefix}mybot* — View active automation settings\n`;
   menu += `╰─────────────────────────⊷\n\n`;
   const rawConfiguredChannelLink = (settings.menu_forward_channel_link || '').trim();
-  const activeChannelUrl =
-    rawConfiguredChannelLink.startsWith('http') &&
-    !rawConfiguredChannelLink.includes('@newsletter') &&
-    !rawConfiguredChannelLink.includes('120363403978278535') &&
-    !rawConfiguredChannelLink.includes('0029VaoRxGmJpe8lgCqT1T2h')
-      ? rawConfiguredChannelLink
-      : OFFICIAL_WHATSAPP_CHANNEL_URL;
-  menu += `📢 *Official Channel:* ${activeChannelUrl}\n\n`;
+  const explicitChannelUrl = (options.channelUrl || '').trim();
+  const activeChannelUrl = options.isTenantBrand
+    ? explicitChannelUrl
+    : explicitChannelUrl && explicitChannelUrl.startsWith('http')
+    ? explicitChannelUrl
+    : rawConfiguredChannelLink.startsWith('http') &&
+      !rawConfiguredChannelLink.includes('@newsletter') &&
+      !rawConfiguredChannelLink.includes('120363403978278535') &&
+      !rawConfiguredChannelLink.includes('0029VaoRxGmJpe8lgCqT1T2h')
+    ? rawConfiguredChannelLink
+    : OFFICIAL_WHATSAPP_CHANNEL_URL;
+  if (activeChannelUrl) {
+    menu += `📢 *Official Channel:* ${activeChannelUrl}\n\n`;
+  }
   const cleanFooter = footer.replace(/^(?:⚡\s*)?(?:Powered\s+by\s+)?/i, '').trim() || botName;
   menu += `> ⚡ *Powered by ${cleanFooter}*`;
 
@@ -1175,8 +1228,31 @@ export function shouldSendMenuGooglePromo(text: string | null | undefined, custo
   return isMenuOverviewQuery(text, customPrefix);
 }
 
-export function buildMenuGooglePromoMessage(botName?: string, channelUrl?: string): string {
+export function buildMenuGooglePromoMessage(
+  botName?: string,
+  channelUrl?: string,
+  isTenantBrand?: boolean
+): string {
   const cleanBotName = (botName || 'MR ALI MD').trim() || 'MR ALI MD';
+  if (isTenantBrand) {
+    const tenantChannel = (channelUrl || '').trim();
+    const lines = [
+      '╔══════════════════════╗',
+      `   👑 *${cleanBotName.toUpperCase()}* 👑`,
+      '╚══════════════════════╝',
+      '',
+      `✨ *${cleanBotName} — 𝐎𝐅𝐅𝐈𝐂𝐈𝐀𝐋 𝐁𝐎𝐓* ✨`,
+    ];
+    if (tenantChannel) {
+      lines.push('', '📢 *Join Official WhatsApp Channel:*', tenantChannel);
+    }
+    lines.push(
+      '',
+      '━━━━━━━━━━━━━━━━━━━━━━',
+      `⚡ _Powered by ${cleanBotName}_`
+    );
+    return lines.join('\n');
+  }
   const cleanChannelUrl = (channelUrl || OFFICIAL_WHATSAPP_CHANNEL_URL).trim() || OFFICIAL_WHATSAPP_CHANNEL_URL;
   return [
     '╔══════════════════════╗',
@@ -1198,30 +1274,76 @@ export function buildMenuGooglePromoMessage(botName?: string, channelUrl?: strin
 
 export function buildMenuGooglePromoPayload(params?: {
   botName?: string;
+  channelUrl?: string | null;
   channelJid?: string | null;
   channelName?: string | null;
   serverMessageId?: number;
+  isTenantBrand?: boolean;
 }): {
   text: string;
-  contextInfo: {
+  contextInfo?: {
     forwardingScore: number;
     isForwarded: boolean;
-    forwardedNewsletterMessageInfo: {
+    forwardedNewsletterMessageInfo?: {
       newsletterJid: string;
       newsletterName: string;
       serverMessageId: number;
       contentType: number;
     };
+    externalAdReply?: {
+      title: string;
+      body: string;
+      sourceUrl: string;
+      mediaType: number;
+    };
   };
 } {
   const botName = (params?.botName || 'MR ALI MD').trim() || 'MR ALI MD';
   const rawJid = (params?.channelJid || '').trim();
+  const isTenantBrand = Boolean(params?.isTenantBrand);
+  const cleanChannelUrl = (params?.channelUrl || '').trim();
+  const newsletterName = (params?.channelName || botName || 'Official WhatsApp Channel').trim();
+
+  if (isTenantBrand) {
+    const text = buildMenuGooglePromoMessage(botName, cleanChannelUrl, true);
+    if (rawJid.endsWith('@newsletter')) {
+      return {
+        text,
+        contextInfo: {
+          forwardingScore: 999,
+          isForwarded: true,
+          forwardedNewsletterMessageInfo: {
+            newsletterJid: rawJid,
+            newsletterName,
+            serverMessageId: params?.serverMessageId ?? 100,
+            contentType: 1,
+          },
+        },
+      };
+    }
+    if (cleanChannelUrl) {
+      return {
+        text,
+        contextInfo: {
+          forwardingScore: 999,
+          isForwarded: true,
+          externalAdReply: {
+            title: newsletterName,
+            body: botName,
+            sourceUrl: cleanChannelUrl,
+            mediaType: 1,
+          },
+        },
+      };
+    }
+    return { text };
+  }
+
   const newsletterJid = rawJid.endsWith('@newsletter')
     ? rawJid
     : '120363403978278535@newsletter';
-  const newsletterName = (params?.channelName || botName || 'Official WhatsApp Channel').trim();
   return {
-    text: buildMenuGooglePromoMessage(botName),
+    text: buildMenuGooglePromoMessage(botName, cleanChannelUrl || undefined, false),
     contextInfo: {
       forwardingScore: 999,
       isForwarded: true,
@@ -1398,6 +1520,20 @@ export function handleCommand(
   );
   const botName = options.botNameOverride || tenantBrand?.botName || settings.bot_name || 'ALI-MD BOT';
   const ownerName = options.ownerNameOverride || tenantBrand?.ownerName || settings.owner_name || 'ALI-MD Owner';
+  const isTenantBrand = Boolean(tenantBrand);
+  const effectiveTenantChannelUrl = tenantBrand ? (tenantBrand.channelUrl || '').trim() : undefined;
+  const tenantSanitizeBrand = tenantBrand
+    ? buildTenantBrandConfig(settings, tenantBrand, {
+        customBotName: options.botNameOverride,
+        customOwnerName: options.ownerNameOverride,
+      })
+    : null;
+  const finalizeTextReply = (value: string | null): string | null => {
+    if (!value || !tenantSanitizeBrand) return value;
+    return sanitizeBrandText(value, tenantSanitizeBrand, {
+      preserveChannelData: shouldPreserveChannelData(cmd),
+    });
+  };
   const isGroup = options.remoteJid ? options.remoteJid.endsWith('@g.us') : false;
 
   // 1. Live Pairing command (.pair)
@@ -2176,42 +2312,52 @@ export function handleCommand(
 
   // 2. Carousel Swipe Menu (.swipemenu) & Main Overview / Category Submenus (.menu, .menu <1..28|cat>)
   if (cmd === 'swipemenu' || cmd === 'cardsmenu') {
-    return getMenuMessage(userName, options.customCommands, {
-      prefix: configuredPrefix,
-      botName,
-      ownerName,
-      uptime: formattedUptime,
-    });
+    return finalizeTextReply(
+      getMenuMessage(userName, options.customCommands, {
+        prefix: configuredPrefix,
+        botName,
+        ownerName,
+        uptime: formattedUptime,
+        channelUrl: effectiveTenantChannelUrl,
+        isTenantBrand,
+      })
+    );
   }
 
   if (cmd === 'menu') {
     const num = parseInt(argString, 10);
     if (!isNaN(num) && num >= 1 && num <= FEI_MENU_SECTIONS.length) {
       const sec = FEI_MENU_SECTIONS[num - 1];
-      return getCategorySubmenuMessage(sec.key, userName, options.customCommands, {
-        prefix: configuredPrefix,
-        botName,
-        ownerName,
-        uptime: formattedUptime,
-      });
+      return finalizeTextReply(
+        getCategorySubmenuMessage(sec.key, userName, options.customCommands, {
+          prefix: configuredPrefix,
+          botName,
+          ownerName,
+          uptime: formattedUptime,
+        })
+      );
     }
     if (argString && argString.toLowerCase() !== 'all') {
       const cleanMenuArg = argString.toLowerCase().trim();
       if (cleanMenuArg === 'custom') {
-        return getCategorySubmenuMessage('Custom', userName, options.customCommands, {
-          prefix: configuredPrefix,
-          botName,
-          ownerName,
-          uptime: formattedUptime,
-        });
+        return finalizeTextReply(
+          getCategorySubmenuMessage('Custom', userName, options.customCommands, {
+            prefix: configuredPrefix,
+            botName,
+            ownerName,
+            uptime: formattedUptime,
+          })
+        );
       }
       if (LEGACY_SECTION_TO_UNIFIED[cleanMenuArg]) {
-        return getCategorySubmenuMessage(LEGACY_SECTION_TO_UNIFIED[cleanMenuArg], userName, options.customCommands, {
-          prefix: configuredPrefix,
-          botName,
-          ownerName,
-          uptime: formattedUptime,
-        });
+        return finalizeTextReply(
+          getCategorySubmenuMessage(LEGACY_SECTION_TO_UNIFIED[cleanMenuArg], userName, options.customCommands, {
+            prefix: configuredPrefix,
+            botName,
+            ownerName,
+            uptime: formattedUptime,
+          })
+        );
       }
       const found = FEI_MENU_SECTIONS.find(
         (s) =>
@@ -2220,12 +2366,14 @@ export function handleCommand(
           s.key.toLowerCase().includes(cleanMenuArg)
       );
       if (found) {
-        return getCategorySubmenuMessage(found.key, userName, options.customCommands, {
-          prefix: configuredPrefix,
-          botName,
-          ownerName,
-          uptime: formattedUptime,
-        });
+        return finalizeTextReply(
+          getCategorySubmenuMessage(found.key, userName, options.customCommands, {
+            prefix: configuredPrefix,
+            botName,
+            ownerName,
+            uptime: formattedUptime,
+          })
+        );
       }
       // Check if user passed a single command name (e.g. .menu kick)
       const spec = findFeiCommand(argString);
@@ -2234,21 +2382,27 @@ export function handleCommand(
       }
     }
     if (!argString) {
-      return getMenuMessage(userName, options.customCommands, {
-        prefix: configuredPrefix,
-        botName,
-        ownerName,
-        uptime: formattedUptime,
-      });
+      return finalizeTextReply(
+        getMenuMessage(userName, options.customCommands, {
+          prefix: configuredPrefix,
+          botName,
+          ownerName,
+          uptime: formattedUptime,
+          channelUrl: effectiveTenantChannelUrl,
+          isTenantBrand,
+        })
+      );
     }
     // `.menu all` -> returns combined chunks string (and whatsapp.ts relays clean chunks so ALL 1,215+ commands show!)
     if (argString.toLowerCase() === 'all') {
-      return buildAllMenuChunks(userName, {
-        prefix: configuredPrefix,
-        botName,
-        ownerName,
-        uptime: formattedUptime,
-      }).join('\n\n---\n\n');
+      return finalizeTextReply(
+        buildAllMenuChunks(userName, {
+          prefix: configuredPrefix,
+          botName,
+          ownerName,
+          uptime: formattedUptime,
+        }).join('\n\n---\n\n')
+      );
     }
   }
 
@@ -2304,13 +2458,20 @@ export function handleCommand(
             ownerName,
             uptimeSec,
             formattedUptime,
+            brandConfig: tenantSanitizeBrand,
+            allowChannelForward: shouldForwardCommandReply(
+              cmd,
+              dynamicCmd.category,
+              Boolean(tenantBrand)
+            ),
+            preserveChannelData: shouldPreserveChannelData(cmd),
             onMessageSent: options.onMessageSent,
           }
         );
         if (dynamicCmd.last_error && typeof botDb !== 'undefined') {
           botDb.updateCommandError(dynamicCmd.id, null);
         }
-        return result;
+        return finalizeTextReply(result);
       } catch (err: any) {
         const errMsg = err?.message || 'Unknown runtime error';
         if (typeof botDb !== 'undefined') {
@@ -2330,13 +2491,15 @@ export function handleCommand(
   );
 
   if (dynamicCmd && dynamicCmd.is_js !== 1 && !isAutoSeededCatalogStub) {
-    return renderTemplate(dynamicCmd.response, {
-      sender: userName,
-      uptime: formattedUptime,
-      botName,
-      prefix: configuredPrefix,
-      ownerName,
-    });
+    return finalizeTextReply(
+      renderTemplate(dynamicCmd.response, {
+        sender: userName,
+        uptime: formattedUptime,
+        botName,
+        prefix: configuredPrefix,
+        ownerName,
+      })
+    );
   }
 
   // 4. ALL 1,180+ Folder Commands in /commands/**
@@ -2355,22 +2518,24 @@ export function handleCommand(
           return `⚠️ Command *${configuredPrefix}${cmd}* not recognized.\nType *${configuredPrefix}menu* or *${configuredPrefix}swipemenu* to view available commands.`;
         }
         if (folderCmd) {
-          return await executeFolderCommand(folderCmd, {
-            sock: options.sock,
-            msg: options.rawMessage || { key: { remoteJid: options.remoteJid, id: `msg_${Date.now()}` }, message: {} },
-            args: cmdArgs,
-            commandName: cmd || folderCmd.name,
-            rawText,
-            remoteJid: options.remoteJid || '',
-            senderJid: options.senderJid || options.remoteJid || '',
-            senderName: userName,
-            ownerPhone: options.ownerPhone,
-            prefix: configuredPrefix,
-            botName,
-            ownerName,
-            uptimeSec,
-            onMessageSent: options.onMessageSent,
-          });
+          return finalizeTextReply(
+            await executeFolderCommand(folderCmd, {
+              sock: options.sock,
+              msg: options.rawMessage || { key: { remoteJid: options.remoteJid, id: `msg_${Date.now()}` }, message: {} },
+              args: cmdArgs,
+              commandName: cmd || folderCmd.name,
+              rawText,
+              remoteJid: options.remoteJid || '',
+              senderJid: options.senderJid || options.remoteJid || '',
+              senderName: userName,
+              ownerPhone: options.ownerPhone,
+              prefix: configuredPrefix,
+              botName,
+              ownerName,
+              uptimeSec,
+              onMessageSent: options.onMessageSent,
+            })
+          );
         }
       } catch (err: any) {
         const errMsg = err?.message || 'Command execution failed';
@@ -2378,13 +2543,15 @@ export function handleCommand(
         return `⚠️ Error running *${configuredPrefix}${cmd}*:\n_${errMsg}_`;
       }
       if (dynamicCmd) {
-        return renderTemplate(dynamicCmd.response, {
-          sender: userName,
-          uptime: formattedUptime,
-          botName,
-          prefix: configuredPrefix,
-          ownerName,
-        });
+        return finalizeTextReply(
+          renderTemplate(dynamicCmd.response, {
+            sender: userName,
+            uptime: formattedUptime,
+            botName,
+            prefix: configuredPrefix,
+            ownerName,
+          })
+        );
       }
       return `⚠️ Command *${configuredPrefix}${cmd}* not recognized.\nType *${configuredPrefix}menu* or *${configuredPrefix}swipemenu* to view available commands.`;
     })();
@@ -2395,13 +2562,15 @@ export function handleCommand(
   }
 
   if (dynamicCmd) {
-    return renderTemplate(dynamicCmd.response, {
-      sender: userName,
-      uptime: formattedUptime,
-      botName,
-      prefix: configuredPrefix,
-      ownerName,
-    });
+    return finalizeTextReply(
+      renderTemplate(dynamicCmd.response, {
+        sender: userName,
+        uptime: formattedUptime,
+        botName,
+        prefix: configuredPrefix,
+        ownerName,
+      })
+    );
   }
 
   return `⚠️ Command *${configuredPrefix}${cmd}* not recognized.\nType *${configuredPrefix}menu*, *${configuredPrefix}swipemenu*, or *${configuredPrefix}pair* to view available commands.`;

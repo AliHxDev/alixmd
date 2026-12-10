@@ -29,9 +29,9 @@ import {
 import { FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS } from './commandCatalog.ts';
 import { buildUniformSwipeMenuCards, packCommandsIntoCompactLines } from './swipeMenuBuilder.ts';
 
-test('FEI_COMMANDS_CATALOG unifies into 10 VIP categories covering all 1,231 active commands (.menu, .swipemenu, .pair + folder plugins + VIP automation)', () => {
+test('FEI_COMMANDS_CATALOG unifies into 10 VIP categories covering all 1,233 active commands (.menu, .swipemenu, .pair + folder plugins + VIP automation)', () => {
   assert.equal(FEI_MENU_SECTIONS.length, 10);
-  assert.equal(FEI_COMMANDS_CATALOG.length, 1231);
+  assert.equal(FEI_COMMANDS_CATALOG.length, 1233);
 
   const names = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name));
   for (const name of [
@@ -441,7 +441,7 @@ test('buildUniformSwipeMenuCards renders 10 uniform-height cards matching all 10
   }
 
   const totalCommandsInCards = cards.reduce((acc, c) => acc + c.commands.length, 0);
-  assert.equal(totalCommandsInCards, 1231);
+  assert.equal(totalCommandsInCards, 1233);
   assert.equal(resolveSectionFromMenuQuery('.menu 1', '.'), 'General');
   assert.equal(resolveSectionFromMenuQuery('.menu admin', '.'), 'Group');
   assert.equal(resolveSectionFromMenuQuery('.menu utility', '.'), 'General');
@@ -502,14 +502,15 @@ test('shouldSendMenuGooglePromo and buildMenuGooglePromoMessage produce VIP foll
     channelName: 'MR ALI MD Channel',
   });
   assert.equal(payload.text, promo);
+  assert.ok(payload.contextInfo);
   assert.equal(payload.contextInfo.isForwarded, true);
   assert.equal(payload.contextInfo.forwardingScore, 999);
-  assert.equal(payload.contextInfo.forwardedNewsletterMessageInfo.newsletterJid, '120363403978278535@newsletter');
-  assert.equal(payload.contextInfo.forwardedNewsletterMessageInfo.newsletterName, 'MR ALI MD Channel');
+  assert.equal(payload.contextInfo.forwardedNewsletterMessageInfo?.newsletterJid, '120363403978278535@newsletter');
+  assert.equal(payload.contextInfo.forwardedNewsletterMessageInfo?.newsletterName, 'MR ALI MD Channel');
 
   const fallbackPayload = buildMenuGooglePromoPayload({ botName: 'MR ALI MD', channelJid: 'invalid-jid' });
   assert.equal(
-    fallbackPayload.contextInfo.forwardedNewsletterMessageInfo.newsletterJid,
+    fallbackPayload.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid,
     '120363403978278535@newsletter'
   );
 });

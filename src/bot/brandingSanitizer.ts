@@ -14,6 +14,7 @@ export interface BrandConfig {
   channelLink: string;
   forwardEnabled: boolean;
   serverMessageId?: number;
+  isTenantOverride?: boolean;
 }
 
 const DEFAULT_CHANNEL_JID = '';
@@ -49,6 +50,38 @@ export function buildBrandConfig(settings: Record<string, string | undefined> = 
     channelLink,
     forwardEnabled,
     serverMessageId,
+    isTenantOverride: false,
+  };
+}
+
+export function buildTenantBrandConfig(
+  settings: Record<string, string | undefined> = {},
+  tenantBrand: {
+    botName?: string;
+    ownerName?: string;
+    channelUrl?: string;
+    channelJid?: string;
+    channelName?: string;
+    channelForwardingEnabled?: boolean;
+  } | null | undefined,
+  sessionPrefs?: { customBotName?: string; customOwnerName?: string } | null
+): BrandConfig {
+  const base = buildBrandConfig(settings);
+  if (!tenantBrand) return base;
+  const botName = (sessionPrefs?.customBotName || tenantBrand.botName || base.botName).trim();
+  const ownerName = (sessionPrefs?.customOwnerName || tenantBrand.ownerName || botName).trim();
+  const rawChannelUrl = (tenantBrand.channelUrl || '').trim();
+  const rawChannelJid = (tenantBrand.channelJid || '').trim();
+  const channelName = (tenantBrand.channelName || botName || 'Official Channel').trim();
+  return {
+    ...base,
+    botName,
+    ownerName,
+    channelLink: rawChannelUrl,
+    newsletterJid: rawChannelJid.endsWith('@newsletter') ? rawChannelJid : '',
+    channelName,
+    forwardEnabled: tenantBrand.channelForwardingEnabled !== false && Boolean(rawChannelUrl || rawChannelJid),
+    isTenantOverride: true,
   };
 }
 
@@ -64,7 +97,7 @@ export function sanitizeBrandText(
   if (!raw || typeof raw !== 'string') return raw;
   const bot = brand.botName || 'MR ALI MD';
   const owner = brand.ownerName || bot;
-  const chLink = brand.channelLink || DEFAULT_CHANNEL_LINK;
+  const chLink = brand.isTenantOverride ? (brand.channelLink || '') : (brand.channelLink || DEFAULT_CHANNEL_LINK);
 
   let out = raw;
 
@@ -119,13 +152,34 @@ export function sanitizeBrandText(
     out = out.replace(pattern, replacement);
   }
 
+  // When running under a creator's tenant bot, rewrite any hardcoded primary MR ALI MD / ALI-MD BOT / Ali Gillani references
+  if (brand.isTenantOverride) {
+    const tenantReplacements: Array<[RegExp, string]> = [
+      [/\bPowered\s+by\s+(?:MR\s+ALI\s+MD|ALI[\s-]+MD\s+BOT|ALI[\s-]+MD)\b/gi, `Powered by ${bot}`],
+      [/\bMR\s+ALI\s+MD(?:\s+Official)?\b/gi, bot],
+      [/\bALI[\s-]+MD\s+BOT\b/gi, bot],
+      [/\bALI[\s-]+MD\s+Owner\b/gi, owner],
+      [/\bALI[\s-]+MD\b/gi, bot],
+      [/\bALI\s+MD\b/gi, bot],
+      [/\bAli\s+Gillani(?:\s+Official)?\b/gi, owner],
+    ];
+    for (const [pattern, replacement] of tenantReplacements) {
+      out = out.replace(pattern, replacement);
+    }
+  }
+
   if (!opts.preserveChannelData) {
     // Replace foreign WhatsApp channel links (keep user's own link intact)
-    out = out.replace(/https?:\/\/whatsapp\.com\/channel\/[A-Za-z0-9@._-]+/gi, (match) => {
-      if (match.toLowerCase() === chLink.toLowerCase()) return match;
-      if (/\/(?:xxxx+|code|example)$/i.test(match)) return chLink;
-      return chLink;
-    });
+    if (chLink) {
+      out = out.replace(/https?:\/\/whatsapp\.com\/channel\/[A-Za-z0-9@._-]+/gi, (match) => {
+        if (match.toLowerCase() === chLink.toLowerCase()) return match;
+        if (/\/(?:xxxx+|code|example)$/i.test(match)) return chLink;
+        return chLink;
+      });
+    } else if (brand.isTenantOverride) {
+      // Tenant has no channel configured: never leave MR ALI MD's default channel link inside outputs
+      out = out.replace(/https?:\/\/whatsapp\.com\/channel\/0029Vb78kB48kyyJDcRGII1m/gi, '');
+    }
 
     // Replace foreign hardcoded newsletter JIDs in raw text if any (only when a valid replacement JID is known)
     if (brand.newsletterJid && brand.newsletterJid.endsWith('@newsletter')) {
@@ -234,19 +288,45 @@ const FORWARD_CATEGORIES = new Set([
   'channel',
 ]);
 
+const TENANT_NATIVE_NO_FORWARD_COMMANDS = new Set([
+  // Stickers & media conversion (WhatsApp breaks stickers if wrapped in newsletter contextInfo)
+  'sticker', 's', 'take', 'takepack', 'steal', 'crop', 'attp', 'ttp', 'toimg', 'simage',
+  'stickermaker', 'wm', 'tomp3', 'toptt', 'toaudio', 'tovideo',
+  'audiosticker', 'astick', 'saudio', 'stickeraudio', 'voicesticker', 'vsticker',
+  'ssound', 'stickersound', 'soundsticker', 'stikersound', 'sfxsticker', 'stksound',
+  'sfx', 'sounds', 'soundstk', 'addsound',
+  'ali', 'alisticker', 'alisend', 'alireact', 'alidirect', 'alilottie', 'aliprem', 'aliofc',
+  'lottie', 'lottie2', 'was2', 'premiumsticker', 'lottiesticker', 'sendlottie',
+  'saveprem', 'sprem', 'setprem', 'saveprs', 'premsave',
+  'prs', 'prs1', 'prs2', 'prs3', 'prs4', 'prs5', 'prs6', 'prs7', 'prs8', 'prs9', 'prs10',
+  'prem', 'prem1', 'prem2', 'prem3', 'prem4', 'prem5', 'prem6', 'prem7', 'prem8', 'prem9', 'prem10',
+  'sts', 'savesticker', 'rs', 'rs10', 'rs20', 'sreact', 'was', 'stssend', 'getsticker', 'sendsts',
+  // View-once / profile / destructive delete must stay clean native replies
+  'vv', 'vv2', 'viewonce', 'viewonce2', 'getpp', 'gettpp', 'dp', 'allpp', 'savepp', 'setpp',
+  'save', 'ss', 'savestatus', 'delete', 'del',
+]);
+
 /**
  * Decides whether a command's reply should carry the official WhatsApp Channel forward badge
  * (`forwardedNewsletterMessageInfo`) vs. being sent cleanly as a direct, realistic message.
  */
 export function shouldForwardCommandReply(
   commandName?: string,
-  categoryOrSection?: string
+  categoryOrSection?: string,
+  isTenantOverride: boolean = false
 ): boolean {
   const cmd = String(commandName || '')
     .trim()
     .toLowerCase()
     .replace(/^[\.\!\#\/\u06d4]+/, '');
   const cat = String(categoryOrSection || '').trim().toLowerCase();
+
+  if (isTenantOverride) {
+    if (cmd && TENANT_NATIVE_NO_FORWARD_COMMANDS.has(cmd)) {
+      return false;
+    }
+    return true;
+  }
 
   if (cmd && NEVER_FORWARD_COMMANDS.has(cmd)) {
     return false;
@@ -327,7 +407,14 @@ export function sanitizeOutgoingPayload(
           existingCtx.externalAdReply.thumbnail instanceof Uint8Array ||
           existingCtx.externalAdReply.sourceType === 'audio-sticker')
     );
-    if (isMediaPayload) {
+    if (next.sticker) {
+      delete existingCtx.forwardedNewsletterMessageInfo;
+      delete existingCtx.forwardingScore;
+      delete existingCtx.isForwarded;
+      if (!preserveMediaAdCard) {
+        delete existingCtx.externalAdReply;
+      }
+    } else if (isMediaPayload) {
       // Downloaded video/image/audio media must NEVER be forwarded from a channel header
       // (`forwardedNewsletterMessageInfo` / `forwardingScore: 999`). Instead, clean any foreign
       // channel header and include the user's official channel link in the video/image caption.
