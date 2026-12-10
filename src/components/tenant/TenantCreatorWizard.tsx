@@ -33,6 +33,11 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, buildMountedPath } from '../../config/backendUrl';
+import {
+  sanitizePairingCode,
+  normalizePairingCodeDraft,
+  formatPairingCode,
+} from '../../utils/phone';
 
 export const TENANT_AUTH_TOKEN_KEY = 'ali_md_tenant_token';
 
@@ -116,6 +121,9 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
   const [connectionMode, setConnectionMode] = useState<string>(
     initialBundle?.botConfig?.connection_mode || 'companion_pairing'
   );
+  const [customPairingCode, setCustomPairingCode] = useState<string>(
+    initialBundle?.botConfig?.custom_pairing_code || ''
+  );
   const [logoUrl, setLogoUrl] = useState<string>(initialBundle?.botConfig?.logo_url || '');
   const [channelUrl, setChannelUrl] = useState<string>(initialBundle?.botConfig?.channel_url || '');
   const [channelPreview, setChannelPreview] = useState<{
@@ -124,6 +132,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
     inviteCode: string;
     name: string;
     jid: string;
+    resolvedJid?: string;
     subscribers?: number;
   } | null>(
     initialBundle?.botConfig?.channel_url
@@ -167,6 +176,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
       setCustomSlug(initialBundle.botConfig.custom_slug || initialBundle?.user?.username || '');
       setWhatsappNumber(initialBundle.botConfig.whatsapp_number || '');
       setConnectionMode(initialBundle.botConfig.connection_mode || 'companion_pairing');
+      setCustomPairingCode(initialBundle.botConfig.custom_pairing_code || '');
       setLogoUrl(initialBundle.botConfig.logo_url || '');
       setChannelUrl(initialBundle.botConfig.channel_url || '');
     }
@@ -241,7 +251,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Sign up failed.');
+        throw new Error(json.message || json.error || 'Sign up failed.');
       }
       const newToken = json.data.token;
       const bundle = json.data.bundle;
@@ -294,7 +304,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Login failed.');
+        throw new Error(json.message || json.error || 'Login failed.');
       }
       const newToken = json.data.token;
       const bundle = json.data.bundle;
@@ -304,6 +314,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
         setDescription(bundle.botConfig.description || '');
         setCustomSlug(bundle.botConfig.custom_slug || '');
         setWhatsappNumber(bundle.botConfig.whatsapp_number || '');
+        setCustomPairingCode(bundle.botConfig.custom_pairing_code || '');
         setLogoUrl(bundle.botConfig.logo_url || '');
         setChannelUrl(bundle.botConfig.channel_url || '');
       }
@@ -357,7 +368,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
         });
         const json = await res.json().catch(() => ({}));
         if (!res.ok || !json.success) {
-          throw new Error(json.message || 'Unable to generate reset code.');
+          throw new Error(json.message || json.error || 'Unable to generate reset code.');
         }
         setResetStage('confirm');
         if (json.data?.verificationCode) {
@@ -378,7 +389,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
         });
         const json = await res.json().catch(() => ({}));
         if (!res.ok || !json.success) {
-          throw new Error(json.message || 'Password reset failed.');
+          throw new Error(json.message || json.error || 'Password reset failed.');
         }
         setAuthSuccessMsg('Password updated! You can now sign in.');
         setAuthTab('login');
@@ -435,7 +446,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Invalid WhatsApp Channel URL.');
+        throw new Error(json.message || json.error || 'Invalid WhatsApp Channel URL.');
       }
       setChannelPreview(json.data);
       setChannelUrl(json.data.normalizedUrl);
@@ -479,17 +490,31 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
 
     if (wizardStep === 2) {
       const digits = whatsappNumber.replace(/[^\d]/g, '');
+      const trimmedCode = customPairingCode.trim();
+      const step2Errors: Record<string, string> = {};
       if (digits.length < 8 || digits.length > 15) {
-        setFieldErrors({
-          whatsappNumber:
-            'Enter a valid owner WhatsApp number including country code (8-15 digits, e.g. 923001234567).',
-        });
-        setWizardError('Valid owner WhatsApp number is required.');
+        step2Errors.whatsappNumber =
+          'Enter a valid owner WhatsApp number including country code (8-15 digits, e.g. 923001234567).';
+      }
+      if (trimmedCode && (trimmedCode.length < 3 || trimmedCode.length > 8)) {
+        step2Errors.customPairingCode =
+          'Custom pairing code must be 3–8 alphanumeric characters (or leave blank for random).';
+      }
+      if (Object.keys(step2Errors).length > 0) {
+        setFieldErrors(step2Errors);
+        setWizardError(
+          step2Errors.whatsappNumber
+            ? 'Valid owner WhatsApp number is required.'
+            : 'Please fix the custom pairing code length.'
+        );
         triggerShake();
         return;
       }
       setFieldErrors({});
       setWhatsappNumber(digits);
+      if (trimmedCode) {
+        setCustomPairingCode(sanitizePairingCode(trimmedCode));
+      }
       setWizardStep(3);
       return;
     }
@@ -538,13 +563,18 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
           customSlug: sanitizeSlugDraft(customSlug),
           whatsappNumber: whatsappNumber.replace(/[^\d]/g, ''),
           connectionMode,
+          customPairingCode: customPairingCode.trim()
+            ? sanitizePairingCode(customPairingCode.trim())
+            : '',
           logoUrl,
           channelUrl: channelUrl.trim(),
+          channelJid: channelPreview?.resolvedJid || channelPreview?.jid || undefined,
+          channelName: channelPreview?.name || undefined,
         }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Could not save bot configuration.');
+        throw new Error(json.message || json.error || 'Could not save bot configuration.');
       }
       setShowConfirmModal(false);
       const bundle = json.data.bundle;
@@ -597,12 +627,12 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
 
   return (
     <div className="sigma-studio-canvas min-h-screen flex flex-col justify-between text-[#0F172A] selection:bg-[#4338CA] selection:text-white">
-      {/* Bottom-Right Toast Notification (never overlaps sticky top navbar) */}
+      {/* Top-Right Toast Notification (below sticky navbar, never covers bottom-right CTAs) */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-5 right-5 z-50 px-4 py-3 rounded-xl border shadow-xl text-xs font-bold flex items-center gap-2.5 sigma-panel-enter max-w-[calc(100vw-2.5rem)] ${
+          className={`fixed top-28 right-4 sm:right-6 z-50 px-4 py-3 rounded-xl border shadow-xl text-xs font-bold flex items-center gap-2.5 sigma-panel-enter max-w-[calc(100vw-2rem)] ${
             toast.type === 'error'
               ? 'bg-white border-rose-200 text-rose-700'
               : 'bg-white border-emerald-200 text-[#0F172A]'
@@ -1858,6 +1888,78 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                     </div>
                   </div>
 
+                  {/* Optional Default Custom 8-Char Pairing Code */}
+                  <div className="p-4 rounded-2xl bg-white border border-slate-200 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <label
+                          htmlFor="wiz-custom-pair-code"
+                          className="block text-xs font-bold uppercase tracking-wider text-[#0F172A]"
+                        >
+                          Default Custom 8-Character Pairing Code (Optional)
+                        </label>
+                        <p className="text-xs text-[#64748B] mt-0.5">
+                          Set your own 8-character code (e.g. MYBOT123) so anyone pairing through
+                          your link gets this code automatically.
+                        </p>
+                      </div>
+                      {customPairingCode && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCustomPairingCode('');
+                            if (fieldErrors.customPairingCode) {
+                              setFieldErrors((p) => ({ ...p, customPairingCode: '' }));
+                            }
+                          }}
+                          className="text-xs font-bold text-rose-600 hover:underline cursor-pointer min-h-[36px] px-2"
+                        >
+                          Use Random Code
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                      <div className="relative flex-1">
+                        <KeyRound className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          id="wiz-custom-pair-code"
+                          type="text"
+                          maxLength={8}
+                          value={customPairingCode}
+                          onChange={(e) => {
+                            const next = e.target.value
+                              .toUpperCase()
+                              .replace(/[^A-Z0-9]/g, '')
+                              .slice(0, 8);
+                            setCustomPairingCode(next);
+                            if (fieldErrors.customPairingCode) {
+                              setFieldErrors((p) => ({ ...p, customPairingCode: '' }));
+                            }
+                          }}
+                          placeholder="e.g. AL1XBOT1 (leave blank for random)"
+                          className={`sigma-input w-full pl-10 pr-4 min-h-[46px] rounded-xl text-sm font-mono uppercase tracking-wider ${
+                            fieldErrors.customPairingCode ? 'sigma-input-error' : ''
+                          }`}
+                        />
+                      </div>
+                      {customPairingCode.trim().length >= 3 && (
+                        <div className="px-3.5 py-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-mono font-bold text-[#4338CA] shrink-0">
+                          Preview: {formatPairingCode(sanitizePairingCode(customPairingCode))}
+                        </div>
+                      )}
+                    </div>
+                    {fieldErrors.customPairingCode ? (
+                      <p className="text-xs font-medium text-rose-600">
+                        {fieldErrors.customPairingCode}
+                      </p>
+                    ) : normalizePairingCodeDraft(customPairingCode).adjusted ? (
+                      <p className="text-[11px] font-medium text-[#4338CA]">
+                        WhatsApp keypad note: letters 0/O become 8, I becomes 1, and U becomes V so
+                        your code always works on WhatsApp.
+                      </p>
+                    ) : null}
+                  </div>
+
                   <div className="p-4 rounded-xl bg-indigo-50/80 border border-indigo-200 text-xs text-[#0F172A] flex items-start gap-3">
                     <ShieldCheck className="w-5 h-5 text-[#4338CA] shrink-0 mt-0.5" />
                     <div>
@@ -2123,6 +2225,26 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                         </div>
                         <div className="text-sm font-bold text-[#0F172A] mt-0.5 tabular-nums">
                           +{whatsappNumber}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setWizardStep(2)}
+                        className="text-xs font-bold text-[#4338CA] hover:underline cursor-pointer min-h-[36px] px-2"
+                      >
+                        Edit
+                      </button>
+                    </div>
+
+                    <div className="p-4 flex items-center justify-between gap-4">
+                      <div>
+                        <div className="text-[11px] uppercase font-bold text-[#64748B]">
+                          Default Pairing Code
+                        </div>
+                        <div className="text-sm font-bold text-[#0F172A] mt-0.5 font-mono">
+                          {customPairingCode.trim()
+                            ? formatPairingCode(sanitizePairingCode(customPairingCode))
+                            : 'Auto Random 8-Digit Code'}
                         </div>
                       </div>
                       <button

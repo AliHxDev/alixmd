@@ -579,11 +579,42 @@ export function mergeClusterSessions(params: {
   activeCount: number;
   workerErrors: Array<{ serverId: string; serverName: string; workerUrl: string; error: string }>;
 } {
-  const merged: ClusterSessionItem[] = [];
+  const dedupedByPhone = new Map<string, ClusterSessionItem>();
   const workerErrors: Array<{ serverId: string; serverName: string; workerUrl: string; error: string }> = [];
 
+  const getScore = (item: ClusterSessionItem): number => {
+    let score = 0;
+    if (item.connectionStatus === 'open') score += 1000;
+    if (item.isPrimary) score += 200;
+    if (!item.workerUrl) score += 50;
+    return score;
+  };
+
+  const upsertSession = (candidate: ClusterSessionItem) => {
+    const cleanPhone = String(candidate.phoneNumber || '').replace(/\D/g, '');
+    const key = cleanPhone || String(candidate.id || '');
+    if (!key) return;
+    const normalizedItem: ClusterSessionItem = cleanPhone
+      ? { ...candidate, phoneNumber: cleanPhone }
+      : candidate;
+    const existing = dedupedByPhone.get(key);
+    if (!existing) {
+      dedupedByPhone.set(key, normalizedItem);
+      return;
+    }
+    const existingScore = getScore(existing);
+    const candidateScore = getScore(normalizedItem);
+    if (
+      candidateScore > existingScore ||
+      (candidateScore === existingScore &&
+        Number(normalizedItem.lastActivityAt || 0) > Number(existing.lastActivityAt || 0))
+    ) {
+      dedupedByPhone.set(key, normalizedItem);
+    }
+  };
+
   for (const s of params.localSessions) {
-    merged.push({
+    upsertSession({
       ...s,
       serverId: '1',
       serverName: 'Server 1 (Primary)',
@@ -602,7 +633,7 @@ export function mergeClusterSessions(params: {
     }
     const cleanHost = res.workerUrl.replace(/^https?:\/\//i, '');
     for (const s of res.sessions || []) {
-      merged.push({
+      upsertSession({
         ...s,
         id: `worker-${res.serverId}-${s.id || s.phoneNumber}`,
         serverId: res.serverId,
@@ -612,6 +643,7 @@ export function mergeClusterSessions(params: {
     }
   }
 
+  const merged = Array.from(dedupedByPhone.values());
   const activeCount = merged.filter((s) => s.connectionStatus === 'open').length;
   return { sessions: merged, activeCount, workerErrors };
 }

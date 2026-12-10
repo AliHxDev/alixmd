@@ -420,18 +420,20 @@ const handlePairingRequest = async (req: Request, res: Response) => {
 
   try {
     const settings = botDb.getSettings();
-    const requestedCode =
-      customCode && typeof customCode === 'string' && customCode.trim()
-        ? customCode.trim()
-        : undefined;
-    const isCustom = Boolean(
-      requestedCode || (settings.custom_pairing_code_enabled === 'true' && settings.custom_pairing_code)
-    );
-
     const isForwarded = Boolean(forwardedByCluster || req.headers['x-cluster-forwarded'] === '1');
     if (isForwarded && tenantBrand && typeof tenantBrand === 'object') {
       tenantPlatform.registerExternalPhoneBrand(validation.normalized, tenantBrand);
     }
+    const resolvedBrand =
+      (tenantBrand && typeof tenantBrand === 'object' ? tenantBrand : null) ||
+      tenantPlatform.resolveTenantBrandByPhone(validation.normalized);
+    const requestedCode =
+      customCode && typeof customCode === 'string' && customCode.trim()
+        ? customCode.trim()
+        : resolvedBrand?.customPairingCode || undefined;
+    const isCustom = Boolean(
+      requestedCode || (settings.custom_pairing_code_enabled === 'true' && settings.custom_pairing_code)
+    );
     const primaryPublicUrl = resolvePrimaryPublicUrl();
     if (isForwarded && typeof req.body?.primaryOrigin === 'string' && req.body.primaryOrigin.trim()) {
       const incomingPrimary = normalizeWorkerBaseUrl(req.body.primaryOrigin);
@@ -1863,6 +1865,14 @@ apiRouter.get('/admin/overview', requireAdminAuth, async (_req: Request, res: Re
   const totalConnectedAccounts = localDetails.length + remoteRegistered;
   const onlineSessionsCount = localActiveCount + remoteActive;
 
+  const allTenants = tenantPlatform.listAllTenantRecordsForAdmin();
+  const tenantPairedSet = new Set<string>();
+  for (const t of allTenants) {
+    if (t.whatsappNumber) tenantPairedSet.add(t.whatsappNumber);
+    if (t.connectedPhone) tenantPairedSet.add(t.connectedPhone);
+    for (const p of t.pairedPhones) tenantPairedSet.add(p);
+  }
+
   res.json({
     success: true,
     data: {
@@ -1872,6 +1882,8 @@ apiRouter.get('/admin/overview', requireAdminAuth, async (_req: Request, res: Re
       totalCategories: categories.length,
       totalConnectedAccounts,
       onlineSessionsCount,
+      totalCreatedBots: allTenants.length,
+      totalTenantPairedPhones: tenantPairedSet.size,
       clusterTotalServers: 1 + workers.length,
       clusterOnlineServers: 1 + onlineWorkers.length,
       clusterOutOfSyncCount: onlineWorkers.filter((w) => w.inSync === false).length,
@@ -1906,16 +1918,39 @@ apiRouter.get('/admin/sessions', requireAdminAuth, async (req: Request, res: Res
     const merged = mergeClusterSessions({ localSessions, remoteResults });
     const onlineWorkers = remoteResults.filter((r) => r.online).length;
 
+    const tenantUsernameCache = new Map<string, string>();
+    const enrichedSessions = merged.sessions.map((s) => {
+      const cleanPhone = String(s.phoneNumber || '').replace(/\D/g, '');
+      const brand = cleanPhone ? tenantPlatform.resolveTenantBrandByPhone(cleanPhone) : null;
+      if (!brand) {
+        return { ...s, isTenantSession: false };
+      }
+      let username = tenantUsernameCache.get(brand.userId);
+      if (username === undefined) {
+        username = tenantPlatform.getUserById(brand.userId)?.username || '';
+        tenantUsernameCache.set(brand.userId, username);
+      }
+      return {
+        ...s,
+        isTenantSession: true,
+        tenantUserId: brand.userId,
+        tenantUsername: username,
+        tenantBotName: brand.botName,
+        tenantOwnerName: brand.ownerName,
+        tenantSlug: brand.slug,
+      };
+    });
+
     res.json({
       success: true,
       data: {
-        sessions: merged.sessions,
+        sessions: enrichedSessions,
         activeCount: merged.activeCount,
         localActiveCount: whatsappService.getActiveSessionCount(),
         clusterSummary: {
           totalServers: 1 + workers.length,
           onlineServers: 1 + onlineWorkers,
-          totalSessions: merged.sessions.length,
+          totalSessions: enrichedSessions.length,
           onlineSessions: merged.activeCount,
           workerErrors: merged.workerErrors,
           cloudVault: whatsappService.getCloudVaultStatus(),
@@ -1928,6 +1963,77 @@ apiRouter.get('/admin/sessions', requireAdminAuth, async (req: Request, res: Res
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to fetch sessions' });
+  }
+});
+
+// Created Bots & First-Link (/pair/:slug) Tenant Records for Main Admin Panel
+apiRouter.get('/admin/tenants', requireAdminAuth, async (_req: Request, res: Response) => {
+  try {
+    const records = tenantPlatform.listAllTenantRecordsForAdmin();
+    const localSessions = whatsappService.getAllLocalSessionDetails();
+    const livePhoneSet = new Set<string>();
+    for (const s of localSessions) {
+      if (s.connectionStatus === 'open') {
+        const clean = String(s.phoneNumber || '').replace(/\D/g, '');
+        if (clean) livePhoneSet.add(clean);
+      }
+    }
+
+    const enriched = records.map((rec) => {
+      const hasLive =
+        (rec.connectedPhone && livePhoneSet.has(rec.connectedPhone)) ||
+        (rec.whatsappNumber && livePhoneSet.has(rec.whatsappNumber)) ||
+        rec.pairedPhones.some((p) => livePhoneSet.has(p));
+      return {
+        ...rec,
+        liveConnected: Boolean(hasLive || rec.connectionStatus === 'connected'),
+      };
+    });
+
+    const totalPairedViaLink1 = enriched.reduce((sum, r) => sum + r.pairedCount, 0);
+    const completedWizardCount = enriched.filter((r) => r.wizardCompleted).length;
+    const onlineCreatorsCount = enriched.filter((r) => r.liveConnected).length;
+
+    res.json({
+      success: true,
+      data: {
+        tenants: enriched,
+        summary: {
+          totalCreators: enriched.length,
+          completedWizardCount,
+          onlineCreatorsCount,
+          totalPairedViaLink1,
+        },
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to fetch created bots registry',
+    });
+  }
+});
+
+apiRouter.delete('/admin/tenants/:userId', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const userId = String(req.params.userId || '').trim();
+    const targetUser = tenantPlatform.getUserById(userId);
+    if (!targetUser) {
+      return res.status(404).json({ success: false, error: 'Created bot record not found.' });
+    }
+    const cfg = tenantPlatform.getBotConfigByUserId(userId);
+    tenantPlatform.deleteAccount(userId);
+    await whatsappService.syncAdminStateToCloudVault(4000);
+    scheduleClusterPushSync();
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit(
+      'DELETE_CREATED_BOT',
+      `Removed created bot @${targetUser.username} (${cfg?.bot_name || 'N/A'} / /pair/${cfg?.custom_slug || ''})`,
+      ip
+    );
+    res.json({ success: true, message: 'Created bot record deleted from registry.' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to delete created bot record.' });
   }
 });
 
@@ -3736,6 +3842,7 @@ apiRouter.use(
       const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
       const primaryPublicUrl = resolvePrimaryPublicUrl();
       const effectiveBrand = tenantBrand || tenantPlatform.resolveTenantBrandByPhone(phone);
+      const effectiveCustomCode = customCode || effectiveBrand?.customPairingCode || undefined;
 
       if (rawWorkers && !isAlreadyLocal) {
         const remoteWorkers = await clusterBalancer.getOrProbeWorkers(
@@ -3775,7 +3882,7 @@ apiRouter.use(
               workerUrl: decision.workerUrl,
               nodeName: decision.nodeName,
               phone,
-              customCode,
+              customCode: effectiveCustomCode,
               mode: companionMode,
               primaryOrigin: primaryPublicUrl,
               tenantBrand: effectiveBrand,
@@ -3800,7 +3907,7 @@ apiRouter.use(
       }
 
       const rawCode = await Promise.race([
-        whatsappService.requestPairingCode(phone, customCode, companionMode),
+        whatsappService.requestPairingCode(phone, effectiveCustomCode, companionMode),
         new Promise<string>((_, reject) =>
           setTimeout(() => reject(new Error('WhatsApp pairing server timed out. Please retry.')), 25_000)
         ),

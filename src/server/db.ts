@@ -2598,7 +2598,58 @@ export class BotDatabase {
   }): AutoJoinRecord {
     const now = Date.now();
     const cleanLink = data.original_link.trim();
+    const cleanInvite = data.invite_code ? data.invite_code.trim() : null;
+    const cleanJid = data.resolved_jid ? data.resolved_jid.trim().toLowerCase() : null;
+    const cleanTitle = data.title ? data.title.trim() : null;
     const enabledVal = data.enabled === false ? 0 : 1;
+
+    // Prevent duplicate entries when the same link, invite code, or JID is added again
+    const existingAll = this.getAutoJoins();
+    const existing = existingAll.find((row) => {
+      if (row.type !== data.type) return false;
+      if (cleanLink && String(row.original_link || '').trim().toLowerCase() === cleanLink.toLowerCase()) {
+        return true;
+      }
+      if (
+        cleanInvite &&
+        row.invite_code &&
+        String(row.invite_code).trim().toLowerCase() === cleanInvite.toLowerCase()
+      ) {
+        return true;
+      }
+      if (
+        cleanJid &&
+        row.resolved_jid &&
+        String(row.resolved_jid).trim().toLowerCase() === cleanJid
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE bot_auto_joins
+           SET original_link = COALESCE(NULLIF(?, ''), original_link),
+               invite_code = COALESCE(NULLIF(?, ''), invite_code),
+               resolved_jid = COALESCE(NULLIF(?, ''), resolved_jid),
+               title = COALESCE(NULLIF(?, ''), title),
+               enabled = ?,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          cleanLink,
+          cleanInvite || '',
+          cleanJid || '',
+          cleanTitle || '',
+          enabledVal,
+          now,
+          existing.id
+        );
+      return this.getAutoJoinById(existing.id)!;
+    }
 
     const stmt = this.db.prepare(`
       INSERT INTO bot_auto_joins (
@@ -2610,9 +2661,9 @@ export class BotDatabase {
     const result = stmt.run(
       data.type,
       cleanLink,
-      data.invite_code || null,
-      data.resolved_jid || null,
-      data.title ? data.title.trim() : null,
+      cleanInvite,
+      cleanJid,
+      cleanTitle,
       enabledVal,
       now,
       now

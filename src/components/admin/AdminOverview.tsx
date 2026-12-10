@@ -327,6 +327,16 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                 {data?.memory.heapUsedMb ?? 0} MB
               </span>
             </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('tenants')}
+              className="w-full flex items-center justify-between p-2.5 rounded-xl bg-purple-50/80 hover:bg-purple-100/80 border border-purple-200/70 transition-colors cursor-pointer"
+            >
+              <span className="text-purple-800 font-semibold">Created Bots Registry</span>
+              <span className="text-purple-900 font-mono font-bold text-[11px] tabular-nums">
+                {data?.totalCreatedBots ?? 0} Bots ({data?.totalTenantPairedPhones ?? 0} Paired)
+              </span>
+            </button>
             {(data?.clusterTotalServers ?? 1) > 1 && (
               <div className="flex items-center justify-between p-2.5 rounded-xl bg-indigo-50/80 border border-indigo-200/70">
                 <span className="text-indigo-700 font-semibold">Cluster Servers</span>

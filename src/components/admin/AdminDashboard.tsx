@@ -15,6 +15,7 @@ import {
   Plus,
   Loader2,
   Activity,
+  Bot,
 } from 'lucide-react';
 import { AdminOverview } from './AdminOverview.tsx';
 import { ConnectedSessions } from './ConnectedSessions.tsx';
@@ -23,12 +24,14 @@ import { MessageCenter } from './MessageCenter.tsx';
 import { BotControls } from './BotControls.tsx';
 import { BotSettings } from './BotSettings.tsx';
 import { AutoJoinManager } from './AutoJoinManager.tsx';
+import { CreatedBotsManager } from './CreatedBotsManager.tsx';
 import { ToastContainer, type ToastMessage } from './Toast.tsx';
 import { apiFetch } from '../../config/backendUrl.ts';
 import { triggerDownloadAllCommandsZip } from '../../utils/downloadCommandsZip.ts';
 import { formatUptime } from '../../utils/format.ts';
 import type {
   AdminOverviewData,
+  AdminCreatedBotRecord,
   ConnectedSessionClusterSummary,
   DynamicCommand,
   RestartEvent,
@@ -46,6 +49,7 @@ interface AdminDashboardProps {
 export type AdminTab =
   | 'overview'
   | 'sessions'
+  | 'tenants'
   | 'commands'
   | 'autojoin'
   | 'send'
@@ -63,6 +67,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [overviewData, setOverviewData] = useState<AdminOverviewData | null>(null);
   const [commands, setCommands] = useState<DynamicCommand[]>([]);
   const [sessions, setSessions] = useState<any[]>([]);
+  const [createdBots, setCreatedBots] = useState<AdminCreatedBotRecord[]>([]);
   const [sessionsClusterSummary, setSessionsClusterSummary] = useState<ConnectedSessionClusterSummary | null>(null);
   const [restartHistory, setRestartHistory] = useState<RestartEvent[]>([]);
   const [recentLogs, setRecentLogs] = useState<LogEntry[]>([]);
@@ -143,6 +148,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           if (json.data.clusterSummary) {
             setSessionsClusterSummary(json.data.clusterSummary);
           }
+        }
+      }
+    } catch {
+      // Handled
+    }
+  }, [authFetch]);
+
+  // Fetch Created Bots & Link 1 Registry
+  const fetchCreatedBots = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/admin/tenants');
+      if (res.ok) {
+        const json = await res.json();
+        if (json.success && Array.isArray(json.data?.tenants)) {
+          setCreatedBots(json.data.tenants);
         }
       }
     } catch {
@@ -236,6 +256,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           case 'sessions':
             await fetchSessions();
             break;
+          case 'tenants':
+            await fetchCreatedBots();
+            break;
           case 'commands':
             await fetchCommands();
             break;
@@ -255,7 +278,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
       }
     },
-    [fetchOverview, fetchSessions, fetchCommands, fetchLogs, fetchSettings]
+    [fetchOverview, fetchSessions, fetchCreatedBots, fetchCommands, fetchLogs, fetchSettings]
   );
 
   // Fast targeted refresh (Overview + currently active tab only)
@@ -264,12 +287,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const current = activeTabRef.current;
     const tasks: Promise<unknown>[] = [fetchOverview()];
     if (current === 'sessions') tasks.push(fetchSessions());
+    else if (current === 'tenants') tasks.push(fetchCreatedBots());
     else if (current === 'commands') tasks.push(fetchCommands());
     else if (current === 'controls') tasks.push(fetchLogs());
     else if (current === 'settings') tasks.push(fetchSettings());
     await Promise.all(tasks);
     setIsLoading(false);
-  }, [fetchOverview, fetchSessions, fetchCommands, fetchLogs, fetchSettings]);
+  }, [fetchOverview, fetchSessions, fetchCreatedBots, fetchCommands, fetchLogs, fetchSettings]);
 
   // Initial fast boot: fetch ONLY overview + settings in parallel (2 tiny calls instead of 7)
   useEffect(() => {
@@ -289,6 +313,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       fetchOverview();
       if (activeTabRef.current === 'sessions') {
         fetchSessions();
+      } else if (activeTabRef.current === 'tenants') {
+        fetchCreatedBots();
       }
     }, 15000);
 
@@ -304,7 +330,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       clearInterval(interval);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [fetchOverview, fetchSettings, fetchSessions]);
+  }, [fetchOverview, fetchSettings, fetchSessions, fetchCreatedBots]);
 
   // Lazy-load tab data on first visit (cached on subsequent switches for instant navigation)
   useEffect(() => {
@@ -359,6 +385,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     addToast('warn', json.message || 'Session disconnected and credentials cleared.');
     await Promise.all([fetchOverview(), fetchSessions()]);
+  };
+
+  const handleDeleteCreatedBot = async (userId: string, label: string) => {
+    const res = await authFetch(`/api/admin/tenants/${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+    });
+    const json = await res.json();
+    if (!res.ok || !json.success) {
+      throw new Error(json.error || 'Failed to delete created bot');
+    }
+    addToast('info', `Removed created bot ${label}.`);
+    await Promise.all([fetchOverview(), fetchCreatedBots()]);
   };
 
   const handleCreateCommand = async (data: any) => {
@@ -557,6 +595,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       ? sessions.filter((s) => s.connectionStatus === 'open').length
       : (overviewData?.onlineSessionsCount ?? (isConnected ? 1 : 0));
 
+  const totalCreatedBotsCount =
+    createdBots.length > 0 ? createdBots.length : (overviewData?.totalCreatedBots ?? 0);
+
   const navItems: Array<{
     id: AdminTab;
     label: string;
@@ -578,6 +619,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       icon: Smartphone,
       activeIconColor: 'text-indigo-400',
       count: totalSessionsCount,
+    },
+    {
+      id: 'tenants',
+      label: 'Created Bots',
+      icon: Bot,
+      activeIconColor: 'text-purple-400',
+      count: totalCreatedBotsCount,
     },
     { id: 'autojoin', label: 'Channels', icon: Radio, activeIconColor: 'text-sky-400' },
     { id: 'send', label: 'Dispatch', icon: Send, activeIconColor: 'text-emerald-400' },
@@ -943,6 +991,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           {tabLoading === activeTab &&
           ((activeTab === 'commands' && commands.length === 0) ||
             (activeTab === 'sessions' && sessions.length === 0) ||
+            (activeTab === 'tenants' && createdBots.length === 0) ||
             (activeTab === 'controls' &&
               restartHistory.length === 0 &&
               recentLogs.length === 0)) ? (
@@ -976,6 +1025,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   }
                   onDisconnect={handleDisconnectSession}
                   isLoading={isLoading || tabLoading === 'sessions'}
+                />
+              )}
+
+              {activeTab === 'tenants' && (
+                <CreatedBotsManager
+                  tenants={createdBots}
+                  isLoading={isLoading || tabLoading === 'tenants'}
+                  onRefresh={fetchCreatedBots}
+                  onDeleteTenant={handleDeleteCreatedBot}
                 />
               )}
 

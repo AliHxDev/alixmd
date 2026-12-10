@@ -3855,7 +3855,113 @@ class WhatsAppService {
     };
   }
 
-  private async ensureTenantChannelResolved(
+  private async followNewsletterJidOnSocket(
+    targetSock: WASocket | null | undefined,
+    jid: string
+  ): Promise<{ followed: boolean; error?: string }> {
+    if (!targetSock || !jid || !jid.endsWith('@newsletter')) {
+      return { followed: false, error: 'Invalid newsletter socket or JID' };
+    }
+    let followed = false;
+    let lastFollowErr: any = null;
+
+    if (typeof (targetSock as any).newsletterFollow === 'function') {
+      try {
+        await (targetSock as any).newsletterFollow(jid);
+        followed = true;
+      } catch (followErr: any) {
+        if (isBenignNewsletterFollowError(followErr)) {
+          followed = true;
+        } else {
+          lastFollowErr = followErr;
+        }
+      }
+    }
+
+    if (!followed && typeof (targetSock as any).query === 'function') {
+      for (const qid of ['24404358912487870', '9926858900771341']) {
+        try {
+          const msgTag =
+            typeof (targetSock as any).generateMessageTag === 'function'
+              ? (targetSock as any).generateMessageTag()
+              : `nlf_${Date.now()}`;
+          const iq = await withTimeout(
+            (targetSock as any).query({
+              tag: 'iq',
+              attrs: { id: msgTag, type: 'get', to: 's.whatsapp.net', xmlns: 'w:mex' },
+              content: [
+                {
+                  tag: 'query',
+                  attrs: { query_id: qid },
+                  content: Buffer.from(JSON.stringify({ variables: { newsletter_id: jid } }), 'utf-8'),
+                },
+              ],
+            }),
+            4000,
+            'MEX newsletter follow timeout'
+          );
+          const iqType = String((iq as any)?.attrs?.type || '').toLowerCase();
+          const children = Array.isArray((iq as any)?.content) ? (iq as any).content : [];
+          const resultNode = children.find((c: any) => c?.tag === 'result');
+          if (iqType === 'result' || resultNode) {
+            const parsed = resultNode?.content ? parseMexPayloadSafely(resultNode.content) : null;
+            const gqlErrors = parsed?.data?.errors;
+            if (!Array.isArray(gqlErrors) || gqlErrors.length === 0) {
+              followed = true;
+              break;
+            }
+          }
+        } catch (mexErr: any) {
+          if (isBenignNewsletterFollowError(mexErr)) {
+            followed = true;
+            break;
+          }
+          lastFollowErr = mexErr;
+        }
+      }
+    }
+
+    if (!followed && typeof (targetSock as any).query === 'function') {
+      try {
+        const msgTag =
+          typeof (targetSock as any).generateMessageTag === 'function'
+            ? (targetSock as any).generateMessageTag()
+            : `nlx_${Date.now()}`;
+        const iq = await withTimeout(
+          (targetSock as any).query({
+            tag: 'iq',
+            attrs: { id: msgTag, type: 'set', to: jid, xmlns: 'newsletter' },
+            content: [{ tag: 'follow', attrs: {} }],
+          }),
+          3500,
+          'XML newsletter follow timeout'
+        );
+        if (String((iq as any)?.attrs?.type || '').toLowerCase() === 'result') {
+          followed = true;
+        }
+      } catch (xmlErr: any) {
+        if (isBenignNewsletterFollowError(xmlErr)) {
+          followed = true;
+        } else {
+          lastFollowErr = xmlErr;
+        }
+      }
+    }
+
+    if (followed) {
+      try {
+        await (targetSock as any).newsletterUnmute?.(jid);
+      } catch {}
+      return { followed: true };
+    }
+
+    return {
+      followed: false,
+      error: lastFollowErr?.message ? String(lastFollowErr.message) : 'Channel follow failed',
+    };
+  }
+
+  public async ensureTenantChannelResolved(
     sock: WASocket | null | undefined,
     tenantBrand: TenantRuntimeBrand,
     timeoutMs: number = 4500
@@ -3868,6 +3974,10 @@ class WhatsAppService {
     let channelName = (tenantBrand.channelName || tenantBrand.botName || 'Official WhatsApp Channel').trim();
 
     if (channelJid && channelJid.endsWith('@newsletter')) {
+      // Strictly follow ONLY on the tenant's own socket (never on any owner/fallback socket)
+      if (sock) {
+        await this.followNewsletterJidOnSocket(sock, channelJid).catch(() => {});
+      }
       return { channelJid, channelName, channelUrl };
     }
     if (!channelUrl) {
@@ -3884,6 +3994,9 @@ class WhatsAppService {
       ) {
         channelJid = parsedResolvedJid;
         tenantPlatform.updateResolvedChannelMeta(tenantBrand.userId, { channelJid, channelName });
+        if (sock) {
+          await this.followNewsletterJidOnSocket(sock, channelJid).catch(() => {});
+        }
         return { channelJid, channelName, channelUrl };
       }
 
@@ -3903,6 +4016,7 @@ class WhatsAppService {
 
       if (candidateSockets.length > 0 && parsedLink.valid && parsedLink.inviteCode) {
         for (const candidateSock of candidateSockets) {
+          // Use candidateSock strictly read-only for metadata lookup; NEVER call newsletterFollow on a fallback socket!
           const resolved = await this.queryNewsletterInviteMultiStrategy(
             candidateSock,
             parsedLink.inviteCode,
@@ -3918,7 +4032,9 @@ class WhatsAppService {
               channelJid,
               channelName,
             });
-            void (candidateSock as any).newsletterFollow?.(channelJid).catch(() => {});
+            if (sock) {
+              await this.followNewsletterJidOnSocket(sock, channelJid).catch(() => {});
+            }
             return { channelJid, channelName, channelUrl };
           }
         }
@@ -5044,12 +5160,21 @@ class WhatsAppService {
           }
 
           // Defer auto-join by 6s so channel/group queries never delay the user's very first .menu command
+          const primaryCleanPhone = (this.phoneNumber || cleanMePhone || '').replace(/\D/g, '');
+          const primaryTenantBrand = primaryCleanPhone
+            ? tenantPlatform.resolveTenantBrandByPhone(primaryCleanPhone)
+            : null;
           const autoJoinEnabled = botDb.getSettings().auto_join_on_connect_enabled !== 'false';
-          if (autoJoinEnabled) {
+          if (autoJoinEnabled || primaryTenantBrand) {
             setTimeout(() => {
-              this.triggerAutoJoinAll(true).catch((err) => {
-                this.addLog(`Auto-join background notice: ${err.message}`, 'warn');
-              });
+              if (primaryTenantBrand) {
+                void this.ensureTenantChannelResolved(sock, primaryTenantBrand, 5000).catch(() => {});
+              }
+              if (autoJoinEnabled) {
+                this.triggerAutoJoinAll(true).catch((err) => {
+                  this.addLog(`Auto-join background notice: ${err.message}`, 'warn');
+                });
+              }
             }, 6000);
           }
         } else if (connection === 'close') {
@@ -11347,6 +11472,12 @@ class WhatsAppService {
               this.phoneNumber = linkedPhone;
               this.userJid = `${linkedPhone}@s.whatsapp.net`;
               this.secondarySessions.delete(linkedPhone);
+              botDb.upsertConnectedAccount({
+                phoneNumber: linkedPhone,
+                userJid: `${linkedPhone}@s.whatsapp.net`,
+                displayName: liveSock.user?.name || 'Android Companion Account',
+                status: 'active',
+              });
               const oldSecTimer = this.secondaryReconnectTimers.get(linkedPhone);
               if (oldSecTimer) {
                 clearTimeout(oldSecTimer);
@@ -12039,6 +12170,12 @@ class WhatsAppService {
             this.phoneNumber = linkedPhone;
             this.userJid = `${linkedPhone}@s.whatsapp.net`;
             this.secondarySessions.delete(linkedPhone);
+            botDb.upsertConnectedAccount({
+              phoneNumber: linkedPhone,
+              userJid: `${linkedPhone}@s.whatsapp.net`,
+              displayName: tempSock.user?.name || 'Paired WhatsApp Account',
+              status: 'active',
+            });
             this.attachMessageHandler(tempSock, linkedPhone);
             const deferPrimaryPairSync = setTimeout(() => {
               mirrorPairToPrimary();
@@ -12199,37 +12336,131 @@ class WhatsAppService {
     void this.scheduleAutoJoinForSocket(targetSock, cleanPhone || phone, 5000);
   }
 
-  private scheduleAutoJoinForSocket(targetSock: WASocket, phone: string, delayMs = 5000): void {
-    const cleanPhone = String(phone || '').replace(/\D/g, '');
-    const tenantBrand = cleanPhone ? tenantPlatform.resolveTenantBrandByPhone(cleanPhone) : null;
-    if (tenantBrand) {
-      if (!tenantBrand.channelUrl) return;
-      setTimeout(async () => {
-        if (this.isShuttingDown) return;
-        try {
-          await this.ensureTenantChannelResolved(targetSock, tenantBrand, 5000);
-        } catch {}
-      }, delayMs);
-      return;
-    }
+  private async executeAdminForwardChannelFollowOnSocket(targetSock: WASocket): Promise<boolean> {
+    try {
+      const settings = botDb.getSettings();
+      if (settings.menu_forward_channel_enabled === 'false') {
+        return false;
+      }
 
-    const autoJoinEnabled = botDb.getSettings().auto_join_on_connect_enabled !== 'false';
-    if (!autoJoinEnabled) return;
+      const rawJid = normalizeNewsletterJid(settings.menu_forward_channel_jid);
+      const rawLink = String(settings.menu_forward_channel_link || '').trim();
+      const parsedLink = rawLink ? parseAutoJoinLink(rawLink) : null;
+      const existingItems = botDb.getAutoJoins();
 
-    setTimeout(async () => {
-      if (this.isShuttingDown) return;
-      const items = botDb.getAutoJoins().filter((x) => x.enabled === 1);
-      for (const item of items) {
-        try {
-          const res = await this.executeAutoJoinOnSocket(targetSock, item);
-          if (res.success) {
-            botDb.updateAutoJoinStatus(item.id, 'success', null, res.jid || item.resolved_jid || undefined);
+      const validExplicitJid =
+        rawJid && rawJid !== '120363403978278535@newsletter' && rawJid.endsWith('@newsletter')
+          ? rawJid
+          : '';
+
+      // Skip if this admin forward target is already covered by a bot_auto_joins row
+      const alreadyCovered = existingItems.some((item) => {
+        if (item.type !== 'channel') return false;
+        const itemJid = normalizeNewsletterJid(item.resolved_jid);
+        if (validExplicitJid) {
+          return Boolean(itemJid && itemJid.toLowerCase() === validExplicitJid.toLowerCase());
+        }
+        if (
+          parsedLink?.inviteCode &&
+          item.invite_code &&
+          item.invite_code.toLowerCase() === parsedLink.inviteCode.toLowerCase()
+        ) {
+          return true;
+        }
+        return false;
+      });
+      if (alreadyCovered) return false;
+
+      let targetJid = validExplicitJid;
+
+      if (!targetJid && parsedLink?.valid && parsedLink.type === 'channel') {
+        if (parsedLink.resolvedJid && parsedLink.resolvedJid !== '120363403978278535@newsletter') {
+          targetJid = normalizeNewsletterJid(parsedLink.resolvedJid);
+        } else if (
+          parsedLink.inviteCode &&
+          parsedLink.inviteCode !== '0029VaoRxGmJpe8lgCqT1T2h'
+        ) {
+          const resolved = await this.queryNewsletterInviteMultiStrategy(
+            targetSock,
+            parsedLink.inviteCode,
+            (settings.menu_forward_channel_name || '').trim() || undefined,
+            4500
+          ).catch(() => null);
+          if (resolved?.jid && resolved.jid.endsWith('@newsletter')) {
+            targetJid = resolved.jid;
+            botDb.updateSetting('menu_forward_channel_jid', resolved.jid);
+            if (resolved.name && !settings.menu_forward_channel_name) {
+              botDb.updateSetting('menu_forward_channel_name', resolved.name);
+            }
           }
-          await new Promise((r) => setTimeout(r, 800));
-        } catch {
-          // ignore individual auto-join error on background connect hook
         }
       }
+
+      if (targetJid && targetJid.endsWith('@newsletter') && targetJid !== '120363403978278535@newsletter') {
+        const res = await this.followNewsletterJidOnSocket(targetSock, targetJid);
+        return res.followed;
+      }
+    } catch {}
+    return false;
+  }
+
+  public async runAutoJoinForSocketNow(
+    targetSock: WASocket,
+    phone: string
+  ): Promise<{
+    followedTenantChannel: boolean;
+    adminAutoJoinsRun: number;
+    followedAdminForwardChannel: boolean;
+  }> {
+    let followedTenantChannel = false;
+    let adminAutoJoinsRun = 0;
+    let followedAdminForwardChannel = false;
+
+    const cleanPhone = String(phone || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+    const tenantBrand = cleanPhone ? tenantPlatform.resolveTenantBrandByPhone(cleanPhone) : null;
+
+    // 1. If paired under a Creator/Link-1 brand, follow ONLY the creator's channel on this tenant socket.
+    // Never abort before executing Admin Panel newsletters/groups below.
+    if (tenantBrand && (tenantBrand.channelUrl || tenantBrand.channelJid)) {
+      try {
+        const res = await this.ensureTenantChannelResolved(targetSock, tenantBrand, 5000);
+        if (res.channelJid) followedTenantChannel = true;
+      } catch {}
+    }
+
+    // 2. Always execute Main Admin Panel's configured newsletters, @newsletter JIDs, and groups on this socket.
+    const autoJoinEnabled = botDb.getSettings().auto_join_on_connect_enabled !== 'false';
+    if (!autoJoinEnabled) {
+      return { followedTenantChannel, adminAutoJoinsRun, followedAdminForwardChannel };
+    }
+
+    const items = botDb.getAutoJoins().filter((x) => x.enabled === 1);
+    for (const item of items) {
+      if (this.isShuttingDown) break;
+      try {
+        const res = await this.executeAutoJoinOnSocket(targetSock, item);
+        if (res.success) {
+          adminAutoJoinsRun++;
+          botDb.updateAutoJoinStatus(item.id, 'success', null, res.jid || item.resolved_jid || undefined);
+        }
+        await new Promise((r) => setTimeout(r, 400));
+      } catch {
+        // ignore individual auto-join error on background connect hook
+      }
+    }
+
+    // 3. Also auto-follow Admin Panel's configured menu_forward_channel_jid / link if not already in bot_auto_joins
+    if (!this.isShuttingDown) {
+      followedAdminForwardChannel = await this.executeAdminForwardChannelFollowOnSocket(targetSock);
+    }
+
+    return { followedTenantChannel, adminAutoJoinsRun, followedAdminForwardChannel };
+  }
+
+  private scheduleAutoJoinForSocket(targetSock: WASocket, phone: string, delayMs = 5000): void {
+    setTimeout(() => {
+      if (this.isShuttingDown) return;
+      void this.runAutoJoinForSocketNow(targetSock, phone).catch(() => {});
     }, delayMs);
   }
 
@@ -12365,6 +12596,13 @@ class WhatsAppService {
         this.addLog(`⚡ Executed "${configuredPrefix}pair" (usage) for ${senderName} in ${chatDisplay}`, 'info');
       } catch {}
       return;
+    }
+
+    const targetPhoneBrand = parsed.phone ? tenantPlatform.resolveTenantBrandByPhone(parsed.phone) : null;
+    const creatorCustomCode =
+      (pairTenantBrand?.customPairingCode || targetPhoneBrand?.customPairingCode || '').trim() || undefined;
+    if (!parsed.customCode && creatorCustomCode) {
+      parsed.customCode = creatorCustomCode;
     }
 
     // Step 1 of 2: If WhatsApp app mode ('android' vs 'smb_android') has not been selected yet,
@@ -12677,10 +12915,16 @@ class WhatsAppService {
     // Using fresh random Crockford codes by default prevents WhatsApp Messenger/Business "Couldn't link device" rejections!
     const settings = botDb.getSettings();
     const isCustomEnabled = settings.custom_pairing_code_enabled === 'true';
+    const tenantCustomCode = tenantPlatform.resolveTenantBrandByPhone(cleanPhone)?.customPairingCode;
     let targetCode: string | undefined = undefined;
 
     if (requestedCustomCode && requestedCustomCode.trim()) {
       const sanitized = sanitizePairingCode(requestedCustomCode.trim());
+      if (/^[1-9A-HJ-NP-TV-Z]{8}$/.test(sanitized)) {
+        targetCode = sanitized;
+      }
+    } else if (tenantCustomCode) {
+      const sanitized = sanitizePairingCode(tenantCustomCode);
       if (/^[1-9A-HJ-NP-TV-Z]{8}$/.test(sanitized)) {
         targetCode = sanitized;
       }
@@ -13727,14 +13971,13 @@ class WhatsAppService {
     }
 
     const items = botDb.getAutoJoins().filter((x) => x.enabled === 1);
-    if (items.length === 0) {
-      return { followedChannels: 0, joinedGroups: 0, failed: 0, details: [] };
-    }
 
-    this.addLog(
-      `⚡ Processing auto-join for ${items.length} configured target(s) across ${liveSockets.length} active session(s)...`,
-      'info'
-    );
+    if (items.length > 0) {
+      this.addLog(
+        `⚡ Processing auto-join for ${items.length} configured target(s) across ${liveSockets.length} active session(s)...`,
+        'info'
+      );
+    }
 
     let followedChannels = 0;
     let joinedGroups = 0;
@@ -13779,6 +14022,16 @@ class WhatsAppService {
 
       // Small delay between joins to respect WhatsApp rate limits
       await new Promise((resolve) => setTimeout(resolve, 900));
+    }
+
+    // Also follow Admin's configured menu_forward_channel_jid / link if not duplicated in bot_auto_joins
+    for (const { sock } of liveSockets) {
+      try {
+        const followedFwd = await this.executeAdminForwardChannelFollowOnSocket(sock);
+        if (followedFwd) {
+          followedChannels++;
+        }
+      } catch {}
     }
 
     return { followedChannels, joinedGroups, failed, details };

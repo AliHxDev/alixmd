@@ -35,6 +35,12 @@ export interface ConnectedSession {
   serverId?: string;
   serverName?: string;
   workerUrl?: string | null;
+  isTenantSession?: boolean;
+  tenantUserId?: string;
+  tenantUsername?: string;
+  tenantBotName?: string;
+  tenantOwnerName?: string;
+  tenantSlug?: string;
 }
 
 interface ConnectedSessionsProps {
@@ -149,7 +155,10 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
     const matchesSearch =
       s.phoneNumber.toLowerCase().includes(searchTerm.toLowerCase()) ||
       (s.displayName && s.displayName.toLowerCase().includes(searchTerm.toLowerCase())) ||
-      (s.serverName && s.serverName.toLowerCase().includes(searchTerm.toLowerCase()));
+      (s.serverName && s.serverName.toLowerCase().includes(searchTerm.toLowerCase())) ||
+      (s.tenantBotName && s.tenantBotName.toLowerCase().includes(searchTerm.toLowerCase())) ||
+      (s.tenantUsername && s.tenantUsername.toLowerCase().includes(searchTerm.toLowerCase())) ||
+      (s.tenantSlug && s.tenantSlug.toLowerCase().includes(searchTerm.toLowerCase()));
 
     const sid = s.serverId || '1';
     if (serverFilter !== 'all' && sid !== serverFilter) return false;
@@ -542,10 +551,19 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                           <Server className="w-3 h-3 shrink-0" />
                           <span>{s.serverName || 'Server 1 (Primary)'}</span>
                         </span>
+                        {s.isTenantSession && s.tenantBotName && (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold border bg-purple-50 text-purple-800 border-purple-200/80">
+                            <span>
+                              Created Bot: {s.tenantBotName}
+                              {s.tenantSlug ? ` (/pair/${s.tenantSlug})` : ''}
+                            </span>
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs font-medium text-slate-600 mt-0.5">
                         {s.displayName ||
                           (s.isPrimary ? 'Primary Active Account' : 'WhatsApp Companion')}
+                        {s.isTenantSession && s.tenantOwnerName ? ` • Owner: ${s.tenantOwnerName}` : ''}
                       </p>
                     </div>
                   </div>

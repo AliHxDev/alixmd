@@ -17,6 +17,10 @@ import {
   ArrowLeft,
 } from 'lucide-react';
 import { apiFetch, buildMountedPath } from '../../config/backendUrl';
+import {
+  sanitizePairingCode,
+  normalizePairingCodeDraft,
+} from '../../utils/phone';
 
 export interface PublicTenantCustomization {
   page_title: string;
@@ -47,6 +51,8 @@ export interface PublicTenantPayload {
   channelVerified: boolean;
   connectionMode: string;
   connectionStatus: string;
+  customPairingCode?: string;
+  hasCustomPairingCode?: boolean;
   customization: PublicTenantCustomization;
 }
 
@@ -117,7 +123,7 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
       const res = await apiFetch(`/api/tenants/public/${encodeURIComponent(slug)}`);
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success || !json.data) {
-        setNotFoundError(json.message || `No bot configuration found for /pair/${slug}`);
+        setNotFoundError(json.message || json.error || `No bot configuration found for /pair/${slug}`);
         setLoading(false);
         return;
       }
@@ -176,25 +182,34 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
     }
 
     if (isLivePreview) {
-      setPairCode(customCode ? customCode.padEnd(8, 'X').slice(0, 8).toUpperCase() : 'BOTM-2026');
+      const previewCode =
+        showCustomCode && customCode.trim()
+          ? sanitizePairingCode(customCode.trim())
+          : tenant?.customPairingCode
+          ? sanitizePairingCode(tenant.customPairingCode)
+          : 'B8TM2826';
+      setPairCode(previewCode);
       setPairedPhone(digits);
       return;
     }
 
     setIsRequesting(true);
     try {
+      const trimmedCustom = showCustomCode && customCode.trim()
+        ? sanitizePairingCode(customCode.trim())
+        : undefined;
       const res = await apiFetch(`/api/tenants/public/${encodeURIComponent(slug)}/pair`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           phoneNumber: digits,
-          customCode: showCustomCode && customCode.trim() ? customCode.trim() : undefined,
+          customCode: trimmedCustom,
           companionApp,
         }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Failed to generate pairing code. Please try again.');
+        throw new Error(json.message || json.error || 'Failed to generate pairing code. Please try again.');
       }
       const code = json.data?.code || json.code || '';
       if (!code) {
@@ -700,6 +715,29 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
                 </p>
               </div>
 
+              {/* Creator Custom Code Active Indicator */}
+              {(tenant.customPairingCode || tenant.hasCustomPairingCode) && (
+                <div
+                  style={{
+                    borderColor: `${primaryColor}45`,
+                    backgroundColor: `${primaryColor}14`,
+                  }}
+                  className="px-3.5 py-2.5 rounded-xl border text-xs flex items-center justify-between gap-2"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <KeyRound style={{ color: accentColor }} className="w-4 h-4 shrink-0" />
+                    <span className="font-semibold truncate">
+                      Creator Custom Code Active
+                    </span>
+                  </div>
+                  {tenant.customPairingCode && (
+                    <span className="font-mono font-extrabold tracking-wider shrink-0">
+                      {formatEightCharCode(tenant.customPairingCode)}
+                    </span>
+                  )}
+                </div>
+              )}
+
               {/* Optional Custom 8-Char Code Toggle */}
               <div>
                 <button
@@ -709,24 +747,41 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
                 >
                   {showCustomCode
                     ? 'Hide custom 8-character code'
+                    : tenant.customPairingCode
+                    ? 'Override creator pairing code (optional)'
                     : 'Use custom 8-character pairing code (optional)'}
                 </button>
                 {showCustomCode && (
-                  <div className="mt-2">
+                  <div className="mt-2 space-y-1.5">
                     <input
                       type="text"
                       maxLength={8}
                       value={customCode}
                       onChange={(e) =>
-                        setCustomCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))
+                        setCustomCode(
+                          e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
+                        )
                       }
-                      placeholder="e.g. ALIMDBOT (8 letters/digits)"
+                      placeholder={
+                        tenant.customPairingCode
+                          ? `Default: ${tenant.customPairingCode} (enter override)`
+                          : 'e.g. AL1XBOT1 (8 letters/digits)'
+                      }
                       className={`w-full px-3.5 py-2.5 rounded-xl border text-xs font-mono uppercase ${
                         isLight
                           ? 'bg-slate-50 border-slate-300 text-slate-900'
                           : 'bg-[#090A0F] border-white/15 text-white'
                       }`}
                     />
+                    {normalizePairingCodeDraft(customCode).adjusted && (
+                      <p className="text-[11px] opacity-75">
+                        WhatsApp keypad auto-maps I → 1, 0/O → 8, U → V (Preview:{' '}
+                        <span className="font-mono font-bold">
+                          {formatEightCharCode(sanitizePairingCode(customCode))}
+                        </span>
+                        ).
+                      </p>
+                    )}
                   </div>
                 )}
               </div>

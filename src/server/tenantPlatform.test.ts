@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import express from 'express';
+import http from 'node:http';
 import {
   tenantPlatform,
+  createTenantRouter,
+  extractTenantCustomPairingCode,
   hashTenantPassword,
   verifyTenantPassword,
   validateTenantUsername,
@@ -10,6 +14,7 @@ import {
   validateWhatsAppChannelUrl,
   validateAndDecodeLogoUpload,
 } from './tenantPlatform.ts';
+import { sanitizePairingCode } from '../utils/phone.ts';
 import {
   handleCommand,
   formatConnectionWelcomeMessage,
@@ -409,4 +414,553 @@ test('Tenant sanitizer, forwarding rules, and message builders scrub primary MR 
   assert.ok(socCap.includes('ZAIN MD'));
   assert.ok(!socCap.includes('0029Vb78kB48kyyJDcRGII1m'));
 });
+
+test('Tenant custom 8-char pairing code persists with Crockford normalization, preserves pairedPhones, propagates to brand/external/snapshot', () => {
+  const suffix = `${Date.now().toString().slice(-5)}c`;
+  const creator = tenantPlatform.registerUser({
+    username: `custom_${suffix}`,
+    email: `custom_${suffix}@example.com`,
+    password: 'PasswordCustom123!',
+  });
+
+  const ownerPhone = `92307${suffix.slice(0, 5)}77`;
+  const linkedPhone = `92308${suffix.slice(0, 5)}88`;
+
+  // Validation rejects < 3 alphanumeric characters
+  assert.throws(
+    () =>
+      tenantPlatform.upsertBotConfiguration(creator.user.id, {
+        bot_name: 'CUSTOM BOT',
+        owner_name: 'Custom Owner',
+        custom_slug: `custom-bot-${suffix}`,
+        whatsapp_number: ownerPhone,
+        custom_pairing_code: 'AB',
+      }),
+    /3 to 8/i
+  );
+
+  const expectedCode = sanitizePairingCode('MyBot01'); // MYB8T81A
+  const updated = tenantPlatform.upsertBotConfiguration(creator.user.id, {
+    bot_name: 'CUSTOM BOT',
+    owner_name: 'Custom Owner',
+    custom_slug: `custom-bot-${suffix}`,
+    whatsapp_number: ownerPhone,
+    custom_pairing_code: 'MyBot01',
+    wizard_completed: true,
+  });
+
+  assert.equal(extractTenantCustomPairingCode(updated.whatsapp_config_json), expectedCode);
+  assert.equal(tenantPlatform.getTenantCustomPairingCode(creator.user.id), expectedCode);
+
+  // Pair a visitor number, then clear custom_pairing_code -> pairedPhones must remain intact!
+  tenantPlatform.recordPhonePairedForTenant(creator.user.id, linkedPhone, 'Server 1');
+  assert.equal(tenantPlatform.isPhonePairedForTenant(creator.user.id, linkedPhone), true);
+  assert.equal(tenantPlatform.resolveTenantBrandByPhone(linkedPhone)?.customPairingCode, expectedCode);
+
+  // Snapshot export/restore preserves customPairingCode
+  const snapJson = tenantPlatform.exportPlatformSnapshotJson();
+  assert.ok(snapJson.includes(expectedCode));
+
+  // Clear custom pairing code
+  tenantPlatform.upsertBotConfiguration(creator.user.id, {
+    custom_pairing_code: '',
+  });
+  assert.equal(tenantPlatform.getTenantCustomPairingCode(creator.user.id), '');
+  assert.equal(tenantPlatform.isPhonePairedForTenant(creator.user.id, linkedPhone), true);
+  assert.equal(tenantPlatform.resolveTenantBrandByPhone(linkedPhone)?.customPairingCode, undefined);
+
+  // External worker registration preserves customPairingCode
+  const remotePhone = `92309${suffix.slice(0, 5)}99`;
+  tenantPlatform.registerExternalPhoneBrand(remotePhone, {
+    userId: 'remote-custom-user',
+    slug: 'remote-custom',
+    botName: 'REMOTE CUSTOM',
+    ownerName: 'Remote Owner',
+    description: '',
+    whatsappNumber: remotePhone,
+    logoUrl: '',
+    channelUrl: '',
+    channelJid: '',
+    channelName: '',
+    channelForwardingEnabled: false,
+    customPairingCode: expectedCode,
+  });
+  assert.equal(tenantPlatform.resolveTenantBrandByPhone(remotePhone)?.customPairingCode, expectedCode);
+});
+
+test('createTenantRouter auto-applies creator custom pairing code across public /pair and owner /reconnect endpoints until cleared', async () => {
+  const suffix = `${Date.now().toString().slice(-5)}d`;
+  const creator = tenantPlatform.registerUser({
+    username: `router_${suffix}`,
+    email: `router_${suffix}@example.com`,
+    password: 'PasswordRouter123!',
+  });
+
+  const slug = `router-bot-${suffix}`;
+  const ownerPhone = `92311${suffix.slice(0, 5)}11`;
+  tenantPlatform.upsertBotConfiguration(creator.user.id, {
+    bot_name: 'ROUTER BOT',
+    owner_name: 'Router Owner',
+    custom_slug: slug,
+    whatsapp_number: ownerPhone,
+    wizard_completed: true,
+  });
+
+  const pairCalls: Array<{ phone: string; customCode?: string }> = [];
+  const router = createTenantRouter({
+    syncClusterState: () => {},
+    pairWhatsAppPhone: async ({ phone, customCode }) => {
+      pairCalls.push({ phone, customCode });
+      const resolved = customCode || 'RAND1234';
+      return {
+        pairingCode: resolved,
+        formattedCode: `${resolved.slice(0, 4)}-${resolved.slice(4)}`,
+        phone,
+        node: 'Server 1',
+        routedNodeId: 'local',
+      };
+    },
+    checkPhoneLiveStatus: async () => ({ connected: false }),
+    disconnectPhoneSession: async () => {},
+    reconnectPhoneSession: async () => {},
+    fetchChannelPreview: async (url) => ({
+      name: 'Channel',
+      subscribers: null,
+      description: '',
+      imageUrl: null,
+      inviteCode: url.split('/').pop() || '',
+    }),
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/tenants', router);
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const baseUrl = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}/api/tenants`;
+
+  try {
+    // 1. Set creator custom pairing code via PUT /bot-settings ('SAQIBVIP' -> 'SAQ1BV1P')
+    const saveRes = await fetch(`${baseUrl}/bot-settings`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${creator.token}`,
+      },
+      body: JSON.stringify({
+        botName: 'ROUTER BOT',
+        ownerName: 'Router Owner',
+        whatsappNumber: ownerPhone,
+        customSlug: slug,
+        customPairingCode: 'SAQIBVIP',
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const saveJson = await saveRes.json();
+    assert.equal(saveJson.data?.botConfig?.custom_pairing_code, 'SAQ1BV1P');
+
+    // 2. Public profile exposes customPairingCode and hasCustomPairingCode
+    const pubRes = await fetch(`${baseUrl}/public/${slug}`);
+    assert.equal(pubRes.status, 200);
+    const pubJson = await pubRes.json();
+    assert.equal(pubJson.data?.customPairingCode, 'SAQ1BV1P');
+    assert.equal(pubJson.data?.hasCustomPairingCode, true);
+
+    // 3. Public pair request WITHOUT customCode in body automatically receives SAQ1BV1P
+    const visitorPhone = `92312${suffix.slice(0, 5)}22`;
+    const pairRes1 = await fetch(`${baseUrl}/public/${slug}/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phoneNumber: visitorPhone }),
+    });
+    assert.equal(pairRes1.status, 200);
+    const pairJson1 = await pairRes1.json();
+    assert.equal(pairJson1.code, 'SAQ1BV1P');
+    assert.equal(pairCalls[0].customCode, 'SAQ1BV1P');
+
+    // 4. Public pair request WITH explicit visitor override honors override
+    const pairRes2 = await fetch(`${baseUrl}/public/${slug}/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phoneNumber: visitorPhone, customCode: 'TEST8888' }),
+    });
+    assert.equal(pairRes2.status, 200);
+    const pairJson2 = await pairRes2.json();
+    assert.equal(pairJson2.code, 'TEST8888');
+    assert.equal(pairCalls[1].customCode, 'TEST8888');
+
+    // 5. Owner /connection/reconnect without customCode in body uses SAQ1BV1P
+    const reconRes = await fetch(`${baseUrl}/connection/reconnect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${creator.token}`,
+      },
+      body: JSON.stringify({ phoneNumber: ownerPhone }),
+    });
+    assert.equal(reconRes.status, 200);
+    assert.equal(pairCalls[2].customCode, 'SAQ1BV1P');
+
+    // 6. Clearing customPairingCode stops auto-applying it
+    const clearRes = await fetch(`${baseUrl}/bot-settings`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${creator.token}`,
+      },
+      body: JSON.stringify({
+        botName: 'ROUTER BOT',
+        ownerName: 'Router Owner',
+        whatsappNumber: ownerPhone,
+        customSlug: slug,
+        customPairingCode: '',
+      }),
+    });
+    assert.equal(clearRes.status, 200);
+
+    const pubCleared = await (await fetch(`${baseUrl}/public/${slug}`)).json();
+    assert.equal(pubCleared.data?.hasCustomPairingCode, false);
+    assert.equal(pubCleared.data?.customPairingCode, '');
+
+    const pairRes3 = await fetch(`${baseUrl}/public/${slug}/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phoneNumber: visitorPhone }),
+    });
+    assert.equal(pairRes3.status, 200);
+    assert.equal(pairCalls[3].customCode, undefined);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Auto-join & cluster session deduplication prevent duplicate records', async () => {
+  const { botDb } = await import('./db.ts');
+  const { mergeClusterSessions } = await import('./clusterBalancer.ts');
+
+  const suffix = `${Date.now().toString().slice(-5)}e`;
+  const testLink = `https://whatsapp.com/channel/0029VbDedup${suffix}`;
+  const first = botDb.createAutoJoin({
+    type: 'channel',
+    original_link: testLink,
+    invite_code: `0029VbDedup${suffix}`,
+    resolved_jid: `12036399${suffix.slice(0, 5)}001@newsletter`,
+    title: 'Dedup Test Channel',
+    enabled: true,
+  });
+  const second = botDb.createAutoJoin({
+    type: 'channel',
+    original_link: testLink,
+    invite_code: `0029VbDedup${suffix}`,
+    title: 'Dedup Test Channel Updated',
+    enabled: true,
+  });
+  assert.equal(first.id, second.id);
+  const matching = botDb.getAutoJoins().filter((j) => j.id === first.id);
+  assert.equal(matching.length, 1);
+  assert.equal(matching[0].title, 'Dedup Test Channel Updated');
+  botDb.deleteAutoJoin(first.id);
+
+  // Cluster session deduplication keeps single entry per phone and prefers open/primary
+  const merged = mergeClusterSessions({
+    localSessions: [
+      {
+        id: 'session-primary',
+        phoneNumber: '923001112233',
+        connectionStatus: 'open',
+        botWorkerStatus: 'operational',
+        connectedAt: 1000,
+        lastActivityAt: 2000,
+        processedMessagesCount: 5,
+        executedCommandsCount: 2,
+        sessionHealth: 'Optimal',
+        userJid: '923001112233@s.whatsapp.net',
+        displayName: 'Primary',
+        isPrimary: true,
+      },
+    ],
+    remoteResults: [
+      {
+        serverId: '2',
+        serverName: 'Server 2',
+        workerUrl: 'https://worker2.example.com',
+        online: true,
+        activeCount: 1,
+        sessions: [
+          {
+            id: 'sec-923001112233',
+            phoneNumber: '+923001112233',
+            connectionStatus: 'close',
+            botWorkerStatus: 'operational',
+            connectedAt: 900,
+            lastActivityAt: 1500,
+            processedMessagesCount: 0,
+            executedCommandsCount: 0,
+            sessionHealth: 'Offline',
+            userJid: '923001112233@s.whatsapp.net',
+            displayName: 'Stale Worker Duplicate',
+          },
+          {
+            id: 'sec-923009998877',
+            phoneNumber: '923009998877',
+            connectionStatus: 'open',
+            botWorkerStatus: 'operational',
+            connectedAt: 1200,
+            lastActivityAt: 2500,
+            processedMessagesCount: 1,
+            executedCommandsCount: 1,
+            sessionHealth: 'Optimal',
+            userJid: '923009998877@s.whatsapp.net',
+            displayName: 'Worker 2 Active',
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(merged.sessions.length, 2);
+  const primaryMatch = merged.sessions.filter((s) => s.phoneNumber === '923001112233');
+  assert.equal(primaryMatch.length, 1);
+  assert.equal(primaryMatch[0].displayName, 'Primary');
+});
+
+test('Admin registry shows all created bots + Link 1 details without cross-tenant duplicate phones and consistent API errors', async () => {
+  const suffix = `${Date.now().toString().slice(-5)}f`;
+  const creatorA = tenantPlatform.registerUser({
+    username: `regA_${suffix}`,
+    email: `rega_${suffix}@example.com`,
+    password: 'PasswordA123!',
+  });
+  const creatorB = tenantPlatform.registerUser({
+    username: `regB_${suffix}`,
+    email: `regb_${suffix}@example.com`,
+    password: 'PasswordB123!',
+  });
+
+  const sharedVisitorPhone = `92315${suffix.slice(0, 5)}15`;
+  const slugA = `reg-a-${suffix}`;
+  const slugB = `reg-b-${suffix}`;
+
+  tenantPlatform.upsertBotConfiguration(creatorA.user.id, {
+    bot_name: 'ALPHA BOT',
+    owner_name: 'Alpha Owner',
+    custom_slug: slugA,
+    whatsapp_number: `92316${suffix.slice(0, 5)}16`,
+    channel_url: 'https://whatsapp.com/channel/0029Va9UwP7BVJl6dLfckI1I',
+    channel_jid: '120363111000111001@newsletter',
+    channel_name: 'Alpha News',
+    custom_pairing_code: 'ALPHA123',
+    wizard_completed: true,
+  });
+  tenantPlatform.upsertBotConfiguration(creatorB.user.id, {
+    bot_name: 'BETA BOT',
+    owner_name: 'Beta Owner',
+    custom_slug: slugB,
+    whatsapp_number: `92317${suffix.slice(0, 5)}17`,
+    wizard_completed: true,
+  });
+
+  tenantPlatform.recordPhonePairedForTenant(creatorA.user.id, sharedVisitorPhone, 'Server 1');
+  assert.equal(tenantPlatform.isPhonePairedForTenant(creatorA.user.id, sharedVisitorPhone), true);
+
+  // Re-pairing the same phone through Creator B's Link 1 removes it from Creator A (no duplicate attribution)
+  tenantPlatform.recordPhonePairedForTenant(creatorB.user.id, sharedVisitorPhone, 'Server 2');
+  assert.equal(tenantPlatform.isPhonePairedForTenant(creatorA.user.id, sharedVisitorPhone), false);
+  assert.equal(tenantPlatform.isPhonePairedForTenant(creatorB.user.id, sharedVisitorPhone), true);
+  assert.equal(tenantPlatform.resolveTenantBrandByPhone(sharedVisitorPhone)?.botName, 'BETA BOT');
+
+  const adminRows = tenantPlatform.listAllTenantRecordsForAdmin();
+  const rowA = adminRows.find((r) => r.userId === creatorA.user.id);
+  const rowB = adminRows.find((r) => r.userId === creatorB.user.id);
+  assert.ok(rowA && rowB);
+  assert.equal(rowA.customSlug, slugA);
+  assert.equal(rowA.channelJid, '120363111000111001@newsletter');
+  assert.equal(rowA.channelName, 'Alpha News');
+  assert.equal(rowA.pairedPhones.includes(sharedVisitorPhone), false);
+  assert.equal(rowB.pairedPhones.includes(sharedVisitorPhone), true);
+
+  // Error consistency on signup / reset-password
+  const router = createTenantRouter({
+    syncClusterState: () => {},
+    pairWhatsAppPhone: async ({ phone }) => ({
+      pairingCode: 'TEST1234',
+      formattedCode: 'TEST-1234',
+      phone,
+      node: 'Server 1',
+      routedNodeId: '1',
+    }),
+    checkPhoneLiveStatus: async () => ({ connected: false }),
+    disconnectPhoneSession: async () => {},
+    reconnectPhoneSession: async () => {},
+    fetchChannelPreview: async () => ({
+      name: 'Preview',
+      subscribers: null,
+      description: '',
+      imageUrl: null,
+      inviteCode: '',
+    }),
+  });
+  const app = express();
+  app.use(express.json());
+  app.use('/api/tenants', router);
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const baseUrl = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}/api/tenants`;
+  try {
+    const mismatchRes = await fetch(`${baseUrl}/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: `err_${suffix}`,
+        email: `err_${suffix}@example.com`,
+        password: 'Password1!',
+        confirmPassword: 'Password2!',
+      }),
+    });
+    assert.equal(mismatchRes.status, 400);
+    const mismatchJson = await mismatchRes.json();
+    assert.ok(mismatchJson.message && mismatchJson.error);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Link 1 socket runs Admin Panel auto-joins + own channel, while Owner Main Bot NEVER follows creator channels', async () => {
+  const { botDb } = await import('./db.ts');
+  const { whatsappService } = await import('./whatsapp.ts');
+
+  const suffix = `${Date.now().toString().slice(-5)}g`;
+  const creator = tenantPlatform.registerUser({
+    username: `iso_${suffix}`,
+    email: `iso_${suffix}@example.com`,
+    password: 'PasswordIso123!',
+  });
+  const link1Phone = `92319${suffix.slice(0, 5)}19`;
+  const creatorChannelJid = `12036388${suffix.slice(0, 5)}888@newsletter`;
+  const adminAutoJoinJid = `12036377${suffix.slice(0, 5)}777@newsletter`;
+  const adminForwardJid = `12036366${suffix.slice(0, 5)}666@newsletter`;
+
+  tenantPlatform.upsertBotConfiguration(creator.user.id, {
+    bot_name: 'ISOLATED CREATOR BOT',
+    owner_name: 'Iso Owner',
+    custom_slug: `iso-bot-${suffix}`,
+    whatsapp_number: link1Phone,
+    channel_url: `https://whatsapp.com/channel/0029VbIso${suffix}`,
+    channel_jid: creatorChannelJid,
+    channel_name: 'Iso Creator Channel',
+    wizard_completed: true,
+  });
+
+  const adminItem = botDb.createAutoJoin({
+    type: 'channel',
+    original_link: `https://whatsapp.com/channel/0029VbAdmin${suffix}`,
+    invite_code: `0029VbAdmin${suffix}`,
+    resolved_jid: adminAutoJoinJid,
+    title: 'Main Admin AutoJoin Channel',
+    enabled: true,
+  });
+
+  const prevForwardEnabled = botDb.getSettings().menu_forward_channel_enabled;
+  const prevForwardJid = botDb.getSettings().menu_forward_channel_jid;
+  const prevAutoJoinEnabled = botDb.getSettings().auto_join_on_connect_enabled;
+  botDb.updateSetting('auto_join_on_connect_enabled', 'true');
+  botDb.updateSetting('menu_forward_channel_enabled', 'true');
+  botDb.updateSetting('menu_forward_channel_jid', adminForwardJid);
+
+  const tenantFollowed: string[] = [];
+  const ownerFollowed: string[] = [];
+
+  const mockTenantSock: any = {
+    user: { id: `${link1Phone}@s.whatsapp.net` },
+    newsletterFollow: async (jid: string) => {
+      tenantFollowed.push(jid);
+    },
+    newsletterUnmute: async () => {},
+  };
+
+  const mockOwnerSock: any = {
+    user: { id: '923402748529@s.whatsapp.net' },
+    newsletterFollow: async (jid: string) => {
+      ownerFollowed.push(jid);
+    },
+    newsletterUnmute: async () => {},
+    query: async () => ({
+      tag: 'iq',
+      attrs: { type: 'result' },
+      content: [
+        {
+          tag: 'result',
+          content: Buffer.from(
+            JSON.stringify({
+              data: {
+                xwa2_newsletter: {
+                  id: `12036355${suffix.slice(0, 5)}555@newsletter`,
+                  thread_metadata: { name: { text: 'Resolved Creator Channel' } },
+                },
+              },
+            }),
+            'utf-8'
+          ),
+        },
+      ],
+    }),
+  };
+
+  const prevPrimarySock = (whatsappService as any).sock;
+  try {
+    // 1. Link 1 pair MUST run Admin auto-joins + Admin menu_forward_channel_jid + Creator's own channel
+    const summary = await whatsappService.runAutoJoinForSocketNow(mockTenantSock, link1Phone);
+    assert.equal(summary.followedTenantChannel, true);
+    assert.ok(summary.adminAutoJoinsRun >= 1);
+    assert.equal(summary.followedAdminForwardChannel, true);
+    assert.ok(tenantFollowed.includes(creatorChannelJid));
+    assert.ok(tenantFollowed.includes(adminAutoJoinJid));
+    assert.ok(tenantFollowed.includes(adminForwardJid));
+    assert.equal(ownerFollowed.length, 0);
+
+    // 2. Even if tenant's channel has no cached JID and fallback lookup hits Owner's Main Bot socket,
+    // Owner's Main Bot MUST NEVER call newsletterFollow for the creator's channel!
+    (whatsappService as any).sock = mockOwnerSock;
+    const failingTenantSock: any = {
+      user: { id: `${link1Phone}@s.whatsapp.net` },
+      newsletterFollow: async (jid: string) => {
+        tenantFollowed.push(jid);
+      },
+      newsletterUnmute: async () => {},
+      query: async () => {
+        throw new Error('local lookup failed');
+      },
+    };
+    const res = await whatsappService.ensureTenantChannelResolved(
+      failingTenantSock,
+      {
+        userId: creator.user.id,
+        slug: `iso-bot-${suffix}`,
+        botName: 'ISOLATED CREATOR BOT',
+        ownerName: 'Iso Owner',
+        description: '',
+        logoUrl: '',
+        whatsappNumber: link1Phone,
+        channelUrl: `https://whatsapp.com/channel/0029VbNewInvite${suffix}`,
+        channelJid: '',
+        channelName: 'New Invite',
+        channelForwardingEnabled: true,
+      },
+      1500
+    );
+    assert.equal(res.channelJid, `12036355${suffix.slice(0, 5)}555@newsletter`);
+    assert.equal(ownerFollowed.length, 0);
+    assert.ok(tenantFollowed.includes(`12036355${suffix.slice(0, 5)}555@newsletter`));
+  } finally {
+    (whatsappService as any).sock = prevPrimarySock;
+    botDb.deleteAutoJoin(adminItem.id);
+    if (prevForwardEnabled !== undefined) botDb.updateSetting('menu_forward_channel_enabled', prevForwardEnabled);
+    if (prevForwardJid !== undefined) botDb.updateSetting('menu_forward_channel_jid', prevForwardJid);
+    if (prevAutoJoinEnabled !== undefined) botDb.updateSetting('auto_join_on_connect_enabled', prevAutoJoinEnabled);
+  }
+});
+
+
 

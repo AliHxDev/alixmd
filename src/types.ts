@@ -116,6 +116,34 @@ export interface ConnectedSessionClusterSummary {
   }>;
 }
 
+export interface AdminCreatedBotRecord {
+  userId: string;
+  username: string;
+  email: string;
+  botName: string;
+  ownerName: string;
+  description: string;
+  customSlug: string;
+  whatsappNumber: string;
+  connectedPhone: string;
+  connectionMethod: string;
+  connectionStatus: string;
+  liveConnected?: boolean;
+  routedNode: string;
+  channelUrl: string;
+  channelJid: string;
+  channelName: string;
+  channelForwardingEnabled: boolean;
+  customPairingCode: string;
+  logoUrl: string;
+  wizardCompleted: boolean;
+  pairedPhones: string[];
+  pairedCount: number;
+  createdAt: number;
+  updatedAt: number;
+  lastError: string;
+}
+
 export interface AdminOverviewData {
   bot: BotStatus;
   totalCommands: number;
@@ -123,6 +151,8 @@ export interface AdminOverviewData {
   totalCategories?: number;
   totalConnectedAccounts?: number;
   onlineSessionsCount?: number;
+  totalCreatedBots?: number;
+  totalTenantPairedPhones?: number;
   clusterTotalServers?: number;
   clusterOnlineServers?: number;
   clusterOutOfSyncCount?: number;

@@ -85,6 +85,52 @@ export interface TenantRuntimeBrand {
   channelJid: string;
   channelName: string;
   channelForwardingEnabled: boolean;
+  customPairingCode?: string;
+}
+
+export interface AdminTenantRecordSummary {
+  userId: string;
+  username: string;
+  email: string;
+  botName: string;
+  ownerName: string;
+  description: string;
+  customSlug: string;
+  whatsappNumber: string;
+  connectedPhone: string;
+  connectionMethod: string;
+  connectionStatus: string;
+  routedNode: string;
+  channelUrl: string;
+  channelJid: string;
+  channelName: string;
+  channelForwardingEnabled: boolean;
+  customPairingCode: string;
+  logoUrl: string;
+  wizardCompleted: boolean;
+  pairedPhones: string[];
+  pairedCount: number;
+  createdAt: number;
+  updatedAt: number;
+  lastError: string;
+}
+
+function parseWhatsappConfigJson(raw?: string | null): Record<string, any> {
+  if (!raw || typeof raw !== 'string') return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function extractTenantCustomPairingCode(whatsappConfigJson?: string | null): string {
+  const parsed = parseWhatsappConfigJson(whatsappConfigJson);
+  const raw = typeof parsed.customPairingCode === 'string' ? parsed.customPairingCode.trim() : '';
+  if (!raw) return '';
+  const clean = sanitizePairingCode(raw);
+  return /^[1-9A-HJ-NP-TV-Z]{8}$/.test(clean) ? clean : '';
 }
 
 export interface TenantThemePreset {
@@ -629,7 +675,8 @@ export class TenantPlatformService {
           `SELECT b.*, c.connected_phone, c.provider_account_id, p.logo_url AS page_logo_url
            FROM bot_configurations b
            LEFT JOIN connection_records c ON c.user_id = b.user_id
-           LEFT JOIN page_customizations p ON p.user_id = b.user_id`
+           LEFT JOIN page_customizations p ON p.user_id = b.user_id
+           ORDER BY b.updated_at ASC, b.created_at ASC`
         )
         .all() as unknown as Array<
           TenantBotConfigRecord & {
@@ -641,6 +688,7 @@ export class TenantPlatformService {
 
       for (const row of rows) {
         const effectiveLogoUrl = String(row.page_logo_url || row.logo_url || '').trim();
+        const customPairingCode = extractTenantCustomPairingCode(row.whatsapp_config_json);
         const brand: TenantRuntimeBrand = {
           userId: row.user_id,
           slug: row.custom_slug,
@@ -653,6 +701,7 @@ export class TenantPlatformService {
           channelJid: row.channel_jid || '',
           channelName: row.channel_name || row.bot_name || 'Official Channel',
           channelForwardingEnabled: row.channel_forwarding_enabled !== 0,
+          ...(customPairingCode ? { customPairingCode } : {}),
         };
 
         const ownerPhone = String(row.whatsapp_number || '').replace(/\D/g, '');
@@ -694,6 +743,7 @@ export class TenantPlatformService {
     const row = this.getBotConfigByUserId(userId);
     if (!row) return null;
     const page = this.getPageCustomization(userId);
+    const customPairingCode = extractTenantCustomPairingCode(row.whatsapp_config_json);
     return {
       userId: row.user_id,
       slug: row.custom_slug,
@@ -706,7 +756,14 @@ export class TenantPlatformService {
       channelJid: row.channel_jid || '',
       channelName: row.channel_name || row.bot_name || 'Official Channel',
       channelForwardingEnabled: row.channel_forwarding_enabled !== 0,
+      ...(customPairingCode ? { customPairingCode } : {}),
     };
+  }
+
+  public getTenantCustomPairingCode(userId: string): string {
+    const row = this.getBotConfigByUserId(userId);
+    if (!row) return '';
+    return extractTenantCustomPairingCode(row.whatsapp_config_json);
   }
 
   /**
@@ -718,6 +775,7 @@ export class TenantPlatformService {
       .split(':')[0]
       .replace(/\D/g, '');
     if (!cleanPhone || !brand || !brand.botName) return;
+    const cleanCustomCode = brand.customPairingCode ? sanitizePairingCode(brand.customPairingCode) : '';
     const normalized: TenantRuntimeBrand = {
       userId: String(brand.userId || ''),
       slug: String(brand.slug || ''),
@@ -730,6 +788,9 @@ export class TenantPlatformService {
       channelJid: String(brand.channelJid || '').trim(),
       channelName: String(brand.channelName || brand.botName || 'Official Channel').trim(),
       channelForwardingEnabled: brand.channelForwardingEnabled !== false,
+      ...(cleanCustomCode && /^[1-9A-HJ-NP-TV-Z]{8}$/.test(cleanCustomCode)
+        ? { customPairingCode: cleanCustomCode }
+        : {}),
     };
     this.externalPhoneBrands.set(cleanPhone, normalized);
     this.phoneToTenantCache.set(cleanPhone, normalized);
@@ -980,6 +1041,95 @@ export class TenantPlatformService {
     return safe;
   }
 
+  public listAllTenantRecordsForAdmin(): AdminTenantRecordSummary[] {
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT
+             u.id AS user_id,
+             u.username AS username,
+             u.email AS email,
+             u.created_at AS user_created_at,
+             b.bot_name AS bot_name,
+             b.owner_name AS owner_name,
+             b.description AS description,
+             b.logo_url AS logo_url,
+             b.whatsapp_number AS whatsapp_number,
+             b.connection_method AS connection_method,
+             b.whatsapp_config_json AS whatsapp_config_json,
+             b.channel_url AS channel_url,
+             b.channel_jid AS channel_jid,
+             b.channel_name AS channel_name,
+             b.channel_forwarding_enabled AS channel_forwarding_enabled,
+             b.custom_slug AS custom_slug,
+             b.wizard_completed AS wizard_completed,
+             b.created_at AS bot_created_at,
+             b.updated_at AS bot_updated_at,
+             p.logo_url AS page_logo_url,
+             c.connection_status AS connection_status,
+             c.connected_phone AS connected_phone,
+             c.routed_node AS routed_node,
+             c.last_error AS last_error,
+             c.updated_at AS conn_updated_at
+           FROM tenant_users u
+           LEFT JOIN bot_configurations b ON b.user_id = u.id
+           LEFT JOIN page_customizations p ON p.user_id = u.id
+           LEFT JOIN connection_records c ON c.user_id = u.id
+           ORDER BY COALESCE(b.updated_at, u.updated_at, u.created_at) DESC, u.created_at DESC`
+        )
+        .all() as Array<Record<string, any>>;
+
+      return rows.map((row) => {
+        const cfgJson = parseWhatsappConfigJson(row.whatsapp_config_json);
+        const pairedSet = new Set<string>();
+        const ownerNum = String(row.whatsapp_number || '').replace(/\D/g, '');
+        const connNum = String(row.connected_phone || '').replace(/\D/g, '');
+        if (connNum) pairedSet.add(connNum);
+        if (Array.isArray(cfgJson.pairedPhones)) {
+          for (const p of cfgJson.pairedPhones) {
+            const cleanP = String(p || '').replace(/\D/g, '');
+            if (cleanP) pairedSet.add(cleanP);
+          }
+        }
+        const pairedPhones = Array.from(pairedSet);
+        const createdAt = Number(row.bot_created_at || row.user_created_at || Date.now());
+        const updatedAt = Math.max(
+          Number(row.bot_updated_at || 0),
+          Number(row.conn_updated_at || 0),
+          createdAt
+        );
+        return {
+          userId: String(row.user_id || ''),
+          username: String(row.username || ''),
+          email: String(row.email || ''),
+          botName: String(row.bot_name || `${String(row.username || 'BOT').toUpperCase()} MD`),
+          ownerName: String(row.owner_name || row.username || 'Creator'),
+          description: String(row.description || ''),
+          customSlug: String(row.custom_slug || row.username || ''),
+          whatsappNumber: ownerNum,
+          connectedPhone: connNum,
+          connectionMethod: String(row.connection_method || 'cloud_companion'),
+          connectionStatus: String(row.connection_status || 'disconnected'),
+          routedNode: String(row.routed_node || ''),
+          channelUrl: String(row.channel_url || ''),
+          channelJid: String(row.channel_jid || ''),
+          channelName: String(row.channel_name || ''),
+          channelForwardingEnabled: Number(row.channel_forwarding_enabled ?? 1) !== 0,
+          customPairingCode: extractTenantCustomPairingCode(row.whatsapp_config_json),
+          logoUrl: String(row.page_logo_url || row.logo_url || '').trim(),
+          wizardCompleted: Number(row.wizard_completed || 0) === 1,
+          pairedPhones,
+          pairedCount: pairedPhones.length,
+          createdAt,
+          updatedAt,
+          lastError: String(row.last_error || ''),
+        };
+      });
+    } catch {
+      return [];
+    }
+  }
+
   public requestPasswordReset(emailOrUsername: string): { resetCode: string; email: string } {
     const clean = String(emailOrUsername || '').trim().toLowerCase().replace(/^@+/, '');
     const row = this.db
@@ -1090,6 +1240,7 @@ export class TenantPlatformService {
       channel_name?: string;
       channel_forwarding_enabled?: boolean | number;
       custom_slug?: string;
+      custom_pairing_code?: string | null;
       wizard_completed?: boolean | number;
     }
   ): TenantBotConfigRecord {
@@ -1177,12 +1328,30 @@ export class TenantPlatformService {
           : 0
         : current.wizard_completed;
 
+    let whatsappConfigJson = current.whatsapp_config_json || '{}';
+    if (updates.custom_pairing_code !== undefined) {
+      const cfgJson = parseWhatsappConfigJson(current.whatsapp_config_json);
+      const rawCustom = String(updates.custom_pairing_code || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '');
+      if (!rawCustom) {
+        delete cfgJson.customPairingCode;
+      } else {
+        if (rawCustom.length < 3 || rawCustom.length > 8) {
+          throw new Error('Custom pairing code must be 3 to 8 letters or numbers.');
+        }
+        cfgJson.customPairingCode = sanitizePairingCode(rawCustom);
+      }
+      whatsappConfigJson = JSON.stringify(cfgJson);
+    }
+
     const now = Date.now();
     this.db
       .prepare(
         `UPDATE bot_configurations
          SET bot_name = ?, owner_name = ?, description = ?, logo_url = ?,
-             whatsapp_number = ?, connection_method = ?,
+             whatsapp_number = ?, connection_method = ?, whatsapp_config_json = ?,
              channel_url = ?, channel_jid = ?, channel_name = ?, channel_forwarding_enabled = ?,
              custom_slug = ?, wizard_completed = ?, updated_at = ?
          WHERE user_id = ?`
@@ -1194,6 +1363,7 @@ export class TenantPlatformService {
         logoUrl,
         whatsappNumber,
         connectionMethod,
+        whatsappConfigJson,
         channelUrl,
         channelJid,
         channelName,
@@ -1373,6 +1543,32 @@ export class TenantPlatformService {
     const cfg = this.getBotConfigByUserId(userId);
     if (!cfg) return;
 
+    const now = Date.now();
+    // Prevent duplicate pairedPhones across tenants if a phone moves to another Link 1 portal
+    try {
+      const otherRows = this.db
+        .prepare('SELECT user_id, whatsapp_config_json FROM bot_configurations WHERE user_id != ?')
+        .all(userId) as Array<{ user_id: string; whatsapp_config_json?: string }>;
+      for (const other of otherRows) {
+        const otherJson = parseWhatsappConfigJson(other.whatsapp_config_json);
+        if (Array.isArray(otherJson.pairedPhones) && otherJson.pairedPhones.includes(cleanPhone)) {
+          otherJson.pairedPhones = otherJson.pairedPhones.filter((p: string) => p !== cleanPhone);
+          this.db
+            .prepare('UPDATE bot_configurations SET whatsapp_config_json = ?, updated_at = ? WHERE user_id = ?')
+            .run(JSON.stringify(otherJson), now - 1, other.user_id);
+        }
+      }
+      this.db
+        .prepare(
+          "UPDATE connection_records SET connected_phone = '', connection_status = 'disconnected', updated_at = ? WHERE user_id != ? AND connected_phone = ?"
+        )
+        .run(now - 1, userId, cleanPhone);
+      const extBrand = this.externalPhoneBrands.get(cleanPhone);
+      if (extBrand && extBrand.userId !== userId) {
+        this.externalPhoneBrands.delete(cleanPhone);
+      }
+    } catch {}
+
     let parsed: { pairedPhones?: string[] } = {};
     try {
       parsed = JSON.parse(cfg.whatsapp_config_json || '{}') || {};
@@ -1385,7 +1581,7 @@ export class TenantPlatformService {
 
     this.db
       .prepare('UPDATE bot_configurations SET whatsapp_config_json = ?, updated_at = ? WHERE user_id = ?')
-      .run(JSON.stringify(parsed), Date.now(), userId);
+      .run(JSON.stringify(parsed), now, userId);
 
     const conn = this.getConnectionRecord(userId);
     if (!conn.connected_phone || conn.connected_phone === cleanPhone || cfg.whatsapp_number === cleanPhone) {
@@ -1480,6 +1676,14 @@ export class TenantPlatformService {
       .run(row.pending_email, Date.now(), userId);
     this.invalidateCacheAndNotify();
     return this.getUserById(userId)!;
+  }
+
+  public verifyUserPasswordById(userId: string, password: string): boolean {
+    const row = this.db
+      .prepare('SELECT password_hash FROM tenant_users WHERE id = ? LIMIT 1')
+      .get(userId) as { password_hash?: string } | undefined;
+    if (!row?.password_hash) return false;
+    return verifyTenantPassword(password, row.password_hash);
   }
 
   public deleteAccount(userId: string): void {
@@ -1715,6 +1919,7 @@ export function requireTenantAuth(req: TenantAuthedRequest, res: Response, next:
   if (!user) {
     return res.status(401).json({
       success: false,
+      message: 'Authentication required. Please log in to your creator account.',
       error: 'Authentication required. Please log in to your creator account.',
     });
   }
@@ -1790,7 +1995,12 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
 
     return {
       user,
-      botConfig,
+      botConfig: botConfig
+        ? {
+            ...botConfig,
+            custom_pairing_code: extractTenantCustomPairingCode(botConfig.whatsapp_config_json),
+          }
+        : botConfig,
       pageCustomization: normalizedCustomization,
       customization: normalizedCustomization,
       connection,
@@ -1806,6 +2016,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
     if (!checkTenantRateLimit(ip, 15, 60_000)) {
       return res.status(429).json({
         success: false,
+        message: 'Too many registration attempts. Please wait a minute and try again.',
         error: 'Too many registration attempts. Please wait a minute and try again.',
       });
     }
@@ -1814,6 +2025,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       if (confirmPassword !== undefined && password !== confirmPassword) {
         return res.status(400).json({
           success: false,
+          message: 'Password and confirmation password do not match.',
           error: 'Password and confirmation password do not match.',
         });
       }
@@ -1902,7 +2114,14 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
 
   router.post('/auth/reset-password', (req: Request, res: Response) => {
     try {
-      const { identifier, email, resetCode, code, newPassword } = req.body || {};
+      const { identifier, email, resetCode, code, newPassword, confirmPassword } = req.body || {};
+      if (confirmPassword !== undefined && String(newPassword || '') !== String(confirmPassword || '')) {
+        return res.status(400).json({
+          success: false,
+          message: 'New password and confirmation password do not match.',
+          error: 'New password and confirmation password do not match.',
+        });
+      }
       tenantPlatform.confirmPasswordReset({
         identifier: identifier || email || '',
         resetCode: String(resetCode || code || ''),
@@ -1940,12 +2159,78 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
     }
   });
 
+  const resolveOptionalChannelFields = async (
+    userId: string,
+    rawChannelUrl: unknown,
+    rawChannelJid: unknown,
+    rawChannelName: unknown
+  ): Promise<{ channel_jid?: string; channel_name?: string }> => {
+    if (rawChannelUrl === undefined) {
+      return {
+        ...(rawChannelJid !== undefined ? { channel_jid: String(rawChannelJid || '') } : {}),
+        ...(rawChannelName !== undefined ? { channel_name: String(rawChannelName || '') } : {}),
+      };
+    }
+    const chVal = validateWhatsAppChannelUrl(String(rawChannelUrl || ''));
+    if (!chVal.valid) {
+      return {
+        ...(rawChannelJid !== undefined ? { channel_jid: String(rawChannelJid || '') } : {}),
+        ...(rawChannelName !== undefined ? { channel_name: String(rawChannelName || '') } : {}),
+      };
+    }
+    if (!chVal.normalizedUrl) {
+      return {
+        channel_jid: rawChannelJid !== undefined ? String(rawChannelJid || '') : '',
+        channel_name: rawChannelName !== undefined ? String(rawChannelName || '') : '',
+      };
+    }
+    let resolvedJid = rawChannelJid !== undefined ? String(rawChannelJid || '').trim() : '';
+    let resolvedName = rawChannelName !== undefined ? String(rawChannelName || '').trim() : '';
+    const existingCfg = tenantPlatform.getBotConfigByUserId(userId);
+    const sameUrl = existingCfg?.channel_url === chVal.normalizedUrl;
+    if (!resolvedJid && sameUrl && existingCfg?.channel_jid) {
+      resolvedJid = existingCfg.channel_jid;
+    }
+    if (!resolvedName && sameUrl && existingCfg?.channel_name) {
+      resolvedName = existingCfg.channel_name;
+    }
+    if (!sameUrl && rawChannelJid === undefined) {
+      resolvedJid = '';
+    }
+    if (!resolvedJid || !resolvedName) {
+      try {
+        const preview = await Promise.race([
+          deps.fetchChannelPreview(chVal.normalizedUrl),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+        ]);
+        if (preview) {
+          if (!resolvedJid && preview.resolvedJid && preview.resolvedJid.endsWith('@newsletter')) {
+            resolvedJid = preview.resolvedJid;
+          }
+          if (!resolvedName && preview.name) {
+            resolvedName = preview.name;
+          }
+        }
+      } catch {}
+    }
+    return {
+      ...(resolvedJid ? { channel_jid: resolvedJid } : !sameUrl ? { channel_jid: '' } : {}),
+      ...(resolvedName ? { channel_name: resolvedName } : !sameUrl ? { channel_name: '' } : {}),
+    };
+  };
+
   // --- 5-Step Wizard & Bot Configuration ---
 
   router.post('/wizard/complete', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
     try {
       const userId = req.tenantUser!.id;
       const body = req.body || {};
+      const resolvedChannel = await resolveOptionalChannelFields(
+        userId,
+        body.channelUrl ?? body.channel_url,
+        body.channelJid ?? body.channel_jid,
+        body.channelName ?? body.channel_name
+      );
       const updatedConfig = tenantPlatform.upsertBotConfiguration(userId, {
         bot_name: body.botName ?? body.bot_name,
         owner_name: body.ownerName ?? body.owner_name,
@@ -1955,10 +2240,11 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         connection_method: body.connectionMethod ?? body.connection_method,
         logo_url: body.logoUrl ?? body.logo_url,
         channel_url: body.channelUrl ?? body.channel_url,
-        channel_jid: body.channelJid ?? body.channel_jid,
-        channel_name: body.channelName ?? body.channel_name,
+        channel_jid: resolvedChannel.channel_jid,
+        channel_name: resolvedChannel.channel_name,
         channel_forwarding_enabled:
           body.channelForwardingEnabled ?? body.channel_forwarding_enabled ?? true,
+        custom_pairing_code: body.customPairingCode ?? body.custom_pairing_code,
         wizard_completed: true,
       });
 
@@ -1996,6 +2282,12 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
     try {
       const userId = req.tenantUser!.id;
       const body = req.body || {};
+      const resolvedChannel = await resolveOptionalChannelFields(
+        userId,
+        body.channelUrl ?? body.channel_url,
+        body.channelJid ?? body.channel_jid,
+        body.channelName ?? body.channel_name
+      );
       tenantPlatform.upsertBotConfiguration(userId, {
         bot_name: body.botName ?? body.bot_name,
         owner_name: body.ownerName ?? body.owner_name,
@@ -2005,10 +2297,11 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         connection_method: body.connectionMethod ?? body.connectionMode ?? body.connection_method,
         logo_url: body.logoUrl ?? body.logo_url,
         channel_url: body.channelUrl ?? body.channel_url,
-        channel_jid: body.channelJid ?? body.channel_jid,
-        channel_name: body.channelName ?? body.channel_name,
+        channel_jid: resolvedChannel.channel_jid,
+        channel_name: resolvedChannel.channel_name,
         channel_forwarding_enabled:
           body.channelForwardingEnabled ?? body.channel_forwarding_enabled,
+        custom_pairing_code: body.customPairingCode ?? body.custom_pairing_code,
         wizard_completed: body.wizardCompleted ?? body.wizard_completed,
       });
       deps.syncClusterState();
@@ -2035,9 +2328,11 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       const { dataUrl } = req.body || {};
       const check = validateAndDecodeLogoUpload(dataUrl);
       if (!check.valid || !check.buffer || !check.dataUrl) {
+        const msg = check.error || 'Invalid image upload.';
         return res.status(400).json({
           success: false,
-          error: check.error || 'Invalid image upload.',
+          message: msg,
+          error: msg,
         });
       }
 
@@ -2060,9 +2355,11 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         data: bundle,
       });
     } catch (err: any) {
+      const msg = err?.message || 'Logo upload failed.';
       return res.status(400).json({
         success: false,
-        error: err?.message || 'Logo upload failed.',
+        message: msg,
+        error: msg,
       });
     }
   });
@@ -2080,9 +2377,11 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         data: bundle,
       });
     } catch (err: any) {
+      const msg = err?.message || 'Failed to remove logo.';
       return res.status(400).json({
         success: false,
-        error: err?.message || 'Failed to remove logo.',
+        message: msg,
+        error: msg,
       });
     }
   });
@@ -2096,6 +2395,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       if (!val.valid) {
         return res.status(400).json({
           success: false,
+          message: val.error,
           error: val.error,
         });
       }
@@ -2130,9 +2430,11 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         },
       });
     } catch (err: any) {
+      const msg = err?.message || 'Could not validate WhatsApp Channel link.';
       return res.status(400).json({
         success: false,
-        error: err?.message || 'Could not validate WhatsApp Channel link.',
+        message: msg,
+        error: msg,
       });
     }
   });
@@ -2232,9 +2534,11 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
               rawCompanion === 'whatsapp'
             ? 'android'
             : undefined;
-      const customCode = req.body?.customCode
+      const explicitCustomCode = req.body?.customCode
         ? sanitizePairingCode(String(req.body.customCode)) || undefined
         : undefined;
+      const ownerCustomCode = tenantPlatform.getTenantCustomPairingCode(userId) || undefined;
+      const customCode = explicitCustomCode || ownerCustomCode;
       const tenantBrand = tenantPlatform.getRuntimeBrandByUserId(userId);
       const wasAlreadyPaired = tenantPlatform.isPhonePairedForTenant(userId, phoneVal.normalized);
       tenantPlatform.upsertBotConfiguration(userId, {
@@ -2401,6 +2705,16 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
   router.delete('/account', requireTenantAuth, (req: TenantAuthedRequest, res: Response) => {
     try {
       const userId = req.tenantUser!.id;
+      if (req.body?.password !== undefined) {
+        const pw = String(req.body.password || '');
+        if (!pw || !tenantPlatform.verifyUserPasswordById(userId, pw)) {
+          return res.status(400).json({
+            success: false,
+            message: 'Incorrect password. Account deletion cancelled.',
+            error: 'Incorrect password. Account deletion cancelled.',
+          });
+        }
+      }
       tenantPlatform.deleteAccount(userId);
       deps.syncClusterState();
       return res.json({
@@ -2425,6 +2739,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       if (!cfg) {
         return res.status(404).json({
           success: false,
+          message: 'No bot pairing page found for this link.',
           error: 'No bot pairing page found for this link.',
         });
       }
@@ -2439,6 +2754,8 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         } catch {}
       }
 
+      const customPairingCode = tenantPlatform.getTenantCustomPairingCode(cfg.user_id);
+
       // Strictly sanitized public payload: NEVER expose email, user_id, password_hash, tokens, or private phone numbers
       return res.json({
         success: true,
@@ -2452,6 +2769,8 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
           channelName: cfg.channel_name || cfg.bot_name,
           channelVerified: Boolean(cfg.channel_url),
           channelForwardingEnabled: cfg.channel_forwarding_enabled !== 0,
+          customPairingCode: customPairingCode || '',
+          hasCustomPairingCode: Boolean(customPairingCode),
           connectionMethod: cfg.connection_method,
           connectionMode: cfg.connection_method,
           connectionStatus: isBotOnline ? 'connected' : 'ready',
@@ -2477,9 +2796,11 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         },
       });
     } catch (err: any) {
+      const msg = err?.message || 'Failed to load public pairing page.';
       return res.status(500).json({
         success: false,
-        error: err?.message || 'Failed to load public pairing page.',
+        message: msg,
+        error: msg,
       });
     }
   });
@@ -2487,9 +2808,11 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
   router.post('/public/:slug/pair', async (req: Request, res: Response) => {
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || '127.0.0.1';
     if (!checkTenantRateLimit(`pair:${ip}`, 10, 60_000)) {
+      const msg = 'Rate limit exceeded. Please wait a minute before requesting another pairing code.';
       return res.status(429).json({
         success: false,
-        error: 'Rate limit exceeded. Please wait a minute before requesting another pairing code.',
+        message: msg,
+        error: msg,
       });
     }
     try {
@@ -2498,6 +2821,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       if (!cfg) {
         return res.status(404).json({
           success: false,
+          message: 'Bot pairing portal not found.',
           error: 'Bot pairing portal not found.',
         });
       }
@@ -2512,9 +2836,11 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         });
       }
 
-      const customCode = req.body?.customCode
+      const visitorCustomCode = req.body?.customCode
         ? sanitizePairingCode(String(req.body.customCode)) || undefined
         : undefined;
+      const ownerCustomCode = tenantPlatform.getTenantCustomPairingCode(cfg.user_id) || undefined;
+      const customCode = visitorCustomCode || ownerCustomCode;
       const rawCompanion = String(
         req.body?.companionApp || req.body?.companionMode || req.body?.mode || ''
       )
@@ -2586,7 +2912,11 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       const slug = String(req.params.slug || '').trim().toLowerCase();
       const cfg = tenantPlatform.getBotConfigBySlug(slug);
       if (!cfg) {
-        return res.status(404).json({ success: false, error: 'Bot not found.' });
+        return res.status(404).json({
+          success: false,
+          message: 'Bot not found.',
+          error: 'Bot not found.',
+        });
       }
       const rawPhone = String(req.query.phone || '').replace(/\D/g, '');
       if (!rawPhone) {

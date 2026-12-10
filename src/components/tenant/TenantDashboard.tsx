@@ -31,6 +31,11 @@ import {
 } from 'lucide-react';
 import { apiFetch, buildMountedPath } from '../../config/backendUrl';
 import {
+  sanitizePairingCode,
+  normalizePairingCodeDraft,
+  formatPairingCode,
+} from '../../utils/phone';
+import {
   TenantPublicPairPage,
   type PublicTenantPayload,
 } from './TenantPublicPairPage';
@@ -157,6 +162,9 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     bundle?.botConfig?.whatsapp_number || ''
   );
   const [customSlug, setCustomSlug] = useState<string>(bundle?.botConfig?.custom_slug || '');
+  const [customPairingCode, setCustomPairingCode] = useState<string>(
+    bundle?.botConfig?.custom_pairing_code || ''
+  );
   const [logoUrl, setLogoUrl] = useState<string>(bundle?.botConfig?.logo_url || '');
 
   // Pairing Website Customization State
@@ -275,6 +283,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     setDescription(bundle.botConfig?.description || '');
     setWhatsappNumber(bundle.botConfig?.whatsapp_number || '');
     setCustomSlug(bundle.botConfig?.custom_slug || '');
+    setCustomPairingCode(bundle.botConfig?.custom_pairing_code || '');
     setLogoUrl(bundle.botConfig?.logo_url || '');
     setChannelUrl(bundle.botConfig?.channel_url || '');
     setChannelForwarding(bundle.botConfig?.channel_forwarding_enabled !== 0);
@@ -366,6 +375,10 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     if (customSlug.trim().length < 3) {
       errors.customSlug = 'Custom URL slug must be at least 3 characters.';
     }
+    const rawCustomCode = customPairingCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (rawCustomCode && (rawCustomCode.length < 3 || rawCustomCode.length > 8)) {
+      errors.customPairingCode = 'Custom pairing code must be 3 to 8 letters/numbers (or leave blank for random).';
+    }
     if (Object.keys(errors).length > 0) {
       setFieldErrors(errors);
       triggerShake();
@@ -374,6 +387,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     setFieldErrors({});
     setSaving(true);
     try {
+      const normalizedCustomCode = rawCustomCode ? sanitizePairingCode(rawCustomCode) : '';
       const res = await apiFetch('/api/tenants/bot-settings', {
         method: 'PUT',
         headers: {
@@ -387,11 +401,12 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
           whatsappNumber: whatsappNumber.replace(/[^\d]/g, ''),
           logoUrl,
           customSlug: customSlug.trim(),
+          customPairingCode: normalizedCustomCode,
         }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Failed to update bot settings.');
+        throw new Error(json.message || json.error || 'Failed to update bot settings.');
       }
       onBundleUpdated(json.data);
       showNotice('Bot settings saved and isolated branding updated.');
@@ -477,7 +492,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Invalid channel URL.');
+        throw new Error(json.message || json.error || 'Invalid channel URL.');
       }
       setFieldErrors((p) => ({ ...p, channelUrl: '' }));
       setChannelPreview(json.data);
@@ -503,12 +518,14 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
         },
         body: JSON.stringify({
           channelUrl: channelUrl.trim(),
+          channelJid: channelPreview?.resolvedJid || channelPreview?.jid || undefined,
+          channelName: channelPreview?.name || undefined,
           channelForwardingEnabled: channelForwarding,
         }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Could not update channel settings.');
+        throw new Error(json.message || json.error || 'Could not update channel settings.');
       }
       onBundleUpdated(json.data);
       showNotice('WhatsApp Channel configuration updated!');
@@ -525,6 +542,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     setConnLoading(true);
     setConnPairCode(null);
     try {
+      const cleanedConnCustom = customPairingCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
       const res = await apiFetch('/api/tenants/connection/reconnect', {
         method: 'POST',
         headers: {
@@ -533,6 +551,9 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
         },
         body: JSON.stringify({
           phoneNumber: connPhoneInput || whatsappNumber,
+          ...(cleanedConnCustom.length >= 3
+            ? { customCode: sanitizePairingCode(cleanedConnCustom) }
+            : {}),
         }),
       });
       const json = await res.json().catch(() => ({}));
@@ -736,7 +757,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Could not delete account.');
+        throw new Error(json.message || json.error || 'Could not delete account.');
       }
       setShowDeleteAccountModal(false);
       onLogout();
@@ -769,6 +790,10 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     channelUrl,
     channelName: bundle?.botConfig?.channel_name || `${botName || 'Official'} Channel`,
     channelVerified: Boolean(bundle?.botConfig?.channel_verified),
+    customPairingCode: customPairingCode.trim()
+      ? sanitizePairingCode(customPairingCode.trim())
+      : '',
+    hasCustomPairingCode: Boolean(customPairingCode.trim()),
     connectionMode: bundle?.botConfig?.connection_mode || 'companion_pairing',
     connectionStatus: isLiveConnected ? 'connected' : 'ready',
     customization: {
@@ -810,12 +835,12 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
 
   return (
     <div className="sigma-studio-canvas min-h-screen text-[#0F172A] flex flex-col selection:bg-[#4338CA] selection:text-white">
-      {/* Bottom-Right Toast Notification (never overlaps sticky top navbar) */}
+      {/* Top-Right Toast Notification (below sticky navbar, never covers bottom-right CTAs) */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-5 right-5 z-50 px-4 py-3 rounded-xl border shadow-xl text-xs font-bold flex items-center gap-2.5 sigma-panel-enter max-w-[calc(100vw-2.5rem)] ${
+          className={`fixed top-28 right-4 sm:right-6 z-50 px-4 py-3 rounded-xl border shadow-xl text-xs font-bold flex items-center gap-2.5 sigma-panel-enter max-w-[calc(100vw-2rem)] ${
             toast.type === 'error'
               ? 'bg-white border-rose-200 text-rose-700'
               : 'bg-white border-emerald-200 text-[#0F172A]'
@@ -1046,7 +1071,11 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 <div className="text-base font-extrabold text-[#4338CA] truncate">
                   /pair/{slug}
                 </div>
-                <div className="text-xs text-[#334155]">Theme: {presetKey}</div>
+                <div className="text-xs text-[#334155] truncate">
+                  {bundle?.botConfig?.custom_pairing_code
+                    ? `Code: ${formatPairingCode(bundle.botConfig.custom_pairing_code)}`
+                    : `Theme: ${presetKey}`}
+                </div>
               </div>
 
               <div className="sigma-glass-card alix-card-lift alix-stagger-2 rounded-2xl p-4 space-y-1">
@@ -1301,6 +1330,74 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                   <p className="text-xs font-medium text-rose-600">{fieldErrors.customSlug}</p>
                 )}
               </div>
+            </div>
+
+            {/* Creator Custom 8-Char Pairing Code */}
+            <div className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <label
+                    htmlFor="dash-custom-pair-code"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#0F172A]"
+                  >
+                    Default Custom 8-Character Pairing Code (Optional)
+                  </label>
+                  <p className="text-xs text-[#64748B] mt-0.5">
+                    Set your preferred 8-character code so anyone linking via your pairing page or{' '}
+                    <span className="font-semibold text-[#334155]">.pair</span> command generates
+                    this code automatically.
+                  </p>
+                </div>
+                {customPairingCode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomPairingCode('');
+                      if (fieldErrors.customPairingCode) {
+                        setFieldErrors((p) => ({ ...p, customPairingCode: '' }));
+                      }
+                    }}
+                    className="text-xs font-bold text-rose-600 hover:underline cursor-pointer min-h-[36px] px-2"
+                  >
+                    Use Random Code
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                <div className="relative flex-1">
+                  <KeyRound className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="dash-custom-pair-code"
+                    type="text"
+                    maxLength={8}
+                    value={customPairingCode}
+                    onChange={(e) => {
+                      const next = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+                      setCustomPairingCode(next);
+                      if (fieldErrors.customPairingCode) {
+                        setFieldErrors((p) => ({ ...p, customPairingCode: '' }));
+                      }
+                    }}
+                    placeholder="e.g. AL1XBOT1 (leave blank for random)"
+                    className={`sigma-input w-full pl-10 pr-4 min-h-[46px] rounded-xl text-sm font-mono uppercase tracking-wider ${
+                      fieldErrors.customPairingCode ? 'sigma-input-error' : ''
+                    }`}
+                  />
+                </div>
+                {customPairingCode.trim().length >= 3 && (
+                  <div className="px-4 py-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-mono font-bold text-[#4338CA] shrink-0">
+                    Active Preview: {formatPairingCode(sanitizePairingCode(customPairingCode))}
+                  </div>
+                )}
+              </div>
+              {fieldErrors.customPairingCode ? (
+                <p className="text-xs font-medium text-rose-600">{fieldErrors.customPairingCode}</p>
+              ) : normalizePairingCodeDraft(customPairingCode).adjusted ? (
+                <p className="text-[11px] font-medium text-[#4338CA]">
+                  WhatsApp keypad note: letters 0/O become 8, I becomes 1, and U becomes V so the
+                  code always validates on WhatsApp.
+                </p>
+              ) : null}
             </div>
 
             <div className="space-y-1.5">
@@ -2029,6 +2126,19 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                   onChange={(e) => setConnPhoneInput(e.target.value)}
                   placeholder="Owner WhatsApp number (e.g. 923001234567)"
                   className="sigma-input flex-1 px-4 min-h-[46px] rounded-xl text-sm"
+                />
+                <input
+                  type="text"
+                  maxLength={8}
+                  aria-label="Custom 8-Character Pairing Code"
+                  value={customPairingCode}
+                  onChange={(e) =>
+                    setCustomPairingCode(
+                      e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
+                    )
+                  }
+                  placeholder="Custom Code (optional)"
+                  className="sigma-input md:w-52 px-4 min-h-[46px] rounded-xl text-xs font-mono uppercase tracking-wider"
                 />
                 <button
                   type="button"
