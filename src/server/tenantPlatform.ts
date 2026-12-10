@@ -2861,6 +2861,16 @@ export class TenantPlatformService {
 
 export const tenantPlatform = new TenantPlatformService();
 
+let tenantSnapshotSyncPending = false;
+
+export function flushTenantSnapshotToDbNow(): void {
+  tenantSnapshotSyncPending = false;
+  try {
+    const snap = tenantPlatform.exportPlatformSnapshotJson();
+    botDb.updateSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY, snap);
+  } catch {}
+}
+
 // Wire automatic Cloud Vault & Cluster sync persistence for tenant accounts & configurations
 try {
   const existingSnapshot = botDb.getSettings()[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
@@ -2870,17 +2880,13 @@ try {
   botDb.setOnTenantSnapshotRestored((json) => {
     tenantPlatform.restorePlatformSnapshotJson(json);
   });
-  let tenantSnapshotSyncPending = false;
   tenantPlatform.setOnMutate(() => {
     if (tenantSnapshotSyncPending) return;
     tenantSnapshotSyncPending = true;
     // Defer full-table JSON snapshot export off the HTTP hot path so signup/login/saves reply in <30ms
     setImmediate(() => {
-      tenantSnapshotSyncPending = false;
-      try {
-        const snap = tenantPlatform.exportPlatformSnapshotJson();
-        botDb.updateSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY, snap);
-      } catch {}
+      if (!tenantSnapshotSyncPending) return;
+      flushTenantSnapshotToDbNow();
     });
   });
 } catch {}

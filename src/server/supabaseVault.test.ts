@@ -11,8 +11,17 @@ import {
   type MultiSessionVault,
   type SettingsVault,
 } from './sessionCloudSync.ts';
-import { testSupabaseVaultConnection, SUPABASE_SETUP_SQL } from './supabaseVault.ts';
+import {
+  testSupabaseVaultConnection,
+  SUPABASE_SETUP_SQL,
+  getSupabaseConfig,
+  resolveSupabasePostgresUrl,
+  resolveSupabaseServiceKey,
+  detectSupabaseKeyRoleWarning,
+  isSupabaseConfigured,
+} from './supabaseVault.ts';
 import { TenantPlatformService } from './tenantPlatform.ts';
+import { BotDatabase } from './db.ts';
 
 function startMockCloudServers() {
   const supabaseVaultStore = new Map<string, any>();
@@ -328,3 +337,105 @@ test('Async tenant account signup & login run cleanly and fast without blocking'
   );
   memDb.close();
 });
+
+test('Direct Supabase PostgreSQL URI (SUPABASE_URL=postgresql://... or DATABASE_URL) is auto-detected for auto-migrations', () => {
+  const pgUri = 'postgresql://postgres.demo123:supersecret@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres';
+
+  // Case 1: User pastes Postgres URI directly into SUPABASE_URL
+  const envInSupabaseUrl: NodeJS.ProcessEnv = {
+    SUPABASE_URL: pgUri,
+  };
+  assert.equal(isSupabaseConfigured(envInSupabaseUrl), true);
+  assert.equal(detectCloudVaultProvider(envInSupabaseUrl), 'supabase');
+  assert.equal(resolveSupabasePostgresUrl(envInSupabaseUrl), pgUri);
+  const cfg1 = getSupabaseConfig(envInSupabaseUrl);
+  assert.equal(cfg1?.mode, 'postgres');
+  assert.equal(cfg1?.postgresUrl, pgUri);
+  assert.ok(resolveSupabaseServiceKey(envInSupabaseUrl).length >= 16);
+
+  // Case 2: User sets standard DATABASE_URL or SUPABASE_DB_URL
+  const envInDatabaseUrl: NodeJS.ProcessEnv = {
+    DATABASE_URL: pgUri,
+  };
+  assert.equal(isSupabaseConfigured(envInDatabaseUrl), true);
+  assert.equal(detectCloudVaultProvider(envInDatabaseUrl), 'supabase');
+  assert.equal(resolveSupabaseServiceKey(envInDatabaseUrl), resolveSupabaseServiceKey(envInSupabaseUrl));
+
+  // Case 3: Both HTTPS REST + Postgres URI -> rest mode with postgresUrl attached for auto-migrations
+  const envHybrid: NodeJS.ProcessEnv = {
+    SUPABASE_URL: 'https://demo123.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_xyz123',
+    SUPABASE_DB_URL: pgUri,
+  };
+  const cfgHybrid = getSupabaseConfig(envHybrid);
+  assert.equal(cfgHybrid?.mode, 'rest');
+  assert.equal(cfgHybrid?.url, 'https://demo123.supabase.co');
+  assert.equal(cfgHybrid?.postgresUrl, pgUri);
+});
+
+test('detectSupabaseKeyRoleWarning catches publishable/anon keys that silently break RLS persistence', () => {
+  assert.ok(detectSupabaseKeyRoleWarning('sb_publishable_abc123456')?.includes('publishable (anon)'));
+
+  // Build synthetic unsigned JWT with role=anon
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const anonPayload = Buffer.from(JSON.stringify({ role: 'anon', ref: 'demo' })).toString('base64url');
+  const servicePayload = Buffer.from(JSON.stringify({ role: 'service_role', ref: 'demo' })).toString('base64url');
+
+  assert.ok(detectSupabaseKeyRoleWarning(`${header}.${anonPayload}.sig`)?.includes('anon'));
+  assert.equal(detectSupabaseKeyRoleWarning(`${header}.${servicePayload}.sig`), null);
+  assert.equal(detectSupabaseKeyRoleWarning('sb_secret_prod_key_999'), null);
+});
+
+test('Full restart-survival roundtrip preserves tenant accounts, bot configs, worker URLs, and settings across fresh DB wipe', async () => {
+  // 1. Instance A (before restart/deploy): create tenant account + custom bot + worker URL + settings
+  const dbA = new BotDatabase(':memory:');
+  const tenantMemA = new DatabaseSync(':memory:');
+  const tenantA = new TenantPlatformService(tenantMemA);
+
+  const created = await tenantA.registerUserAsync({
+    username: 'restart_king',
+    email: 'restart_king@example.com',
+    password: 'StrongPassword999',
+  });
+  tenantA.upsertBotConfiguration(created.user.id, {
+    bot_name: 'RESTART PROOF MD',
+    owner_name: 'Restart King',
+    custom_slug: 'restartking',
+  });
+
+  // Simulate flushTenantSnapshotToDbNow() + settings snapshot push before shutdown
+  const snapshotJson = tenantA.exportPlatformSnapshotJson();
+  dbA.updateSetting('bot_name', 'PRIMARY PRO BOT');
+  dbA.updateSetting('cluster_worker_urls', 'https://worker-a.herokuapp.com\nhttps://worker-b.herokuapp.com');
+  dbA.updateSetting('multi_tenant_platform_snapshot_v1', snapshotJson);
+  const exportedSettings = dbA.getSettings() as unknown as Record<string, string>;
+
+  // 2. Instance B (freshly wiped container after restart/update): restore settings with allowUntimestampedOverwrite=true
+  const dbB = new BotDatabase(':memory:');
+  dbB.restoreSettingsSnapshot(exportedSettings, { allowUntimestampedOverwrite: true });
+  const tenantMemB = new DatabaseSync(':memory:');
+  const tenantB = new TenantPlatformService(tenantMemB);
+  const restoredCount = tenantB.restorePlatformSnapshotJson(
+    dbB.getSettings().multi_tenant_platform_snapshot_v1
+  );
+
+  assert.equal(restoredCount, 1, 'Tenant account must survive fresh container wipe');
+  assert.equal(dbB.getSettings().bot_name, 'PRIMARY PRO BOT');
+  assert.ok(dbB.getSettings().cluster_worker_urls.includes('worker-a.herokuapp.com'));
+
+  // 3. Verify user can log in immediately after restart and their custom bot config is intact
+  const loginAfterRestart = await tenantB.loginUserAsync({
+    identifier: 'restart_king@example.com',
+    password: 'StrongPassword999',
+  });
+  assert.equal(loginAfterRestart.user.username, 'restart_king');
+  const restoredBot = tenantB.getBotConfigBySlug('restartking');
+  assert.equal(restoredBot?.bot_name, 'RESTART PROOF MD');
+  assert.equal(restoredBot?.owner_name, 'Restart King');
+
+  dbA.close();
+  dbB.close();
+  tenantMemA.close();
+  tenantMemB.close();
+});
+

@@ -219,7 +219,8 @@ import {
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 import { keepAliveService, isPlaceholderUrl } from './keepAlive.ts';
-import { tenantPlatform, type TenantRuntimeBrand } from './tenantPlatform.ts';
+import { tenantPlatform, flushTenantSnapshotToDbNow, type TenantRuntimeBrand } from './tenantPlatform.ts';
+import { closeSupabasePgPool } from './supabaseVault.ts';
 
 // Optimize libvips (Sharp) native memory footprint for 512MB Render containers
 sharp.cache(false);
@@ -1328,14 +1329,26 @@ class WhatsAppService {
         sessionCloudSync.setWorkerNodeFlag(true);
       }
 
-      // 2. If Cloud Session Vault is configured (GitHub Private Gist / Upstash Redis / Custom KV),
-      //    pull BOTH the full encrypted vault and the fast lightweight Settings Vault in parallel
-      //    to recover ALL users + settings after an ephemeral redeploy or update!
+      // 2. If Cloud Session Vault is configured (Supabase / Upstash Redis / GitHub Gist / Custom KV),
+      //    pull BOTH the full encrypted vault and the fast lightweight Settings Vault
+      //    to recover ALL users, created bots, custom commands & settings after an ephemeral redeploy or restart!
       if (sessionCloudSync.isConfigured()) {
-        const [vault, settingsVault] = await Promise.all([
-          sessionCloudSync.pullVault(),
-          sessionCloudSync.pullSettingsVault(),
-        ]);
+        const preVaultStatus = sessionCloudSync.getStatus();
+        let vault: MultiSessionVault | null = null;
+        let settingsVault: SettingsVault | null = null;
+        if (
+          preVaultStatus.provider === 'supabase' &&
+          (preVaultStatus.hasLegacyUpstashRedis || preVaultStatus.hasLegacyGitHubToken)
+        ) {
+          // Run sequentially during Supabase migration so pullVault() completes atomic Redis->Supabase migration first
+          vault = await sessionCloudSync.pullVault();
+          settingsVault = await sessionCloudSync.pullSettingsVault();
+        } else {
+          [vault, settingsVault] = await Promise.all([
+            sessionCloudSync.pullVault(),
+            sessionCloudSync.pullSettingsVault(),
+          ]);
+        }
         const selfUrl = keepAliveService.getStatus().renderUrl;
         const selfAppName = process.env.HEROKU_APP_NAME || null;
         const rawConfiguredRenderUrl = (botDb.getSettings().render_url || '').trim();
@@ -1394,7 +1407,8 @@ class WhatsAppService {
         if (vault?.botSettings && typeof vault.botSettings === 'object') {
           try {
             restoredSettingsTotal += botDb.restoreSettingsSnapshot(
-              sanitizeVaultSettingsForNode(vault.botSettings)
+              sanitizeVaultSettingsForNode(vault.botSettings),
+              { allowUntimestampedOverwrite: true }
             );
           } catch (settingsRestoreErr: any) {
             console.warn('[CloudVault:restoreSettings]', settingsRestoreErr?.message || settingsRestoreErr);
@@ -1406,6 +1420,7 @@ class WhatsAppService {
               sanitizeVaultSettingsForNode(settingsVault.botSettings),
               {
                 settingTimestamps: settingsVault.settingTimestamps,
+                allowUntimestampedOverwrite: true,
               }
             );
           } catch (settingsRestoreErr: any) {
@@ -2925,6 +2940,9 @@ class WhatsAppService {
       }
     }
 
+    // Flush any deferred multi-tenant accounts/bots snapshot before exporting bot_settings!
+    flushTenantSnapshotToDbNow();
+
     const cmdSnapshot = botDb.getCommandPersistenceSnapshot();
     const autoJoinsSnapshot = botDb.getAutoJoinPersistenceSnapshot();
     const currentSettings = botDb.getSettings();
@@ -2993,6 +3011,7 @@ class WhatsAppService {
   }
 
   private buildSettingsVaultSnapshot(): SettingsVault {
+    flushTenantSnapshotToDbNow();
     const isSupabase = sessionCloudSync.getProvider() === 'supabase';
     const currentSettings = botDb.getSettingsSnapshotForSettingsVault(isSupabase);
     const settingTimestamps = botDb.getSettingTimestamps();
@@ -3014,6 +3033,7 @@ class WhatsAppService {
 
   public scheduleSettingsVaultSync(delayMs = 500): void {
     if (!sessionCloudSync.isConfigured() || this.isShuttingDown || this.isApplyingVaultRestore) return;
+    this.hasPendingAdminMutation = true;
     if (this.isFlushingSettingsVault) {
       this.settingsVaultDirtyAfterFlush = true;
       return;
@@ -3205,9 +3225,21 @@ class WhatsAppService {
         const vault = await this.buildMultiSessionVaultAsync();
         const sessionCount = Object.keys(vault.sessions || {}).length;
         const workerVaultCount = Object.keys(vault.workerVaults || {}).length;
+        const hasTenantUsers = (() => {
+          try {
+            const raw = vault.botSettings?.multi_tenant_platform_snapshot_v1;
+            if (!raw) return false;
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed?.users) && parsed.users.length > 0;
+          } catch {
+            return false;
+          }
+        })();
         const hasCommandsOrDeletions = Boolean(
           (vault.customCommands && vault.customCommands.length > 0) ||
-            (vault.deletedBuiltInCommands && vault.deletedBuiltInCommands.length > 0)
+            (vault.deletedBuiltInCommands && vault.deletedBuiltInCommands.length > 0) ||
+            (vault.knownWorkerUrls && vault.knownWorkerUrls.length > 0) ||
+            hasTenantUsers
         );
 
         const safety = evaluateCloudVaultPushSafety({
@@ -3358,8 +3390,9 @@ class WhatsAppService {
     }
     this.secondaryReconnectTimers.clear();
 
-    // Flush primary + secondary sessions to SQLite
+    // Flush latest multi-tenant accounts/bots + primary & secondary sessions to SQLite
     try {
+      flushTenantSnapshotToDbNow();
       if (this.phoneNumber && this.hasRegisteredSession()) {
         this.syncSessionDirToDatabase(this.phoneNumber, this.sessionDir, true);
       }
@@ -3370,24 +3403,29 @@ class WhatsAppService {
     } catch {}
 
     // Push encrypted Settings Vault + Full Cloud Vault + Worker Backup Vault ONLY when bootstrap
-    // settled cleanly and we actually hold real local sessions or pending admin mutations.
+    // settled cleanly and we actually hold real local sessions, commands, tenants, worker URLs, or pending admin mutations.
     const shutdownFlushTasks: Promise<unknown>[] = [
       this.pushWorkerVaultToPrimaryNow(3500).catch(() => false),
     ];
-    const hasLocalSessionsForShutdown =
+    const hasLocalPersistentDataForShutdown =
       this.hasRegisteredSession() ||
       this.secondarySessions.size > 0 ||
-      Object.keys(botDb.getAllWorkerVaultBackups()).length > 0;
+      Object.keys(botDb.getAllWorkerVaultBackups()).length > 0 ||
+      botDb.getCommandPersistenceSnapshot().customCommands.length > 0 ||
+      Boolean(botDb.getSettings().cluster_worker_urls?.trim()) ||
+      tenantPlatform.listAllTenantRecordsForAdmin().length > 0;
     if (
       sessionCloudSync.isConfigured() &&
       this.cloudVaultBootstrapSettled &&
-      (hasLocalSessionsForShutdown || this.hasPendingAdminMutation)
+      (hasLocalPersistentDataForShutdown || this.hasPendingAdminMutation)
     ) {
       if (!sessionCloudSync.didLastSettingsPullFail()) {
         shutdownFlushTasks.push(this.flushSettingsVaultNow().catch(() => false));
       }
       if (!sessionCloudSync.didLastPullFail()) {
-        shutdownFlushTasks.push(this.flushCloudVaultNow(this.hasPendingAdminMutation).catch(() => false));
+        shutdownFlushTasks.push(
+          this.flushCloudVaultNow(this.hasPendingAdminMutation || hasLocalPersistentDataForShutdown).catch(() => false)
+        );
       }
     }
     try {
@@ -3408,6 +3446,7 @@ class WhatsAppService {
       } catch {}
     }
     this.secondarySessions.clear();
+    await closeSupabasePgPool().catch(() => {});
   }
 
   public getCloudVaultStatus() {
@@ -14035,6 +14074,7 @@ class WhatsAppService {
     botDb.logAudit('RESTART_WORKER', `Restarted bot worker: ${reason}`);
 
     try {
+      flushTenantSnapshotToDbNow();
       botDb.checkpointWal('TRUNCATE');
       const flushTasks: Promise<unknown>[] = [this.pushWorkerVaultToPrimaryNow(2500).catch(() => false)];
       if (sessionCloudSync.isConfigured()) {
