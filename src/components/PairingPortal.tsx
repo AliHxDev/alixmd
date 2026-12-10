@@ -959,10 +959,10 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                       onOpenCreateBot();
                     }
                   }}
-                  className="px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-blue-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shadow-sm"
+                  className="sigma-primary-btn px-3.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap shadow-sm"
                 >
-                  <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Create Your Bot</span>
+                  <Sparkles className="w-3.5 h-3.5 text-emerald-300" />
+                  <span>ALIX Studio</span>
                 </a>
               </nav>
             </div>
@@ -986,9 +986,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                     onOpenCreateBot();
                   }
                 }}
-                className="text-emerald-700 font-extrabold whitespace-nowrap shrink-0 py-0.5"
+                className="text-indigo-700 font-extrabold whitespace-nowrap shrink-0 py-0.5"
               >
-                ✨ Create Bot
+                ALIX Studio →
               </a>
               <button
                 type="button"

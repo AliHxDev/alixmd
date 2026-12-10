@@ -753,7 +753,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
   const usernameHandle = bundle?.user?.username || 'creator';
   const slug = customSlug || bundle?.botConfig?.custom_slug || usernameHandle || 'bot';
   const originUrl =
-    typeof window !== 'undefined' ? window.location.origin : 'https://botmd.site';
+    typeof window !== 'undefined' ? window.location.origin : 'https://aligillani.dev';
   const publicPairUrl = `${originUrl}${buildMountedPath(`/pair/${slug}`)}`;
   const studioUrl = `${originUrl}${buildMountedPath('/dashboard')}`;
   const referralCreateUrl = `${originUrl}${buildMountedPath('/create')}?ref=${encodeURIComponent(usernameHandle)}`;
@@ -809,31 +809,13 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
   );
 
   return (
-    <div className="sigma-studio-canvas min-h-screen text-[#0F172A] flex flex-col selection:bg-[#2563EB] selection:text-white">
-      {/* Subtle Ambient Floating Spheres */}
-      <div className="fixed inset-0 pointer-events-none overflow-hidden z-0" aria-hidden="true">
-        <div
-          className="sigma-sphere-a absolute -top-24 -left-16 w-80 h-80 rounded-full opacity-50"
-          style={{
-            background:
-              'radial-gradient(circle at 35% 35%, rgba(37, 99, 235, 0.2), rgba(8, 145, 178, 0.05) 65%, transparent 75%)',
-          }}
-        />
-        <div
-          className="sigma-sphere-b absolute top-1/3 -right-24 w-96 h-96 rounded-full opacity-45"
-          style={{
-            background:
-              'radial-gradient(circle at 40% 40%, rgba(8, 145, 178, 0.18), rgba(16, 185, 129, 0.05) 65%, transparent 75%)',
-          }}
-        />
-      </div>
-
-      {/* Top-Right Toast Notification */}
+    <div className="sigma-studio-canvas min-h-screen text-[#0F172A] flex flex-col selection:bg-[#4338CA] selection:text-white">
+      {/* Bottom-Right Toast Notification (never overlaps sticky top navbar) */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className={`fixed top-5 right-5 z-50 px-4 py-3 rounded-xl border shadow-xl text-xs font-bold flex items-center gap-2.5 sigma-panel-enter max-w-[calc(100vw-2.5rem)] ${
+          className={`fixed bottom-5 right-5 z-50 px-4 py-3 rounded-xl border shadow-xl text-xs font-bold flex items-center gap-2.5 sigma-panel-enter max-w-[calc(100vw-2.5rem)] ${
             toast.type === 'error'
               ? 'bg-white border-rose-200 text-rose-700'
               : 'bg-white border-emerald-200 text-[#0F172A]'
@@ -848,18 +830,18 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
         </div>
       )}
 
-      {/* Floating Header Bar (Aligned to exact max-w-5xl container as Studio tabs & body) */}
-      <header className="sticky top-0 z-30 pt-3 sm:pt-4 max-w-5xl mx-auto w-full px-4 sm:px-6">
+      {/* Floating Header Bar (Aligned to exact max-w-6xl container as Studio tabs & body) */}
+      <header className="sticky top-0 z-30 pt-3 sm:pt-4 max-w-6xl mx-auto w-full px-4 sm:px-6">
         <nav
-          aria-label="SIGMA MINI Studio Header"
+          aria-label="ALIX CLOUD Studio Header"
           className="sigma-glass-nav w-full rounded-2xl px-4 sm:px-5 min-h-16 py-2.5 flex items-center justify-between gap-3"
         >
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={onBackToMainPortal}
-              className="flex items-center gap-2.5 text-left cursor-pointer min-h-[44px] min-w-0"
-              aria-label="SIGMA MINI Studio Home"
+              className="flex items-center gap-3 text-left cursor-pointer min-h-[44px] min-w-0 group"
+              aria-label="ALIX CLOUD Studio Home"
             >
               {logoUrl ? (
                 <img
@@ -868,16 +850,16 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                   className="w-9 h-9 rounded-xl object-cover border border-slate-200 shrink-0"
                 />
               ) : (
-                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#2563EB] to-[#0891B2] flex items-center justify-center text-white font-extrabold text-base shadow-md shrink-0">
-                  Σ
+                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#0F172A] via-[#1E1B4B] to-[#4338CA] flex items-center justify-center text-white shadow-md shrink-0 ring-1 ring-indigo-500/20 group-hover:scale-105 transition-transform duration-200">
+                  <Bot className="w-4.5 h-4.5 text-emerald-300" />
                 </div>
               )}
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="font-extrabold text-sm sm:text-base tracking-tight text-[#0F172A] truncate">
-                    SIGMA MINI
+                    ALIX CLOUD
                   </span>
-                  <span className="hidden md:inline-block text-xs font-semibold text-[#64748B]">
+                  <span className="hidden md:inline-block text-[11px] font-semibold text-[#64748B] border-l border-slate-300 pl-2">
                     Studio
                   </span>
                 </div>
@@ -888,8 +870,8 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
             </button>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="hidden sm:inline-flex items-center px-3 min-h-[38px] rounded-xl bg-[#F1F5F9] border border-[#CBD5E1] text-xs font-bold text-[#0F172A]">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span className="hidden sm:inline-block text-xs font-bold text-[#334155] px-2">
               @{usernameHandle}
             </span>
             <button
@@ -913,11 +895,11 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
         </nav>
       </header>
 
-      {/* Main Centered Studio Container (max-w-5xl mx-auto w-full) */}
-      <main className="relative z-10 flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 pt-5 pb-12 space-y-6">
-        {/* Centered Studio Tabs with Sliding Pill Indicator on Desktop */}
+      {/* Main Centered Studio Container (max-w-6xl mx-auto w-full) */}
+      <main className="relative z-10 flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-5 pb-12 space-y-6">
+        {/* Centered Studio Tabs with Sliding Indicator on Desktop */}
         <div className="sigma-glass-card rounded-2xl p-1.5">
-          {/* Desktop 6-Column Sliding Pill Bar */}
+          {/* Desktop 6-Column Sliding Bar */}
           <div
             role="tablist"
             aria-label="Studio Sections"
@@ -951,7 +933,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
             })}
           </div>
 
-          {/* Mobile Responsive 2-Col / 3-Col Pill Grid (Zero Horizontal Overflow) */}
+          {/* Mobile Responsive 2-Col / 3-Col Grid (Zero Horizontal Overflow) */}
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 md:hidden">
             {navItems.map((item) => {
               const isActive = activeSection === item.id;
@@ -980,39 +962,42 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
         {/* ================= TAB 1: BOTS & REFERRALS ================= */}
         {activeSection === 'overview' && (
           <div key="tab-overview" className="space-y-6 sigma-panel-enter">
-            {/* Hero Bot Summary Card */}
-            <div className="sigma-glass-card rounded-3xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            {/* Executive Hero Bot Summary Card */}
+            <div className="alix-dark-showcase rounded-3xl p-6 sm:p-7 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-5">
               <div className="flex items-center gap-4 min-w-0">
                 {logoUrl ? (
                   <img
                     src={logoUrl}
                     alt={botName}
-                    className="w-16 h-16 rounded-2xl object-cover border border-slate-200 shrink-0"
+                    className="w-16 h-16 rounded-2xl object-cover border border-white/20 shrink-0 shadow-lg"
                   />
                 ) : (
-                  <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-[#2563EB] to-[#0891B2] flex items-center justify-center text-white font-extrabold shrink-0 shadow-md">
+                  <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-[#4338CA] to-[#059669] flex items-center justify-center text-white font-extrabold shrink-0 shadow-lg ring-1 ring-white/20">
                     <Bot className="w-8 h-8" />
                   </div>
                 )}
                 <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h1 className="text-xl sm:text-2xl font-extrabold text-[#0F172A] truncate">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <h1 className="text-xl sm:text-2xl font-extrabold text-white truncate">
                       {botName || 'My WhatsApp Bot'}
                     </h1>
                     <span
-                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border whitespace-nowrap shrink-0 ${
-                        isLiveConnected
-                          ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                          : 'bg-blue-50 border-blue-200 text-[#2563EB]'
+                      className={`inline-flex items-center gap-1.5 text-xs font-bold whitespace-nowrap shrink-0 ${
+                        isLiveConnected ? 'text-emerald-300' : 'text-indigo-200'
                       }`}
                     >
-                      {isLiveConnected ? 'Online & Connected' : 'Ready to Pair'}
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          isLiveConnected ? 'bg-emerald-400 animate-pulse' : 'bg-indigo-300'
+                        }`}
+                      />
+                      <span>{isLiveConnected ? 'Online & Connected' : 'Ready to Pair'}</span>
                     </span>
                   </div>
-                  <p className="text-xs sm:text-sm text-[#334155] mt-1">
-                    Owner: <span className="font-semibold text-[#0F172A]">{ownerName}</span> •{' '}
+                  <p className="text-xs sm:text-sm text-slate-300 mt-1">
+                    Owner: <span className="font-semibold text-white">{ownerName}</span> ·{' '}
                     WhatsApp:{' '}
-                    <span className="font-semibold text-[#2563EB]">
+                    <span className="font-semibold text-emerald-300 tabular-nums">
                       +{whatsappNumber || 'Not configured'}
                     </span>
                   </p>
@@ -1023,48 +1008,48 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => setActiveSection('customization')}
-                  className="sigma-primary-btn px-4 min-h-[44px] rounded-xl font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  className="px-4 min-h-[44px] rounded-xl bg-white text-[#0F172A] hover:bg-indigo-50 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-all duration-200 hover:-translate-y-0.5 shadow-sm"
                 >
-                  <Palette className="w-3.5 h-3.5" />
+                  <Palette className="w-3.5 h-3.5 text-[#4338CA]" />
                   <span>Customize Web Settings</span>
                 </button>
                 <button
                   type="button"
                   onClick={onOpenWizard}
-                  className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold cursor-pointer"
+                  className="px-4 min-h-[44px] rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs font-bold cursor-pointer transition-colors"
                 >
                   Setup Wizard
                 </button>
               </div>
             </div>
 
-            {/* 4 KPI Cards */}
+            {/* 4 KPI Cards with Staggered Entrance */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="sigma-glass-card rounded-2xl p-4 space-y-1">
+              <div className="sigma-glass-card alix-card-lift alix-stagger-1 rounded-2xl p-4 space-y-1">
                 <div className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
                   Connection Status
                 </div>
                 <div className="text-base font-extrabold text-[#0F172A]">
                   {isLiveConnected ? 'Online & Active' : 'Standby / Ready'}
                 </div>
-                <div className="text-xs text-[#334155]">
+                <div className="text-xs text-[#334155] tabular-nums">
                   {connStatus?.connected_phone
                     ? `+${connStatus.connected_phone}`
                     : 'Awaiting device link'}
                 </div>
               </div>
 
-              <div className="sigma-glass-card rounded-2xl p-4 space-y-1">
+              <div className="sigma-glass-card alix-card-lift alix-stagger-2 rounded-2xl p-4 space-y-1">
                 <div className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
                   Public Pairing Slug
                 </div>
-                <div className="text-base font-extrabold text-[#2563EB] truncate">
+                <div className="text-base font-extrabold text-[#4338CA] truncate">
                   /pair/{slug}
                 </div>
                 <div className="text-xs text-[#334155]">Theme: {presetKey}</div>
               </div>
 
-              <div className="sigma-glass-card rounded-2xl p-4 space-y-1">
+              <div className="sigma-glass-card alix-card-lift alix-stagger-2 rounded-2xl p-4 space-y-1">
                 <div className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
                   WhatsApp Channel
                 </div>
@@ -1076,21 +1061,23 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 </div>
               </div>
 
-              <div className="sigma-glass-card rounded-2xl p-4 space-y-1">
+              <div className="sigma-glass-card alix-card-lift alix-stagger-3 rounded-2xl p-4 space-y-1">
                 <div className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
                   Workspace Scope
                 </div>
-                <div className="text-base font-extrabold text-emerald-700">100% Isolated</div>
+                <div className="text-base font-extrabold text-[#059669] tabular-nums">
+                  100% Isolated
+                </div>
                 <div className="text-xs text-[#334155]">Dedicated branding &amp; sessions</div>
               </div>
             </div>
 
             {/* Personalized Links + Dynamic Referral Card */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="sigma-glass-card rounded-2xl p-5 space-y-3">
+              <div className="sigma-glass-card alix-card-lift rounded-2xl p-5 space-y-3">
                 <div className="flex items-center justify-between">
-                  <span className="px-2.5 py-1 rounded-md bg-blue-50 border border-blue-200 text-[#2563EB] text-[11px] font-bold">
-                    PUBLIC PAIRING WEBSITE
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-[#4338CA]">
+                    Public Pairing Website
                   </span>
                   <ExternalLink className="w-4 h-4 text-[#64748B]" />
                 </div>
@@ -1126,13 +1113,13 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
               </div>
 
               {/* Dynamic Referral Program Card */}
-              <div className="sigma-glass-card rounded-2xl p-5 space-y-3">
+              <div className="sigma-glass-card alix-card-lift rounded-2xl p-5 space-y-3">
                 <div className="flex items-center justify-between">
-                  <span className="px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold inline-flex items-center gap-1.5">
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-[#059669] inline-flex items-center gap-1.5">
                     <Gift className="w-3.5 h-3.5" />
-                    <span>CREATOR REFERRAL LINK</span>
+                    <span>Creator Referral Link</span>
                   </span>
-                  <ShieldCheck className="w-4 h-4 text-[#0891B2]" />
+                  <ShieldCheck className="w-4 h-4 text-[#4338CA]" />
                 </div>
                 <div className="text-sm font-bold text-[#0F172A] break-all">
                   {referralCreateUrl}
@@ -1306,7 +1293,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                     );
                     if (fieldErrors.customSlug) setFieldErrors((p) => ({ ...p, customSlug: '' }));
                   }}
-                  className={`sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm font-semibold text-[#2563EB] ${
+                  className={`sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm font-semibold text-[#4338CA] ${
                     fieldErrors.customSlug ? 'sigma-input-error' : ''
                   }`}
                 />
@@ -1413,7 +1400,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                   </h2>
                   <p className="text-xs sm:text-sm text-[#334155] mt-1">
                     Customize every visual detail of{' '}
-                    <span className="font-semibold text-[#2563EB]">/pair/{slug}</span> and inspect
+                    <span className="font-semibold text-[#4338CA]">/pair/{slug}</span> and inspect
                     the Live Preview below.
                   </p>
                 </div>
@@ -1460,7 +1447,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                       onClick={() => handleApplyPreset(preset)}
                       className={`p-3.5 min-h-[56px] rounded-xl border text-left transition cursor-pointer flex items-center justify-between ${
                         presetKey === preset.key
-                          ? 'bg-blue-50 border-[#2563EB] text-[#0F172A] shadow-sm'
+                          ? 'bg-indigo-50 border-[#4338CA] text-[#0F172A] shadow-sm'
                           : 'bg-white border-slate-200 text-[#334155] hover:border-slate-300'
                       }`}
                     >
@@ -1499,7 +1486,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                     type="text"
                     value={pageTitle}
                     onChange={(e) => setPageTitle(e.target.value)}
-                    placeholder="e.g. SIGMA MINI PAIRING"
+                    placeholder="e.g. ALIX CLOUD PAIRING"
                     className="sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm"
                   />
                 </div>
@@ -1515,7 +1502,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                     type="text"
                     value={pageHeading}
                     onChange={(e) => setPageHeading(e.target.value)}
-                    placeholder="e.g. Connect to SIGMA MINI"
+                    placeholder="e.g. Connect to ALIX BOT"
                     className="sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm"
                   />
                 </div>
@@ -1790,7 +1777,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                     type="checkbox"
                     checked={showChannelBanner}
                     onChange={(e) => setShowChannelBanner(e.target.checked)}
-                    className="w-4 h-4 rounded accent-[#2563EB]"
+                    className="w-4 h-4 rounded accent-[#4338CA]"
                   />
                   <span>Show WhatsApp Channel Banner on Public Page</span>
                 </label>
@@ -1815,7 +1802,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
             {/* REAL-TIME INTERACTIVE LIVE PREVIEW */}
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <div className="inline-flex items-center gap-2 text-xs uppercase tracking-wider text-[#2563EB] font-extrabold">
+                <div className="inline-flex items-center gap-2 text-xs uppercase tracking-wider text-[#4338CA] font-extrabold">
                   <Eye className="w-4 h-4" />
                   <span>Interactive Live Preview — /pair/{slug}</span>
                 </div>
@@ -1887,7 +1874,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                   {validatingChannel ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-[#2563EB]" />
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#4338CA]" />
                   )}
                   <span>Validate Channel URL</span>
                 </button>
@@ -1912,8 +1899,8 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                       'Verified'}
                   </div>
                 </div>
-                <span className="px-2.5 py-1 rounded-md bg-emerald-100 text-emerald-800 text-[11px] font-bold">
-                  ACTIVE SOURCE
+                <span className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-700">
+                  Active Source
                 </span>
               </div>
             )}
@@ -1923,7 +1910,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 type="checkbox"
                 checked={channelForwarding}
                 onChange={(e) => setChannelForwarding(e.target.checked)}
-                className="mt-1 w-4 h-4 rounded accent-[#2563EB]"
+                className="mt-1 w-4 h-4 rounded accent-[#4338CA]"
               />
               <div>
                 <div className="text-xs font-bold text-[#0F172A]">
@@ -1980,7 +1967,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 <div className="text-[11px] font-bold uppercase text-[#64748B]">Session Status</div>
                 <div
                   className={`text-sm font-extrabold mt-1 flex items-center gap-1.5 ${
-                    isLiveConnected ? 'text-emerald-700' : 'text-[#2563EB]'
+                    isLiveConnected ? 'text-emerald-700' : 'text-[#4338CA]'
                   }`}
                 >
                   {isLiveConnected ? (
@@ -2001,7 +1988,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 <div className="text-[11px] font-bold uppercase text-[#64748B]">
                   Linked WhatsApp Account
                 </div>
-                <div className="text-sm font-bold text-[#0F172A] mt-1">
+                <div className="text-sm font-bold text-[#0F172A] mt-1 tabular-nums">
                   {connStatus?.connected_phone
                     ? `+${connStatus.connected_phone}`
                     : whatsappNumber
@@ -2014,7 +2001,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 <div className="text-[11px] font-bold uppercase text-[#64748B]">
                   Assigned Cluster Node
                 </div>
-                <div className="text-sm font-bold text-[#0891B2] mt-1 truncate">
+                <div className="text-sm font-bold text-[#059669] mt-1 truncate">
                   {connStatus?.node_id || 'Smart Auto Cluster'}
                 </div>
               </div>
@@ -2068,11 +2055,11 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
               </div>
 
               {connPairCode && (
-                <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 text-center space-y-2">
-                  <div className="text-xs font-bold uppercase text-[#2563EB]">
+                <div className="p-4 rounded-xl bg-indigo-50 border border-indigo-200 text-center space-y-2">
+                  <div className="text-xs font-bold uppercase text-[#4338CA]">
                     Enter This 8-Digit Code in WhatsApp → Linked Devices
                   </div>
-                  <div className="text-2xl font-mono font-black tracking-widest text-[#0F172A]">
+                  <div className="text-2xl font-mono font-black tracking-widest text-[#0F172A] tabular-nums">
                     {connPairCode}
                   </div>
                 </div>

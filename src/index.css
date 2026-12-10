@@ -967,66 +967,89 @@ code, pre, .font-mono {
 }
 
 /* ==========================================================================
-   SIGMA MINI (botmd.site) MULTI-TENANT CREATOR & STUDIO DESIGN SYSTEM
-   WCAG AA High-Contrast Light Mesh Glassmorphism + Smooth 200ms Transitions
+   ALIX CLOUD (aligillani.dev) MULTI-TENANT CREATOR & STUDIO DESIGN SYSTEM
+   Executive Pearl-Indigo Canvas, High-Contrast AA Palette & GPU Animations
    ========================================================================== */
 .sigma-studio-canvas {
   position: relative;
   min-height: 100dvh;
   overflow-x: clip;
-  background-color: #f0f7ff;
+  background-color: #f8fafc;
   background-image:
-    radial-gradient(56rem 38rem at 10% 4%, rgba(37, 99, 235, 0.11) 0%, transparent 62%),
-    radial-gradient(52rem 38rem at 92% 14%, rgba(8, 145, 178, 0.11) 0%, transparent 60%),
-    radial-gradient(48rem 34rem at 52% 96%, rgba(16, 185, 129, 0.08) 0%, transparent 62%),
-    linear-gradient(155deg, #f0f7ff 0%, #edf6f9 48%, #e6f4f1 100%);
+    radial-gradient(60rem 36rem at 8% -4%, rgba(67, 56, 202, 0.09) 0%, transparent 60%),
+    radial-gradient(52rem 34rem at 94% 8%, rgba(5, 150, 105, 0.08) 0%, transparent 58%),
+    radial-gradient(circle at 1px 1px, rgba(15, 23, 42, 0.05) 1px, transparent 0);
+  background-size: auto, auto, 26px 26px;
   color: #0f172a;
   font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
   isolation: isolate;
 }
 
 .sigma-glass-card {
-  background: rgba(255, 255, 255, 0.82);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(15, 23, 42, 0.09);
   box-shadow:
-    0 20px 44px -20px rgba(15, 23, 42, 0.12),
-    0 2px 8px -2px rgba(15, 23, 42, 0.04);
-}
-
-.sigma-glass-nav {
-  background: rgba(255, 255, 255, 0.86);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  box-shadow:
-    0 12px 28px -14px rgba(15, 23, 42, 0.1),
+    0 18px 40px -22px rgba(15, 23, 42, 0.14),
     0 1px 3px rgba(15, 23, 42, 0.04);
 }
 
+.sigma-glass-nav {
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  box-shadow:
+    0 10px 26px -14px rgba(15, 23, 42, 0.1),
+    0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.alix-dark-showcase {
+  background: linear-gradient(155deg, #0b1120 0%, #111c36 58%, #0c172c 100%);
+  border: 1px solid rgba(99, 102, 241, 0.24);
+  box-shadow: 0 24px 48px -22px rgba(11, 17, 32, 0.52);
+  color: #f8fafc;
+}
+
 .sigma-primary-btn {
-  background: linear-gradient(135deg, #2563eb 0%, #0891b2 100%);
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(135deg, #0f172a 0%, #3730a3 100%);
   color: #ffffff;
   box-shadow:
-    0 10px 22px -8px rgba(37, 99, 235, 0.42),
-    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    0 10px 22px -10px rgba(55, 48, 163, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
   transition:
     transform 160ms cubic-bezier(0.16, 1, 0.3, 1),
     filter 160ms ease,
     box-shadow 180ms ease;
 }
 
+.sigma-primary-btn::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, transparent 25%, rgba(255, 255, 255, 0.16) 50%, transparent 75%);
+  transform: translateX(-110%);
+  transition: transform 520ms cubic-bezier(0.16, 1, 0.3, 1);
+  pointer-events: none;
+}
+
+.sigma-primary-btn:hover:not(:disabled)::after {
+  transform: translateX(110%);
+}
+
 .sigma-primary-btn:hover:not(:disabled) {
-  background: linear-gradient(135deg, #1d4ed8 0%, #0e7490 100%);
+  background: linear-gradient(135deg, #1e293b 0%, #4338ca 100%);
   transform: translateY(-1px);
   box-shadow:
-    0 14px 28px -8px rgba(37, 99, 235, 0.5),
-    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+    0 14px 28px -10px rgba(67, 56, 202, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24);
 }
 
 .sigma-primary-btn:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: scale(0.985);
 }
 
 .sigma-secondary-btn {
@@ -1047,7 +1070,7 @@ code, pre, .font-mono {
 }
 
 .sigma-secondary-btn:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: scale(0.985);
 }
 
 .sigma-input {
@@ -1065,8 +1088,8 @@ code, pre, .font-mono {
 
 .sigma-input:focus {
   outline: none;
-  border-color: #2563eb;
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+  border-color: #4338ca;
+  box-shadow: 0 0 0 3px rgba(67, 56, 202, 0.14);
 }
 
 .sigma-input-error {
@@ -1074,19 +1097,44 @@ code, pre, .font-mono {
   box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.12) !important;
 }
 
+.alix-card-lift {
+  transition:
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms ease;
+}
+
+.alix-card-lift:hover {
+  transform: translateY(-2px);
+  border-color: rgba(67, 56, 202, 0.24);
+  box-shadow: 0 20px 38px -22px rgba(15, 23, 42, 0.22);
+}
+
 @keyframes sigmaPanelIn {
   0% {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(10px) scale(0.992);
   }
   100% {
     opacity: 1;
-    transform: translateY(0);
+    transform: translateY(0) scale(1);
   }
 }
 
 .sigma-panel-enter {
-  animation: sigmaPanelIn 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: sigmaPanelIn 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.alix-stagger-1 {
+  animation: sigmaPanelIn 240ms cubic-bezier(0.16, 1, 0.3, 1) 40ms both;
+}
+
+.alix-stagger-2 {
+  animation: sigmaPanelIn 260ms cubic-bezier(0.16, 1, 0.3, 1) 90ms both;
+}
+
+.alix-stagger-3 {
+  animation: sigmaPanelIn 280ms cubic-bezier(0.16, 1, 0.3, 1) 140ms both;
 }
 
 @keyframes sigmaShake {
@@ -1101,34 +1149,45 @@ code, pre, .font-mono {
   animation: sigmaShake 320ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
 }
 
-@keyframes sigmaFloatSphereA {
-  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
-  50% { transform: translate3d(14px, -18px, 0) scale(1.04); }
+@keyframes alixFloatSlow {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-5px); }
 }
 
-@keyframes sigmaFloatSphereB {
-  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
-  50% { transform: translate3d(-16px, 14px, 0) scale(0.97); }
+.alix-float-slow {
+  animation: alixFloatSlow 5.5s ease-in-out infinite;
 }
 
-.sigma-sphere-a {
-  animation: sigmaFloatSphereA 11s ease-in-out infinite;
+@keyframes alixOrbitDash {
+  to { stroke-dashoffset: -40; }
 }
 
-.sigma-sphere-b {
-  animation: sigmaFloatSphereB 14s ease-in-out infinite;
+.alix-orbit-dash {
+  animation: alixOrbitDash 2.2s linear infinite;
+}
+
+.alix-headline-balance {
+  text-wrap: balance;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .sigma-sphere-a,
-  .sigma-sphere-b,
   .sigma-panel-enter,
-  .sigma-shake {
+  .alix-stagger-1,
+  .alix-stagger-2,
+  .alix-stagger-3,
+  .sigma-shake,
+  .alix-float-slow,
+  .alix-orbit-dash {
     animation: none !important;
   }
   .sigma-primary-btn,
-  .sigma-secondary-btn {
+  .sigma-secondary-btn,
+  .alix-card-lift {
     transition: background-color 120ms ease, border-color 120ms ease;
     transform: none !important;
   }
+  .sigma-primary-btn::after {
+    display: none;
+  }
 }
+

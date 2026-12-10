@@ -10,9 +10,11 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Globe,
   HelpCircle,
   Image as ImageIcon,
   KeyRound,
+  Layers,
   LayoutDashboard,
   Link2,
   Loader2,
@@ -564,7 +566,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
   };
 
   const originUrl =
-    typeof window !== 'undefined' ? window.location.origin : 'https://botmd.site';
+    typeof window !== 'undefined' ? window.location.origin : 'https://aligillani.dev';
 
   const isExistingCompletedAccount =
     Boolean(token) &&
@@ -580,32 +582,27 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
   const activeSlug =
     initialBundle?.botConfig?.custom_slug || initialBundle?.user?.username || 'bot';
 
-  return (
-    <div className="sigma-studio-canvas min-h-screen flex flex-col justify-between text-[#0F172A] selection:bg-[#2563EB] selection:text-white">
-      {/* Subtle Ambient Floating Spheres */}
-      <div className="fixed inset-0 pointer-events-none overflow-hidden z-0" aria-hidden="true">
-        <div
-          className="sigma-sphere-a absolute -top-24 -left-16 w-80 h-80 rounded-full opacity-55"
-          style={{
-            background:
-              'radial-gradient(circle at 35% 35%, rgba(37, 99, 235, 0.22), rgba(8, 145, 178, 0.06) 65%, transparent 75%)',
-          }}
-        />
-        <div
-          className="sigma-sphere-b absolute top-1/3 -right-24 w-96 h-96 rounded-full opacity-50"
-          style={{
-            background:
-              'radial-gradient(circle at 40% 40%, rgba(8, 145, 178, 0.2), rgba(16, 185, 129, 0.06) 65%, transparent 75%)',
-          }}
-        />
-      </div>
+  const previewSlug = sanitizeSlugDraft(
+    (!shouldShowAuthForms ? customSlug : signupUsername) ||
+      (isExistingCompletedAccount ? activeSlug : 'your-bot')
+  );
+  const previewBotName =
+    (!shouldShowAuthForms ? botName.trim() : '') ||
+    (isExistingCompletedAccount ? initialBundle?.botConfig?.bot_name : '') ||
+    (signupUsername ? `${signupUsername.toUpperCase()} BOT` : 'ALIX PRO BOT');
+  const previewOwner =
+    (!shouldShowAuthForms ? ownerName.trim() : '') ||
+    (isExistingCompletedAccount ? initialBundle?.botConfig?.owner_name : '') ||
+    (signupUsername ? `@${signupUsername}` : 'Workspace Owner');
 
-      {/* Top-Right Toast Notification */}
+  return (
+    <div className="sigma-studio-canvas min-h-screen flex flex-col justify-between text-[#0F172A] selection:bg-[#4338CA] selection:text-white">
+      {/* Bottom-Right Toast Notification (never overlaps sticky top navbar) */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className={`fixed top-5 right-5 z-50 px-4 py-3 rounded-xl border shadow-xl text-xs font-bold flex items-center gap-2.5 sigma-panel-enter max-w-[calc(100vw-2.5rem)] ${
+          className={`fixed bottom-5 right-5 z-50 px-4 py-3 rounded-xl border shadow-xl text-xs font-bold flex items-center gap-2.5 sigma-panel-enter max-w-[calc(100vw-2.5rem)] ${
             toast.type === 'error'
               ? 'bg-white border-rose-200 text-rose-700'
               : 'bg-white border-emerald-200 text-[#0F172A]'
@@ -620,29 +617,29 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
         </div>
       )}
 
-      {/* Floating Top Navbar */}
+      {/* Floating Executive Navbar */}
       <header className="sticky top-0 z-30 pt-3 sm:pt-4 px-4 sm:px-6">
         <nav
-          aria-label="SIGMA MINI Header Navigation"
-          className="sigma-glass-nav max-w-5xl mx-auto rounded-2xl px-4 sm:px-5 min-h-16 py-2.5 flex items-center justify-between gap-3"
+          aria-label="ALIX CLOUD Header Navigation"
+          className="sigma-glass-nav max-w-6xl mx-auto rounded-2xl px-4 sm:px-5 min-h-16 py-2.5 flex items-center justify-between gap-3"
         >
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={onBackToMainPortal}
-              className="flex items-center gap-2.5 text-left cursor-pointer group min-h-[44px]"
-              aria-label="SIGMA MINI Home"
+              className="flex items-center gap-3 text-left cursor-pointer group min-h-[44px]"
+              aria-label="ALIX CLOUD Home"
             >
-              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#2563EB] to-[#0891B2] flex items-center justify-center text-white font-extrabold text-base shadow-md shrink-0">
-                Σ
+              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#0F172A] via-[#1E1B4B] to-[#4338CA] flex items-center justify-center text-white shadow-md shrink-0 ring-1 ring-indigo-500/20 group-hover:scale-105 transition-transform duration-200">
+                <Bot className="w-4.5 h-4.5 text-emerald-300" />
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="font-extrabold text-sm sm:text-base tracking-tight text-[#0F172A] truncate">
-                    SIGMA MINI
+                    ALIX CLOUD
                   </span>
-                  <span className="hidden md:inline-block text-xs font-semibold text-[#64748B]">
-                    botmd.site
+                  <span className="hidden md:inline-block text-[11px] font-semibold text-[#64748B] border-l border-slate-300 pl-2">
+                    aligillani.dev
                   </span>
                 </div>
                 <p className="text-[11px] text-[#64748B] hidden sm:block truncate">
@@ -652,10 +649,10 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
             </button>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             {token && initialBundle?.user ? (
               <>
-                <span className="hidden sm:inline-flex items-center px-3 min-h-[38px] rounded-xl bg-[#F1F5F9] border border-[#CBD5E1] text-xs font-bold text-[#0F172A]">
+                <span className="hidden sm:inline-block text-xs font-bold text-[#334155] px-2">
                   @{activeUserHandle}
                 </span>
                 <button
@@ -692,8 +689,8 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                   onClick={() => setShowHelpModal(true)}
                   className="sigma-secondary-btn px-3.5 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <HelpCircle className="w-3.5 h-3.5 text-[#2563EB]" />
-                  <span>Help</span>
+                  <HelpCircle className="w-3.5 h-3.5 text-[#4338CA]" />
+                  <span>Guide</span>
                 </button>
               </>
             )}
@@ -701,139 +698,255 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
         </nav>
       </header>
 
-      {/* Main Content — anchored consistently to top offset so tab switches never jump */}
-      <main className="relative z-10 flex-1 max-w-3xl w-full mx-auto px-4 sm:px-6 pt-8 sm:pt-12 pb-12">
-        {isExistingCompletedAccount ? (
-          /* ================= CLEAN LOGGED-IN ACTIVE SESSION CARD ================= */
-          <div className="sigma-glass-card rounded-3xl p-6 sm:p-10 space-y-6 text-center sigma-panel-enter">
-            <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-[#2563EB] to-[#0891B2] flex items-center justify-center mx-auto text-white shadow-lg">
-              <Bot className="w-7 h-7" />
-            </div>
-
-            <div className="space-y-2">
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F1F5F9] border border-[#CBD5E1] text-xs font-bold text-[#0F172A]">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                <span>Active Session • @{activeUserHandle}</span>
-              </span>
-              <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[#0F172A]">
-                {initialBundle?.botConfig?.bot_name || 'Your Bot Workspace'}
-              </h1>
-              <p className="text-sm text-[#334155] max-w-md mx-auto">
-                Your isolated WhatsApp bot instance is active and ready at{' '}
-                <span className="font-semibold text-[#2563EB]">/pair/{activeSlug}</span>.
-              </p>
-            </div>
-
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3 pt-1">
-              <button
-                type="button"
-                onClick={onOpenDashboard}
-                className="sigma-primary-btn px-6 min-h-[46px] rounded-xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <LayoutDashboard className="w-4 h-4" />
-                <span>Open Studio</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenPublicPair(activeSlug)}
-                className="sigma-secondary-btn px-6 min-h-[46px] rounded-xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <ExternalLink className="w-4 h-4" />
-                <span>Pair Site</span>
-              </button>
-            </div>
-
-            <div className="pt-4 border-t border-slate-200/80 flex flex-wrap items-center justify-center gap-4 text-xs">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowSwitchAccountForm(true);
-                  switchAuthTab('signup');
-                }}
-                className="inline-flex items-center gap-1.5 font-semibold text-[#2563EB] hover:text-[#1D4ED8] min-h-[44px] px-2 cursor-pointer transition-colors"
-              >
-                <UserPlus className="w-3.5 h-3.5" />
-                <span>Create another account or switch account</span>
-              </button>
-            </div>
-          </div>
-        ) : shouldShowAuthForms ? (
-          /* ================= AUTHENTICATION SCREEN (CREATE ACCOUNT / LOGIN) ================= */
-          <div className="space-y-6">
-            <div className="text-center space-y-2">
-              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/85 border border-slate-200 text-[#2563EB] text-xs font-bold shadow-sm">
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>SIGMA MINI BOT STUDIO</span>
+      {/* Main Content — Asymmetric 2-Column Executive Layout */}
+      <main className="relative z-10 flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-6 sm:pt-10 pb-12">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-8 items-start">
+          {/* LEFT SHOWCASE COLUMN: Architectural Dark Panel + Live Preview (second on mobile so form comes first) */}
+          <aside className="order-2 lg:order-1 lg:col-span-5 lg:sticky lg:top-24 alix-dark-showcase rounded-3xl p-6 sm:p-8 text-white space-y-6 alix-stagger-1">
+            <div className="flex items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.14em] text-indigo-200">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                <span>ALIX CLOUD ENGINE</span>
               </div>
-              <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-[#0F172A]">
-                Launch Your Own WhatsApp Bot
+              <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
+                v4.2 Multi-Tenant
+              </span>
+            </div>
+
+            <div className="space-y-2.5">
+              <h1 className="alix-headline-balance text-2xl sm:text-3xl font-extrabold tracking-tight text-white leading-tight">
+                {isExistingCompletedAccount
+                  ? 'Your Dedicated Bot Studio Is Active'
+                  : 'Launch Your Branded WhatsApp Bot'}
               </h1>
-              <p className="text-sm text-[#334155] max-w-lg mx-auto">
-                Create an account to configure your custom bot branding, logo, WhatsApp channel,
-                public pairing portal, and private management Studio.
+              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                Provision an isolated bot workspace with custom logo, WhatsApp channel verification,
+                your own public pairing link, and private Studio control panel.
               </p>
             </div>
 
-            <div
-              className={`sigma-glass-card rounded-3xl p-6 sm:p-8 space-y-6 min-h-[500px] ${
-                shakeCard ? 'sigma-shake' : ''
-              }`}
-            >
-              {token && showSwitchAccountForm && (
-                <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[#F1F5F9] border border-[#CBD5E1] text-xs text-[#334155]">
-                  <span>
-                    Currently signed in as{' '}
-                    <strong className="text-[#0F172A]">@{activeUserHandle}</strong>
-                  </span>
+            {/* Live Interactive Portal Preview Card */}
+            <div className="rounded-2xl bg-white/[0.06] border border-white/15 p-4 space-y-3.5 backdrop-blur-md">
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300 border-b border-white/10 pb-2.5">
+                <span className="font-semibold text-indigo-200 truncate">
+                  aligillani.dev/bot/pair/{previewSlug}
+                </span>
+                <span className="text-emerald-300 font-bold shrink-0">Live Preview</span>
+              </div>
+
+              <div className="flex items-center gap-3.5">
+                <div className="relative w-14 h-14 shrink-0 flex items-center justify-center">
+                  <svg
+                    viewBox="0 0 64 64"
+                    className="w-14 h-14 alix-orbit-dash text-indigo-400/70"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <circle
+                      cx="32"
+                      cy="32"
+                      r="29"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeDasharray="5 5"
+                    />
+                  </svg>
+                  <div className="absolute inset-2 rounded-xl bg-gradient-to-br from-[#4338CA] to-[#059669] flex items-center justify-center text-white shadow-lg overflow-hidden">
+                    {logoUrl && !shouldShowAuthForms ? (
+                      <img src={logoUrl} alt="Preview Logo" className="w-full h-full object-cover" />
+                    ) : (
+                      <Bot className="w-5 h-5" />
+                    )}
+                  </div>
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-extrabold text-white truncate">{previewBotName}</div>
+                  <div className="text-xs text-slate-300 truncate mt-0.5">
+                    Owner: {previewOwner}
+                  </div>
+                  <div className="text-[11px] text-emerald-300 font-semibold mt-1">
+                    {connectionMode === 'cloud_api' ? 'Cloud API Routing' : '8-Digit Companion Ready'}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 3 Staggered Architectural Highlights */}
+            <div className="space-y-3 pt-1">
+              <div className="flex items-start gap-3 alix-stagger-1">
+                <div className="w-8 h-8 rounded-xl bg-indigo-500/20 border border-indigo-400/25 flex items-center justify-center text-indigo-300 shrink-0 mt-0.5">
+                  <Layers className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-xs font-bold text-white">Strictly Isolated Workspaces</div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    Every creator receives dedicated bot settings, sessions, and analytics.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-start gap-3 alix-stagger-2">
+                <div className="w-8 h-8 rounded-xl bg-emerald-500/20 border border-emerald-400/25 flex items-center justify-center text-emerald-300 shrink-0 mt-0.5">
+                  <Globe className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-xs font-bold text-white">Custom Public Pairing Portal</div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    Share your own branded pairing URL with custom wallpaper and palette.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-start gap-3 alix-stagger-3">
+                <div className="w-8 h-8 rounded-xl bg-indigo-500/20 border border-indigo-400/25 flex items-center justify-center text-indigo-300 shrink-0 mt-0.5">
+                  <ShieldCheck className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-xs font-bold text-white">Zero-Credential Handshake</div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    Link WhatsApp devices safely via Linked Devices pairing code or QR.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </aside>
+
+          {/* RIGHT WORKSPACE COLUMN (first on mobile for immediate interaction) */}
+          <section className="order-1 lg:order-2 lg:col-span-7 w-full alix-stagger-2">
+            {isExistingCompletedAccount ? (
+              /* ================= CLEAN LOGGED-IN ACTIVE SESSION CARD ================= */
+              <div className="sigma-glass-card alix-card-lift rounded-3xl p-6 sm:p-9 space-y-6 text-center sigma-panel-enter">
+                <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-[#0F172A] to-[#4338CA] flex items-center justify-center mx-auto text-white shadow-lg alix-float-slow">
+                  <Bot className="w-7 h-7 text-emerald-300" />
+                </div>
+
+                <div className="space-y-2">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[#059669]">
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>Active Session · @{activeUserHandle}</span>
+                  </div>
+                  <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[#0F172A]">
+                    {initialBundle?.botConfig?.bot_name || 'Your Bot Workspace'}
+                  </h2>
+                  <p className="text-sm text-[#334155] max-w-md mx-auto">
+                    Your isolated WhatsApp bot instance is active and ready at{' '}
+                    <span className="font-semibold text-[#4338CA]">/pair/{activeSlug}</span>.
+                  </p>
+                </div>
+
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3 pt-1">
                   <button
                     type="button"
-                    onClick={() => setShowSwitchAccountForm(false)}
-                    className="font-bold text-[#2563EB] hover:underline cursor-pointer min-h-[36px]"
+                    onClick={onOpenDashboard}
+                    className="sigma-primary-btn px-6 min-h-[46px] rounded-xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    Back to Active Session
+                    <LayoutDashboard className="w-4 h-4" />
+                    <span>Open Studio</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenPublicPair(activeSlug)}
+                    className="sigma-secondary-btn px-6 min-h-[46px] rounded-xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                    <span>Pair Site</span>
                   </button>
                 </div>
-              )}
 
-              {/* Sliding Pill Segmented Tabs */}
-              <div
-                role="tablist"
-                aria-label="Authentication Mode"
-                className="relative grid grid-cols-2 p-1 rounded-xl bg-[#F1F5F9] border border-[#CBD5E1]"
-              >
-                <div
-                  aria-hidden="true"
-                  className={`absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-lg bg-[#0F172A] shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-                    authTab === 'login' || authTab === 'forgot'
-                      ? 'translate-x-full'
-                      : 'translate-x-0'
-                  }`}
-                />
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={authTab === 'signup'}
-                  onClick={() => switchAuthTab('signup')}
-                  className={`relative z-10 min-h-[44px] rounded-lg text-xs sm:text-sm font-bold transition-colors duration-200 cursor-pointer ${
-                    authTab === 'signup' ? 'text-white' : 'text-[#334155] hover:text-[#0F172A]'
-                  }`}
-                >
-                  Create Account
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={authTab === 'login' || authTab === 'forgot'}
-                  onClick={() => switchAuthTab('login')}
-                  className={`relative z-10 min-h-[44px] rounded-lg text-xs sm:text-sm font-bold transition-colors duration-200 cursor-pointer ${
-                    authTab === 'login' || authTab === 'forgot'
-                      ? 'text-white'
-                      : 'text-[#334155] hover:text-[#0F172A]'
-                  }`}
-                >
-                  Login
-                </button>
+                <div className="pt-4 border-t border-slate-200/80 flex flex-wrap items-center justify-center gap-4 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSwitchAccountForm(true);
+                      switchAuthTab('signup');
+                    }}
+                    className="inline-flex items-center gap-1.5 font-semibold text-[#4338CA] hover:text-[#312E81] min-h-[44px] px-2 cursor-pointer transition-colors"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>Create another account or switch account</span>
+                  </button>
+                </div>
               </div>
+            ) : shouldShowAuthForms ? (
+              /* ================= AUTHENTICATION SCREEN (CREATE ACCOUNT / LOGIN) ================= */
+              <div
+                className={`sigma-glass-card rounded-3xl p-6 sm:p-8 space-y-6 min-h-[520px] ${
+                  shakeCard ? 'sigma-shake' : ''
+                }`}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-[#4338CA]">
+                      Creator Access
+                    </div>
+                    <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight text-[#0F172A]">
+                      {authTab === 'login'
+                        ? 'Sign In to Your Studio'
+                        : authTab === 'forgot'
+                          ? 'Reset Account Password'
+                          : 'Create Your Bot Account'}
+                    </h2>
+                  </div>
+                  <div className="w-10 h-10 rounded-xl bg-indigo-50 border border-indigo-200/80 flex items-center justify-center text-[#4338CA] shrink-0">
+                    <Sparkles className="w-5 h-5" />
+                  </div>
+                </div>
+
+                {token && showSwitchAccountForm && (
+                  <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[#F1F5F9] border border-[#CBD5E1] text-xs text-[#334155]">
+                    <span>
+                      Currently signed in as{' '}
+                      <strong className="text-[#0F172A]">@{activeUserHandle}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowSwitchAccountForm(false)}
+                      className="font-bold text-[#4338CA] hover:underline cursor-pointer min-h-[36px]"
+                    >
+                      Back to Active Session
+                    </button>
+                  </div>
+                )}
+
+                {/* Sliding Pill Segmented Tabs */}
+                <div
+                  role="tablist"
+                  aria-label="Authentication Mode"
+                  className="relative grid grid-cols-2 p-1 rounded-xl bg-[#F1F5F9] border border-[#CBD5E1]"
+                >
+                  <div
+                    aria-hidden="true"
+                    className={`absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-lg bg-[#0F172A] shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+                      authTab === 'login' || authTab === 'forgot'
+                        ? 'translate-x-full'
+                        : 'translate-x-0'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={authTab === 'signup'}
+                    onClick={() => switchAuthTab('signup')}
+                    className={`relative z-10 min-h-[44px] rounded-lg text-xs sm:text-sm font-bold transition-colors duration-200 cursor-pointer ${
+                      authTab === 'signup' ? 'text-white' : 'text-[#334155] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    Create Account
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={authTab === 'login' || authTab === 'forgot'}
+                    onClick={() => switchAuthTab('login')}
+                    className={`relative z-10 min-h-[44px] rounded-lg text-xs sm:text-sm font-bold transition-colors duration-200 cursor-pointer ${
+                      authTab === 'login' || authTab === 'forgot'
+                        ? 'text-white'
+                        : 'text-[#334155] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    Login
+                  </button>
+                </div>
 
               {authError && (
                 <div
@@ -904,7 +1017,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                     ) : (
                       <p className="text-xs text-[#64748B]">
                         Your public pairing page will be hosted at{' '}
-                        <span className="font-semibold text-[#2563EB]">
+                        <span className="font-semibold text-[#4338CA]">
                           /pair/{signupUsername || 'username'}
                         </span>
                       </p>
@@ -1059,16 +1172,18 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                     )}
                   </button>
 
-                  {/* Quick 5-step overview pills inside form footer so auth height matches neatly */}
-                  <div className="pt-3 border-t border-slate-200/80 grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
+                  {/* Clean 5-step inline roadmap strip */}
+                  <div className="pt-3 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-[#64748B]">
                     {['1. Identity', '2. WhatsApp', '3. Logo', '4. Channel', '5. Launch'].map(
-                      (label) => (
-                        <div
-                          key={label}
-                          className="py-1.5 px-2 rounded-lg bg-[#F1F5F9] text-[11px] font-semibold text-[#334155]"
-                        >
-                          {label}
-                        </div>
+                      (label, idx, arr) => (
+                        <React.Fragment key={label}>
+                          <span className="text-[#334155]">{label}</span>
+                          {idx < arr.length - 1 && (
+                            <span aria-hidden="true" className="text-slate-300">
+                              ·
+                            </span>
+                          )}
+                        </React.Fragment>
                       )
                     )}
                   </div>
@@ -1128,7 +1243,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                       <button
                         type="button"
                         onClick={() => switchAuthTab('forgot')}
-                        className="text-xs font-semibold text-[#2563EB] hover:text-[#1D4ED8] hover:underline cursor-pointer"
+                        className="text-xs font-semibold text-[#4338CA] hover:text-[#312E81] hover:underline cursor-pointer"
                       >
                         Forgot Password?
                       </button>
@@ -1353,7 +1468,6 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                 </form>
               )}
             </div>
-          </div>
         ) : createdLinks ? (
           /* ================= TWO PERSONALIZED LINKS SUCCESS SCREEN ================= */
           <div className="sigma-glass-card rounded-3xl p-6 sm:p-8 space-y-6 sigma-panel-enter">
@@ -1361,9 +1475,9 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
               <div className="w-14 h-14 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-center mx-auto text-emerald-600">
                 <CheckCircle2 className="w-8 h-8" />
               </div>
-              <h1 className="text-2xl sm:text-3xl font-extrabold text-[#0F172A] tracking-tight">
+              <h2 className="text-2xl sm:text-3xl font-extrabold text-[#0F172A] tracking-tight">
                 Your Bot Platform Is Live!
-              </h1>
+              </h2>
               <p className="text-sm text-[#334155] max-w-md mx-auto">
                 <span className="font-bold text-[#0F172A]">{botName}</span> has been provisioned with
                 isolated multi-tenant settings. Save your two personalized links below:
@@ -1374,8 +1488,8 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
               {/* LINK 1: PUBLIC PAIRING WEBSITE */}
               <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3 shadow-sm">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="px-2.5 py-1 rounded-md bg-blue-50 border border-blue-200 text-[#2563EB] text-[11px] font-bold">
-                    LINK 1 • PUBLIC PAIRING WEBSITE
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-[#4338CA]">
+                    Link 1 · Public Pairing Portal
                   </span>
                   <span className="text-xs text-[#64748B]">Share with visitors</span>
                 </div>
@@ -1424,8 +1538,8 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
               {/* LINK 2: PRIVATE STUDIO DASHBOARD */}
               <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3 shadow-sm">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="px-2.5 py-1 rounded-md bg-slate-100 border border-slate-200 text-[#0F172A] text-[11px] font-bold">
-                    LINK 2 • PRIVATE STUDIO DASHBOARD
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-[#0F172A]">
+                    Link 2 · Private Studio Dashboard
                   </span>
                   <span className="text-xs text-[#64748B]">Owner access only</span>
                 </div>
@@ -1478,7 +1592,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
             {/* Stepper Progress Header */}
             <div className="sigma-glass-card rounded-2xl p-5">
               <div className="flex items-center justify-between mb-3">
-                <span className="text-xs uppercase tracking-wider text-[#2563EB] font-extrabold">
+                <span className="text-xs uppercase tracking-wider text-[#4338CA] font-extrabold tabular-nums">
                   Step {wizardStep} of 5
                 </span>
                 <span className="text-xs text-[#334155] font-bold">
@@ -1497,9 +1611,9 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                     onClick={() => {
                       if (step < wizardStep) setWizardStep(step as any);
                     }}
-                    className={`h-2.5 rounded-full transition-all duration-200 ${
+                    className={`h-2.5 rounded-full transition-colors duration-200 ${
                       step <= wizardStep
-                        ? 'bg-gradient-to-r from-[#2563EB] to-[#0891B2] cursor-pointer'
+                        ? 'bg-gradient-to-r from-[#0F172A] via-[#4338CA] to-[#059669] cursor-pointer'
                         : 'bg-slate-200'
                     }`}
                     aria-label={`Go to step ${step}`}
@@ -1555,7 +1669,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                             setFieldErrors((p) => ({ ...p, botName: '' }));
                           }
                         }}
-                        placeholder="e.g. SIGMA MINI BOT"
+                        placeholder="e.g. ALIX PRO BOT"
                         className={`sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm ${
                           fieldErrors.botName ? 'sigma-input-error' : ''
                         }`}
@@ -1601,7 +1715,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                       Custom Pairing Slug *
                     </label>
                     <div
-                      className={`flex items-center rounded-xl bg-white border overflow-hidden focus-within:border-[#2563EB] ${
+                      className={`flex items-center rounded-xl bg-white border overflow-hidden focus-within:border-[#4338CA] ${
                         fieldErrors.customSlug ? 'border-rose-500' : 'border-[#CBD5E1]'
                       }`}
                     >
@@ -1619,7 +1733,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                           }
                         }}
                         placeholder="your-custom-slug"
-                        className="flex-1 px-3.5 min-h-[46px] bg-transparent focus:outline-none text-sm font-semibold text-[#2563EB]"
+                        className="flex-1 px-3.5 min-h-[46px] bg-transparent focus:outline-none text-sm font-semibold text-[#4338CA]"
                       />
                     </div>
                     {fieldErrors.customSlug && (
@@ -1705,7 +1819,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                         onClick={() => setConnectionMode('companion_pairing')}
                         className={`p-4 rounded-2xl border text-left transition cursor-pointer ${
                           connectionMode === 'companion_pairing'
-                            ? 'bg-blue-50/90 border-[#2563EB] text-[#0F172A] shadow-sm'
+                            ? 'bg-indigo-50/90 border-[#4338CA] text-[#0F172A] shadow-sm'
                             : 'bg-white border-slate-200 text-[#334155] hover:border-slate-300'
                         }`}
                       >
@@ -1713,11 +1827,11 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                           <span className="text-xs font-extrabold text-[#0F172A]">
                             8-Digit Companion Pairing
                           </span>
-                          <KeyRound className="w-4 h-4 text-[#2563EB]" />
+                          <KeyRound className="w-4 h-4 text-[#4338CA]" />
                         </div>
                         <p className="text-xs text-[#334155] mt-1.5">
                           Official WhatsApp Linked Devices 8-digit pairing handshake via your{' '}
-                          <span className="font-semibold text-[#2563EB]">/pair/{customSlug}</span>{' '}
+                          <span className="font-semibold text-[#4338CA]">/pair/{customSlug}</span>{' '}
                           portal.
                         </p>
                       </button>
@@ -1727,7 +1841,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                         onClick={() => setConnectionMode('cloud_api')}
                         className={`p-4 rounded-2xl border text-left transition cursor-pointer ${
                           connectionMode === 'cloud_api'
-                            ? 'bg-blue-50/90 border-[#2563EB] text-[#0F172A] shadow-sm'
+                            ? 'bg-indigo-50/90 border-[#4338CA] text-[#0F172A] shadow-sm'
                             : 'bg-white border-slate-200 text-[#334155] hover:border-slate-300'
                         }`}
                       >
@@ -1735,7 +1849,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                           <span className="text-xs font-extrabold text-[#0F172A]">
                             WhatsApp Business Cloud Mode
                           </span>
-                          <ShieldCheck className="w-4 h-4 text-[#0891B2]" />
+                          <ShieldCheck className="w-4 h-4 text-[#059669]" />
                         </div>
                         <p className="text-xs text-[#334155] mt-1.5">
                           Authorized WhatsApp Business integration with isolated session routing.
@@ -1744,8 +1858,8 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                     </div>
                   </div>
 
-                  <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 text-xs text-[#0F172A] flex items-start gap-3">
-                    <ShieldCheck className="w-5 h-5 text-[#2563EB] shrink-0 mt-0.5" />
+                  <div className="p-4 rounded-xl bg-indigo-50/80 border border-indigo-200 text-xs text-[#0F172A] flex items-start gap-3">
+                    <ShieldCheck className="w-5 h-5 text-[#4338CA] shrink-0 mt-0.5" />
                     <div>
                       <div className="font-bold">Zero-Credential Security Guarantee</div>
                       <div className="text-[#334155] mt-0.5">
@@ -1783,7 +1897,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                         <img
                           src={logoUrl}
                           alt="Bot Logo Preview"
-                          className="w-28 h-28 rounded-2xl object-cover border-2 border-[#2563EB] shadow-md"
+                          className="w-28 h-28 rounded-2xl object-cover border-2 border-[#4338CA] shadow-md"
                         />
                         <div className="flex flex-wrap items-center justify-center gap-2.5">
                           <button
@@ -1906,7 +2020,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                             </>
                           ) : (
                             <>
-                              <CheckCircle2 className="w-3.5 h-3.5 text-[#2563EB]" />
+                              <CheckCircle2 className="w-3.5 h-3.5 text-[#4338CA]" />
                               <span>Validate &amp; Preview</span>
                             </>
                           )}
@@ -1929,20 +2043,20 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                             <span className="text-xs font-bold text-[#0F172A] truncate">
                               {channelPreview.name}
                             </span>
-                            <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">
-                              Verified Link
+                            <span className="text-[10px] font-extrabold uppercase tracking-wide text-emerald-700">
+                              Verified
                             </span>
                           </div>
                           <div className="text-xs text-[#334155] truncate mt-0.5">
                             Invite Code: {channelPreview.inviteCode}
-                            {channelPreview.jid ? ` • JID: ${channelPreview.jid}` : ''}
+                            {channelPreview.jid ? ` · JID: ${channelPreview.jid}` : ''}
                           </div>
                         </div>
                       </div>
                       <button
                         type="button"
                         onClick={() => setIsEditingChannel(true)}
-                        className="text-xs text-[#2563EB] hover:underline font-bold shrink-0 cursor-pointer"
+                        className="text-xs text-[#4338CA] hover:underline font-bold shrink-0 cursor-pointer"
                       >
                         Edit
                       </button>
@@ -1972,7 +2086,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                         </div>
                         <div className="text-sm font-bold text-[#0F172A] mt-0.5">
                           {botName}{' '}
-                          <span className="text-xs font-semibold text-[#2563EB]">
+                          <span className="text-xs font-semibold text-[#4338CA]">
                             (/pair/{customSlug})
                           </span>
                         </div>
@@ -1980,7 +2094,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                       <button
                         type="button"
                         onClick={() => setWizardStep(1)}
-                        className="text-xs font-bold text-[#2563EB] hover:underline cursor-pointer min-h-[36px] px-2"
+                        className="text-xs font-bold text-[#4338CA] hover:underline cursor-pointer min-h-[36px] px-2"
                       >
                         Edit
                       </button>
@@ -1996,7 +2110,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                       <button
                         type="button"
                         onClick={() => setWizardStep(1)}
-                        className="text-xs font-bold text-[#2563EB] hover:underline cursor-pointer min-h-[36px] px-2"
+                        className="text-xs font-bold text-[#4338CA] hover:underline cursor-pointer min-h-[36px] px-2"
                       >
                         Edit
                       </button>
@@ -2007,14 +2121,14 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                         <div className="text-[11px] uppercase font-bold text-[#64748B]">
                           Owner WhatsApp Number
                         </div>
-                        <div className="text-sm font-bold text-[#0F172A] mt-0.5">
+                        <div className="text-sm font-bold text-[#0F172A] mt-0.5 tabular-nums">
                           +{whatsappNumber}
                         </div>
                       </div>
                       <button
                         type="button"
                         onClick={() => setWizardStep(2)}
-                        className="text-xs font-bold text-[#2563EB] hover:underline cursor-pointer min-h-[36px] px-2"
+                        className="text-xs font-bold text-[#4338CA] hover:underline cursor-pointer min-h-[36px] px-2"
                       >
                         Edit
                       </button>
@@ -2040,7 +2154,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                         <button
                           type="button"
                           onClick={() => setWizardStep(3)}
-                          className="text-xs font-bold text-[#2563EB] hover:underline cursor-pointer min-h-[36px] px-2"
+                          className="text-xs font-bold text-[#4338CA] hover:underline cursor-pointer min-h-[36px] px-2"
                         >
                           Edit
                         </button>
@@ -2059,7 +2173,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                       <button
                         type="button"
                         onClick={() => setWizardStep(4)}
-                        className="text-xs font-bold text-[#2563EB] hover:underline shrink-0 cursor-pointer min-h-[36px] px-2"
+                        className="text-xs font-bold text-[#4338CA] hover:underline shrink-0 cursor-pointer min-h-[36px] px-2"
                       >
                         Edit
                       </button>
@@ -2106,6 +2220,8 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
             </div>
           </div>
         )}
+          </section>
+        </div>
       </main>
 
       {/* STEP 5 CONFIRMATION MODAL */}
@@ -2117,7 +2233,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
           className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <div className="w-full max-w-md rounded-3xl bg-white border border-slate-200 p-6 sm:p-7 shadow-2xl space-y-5 text-center sigma-panel-enter">
-            <div className="w-12 h-12 rounded-2xl bg-blue-50 border border-blue-200 flex items-center justify-center mx-auto text-[#2563EB]">
+            <div className="w-12 h-12 rounded-2xl bg-indigo-50 border border-indigo-200 flex items-center justify-center mx-auto text-[#4338CA]">
               <Sparkles className="w-6 h-6" />
             </div>
 
@@ -2129,7 +2245,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                 We are ready to provision <span className="font-bold text-[#0F172A]">{botName}</span>{' '}
                 under owner <span className="font-bold text-[#0F172A]">{ownerName}</span> and
                 generate your public pairing site at{' '}
-                <span className="font-semibold text-[#2563EB]">/pair/{customSlug}</span>.
+                <span className="font-semibold text-[#4338CA]">/pair/{customSlug}</span>.
               </p>
             </div>
 
@@ -2173,7 +2289,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
           <div className="w-full max-w-md rounded-3xl bg-white border border-slate-200 p-6 shadow-2xl space-y-4 sigma-panel-enter">
             <div className="flex items-center justify-between">
               <h3 id="help-modal-title" className="text-lg font-extrabold text-[#0F172A]">
-                SIGMA MINI Quick Guide
+                ALIX CLOUD Quick Guide
               </h3>
               <button
                 type="button"
@@ -2212,8 +2328,8 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
       )}
 
       {/* Clean Footer */}
-      <footer className="relative z-10 border-t border-slate-200/80 py-4 px-4 sm:px-6 text-xs text-[#64748B] text-center bg-white/50">
-        SIGMA MINI • Multi-Tenant WhatsApp Bot Creator &amp; Hosting Studio
+      <footer className="relative z-10 border-t border-slate-200/80 py-4 px-4 sm:px-6 text-xs text-[#64748B] text-center bg-white/55">
+        ALIX CLOUD · Multi-Tenant WhatsApp Bot Creator &amp; Hosting Studio
       </footer>
     </div>
   );
