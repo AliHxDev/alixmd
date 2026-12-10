@@ -559,6 +559,16 @@ test('SettingsVault pushes and pulls independently via Upstash Redis, and Primar
     }),
     false
   );
+  // Upgrading / redeploying primary on a new AI Studio preview container (.run.app / ais-dev-*) must NOT falsely flip to worker
+  assert.equal(
+    isVaultOwnedByAnotherNode(realOwnerVault, {
+      selfUrl: 'https://ais-dev-newaccount-123.asia-southeast1.run.app',
+      selfAppName: null,
+      isWorkerNode: false,
+      isSelfUrlFallback: false,
+    }),
+    false
+  );
   // Real worker URL MUST still be isolated as worker
   assert.equal(
     isVaultOwnedByAnotherNode(realOwnerVault, {

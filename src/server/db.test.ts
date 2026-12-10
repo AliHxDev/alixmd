@@ -736,8 +736,35 @@ test('User & group settings (autovv, autostatus, antilink, antisticker, welcome,
   }
 });
 
+test('Untimestamped or older vault.botSettings snapshots never revert newer user settings or wipe cluster_worker_urls', () => {
+  const dbPath = path.join(os.tmpdir(), `ali-md-noclubber-${Date.now()}.sqlite`);
+  try {
+    const db = new BotDatabase(dbPath);
+    const nowTs = Date.now();
+    db.updateSetting('bot_name', 'MY UPGRADED BOT', { timestamp: nowTs });
+    db.updateSetting('prefix', '#', { timestamp: nowTs });
+    db.updateSetting('cluster_worker_urls', 'https://worker-one.herokuapp.com\nhttps://worker-two.herokuapp.com', {
+      timestamp: nowTs,
+    });
 
+    // Simulate an older/untimestamped full Cloud Vault botSettings restore
+    db.restoreSettingsSnapshot({
+      bot_name: 'OLD BOT NAME',
+      prefix: '.',
+      cluster_worker_urls: '',
+    });
 
-
-
-
+    const after = db.getSettings();
+    assert.equal(after.bot_name, 'MY UPGRADED BOT');
+    assert.equal(after.prefix, '#');
+    assert.equal(
+      after.cluster_worker_urls,
+      'https://worker-one.herokuapp.com\nhttps://worker-two.herokuapp.com'
+    );
+    db.close();
+  } finally {
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(`${dbPath}${suffix}`)) fs.unlinkSync(`${dbPath}${suffix}`);
+    }
+  }
+});

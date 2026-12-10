@@ -169,6 +169,25 @@ export function getVaultNodeScope(env: NodeJS.ProcessEnv = process.env): string 
   return 'primary';
 }
 
+function isEphemeralPreviewOrPlaceholderUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return true;
+  const lower = rawUrl.toLowerCase().trim();
+  if (!lower) return true;
+  return (
+    lower.includes('my-live-instance.onrender.com') ||
+    lower.includes('alixmd-mo4x.onrender.com') ||
+    lower.includes('ali-md-bot.onrender.com') ||
+    lower.includes('alixmd-7de8.onrender.com') ||
+    lower.includes('ais-dev-') ||
+    lower.includes('ais-pre-') ||
+    lower.includes('.run.app') ||
+    lower.includes('localhost') ||
+    lower.includes('127.0.0.1') ||
+    lower.includes('example.com') ||
+    lower.includes('placeholder')
+  );
+}
+
 export function isVaultOwnedByAnotherNode(
   vault: Pick<MultiSessionVault, 'ownerUrl' | 'ownerAppName' | 'knownWorkerUrls'> | null | undefined,
   localCtx: {
@@ -186,14 +205,22 @@ export function isVaultOwnedByAnotherNode(
   const ownerKey = normalizeClusterUrlKey(vault.ownerUrl);
   const ownerApp = (vault.ownerAppName || '').trim().toLowerCase();
 
-  if (selfApp && ownerApp && selfApp !== ownerApp) {
-    return true;
-  }
+  // Explicit worker entry registered by Primary always isolates as worker
   if (selfKey && Array.isArray(vault.knownWorkerUrls)) {
     const workerSet = new Set(vault.knownWorkerUrls.map((u) => normalizeClusterUrlKey(u)).filter(Boolean));
     if (workerSet.has(selfKey) && (!ownerKey || ownerKey !== selfKey)) {
       return true;
     }
+  }
+
+  // Ephemeral AI Studio preview containers / Cloud Run URLs / fallback URLs without explicit worker config
+  // represent the upgraded/redeployed Primary node and must NEVER flip into isolated worker mode
+  if (!selfApp && (localCtx.isSelfUrlFallback || isEphemeralPreviewOrPlaceholderUrl(localCtx.selfUrl))) {
+    return false;
+  }
+
+  if (selfApp && ownerApp && selfApp !== ownerApp) {
+    return true;
   }
   if (selfKey && ownerKey && selfKey !== ownerKey) {
     const usingUnconfiguredDefault =

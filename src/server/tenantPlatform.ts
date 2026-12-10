@@ -1987,7 +1987,10 @@ export class TenantPlatformService {
    * Pushes the creator's Behavior & Auto-Reply configuration into botDb per-session feature preferences
    * for every phone number associated with this creator's bot (owner phone + Link 1 paired phones).
    */
-  public syncTenantBehaviorToSessionPrefs(userId: string): void {
+  public syncTenantBehaviorToSessionPrefs(
+    userId: string,
+    options: { preserveExistingUserPrefs?: boolean } = {}
+  ): void {
     try {
       const cfg = this.getBotConfigByUserId(userId);
       if (!cfg) return;
@@ -1998,22 +2001,40 @@ export class TenantPlatformService {
       const ownerPhone = String(cfg.whatsapp_number || '').replace(/\D/g, '');
       if (ownerPhone) phones.add(ownerPhone);
 
+      const preserveExisting = Boolean(options.preserveExistingUserPrefs);
+      const tsMap = preserveExisting ? botDb.getSettingTimestamps() : {};
+      const existingSettings = preserveExisting ? botDb.getSettings() : {};
+
       for (const phone of phones) {
         if (!phone) continue;
-        botDb.updateSessionFeaturePrefs(phone, {
-          customPrefix: behavior.prefix,
-          autoStatusView: behavior.autoStatusView,
-          autoStatusReact: behavior.autoStatusReact,
-          autoStatusEmoji: behavior.autoStatusEmoji,
-          antiDelete: behavior.antiDelete,
-          antiDeleteTarget: behavior.antiDeleteTarget,
-          autoTyping: behavior.autoTyping,
-          autoRecord: behavior.autoRecord,
-          autoRead: behavior.autoRead,
-          alwaysOnline: behavior.alwaysOnline,
-          autoReplyRules,
-        });
-        botDb.setSessionBotMode(phone, behavior.botMode, false);
+        const prefKey = `session_prefs_${phone}`;
+        const modeKey = `bot_mode_session_${phone}`;
+        const prefTs = Number(tsMap[prefKey] || 0);
+        const modeTs = Number(tsMap[modeKey] || 0);
+        const writeOpts = preserveExisting ? { timestamp: 1 } : undefined;
+
+        if (!preserveExisting || !existingSettings[prefKey] || prefTs <= 1) {
+          botDb.updateSessionFeaturePrefs(
+            phone,
+            {
+              customPrefix: behavior.prefix,
+              autoStatusView: behavior.autoStatusView,
+              autoStatusReact: behavior.autoStatusReact,
+              autoStatusEmoji: behavior.autoStatusEmoji,
+              antiDelete: behavior.antiDelete,
+              antiDeleteTarget: behavior.antiDeleteTarget,
+              autoTyping: behavior.autoTyping,
+              autoRecord: behavior.autoRecord,
+              autoRead: behavior.autoRead,
+              alwaysOnline: behavior.alwaysOnline,
+              autoReplyRules,
+            },
+            writeOpts
+          );
+        }
+        if (!preserveExisting || !existingSettings[modeKey] || modeTs <= 1) {
+          botDb.setSessionBotMode(phone, behavior.botMode, false, writeOpts);
+        }
       }
     } catch {}
   }
@@ -2596,7 +2617,7 @@ export class TenantPlatformService {
     if (Array.isArray(parsed.configs)) {
       for (const c of parsed.configs) {
         if (c?.user_id) {
-          this.syncTenantBehaviorToSessionPrefs(c.user_id);
+          this.syncTenantBehaviorToSessionPrefs(c.user_id, { preserveExistingUserPrefs: true });
         }
       }
     }

@@ -1308,18 +1308,75 @@ test('Public tenant QR pairing endpoint, status?qr=1 polling, and wizard presetK
   }
 });
 
-test('resolvePairingHandshakeMode aligns 8-digit pairing code sockets to Chrome Web while preserving companion prefs', async () => {
+test('resolvePairingHandshakeMode preserves Android & SMBAndroid Companion identity for 8-digit pairing codes (for native .vv View-Once delivery)', async () => {
   const { resolvePairingHandshakeMode, resolvePairingCompanionMode, getBrowserForCompanionMode } = await import('./whatsapp.ts');
-  assert.equal(resolvePairingHandshakeMode('android'), 'chrome');
-  assert.equal(resolvePairingHandshakeMode('smb_android'), 'chrome');
-  assert.equal(resolvePairingHandshakeMode(undefined), 'chrome');
+  assert.equal(resolvePairingHandshakeMode('android'), 'android');
+  assert.equal(resolvePairingHandshakeMode('smb_android'), 'smb_android');
+  assert.equal(resolvePairingHandshakeMode('business'), 'smb_android');
+  assert.equal(resolvePairingHandshakeMode(undefined), 'android');
+  assert.equal(resolvePairingHandshakeMode('chrome'), 'chrome');
 
-  // Companion mode preference resolver stays intact for device metadata/reporting
   assert.equal(resolvePairingCompanionMode('android'), 'android');
   assert.equal(resolvePairingCompanionMode('smb_android'), 'smb_android');
-  assert.deepEqual(getBrowserForCompanionMode('chrome')[1], 'Chrome');
+  assert.equal(getBrowserForCompanionMode('android')[1], 'Android');
+  assert.equal(getBrowserForCompanionMode('smb_android')[1], 'SMBAndroid');
 });
 
+test('restorePlatformSnapshotJson preserves existing WhatsApp user toggles (autovv, autostatus, antidelete, mode) on startup restore', async () => {
+  const { botDb } = await import('./db.ts');
+  const suffix = String(Date.now()).slice(-6);
+  const userPhone = `92340${suffix}77`;
+  const creator = tenantPlatform.registerUser({
+    username: `snapshot_keep_${suffix}`,
+    email: `snapshot_keep_${suffix}@example.com`,
+    password: 'Pass1234!',
+  });
+  const slug = `keep-prefs-${suffix}`;
+  tenantPlatform.upsertBotConfiguration(creator.user.id, {
+    bot_name: 'KEEP PREFS BOT',
+    owner_name: 'Keep Owner',
+    custom_slug: slug,
+    whatsapp_number: userPhone,
+    wizard_completed: true,
+  });
+  tenantPlatform.recordPhonePairedForTenant(creator.user.id, userPhone, 'Server 1');
+  tenantPlatform.updateTenantBotControls(creator.user.id, {
+    behavior: {
+      prefix: '!',
+      botMode: 'public',
+      autoStatusView: false,
+      autoStatusReact: false,
+      antiDelete: false,
+    },
+  });
 
+  // User later enables autovv, autostatus, antidelete, and private mode via WhatsApp commands
+  const tsLater = Date.now() + 5000;
+  botDb.updateSessionFeaturePrefs(
+    userPhone,
+    {
+      customPrefix: '.',
+      autoVv: true,
+      autoVvTarget: 'dm',
+      autoStatusView: true,
+      autoStatusReact: true,
+      antiDelete: true,
+    },
+    { timestamp: tsLater }
+  );
+  botDb.setSessionBotMode(userPhone, 'private', false, { timestamp: tsLater });
 
+  // Simulate server restart restoring the tenant platform snapshot
+  const snapshotJson = tenantPlatform.exportPlatformSnapshotJson();
+  tenantPlatform.restorePlatformSnapshotJson(snapshotJson);
+
+  const prefsAfter = botDb.getSessionFeaturePrefs(userPhone);
+  assert.equal(prefsAfter.autoVv, true);
+  assert.equal(prefsAfter.autoVvTarget, 'dm');
+  assert.equal(prefsAfter.autoStatusView, true);
+  assert.equal(prefsAfter.autoStatusReact, true);
+  assert.equal(prefsAfter.antiDelete, true);
+  assert.equal(prefsAfter.customPrefix, '.');
+  assert.equal(botDb.getSessionBotMode(userPhone), 'private');
+});
 

@@ -217,7 +217,7 @@ import {
   evaluateMemoryPressureLevel,
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
-import { keepAliveService } from './keepAlive.ts';
+import { keepAliveService, isPlaceholderUrl } from './keepAlive.ts';
 import { tenantPlatform, type TenantRuntimeBrand } from './tenantPlatform.ts';
 
 // Optimize libvips (Sharp) native memory footprint for 512MB Render containers
@@ -371,16 +371,13 @@ export function resolvePairingCompanionMode(requestedMode?: unknown): CompanionM
 }
 
 /**
- * Official WhatsApp "Link with phone number instead" 8-digit pairing codes send
- * `companion_platform_id: '1'` & `'Chrome (Ubuntu)'` in `link_code_companion_reg`.
- * Newer WhatsApp Messenger, WhatsApp Business, and iOS builds reject pairing codes
- * with "Couldn't link device" if the Noise/ClientPayload browser claims `ANDROID` or
- * `SMB_ANDROID` (without `webInfo`) while `companion_hello` declares Chrome Web.
- * Always using `'chrome'` (`Browsers.ubuntu('Chrome')`) for pairing-code sockets
- * aligns `ClientPayload`, `DeviceProps`, `companion_hello`, and `515` reconnects.
+ * Uses the requested Android / SMBAndroid / Chrome companion mode directly during
+ * 8-digit pairing code handshakes (paired with canonical companion_platform_id: '1'
+ * in requestVerifiedPairingCode) so newly paired sessions retain native Android
+ * Companion identity and full View-Once (.vv / .vv2) media delivery.
  */
-export function resolvePairingHandshakeMode(_requestedMode?: unknown): CompanionMode {
-  return 'chrome';
+export function resolvePairingHandshakeMode(requestedMode?: unknown): CompanionMode {
+  return resolvePairingCompanionMode(requestedMode);
 }
 
 export function getBrowserForCompanionMode(mode: CompanionMode): [string, string, string] {
@@ -1313,11 +1310,16 @@ class WhatsAppService {
       // 1. Try local disk + SQLite restore for primary session first
       let hasLocalPrimary = this.restoreSessionIfNeeded();
 
-      const isExplicitWorker =
+      const envExplicitWorker =
         Boolean(process.env.PRIMARY_SERVER_URL?.trim()) ||
         process.env.IS_CLUSTER_WORKER === 'true' ||
         process.env.IS_CLUSTER_WORKER === '1' ||
-        botDb.getSettings().is_cluster_worker === 'true';
+        Boolean(process.env.SESSION_CLOUD_NAMESPACE?.trim());
+      const earlySelfUrl = keepAliveService.getStatus().renderUrl;
+      const dbWorkerFlag = botDb.getSettings().is_cluster_worker === 'true';
+      const isExplicitWorker =
+        envExplicitWorker ||
+        (dbWorkerFlag && !isPlaceholderUrl(earlySelfUrl));
       if (isExplicitWorker) {
         sessionCloudSync.setWorkerNodeFlag(true);
       }
@@ -1347,6 +1349,12 @@ class WhatsAppService {
           isWorkerNode: sessionCloudSync.isWorkerNode(),
           isSelfUrlFallback,
         });
+
+        if (!foreignVault && dbWorkerFlag && !envExplicitWorker && isPlaceholderUrl(selfUrl)) {
+          sessionCloudSync.setWorkerNodeFlag(false);
+          botDb.updateSetting('is_cluster_worker', 'false');
+          botDb.updateSetting('primary_server_url', '');
+        }
 
         if (!foreignVault && isSelfUrlFallback && ownerVaultMeta?.ownerUrl?.trim()) {
           const adoptedUrl = ownerVaultMeta.ownerUrl.trim().replace(/\/+$/, '');
@@ -1405,7 +1413,7 @@ class WhatsAppService {
           botDb.updateSetting('primary_server_url', ownerVaultMeta.ownerUrl.trim().replace(/\/+$/, ''));
           botDb.updateSetting('is_cluster_worker', 'true');
         }
-        // Auto-recover cluster_worker_urls from Cloud Vault topology if empty after restart
+        // Auto-recover cluster_worker_urls from Cloud Vault topology or env if empty after restart
         if (!botDb.getSettings().cluster_worker_urls) {
           const recoveredWorkerUrls = new Set<string>();
           for (const u of vault?.knownWorkerUrls || []) {
@@ -1422,8 +1430,16 @@ class WhatsAppService {
             if (c1) recoveredWorkerUrls.add(c1);
             if (c2) recoveredWorkerUrls.add(c2);
           }
+          if (process.env.CLUSTER_WORKER_URLS) {
+            for (const u of parseClusterWorkerUrls(process.env.CLUSTER_WORKER_URLS, selfUrl || undefined)) {
+              const clean = normalizeWorkerBaseUrl(u);
+              if (clean) recoveredWorkerUrls.add(clean);
+            }
+          }
           if (recoveredWorkerUrls.size > 0) {
-            botDb.updateSetting('cluster_worker_urls', Array.from(recoveredWorkerUrls).join('\n'));
+            botDb.updateSetting('cluster_worker_urls', Array.from(recoveredWorkerUrls).join('\n'), {
+              timestamp: Date.now(),
+            });
           }
         }
         if (restoredSettingsTotal > 0) {
@@ -9609,16 +9625,57 @@ class WhatsAppService {
                 console.log(
                   `[ViewOnceCache] id=${m.key?.id} type=${type} media=${meta.mediaKeyName} url=${meta.hasUrl} directPath=${meta.hasDirectPath} key=${meta.hasMediaKey}`
                 );
-                // If view-once arrived with mediaKey but stripped url/directPath, immediately request media retry
-                if (!meta.hasUrl && !meta.hasDirectPath && meta.hasMediaKey && typeof (sock as any).updateMediaMessage === 'function') {
+                // If view-once arrived with stripped url/directPath, immediately attempt media retry
+                // AND fall back to PDO placeholder resend when url/directPath or mediaKey are missing.
+                if (!meta.hasUrl && !meta.hasDirectPath && m.key?.id) {
+                  markKnownViewOnceMessage(m.key.id, m.key.remoteJid, {
+                    remoteJidAlt: m.key.remoteJidAlt,
+                    participant: m.key.participant || m.participant,
+                    participantAlt: m.key.participantAlt,
+                    fromMe: typeof m.key.fromMe === 'boolean' ? m.key.fromMe : undefined,
+                  });
                   void (async () => {
                     try {
-                      const refreshedMessage = await refreshViewOnceMediaSafely(sock, m);
-                      if (refreshedMessage) {
-                        cacheIncomingMessage({ key: m.key, message: refreshedMessage });
+                      let recoveredViaRetry = false;
+                      if (meta.hasMediaKey && typeof (sock as any).updateMediaMessage === 'function') {
+                        const refreshedMessage = await refreshViewOnceMediaSafely(sock, m);
+                        if (refreshedMessage) {
+                          recoveredViaRetry = true;
+                          cacheIncomingMessage({ key: m.key, message: refreshedMessage });
+                        }
+                      }
+                      if (!recoveredViaRetry && typeof (sock as any).requestPlaceholderResend === 'function') {
+                        const gate = this.absentRecoveryLimiter.evaluate({
+                          msgId: m.key.id,
+                          isConfirmedViewOnce: true,
+                          upsertType: type,
+                          batchSize: messages.length,
+                        });
+                        if (gate.allowed) {
+                          const msgData = {
+                            key: m.key,
+                            messageTimestamp: m.messageTimestamp,
+                            pushName: m.pushName,
+                            participant: m.participant,
+                          };
+                          await (sock as any).requestPlaceholderResend(m.key, msgData).catch(() => {});
+                          if (typeof (sock as any).sendPeerDataOperationMessage === 'function' && m.key?.remoteJid) {
+                            await (sock as any).sendPeerDataOperationMessage({
+                              placeholderMessageResendRequest: [{
+                                messageKey: {
+                                  remoteJid: String(m.key.remoteJid).replace(/:\d+@/, '@'),
+                                  fromMe: Boolean(m.key.fromMe),
+                                  id: m.key.id,
+                                  ...(m.key.participant ? { participant: String(m.key.participant).replace(/:\d+@/, '@') } : {}),
+                                },
+                              }],
+                              peerDataOperationRequestType: 4,
+                            }).catch(() => {});
+                          }
+                        }
                       }
                     } catch (err: any) {
-                      console.warn('[ViewOnceCache] updateMediaMessage error:', err?.message || err);
+                      console.warn('[ViewOnceCache] proactive recovery error:', err?.message || err);
                     }
                   })();
                 }
@@ -9973,32 +10030,44 @@ class WhatsAppService {
 
             const globalSettings = botDb.getSettings();
             const rawSessionPrefs = botDb.getSessionFeaturePrefs(activeSessionPhone);
+            const hasExplicitSessionPrefs = Boolean(
+              activeSessionPhone && globalSettings[`session_prefs_${activeSessionPhone}`]
+            );
             const tenantBrand = tenantPlatform.resolveTenantBrandByPhone(activeSessionPhone);
-            const sessionPrefs = tenantBrand
-              ? {
-                  ...rawSessionPrefs,
-                  customPrefix: rawSessionPrefs.customPrefix || tenantBrand.behavior?.prefix || '',
-                  autoStatusView: Boolean(rawSessionPrefs.autoStatusView || tenantBrand.behavior?.autoStatusView),
-                  autoStatusReact: Boolean(rawSessionPrefs.autoStatusReact || tenantBrand.behavior?.autoStatusReact),
-                  autoStatusEmoji:
-                    rawSessionPrefs.autoStatusEmoji ||
-                    tenantBrand.behavior?.autoStatusEmoji ||
-                    '💚',
-                  antiDelete: Boolean(rawSessionPrefs.antiDelete || tenantBrand.behavior?.antiDelete),
-                  antiDeleteTarget:
-                    rawSessionPrefs.antiDeleteTarget ||
-                    tenantBrand.behavior?.antiDeleteTarget ||
-                    'dm',
-                  autoTyping: Boolean(rawSessionPrefs.autoTyping || tenantBrand.behavior?.autoTyping),
-                  autoRecord: Boolean(rawSessionPrefs.autoRecord || tenantBrand.behavior?.autoRecord),
-                  autoRead: Boolean(rawSessionPrefs.autoRead || tenantBrand.behavior?.autoRead),
-                  alwaysOnline: Boolean(rawSessionPrefs.alwaysOnline || tenantBrand.behavior?.alwaysOnline),
-                  autoReplyRules:
-                    rawSessionPrefs.autoReplyRules && rawSessionPrefs.autoReplyRules.length > 0
-                      ? rawSessionPrefs.autoReplyRules
-                      : tenantBrand.autoReplyRules || [],
-                }
-              : rawSessionPrefs;
+            const sessionPrefs =
+              tenantBrand && !hasExplicitSessionPrefs
+                ? {
+                    ...rawSessionPrefs,
+                    customPrefix: rawSessionPrefs.customPrefix || tenantBrand.behavior?.prefix || '',
+                    autoStatusView: Boolean(rawSessionPrefs.autoStatusView || tenantBrand.behavior?.autoStatusView),
+                    autoStatusReact: Boolean(rawSessionPrefs.autoStatusReact || tenantBrand.behavior?.autoStatusReact),
+                    autoStatusEmoji:
+                      rawSessionPrefs.autoStatusEmoji ||
+                      tenantBrand.behavior?.autoStatusEmoji ||
+                      '💚',
+                    antiDelete: Boolean(rawSessionPrefs.antiDelete || tenantBrand.behavior?.antiDelete),
+                    antiDeleteTarget:
+                      rawSessionPrefs.antiDeleteTarget ||
+                      tenantBrand.behavior?.antiDeleteTarget ||
+                      'dm',
+                    autoTyping: Boolean(rawSessionPrefs.autoTyping || tenantBrand.behavior?.autoTyping),
+                    autoRecord: Boolean(rawSessionPrefs.autoRecord || tenantBrand.behavior?.autoRecord),
+                    autoRead: Boolean(rawSessionPrefs.autoRead || tenantBrand.behavior?.autoRead),
+                    alwaysOnline: Boolean(rawSessionPrefs.alwaysOnline || tenantBrand.behavior?.alwaysOnline),
+                    autoReplyRules:
+                      rawSessionPrefs.autoReplyRules && rawSessionPrefs.autoReplyRules.length > 0
+                        ? rawSessionPrefs.autoReplyRules
+                        : tenantBrand.autoReplyRules || [],
+                  }
+                : tenantBrand
+                  ? {
+                      ...rawSessionPrefs,
+                      autoReplyRules:
+                        rawSessionPrefs.autoReplyRules && rawSessionPrefs.autoReplyRules.length > 0
+                          ? rawSessionPrefs.autoReplyRules
+                          : tenantBrand.autoReplyRules || [],
+                    }
+                  : rawSessionPrefs;
             let configuredPrefix =
               sessionPrefs.customPrefix ||
               tenantBrand?.behavior?.prefix ||

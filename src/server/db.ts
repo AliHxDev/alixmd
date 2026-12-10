@@ -1673,7 +1673,9 @@ export class BotDatabase {
 
     if (payload.botSettings && typeof payload.botSettings === 'object') {
       const safeSettings = filterSyncableClusterSettings(payload.botSettings);
-      restoredSettings = this.restoreSettingsSnapshot(safeSettings);
+      restoredSettings = this.restoreSettingsSnapshot(safeSettings, {
+        allowUntimestampedOverwrite: true,
+      });
     }
 
     if (payload.commandSnapshot && typeof payload.commandSnapshot === 'object') {
@@ -2040,7 +2042,11 @@ export class BotDatabase {
    */
   public restoreSettingsSnapshot(
     settings: Record<string, string>,
-    options: { uploadsDir?: string; settingTimestamps?: Record<string, number> } = {}
+    options: {
+      uploadsDir?: string;
+      settingTimestamps?: Record<string, number>;
+      allowUntimestampedOverwrite?: boolean;
+    } = {}
   ): number {
     if (!settings || typeof settings !== 'object') return 0;
     const localRows = this.db
@@ -2060,6 +2066,7 @@ export class BotDatabase {
 
     const upsertStmt = this.db.prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)');
     let applied = 0;
+    let tenantSnapshotApplied = false;
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -2118,9 +2125,29 @@ export class BotDatabase {
           continue;
         }
 
-        // Standard settings: preserve genuinely newer local mutations when both timestamps exist
+        if (k === 'cluster_worker_urls') {
+          const localHasWorkers = Boolean(String(localRaw[k] || '').trim());
+          const incomingEmpty = !String(v || '').trim();
+          // Never wipe configured cluster worker servers unless a strictly newer timestamped update cleared them
+          if (localHasWorkers && incomingEmpty && !(kIncTs > kLocalTs && kLocalTs > 0)) {
+            continue;
+          }
+        }
+
+        // Standard settings: preserve genuinely newer local mutations AND never let untimestamped/empty snapshots clobber saved values
         if (kLocalTs > 0 && kIncTs > 0 && kLocalTs > kIncTs) {
           continue;
+        }
+        if (kIncTs === 0 && !options.allowUntimestampedOverwrite) {
+          if (kLocalTs > 1) {
+            continue;
+          }
+          if (localRaw[k] && localRaw[k].trim() !== '' && v.trim() === '') {
+            continue;
+          }
+        }
+        if (k === 'multi_tenant_platform_snapshot_v1') {
+          tenantSnapshotApplied = true;
         }
         upsertStmt.run(k, v);
         if (kIncTs > 0) mergedTs[k] = Math.max(kLocalTs, kIncTs);
@@ -2166,7 +2193,7 @@ export class BotDatabase {
       // Non-fatal: resolveImageBuffer still falls back to menu_image_data_uri directly
     }
 
-    if (typeof settings.multi_tenant_platform_snapshot_v1 === 'string' && this.onTenantSnapshotRestored) {
+    if (tenantSnapshotApplied && typeof settings.multi_tenant_platform_snapshot_v1 === 'string' && this.onTenantSnapshotRestored) {
       try {
         this.onTenantSnapshotRestored(settings.multi_tenant_platform_snapshot_v1);
       } catch {}

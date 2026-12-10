@@ -1073,7 +1073,7 @@ const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?
 
 apiRouter.get('/admin/cluster', requireAdminAuth, async (_req: Request, res: Response) => {
   try {
-    await whatsappService.waitForCloudVaultBootstrap(300);
+    await whatsappService.waitForCloudVaultBootstrap(4000);
     const data = await buildAdminClusterSnapshot(false);
     res.json({ success: true, data });
   } catch (err: any) {
@@ -3035,7 +3035,7 @@ apiRouter.get('/admin/logs', requireAdminAuth, (_req: Request, res: Response) =>
 
 // Retrieve bot settings
 apiRouter.get('/admin/settings', requireAdminAuth, async (_req: Request, res: Response) => {
-  await whatsappService.waitForCloudVaultBootstrap(300);
+  await whatsappService.waitForCloudVaultBootstrap(4000);
   const settings = botDb.getSettings();
   res.json({ success: true, data: settings });
 });
