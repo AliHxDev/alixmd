@@ -9,4 +9,13 @@ coverage/
 session/
 sessions/
 auth_info/
+data/bot.sqlite
+data/bot.sqlite-wal
+data/bot.sqlite-shm
+data/bot_admin.sqlite*
+data/bot_runtime_db.json
+data/session/
+data/sessions/
+data/temp_pair_sessions/
+data/.tmp_*
 .playwright-cli/

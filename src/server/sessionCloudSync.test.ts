@@ -9,6 +9,7 @@ import {
   resolveExplicitGistId,
   getVaultNodeScope,
   isVaultOwnedByAnotherNode,
+  evaluateCloudVaultPushSafety,
   hasMeaningfulVaultData,
   resolveVaultEncryptionSecret,
   DEFAULT_FALLBACK_RENDER_URL,
@@ -653,6 +654,116 @@ test('SettingsVault pushes and pulls independently via Upstash Redis, and Primar
     }
     Object.assign(process.env, origEnv);
   }
+});
+
+test('custom APP_URL domain (alixbot.site) never falsely flips Primary into a foreign Worker, while real worker dynos remain isolated', () => {
+  const prodPrimaryVault: MultiSessionVault = {
+    version: 1,
+    updatedAt: Date.now(),
+    ownerUrl: 'https://aligillani-mdbot-50e58574e195.herokuapp.com',
+    ownerAppName: 'aligillani-mdbot',
+    knownWorkerUrls: ['https://aligillani-node2.herokuapp.com'],
+    primaryPhone: '923402748529',
+    sessions: {
+      '923402748529': {
+        phone: '923402748529',
+        role: 'primary',
+        updatedAt: Date.now(),
+        files: { 'creds.json': '{"registered":true}' },
+      },
+    },
+  };
+
+  // Primary migrated to custom domain APP_URL=https://alixbot.site must stay Primary (false)
+  assert.equal(
+    isVaultOwnedByAnotherNode(prodPrimaryVault, {
+      selfUrl: 'https://alixbot.site',
+      selfAppName: null,
+      isWorkerNode: false,
+      isSelfUrlFallback: false,
+    }),
+    false
+  );
+
+  // Distinct second Heroku dyno must still be treated as foreign Worker (true)
+  assert.equal(
+    isVaultOwnedByAnotherNode(prodPrimaryVault, {
+      selfUrl: 'https://aligillani-node3.herokuapp.com',
+      selfAppName: null,
+      isWorkerNode: false,
+      isSelfUrlFallback: false,
+    }),
+    true
+  );
+
+  // Known worker URL must still be treated as foreign Worker (true)
+  assert.equal(
+    isVaultOwnedByAnotherNode(prodPrimaryVault, {
+      selfUrl: 'https://aligillani-node2.herokuapp.com',
+      selfAppName: 'aligillani-node2',
+      isWorkerNode: false,
+      isSelfUrlFallback: false,
+    }),
+    true
+  );
+});
+
+test('evaluateCloudVaultPushSafety blocks empty vault overwrites during boot, shutdown, or failed pull and preserves remote sessions on settings saves', () => {
+  const unbootstrapped = evaluateCloudVaultPushSafety({
+    bootstrapSettled: false,
+    isShuttingDown: true,
+    lastPullFailed: false,
+    isResetting: false,
+    allowEmptySessions: true,
+    hasPendingAdminMutation: true,
+    sessionCount: 0,
+    workerVaultCount: 0,
+    hasCommandsOrDeletions: false,
+  });
+  assert.equal(unbootstrapped.allowPush, false);
+  assert.equal(unbootstrapped.reason, 'bootstrap_not_settled');
+
+  const emptyShutdown = evaluateCloudVaultPushSafety({
+    bootstrapSettled: true,
+    isShuttingDown: true,
+    lastPullFailed: false,
+    isResetting: false,
+    allowEmptySessions: true,
+    hasPendingAdminMutation: false,
+    sessionCount: 0,
+    workerVaultCount: 0,
+    hasCommandsOrDeletions: false,
+  });
+  assert.equal(emptyShutdown.allowPush, false);
+  assert.equal(emptyShutdown.reason, 'shutdown_with_empty_local_state');
+
+  const failedPull = evaluateCloudVaultPushSafety({
+    bootstrapSettled: true,
+    isShuttingDown: false,
+    lastPullFailed: true,
+    isResetting: false,
+    allowEmptySessions: true,
+    hasPendingAdminMutation: true,
+    sessionCount: 0,
+    workerVaultCount: 0,
+    hasCommandsOrDeletions: true,
+  });
+  assert.equal(failedPull.allowPush, false);
+  assert.equal(failedPull.reason, 'initial_pull_failed_empty_local');
+
+  const settingsSaveWithNoLocalSessions = evaluateCloudVaultPushSafety({
+    bootstrapSettled: true,
+    isShuttingDown: false,
+    lastPullFailed: false,
+    isResetting: false,
+    allowEmptySessions: true,
+    hasPendingAdminMutation: true,
+    sessionCount: 0,
+    workerVaultCount: 0,
+    hasCommandsOrDeletions: false,
+  });
+  assert.equal(settingsSaveWithNoLocalSessions.allowPush, true);
+  assert.equal(settingsSaveWithNoLocalSessions.shouldPreserveRemoteSessions, true);
 });
 
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Server,
   Plus,
@@ -13,6 +13,9 @@ import {
   Cpu,
   Gauge,
   CloudUpload,
+  CloudDownload,
+  Download,
+  Upload,
   ShieldCheck,
   AlertTriangle,
 } from 'lucide-react';
@@ -110,6 +113,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
   const [newWorkerUrl, setNewWorkerUrl] = useState('');
   const [bulkMode, setBulkMode] = useState(false);
   const [bulkText, setBulkText] = useState('');
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -344,6 +348,117 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
     }
   };
 
+  const handleRestoreFromVault = async () => {
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch('/api/admin/cluster/restore-vault', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `Failed to restore from Cloud Vault (HTTP ${res.status}).`);
+      }
+      if (json.data?.cluster) {
+        setCluster(json.data.cluster);
+        setBulkText(json.data.cluster.workerUrlsRaw || '');
+      }
+      setFeedback({
+        type: json.restored ? 'success' : 'error',
+        text: json.message || 'Cloud Vault restore completed.',
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Could not restore from Cloud Vault.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleExportBackup = async () => {
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch('/api/admin/backup/export', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success || !json.data) {
+        throw new Error(json.error || `Failed to export backup (HTTP ${res.status}).`);
+      }
+      const blob = new Blob([JSON.stringify(json.data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `alixbot-full-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setFeedback({
+        type: 'success',
+        text: 'Full backup downloaded (settings, added servers, commands, tenants & sessions).',
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Could not export backup.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleImportBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await apiFetch('/api/admin/backup/import', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ backup: parsed }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `Failed to import backup (HTTP ${res.status}).`);
+      }
+      if (json.data?.cluster) {
+        setCluster(json.data.cluster);
+        setBulkText(json.data.cluster.workerUrlsRaw || '');
+      }
+      setFeedback({
+        type: 'success',
+        text: json.message || 'Full backup imported & restored successfully.',
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Invalid backup JSON file or import failed.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
   const localNode = cluster?.localNode;
   const workers = cluster?.workers || [];
   const onlineWorkersCount = workers.filter((w) => w.online).length;
@@ -423,6 +538,45 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
             <CloudUpload className="w-3.5 h-3.5 text-emerald-600" />
             <span>Backup All Servers</span>
           </button>
+          {cluster?.cloudVault?.configured && (
+            <button
+              type="button"
+              onClick={handleRestoreFromVault}
+              disabled={isBusy || isLoading}
+              className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+            >
+              <CloudDownload className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Restore Vault</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleExportBackup}
+            disabled={isBusy || isLoading}
+            className="exec-util-btn px-3 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+            title="Download full JSON backup of settings, servers, commands, tenants & sessions"
+          >
+            <Download className="w-3.5 h-3.5 text-slate-700" />
+            <span>Export JSON</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => backupFileInputRef.current?.click()}
+            disabled={isBusy || isLoading}
+            className="exec-util-btn px-3 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+            title="Restore settings, servers, commands, tenants & sessions from a backup JSON file"
+          >
+            <Upload className="w-3.5 h-3.5 text-slate-700" />
+            <span>Import JSON</span>
+          </button>
+          <input
+            ref={backupFileInputRef}
+            type="file"
+            accept="application/json,.json"
+            onChange={handleImportBackupFile}
+            className="hidden"
+            aria-label="Import backup JSON file"
+          />
           <button
             type="button"
             onClick={handleRefreshAll}

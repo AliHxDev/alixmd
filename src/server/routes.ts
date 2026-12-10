@@ -1289,6 +1289,71 @@ apiRouter.post('/admin/cluster/migrate-gist', requireAdminAuth, async (req: Requ
   }
 });
 
+// Live on-demand Cloud Vault Restore (recovers settings, worker servers, commands, tenants & sessions)
+apiRouter.post('/admin/cluster/restore-vault', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const result = await whatsappService.forceRestoreFromCloudVault();
+    const cluster = await buildAdminClusterSnapshot(false);
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('CLOUD_VAULT_RESTORE', result.message, ip);
+    res.json({
+      success: true,
+      restored: result.restored,
+      message: result.message,
+      data: {
+        ...result,
+        cluster,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to restore from Cloud Vault' });
+  }
+});
+
+// Export full Admin Backup JSON (settings, added servers, auto-joins, custom commands, tenants & sessions)
+apiRouter.get('/admin/backup/export', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    await whatsappService.waitForCloudVaultBootstrap(3000);
+    const backup = await whatsappService.exportFullAdminBackup();
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit(
+      'ADMIN_BACKUP_EXPORT',
+      `Exported full backup (${Object.keys(backup.sessions || {}).length} session(s), ${Object.keys(backup.botSettings || {}).length} setting(s))`,
+      ip
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Disposition', `attachment; filename="alixbot-backup-${Date.now()}.json"`);
+    res.json({ success: true, data: backup });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to export backup' });
+  }
+});
+
+// Import full Admin Backup JSON
+apiRouter.post('/admin/backup/import', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const raw = req.body?.backup && typeof req.body.backup === 'object' ? req.body.backup : req.body;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return res.status(400).json({ success: false, error: 'Invalid backup JSON payload.' });
+    }
+    const result = await whatsappService.importFullAdminBackup(raw);
+    const cluster = await buildAdminClusterSnapshot(false);
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    const msg = `Restored ${result.restoredSettings} setting(s), ${result.restoredSessions} session(s), ${result.restoredAutoJoins} auto-join(s), ${result.restoredCommands} custom command(s), and ${result.restoredWorkerVaults} worker vault(s).`;
+    botDb.logAudit('ADMIN_BACKUP_IMPORT', msg, ip);
+    res.json({
+      success: true,
+      message: msg,
+      data: {
+        ...result,
+        cluster,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to import backup JSON' });
+  }
+});
+
 // ==========================================
 // CLUSTER WORKER INTER-SERVER ENDPOINTS (HMAC-Authenticated)
 // ==========================================
