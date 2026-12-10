@@ -15,6 +15,10 @@ import {
   CheckCircle2,
   Clock,
   Link2,
+  Sliders,
+  ShieldCheck,
+  Save,
+  Gift,
 } from 'lucide-react';
 import type { AdminCreatedBotRecord } from '../../types.ts';
 
@@ -23,6 +27,11 @@ interface CreatedBotsManagerProps {
   isLoading: boolean;
   onRefresh: () => void;
   onDeleteTenant: (userId: string, label: string) => Promise<void>;
+  onUpdateTenantPlan?: (
+    userId: string,
+    label: string,
+    payload: { tier: 'free' | 'pro' | 'vip'; maxPairedNumbers: number; expiresAt: string }
+  ) => Promise<void>;
 }
 
 export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
@@ -30,11 +39,24 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
   isLoading,
   onRefresh,
   onDeleteTenant,
+  onUpdateTenantPlan,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'wizard_ready' | 'pending'>('all');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [editingPlanId, setEditingPlanId] = useState<string | null>(null);
+  const [savingPlanId, setSavingPlanId] = useState<string | null>(null);
+  const [planDrafts, setPlanDrafts] = useState<
+    Record<
+      string,
+      {
+        tier: 'free' | 'pro' | 'vip';
+        maxPairedNumbers: number;
+        expiresAt: string;
+      }
+    >
+  >({});
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
 
@@ -69,6 +91,51 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
       await onDeleteTenant(rec.userId, `${rec.botName} (@${rec.username})`);
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const getDraftForTenant = (rec: AdminCreatedBotRecord) => {
+    const rawExp = rec.plan?.expiresAt;
+    const formattedExp =
+      typeof rawExp === 'number' && rawExp > 0
+        ? new Date(rawExp).toISOString()
+        : typeof rawExp === 'string'
+        ? rawExp
+        : '';
+    return (
+      planDrafts[rec.userId] || {
+        tier: rec.plan?.tier || 'free',
+        maxPairedNumbers: Number(
+          rec.plan?.maxPairedLimit || (rec.plan as any)?.maxPairedNumbers || 2
+        ),
+        expiresAt: formattedExp,
+      }
+    );
+  };
+
+  const updateDraftForTenant = (
+    rec: AdminCreatedBotRecord,
+    patch: Partial<{ tier: 'free' | 'pro' | 'vip'; maxPairedNumbers: number; expiresAt: string }>
+  ) => {
+    const current = getDraftForTenant(rec);
+    setPlanDrafts((prev) => ({
+      ...prev,
+      [rec.userId]: {
+        ...current,
+        ...patch,
+      },
+    }));
+  };
+
+  const handleSavePlan = async (rec: AdminCreatedBotRecord) => {
+    if (!onUpdateTenantPlan) return;
+    const draft = getDraftForTenant(rec);
+    setSavingPlanId(rec.userId);
+    try {
+      await onUpdateTenantPlan(rec.userId, `${rec.botName} (@${rec.username})`, draft);
+      setEditingPlanId(null);
+    } finally {
+      setSavingPlanId(null);
     }
   };
 
@@ -126,7 +193,7 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
             </span>
           </div>
           <p className="text-xs font-medium text-slate-600 mt-0.5">
-            Every bot created via Create Own Bot, along with its Link 1 (<code className="font-mono text-slate-800">/pair/:slug</code>), creator channel, custom pairing code, and paired numbers.
+            Every bot created via Create Own Bot, along with its Link 1 (<code className="font-mono text-slate-800">/pair/:slug</code>), creator channel, custom pairing code, device limits, and paired numbers.
           </p>
         </div>
 
@@ -233,6 +300,12 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
           {filtered.map((rec) => {
             const pairUrl = buildPublicPairUrl(rec.customSlug);
             const hasLogo = Boolean(rec.logoUrl);
+            const planTier = (rec.plan?.tier || 'free').toUpperCase();
+            const baseLimit = Number(rec.plan?.maxPairedNumbers || 2);
+            const refBonus = Number(rec.referralBonusSlots || 0);
+            const effectiveLimit = Number(rec.effectivePairedLimit || baseLimit + refBonus);
+            const isPlanOpen = editingPlanId === rec.userId;
+            const draft = getDraftForTenant(rec);
 
             return (
               <div key={rec.userId} className="exec-glass rounded-3xl p-5 sm:p-6 space-y-4">
@@ -282,6 +355,18 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
                               : 'Setup Draft'}
                           </span>
                         </span>
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-900 text-white text-[10px] font-bold">
+                          <span>
+                            {planTier} ({rec.pairedCount}/{effectiveLimit} Slots)
+                          </span>
+                        </span>
+                        {rec.behavior && (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-800 text-[10px] font-mono font-bold">
+                            <span>
+                              Prefix: {rec.behavior.prefix} • {rec.behavior.botMode.toUpperCase()}
+                            </span>
+                          </span>
+                        )}
                         {rec.customPairingCode && (
                           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-indigo-50 border border-indigo-200/80 text-indigo-700 text-[10px] font-mono font-bold">
                             <KeyRound className="w-3 h-3" />
@@ -301,12 +386,32 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
                           <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                           <span>{rec.email}</span>
                         </span>
+                        {rec.referralCount ? (
+                          <span className="inline-flex items-center gap-1 text-emerald-700 font-bold">
+                            <Gift className="w-3.5 h-3.5" />
+                            <span>
+                              {rec.referralCount} Referrals (+{refBonus} Slots)
+                            </span>
+                          </span>
+                        ) : null}
                       </div>
                     </div>
                   </div>
 
                   {/* Quick Actions */}
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {onUpdateTenantPlan && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingPlanId((curr) => (curr === rec.userId ? null : rec.userId))
+                        }
+                        className="exec-util-btn px-3 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer min-h-[38px]"
+                      >
+                        <Sliders className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>{isPlanOpen ? 'Close Plan Editor' : 'Plan & Limits'}</span>
+                      </button>
+                    )}
                     {pairUrl && (
                       <>
                         <button
@@ -344,6 +449,121 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Inline Admin Plan & Device Limit Editor */}
+                {isPlanOpen && onUpdateTenantPlan && (
+                  <div className="p-4 rounded-2xl bg-indigo-50/70 border border-indigo-200/80 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-extrabold uppercase tracking-wider text-slate-900 inline-flex items-center gap-1.5">
+                        <ShieldCheck className="w-4 h-4 text-indigo-600" />
+                        <span>Creator Plan &amp; Max Paired Numbers Limit</span>
+                      </div>
+                      <span className="text-[11px] font-semibold text-slate-600">
+                        Effective Limit = Base Limit ({draft.maxPairedNumbers}) + Referral Bonus (
+                        {refBonus}) = <strong>{draft.maxPairedNumbers + refBonus} Devices</strong>
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-600 mb-1">
+                          Creator Plan Tier
+                        </label>
+                        <select
+                          aria-label={`Plan tier for ${rec.username}`}
+                          value={draft.tier}
+                          onChange={(e) => {
+                            const nextTier = e.target.value as 'free' | 'pro' | 'vip';
+                            const defaultMax =
+                              nextTier === 'vip' ? 25 : nextTier === 'pro' ? 10 : 2;
+                            updateDraftForTenant(rec, {
+                              tier: nextTier,
+                              maxPairedNumbers: defaultMax,
+                            });
+                          }}
+                          className="exec-input w-full px-3 py-2 rounded-xl text-xs font-bold"
+                        >
+                          <option value="free">Free Plan (Default 2 Numbers)</option>
+                          <option value="pro">Pro Plan (Default 10 Numbers)</option>
+                          <option value="vip">VIP Enterprise (Default 25 Numbers)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-600 mb-1">
+                          Base Max Paired Numbers
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={100}
+                          aria-label={`Max paired numbers for ${rec.username}`}
+                          value={draft.maxPairedNumbers}
+                          onChange={(e) =>
+                            updateDraftForTenant(rec, {
+                              maxPairedNumbers: Math.max(
+                                1,
+                                Math.min(100, Number(e.target.value) || 1)
+                              ),
+                            })
+                          }
+                          className="exec-input w-full px-3 py-2 rounded-xl text-xs font-bold tabular-nums"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-600 mb-1">
+                          Plan Expiry Date (Optional)
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="date"
+                            aria-label={`Plan expiry date for ${rec.username}`}
+                            value={draft.expiresAt ? draft.expiresAt.slice(0, 10) : ''}
+                            onChange={(e) =>
+                              updateDraftForTenant(rec, {
+                                expiresAt: e.target.value
+                                  ? new Date(`${e.target.value}T23:59:59.000Z`).toISOString()
+                                  : '',
+                              })
+                            }
+                            className="exec-input flex-1 px-3 py-2 rounded-xl text-xs font-semibold"
+                          />
+                          {draft.expiresAt && (
+                            <button
+                              type="button"
+                              onClick={() => updateDraftForTenant(rec, { expiresAt: '' })}
+                              className="px-2.5 py-2 rounded-xl bg-white border border-slate-200 text-[11px] font-bold text-slate-700 cursor-pointer"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setEditingPlanId(null)}
+                        className="exec-util-btn px-3.5 py-1.5 rounded-xl text-xs font-bold cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingPlanId === rec.userId}
+                        onClick={() => handleSavePlan(rec)}
+                        className="exec-sapphire-btn px-4 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>
+                          {savingPlanId === rec.userId ? 'Saving Plan...' : 'Save Creator Plan'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Complete Link 1, Creator Number, Channel & Node Details Grid */}
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
@@ -389,7 +609,7 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
                   <div className="p-3 rounded-2xl bg-slate-50/90 border border-slate-200/70 min-w-0">
                     <span className="text-slate-500 font-bold text-[10px] uppercase tracking-wider flex items-center gap-1">
                       <CheckCircle2 className="w-3 h-3 text-indigo-600" />
-                      Link 1 Paired Devices ({rec.pairedCount})
+                      Link 1 Paired Devices ({rec.pairedCount}/{effectiveLimit})
                     </span>
                     {rec.pairedPhones.length > 0 ? (
                       <div className="flex flex-wrap gap-1 mt-1.5">
@@ -420,7 +640,8 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
                     Created: {new Date(rec.createdAt).toLocaleString()}
                   </span>
                   <span className="font-mono text-[11px]">
-                    Node: <strong className="text-slate-700">{rec.routedNode || 'Auto Cluster'}</strong> • Forward:{' '}
+                    Node: <strong className="text-slate-700">{rec.routedNode || 'Auto Cluster'}</strong> • Auto-Replies:{' '}
+                    <strong className="text-slate-700">{rec.autoReplyCount || 0}</strong> • Forward:{' '}
                     <strong className="text-slate-700">{rec.channelForwardingEnabled ? 'Enabled' : 'Disabled'}</strong>
                   </span>
                 </div>
@@ -432,3 +653,4 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
     </div>
   );
 };
+

@@ -2037,6 +2037,41 @@ apiRouter.delete('/admin/tenants/:userId', requireAdminAuth, async (req: Request
   }
 });
 
+apiRouter.put('/admin/tenants/:userId/plan', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const userId = String(req.params.userId || '').trim();
+    const targetUser = tenantPlatform.getUserById(userId);
+    if (!targetUser) {
+      return res.status(404).json({ success: false, error: 'Created bot record not found.' });
+    }
+    const { tier, maxPairedLimit, maxPairedNumbers, expiresAt } = req.body || {};
+    const limitVal = maxPairedLimit !== undefined ? maxPairedLimit : maxPairedNumbers;
+    const updated = tenantPlatform.updateTenantPlanByAdmin(userId, {
+      ...(tier !== undefined ? { tier } : {}),
+      ...(limitVal !== undefined ? { maxPairedLimit: Number(limitVal) } : {}),
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+    });
+    await whatsappService.syncAdminStateToCloudVault(4000);
+    scheduleClusterPushSync();
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit(
+      'UPDATE_CREATED_BOT_PLAN',
+      `Updated creator plan for @${targetUser.username}: tier=${updated?.plan.tier || 'free'}, maxPairedLimit=${updated?.plan.maxPairedLimit || 2}`,
+      ip
+    );
+    res.json({
+      success: true,
+      message: `Creator plan updated for @${targetUser.username}.`,
+      data: updated,
+    });
+  } catch (err: any) {
+    res.status(400).json({
+      success: false,
+      error: err?.message || 'Failed to update creator plan.',
+    });
+  }
+});
+
 // Restore session from string or database backup
 apiRouter.post('/admin/sessions/restore', requireAdminAuth, async (req: Request, res: Response) => {
   const { sessionString } = req.body || {};
@@ -3955,6 +3990,24 @@ apiRouter.use(
         } catch {}
       }
       return { connected: false };
+    },
+    getPhoneSessionDetails: (phone: string) => {
+      const clean = String(phone || '').replace(/\D/g, '');
+      if (!clean) return null;
+      const details = whatsappService.getAllLocalSessionDetails();
+      const found = details.find(
+        (d) => String(d.phoneNumber || '').replace(/\D/g, '') === clean
+      );
+      if (!found) return null;
+      return {
+        connected: found.connectionStatus === 'open',
+        connectionStatus: found.connectionStatus,
+        serverName: 'Server 1 (Primary)',
+        processedMessagesCount: Number(found.processedMessagesCount || 0),
+        executedCommandsCount: Number(found.executedCommandsCount || 0),
+        lastActivityAt: found.lastActivityAt ?? null,
+        connectedAt: found.connectedAt ?? null,
+      };
     },
     disconnectPhoneSession: async (phone: string) => {
       await whatsappService.resetSession(phone);

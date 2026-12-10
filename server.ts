@@ -80,6 +80,16 @@ if (!fs.existsSync(uploadsDir)) {
 }
 app.use('/uploads', express.static(uploadsDir));
 app.use('/assets', express.static(path.resolve(__dirname, 'public', 'assets')));
+app.get('/robots.txt', (_req, res) => {
+  const file = path.resolve(__dirname, 'public', 'robots.txt');
+  if (fs.existsSync(file)) return res.type('text/plain').sendFile(file);
+  res.type('text/plain').send('User-agent: *\nAllow: /\nSitemap: https://alixbot.site/sitemap.xml\n');
+});
+app.get('/sitemap.xml', (_req, res) => {
+  const file = path.resolve(__dirname, 'public', 'sitemap.xml');
+  if (fs.existsSync(file)) return res.type('application/xml').sendFile(file);
+  res.status(404).end();
+});
 
 // CORS and Preflight handler so Vercel (aligillani.dev/bot & admin-panel) can call Render API freely
 app.use((req, res, next) => {

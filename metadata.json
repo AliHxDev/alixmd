@@ -1,6 +1,6 @@
 {
   "name": "ALI-MD BOT",
-  "description": "A premium, responsive web interface for pairing and managing your WhatsApp bot using Baileys and Node.js.",
+  "description": "Pair MR ALI MD WhatsApp Bot in seconds with an 8-digit code or QR, or learn how to create your own WhatsApp MD Bot free in AliXBot Studio by Ali Gillani.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

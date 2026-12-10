@@ -95,5 +95,16 @@ test('mount prefix helpers strip /bot and keep aligillani.dev routes inside /bot
   assert.equal(buildMountedPath('/pair/mybot', '/bot', 'aligillani.dev'), '/bot/pair/mybot');
   assert.equal(buildMountedPath('/bot', '/bot/create', 'aligillani.dev'), '/bot');
   assert.equal(buildMountedPath('/create', '/create', 'localhost'), '/create');
+  assert.equal(getMountPrefixFromLocation('/create', 'alixbot.site'), '');
+  assert.equal(buildMountedPath('/create', '/', 'alixbot.site'), '/create');
+  assert.equal(buildMountedPath('/studio', '/', 'alixbot.site'), '/studio');
+  assert.equal(
+    resolveEffectiveBackendBaseUrl({
+      hostname: 'alixbot.site',
+      savedUrl: 'https://ais-dev-preview.run.app',
+      fallbackUrl: LIVE_RENDER_BACKEND_URL,
+    }),
+    LIVE_RENDER_BACKEND_URL
+  );
 });
 

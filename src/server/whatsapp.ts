@@ -3805,7 +3805,11 @@ class WhatsAppService {
     const globalSettings = botDb.getSettings();
     const sessionPrefs = botDb.getSessionFeaturePrefs(cleanPhone);
     const tenantBrand = cleanPhone ? tenantPlatform.resolveTenantBrandByPhone(cleanPhone) : null;
-    const effectivePrefix = sessionPrefs.customPrefix || globalSettings.prefix || '.';
+    const effectivePrefix =
+      sessionPrefs.customPrefix ||
+      tenantBrand?.behavior?.prefix ||
+      globalSettings.prefix ||
+      '.';
     const effectiveBotName =
       sessionPrefs.customBotName ||
       tenantBrand?.botName ||
@@ -4102,6 +4106,9 @@ class WhatsAppService {
           prefix: branding.effectivePrefix,
           channelUrl: branding.effectiveChannelUrl,
           isTenantBrand: true,
+          customConnectedMessage: tenantBrand.templates?.connectedMessage,
+          menuFooter: tenantBrand.templates?.menuFooter,
+          menuBio: tenantBrand.templates?.menuBio,
         })
       : branding.effectiveBotName !== 'MR ALI MD' || branding.effectivePrefix !== '.'
         ? formatConnectionWelcomeMessage({
@@ -9887,9 +9894,38 @@ class WhatsAppService {
             }
 
             const globalSettings = botDb.getSettings();
-            const sessionPrefs = botDb.getSessionFeaturePrefs(activeSessionPhone);
+            const rawSessionPrefs = botDb.getSessionFeaturePrefs(activeSessionPhone);
             const tenantBrand = tenantPlatform.resolveTenantBrandByPhone(activeSessionPhone);
-            let configuredPrefix = sessionPrefs.customPrefix || globalSettings.prefix || '.';
+            const sessionPrefs = tenantBrand
+              ? {
+                  ...rawSessionPrefs,
+                  customPrefix: rawSessionPrefs.customPrefix || tenantBrand.behavior?.prefix || '',
+                  autoStatusView: Boolean(rawSessionPrefs.autoStatusView || tenantBrand.behavior?.autoStatusView),
+                  autoStatusReact: Boolean(rawSessionPrefs.autoStatusReact || tenantBrand.behavior?.autoStatusReact),
+                  autoStatusEmoji:
+                    rawSessionPrefs.autoStatusEmoji ||
+                    tenantBrand.behavior?.autoStatusEmoji ||
+                    '💚',
+                  antiDelete: Boolean(rawSessionPrefs.antiDelete || tenantBrand.behavior?.antiDelete),
+                  antiDeleteTarget:
+                    rawSessionPrefs.antiDeleteTarget ||
+                    tenantBrand.behavior?.antiDeleteTarget ||
+                    'dm',
+                  autoTyping: Boolean(rawSessionPrefs.autoTyping || tenantBrand.behavior?.autoTyping),
+                  autoRecord: Boolean(rawSessionPrefs.autoRecord || tenantBrand.behavior?.autoRecord),
+                  autoRead: Boolean(rawSessionPrefs.autoRead || tenantBrand.behavior?.autoRead),
+                  alwaysOnline: Boolean(rawSessionPrefs.alwaysOnline || tenantBrand.behavior?.alwaysOnline),
+                  autoReplyRules:
+                    rawSessionPrefs.autoReplyRules && rawSessionPrefs.autoReplyRules.length > 0
+                      ? rawSessionPrefs.autoReplyRules
+                      : tenantBrand.autoReplyRules || [],
+                }
+              : rawSessionPrefs;
+            let configuredPrefix =
+              sessionPrefs.customPrefix ||
+              tenantBrand?.behavior?.prefix ||
+              globalSettings.prefix ||
+              '.';
             let effectiveBotName =
               sessionPrefs.customBotName ||
               tenantBrand?.botName ||
@@ -12811,13 +12847,13 @@ class WhatsAppService {
       const primaryPortalBase = (
         settings.primary_server_url ||
         settings.render_url ||
-        'https://aligillani.dev/bot'
+        'https://alixbot.site'
       )
         .trim()
         .replace(/\/+$/, '');
       const portalUrl = pairTenantBrand?.slug
         ? `${primaryPortalBase}/pair/${pairTenantBrand.slug}`
-        : 'https://aligillani.dev/bot';
+        : 'https://alixbot.site';
       let pairContextInfo: any = undefined;
       if (pairTenantBrand && branding.channelForwardingEnabled) {
         let pairChJid = branding.effectiveChannelJid;

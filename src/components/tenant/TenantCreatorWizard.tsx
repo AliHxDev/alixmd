@@ -158,6 +158,24 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
     slug: string;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState<'pair' | 'dash' | null>(null);
+  const [referredByCode, setReferredByCode] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      const fromUrl = new URLSearchParams(window.location.search)
+        .get('ref')
+        ?.trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '')
+        .slice(0, 32);
+      if (fromUrl) {
+        window.sessionStorage?.setItem('ali_md_referral_ref', fromUrl);
+        return fromUrl;
+      }
+      return window.sessionStorage?.getItem('ali_md_referral_ref') || '';
+    } catch {
+      return '';
+    }
+  });
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -247,6 +265,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
           email: cleanEmail,
           password: signupPassword,
           confirmPassword: signupConfirmPassword,
+          ...(referredByCode ? { referredBy: referredByCode } : {}),
         }),
       });
       const json = await res.json().catch(() => ({}));
@@ -596,7 +615,7 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
   };
 
   const originUrl =
-    typeof window !== 'undefined' ? window.location.origin : 'https://aligillani.dev';
+    typeof window !== 'undefined' ? window.location.origin : 'https://alixbot.site';
 
   const isExistingCompletedAccount =
     Boolean(token) &&
@@ -666,14 +685,14 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="font-extrabold text-sm sm:text-base tracking-tight text-[#0F172A] truncate">
-                    ALIX CLOUD
+                    AliXBot Studio
                   </span>
                   <span className="hidden md:inline-block text-[11px] font-semibold text-[#64748B] border-l border-slate-300 pl-2">
-                    aligillani.dev
+                    alixbot.site
                   </span>
                 </div>
                 <p className="text-[11px] text-[#64748B] hidden sm:block truncate">
-                  Multi-Tenant WhatsApp Bot Platform
+                  MR ALI MD · Create Your Own WhatsApp MD Bot
                 </p>
               </div>
             </button>
@@ -758,8 +777,9 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
             {/* Live Interactive Portal Preview Card */}
             <div className="rounded-2xl bg-white/[0.06] border border-white/15 p-4 space-y-3.5 backdrop-blur-md">
               <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300 border-b border-white/10 pb-2.5">
-                <span className="font-semibold text-indigo-200 truncate">
-                  aligillani.dev/bot/pair/{previewSlug}
+                <span className="font-mono font-semibold text-indigo-200 truncate">
+                  {originUrl.replace(/^https?:\/\//, '')}
+                  {buildMountedPath(`/pair/${previewSlug}`)}
                 </span>
                 <span className="text-emerald-300 font-bold shrink-0">Live Preview</span>
               </div>
@@ -2449,9 +2469,29 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
         </div>
       )}
 
-      {/* Clean Footer */}
+      {/* Clean Footer with Author Attribution */}
       <footer className="relative z-10 border-t border-slate-200/80 py-4 px-4 sm:px-6 text-xs text-[#64748B] text-center bg-white/55">
-        ALIX CLOUD · Multi-Tenant WhatsApp Bot Creator &amp; Hosting Studio
+        <div className="max-w-5xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
+          <span>AliXBot Studio (MR ALI MD) · Multi-Tenant WhatsApp MD Bot Platform</span>
+          <span>
+            Built by{' '}
+            <a
+              href="https://aligillani.dev"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-bold text-[#0F172A] hover:text-[#4338CA] underline underline-offset-2"
+            >
+              Ali Gillani
+            </a>{' '}
+            ·{' '}
+            <a
+              href="https://alixbot.site"
+              className="font-semibold text-[#334155] hover:text-[#4338CA]"
+            >
+              alixbot.site
+            </a>
+          </span>
+        </div>
       </footer>
     </div>
   );

@@ -962,5 +962,196 @@ test('Link 1 socket runs Admin Panel auto-joins + own channel, while Owner Main 
   }
 });
 
+test('Per-Bot Behavior & Prefix Controls, Custom Connected & Menu Templates, and No-Code Auto-Reply Rules sync and execute in isolation', async () => {
+  const { botDb } = await import('./db.ts');
+  const suffix = `${Date.now().toString().slice(-5)}h`;
+  const creator = tenantPlatform.registerUser({
+    username: `studio_${suffix}`,
+    email: `studio_${suffix}@example.com`,
+    password: 'PasswordStudio123!',
+  });
+
+  const ownerPhone = `92321${suffix.slice(0, 5)}21`;
+  const visitorPhone = `92322${suffix.slice(0, 5)}22`;
+
+  tenantPlatform.upsertBotConfiguration(creator.user.id, {
+    bot_name: 'APEX CLOUD MD',
+    owner_name: 'Apex Creator',
+    custom_slug: `apex-md-${suffix}`,
+    whatsapp_number: ownerPhone,
+    channel_url: 'https://whatsapp.com/channel/0029Va9UwP7BVJl6dLfckI1I',
+    wizard_completed: true,
+  });
+  tenantPlatform.recordPhonePairedForTenant(creator.user.id, visitorPhone, 'Server 1');
+
+  // 1. Update behavior (! prefix, private mode, status view/react, anti-delete) and custom templates
+  const controls = tenantPlatform.updateTenantBotControls(creator.user.id, {
+    behavior: {
+      prefix: '!',
+      botMode: 'private',
+      autoStatusView: true,
+      autoStatusReact: true,
+      autoStatusEmoji: '🔥',
+      antiDelete: true,
+      antiDeleteTarget: 'chat',
+      autoTyping: true,
+      autoRecord: false,
+      autoRead: true,
+      alwaysOnline: true,
+    },
+    templates: {
+      connectedMessage: 'Welcome to *{botName}* by {ownerName}! Use *{prefix}menu* to start.',
+      menuBio: 'Official High-Speed Cloud Bot',
+      menuFooter: 'APEX CLOUD • All Rights Reserved',
+      socialYoutube: 'https://youtube.com/@apexcloud',
+      socialInstagram: 'https://instagram.com/apexcloud',
+      socialTiktok: 'https://tiktok.com/@apexcloud',
+    },
+  });
+
+  assert.equal(controls.behavior.prefix, '!');
+  assert.equal(controls.behavior.botMode, 'private');
+  assert.equal(controls.behavior.autoStatusEmoji, '🔥');
+
+  // Verify session prefs synced to both ownerPhone and visitorPhone
+  const ownerPrefs = botDb.getSessionFeaturePrefs(ownerPhone);
+  const visitorPrefs = botDb.getSessionFeaturePrefs(visitorPhone);
+  assert.equal(ownerPrefs.customPrefix, '!');
+  assert.equal(visitorPrefs.customPrefix, '!');
+  assert.equal(visitorPrefs.autoStatusView, true);
+  assert.equal(visitorPrefs.autoStatusReact, true);
+  assert.equal(visitorPrefs.autoStatusEmoji, '🔥');
+  assert.equal(visitorPrefs.antiDeleteTarget, 'chat');
+  assert.equal(visitorPrefs.autoTyping, true);
+  assert.equal(visitorPrefs.autoRead, true);
+  assert.equal(visitorPrefs.alwaysOnline, true);
+  assert.equal(botDb.getSessionBotMode(visitorPhone), 'private');
+
+  // 2. Verify formatConnectionWelcomeMessage and getMenuMessage render creator templates & socials
+  const welcomeMsg = formatConnectionWelcomeMessage({
+    botName: 'APEX CLOUD MD',
+    ownerName: 'Apex Creator',
+    prefix: controls.behavior.prefix,
+    channelUrl: 'https://whatsapp.com/channel/0029Va9UwP7BVJl6dLfckI1I',
+    isTenantBrand: true,
+    customConnectedMessage: controls.templates.connectedMessage,
+    menuFooter: controls.templates.menuFooter,
+    menuBio: controls.templates.menuBio,
+  });
+  assert.ok(welcomeMsg.includes('Welcome to *APEX CLOUD MD* by Apex Creator! Use *!menu* to start.'));
+  assert.ok(welcomeMsg.includes('APEX CLOUD • All Rights Reserved'));
+
+  const menuText = handleCommand('!menu', { ownerPhone: visitorPhone, prefix: '!' });
+  assert.ok(menuText);
+  assert.ok(menuText.includes('APEX CLOUD MD'));
+  assert.ok(menuText.includes('Official High-Speed Cloud Bot'));
+  assert.ok(menuText.includes('https://youtube.com/@apexcloud'));
+  assert.ok(menuText.includes('https://instagram.com/apexcloud'));
+  assert.ok(menuText.includes('https://tiktok.com/@apexcloud'));
+  assert.ok(menuText.includes('APEX CLOUD • All Rights Reserved'));
+
+  // 3. Add, execute, toggle, and delete No-Code Auto-Reply / Custom Command rules
+  const rulesAfterAdd = tenantPlatform.addOrUpdateAutoReplyRule(creator.user.id, {
+    trigger: 'pricing',
+    response: '[{botName}] Our Pro Plan is $5/month with 10 paired numbers!',
+    matchMode: 'contains',
+    enabled: true,
+  });
+  assert.equal(rulesAfterAdd.length, 1);
+  const ruleId = rulesAfterAdd[0].id;
+
+  // Custom command execution via !pricing
+  const customCmdReply = handleCommand('!pricing', { ownerPhone: visitorPhone, prefix: '!' });
+  assert.ok(customCmdReply && customCmdReply.includes('Our Pro Plan is $5/month'));
+  assert.ok(customCmdReply.includes('APEX CLOUD MD'));
+
+  // Toggle pause rule -> command no longer fires
+  tenantPlatform.toggleAutoReplyRule(creator.user.id, ruleId, false);
+  const pausedReply = handleCommand('!pricing', { ownerPhone: visitorPhone, prefix: '!' });
+  assert.match(String(pausedReply || ''), /not recognized/i);
+
+  // Delete rule
+  const rulesAfterDel = tenantPlatform.deleteAutoReplyRule(creator.user.id, ruleId);
+  assert.equal(rulesAfterDel.length, 0);
+});
+
+test('Referral tracking unlocks +1 bonus slot per referral and Admin Plan controls enforce max paired devices & expiry', () => {
+  const suffix = `${Date.now().toString().slice(-5)}j`;
+  const referrer = tenantPlatform.registerUser({
+    username: `refhost_${suffix}`,
+    email: `refhost_${suffix}@example.com`,
+    password: 'PasswordRef123!',
+  });
+
+  const hostPhone1 = `92331${suffix.slice(0, 5)}11`;
+  const hostPhone2 = `92332${suffix.slice(0, 5)}22`;
+  const hostPhone3 = `92333${suffix.slice(0, 5)}33`;
+  const hostPhone4 = `92334${suffix.slice(0, 5)}44`;
+
+  tenantPlatform.upsertBotConfiguration(referrer.user.id, {
+    bot_name: 'REF HOST BOT',
+    owner_name: 'Ref Host',
+    custom_slug: `ref-host-${suffix}`,
+    whatsapp_number: hostPhone1,
+    wizard_completed: true,
+  });
+
+  // Default Free plan has maxPairedLimit = 2; pair 2 phones (hostPhone1 and hostPhone2)
+  tenantPlatform.recordPhonePairedForTenant(referrer.user.id, hostPhone1, 'Server 1');
+  tenantPlatform.recordPhonePairedForTenant(referrer.user.id, hostPhone2, 'Server 1');
+  assert.equal(tenantPlatform.getTenantPairedPhones(referrer.user.id).length, 2);
+
+  // 3rd phone is blocked on Free plan (2/2 used)
+  const blockedCheck = tenantPlatform.checkTenantPairingAllowance(referrer.user.id, hostPhone3);
+  assert.equal(blockedCheck.allowed, false);
+  assert.match(blockedCheck.reason || '', /Device limit reached/i);
+
+  // Existing paired phone is still allowed to reconnect
+  const reconnectCheck = tenantPlatform.checkTenantPairingAllowance(referrer.user.id, hostPhone2);
+  assert.equal(reconnectCheck.allowed, true);
+
+  // New user signs up using referrer's username -> unlocks +1 bonus slot (effective limit becomes 3)
+  tenantPlatform.registerUser({
+    username: `refguest_${suffix}`,
+    email: `refguest_${suffix}@example.com`,
+    password: 'PasswordGuest123!',
+    referredBy: referrer.user.username,
+  });
+
+  const refSummary = tenantPlatform.getTenantReferralSummary(referrer.user.id);
+  assert.equal(refSummary.referralCount, 1);
+  assert.equal(refSummary.bonusSlots, 1);
+
+  const unlockedCheck = tenantPlatform.checkTenantPairingAllowance(referrer.user.id, hostPhone3);
+  assert.equal(unlockedCheck.allowed, true);
+  assert.equal(unlockedCheck.effectiveLimit, 3);
+  tenantPlatform.recordPhonePairedForTenant(referrer.user.id, hostPhone3, 'Server 1');
+
+  // 4th phone is blocked at 3/3 until Admin upgrades plan to Pro (10 base slots)
+  assert.equal(tenantPlatform.checkTenantPairingAllowance(referrer.user.id, hostPhone4).allowed, false);
+  const updatedPlan = tenantPlatform.updateTenantPlanByAdmin(referrer.user.id, {
+    tier: 'pro',
+    maxPairedNumbers: 10,
+    expiresAt: '',
+  });
+  assert.ok(updatedPlan);
+  assert.equal(updatedPlan.tier, 'pro');
+  assert.equal(updatedPlan.maxPairedNumbers, 10);
+  const proCheck = tenantPlatform.checkTenantPairingAllowance(referrer.user.id, hostPhone4);
+  assert.equal(proCheck.allowed, true);
+  assert.equal(proCheck.effectiveLimit, 11); // 10 base + 1 referral bonus
+
+  // Setting a past expiry date blocks new pairings
+  tenantPlatform.updateTenantPlanByAdmin(referrer.user.id, {
+    tier: 'pro',
+    maxPairedNumbers: 10,
+    expiresAt: new Date(Date.now() - 86400_000).toISOString(),
+  });
+  const expiredCheck = tenantPlatform.checkTenantPairingAllowance(referrer.user.id, hostPhone4);
+  assert.equal(expiredCheck.allowed, false);
+  assert.match(expiredCheck.reason || '', /expired/i);
+});
+
+
 
 

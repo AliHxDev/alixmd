@@ -73,6 +73,84 @@ export interface TenantConnectionRecord {
   updated_at: number;
 }
 
+export interface TenantBotBehaviorConfig {
+  prefix: '.' | '!' | '#' | '/';
+  botMode: 'public' | 'private';
+  autoStatusView: boolean;
+  autoStatusReact: boolean;
+  autoStatusEmoji: string;
+  antiDelete: boolean;
+  antiDeleteTarget: 'dm' | 'chat';
+  autoTyping: boolean;
+  autoRecord: boolean;
+  autoRead: boolean;
+  alwaysOnline: boolean;
+}
+
+export interface TenantBotTemplatesConfig {
+  connectedMessage: string;
+  menuFooter: string;
+  menuBio: string;
+  socialYoutube: string;
+  socialInstagram: string;
+  socialTiktok: string;
+}
+
+export interface TenantAutoReplyRule {
+  id: string;
+  trigger: string;
+  response: string;
+  matchMode: 'contains' | 'exact';
+  enabled: boolean;
+}
+
+export interface TenantPlanConfig {
+  tier: 'free' | 'pro' | 'vip';
+  maxPairedLimit: number;
+  expiresAt: number | null;
+}
+
+export interface TenantPairedDeviceDetail {
+  phoneNumber: string;
+  isOwnerPhone: boolean;
+  connected: boolean;
+  connectionStatus: string;
+  routedNode: string;
+  processedMessagesCount: number;
+  executedCommandsCount: number;
+  lastActivityAt: number | null;
+  connectedAt: number | null;
+}
+
+export const DEFAULT_TENANT_BEHAVIOR: TenantBotBehaviorConfig = {
+  prefix: '.',
+  botMode: 'public',
+  autoStatusView: false,
+  autoStatusReact: false,
+  autoStatusEmoji: '💚',
+  antiDelete: false,
+  antiDeleteTarget: 'dm',
+  autoTyping: false,
+  autoRecord: false,
+  autoRead: false,
+  alwaysOnline: false,
+};
+
+export const DEFAULT_TENANT_TEMPLATES: TenantBotTemplatesConfig = {
+  connectedMessage: '',
+  menuFooter: '',
+  menuBio: '',
+  socialYoutube: '',
+  socialInstagram: '',
+  socialTiktok: '',
+};
+
+export const DEFAULT_TENANT_PLAN: TenantPlanConfig = {
+  tier: 'free',
+  maxPairedLimit: 2,
+  expiresAt: null,
+};
+
 export interface TenantRuntimeBrand {
   userId: string;
   slug: string;
@@ -86,6 +164,10 @@ export interface TenantRuntimeBrand {
   channelName: string;
   channelForwardingEnabled: boolean;
   customPairingCode?: string;
+  behavior?: TenantBotBehaviorConfig;
+  templates?: TenantBotTemplatesConfig;
+  autoReplyRules?: TenantAutoReplyRule[];
+  plan?: TenantPlanConfig;
 }
 
 export interface AdminTenantRecordSummary {
@@ -113,6 +195,14 @@ export interface AdminTenantRecordSummary {
   createdAt: number;
   updatedAt: number;
   lastError: string;
+  behavior: TenantBotBehaviorConfig;
+  templates: TenantBotTemplatesConfig;
+  autoReplyCount: number;
+  plan: TenantPlanConfig;
+  referredBy: string;
+  referralCount: number;
+  referralBonusSlots: number;
+  effectivePairedLimit: number;
 }
 
 function parseWhatsappConfigJson(raw?: string | null): Record<string, any> {
@@ -131,6 +221,122 @@ export function extractTenantCustomPairingCode(whatsappConfigJson?: string | nul
   if (!raw) return '';
   const clean = sanitizePairingCode(raw);
   return /^[1-9A-HJ-NP-TV-Z]{8}$/.test(clean) ? clean : '';
+}
+
+export function sanitizeTenantBehavior(input?: Partial<TenantBotBehaviorConfig> | null): TenantBotBehaviorConfig {
+  const raw = input && typeof input === 'object' ? input : {};
+  const validPrefixes = new Set(['.', '!', '#', '/']);
+  const rawPrefix = String(raw.prefix || '').trim();
+  const prefix = (validPrefixes.has(rawPrefix) ? rawPrefix : DEFAULT_TENANT_BEHAVIOR.prefix) as TenantBotBehaviorConfig['prefix'];
+  const botMode: 'public' | 'private' = raw.botMode === 'private' ? 'private' : 'public';
+  const antiDeleteTarget: 'dm' | 'chat' = raw.antiDeleteTarget === 'chat' ? 'chat' : 'dm';
+  const rawEmoji = typeof raw.autoStatusEmoji === 'string' ? raw.autoStatusEmoji.trim().slice(0, 12) : '';
+
+  return {
+    prefix,
+    botMode,
+    autoStatusView: Boolean(raw.autoStatusView),
+    autoStatusReact: Boolean(raw.autoStatusReact),
+    autoStatusEmoji: rawEmoji || DEFAULT_TENANT_BEHAVIOR.autoStatusEmoji,
+    antiDelete: Boolean(raw.antiDelete),
+    antiDeleteTarget,
+    autoTyping: Boolean(raw.autoTyping),
+    autoRecord: Boolean(raw.autoRecord),
+    autoRead: Boolean(raw.autoRead),
+    alwaysOnline: Boolean(raw.alwaysOnline),
+  };
+}
+
+export function extractTenantBehavior(whatsappConfigJson?: string | null): TenantBotBehaviorConfig {
+  const parsed = parseWhatsappConfigJson(whatsappConfigJson);
+  return sanitizeTenantBehavior(parsed.behavior);
+}
+
+export function sanitizeTenantTemplates(input?: Partial<TenantBotTemplatesConfig> | null): TenantBotTemplatesConfig {
+  const raw = input && typeof input === 'object' ? input : {};
+  return {
+    connectedMessage: String(raw.connectedMessage || '').trim().slice(0, 900),
+    menuFooter: String(raw.menuFooter || '').trim().slice(0, 140),
+    menuBio: String(raw.menuBio || '').trim().slice(0, 180),
+    socialYoutube: String(raw.socialYoutube || '').trim().slice(0, 160),
+    socialInstagram: String(raw.socialInstagram || '').trim().slice(0, 160),
+    socialTiktok: String(raw.socialTiktok || '').trim().slice(0, 160),
+  };
+}
+
+export function extractTenantTemplates(whatsappConfigJson?: string | null): TenantBotTemplatesConfig {
+  const parsed = parseWhatsappConfigJson(whatsappConfigJson);
+  return sanitizeTenantTemplates(parsed.templates);
+}
+
+export function sanitizeTenantAutoReplyRules(input?: unknown): TenantAutoReplyRule[] {
+  if (!Array.isArray(input)) return [];
+  const rules: TenantAutoReplyRule[] = [];
+  for (const item of input) {
+    if (!item || typeof item !== 'object') continue;
+    const raw = item as Record<string, any>;
+    const trigger = String(raw.trigger || '').trim().slice(0, 80);
+    const response = String(raw.response || '').trim().slice(0, 1200);
+    if (!trigger || !response) continue;
+    const id = String(raw.id || `ar_${crypto.randomBytes(5).toString('hex')}`).trim().slice(0, 40);
+    const matchMode: 'contains' | 'exact' = raw.matchMode === 'exact' ? 'exact' : 'contains';
+    const enabled = raw.enabled !== false;
+    rules.push({ id, trigger, response, matchMode, enabled });
+    if (rules.length >= 50) break;
+  }
+  return rules;
+}
+
+export function extractTenantAutoReplyRules(whatsappConfigJson?: string | null): TenantAutoReplyRule[] {
+  const parsed = parseWhatsappConfigJson(whatsappConfigJson);
+  return sanitizeTenantAutoReplyRules(parsed.autoReplyRules);
+}
+
+export function sanitizeTenantPlan(
+  input?: (Partial<TenantPlanConfig> & { maxPairedNumbers?: number; expiresAt?: number | string | null }) | null
+): TenantPlanConfig & { maxPairedNumbers: number } {
+  const raw = input && typeof input === 'object' ? (input as Record<string, any>) : {};
+  const tier: 'free' | 'pro' | 'vip' =
+    raw.tier === 'pro' ? 'pro' : raw.tier === 'vip' ? 'vip' : 'free';
+  const defaultLimitForTier = tier === 'vip' ? 25 : tier === 'pro' ? 10 : 2;
+  const candidateLimit =
+    raw.maxPairedLimit !== undefined ? Number(raw.maxPairedLimit) : Number(raw.maxPairedNumbers);
+  const maxPairedLimit =
+    Number.isFinite(candidateLimit) && candidateLimit >= 1 && candidateLimit <= 200
+      ? Math.floor(candidateLimit)
+      : defaultLimitForTier;
+
+  let parsedExpires: number | null = null;
+  if (raw.expiresAt !== null && raw.expiresAt !== undefined && raw.expiresAt !== '') {
+    if (typeof raw.expiresAt === 'number') {
+      parsedExpires = raw.expiresAt;
+    } else if (typeof raw.expiresAt === 'string') {
+      const asNum = Number(raw.expiresAt);
+      parsedExpires = Number.isFinite(asNum) && asNum > 0 ? asNum : Date.parse(raw.expiresAt);
+    }
+  }
+  const expiresAt =
+    parsedExpires !== null && Number.isFinite(parsedExpires) && parsedExpires > 0
+      ? Math.floor(parsedExpires)
+      : null;
+  return {
+    tier,
+    maxPairedLimit,
+    maxPairedNumbers: maxPairedLimit,
+    expiresAt,
+  };
+}
+
+export function extractTenantPlan(whatsappConfigJson?: string | null): TenantPlanConfig {
+  const parsed = parseWhatsappConfigJson(whatsappConfigJson);
+  return sanitizeTenantPlan(parsed.plan);
+}
+
+export function extractTenantReferredBy(whatsappConfigJson?: string | null): string {
+  const parsed = parseWhatsappConfigJson(whatsappConfigJson);
+  return typeof parsed.referredBy === 'string'
+    ? parsed.referredBy.trim().toLowerCase().replace(/^@+/, '').slice(0, 40)
+    : '';
 }
 
 export interface TenantThemePreset {
@@ -689,6 +895,10 @@ export class TenantPlatformService {
       for (const row of rows) {
         const effectiveLogoUrl = String(row.page_logo_url || row.logo_url || '').trim();
         const customPairingCode = extractTenantCustomPairingCode(row.whatsapp_config_json);
+        const behavior = extractTenantBehavior(row.whatsapp_config_json);
+        const templates = extractTenantTemplates(row.whatsapp_config_json);
+        const autoReplyRules = extractTenantAutoReplyRules(row.whatsapp_config_json);
+        const plan = extractTenantPlan(row.whatsapp_config_json);
         const brand: TenantRuntimeBrand = {
           userId: row.user_id,
           slug: row.custom_slug,
@@ -702,6 +912,10 @@ export class TenantPlatformService {
           channelName: row.channel_name || row.bot_name || 'Official Channel',
           channelForwardingEnabled: row.channel_forwarding_enabled !== 0,
           ...(customPairingCode ? { customPairingCode } : {}),
+          behavior,
+          templates,
+          autoReplyRules,
+          plan,
         };
 
         const ownerPhone = String(row.whatsapp_number || '').replace(/\D/g, '');
@@ -744,6 +958,10 @@ export class TenantPlatformService {
     if (!row) return null;
     const page = this.getPageCustomization(userId);
     const customPairingCode = extractTenantCustomPairingCode(row.whatsapp_config_json);
+    const behavior = extractTenantBehavior(row.whatsapp_config_json);
+    const templates = extractTenantTemplates(row.whatsapp_config_json);
+    const autoReplyRules = extractTenantAutoReplyRules(row.whatsapp_config_json);
+    const plan = extractTenantPlan(row.whatsapp_config_json);
     return {
       userId: row.user_id,
       slug: row.custom_slug,
@@ -757,6 +975,10 @@ export class TenantPlatformService {
       channelName: row.channel_name || row.bot_name || 'Official Channel',
       channelForwardingEnabled: row.channel_forwarding_enabled !== 0,
       ...(customPairingCode ? { customPairingCode } : {}),
+      behavior,
+      templates,
+      autoReplyRules,
+      plan,
     };
   }
 
@@ -791,6 +1013,10 @@ export class TenantPlatformService {
       ...(cleanCustomCode && /^[1-9A-HJ-NP-TV-Z]{8}$/.test(cleanCustomCode)
         ? { customPairingCode: cleanCustomCode }
         : {}),
+      behavior: sanitizeTenantBehavior(brand.behavior),
+      templates: sanitizeTenantTemplates(brand.templates),
+      autoReplyRules: sanitizeTenantAutoReplyRules(brand.autoReplyRules),
+      plan: sanitizeTenantPlan(brand.plan),
     };
     this.externalPhoneBrands.set(cleanPhone, normalized);
     this.phoneToTenantCache.set(cleanPhone, normalized);
@@ -847,6 +1073,7 @@ export class TenantPlatformService {
     username: string;
     email: string;
     password: string;
+    referredBy?: string;
   }): { user: Omit<TenantUserRecord, 'password_hash'>; token: string } {
     const uVal = validateTenantUsername(params.username);
     if (!uVal.valid) throw new Error(uVal.error);
@@ -880,6 +1107,33 @@ export class TenantPlatformService {
       ? `${uVal.normalized}-${crypto.randomBytes(2).toString('hex')}`
       : uVal.normalized;
 
+    let validReferrerUsername = '';
+    const candidateRef = String(params.referredBy || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^@+/, '');
+    if (candidateRef && candidateRef !== uVal.normalized) {
+      const refUser = this.db
+        .prepare(
+          `SELECT u.username FROM tenant_users u
+           LEFT JOIN bot_configurations b ON b.user_id = u.id
+           WHERE LOWER(u.username) = ? OR LOWER(b.custom_slug) = ?
+           LIMIT 1`
+        )
+        .get(candidateRef, candidateRef) as { username?: string } | undefined;
+      if (refUser?.username && refUser.username.toLowerCase() !== uVal.normalized) {
+        validReferrerUsername = refUser.username.toLowerCase();
+      }
+    }
+
+    const initialConfigJson = JSON.stringify({
+      ...(validReferrerUsername ? { referredBy: validReferrerUsername } : {}),
+      behavior: DEFAULT_TENANT_BEHAVIOR,
+      templates: DEFAULT_TENANT_TEMPLATES,
+      autoReplyRules: [],
+      plan: DEFAULT_TENANT_PLAN,
+    });
+
     const now = Date.now();
     const userId = `usr_${crypto.randomBytes(10).toString('hex')}`;
     const configId = `cfg_${crypto.randomBytes(10).toString('hex')}`;
@@ -910,7 +1164,7 @@ export class TenantPlatformService {
             whatsapp_number, connection_method, whatsapp_config_json,
             channel_url, channel_jid, channel_name, channel_forwarding_enabled,
             custom_slug, wizard_completed, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, '', '', 'cloud_companion', '{}', '', '', '', 1, ?, 0, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, '', '', 'cloud_companion', ?, '', '', '', 1, ?, 0, ?, ?)`
         )
         .run(
           configId,
@@ -918,6 +1172,7 @@ export class TenantPlatformService {
           defaultBotName,
           defaultOwnerName,
           `Official multi-device WhatsApp automation bot powered by ${defaultBotName}.`,
+          initialConfigJson,
           defaultSlug,
           now,
           now
@@ -1079,6 +1334,14 @@ export class TenantPlatformService {
         )
         .all() as Array<Record<string, any>>;
 
+      const referralCountsByUsername = new Map<string, number>();
+      for (const row of rows) {
+        const refBy = extractTenantReferredBy(row.whatsapp_config_json);
+        if (refBy) {
+          referralCountsByUsername.set(refBy, (referralCountsByUsername.get(refBy) || 0) + 1);
+        }
+      }
+
       return rows.map((row) => {
         const cfgJson = parseWhatsappConfigJson(row.whatsapp_config_json);
         const pairedSet = new Set<string>();
@@ -1098,6 +1361,21 @@ export class TenantPlatformService {
           Number(row.conn_updated_at || 0),
           createdAt
         );
+        const usernameLower = String(row.username || '').toLowerCase();
+        const customSlugLower = String(row.custom_slug || '').toLowerCase();
+        const referralCount =
+          (referralCountsByUsername.get(usernameLower) || 0) +
+          (customSlugLower && customSlugLower !== usernameLower
+            ? referralCountsByUsername.get(customSlugLower) || 0
+            : 0);
+        const referralBonusSlots = referralCount;
+        const behavior = extractTenantBehavior(row.whatsapp_config_json);
+        const templates = extractTenantTemplates(row.whatsapp_config_json);
+        const autoReplyRules = extractTenantAutoReplyRules(row.whatsapp_config_json);
+        const plan = extractTenantPlan(row.whatsapp_config_json);
+        const referredBy = extractTenantReferredBy(row.whatsapp_config_json);
+        const effectivePairedLimit = plan.maxPairedLimit + referralBonusSlots;
+
         return {
           userId: String(row.user_id || ''),
           username: String(row.username || ''),
@@ -1123,6 +1401,14 @@ export class TenantPlatformService {
           createdAt,
           updatedAt,
           lastError: String(row.last_error || ''),
+          behavior,
+          templates,
+          autoReplyCount: autoReplyRules.length,
+          plan,
+          referredBy,
+          referralCount,
+          referralBonusSlots,
+          effectivePairedLimit,
         };
       });
     } catch {
@@ -1594,6 +1880,378 @@ export class TenantPlatformService {
     } else {
       this.invalidateCacheAndNotify();
     }
+    this.syncTenantBehaviorToSessionPrefs(userId);
+  }
+
+  public getTenantPairedPhones(userId: string): string[] {
+    const cfg = this.getBotConfigByUserId(userId);
+    if (!cfg) return [];
+    const conn = this.getConnectionRecord(userId);
+    const set = new Set<string>();
+    const ownerPhone = String(cfg.whatsapp_number || '').replace(/\D/g, '');
+    const connPhone = String(conn.connected_phone || '').replace(/\D/g, '');
+    if (connPhone) set.add(connPhone);
+    const parsed = parseWhatsappConfigJson(cfg.whatsapp_config_json);
+    if (Array.isArray(parsed.pairedPhones)) {
+      for (const p of parsed.pairedPhones) {
+        const clean = String(p || '').replace(/\D/g, '');
+        if (clean) set.add(clean);
+      }
+    }
+    if (ownerPhone && set.size === 0 && conn.connection_status === 'connected') {
+      set.add(ownerPhone);
+    }
+    return Array.from(set);
+  }
+
+  /**
+   * Pushes the creator's Behavior & Auto-Reply configuration into botDb per-session feature preferences
+   * for every phone number associated with this creator's bot (owner phone + Link 1 paired phones).
+   */
+  public syncTenantBehaviorToSessionPrefs(userId: string): void {
+    try {
+      const cfg = this.getBotConfigByUserId(userId);
+      if (!cfg) return;
+      const behavior = extractTenantBehavior(cfg.whatsapp_config_json);
+      const autoReplyRules = extractTenantAutoReplyRules(cfg.whatsapp_config_json);
+
+      const phones = new Set<string>(this.getTenantPairedPhones(userId));
+      const ownerPhone = String(cfg.whatsapp_number || '').replace(/\D/g, '');
+      if (ownerPhone) phones.add(ownerPhone);
+
+      for (const phone of phones) {
+        if (!phone) continue;
+        botDb.updateSessionFeaturePrefs(phone, {
+          customPrefix: behavior.prefix,
+          autoStatusView: behavior.autoStatusView,
+          autoStatusReact: behavior.autoStatusReact,
+          autoStatusEmoji: behavior.autoStatusEmoji,
+          antiDelete: behavior.antiDelete,
+          antiDeleteTarget: behavior.antiDeleteTarget,
+          autoTyping: behavior.autoTyping,
+          autoRecord: behavior.autoRecord,
+          autoRead: behavior.autoRead,
+          alwaysOnline: behavior.alwaysOnline,
+          autoReplyRules,
+        });
+        botDb.setSessionBotMode(phone, behavior.botMode, false);
+      }
+    } catch {}
+  }
+
+  public getTenantReferralSummary(userId: string): {
+    referredBy: string;
+    referralCount: number;
+    referralBonusSlots: number;
+    bonusSlots: number;
+    referrals: Array<{ username: string; botName: string; customSlug: string; createdAt: number }>;
+  } {
+    const user = this.getUserById(userId);
+    const cfg = this.getBotConfigByUserId(userId);
+    const referredBy = extractTenantReferredBy(cfg?.whatsapp_config_json);
+    if (!user) {
+      return { referredBy, referralCount: 0, referralBonusSlots: 0, bonusSlots: 0, referrals: [] };
+    }
+    const usernameLower = user.username.toLowerCase();
+    const slugLower = String(cfg?.custom_slug || '').toLowerCase();
+
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT u.username, u.created_at, b.bot_name, b.custom_slug, b.whatsapp_config_json
+           FROM tenant_users u
+           LEFT JOIN bot_configurations b ON b.user_id = u.id
+           WHERE u.id != ?
+           ORDER BY u.created_at DESC`
+        )
+        .all(userId) as Array<{
+          username: string;
+          created_at: number;
+          bot_name?: string;
+          custom_slug?: string;
+          whatsapp_config_json?: string;
+        }>;
+
+      const referrals: Array<{ username: string; botName: string; customSlug: string; createdAt: number }> = [];
+      for (const r of rows) {
+        const ref = extractTenantReferredBy(r.whatsapp_config_json);
+        if (ref && (ref === usernameLower || (slugLower && ref === slugLower))) {
+          referrals.push({
+            username: r.username,
+            botName: r.bot_name || `${r.username.toUpperCase()} MD`,
+            customSlug: r.custom_slug || r.username,
+            createdAt: Number(r.created_at || Date.now()),
+          });
+        }
+      }
+      return {
+        referredBy,
+        referralCount: referrals.length,
+        referralBonusSlots: referrals.length,
+        bonusSlots: referrals.length,
+        referrals,
+      };
+    } catch {
+      return { referredBy, referralCount: 0, referralBonusSlots: 0, bonusSlots: 0, referrals: [] };
+    }
+  }
+
+  public getTenantBotControls(userId: string) {
+    const cfg = this.getBotConfigByUserId(userId);
+    const rawJson = cfg?.whatsapp_config_json || '{}';
+    const behavior = extractTenantBehavior(rawJson);
+    const templates = extractTenantTemplates(rawJson);
+    const autoReplyRules = extractTenantAutoReplyRules(rawJson);
+    const plan = extractTenantPlan(rawJson);
+    const refSummary = this.getTenantReferralSummary(userId);
+    const pairedPhones = this.getTenantPairedPhones(userId);
+    const effectivePairedLimit = plan.maxPairedLimit + refSummary.referralBonusSlots;
+
+    return {
+      behavior,
+      templates,
+      autoReplyRules,
+      plan,
+      referredBy: refSummary.referredBy,
+      referralCount: refSummary.referralCount,
+      referralBonusSlots: refSummary.referralBonusSlots,
+      referrals: refSummary.referrals,
+      pairedPhones,
+      pairedCount: pairedPhones.length,
+      effectivePairedLimit,
+    };
+  }
+
+  public updateTenantBotControls(
+    userId: string,
+    updates: {
+      behavior?: Partial<TenantBotBehaviorConfig>;
+      templates?: Partial<TenantBotTemplatesConfig>;
+      autoReplyRules?: TenantAutoReplyRule[];
+    }
+  ) {
+    const cfg = this.getBotConfigByUserId(userId);
+    if (!cfg) {
+      throw new Error('Bot configuration not found.');
+    }
+    const parsed = parseWhatsappConfigJson(cfg.whatsapp_config_json);
+    const currentBehavior = extractTenantBehavior(cfg.whatsapp_config_json);
+    const currentTemplates = extractTenantTemplates(cfg.whatsapp_config_json);
+    const currentRules = extractTenantAutoReplyRules(cfg.whatsapp_config_json);
+
+    if (updates.behavior !== undefined) {
+      parsed.behavior = sanitizeTenantBehavior({ ...currentBehavior, ...updates.behavior });
+    } else if (!parsed.behavior) {
+      parsed.behavior = currentBehavior;
+    }
+
+    if (updates.templates !== undefined) {
+      parsed.templates = sanitizeTenantTemplates({ ...currentTemplates, ...updates.templates });
+    } else if (!parsed.templates) {
+      parsed.templates = currentTemplates;
+    }
+
+    if (updates.autoReplyRules !== undefined) {
+      parsed.autoReplyRules = sanitizeTenantAutoReplyRules(updates.autoReplyRules);
+    } else if (!parsed.autoReplyRules) {
+      parsed.autoReplyRules = currentRules;
+    }
+
+    this.db
+      .prepare('UPDATE bot_configurations SET whatsapp_config_json = ?, updated_at = ? WHERE user_id = ?')
+      .run(JSON.stringify(parsed), Date.now(), userId);
+
+    this.syncTenantBehaviorToSessionPrefs(userId);
+    this.invalidateCacheAndNotify();
+    return this.getTenantBotControls(userId);
+  }
+
+  public addOrUpdateAutoReplyRule(
+    userId: string,
+    ruleInput: {
+      id?: string;
+      trigger: string;
+      response: string;
+      matchMode?: 'contains' | 'exact';
+      enabled?: boolean;
+    }
+  ): TenantAutoReplyRule[] {
+    const trigger = String(ruleInput.trigger || '').trim().slice(0, 80);
+    const response = String(ruleInput.response || '').trim().slice(0, 1200);
+    if (!trigger) {
+      throw new Error('Trigger keyword or command is required.');
+    }
+    if (!response) {
+      throw new Error('Auto-reply response message is required.');
+    }
+    const cfg = this.getBotConfigByUserId(userId);
+    if (!cfg) throw new Error('Bot configuration not found.');
+    const currentRules = extractTenantAutoReplyRules(cfg.whatsapp_config_json);
+    const matchMode: 'contains' | 'exact' = ruleInput.matchMode === 'exact' ? 'exact' : 'contains';
+    const enabled = ruleInput.enabled !== false;
+
+    const existingIdx = ruleInput.id
+      ? currentRules.findIndex((r) => r.id === ruleInput.id)
+      : currentRules.findIndex((r) => r.trigger.toLowerCase() === trigger.toLowerCase());
+
+    if (existingIdx >= 0) {
+      currentRules[existingIdx] = {
+        id: currentRules[existingIdx].id,
+        trigger,
+        response,
+        matchMode,
+        enabled,
+      };
+    } else {
+      if (currentRules.length >= 50) {
+        throw new Error('Maximum of 50 auto-reply rules reached.');
+      }
+      currentRules.push({
+        id: ruleInput.id || `ar_${crypto.randomBytes(5).toString('hex')}`,
+        trigger,
+        response,
+        matchMode,
+        enabled,
+      });
+    }
+
+    this.updateTenantBotControls(userId, { autoReplyRules: currentRules });
+    return this.getTenantBotControls(userId).autoReplyRules;
+  }
+
+  public deleteAutoReplyRule(userId: string, ruleId: string): TenantAutoReplyRule[] {
+    const cfg = this.getBotConfigByUserId(userId);
+    if (!cfg) throw new Error('Bot configuration not found.');
+    const currentRules = extractTenantAutoReplyRules(cfg.whatsapp_config_json);
+    const nextRules = currentRules.filter((r) => r.id !== ruleId);
+    this.updateTenantBotControls(userId, { autoReplyRules: nextRules });
+    return this.getTenantBotControls(userId).autoReplyRules;
+  }
+
+  public toggleAutoReplyRule(userId: string, ruleId: string, enabled?: boolean): TenantAutoReplyRule[] {
+    const cfg = this.getBotConfigByUserId(userId);
+    if (!cfg) throw new Error('Bot configuration not found.');
+    const currentRules = extractTenantAutoReplyRules(cfg.whatsapp_config_json);
+    const nextRules = currentRules.map((r) =>
+      r.id === ruleId ? { ...r, enabled: enabled !== undefined ? Boolean(enabled) : !r.enabled } : r
+    );
+    this.updateTenantBotControls(userId, { autoReplyRules: nextRules });
+    return this.getTenantBotControls(userId).autoReplyRules;
+  }
+
+  public updateTenantPlanByAdmin(
+    userId: string,
+    planUpdates: {
+      tier?: 'free' | 'pro' | 'vip';
+      maxPairedLimit?: number;
+      maxPairedNumbers?: number;
+      expiresAt?: number | string | null;
+    }
+  ): (AdminTenantRecordSummary & { tier: 'free' | 'pro' | 'vip'; maxPairedNumbers: number }) | null {
+    const cfg = this.getBotConfigByUserId(userId);
+    if (!cfg) {
+      throw new Error('Created bot record not found.');
+    }
+    const parsed = parseWhatsappConfigJson(cfg.whatsapp_config_json);
+    const currentPlan = extractTenantPlan(cfg.whatsapp_config_json);
+    const nextTier: 'free' | 'pro' | 'vip' =
+      planUpdates.tier === 'pro'
+        ? 'pro'
+        : planUpdates.tier === 'vip'
+        ? 'vip'
+        : planUpdates.tier === 'free'
+        ? 'free'
+        : currentPlan.tier;
+
+    const defaultForTier = nextTier === 'vip' ? 25 : nextTier === 'pro' ? 10 : 2;
+    const rawLimitInput =
+      planUpdates.maxPairedLimit !== undefined
+        ? planUpdates.maxPairedLimit
+        : planUpdates.maxPairedNumbers;
+    const nextMaxLimit =
+      rawLimitInput !== undefined
+        ? Number(rawLimitInput)
+        : planUpdates.tier !== undefined && planUpdates.tier !== currentPlan.tier
+        ? defaultForTier
+        : currentPlan.maxPairedLimit;
+
+    const nextExpiresAt =
+      planUpdates.expiresAt !== undefined ? planUpdates.expiresAt : currentPlan.expiresAt;
+
+    parsed.plan = sanitizeTenantPlan({
+      tier: nextTier,
+      maxPairedLimit: nextMaxLimit,
+      expiresAt: nextExpiresAt as any,
+    });
+
+    this.db
+      .prepare('UPDATE bot_configurations SET whatsapp_config_json = ?, updated_at = ? WHERE user_id = ?')
+      .run(JSON.stringify(parsed), Date.now(), userId);
+
+    this.invalidateCacheAndNotify();
+    const row = this.listAllTenantRecordsForAdmin().find((r) => r.userId === userId);
+    if (!row) return null;
+    return {
+      ...row,
+      tier: row.plan.tier,
+      maxPairedNumbers: row.plan.maxPairedLimit,
+    };
+  }
+
+  public checkTenantPairingAllowance(
+    userId: string,
+    phoneNumber: string
+  ): {
+    allowed: boolean;
+    reason?: string;
+    currentCount: number;
+    effectivePairedLimit: number;
+    effectiveLimit: number;
+    tier: 'free' | 'pro' | 'vip';
+  } {
+    const cleanPhone = String(phoneNumber || '').replace(/\D/g, '');
+    const controls = this.getTenantBotControls(userId);
+    const { plan, pairedPhones, effectivePairedLimit } = controls;
+
+    if (plan.expiresAt && Date.now() > plan.expiresAt) {
+      return {
+        allowed: false,
+        reason: `This bot plan (${plan.tier.toUpperCase()}) expired on ${new Date(plan.expiresAt).toLocaleDateString()}. Please contact the platform administrator to extend your creator plan.`,
+        currentCount: pairedPhones.length,
+        effectivePairedLimit,
+        effectiveLimit: effectivePairedLimit,
+        tier: plan.tier,
+      };
+    }
+
+    if (cleanPhone && pairedPhones.includes(cleanPhone)) {
+      return {
+        allowed: true,
+        currentCount: pairedPhones.length,
+        effectivePairedLimit,
+        effectiveLimit: effectivePairedLimit,
+        tier: plan.tier,
+      };
+    }
+
+    if (pairedPhones.length >= effectivePairedLimit) {
+      return {
+        allowed: false,
+        reason: `Device limit reached (${pairedPhones.length}/${effectivePairedLimit} paired numbers on ${plan.tier.toUpperCase()} plan). Remove an inactive number in Studio > Connections or invite friends with your referral link (+1 bonus slot per referral).`,
+        currentCount: pairedPhones.length,
+        effectivePairedLimit,
+        effectiveLimit: effectivePairedLimit,
+        tier: plan.tier,
+      };
+    }
+
+    return {
+      allowed: true,
+      currentCount: pairedPhones.length,
+      effectivePairedLimit,
+      effectiveLimit: effectivePairedLimit,
+      tier: plan.tier,
+    };
   }
 
   // --- Account Management ---
@@ -1856,6 +2514,13 @@ export class TenantPlatformService {
 
     this.cacheBuilt = false;
     this.phoneToTenantCache.clear();
+    if (Array.isArray(parsed.configs)) {
+      for (const c of parsed.configs) {
+        if (c?.user_id) {
+          this.syncTenantBehaviorToSessionPrefs(c.user_id);
+        }
+      }
+    }
     return restored;
   }
 }
@@ -1946,6 +2611,15 @@ export interface TenantRouterDependencies {
     connected: boolean;
     serverName?: string;
   }>;
+  getPhoneSessionDetails?: (phone: string) => {
+    connected?: boolean;
+    connectionStatus?: string;
+    serverName?: string;
+    processedMessagesCount?: number;
+    executedCommandsCount?: number;
+    lastActivityAt?: number | null;
+    connectedAt?: number | null;
+  } | null;
   disconnectPhoneSession: (phone: string) => Promise<void>;
   reconnectPhoneSession: (phone: string) => Promise<void>;
   fetchChannelPreview: (channelUrl: string) => Promise<{
@@ -1960,6 +2634,43 @@ export interface TenantRouterDependencies {
 
 export function createTenantRouter(deps: TenantRouterDependencies): Router {
   const router = Router();
+
+  const buildPairedDevicesList = async (userId: string): Promise<TenantPairedDeviceDetail[]> => {
+    const cfg = tenantPlatform.getBotConfigByUserId(userId);
+    const conn = tenantPlatform.getConnectionRecord(userId);
+    const ownerPhone = String(cfg?.whatsapp_number || '').replace(/\D/g, '');
+    const phones = tenantPlatform.getTenantPairedPhones(userId);
+    const devices: TenantPairedDeviceDetail[] = [];
+
+    for (const phone of phones) {
+      let connected = false;
+      let serverName = conn.routed_node || 'Server 1';
+      try {
+        const live = await deps.checkPhoneLiveStatus(phone);
+        connected = Boolean(live.connected);
+        if (live.serverName) serverName = live.serverName;
+      } catch {}
+      const detail = deps.getPhoneSessionDetails ? deps.getPhoneSessionDetails(phone) : null;
+      if (detail?.connected !== undefined) {
+        connected = connected || Boolean(detail.connected);
+      }
+      if (detail?.serverName) {
+        serverName = detail.serverName;
+      }
+      devices.push({
+        phoneNumber: phone,
+        isOwnerPhone: Boolean(ownerPhone && phone === ownerPhone),
+        connected,
+        connectionStatus: connected ? 'connected' : detail?.connectionStatus || 'standby',
+        routedNode: serverName,
+        processedMessagesCount: Number(detail?.processedMessagesCount || 0),
+        executedCommandsCount: Number(detail?.executedCommandsCount || 0),
+        lastActivityAt: detail?.lastActivityAt ?? null,
+        connectedAt: detail?.connectedAt ?? null,
+      });
+    }
+    return devices;
+  };
 
   const buildTenantBundle = async (userId: string) => {
     const user = tenantPlatform.getUserById(userId);
@@ -1993,14 +2704,23 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       wallpaper_url: pageCustomization.wallpaper_url || '',
     };
 
+    const botControls = tenantPlatform.getTenantBotControls(userId);
+    const pairedDevices = await buildPairedDevicesList(userId);
+
     return {
       user,
       botConfig: botConfig
         ? {
             ...botConfig,
             custom_pairing_code: extractTenantCustomPairingCode(botConfig.whatsapp_config_json),
+            behavior: botControls.behavior,
+            templates: botControls.templates,
+            autoReplyRules: botControls.autoReplyRules,
+            plan: botControls.plan,
           }
         : botConfig,
+      botControls,
+      pairedDevices,
       pageCustomization: normalizedCustomization,
       customization: normalizedCustomization,
       connection,
@@ -2021,7 +2741,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       });
     }
     try {
-      const { username, email, password, confirmPassword } = req.body || {};
+      const { username, email, password, confirmPassword, referredBy, ref } = req.body || {};
       if (confirmPassword !== undefined && password !== confirmPassword) {
         return res.status(400).json({
           success: false,
@@ -2029,7 +2749,12 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
           error: 'Password and confirmation password do not match.',
         });
       }
-      const { token, user } = tenantPlatform.registerUser({ username, email, password });
+      const { token, user } = tenantPlatform.registerUser({
+        username,
+        email,
+        password,
+        referredBy: referredBy || ref || '',
+      });
       deps.syncClusterState();
       const bundle = await buildTenantBundle(user.id);
       return res.status(201).json({
@@ -2478,6 +3203,245 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
     }
   });
 
+  // --- Per-Bot Behavior, Prefix, Templates & No-Code Auto-Replies ---
+
+  router.get('/bot-controls', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const controls = tenantPlatform.getTenantBotControls(userId);
+      const devices = await buildPairedDevicesList(userId);
+      return res.json({
+        success: true,
+        data: {
+          ...controls,
+          pairedDevices: devices,
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Failed to load bot controls.',
+        error: err?.message || 'Failed to load bot controls.',
+      });
+    }
+  });
+
+  router.put('/bot-controls', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const b = req.body || {};
+      tenantPlatform.updateTenantBotControls(userId, {
+        ...(b.behavior !== undefined ? { behavior: b.behavior } : {}),
+        ...(b.templates !== undefined ? { templates: b.templates } : {}),
+        ...(b.autoReplyRules !== undefined ? { autoReplyRules: b.autoReplyRules } : {}),
+      });
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        message: 'Bot controls, templates, and behavior settings saved.',
+        data: bundle,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to save bot controls.',
+        error: err?.message || 'Failed to save bot controls.',
+      });
+    }
+  });
+
+  router.post('/auto-replies', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const b = req.body || {};
+      tenantPlatform.addOrUpdateAutoReplyRule(userId, {
+        id: b.id,
+        trigger: String(b.trigger || ''),
+        response: String(b.response || ''),
+        matchMode: b.matchMode === 'exact' ? 'exact' : 'contains',
+        enabled: b.enabled !== false,
+      });
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        message: 'Auto-reply rule saved.',
+        data: bundle,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to save auto-reply rule.',
+        error: err?.message || 'Failed to save auto-reply rule.',
+      });
+    }
+  });
+
+  router.put('/auto-replies/:ruleId', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const ruleId = String(req.params.ruleId || '').trim();
+      tenantPlatform.toggleAutoReplyRule(userId, ruleId, req.body?.enabled);
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        message: 'Auto-reply rule updated.',
+        data: bundle,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to update auto-reply rule.',
+        error: err?.message || 'Failed to update auto-reply rule.',
+      });
+    }
+  });
+
+  router.delete('/auto-replies/:ruleId', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const ruleId = String(req.params.ruleId || '').trim();
+      tenantPlatform.deleteAutoReplyRule(userId, ruleId);
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        message: 'Auto-reply rule deleted.',
+        data: bundle,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to delete auto-reply rule.',
+        error: err?.message || 'Failed to delete auto-reply rule.',
+      });
+    }
+  });
+
+  // --- Per-Device Controls & Live Usage Stats ---
+
+  router.get('/devices', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const devices = await buildPairedDevicesList(userId);
+      const controls = tenantPlatform.getTenantBotControls(userId);
+      return res.json({
+        success: true,
+        data: {
+          devices,
+          pairedCount: devices.length,
+          effectivePairedLimit: controls.effectivePairedLimit,
+          plan: controls.plan,
+          referralCount: controls.referralCount,
+          referralBonusSlots: controls.referralBonusSlots,
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Failed to load paired devices.',
+        error: err?.message || 'Failed to load paired devices.',
+      });
+    }
+  });
+
+  router.post('/devices/:phone/reconnect', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const cleanPhone = String(req.params.phone || '').replace(/\D/g, '');
+      if (!cleanPhone || !tenantPlatform.isPhonePairedForTenant(userId, cleanPhone)) {
+        return res.status(404).json({
+          success: false,
+          message: 'Device is not registered under your bot.',
+          error: 'Device is not registered under your bot.',
+        });
+      }
+      await deps.reconnectPhoneSession(cleanPhone);
+      tenantPlatform.syncTenantBehaviorToSessionPrefs(userId);
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        message: `Reconnect signal sent for +${cleanPhone}.`,
+        data: bundle,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to reconnect device.',
+        error: err?.message || 'Failed to reconnect device.',
+      });
+    }
+  });
+
+  router.post('/devices/:phone/disconnect', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const cleanPhone = String(req.params.phone || '').replace(/\D/g, '');
+      if (!cleanPhone || !tenantPlatform.isPhonePairedForTenant(userId, cleanPhone)) {
+        return res.status(404).json({
+          success: false,
+          message: 'Device is not registered under your bot.',
+          error: 'Device is not registered under your bot.',
+        });
+      }
+      await deps.disconnectPhoneSession(cleanPhone);
+      const conn = tenantPlatform.getConnectionRecord(userId);
+      if (String(conn.connected_phone || '').replace(/\D/g, '') === cleanPhone) {
+        tenantPlatform.updateConnectionRecord(userId, {
+          connection_status: 'disconnected',
+          last_error: '',
+        });
+      }
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        message: `Device +${cleanPhone} disconnected.`,
+        data: bundle,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to disconnect device.',
+        error: err?.message || 'Failed to disconnect device.',
+      });
+    }
+  });
+
+  router.delete('/devices/:phone', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
+    try {
+      const userId = req.tenantUser!.id;
+      const cleanPhone = String(req.params.phone || '').replace(/\D/g, '');
+      if (!cleanPhone) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid phone number.',
+          error: 'Invalid phone number.',
+        });
+      }
+      try {
+        await deps.disconnectPhoneSession(cleanPhone);
+      } catch {}
+      tenantPlatform.removePhonePairedForTenant(userId, cleanPhone);
+      deps.syncClusterState();
+      const bundle = await buildTenantBundle(userId);
+      return res.json({
+        success: true,
+        message: `Device +${cleanPhone} removed from your bot slots.`,
+        data: bundle,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        message: err?.message || 'Failed to remove device.',
+        error: err?.message || 'Failed to remove device.',
+      });
+    }
+  });
+
   // --- Connection Management (Owner Dashboard) ---
 
   router.get('/connection/status', requireTenantAuth, async (req: TenantAuthedRequest, res: Response) => {
@@ -2517,6 +3481,14 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
           success: false,
           message: phoneVal.error || 'Enter a valid WhatsApp number with country code.',
           error: phoneVal.error || 'Enter a valid WhatsApp number with country code.',
+        });
+      }
+      const allowance = tenantPlatform.checkTenantPairingAllowance(userId, phoneVal.normalized);
+      if (!allowance.allowed) {
+        return res.status(403).json({
+          success: false,
+          message: allowance.reason || 'Device limit reached for your creator plan.',
+          error: allowance.reason || 'Device limit reached for your creator plan.',
         });
       }
       const rawCompanion = String(
@@ -2833,6 +3805,15 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
           success: false,
           message: phoneVal.error || 'Please enter a valid WhatsApp phone number with country code.',
           error: phoneVal.error || 'Please enter a valid WhatsApp phone number with country code.',
+        });
+      }
+
+      const allowance = tenantPlatform.checkTenantPairingAllowance(cfg.user_id, phoneVal.normalized);
+      if (!allowance.allowed) {
+        return res.status(403).json({
+          success: false,
+          message: allowance.reason || 'Device limit reached for this bot.',
+          error: allowance.reason || 'Device limit reached for this bot.',
         });
       }
 

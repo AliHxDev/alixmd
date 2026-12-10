@@ -53,6 +53,7 @@ interface PairingPortalProps {
   status: BotStatus | null;
   onOpenAdmin: () => void;
   onOpenCreateBot?: () => void;
+  onOpenStudio?: () => void;
   isAdminAuthenticated: boolean;
   activePage?: 'home' | 'commands';
   onNavigatePage?: (page: 'home' | 'commands') => void;
@@ -84,12 +85,14 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
   status,
   onOpenAdmin,
   onOpenCreateBot,
+  onOpenStudio,
   isAdminAuthenticated,
   activePage,
   onNavigatePage,
 }) => {
   // Active page inside public portal ('home' = Pairing + 12 Main Commands, 'commands' = Full All-Commands Page)
   const [internalPage, setInternalPage] = useState<'home' | 'commands'>('home');
+  const [openFaqIndex, setOpenFaqIndex] = useState<number | null>(0);
   const portalPage = activePage ?? internalPage;
   const setPortalPage = (nextPage: 'home' | 'commands') => {
     setInternalPage(nextPage);
@@ -921,36 +924,19 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                 </div>
                 <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
                   <span className="text-sm sm:text-base font-extrabold tracking-tight text-slate-900">
-                    MR ALI <span className="text-blue-700">MD</span>
-                  </span>
-                  <span className="hidden min-[355px]:inline-flex items-center gap-0.5 sm:gap-1 rounded-md bg-amber-50 border border-amber-200/90 px-1.5 py-0.5 text-[9px] sm:text-[10px] font-bold text-amber-700 shrink-0">
-                    <Crown className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
-                    VIP
+                    AliXBot · MR ALI <span className="text-blue-700">MD</span>
                   </span>
                 </div>
               </a>
 
               {/* Zone 2: Clean Inline Desktop Navigation */}
               <nav
-                className="hidden md:flex items-center gap-7 text-xs font-semibold text-slate-600"
+                className="hidden md:flex items-center gap-6 text-xs font-semibold text-slate-600"
                 aria-label="Primary navigation"
               >
-                <a href="#pairing" className="hover:text-blue-700 transition-colors whitespace-nowrap">
-                  Pairing Studio
+                <a href="#pairing" className="hover:text-blue-700 transition-colors whitespace-nowrap shrink-0">
+                  Pair Bot
                 </a>
-                <a href="#cluster" className="hover:text-blue-700 transition-colors whitespace-nowrap">
-                  Live Servers
-                </a>
-                <a href="#commands" className="hover:text-blue-700 transition-colors whitespace-nowrap">
-                  Main Commands
-                </a>
-                <button
-                  type="button"
-                  onClick={() => openCommandsPage('All')}
-                  className="text-blue-700 hover:text-indigo-700 font-bold transition-colors whitespace-nowrap cursor-pointer"
-                >
-                  All {FEI_COMMANDS_CATALOG.length} Commands →
-                </button>
                 <a
                   href={buildMountedPath('/create')}
                   onClick={(e) => {
@@ -959,12 +945,44 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                       onOpenCreateBot();
                     }
                   }}
-                  className="sigma-primary-btn px-3.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap shadow-sm"
+                  className="hover:text-blue-700 font-bold text-slate-900 transition-colors whitespace-nowrap shrink-0"
+                >
+                  Create Own Bot
+                </a>
+                <a href="#how-to-create" className="hover:text-blue-700 transition-colors whitespace-nowrap shrink-0">
+                  How to Create
+                </a>
+                <a href="#features" className="hover:text-blue-700 transition-colors whitespace-nowrap shrink-0">
+                  Features
+                </a>
+                <button
+                  type="button"
+                  onClick={() => openCommandsPage('All')}
+                  className="text-blue-700 hover:text-indigo-700 font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  All {FEI_COMMANDS_CATALOG.length} Commands
+                </button>
+              </nav>
+
+              {/* Zone 3: Primary CTA Action */}
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={buildMountedPath('/studio')}
+                  onClick={(e) => {
+                    if (onOpenStudio) {
+                      e.preventDefault();
+                      onOpenStudio();
+                    } else if (onOpenCreateBot) {
+                      e.preventDefault();
+                      onOpenCreateBot();
+                    }
+                  }}
+                  className="sigma-primary-btn px-3.5 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-sm"
                 >
                   <Sparkles className="w-3.5 h-3.5 text-emerald-300" />
-                  <span>ALIX Studio</span>
+                  <span>Open Studio</span>
                 </a>
-              </nav>
+              </div>
             </div>
 
             {/* Mobile Quick Navigation Strip */}
@@ -973,10 +991,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
               aria-label="Mobile quick navigation"
             >
               <a href="#pairing" className="hover:text-blue-700 whitespace-nowrap shrink-0 py-0.5">
-                Pairing
-              </a>
-              <a href="#cluster" className="hover:text-blue-700 whitespace-nowrap shrink-0 py-0.5">
-                Live Servers
+                Pair Bot
               </a>
               <a
                 href={buildMountedPath('/create')}
@@ -988,14 +1003,20 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                 }}
                 className="text-indigo-700 font-extrabold whitespace-nowrap shrink-0 py-0.5"
               >
-                ALIX Studio →
+                Create Own Bot
+              </a>
+              <a href="#how-to-create" className="hover:text-blue-700 whitespace-nowrap shrink-0 py-0.5">
+                How to Create
+              </a>
+              <a href="#features" className="hover:text-blue-700 whitespace-nowrap shrink-0 py-0.5">
+                Features
               </a>
               <button
                 type="button"
                 onClick={() => openCommandsPage('All')}
                 className="text-blue-700 font-bold whitespace-nowrap shrink-0 py-0.5 cursor-pointer"
               >
-                All {FEI_COMMANDS_CATALOG.length} Cmds →
+                {FEI_COMMANDS_CATALOG.length} Cmds →
               </button>
             </nav>
           </header>
@@ -1010,20 +1031,19 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
               {/* Left Column: Brand Headline, VIP Founder Card, Guided Steps */}
               <div className="space-y-4 sm:space-y-5 min-w-0">
                 <div className="inline-flex items-center gap-2 text-[11px] sm:text-xs font-bold text-blue-700 max-w-full">
-                  <span className="h-2.5 w-2.5 rounded-full bg-emerald-500 anim-2d-radar-dot shrink-0" />
                   <span className="break-words leading-snug">
                     {isBotConnected
-                      ? 'Cloud Bot Engine Online · 24/7 Multi-Device Ready'
-                      : 'Baileys v7 Multi-Device · 24/7 Cloud Sync'}
+                      ? '24/7 Cloud Online · AliXBot (MR ALI MD) Multi-Device Engine'
+                      : 'Baileys v7 Multi-Device · 24/7 Cloud Sync · alixbot.site'}
                   </span>
                 </div>
 
                 <div className="space-y-2">
                   <h1 className="portal-hero-title font-extrabold text-slate-900">
-                    Pair Your WhatsApp <span className="text-blue-700">in Seconds.</span>
+                    MR ALI MD — Pair Your <span className="text-blue-700">WhatsApp MD Bot</span> in Seconds.
                   </h1>
                   <p className="portal-hero-lead text-slate-600">
-                    Generate an encrypted 8-digit pairing code or scan a live QR session with automatic multi-server load balancing.
+                    Connect instantly using an encrypted 8-digit pairing code or live QR scanner, or launch your own custom branded WhatsApp MD Bot free in AliXBot Studio by Ali Gillani.
                   </p>
                 </div>
 
@@ -2239,16 +2259,273 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                 </div>
               </div>
             </section>
+            {/* 7. Indexable On-Page SEO Section: Features Showcase */}
+            <section
+              id="features"
+              aria-labelledby="features-heading"
+              className="portal-surface-card rounded-2xl p-5 sm:p-7 space-y-5 scroll-mt-24"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 border-b border-slate-100 pb-4">
+                <div className="space-y-1">
+                  <span className="text-xs font-bold text-blue-700">
+                    AliXBot · MR ALI MD Capabilities
+                  </span>
+                  <h2
+                    id="features-heading"
+                    className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900"
+                  >
+                    Why Choose MR ALI MD WhatsApp Multi-Device Bot
+                  </h2>
+                </div>
+                <a
+                  href={buildMountedPath('/create')}
+                  onClick={(e) => {
+                    if (onOpenCreateBot) {
+                      e.preventDefault();
+                      onOpenCreateBot();
+                    }
+                  }}
+                  className="sigma-primary-btn px-4 py-2.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <PlusCircle className="w-4 h-4 text-emerald-300" />
+                  <span>Create Your Own Bot Free</span>
+                </a>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {[
+                  {
+                    num: '01.',
+                    title: '8-Digit Pairing Code & Live QR Scanner',
+                    desc: 'Link WhatsApp or WhatsApp Business in seconds with an encrypted 8-character pairing code or live QR code without needing a second phone.',
+                  },
+                  {
+                    num: '02.',
+                    title: '24/7 Cloud Hosting & Multi-Server Cluster',
+                    desc: 'Automatic smart load balancing across dedicated cloud server nodes keeps your WhatsApp MD Bot online 24/7 even when your phone is switched off.',
+                  },
+                  {
+                    num: '03.',
+                    title: 'Gemini & ChatGPT AI Assistant',
+                    desc: 'Built-in conversational AI commands (.ai, .gpt, .gemini, .imagine) for instant research, coding help, translation, and image generation inside WhatsApp.',
+                  },
+                  {
+                    num: '04.',
+                    title: 'YouTube, TikTok & Instagram Downloaders',
+                    desc: 'High-speed media downloaders (.ytmp4, .ytmp3, .tiktok, .igdl, .fb, .play) fetch HD videos, reels, and audio tracks directly into your chat.',
+                  },
+                  {
+                    num: '05.',
+                    title: 'Sticker Maker & View-Once Recovery',
+                    desc: 'Turn any photo, video, or text into custom WhatsApp stickers (.sticker, .take) and manage view-once media (.vv) and anti-delete recovery.',
+                  },
+                  {
+                    num: '06.',
+                    title: 'Anti-Link Group Protection & Admin Tools',
+                    desc: 'Automated group moderation with anti-link protection, welcome alerts, tagall/hidetag announcements, mute/unmute controls, and admin safeguards.',
+                  },
+                ].map((feat) => (
+                  <article
+                    key={feat.num}
+                    className="rounded-2xl border border-slate-200/85 bg-slate-50/70 p-4 sm:p-5 space-y-2"
+                  >
+                    <span className="font-mono text-xs font-extrabold text-blue-700">
+                      {feat.num}
+                    </span>
+                    <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
+                      {feat.title}
+                    </h3>
+                    <p className="text-xs text-slate-600 leading-relaxed">{feat.desc}</p>
+                  </article>
+                ))}
+              </div>
+            </section>
+
+            {/* 8. Indexable On-Page SEO Section: Step-by-Step Guide (How to Create Your Own WhatsApp MD Bot) */}
+            <section
+              id="how-to-create"
+              aria-labelledby="howto-heading"
+              className="portal-surface-card rounded-2xl p-5 sm:p-7 space-y-5 scroll-mt-24"
+            >
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-100 pb-4">
+                <div className="space-y-1">
+                  <span className="text-xs font-bold text-emerald-700">
+                    No-Code Multi-Tenant Bot Builder · alixbot.site/create
+                  </span>
+                  <h2
+                    id="howto-heading"
+                    className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900"
+                  >
+                    How to Create Your Own WhatsApp MD Bot
+                  </h2>
+                  <p className="text-xs sm:text-sm text-slate-600">
+                    Launch your own branded WhatsApp Multi-Device Bot with custom menu picture, channel forwarding, custom pairing code, and private Studio controls in 5 simple steps.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                  <a
+                    href={buildMountedPath('/create')}
+                    onClick={(e) => {
+                      if (onOpenCreateBot) {
+                        e.preventDefault();
+                        onOpenCreateBot();
+                      }
+                    }}
+                    className="sigma-primary-btn px-4 py-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Sparkles className="w-4 h-4 text-emerald-300" />
+                    <span>Start 5-Step Bot Builder</span>
+                  </a>
+                  <a
+                    href={buildMountedPath('/studio')}
+                    onClick={(e) => {
+                      if (onOpenStudio) {
+                        e.preventDefault();
+                        onOpenStudio();
+                      } else if (onOpenCreateBot) {
+                        e.preventDefault();
+                        onOpenCreateBot();
+                      }
+                    }}
+                    className="rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-4 py-2.5 text-xs font-bold text-slate-900 inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <span>Open Studio</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </a>
+                </div>
+              </div>
+
+              <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+                {[
+                  {
+                    step: 'Step 01',
+                    title: 'Create Free Account',
+                    text: 'Register on alixbot.site/create with your username and email to unlock your isolated bot workspace.',
+                  },
+                  {
+                    step: 'Step 02',
+                    title: 'Set Bot Name & Slug',
+                    text: 'Choose your custom Bot Name, Owner Name, and public pairing URL (alixbot.site/pair/your-bot).',
+                  },
+                  {
+                    step: 'Step 03',
+                    title: 'Custom Pairing Code',
+                    text: 'Enter your owner WhatsApp number and optionally set a custom 8-character pairing code of your choice.',
+                  },
+                  {
+                    step: 'Step 04',
+                    title: 'Menu Picture & Channel',
+                    text: 'Upload your custom Bot Menu Picture and link your WhatsApp Channel so every command shows your branding.',
+                  },
+                  {
+                    step: 'Step 05',
+                    title: 'Manage in Studio',
+                    text: 'Customize your prefix (. / ! / #), Public/Private mode, custom connected message, and keyword auto-replies.',
+                  },
+                ].map((item) => (
+                  <li
+                    key={item.step}
+                    className="rounded-2xl border border-slate-200/85 bg-white p-4 space-y-1.5 flex flex-col justify-between"
+                  >
+                    <div className="space-y-1.5">
+                      <span className="font-mono text-xs font-extrabold text-blue-700 block">
+                        {item.step}
+                      </span>
+                      <h3 className="text-sm font-extrabold text-slate-900">{item.title}</h3>
+                      <p className="text-xs text-slate-600 leading-relaxed">{item.text}</p>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </section>
+
+            {/* 9. Indexable On-Page SEO Section: Frequently Asked Questions (FAQ Accordion) */}
+            <section
+              id="faq"
+              aria-labelledby="faq-heading"
+              className="portal-surface-card rounded-2xl p-5 sm:p-7 space-y-4 scroll-mt-24"
+            >
+              <div className="space-y-1 border-b border-slate-100 pb-4">
+                <span className="text-xs font-bold text-blue-700">
+                  Frequently Asked Questions
+                </span>
+                <h2
+                  id="faq-heading"
+                  className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900"
+                >
+                  Everything About MR ALI MD &amp; Creating Your Own WhatsApp MD Bot
+                </h2>
+              </div>
+
+              <div className="divide-y divide-slate-200/80">
+                {[
+                  {
+                    q: 'What is MR ALI MD (Ali Gillani WhatsApp MD Bot)?',
+                    a: 'MR ALI MD (hosted on alixbot.site and created by Ali Gillani) is a 24/7 cloud-powered WhatsApp Multi-Device (MD) automation platform featuring 200+ built-in commands across AI assistants, media downloaders, sticker makers, and group management—plus a free multi-tenant Studio where anyone can create their own branded WhatsApp bot.',
+                  },
+                  {
+                    q: 'How to create my own WhatsApp MD Bot for free?',
+                    a: 'Simply open alixbot.site/create, sign up for a free creator account, and complete the 5-step bot builder. You can upload your own bot menu picture, attach your WhatsApp Channel, pick a custom 8-character pairing code, and customize prefixes, auto-replies, and connected welcome messages from your private Studio dashboard.',
+                  },
+                  {
+                    q: 'How do I connect using an 8-digit WhatsApp pairing code?',
+                    a: 'Select WhatsApp or WhatsApp Business in the Pairing Studio above, enter your phone number with country code (e.g. 923001234567), and click Get 8-Digit Code. Then open WhatsApp on your phone → Linked Devices → Link a Device → Link with phone number instead, and type the 8-character code.',
+                  },
+                  {
+                    q: 'Is AliXBot safe and does it run 24/7?',
+                    a: 'Yes. AliXBot connects through WhatsApp’s official Linked Devices multi-device protocol with isolated workspace credentials and automatic multi-server load balancing, keeping your bot active 24/7 in the cloud without draining your phone battery.',
+                  },
+                ].map((faq, idx) => {
+                  const isOpen = openFaqIndex === idx;
+                  return (
+                    <div key={faq.q} className="py-3.5 first:pt-1 last:pb-1">
+                      <button
+                        type="button"
+                        aria-expanded={isOpen}
+                        onClick={() => setOpenFaqIndex(isOpen ? null : idx)}
+                        className="w-full flex items-center justify-between gap-4 text-left text-sm sm:text-base font-extrabold text-slate-900 hover:text-blue-700 transition-colors cursor-pointer"
+                      >
+                        <span>{faq.q}</span>
+                        {isOpen ? (
+                          <ChevronUp className="w-4 h-4 text-blue-700 shrink-0" />
+                        ) : (
+                          <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+                        )}
+                      </button>
+                      {isOpen && (
+                        <p className="mt-2 text-xs sm:text-sm text-slate-600 leading-relaxed pr-6">
+                          {faq.a}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
           </main>
 
-          {/* 7. Clean Full-Width Footer Bar */}
-          <footer className="border-t border-slate-200/80 bg-white/80 py-5 mt-6 anim-2d-enter anim-2d-delay-5">
-            <div className="mx-auto max-w-[1060px] px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-2.5 sm:gap-3 text-xs text-slate-500 text-center sm:text-left">
-              <div className="flex items-center justify-center gap-2 font-bold text-slate-800">
+          {/* 10. Clean Full-Width Footer Bar with Author Attribution to aligillani.dev */}
+          <footer className="border-t border-slate-200/80 bg-white/90 py-6 mt-6 anim-2d-enter anim-2d-delay-5">
+            <div className="mx-auto max-w-[1060px] px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600 text-center sm:text-left">
+              <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 font-bold text-slate-900">
                 <Shield className="w-4 h-4 text-blue-700 shrink-0" />
-                <span>MR ALI MD · VIP WhatsApp Control Suite</span>
+                <span>AliXBot (MR ALI MD) · WhatsApp MD Bot Pairing &amp; Creator Studio</span>
               </div>
               <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5">
+                <a
+                  href={buildMountedPath('/create')}
+                  onClick={(e) => {
+                    if (onOpenCreateBot) {
+                      e.preventDefault();
+                      onOpenCreateBot();
+                    }
+                  }}
+                  className="hover:text-blue-700 font-semibold transition-colors whitespace-nowrap"
+                >
+                  Create Own Bot
+                </a>
+                <span className="text-slate-300" aria-hidden="true">·</span>
                 <button
                   type="button"
                   onClick={() => openCommandsPage('All')}
@@ -2257,7 +2534,17 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                   All {FEI_COMMANDS_CATALOG.length} Commands
                 </button>
                 <span className="text-slate-300" aria-hidden="true">·</span>
-                <span className="whitespace-nowrap">© 2026 MR ALI</span>
+                <span className="whitespace-nowrap">
+                  Built by{' '}
+                  <a
+                    href="https://aligillani.dev"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-extrabold text-slate-900 hover:text-blue-700 underline underline-offset-2"
+                  >
+                    Ali Gillani
+                  </a>
+                </span>
               </div>
             </div>
           </footer>

@@ -140,6 +140,42 @@ export default function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
+  // Dynamically update canonical link, og:url, and document.title per active route
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const canonicalBase = 'https://alixbot.site';
+    let canonicalPath = '/';
+    let pageTitle =
+      'AliXBot (MR ALI MD) — WhatsApp MD Bot Pairing & Create Your Own WhatsApp MD Bot | Ali Gillani';
+
+    if (viewMode === 'tenant-create') {
+      canonicalPath = '/create';
+      pageTitle =
+        'Create Your Own WhatsApp MD Bot Free — AliXBot Studio (MR ALI MD) | Ali Gillani';
+    } else if (viewMode === 'tenant-dashboard') {
+      canonicalPath = '/studio';
+      pageTitle =
+        'AliXBot Studio Dashboard — Manage Your Custom WhatsApp MD Bot | Ali Gillani';
+    } else if (viewMode === 'tenant-pair' && pairSlug) {
+      canonicalPath = `/pair/${pairSlug}`;
+      pageTitle = `Pair ${pairSlug.toUpperCase()} WhatsApp MD Bot — AliXBot Studio | Ali Gillani`;
+    } else if (viewMode === 'commands') {
+      canonicalPath = '/#commands';
+      pageTitle =
+        'MR ALI MD WhatsApp Bot Commands Directory (200+ Commands) — AliXBot | Ali Gillani';
+    }
+
+    document.title = pageTitle;
+    const canonicalEl = document.getElementById('canonical-link') as HTMLLinkElement | null;
+    if (canonicalEl) {
+      canonicalEl.href = `${canonicalBase}${canonicalPath}`;
+    }
+    const ogUrlEl = document.getElementById('og-url-meta') as HTMLMetaElement | null;
+    if (ogUrlEl) {
+      ogUrlEl.content = `${canonicalBase}${canonicalPath}`;
+    }
+  }, [viewMode, pairSlug]);
+
   // Verify Tenant Session
   const checkTenantAuth = useCallback(
     async (tokenToCheck?: string | null) => {
@@ -381,7 +417,8 @@ export default function App() {
     typeof window !== 'undefined' &&
     (Boolean((window as any).__HIDE_DEPLOY_BAR__) ||
       window.location.hostname.includes('herokuapp.com') ||
-      window.location.hostname.includes('aligillani.dev'));
+      window.location.hostname.includes('aligillani.dev') ||
+      window.location.hostname.includes('alixbot.site'));
 
   const renderDeploySetupBar = () => {
     if (isStandaloneVercelPortal) return null;
@@ -620,6 +657,7 @@ export default function App() {
           status={status}
           onOpenAdmin={() => navigateRoute('admin', '/bot/admin')}
           onOpenCreateBot={() => navigateRoute('tenant-create', '/create')}
+          onOpenStudio={() => navigateRoute('tenant-dashboard', '/studio')}
           isAdminAuthenticated={isAdminAuthenticated}
           activePage={viewMode === 'commands' ? 'commands' : 'home'}
           onNavigatePage={(page) => setViewMode(page === 'commands' ? 'commands' : 'portal')}

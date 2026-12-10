@@ -73,14 +73,42 @@ export function formatConnectionWelcomeMessage(options: {
   prefix?: string;
   channelUrl?: string;
   isTenantBrand?: boolean;
+  customConnectedMessage?: string;
+  menuFooter?: string;
+  menuBio?: string;
 } = {}): string {
   const botName = (options.botName || 'MR ALI MD').trim() || 'MR ALI MD';
   const ownerName = (options.ownerName || botName).trim() || botName;
   const p = options.prefix || '.';
   const cleanChannelUrl = (options.channelUrl || '').trim();
   const isTenant = Boolean(options.isTenantBrand);
+  const customMsg = (options.customConnectedMessage || '').trim();
+  const customFooter = (options.menuFooter || '').trim();
+  const customBio = (options.menuBio || '').trim();
 
-  if (!isTenant && botName === 'MR ALI MD' && p === '.' && !cleanChannelUrl) {
+  if (customMsg) {
+    const rendered = customMsg
+      .replace(/\{botName\}/gi, botName)
+      .replace(/\{bot\}/gi, botName)
+      .replace(/\{ownerName\}/gi, ownerName)
+      .replace(/\{owner\}/gi, ownerName)
+      .replace(/\{prefix\}/gi, p)
+      .replace(/\{channelUrl\}/gi, cleanChannelUrl || 'Not configured');
+    const footerLine = customFooter ? `✦ _${customFooter}_` : `✦ _Powered by ${botName}_`;
+    return [
+      `╭───〔 ✦ *${botName.toUpperCase()}* ✦ 〕`,
+      `│ 🟢 *Status:* Connected`,
+      `│ 👑 *Owner:* ${ownerName}`,
+      `╰─────────────────`,
+      ``,
+      rendered,
+      ``,
+      `➤ Type *${p}menu* • *${p}swipemenu* • *${p}pair* • *${p}mode*`,
+      footerLine,
+    ].join('\n');
+  }
+
+  if (!isTenant && botName === 'MR ALI MD' && p === '.' && !cleanChannelUrl && !customFooter && !customBio) {
     return CONNECTION_WELCOME_MESSAGE;
   }
 
@@ -88,18 +116,24 @@ export function formatConnectionWelcomeMessage(options: {
     `╭───〔 ✦ *${botName.toUpperCase()}* ✦ 〕`,
     `│ 🟢 *Status:* Connected`,
     `│ 👑 *Owner:* ${ownerName}`,
+  ];
+  if (customBio) {
+    lines.push(`│ ✨ *Bio:* ${customBio}`);
+  }
+  lines.push(
     `│ 🌐 *Mode:* Public (change via *${p}private* / *${p}public*)`,
     `│ ⚙️ *System:* Active 24/7`,
-    `│ 📦 *Commands:* ${FEI_COMMANDS_CATALOG.length} Ready`,
-  ];
+    `│ 📦 *Commands:* ${FEI_COMMANDS_CATALOG.length} Ready`
+  );
   if (cleanChannelUrl) {
     lines.push(`│ 📢 *Channel:* ${cleanChannelUrl}`);
   }
+  const footerLine = customFooter ? `✦ _${customFooter}_` : `✦ _Powered by ${botName}_`;
   lines.push(
     `╰─────────────────`,
     ``,
     `➤ Type *${p}menu* • *${p}swipemenu* • *${p}pair* • *${p}mode*`,
-    `✦ _Powered by ${botName}_`
+    footerLine
   );
   return lines.join('\n');
 }
@@ -259,6 +293,10 @@ export function getMenuMessage(
     uptime?: string;
     status?: string;
     footer?: string;
+    menuBio?: string;
+    socialYoutube?: string;
+    socialInstagram?: string;
+    socialTiktok?: string;
     channelUrl?: string;
     isTenantBrand?: boolean;
   } = {}
@@ -268,8 +306,9 @@ export function getMenuMessage(
   const botName = options.botName || settings.bot_name || 'ALI-MD BOT';
   const ownerName = options.ownerName || settings.owner_name || 'ALI-MD Owner';
   const uptime = options.uptime || '0s';
+  const customFooterText = (options.footer || '').trim();
   const footer =
-    options.footer ||
+    customFooterText ||
     (options.isTenantBrand ? `⚡ Powered by ${botName}` : settings.response_footer || '⚡ Powered by ALI-MD BOT');
   const now = new Date();
   const dateStr = formatBotLocalDate(now);
@@ -356,6 +395,9 @@ export function getMenuMessage(
   let menu = `╭───〔 ✦ *${botName.toUpperCase()}* ✦ 〕───⊷\n`;
   menu += `│ 👋 Hello, *${userName}*!\n`;
   menu += `│ 👑 *Owner:* ${ownerName}\n`;
+  if (options.menuBio && options.menuBio.trim()) {
+    menu += `│ ✨ *Bio:* ${options.menuBio.trim()}\n`;
+  }
   menu += `│ ⚡ *Prefix:* [ ${prefix} ]  •  🟢 *Status:* Online\n`;
   menu += `│ ⏱️ *Uptime:* ${uptime}\n`;
   menu += `│ 📦 *Commands:* ${totalCommands} (${totalCategories} Categories)\n`;
@@ -380,6 +422,18 @@ export function getMenuMessage(
   menu += `│ ▸ *${prefix}menu all* — View all ${totalCommands} commands\n`;
   menu += `│ ▸ *${prefix}mybot* — View active automation settings\n`;
   menu += `╰─────────────────────────⊷\n\n`;
+
+  const cleanYt = (options.socialYoutube || '').trim();
+  const cleanIg = (options.socialInstagram || '').trim();
+  const cleanTt = (options.socialTiktok || '').trim();
+  if (cleanYt || cleanIg || cleanTt) {
+    menu += `╭───〔 🌐 *CREATOR SOCIALS* 〕───⊷\n`;
+    if (cleanYt) menu += `│ ▶️ *YouTube:* ${cleanYt}\n`;
+    if (cleanIg) menu += `│ 📸 *Instagram:* ${cleanIg}\n`;
+    if (cleanTt) menu += `│ 🎵 *TikTok:* ${cleanTt}\n`;
+    menu += `╰─────────────────────────⊷\n\n`;
+  }
+
   const rawConfiguredChannelLink = (settings.menu_forward_channel_link || '').trim();
   const explicitChannelUrl = (options.channelUrl || '').trim();
   const activeChannelUrl = options.isTenantBrand
@@ -395,8 +449,12 @@ export function getMenuMessage(
   if (activeChannelUrl) {
     menu += `📢 *Official Channel:* ${activeChannelUrl}\n\n`;
   }
-  const cleanFooter = footer.replace(/^(?:⚡\s*)?(?:Powered\s+by\s+)?/i, '').trim() || botName;
-  menu += `> ⚡ *Powered by ${cleanFooter}*`;
+  if (customFooterText) {
+    menu += `> ⚡ *${customFooterText.replace(/^⚡\s*/, '')}*`;
+  } else {
+    const cleanFooter = footer.replace(/^(?:⚡\s*)?(?:Powered\s+by\s+)?/i, '').trim() || botName;
+    menu += `> ⚡ *Powered by ${cleanFooter}*`;
+  }
 
   return menu.trim();
 }
@@ -1431,6 +1489,7 @@ export function handleCommand(
     remoteJid?: string;
     senderJid?: string;
     ownerPhone?: string;
+    prefix?: string;
     prefixOverride?: string;
     botNameOverride?: string;
     ownerNameOverride?: string;
@@ -1450,6 +1509,7 @@ export function handleCommand(
     remoteJid?: string;
     senderJid?: string;
     ownerPhone?: string;
+    prefix?: string;
     prefixOverride?: string;
     botNameOverride?: string;
     ownerNameOverride?: string;
@@ -1469,6 +1529,7 @@ export function handleCommand(
     remoteJid?: string;
     senderJid?: string;
     ownerPhone?: string;
+    prefix?: string;
     prefixOverride?: string;
     botNameOverride?: string;
     ownerNameOverride?: string;
@@ -1478,7 +1539,15 @@ export function handleCommand(
   if (!rawText || typeof rawText !== 'string') return null;
 
   const settings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
-  const configuredPrefix = options.prefixOverride || settings.prefix || '.';
+  const tenantBrand = tenantPlatform.resolveTenantBrandByPhone(
+    options.ownerPhone || (options.sock as any)?.__sessionPhoneOverride || options.sock?.user?.id
+  );
+  const configuredPrefix =
+    options.prefixOverride ||
+    options.prefix ||
+    tenantBrand?.behavior?.prefix ||
+    settings.prefix ||
+    '.';
   const trimmed = rawText.trim();
   const resolved = resolveIncomingCommand(trimmed, configuredPrefix);
   if (!resolved) {
@@ -1515,9 +1584,6 @@ export function handleCommand(
     ? (Date.now() - options.startTime) / 1000
     : process.uptime();
   const formattedUptime = formatUptime(uptimeSec);
-  const tenantBrand = tenantPlatform.resolveTenantBrandByPhone(
-    options.ownerPhone || (options.sock as any)?.__sessionPhoneOverride || options.sock?.user?.id
-  );
   const botName = options.botNameOverride || tenantBrand?.botName || settings.bot_name || 'ALI-MD BOT';
   const ownerName = options.ownerNameOverride || tenantBrand?.ownerName || settings.owner_name || 'ALI-MD Owner';
   const isTenantBrand = Boolean(tenantBrand);
@@ -2318,6 +2384,11 @@ export function handleCommand(
         botName,
         ownerName,
         uptime: formattedUptime,
+        footer: tenantBrand?.templates?.menuFooter,
+        menuBio: tenantBrand?.templates?.menuBio,
+        socialYoutube: tenantBrand?.templates?.socialYoutube,
+        socialInstagram: tenantBrand?.templates?.socialInstagram,
+        socialTiktok: tenantBrand?.templates?.socialTiktok,
         channelUrl: effectiveTenantChannelUrl,
         isTenantBrand,
       })
@@ -2388,6 +2459,11 @@ export function handleCommand(
           botName,
           ownerName,
           uptime: formattedUptime,
+          footer: tenantBrand?.templates?.menuFooter,
+          menuBio: tenantBrand?.templates?.menuBio,
+          socialYoutube: tenantBrand?.templates?.socialYoutube,
+          socialInstagram: tenantBrand?.templates?.socialInstagram,
+          socialTiktok: tenantBrand?.templates?.socialTiktok,
           channelUrl: effectiveTenantChannelUrl,
           isTenantBrand,
         })
@@ -2553,6 +2629,25 @@ export function handleCommand(
           })
         );
       }
+      const tenantCustomCmdRule = tenantBrand?.autoReplyRules?.find(
+        (r) =>
+          r.enabled &&
+          r.trigger
+            .trim()
+            .toLowerCase()
+            .replace(/^[.!#/]+/, '') === cmd.toLowerCase()
+      );
+      if (tenantCustomCmdRule) {
+        return finalizeTextReply(
+          renderTemplate(tenantCustomCmdRule.response, {
+            sender: userName,
+            uptime: formattedUptime,
+            botName,
+            prefix: configuredPrefix,
+            ownerName,
+          })
+        );
+      }
       return `⚠️ Command *${configuredPrefix}${cmd}* not recognized.\nType *${configuredPrefix}menu* or *${configuredPrefix}swipemenu* to view available commands.`;
     })();
   }
@@ -2564,6 +2659,26 @@ export function handleCommand(
   if (dynamicCmd) {
     return finalizeTextReply(
       renderTemplate(dynamicCmd.response, {
+        sender: userName,
+        uptime: formattedUptime,
+        botName,
+        prefix: configuredPrefix,
+        ownerName,
+      })
+    );
+  }
+
+  const tenantCustomCmdRule = tenantBrand?.autoReplyRules?.find(
+    (r) =>
+      r.enabled &&
+      r.trigger
+        .trim()
+        .toLowerCase()
+        .replace(/^[.!#/]+/, '') === cmd.toLowerCase()
+  );
+  if (tenantCustomCmdRule) {
+    return finalizeTextReply(
+      renderTemplate(tenantCustomCmdRule.response, {
         sender: userName,
         uptime: formattedUptime,
         botName,

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   AlertCircle,
+  Award,
   Bot,
   Check,
   CheckCircle2,
@@ -17,17 +18,23 @@ import {
   MessageSquare,
   Moon,
   Palette,
+  Plus,
   Power,
   RefreshCw,
   Save,
   Settings,
   ShieldCheck,
+  Sliders,
+  Smartphone,
+  Sparkles,
   Sun,
   Trash2,
   Upload,
   User,
+  Users,
   Wifi,
   WifiOff,
+  Zap,
 } from 'lucide-react';
 import { apiFetch, buildMountedPath } from '../../config/backendUrl';
 import {
@@ -39,6 +46,12 @@ import {
   TenantPublicPairPage,
   type PublicTenantPayload,
 } from './TenantPublicPairPage';
+import type {
+  TenantBotBehaviorConfig,
+  TenantBotTemplatesConfig,
+  TenantAutoReplyRule,
+  TenantPairedDeviceDetail,
+} from '../../types';
 
 interface TenantDashboardProps {
   token: string;
@@ -53,6 +66,7 @@ interface TenantDashboardProps {
 type DashboardSection =
   | 'overview'
   | 'bot-settings'
+  | 'bot-controls'
   | 'customization'
   | 'channel'
   | 'connection'
@@ -139,6 +153,29 @@ const DEFAULT_PRESETS: ThemePreset[] = [
   },
 ];
 
+const DEFAULT_BEHAVIOR_STATE: TenantBotBehaviorConfig = {
+  prefix: '.',
+  botMode: 'public',
+  autoStatusView: false,
+  autoStatusReact: false,
+  autoStatusEmoji: '❤️',
+  antiDelete: true,
+  antiDeleteTarget: 'dm',
+  autoTyping: false,
+  autoRecord: false,
+  autoRead: false,
+  alwaysOnline: false,
+};
+
+const DEFAULT_TEMPLATES_STATE: TenantBotTemplatesConfig = {
+  connectedMessage: '',
+  menuFooter: '',
+  menuBio: '',
+  socialYoutube: '',
+  socialInstagram: '',
+  socialTiktok: '',
+};
+
 export const TenantDashboard: React.FC<TenantDashboardProps> = ({
   token,
   bundle,
@@ -166,6 +203,27 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     bundle?.botConfig?.custom_pairing_code || ''
   );
   const [logoUrl, setLogoUrl] = useState<string>(bundle?.botConfig?.logo_url || '');
+
+  // Per-Bot Behavior, Custom Templates & Auto-Reply Rules State
+  const [behavior, setBehavior] = useState<TenantBotBehaviorConfig>(
+    bundle?.botControls?.behavior || DEFAULT_BEHAVIOR_STATE
+  );
+  const [templates, setTemplates] = useState<TenantBotTemplatesConfig>(
+    bundle?.botControls?.templates || DEFAULT_TEMPLATES_STATE
+  );
+  const [autoReplyRules, setAutoReplyRules] = useState<TenantAutoReplyRule[]>(
+    Array.isArray(bundle?.botControls?.autoReplyRules) ? bundle.botControls.autoReplyRules : []
+  );
+  const [newRuleTrigger, setNewRuleTrigger] = useState<string>('');
+  const [newRuleResponse, setNewRuleResponse] = useState<string>('');
+  const [newRuleMatchMode, setNewRuleMatchMode] = useState<'contains' | 'exact'>('contains');
+  const [autoReplySaving, setAutoReplySaving] = useState<boolean>(false);
+
+  // Paired Devices & Live Stats State
+  const [pairedDevices, setPairedDevices] = useState<TenantPairedDeviceDetail[]>(
+    Array.isArray(bundle?.pairedDevices) ? bundle.pairedDevices : []
+  );
+  const [deviceActionPhone, setDeviceActionPhone] = useState<string | null>(null);
 
   // Pairing Website Customization State
   const [pageTitle, setPageTitle] = useState<string>(
@@ -288,6 +346,21 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     setChannelUrl(bundle.botConfig?.channel_url || '');
     setChannelForwarding(bundle.botConfig?.channel_forwarding_enabled !== 0);
 
+    if (bundle.botControls) {
+      if (bundle.botControls.behavior) {
+        setBehavior({ ...DEFAULT_BEHAVIOR_STATE, ...bundle.botControls.behavior });
+      }
+      if (bundle.botControls.templates) {
+        setTemplates({ ...DEFAULT_TEMPLATES_STATE, ...bundle.botControls.templates });
+      }
+      if (Array.isArray(bundle.botControls.autoReplyRules)) {
+        setAutoReplyRules(bundle.botControls.autoReplyRules);
+      }
+    }
+    if (Array.isArray(bundle.pairedDevices)) {
+      setPairedDevices(bundle.pairedDevices);
+    }
+
     if (bundle.customization) {
       setPageTitle(bundle.customization.page_title || '');
       setPageHeading(bundle.customization.page_heading || '');
@@ -321,12 +394,21 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
 
   const fetchLiveConnectionStatus = useCallback(async () => {
     try {
-      const res = await apiFetch('/api/tenants/connection/status', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const json = await res.json().catch(() => ({}));
-      if (res.ok && json.success && json.data) {
-        setConnStatus(json.data);
+      const [statusRes, devicesRes] = await Promise.all([
+        apiFetch('/api/tenants/connection/status', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        apiFetch('/api/tenants/devices', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      ]);
+      const statusJson = await statusRes.json().catch(() => ({}));
+      if (statusRes.ok && statusJson.success && statusJson.data) {
+        setConnStatus(statusJson.data);
+      }
+      const devicesJson = await devicesRes.json().catch(() => ({}));
+      if (devicesRes.ok && devicesJson.success && devicesJson.data?.devices) {
+        setPairedDevices(devicesJson.data.devices);
       }
     } catch {
       // ignore transient poll errors
@@ -596,6 +678,205 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     }
   };
 
+  // Save Per-Bot Behavior & Custom Templates
+  const handleSaveBotControls = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setSaving(true);
+    try {
+      const res = await apiFetch('/api/tenants/bot-controls', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          behavior,
+          templates,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.message || json.error || 'Could not save bot controls.');
+      }
+      onBundleUpdated(json.data);
+      showNotice('Bot behavior, prefix, and message templates saved & synced to active sessions!');
+    } catch (err: any) {
+      showNotice(err?.message || 'Error saving bot controls.', 'error');
+      triggerShake();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Add Auto-Reply / Custom Command Rule
+  const handleAddAutoReplyRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newRuleTrigger.trim() || !newRuleResponse.trim()) {
+      showNotice('Enter both a trigger keyword/command and an auto-reply message.', 'error');
+      triggerShake();
+      return;
+    }
+    setAutoReplySaving(true);
+    try {
+      const res = await apiFetch('/api/tenants/auto-replies', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          trigger: newRuleTrigger.trim(),
+          response: newRuleResponse.trim(),
+          matchMode: newRuleMatchMode,
+          enabled: true,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.message || json.error || 'Failed to add auto-reply rule.');
+      }
+      onBundleUpdated(json.data);
+      setNewRuleTrigger('');
+      setNewRuleResponse('');
+      showNotice('Auto-reply / custom command rule added!');
+    } catch (err: any) {
+      showNotice(err?.message || 'Error adding auto-reply rule.', 'error');
+      triggerShake();
+    } finally {
+      setAutoReplySaving(false);
+    }
+  };
+
+  const handleToggleAutoReplyRule = async (ruleId: string, enabled: boolean) => {
+    setAutoReplySaving(true);
+    try {
+      const res = await apiFetch(`/api/tenants/auto-replies/${encodeURIComponent(ruleId)}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ enabled }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.message || 'Could not toggle rule.');
+      }
+      onBundleUpdated(json.data);
+      showNotice(enabled ? 'Auto-reply rule enabled.' : 'Auto-reply rule paused.');
+    } catch (err: any) {
+      showNotice(err?.message || 'Error updating rule.', 'error');
+    } finally {
+      setAutoReplySaving(false);
+    }
+  };
+
+  const handleDeleteAutoReplyRule = async (ruleId: string) => {
+    setAutoReplySaving(true);
+    try {
+      const res = await apiFetch(`/api/tenants/auto-replies/${encodeURIComponent(ruleId)}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.message || 'Could not delete rule.');
+      }
+      onBundleUpdated(json.data);
+      showNotice('Auto-reply rule deleted.');
+    } catch (err: any) {
+      showNotice(err?.message || 'Error deleting rule.', 'error');
+    } finally {
+      setAutoReplySaving(false);
+    }
+  };
+
+  // Per-Device Reconnect / Disconnect / Remove Actions
+  const handleDeviceReconnect = async (phone: string) => {
+    setDeviceActionPhone(phone);
+    setConnPairCode(null);
+    try {
+      const res = await apiFetch(`/api/tenants/devices/${encodeURIComponent(phone)}/reconnect`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({}),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.message || json.error || 'Could not reconnect device.');
+      }
+      if (json.data?.code) {
+        setConnPairCode(json.data.code);
+      }
+      if (json.data?.bundle) {
+        onBundleUpdated(json.data.bundle);
+      }
+      showNotice(`Pairing code generated for +${phone}! Enter it in WhatsApp Linked Devices.`);
+      void fetchLiveConnectionStatus();
+    } catch (err: any) {
+      showNotice(err?.message || 'Device reconnect failed.', 'error');
+    } finally {
+      setDeviceActionPhone(null);
+    }
+  };
+
+  const handleDeviceDisconnect = async (phone: string) => {
+    setDeviceActionPhone(phone);
+    try {
+      const res = await apiFetch(`/api/tenants/devices/${encodeURIComponent(phone)}/disconnect`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({}),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.message || json.error || 'Could not disconnect device.');
+      }
+      if (json.data?.bundle) {
+        onBundleUpdated(json.data.bundle);
+      }
+      showNotice(`Device +${phone} disconnected.`);
+      void fetchLiveConnectionStatus();
+    } catch (err: any) {
+      showNotice(err?.message || 'Device disconnect failed.', 'error');
+    } finally {
+      setDeviceActionPhone(null);
+    }
+  };
+
+  const handleDeviceRemove = async (phone: string) => {
+    setDeviceActionPhone(phone);
+    try {
+      const res = await apiFetch(`/api/tenants/devices/${encodeURIComponent(phone)}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.message || json.error || 'Could not remove device.');
+      }
+      if (json.data?.bundle) {
+        onBundleUpdated(json.data.bundle);
+      }
+      showNotice(`Device +${phone} removed from your paired slots.`);
+      void fetchLiveConnectionStatus();
+    } catch (err: any) {
+      showNotice(err?.message || 'Error removing device.', 'error');
+    } finally {
+      setDeviceActionPhone(null);
+    }
+  };
+
   // Account Settings Actions
   const handleUpdateProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -774,7 +1055,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
   const usernameHandle = bundle?.user?.username || 'creator';
   const slug = customSlug || bundle?.botConfig?.custom_slug || usernameHandle || 'bot';
   const originUrl =
-    typeof window !== 'undefined' ? window.location.origin : 'https://aligillani.dev';
+    typeof window !== 'undefined' ? window.location.origin : 'https://alixbot.site';
   const publicPairUrl = `${originUrl}${buildMountedPath(`/pair/${slug}`)}`;
   const studioUrl = `${originUrl}${buildMountedPath('/dashboard')}`;
   const referralCreateUrl = `${originUrl}${buildMountedPath('/create')}?ref=${encodeURIComponent(usernameHandle)}`;
@@ -815,6 +1096,21 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     },
   };
 
+  const planTier = (bundle?.botControls?.plan?.tier || 'free').toUpperCase();
+  const basePairedLimit = Number(bundle?.botControls?.plan?.maxPairedNumbers || 2);
+  const referralCount = Number(bundle?.botControls?.referralCount || 0);
+  const referralBonusSlots = Number(bundle?.botControls?.referralBonusSlots || 0);
+  const effectivePairedLimit = Number(
+    bundle?.botControls?.effectivePairedLimit || basePairedLimit + referralBonusSlots
+  );
+  const referredCreatorsList: Array<{
+    userId: string;
+    username: string;
+    botName: string;
+    slug: string;
+    createdAt: string;
+  }> = Array.isArray(bundle?.botControls?.referrals) ? bundle.botControls.referrals : [];
+
   const navItems: Array<{
     id: DashboardSection;
     label: string;
@@ -822,16 +1118,12 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
   }> = [
     { id: 'overview', label: 'Bots & Referrals', icon: <LayoutDashboard className="w-4 h-4" /> },
     { id: 'bot-settings', label: 'Bot Settings', icon: <Settings className="w-4 h-4" /> },
+    { id: 'bot-controls', label: 'Bot Controls', icon: <Sliders className="w-4 h-4" /> },
     { id: 'customization', label: 'Web Settings', icon: <Palette className="w-4 h-4" /> },
     { id: 'channel', label: 'Channel', icon: <MessageSquare className="w-4 h-4" /> },
     { id: 'connection', label: 'Connections', icon: <Wifi className="w-4 h-4" /> },
     { id: 'account', label: 'Account', icon: <User className="w-4 h-4" /> },
   ];
-
-  const activeTabIndex = Math.max(
-    0,
-    navItems.findIndex((n) => n.id === activeSection)
-  );
 
   return (
     <div className="sigma-studio-canvas min-h-screen text-[#0F172A] flex flex-col selection:bg-[#4338CA] selection:text-white">
@@ -882,10 +1174,10 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="font-extrabold text-sm sm:text-base tracking-tight text-[#0F172A] truncate">
-                    ALIX CLOUD
+                    AliXBot Studio
                   </span>
                   <span className="hidden md:inline-block text-[11px] font-semibold text-[#64748B] border-l border-slate-300 pl-2">
-                    Studio
+                    alixbot.site
                   </span>
                 </div>
                 <p className="text-[11px] text-[#64748B] truncate">
@@ -922,19 +1214,14 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
 
       {/* Main Centered Studio Container (max-w-6xl mx-auto w-full) */}
       <main className="relative z-10 flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-5 pb-12 space-y-6">
-        {/* Centered Studio Tabs with Sliding Indicator on Desktop */}
+        {/* Centered Studio Tabs */}
         <div className="sigma-glass-card rounded-2xl p-1.5">
-          {/* Desktop 6-Column Sliding Bar */}
+          {/* Desktop 7-Column Bar */}
           <div
             role="tablist"
             aria-label="Studio Sections"
-            className="hidden md:grid md:grid-cols-6 relative"
+            className="hidden md:grid md:grid-cols-7 gap-1"
           >
-            <div
-              aria-hidden="true"
-              className="absolute top-0 bottom-0 left-0 w-1/6 rounded-xl bg-[#0F172A] shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
-              style={{ transform: `translateX(${activeTabIndex * 100}%)` }}
-            />
             {navItems.map((item) => {
               const isActive = activeSection === item.id;
               return (
@@ -947,12 +1234,14 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                     setActiveSection(item.id);
                     setFieldErrors({});
                   }}
-                  className={`relative z-10 min-h-[44px] px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors duration-200 cursor-pointer whitespace-nowrap ${
-                    isActive ? 'text-white' : 'text-[#334155] hover:text-[#0F172A]'
+                  className={`min-h-[44px] px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all duration-150 cursor-pointer whitespace-nowrap min-w-0 ${
+                    isActive
+                      ? 'bg-[#0F172A] text-white shadow-sm'
+                      : 'text-[#334155] hover:text-[#0F172A] hover:bg-slate-100/80'
                   }`}
                 >
-                  {item.icon}
-                  <span>{item.label}</span>
+                  <span className="shrink-0">{item.icon}</span>
+                  <span className="truncate">{item.label}</span>
                 </button>
               );
             })}
@@ -1024,7 +1313,10 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                     WhatsApp:{' '}
                     <span className="font-semibold text-emerald-300 tabular-nums">
                       +{whatsappNumber || 'Not configured'}
-                    </span>
+                    </span>{' '}
+                    · Prefix:{' '}
+                    <span className="font-mono font-bold text-indigo-200">{behavior.prefix}</span> (
+                    {behavior.botMode.toUpperCase()})
                   </p>
                 </div>
               </div>
@@ -1032,11 +1324,19 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
               <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setActiveSection('customization')}
+                  onClick={() => setActiveSection('bot-controls')}
                   className="px-4 min-h-[44px] rounded-xl bg-white text-[#0F172A] hover:bg-indigo-50 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-all duration-200 hover:-translate-y-0.5 shadow-sm"
                 >
-                  <Palette className="w-3.5 h-3.5 text-[#4338CA]" />
-                  <span>Customize Web Settings</span>
+                  <Sliders className="w-3.5 h-3.5 text-[#4338CA]" />
+                  <span>Bot Controls</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveSection('customization')}
+                  className="px-4 min-h-[44px] rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Palette className="w-3.5 h-3.5 text-emerald-300" />
+                  <span>Web Settings</span>
                 </button>
                 <button
                   type="button"
@@ -1074,7 +1374,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 <div className="text-xs text-[#334155] truncate">
                   {bundle?.botConfig?.custom_pairing_code
                     ? `Code: ${formatPairingCode(bundle.botConfig.custom_pairing_code)}`
-                    : `Theme: ${presetKey}`}
+                    : `Prefix: ${behavior.prefix} · Mode: ${behavior.botMode.toUpperCase()}`}
                 </div>
               </div>
 
@@ -1092,12 +1392,14 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
 
               <div className="sigma-glass-card alix-card-lift alix-stagger-3 rounded-2xl p-4 space-y-1">
                 <div className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
-                  Workspace Scope
+                  Plan &amp; Device Slots
                 </div>
                 <div className="text-base font-extrabold text-[#059669] tabular-nums">
-                  100% Isolated
+                  {planTier} · {pairedDevices.length} / {effectivePairedLimit} Devices
                 </div>
-                <div className="text-xs text-[#334155]">Dedicated branding &amp; sessions</div>
+                <div className="text-xs text-[#334155]">
+                  Base {basePairedLimit} + {referralBonusSlots} referral bonus
+                </div>
               </div>
             </div>
 
@@ -1146,17 +1448,35 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-extrabold uppercase tracking-wider text-[#059669] inline-flex items-center gap-1.5">
                     <Gift className="w-3.5 h-3.5" />
-                    <span>Creator Referral Link</span>
+                    <span>Creator Referral Link (+1 Slot / Referral)</span>
                   </span>
-                  <ShieldCheck className="w-4 h-4 text-[#4338CA]" />
+                  <span className="text-xs font-extrabold text-[#4338CA] tabular-nums">
+                    {referralCount} Referrals (+{referralBonusSlots} Slots)
+                  </span>
                 </div>
                 <div className="text-sm font-bold text-[#0F172A] break-all">
                   {referralCreateUrl}
                 </div>
                 <p className="text-xs text-[#334155]">
-                  Invite creators to launch their own bot under your referral handle{' '}
-                  <strong className="text-[#0F172A]">@{usernameHandle}</strong>.
+                  Every creator who launches a bot via{' '}
+                  <strong className="text-[#0F172A]">@{usernameHandle}</strong> automatically
+                  unlocks <strong>+1 bonus device pairing slot</strong> for your bot.
                 </p>
+                {referredCreatorsList.length > 0 && (
+                  <div className="p-2.5 rounded-xl bg-emerald-50/80 border border-emerald-200/80 text-xs text-emerald-900 space-y-1">
+                    <div className="font-bold">Referred Bot Creators:</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {referredCreatorsList.slice(0, 6).map((item) => (
+                        <span
+                          key={item.userId}
+                          className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold text-[11px]"
+                        >
+                          @{item.username} ({item.botName})
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <button
                     type="button"
@@ -1478,6 +1798,585 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
               </button>
             </div>
           </form>
+        )}
+
+        {/* ================= TAB 2.5: BOT CONTROLS, TEMPLATES & AUTO-REPLIES ================= */}
+        {activeSection === 'bot-controls' && (
+          <div key="tab-bot-controls" className="space-y-6 sigma-panel-enter">
+            {/* Section 1: Per-Bot Behavior & Prefix Controls */}
+            <form
+              noValidate
+              onSubmit={handleSaveBotControls}
+              className={`sigma-glass-card rounded-3xl p-6 sm:p-8 space-y-6 ${
+                shakeSection ? 'sigma-shake' : ''
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-xl font-extrabold text-[#0F172A]">
+                    Per-Bot Behavior &amp; Prefix Controls
+                  </h2>
+                  <p className="text-xs sm:text-sm text-[#334155] mt-1">
+                    Configure default command prefix, public vs private access mode, and automated
+                    WhatsApp behaviors for every number paired under your bot.
+                  </p>
+                </div>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="sigma-primary-btn px-5 min-h-[44px] rounded-xl font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {saving ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Save className="w-4 h-4" />
+                  )}
+                  <span>Save Behavior &amp; Templates</span>
+                </button>
+              </div>
+
+              {/* Command Prefix & Bot Access Mode */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                <div className="p-4 rounded-2xl bg-white border border-slate-200 space-y-3">
+                  <div>
+                    <div className="text-xs font-extrabold uppercase tracking-wider text-[#0F172A]">
+                      Command Prefix
+                    </div>
+                    <p className="text-xs text-[#64748B] mt-0.5">
+                      Choose the symbol used to trigger commands like{' '}
+                      <code className="font-mono font-bold text-[#4338CA]">
+                        {behavior.prefix}menu
+                      </code>{' '}
+                      or{' '}
+                      <code className="font-mono font-bold text-[#4338CA]">
+                        {behavior.prefix}ping
+                      </code>
+                      .
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-4 gap-2">
+                    {(['.', '!', '#', '/'] as const).map((pref) => {
+                      const active = behavior.prefix === pref;
+                      return (
+                        <button
+                          key={pref}
+                          type="button"
+                          onClick={() => setBehavior((prev) => ({ ...prev, prefix: pref }))}
+                          className={`min-h-[44px] rounded-xl font-mono text-base font-black border transition cursor-pointer ${
+                            active
+                              ? 'bg-[#0F172A] text-white border-[#0F172A] shadow-sm'
+                              : 'bg-[#F8FAFC] text-[#334155] border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {pref}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-white border border-slate-200 space-y-3">
+                  <div>
+                    <div className="text-xs font-extrabold uppercase tracking-wider text-[#0F172A]">
+                      Command Access Mode
+                    </div>
+                    <p className="text-xs text-[#64748B] mt-0.5">
+                      Control whether everyone in chats can use commands or only the paired owner.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setBehavior((prev) => ({ ...prev, botMode: 'public' }))}
+                      className={`min-h-[44px] px-3 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                        behavior.botMode === 'public'
+                          ? 'bg-[#059669] text-white border-[#059669] shadow-sm'
+                          : 'bg-[#F8FAFC] text-[#334155] border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      Public (Everyone)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBehavior((prev) => ({ ...prev, botMode: 'private' }))}
+                      className={`min-h-[44px] px-3 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                        behavior.botMode === 'private'
+                          ? 'bg-[#4338CA] text-white border-[#4338CA] shadow-sm'
+                          : 'bg-[#F8FAFC] text-[#334155] border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      Private (Owner Only)
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Automated Feature Toggles */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                <label className="p-4 rounded-2xl bg-white border border-slate-200 flex items-start gap-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={behavior.autoStatusView}
+                    onChange={(e) =>
+                      setBehavior((p) => ({ ...p, autoStatusView: e.target.checked }))
+                    }
+                    className="mt-1 w-4 h-4 rounded accent-[#4338CA]"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-[#0F172A]">Auto Status View</div>
+                    <div className="text-[11px] text-[#64748B] mt-0.5">
+                      Automatically view contact WhatsApp statuses immediately.
+                    </div>
+                  </div>
+                </label>
+
+                <div className="p-4 rounded-2xl bg-white border border-slate-200 space-y-2">
+                  <label className="flex items-start gap-3 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={behavior.autoStatusReact}
+                      onChange={(e) =>
+                        setBehavior((p) => ({ ...p, autoStatusReact: e.target.checked }))
+                      }
+                      className="mt-1 w-4 h-4 rounded accent-[#4338CA]"
+                    />
+                    <div className="flex-1">
+                      <div className="text-xs font-bold text-[#0F172A]">Auto Status React</div>
+                      <div className="text-[11px] text-[#64748B] mt-0.5">
+                        React to contact statuses with your custom emoji.
+                      </div>
+                    </div>
+                  </label>
+                  <div className="flex items-center gap-2 pl-7">
+                    <span className="text-[11px] font-bold text-[#64748B]">Emoji:</span>
+                    <input
+                      type="text"
+                      aria-label="Auto Status React Emoji"
+                      maxLength={8}
+                      value={behavior.autoStatusEmoji}
+                      onChange={(e) =>
+                        setBehavior((p) => ({ ...p, autoStatusEmoji: e.target.value || '❤️' }))
+                      }
+                      className="sigma-input w-20 px-2.5 py-1 rounded-lg text-xs text-center"
+                    />
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-white border border-slate-200 space-y-2">
+                  <label className="flex items-start gap-3 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={behavior.antiDelete}
+                      onChange={(e) => setBehavior((p) => ({ ...p, antiDelete: e.target.checked }))}
+                      className="mt-1 w-4 h-4 rounded accent-[#4338CA]"
+                    />
+                    <div className="flex-1">
+                      <div className="text-xs font-bold text-[#0F172A]">Anti-Delete Recovery</div>
+                      <div className="text-[11px] text-[#64748B] mt-0.5">
+                        Recover deleted messages and forward them automatically.
+                      </div>
+                    </div>
+                  </label>
+                  <div className="flex items-center gap-2 pl-7">
+                    <span className="text-[11px] font-bold text-[#64748B]">Target:</span>
+                    <select
+                      aria-label="Anti-Delete Recovery Target"
+                      value={behavior.antiDeleteTarget}
+                      onChange={(e) =>
+                        setBehavior((p) => ({
+                          ...p,
+                          antiDeleteTarget: e.target.value === 'chat' ? 'chat' : 'dm',
+                        }))
+                      }
+                      className="sigma-input px-2.5 py-1 rounded-lg text-xs font-semibold"
+                    >
+                      <option value="dm">Owner Private DM</option>
+                      <option value="chat">Same Chat</option>
+                    </select>
+                  </div>
+                </div>
+
+                <label className="p-4 rounded-2xl bg-white border border-slate-200 flex items-start gap-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={behavior.autoTyping}
+                    onChange={(e) => setBehavior((p) => ({ ...p, autoTyping: e.target.checked }))}
+                    className="mt-1 w-4 h-4 rounded accent-[#4338CA]"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-[#0F172A]">Auto-Typing Indicator</div>
+                    <div className="text-[11px] text-[#64748B] mt-0.5">
+                      Show typing presence when messages arrive.
+                    </div>
+                  </div>
+                </label>
+
+                <label className="p-4 rounded-2xl bg-white border border-slate-200 flex items-start gap-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={behavior.autoRecord}
+                    onChange={(e) => setBehavior((p) => ({ ...p, autoRecord: e.target.checked }))}
+                    className="mt-1 w-4 h-4 rounded accent-[#4338CA]"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-[#0F172A]">
+                      Auto-Recording Indicator
+                    </div>
+                    <div className="text-[11px] text-[#64748B] mt-0.5">
+                      Show voice recording presence on incoming chats.
+                    </div>
+                  </div>
+                </label>
+
+                <label className="p-4 rounded-2xl bg-white border border-slate-200 flex items-start gap-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={behavior.autoRead}
+                    onChange={(e) => setBehavior((p) => ({ ...p, autoRead: e.target.checked }))}
+                    className="mt-1 w-4 h-4 rounded accent-[#4338CA]"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-[#0F172A]">Auto-Read (Blue Tick)</div>
+                    <div className="text-[11px] text-[#64748B] mt-0.5">
+                      Mark incoming WhatsApp messages as read automatically.
+                    </div>
+                  </div>
+                </label>
+
+                <label className="p-4 rounded-2xl bg-white border border-slate-200 flex items-start gap-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={behavior.alwaysOnline}
+                    onChange={(e) => setBehavior((p) => ({ ...p, alwaysOnline: e.target.checked }))}
+                    className="mt-1 w-4 h-4 rounded accent-[#4338CA]"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-[#0F172A]">Always Online Presence</div>
+                    <div className="text-[11px] text-[#64748B] mt-0.5">
+                      Maintain available presence while session is connected.
+                    </div>
+                  </div>
+                </label>
+              </div>
+
+              {/* Section 2: Custom Connected & Menu Message Editor */}
+              <div className="pt-4 border-t border-slate-200/80 space-y-5">
+                <div>
+                  <h3 className="text-lg font-extrabold text-[#0F172A]">
+                    Custom Connected &amp; Menu Message Editor
+                  </h3>
+                  <p className="text-xs sm:text-sm text-[#334155] mt-1">
+                    Personalize the &ldquo;Bot Connected&rdquo; message sent when any user links
+                    via <span className="font-semibold text-[#4338CA]">/pair/{slug}</span>, plus
+                    your custom bio, social links, and menu footer inside{' '}
+                    <code className="font-mono font-bold text-[#0F172A]">{behavior.prefix}menu</code>
+                    .
+                  </p>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="ctrl-connected-msg"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
+                      Custom &ldquo;Bot Connected&rdquo; Welcome Text (Optional)
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(['{botName}', '{ownerName}', '{prefix}', '{channelUrl}'] as const).map(
+                        (tokenTag) => (
+                          <button
+                            key={tokenTag}
+                            type="button"
+                            onClick={() =>
+                              setTemplates((prev) => ({
+                                ...prev,
+                                connectedMessage: `${prev.connectedMessage}${
+                                  prev.connectedMessage ? ' ' : ''
+                                }${tokenTag}`,
+                              }))
+                            }
+                            className="px-2 py-0.5 rounded-md bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-[11px] font-mono font-bold text-[#4338CA] cursor-pointer"
+                          >
+                            +{tokenTag}
+                          </button>
+                        )
+                      )}
+                    </div>
+                  </div>
+                  <textarea
+                    id="ctrl-connected-msg"
+                    rows={3}
+                    value={templates.connectedMessage}
+                    onChange={(e) =>
+                      setTemplates((p) => ({ ...p, connectedMessage: e.target.value }))
+                    }
+                    placeholder="Example: Welcome to *{botName}* by {ownerName}! Type *{prefix}menu* to explore all commands."
+                    className="sigma-input w-full p-3.5 rounded-xl text-sm"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="ctrl-menu-bio"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
+                      Menu Bio / Creator Tagline
+                    </label>
+                    <input
+                      id="ctrl-menu-bio"
+                      type="text"
+                      value={templates.menuBio}
+                      onChange={(e) => setTemplates((p) => ({ ...p, menuBio: e.target.value }))}
+                      placeholder="e.g. Official Multi-Device Automation by Ali"
+                      className="sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="ctrl-menu-footer"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
+                      Custom Menu Footer Signature
+                    </label>
+                    <input
+                      id="ctrl-menu-footer"
+                      type="text"
+                      value={templates.menuFooter}
+                      onChange={(e) => setTemplates((p) => ({ ...p, menuFooter: e.target.value }))}
+                      placeholder={`e.g. Powered by ${botName || 'My Bot'} • 2026`}
+                      className="sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="ctrl-social-yt"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
+                      YouTube Link (Shown in .menu)
+                    </label>
+                    <input
+                      id="ctrl-social-yt"
+                      type="url"
+                      value={templates.socialYoutube}
+                      onChange={(e) =>
+                        setTemplates((p) => ({ ...p, socialYoutube: e.target.value }))
+                      }
+                      placeholder="https://youtube.com/@yourchannel"
+                      className="sigma-input w-full px-4 min-h-[46px] rounded-xl text-xs"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="ctrl-social-ig"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
+                      Instagram Link (Shown in .menu)
+                    </label>
+                    <input
+                      id="ctrl-social-ig"
+                      type="url"
+                      value={templates.socialInstagram}
+                      onChange={(e) =>
+                        setTemplates((p) => ({ ...p, socialInstagram: e.target.value }))
+                      }
+                      placeholder="https://instagram.com/yourhandle"
+                      className="sigma-input w-full px-4 min-h-[46px] rounded-xl text-xs"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="ctrl-social-tt"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
+                      TikTok Link (Shown in .menu)
+                    </label>
+                    <input
+                      id="ctrl-social-tt"
+                      type="url"
+                      value={templates.socialTiktok}
+                      onChange={(e) =>
+                        setTemplates((p) => ({ ...p, socialTiktok: e.target.value }))
+                      }
+                      placeholder="https://tiktok.com/@yourhandle"
+                      className="sigma-input w-full px-4 min-h-[46px] rounded-xl text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="sigma-primary-btn px-6 min-h-[46px] rounded-xl font-bold text-xs sm:text-sm inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    {saving ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Save className="w-4 h-4" />
+                    )}
+                    <span>Save Behavior &amp; Templates</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+
+            {/* Section 3: No-Code Auto-Reply & Custom Commands Builder */}
+            <div className="sigma-glass-card rounded-3xl p-6 sm:p-8 space-y-5">
+              <div>
+                <h2 className="text-xl font-extrabold text-[#0F172A]">
+                  No-Code Auto-Reply &amp; Custom Commands Builder
+                </h2>
+                <p className="text-xs sm:text-sm text-[#334155] mt-1">
+                  Create custom keyword rules or custom commands (e.g.{' '}
+                  <code className="font-mono font-bold text-[#4338CA]">price</code>,{' '}
+                  <code className="font-mono font-bold text-[#4338CA]">rates</code>, or{' '}
+                  <code className="font-mono font-bold text-[#4338CA]">{behavior.prefix}plans</code>
+                  ). Whenever a message matches, your bot automatically replies with your branded
+                  card.
+                </p>
+              </div>
+
+              <form
+                noValidate
+                onSubmit={handleAddAutoReplyRule}
+                className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 space-y-4"
+              >
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div className="space-y-1.5 md:col-span-2">
+                    <label
+                      htmlFor="ar-trigger"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
+                      Trigger Keyword or Custom Command
+                    </label>
+                    <input
+                      id="ar-trigger"
+                      type="text"
+                      value={newRuleTrigger}
+                      onChange={(e) => setNewRuleTrigger(e.target.value)}
+                      placeholder="e.g. price, support, or plans"
+                      className="sigma-input w-full px-4 min-h-[46px] rounded-xl text-sm"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="ar-match-mode"
+                      className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                    >
+                      Match Mode
+                    </label>
+                    <select
+                      id="ar-match-mode"
+                      value={newRuleMatchMode}
+                      onChange={(e) =>
+                        setNewRuleMatchMode(e.target.value === 'exact' ? 'exact' : 'contains')
+                      }
+                      className="sigma-input w-full px-3 min-h-[46px] rounded-xl text-xs font-semibold"
+                    >
+                      <option value="contains">Contains Keyword / Command</option>
+                      <option value="exact">Exact Match / Command Only</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="ar-response"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#334155]"
+                  >
+                    Automated Reply Text
+                  </label>
+                  <textarea
+                    id="ar-response"
+                    rows={2}
+                    value={newRuleResponse}
+                    onChange={(e) => setNewRuleResponse(e.target.value)}
+                    placeholder="Enter the message your bot should send automatically..."
+                    className="sigma-input w-full p-3.5 rounded-xl text-sm"
+                  />
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={autoReplySaving}
+                    className="sigma-primary-btn px-5 min-h-[44px] rounded-xl font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {autoReplySaving ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Plus className="w-4 h-4" />
+                    )}
+                    <span>Add Auto-Reply Rule</span>
+                  </button>
+                </div>
+              </form>
+
+              {autoReplyRules.length === 0 ? (
+                <div className="p-6 rounded-2xl bg-white/70 border border-dashed border-slate-300 text-center text-xs text-[#64748B]">
+                  No custom auto-reply or command rules added yet. Add your first keyword rule
+                  above.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {autoReplyRules.map((rule) => (
+                    <div
+                      key={rule.id}
+                      className="p-4 rounded-2xl bg-white border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs font-extrabold text-[#4338CA] bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 rounded-md">
+                            {rule.trigger}
+                          </span>
+                          <span className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+                            {rule.matchMode === 'exact' ? 'Exact Match' : 'Contains'}
+                          </span>
+                          <span
+                            className={`text-[11px] font-bold uppercase ${
+                              rule.enabled ? 'text-emerald-700' : 'text-amber-700'
+                            }`}
+                          >
+                            • {rule.enabled ? 'Active' : 'Paused'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#334155] break-words">{rule.response}</p>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={autoReplySaving}
+                          onClick={() => handleToggleAutoReplyRule(rule.id, !rule.enabled)}
+                          className="sigma-secondary-btn px-3 min-h-[38px] rounded-xl text-xs font-bold cursor-pointer"
+                        >
+                          {rule.enabled ? 'Pause' : 'Enable'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={autoReplySaving}
+                          onClick={() => handleDeleteAutoReplyRule(rule.id)}
+                          aria-label={`Delete rule ${rule.trigger}`}
+                          className="px-3 min-h-[38px] rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Delete</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
         )}
 
         {/* ================= TAB 3: WEB SETTINGS + WALLPAPER + LIVE PREVIEW ================= */}
@@ -2033,7 +2932,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
           </form>
         )}
 
-        {/* ================= TAB 5: CONNECTION MANAGEMENT ================= */}
+        {/* ================= TAB 5: CONNECTION MANAGEMENT & PAIRED DEVICES ================= */}
         {activeSection === 'connection' && (
           <div
             key="tab-connection"
@@ -2042,11 +2941,11 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-xl font-extrabold text-[#0F172A]">
-                  WhatsApp Connection Management
+                  WhatsApp Connection &amp; Multi-Device Manager
                 </h2>
                 <p className="text-xs sm:text-sm text-[#334155] mt-1">
-                  Monitor your live WhatsApp session status, generate an 8-digit pairing code,
-                  reconnect, or disconnect safely.
+                  Monitor every WhatsApp number paired with your bot, view live command and message
+                  counters, and reconnect or disconnect devices individually.
                 </p>
               </div>
               <button
@@ -2055,8 +2954,44 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                <span>Refresh Status</span>
+                <span>Refresh Live Stats</span>
               </button>
+            </div>
+
+            {/* Creator Plan & Device Slots Banner */}
+            <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-[#0F172A] via-[#1E1B4B] to-[#312E81] text-white flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-emerald-300">
+                    Creator Plan: {planTier}
+                  </span>
+                  <span className="text-xs text-indigo-200">•</span>
+                  <span className="text-xs font-bold text-white tabular-nums">
+                    {pairedDevices.length} of {effectivePairedLimit} Paired Device Slots Used
+                  </span>
+                </div>
+                <p className="text-xs text-slate-300">
+                  Base Plan Limit: <strong>{basePairedLimit}</strong> devices · Referral Bonus:{' '}
+                  <strong className="text-emerald-300">+{referralBonusSlots}</strong> slots (
+                  {referralCount} referrals). Share your referral link in{' '}
+                  <button
+                    type="button"
+                    onClick={() => setActiveSection('overview')}
+                    className="underline font-bold text-white cursor-pointer"
+                  >
+                    Bots &amp; Referrals
+                  </button>{' '}
+                  to unlock more slots.
+                </p>
+              </div>
+              <div className="text-right shrink-0">
+                <div className="text-xl font-black tabular-nums text-emerald-300">
+                  {pairedDevices.length} / {effectivePairedLimit}
+                </div>
+                <div className="text-[11px] uppercase tracking-wider text-indigo-200 font-bold">
+                  Active Slots
+                </div>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -2172,6 +3107,125 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                   <div className="text-2xl font-mono font-black tracking-widest text-[#0F172A] tabular-nums">
                     {connPairCode}
                   </div>
+                </div>
+              )}
+            </div>
+
+            {/* Per-Device Controls & Live Usage Stats Table */}
+            <div className="space-y-3 pt-2">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-extrabold uppercase tracking-wider text-[#0F172A]">
+                  Paired Devices &amp; Live Usage Stats ({pairedDevices.length})
+                </h3>
+                <span className="text-xs font-semibold text-[#64748B]">
+                  Owner + numbers paired via /pair/{slug}
+                </span>
+              </div>
+
+              {pairedDevices.length === 0 ? (
+                <div className="p-6 rounded-2xl bg-white/80 border border-dashed border-slate-300 text-center text-xs text-[#64748B]">
+                  No WhatsApp numbers paired yet. Generate an 8-digit pairing code above or via{' '}
+                  <span className="font-bold text-[#4338CA]">/pair/{slug}</span>.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {pairedDevices.map((dev) => {
+                    const isBusy = deviceActionPhone === dev.phoneNumber;
+                    return (
+                      <div
+                        key={dev.phoneNumber}
+                        className="p-4 rounded-2xl bg-white border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-extrabold text-[#0F172A] tabular-nums">
+                              +{dev.phoneNumber}
+                            </span>
+                            <span className="text-[11px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-slate-100 text-[#334155]">
+                              {dev.isOwnerPhone ? 'Owner Number' : `Linked via /pair/${slug}`}
+                            </span>
+                            <span
+                              className={`text-xs font-bold inline-flex items-center gap-1 ${
+                                dev.connected ? 'text-emerald-700' : 'text-amber-700'
+                              }`}
+                            >
+                              <span
+                                className={`w-2 h-2 rounded-full ${
+                                  dev.connected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
+                                }`}
+                              />
+                              <span>{dev.connected ? 'Connected' : 'Standby'}</span>
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-4 text-xs text-[#64748B] tabular-nums">
+                            <span>
+                              Commands Executed:{' '}
+                              <strong className="text-[#0F172A]">
+                                {dev.executedCommandsCount}
+                              </strong>
+                            </span>
+                            <span>
+                              Messages Processed:{' '}
+                              <strong className="text-[#0F172A]">
+                                {dev.processedMessagesCount}
+                              </strong>
+                            </span>
+                            <span>
+                              Node: <strong className="text-[#059669]">{dev.routedServerId || dev.routedNode}</strong>
+                            </span>
+                            {dev.lastActivityAt && (
+                              <span>
+                                Last Active:{' '}
+                                <strong className="text-[#334155]">
+                                  {new Date(dev.lastActivityAt).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}
+                                </strong>
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleDeviceReconnect(dev.phoneNumber)}
+                            className="sigma-secondary-btn px-3.5 min-h-[40px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            {isBusy ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="w-3.5 h-3.5 text-[#4338CA]" />
+                            )}
+                            <span>Reconnect</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleDeviceDisconnect(dev.phoneNumber)}
+                            className="px-3.5 min-h-[40px] rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            <Power className="w-3.5 h-3.5" />
+                            <span>Disconnect</span>
+                          </button>
+                          {!dev.isOwnerPhone && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleDeviceRemove(dev.phoneNumber)}
+                              className="px-3.5 min-h-[40px] rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Remove</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -2611,6 +3665,31 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
           </div>
         </div>
       )}
+
+      {/* Clean Footer with Author Attribution */}
+      <footer className="relative z-10 border-t border-slate-200/80 py-4 px-4 sm:px-6 text-xs text-[#64748B] text-center bg-white/55 mt-auto">
+        <div className="max-w-5xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
+          <span>AliXBot Studio (MR ALI MD) · Multi-Tenant WhatsApp MD Bot Platform</span>
+          <span>
+            Built by{' '}
+            <a
+              href="https://aligillani.dev"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-bold text-[#0F172A] hover:text-[#4338CA] underline underline-offset-2"
+            >
+              Ali Gillani
+            </a>{' '}
+            ·{' '}
+            <a
+              href="https://alixbot.site"
+              className="font-semibold text-[#334155] hover:text-[#4338CA]"
+            >
+              alixbot.site
+            </a>
+          </span>
+        </div>
+      </footer>
     </div>
   );
 };

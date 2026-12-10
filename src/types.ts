@@ -116,6 +116,57 @@ export interface ConnectedSessionClusterSummary {
   }>;
 }
 
+export interface TenantBotBehaviorConfig {
+  prefix: '.' | '!' | '#' | '/';
+  botMode: 'public' | 'private';
+  autoStatusView: boolean;
+  autoStatusReact: boolean;
+  autoStatusEmoji: string;
+  antiDelete: boolean;
+  antiDeleteTarget: 'dm' | 'chat';
+  autoTyping: boolean;
+  autoRecord: boolean;
+  autoRead: boolean;
+  alwaysOnline: boolean;
+}
+
+export interface TenantBotTemplatesConfig {
+  connectedMessage: string;
+  menuFooter: string;
+  menuBio: string;
+  socialYoutube: string;
+  socialInstagram: string;
+  socialTiktok: string;
+}
+
+export interface TenantAutoReplyRule {
+  id: string;
+  trigger: string;
+  response: string;
+  matchMode: 'contains' | 'exact';
+  enabled: boolean;
+}
+
+export interface TenantPlanConfig {
+  tier: 'free' | 'pro' | 'vip';
+  maxPairedLimit: number;
+  maxPairedNumbers?: number;
+  expiresAt: number | string | null;
+}
+
+export interface TenantPairedDeviceDetail {
+  phoneNumber: string;
+  isOwnerPhone: boolean;
+  connected: boolean;
+  connectionStatus: string;
+  routedNode: string;
+  routedServerId?: string;
+  processedMessagesCount: number;
+  executedCommandsCount: number;
+  lastActivityAt: number | null;
+  connectedAt: number | null;
+}
+
 export interface AdminCreatedBotRecord {
   userId: string;
   username: string;
@@ -142,6 +193,14 @@ export interface AdminCreatedBotRecord {
   createdAt: number;
   updatedAt: number;
   lastError: string;
+  behavior?: TenantBotBehaviorConfig;
+  templates?: TenantBotTemplatesConfig;
+  autoReplyCount?: number;
+  plan?: TenantPlanConfig;
+  referredBy?: string;
+  referralCount?: number;
+  referralBonusSlots?: number;
+  effectivePairedLimit?: number;
 }
 
 export interface AdminOverviewData {

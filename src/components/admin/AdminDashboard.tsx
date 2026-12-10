@@ -399,6 +399,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     await Promise.all([fetchOverview(), fetchCreatedBots()]);
   };
 
+  const handleUpdateCreatedBotPlan = async (
+    userId: string,
+    label: string,
+    payload: { tier: 'free' | 'pro' | 'vip'; maxPairedNumbers: number; expiresAt: string }
+  ) => {
+    const res = await authFetch(`/api/admin/tenants/${encodeURIComponent(userId)}/plan`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json.success) {
+      throw new Error(json.error || json.message || 'Failed to update creator plan');
+    }
+    addToast(
+      'success',
+      `Updated ${label} plan to ${payload.tier.toUpperCase()} (${payload.maxPairedNumbers} base slots).`
+    );
+    await fetchCreatedBots();
+  };
+
   const handleCreateCommand = async (data: any) => {
     const res = await authFetch('/api/admin/commands', {
       method: 'POST',
@@ -1034,6 +1054,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   isLoading={isLoading || tabLoading === 'tenants'}
                   onRefresh={fetchCreatedBots}
                   onDeleteTenant={handleDeleteCreatedBot}
+                  onUpdateTenantPlan={handleUpdateCreatedBotPlan}
                 />
               )}
 
