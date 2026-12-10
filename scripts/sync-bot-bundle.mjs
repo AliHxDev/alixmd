@@ -27,16 +27,31 @@ const sourceHash = computeFrontendSourceHash(rootDir);
 function buildHtml({ title, viewMode, isSubdirAdmin }) {
   const defaultAssetBase = isSubdirAdmin ? '../assets' : './assets';
   const defaultConfigBase = isSubdirAdmin ? '../config.js' : './config.js';
+  const seoMeta = isSubdirAdmin
+    ? `<meta name="robots" content="noindex, nofollow" />`
+    : `<meta name="robots" content="index, follow" />
+  <meta name="author" content="Ali Gillani" />
+  <meta name="description" content="Pair MR ALI MD WhatsApp Bot in seconds with an 8-digit code or QR, or learn how to create your own WhatsApp MD Bot free in AliXBot Studio by Ali Gillani." />
+  <link rel="canonical" id="canonical-link" href="https://alixbot.site/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="AliXBot (MR ALI MD)" />
+  <meta property="og:url" id="og-url-meta" content="https://alixbot.site/" />
+  <meta property="og:title" content="${title}" />
+  <meta property="og:description" content="Pair MR ALI MD WhatsApp Bot in seconds with an 8-digit code or QR, or learn how to create your own WhatsApp MD Bot free in AliXBot Studio by Ali Gillani." />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="${title}" />
+  <meta name="twitter:description" content="Pair MR ALI MD WhatsApp Bot in seconds with an 8-digit code or QR, or learn how to create your own WhatsApp MD Bot free in AliXBot Studio by Ali Gillani." />`;
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#f6f8fc" />
+  <meta name="theme-color" content="#0F172A" />
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
   <title>${title}</title>
+  ${seoMeta}
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@500;600;700;800&display=swap" rel="stylesheet">
@@ -102,13 +117,13 @@ function buildHtml({ title, viewMode, isSubdirAdmin }) {
 }
 
 const portalHtml = buildHtml({
-  title: 'MR ALI MD — Official WhatsApp Bot Pairing Portal',
+  title: 'AliXBot (MR ALI MD) — WhatsApp MD Bot Pairing & Create Your Own WhatsApp MD Bot | Ali Gillani',
   viewMode: 'portal',
   isSubdirAdmin: false,
 });
 
 const adminHtml = buildHtml({
-  title: 'MR ALI MD — Official Bot Admin Control Panel',
+  title: 'AliXBot (MR ALI MD) — Official Master Admin Control Panel',
   viewMode: 'admin',
   isSubdirAdmin: true,
 });
@@ -141,6 +156,8 @@ const ownerAvatarSrc = path.resolve(
   'media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp'
 );
 const hasOwnerAvatar = fs.existsSync(ownerAvatarSrc);
+const robotsSrc = path.resolve(rootDir, 'public', 'robots.txt');
+const sitemapSrc = path.resolve(rootDir, 'public', 'sitemap.xml');
 
 for (const target of targetRoots) {
   const assetsDir = path.join(target, 'assets');
@@ -161,6 +178,12 @@ for (const target of targetRoots) {
 
   if (hasOwnerAvatar) {
     fs.copyFileSync(ownerAvatarSrc, path.join(assetsDir, 'owner-avatar.webp'));
+  }
+  if (fs.existsSync(robotsSrc)) {
+    fs.copyFileSync(robotsSrc, path.join(target, 'robots.txt'));
+  }
+  if (fs.existsSync(sitemapSrc)) {
+    fs.copyFileSync(sitemapSrc, path.join(target, 'sitemap.xml'));
   }
 
   fs.writeFileSync(path.join(assetsDir, 'app.js'), jsContent, 'utf8');
