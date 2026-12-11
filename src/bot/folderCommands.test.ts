@@ -19,6 +19,7 @@ import {
   shouldForwardCommandReply,
 } from './brandingSanitizer.ts';
 import { cacheIncomingMessage, clearMemoryMessageCache } from './messageCache.ts';
+import { tenantPlatform } from '../server/tenantPlatform.ts';
 
 function createMockSock(botNum = '923000000001') {
   const sentMessages: Array<{ jid: string; content: any; opts: any; id: string }> = [];
@@ -2691,6 +2692,140 @@ test('.owner sends verified vCard and stylish bold VIP owner card with +92340274
     textMsg.text.includes('https://www.google.com/search?q=Ali+Gillani+Bot'),
     'Owner card should include official Google search link'
   );
+});
+
+test('.owner on a bot creator tenant session sends creator vCard, wa.me link, and channel URL without primary owner or website links', async () => {
+  const suffix = `${Date.now().toString().slice(-6)}${Math.floor(100 + Math.random() * 899)}`;
+  const creatorPhone = `92312${suffix.slice(0, 7)}`;
+  const visitorPhone = `92313${suffix.slice(0, 7)}`;
+  const channelUrl = 'https://whatsapp.com/channel/0029Vb6XMBw5Ui2gB4kmZR0M';
+
+  const creator = tenantPlatform.registerUser({
+    username: `owner_test_${suffix}`,
+    email: `owner_test_${suffix}@example.com`,
+    password: 'Password123!',
+  });
+
+  tenantPlatform.upsertBotConfiguration(creator.user.id, {
+    bot_name: 'ZAIN VIP BOT',
+    owner_name: 'Zain Malik',
+    description: 'Zain custom bot',
+    custom_slug: `zain-vip-${suffix}`,
+    whatsapp_number: creatorPhone,
+    channel_url: channelUrl,
+    wizard_completed: true,
+  });
+
+  const { sock } = createMockSock(creatorPhone);
+  const sentMessages: any[] = [];
+  const origSend = sock.sendMessage;
+  sock.sendMessage = async (jid: string, content: any, opts: any) => {
+    sentMessages.push(content);
+    return origSend(jid, content, opts);
+  };
+
+  await handleCommand('.owner', {
+    sock,
+    ownerPhone: creatorPhone,
+    senderName: 'Visitor',
+    remoteJid: `${visitorPhone}@s.whatsapp.net`,
+    senderJid: `${visitorPhone}@s.whatsapp.net`,
+    rawMessage: {
+      key: { id: 'tenant_owner_1', remoteJid: `${visitorPhone}@s.whatsapp.net`, fromMe: false },
+      message: { conversation: '.owner' },
+    },
+  });
+
+  const vcardMsg = sentMessages.find((m) => m?.contacts?.contacts?.length > 0);
+  assert.ok(vcardMsg, 'Expected .owner to send creator contact vCard');
+  assert.equal(vcardMsg.contacts.displayName, 'Zain Malik');
+  const vcardText = String(vcardMsg.contacts.contacts[0]?.vcard || '');
+  assert.ok(vcardText.includes('FN:Zain Malik'), 'vCard FN must be creator owner name');
+  assert.ok(vcardText.includes('ORG:ZAIN VIP BOT;'), 'vCard ORG must be creator bot name');
+  assert.ok(vcardText.includes(`waid=${creatorPhone}`), 'vCard must contain creator waid');
+  assert.ok(vcardText.includes(`+${creatorPhone}`), 'vCard must contain formatted creator phone');
+  assert.ok(vcardText.includes(`URL:${channelUrl}`), 'vCard URL must be creator channel URL');
+  assert.ok(!vcardText.includes('923402748529'), 'vCard must never leak primary owner number');
+  assert.ok(!vcardText.includes('Ali+Gillani+Bot'), 'vCard must never leak primary Google link');
+
+  const textMsg = sentMessages.find((m) => typeof m?.text === 'string' && m.text.includes(creatorPhone));
+  assert.ok(textMsg, 'Expected .owner to send VIP owner text card with creator number');
+  assert.ok(textMsg.text.includes('Zain Malik'), 'Owner card must show creator owner name');
+  assert.ok(textMsg.text.includes('ZAIN VIP BOT'), 'Owner card must show creator bot name');
+  assert.ok(textMsg.text.includes(`https://wa.me/${creatorPhone}`), 'Owner card must link creator WhatsApp');
+  assert.ok(textMsg.text.includes(channelUrl), 'Owner card must show creator channel URL');
+  assert.ok(!textMsg.text.includes('923402748529'), 'Owner card must never leak primary owner number');
+  assert.ok(!/Ali\+Gillani\+Bot|alixbot\.site|aligillani\.dev|MR ALI MD/i.test(textMsg.text), 'Owner card must not leak primary website/Google/brand links');
+
+  // Verify primary website & Google search URL scrubbing in tenant sanitizer
+  const brandCfg = buildBrandConfig({ bot_name: 'ZAIN VIP BOT', owner_name: 'Zain Malik' });
+  const tenantScrubbed = sanitizeBrandText(
+    'Search: https://www.google.com/search?q=Ali+Gillani+Bot',
+    { ...brandCfg, isTenantOverride: true }
+  );
+  assert.ok(!tenantScrubbed.includes('Ali+Gillani+Bot'));
+});
+
+test('.owner on a bot creator with blank whatsapp_number falls back to connected_phone and omits Google/website URL when no channel is set', async () => {
+  const suffix = `${Date.now().toString().slice(-6)}${Math.floor(100 + Math.random() * 899)}`;
+  const connectedPhone = `92314${suffix.slice(0, 7)}`;
+
+  const creator = tenantPlatform.registerUser({
+    username: `owner_fallback_${suffix}`,
+    email: `owner_fallback_${suffix}@example.com`,
+    password: 'Password123!',
+  });
+
+  tenantPlatform.upsertBotConfiguration(creator.user.id, {
+    bot_name: 'HAMZA BOT',
+    owner_name: 'Hamza Khan',
+    description: 'Hamza custom bot',
+    custom_slug: `hamza-bot-${suffix}`,
+    whatsapp_number: '',
+    channel_url: '',
+    wizard_completed: true,
+  });
+  tenantPlatform.updateConnectionRecord(creator.user.id, {
+    connection_status: 'connected',
+    connected_phone: connectedPhone,
+  });
+
+  const runtimeBrand = tenantPlatform.getRuntimeBrandByUserId(creator.user.id);
+  assert.equal(runtimeBrand?.whatsappNumber, connectedPhone);
+  const resolvedBrand = tenantPlatform.resolveTenantBrandByPhone(connectedPhone);
+  assert.equal(resolvedBrand?.whatsappNumber, connectedPhone);
+
+  const { sock } = createMockSock(connectedPhone);
+  const sentMessages: any[] = [];
+  const origSend = sock.sendMessage;
+  sock.sendMessage = async (jid: string, content: any, opts: any) => {
+    sentMessages.push(content);
+    return origSend(jid, content, opts);
+  };
+
+  await handleCommand('.owner', {
+    sock,
+    ownerPhone: connectedPhone,
+    senderName: 'Hamza Khan',
+    remoteJid: `${connectedPhone}@s.whatsapp.net`,
+    senderJid: `${connectedPhone}@s.whatsapp.net`,
+    rawMessage: {
+      key: { id: 'tenant_owner_2', remoteJid: `${connectedPhone}@s.whatsapp.net`, fromMe: true },
+      message: { conversation: '.owner' },
+    },
+  });
+
+  const vcardMsg = sentMessages.find((m) => m?.contacts?.contacts?.length > 0);
+  assert.ok(vcardMsg, 'Expected .owner to send creator vCard from connected_phone fallback');
+  const vcardText = String(vcardMsg.contacts.contacts[0]?.vcard || '');
+  assert.ok(vcardText.includes(`waid=${connectedPhone}`), 'vCard must fall back to connected_phone');
+  assert.ok(!vcardText.includes('URL:'), 'vCard must omit URL when creator has no channel');
+  assert.ok(!vcardText.includes('923402748529'));
+
+  const textMsg = sentMessages.find((m) => typeof m?.text === 'string' && m.text.includes(connectedPhone));
+  assert.ok(textMsg, 'Expected .owner VIP card to contain connected_phone fallback');
+  assert.ok(textMsg.text.includes(`https://wa.me/${connectedPhone}`));
+  assert.ok(!/Google:|Ali\+Gillani\+Bot|923402748529|alixbot\.site/i.test(textMsg.text));
 });
 
 test('Group commands (.welcome, .goodbye, .setwelcome, .setgoodbye, .antilink, .kick, .promote, .demote, .mute, .unmute, .tagall) and moderation hooks work in pure Baileys v7 @lid groups', async () => {

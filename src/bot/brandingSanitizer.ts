@@ -155,6 +155,7 @@ export function sanitizeBrandText(
   // When running under a creator's tenant bot, rewrite any hardcoded primary MR ALI MD / ALI-MD BOT / Ali Gillani references
   if (brand.isTenantOverride) {
     const tenantReplacements: Array<[RegExp, string]> = [
+      [/https?:\/\/(?:www\.)?google\.com\/search\?q=Ali\+Gillani\+Bot[^\s]*/gi, ''],
       [/\bPowered\s+by\s+(?:MR\s+ALI\s+MD|ALI[\s-]+MD\s+BOT|ALI[\s-]+MD)\b/gi, `Powered by ${bot}`],
       [/\bMR\s+ALI\s+MD(?:\s+Official)?\b/gi, bot],
       [/\bALI[\s-]+MD\s+BOT\b/gi, bot],

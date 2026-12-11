@@ -1085,6 +1085,14 @@ export async function executeFolderCommand(
 
   const quoted = rt.adapter.buildQuotedWrapper(msg);
   const formattedUptime = formatUptime(uptimeSec);
+  const rawCfgOwnerName = Array.isArray(rt.config?.ownerName)
+    ? rt.config.ownerName[0]
+    : rt.config?.ownerName;
+  const effectiveBotName =
+    String(botName || '').trim() || activeTenantBrand?.botName || String(rt.config?.botName || 'MR ALI MD').trim();
+  const effectiveOwnerName =
+    String(ownerName || '').trim() || activeTenantBrand?.ownerName || String(rawCfgOwnerName || 'MR ALI MD').trim();
+  const sessionPhoneClean = normalizeNum(resolvedPhoneForBrand) || botNum;
 
   const extra = {
     from: remoteJid,
@@ -1104,8 +1112,11 @@ export async function executeFolderCommand(
     react,
     commandName,
     prefix,
-    botName,
-    ownerName,
+    botName: effectiveBotName,
+    ownerName: effectiveOwnerName,
+    sessionPhone: sessionPhoneClean,
+    botPhone: botNum,
+    tenantBrand: activeTenantBrand || null,
     uptimeSec,
     formattedUptime,
     config: rt.config,
@@ -1137,8 +1148,8 @@ export async function executeFolderCommand(
     if (activeTenantBrand) {
       const liveSettings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
       const tBrandCfg = buildTenantBrandConfig(liveSettings, activeTenantBrand, {
-        customBotName: botName,
-        customOwnerName: ownerName,
+        customBotName: effectiveBotName,
+        customOwnerName: effectiveOwnerName,
       });
       return sanitizeBrandText(result, tBrandCfg, { preserveChannelData });
     }
@@ -1147,8 +1158,8 @@ export async function executeFolderCommand(
   if (typeof capturedText === 'string' && activeTenantBrand) {
     const liveSettings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
     const tBrandCfg = buildTenantBrandConfig(liveSettings, activeTenantBrand, {
-      customBotName: botName,
-      customOwnerName: ownerName,
+      customBotName: effectiveBotName,
+      customOwnerName: effectiveOwnerName,
     });
     return sanitizeBrandText(capturedText, tBrandCfg, { preserveChannelData });
   }

@@ -980,6 +980,9 @@ export class TenantPlatformService {
         const templates = extractTenantTemplates(row.whatsapp_config_json);
         const autoReplyRules = extractTenantAutoReplyRules(row.whatsapp_config_json);
         const plan = extractTenantPlan(row.whatsapp_config_json);
+        const cleanConfigWhatsapp = String(row.whatsapp_number || '').replace(/\D/g, '');
+        const cleanConnectedPhone = String(row.connected_phone || '').replace(/\D/g, '');
+        const effectiveWhatsappNumber = cleanConfigWhatsapp || cleanConnectedPhone;
         const brand: TenantRuntimeBrand = {
           userId: row.user_id,
           slug: row.custom_slug,
@@ -987,7 +990,7 @@ export class TenantPlatformService {
           ownerName: row.owner_name || 'Bot Owner',
           description: row.description || '',
           logoUrl: effectiveLogoUrl,
-          whatsappNumber: row.whatsapp_number || '',
+          whatsappNumber: effectiveWhatsappNumber,
           channelUrl: row.channel_url || '',
           channelJid: row.channel_jid || '',
           channelName: row.channel_name || row.bot_name || 'Official Channel',
@@ -1038,6 +1041,10 @@ export class TenantPlatformService {
     const row = this.getBotConfigByUserId(userId);
     if (!row) return null;
     const page = this.getPageCustomization(userId);
+    const conn = this.getConnectionRecord(userId);
+    const cleanConfigWhatsapp = String(row.whatsapp_number || '').replace(/\D/g, '');
+    const cleanConnectedPhone = String(conn?.connected_phone || '').replace(/\D/g, '');
+    const effectiveWhatsappNumber = cleanConfigWhatsapp || cleanConnectedPhone;
     const customPairingCode = extractTenantCustomPairingCode(row.whatsapp_config_json);
     const behavior = extractTenantBehavior(row.whatsapp_config_json);
     const templates = extractTenantTemplates(row.whatsapp_config_json);
@@ -1050,7 +1057,7 @@ export class TenantPlatformService {
       ownerName: row.owner_name || 'Bot Owner',
       description: row.description || '',
       logoUrl: String(page?.logo_url || row.logo_url || '').trim(),
-      whatsappNumber: row.whatsapp_number || '',
+      whatsappNumber: effectiveWhatsappNumber,
       channelUrl: row.channel_url || '',
       channelJid: row.channel_jid || '',
       channelName: row.channel_name || row.bot_name || 'Official Channel',

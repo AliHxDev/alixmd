@@ -19,6 +19,91 @@ module.exports = {
     async execute(sock, msg, args, extra) {
         try {
             const chatId = extra.from;
+            const tenantBrand = extra?.tenantBrand || null;
+
+            if (tenantBrand) {
+                const botName =
+                    String(extra?.botName || tenantBrand.botName || 'Bot').trim() || 'Bot';
+                const rawOwner = String(
+                    extra?.ownerName || tenantBrand.ownerName || botName || 'Bot Owner'
+                ).trim();
+                const displayName =
+                    !rawOwner ||
+                    rawOwner.toLowerCase() === 'ali-md owner' ||
+                    rawOwner.toLowerCase() === 'mr ali md'
+                        ? String(tenantBrand.ownerName || botName || 'Bot Owner').trim()
+                        : rawOwner;
+
+                const creatorNumber = String(
+                    tenantBrand.whatsappNumber ||
+                        extra?.sessionPhone ||
+                        extra?.botPhone ||
+                        sock?.user?.id ||
+                        ''
+                )
+                    .split('@')[0]
+                    .split(':')[0]
+                    .replace(/\D/g, '');
+                const formattedNumber = creatorNumber ? `+${creatorNumber}` : '';
+
+                const rawChannelUrl = String(tenantBrand.channelUrl || '').trim();
+                const channelUrl =
+                    /^https?:\/\//i.test(rawChannelUrl) &&
+                    !rawChannelUrl.includes('0029Vb78kB48kyyJDcRGII1m')
+                        ? rawChannelUrl
+                        : '';
+
+                if (creatorNumber) {
+                    const vcardLines = [
+                        'BEGIN:VCARD',
+                        'VERSION:3.0',
+                        `FN:${displayName}`,
+                        `ORG:${botName};`,
+                        'TITLE:Bot Owner',
+                        `TEL;type=CELL;type=VOICE;waid=${creatorNumber}:${formattedNumber}`,
+                        ...(channelUrl ? [`URL:${channelUrl}`] : []),
+                        'END:VCARD',
+                    ];
+
+                    await sock.sendMessage(
+                        chatId,
+                        {
+                            contacts: {
+                                displayName,
+                                contacts: [{ vcard: vcardLines.join('\n') }],
+                            },
+                        },
+                        { quoted: msg }
+                    );
+                }
+
+                const cardLines = [
+                    '╔══════════════════════╗',
+                    '   👑 *𝐁𝐎𝐓 𝐎𝐖𝐍𝐄𝐑 — 𝐕𝐈𝐏 𝐈𝐍𝐅𝐎* 👑',
+                    '╚══════════════════════╝',
+                    '',
+                    `✨ *𝐍𝐚𝐦𝐞:* *${displayName}*`,
+                    `🤖 *𝐁𝐨𝐭:* *${botName}*`,
+                    '🛡️ *𝐑𝐨𝐥𝐞:* *Bot Owner*',
+                ];
+                if (creatorNumber) {
+                    cardLines.push(`📱 *𝐍𝐮𝐦𝐛𝐞𝐫:* *+${creatorNumber}*`);
+                    cardLines.push(`💬 *𝐖𝐡𝐚𝐭𝐬𝐀𝐩𝐩:* https://wa.me/${creatorNumber}`);
+                }
+                if (channelUrl) {
+                    cardLines.push(`📢 *𝐂𝐡𝐚𝐧𝐧𝐞𝐥:* ${channelUrl}`);
+                }
+                cardLines.push(
+                    '',
+                    '━━━━━━━━━━━━━━━━━━━━━━',
+                    `⚡ *${botName} — 𝐎𝐟𝐟𝐢𝐜𝐢𝐚𝐥 𝐒𝐮𝐩𝐩𝐨𝐫𝐭*`,
+                    '_Save the contact card above or tap the link to reach out directly._'
+                );
+
+                await extra.reply(cardLines.join('\n'));
+                return;
+            }
+
             const ownerNames = Array.isArray(config.ownerName) ? config.ownerName : [config.ownerName];
             const rawOwnerName = (ownerNames[0] || config.OWNER_NAME || 'MR ALI MD').trim();
             const displayName =
