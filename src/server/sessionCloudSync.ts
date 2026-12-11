@@ -115,6 +115,7 @@ export type CloudVaultMigrationStatus =
   | 'pending'
   | 'no_legacy_gist'
   | 'no_legacy_redis'
+  | 'legacy_redis_unreachable'
   | 'failed'
   | 'not_needed';
 
@@ -524,11 +525,121 @@ export function decryptSettingsVaultPayload(
   }
 }
 
+function stripEnvValueQuotes(raw: string | undefined): string {
+  const trimmed = String(raw || '').trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export interface SanitizedUpstashRestConfig {
+  baseUrl: string;
+  token: string;
+}
+
+/**
+ * Sanitizes UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN pasted from
+ * Upstash .env snippets (strips accidental surrounding quotes, leading "Bearer ",
+ * and trailing slashes).
+ */
+export function sanitizeUpstashRestConfig(
+  env: NodeJS.ProcessEnv = process.env
+): SanitizedUpstashRestConfig | null {
+  const rawUrl = stripEnvValueQuotes(env.UPSTASH_REDIS_REST_URL);
+  const rawToken = stripEnvValueQuotes(env.UPSTASH_REDIS_REST_TOKEN).replace(/^Bearer\s+/i, '').trim();
+  if (!rawUrl || !rawToken) return null;
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const baseUrl = `${parsed.protocol}//${parsed.host}${parsed.pathname}`.replace(/\/+$/, '');
+    return { baseUrl, token: rawToken };
+  } catch {
+    return null;
+  }
+}
+
+export class UpstashHttpError extends Error {
+  public readonly status: number;
+  public readonly detail: string;
+
+  constructor(status: number, detail = '', operation = 'GET') {
+    const cleanDetail = detail.trim();
+    super(
+      cleanDetail
+        ? `Upstash ${operation} failed (${status}): ${cleanDetail}`
+        : `Upstash ${operation} failed (${status})`
+    );
+    this.name = 'UpstashHttpError';
+    this.status = status;
+    this.detail = cleanDetail;
+  }
+}
+
+export function extractUpstashErrorDetail(rawBody: string): string {
+  const trimmed = String(rawBody || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = JSON.parse(trimmed) as { error?: unknown; message?: unknown };
+    const msg = typeof parsed?.error === 'string'
+      ? parsed.error
+      : typeof parsed?.message === 'string'
+      ? parsed.message
+      : '';
+    if (msg.trim()) return msg.trim().slice(0, 160);
+  } catch {}
+  return trimmed.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+
+export function formatLegacyUpstashFailure(
+  err: unknown,
+  supabaseAlreadyHasData: boolean
+): { status: CloudVaultMigrationStatus; message: string } {
+  const httpStatus = err instanceof UpstashHttpError ? err.status : 0;
+  const detail = err instanceof UpstashHttpError ? err.detail : String((err as any)?.message || '');
+  const lower = detail.toLowerCase();
+
+  if (httpStatus === 401 || httpStatus === 403 || httpStatus === 404) {
+    const isLimit =
+      lower.includes('limit') ||
+      lower.includes('quota') ||
+      lower.includes('max') ||
+      lower.includes('exceeded');
+    const isArchivedOrDeleted =
+      lower.includes('archived') ||
+      lower.includes('deleted') ||
+      lower.includes('not found') ||
+      lower.includes('disabled') ||
+      lower.includes('paused');
+    const reason = isLimit
+      ? `Upstash Redis free limit exceeded (${httpStatus}${detail ? `: ${detail}` : ''})`
+      : isArchivedOrDeleted
+      ? `Old Upstash Redis database is archived/deleted (${httpStatus})`
+      : `Old Upstash Redis rejected access (${httpStatus} — deleted, paused, quota full, or wrong token${detail ? `: ${detail}` : ''})`;
+    const guidance = supabaseAlreadyHasData
+      ? 'Supabase is already active with your data — you can safely delete UPSTASH_REDIS_REST_URL & UPSTASH_REDIS_REST_TOKEN from Config Vars.'
+      : 'Supabase is active & protecting new data. Remove old UPSTASH_REDIS_REST_URL & UPSTASH_REDIS_REST_TOKEN from Config Vars if you already deleted Redis (or verify your Upstash REST token).';
+    return {
+      status: 'legacy_redis_unreachable',
+      message: `${reason}. ${guidance}`,
+    };
+  }
+
+  return {
+    status: 'failed',
+    message: `Upstash Redis → Supabase check failed: ${(err as any)?.message || 'Unknown error'}`,
+  };
+}
+
 export function detectCloudVaultProvider(env: NodeJS.ProcessEnv = process.env): CloudVaultProvider {
   if (isSupabaseConfigured(env)) {
     return 'supabase';
   }
-  if (env.UPSTASH_REDIS_REST_URL?.trim() && env.UPSTASH_REDIS_REST_TOKEN?.trim()) {
+  if (sanitizeUpstashRestConfig(env)) {
     return 'upstash';
   }
   if (env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim()) {
@@ -997,20 +1108,44 @@ export class SessionCloudSyncService {
   }
 
   private hasLegacyUpstashRedis(): boolean {
-    return Boolean(
-      process.env.UPSTASH_REDIS_REST_URL?.trim() && process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
-    );
+    return Boolean(sanitizeUpstashRestConfig(process.env));
   }
 
   private async pullRawFromUpstash(key: string, timeoutMs = 12000): Promise<string | null> {
-    if (!this.hasLegacyUpstashRedis()) return null;
-    const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
-    const token = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
-    const res = await fetch(`${baseUrl}/get/${encodeURIComponent(key)}`, {
+    const cfg = sanitizeUpstashRestConfig(process.env);
+    if (!cfg) return null;
+    const { baseUrl, token } = cfg;
+
+    // 1. Primary Upstash REST GET endpoint
+    let res = await fetch(`${baseUrl}/get/${encodeURIComponent(key)}`, {
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) throw new Error(`Upstash GET failed (${res.status})`);
+
+    // 2. Fallback to Upstash official JSON command POST endpoint if GET path hits 400/403/405
+    //    (avoids WAF/path-encoding issues with ":" keys or ACL restrictions)
+    if (!res.ok && (res.status === 400 || res.status === 403 || res.status === 405)) {
+      const postRes = await fetch(baseUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(['GET', key]),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (postRes.ok) {
+        const postJson = (await postRes.json()) as { result?: string | null };
+        return typeof postJson?.result === 'string' ? postJson.result : null;
+      }
+      res = postRes;
+    }
+
+    if (!res.ok) {
+      const rawBody = await res.text().catch(() => '');
+      const detail = extractUpstashErrorDetail(rawBody);
+      throw new UpstashHttpError(res.status, detail, 'GET');
+    }
     const json = (await res.json()) as { result?: string | null };
     return typeof json?.result === 'string' ? json.result : null;
   }
@@ -1128,8 +1263,9 @@ export class SessionCloudSyncService {
             void mirrorTenantAccountsToSupabase(vaultToPush.botSettings.multi_tenant_platform_snapshot_v1);
           }
         } else if (provider === 'upstash') {
-          const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
-          const token = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
+          const cfg = sanitizeUpstashRestConfig(process.env);
+          if (!cfg) throw new Error('Upstash Redis REST URL/token is missing or invalid');
+          const { baseUrl, token } = cfg;
           const res = await fetch(`${baseUrl}/set/${encodeURIComponent(upstashKey)}`, {
             method: 'POST',
             headers: {
@@ -1140,7 +1276,8 @@ export class SessionCloudSyncService {
             signal: AbortSignal.timeout(12000),
           });
           if (!res.ok) {
-            throw new Error(`Upstash SET failed (${res.status})`);
+            const detail = extractUpstashErrorDetail(await res.text().catch(() => ''));
+            throw new UpstashHttpError(res.status, detail, 'SET');
           }
         } else if (provider === 'github-gist') {
           const gistId = await this.resolveGitHubGistId(true);
@@ -1381,8 +1518,9 @@ export class SessionCloudSyncService {
             this.migrationMessage = 'No previous Upstash Redis vault data found — Supabase is active.';
           }
         } catch (migErr: any) {
-          this.migrationStatus = 'failed';
-          this.migrationMessage = `Upstash Redis → Supabase check failed: ${migErr?.message || 'Unknown error'}`;
+          const formatted = formatLegacyUpstashFailure(migErr, Boolean(decrypted?.vault));
+          this.migrationStatus = formatted.status;
+          this.migrationMessage = formatted.message;
           console.warn(
             `[SessionCloudSync] Upstash Redis → Supabase migration check skipped: ${migErr?.message || migErr}`
           );
@@ -1537,8 +1675,9 @@ export class SessionCloudSyncService {
             void mirrorTenantAccountsToSupabase(vault.botSettings.multi_tenant_platform_snapshot_v1);
           }
         } else if (provider === 'upstash') {
-          const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
-          const token = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
+          const cfg = sanitizeUpstashRestConfig(process.env);
+          if (!cfg) throw new Error('Upstash Redis REST URL/token is missing or invalid');
+          const { baseUrl, token } = cfg;
           const res = await fetch(`${baseUrl}/set/${encodeURIComponent(upstashSettingsKey)}`, {
             method: 'POST',
             headers: {
@@ -1549,7 +1688,8 @@ export class SessionCloudSyncService {
             signal: AbortSignal.timeout(8000),
           });
           if (!res.ok) {
-            throw new Error(`Upstash Settings SET failed (${res.status})`);
+            const detail = extractUpstashErrorDetail(await res.text().catch(() => ''));
+            throw new UpstashHttpError(res.status, detail, 'Settings SET');
           }
         } else if (provider === 'github-gist') {
           const gistId = await this.resolveGitHubGistId(true);
@@ -1741,18 +1881,9 @@ export class SessionCloudSyncService {
     try {
       // 1. Read current Upstash Redis vault (if any)
       let currentRedisVault: MultiSessionVault | null = null;
-      const baseUrl = process.env.UPSTASH_REDIS_REST_URL!.trim().replace(/\/+$/, '');
-      const upstashToken = process.env.UPSTASH_REDIS_REST_TOKEN!.trim();
-      const redisRes = await fetch(`${baseUrl}/get/${encodeURIComponent(upstashKey)}`, {
-        headers: { Authorization: `Bearer ${upstashToken}` },
-        signal: AbortSignal.timeout(12000),
-      });
-      if (!redisRes.ok) {
-        throw new Error(`Upstash GET failed (${redisRes.status})`);
-      }
-      const redisJson = (await redisRes.json()) as { result?: string | null };
-      if (typeof redisJson?.result === 'string' && redisJson.result.trim() && redisJson.result.trim() !== '{}') {
-        const decRedis = decryptVaultWithFallbackSecrets(redisJson.result, candidateSecrets);
+      const redisRaw = await this.pullRawFromUpstash(upstashKey, 12000);
+      if (redisRaw && redisRaw.trim() && redisRaw.trim() !== '{}') {
+        const decRedis = decryptVaultWithFallbackSecrets(redisRaw, candidateSecrets);
         if (decRedis) currentRedisVault = decRedis.vault;
       }
 
@@ -1922,53 +2053,59 @@ export class SessionCloudSyncService {
       const sourcesMigrated: string[] = [];
 
       // 2. Pull & merge Upstash Redis (Main Vault + Settings Vault)
+      let redisFailure: { status: CloudVaultMigrationStatus; message: string } | null = null;
       if (hasRedis) {
-        const [redisMainRaw, redisSettingsRaw] = await Promise.all([
-          this.pullRawFromUpstash(upstashKey, 12000),
-          this.pullRawFromUpstash(settingsKey, 8000).catch(() => null),
-        ]);
-        const decRedisMain =
-          redisMainRaw && redisMainRaw.trim() && redisMainRaw.trim() !== '{}'
-            ? decryptVaultWithFallbackSecrets(redisMainRaw, candidateSecrets)
+        try {
+          const [redisMainRaw, redisSettingsRaw] = await Promise.all([
+            this.pullRawFromUpstash(upstashKey, 12000),
+            this.pullRawFromUpstash(settingsKey, 8000).catch(() => null),
+          ]);
+          const decRedisMain =
+            redisMainRaw && redisMainRaw.trim() && redisMainRaw.trim() !== '{}'
+              ? decryptVaultWithFallbackSecrets(redisMainRaw, candidateSecrets)
+              : null;
+          const decRedisSettings =
+            redisSettingsRaw && redisSettingsRaw.trim() && redisSettingsRaw.trim() !== '{}'
+              ? decryptSettingsWithFallbackSecrets(redisSettingsRaw, candidateSecrets)
+              : null;
+
+          if (decRedisSettings?.vault) {
+            mergedSettingsVault = decRedisSettings.vault;
+          }
+
+          const redisCombined: MultiSessionVault | null = decRedisMain?.vault
+            ? {
+                ...decRedisMain.vault,
+                botSettings: {
+                  ...(decRedisMain.vault.botSettings || {}),
+                  ...(decRedisSettings?.vault?.botSettings || {}),
+                },
+              }
+            : decRedisSettings?.vault
+            ? {
+                version: 1,
+                updatedAt: decRedisSettings.vault.updatedAt || migratedAt,
+                primaryPhone: null,
+                ownerUrl: decRedisSettings.vault.ownerUrl || null,
+                ownerAppName: decRedisSettings.vault.ownerAppName || null,
+                knownWorkerUrls: decRedisSettings.vault.knownWorkerUrls,
+                sessions: {},
+                botSettings: decRedisSettings.vault.botSettings,
+              }
             : null;
-        const decRedisSettings =
-          redisSettingsRaw && redisSettingsRaw.trim() && redisSettingsRaw.trim() !== '{}'
-            ? decryptSettingsWithFallbackSecrets(redisSettingsRaw, candidateSecrets)
-            : null;
 
-        if (decRedisSettings?.vault) {
-          mergedSettingsVault = decRedisSettings.vault;
-        }
-
-        const redisCombined: MultiSessionVault | null = decRedisMain?.vault
-          ? {
-              ...decRedisMain.vault,
-              botSettings: {
-                ...(decRedisMain.vault.botSettings || {}),
-                ...(decRedisSettings?.vault?.botSettings || {}),
-              },
-            }
-          : decRedisSettings?.vault
-          ? {
-              version: 1,
-              updatedAt: decRedisSettings.vault.updatedAt || migratedAt,
-              primaryPhone: null,
-              ownerUrl: decRedisSettings.vault.ownerUrl || null,
-              ownerAppName: decRedisSettings.vault.ownerAppName || null,
-              knownWorkerUrls: decRedisSettings.vault.knownWorkerUrls,
-              sessions: {},
-              botSettings: decRedisSettings.vault.botSettings,
-            }
-          : null;
-
-        if (
-          redisCombined &&
-          (hasMeaningfulVaultData(redisCombined) ||
-            (redisCombined.botSettings && Object.keys(redisCombined.botSettings).length > 0))
-        ) {
-          workingVault = mergeLegacyGistVaultIntoRedisVault(workingVault, redisCombined, migratedAt);
-          workingVault.migratedFromUpstashAt = migratedAt;
-          sourcesMigrated.push('Upstash Redis');
+          if (
+            redisCombined &&
+            (hasMeaningfulVaultData(redisCombined) ||
+              (redisCombined.botSettings && Object.keys(redisCombined.botSettings).length > 0))
+          ) {
+            workingVault = mergeLegacyGistVaultIntoRedisVault(workingVault, redisCombined, migratedAt);
+            workingVault.migratedFromUpstashAt = migratedAt;
+            sourcesMigrated.push('Upstash Redis');
+          }
+        } catch (redisErr: any) {
+          redisFailure = formatLegacyUpstashFailure(redisErr, Boolean(currentTargetVault));
+          console.warn(`[SessionCloudSync:manualMigrate] Upstash Redis skipped: ${redisErr?.message || redisErr}`);
         }
       }
 
@@ -1992,9 +2129,14 @@ export class SessionCloudSyncService {
       }
 
       if (!workingVault || sourcesMigrated.length === 0) {
-        this.migrationStatus = hasRedis ? 'no_legacy_redis' : 'no_legacy_gist';
-        this.migrationMessage =
-          'No legacy data found in Upstash Redis / GitHub Gist — Supabase is already up to date.';
+        if (redisFailure) {
+          this.migrationStatus = redisFailure.status;
+          this.migrationMessage = redisFailure.message;
+        } else {
+          this.migrationStatus = hasRedis ? 'no_legacy_redis' : 'no_legacy_gist';
+          this.migrationMessage =
+            'No legacy data found in Upstash Redis / GitHub Gist — Supabase is already up to date.';
+        }
         return {
           migrated: false,
           vault: currentTargetVault,

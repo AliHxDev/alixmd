@@ -7,6 +7,7 @@ import {
   encryptVaultPayload,
   encryptSettingsVaultAsync,
   resolveVaultEncryptionSecret,
+  sanitizeUpstashRestConfig,
   SessionCloudSyncService,
   type MultiSessionVault,
   type SettingsVault,
@@ -438,4 +439,129 @@ test('Full restart-survival roundtrip preserves tenant accounts, bot configs, wo
   tenantMemA.close();
   tenantMemB.close();
 });
+
+test('sanitizeUpstashRestConfig strips accidental .env quotes, Bearer prefix, and trailing slashes', () => {
+  const cfg = sanitizeUpstashRestConfig({
+    UPSTASH_REDIS_REST_URL: ' "https://demo-redis.upstash.io/" ',
+    UPSTASH_REDIS_REST_TOKEN: ' "Bearer AX_test_token_123" ',
+  });
+  assert.deepEqual(cfg, {
+    baseUrl: 'https://demo-redis.upstash.io',
+    token: 'AX_test_token_123',
+  });
+});
+
+test('Upstash GET 403 falls back to POST JSON ["GET", key] and migrates seamlessly, while true 403 marks legacy_redis_unreachable without breaking Supabase', async () => {
+  const mocks = startMockCloudServers();
+  const savedEnv = { ...process.env };
+
+  // Custom Upstash mock that returns 403 on GET path, then either succeeds on POST or returns 403 everywhere
+  let allowPostFallback = true;
+  const customUpstashStore = new Map<string, string>();
+  const customUpstashServer = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const body = Buffer.concat(chunks).toString('utf8');
+
+    if (req.method === 'GET') {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden path GET' }));
+      return;
+    }
+
+    if (req.method === 'POST' && allowPostFallback) {
+      try {
+        const cmd = JSON.parse(body) as string[];
+        if (Array.isArray(cmd) && cmd[0] === 'GET') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ result: customUpstashStore.get(cmd[1]) ?? null }));
+          return;
+        }
+      } catch {}
+    }
+
+    res.writeHead(403, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'ERR max daily request limit exceeded' }));
+  });
+
+  await new Promise<void>((resolve) => customUpstashServer.listen(0, '127.0.0.1', resolve));
+  const customUpstashPort = (customUpstashServer.address() as any).port;
+
+  try {
+    await new Promise<void>((resolve) => mocks.supabaseServer.listen(0, '127.0.0.1', resolve));
+    const supabasePort = (mocks.supabaseServer.address() as { port: number }).port;
+    process.env = {
+      ...savedEnv,
+      ADMIN_PASSWORD: 'test-admin-password',
+      SUPABASE_URL: `http://127.0.0.1:${supabasePort}`,
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_service_role_test_key',
+      UPSTASH_REDIS_REST_URL: `"http://127.0.0.1:${customUpstashPort}/"`,
+      UPSTASH_REDIS_REST_TOKEN: `"Bearer upstash_secret_token"`,
+    };
+
+    const sync1 = new SessionCloudSyncService();
+    const secret = resolveVaultEncryptionSecret(process.env, 'supabase');
+    const legacyVault: MultiSessionVault = {
+      version: 1,
+      updatedAt: Date.now(),
+      primaryPhone: '923009998877',
+      sessions: {
+        '923009998877': {
+          phone: '923009998877',
+          role: 'primary',
+          updatedAt: Date.now(),
+          files: { 'creds.json': '{"me":{"id":"923009998877@s.whatsapp.net"}}' },
+        },
+      },
+      customCommands: [
+        {
+          name: 'fallbackcmd',
+          description: 'Migrated via POST fallback',
+          category: 'Custom',
+          response: 'Works!',
+          aliases: '',
+          enabled: 1,
+          source_code: null,
+          file_name: null,
+          is_js: 0,
+          created_at: Date.now(),
+          updated_at: Date.now(),
+        },
+      ],
+    };
+    customUpstashStore.set(
+      'mr_ali_md:session_vault:v1',
+      JSON.stringify(encryptVaultPayload(legacyVault, secret))
+    );
+
+    // Case 1: GET returns 403 -> POST ["GET", key] fallback succeeds and migrates cleanly!
+    const migrated = await sync1.pullVault();
+    assert.ok(migrated, 'POST fallback should recover legacy Upstash vault when GET path returns 403');
+    assert.equal(migrated!.customCommands?.[0]?.name, 'fallbackcmd');
+    assert.equal(sync1.getStatus().migrationStatus, 'migrated');
+    assert.equal(sync1.didLastPullFail(), false);
+
+    // Case 2: Both GET and POST return 403 (deleted/paused/quota-exceeded Upstash DB) on a fresh Supabase vault
+    mocks.supabaseVaultStore.clear();
+    allowPostFallback = false;
+    const sync2 = new SessionCloudSyncService();
+    const pulled = await sync2.pullVault();
+    const status2 = sync2.getStatus();
+    assert.equal(pulled, null);
+    assert.equal(sync2.didLastPullFail(), false, 'Dead legacy Redis 403 must NOT mark Supabase pull as failed');
+    assert.equal(status2.lastError, null, 'Supabase lastError must stay clean when only legacy Redis returns 403');
+    assert.equal(status2.migrationStatus, 'legacy_redis_unreachable');
+    assert.ok(
+      status2.migrationMessage?.includes('limit exceeded') &&
+        status2.migrationMessage?.includes('UPSTASH_REDIS_REST_URL'),
+      `Expected clear actionable message, got: ${status2.migrationMessage}`
+    );
+  } finally {
+    process.env = savedEnv;
+    customUpstashServer.close();
+    mocks.supabaseServer.close();
+    mocks.upstashServer.close();
+  }
+});
+
 

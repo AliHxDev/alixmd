@@ -4414,9 +4414,9 @@ class WhatsAppService {
     let channelName = (tenantBrand.channelName || tenantBrand.botName || 'Official WhatsApp Channel').trim();
 
     if (channelJid && channelJid.endsWith('@newsletter')) {
-      // Strictly follow ONLY on the tenant's own socket (never on any owner/fallback socket)
+      // Strictly follow ONLY on the tenant's own socket in the background (never block reply)
       if (sock) {
-        await this.followNewsletterJidOnSocket(sock, channelJid).catch(() => {});
+        void this.followNewsletterJidOnSocket(sock, channelJid).catch(() => {});
       }
       return { channelJid, channelName, channelUrl };
     }
@@ -4435,7 +4435,7 @@ class WhatsAppService {
         channelJid = parsedResolvedJid;
         tenantPlatform.updateResolvedChannelMeta(tenantBrand.userId, { channelJid, channelName });
         if (sock) {
-          await this.followNewsletterJidOnSocket(sock, channelJid).catch(() => {});
+          void this.followNewsletterJidOnSocket(sock, channelJid).catch(() => {});
         }
         return { channelJid, channelName, channelUrl };
       }
@@ -4934,7 +4934,7 @@ class WhatsAppService {
         channelJid = parsedResolvedJid;
         botDb.updateSetting('menu_forward_channel_jid', channelJid);
         const activeSock = this.getAnyOpenNewsletterSocket(sock);
-        await refreshLatestServerMsgId(activeSock, channelJid);
+        void refreshLatestServerMsgId(activeSock, channelJid);
         return { channelJid, channelName, channelUrl, serverMessageId };
       }
 
@@ -4962,7 +4962,7 @@ class WhatsAppService {
             botDb.updateSetting('menu_forward_channel_name', channelName);
           }
           const activeSock = this.getAnyOpenNewsletterSocket(sock);
-          await refreshLatestServerMsgId(activeSock, channelJid);
+          void refreshLatestServerMsgId(activeSock, channelJid);
           return { channelJid, channelName, channelUrl, serverMessageId };
         }
       }
@@ -5009,7 +5009,7 @@ class WhatsAppService {
               }
             } catch {}
             void (candidateSock as any).newsletterFollow?.(channelJid).catch(() => {});
-            await refreshLatestServerMsgId(candidateSock, channelJid);
+            void refreshLatestServerMsgId(candidateSock, channelJid);
             this.addLog(`📢 Resolved official channel JID: ${channelJid} (${channelName})`, 'success');
             return { channelJid, channelName, channelUrl, serverMessageId };
           }
@@ -11220,21 +11220,36 @@ class WhatsAppService {
               'Official WhatsApp Channel'
             ).trim();
 
+            const effectiveChannelUrl = tenantBrand
+              ? (tenantBrand.channelUrl || '').trim()
+              : this.getPrimaryChannelUrl();
+
+            // 0ms synchronous cache fallback from bot_auto_joins so we never block .menu on network IQ queries
+            if (!tenantBrand && (!channelJid || !channelJid.endsWith('@newsletter'))) {
+              try {
+                const parsedPrimary = parseAutoJoinLink(effectiveChannelUrl);
+                const autoJoinMatch = botDb.getAutoJoins().find((j) => {
+                  const jid = normalizeNewsletterJid(j.resolved_jid);
+                  if (j.type !== 'channel' || !jid || jid === '120363403978278535@newsletter') {
+                    return false;
+                  }
+                  return parsedPrimary.inviteCode ? j.invite_code === parsedPrimary.inviteCode : true;
+                });
+                const cachedJid = normalizeNewsletterJid(autoJoinMatch?.resolved_jid);
+                if (cachedJid) {
+                  channelJid = cachedJid;
+                }
+              } catch {}
+            }
+
+            // Never block reply on channel JID resolution — resolve in background if not cached yet
             if (tenantBrand) {
               if (
                 allowChannelForwardForReply &&
                 tenantBrand.channelUrl &&
                 (!channelJid || !channelJid.endsWith('@newsletter'))
               ) {
-                const resolvedTenantChannel = await this.ensureTenantChannelResolved(
-                  sock,
-                  tenantBrand,
-                  2200
-                ).catch(() => null);
-                if (resolvedTenantChannel?.channelJid) {
-                  channelJid = resolvedTenantChannel.channelJid;
-                  channelName = resolvedTenantChannel.channelName || channelName;
-                }
+                void this.ensureTenantChannelResolved(sock, tenantBrand, 2500).catch(() => {});
               }
             } else if (
               allowChannelForwardForReply &&
@@ -11242,10 +11257,6 @@ class WhatsAppService {
             ) {
               void this.ensureForwardChannelResolved(sock, 2500).catch(() => {});
             }
-
-            const effectiveChannelUrl = tenantBrand
-              ? (tenantBrand.channelUrl || '').trim()
-              : this.getPrimaryChannelUrl();
 
             if (tenantBrand) {
               const replyBrandCfg = buildTenantBrandConfig(
@@ -11258,7 +11269,8 @@ class WhatsAppService {
               });
             }
 
-            let messagePayload: any = { text: responseText };
+            // Explicitly set linkPreview: null so Baileys never blocks 3s+ scraping URLs via getUrlInfo
+            let messagePayload: any = { text: responseText, linkPreview: null };
             let hasImageAttachment = false;
 
             // Extract mentions from responseText if present
@@ -11632,6 +11644,7 @@ class WhatsAppService {
                   } catch {
                     sent = await sock.sendMessage(remoteJid, {
                       text: responseText,
+                      linkPreview: null,
                       ...(contextInfo ? { contextInfo } : {}),
                       ...(messagePayload.mentions ? { mentions: messagePayload.mentions } : {}),
                     });
@@ -11649,24 +11662,21 @@ class WhatsAppService {
               }
             }
 
-            // Send stylish VIP Google Search follow-up message (forwarded from official WhatsApp Channel) immediately after .menu delivery
+            // Send stylish VIP Google Search & Channel Links follow-up immediately after .menu delivery
+            // Uses 0ms cached channel metadata + linkPreview: null (never blocks on MEX/IQ or getUrlInfo scraping!)
             if (deliveredReply && shouldSendMenuGooglePromo(rawText, configuredPrefix)) {
               try {
+                const cachedServerMsgId =
+                  Number(currentSettings.menu_forward_channel_server_msg_id || 0) || undefined;
                 if (tenantBrand) {
                   if (tenantBrand.channelUrl || tenantBrand.channelForwardingEnabled) {
-                    let promoChannelJid = channelJid;
-                    let promoChannelName = channelName;
+                    const promoChannelJid = channelJid;
+                    const promoChannelName = channelName;
                     if (
                       tenantBrand.channelUrl &&
                       (!promoChannelJid || !promoChannelJid.endsWith('@newsletter'))
                     ) {
-                      const resolved = await this.ensureTenantChannelResolved(sock, tenantBrand, 2000).catch(
-                        () => null
-                      );
-                      if (resolved?.channelJid) {
-                        promoChannelJid = resolved.channelJid;
-                        promoChannelName = resolved.channelName || promoChannelName;
-                      }
+                      void this.ensureTenantChannelResolved(sock, tenantBrand, 2500).catch(() => {});
                     }
                     const promoPayload: any = buildMenuGooglePromoPayload({
                       botName: effectiveBotName,
@@ -11677,7 +11687,7 @@ class WhatsAppService {
                     });
                     const promoSent = await withTimeout(
                       sock.sendMessage(remoteJid, promoPayload),
-                      10_000,
+                      8_000,
                       'Menu Google promo send timed out'
                     );
                     if (promoSent?.key?.id) {
@@ -11685,37 +11695,40 @@ class WhatsAppService {
                     }
                   }
                 } else {
-                  let promoChannelJid = channelJid;
+                  const promoChannelJid = channelJid;
                   if (!promoChannelJid || !promoChannelJid.endsWith('@newsletter')) {
-                    const resolved = await this.ensureForwardChannelResolved(sock, 2000);
-                    promoChannelJid = resolved.channelJid;
+                    void this.ensureForwardChannelResolved(sock, 2500).catch(() => {});
                   }
                   const promoPayload: any =
                     promoChannelJid && promoChannelJid.endsWith('@newsletter')
                       ? buildMenuGooglePromoPayload({
                           botName: effectiveBotName,
+                          channelUrl: effectiveChannelUrl,
                           channelJid: promoChannelJid,
                           channelName,
+                          serverMessageId: cachedServerMsgId,
                         })
                       : {
                           text: buildMenuGooglePromoPayload({
                             botName: effectiveBotName,
+                            channelUrl: effectiveChannelUrl,
                             channelName,
                           }).text,
+                          linkPreview: null,
                           contextInfo: {
                             forwardingScore: 999,
                             isForwarded: true,
                             externalAdReply: {
                               title: channelName,
                               body: effectiveBotName,
-                              sourceUrl: this.getPrimaryChannelUrl(),
+                              sourceUrl: effectiveChannelUrl || this.getPrimaryChannelUrl(),
                               mediaType: 1,
                             },
                           },
                         };
                   const promoSent = await withTimeout(
                     sock.sendMessage(remoteJid, promoPayload),
-                    10_000,
+                    8_000,
                     'Menu Google promo send timed out'
                   );
                   if (promoSent?.key?.id) {

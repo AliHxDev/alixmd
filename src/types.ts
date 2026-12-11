@@ -100,7 +100,7 @@ export interface CloudVaultStatusInfo {
   hasLegacyGitHubToken?: boolean;
   hasLegacyUpstashRedis?: boolean;
   supabaseNeedsTable?: boolean;
-  migrationStatus?: 'migrated' | 'pending' | 'no_legacy_gist' | 'no_legacy_redis' | 'failed' | 'not_needed';
+  migrationStatus?: 'migrated' | 'pending' | 'no_legacy_gist' | 'no_legacy_redis' | 'legacy_redis_unreachable' | 'failed' | 'not_needed';
   migrationMessage?: string | null;
 }
 

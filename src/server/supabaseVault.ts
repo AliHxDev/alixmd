@@ -96,8 +96,20 @@ function sanitizeTableName(raw: string | undefined): string {
   return DEFAULT_SUPABASE_VAULT_TABLE;
 }
 
+function stripEnvQuotes(raw: string | undefined): string {
+  const trimmed = String(raw || '').trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function isPostgresUri(raw: string | undefined): boolean {
-  const v = String(raw || '').trim();
+  const v = stripEnvQuotes(raw);
   return /^postgres(?:ql)?:\/\//i.test(v);
 }
 
@@ -110,7 +122,7 @@ export function resolveSupabasePostgresUrl(env: NodeJS.ProcessEnv = process.env)
     isPostgresUri(env.SUPABASE_URL) ? env.SUPABASE_URL : '',
   ];
   for (const raw of candidates) {
-    const trimmed = String(raw || '').trim();
+    const trimmed = stripEnvQuotes(raw);
     if (trimmed && isPostgresUri(trimmed)) {
       return trimmed;
     }
@@ -119,13 +131,13 @@ export function resolveSupabasePostgresUrl(env: NodeJS.ProcessEnv = process.env)
 }
 
 export function resolveSupabaseServiceKey(env: NodeJS.ProcessEnv = process.env): string {
-  const explicitKey = (
+  const explicitKey = stripEnvQuotes(
     env.SUPABASE_SERVICE_ROLE_KEY ||
-    env.SUPABASE_SECRET_KEY ||
-    env.SUPABASE_KEY ||
-    env.SUPABASE_ANON_KEY ||
-    ''
-  ).trim();
+      env.SUPABASE_SECRET_KEY ||
+      env.SUPABASE_KEY ||
+      env.SUPABASE_ANON_KEY ||
+      ''
+  ).replace(/^Bearer\s+/i, '');
   if (explicitKey) return explicitKey;
 
   // Deterministic fallback key derived from Postgres URI when using direct Postgres mode
@@ -137,7 +149,7 @@ export function resolveSupabaseServiceKey(env: NodeJS.ProcessEnv = process.env):
 }
 
 export function resolveSupabaseUrl(env: NodeJS.ProcessEnv = process.env): string {
-  const raw = (env.SUPABASE_URL || env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+  const raw = stripEnvQuotes(env.SUPABASE_URL || env.NEXT_PUBLIC_SUPABASE_URL || '');
   if (!raw || isPostgresUri(raw)) return '';
   try {
     const parsed = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
@@ -175,13 +187,13 @@ export function isSupabaseConfigured(env: NodeJS.ProcessEnv = process.env): bool
   const pgUri = resolveSupabasePostgresUrl(env);
   if (pgUri) return true;
   const restUrl = resolveSupabaseUrl(env);
-  const restKey = (
+  const restKey = stripEnvQuotes(
     env.SUPABASE_SERVICE_ROLE_KEY ||
-    env.SUPABASE_SECRET_KEY ||
-    env.SUPABASE_KEY ||
-    env.SUPABASE_ANON_KEY ||
-    ''
-  ).trim();
+      env.SUPABASE_SECRET_KEY ||
+      env.SUPABASE_KEY ||
+      env.SUPABASE_ANON_KEY ||
+      ''
+  ).replace(/^Bearer\s+/i, '');
   return Boolean(restUrl && restKey);
 }
 
@@ -189,13 +201,13 @@ export function getSupabaseConfig(env: NodeJS.ProcessEnv = process.env): Supabas
   const tableName = sanitizeTableName(env.SUPABASE_VAULT_TABLE);
   const pgUri = resolveSupabasePostgresUrl(env);
   const restUrl = resolveSupabaseUrl(env);
-  const rawRestKey = (
+  const rawRestKey = stripEnvQuotes(
     env.SUPABASE_SERVICE_ROLE_KEY ||
-    env.SUPABASE_SECRET_KEY ||
-    env.SUPABASE_KEY ||
-    env.SUPABASE_ANON_KEY ||
-    ''
-  ).trim();
+      env.SUPABASE_SECRET_KEY ||
+      env.SUPABASE_KEY ||
+      env.SUPABASE_ANON_KEY ||
+      ''
+  ).replace(/^Bearer\s+/i, '');
 
   // Prefer HTTPS REST when both URL + valid service_role key are configured (works over IPv4 & IPv6),
   // while still allowing pgUri to run automatic table migrations!

@@ -739,8 +739,22 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
                       </span>
                     )}
                     {cv.provider === 'supabase' && !isMigrated && cv.hasLegacyUpstashRedis && !needsSetupWarning && (
-                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-[10px] font-bold">
-                        Redis Ready to Migrate
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-bold ${
+                          cv.migrationStatus === 'legacy_redis_unreachable' || cv.migrationStatus === 'failed'
+                            ? 'bg-amber-50 border-amber-200 text-amber-800'
+                            : cv.migrationStatus === 'no_legacy_redis'
+                            ? 'bg-emerald-100/70 border-emerald-200 text-emerald-800'
+                            : 'bg-blue-50 border-blue-200 text-blue-800'
+                        }`}
+                      >
+                        {cv.migrationStatus === 'legacy_redis_unreachable'
+                          ? 'Old Redis Inactive · Remove Old Vars'
+                          : cv.migrationStatus === 'no_legacy_redis'
+                          ? 'No Old Redis Data · Safe to Remove'
+                          : cv.migrationStatus === 'failed'
+                          ? 'Redis Check Needs Attention'
+                          : 'Redis Ready to Migrate'}
                       </span>
                     )}
                     {cv.provider === 'supabase' && !isMigrated && !cv.hasLegacyUpstashRedis && !needsSetupWarning && (
@@ -764,7 +778,13 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
                     )}
                   </div>
                   {cv.migrationMessage && (
-                    <p className="text-[11px] font-semibold text-emerald-900/90">
+                    <p
+                      className={`text-[11px] font-semibold ${
+                        cv.migrationStatus === 'legacy_redis_unreachable' || cv.migrationStatus === 'failed'
+                          ? 'text-amber-800'
+                          : 'text-emerald-900/90'
+                      }`}
+                    >
                       {cv.migrationMessage}
                     </p>
                   )}

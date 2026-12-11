@@ -1199,9 +1199,12 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
   try {
     await whatsappService.waitForCloudVaultBootstrap(3000);
     const preStatus = whatsappService.getCloudVaultStatus();
+    const canRetryLegacySupabaseMigration =
+      (preStatus.hasLegacyUpstashRedis && preStatus.migrationStatus !== 'legacy_redis_unreachable') ||
+      preStatus.hasLegacyGitHubToken;
     if (
       preStatus.provider === 'supabase' &&
-      (preStatus.hasLegacyUpstashRedis || preStatus.hasLegacyGitHubToken) &&
+      canRetryLegacySupabaseMigration &&
       preStatus.lastMigratedFrom !== 'upstash'
     ) {
       await whatsappService.runManualMigrationToSupabase();

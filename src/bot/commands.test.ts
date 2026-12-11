@@ -502,6 +502,7 @@ test('shouldSendMenuGooglePromo and buildMenuGooglePromoMessage produce VIP foll
     channelName: 'MR ALI MD Channel',
   });
   assert.equal(payload.text, promo);
+  assert.equal(payload.linkPreview, null, 'Promo payload must set linkPreview: null to skip slow Baileys getUrlInfo scraping');
   assert.ok(payload.contextInfo);
   assert.equal(payload.contextInfo.isForwarded, true);
   assert.equal(payload.contextInfo.forwardingScore, 999);
@@ -509,10 +510,18 @@ test('shouldSendMenuGooglePromo and buildMenuGooglePromoMessage produce VIP foll
   assert.equal(payload.contextInfo.forwardedNewsletterMessageInfo?.newsletterName, 'MR ALI MD Channel');
 
   const fallbackPayload = buildMenuGooglePromoPayload({ botName: 'MR ALI MD', channelJid: 'invalid-jid' });
+  assert.equal(fallbackPayload.linkPreview, null);
   assert.equal(
     fallbackPayload.contextInfo?.forwardedNewsletterMessageInfo?.newsletterJid,
     '120363403978278535@newsletter'
   );
+
+  const tenantPromoPayload = buildMenuGooglePromoPayload({
+    botName: 'MY BOT',
+    channelUrl: 'https://whatsapp.com/channel/0029VaTest123456',
+    isTenantBrand: true,
+  });
+  assert.equal(tenantPromoPayload.linkPreview, null);
 });
 
 test('formatBotLocalTime and formatBotLocalDate render accurate Pakistan Standard Time (Asia/Karachi, UTC+5) regardless of UTC server clock', () => {

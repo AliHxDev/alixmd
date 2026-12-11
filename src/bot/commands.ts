@@ -1339,6 +1339,7 @@ export function buildMenuGooglePromoPayload(params?: {
   isTenantBrand?: boolean;
 }): {
   text: string;
+  linkPreview: null;
   contextInfo?: {
     forwardingScore: number;
     isForwarded: boolean;
@@ -1367,6 +1368,7 @@ export function buildMenuGooglePromoPayload(params?: {
     if (rawJid.endsWith('@newsletter')) {
       return {
         text,
+        linkPreview: null,
         contextInfo: {
           forwardingScore: 999,
           isForwarded: true,
@@ -1382,6 +1384,7 @@ export function buildMenuGooglePromoPayload(params?: {
     if (cleanChannelUrl) {
       return {
         text,
+        linkPreview: null,
         contextInfo: {
           forwardingScore: 999,
           isForwarded: true,
@@ -1394,7 +1397,7 @@ export function buildMenuGooglePromoPayload(params?: {
         },
       };
     }
-    return { text };
+    return { text, linkPreview: null };
   }
 
   const newsletterJid = rawJid.endsWith('@newsletter')
@@ -1402,6 +1405,7 @@ export function buildMenuGooglePromoPayload(params?: {
     : '120363403978278535@newsletter';
   return {
     text: buildMenuGooglePromoMessage(botName, cleanChannelUrl || undefined, false),
+    linkPreview: null,
     contextInfo: {
       forwardingScore: 999,
       isForwarded: true,
