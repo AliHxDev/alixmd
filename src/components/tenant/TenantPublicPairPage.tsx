@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import QRCode from 'qrcode';
 import {
   AlertCircle,
+  ArrowRight,
   Bot,
   Check,
   CheckCircle2,
@@ -14,7 +15,6 @@ import {
   QrCode,
   RefreshCw,
   ShieldCheck,
-  Sparkles,
   Smartphone,
 } from 'lucide-react';
 import { apiFetch, buildMountedPath } from '../../config/backendUrl';
@@ -241,9 +241,9 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
   const [notFoundError, setNotFoundError] = useState<string | null>(null);
   const [logoFailed, setLogoFailed] = useState(false);
 
-  // Segmented Pairing Mode: 8-Digit Code vs Scan QR Code
+  // Segmented Pairing Mode: 8-Digit Code vs Scan QR Code (2-Step: Choose App -> Code/QR)
   const [pairMethodTab, setPairMethodTab] = useState<'code' | 'qr'>('code');
-  const [companionApp, setCompanionApp] = useState<'android' | 'smb_android'>('android');
+  const [companionApp, setCompanionApp] = useState<'android' | 'smb_android' | null>(null);
 
   // 8-Digit Code State
   const [phoneInput, setPhoneInput] = useState('');
@@ -309,26 +309,7 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
     }
   }, [previewOverride]);
 
-  // Generate sample preview QR when user switches to QR tab inside Studio Live Preview
-  useEffect(() => {
-    if (!isLivePreview || pairMethodTab !== 'qr' || !tenant) return;
-    let cancelled = false;
-    QRCode.toDataURL(`https://alixbot.site/pair/${tenant.slug}?mode=qr-preview`, {
-      width: 260,
-      margin: 1.5,
-      color: { dark: '#0F172A', light: '#FFFFFF' },
-    })
-      .then((url) => {
-        if (!cancelled) {
-          setQrDataUrl(url);
-          setQrCountdown(58);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [isLivePreview, pairMethodTab, tenant]);
+  // Never auto-generate QR on tab switch or inside Studio Live Preview — user always clicks "Generate Live QR Code" explicitly.
 
   // Countdown tick for active code or QR
   useEffect(() => {
@@ -408,7 +389,7 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
         body: JSON.stringify({
           phoneNumber: digits,
           customCode: trimmedCustom,
-          companionApp,
+          companionApp: companionApp || 'android',
         }),
       });
       const json = await res.json().catch(() => ({}));
@@ -457,7 +438,7 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
       const res = await apiFetch(`/api/tenants/public/${encodeURIComponent(slug)}/qr`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ companionApp }),
+        body: JSON.stringify({ companionApp: companionApp || 'android' }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
@@ -686,19 +667,19 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
 
           <div className="flex items-center gap-2.5 shrink-0">
             <div
-              className={`hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border whitespace-nowrap ${
+              className={`hidden sm:inline-flex items-center gap-2 text-xs font-semibold whitespace-nowrap ${
                 isConnectedNow
                   ? isLight
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                    : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                    ? 'text-emerald-700'
+                    : 'text-emerald-300'
                   : isLight
-                  ? 'bg-slate-100 border-slate-200 text-slate-700'
-                  : 'bg-white/5 border-white/10 text-slate-300'
+                  ? 'text-slate-600'
+                  : 'text-slate-300'
               }`}
             >
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  isConnectedNow ? 'bg-emerald-500' : 'bg-amber-400'
+              <CheckCircle2
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  isConnectedNow ? 'text-emerald-500' : 'opacity-60'
                 }`}
               />
               <span>{isConnectedNow ? 'Gateway Active' : 'Ready to Pair'}</span>
@@ -724,7 +705,7 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
       </header>
 
       {/* Main Content */}
-      <main className="relative z-10 flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-10 grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-7 lg:gap-9 items-start">
+      <main className="relative z-10 flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-10 grid grid-cols-1 lg:grid-cols-12 lg:grid-rows-[auto_1fr] gap-5 sm:gap-7 lg:gap-x-9 lg:gap-y-6 items-start">
         {/* Hero Headline Block (Top-left on desktop, first on mobile) */}
         <div className="lg:col-span-6 lg:col-start-1 lg:row-start-1 order-1 space-y-2.5 sm:space-y-3 anim-2d-enter">
           <div
@@ -852,8 +833,10 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
                   1
                 </span>
                 <div>
-                  Choose <span className="font-semibold">8-Digit Code</span> (enter number with
-                  country code) or <span className="font-semibold">Scan QR Code</span>.
+                  Select your app (<span className="font-semibold">WhatsApp</span> or{' '}
+                  <span className="font-semibold">WhatsApp Business</span>), then choose{' '}
+                  <span className="font-semibold">8-Digit Code</span> or tap{' '}
+                  <span className="font-semibold">Generate Live QR Code</span>.
                 </div>
               </li>
               <li className="flex items-start gap-3">
@@ -1052,391 +1035,670 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
               </button>
             </div>
 
-            {/* App Type Switcher */}
-            <div className="space-y-2">
-              <span className="block text-xs font-bold uppercase tracking-wider opacity-75">
-                Select Your WhatsApp App
-              </span>
-              <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setCompanionApp('android')}
-                  style={
-                    companionApp === 'android'
-                      ? {
-                          borderColor: primaryColor,
-                          backgroundColor: `${primaryColor}1A`,
-                        }
-                      : { borderColor: atmosphere.cardBorder }
-                  }
-                  className={`px-3.5 py-2.5 rounded-xl border text-xs text-left transition cursor-pointer ${
-                    companionApp === 'android'
-                      ? 'font-bold'
-                      : isLight
-                      ? 'bg-slate-50 text-slate-700 hover:bg-slate-100'
-                      : 'bg-white/5 text-slate-300 hover:bg-white/10'
-                  }`}
-                >
-                  <div className="font-extrabold">WhatsApp</div>
-                  <div className="text-[10px] opacity-70 mt-0.5">Personal Messenger</div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCompanionApp('smb_android')}
-                  style={
-                    companionApp === 'smb_android'
-                      ? {
-                          borderColor: primaryColor,
-                          backgroundColor: `${primaryColor}1A`,
-                        }
-                      : { borderColor: atmosphere.cardBorder }
-                  }
-                  className={`px-3.5 py-2.5 rounded-xl border text-xs text-left transition cursor-pointer ${
-                    companionApp === 'smb_android'
-                      ? 'font-bold'
-                      : isLight
-                      ? 'bg-slate-50 text-slate-700 hover:bg-slate-100'
-                      : 'bg-white/5 text-slate-300 hover:bg-white/10'
-                  }`}
-                >
-                  <div className="font-extrabold">WA Business</div>
-                  <div className="text-[10px] opacity-70 mt-0.5">Business App</div>
-                </button>
-              </div>
-            </div>
-
-            {/* TAB 1: 8-DIGIT PAIRING CODE */}
+            {/* TAB 1: 8-DIGIT PAIRING CODE (2-Step: Choose App -> Enter Number & Generate Code) */}
             {pairMethodTab === 'code' && (
               <div key="tab-panel-code" className="space-y-4 sigma-panel-enter">
-                <form noValidate onSubmit={handleRequestPairCode} className="space-y-4">
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="tenant-pair-phone"
-                      className="block text-xs font-bold uppercase tracking-wider opacity-80"
-                    >
-                      WhatsApp Number (With Country Code)
-                    </label>
-                    <div className="relative">
-                      <Phone className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 opacity-50 pointer-events-none" />
-                      <input
-                        id="tenant-pair-phone"
-                        type="tel"
-                        value={phoneInput}
-                        onChange={(e) => {
-                          setPhoneInput(e.target.value);
-                          if (errorMsg) setErrorMsg(null);
-                        }}
-                        placeholder="e.g. 923001234567"
-                        className={`w-full pl-10 pr-4 min-h-[48px] rounded-xl border text-sm font-mono focus:outline-none transition ${
-                          isLight
-                            ? 'bg-white border-slate-300 text-slate-900 focus:border-slate-900'
-                            : 'bg-[#080B12] border-white/15 text-white focus:border-white/45'
-                        }`}
-                      />
-                    </div>
-                    <p className="text-[11px] opacity-65">
-                      Include country code without + or leading zero. No OTP or password required.
-                    </p>
-                  </div>
-
-                  {/* Creator Custom Code Active Indicator */}
-                  {(tenant.customPairingCode || tenant.hasCustomPairingCode) && (
-                    <div
-                      style={{
-                        borderColor: `${primaryColor}45`,
-                        backgroundColor: `${primaryColor}14`,
-                      }}
-                      className="px-3.5 py-2.5 rounded-xl border text-xs flex items-center justify-between gap-2"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <KeyRound style={{ color: accentTextOnSurface }} className="w-4 h-4 shrink-0" />
-                        <span className="font-semibold truncate">Creator Custom Code Active</span>
-                      </div>
-                      {tenant.customPairingCode && (
-                        <span className="font-mono font-extrabold tracking-wider shrink-0">
-                          {formatEightCharCode(tenant.customPairingCode)}
-                        </span>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Optional Custom Code Override Toggle */}
-                  <div>
-                    <button
-                      type="button"
-                      onClick={() => setShowCustomCode((v) => !v)}
-                      className="text-xs font-semibold underline opacity-75 hover:opacity-100 cursor-pointer"
-                    >
-                      {showCustomCode
-                        ? 'Hide custom 8-character code'
-                        : tenant.customPairingCode
-                        ? 'Override creator pairing code (optional)'
-                        : 'Use custom 8-character pairing code (optional)'}
-                    </button>
-                    {showCustomCode && (
-                      <div className="mt-2 space-y-1.5">
-                        <input
-                          type="text"
-                          maxLength={8}
-                          value={customCode}
-                          onChange={(e) =>
-                            setCustomCode(
-                              e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
-                            )
-                          }
-                          placeholder={
-                            tenant.customPairingCode
-                              ? `Default: ${tenant.customPairingCode}`
-                              : 'e.g. AL1XBOT1 (8 letters/digits)'
-                          }
-                          className={`w-full px-3.5 min-h-[44px] rounded-xl border text-xs font-mono uppercase ${
-                            isLight
-                              ? 'bg-white border-slate-300 text-slate-900'
-                              : 'bg-[#080B12] border-white/15 text-white'
-                          }`}
-                        />
-                        {normalizePairingCodeDraft(customCode).adjusted && (
-                          <p className="text-[11px] opacity-75">
-                            Auto-maps I → 1, 0/O → 8, U → V (Preview:{' '}
-                            <span className="font-mono font-bold">
-                              {formatEightCharCode(sanitizePairingCode(customCode))}
-                            </span>
-                            ).
-                          </p>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  {errorMsg && (
-                    <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-400 text-xs flex items-start gap-2.5">
-                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                      <span>{errorMsg}</span>
-                    </div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={isRequestingCode}
-                    style={getButtonStyle()}
-                    className="btn-2d-shimmer w-full min-h-[48px] px-5 font-extrabold text-sm flex items-center justify-center gap-2 transition hover:opacity-95 disabled:opacity-55 cursor-pointer active:scale-[0.985]"
-                  >
-                    {isRequestingCode ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Generating 8-Digit Code...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles className="w-4 h-4" />
-                        <span>{c.button_label || 'Generate 8-Digit Pairing Code'}</span>
-                      </>
-                    )}
-                  </button>
-                </form>
-
-                {/* Animated 8-Digit Pairing Code Tile Display */}
-                {pairCode && (
+                {companionApp === null ? (
                   <div
+                    id="tenant-pair-app-step"
                     style={{
-                      borderColor: `${primaryColor}55`,
-                      backgroundColor: `${primaryColor}12`,
+                      backgroundColor: atmosphere.subCardBg,
+                      borderColor: atmosphere.cardBorder,
                     }}
-                    className="rounded-2xl border p-5 space-y-4 text-center anim-2d-enter"
+                    className="rounded-2xl border p-4 sm:p-5 space-y-3.5 text-left"
                   >
-                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono font-bold uppercase tracking-wider opacity-85">
-                      <span>Your 8-Digit Code</span>
-                      <span className="tabular-nums">
-                        {codeCountdown > 0 ? `Expires in ${codeCountdown}s` : 'Refresh if needed'}
+                    <div className="space-y-1">
+                      <span
+                        style={{ color: accentTextOnSurface }}
+                        className="block text-[11px] font-mono font-bold tracking-wide"
+                      >
+                        Step 1 of 2
                       </span>
-                    </div>
-
-                    {/* 8 Animated Monospace Tiles */}
-                    <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
-                      {cleanCodeChars.slice(0, 4).map((ch, idx) => (
-                        <span
-                          key={`c1-${idx}`}
-                          style={{
-                            borderColor: `${primaryColor}50`,
-                            backgroundColor: isLight ? '#FFFFFF' : 'rgba(8, 11, 18, 0.85)',
-                          }}
-                          className="w-9 h-11 sm:w-10 sm:h-12 rounded-xl border font-mono text-lg sm:text-xl font-black flex items-center justify-center shadow-sm tabular-nums"
-                        >
-                          {ch}
-                        </span>
-                      ))}
-                      <span className="font-mono font-black text-lg px-0.5 opacity-60">-</span>
-                      {cleanCodeChars.slice(4, 8).map((ch, idx) => (
-                        <span
-                          key={`c2-${idx}`}
-                          style={{
-                            borderColor: `${primaryColor}50`,
-                            backgroundColor: isLight ? '#FFFFFF' : 'rgba(8, 11, 18, 0.85)',
-                          }}
-                          className="w-9 h-11 sm:w-10 sm:h-12 rounded-xl border font-mono text-lg sm:text-xl font-black flex items-center justify-center shadow-sm tabular-nums"
-                        >
-                          {ch}
-                        </span>
-                      ))}
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const rawClean = pairCode.replace(/[^A-Z0-9]/gi, '');
-                          navigator.clipboard?.writeText(rawClean).catch(() => {});
-                          setCopiedCode(true);
-                          setTimeout(() => setCopiedCode(false), 2000);
-                        }}
-                        className={`px-4 min-h-[40px] rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition ${
-                          isLight
-                            ? 'bg-white hover:bg-slate-50 border-slate-300 text-slate-900'
-                            : 'bg-white/10 hover:bg-white/15 border-white/15 text-white'
+                      <h3 className="text-sm sm:text-base font-extrabold tracking-tight">
+                        Choose Your WhatsApp App
+                      </h3>
+                      <p
+                        className={`text-xs leading-relaxed ${
+                          isLight ? 'text-slate-600' : 'text-slate-300'
                         }`}
                       >
-                        {copiedCode ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 text-emerald-500" />
-                            <span>Copied Code!</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5" />
-                            <span>Copy 8-Digit Code</span>
-                          </>
-                        )}
+                        Select your phone&apos;s WhatsApp app first so your 8-Digit Pairing Code
+                        links cleanly as Android (Chrome) with full .vv support.
+                      </p>
+                    </div>
+
+                    <div
+                      className="grid grid-cols-1 sm:grid-cols-2 gap-2.5"
+                      role="group"
+                      aria-label="Choose WhatsApp app"
+                    >
+                      <button
+                        id="tenant-app-whatsapp"
+                        type="button"
+                        onClick={() => {
+                          setCompanionApp('android');
+                          setErrorMsg(null);
+                          setPairCode(null);
+                        }}
+                        style={{
+                          backgroundColor: isLight ? '#FFFFFF' : 'rgba(8, 11, 18, 0.72)',
+                          borderColor: atmosphere.cardBorder,
+                        }}
+                        className="group rounded-xl border p-3.5 text-left transition-all cursor-pointer hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-extrabold">WhatsApp</span>
+                          <ArrowRight
+                            style={{ color: accentTextOnSurface }}
+                            className="w-4 h-4 opacity-70 group-hover:opacity-100 group-hover:translate-x-0.5 transition-transform shrink-0"
+                          />
+                        </div>
+                        <p
+                          className={`mt-1 text-[11px] font-medium ${
+                            isLight ? 'text-slate-500' : 'text-slate-400'
+                          }`}
+                        >
+                          Regular WhatsApp Messenger
+                        </p>
+                        <div
+                          style={{ color: accentTextOnSurface }}
+                          className="mt-2.5 text-[11px] font-semibold whitespace-nowrap"
+                        >
+                          Android · .vv Ready
+                        </div>
+                      </button>
+
+                      <button
+                        id="tenant-app-business"
+                        type="button"
+                        onClick={() => {
+                          setCompanionApp('smb_android');
+                          setErrorMsg(null);
+                          setPairCode(null);
+                        }}
+                        style={{
+                          backgroundColor: isLight ? '#FFFFFF' : 'rgba(8, 11, 18, 0.72)',
+                          borderColor: atmosphere.cardBorder,
+                        }}
+                        className="group rounded-xl border p-3.5 text-left transition-all cursor-pointer hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-extrabold">WhatsApp Business</span>
+                          <ArrowRight
+                            style={{ color: accentTextOnSurface }}
+                            className="w-4 h-4 opacity-70 group-hover:opacity-100 group-hover:translate-x-0.5 transition-transform shrink-0"
+                          />
+                        </div>
+                        <p
+                          className={`mt-1 text-[11px] font-medium ${
+                            isLight ? 'text-slate-500' : 'text-slate-400'
+                          }`}
+                        >
+                          WA Business App
+                        </p>
+                        <div
+                          style={{ color: accentTextOnSurface }}
+                          className="mt-2.5 text-[11px] font-semibold whitespace-nowrap"
+                        >
+                          Android · .vv Ready
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div
+                      style={{
+                        backgroundColor: atmosphere.subCardBg,
+                        borderColor: atmosphere.cardBorder,
+                      }}
+                      className="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left"
+                    >
+                      <div className="min-w-0">
+                        <span
+                          className={`block text-[10px] font-mono font-bold tracking-wide ${
+                            isLight ? 'text-slate-500' : 'text-slate-400'
+                          }`}
+                        >
+                          Step 2 of 2 · Selected App
+                        </span>
+                        <span className="text-xs font-extrabold truncate block">
+                          {companionApp === 'smb_android'
+                            ? 'WhatsApp Business · Android (Chrome)'
+                            : 'WhatsApp · Android (Chrome)'}
+                        </span>
+                      </div>
+                      <button
+                        id="tenant-change-pair-app-btn"
+                        type="button"
+                        onClick={() => {
+                          setCompanionApp(null);
+                          setPairCode(null);
+                          setQrDataUrl(null);
+                          setQrCountdown(0);
+                          setErrorMsg(null);
+                        }}
+                        className={`shrink-0 rounded-lg border px-3 py-1.5 text-xs font-bold transition cursor-pointer whitespace-nowrap ${
+                          isLight
+                            ? 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                            : 'bg-white/5 border-white/15 text-slate-200 hover:bg-white/10'
+                        }`}
+                      >
+                        Change App
                       </button>
                     </div>
 
-                    <p className="text-[11px] opacity-75 leading-relaxed">
-                      Enter this code in WhatsApp → Linked Devices → Link with phone number. If you
-                      get an error on WhatsApp, tap Generate Code again or try Scan QR Code.
-                    </p>
-                  </div>
+                    <form noValidate onSubmit={handleRequestPairCode} className="space-y-4">
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="tenant-pair-phone"
+                          className="block text-xs font-bold opacity-85"
+                        >
+                          WhatsApp Number{' '}
+                          <span className="font-normal opacity-70">(with country code)</span>
+                        </label>
+                        <div className="relative">
+                          <Phone className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 opacity-50 pointer-events-none" />
+                          <input
+                            id="tenant-pair-phone"
+                            type="tel"
+                            inputMode="numeric"
+                            autoComplete="tel"
+                            value={phoneInput}
+                            onChange={(e) => {
+                              setPhoneInput(e.target.value);
+                              if (errorMsg) setErrorMsg(null);
+                            }}
+                            placeholder="e.g. 923001234567"
+                            className={`w-full pl-10 pr-4 min-h-[48px] rounded-xl border text-sm font-mono tabular-nums focus:outline-none transition ${
+                              isLight
+                                ? 'bg-white border-slate-300 text-slate-900 focus:border-slate-900'
+                                : 'bg-[#080B12] border-white/15 text-white focus:border-white/45'
+                            }`}
+                          />
+                        </div>
+                        <p className="text-[11px] opacity-65">
+                          Include country code without + or leading zero. No OTP or password
+                          required.
+                        </p>
+                      </div>
+
+                      {/* Creator Custom Code Active Indicator */}
+                      {(tenant.customPairingCode || tenant.hasCustomPairingCode) && (
+                        <div
+                          style={{
+                            borderColor: `${primaryColor}45`,
+                            backgroundColor: `${primaryColor}14`,
+                          }}
+                          className="px-3.5 py-2.5 rounded-xl border text-xs flex items-center justify-between gap-2"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <KeyRound
+                              style={{ color: accentTextOnSurface }}
+                              className="w-4 h-4 shrink-0"
+                            />
+                            <span className="font-semibold truncate">
+                              Creator Custom Code Active
+                            </span>
+                          </div>
+                          {tenant.customPairingCode && (
+                            <span className="font-mono font-extrabold tracking-wider shrink-0 tabular-nums">
+                              {formatEightCharCode(tenant.customPairingCode)}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Optional Custom Code Override Toggle */}
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => setShowCustomCode((v) => !v)}
+                          className="text-xs font-semibold underline opacity-75 hover:opacity-100 cursor-pointer"
+                        >
+                          {showCustomCode
+                            ? 'Hide custom 8-character code'
+                            : tenant.customPairingCode
+                            ? 'Override creator pairing code (optional)'
+                            : 'Use custom 8-character pairing code (optional)'}
+                        </button>
+                        {showCustomCode && (
+                          <div className="mt-2 space-y-1.5">
+                            <input
+                              type="text"
+                              maxLength={8}
+                              value={customCode}
+                              onChange={(e) =>
+                                setCustomCode(
+                                  e.target.value
+                                    .toUpperCase()
+                                    .replace(/[^A-Z0-9]/g, '')
+                                    .slice(0, 8)
+                                )
+                              }
+                              placeholder={
+                                tenant.customPairingCode
+                                  ? `Default: ${tenant.customPairingCode}`
+                                  : 'e.g. AL1XBOT1 (8 letters/digits)'
+                              }
+                              className={`w-full px-3.5 min-h-[44px] rounded-xl border text-xs font-mono uppercase ${
+                                isLight
+                                  ? 'bg-white border-slate-300 text-slate-900'
+                                  : 'bg-[#080B12] border-white/15 text-white'
+                              }`}
+                            />
+                            {normalizePairingCodeDraft(customCode).adjusted && (
+                              <p className="text-[11px] opacity-75">
+                                Auto-maps I → 1, 0/O → 8, U → V (Preview:{' '}
+                                <span className="font-mono font-bold">
+                                  {formatEightCharCode(sanitizePairingCode(customCode))}
+                                </span>
+                                ).
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {errorMsg && (
+                        <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-400 text-xs flex items-start gap-2.5">
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span>{errorMsg}</span>
+                        </div>
+                      )}
+
+                      <button
+                        id="tenant-get-code-btn"
+                        type="submit"
+                        disabled={isRequestingCode}
+                        style={getButtonStyle()}
+                        className="btn-2d-shimmer w-full min-h-[48px] px-5 font-extrabold text-sm flex items-center justify-center gap-2 transition hover:opacity-95 disabled:opacity-55 cursor-pointer active:scale-[0.985] whitespace-nowrap"
+                      >
+                        {isRequestingCode ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>Generating 8-Digit Code...</span>
+                          </>
+                        ) : (
+                          <>
+                            <KeyRound className="w-4 h-4" />
+                            <span>{c.button_label || 'Generate 8-Digit Pairing Code'}</span>
+                          </>
+                        )}
+                      </button>
+                    </form>
+
+                    {/* Animated 8-Digit Pairing Code Tile Display */}
+                    {pairCode && (
+                      <div
+                        style={{
+                          borderColor: `${primaryColor}55`,
+                          backgroundColor: `${primaryColor}12`,
+                        }}
+                        className="rounded-2xl border p-5 space-y-4 text-center anim-2d-enter"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px] font-mono font-bold tracking-wide opacity-85">
+                          <span>Your 8-Digit Code</span>
+                          <span className="tabular-nums">
+                            {codeCountdown > 0 ? `Expires in ${codeCountdown}s` : 'Refresh if needed'}
+                          </span>
+                        </div>
+
+                        {/* 8 Animated Monospace Tiles */}
+                        <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
+                          {cleanCodeChars.slice(0, 4).map((ch, idx) => (
+                            <span
+                              key={`c1-${idx}`}
+                              style={{
+                                borderColor: `${primaryColor}50`,
+                                backgroundColor: isLight ? '#FFFFFF' : 'rgba(8, 11, 18, 0.85)',
+                              }}
+                              className="w-9 h-11 sm:w-10 sm:h-12 rounded-xl border font-mono text-lg sm:text-xl font-black flex items-center justify-center shadow-sm tabular-nums"
+                            >
+                              {ch}
+                            </span>
+                          ))}
+                          <span className="font-mono font-black text-lg px-0.5 opacity-60">-</span>
+                          {cleanCodeChars.slice(4, 8).map((ch, idx) => (
+                            <span
+                              key={`c2-${idx}`}
+                              style={{
+                                borderColor: `${primaryColor}50`,
+                                backgroundColor: isLight ? '#FFFFFF' : 'rgba(8, 11, 18, 0.85)',
+                              }}
+                              className="w-9 h-11 sm:w-10 sm:h-12 rounded-xl border font-mono text-lg sm:text-xl font-black flex items-center justify-center shadow-sm tabular-nums"
+                            >
+                              {ch}
+                            </span>
+                          ))}
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const rawClean = pairCode.replace(/[^A-Z0-9]/gi, '');
+                              navigator.clipboard?.writeText(rawClean).catch(() => {});
+                              setCopiedCode(true);
+                              setTimeout(() => setCopiedCode(false), 2000);
+                            }}
+                            className={`px-4 min-h-[40px] rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap ${
+                              isLight
+                                ? 'bg-white hover:bg-slate-50 border-slate-300 text-slate-900'
+                                : 'bg-white/10 hover:bg-white/15 border-white/15 text-white'
+                            }`}
+                          >
+                            {copiedCode ? (
+                              <>
+                                <Check className="w-3.5 h-3.5 text-emerald-500" />
+                                <span>Copied Code</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" />
+                                <span>Copy 8-Digit Code</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+
+                        <p className="text-[11px] opacity-75 leading-relaxed">
+                          Enter this code in WhatsApp → Linked Devices → Link with phone number. If
+                          you get an error on WhatsApp, tap Generate Code again or try Scan QR Code.
+                        </p>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             )}
 
-            {/* TAB 2: LIVE SCAN QR CODE */}
+            {/* TAB 2: LIVE SCAN QR CODE (2-Step: Choose App -> Explicit Generate Live QR Button) */}
             {pairMethodTab === 'qr' && (
               <div key="tab-panel-qr" className="space-y-4 text-center sigma-panel-enter">
-                <div
-                  style={{
-                    borderColor: `${primaryColor}45`,
-                    backgroundColor: '#FFFFFF',
-                  }}
-                  className="relative overflow-hidden mx-auto w-56 h-56 sm:w-60 sm:h-60 rounded-2xl border-2 grid place-items-center p-3.5 shadow-lg"
-                >
-                  {/* 2D Optical Viewfinder Corner Brackets */}
-                  <span
-                    style={{ borderColor: primaryColor }}
-                    className="pointer-events-none absolute top-2.5 left-2.5 h-5 w-5 border-t-[3px] border-l-[3px] rounded-tl-md z-20"
-                    aria-hidden="true"
-                  />
-                  <span
-                    style={{ borderColor: primaryColor }}
-                    className="pointer-events-none absolute top-2.5 right-2.5 h-5 w-5 border-t-[3px] border-r-[3px] rounded-tr-md z-20"
-                    aria-hidden="true"
-                  />
-                  <span
-                    style={{ borderColor: primaryColor }}
-                    className="pointer-events-none absolute bottom-2.5 left-2.5 h-5 w-5 border-b-[3px] border-l-[3px] rounded-bl-md z-20"
-                    aria-hidden="true"
-                  />
-                  <span
-                    style={{ borderColor: primaryColor }}
-                    className="pointer-events-none absolute bottom-2.5 right-2.5 h-5 w-5 border-b-[3px] border-r-[3px] rounded-br-md z-20"
-                    aria-hidden="true"
-                  />
-
-                  {/* Animated Laser Scanner Beam */}
+                {companionApp === null ? (
                   <div
-                    className="pointer-events-none absolute left-2.5 right-2.5 top-4 h-11 flex items-center anim-2d-qr-laser z-10"
-                    aria-hidden="true"
+                    id="tenant-qr-app-step"
+                    style={{
+                      backgroundColor: atmosphere.subCardBg,
+                      borderColor: atmosphere.cardBorder,
+                    }}
+                    className="rounded-2xl border p-4 sm:p-5 space-y-3.5 text-left"
                   >
-                    <div
-                      style={{
-                        background: `linear-gradient(to bottom, transparent, ${primaryColor}30, transparent)`,
-                      }}
-                      className="w-full h-11 flex items-center"
-                    >
-                      <div
-                        style={{
-                          background: `linear-gradient(to right, transparent, ${primaryColor}, transparent)`,
-                          boxShadow: `0 0 12px ${primaryColor}`,
-                        }}
-                        className="w-full h-[3px] rounded-full"
-                      />
-                    </div>
-                  </div>
-
-                  {qrDataUrl ? (
-                    <img
-                      src={qrDataUrl}
-                      alt={`Live WhatsApp Pairing QR Code for ${tenant.botName}`}
-                      className="relative z-0 w-full h-full object-contain rounded-lg"
-                    />
-                  ) : (
-                    <div className="relative z-0 space-y-2.5 px-3 text-slate-800">
-                      <div className="h-12 w-12 rounded-2xl bg-slate-100 border border-slate-200 grid place-items-center mx-auto">
-                        <QrCode className="w-7 h-7 text-slate-700" />
-                      </div>
-                      <p className="text-xs font-medium text-slate-600 leading-relaxed">
-                        Tap below to generate a live QR code for{' '}
-                        <span className="font-bold text-slate-900">
-                          {companionApp === 'smb_android' ? 'WhatsApp Business' : 'WhatsApp'}
-                        </span>
-                        .
+                    <div className="space-y-1">
+                      <span
+                        style={{ color: accentTextOnSurface }}
+                        className="block text-[11px] font-mono font-bold tracking-wide"
+                      >
+                        Step 1 of 2
+                      </span>
+                      <h3 className="text-sm sm:text-base font-extrabold tracking-tight">
+                        Choose Your WhatsApp App
+                      </h3>
+                      <p
+                        className={`text-xs leading-relaxed ${
+                          isLight ? 'text-slate-600' : 'text-slate-300'
+                        }`}
+                      >
+                        Select the WhatsApp app on your phone first, then tap Generate Live QR Code
+                        to link as Android (Chrome) with full .vv support.
                       </p>
                     </div>
-                  )}
-                </div>
 
-                {qrDataUrl && (
-                  <div className="text-xs font-mono font-semibold opacity-80 tabular-nums">
-                    {qrCountdown > 0
-                      ? `QR active · expires in ${qrCountdown}s`
-                      : 'QR expired · tap Refresh QR Code below'}
+                    <div
+                      className="grid grid-cols-1 sm:grid-cols-2 gap-2.5"
+                      role="group"
+                      aria-label="Choose WhatsApp app for QR"
+                    >
+                      <button
+                        id="tenant-qr-app-whatsapp"
+                        type="button"
+                        onClick={() => {
+                          setCompanionApp('android');
+                          setQrDataUrl(null);
+                          setQrCountdown(0);
+                          setErrorMsg(null);
+                        }}
+                        style={{
+                          backgroundColor: isLight ? '#FFFFFF' : 'rgba(8, 11, 18, 0.72)',
+                          borderColor: atmosphere.cardBorder,
+                        }}
+                        className="group rounded-xl border p-3.5 text-left transition-all cursor-pointer hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-extrabold">WhatsApp</span>
+                          <ArrowRight
+                            style={{ color: accentTextOnSurface }}
+                            className="w-4 h-4 opacity-70 group-hover:opacity-100 group-hover:translate-x-0.5 transition-transform shrink-0"
+                          />
+                        </div>
+                        <p
+                          className={`mt-1 text-[11px] font-medium ${
+                            isLight ? 'text-slate-500' : 'text-slate-400'
+                          }`}
+                        >
+                          Regular WhatsApp Messenger
+                        </p>
+                        <div
+                          style={{ color: accentTextOnSurface }}
+                          className="mt-2.5 text-[11px] font-semibold whitespace-nowrap"
+                        >
+                          Android · .vv Ready
+                        </div>
+                      </button>
+
+                      <button
+                        id="tenant-qr-app-business"
+                        type="button"
+                        onClick={() => {
+                          setCompanionApp('smb_android');
+                          setQrDataUrl(null);
+                          setQrCountdown(0);
+                          setErrorMsg(null);
+                        }}
+                        style={{
+                          backgroundColor: isLight ? '#FFFFFF' : 'rgba(8, 11, 18, 0.72)',
+                          borderColor: atmosphere.cardBorder,
+                        }}
+                        className="group rounded-xl border p-3.5 text-left transition-all cursor-pointer hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-extrabold">WhatsApp Business</span>
+                          <ArrowRight
+                            style={{ color: accentTextOnSurface }}
+                            className="w-4 h-4 opacity-70 group-hover:opacity-100 group-hover:translate-x-0.5 transition-transform shrink-0"
+                          />
+                        </div>
+                        <p
+                          className={`mt-1 text-[11px] font-medium ${
+                            isLight ? 'text-slate-500' : 'text-slate-400'
+                          }`}
+                        >
+                          WA Business App
+                        </p>
+                        <div
+                          style={{ color: accentTextOnSurface }}
+                          className="mt-2.5 text-[11px] font-semibold whitespace-nowrap"
+                        >
+                          Android · .vv Ready
+                        </div>
+                      </button>
+                    </div>
                   </div>
+                ) : (
+                  <>
+                    <div
+                      style={{
+                        backgroundColor: atmosphere.subCardBg,
+                        borderColor: atmosphere.cardBorder,
+                      }}
+                      className="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left"
+                    >
+                      <div className="min-w-0">
+                        <span
+                          className={`block text-[10px] font-mono font-bold tracking-wide ${
+                            isLight ? 'text-slate-500' : 'text-slate-400'
+                          }`}
+                        >
+                          Step 2 of 2 · Selected App
+                        </span>
+                        <span className="text-xs font-extrabold truncate block">
+                          {companionApp === 'smb_android'
+                            ? 'WhatsApp Business · Android (Chrome)'
+                            : 'WhatsApp · Android (Chrome)'}
+                        </span>
+                      </div>
+                      <button
+                        id="tenant-change-qr-app-btn"
+                        type="button"
+                        onClick={() => {
+                          setCompanionApp(null);
+                          setQrDataUrl(null);
+                          setQrCountdown(0);
+                          setIsRequestingQr(false);
+                          setErrorMsg(null);
+                        }}
+                        className={`shrink-0 rounded-lg border px-3 py-1.5 text-xs font-bold transition cursor-pointer whitespace-nowrap ${
+                          isLight
+                            ? 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                            : 'bg-white/5 border-white/15 text-slate-200 hover:bg-white/10'
+                        }`}
+                      >
+                        Change App
+                      </button>
+                    </div>
+
+                    <div
+                      id="tenant-qr-scanner-stage"
+                      style={{
+                        borderColor: `${primaryColor}45`,
+                        backgroundColor: '#FFFFFF',
+                      }}
+                      className="relative overflow-hidden mx-auto w-56 h-56 sm:w-60 sm:h-60 rounded-2xl border-2 grid place-items-center p-3.5 shadow-lg"
+                    >
+                      {/* 2D Optical Viewfinder Corner Brackets */}
+                      <span
+                        style={{ borderColor: primaryColor }}
+                        className="pointer-events-none absolute top-2.5 left-2.5 h-5 w-5 border-t-[3px] border-l-[3px] rounded-tl-md z-20"
+                        aria-hidden="true"
+                      />
+                      <span
+                        style={{ borderColor: primaryColor }}
+                        className="pointer-events-none absolute top-2.5 right-2.5 h-5 w-5 border-t-[3px] border-r-[3px] rounded-tr-md z-20"
+                        aria-hidden="true"
+                      />
+                      <span
+                        style={{ borderColor: primaryColor }}
+                        className="pointer-events-none absolute bottom-2.5 left-2.5 h-5 w-5 border-b-[3px] border-l-[3px] rounded-bl-md z-20"
+                        aria-hidden="true"
+                      />
+                      <span
+                        style={{ borderColor: primaryColor }}
+                        className="pointer-events-none absolute bottom-2.5 right-2.5 h-5 w-5 border-b-[3px] border-r-[3px] rounded-br-md z-20"
+                        aria-hidden="true"
+                      />
+
+                      {/* Animated Laser Beam ONLY while generating or displaying an active QR */}
+                      {(isRequestingQr || Boolean(qrDataUrl)) && (
+                        <div
+                          className="pointer-events-none absolute left-2.5 right-2.5 top-4 h-11 flex items-center anim-2d-qr-laser z-10"
+                          aria-hidden="true"
+                        >
+                          <div
+                            style={{
+                              background: `linear-gradient(to bottom, transparent, ${primaryColor}30, transparent)`,
+                            }}
+                            className="w-full h-11 flex items-center"
+                          >
+                            <div
+                              style={{
+                                background: `linear-gradient(to right, transparent, ${primaryColor}, transparent)`,
+                                boxShadow: `0 0 12px ${primaryColor}`,
+                              }}
+                              className="w-full h-[3px] rounded-full"
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {qrDataUrl ? (
+                        <img
+                          src={qrDataUrl}
+                          alt={`Live WhatsApp Pairing QR Code for ${tenant.botName}`}
+                          className="relative z-0 w-full h-full object-contain rounded-lg"
+                        />
+                      ) : isRequestingQr ? (
+                        <div className="relative z-0 space-y-2.5 px-3 text-slate-800">
+                          <Loader2 className="w-8 h-8 animate-spin mx-auto text-slate-700" />
+                          <p className="text-xs font-semibold text-slate-600">
+                            Generating live QR…
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="relative z-0 space-y-2.5 px-3 text-slate-800">
+                          <div className="h-12 w-12 rounded-2xl bg-slate-100 border border-slate-200 grid place-items-center mx-auto">
+                            <QrCode className="w-7 h-7 text-slate-700" />
+                          </div>
+                          <p className="text-xs font-medium text-slate-600 leading-relaxed">
+                            Tap <span className="font-bold text-slate-900">Generate Live QR Code</span>{' '}
+                            below for{' '}
+                            <span className="font-bold text-slate-900">
+                              {companionApp === 'smb_android' ? 'WhatsApp Business' : 'WhatsApp'}
+                            </span>
+                            .
+                          </p>
+                        </div>
+                      )}
+                    </div>
+
+                    {qrDataUrl && (
+                      <div className="text-xs font-mono font-semibold opacity-80 tabular-nums">
+                        {qrCountdown > 0
+                          ? `QR active · expires in ${qrCountdown}s`
+                          : 'QR expired · tap Refresh Live QR Code below'}
+                      </div>
+                    )}
+
+                    {errorMsg && (
+                      <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-400 text-xs flex items-start gap-2.5 text-left">
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>{errorMsg}</span>
+                      </div>
+                    )}
+
+                    <button
+                      id="tenant-generate-qr-btn"
+                      type="button"
+                      disabled={isRequestingQr}
+                      onClick={handleGenerateQrCode}
+                      style={getButtonStyle()}
+                      className="btn-2d-shimmer w-full min-h-[48px] px-5 font-extrabold text-sm flex items-center justify-center gap-2 transition hover:opacity-95 disabled:opacity-55 cursor-pointer active:scale-[0.985] whitespace-nowrap"
+                    >
+                      {isRequestingQr ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Generating Live QR...</span>
+                        </>
+                      ) : qrDataUrl ? (
+                        <>
+                          <RefreshCw className="w-4 h-4" />
+                          <span>Refresh Live QR Code</span>
+                        </>
+                      ) : (
+                        <>
+                          <QrCode className="w-4 h-4" />
+                          <span>Generate Live QR Code</span>
+                        </>
+                      )}
+                    </button>
+
+                    <p className="text-[11px] opacity-70 leading-relaxed">
+                      Open {companionApp === 'smb_android' ? 'WhatsApp Business' : 'WhatsApp'} →
+                      Linked Devices → Link a Device and point your phone camera at the QR frame
+                      above.
+                    </p>
+                  </>
                 )}
-
-                {errorMsg && (
-                  <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-400 text-xs flex items-start gap-2.5 text-left">
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span>{errorMsg}</span>
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  disabled={isRequestingQr}
-                  onClick={handleGenerateQrCode}
-                  style={getButtonStyle()}
-                  className="btn-2d-shimmer w-full min-h-[48px] px-5 font-extrabold text-sm flex items-center justify-center gap-2 transition hover:opacity-95 disabled:opacity-55 cursor-pointer active:scale-[0.985]"
-                >
-                  {isRequestingQr ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Generating Live QR...</span>
-                    </>
-                  ) : qrDataUrl ? (
-                    <>
-                      <RefreshCw className="w-4 h-4" />
-                      <span>Refresh Live QR Code</span>
-                    </>
-                  ) : (
-                    <>
-                      <QrCode className="w-4 h-4" />
-                      <span>Generate Live QR Code</span>
-                    </>
-                  )}
-                </button>
-
-                <p className="text-[11px] opacity-70 leading-relaxed">
-                  Open WhatsApp → Linked Devices → Link a Device and point your phone camera at
-                  the QR frame above.
-                </p>
               </div>
             )}
 

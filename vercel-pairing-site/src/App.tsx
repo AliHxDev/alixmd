@@ -1048,7 +1048,13 @@ export default function App() {
                         className="w-full py-3 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] border border-white/15 text-xs font-bold text-white transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${isGeneratingQr ? 'animate-spin' : ''}`} />
-                        <span>{isGeneratingQr ? 'Requesting QR...' : 'Generate Live QR Code'}</span>
+                        <span>
+                          {isGeneratingQr
+                            ? 'Requesting QR...'
+                            : qrPayload
+                            ? 'Refresh Live QR Code'
+                            : 'Generate Live QR Code'}
+                        </span>
                       </button>
                     </>
                   )}

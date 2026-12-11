@@ -759,14 +759,9 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-8 items-start">
           {/* LEFT SHOWCASE COLUMN: Architectural Dark Panel + Live Preview (second on mobile so form comes first) */}
           <aside className="order-2 lg:order-1 lg:col-span-5 lg:sticky lg:top-24 alix-dark-showcase rounded-3xl p-6 sm:p-8 text-white space-y-6 alix-stagger-1">
-            <div className="flex items-center justify-between gap-2">
-              <div className="inline-flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.14em] text-indigo-200">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                <span>ALIX CLOUD ENGINE</span>
-              </div>
-              <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
-                v4.2 Multi-Tenant
-              </span>
+            <div className="flex items-center justify-between gap-2 text-xs text-indigo-200/90 font-semibold">
+              <span>AliXBot Studio</span>
+              <span className="text-slate-400 font-medium">Multi-Tenant Builder</span>
             </div>
 
             <div className="space-y-2.5">

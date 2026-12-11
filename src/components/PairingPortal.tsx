@@ -1337,7 +1337,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                         className="rounded-2xl border border-slate-200/90 bg-slate-50/90 p-4 sm:p-5 space-y-3.5 text-left"
                       >
                         <div className="space-y-1">
-                          <span className="inline-block text-[10px] font-extrabold uppercase tracking-wider text-blue-700 bg-blue-50 border border-blue-200/80 px-2 py-0.5 rounded-md">
+                          <span className="block text-[11px] font-mono font-bold text-blue-700 tracking-wide">
                             Step 1 of 2
                           </span>
                           <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
@@ -1367,9 +1367,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                             <p className="mt-1 text-[11px] font-medium text-slate-500">
                               Regular WhatsApp Messenger
                             </p>
-                            <span className="mt-2 inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-md">
+                            <div className="mt-2.5 text-[11px] font-semibold text-emerald-700">
                               Android (Chrome) · .vv Ready
-                            </span>
+                            </div>
                           </button>
 
                           <button
@@ -1390,9 +1390,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                             <p className="mt-1 text-[11px] font-medium text-slate-500">
                               WA Business App
                             </p>
-                            <span className="mt-2 inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-md">
+                            <div className="mt-2.5 text-[11px] font-semibold text-emerald-700">
                               Android (Chrome) · .vv Ready
-                            </span>
+                            </div>
                           </button>
                         </div>
                       </div>
@@ -1584,14 +1584,14 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                         className="rounded-2xl border border-slate-200/90 bg-slate-50/90 p-4 sm:p-5 space-y-3.5 text-left"
                       >
                         <div className="space-y-1">
-                          <span className="inline-block text-[10px] font-extrabold uppercase tracking-wider text-blue-700 bg-blue-50 border border-blue-200/80 px-2 py-0.5 rounded-md">
+                          <span className="block text-[11px] font-mono font-bold text-blue-700 tracking-wide">
                             Step 1 of 2
                           </span>
                           <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
                             Choose Your WhatsApp App
                           </h3>
                           <p className="text-xs text-slate-500 leading-relaxed">
-                            Select the app on your phone first so your QR pairs smoothly as Android (Chrome) with full .vv support.
+                            Select the app on your phone first, then tap Generate Live QR Code to pair as Android (Chrome) with full .vv support.
                           </p>
                         </div>
 
@@ -1602,7 +1602,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                             onClick={() => {
                               setCompanionApp('android');
                               setQrDataUrl(null);
-                              setQrStatusNote('Open WhatsApp → Linked Devices → Link a Device → Scan QR.');
+                              setQrStatusNote('Tap Generate Live QR Code, then scan in WhatsApp → Linked Devices.');
                             }}
                             className="group rounded-xl border border-slate-200 bg-white p-3.5 text-left hover:border-emerald-500 hover:bg-emerald-50/40 transition-all cursor-pointer shadow-xs"
                           >
@@ -1615,9 +1615,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                             <p className="mt-1 text-[11px] font-medium text-slate-500">
                               Regular WhatsApp Messenger
                             </p>
-                            <span className="mt-2 inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-md">
+                            <div className="mt-2.5 text-[11px] font-semibold text-emerald-700">
                               Android (Chrome) · .vv Ready
-                            </span>
+                            </div>
                           </button>
 
                           <button
@@ -1626,7 +1626,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                             onClick={() => {
                               setCompanionApp('smb_android');
                               setQrDataUrl(null);
-                              setQrStatusNote('Open WhatsApp Business → Linked Devices → Link a Device → Scan QR.');
+                              setQrStatusNote('Tap Generate Live QR Code, then scan in WhatsApp Business → Linked Devices.');
                             }}
                             className="group rounded-xl border border-slate-200 bg-white p-3.5 text-left hover:border-blue-500 hover:bg-blue-50/40 transition-all cursor-pointer shadow-xs"
                           >
@@ -1639,9 +1639,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                             <p className="mt-1 text-[11px] font-medium text-slate-500">
                               WA Business App
                             </p>
-                            <span className="mt-2 inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-md">
+                            <div className="mt-2.5 text-[11px] font-semibold text-emerald-700">
                               Android (Chrome) · .vv Ready
-                            </span>
+                            </div>
                           </button>
                         </div>
                       </div>
@@ -1695,16 +1695,18 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                             aria-hidden="true"
                           />
 
-                          {/* Animated 2D Bright Emerald Laser Sweep Assembly */}
-                          <div
-                            id="qr-laser-sweep"
-                            className="pointer-events-none absolute left-2.5 right-2.5 top-4 h-11 flex items-center anim-2d-qr-laser z-10"
-                            aria-hidden="true"
-                          >
-                            <div className="w-full h-11 bg-gradient-to-b from-emerald-400/0 via-emerald-400/25 to-emerald-400/0 flex items-center">
-                              <div className="w-full h-[3px] rounded-full bg-gradient-to-r from-emerald-400/0 via-emerald-400 to-emerald-400/0 shadow-[0_0_14px_rgba(16,185,129,0.95),0_0_6px_rgba(52,211,153,1)]" />
+                          {/* Animated 2D Bright Emerald Laser Sweep ONLY when QR is loading or active */}
+                          {(isRequestingQr || Boolean(qrDataUrl)) && (
+                            <div
+                              id="qr-laser-sweep"
+                              className="pointer-events-none absolute left-2.5 right-2.5 top-4 h-11 flex items-center anim-2d-qr-laser z-10"
+                              aria-hidden="true"
+                            >
+                              <div className="w-full h-11 bg-gradient-to-b from-emerald-400/0 via-emerald-400/25 to-emerald-400/0 flex items-center">
+                                <div className="w-full h-[3px] rounded-full bg-gradient-to-r from-emerald-400/0 via-emerald-400 to-emerald-400/0 shadow-[0_0_14px_rgba(16,185,129,0.95),0_0_6px_rgba(52,211,153,1)]" />
+                              </div>
                             </div>
-                          </div>
+                          )}
 
                           {qrDataUrl ? (
                             <img
@@ -1712,14 +1714,21 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                               alt="Live WhatsApp Pairing QR Code"
                               className="relative z-0 w-full h-full object-contain rounded-lg"
                             />
+                          ) : isRequestingQr ? (
+                            <div className="relative z-0 space-y-2.5 px-3">
+                              <RefreshCw className="w-7 h-7 text-blue-600 animate-spin mx-auto" />
+                              <p className="text-xs font-semibold text-slate-600">
+                                Generating live QR…
+                              </p>
+                            </div>
                           ) : (
                             <div className="relative z-0 space-y-2.5 px-3">
                               <div className="h-12 w-12 rounded-2xl bg-blue-50 border border-blue-100 grid place-items-center mx-auto">
                                 <QrCode className="w-7 h-7 text-blue-600" />
                               </div>
                               <p className="text-xs font-medium text-slate-500 leading-relaxed">
-                                Tap below to generate a live QR code for{' '}
-                                <span className="font-bold text-slate-700">
+                                Tap <span className="font-bold text-slate-800">Generate Live QR Code</span> below for{' '}
+                                <span className="font-bold text-slate-800">
                                   {companionApp === 'smb_android' ? 'WhatsApp Business' : 'WhatsApp'}
                                 </span>
                                 .
@@ -1735,8 +1744,22 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                           onClick={handleCreateQrSession}
                           className="portal-cobalt-btn btn-2d-shimmer w-full rounded-xl px-5 py-3 text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-60"
                         >
-                          <QrCode className="w-4 h-4" />
-                          <span>{isRequestingQr ? 'Generating QR…' : 'Generate Live QR Code'}</span>
+                          {isRequestingQr ? (
+                            <>
+                              <RefreshCw className="w-4 h-4 animate-spin" />
+                              <span>Generating QR…</span>
+                            </>
+                          ) : qrDataUrl ? (
+                            <>
+                              <RefreshCw className="w-4 h-4" />
+                              <span>Refresh Live QR Code</span>
+                            </>
+                          ) : (
+                            <>
+                              <QrCode className="w-4 h-4" />
+                              <span>Generate Live QR Code</span>
+                            </>
+                          )}
                         </button>
 
                         <p className="text-xs text-slate-500">{qrStatusNote}</p>
@@ -1749,10 +1772,10 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
               </div>
             </section>
 
-            {/* 3. Original Left-Accent Telemetry Strips (Responsive CSS Grid) */}
+            {/* 3. Clean Single-Elevation Telemetry Strips (Responsive CSS Grid) */}
             <section id="telemetry" className="portal-telemetry-grid anim-2d-enter anim-2d-delay-1">
-              <div className="portal-surface-card card-2d-lift rounded-2xl p-3.5 sm:p-4 border-l-4 border-l-blue-600 min-w-0">
-                <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-slate-400">
+              <div className="portal-surface-card card-2d-lift rounded-2xl p-3.5 sm:p-4 min-w-0">
+                <p className="text-[11px] font-semibold text-slate-500">
                   Average Ping
                 </p>
                 <div className="mt-1 sm:mt-1.5 flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-0.5 sm:gap-2">
@@ -1765,8 +1788,8 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                 </div>
               </div>
 
-              <div className="portal-surface-card card-2d-lift rounded-2xl p-3.5 sm:p-4 border-l-4 border-l-indigo-600 min-w-0">
-                <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-slate-400">
+              <div className="portal-surface-card card-2d-lift rounded-2xl p-3.5 sm:p-4 min-w-0">
+                <p className="text-[11px] font-semibold text-slate-500">
                   Live Servers
                 </p>
                 <div className="mt-1 sm:mt-1.5 flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-0.5 sm:gap-2">
@@ -1779,8 +1802,8 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                 </div>
               </div>
 
-              <div className="portal-surface-card card-2d-lift rounded-2xl p-3.5 sm:p-4 border-l-4 border-l-amber-500 min-w-0">
-                <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-slate-400">
+              <div className="portal-surface-card card-2d-lift rounded-2xl p-3.5 sm:p-4 min-w-0">
+                <p className="text-[11px] font-semibold text-slate-500">
                   Detected Device
                 </p>
                 <div className="mt-1 sm:mt-1.5 flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-0.5 sm:gap-2">
@@ -1793,8 +1816,8 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                 </div>
               </div>
 
-              <div className="portal-surface-card card-2d-lift rounded-2xl p-3.5 sm:p-4 border-l-4 border-l-emerald-500 min-w-0">
-                <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-slate-400">
+              <div className="portal-surface-card card-2d-lift rounded-2xl p-3.5 sm:p-4 min-w-0">
+                <p className="text-[11px] font-semibold text-slate-500">
                   Free Slots
                 </p>
                 <div className="mt-1 sm:mt-1.5 flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-0.5 sm:gap-2">
