@@ -1177,7 +1177,38 @@ export function formatPairUsageMessage(prefix: string = '.', botName: string = '
 ┃ 🌍 *Tip:* Enter number with country code (no + or 0)
 ╰━━━━━━━━━━━━━━━━━━┈⊷
 
-➤ Send *${prefix}pair <number>* and select *WhatsApp* or *WhatsApp Business* from the buttons!`;
+➤ Send *${prefix}pair <number>* and reply with *1* (WhatsApp) or *2* (WhatsApp Business)!`;
+}
+
+export function resolvePendingPairModeReply(rawText: string | null | undefined): 'wa' | 'business' | null {
+  if (!rawText || typeof rawText !== 'string') return null;
+  const normalized = rawText.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (
+    normalized === '1' ||
+    normalized === '1️⃣' ||
+    normalized === 'wa' ||
+    normalized === 'whatsapp' ||
+    normalized === 'simple' ||
+    normalized === 'whatsapp simple' ||
+    normalized === 'messenger' ||
+    normalized === '📱 whatsapp' ||
+    normalized === '📱 whatsapp (simple)'
+  ) {
+    return 'wa';
+  }
+  if (
+    normalized === '2' ||
+    normalized === '2️⃣' ||
+    normalized === 'business' ||
+    normalized === 'wa business' ||
+    normalized === 'whatsapp business' ||
+    normalized === 'smb' ||
+    normalized === 'biz' ||
+    normalized === '💼 whatsapp business'
+  ) {
+    return 'business';
+  }
+  return null;
 }
 
 export function formatPairAppSelectionMessage(params: {
@@ -1208,7 +1239,7 @@ Select which WhatsApp app is installed on *+${params.phone}* so your 8-Digit Pai
 2️⃣ *WhatsApp Business*
    ➤ \`${prefix}pair ${params.phone} business${customSuffix}\`
 
-👇 *Tap a button below to generate your pairing code:*
+👇 *Reply with 1 or 2 (or send the command above) to get your code:*
 👑 Powered by *${ownerName}*`;
 }
 
@@ -1221,6 +1252,7 @@ export function formatPairCodeMessage(params: {
   isCustomCode?: boolean;
   adjustedFrom?: string;
   companionMode?: 'android' | 'smb_android';
+  portalUrl?: string;
 }): string {
   const formatted = formatPairingCode(params.rawCode);
   const expires = params.expiresIn && params.expiresIn > 0 ? params.expiresIn : 120;
@@ -1233,6 +1265,7 @@ export function formatPairCodeMessage(params: {
   const modeLine = params.isCustomCode
     ? `┃ ✨ *Mode:* Custom 8-Char Code`
     : `┃ 🟢 *Mode:* Auto Pairing Code`;
+  const portalLine = params.portalUrl ? `\n┃ 🌐 *Portal:* ${params.portalUrl}` : '';
   const adjustNote =
     params.adjustedFrom && params.adjustedFrom !== params.rawCode
       ? `\nℹ️ _Note: WhatsApp keypad does not support 0/I/O/U, so \`${params.adjustedFrom}\` was adjusted to *${formatted}*._\n`
@@ -1243,11 +1276,11 @@ export function formatPairCodeMessage(params: {
 ┃ 📲 *App:* ${appLabel}
 ┃ 🔑 *Code:* *${formatted}*
 ┃ ⏱️ *Expires In:* ${expires}s
-${modeLine}
+${modeLine}${portalLine}
 ╰━━━━━━━━━━━━━━━━━━┈⊷
 ${adjustNote}
 📌 *How to Connect:*
-1️⃣ Tap *Copy Code* button (or copy the code message below)
+1️⃣ Copy the standalone code message sent right below
 2️⃣ Open *${params.companionMode === 'smb_android' ? 'WhatsApp Business' : 'WhatsApp'} → Linked Devices*
 3️⃣ Tap *Link a Device → Link with phone number instead*
 4️⃣ Enter *${formatted}* & wait 5 seconds ✅

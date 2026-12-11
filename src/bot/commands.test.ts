@@ -13,6 +13,7 @@ import {
   parsePairCommandArgs,
   resolveEffectivePairCustomCode,
   parsePairCompanionModeToken,
+  resolvePendingPairModeReply,
   formatPairAppSelectionMessage,
   formatPairCodeMessage,
   extractSenderPhoneForPair,
@@ -188,13 +189,26 @@ test('parsePairCommandArgs and resolveRenderPairingApiUrl parse phone, companion
   assert.ok(selectionMsg.includes('Step 1 of 2'));
   assert.ok(selectionMsg.includes('.pair 923001234567 wa MRAL1V1P'));
   assert.ok(selectionMsg.includes('.pair 923001234567 business MRAL1V1P'));
+  assert.ok(selectionMsg.includes('Reply with 1 or 2'));
 
   const codeMsgBiz = formatPairCodeMessage({
     phone: '923001234567',
     rawCode: 'MRAL1V1P',
     companionMode: 'smb_android',
+    portalUrl: 'https://alixbot.site/pair/darkprince',
   });
   assert.ok(codeMsgBiz.includes('WhatsApp Business'));
+  assert.ok(codeMsgBiz.includes('https://alixbot.site/pair/darkprince'));
+  assert.ok(codeMsgBiz.includes('Copy the standalone code message sent right below'));
+  assert.ok(!codeMsgBiz.includes('Tap *Copy Code* button'));
+
+  assert.equal(resolvePendingPairModeReply('1'), 'wa');
+  assert.equal(resolvePendingPairModeReply('wa'), 'wa');
+  assert.equal(resolvePendingPairModeReply('WhatsApp'), 'wa');
+  assert.equal(resolvePendingPairModeReply('2'), 'business');
+  assert.equal(resolvePendingPairModeReply('business'), 'business');
+  assert.equal(resolvePendingPairModeReply('wa business'), 'business');
+  assert.equal(resolvePendingPairModeReply('hello world'), null);
 
   assert.equal(
     resolveRenderPairingApiUrl({ keep_alive_url: 'http://localhost:3000' }, ''),

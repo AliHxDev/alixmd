@@ -32,6 +32,7 @@ import {
   isSwipeCarouselCommand,
   isPairCommand,
   parsePairCommandArgs,
+  resolvePendingPairModeReply,
   resolveEffectivePairCustomCode,
   extractSenderPhoneForPair,
   resolveRenderPairingApiUrl,
@@ -10956,7 +10957,19 @@ class WhatsAppService {
             const trimmed = rawText.trim();
             const hasConfiguredPrimary = Boolean(this.resolveConfiguredPrimaryUrl());
             let featureCmd = parseSessionFeatureCommand(rawText, configuredPrefix);
-            let isCommand = featureCmd.matched || isBotCommand(rawText, configuredPrefix);
+            const pairSenderKey = `${remoteJid}:${senderJid || msg.key?.participant || ''}`;
+            const pendingPairSelection =
+              this.pendingPairSelections.get(pairSenderKey) || this.pendingPairSelections.get(remoteJid);
+            const pendingPairModeReply =
+              pendingPairSelection &&
+              pendingPairSelection.expiresAt > Date.now() &&
+              !trimmed.startsWith(configuredPrefix)
+                ? resolvePendingPairModeReply(trimmed)
+                : null;
+            let isCommand =
+              featureCmd.matched ||
+              isBotCommand(rawText, configuredPrefix) ||
+              Boolean(pendingPairModeReply);
 
             // On Worker Servers, refresh global prefix asynchronously in background (0ms block on incoming messages!)
             if (
@@ -11257,12 +11270,15 @@ class WhatsAppService {
               return;
             }
 
-            if (isPairCommand(rawText, configuredPrefix)) {
+            if (pendingPairModeReply || isPairCommand(rawText, configuredPrefix)) {
+              const pairCommandText = pendingPairModeReply
+                ? `${configuredPrefix}pair ${pendingPairModeReply}`
+                : rawText;
               await this.handleWhatsAppPairCommand(
                 sock,
                 remoteJid,
                 msg,
-                rawText,
+                pairCommandText,
                 configuredPrefix,
                 senderName,
                 chatDisplay,
@@ -13451,39 +13467,17 @@ class WhatsAppService {
         ownerName,
         customCode: parsed.customCode,
       });
-      const buttonCodeToken = parsed.rawCustomCode || parsed.customCode;
-      const customCmdSuffix = buttonCodeToken ? ` ${buttonCodeToken}` : '';
 
       try {
-        let sentPrompt = await this.sendInteractiveMessage(sock, remoteJid, {
-          title: `🔗 ${botName.toUpperCase()} · CHOOSE WHATSAPP APP`,
-          bodyText: selectionBody,
-          footer: `Step 1 of 2 · Powered by ${ownerName}`,
-          buttons: [
-            {
-              name: 'quick_reply',
-              buttonParamsJson: JSON.stringify({
-                display_text: '📱 WhatsApp (Simple)',
-                id: `${configuredPrefix}pair ${parsed.phone} wa${customCmdSuffix}`,
-              }),
-            },
-            {
-              name: 'quick_reply',
-              buttonParamsJson: JSON.stringify({
-                display_text: '💼 WhatsApp Business',
-                id: `${configuredPrefix}pair ${parsed.phone} business${customCmdSuffix}`,
-              }),
-            },
-          ],
-          quoted: quotedMsg,
-        });
-
-        if (!sentPrompt?.key?.id) {
+        let sentPrompt: any = null;
+        try {
           sentPrompt = await sock.sendMessage(
             remoteJid,
             { text: selectionBody },
             { quoted: quotedMsg }
           );
+        } catch {
+          sentPrompt = await sock.sendMessage(remoteJid, { text: selectionBody });
         }
         if (sentPrompt?.key?.id) this.botSentMessageIds.add(sentPrompt.key.id);
         this.executedCommandsCount++;
@@ -13622,6 +13616,17 @@ class WhatsAppService {
 
       const formattedDisplay =
         rawCode.length === 8 ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}` : rawCode;
+      const primaryPortalBase = (
+        settings.primary_server_url ||
+        settings.render_url ||
+        'https://alixbot.site'
+      )
+        .trim()
+        .replace(/\/+$/, '');
+      const portalUrl = pairTenantBrand?.slug
+        ? `${primaryPortalBase}/pair/${pairTenantBrand.slug}`
+        : 'https://alixbot.site';
+
       const bodyText = formatPairCodeMessage({
         phone: parsed.phone,
         rawCode,
@@ -13634,70 +13639,16 @@ class WhatsAppService {
             ? parsed.rawCustomCode
             : undefined,
         companionMode: parsed.companionMode,
+        portalUrl,
       });
 
-      const primaryPortalBase = (
-        settings.primary_server_url ||
-        settings.render_url ||
-        'https://alixbot.site'
-      )
-        .trim()
-        .replace(/\/+$/, '');
-      const portalUrl = pairTenantBrand?.slug
-        ? `${primaryPortalBase}/pair/${pairTenantBrand.slug}`
-        : 'https://alixbot.site';
-      let pairContextInfo: any = undefined;
-      if (pairTenantBrand && branding.channelForwardingEnabled) {
-        let pairChJid = branding.effectiveChannelJid;
-        let pairChName = branding.effectiveChannelName;
-        if ((!pairChJid || !pairChJid.endsWith('@newsletter')) && branding.effectiveChannelUrl) {
-          const resolved = await this.ensureTenantChannelResolved(sock, pairTenantBrand, 1800).catch(
-            () => null
-          );
-          if (resolved?.channelJid) {
-            pairChJid = resolved.channelJid;
-            pairChName = resolved.channelName || pairChName;
-          }
-        }
-        pairContextInfo = this.buildBrandForwardContextInfo({
-          channelJid: pairChJid,
-          channelName: pairChName,
-          channelUrl: branding.effectiveChannelUrl,
-          botName,
-        });
-      }
-      let sentCard = await this.sendInteractiveMessage(sock, remoteJid, {
-        bodyText,
-        title: `🔗 ${botName.toUpperCase()} PAIRING CODE`,
-        footer: `👑 Powered by ${ownerName}`,
-        buttons: [
-          {
-            name: 'cta_copy',
-            buttonParamsJson: JSON.stringify({
-              display_text: `📋 Copy Code (${formattedDisplay})`,
-              id: `copy_pair_${rawCode}`,
-              copy_code: rawCode,
-            }),
-          },
-          {
-            name: 'cta_url',
-            buttonParamsJson: JSON.stringify({
-              display_text: '🌐 Open Pairing Portal',
-              url: portalUrl,
-              merchant_url: portalUrl,
-            }),
-          },
-        ],
-        ...(pairContextInfo ? { contextInfo: pairContextInfo } : {}),
-        quoted: quotedMsg,
-      });
-
-      if (!sentCard?.key?.id) {
-        sentCard = await sock.sendMessage(
-          remoteJid,
-          { text: bodyText, ...(pairContextInfo ? { contextInfo: pairContextInfo } : {}) },
-          { quoted: quotedMsg }
-        );
+      // Deliver as standard WhatsApp text (never nativeFlow interactive cards / newsletter forward metadata)
+      // so recipient devices always receive the pairing code reliably with double ticks.
+      let sentCard: any = null;
+      try {
+        sentCard = await sock.sendMessage(remoteJid, { text: bodyText }, { quoted: quotedMsg });
+      } catch {
+        sentCard = await sock.sendMessage(remoteJid, { text: bodyText });
       }
       if (sentCard?.key?.id) this.botSentMessageIds.add(sentCard.key.id);
 
