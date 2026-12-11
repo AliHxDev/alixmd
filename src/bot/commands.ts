@@ -1079,6 +1079,59 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
   };
 }
 
+export function resolveEffectivePairCustomCode(params: {
+  explicitCode?: string | null;
+  explicitRawCode?: string | null;
+  sessionTenantBrand?: { userId?: string; customPairingCode?: string } | null;
+  targetPhoneTenantBrand?: { userId?: string; customPairingCode?: string } | null;
+  adminSettings?: Record<string, string> | null;
+}): {
+  customCode?: string;
+  rawCustomCode?: string;
+  isCustomCode: boolean;
+} {
+  const trySanitize = (val?: string | null): string | undefined => {
+    const trimmed = typeof val === 'string' ? val.trim() : '';
+    if (!trimmed) return undefined;
+    const sanitized = sanitizePairingCode(trimmed);
+    return /^[1-9A-HJ-NP-TV-Z]{8}$/.test(sanitized) ? sanitized : undefined;
+  };
+
+  const explicit = trySanitize(params.explicitCode);
+  if (explicit) {
+    return {
+      customCode: explicit,
+      rawCustomCode: params.explicitRawCode?.trim() || explicit,
+      isCustomCode: true,
+    };
+  }
+
+  const creatorCode =
+    trySanitize(params.sessionTenantBrand?.customPairingCode) ||
+    trySanitize(params.targetPhoneTenantBrand?.customPairingCode);
+  if (creatorCode) {
+    return {
+      customCode: creatorCode,
+      isCustomCode: true,
+    };
+  }
+
+  if (params.adminSettings?.custom_pairing_code_enabled === 'true') {
+    const adminCode = trySanitize(params.adminSettings.custom_pairing_code);
+    if (adminCode) {
+      return {
+        customCode: adminCode,
+        isCustomCode: true,
+      };
+    }
+  }
+
+  return {
+    customCode: undefined,
+    isCustomCode: false,
+  };
+}
+
 export function resolveRenderPairingApiUrl(
   settings?: Record<string, string>,
   envUrl?: string
@@ -1513,6 +1566,7 @@ export function handleCommand(
     prefixOverride?: string;
     botNameOverride?: string;
     ownerNameOverride?: string;
+    settings?: Record<string, string>;
     onMessageSent?: (sentId: string, text: string) => void;
   }
 ): string | null;
@@ -1533,6 +1587,7 @@ export function handleCommand(
     prefixOverride?: string;
     botNameOverride?: string;
     ownerNameOverride?: string;
+    settings?: Record<string, string>;
     onMessageSent?: (sentId: string, text: string) => void;
   }
 ): Promise<string | null>;
@@ -1553,12 +1608,16 @@ export function handleCommand(
     prefixOverride?: string;
     botNameOverride?: string;
     ownerNameOverride?: string;
+    settings?: Record<string, string>;
     onMessageSent?: (sentId: string, text: string) => void;
   } = {}
 ): string | null | Promise<string | null> {
   if (!rawText || typeof rawText !== 'string') return null;
 
-  const settings = typeof botDb !== 'undefined' ? botDb.getSettings() : {};
+  const settings = {
+    ...(typeof botDb !== 'undefined' ? botDb.getSettings() : {}),
+    ...(options.settings || {}),
+  };
   const tenantBrand = tenantPlatform.resolveTenantBrandByPhone(
     options.ownerPhone || (options.sock as any)?.__sessionPhoneOverride || options.sock?.user?.id
   );
@@ -1647,17 +1706,24 @@ export function handleCommand(
       const usage = formatPairUsageMessage(configuredPrefix, botName);
       return argString.trim() && parsed.error && !parsed.companionMode ? `❌ *${parsed.error}*\n\n${usage}` : usage;
     }
+    const effectiveDryPairCode = resolveEffectivePairCustomCode({
+      explicitCode: parsed.customCode,
+      explicitRawCode: parsed.rawCustomCode,
+      sessionTenantBrand: tenantBrand,
+      adminSettings: settings,
+    });
+    const effectiveDryCode = effectiveDryPairCode.customCode;
     if (!parsed.companionMode) {
       return formatPairAppSelectionMessage({
         phone: parsed.phone,
         prefix: configuredPrefix,
         botName,
         ownerName,
-        customCode: parsed.customCode,
+        customCode: effectiveDryCode,
       });
     }
     const appLabel = parsed.companionMode === 'smb_android' ? 'WhatsApp Business' : 'WhatsApp (Simple)';
-    const customLabel = parsed.customCode ? ` with custom code *${formatPairingCode(parsed.customCode)}*` : '';
+    const customLabel = effectiveDryCode ? ` with custom code *${formatPairingCode(effectiveDryCode)}*` : '';
     return `⏳ Requesting live 8-digit *${appLabel}* pairing code for *+${parsed.phone}*${customLabel}...`;
   }
 

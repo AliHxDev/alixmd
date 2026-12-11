@@ -32,6 +32,7 @@ import {
   isSwipeCarouselCommand,
   isPairCommand,
   parsePairCommandArgs,
+  resolveEffectivePairCustomCode,
   extractSenderPhoneForPair,
   resolveRenderPairingApiUrl,
   formatPairUsageMessage,
@@ -645,7 +646,7 @@ export async function requestVerifiedPairingCode(
     throw new Error('Phone number is required for pairing code.');
   }
 
-  let pairingCode = customPairingCode ? customPairingCode.trim().toUpperCase() : '';
+  let pairingCode = customPairingCode ? sanitizePairingCode(customPairingCode) : '';
   if (!pairingCode) {
     const buf = crypto.randomBytes(5);
     let value = 0;
@@ -4232,14 +4233,17 @@ class WhatsAppService {
   }
 
   private resolveSessionBranding(phoneOverride?: string | null, sock?: WASocket | null) {
+    const extractDigits = (val?: string | null) =>
+      String(val || '')
+        .split(':')[0]
+        .split('@')[0]
+        .replace(/\D/g, '');
     const cleanPhone =
-      String(
-        phoneOverride ||
-          (sock as any)?.__sessionPhoneOverride ||
-          (sock?.user?.id ? sock.user.id.split(':')[0].split('@')[0] : '') ||
-          this.phoneNumber ||
-          ''
-      ).replace(/\D/g, '') || '';
+      extractDigits(phoneOverride) ||
+      extractDigits((sock as any)?.__sessionPhoneOverride) ||
+      extractDigits(sock?.user?.id) ||
+      extractDigits(this.phoneNumber) ||
+      '';
     const globalSettings = botDb.getSettings();
     const sessionPrefs = botDb.getSessionFeaturePrefs(cleanPhone);
     const tenantBrand = cleanPhone ? tenantPlatform.resolveTenantBrandByPhone(cleanPhone) : null;
@@ -13140,11 +13144,25 @@ class WhatsAppService {
       return;
     }
 
-    const targetPhoneBrand = parsed.phone ? tenantPlatform.resolveTenantBrandByPhone(parsed.phone) : null;
-    const creatorCustomCode =
-      (pairTenantBrand?.customPairingCode || targetPhoneBrand?.customPairingCode || '').trim() || undefined;
-    if (!parsed.customCode && creatorCustomCode) {
-      parsed.customCode = creatorCustomCode;
+    const rawTargetPhoneBrand = parsed.phone ? tenantPlatform.resolveTenantBrandByPhone(parsed.phone) : null;
+    const freshSessionBrand =
+      pairTenantBrand?.userId
+        ? tenantPlatform.getRuntimeBrandByUserId(pairTenantBrand.userId) || pairTenantBrand
+        : pairTenantBrand;
+    const freshTargetPhoneBrand =
+      rawTargetPhoneBrand?.userId
+        ? tenantPlatform.getRuntimeBrandByUserId(rawTargetPhoneBrand.userId) || rawTargetPhoneBrand
+        : rawTargetPhoneBrand;
+    const activePairTenantBrand = freshSessionBrand || freshTargetPhoneBrand || null;
+    const resolvedPairCode = resolveEffectivePairCustomCode({
+      explicitCode: parsed.customCode,
+      explicitRawCode: parsed.rawCustomCode,
+      sessionTenantBrand: freshSessionBrand,
+      targetPhoneTenantBrand: freshTargetPhoneBrand,
+      adminSettings: settings,
+    });
+    if (!parsed.customCode && resolvedPairCode.customCode) {
+      parsed.customCode = resolvedPairCode.customCode;
     }
 
     // Step 1 of 2: If WhatsApp app mode ('android' vs 'smb_android') has not been selected yet,
@@ -13166,7 +13184,8 @@ class WhatsAppService {
         ownerName,
         customCode: parsed.customCode,
       });
-      const customCmdSuffix = parsed.rawCustomCode ? ` ${parsed.rawCustomCode}` : '';
+      const buttonCodeToken = parsed.rawCustomCode || parsed.customCode;
+      const customCmdSuffix = buttonCodeToken ? ` ${buttonCodeToken}` : '';
 
       try {
         let sentPrompt = await this.sendInteractiveMessage(sock, remoteJid, {
@@ -13275,7 +13294,7 @@ class WhatsAppService {
               customCode: parsed.customCode,
               mode: parsed.companionMode,
               primaryOrigin: selfPrimaryOrigin || undefined,
-              ...(pairTenantBrand ? { tenantBrand: pairTenantBrand } : {}),
+              ...(activePairTenantBrand ? { tenantBrand: activePairTenantBrand } : {}),
             });
             rawCode = forwarded.code;
             expiresIn = forwarded.expiresIn;
@@ -13294,8 +13313,8 @@ class WhatsAppService {
       }
 
       if (!routedRemotely) {
-        if (pairTenantBrand) {
-          tenantPlatform.registerExternalPhoneBrand(parsed.phone, pairTenantBrand);
+        if (activePairTenantBrand) {
+          tenantPlatform.registerExternalPhoneBrand(parsed.phone, activePairTenantBrand);
         }
         // Execute directly on this live WhatsApp backend
         try {
@@ -13316,7 +13335,7 @@ class WhatsAppService {
               phone: parsed.phone,
               mode: parsed.companionMode,
               ...(parsed.customCode ? { customCode: parsed.customCode } : {}),
-              ...(pairTenantBrand ? { tenantBrand: pairTenantBrand } : {}),
+              ...(activePairTenantBrand ? { tenantBrand: activePairTenantBrand } : {}),
             },
             { timeout: 35000 }
           );

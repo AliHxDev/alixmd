@@ -166,24 +166,6 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
     slug: string;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState<'pair' | 'dash' | null>(null);
-  const [referredByCode, setReferredByCode] = useState<string>(() => {
-    if (typeof window === 'undefined') return '';
-    try {
-      const fromUrl = new URLSearchParams(window.location.search)
-        .get('ref')
-        ?.trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]/g, '')
-        .slice(0, 32);
-      if (fromUrl) {
-        window.sessionStorage?.setItem('ali_md_referral_ref', fromUrl);
-        return fromUrl;
-      }
-      return window.sessionStorage?.getItem('ali_md_referral_ref') || '';
-    } catch {
-      return '';
-    }
-  });
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -273,7 +255,6 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
           email: cleanEmail,
           password: signupPassword,
           confirmPassword: signupConfirmPassword,
-          ...(referredByCode ? { referredBy: referredByCode } : {}),
         }),
       });
       const json = await res.json().catch(() => ({}));
@@ -1640,8 +1621,8 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                   {createdLinks.dashboardPath}
                 </div>
                 <p className="text-xs text-[#334155]">
-                  Your private Studio to customize your pairing site theme, wallpaper, referrals,
-                  WhatsApp channel, and bot settings.
+                  Your private Studio to customize your pairing site theme, wallpaper, WhatsApp
+                  channel, and bot settings.
                 </p>
                 <div className="flex flex-wrap items-center gap-2.5 pt-1">
                   <button

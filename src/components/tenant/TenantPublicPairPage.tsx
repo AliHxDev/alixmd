@@ -56,6 +56,9 @@ export interface PublicTenantPayload {
   connectionStatus: string;
   customPairingCode?: string;
   hasCustomPairingCode?: boolean;
+  pairedCount?: number;
+  effectivePairedLimit?: number;
+  remainingPairedSlots?: number;
   customization: PublicTenantCustomization;
 }
 
@@ -426,10 +429,28 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
         );
         if (!res.ok) return;
         const json = await res.json().catch(() => ({}));
-        if (json.success && json.data?.connected) {
-          setLiveConnected(true);
-          if (json.data.phone) {
-            setConnectedPhoneLabel(String(json.data.phone));
+        if (json.success && json.data) {
+          if (typeof json.data.pairedCount === 'number' || typeof json.data.effectivePairedLimit === 'number') {
+            setTenant((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    ...(typeof json.data.pairedCount === 'number' ? { pairedCount: json.data.pairedCount } : {}),
+                    ...(typeof json.data.effectivePairedLimit === 'number'
+                      ? { effectivePairedLimit: json.data.effectivePairedLimit }
+                      : {}),
+                    ...(typeof json.data.remainingPairedSlots === 'number'
+                      ? { remainingPairedSlots: json.data.remainingPairedSlots }
+                      : {}),
+                  }
+                : prev
+            );
+          }
+          if (json.data.connected) {
+            setLiveConnected(true);
+            if (json.data.phone) {
+              setConnectedPhoneLabel(String(json.data.phone));
+            }
           }
         }
       } catch {
@@ -495,6 +516,22 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
       setPairedPhone(digits);
       setLiveConnected(false);
       setConnectedPhoneLabel(null);
+      if (typeof json.data?.pairedCount === 'number' || typeof json.data?.effectivePairedLimit === 'number') {
+        setTenant((prev) =>
+          prev
+            ? {
+                ...prev,
+                ...(typeof json.data.pairedCount === 'number' ? { pairedCount: json.data.pairedCount } : {}),
+                ...(typeof json.data.effectivePairedLimit === 'number'
+                  ? { effectivePairedLimit: json.data.effectivePairedLimit }
+                  : {}),
+                ...(typeof json.data.remainingPairedSlots === 'number'
+                  ? { remainingPairedSlots: json.data.remainingPairedSlots }
+                  : {}),
+              }
+            : prev
+        );
+      }
     } catch (err: any) {
       setErrorMsg(err?.message || 'Connection request failed.');
     } finally {
@@ -1198,6 +1235,69 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
                 </div>
               </div>
             </div>
+
+            {/* Paired Numbers Capacity & Limit Indicator */}
+            {(() => {
+              const limitVal = Math.max(1, Number(tenant.effectivePairedLimit ?? 50));
+              const usedVal = Math.max(0, Number(tenant.pairedCount ?? 0));
+              const remainingVal = Math.max(
+                0,
+                Number(tenant.remainingPairedSlots ?? Math.max(0, limitVal - usedVal))
+              );
+              const pct = Math.min(100, Math.round((usedVal / limitVal) * 100));
+              const isFull = remainingVal <= 0;
+              return (
+                <div
+                  data-testid="pairing-capacity-meter"
+                  style={{
+                    backgroundColor: atmosphere.subCardBg,
+                    borderColor: isFull ? 'rgba(244, 63, 94, 0.4)' : atmosphere.cardBorder,
+                  }}
+                  className="rounded-xl border px-3.5 py-2.5 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Smartphone
+                        style={{ color: isFull ? '#f43f5e' : accentTextOnSurface }}
+                        className="w-3.5 h-3.5 shrink-0"
+                      />
+                      <span className="font-bold truncate">Paired Numbers</span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                      <span className="font-extrabold">
+                        {usedVal} / {limitVal}
+                      </span>
+                      <span
+                        className={`text-[11px] font-semibold ${
+                          isFull
+                            ? 'text-rose-400'
+                            : isLight
+                            ? 'text-slate-600'
+                            : 'text-slate-300'
+                        }`}
+                      >
+                        {isFull ? 'Limit Reached' : `${remainingVal} left`}
+                      </span>
+                    </div>
+                  </div>
+                  <div
+                    className={`h-1.5 w-full rounded-full overflow-hidden ${
+                      isLight ? 'bg-slate-200' : 'bg-white/10'
+                    }`}
+                  >
+                    <div
+                      style={{
+                        width: `${pct}%`,
+                        backgroundImage: isFull
+                          ? 'linear-gradient(90deg, #f43f5e, #fb7185)'
+                          : `linear-gradient(90deg, ${primaryColor}, ${secondaryColor})`,
+                      }}
+                      className="h-full rounded-full transition-all duration-300"
+                    />
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* Method Segmented Tabs: 8-Digit Code vs Scan QR Code */}
             <div

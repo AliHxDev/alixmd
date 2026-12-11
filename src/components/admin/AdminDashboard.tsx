@@ -423,7 +423,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     addToast(
       'success',
-      `Updated ${label} plan to ${payload.tier.toUpperCase()} (${payload.maxPairedNumbers} base slots).`
+      `Updated ${label} plan to ${payload.tier.toUpperCase()} (${payload.maxPairedNumbers} paired numbers limit).`
     );
     await fetchCreatedBots();
   };

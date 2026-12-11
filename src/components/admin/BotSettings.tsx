@@ -614,16 +614,16 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                 onClick={() =>
                   handleChange(
                     'custom_pairing_code_enabled',
-                    settings.custom_pairing_code_enabled === 'false' ? 'true' : 'false'
+                    settings.custom_pairing_code_enabled === 'true' ? 'false' : 'true'
                   )
                 }
                 className={`w-12 h-6 rounded-full transition-colors relative cursor-pointer ${
-                  settings.custom_pairing_code_enabled !== 'false' ? 'bg-cyan-500' : 'bg-slate-800'
+                  settings.custom_pairing_code_enabled === 'true' ? 'bg-cyan-500' : 'bg-slate-800'
                 }`}
               >
                 <span
                   className={`w-5 h-5 rounded-full bg-white absolute top-0.5 transition-transform ${
-                    settings.custom_pairing_code_enabled !== 'false' ? 'right-0.5' : 'left-0.5'
+                    settings.custom_pairing_code_enabled === 'true' ? 'right-0.5' : 'left-0.5'
                   }`}
                 />
               </button>
@@ -640,7 +640,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                   }
                 }}
                 className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                  settings.custom_pairing_code_enabled !== 'false'
+                  settings.custom_pairing_code_enabled === 'true'
                     ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-200 shadow-sm'
                     : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
                 }`}
@@ -660,7 +660,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                   handleChange('custom_pairing_code_enabled', 'false');
                 }}
                 className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                  settings.custom_pairing_code_enabled === 'false'
+                  settings.custom_pairing_code_enabled !== 'true'
                     ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200 shadow-sm'
                     : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
                 }`}
@@ -678,14 +678,14 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                 <span className="text-[11px] font-bold text-slate-300 block mb-1">Current Active Mode:</span>
                 <span className="text-xs font-mono font-extrabold text-cyan-300 flex items-center gap-1.5">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                  {settings.custom_pairing_code_enabled === 'false'
+                  {settings.custom_pairing_code_enabled !== 'true'
                     ? 'Random Dynamic'
                     : formatPairingCode(settings.custom_pairing_code || 'AL1XMD24')}
                 </span>
               </div>
             </div>
 
-            {settings.custom_pairing_code_enabled !== 'false' && (
+            {settings.custom_pairing_code_enabled === 'true' && (
               <div className="space-y-4 pt-2">
                 {/* 1-Click Select Presets */}
                 <div>
@@ -758,6 +758,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
                       onChange={(e) => {
                         const draft = normalizePairingCodeDraft(e.target.value);
                         handleChange('custom_pairing_code', draft.value);
+                        handleChange('custom_pairing_code_enabled', 'true');
                         if (draft.adjusted) {
                           setPairingCodeAdjustedNote(true);
                         } else if (!draft.value) {

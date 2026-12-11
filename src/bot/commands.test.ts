@@ -11,6 +11,7 @@ import {
   isSwipeCarouselCommand,
   isPairCommand,
   parsePairCommandArgs,
+  resolveEffectivePairCustomCode,
   parsePairCompanionModeToken,
   formatPairAppSelectionMessage,
   formatPairCodeMessage,
@@ -706,6 +707,87 @@ test('parsePairCommandArgs and extractSenderPhoneForPair support worldwide count
   assert.ok(foreignPairRes?.includes('+254712345678'));
   assert.equal(foreignPairRes?.includes('+92254'), false);
 });
+
+test('resolveEffectivePairCustomCode and .pair honor Admin Panel and Bot Creator custom pairing codes', () => {
+  // 1) Admin Panel enabled -> applies Admin custom code (normalized to Crockford Base32)
+  const fromAdmin = resolveEffectivePairCustomCode({
+    adminSettings: {
+      custom_pairing_code_enabled: 'true',
+      custom_pairing_code: 'ALIXMD24',
+    },
+  });
+  assert.equal(fromAdmin.isCustomCode, true);
+  assert.equal(fromAdmin.customCode, 'AL1XMD24');
+
+  // 2) Bot Creator custom code overrides Admin global custom code
+  const fromSessionCreator = resolveEffectivePairCustomCode({
+    sessionTenantBrand: { userId: 'u1', customPairingCode: 'SAQ1BV1P' },
+    adminSettings: {
+      custom_pairing_code_enabled: 'true',
+      custom_pairing_code: 'AL1XMD24',
+    },
+  });
+  assert.equal(fromSessionCreator.isCustomCode, true);
+  assert.equal(fromSessionCreator.customCode, 'SAQ1BV1P');
+
+  // 3) Target phone registered to a creator uses that creator's custom code even when Admin global is disabled
+  const fromTargetCreator = resolveEffectivePairCustomCode({
+    targetPhoneTenantBrand: { userId: 'u2', customPairingCode: 'KING7860' },
+    adminSettings: {
+      custom_pairing_code_enabled: 'false',
+      custom_pairing_code: 'AL1XMD24',
+    },
+  });
+  assert.equal(fromTargetCreator.isCustomCode, true);
+  assert.equal(fromTargetCreator.customCode, 'K1NG7868');
+
+  // 4) Explicit code in `.pair <num> <code>` overrides Creator & Admin defaults
+  const fromExplicit = resolveEffectivePairCustomCode({
+    explicitCode: 'CUST1234',
+    explicitRawCode: 'CUST1234',
+    sessionTenantBrand: { userId: 'u1', customPairingCode: 'SAQ1BV1P' },
+    adminSettings: {
+      custom_pairing_code_enabled: 'true',
+      custom_pairing_code: 'AL1XMD24',
+    },
+  });
+  assert.equal(fromExplicit.isCustomCode, true);
+  assert.equal(fromExplicit.customCode, 'CVST1234');
+
+  // 5) Disabled Admin + no Creator code -> random dynamic (undefined)
+  const randomMode = resolveEffectivePairCustomCode({
+    adminSettings: {
+      custom_pairing_code_enabled: 'false',
+      custom_pairing_code: 'AL1XMD24',
+    },
+  });
+  assert.equal(randomMode.isCustomCode, false);
+  assert.equal(randomMode.customCode, undefined);
+
+  // 6) handleCommand `.pair` carries Admin custom code in both Step 1 prompt & Step 2 confirmation
+  const step1 = handleCommand('.pair 923001112233', {
+    senderName: 'Ali',
+    remoteJid: '923001112233@s.whatsapp.net',
+    customCommands: [],
+    settings: {
+      custom_pairing_code_enabled: 'true',
+      custom_pairing_code: 'MRAL1V1P',
+    },
+  });
+  assert.ok(step1?.includes('MRAL-1V1P'), `Expected Step 1 to include Admin custom code, got:\n${step1}`);
+
+  const step2 = handleCommand('.pair 923001112233 wa', {
+    senderName: 'Ali',
+    remoteJid: '923001112233@s.whatsapp.net',
+    customCommands: [],
+    settings: {
+      custom_pairing_code_enabled: 'true',
+      custom_pairing_code: 'MRAL1V1P',
+    },
+  });
+  assert.ok(step2?.includes('MRAL-1V1P'), `Expected Step 2 to include Admin custom code, got:\n${step2}`);
+});
+
 
 
 

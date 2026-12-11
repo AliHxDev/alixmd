@@ -18,7 +18,6 @@ import {
   Sliders,
   ShieldCheck,
   Save,
-  Gift,
 } from 'lucide-react';
 import type { AdminCreatedBotRecord } from '../../types.ts';
 
@@ -106,7 +105,7 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
       planDrafts[rec.userId] || {
         tier: rec.plan?.tier || 'free',
         maxPairedNumbers: Number(
-          rec.plan?.maxPairedLimit || (rec.plan as any)?.maxPairedNumbers || 2
+          rec.plan?.maxPairedLimit || (rec.plan as any)?.maxPairedNumbers || 50
         ),
         expiresAt: formattedExp,
       }
@@ -301,9 +300,8 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
             const pairUrl = buildPublicPairUrl(rec.customSlug);
             const hasLogo = Boolean(rec.logoUrl);
             const planTier = (rec.plan?.tier || 'free').toUpperCase();
-            const baseLimit = Number(rec.plan?.maxPairedNumbers || 2);
-            const refBonus = Number(rec.referralBonusSlots || 0);
-            const effectiveLimit = Number(rec.effectivePairedLimit || baseLimit + refBonus);
+            const baseLimit = Number(rec.plan?.maxPairedLimit || (rec.plan as any)?.maxPairedNumbers || 50);
+            const effectiveLimit = Number(rec.effectivePairedLimit || baseLimit);
             const isPlanOpen = editingPlanId === rec.userId;
             const draft = getDraftForTenant(rec);
 
@@ -386,14 +384,6 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
                           <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                           <span>{rec.email}</span>
                         </span>
-                        {rec.referralCount ? (
-                          <span className="inline-flex items-center gap-1 text-emerald-700 font-bold">
-                            <Gift className="w-3.5 h-3.5" />
-                            <span>
-                              {rec.referralCount} Referrals (+{refBonus} Slots)
-                            </span>
-                          </span>
-                        ) : null}
                       </div>
                     </div>
                   </div>
@@ -459,8 +449,7 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
                         <span>Creator Plan &amp; Max Paired Numbers Limit</span>
                       </div>
                       <span className="text-[11px] font-semibold text-slate-600">
-                        Effective Limit = Base Limit ({draft.maxPairedNumbers}) + Referral Bonus (
-                        {refBonus}) = <strong>{draft.maxPairedNumbers + refBonus} Devices</strong>
+                        Max Pairing Limit: <strong>{draft.maxPairedNumbers} Numbers</strong>
                       </span>
                     </div>
 
@@ -475,7 +464,7 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
                           onChange={(e) => {
                             const nextTier = e.target.value as 'free' | 'pro' | 'vip';
                             const defaultMax =
-                              nextTier === 'vip' ? 25 : nextTier === 'pro' ? 10 : 2;
+                              nextTier === 'vip' ? 150 : nextTier === 'pro' ? 100 : 50;
                             updateDraftForTenant(rec, {
                               tier: nextTier,
                               maxPairedNumbers: defaultMax,
@@ -483,27 +472,27 @@ export const CreatedBotsManager: React.FC<CreatedBotsManagerProps> = ({
                           }}
                           className="exec-input w-full px-3 py-2 rounded-xl text-xs font-bold"
                         >
-                          <option value="free">Free Plan (Default 2 Numbers)</option>
-                          <option value="pro">Pro Plan (Default 10 Numbers)</option>
-                          <option value="vip">VIP Enterprise (Default 25 Numbers)</option>
+                          <option value="free">Free Plan (Default 50 Numbers)</option>
+                          <option value="pro">Pro Plan (Default 100 Numbers)</option>
+                          <option value="vip">VIP Enterprise (Default 150 Numbers)</option>
                         </select>
                       </div>
 
                       <div>
                         <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-600 mb-1">
-                          Base Max Paired Numbers
+                          Max Paired Numbers
                         </label>
                         <input
                           type="number"
                           min={1}
-                          max={100}
+                          max={500}
                           aria-label={`Max paired numbers for ${rec.username}`}
                           value={draft.maxPairedNumbers}
                           onChange={(e) =>
                             updateDraftForTenant(rec, {
                               maxPairedNumbers: Math.max(
                                 1,
-                                Math.min(100, Number(e.target.value) || 1)
+                                Math.min(500, Number(e.target.value) || 1)
                               ),
                             })
                           }

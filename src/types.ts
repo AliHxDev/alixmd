@@ -199,9 +199,6 @@ export interface AdminCreatedBotRecord {
   templates?: TenantBotTemplatesConfig;
   autoReplyCount?: number;
   plan?: TenantPlanConfig;
-  referredBy?: string;
-  referralCount?: number;
-  referralBonusSlots?: number;
   effectivePairedLimit?: number;
 }
 

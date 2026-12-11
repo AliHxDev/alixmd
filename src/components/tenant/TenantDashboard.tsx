@@ -9,7 +9,6 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
-  Gift,
   Image as ImageIcon,
   KeyRound,
   LayoutDashboard,
@@ -1030,8 +1029,15 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     typeof window !== 'undefined' ? window.location.origin : 'https://alixbot.site';
   const publicPairUrl = `${originUrl}${buildMountedPath(`/pair/${slug}`)}`;
   const studioUrl = `${originUrl}${buildMountedPath('/dashboard')}`;
-  const referralCreateUrl = `${originUrl}${buildMountedPath('/create')}?ref=${encodeURIComponent(usernameHandle)}`;
-  const referralPairUrl = `${originUrl}${buildMountedPath(`/pair/${slug}`)}?ref=${encodeURIComponent(usernameHandle)}`;
+
+  const planTier = (bundle?.botControls?.plan?.tier || 'free').toUpperCase();
+  const basePairedLimit = Number(
+    bundle?.botControls?.plan?.maxPairedNumbers || bundle?.botControls?.plan?.maxPairedLimit || 50
+  );
+  const effectivePairedLimit = Number(
+    bundle?.botControls?.effectivePairedLimit || basePairedLimit
+  );
+  const remainingPairedSlots = Math.max(0, effectivePairedLimit - pairedDevices.length);
 
   // Construct live preview payload for Web Settings
   const livePreviewPayload: PublicTenantPayload = {
@@ -1047,6 +1053,9 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
       ? sanitizePairingCode(customPairingCode.trim())
       : '',
     hasCustomPairingCode: Boolean(customPairingCode.trim()),
+    pairedCount: pairedDevices.length,
+    effectivePairedLimit,
+    remainingPairedSlots,
     connectionMode: bundle?.botConfig?.connection_mode || 'companion_pairing',
     connectionStatus: isLiveConnected ? 'connected' : 'ready',
     customization: {
@@ -1068,27 +1077,12 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     },
   };
 
-  const planTier = (bundle?.botControls?.plan?.tier || 'free').toUpperCase();
-  const basePairedLimit = Number(bundle?.botControls?.plan?.maxPairedNumbers || 2);
-  const referralCount = Number(bundle?.botControls?.referralCount || 0);
-  const referralBonusSlots = Number(bundle?.botControls?.referralBonusSlots || 0);
-  const effectivePairedLimit = Number(
-    bundle?.botControls?.effectivePairedLimit || basePairedLimit + referralBonusSlots
-  );
-  const referredCreatorsList: Array<{
-    userId: string;
-    username: string;
-    botName: string;
-    slug: string;
-    createdAt: string;
-  }> = Array.isArray(bundle?.botControls?.referrals) ? bundle.botControls.referrals : [];
-
   const navItems: Array<{
     id: DashboardSection;
     label: string;
     icon: React.ReactNode;
   }> = [
-    { id: 'overview', label: 'Bots & Referrals', icon: <LayoutDashboard className="w-4 h-4" /> },
+    { id: 'overview', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4" /> },
     { id: 'bot-settings', label: 'Bot Settings', icon: <Settings className="w-4 h-4" /> },
     { id: 'bot-controls', label: 'Bot Controls', icon: <Sliders className="w-4 h-4" /> },
     { id: 'customization', label: 'Web Settings', icon: <Palette className="w-4 h-4" /> },
@@ -1239,7 +1233,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
           </div>
         </div>
 
-        {/* ================= TAB 1: BOTS & REFERRALS ================= */}
+        {/* ================= TAB 1: BOT OVERVIEW ================= */}
         {activeSection === 'overview' && (
           <div key="tab-overview" className="space-y-6 sigma-panel-enter">
             {/* Executive Hero Bot Summary Card */}
@@ -1352,18 +1346,18 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
 
               <div className="sigma-glass-card alix-card-lift alix-stagger-3 rounded-2xl p-4 space-y-1">
                 <div className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
-                  Plan &amp; Device Slots
+                  Pairing Numbers Limit
                 </div>
                 <div className="text-base font-extrabold text-[#059669] tabular-nums">
-                  {planTier} · {pairedDevices.length} / {effectivePairedLimit} Devices
+                  {planTier} · {pairedDevices.length} / {effectivePairedLimit} Paired
                 </div>
-                <div className="text-xs text-[#334155]">
-                  Base {basePairedLimit} + {referralBonusSlots} referral bonus
+                <div className="text-xs text-[#334155] tabular-nums">
+                  {remainingPairedSlots} pairing {remainingPairedSlots === 1 ? 'slot' : 'slots'} available
                 </div>
               </div>
             </div>
 
-            {/* Personalized Links + Dynamic Referral Card */}
+            {/* Personalized Links + Pairing Capacity Card */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="sigma-glass-card alix-card-lift rounded-2xl p-5 space-y-3">
                 <div className="flex items-center justify-between">
@@ -1403,82 +1397,55 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 </div>
               </div>
 
-              {/* Dynamic Referral Program Card */}
+              {/* Pairing Numbers Capacity & Studio Quick Actions */}
               <div className="sigma-glass-card alix-card-lift rounded-2xl p-5 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-extrabold uppercase tracking-wider text-[#059669] inline-flex items-center gap-1.5">
-                    <Gift className="w-3.5 h-3.5" />
-                    <span>Creator Referral Link (+1 Slot / Referral)</span>
+                    <Smartphone className="w-3.5 h-3.5" />
+                    <span>Pairing Numbers Capacity</span>
                   </span>
                   <span className="text-xs font-extrabold text-[#4338CA] tabular-nums">
-                    {referralCount} Referrals (+{referralBonusSlots} Slots)
+                    {pairedDevices.length} / {effectivePairedLimit} Paired
                   </span>
                 </div>
-                <div className="text-sm font-bold text-[#0F172A] break-all">
-                  {referralCreateUrl}
+                <div className="h-2.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                  <div
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round((pairedDevices.length / Math.max(1, effectivePairedLimit)) * 100)
+                      )}%`,
+                    }}
+                    className="h-full rounded-full bg-gradient-to-r from-[#059669] to-[#4338CA] transition-all duration-300"
+                  />
                 </div>
                 <p className="text-xs text-[#334155]">
-                  Every creator who launches a bot via{' '}
-                  <strong className="text-[#0F172A]">@{usernameHandle}</strong> automatically
-                  unlocks <strong>+1 bonus device pairing slot</strong> for your bot.
+                  Your bot portal allows up to <strong className="text-[#0F172A]">{effectivePairedLimit} paired numbers</strong>{' '}
+                  on the <strong className="text-[#0F172A]">{planTier}</strong> plan ({remainingPairedSlots}{' '}
+                  slots remaining). This live counter is shown on your public pairing page.
                 </p>
-                {referredCreatorsList.length > 0 && (
-                  <div className="p-2.5 rounded-xl bg-emerald-50/80 border border-emerald-200/80 text-xs text-emerald-900 space-y-1">
-                    <div className="font-bold">Referred Bot Creators:</div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {referredCreatorsList.slice(0, 6).map((item) => (
-                        <span
-                          key={item.userId}
-                          className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold text-[11px]"
-                        >
-                          @{item.username} ({item.botName})
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <button
                     type="button"
-                    aria-label="Copy Referral Link"
-                    onClick={() =>
-                      copyWithFeedback(
-                        referralCreateUrl,
-                        'ref-link',
-                        'Referral link copied!'
-                      )
-                    }
+                    onClick={() => setActiveSection('connection')}
                     className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    {copiedId === 'ref-link' ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-600" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                    <span>Copy Link</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      copyWithFeedback(
-                        referralPairUrl,
-                        'ref-pair-link',
-                        'Pair referral link copied!'
-                      )
-                    }
-                    className="sigma-secondary-btn px-4 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                    <span>Copy Pair Referral</span>
+                    <Wifi className="w-3.5 h-3.5 text-[#4338CA]" />
+                    <span>Manage Paired Numbers</span>
                   </button>
                   <button
                     type="button"
                     onClick={() =>
                       copyWithFeedback(studioUrl, 'studio-link', 'Studio URL copied!')
                     }
-                    className="sigma-secondary-btn px-3 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    className="sigma-secondary-btn px-3.5 min-h-[44px] rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <span>Studio URL</span>
+                    {copiedId === 'studio-link' ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>Copy Studio URL</span>
                   </button>
                 </div>
               </div>
@@ -2934,21 +2901,12 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                   </span>
                   <span className="text-xs text-indigo-200">•</span>
                   <span className="text-xs font-bold text-white tabular-nums">
-                    {pairedDevices.length} of {effectivePairedLimit} Paired Device Slots Used
+                    {pairedDevices.length} of {effectivePairedLimit} Paired Numbers Used
                   </span>
                 </div>
                 <p className="text-xs text-slate-300">
-                  Base Plan Limit: <strong>{basePairedLimit}</strong> devices · Referral Bonus:{' '}
-                  <strong className="text-emerald-300">+{referralBonusSlots}</strong> slots (
-                  {referralCount} referrals). Share your referral link in{' '}
-                  <button
-                    type="button"
-                    onClick={() => setActiveSection('overview')}
-                    className="underline font-bold text-white cursor-pointer"
-                  >
-                    Bots &amp; Referrals
-                  </button>{' '}
-                  to unlock more slots.
+                  Max Limit: <strong>{effectivePairedLimit}</strong> paired numbers ({remainingPairedSlots} slots remaining).{' '}
+                  This limit and live paired count are displayed on your public pairing site.
                 </p>
               </div>
               <div className="text-right shrink-0">
@@ -2956,7 +2914,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                   {pairedDevices.length} / {effectivePairedLimit}
                 </div>
                 <div className="text-[11px] uppercase tracking-wider text-indigo-200 font-bold">
-                  Active Slots
+                  Paired Numbers
                 </div>
               </div>
             </div>

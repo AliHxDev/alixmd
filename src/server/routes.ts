@@ -429,13 +429,18 @@ const handlePairingRequest = async (req: Request, res: Response) => {
     const resolvedBrand =
       (tenantBrand && typeof tenantBrand === 'object' ? tenantBrand : null) ||
       tenantPlatform.resolveTenantBrandByPhone(validation.normalized);
+    const adminCustomCandidate =
+      settings.custom_pairing_code_enabled === 'true' && settings.custom_pairing_code
+        ? sanitizePairingCode(settings.custom_pairing_code)
+        : '';
+    const adminDefaultCode = /^[1-9A-HJ-NP-TV-Z]{8}$/.test(adminCustomCandidate)
+      ? adminCustomCandidate
+      : undefined;
     const requestedCode =
       customCode && typeof customCode === 'string' && customCode.trim()
-        ? customCode.trim()
-        : resolvedBrand?.customPairingCode || undefined;
-    const isCustom = Boolean(
-      requestedCode || (settings.custom_pairing_code_enabled === 'true' && settings.custom_pairing_code)
-    );
+        ? sanitizePairingCode(customCode.trim())
+        : resolvedBrand?.customPairingCode || adminDefaultCode || undefined;
+    const isCustom = Boolean(requestedCode);
     const primaryPublicUrl = resolvePrimaryPublicUrl();
     if (isForwarded && typeof req.body?.primaryOrigin === 'string' && req.body.primaryOrigin.trim()) {
       const incomingPrimary = normalizeWorkerBaseUrl(req.body.primaryOrigin);
@@ -2199,7 +2204,7 @@ apiRouter.put('/admin/tenants/:userId/plan', requireAdminAuth, async (req: Reque
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
       'UPDATE_CREATED_BOT_PLAN',
-      `Updated creator plan for @${targetUser.username}: tier=${updated?.plan.tier || 'free'}, maxPairedLimit=${updated?.plan.maxPairedLimit || 2}`,
+      `Updated creator plan for @${targetUser.username}: tier=${updated?.plan.tier || 'free'}, maxPairedLimit=${updated?.plan.maxPairedLimit || 50}`,
       ip
     );
     res.json({

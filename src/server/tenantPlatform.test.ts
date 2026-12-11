@@ -1083,81 +1083,79 @@ test('Per-Bot Behavior & Prefix Controls, Custom Connected & Menu Templates, and
   assert.equal(rulesAfterDel.length, 0);
 });
 
-test('Referral tracking unlocks +1 bonus slot per referral and Admin Plan controls enforce max paired devices & expiry', () => {
+test('New bot creators default to a 50 paired-number limit without referrals and Admin Plan controls enforce custom limits & expiry', () => {
   const suffix = `${Date.now().toString().slice(-5)}j`;
-  const referrer = tenantPlatform.registerUser({
-    username: `refhost_${suffix}`,
-    email: `refhost_${suffix}@example.com`,
+  const creator = tenantPlatform.registerUser({
+    username: `limithost_${suffix}`,
+    email: `limithost_${suffix}@example.com`,
     password: 'PasswordRef123!',
   });
 
   const hostPhone1 = `92331${suffix.slice(0, 5)}11`;
   const hostPhone2 = `92332${suffix.slice(0, 5)}22`;
   const hostPhone3 = `92333${suffix.slice(0, 5)}33`;
-  const hostPhone4 = `92334${suffix.slice(0, 5)}44`;
 
-  tenantPlatform.upsertBotConfiguration(referrer.user.id, {
-    bot_name: 'REF HOST BOT',
-    owner_name: 'Ref Host',
-    custom_slug: `ref-host-${suffix}`,
+  tenantPlatform.upsertBotConfiguration(creator.user.id, {
+    bot_name: 'LIMIT HOST BOT',
+    owner_name: 'Limit Host',
+    custom_slug: `limit-host-${suffix}`,
     whatsapp_number: hostPhone1,
     wizard_completed: true,
   });
 
-  // Default Free plan has maxPairedLimit = 2; pair 2 phones (hostPhone1 and hostPhone2)
-  tenantPlatform.recordPhonePairedForTenant(referrer.user.id, hostPhone1, 'Server 1');
-  tenantPlatform.recordPhonePairedForTenant(referrer.user.id, hostPhone2, 'Server 1');
-  assert.equal(tenantPlatform.getTenantPairedPhones(referrer.user.id).length, 2);
+  const initialControls = tenantPlatform.getTenantBotControls(creator.user.id);
+  assert.equal(initialControls.plan.tier, 'free');
+  assert.equal(initialControls.plan.maxPairedLimit, 50);
+  assert.equal(initialControls.effectivePairedLimit, 50);
 
-  // 3rd phone is blocked on Free plan (2/2 used)
-  const blockedCheck = tenantPlatform.checkTenantPairingAllowance(referrer.user.id, hostPhone3);
+  // Admin overrides Free limit down to 2 paired numbers to test enforcement
+  const loweredPlan = tenantPlatform.updateTenantPlanByAdmin(creator.user.id, {
+    tier: 'free',
+    maxPairedNumbers: 2,
+    expiresAt: '',
+  });
+  assert.ok(loweredPlan);
+  assert.equal(loweredPlan.maxPairedNumbers, 2);
+  assert.equal(loweredPlan.effectivePairedLimit, 2);
+
+  tenantPlatform.recordPhonePairedForTenant(creator.user.id, hostPhone1, 'Server 1');
+  tenantPlatform.recordPhonePairedForTenant(creator.user.id, hostPhone2, 'Server 1');
+  assert.equal(tenantPlatform.getTenantPairedPhones(creator.user.id).length, 2);
+
+  // 3rd phone is blocked at 2/2 without any referral prompt
+  const blockedCheck = tenantPlatform.checkTenantPairingAllowance(creator.user.id, hostPhone3);
   assert.equal(blockedCheck.allowed, false);
-  assert.match(blockedCheck.reason || '', /Device limit reached/i);
+  assert.match(blockedCheck.reason || '', /Pairing limit reached/i);
+  assert.doesNotMatch(blockedCheck.reason || '', /referral/i);
 
   // Existing paired phone is still allowed to reconnect
-  const reconnectCheck = tenantPlatform.checkTenantPairingAllowance(referrer.user.id, hostPhone2);
+  const reconnectCheck = tenantPlatform.checkTenantPairingAllowance(creator.user.id, hostPhone2);
   assert.equal(reconnectCheck.allowed, true);
 
-  // New user signs up using referrer's username -> unlocks +1 bonus slot (effective limit becomes 3)
-  tenantPlatform.registerUser({
-    username: `refguest_${suffix}`,
-    email: `refguest_${suffix}@example.com`,
-    password: 'PasswordGuest123!',
-    referredBy: referrer.user.username,
-  });
-
-  const refSummary = tenantPlatform.getTenantReferralSummary(referrer.user.id);
-  assert.equal(refSummary.referralCount, 1);
-  assert.equal(refSummary.bonusSlots, 1);
-
-  const unlockedCheck = tenantPlatform.checkTenantPairingAllowance(referrer.user.id, hostPhone3);
-  assert.equal(unlockedCheck.allowed, true);
-  assert.equal(unlockedCheck.effectiveLimit, 3);
-  tenantPlatform.recordPhonePairedForTenant(referrer.user.id, hostPhone3, 'Server 1');
-
-  // 4th phone is blocked at 3/3 until Admin upgrades plan to Pro (10 base slots)
-  assert.equal(tenantPlatform.checkTenantPairingAllowance(referrer.user.id, hostPhone4).allowed, false);
-  const updatedPlan = tenantPlatform.updateTenantPlanByAdmin(referrer.user.id, {
+  // Admin upgrades plan to Pro (default 100 or explicit 60)
+  const updatedPlan = tenantPlatform.updateTenantPlanByAdmin(creator.user.id, {
     tier: 'pro',
-    maxPairedNumbers: 10,
+    maxPairedNumbers: 60,
     expiresAt: '',
   });
   assert.ok(updatedPlan);
   assert.equal(updatedPlan.tier, 'pro');
-  assert.equal(updatedPlan.maxPairedNumbers, 10);
-  const proCheck = tenantPlatform.checkTenantPairingAllowance(referrer.user.id, hostPhone4);
+  assert.equal(updatedPlan.maxPairedNumbers, 60);
+  const proCheck = tenantPlatform.checkTenantPairingAllowance(creator.user.id, hostPhone3);
   assert.equal(proCheck.allowed, true);
-  assert.equal(proCheck.effectiveLimit, 11); // 10 base + 1 referral bonus
+  assert.equal(proCheck.effectiveLimit, 60);
 
   // Setting a past expiry date blocks new pairings
-  tenantPlatform.updateTenantPlanByAdmin(referrer.user.id, {
+  tenantPlatform.updateTenantPlanByAdmin(creator.user.id, {
     tier: 'pro',
-    maxPairedNumbers: 10,
+    maxPairedNumbers: 60,
     expiresAt: new Date(Date.now() - 86400_000).toISOString(),
   });
-  const expiredCheck = tenantPlatform.checkTenantPairingAllowance(referrer.user.id, hostPhone4);
+  const expiredCheck = tenantPlatform.checkTenantPairingAllowance(creator.user.id, hostPhone3);
   assert.equal(expiredCheck.allowed, false);
   assert.match(expiredCheck.reason || '', /expired/i);
+
+  tenantPlatform.deleteAccount(creator.user.id);
 });
 
 test('10 animated theme presets sync between server and client and WCAG contrast helper picks readable CTA foreground', () => {
@@ -1469,6 +1467,9 @@ test('POST /wizard/complete and GET /public/:slug return fast without blocking o
     assert.equal(pubJson.data?.botOnline, true);
     assert.equal(pubJson.data?.botName, 'TURBO BOT MD');
     assert.equal(pubJson.data?.customization?.preset_name, 'arctic-frost');
+    assert.equal(pubJson.data?.effectivePairedLimit, 50);
+    assert.equal(pubJson.data?.pairedCount, 1);
+    assert.equal(pubJson.data?.remainingPairedSlots, 49);
 
     // Wait briefly for the non-blocking background channel preview to finish
     await new Promise((r) => setTimeout(r, 260));

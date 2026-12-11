@@ -147,7 +147,7 @@ export const DEFAULT_TENANT_TEMPLATES: TenantBotTemplatesConfig = {
 
 export const DEFAULT_TENANT_PLAN: TenantPlanConfig = {
   tier: 'free',
-  maxPairedLimit: 2,
+  maxPairedLimit: 50,
   expiresAt: null,
 };
 
@@ -199,9 +199,6 @@ export interface AdminTenantRecordSummary {
   templates: TenantBotTemplatesConfig;
   autoReplyCount: number;
   plan: TenantPlanConfig;
-  referredBy: string;
-  referralCount: number;
-  referralBonusSlots: number;
   effectivePairedLimit: number;
 }
 
@@ -298,11 +295,11 @@ export function sanitizeTenantPlan(
   const raw = input && typeof input === 'object' ? (input as Record<string, any>) : {};
   const tier: 'free' | 'pro' | 'vip' =
     raw.tier === 'pro' ? 'pro' : raw.tier === 'vip' ? 'vip' : 'free';
-  const defaultLimitForTier = tier === 'vip' ? 25 : tier === 'pro' ? 10 : 2;
+  const defaultLimitForTier = tier === 'vip' ? 150 : tier === 'pro' ? 100 : 50;
   const candidateLimit =
     raw.maxPairedLimit !== undefined ? Number(raw.maxPairedLimit) : Number(raw.maxPairedNumbers);
   const maxPairedLimit =
-    Number.isFinite(candidateLimit) && candidateLimit >= 1 && candidateLimit <= 200
+    Number.isFinite(candidateLimit) && candidateLimit >= 1 && candidateLimit <= 500
       ? Math.floor(candidateLimit)
       : defaultLimitForTier;
 
@@ -330,13 +327,6 @@ export function sanitizeTenantPlan(
 export function extractTenantPlan(whatsappConfigJson?: string | null): TenantPlanConfig {
   const parsed = parseWhatsappConfigJson(whatsappConfigJson);
   return sanitizeTenantPlan(parsed.plan);
-}
-
-export function extractTenantReferredBy(whatsappConfigJson?: string | null): string {
-  const parsed = parseWhatsappConfigJson(whatsappConfigJson);
-  return typeof parsed.referredBy === 'string'
-    ? parsed.referredBy.trim().toLowerCase().replace(/^@+/, '').slice(0, 40)
-    : '';
 }
 
 export interface TenantThemePreset {
@@ -1164,7 +1154,6 @@ export class TenantPlatformService {
     username: string;
     email: string;
     password: string;
-    referredBy?: string;
   }): { user: Omit<TenantUserRecord, 'password_hash'>; token: string } {
     const uVal = validateTenantUsername(params.username);
     if (!uVal.valid) throw new Error(uVal.error);
@@ -1198,27 +1187,7 @@ export class TenantPlatformService {
       ? `${uVal.normalized}-${crypto.randomBytes(2).toString('hex')}`
       : uVal.normalized;
 
-    let validReferrerUsername = '';
-    const candidateRef = String(params.referredBy || '')
-      .trim()
-      .toLowerCase()
-      .replace(/^@+/, '');
-    if (candidateRef && candidateRef !== uVal.normalized) {
-      const refUser = this.db
-        .prepare(
-          `SELECT u.username FROM tenant_users u
-           LEFT JOIN bot_configurations b ON b.user_id = u.id
-           WHERE LOWER(u.username) = ? OR LOWER(b.custom_slug) = ?
-           LIMIT 1`
-        )
-        .get(candidateRef, candidateRef) as { username?: string } | undefined;
-      if (refUser?.username && refUser.username.toLowerCase() !== uVal.normalized) {
-        validReferrerUsername = refUser.username.toLowerCase();
-      }
-    }
-
     const initialConfigJson = JSON.stringify({
-      ...(validReferrerUsername ? { referredBy: validReferrerUsername } : {}),
       behavior: DEFAULT_TENANT_BEHAVIOR,
       templates: DEFAULT_TENANT_TEMPLATES,
       autoReplyRules: [],
@@ -1322,7 +1291,6 @@ export class TenantPlatformService {
     username: string;
     email: string;
     password: string;
-    referredBy?: string;
   }): Promise<{ user: Omit<TenantUserRecord, 'password_hash'>; token: string }> {
     const uVal = validateTenantUsername(params.username);
     if (!uVal.valid) throw new Error(uVal.error);
@@ -1372,27 +1340,7 @@ export class TenantPlatformService {
       ? `${uVal.normalized}-${crypto.randomBytes(2).toString('hex')}`
       : uVal.normalized;
 
-    let validReferrerUsername = '';
-    const candidateRef = String(params.referredBy || '')
-      .trim()
-      .toLowerCase()
-      .replace(/^@+/, '');
-    if (candidateRef && candidateRef !== uVal.normalized) {
-      const refUser = this.db
-        .prepare(
-          `SELECT u.username FROM tenant_users u
-           LEFT JOIN bot_configurations b ON b.user_id = u.id
-           WHERE LOWER(u.username) = ? OR LOWER(b.custom_slug) = ?
-           LIMIT 1`
-        )
-        .get(candidateRef, candidateRef) as { username?: string } | undefined;
-      if (refUser?.username && refUser.username.toLowerCase() !== uVal.normalized) {
-        validReferrerUsername = refUser.username.toLowerCase();
-      }
-    }
-
     const initialConfigJson = JSON.stringify({
-      ...(validReferrerUsername ? { referredBy: validReferrerUsername } : {}),
       behavior: DEFAULT_TENANT_BEHAVIOR,
       templates: DEFAULT_TENANT_TEMPLATES,
       autoReplyRules: [],
@@ -1624,14 +1572,6 @@ export class TenantPlatformService {
         )
         .all() as Array<Record<string, any>>;
 
-      const referralCountsByUsername = new Map<string, number>();
-      for (const row of rows) {
-        const refBy = extractTenantReferredBy(row.whatsapp_config_json);
-        if (refBy) {
-          referralCountsByUsername.set(refBy, (referralCountsByUsername.get(refBy) || 0) + 1);
-        }
-      }
-
       return rows.map((row) => {
         const cfgJson = parseWhatsappConfigJson(row.whatsapp_config_json);
         const pairedSet = new Set<string>();
@@ -1651,20 +1591,11 @@ export class TenantPlatformService {
           Number(row.conn_updated_at || 0),
           createdAt
         );
-        const usernameLower = String(row.username || '').toLowerCase();
-        const customSlugLower = String(row.custom_slug || '').toLowerCase();
-        const referralCount =
-          (referralCountsByUsername.get(usernameLower) || 0) +
-          (customSlugLower && customSlugLower !== usernameLower
-            ? referralCountsByUsername.get(customSlugLower) || 0
-            : 0);
-        const referralBonusSlots = referralCount;
         const behavior = extractTenantBehavior(row.whatsapp_config_json);
         const templates = extractTenantTemplates(row.whatsapp_config_json);
         const autoReplyRules = extractTenantAutoReplyRules(row.whatsapp_config_json);
         const plan = extractTenantPlan(row.whatsapp_config_json);
-        const referredBy = extractTenantReferredBy(row.whatsapp_config_json);
-        const effectivePairedLimit = plan.maxPairedLimit + referralBonusSlots;
+        const effectivePairedLimit = plan.maxPairedLimit;
 
         return {
           userId: String(row.user_id || ''),
@@ -1695,9 +1626,6 @@ export class TenantPlatformService {
           templates,
           autoReplyCount: autoReplyRules.length,
           plan,
-          referredBy,
-          referralCount,
-          referralBonusSlots,
           effectivePairedLimit,
         };
       });
@@ -2273,63 +2201,6 @@ export class TenantPlatformService {
     } catch {}
   }
 
-  public getTenantReferralSummary(userId: string): {
-    referredBy: string;
-    referralCount: number;
-    referralBonusSlots: number;
-    bonusSlots: number;
-    referrals: Array<{ username: string; botName: string; customSlug: string; createdAt: number }>;
-  } {
-    const user = this.getUserById(userId);
-    const cfg = this.getBotConfigByUserId(userId);
-    const referredBy = extractTenantReferredBy(cfg?.whatsapp_config_json);
-    if (!user) {
-      return { referredBy, referralCount: 0, referralBonusSlots: 0, bonusSlots: 0, referrals: [] };
-    }
-    const usernameLower = user.username.toLowerCase();
-    const slugLower = String(cfg?.custom_slug || '').toLowerCase();
-
-    try {
-      const rows = this.db
-        .prepare(
-          `SELECT u.username, u.created_at, b.bot_name, b.custom_slug, b.whatsapp_config_json
-           FROM tenant_users u
-           LEFT JOIN bot_configurations b ON b.user_id = u.id
-           WHERE u.id != ?
-           ORDER BY u.created_at DESC`
-        )
-        .all(userId) as Array<{
-          username: string;
-          created_at: number;
-          bot_name?: string;
-          custom_slug?: string;
-          whatsapp_config_json?: string;
-        }>;
-
-      const referrals: Array<{ username: string; botName: string; customSlug: string; createdAt: number }> = [];
-      for (const r of rows) {
-        const ref = extractTenantReferredBy(r.whatsapp_config_json);
-        if (ref && (ref === usernameLower || (slugLower && ref === slugLower))) {
-          referrals.push({
-            username: r.username,
-            botName: r.bot_name || `${r.username.toUpperCase()} MD`,
-            customSlug: r.custom_slug || r.username,
-            createdAt: Number(r.created_at || Date.now()),
-          });
-        }
-      }
-      return {
-        referredBy,
-        referralCount: referrals.length,
-        referralBonusSlots: referrals.length,
-        bonusSlots: referrals.length,
-        referrals,
-      };
-    } catch {
-      return { referredBy, referralCount: 0, referralBonusSlots: 0, bonusSlots: 0, referrals: [] };
-    }
-  }
-
   public getTenantBotControls(userId: string) {
     const cfg = this.getBotConfigByUserId(userId);
     const rawJson = cfg?.whatsapp_config_json || '{}';
@@ -2337,19 +2208,14 @@ export class TenantPlatformService {
     const templates = extractTenantTemplates(rawJson);
     const autoReplyRules = extractTenantAutoReplyRules(rawJson);
     const plan = extractTenantPlan(rawJson);
-    const refSummary = this.getTenantReferralSummary(userId);
     const pairedPhones = this.getTenantPairedPhones(userId);
-    const effectivePairedLimit = plan.maxPairedLimit + refSummary.referralBonusSlots;
+    const effectivePairedLimit = plan.maxPairedLimit;
 
     return {
       behavior,
       templates,
       autoReplyRules,
       plan,
-      referredBy: refSummary.referredBy,
-      referralCount: refSummary.referralCount,
-      referralBonusSlots: refSummary.referralBonusSlots,
-      referrals: refSummary.referrals,
       pairedPhones,
       pairedCount: pairedPhones.length,
       effectivePairedLimit,
@@ -2497,7 +2363,7 @@ export class TenantPlatformService {
         ? 'free'
         : currentPlan.tier;
 
-    const defaultForTier = nextTier === 'vip' ? 25 : nextTier === 'pro' ? 10 : 2;
+    const defaultForTier = nextTier === 'vip' ? 150 : nextTier === 'pro' ? 100 : 50;
     const rawLimitInput =
       planUpdates.maxPairedLimit !== undefined
         ? planUpdates.maxPairedLimit
@@ -2571,7 +2437,7 @@ export class TenantPlatformService {
     if (pairedPhones.length >= effectivePairedLimit) {
       return {
         allowed: false,
-        reason: `Device limit reached (${pairedPhones.length}/${effectivePairedLimit} paired numbers on ${plan.tier.toUpperCase()} plan). Remove an inactive number in Studio > Connections or invite friends with your referral link (+1 bonus slot per referral).`,
+        reason: `Pairing limit reached (${pairedPhones.length}/${effectivePairedLimit} paired numbers on ${plan.tier.toUpperCase()} plan). Remove an inactive number in Studio > Connections or contact the admin to increase your limit.`,
         currentCount: pairedPhones.length,
         effectivePairedLimit,
         effectiveLimit: effectivePairedLimit,
@@ -3113,7 +2979,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       });
     }
     try {
-      const { username, email, password, confirmPassword, referredBy, ref } = req.body || {};
+      const { username, email, password, confirmPassword } = req.body || {};
       if (confirmPassword !== undefined && password !== confirmPassword) {
         return res.status(400).json({
           success: false,
@@ -3125,7 +2991,6 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         username,
         email,
         password,
-        referredBy: referredBy || ref || '',
       });
       setImmediate(() => {
         try {
@@ -3751,8 +3616,6 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
           pairedCount: devices.length,
           effectivePairedLimit: controls.effectivePairedLimit,
           plan: controls.plan,
-          referralCount: controls.referralCount,
-          referralBonusSlots: controls.referralBonusSlots,
         },
       });
     } catch (err: any) {
@@ -4147,7 +4010,11 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       }
 
       const customPairingCode = tenantPlatform.getTenantCustomPairingCode(cfg.user_id);
-      res.setHeader('Cache-Control', 'public, max-age=10, stale-while-revalidate=60');
+      const controls = tenantPlatform.getTenantBotControls(cfg.user_id);
+      const pairedCount = controls.pairedPhones.length;
+      const effectivePairedLimit = controls.effectivePairedLimit;
+      const remainingPairedSlots = Math.max(0, effectivePairedLimit - pairedCount);
+      res.setHeader('Cache-Control', 'public, max-age=0, stale-while-revalidate=5');
 
       // Strictly sanitized public payload: NEVER expose email, user_id, password_hash, tokens, or private phone numbers
       return res.json({
@@ -4164,6 +4031,9 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
           channelForwardingEnabled: cfg.channel_forwarding_enabled !== 0,
           customPairingCode: customPairingCode || '',
           hasCustomPairingCode: Boolean(customPairingCode),
+          pairedCount,
+          effectivePairedLimit,
+          remainingPairedSlots,
           connectionMethod: cfg.connection_method,
           connectionMode: cfg.connection_method,
           connectionStatus: isBotOnline ? 'connected' : 'ready',
@@ -4284,6 +4154,10 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       // Persist routed node assignment & sync across cluster workers
       tenantPlatform.recordPhonePairedForTenant(cfg.user_id, phoneVal.normalized, pairRes.node);
       deps.syncClusterState();
+      const updatedControls = tenantPlatform.getTenantBotControls(cfg.user_id);
+      const pairedCount = updatedControls.pairedPhones.length;
+      const effectivePairedLimit = updatedControls.effectivePairedLimit;
+      const remainingPairedSlots = Math.max(0, effectivePairedLimit - pairedCount);
 
       return res.json({
         success: true,
@@ -4295,6 +4169,9 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
           phone: pairRes.phone,
           node: pairRes.node,
           botName: cfg.bot_name,
+          pairedCount,
+          effectivePairedLimit,
+          remainingPairedSlots,
           expiresInSeconds: 60,
           instructions:
             'Open WhatsApp > Settings > Linked Devices > Link a Device > Link with phone number instead, then enter this 8-digit code.',
@@ -4398,6 +4275,10 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
           error: 'Bot not found.',
         });
       }
+      const controls = tenantPlatform.getTenantBotControls(cfg.user_id);
+      const pairedCount = controls.pairedPhones.length;
+      const effectivePairedLimit = controls.effectivePairedLimit;
+      const remainingPairedSlots = Math.max(0, effectivePairedLimit - pairedCount);
       const isQrMode = req.query.qr === '1' || req.query.mode === 'qr';
       if (isQrMode) {
         const sinceTs = Number(req.query.since || 0) || 0;
@@ -4412,21 +4293,42 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
               routed_node: live.serverName || recentQr.serverName || 'Server 1',
             });
           }
+          const latestControls = tenantPlatform.getTenantBotControls(cfg.user_id);
+          const latestPairedCount = latestControls.pairedPhones.length;
           return res.json({
             success: true,
             data: {
               connected: isConnected,
               phone: recentQr.phone,
               serverName: live.serverName || recentQr.serverName || 'Server 1',
+              pairedCount: latestPairedCount,
+              effectivePairedLimit: latestControls.effectivePairedLimit,
+              remainingPairedSlots: Math.max(0, latestControls.effectivePairedLimit - latestPairedCount),
             },
           });
         }
-        return res.json({ success: true, data: { connected: false } });
+        return res.json({
+          success: true,
+          data: {
+            connected: false,
+            pairedCount,
+            effectivePairedLimit,
+            remainingPairedSlots,
+          },
+        });
       }
 
       const rawPhone = String(req.query.phone || '').replace(/\D/g, '');
       if (!rawPhone) {
-        return res.json({ success: true, data: { connected: false } });
+        return res.json({
+          success: true,
+          data: {
+            connected: false,
+            pairedCount,
+            effectivePairedLimit,
+            remainingPairedSlots,
+          },
+        });
       }
       const live = await deps.checkPhoneLiveStatus(rawPhone);
       if (live.connected && (cfg.whatsapp_number === rawPhone || !cfg.whatsapp_number)) {
@@ -4442,6 +4344,9 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
           connected: live.connected,
           phone: rawPhone,
           serverName: live.serverName || 'Server 1',
+          pairedCount,
+          effectivePairedLimit,
+          remainingPairedSlots,
         },
       });
     } catch {
