@@ -9,10 +9,15 @@ import {
   resolveExplicitGistId,
   getVaultNodeScope,
   isVaultOwnedByAnotherNode,
+  evaluateForeignVaultTakeover,
   evaluateCloudVaultPushSafety,
   hasMeaningfulVaultData,
   resolveVaultEncryptionSecret,
+  getCandidateVaultDecryptionSecrets,
+  decryptVaultWithFallbackSecrets,
   DEFAULT_FALLBACK_RENDER_URL,
+  PAIRING_DB_SYNC_DELAY_MS,
+  PAIRING_CLOUD_SYNC_DELAY_MS,
   type MultiSessionVault,
   type SettingsVault,
 } from './sessionCloudSync.ts';
@@ -843,6 +848,101 @@ test('pullVault and pullSettingsVault mark pull failed when remote encrypted env
     else process.env.ADMIN_PASSWORD = prevAdminPass;
   }
 });
+
+test('evaluateForeignVaultTakeover promotes replacement server when old owner is offline, while keeping real workers isolated', () => {
+  // 1. Replacement/relaunched server with 0 local sessions, not listed as worker, old owner unreachable -> recover as Primary
+  const takeover = evaluateForeignVaultTakeover({
+    foreignVault: true,
+    envExplicitWorker: false,
+    selfUrl: 'https://new-launched-bot.herokuapp.com',
+    ownerUrl: 'https://old-deleted-bot.herokuapp.com',
+    knownWorkerUrls: ['https://worker2-bot.herokuapp.com'],
+    workerVaults: null,
+    hasLocalPrimary: false,
+    hasLocalSecondary: false,
+    ownerReachable: false,
+  });
+  assert.equal(takeover.treatAsWorker, false);
+  assert.equal(takeover.reason, 'owner_unreachable_takeover');
+
+  // 2. If old owner server IS still online -> stay isolated as worker (never split-brain!)
+  const liveOwner = evaluateForeignVaultTakeover({
+    foreignVault: true,
+    envExplicitWorker: false,
+    selfUrl: 'https://new-launched-bot.herokuapp.com',
+    ownerUrl: 'https://old-live-bot.herokuapp.com',
+    knownWorkerUrls: ['https://worker2-bot.herokuapp.com'],
+    workerVaults: null,
+    hasLocalPrimary: false,
+    hasLocalSecondary: false,
+    ownerReachable: true,
+  });
+  assert.equal(liveOwner.treatAsWorker, true);
+  assert.equal(liveOwner.reason, 'owner_node_online');
+
+  // 3. Explicit worker in knownWorkerUrls or workerVaults NEVER takes over Primary even if Primary is offline
+  const listedWorker = evaluateForeignVaultTakeover({
+    foreignVault: true,
+    envExplicitWorker: false,
+    selfUrl: 'https://worker2-bot.herokuapp.com',
+    ownerUrl: 'https://old-deleted-bot.herokuapp.com',
+    knownWorkerUrls: ['https://worker2-bot.herokuapp.com'],
+    workerVaults: null,
+    hasLocalPrimary: false,
+    hasLocalSecondary: false,
+    ownerReachable: false,
+  });
+  assert.equal(listedWorker.treatAsWorker, true);
+  assert.equal(listedWorker.reason, 'listed_worker_node');
+
+  // 4. Explicit env worker flags NEVER take over Primary
+  const envWorker = evaluateForeignVaultTakeover({
+    foreignVault: true,
+    envExplicitWorker: true,
+    selfUrl: 'https://new-launched-bot.herokuapp.com',
+    ownerUrl: 'https://old-deleted-bot.herokuapp.com',
+    knownWorkerUrls: [],
+    workerVaults: null,
+    hasLocalPrimary: false,
+    hasLocalSecondary: false,
+    ownerReachable: false,
+  });
+  assert.equal(envWorker.treatAsWorker, true);
+  assert.equal(envWorker.reason, 'explicit_worker_env');
+});
+
+test('sub-second pairing sync delays and default-password legacy vault recovery work cleanly', () => {
+  assert.ok(PAIRING_DB_SYNC_DELAY_MS <= 1000, 'Newly paired sessions must flush to DB within <= 1s');
+  assert.ok(PAIRING_CLOUD_SYNC_DELAY_MS <= 1000, 'Newly paired sessions must trigger Cloud Vault sync within <= 1s');
+
+  // Simulate vault encrypted with initial app.json default ADMIN_PASSWORD='admin123'
+  const vault: MultiSessionVault = {
+    version: 1,
+    updatedAt: 1755000000000,
+    primaryPhone: '923001112233',
+    sessions: {
+      '923001112233': {
+        phone: '923001112233',
+        role: 'primary',
+        updatedAt: 1755000000000,
+        files: { 'creds.json': '{"registered":true}' },
+      },
+    },
+  };
+  const envelope = encryptVaultPayload(vault, 'admin123');
+  const candidates = getCandidateVaultDecryptionSecrets(
+    {
+      SUPABASE_URL: 'https://demo.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_new_key',
+      ADMIN_PASSWORD: 'MyNewRotatedPassword99',
+    },
+    'supabase'
+  );
+  const recovered = decryptVaultWithFallbackSecrets(envelope, candidates);
+  assert.ok(recovered, 'Should recover vault originally encrypted with default app.json password');
+  assert.equal(recovered.vault.primaryPhone, '923001112233');
+});
+
 
 
 

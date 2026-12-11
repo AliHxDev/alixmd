@@ -197,9 +197,13 @@ import {
   sessionCloudSync,
   selectEssentialAuthFiles,
   isVaultOwnedByAnotherNode,
+  evaluateForeignVaultTakeover,
+  probeVaultOwnerHealth,
   evaluateCloudVaultPushSafety,
   normalizeClusterUrlKey,
   DEFAULT_FALLBACK_RENDER_URL,
+  PAIRING_DB_SYNC_DELAY_MS,
+  PAIRING_CLOUD_SYNC_DELAY_MS,
   type MultiSessionVault,
   type SettingsVault,
   type VaultSessionEntry,
@@ -1363,12 +1367,56 @@ class WhatsAppService {
               normalizeClusterUrlKey(DEFAULT_FALLBACK_RENDER_URL)) &&
           normalizeClusterUrlKey(selfUrl) === normalizeClusterUrlKey(DEFAULT_FALLBACK_RENDER_URL);
         const ownerVaultMeta = vault || settingsVault;
-        const foreignVault = isVaultOwnedByAnotherNode(ownerVaultMeta, {
+        let foreignVault = isVaultOwnedByAnotherNode(ownerVaultMeta, {
           selfUrl,
           selfAppName,
           isWorkerNode: sessionCloudSync.isWorkerNode(),
           isSelfUrlFallback,
         });
+
+        if (foreignVault && !envExplicitWorker) {
+          let hasLocalSecondaryDir = false;
+          try {
+            hasLocalSecondaryDir =
+              fs.existsSync(this.secondarySessionsRoot) &&
+              fs.readdirSync(this.secondarySessionsRoot).length > 0;
+          } catch {}
+          const quickSelfCheck = evaluateForeignVaultTakeover({
+            foreignVault,
+            envExplicitWorker,
+            selfUrl,
+            ownerUrl: ownerVaultMeta?.ownerUrl || null,
+            knownWorkerUrls: ownerVaultMeta?.knownWorkerUrls || null,
+            workerVaults: vault?.workerVaults || null,
+            hasLocalPrimary,
+            hasLocalSecondary: hasLocalSecondaryDir,
+            ownerReachable: true,
+          });
+          if (quickSelfCheck.reason === 'owner_node_online') {
+            const ownerReachable = await probeVaultOwnerHealth(ownerVaultMeta?.ownerUrl, 3500);
+            const finalDecision = evaluateForeignVaultTakeover({
+              foreignVault,
+              envExplicitWorker,
+              selfUrl,
+              ownerUrl: ownerVaultMeta?.ownerUrl || null,
+              knownWorkerUrls: ownerVaultMeta?.knownWorkerUrls || null,
+              workerVaults: vault?.workerVaults || null,
+              hasLocalPrimary,
+              hasLocalSecondary: hasLocalSecondaryDir,
+              ownerReachable,
+            });
+            if (!finalDecision.treatAsWorker) {
+              foreignVault = false;
+              sessionCloudSync.setWorkerNodeFlag(false);
+              botDb.updateSetting('is_cluster_worker', 'false');
+              botDb.updateSetting('primary_server_url', '');
+              this.addLog(
+                '☁️ Previous Primary server offline/replaced — taking over as Primary & restoring Cloud Vault sessions...',
+                'info'
+              );
+            }
+          }
+        }
 
         if (!foreignVault && dbWorkerFlag && !envExplicitWorker && isPlaceholderUrl(selfUrl)) {
           sessionCloudSync.setWorkerNodeFlag(false);
@@ -2554,9 +2602,9 @@ class WhatsAppService {
 
       if (force) {
         botDb.checkpointWal('PASSIVE');
-        this.scheduleWorkerVaultPushToPrimary(2500);
+        this.scheduleWorkerVaultPushToPrimary(PAIRING_DB_SYNC_DELAY_MS + 200);
       }
-      this.scheduleCloudVaultSync(force ? 3500 : 60_000, force);
+      this.scheduleCloudVaultSync(force ? PAIRING_CLOUD_SYNC_DELAY_MS : 60_000, force);
     } catch (err: any) {
       console.warn(`[syncSessionDirToDatabaseAsync:${cleanPhone}] ${err.message}`);
     }
@@ -3293,6 +3341,8 @@ class WhatsAppService {
         const ok = await sessionCloudSync.pushVault(vault);
         if (ok) {
           this.hasPendingAdminMutation = false;
+        } else if (!this.isShuttingDown && (sessionCount > 0 || workerVaultCount > 0)) {
+          this.scheduleCloudVaultSync(15_000, true);
         }
         return ok;
       } catch {
@@ -3600,6 +3650,17 @@ class WhatsAppService {
 
     this.isApplyingVaultRestore = true;
     try {
+      const envExplicitWorker =
+        Boolean(process.env.PRIMARY_SERVER_URL?.trim()) ||
+        process.env.IS_CLUSTER_WORKER === 'true' ||
+        process.env.IS_CLUSTER_WORKER === '1' ||
+        Boolean(process.env.SESSION_CLOUD_NAMESPACE?.trim());
+      if (!envExplicitWorker && sessionCloudSync.isWorkerNode()) {
+        sessionCloudSync.setWorkerNodeFlag(false);
+        botDb.updateSetting('is_cluster_worker', 'false');
+        botDb.updateSetting('primary_server_url', '');
+      }
+
       const [vault, settingsVault] = await Promise.all([
         sessionCloudSync.pullVault(),
         sessionCloudSync.pullSettingsVault(),
@@ -5513,7 +5574,7 @@ class WhatsAppService {
           if (!force) return; // Keep existing timer running without resetting/spamming
           clearTimeout(this.sessionBackupTimer);
         }
-        const delayMs = force ? 3500 : 45_000;
+        const delayMs = force ? PAIRING_DB_SYNC_DELAY_MS : 45_000;
         this.sessionBackupTimer = setTimeout(() => {
           this.sessionBackupTimer = null;
           void persistPairedSessionBackup(force);
@@ -11914,7 +11975,7 @@ class WhatsAppService {
               void this.syncSessionDirToDatabaseAsync(activePhone, activeDir, false, force);
             }
           }
-        }, force ? 3500 : 45_000);
+        }, force ? PAIRING_DB_SYNC_DELAY_MS : 45_000);
         if (secCredsSyncTimer.unref) secCredsSyncTimer.unref();
       };
 
@@ -12015,7 +12076,7 @@ class WhatsAppService {
               const deferPrimarySync = setTimeout(() => {
                 mirrorAuthDirToPrimary(activeDir);
                 void this.syncSessionDirToDatabaseAsync(linkedPhone, this.sessionDir, true, true);
-              }, 3500);
+              }, PAIRING_DB_SYNC_DELAY_MS);
               if (deferPrimarySync.unref) deferPrimarySync.unref();
               this.lastPairedEvent = {
                 phoneNumber: linkedPhone,
@@ -12355,7 +12416,7 @@ class WhatsAppService {
                 const deferPrimaryQrSync = setTimeout(() => {
                   mirrorQrToPrimary();
                   void this.syncSessionDirToDatabaseAsync(linkedPhone, this.sessionDir, true, true);
-                }, 3500);
+                }, PAIRING_DB_SYNC_DELAY_MS);
                 if (deferPrimaryQrSync.unref) deferPrimaryQrSync.unref();
                 this.lastPairedEvent = {
                   phoneNumber: linkedPhone,
@@ -12386,7 +12447,7 @@ class WhatsAppService {
               this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: durableDir });
               const deferQrSync = setTimeout(() => {
                 void this.syncSessionDirToDatabaseAsync(linkedPhone, durableDir, false, true);
-              }, 3500);
+              }, PAIRING_DB_SYNC_DELAY_MS);
               if (deferQrSync.unref) deferQrSync.unref();
               const displayName = tempSock.user?.name || 'QR Paired Account';
               botDb.upsertConnectedAccount({
@@ -12722,7 +12783,7 @@ class WhatsAppService {
             const deferPrimaryPairSync = setTimeout(() => {
               mirrorPairToPrimary();
               void this.syncSessionDirToDatabaseAsync(linkedPhone, this.sessionDir, true, true);
-            }, 3500);
+            }, PAIRING_DB_SYNC_DELAY_MS);
             if (deferPrimaryPairSync.unref) deferPrimaryPairSync.unref();
             this.lastPairedEvent = {
               phoneNumber: linkedPhone,
@@ -12753,7 +12814,7 @@ class WhatsAppService {
           this.secondarySessions.set(linkedPhone, { sock: tempSock, dir: durableDir });
           const deferPairSync = setTimeout(() => {
             void this.syncSessionDirToDatabaseAsync(linkedPhone, durableDir, false, true);
-          }, 3500);
+          }, PAIRING_DB_SYNC_DELAY_MS);
           if (deferPairSync.unref) deferPairSync.unref();
           const displayName = tempSock.user?.name || 'Paired WhatsApp Account';
           botDb.upsertConnectedAccount({
@@ -12868,9 +12929,9 @@ class WhatsAppService {
         { timestamp: 1 }
       );
     }
-    this.scheduleSettingsVaultSync(1500);
-    this.scheduleCloudVaultSync(8000, true);
-    this.scheduleWorkerVaultPushToPrimary(3000);
+    this.scheduleSettingsVaultSync(500);
+    this.scheduleCloudVaultSync(1200, true);
+    this.scheduleWorkerVaultPushToPrimary(600);
     try {
       await this.sendInstantWelcomeMessage(targetSock, targetJid, cleanPhone || phone);
       this.addLog(`Welcome message with image sent to newly linked +${phone}.`, 'success');

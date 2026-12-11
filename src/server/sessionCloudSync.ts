@@ -334,6 +334,101 @@ export function isVaultOwnedByAnotherNode(
   return false;
 }
 
+export const PAIRING_DB_SYNC_DELAY_MS = 400;
+export const PAIRING_CLOUD_SYNC_DELAY_MS = 600;
+
+export interface ForeignVaultTakeoverInput {
+  foreignVault: boolean;
+  envExplicitWorker: boolean;
+  selfUrl?: string | null;
+  ownerUrl?: string | null;
+  knownWorkerUrls?: string[] | null;
+  workerVaults?: Record<string, WorkerVaultBackupEntry> | null;
+  hasLocalPrimary: boolean;
+  hasLocalSecondary: boolean;
+  ownerReachable: boolean;
+}
+
+export interface ForeignVaultTakeoverDecision {
+  treatAsWorker: boolean;
+  reason:
+    | 'already_primary'
+    | 'explicit_worker_env'
+    | 'listed_worker_node'
+    | 'has_local_sessions'
+    | 'owner_node_online'
+    | 'owner_unreachable_takeover';
+}
+
+/**
+ * Pure takeover guard for relaunched/migrated servers:
+ * When a new Heroku/Render app connects to an existing Cloud Vault WITHOUT explicit worker env vars,
+ * NOT listed in knownWorkerUrls/workerVaults, holding 0 local sessions, and the old ownerUrl is dead/deleted,
+ * promote this server as Primary so users' paired sessions & settings recover automatically instead of locking out.
+ */
+export function evaluateForeignVaultTakeover(
+  input: ForeignVaultTakeoverInput
+): ForeignVaultTakeoverDecision {
+  if (!input.foreignVault) {
+    return { treatAsWorker: false, reason: 'already_primary' };
+  }
+  if (input.envExplicitWorker) {
+    return { treatAsWorker: true, reason: 'explicit_worker_env' };
+  }
+
+  const selfKey = normalizeClusterUrlKey(input.selfUrl);
+  const ownerKey = normalizeClusterUrlKey(input.ownerUrl);
+  if (selfKey && (!ownerKey || selfKey !== ownerKey)) {
+    const listedWorkers = new Set<string>();
+    if (Array.isArray(input.knownWorkerUrls)) {
+      for (const u of input.knownWorkerUrls) {
+        const clean = normalizeClusterUrlKey(u);
+        if (clean) listedWorkers.add(clean);
+      }
+    }
+    if (input.workerVaults && typeof input.workerVaults === 'object') {
+      for (const [wk, wv] of Object.entries(input.workerVaults)) {
+        const c1 = normalizeClusterUrlKey(wk);
+        const c2 = normalizeClusterUrlKey(wv?.workerUrl);
+        if (c1) listedWorkers.add(c1);
+        if (c2) listedWorkers.add(c2);
+      }
+    }
+    if (listedWorkers.has(selfKey)) {
+      return { treatAsWorker: true, reason: 'listed_worker_node' };
+    }
+  }
+
+  if (input.hasLocalPrimary || input.hasLocalSecondary) {
+    return { treatAsWorker: true, reason: 'has_local_sessions' };
+  }
+  if (input.ownerReachable) {
+    return { treatAsWorker: true, reason: 'owner_node_online' };
+  }
+
+  return { treatAsWorker: false, reason: 'owner_unreachable_takeover' };
+}
+
+export async function probeVaultOwnerHealth(
+  ownerUrl: string | null | undefined,
+  timeoutMs = 3500
+): Promise<boolean> {
+  const cleanKey = normalizeClusterUrlKey(ownerUrl);
+  if (!cleanKey || isEphemeralPreviewOrPlaceholderUrl(cleanKey)) {
+    return false;
+  }
+  try {
+    const res = await fetch(`${cleanKey}/api/health`, {
+      method: 'GET',
+      headers: { Accept: 'application/json', 'User-Agent': 'mr-ali-md-vault-probe/1.0' },
+      signal: AbortSignal.timeout(Math.max(1000, timeoutMs)),
+    });
+    return res.ok || res.status === 401 || res.status === 403;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Filters a Baileys auth directory map down to essential cryptographic keys so
  * multi-user vaults stay compact, fast to upload, and well within free-tier limits.
@@ -874,6 +969,7 @@ export function getCandidateVaultDecryptionSecrets(
     env.GITHUB_TOKEN?.trim(),
     env.GH_TOKEN?.trim(),
     env.SESSION_CLOUD_TOKEN?.trim(),
+    'admin123',
     'mr-ali-md-default-vault-key-v1',
   ];
   const seen = new Set<string>();

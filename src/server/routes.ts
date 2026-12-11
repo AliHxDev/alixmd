@@ -145,8 +145,7 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
   }
 });
 
-// Background worker health, config sync & session backup sweep (every 3 minutes on Primary)
-const clusterMaintenanceInterval = setInterval(() => {
+const runClusterMaintenanceSweep = () => {
   try {
     const settings = botDb.getSettings();
     if (settings.is_cluster_worker === 'true') return;
@@ -170,7 +169,18 @@ const clusterMaintenanceInterval = setInterval(() => {
       })
       .catch(() => {});
   } catch {}
-}, 180_000);
+};
+
+// Immediate post-boot cluster sweep (pulls live worker sessions & restores wiped workers within seconds)
+const startupClusterSweepTimer = setTimeout(() => {
+  void whatsappService.waitForCloudVaultBootstrap(6000).then(() => {
+    runClusterMaintenanceSweep();
+  });
+}, 7000);
+if (startupClusterSweepTimer.unref) startupClusterSweepTimer.unref();
+
+// Background worker health, config sync & session backup sweep (every 3 minutes on Primary)
+const clusterMaintenanceInterval = setInterval(runClusterMaintenanceSweep, 180_000);
 if (clusterMaintenanceInterval.unref) clusterMaintenanceInterval.unref();
 
 let clusterSyncDebounceTimer: NodeJS.Timeout | null = null;
