@@ -8,10 +8,14 @@ const { fakevCard } = require('../../utils/fakeCard');
 const {
     cleanSongQuery,
     selectBestSaavnSong,
+    selectBestYouTubeVideo,
+    selectBestAudiusTrack,
     isLikelyHtmlBuffer,
     detectNativeWhatsAppAudio,
 } = require('../../utils/songFastUtils');
 const {
+    resolveTiooYoutube,
+    invalidateCachedYtResolution,
     resolveSaavnAudio,
     resolveArslanYoutubeAudio,
     resolveDirectYtDownloaderVideo,
@@ -86,13 +90,14 @@ async function searchAudiusDirect(query) {
     if (!q) return null;
     try {
         const r = await axios.get(AUDIUS_SEARCH, {
-            params: { query: q, limit: 5 },
+            params: { query: q, limit: 8 },
             httpsAgent: ipv4HttpsAgent,
             timeout: 5500,
             headers: { 'User-Agent': USER_AGENT },
         });
         const list = r.data?.data;
-        const track = Array.isArray(list) ? list.find((t) => t?.id) : null;
+        const picked = selectBestAudiusTrack(q, list, { requireStrongMatch: true });
+        const track = picked?.track || null;
         if (track) {
             const durSec = Number(track?.duration || 0);
             const durStr = durSec > 0 ? `${Math.floor(durSec / 60)}:${String(durSec % 60).padStart(2, '0')}` : '';
@@ -114,9 +119,9 @@ async function searchFallbackDirectAudio(query) {
     const q = cleanSongQuery(query);
     if (!q) return null;
 
-    // Fire JioSaavn and Audius in parallel; prefer JioSaavn if available
+    // Fire JioSaavn and Audius in parallel with strict matching so wrong songs are never returned
     const [saavn, audius] = await Promise.all([
-        searchSaavnDirect(q),
+        searchSaavnDirect(q, { requireStrongMatch: true }),
         searchAudiusDirect(q),
     ]);
     return saavn || audius || null;
@@ -130,10 +135,11 @@ async function downloadVerifiedAudioBuffer(url) {
             const res = await axios.get(url, {
                 responseType: 'arraybuffer',
                 httpsAgent: isYtDownloaderHost || attempt > 1 ? ipv4FreshAgent : ipv4HttpsAgent,
-                timeout: attempt === 1 ? 12000 : 15000,
+                timeout: attempt === 1 ? 15000 : 20000,
                 maxContentLength: Infinity,
                 maxBodyLength: Infinity,
                 headers: { 'User-Agent': USER_AGENT },
+                validateStatus: (s) => s >= 200 && s < 400,
             });
             const buf = Buffer.from(res.data);
             const ct = res.headers?.['content-type'] || '';
@@ -143,7 +149,15 @@ async function downloadVerifiedAudioBuffer(url) {
             return { buf, ct, url };
         } catch (err) {
             lastErr = err;
-            if (/invalid or empty audio stream/i.test(String(err?.message || ''))) break;
+            const status = err?.response?.status;
+            if (
+                status === 404 ||
+                status === 410 ||
+                status === 403 ||
+                /invalid or empty audio stream/i.test(String(err?.message || ''))
+            ) {
+                break;
+            }
         }
     }
     throw lastErr || new Error('Failed to download audio stream');
@@ -231,9 +245,9 @@ async (sock, mek, m, { from, reply, text }) => {
                     .then((res) => (res?.downloadUrl ? { kind: 'saavn', res } : null))
                     .catch(() => null);
 
-                const ytSpeculativePromise = raceWithTimeout(yts(queryText).catch(() => null), 3500)
+                const ytSpeculativePromise = raceWithTimeout(yts(queryText).catch(() => null), 4000)
                     .then(async (search) => {
-                        const vid = search?.videos?.[0] || null;
+                        const vid = selectBestYouTubeVideo(queryText, search?.videos, { mode: 'song' }) || search?.videos?.[0] || null;
                         if (!vid?.url) return null;
                         const resolved = await Promise.any([
                             resolveDirectYtDownloaderVideo(vid.url, vid, vid.title).then((r) => {
@@ -286,8 +300,10 @@ async (sock, mek, m, { from, reply, text }) => {
 
                     if (!vid) {
                         try {
-                            const tiooSearch = await axios.get(TIOO_YTS, { params: { q: queryText }, httpsAgent: ipv4HttpsAgent, timeout: 3500 });
-                            if (tiooSearch.data?.videos?.length) vid = tiooSearch.data.videos[0];
+                            const tiooSearch = await axios.get(TIOO_YTS, { params: { q: queryText }, httpsAgent: ipv4HttpsAgent, timeout: 4000 });
+                            if (tiooSearch.data?.videos?.length) {
+                                vid = selectBestYouTubeVideo(queryText, tiooSearch.data.videos, { mode: 'song' }) || tiooSearch.data.videos[0];
+                            }
                         } catch {}
                     }
 
@@ -358,34 +374,72 @@ async (sock, mek, m, { from, reply, text }) => {
             throw new Error('Could not retrieve download link. Please try again!');
         }
 
-        // STEP 3: Download verified audio buffer (with fallback if primary CDN fails)
-        let audioInfo;
-        try {
-            audioInfo = await downloadVerifiedAudioBuffer(directAudioUrl);
-        } catch (primaryDlErr) {
+        // STEP 3: Download verified audio buffer (with multi-source 404/stream fallback & cache invalidation)
+        let audioInfo = null;
+        const failedUrls = new Set();
+        let lastDlErr = null;
+        const hintForFallback = title && title !== '🎵 Audio' ? title : queryText;
+
+        const tryFetchUrl = async (candidateUrl) => {
+            if (!candidateUrl || failedUrls.has(candidateUrl)) return null;
+            try {
+                const downloaded = await downloadVerifiedAudioBuffer(candidateUrl);
+                directAudioUrl = candidateUrl;
+                return downloaded;
+            } catch (err) {
+                failedUrls.add(candidateUrl);
+                lastDlErr = err;
+                return null;
+            }
+        };
+
+        audioInfo = await tryFetchUrl(directAudioUrl);
+        if (!audioInfo) {
             resolvedSongCache.delete(cacheKey);
-            let retryUrl = '';
-            if (videoUrl) {
-                const { resolveTiooYoutube } = require('../../utils/ytFallbackAxios');
+            if (videoUrl) invalidateCachedYtResolution(videoUrl, false);
+
+            // Try up to 2 fresh bypass-cache re-resolutions (avoiding previously 404'd URLs)
+            for (let retryPass = 0; retryPass < 2 && !audioInfo && videoUrl; retryPass++) {
                 const altYt = await resolveTiooYoutube(videoUrl, {
                     videoOnly: false,
-                    queryHint: safeTitle !== '🎵 Audio' ? safeTitle : queryText,
+                    bypassCache: true,
+                    excludeUrls: failedUrls,
+                    queryHint: hintForFallback,
                 }).catch(() => null);
-                if (altYt?.mp3 && altYt.mp3 !== directAudioUrl) {
-                    retryUrl = altYt.mp3;
+                const altStream = altYt?.mp3 || altYt?.mp4 || '';
+                if (altStream) {
+                    audioInfo = await tryFetchUrl(altStream);
+                    if (audioInfo) break;
                 }
             }
-            if (!retryUrl) {
-                const fallback = await searchFallbackDirectAudio(title && title !== '🎵 Audio' ? title : queryText);
-                if (fallback?.downloadUrl && fallback.downloadUrl !== directAudioUrl) {
-                    retryUrl = fallback.downloadUrl;
+
+            if (!audioInfo && videoUrl) {
+                const extraDirect = await Promise.allSettled([
+                    resolveDirectYtDownloaderVideo(videoUrl, null, hintForFallback),
+                    resolveArslanYoutubeAudio(videoUrl, null, hintForFallback),
+                ]);
+                for (const r of extraDirect) {
+                    if (r.status === 'fulfilled' && r.value?.mp3) {
+                        audioInfo = await tryFetchUrl(r.value.mp3);
+                        if (audioInfo) break;
+                    }
                 }
             }
-            if (!retryUrl) {
-                throw primaryDlErr;
+
+            if (!audioInfo) {
+                const fallback = await searchFallbackDirectAudio(hintForFallback);
+                if (fallback?.downloadUrl) {
+                    audioInfo = await tryFetchUrl(fallback.downloadUrl);
+                }
             }
-            directAudioUrl = retryUrl;
-            audioInfo = await downloadVerifiedAudioBuffer(retryUrl);
+
+            if (!audioInfo) {
+                const status = lastDlErr?.response?.status;
+                if (status === 404 || status === 410) {
+                    throw new Error('Audio stream expired or unavailable (404) across download servers. Please try again!');
+                }
+                throw lastDlErr || new Error('Could not download audio from any server');
+            }
         }
 
         // Cache successful resolution for instant repeat lookups

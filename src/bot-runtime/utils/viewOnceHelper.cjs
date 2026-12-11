@@ -421,53 +421,6 @@ function resolveViewOnceTarget(msg, extra) {
     };
   }
 
-  // Path B: User ran .vv / .vv2 directly without replying -> grab latest View-Once in this chat
-  if (typeof messageCacheBridge.getLatestViewOnceForChat === 'function') {
-    const latest =
-      (chatJid ? messageCacheBridge.getLatestViewOnceForChat(chatJid) : null) ||
-      (altJid ? messageCacheBridge.getLatestViewOnceForChat(altJid) : null);
-    if (latest) {
-      const fromLatest = inspectViewOnceQuoted(latest.message);
-      let inspected = { ...fromLatest, isViewOnce: true };
-      const bufEntry = latest.bufferEntry || null;
-      if (bufEntry && !inspected.kind) {
-        const spec = MEDIA_SPECS[bufEntry.mediaKeyName] || MEDIA_SPECS.imageMessage;
-        inspected = {
-          ...inspected,
-          kind: bufEntry.kind || spec.kind,
-          dlType: bufEntry.dlType || spec.dlType,
-          dlKey: spec.dlKey,
-          mediaKeyName: bufEntry.mediaKeyName || 'imageMessage',
-          defaultMime: bufEntry.mimetype || spec.defaultMime,
-          label: spec.label,
-          mediaNode: inspected.mediaNode || {
-            caption: bufEntry.caption || '',
-            mimetype: bufEntry.mimetype || spec.defaultMime,
-            ptt: bufEntry.ptt,
-            fileName: bufEntry.fileName,
-          },
-        };
-      }
-      return {
-        found: true,
-        isQuoted: false,
-        context: {
-          stanzaId: latest.msgId,
-          quotedMessage: latest.message,
-          remoteJid: stripDeviceJid(latest.remoteJid || chatJid),
-          remoteJidAlt: stripDeviceJid(latest.remoteJidAlt || altJid) || undefined,
-          participant: latest.participant ? stripDeviceJid(latest.participant) : undefined,
-          participantAlt: latest.participantAlt ? stripDeviceJid(latest.participantAlt) : undefined,
-          fromMe: typeof latest.fromMe === 'boolean' ? latest.fromMe : undefined,
-          triggerKey: msg?.key || null,
-          triggerTimestamp: msg?.messageTimestamp || null,
-          cachedBufferEntry: bufEntry,
-        },
-        inspected,
-      };
-    }
-  }
-
   return {
     found: false,
     isQuoted: false,
@@ -1014,8 +967,8 @@ async function revealViewOnceCommand(sock, msg, extra, options = {}) {
   try {
     const target = resolveViewOnceTarget(msg, extra);
     if (!target.found || !target.context) {
-      const cmdHint = mode === 'chat' ? '.vv' : '.vv2';
-      await replySafe(`❌ Reply to a View-Once photo, video, or voice note with *${cmdHint}*!`);
+      const cmdHint = mode === 'chat' ? '.vv' : mode === 'silent_dm' ? '.viewonce2' : '.vv2';
+      await replySafe(`❌ Please reply to a photo, video, voice note, or View-Once media with *${cmdHint}*!`);
       await reactSafe('❌');
       return;
     }

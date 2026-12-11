@@ -9,6 +9,7 @@ const axios = require('axios');
 const APIs = require('../../utils/api');
 const { toAudio } = require('../../utils/converter');
 const config = require('../../config');
+const { selectBestYouTubeVideo } = require('../../utils/songFastUtils');
 const { knightDownload, getMediaApiConfig, maskKey, UA } = require('../../utils/mediaApi');
 
 const AXIOS_DEFAULTS = {
@@ -85,7 +86,7 @@ async function resolveVideoInfo(text) {
   try {
     const search = await yts(safeText);
     if (search && Array.isArray(search.videos) && search.videos.length) {
-      return search.videos[0];
+      return selectBestYouTubeVideo(safeText, search.videos, { mode: 'song' }) || search.videos[0];
     }
   } catch {}
 

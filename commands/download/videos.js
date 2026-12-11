@@ -17,6 +17,10 @@ const fs = require('fs');
 const path = require('path');
 
 const { fakevCard } = require('../../utils/fakeCard');
+const { selectBestYouTubeVideo } = require('../../utils/songFastUtils');
+
+const INLINE_VIDEO_LIMIT_BYTES = 90 * 1024 * 1024;
+const MAX_VIDEO_DOCUMENT_BYTES = 1900 * 1024 * 1024;
 
 const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
 const ipv4FreshAgent = new https.Agent({ family: 4, keepAlive: false });
@@ -77,13 +81,14 @@ function looksLikeVideoBuffer(buf, contentType) {
 }
 
 const APIS = {
-    directTioo: async (url, type, queryHint = '') => {
+    directTioo: async (url, type, queryHint = '', options = {}) => {
         try {
             const { resolveTiooYoutube } = require('../../utils/ytFallbackAxios');
             const yt = await resolveTiooYoutube(url, {
                 videoOnly: type === 'video',
                 queryHint,
                 preferDirectFirst: true,
+                bypassCache: Boolean(options.bypassCache),
             });
             const dlUrl = type === 'video' ? (yt?.mp4 || yt?.mp3) : (yt?.mp3 || yt?.mp4);
             if (dlUrl) {
@@ -169,18 +174,22 @@ async function searchVideo(query) {
     try {
         const search = await Promise.race([
             yts(query).catch(() => null),
-            new Promise((resolve) => setTimeout(() => resolve(null), 4500)),
+            new Promise((resolve) => setTimeout(() => resolve(null), 5000)),
         ]);
-        if (search?.videos?.length) return search.videos[0];
+        if (search?.videos?.length) {
+            return selectBestYouTubeVideo(query, search.videos, { mode: 'video' }) || search.videos[0];
+        }
     } catch {}
 
     try {
         const tiooRes = await axios.get(TIOO_YTS_ENDPOINT, {
             params: { q: query },
             httpsAgent: ipv4HttpsAgent,
-            timeout: 3500,
+            timeout: 4500,
         });
-        if (tiooRes.data?.videos?.length) return tiooRes.data.videos[0];
+        if (tiooRes.data?.videos?.length) {
+            return selectBestYouTubeVideo(query, tiooRes.data.videos, { mode: 'video' }) || tiooRes.data.videos[0];
+        }
     } catch {}
 
     throw new Error("🌸 No results found! 💕");
@@ -199,7 +208,7 @@ async function resolveVideoCandidates(videoUrl, queryHint = '') {
             [APIS.primary, APIS.eliteProTech, APIS.gifted].map((fn) =>
                 Promise.race([
                     fn(videoUrl, 'video', queryHint),
-                    new Promise((resolve) => setTimeout(() => resolve({ success: false }), 4500)),
+                    new Promise((resolve) => setTimeout(() => resolve({ success: false }), 9000)),
                 ]).then((res) => {
                     if (res?.success && res?.downloadUrl) return res;
                     throw new Error('empty');
@@ -220,9 +229,9 @@ async function downloadVerifiedVideoBuffer(downloadUrl) {
             const res = await axios.get(downloadUrl, {
                 responseType: 'arraybuffer',
                 httpsAgent: isYtDownloaderHost || attempt > 1 ? ipv4FreshAgent : ipv4HttpsAgent,
-                timeout: attempt === 1 ? 16000 : 25000,
-                maxContentLength: 85 * 1024 * 1024,
-                maxBodyLength: 85 * 1024 * 1024,
+                timeout: attempt === 1 ? 180000 : 300000,
+                maxContentLength: Infinity,
+                maxBodyLength: Infinity,
                 headers: {
                     'User-Agent': STD_UA,
                     Accept: 'video/mp4,video/*,*/*',
@@ -234,31 +243,65 @@ async function downloadVerifiedVideoBuffer(downloadUrl) {
             if (!looksLikeVideoBuffer(buf, ct)) {
                 throw new Error('Upstream returned invalid or empty video stream');
             }
+            if (buf.length > MAX_VIDEO_DOCUMENT_BYTES) {
+                throw new Error('Video file exceeds WhatsApp 1.9 GB upload limit. Please use trim or a shorter link.');
+            }
             return buf;
         } catch (err) {
             lastErr = err;
-            if (/invalid or empty video stream/i.test(String(err?.message || ''))) break;
+            const status = err?.response?.status;
+            if (
+                status === 404 ||
+                status === 403 ||
+                status === 410 ||
+                /invalid or empty video stream|WhatsApp 1\.9 GB/i.test(String(err?.message || ''))
+            ) {
+                break;
+            }
         }
     }
     throw lastErr || new Error('Failed to download video stream');
 }
 
 async function fetchVideoBufferWithRetry(videoUrl, initialResult, queryHint = '') {
-    try {
-        return {
-            buffer: await downloadVerifiedVideoBuffer(initialResult.downloadUrl),
-            result: initialResult,
-        };
-    } catch (firstErr) {
-        const retryResult = await APIS.directTioo(videoUrl, 'video', queryHint);
-        if (retryResult?.success && retryResult?.downloadUrl && retryResult.downloadUrl !== initialResult.downloadUrl) {
-            return {
-                buffer: await downloadVerifiedVideoBuffer(retryResult.downloadUrl),
-                result: retryResult,
-            };
+    const triedUrls = new Set();
+    let lastErr = null;
+
+    const tryDownload = async (candidate) => {
+        if (!candidate?.downloadUrl || triedUrls.has(candidate.downloadUrl)) return null;
+        triedUrls.add(candidate.downloadUrl);
+        try {
+            const buffer = await downloadVerifiedVideoBuffer(candidate.downloadUrl);
+            return { buffer, result: candidate };
+        } catch (err) {
+            lastErr = err;
+            if (/WhatsApp 1\.9 GB/i.test(String(err?.message || ''))) throw err;
+            return null;
         }
-        throw firstErr;
+    };
+
+    const initialHit = await tryDownload(initialResult);
+    if (initialHit) return initialHit;
+
+    const fallbacks = [
+        () => APIS.directTioo(videoUrl, 'video', queryHint, { bypassCache: true }),
+        () => APIS.primary(videoUrl, 'video', queryHint),
+        () => APIS.eliteProTech(videoUrl, 'video', queryHint),
+        () => APIS.gifted(videoUrl, 'video', queryHint),
+    ];
+
+    for (const getCandidate of fallbacks) {
+        try {
+            const candidate = await getCandidate();
+            const hit = await tryDownload(candidate);
+            if (hit) return hit;
+        } catch (err) {
+            if (/WhatsApp 1\.9 GB/i.test(String(err?.message || ''))) throw err;
+            lastErr = err;
+        }
     }
+
+    throw lastErr || new Error('Failed to download video stream');
 }
 
 async function sendQuotedWithFallback(sock, from, mek, payload) {
@@ -429,37 +472,44 @@ define({
                 await trimVideo(tempInput, tempOutput, trimStart, trimDuration);
                 const trimmedBuffer = fs.readFileSync(tempOutput);
 
+                const safeFileName = finalTitle.replace(/[^\w\s-]/g, '').trim().substring(0, 50) || 'video';
+                const sizeMb = (trimmedBuffer.length / (1024 * 1024)).toFixed(1);
                 const caption = girlBox('✂️ TRIMMED VIDEO', [
                     ['🎬', 'Title', finalTitle.substring(0, 60) + (finalTitle.length > 60 ? '...' : '')],
                     ['✂️', 'Trim', `${trimStart} to ${trimDuration}`],
                     ['🎚️', 'Quality', result.quality || 'HD'],
                     ['⏱️', 'Duration', videoDuration || 'Unknown'],
-                    ['✅', 'Status', 'Done!']
+                    ['📦', 'Size', `${sizeMb} MB`],
+                    ['✅', 'Status', trimmedBuffer.length > INLINE_VIDEO_LIMIT_BYTES ? 'Sent as Document' : 'Done!']
                 ]);
 
-                await sendQuotedWithFallback(sock, from, mek, {
-                    video: trimmedBuffer,
-                    mimetype: 'video/mp4',
-                    caption: caption
-                });
+                const trimPayload = trimmedBuffer.length > INLINE_VIDEO_LIMIT_BYTES
+                    ? { document: trimmedBuffer, mimetype: 'video/mp4', fileName: `${safeFileName}.mp4`, caption }
+                    : { video: trimmedBuffer, mimetype: 'video/mp4', caption };
+
+                await sendQuotedWithFallback(sock, from, mek, trimPayload);
             } finally {
                 if (fs.existsSync(tempInput)) fs.unlinkSync(tempInput);
                 if (fs.existsSync(tempOutput)) fs.unlinkSync(tempOutput);
             }
         } else {
+            const safeFileName = finalTitle.replace(/[^\w\s-]/g, '').trim().substring(0, 50) || 'video';
+            const sizeMb = (videoBuffer.length / (1024 * 1024)).toFixed(1);
+            const sendAsDoc = videoBuffer.length > INLINE_VIDEO_LIMIT_BYTES;
             const caption = girlBox('🎬 VIDEO', [
                 ['🎬', 'Title', finalTitle.substring(0, 60) + (finalTitle.length > 60 ? '...' : '')],
                 ['🎚️', 'Quality', result.quality || 'HD'],
                 ['⏱️', 'Duration', videoDuration || 'Unknown'],
                 ['👁️', 'Views', videoViews || 'N/A'],
-                ['✅', 'Status', 'Downloaded!']
+                ...(sendAsDoc ? [['📦', 'Size', `${sizeMb} MB`]] : []),
+                ['✅', 'Status', sendAsDoc ? 'Sent as Document (Large File)' : 'Downloaded!']
             ]);
 
-            await sendQuotedWithFallback(sock, from, mek, {
-                video: videoBuffer,
-                mimetype: 'video/mp4',
-                caption: caption
-            });
+            const mediaPayload = sendAsDoc
+                ? { document: videoBuffer, mimetype: 'video/mp4', fileName: `${safeFileName}.mp4`, caption }
+                : { video: videoBuffer, mimetype: 'video/mp4', caption };
+
+            await sendQuotedWithFallback(sock, from, mek, mediaPayload);
         }
 
         await sock.sendMessage(from, { react: { text: "💖", key: mek.key } }).catch(() => {});

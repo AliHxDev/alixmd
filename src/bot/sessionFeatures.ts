@@ -110,7 +110,7 @@ export const DEFAULT_SESSION_FEATURE_PREFS: SessionFeaturePrefs = {
   autoReplyScope: 'all',
   autoReplyMatchMode: 'contains',
   autoReplyRules: [],
-  antiDelete: false,
+  antiDelete: true,
   antiDeleteTarget: 'dm',
   antiCall: false,
   antiCallAction: 'reject',
@@ -135,7 +135,7 @@ export const DEFAULT_SESSION_FEATURE_PREFS: SessionFeaturePrefs = {
   autoReactScope: 'all',
   autoReactTarget: 'all',
   antiEdit: true,
-  antiEditTarget: 'chat',
+  antiEditTarget: 'dm',
   afkEnabled: false,
   afkReason: DEFAULT_AFK_REASON,
   afkSince: 0,
@@ -240,7 +240,7 @@ export function normalizeSessionFeaturePrefs(
     autoReplyScope,
     autoReplyMatchMode,
     autoReplyRules,
-    antiDelete: Boolean(src.antiDelete),
+    antiDelete: src.antiDelete === undefined ? DEFAULT_SESSION_FEATURE_PREFS.antiDelete : Boolean(src.antiDelete),
     antiDeleteTarget: src.antiDeleteTarget === 'chat' ? 'chat' : 'dm',
     antiCall: Boolean(src.antiCall),
     antiCallAction: src.antiCallAction === 'block' ? 'block' : 'reject',
@@ -272,11 +272,11 @@ export function normalizeSessionFeaturePrefs(
     autoReactTarget: reactTarget,
     antiEdit: src.antiEdit === undefined ? DEFAULT_SESSION_FEATURE_PREFS.antiEdit : Boolean(src.antiEdit),
     antiEditTarget:
-      src.antiEditTarget === 'dm'
-        ? 'dm'
+      src.antiEditTarget === 'chat'
+        ? 'chat'
         : src.antiEditTarget === 'both'
           ? 'both'
-          : 'chat',
+          : DEFAULT_SESSION_FEATURE_PREFS.antiEditTarget,
     afkEnabled: Boolean(src.afkEnabled),
     afkReason: afkReasonClean,
     afkSince: Number.isFinite(Number(src.afkSince)) && Number(src.afkSince) > 0 ? Number(src.afkSince) : 0,

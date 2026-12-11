@@ -5,6 +5,7 @@ import {
   isConnectedSessionOwner,
   shouldExecuteIncomingCommand,
   resolveMultiSessionCommandOwnership,
+  buildPublicCommandClaimKey,
   type LiveSessionIdentity,
   parseModeCommand,
   formatModeStatusMessage,
@@ -339,3 +340,17 @@ test('Multi-session LID matching and shared group third-party routing work accur
   assert.equal(bPrivateSeesOfflineA.shouldHandle, false);
   assert.equal(bPrivateSeesOfflineA.reason, 'blocked_by_private_mode');
 });
+
+test('buildPublicCommandClaimKey isolates claim keys per session so two Public bots both execute commands', () => {
+  const claimA = buildPublicCommandClaimKey('923001111111', 'MSG_DUAL_1');
+  const claimB = buildPublicCommandClaimKey('923002222222', 'MSG_DUAL_1');
+  assert.notEqual(claimA, claimB);
+  assert.equal(claimA, '923001111111:MSG_DUAL_1');
+  assert.equal(claimB, '923002222222:MSG_DUAL_1');
+
+  const seen = new Set<string>();
+  seen.add(claimA);
+  assert.equal(seen.has(claimA), true);
+  assert.equal(seen.has(claimB), false);
+});
+

@@ -253,9 +253,9 @@ async function sendVideo(sock, jid, msg, videoUrl, title) {
     const { data } = await axios.get(videoUrl, {
       responseType: 'arraybuffer',
       httpsAgent: isYtDownloaderHost ? ipv4FreshAgent : ipv4HttpsAgent,
-      timeout: 30000,
-      maxContentLength: 80 * 1024 * 1024,
-      maxBodyLength: 80 * 1024 * 1024,
+      timeout: 240000,
+      maxContentLength: Infinity,
+      maxBodyLength: Infinity,
       headers: { 'User-Agent': UA, Accept: 'video/mp4,video/*,*/*' },
     });
     const source = Buffer.from(data);
@@ -263,18 +263,25 @@ async function sendVideo(sock, jid, msg, videoUrl, title) {
 
     // Fast path: native ftyp MP4s (e.g. from ytdownloader.tech) need zero disk I/O or FFmpeg remux!
     let video = source;
-    if (source.slice(4, 8).toString('ascii') !== 'ftyp') {
+    if (source.slice(4, 8).toString('ascii') !== 'ftyp' && source.length <= 90 * 1024 * 1024) {
       fs.writeFileSync(input, source);
       await toWhatsAppMp4(input, output);
       video = fs.readFileSync(output);
       if (!looksLikeMedia(video)) throw new Error('Converted file is not a video');
     }
-    const payload = {
-      video,
-      mimetype: 'video/mp4',
-      fileName,
-      caption,
-    };
+    const payload = video.length > 90 * 1024 * 1024
+      ? {
+          document: video,
+          mimetype: 'video/mp4',
+          fileName,
+          caption,
+        }
+      : {
+          video,
+          mimetype: 'video/mp4',
+          fileName,
+          caption,
+        };
     try {
       await sock.sendMessage(jid, payload, { quoted: msg });
     } catch {

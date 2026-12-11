@@ -118,10 +118,14 @@ function scoreSaavnMatch(query, song) {
     score -= 22;
   }
 
-  // Strong match requires exact title hits for short queries (preventing "pasoori" -> "Pasoorian")
+  const titleSelfCoverage = exactTitleHits / Math.max(1, titleTokenList.length);
+
+  // Strong match requires exact title hits and meaningful title/artist coverage (preventing wrong song hits)
   const isStrongMatch =
     exactTitleHits > 0 &&
-    (queryTokens.length <= 2 ? coverage >= 0.95 : coverage >= 0.7);
+    (queryTokens.length <= 2
+      ? coverage >= 0.95 && titleCoverage >= 0.5
+      : coverage >= 0.75 && (titleCoverage >= 0.45 || titleSelfCoverage >= 0.6));
 
   return { score, isStrongMatch };
 }
@@ -146,6 +150,7 @@ function selectBestSaavnSong(query, results, options = {}) {
 
   if (!best) return null;
   if (options.requireStrongMatch && !bestStrong) return null;
+  if (!bestStrong && bestScore < 60) return null;
 
   const { song, downloadUrl } = best;
   const imgs = Array.isArray(song?.image) ? song.image : [];
@@ -166,6 +171,157 @@ function selectBestSaavnSong(query, results, options = {}) {
     source: 'saavn',
     isStrongMatch: bestStrong,
     score: bestScore,
+  };
+}
+
+const YT_JUNK_RE = /\b(#?shorts?|reaction|reacts|review|explained|tutorial|roast|spoof|parody|meme|tiktok|status|whatsapp\s*status|ringtone|8d\s*audio|bass\s*boosted|nightcore|chipmunk|teaser|trailer|promo|making\s*of|behind\s*the\s*scenes|interview|podcast|gameplay)\b/i;
+const YT_COMPILATION_RE = /\b(jukebox|full\s*album|nonstop|non-stop|1\s*hour|2\s*hour|playlist|collection|back\s*to\s*back|evergreen\s*hits)\b/i;
+const YT_OFFICIAL_SONG_RE = /\b(official\s*(music\s*)?(video|audio)|lyrical|lyrics|topic|vevo|coke\s*studio)\b/i;
+
+function parseDurationSeconds(video) {
+  if (!video) return 0;
+  const direct = Number(video.seconds ?? video.duration?.seconds ?? 0);
+  if (Number.isFinite(direct) && direct > 0) return direct;
+  const ts = String(video.timestamp || video.duration?.timestamp || '').trim();
+  if (!ts) return 0;
+  const parts = ts.split(':').map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
+function selectBestYouTubeVideo(query, videos, options = {}) {
+  const list = Array.isArray(videos) ? videos.filter((v) => v && (v.url || v.videoId)) : [];
+  if (!list.length) return null;
+
+  const mode = options.mode === 'video' ? 'video' : 'song';
+  const cleaned = cleanSongQuery(query);
+  let queryTokens = tokenizeNormalized(cleaned);
+  if (!queryTokens.length) {
+    queryTokens = String(cleaned || '').toLowerCase().replace(/[^\p{L}\p{N}\s]+/gu, ' ').split(/\s+/).filter(Boolean);
+  }
+  const queryLower = String(query || '').toLowerCase();
+
+  let best = list[0];
+  let bestScore = -Infinity;
+
+  for (let i = 0; i < Math.min(list.length, 10); i++) {
+    const vid = list[i];
+    const title = String(vid.title || '');
+    const author = String(vid.author?.name || vid.author || '');
+    const urlLower = String(vid.url || '').toLowerCase();
+    const titleTokenList = tokenizeNormalized(title);
+    const titleTokens = new Set(titleTokenList);
+    const combinedTokens = new Set([...titleTokens, ...tokenizeNormalized(author)]);
+
+    let exactTitleHits = 0;
+    let titleHits = 0;
+    let combinedHits = 0;
+    for (const qt of queryTokens) {
+      const exactTitle = titleTokens.has(qt);
+      const partialTitle = !exactTitle && [...titleTokens].some((t) => t.startsWith(qt) || qt.startsWith(t));
+      if (exactTitle) {
+        exactTitleHits++;
+        titleHits++;
+      } else if (partialTitle) {
+        titleHits += 0.45;
+      }
+      const exactComb = combinedTokens.has(qt);
+      const partialComb = !exactComb && [...combinedTokens].some((t) => t.startsWith(qt) || qt.startsWith(t));
+      if (exactComb) combinedHits++;
+      else if (partialComb) combinedHits += 0.5;
+    }
+
+    const denom = Math.max(1, queryTokens.length);
+    const coverage = combinedHits / denom;
+    const titleCoverage = titleHits / denom;
+    const exactTitleCoverage = exactTitleHits / denom;
+
+    let score = coverage * 90 + titleCoverage * 55 + exactTitleCoverage * 45 - i * 1.5;
+
+    if (queryTokens.length > 0 && titleTokenList.join(' ') === queryTokens.join(' ')) {
+      score += 35;
+    }
+    if (queryLower && title.toLowerCase().includes(cleanSongQuery(queryLower).toLowerCase())) {
+      score += 20;
+    }
+
+    if (mode === 'song' && YT_OFFICIAL_SONG_RE.test(title)) {
+      score += 18;
+    }
+
+    if (COVER_PENALTY_RE.test(title) && !COVER_PENALTY_RE.test(queryLower)) {
+      score -= mode === 'song' ? 28 : 14;
+    }
+    if ((YT_JUNK_RE.test(title) || urlLower.includes('/shorts/')) && !YT_JUNK_RE.test(queryLower)) {
+      score -= 42;
+    }
+    if (YT_COMPILATION_RE.test(title) && !YT_COMPILATION_RE.test(queryLower)) {
+      score -= 36;
+    }
+
+    const seconds = parseDurationSeconds(vid);
+    if (mode === 'song' && seconds > 0) {
+      if (seconds < 45 && !/\b(short|ringtone|status|clip)\b/i.test(queryLower)) {
+        score -= 45;
+      } else if (seconds >= 90 && seconds <= 480) {
+        score += 14;
+      } else if (seconds > 900 && !YT_COMPILATION_RE.test(queryLower) && !/\b(full|live|naat|qawali|qawwali|bayans?|lecture|podcast)\b/i.test(queryLower)) {
+        score -= 32;
+      }
+    }
+
+    const views = Number(vid.views || 0);
+    if (views > 0) {
+      score += Math.min(18, Math.log10(views + 1) * 2.5);
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = vid;
+    }
+  }
+
+  return best;
+}
+
+function selectBestAudiusTrack(query, tracks, options = {}) {
+  const list = Array.isArray(tracks) ? tracks.filter((t) => t && t.id) : [];
+  if (!list.length) return null;
+
+  const requireStrong = options.requireStrongMatch !== false;
+  const queryLower = String(query || '').toLowerCase();
+  let best = null;
+  let bestScore = -Infinity;
+  let bestStrong = false;
+
+  for (const track of list) {
+    const title = String(track.title || '');
+    const artist = String(track.user?.name || '');
+    const normalized = {
+      name: title,
+      playCount: Number(track.play_count || 0),
+      artists: { primary: artist ? [{ name: artist }] : [] },
+    };
+    const { score, isStrongMatch } = scoreSaavnMatch(query, normalized);
+    const hasUnwantedRemix = COVER_PENALTY_RE.test(title) && !COVER_PENALTY_RE.test(queryLower);
+    const strong = Boolean(isStrongMatch && !hasUnwantedRemix);
+    if (score > bestScore) {
+      bestScore = score;
+      bestStrong = strong;
+      best = track;
+    }
+  }
+
+  if (!best) return null;
+  if (requireStrong && !bestStrong) return null;
+  if (!bestStrong && bestScore < 65) return null;
+
+  return {
+    track: best,
+    score: bestScore,
+    isStrongMatch: bestStrong,
   };
 }
 
@@ -345,6 +501,8 @@ module.exports = {
   pickOptimalSaavnDownloadUrl,
   scoreSaavnMatch,
   selectBestSaavnSong,
+  selectBestYouTubeVideo,
+  selectBestAudiusTrack,
   decodeHtmlEntities,
   convertJioSaavnAuthUrl,
   selectBestOfficialJioSaavnCandidate,

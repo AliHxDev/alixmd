@@ -431,12 +431,15 @@ test('Anti-Edit cache preserves original text across protocolMessage, ephemeral 
     'Original ephemeral self message'
   );
 
-  // 4. Default antiEdit is true, antiEditTarget is 'chat', and supports 'dm', 'both', and explicit false
+  // 4. Default antiEdit & antiDelete are true with 'dm' target, and support explicit overrides
   assert.equal(normalizeSessionFeaturePrefs({}).antiEdit, true);
   assert.equal(normalizeSessionFeaturePrefs({ antiEdit: false }).antiEdit, false);
-  assert.equal(normalizeSessionFeaturePrefs({}).antiEditTarget, 'chat');
+  assert.equal(normalizeSessionFeaturePrefs({}).antiEditTarget, 'dm');
+  assert.equal(normalizeSessionFeaturePrefs({ antiEditTarget: 'chat' }).antiEditTarget, 'chat');
   assert.equal(normalizeSessionFeaturePrefs({ antiEditTarget: 'dm' }).antiEditTarget, 'dm');
   assert.equal(normalizeSessionFeaturePrefs({ antiEditTarget: 'both' }).antiEditTarget, 'both');
+  assert.equal(normalizeSessionFeaturePrefs({}).antiDelete, true);
+  assert.equal(normalizeSessionFeaturePrefs({}).antiDeleteTarget, 'dm');
   assert.equal(parseSessionFeatureCommand('.antiedir on').type, 'antiedit');
   assert.equal(parseSessionFeatureCommand('.antiedir on').subCommand, 'on');
 });

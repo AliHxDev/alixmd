@@ -114,9 +114,9 @@ async function fetchVideoBufferSafe(videoUrl) {
       const res = await axios.get(videoUrl, {
         responseType: 'arraybuffer',
         httpsAgent: isYtDownloaderHost || attempt > 1 ? ipv4FreshAgent : ipv4HttpsAgent,
-        timeout: attempt === 1 ? 18000 : 28000,
-        maxContentLength: 85 * 1024 * 1024,
-        maxBodyLength: 85 * 1024 * 1024,
+        timeout: attempt === 1 ? 180000 : 300000,
+        maxContentLength: Infinity,
+        maxBodyLength: Infinity,
         headers: {
           'User-Agent': STD_UA,
           Accept: 'video/mp4,video/*,*/*',
@@ -131,7 +131,8 @@ async function fetchVideoBufferSafe(videoUrl) {
       return buf;
     } catch (err) {
       lastErr = err;
-      if (/Unexpected URL|invalid or HTML|invalid or empty/i.test(String(err?.message || ''))) break;
+      const status = err?.response?.status;
+      if (status === 404 || status === 403 || status === 410 || /Unexpected URL|invalid or HTML|invalid or empty/i.test(String(err?.message || ''))) break;
     }
   }
   throw lastErr || new Error('Failed to download video buffer');
@@ -190,8 +191,12 @@ module.exports = {
         videoMedia = await fetchVideoBufferSafe(videoInfo.mp4);
       } catch (bufErr) {
         if (!/Unexpected URL/i.test(String(bufErr?.message || '')) && extractYouTubeId(targetWatchUrl)) {
-          // Retry resolution without preferDirectFirst if primary CDN failed
-          const alt = await resolveTiooYoutube(targetWatchUrl, { videoOnly: true, queryHint: cleanTitle }).catch(() => null);
+          // Retry resolution bypassing cache if primary CDN failed
+          const alt = await resolveTiooYoutube(targetWatchUrl, {
+            videoOnly: true,
+            bypassCache: true,
+            queryHint: cleanTitle,
+          }).catch(() => null);
           if (alt?.mp4 && alt.mp4 !== videoInfo.mp4) {
             try {
               videoMedia = await fetchVideoBufferSafe(alt.mp4);
@@ -200,11 +205,20 @@ module.exports = {
         }
       }
 
-      const payload = {
-        video: videoMedia || { url: videoInfo.mp4 },
-        mimetype: 'video/mp4',
-        caption: caption,
-      };
+      const safeFileName = cleanTitle.replace(/[^\w\s-]/g, '').trim().slice(0, 50) || 'youtube_video';
+      const sendAsDoc = Buffer.isBuffer(videoMedia) && videoMedia.length > 90 * 1024 * 1024;
+      const payload = sendAsDoc
+        ? {
+            document: videoMedia,
+            mimetype: 'video/mp4',
+            fileName: `${safeFileName}.mp4`,
+            caption,
+          }
+        : {
+            video: videoMedia || { url: videoInfo.mp4 },
+            mimetype: 'video/mp4',
+            caption,
+          };
       try {
         await sock.sendMessage(from, payload, { quoted: msg });
       } catch {

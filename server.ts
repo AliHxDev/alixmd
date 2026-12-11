@@ -52,8 +52,10 @@ const hasBuiltDistSpa = fs.existsSync(path.join(distDir, 'index.html'));
 const isHerokuProd =
   isExplicitHerokuOrApiOnly || (isProd && !hasBuiltDistSpa);
 const cliPortIndex = process.argv.indexOf('--port');
+const cliPortEqArg = process.argv.find((a) => a.startsWith('--port='))?.split('=')[1];
 const cliPortArg =
-  cliPortIndex !== -1 && process.argv[cliPortIndex + 1] ? process.argv[cliPortIndex + 1] : undefined;
+  cliPortEqArg ||
+  (cliPortIndex !== -1 && process.argv[cliPortIndex + 1] ? process.argv[cliPortIndex + 1] : undefined);
 const rawEnvPort = process.env.PORT;
 const isNginxCollision = Boolean(
   !isHerokuProd &&
@@ -546,18 +548,51 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
 }
 
 async function startServer() {
+  let viteServer: any = null;
+
   if (!isProd && !isExplicitHerokuOrApiOnly) {
-    // In local/AI Studio development preview, mount Vite middlewares
-    const { createServer } = await import('vite');
-    const vite = await createServer({
-      server: {
-        middlewareMode: true,
-        allowedHosts: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
-      },
-      appType: 'spa',
+    // Initialize Vite middleware concurrently with HMR/watcher disabled so port 3000
+    // binds immediately without port 24678 WebSocket collisions or file-watcher startup delays.
+    if (process.env.ENABLE_HMR !== 'true' && process.env.DISABLE_HMR === undefined) {
+      process.env.DISABLE_HMR = 'true';
+    }
+    const viteReadyPromise = import('vite')
+      .then(({ createServer }) =>
+        createServer({
+          server: {
+            middlewareMode: true,
+            allowedHosts: true,
+            hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
+            ws: process.env.DISABLE_HMR === 'true' ? false : undefined,
+            watch: process.env.DISABLE_HMR === 'true' ? null : undefined,
+          },
+          appType: 'spa',
+        })
+      )
+      .then((vite) => {
+        viteServer = vite;
+        return vite;
+      })
+      .catch((err) => {
+        console.error('[MR ALI MD] Vite middleware init error:', err?.message || err);
+        return null;
+      });
+
+    app.use((req, res, next) => {
+      viteReadyPromise
+        .then((vite) => {
+          if (vite?.middlewares) {
+            return vite.middlewares(req, res, next);
+          }
+          if (hasBuiltDistSpa) {
+            return express.static(distDir)(req, res, () => {
+              res.sendFile(path.join(distDir, 'index.html'));
+            });
+          }
+          return next();
+        })
+        .catch(next);
     });
-    app.use(vite.middlewares);
   } else if (!isHerokuProd && hasBuiltDistSpa) {
     // Serve built React SPA in generic/AI Studio production deployments
     app.use(express.static(distDir));
@@ -593,7 +628,10 @@ async function startServer() {
     shuttingDown = true;
     console.log(`[MR ALI MD] Received ${signal}. Flushing sessions & closing sockets cleanly...`);
     try {
-      await whatsappService.gracefulShutdown(signal);
+      await Promise.allSettled([
+        whatsappService.gracefulShutdown(signal),
+        viteServer && typeof viteServer.close === 'function' ? viteServer.close() : Promise.resolve(),
+      ]);
     } catch (err: any) {
       console.error('[MR ALI MD] Graceful shutdown error:', err?.message || err);
     }
@@ -601,10 +639,13 @@ async function startServer() {
       botDb.close();
     } catch {}
     try {
+      if (typeof (httpServer as any).closeAllConnections === 'function') {
+        (httpServer as any).closeAllConnections();
+      }
       httpServer.close(() => {
         process.exit(0);
       });
-      setTimeout(() => process.exit(0), 2500).unref();
+      setTimeout(() => process.exit(0), 1500).unref();
     } catch {
       process.exit(0);
     }

@@ -8,6 +8,8 @@ const {
   pickOptimalSaavnDownloadUrl,
   scoreSaavnMatch,
   selectBestSaavnSong,
+  selectBestYouTubeVideo,
+  selectBestAudiusTrack,
   convertJioSaavnAuthUrl,
   selectBestOfficialJioSaavnCandidate,
   detectNativeWhatsAppAudio,
@@ -298,5 +300,55 @@ test('ytFallbackAxios races Arslan YTMP3 in parallel when ytdownloader.tech fail
     ytProxy.resetTiooCircuitBreaker();
   }
 });
+
+test('selectBestYouTubeVideo and selectBestAudiusTrack avoid Shorts/reactions/wrong tracks', () => {
+  const ytResults = [
+    {
+      title: 'Pasoori Reaction by Random Youtuber #shorts',
+      url: 'https://www.youtube.com/shorts/short123',
+      seconds: 42,
+      author: { name: 'ReactGuy' },
+    },
+    {
+      title: 'Pasoori (Slowed + Reverb Cover)',
+      url: 'https://www.youtube.com/watch?v=slow456',
+      seconds: 260,
+      author: { name: 'SlowedEdits' },
+    },
+    {
+      title: 'Coke Studio | Season 14 | Pasoori | Ali Sethi x Shae Gill',
+      url: 'https://www.youtube.com/watch?v=5Eqb_-j3FDA',
+      seconds: 224,
+      author: { name: 'Coke Studio' },
+    },
+  ];
+  const pickedYt = selectBestYouTubeVideo('Pasoori Ali Sethi', ytResults, { mode: 'song' });
+  assert.ok(pickedYt);
+  assert.equal(pickedYt.url, 'https://www.youtube.com/watch?v=5Eqb_-j3FDA');
+
+  const audiusResults = [
+    {
+      id: 'trk_wrong',
+      title: 'Unrelated Techno Beat 2025',
+      duration: 185,
+      play_count: 50000,
+      user: { name: 'RandomDJ' },
+    },
+    {
+      id: 'trk_match',
+      title: 'Faded',
+      duration: 212,
+      play_count: 9000,
+      user: { name: 'Alan Walker' },
+    },
+  ];
+  const matchedAudius = selectBestAudiusTrack('Alan Walker Faded', audiusResults, { requireStrongMatch: true });
+  assert.ok(matchedAudius);
+  assert.equal(matchedAudius.track.id, 'trk_match');
+
+  const noAudius = selectBestAudiusTrack('Completely Missing Song XYZ', audiusResults, { requireStrongMatch: true });
+  assert.equal(noAudius, null);
+});
+
 
 

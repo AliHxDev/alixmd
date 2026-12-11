@@ -771,7 +771,7 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
     assert.ok(preDlOut, 'Expected .vv to reveal pre-downloaded view-once buffer even when quote stub is empty');
     assert.equal(preDlOut?.content?.caption, 'PreDownloaded VO');
 
-    // 12) Unquoted .vv automatically reveals the most recent view-once message in that chat
+    // 12) Unquoted .vv MUST return a clear reply error instead of auto-searching recent chat images
     const beforeUnquotedVv = sentMessages.length;
     await handleCommand('.vv', {
       sock,
@@ -785,9 +785,16 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
         },
       },
     });
-    const unquotedOut = sentMessages.slice(beforeUnquotedVv).find((m) => m.jid === preDlChat && Buffer.isBuffer(m.content?.image));
-    assert.ok(unquotedOut, 'Expected unquoted .vv to reveal the latest view-once message in the chat');
-    assert.equal(unquotedOut?.content?.caption, 'PreDownloaded VO');
+    const unquotedMsgs = sentMessages.slice(beforeUnquotedVv);
+    assert.equal(
+      unquotedMsgs.some((m) => m.jid === preDlChat && Buffer.isBuffer(m.content?.image)),
+      false,
+      'Expected unquoted .vv NOT to auto-search or reveal recent chat images'
+    );
+    assert.ok(
+      unquotedMsgs.some((m) => /reply to a photo, video, voice note, or View-Once media/i.test(String(m.content?.text || ''))),
+      'Expected unquoted .vv to instruct user to reply to photo/media'
+    );
 
     // 13) Direct multi-key sendPeerDataOperationMessage recovers view-once in @lid DM chats (resolving LID->PN and both fromMe flags)
     const lidPdoId = `vo_lid_pdo_${Date.now()}`;
@@ -1258,7 +1265,7 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
       'Expected group .vv to reveal view-once via resolved participant PN PDO'
     );
 
-    // 20) Unquoted .vv detects recent <unavailable type="view_once_unavailable_fanout"/> placeholder recorded via markKnownViewOnceMessage
+    // 20) Unquoted .vv MUST NOT auto-trigger PDO even if a recent unavailable placeholder exists in that chat
     const { markKnownViewOnceMessage } = await import('./messageCache.ts');
     const unquotedPlaceholderId = `vo_unquoted_ph_${Date.now()}`;
     const unquotedLidChat = '444555666777@lid';
@@ -1267,14 +1274,10 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
       remoteJidAlt: unquotedPnChat,
       fromMe: false,
     });
+    let unquotedPdoCalled = false;
     sock.sendPeerDataOperationMessage = async () => {
-      setTimeout(() => {
-        cacheIncomingMessage({
-          key: { id: unquotedPlaceholderId, remoteJid: unquotedPnChat, fromMe: false },
-          message: voQuoted,
-        });
-      }, 90);
-      return 'unquoted_ph_ok';
+      unquotedPdoCalled = true;
+      return 'should_not_be_called';
     };
     const beforeUnquotedPh = sentMessages.length;
     await handleCommand('.vv', {
@@ -1287,9 +1290,10 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
         message: { conversation: '.vv' },
       },
     });
+    assert.equal(unquotedPdoCalled, false, 'Expected unquoted .vv NOT to auto-search or invoke PDO');
     assert.ok(
-      sentMessages.slice(beforeUnquotedPh).some((m) => m.jid === unquotedPnChat && Buffer.isBuffer(m.content?.image)),
-      'Expected unquoted .vv to trigger PDO recovery from recent known unavailable view-once placeholder'
+      sentMessages.slice(beforeUnquotedPh).some((m) => /reply to a photo, video, voice note, or View-Once media/i.test(String(m.content?.text || ''))),
+      'Expected unquoted .vv to tell user to reply to photo/media'
     );
 
     // 21) fetchMessageHistory queries distinct @lid & @s.whatsapp.net JIDs and quoted ctx enriches cached key metadata
@@ -4161,6 +4165,141 @@ test('primary commands override secondary alias collisions, local sticker fallba
     'Expected .ghprofile to return GitHub developer profile card'
   );
 });
+
+test('.song recovers when first CDN URL returns 404, and .video delivers >90MB video as MP4 document without maxContentLength error', async () => {
+  const { createRequire } = await import('module');
+  const req = createRequire(import.meta.url);
+  const ytProxy = req('../bot-runtime/utils/ytFallbackAxios.cjs');
+  const axios = req('axios');
+  const origGet = axios.get;
+  const origPost = axios.post;
+
+  const fakeMp3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(6000, 0xbb)]);
+  const largeMp4 = Buffer.alloc(91 * 1024 * 1024);
+  largeMp4.write('ftypisom', 4, 'ascii');
+  let saw404 = false;
+  let arslanAttempts = 0;
+
+  try {
+    ytProxy.resetTiooCircuitBreaker();
+
+    axios.post = async (url: string) => {
+      if (String(url) === ytProxy.YTDOWNLOADER_RESOLVE_ENDPOINT) {
+        return {
+          status: 200,
+          data: {
+            videoId: 'LargeVid123',
+            title: 'One Hour Documentary',
+            prepared: {
+              views: {
+                'video:360': { status: 'ready', saveUrl: '/api/file?token=large_hour_mp4' },
+              },
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected POST in 404/large test: ${url}`);
+    };
+
+    axios.get = async (url: string, cfg?: any) => {
+      const u = String(url);
+      // 1) .song 404 recovery flow
+      if (u.startsWith('https://www.youtube.com/oembed')) {
+        return { status: 200, data: { title: 'Faded', author_name: 'Alan Walker' } };
+      }
+      if (u.startsWith(ytProxy.TIOO_YT_ENDPOINT)) {
+        return {
+          status: 200,
+          data: { status: true, title: 'Faded', mp3: 'https://cdn.example/dead_404.mp3' },
+        };
+      }
+      if (u === 'https://cdn.example/dead_404.mp3') {
+        saw404 = true;
+        const err: any = new Error('Request failed with status code 404');
+        err.response = { status: 404 };
+        throw err;
+      }
+      if (u.startsWith('https://arslan-apis-v2.vercel.app/download/ytmp3')) {
+        arslanAttempts++;
+        if (arslanAttempts === 1) {
+          throw new Error('Temporary arslan miss on initial resolve');
+        }
+        return {
+          status: 200,
+          data: {
+            status: true,
+            result: {
+              status: true,
+              metadata: { title: 'Faded' },
+              download: { url: 'https://cdn.example/alive_fallback.mp3' },
+            },
+          },
+        };
+      }
+      if (u === 'https://cdn.example/alive_fallback.mp3') {
+        return { status: 200, headers: { 'content-type': 'audio/mpeg' }, data: fakeMp3 };
+      }
+      if (u.startsWith(ytProxy.SAAVN_SEARCH_ENDPOINT) || u.startsWith('https://www.jiosaavn.com/api.php')) {
+        return { status: 200, data: { results: [] } };
+      }
+      if (u.startsWith(ytProxy.AUDIUS_SEARCH_ENDPOINT)) {
+        return { status: 200, data: { data: [] } };
+      }
+      // 2) .video >90MB download & document delivery
+      if (u === 'https://ytdownloader.tech/api/file?token=large_hour_mp4') {
+        assert.equal(cfg?.maxContentLength, Infinity, 'Expected .video to set maxContentLength: Infinity');
+        return { status: 200, headers: { 'content-type': 'video/mp4' }, data: largeMp4 };
+      }
+      if (u.startsWith(ytProxy.ASWIN_YTV_ENDPOINT)) {
+        return { status: 200, data: { status: false } };
+      }
+      throw new Error(`Unexpected GET in 404/large test: ${u}`);
+    };
+
+    const { sock: songSock, sentMessages: songMsgs } = createMockSock('923000000001');
+    await handleCommand('.song https://www.youtube.com/watch?v=Test404Song', {
+      sock: songSock,
+      senderName: 'Ali',
+      remoteJid: '923002222222@s.whatsapp.net',
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'song_404_test', remoteJid: '923002222222@s.whatsapp.net', fromMe: false },
+        message: { conversation: '.song https://www.youtube.com/watch?v=Test404Song' },
+      },
+    });
+    assert.equal(saw404, true);
+    assert.ok(
+      songMsgs.some((m) => Buffer.isBuffer(m.content?.audio) && m.content.audio.length >= 6000),
+      'Expected .song to recover via alternate provider when primary URL returns HTTP 404'
+    );
+
+    const { sock: vidSock, sentMessages: vidMsgs } = createMockSock('923000000001');
+    await handleCommand('.video https://youtu.be/LargeVid123', {
+      sock: vidSock,
+      senderName: 'Ali',
+      remoteJid: '923002222222@s.whatsapp.net',
+      senderJid: '923002222222@s.whatsapp.net',
+      rawMessage: {
+        key: { id: 'vid_large_test', remoteJid: '923002222222@s.whatsapp.net', fromMe: false },
+        message: { conversation: '.video https://youtu.be/LargeVid123' },
+      },
+    });
+    assert.ok(
+      vidMsgs.some(
+        (m) =>
+          Buffer.isBuffer(m.content?.document) &&
+          m.content.document.length === largeMp4.length &&
+          m.content.mimetype === 'video/mp4'
+      ),
+      'Expected .video >90MB to deliver cleanly as an MP4 document without hitting maxContentLength error'
+    );
+  } finally {
+    axios.get = origGet;
+    axios.post = origPost;
+    ytProxy.resetTiooCircuitBreaker();
+  }
+});
+
 
 
 

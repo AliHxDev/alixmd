@@ -78,6 +78,7 @@ import {
 import { findFeiCommand } from '../bot/commandCatalog.ts';
 import {
   resolveMultiSessionCommandOwnership,
+  buildPublicCommandClaimKey,
   type LiveSessionIdentity,
   parseModeCommand,
   formatModeStatusMessage,
@@ -5948,7 +5949,10 @@ class WhatsAppService {
     effectiveBotName: string
   ): Promise<void> {
     if (!sessionPrefs.antiDelete) return;
-    const protoMsg = msg?.message?.protocolMessage;
+    const protoMsg =
+      msg?.message?.protocolMessage ||
+      msg?.message?.ephemeralMessage?.message?.protocolMessage ||
+      msg?.message?.deviceSentMessage?.message?.protocolMessage;
     const revokedKey = protoMsg?.key;
     const revokedId = String(revokedKey?.id || '').trim();
     if (!revokedId) return;
@@ -5966,7 +5970,9 @@ class WhatsAppService {
       if (oldest) this.handledRevokeIds.delete(oldest);
     }
 
-    const cached = getCachedMessage(revokedId, remoteJid);
+    const cached =
+      getCachedMessage(revokedId, remoteJid) ||
+      (msg?.key?.remoteJidAlt ? getCachedMessage(revokedId, msg.key.remoteJidAlt) : null);
     const cachedMedia = getCachedGeneralMediaBuffer(revokedId);
     if (!cached?.message && !cachedMedia) return;
 
@@ -5978,16 +5984,49 @@ class WhatsAppService {
     const ownerSelfJid = ownerPhone ? `${ownerPhone}@s.whatsapp.net` : remoteJid;
     const targetJid = sessionPrefs.antiDeleteTarget === 'chat' ? remoteJid : ownerSelfJid;
 
-    const deleterRaw =
+    let deleterRaw = String(
       revokedKey?.participant ||
-      msg?.key?.participantAlt ||
-      msg?.key?.participant ||
-      (!remoteJid.endsWith('@g.us') ? msg?.key?.remoteJidAlt || remoteJid : remoteJid);
-    const deleterNum = String(deleterRaw || '').split('@')[0].split(':')[0].replace(/\D/g, '');
-    const deleterTag = deleterNum ? `@${deleterNum}` : msg?.pushName || 'User';
-    const deleterMentionJid = deleterNum ? `${deleterNum}@s.whatsapp.net` : undefined;
+        msg?.key?.participantAlt ||
+        msg?.key?.participant ||
+        (!remoteJid.endsWith('@g.us') ? msg?.key?.remoteJidAlt || remoteJid : remoteJid) ||
+        ''
+    ).trim();
 
-    let chatLabel = remoteJid.endsWith('@g.us') ? 'Group Chat' : `DM (+${deleterNum || 'User'})`;
+    if (deleterRaw.endsWith('@lid')) {
+      try {
+        const getPN = (sock as any).signalRepository?.lidMapping?.getPNForLID;
+        if (typeof getPN === 'function') {
+          const mappedPn = await getPN(deleterRaw);
+          if (mappedPn) deleterRaw = String(mappedPn);
+        }
+      } catch {}
+    }
+
+    const isLidDeleter = deleterRaw.endsWith('@lid');
+    const deleterNum = isLidDeleter
+      ? ''
+      : String(deleterRaw || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+    const deleterBareId = String(deleterRaw || '').split('@')[0].split(':')[0].trim();
+    const deleterTag = deleterNum
+      ? `@${deleterNum}`
+      : msg?.pushName
+        ? `${msg.pushName}${deleterBareId ? ` (@${deleterBareId})` : ''}`
+        : deleterBareId
+          ? `@${deleterBareId}`
+          : 'User';
+    const deleterMentionJid = deleterNum
+      ? `${deleterNum}@s.whatsapp.net`
+      : isLidDeleter && deleterBareId
+        ? `${deleterBareId}@lid`
+        : undefined;
+
+    let chatLabel = remoteJid.endsWith('@g.us')
+      ? 'Group Chat'
+      : deleterNum
+        ? `DM (+${deleterNum})`
+        : msg?.pushName
+          ? `DM (${msg.pushName})`
+          : 'Private Chat';
     if (remoteJid.endsWith('@g.us')) {
       try {
         const meta = await sock.groupMetadata(remoteJid).catch(() => null);
@@ -9107,7 +9146,7 @@ class WhatsAppService {
               `┃ 🎯 *Target:* ${targetLabel}\n` +
               `╰━━━━━━━━━━━━━━━━━━┈⊷\n\n` +
               `📌 *Commands:*\n` +
-              `• *${p}antiedit on* — Reveal original & edited message in the same chat\n` +
+              `• *${p}antiedit on* — Enable anti-edit (keeps current mode or Private DM by default)\n` +
               `• *${p}antiedit off* — Disable anti-edit logger\n` +
               `• *${p}antiedit chat* — Show original + edited message in the same chat\n` +
               `• *${p}antiedit dm* — Send original + edited message privately to your DM\n` +
@@ -9122,7 +9161,9 @@ class WhatsAppService {
               ? 'dm'
               : ['both', 'all'].includes(arg2)
                 ? 'both'
-                : 'chat';
+                : ['chat', 'group', 'same'].includes(arg2)
+                  ? 'chat'
+                  : sessionPrefs.antiEditTarget || 'dm';
           savePrefs({
             antiEdit: true,
             antiEditTarget: nextTarget,
@@ -9834,6 +9875,58 @@ class WhatsAppService {
             this.phoneNumber ? `${this.phoneNumber.replace(/\D/g, '')}@s.whatsapp.net` : '',
           ]);
           for (const u of updates) {
+            const cleanOverridePhone = liveOverride.replace(/\D/g, '');
+            const sockPhone = sock?.user?.id
+              ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '')
+              : '';
+            const primaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
+            const activeSessionPhone = cleanOverridePhone || sockPhone || primaryPhone || '';
+            const activeSessionLid =
+              (sock?.user as any)?.lid || (sock as any)?.authState?.creds?.me?.lid || '';
+            const sessionKey = activeSessionPhone || 'primary';
+
+            const updateProto =
+              u?.update?.message?.protocolMessage ||
+              u?.update?.message?.ephemeralMessage?.message?.protocolMessage ||
+              u?.update?.message?.deviceSentMessage?.message?.protocolMessage;
+            const isUpdateRevoke =
+              Boolean(u?.key?.id && u?.key?.remoteJid) &&
+              (u.update?.messageStubType === 1 ||
+                u.update?.messageStubType === 'REVOKE' ||
+                updateProto?.type === 0 ||
+                updateProto?.type === proto.Message.ProtocolMessage.Type.REVOKE);
+            if (isUpdateRevoke) {
+              const globalSettings = botDb.getSettings();
+              const sessionPrefs = botDb.getSessionFeaturePrefs(activeSessionPhone);
+              const revokeTenantBrand = activeSessionPhone
+                ? tenantPlatform.resolveTenantBrandByPhone(activeSessionPhone)
+                : null;
+              const effectiveBotName =
+                sessionPrefs.customBotName ||
+                revokeTenantBrand?.botName ||
+                globalSettings.bot_name ||
+                'MR ALI MD';
+              const syntheticRevoke = {
+                key: u.key,
+                message: {
+                  protocolMessage: {
+                    type: 0,
+                    key: updateProto?.key || u.key,
+                  },
+                },
+                pushName: (u as any).pushName || (u.update as any)?.pushName,
+              };
+              void this.handleIncomingRevoke(
+                sock,
+                syntheticRevoke,
+                String(u.key.remoteJid),
+                activeSessionPhone,
+                sessionPrefs,
+                effectiveBotName
+              );
+              continue;
+            }
+
             if (u?.key && u?.update?.message) {
               const syntheticMsg = {
                 key: u.key,
@@ -9843,15 +9936,6 @@ class WhatsAppService {
                 participant: u.key.participant || (u.update as any).participant,
               };
               cacheIncomingMessage(syntheticMsg);
-              const cleanOverridePhone = liveOverride.replace(/\D/g, '');
-              const sockPhone = sock?.user?.id
-                ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '')
-                : '';
-              const primaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
-              const activeSessionPhone = cleanOverridePhone || sockPhone || primaryPhone || '';
-              const activeSessionLid =
-                (sock?.user as any)?.lid || (sock as any)?.authState?.creds?.me?.lid || '';
-              const sessionKey = activeSessionPhone || 'primary';
 
               if (u.key.remoteJid === 'status@broadcast' && isViewableStatusMessage(syntheticMsg)) {
                 const statusDedupKey = u.key.id ? `${sessionKey}:status:${u.key.id}` : '';
@@ -10494,7 +10578,11 @@ class WhatsAppService {
               'ALI-MD Owner';
 
             // 2. Intercept WhatsApp "Delete for Everyone" (REVOKE) for Anti-Delete recovery
-            const protoType = msg.message?.protocolMessage?.type;
+            const revokeProto =
+              msg.message?.protocolMessage ||
+              msg.message?.ephemeralMessage?.message?.protocolMessage ||
+              msg.message?.deviceSentMessage?.message?.protocolMessage;
+            const protoType = revokeProto?.type;
             if (protoType === 0 || protoType === proto.Message.ProtocolMessage.Type.REVOKE) {
               await this.handleIncomingRevoke(
                 sock,
@@ -10951,10 +11039,11 @@ class WhatsAppService {
               }
             }
             if (routing.reason === 'public_third_party_allowed' && msgId) {
-              if (this.claimedPublicCommandIds.has(msgId)) {
+              const claimKey = buildPublicCommandClaimKey(sessionKey, msgId);
+              if (this.claimedPublicCommandIds.has(claimKey)) {
                 return;
               }
-              this.claimedPublicCommandIds.add(msgId);
+              this.claimedPublicCommandIds.add(claimKey);
               if (this.claimedPublicCommandIds.size > 500) {
                 const oldestClaim = this.claimedPublicCommandIds.values().next().value;
                 if (oldestClaim) this.claimedPublicCommandIds.delete(oldestClaim);

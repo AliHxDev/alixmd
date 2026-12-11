@@ -125,6 +125,21 @@ export function shouldExecuteIncomingCommand(input: CommandAccessInput): boolean
 }
 
 /**
+ * Builds a per-session claim key for Public-mode command deduplication so a single
+ * connected socket never executes the same msgId twice while two distinct connected
+ * Public sessions each run the command independently.
+ */
+export function buildPublicCommandClaimKey(
+  sessionKey: string | null | undefined,
+  msgId: string | null | undefined
+): string {
+  const cleanId = String(msgId || '').trim();
+  if (!cleanId) return '';
+  const cleanSession = String(sessionKey || 'primary').trim() || 'primary';
+  return `${cleanSession}:${cleanId}`;
+}
+
+/**
  * Deterministic multi-session routing when multiple WhatsApp accounts are connected
  * to the same bot server and chat with each other (in DM or shared groups).
  *
