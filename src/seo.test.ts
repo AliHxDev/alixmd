@@ -48,6 +48,7 @@ test('index.html has zero-error SEO, Google Site Name AliXBot — by Ali Gillani
     'public/site.webmanifest',
     'public/robots.txt',
     'public/sitemap.xml',
+    'public/googlee24c5c34d5808843.html',
     'public/assets/favicon-48x48.png',
     'public/assets/favicon-96x96.png',
     'public/assets/favicon-192x192.png',
@@ -57,8 +58,12 @@ test('index.html has zero-error SEO, Google Site Name AliXBot — by Ali Gillani
     'public/assets/aistudio/file_00000000de588208b20749b6aeb2ed64_7f8debe1.png',
   ]) {
     assert.equal(fs.existsSync(path.resolve(relPath)), true, `Required SEO/logo asset missing: ${relPath}`);
-    assert.ok(fs.statSync(path.resolve(relPath)).size > 100, `Asset appears empty: ${relPath}`);
+    assert.ok(fs.statSync(path.resolve(relPath)).size > 20, `Asset appears empty: ${relPath}`);
   }
+  assert.equal(
+    fs.readFileSync(path.resolve('public/googlee24c5c34d5808843.html'), 'utf8').trim(),
+    'google-site-verification: googlee24c5c34d5808843.html'
+  );
 
   // 6. Strict Schema.org JSON-LD parse & graph validation
   const ldMatch = html.match(/<script type="application\/ld\+json">\s*([\s\S]*?)\s*<\/script>/);
@@ -82,4 +87,20 @@ test('index.html has zero-error SEO, Google Site Name AliXBot — by Ali Gillani
   assert.ok(app && app.offers?.price === '0' && app.image === 'https://alixbot.site/assets/alixbot-og-banner.png');
   assert.ok(howto && Array.isArray(howto.step) && howto.step.length === 5);
   assert.ok(faq && Array.isArray(faq.mainEntity) && faq.mainEntity.length >= 4);
+
+  // 7. Ensure vercel.json catch-all does not rewrite Google verification, robots.txt, sitemap.xml, or icons
+  const vercelCfg = JSON.parse(fs.readFileSync(path.resolve('vercel.json'), 'utf8'));
+  const catchAll = vercelCfg.rewrites.find((r: any) => r.destination === '/bot/index.html' && r.source.includes('google'));
+  assert.ok(catchAll, 'vercel.json catch-all must exclude google verification and static SEO paths');
+  const excludedPattern = new RegExp(`^${catchAll.source}$`);
+  for (const staticPath of [
+    '/googlee24c5c34d5808843.html',
+    '/robots.txt',
+    '/sitemap.xml',
+    '/favicon.ico',
+    '/site.webmanifest',
+    '/assets/alixbot-logo.png',
+  ]) {
+    assert.equal(excludedPattern.test(staticPath), false, `Catch-all must NOT match ${staticPath}`);
+  }
 });

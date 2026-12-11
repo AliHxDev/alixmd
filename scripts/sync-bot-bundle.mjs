@@ -217,6 +217,7 @@ const rootBrandFiles = [
   ['sitemap.xml', path.resolve(rootDir, 'public', 'sitemap.xml')],
   ['favicon.ico', path.resolve(rootDir, 'public', 'favicon.ico')],
   ['site.webmanifest', path.resolve(rootDir, 'public', 'site.webmanifest')],
+  ['googlee24c5c34d5808843.html', path.resolve(rootDir, 'public', 'googlee24c5c34d5808843.html')],
 ];
 
 for (const target of targetRoots) {

@@ -38,6 +38,13 @@
         { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
         { "key": "CDN-Cache-Control", "value": "no-store" }
       ]
+    },
+    {
+      "source": "/googlee24c5c34d5808843.html",
+      "headers": [
+        { "key": "Content-Type", "value": "text/html; charset=utf-8" },
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+      ]
     }
   ],
   "rewrites": [
@@ -48,6 +55,14 @@
     {
       "source": "/uploads/:path*",
       "destination": "https://aligillani-mdbot-50e58574e195.herokuapp.com/uploads/:path*"
+    },
+    {
+      "source": "/favicon.png",
+      "destination": "/assets/favicon-192x192.png"
+    },
+    {
+      "source": "/apple-touch-icon.png",
+      "destination": "/assets/apple-touch-icon.png"
     },
     {
       "source": "/admin",
@@ -134,7 +149,7 @@
       "destination": "/bot/index.html"
     },
     {
-      "source": "/(.*)",
+      "source": "/((?!api/|uploads/|assets/|bot/|favicon\\.ico|favicon\\.png|apple-touch-icon\\.png|robots\\.txt|sitemap\\.xml|site\\.webmanifest|google[a-zA-Z0-9_-]+\\.html).*)",
       "destination": "/bot/index.html"
     }
   ]

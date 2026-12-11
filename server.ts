@@ -114,6 +114,13 @@ app.get('/sitemap.xml', (_req, res) => {
   if (fs.existsSync(file)) return res.type('application/xml').sendFile(file);
   res.status(404).end();
 });
+app.get(['/googlee24c5c34d5808843.html', '/bot/googlee24c5c34d5808843.html'], (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  const file = path.resolve(__dirname, 'public', 'googlee24c5c34d5808843.html');
+  if (fs.existsSync(file)) return res.sendFile(file);
+  res.send('google-site-verification: googlee24c5c34d5808843.html');
+});
 
 // CORS and Preflight handler so Vercel (aligillani.dev/bot & admin-panel) can call Render API freely
 app.use((req, res, next) => {
