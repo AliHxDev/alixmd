@@ -205,6 +205,7 @@ import {
   probeVaultOwnerHealth,
   evaluateCloudVaultPushSafety,
   mergePreservedVaultSessions,
+  mergeRemoteVaultProtection,
   planVaultSessionRestore,
   normalizeClusterUrlKey,
   DEFAULT_FALLBACK_RENDER_URL,
@@ -214,6 +215,10 @@ import {
   type SettingsVault,
   type VaultSessionEntry,
 } from './sessionCloudSync.ts';
+import {
+  mergeTenantPlatformSnapshotJson,
+  countTenantUsersInSnapshot,
+} from './tenantSnapshotMerge.ts';
 import {
   AbsentRecoveryLimiter,
   withTimeout,
@@ -1807,6 +1812,35 @@ class WhatsAppService {
             } catch {}
 
             if (!recoveredFromDb) {
+              // Last-chance check: if Cloud Vault has a valid paired copy for this phone, restore it instead of wiping!
+              try {
+                const cloudKnown = sessionCloudSync.getLastKnownSessions()[cleanPhone];
+                if (cloudKnown?.files?.['creds.json']) {
+                  const parsedCloud = JSON.parse(cloudKnown.files['creds.json']);
+                  if (this.isCredsPaired(parsedCloud)) {
+                    fs.mkdirSync(dir, { recursive: true });
+                    for (const [fname, content] of Object.entries(cloudKnown.files)) {
+                      if (fname.endsWith('.json') && typeof content === 'string') {
+                        fs.writeFileSync(path.join(dir, fname), content, 'utf-8');
+                        botDb.saveSessionAuthFile(cleanPhone, fname, content);
+                      }
+                    }
+                    botDb.saveSessionBackup({
+                      sessionId: cleanPhone,
+                      phoneNumber: cleanPhone,
+                      userJid: cloudKnown.userJid || `${cleanPhone}@s.whatsapp.net`,
+                      credsJson: cloudKnown.files['creds.json'],
+                      sessionString: 'ALIXMD~' + Buffer.from(cloudKnown.files['creds.json']).toString('base64'),
+                      connectedAt: cloudKnown.updatedAt || Date.now(),
+                    });
+                    secondaryMap.set(cleanPhone, dir);
+                    recoveredFromDb = true;
+                  }
+                }
+              } catch {}
+            }
+
+            if (!recoveredFromDb) {
               // Auto-clear corrupt or unpaired stale folder so it never clogs disk or slots
               try {
                 fs.rmSync(dir, { recursive: true, force: true });
@@ -3249,6 +3283,19 @@ class WhatsAppService {
           }
         }
         const payload = this.buildSettingsVaultSnapshot();
+        const remoteTenantSnap =
+          sessionCloudSync.getLastPulledVault()?.botSettings?.multi_tenant_platform_snapshot_v1;
+        if (
+          remoteTenantSnap &&
+          countTenantUsersInSnapshot(remoteTenantSnap) > 0 &&
+          !tenantPlatform.didExplicitlyClearAllTenants()
+        ) {
+          payload.botSettings.multi_tenant_platform_snapshot_v1 = mergeTenantPlatformSnapshotJson(
+            payload.botSettings.multi_tenant_platform_snapshot_v1,
+            remoteTenantSnap,
+            { allowDeletion: false }
+          );
+        }
         return await sessionCloudSync.pushSettingsVault(payload);
       } catch {
         return false;
@@ -3372,19 +3419,40 @@ class WhatsAppService {
 
     const runFlush = async (): Promise<boolean> => {
       try {
+        // CRITICAL ANTI-RESET GUARD: If startup pull failed (network blip, rate-limit, or key mismatch),
+        // ALWAYS retry pulling remote vault BEFORE pushing even if local sessions/creators were added!
+        // If pull STILL fails, refuse to overwrite the populated remote Cloud Vault.
+        let recoveredRemoteVault: MultiSessionVault | null = null;
+        if (sessionCloudSync.didLastPullFail() && !this.isResetting) {
+          recoveredRemoteVault = await sessionCloudSync.pullVault().catch(() => null);
+          if (!sessionCloudSync.didLastPullFail() && recoveredRemoteVault) {
+            if (recoveredRemoteVault.botSettings && typeof recoveredRemoteVault.botSettings === 'object') {
+              this.isApplyingVaultRestore = true;
+              try {
+                const mergedCount = botDb.restoreSettingsSnapshot(recoveredRemoteVault.botSettings, {
+                  allowUntimestampedOverwrite: false,
+                });
+                if (mergedCount > 0) {
+                  reloadRuntimeDatabaseFromBridge();
+                }
+              } finally {
+                this.isApplyingVaultRestore = false;
+              }
+            }
+            if (recoveredRemoteVault.workerVaults) {
+              try {
+                botDb.restoreWorkerVaultBackupsSnapshot(recoveredRemoteVault.workerVaults);
+              } catch {}
+            }
+          }
+        }
+
         const vault = await this.buildMultiSessionVaultAsync();
         const sessionCount = Object.keys(vault.sessions || {}).length;
         const workerVaultCount = Object.keys(vault.workerVaults || {}).length;
-        const hasTenantUsers = (() => {
-          try {
-            const raw = vault.botSettings?.multi_tenant_platform_snapshot_v1;
-            if (!raw) return false;
-            const parsed = JSON.parse(raw);
-            return Array.isArray(parsed?.users) && parsed.users.length > 0;
-          } catch {
-            return false;
-          }
-        })();
+        const hasTenantUsers = countTenantUsersInSnapshot(
+          vault.botSettings?.multi_tenant_platform_snapshot_v1
+        ) > 0;
         const hasCommandsOrDeletions = Boolean(
           (vault.customCommands && vault.customCommands.length > 0) ||
             (vault.deletedBuiltInCommands && vault.deletedBuiltInCommands.length > 0) ||
@@ -3405,42 +3473,46 @@ class WhatsAppService {
         });
 
         if (!safety.allowPush) {
-          if (safety.reason === 'initial_pull_failed_empty_local') {
+          if (
+            safety.reason === 'initial_pull_failed_empty_local' ||
+            safety.reason === 'initial_pull_failed_merge_required'
+          ) {
             this.addLog(
-              '🛡️ Blocked Cloud Vault overwrite after pull/decryption failure to protect remote sessions & settings.',
+              '🛡️ Blocked Cloud Vault overwrite after pull/decryption failure to protect remote sessions & Bot Creators.',
               'warn'
             );
+            if (!this.isShuttingDown && (sessionCount > 0 || workerVaultCount > 0 || hasTenantUsers)) {
+              this.scheduleCloudVaultSync(20_000, true);
+            }
           }
           return false;
         }
 
-        // Preserve existing remote sessions & workerVaults when saving settings while 0 local sessions are active
+        // Preserve existing remote sessions, workerVaults, & Bot Creators when saving settings or partial local state
+        let remoteSnapshot: MultiSessionVault | null =
+          recoveredRemoteVault || sessionCloudSync.getLastPulledVault();
         if (safety.shouldPreserveRemoteSessions && sessionCount === 0 && !sessionCloudSync.isWorkerNode()) {
-          const remoteSnapshot = await sessionCloudSync.pullVault().catch(() => null);
+          const freshRemote = await sessionCloudSync.pullVault().catch(() => null);
           if (sessionCloudSync.didLastPullFail()) {
             return false;
           }
-          if (remoteSnapshot?.sessions && Object.keys(remoteSnapshot.sessions).length > 0) {
-            vault.sessions = { ...remoteSnapshot.sessions };
-            if (!vault.primaryPhone && remoteSnapshot.primaryPhone) {
-              vault.primaryPhone = remoteSnapshot.primaryPhone;
-            }
-          }
-          if (remoteSnapshot?.workerVaults && Object.keys(remoteSnapshot.workerVaults).length > 0) {
-            vault.workerVaults = { ...remoteSnapshot.workerVaults, ...(vault.workerVaults || {}) };
-          }
-          if (Array.isArray(remoteSnapshot?.knownWorkerUrls) && remoteSnapshot.knownWorkerUrls.length > 0) {
-            vault.knownWorkerUrls = Array.from(
-              new Set([...(remoteSnapshot.knownWorkerUrls || []), ...(vault.knownWorkerUrls || [])])
-            );
+          if (freshRemote) {
+            remoteSnapshot = freshRemote;
           }
         }
 
+        const protectedVault = mergeRemoteVaultProtection(vault, remoteSnapshot, {
+          isResetting: this.isResetting,
+          isWorkerNode: sessionCloudSync.isWorkerNode(),
+          explicitlyRemovedPhones: sessionCloudSync.getExplicitlyRemovedPhones(),
+          explicitlyClearedAllTenants: tenantPlatform.didExplicitlyClearAllTenants(),
+        });
+
         this.cloudVaultSyncThrottle.markSynced('vault');
-        const ok = await sessionCloudSync.pushVault(vault);
+        const ok = await sessionCloudSync.pushVault(protectedVault);
         if (ok) {
           this.hasPendingAdminMutation = false;
-        } else if (!this.isShuttingDown && (sessionCount > 0 || workerVaultCount > 0)) {
+        } else if (!this.isShuttingDown && (sessionCount > 0 || workerVaultCount > 0 || hasTenantUsers)) {
           this.scheduleCloudVaultSync(15_000, true);
         }
         return ok;

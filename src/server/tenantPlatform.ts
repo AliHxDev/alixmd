@@ -5,6 +5,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { Router, Request, Response, NextFunction } from 'express';
 import { botDb } from './db.ts';
 import { validatePhoneNumber, sanitizePairingCode } from '../utils/phone.ts';
+import {
+  countTenantUsersInSnapshot,
+  mergePairedPhonesIntoConfigJson,
+} from './tenantSnapshotMerge.ts';
 
 export const MULTI_TENANT_SNAPSHOT_SETTING_KEY = 'multi_tenant_platform_snapshot_v1';
 
@@ -848,10 +852,16 @@ export class TenantPlatformService {
   private recentQrPairEvents = new Map<string, { phone: string; serverName: string; pairedAt: number }>();
   private cacheBuilt = false;
   private onMutateCallback: (() => void) | null = null;
+  private explicitlyClearedAllTenants = false;
+  private deletedUserTombstones: Array<{ id: string; deletedAt: number }> = [];
 
   constructor(customDb?: DatabaseSync) {
     this.db = customDb || botDb.getRawDatabase();
     this.ensureTablesExist();
+  }
+
+  public didExplicitlyClearAllTenants(): boolean {
+    return this.explicitlyClearedAllTenants;
   }
 
   public setOnMutate(cb: () => void): void {
@@ -1288,6 +1298,7 @@ export class TenantPlatformService {
       throw err;
     }
 
+    this.explicitlyClearedAllTenants = false;
     const token = this.createSession(userId);
     this.invalidateCacheAndNotify();
     const user = this.getUserById(userId)!;
@@ -1440,6 +1451,7 @@ export class TenantPlatformService {
       throw err;
     }
 
+    this.explicitlyClearedAllTenants = false;
     const token = this.createSession(userId);
     this.invalidateCacheAndNotify();
     const user = this.getUserById(userId)!;
@@ -2566,23 +2578,45 @@ export class TenantPlatformService {
       } catch {}
       throw err;
     }
+    this.deletedUserTombstones = [
+      { id: userId, deletedAt: Date.now() },
+      ...this.deletedUserTombstones.filter((t) => t.id !== userId),
+    ].slice(0, 100);
+    try {
+      const cntRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM tenant_users').get() as { cnt?: number } | undefined;
+      if (Number(cntRow?.cnt || 0) === 0) {
+        this.explicitlyClearedAllTenants = true;
+      }
+    } catch {}
     this.invalidateCacheAndNotify();
   }
 
   // --- Cloud Vault & Cluster Snapshot Persistence ---
 
   public exportPlatformSnapshotJson(): string {
+    const now = Date.now();
     const users = this.db.prepare('SELECT * FROM tenant_users').all() as unknown as TenantUserRecord[];
     const configs = this.db.prepare('SELECT * FROM bot_configurations').all() as unknown as TenantBotConfigRecord[];
     const pages = this.db.prepare('SELECT * FROM page_customizations').all() as unknown as TenantPageCustomization[];
     const connections = this.db.prepare('SELECT * FROM connection_records').all() as unknown as TenantConnectionRecord[];
+    const sessions = this.db
+      .prepare('SELECT * FROM tenant_sessions WHERE expires_at > ? ORDER BY expires_at DESC LIMIT 300')
+      .all(now) as unknown as Array<{
+      token: string;
+      user_id: string;
+      expires_at: number;
+      ip_address?: string | null;
+      created_at: number;
+    }>;
     return JSON.stringify({
       v: 1,
-      updatedAt: Date.now(),
+      updatedAt: now,
+      ...(this.deletedUserTombstones.length > 0 ? { deletedUserIds: this.deletedUserTombstones } : {}),
       users,
       configs,
       pages,
       connections,
+      sessions,
     });
   }
 
@@ -2596,11 +2630,22 @@ export class TenantPlatformService {
     }
     if (!parsed || typeof parsed !== 'object') return 0;
 
+    const now = Date.now();
+    const isCompacted = Boolean(parsed.compactedMedia);
+    const pickMediaField = (incomingVal: unknown, existingVal: unknown): string => {
+      const inc = typeof incomingVal === 'string' ? incomingVal.trim() : '';
+      const cur = typeof existingVal === 'string' ? existingVal.trim() : '';
+      if (inc) return typeof incomingVal === 'string' ? incomingVal : inc;
+      if (isCompacted || !inc) return typeof existingVal === 'string' ? existingVal : cur;
+      return '';
+    };
+
     let restored = 0;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       if (Array.isArray(parsed.users)) {
-        const stmt = this.db.prepare(
+        const existingStmt = this.db.prepare('SELECT * FROM tenant_users WHERE id = ? LIMIT 1');
+        const upsertStmt = this.db.prepare(
           `INSERT OR REPLACE INTO tenant_users (
             id, username, email, password_hash, reset_code_hash, reset_expires_at,
             pending_email, email_verify_code, created_at, updated_at
@@ -2608,7 +2653,13 @@ export class TenantPlatformService {
         );
         for (const u of parsed.users) {
           if (!u?.id || !u?.username || !u?.email || !u?.password_hash) continue;
-          stmt.run(
+          const existing = existingStmt.get(u.id) as unknown as TenantUserRecord | undefined;
+          const curTs = Number(existing?.updated_at || existing?.created_at || 0);
+          const incTs = Number(u.updated_at || u.created_at || 0);
+          if (existing && curTs > incTs && incTs > 0) {
+            continue;
+          }
+          upsertStmt.run(
             u.id,
             u.username,
             u.email,
@@ -2617,15 +2668,16 @@ export class TenantPlatformService {
             u.reset_expires_at || null,
             u.pending_email || null,
             u.email_verify_code || null,
-            u.created_at || Date.now(),
-            u.updated_at || Date.now()
+            u.created_at || existing?.created_at || now,
+            Math.max(curTs, incTs || now)
           );
           restored++;
         }
       }
 
       if (Array.isArray(parsed.configs)) {
-        const stmt = this.db.prepare(
+        const existingStmt = this.db.prepare('SELECT * FROM bot_configurations WHERE user_id = ? LIMIT 1');
+        const upsertStmt = this.db.prepare(
           `INSERT OR REPLACE INTO bot_configurations (
             id, user_id, bot_name, owner_name, description, logo_url,
             whatsapp_number, connection_method, whatsapp_config_json,
@@ -2635,30 +2687,42 @@ export class TenantPlatformService {
         );
         for (const c of parsed.configs) {
           if (!c?.id || !c?.user_id || !c?.custom_slug) continue;
-          stmt.run(
-            c.id,
+          const existing = existingStmt.get(c.user_id) as unknown as TenantBotConfigRecord | undefined;
+          const curTs = Number(existing?.updated_at || existing?.created_at || 0);
+          const incTs = Number(c.updated_at || c.created_at || 0);
+          const preferIncoming = !existing || incTs >= curTs;
+          const winner = preferIncoming ? c : existing!;
+          const loser = preferIncoming ? existing : c;
+          const mergedConfigJson = mergePairedPhonesIntoConfigJson(
+            existing?.whatsapp_config_json,
+            c.whatsapp_config_json,
+            preferIncoming
+          );
+          upsertStmt.run(
+            existing?.id || c.id,
             c.user_id,
-            c.bot_name || 'Custom MD Bot',
-            c.owner_name || 'Owner',
-            c.description || '',
-            c.logo_url || '',
-            c.whatsapp_number || '',
-            c.connection_method || 'cloud_companion',
-            c.whatsapp_config_json || '{}',
-            c.channel_url || '',
-            c.channel_jid || '',
-            c.channel_name || '',
-            c.channel_forwarding_enabled ?? 1,
-            c.custom_slug,
-            c.wizard_completed ?? 0,
-            c.created_at || Date.now(),
-            c.updated_at || Date.now()
+            winner.bot_name || 'Custom MD Bot',
+            winner.owner_name || 'Owner',
+            winner.description || '',
+            pickMediaField(winner.logo_url, loser?.logo_url),
+            String(winner.whatsapp_number || '').trim() || String(loser?.whatsapp_number || ''),
+            winner.connection_method || 'cloud_companion',
+            mergedConfigJson,
+            String(winner.channel_url || '').trim() || String(loser?.channel_url || ''),
+            String(winner.channel_jid || '').trim() || String(loser?.channel_jid || ''),
+            String(winner.channel_name || '').trim() || String(loser?.channel_name || ''),
+            winner.channel_forwarding_enabled ?? 1,
+            winner.custom_slug,
+            winner.wizard_completed ?? 0,
+            existing?.created_at || c.created_at || now,
+            Math.max(curTs, incTs || now)
           );
         }
       }
 
       if (Array.isArray(parsed.pages)) {
-        const stmt = this.db.prepare(
+        const existingStmt = this.db.prepare('SELECT * FROM page_customizations WHERE user_id = ? LIMIT 1');
+        const upsertStmt = this.db.prepare(
           `INSERT OR REPLACE INTO page_customizations (
             user_id, theme_mode, preset_name, primary_color, secondary_color, accent_color,
             background_style, font_family, button_style, button_label,
@@ -2667,46 +2731,79 @@ export class TenantPlatformService {
         );
         for (const p of parsed.pages) {
           if (!p?.user_id) continue;
-          stmt.run(
+          const existing = existingStmt.get(p.user_id) as unknown as TenantPageCustomization | undefined;
+          const curTs = Number(existing?.updated_at || 0);
+          const incTs = Number(p.updated_at || 0);
+          const preferIncoming = !existing || incTs >= curTs;
+          const winner = preferIncoming ? p : existing!;
+          const loser = preferIncoming ? existing : p;
+          upsertStmt.run(
             p.user_id,
-            p.theme_mode || 'dark',
-            p.preset_name || 'obsidian-emerald',
-            p.primary_color || '#10b981',
-            p.secondary_color || '#06b6d4',
-            p.accent_color || '#34d399',
-            p.background_style || 'obsidian',
-            p.font_family || 'Plus Jakarta Sans',
-            p.button_style || 'rounded',
-            p.button_label || 'Generate 8-Digit Pairing Code',
-            p.page_title || '',
-            p.page_heading || '',
-            p.page_description || '',
-            p.logo_url || '',
-            p.wallpaper_url || '',
-            p.show_channel_banner ?? 1,
-            p.updated_at || Date.now()
+            winner.theme_mode || 'dark',
+            winner.preset_name || 'obsidian-emerald',
+            winner.primary_color || '#10b981',
+            winner.secondary_color || '#06b6d4',
+            winner.accent_color || '#34d399',
+            winner.background_style || 'obsidian',
+            winner.font_family || 'Plus Jakarta Sans',
+            winner.button_style || 'rounded',
+            winner.button_label || 'Generate 8-Digit Pairing Code',
+            winner.page_title || '',
+            winner.page_heading || '',
+            winner.page_description || '',
+            pickMediaField(winner.logo_url, loser?.logo_url),
+            pickMediaField(winner.wallpaper_url, loser?.wallpaper_url),
+            winner.show_channel_banner ?? 1,
+            Math.max(curTs, incTs || now)
           );
         }
       }
 
       if (Array.isArray(parsed.connections)) {
-        const stmt = this.db.prepare(
+        const existingStmt = this.db.prepare('SELECT * FROM connection_records WHERE user_id = ? LIMIT 1');
+        const upsertStmt = this.db.prepare(
           `INSERT OR REPLACE INTO connection_records (
             id, user_id, connection_status, provider_account_id, connected_phone, routed_node, last_error, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
         for (const cn of parsed.connections) {
           if (!cn?.id || !cn?.user_id) continue;
-          stmt.run(
-            cn.id,
+          const existing = existingStmt.get(cn.user_id) as unknown as TenantConnectionRecord | undefined;
+          const curTs = Number(existing?.updated_at || existing?.created_at || 0);
+          const incTs = Number(cn.updated_at || cn.created_at || 0);
+          if (existing && curTs > incTs && incTs > 0) {
+            continue;
+          }
+          upsertStmt.run(
+            existing?.id || cn.id,
             cn.user_id,
             cn.connection_status || 'disconnected',
             cn.provider_account_id || '',
-            cn.connected_phone || '',
+            cn.connected_phone || existing?.connected_phone || '',
             cn.routed_node || '',
             cn.last_error || '',
-            cn.created_at || Date.now(),
-            cn.updated_at || Date.now()
+            existing?.created_at || cn.created_at || now,
+            Math.max(curTs, incTs || now)
+          );
+        }
+      }
+
+      if (Array.isArray(parsed.sessions)) {
+        const sessionStmt = this.db.prepare(
+          `INSERT OR IGNORE INTO tenant_sessions (
+            token, user_id, expires_at, ip_address, created_at
+          ) VALUES (?, ?, ?, ?, ?)`
+        );
+        for (const s of parsed.sessions) {
+          if (!s?.token || !s?.user_id) continue;
+          const exp = Number(s.expires_at || 0);
+          if (!Number.isFinite(exp) || exp <= now) continue;
+          sessionStmt.run(
+            String(s.token),
+            String(s.user_id),
+            exp,
+            s.ip_address || null,
+            Number(s.created_at || now)
           );
         }
       }
@@ -2719,6 +2816,9 @@ export class TenantPlatformService {
       throw err;
     }
 
+    if (restored > 0) {
+      this.explicitlyClearedAllTenants = false;
+    }
     this.cacheBuilt = false;
     this.phoneToTenantCache.clear();
     if (Array.isArray(parsed.configs)) {
@@ -2740,6 +2840,22 @@ export function flushTenantSnapshotToDbNow(): void {
   tenantSnapshotSyncPending = false;
   try {
     const snap = tenantPlatform.exportPlatformSnapshotJson();
+    const exportedUserCount = countTenantUsersInSnapshot(snap);
+
+    if (exportedUserCount === 0 && !tenantPlatform.didExplicitlyClearAllTenants()) {
+      const existingRaw = botDb.getSettings()[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
+      if (countTenantUsersInSnapshot(existingRaw) > 0) {
+        // Never let an empty/unhydrated container overwrite populated Bot Creator records in bot_settings!
+        // Instead, hydrate local SQLite tables immediately from the preserved snapshot.
+        tenantPlatform.restorePlatformSnapshotJson(existingRaw);
+        return;
+      }
+      // When genuinely empty on a fresh container boot, do NOT stamp Date.now() in bot_settings_timestamps_v1
+      // so a subsequent Cloud Vault restore is never rejected as "older than local"!
+      botDb.updateSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY, snap, { skipTimestamp: true });
+      return;
+    }
+
     botDb.updateSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY, snap);
   } catch {}
 }
@@ -2747,7 +2863,7 @@ export function flushTenantSnapshotToDbNow(): void {
 // Wire automatic Cloud Vault & Cluster sync persistence for tenant accounts & configurations
 try {
   const existingSnapshot = botDb.getSettings()[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
-  if (existingSnapshot) {
+  if (existingSnapshot && countTenantUsersInSnapshot(existingSnapshot) > 0) {
     tenantPlatform.restorePlatformSnapshotJson(existingSnapshot);
   }
   botDb.setOnTenantSnapshotRestored((json) => {

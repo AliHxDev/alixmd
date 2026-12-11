@@ -12,6 +12,7 @@ import {
   evaluateForeignVaultTakeover,
   evaluateCloudVaultPushSafety,
   mergePreservedVaultSessions,
+  mergeRemoteVaultProtection,
   planVaultSessionRestore,
   hasMeaningfulVaultData,
   resolveVaultEncryptionSecret,
@@ -1063,6 +1064,144 @@ test('isVaultOwnedByAnotherNode keeps same HEROKU_APP_NAME as Primary even if de
   );
   assert.equal(foreign, false);
 });
+
+test('evaluateCloudVaultPushSafety blocks overwrite after failed pull even if 1 new local session paired, and mergeRemoteVaultProtection preserves all remote sessions & Bot Creators', () => {
+  // 1. Even if 1 brand-new session pairs on a fresh dyno whose initial pull failed, push MUST be blocked until pull succeeds!
+  const blockedPartial = evaluateCloudVaultPushSafety({
+    bootstrapSettled: true,
+    isShuttingDown: false,
+    lastPullFailed: true,
+    isResetting: false,
+    allowEmptySessions: false,
+    hasPendingAdminMutation: false,
+    sessionCount: 1,
+    workerVaultCount: 0,
+    hasCommandsOrDeletions: false,
+  });
+  assert.equal(blockedPartial.allowPush, false);
+  assert.equal(blockedPartial.reason, 'initial_pull_failed_merge_required');
+
+  // 2. mergeRemoteVaultProtection merges partial local vault with populated remote vault losslessly
+  const now = 1_760_000_000_000;
+  const remoteVault: MultiSessionVault = {
+    version: 1,
+    updatedAt: now,
+    primaryPhone: '923001112233',
+    knownWorkerUrls: ['https://worker2.herokuapp.com'],
+    sessions: {
+      '923001112233': {
+        phone: '923001112233',
+        role: 'primary',
+        updatedAt: now,
+        files: { 'creds.json': '{"registered":true}' },
+      },
+      '923004445566': {
+        phone: '923004445566',
+        role: 'secondary',
+        updatedAt: now,
+        files: { 'creds.json': '{"registered":true}' },
+      },
+      '923009998877': {
+        phone: '923009998877',
+        role: 'secondary',
+        updatedAt: now,
+        files: { 'creds.json': '{"registered":true}' },
+      },
+    },
+    workerVaults: {
+      'https://worker2.herokuapp.com': {
+        workerUrl: 'https://worker2.herokuapp.com',
+        updatedAt: now,
+        sessions: {
+          '923551234567': {
+            phone: '923551234567',
+            role: 'primary',
+            updatedAt: now,
+            files: { 'creds.json': '{"registered":true}' },
+          },
+        },
+      },
+    },
+    botSettings: {
+      cluster_worker_urls: 'https://worker2.herokuapp.com',
+      multi_tenant_platform_snapshot_v1: JSON.stringify({
+        v: 1,
+        updatedAt: now,
+        users: [
+          { id: 'usr_1', username: 'hamza', email: 'h@test.com', password_hash: 'ph1', created_at: now, updated_at: now },
+          { id: 'usr_2', username: 'zain', email: 'z@test.com', password_hash: 'ph2', created_at: now, updated_at: now },
+        ],
+        configs: [],
+        pages: [],
+        connections: [],
+      }),
+    },
+    customCommands: [
+      {
+        name: 'vipcmd',
+        description: 'VIP',
+        category: 'General',
+        response: 'VIP ok',
+        aliases: '',
+        enabled: 1,
+        source_code: null,
+        file_name: null,
+        is_js: 0,
+        created_at: now,
+        updated_at: now,
+      },
+    ],
+  };
+
+  // Simulate partial local node with only 1 newly paired number and an empty Bot Creator snapshot
+  const partialLocal: MultiSessionVault = {
+    version: 1,
+    updatedAt: now + 5000,
+    primaryPhone: '923117776655',
+    knownWorkerUrls: [],
+    sessions: {
+      '923117776655': {
+        phone: '923117776655',
+        role: 'primary',
+        updatedAt: now + 5000,
+        files: { 'creds.json': '{"registered":true}' },
+      },
+    },
+    botSettings: {
+      cluster_worker_urls: '',
+      multi_tenant_platform_snapshot_v1: JSON.stringify({
+        v: 1,
+        updatedAt: now + 5000,
+        users: [],
+        configs: [],
+        pages: [],
+        connections: [],
+      }),
+    },
+    customCommands: [],
+  };
+
+  const merged = mergeRemoteVaultProtection(partialLocal, remoteVault, {
+    isResetting: false,
+    isWorkerNode: false,
+    explicitlyRemovedPhones: ['923009998877'],
+    explicitlyClearedAllTenants: false,
+  });
+
+  // Keeps new session + un-removed remote sessions, respects explicit removal of 923009998877
+  assert.deepEqual(
+    Object.keys(merged.sessions).sort(),
+    ['923001112233', '923004445566', '923117776655']
+  );
+  // Keeps workerVaults, worker URLs, custom commands, and ALL Bot Creators!
+  assert.ok(merged.workerVaults?.['https://worker2.herokuapp.com']?.sessions['923551234567']);
+  assert.deepEqual(merged.knownWorkerUrls, ['https://worker2.herokuapp.com']);
+  assert.equal(merged.botSettings?.cluster_worker_urls, 'https://worker2.herokuapp.com');
+  assert.equal(merged.customCommands?.length, 1);
+  const mergedTenants = JSON.parse(merged.botSettings!.multi_tenant_platform_snapshot_v1);
+  assert.equal(mergedTenants.users.length, 2, 'Both remote Bot Creators must survive partial local push');
+});
+
 
 
 

@@ -8,6 +8,10 @@ import {
   type SessionFeaturePrefs,
 } from '../bot/sessionFeatures.ts';
 import { sanitizePairingCode } from '../utils/phone.ts';
+import {
+  mergeTenantPlatformSnapshotJson,
+  countTenantUsersInSnapshot,
+} from './tenantSnapshotMerge.ts';
 
 export const NODE_LOCAL_SETTING_KEYS = new Set<string>([
   'cluster_worker_urls',
@@ -265,7 +269,7 @@ export class BotDatabase {
           } catch {}
         }
 
-        // 2. Salvage intact critical tables (settings, paired sessions, auth keys, auto-joins, custom plugins)
+        // 2. Salvage intact critical tables (settings, paired sessions, auth keys, auto-joins, custom plugins, multi-tenant creators)
         const salvaged: {
           botSettings: Array<{ key: string; value: string }>;
           sessionBackups: any[];
@@ -273,6 +277,11 @@ export class BotDatabase {
           connectedAccounts: any[];
           autoJoins: any[];
           customCommands: any[];
+          tenantUsers: any[];
+          tenantSessions: any[];
+          botConfigurations: any[];
+          pageCustomizations: any[];
+          connectionRecords: any[];
         } = {
           botSettings: [],
           sessionBackups: [],
@@ -280,6 +289,11 @@ export class BotDatabase {
           connectedAccounts: [],
           autoJoins: [],
           customCommands: [],
+          tenantUsers: [],
+          tenantSessions: [],
+          botConfigurations: [],
+          pageCustomizations: [],
+          connectionRecords: [],
         };
 
         try {
@@ -302,6 +316,11 @@ export class BotDatabase {
           salvaged.customCommands = safeAll(
             "SELECT * FROM dynamic_commands WHERE is_js = 1 OR enabled = 0 OR response NOT LIKE '╭━━〔%'"
           );
+          salvaged.tenantUsers = safeAll('SELECT * FROM tenant_users');
+          salvaged.tenantSessions = safeAll('SELECT * FROM tenant_sessions');
+          salvaged.botConfigurations = safeAll('SELECT * FROM bot_configurations');
+          salvaged.pageCustomizations = safeAll('SELECT * FROM page_customizations');
+          salvaged.connectionRecords = safeAll('SELECT * FROM connection_records');
           try {
             salvageDb.close();
           } catch {}
@@ -344,6 +363,37 @@ export class BotDatabase {
               category TEXT DEFAULT 'General', response TEXT NOT NULL, aliases TEXT DEFAULT '',
               enabled INTEGER DEFAULT 1, source_code TEXT, file_name TEXT, last_error TEXT,
               last_loaded_at INTEGER, is_js INTEGER DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tenant_users (
+              id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, email TEXT NOT NULL UNIQUE,
+              password_hash TEXT NOT NULL, reset_code_hash TEXT, reset_expires_at INTEGER,
+              pending_email TEXT, email_verify_code TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tenant_sessions (
+              token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL,
+              ip_address TEXT, created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS bot_configurations (
+              id TEXT PRIMARY KEY, user_id TEXT NOT NULL UNIQUE, bot_name TEXT NOT NULL, owner_name TEXT NOT NULL,
+              description TEXT DEFAULT '', logo_url TEXT DEFAULT '', whatsapp_number TEXT DEFAULT '',
+              connection_method TEXT DEFAULT 'cloud_companion', whatsapp_config_json TEXT DEFAULT '{}',
+              channel_url TEXT DEFAULT '', channel_jid TEXT DEFAULT '', channel_name TEXT DEFAULT '',
+              channel_forwarding_enabled INTEGER DEFAULT 1, custom_slug TEXT NOT NULL UNIQUE,
+              wizard_completed INTEGER DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS page_customizations (
+              user_id TEXT PRIMARY KEY, theme_mode TEXT DEFAULT 'dark', preset_name TEXT DEFAULT 'obsidian-emerald',
+              primary_color TEXT DEFAULT '#10b981', secondary_color TEXT DEFAULT '#06b6d4', accent_color TEXT DEFAULT '#34d399',
+              background_style TEXT DEFAULT 'obsidian', font_family TEXT DEFAULT 'Plus Jakarta Sans',
+              button_style TEXT DEFAULT 'rounded', button_label TEXT DEFAULT 'Generate 8-Digit Pairing Code',
+              page_title TEXT DEFAULT '', page_heading TEXT DEFAULT '', page_description TEXT DEFAULT '',
+              logo_url TEXT DEFAULT '', wallpaper_url TEXT DEFAULT '', show_channel_banner INTEGER DEFAULT 1,
+              updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS connection_records (
+              id TEXT PRIMARY KEY, user_id TEXT NOT NULL UNIQUE, connection_status TEXT DEFAULT 'disconnected',
+              provider_account_id TEXT DEFAULT '', connected_phone TEXT DEFAULT '', routed_node TEXT DEFAULT '',
+              last_error TEXT DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
             );
           `);
 
@@ -414,9 +464,86 @@ export class BotDatabase {
                 );
               }
             }
+            const insTenantUser = fresh.prepare(
+              `INSERT OR REPLACE INTO tenant_users (
+                id, username, email, password_hash, reset_code_hash, reset_expires_at,
+                pending_email, email_verify_code, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            );
+            for (const r of salvaged.tenantUsers) {
+              if (r?.id && r?.username && r?.email && r?.password_hash) {
+                insTenantUser.run(
+                  r.id, r.username, r.email, r.password_hash, r.reset_code_hash ?? null,
+                  r.reset_expires_at ?? null, r.pending_email ?? null, r.email_verify_code ?? null,
+                  r.created_at ?? backupStamp, r.updated_at ?? backupStamp
+                );
+              }
+            }
+            const insTenantSession = fresh.prepare(
+              'INSERT OR REPLACE INTO tenant_sessions (token, user_id, expires_at, ip_address, created_at) VALUES (?, ?, ?, ?, ?)'
+            );
+            for (const r of salvaged.tenantSessions) {
+              if (r?.token && r?.user_id && Number(r?.expires_at || 0) > backupStamp) {
+                insTenantSession.run(r.token, r.user_id, r.expires_at, r.ip_address ?? null, r.created_at ?? backupStamp);
+              }
+            }
+            const insBotCfg = fresh.prepare(
+              `INSERT OR REPLACE INTO bot_configurations (
+                id, user_id, bot_name, owner_name, description, logo_url, whatsapp_number,
+                connection_method, whatsapp_config_json, channel_url, channel_jid, channel_name,
+                channel_forwarding_enabled, custom_slug, wizard_completed, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            );
+            for (const r of salvaged.botConfigurations) {
+              if (r?.id && r?.user_id && r?.custom_slug) {
+                insBotCfg.run(
+                  r.id, r.user_id, r.bot_name ?? 'Custom MD Bot', r.owner_name ?? 'Owner',
+                  r.description ?? '', r.logo_url ?? '', r.whatsapp_number ?? '',
+                  r.connection_method ?? 'cloud_companion', r.whatsapp_config_json ?? '{}',
+                  r.channel_url ?? '', r.channel_jid ?? '', r.channel_name ?? '',
+                  r.channel_forwarding_enabled ?? 1, r.custom_slug, r.wizard_completed ?? 0,
+                  r.created_at ?? backupStamp, r.updated_at ?? backupStamp
+                );
+              }
+            }
+            const insPage = fresh.prepare(
+              `INSERT OR REPLACE INTO page_customizations (
+                user_id, theme_mode, preset_name, primary_color, secondary_color, accent_color,
+                background_style, font_family, button_style, button_label,
+                page_title, page_heading, page_description, logo_url, wallpaper_url, show_channel_banner, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            );
+            for (const r of salvaged.pageCustomizations) {
+              if (r?.user_id) {
+                insPage.run(
+                  r.user_id, r.theme_mode ?? 'dark', r.preset_name ?? 'obsidian-emerald',
+                  r.primary_color ?? '#10b981', r.secondary_color ?? '#06b6d4', r.accent_color ?? '#34d399',
+                  r.background_style ?? 'obsidian', r.font_family ?? 'Plus Jakarta Sans',
+                  r.button_style ?? 'rounded', r.button_label ?? 'Generate 8-Digit Pairing Code',
+                  r.page_title ?? '', r.page_heading ?? '', r.page_description ?? '',
+                  r.logo_url ?? '', r.wallpaper_url ?? '', r.show_channel_banner ?? 1, r.updated_at ?? backupStamp
+                );
+              }
+            }
+            const insConn = fresh.prepare(
+              `INSERT OR REPLACE INTO connection_records (
+                id, user_id, connection_status, provider_account_id, connected_phone,
+                routed_node, last_error, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            );
+            for (const r of salvaged.connectionRecords) {
+              if (r?.id && r?.user_id) {
+                insConn.run(
+                  r.id, r.user_id, r.connection_status ?? 'disconnected',
+                  r.provider_account_id ?? '', r.connected_phone ?? '',
+                  r.routed_node ?? '', r.last_error ?? '',
+                  r.created_at ?? backupStamp, r.updated_at ?? backupStamp
+                );
+              }
+            }
             fresh.exec('COMMIT');
             console.warn(
-              `[BotDatabase] Recovered corrupt DB cleanly (salvaged ${salvaged.botSettings.length} settings, ${salvaged.sessionBackups.length} session backups, ${salvaged.sessionAuthFiles.length} auth keys).`
+              `[BotDatabase] Recovered corrupt DB cleanly (salvaged ${salvaged.botSettings.length} settings, ${salvaged.sessionBackups.length} session backups, ${salvaged.sessionAuthFiles.length} auth keys, ${salvaged.tenantUsers.length} creator accounts).`
             );
           } catch (txErr) {
             try {
@@ -2074,7 +2201,7 @@ export class BotDatabase {
 
     const upsertStmt = this.db.prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)');
     let applied = 0;
-    let tenantSnapshotApplied = false;
+    let mergedTenantSnapshotForCallback: string | null = null;
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -2082,6 +2209,24 @@ export class BotDatabase {
         if (!k || typeof v !== 'string' || k === 'bot_settings_timestamps_v1') continue;
         const kLocalTs = Number(localTs[k] || 0);
         const kIncTs = Number(incomingTs[k] || 0);
+
+        if (k === 'multi_tenant_platform_snapshot_v1') {
+          const mergedTenantJson = mergeTenantPlatformSnapshotJson(localRaw[k], v, {
+            allowDeletion: false,
+          });
+          if (mergedTenantJson && mergedTenantJson !== localRaw[k]) {
+            upsertStmt.run(k, mergedTenantJson);
+            if (countTenantUsersInSnapshot(mergedTenantJson) > 0 && Math.max(kLocalTs, kIncTs) > 0) {
+              mergedTs[k] = Math.max(kLocalTs, kIncTs);
+            }
+            mergedTenantSnapshotForCallback = mergedTenantJson;
+            applied++;
+          } else if (countTenantUsersInSnapshot(mergedTenantJson) > 0) {
+            // Even when bot_settings string matched, still notify callback to ensure SQLite creator tables are hydrated
+            mergedTenantSnapshotForCallback = mergedTenantJson;
+          }
+          continue;
+        }
 
         if (k === 'group_moderation_store_json') {
           const mergedGroupJson = this.mergeGroupModerationStoreJson(localRaw[k], v);
@@ -2154,9 +2299,6 @@ export class BotDatabase {
             continue;
           }
         }
-        if (k === 'multi_tenant_platform_snapshot_v1') {
-          tenantSnapshotApplied = true;
-        }
         upsertStmt.run(k, v);
         if (kIncTs > 0) mergedTs[k] = Math.max(kLocalTs, kIncTs);
         applied++;
@@ -2201,9 +2343,9 @@ export class BotDatabase {
       // Non-fatal: resolveImageBuffer still falls back to menu_image_data_uri directly
     }
 
-    if (tenantSnapshotApplied && typeof settings.multi_tenant_platform_snapshot_v1 === 'string' && this.onTenantSnapshotRestored) {
+    if (mergedTenantSnapshotForCallback && this.onTenantSnapshotRestored) {
       try {
-        this.onTenantSnapshotRestored(settings.multi_tenant_platform_snapshot_v1);
+        this.onTenantSnapshotRestored(mergedTenantSnapshotForCallback);
       } catch {}
     }
 
@@ -2215,16 +2357,43 @@ export class BotDatabase {
     try {
       const parsed = JSON.parse(rawJson);
       if (!parsed || typeof parsed !== 'object') return rawJson;
+      let compacted = false;
       if (Array.isArray(parsed.configs)) {
         for (const cfg of parsed.configs) {
           if (!cfg || typeof cfg !== 'object') continue;
           if (typeof cfg.logo_url === 'string' && cfg.logo_url.startsWith('data:') && cfg.logo_url.length > 4096) {
             cfg.logo_url = '';
+            compacted = true;
           }
-          if (typeof cfg.background_image_url === 'string' && cfg.background_image_url.startsWith('data:') && cfg.background_image_url.length > 4096) {
+          if (
+            typeof cfg.background_image_url === 'string' &&
+            cfg.background_image_url.startsWith('data:') &&
+            cfg.background_image_url.length > 4096
+          ) {
             cfg.background_image_url = '';
+            compacted = true;
           }
         }
+      }
+      if (Array.isArray(parsed.pages)) {
+        for (const page of parsed.pages) {
+          if (!page || typeof page !== 'object') continue;
+          if (typeof page.logo_url === 'string' && page.logo_url.startsWith('data:') && page.logo_url.length > 4096) {
+            page.logo_url = '';
+            compacted = true;
+          }
+          if (
+            typeof page.wallpaper_url === 'string' &&
+            page.wallpaper_url.startsWith('data:') &&
+            page.wallpaper_url.length > 4096
+          ) {
+            page.wallpaper_url = '';
+            compacted = true;
+          }
+        }
+      }
+      if (compacted) {
+        parsed.compactedMedia = true;
       }
       return JSON.stringify(parsed);
     } catch {

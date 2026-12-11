@@ -156,7 +156,8 @@ test('BotDatabase initializes schema, seeds defaults, and performs command CRUD'
   // Test per-session feature preferences (isolated per user)
   const defaultPrefs = db.getSessionFeaturePrefs('923001111111');
   assert.equal(defaultPrefs.autoStatusView, false);
-  assert.equal(defaultPrefs.antiDelete, false);
+  assert.equal(defaultPrefs.antiDelete, true);
+  assert.equal(defaultPrefs.antiDeleteTarget, 'dm');
   assert.equal(defaultPrefs.antiCall, false);
   assert.equal(defaultPrefs.customPrefix, '');
 
@@ -184,7 +185,7 @@ test('BotDatabase initializes schema, seeds defaults, and performs command CRUD'
   const savedUser2 = db.getSessionFeaturePrefs('923002222222');
   assert.equal(savedUser2.customPrefix, '');
   assert.equal(savedUser2.customBotName, '');
-  assert.equal(savedUser2.antiDelete, false);
+  assert.equal(savedUser2.antiDelete, true);
   assert.equal(savedUser2.antiCall, false);
 
   // Verify autoReact persistence survives subsequent unrelated updates and DB reload
@@ -821,4 +822,111 @@ test('exportFullBackupSnapshot and importFullBackupSnapshot restore settings, se
     }
   }
 });
+
+test('Multi-tenant Bot Creator snapshot survives fresh empty boot, untimestamped restores, and compacted SettingsVault sync without losing creators or logos', () => {
+  const dbPath = path.join(os.tmpdir(), `ali-md-tenant-antireset-${Date.now()}.sqlite`);
+  try {
+    const db = new BotDatabase(dbPath);
+    const restoredCallbacks: string[] = [];
+    db.setOnTenantSnapshotRestored((json) => {
+      restoredCallbacks.push(json);
+    });
+
+    // 1. Simulate fresh empty container writing empty snapshot with skipTimestamp: true (must NOT block remote restore!)
+    const emptySnap = JSON.stringify({
+      v: 1,
+      updatedAt: Date.now(),
+      users: [],
+      configs: [],
+      pages: [],
+      connections: [],
+      sessions: [],
+    });
+    db.updateSetting('multi_tenant_platform_snapshot_v1', emptySnap, { skipTimestamp: true });
+
+    // 2. Cloud Vault Full Restore arrives with 2 Bot Creators + full base64 logo & wallpaper
+    const fullLogo = 'data:image/png;base64,' + 'A'.repeat(6000);
+    const fullWall = 'data:image/jpeg;base64,' + 'B'.repeat(6000);
+    const remoteTs = Date.now() - 60_000;
+    const remoteFullSnap = JSON.stringify({
+      v: 1,
+      updatedAt: remoteTs,
+      users: [
+        { id: 'usr_a', username: 'alice', email: 'a@test.com', password_hash: 'h_a', created_at: remoteTs, updated_at: remoteTs },
+        { id: 'usr_b', username: 'bob', email: 'b@test.com', password_hash: 'h_b', created_at: remoteTs, updated_at: remoteTs },
+      ],
+      configs: [
+        {
+          id: 'cfg_a',
+          user_id: 'usr_a',
+          bot_name: 'ALICE MD',
+          owner_name: 'Alice',
+          custom_slug: 'alice',
+          logo_url: fullLogo,
+          whatsapp_config_json: JSON.stringify({ pairedPhones: ['923001112233'] }),
+          created_at: remoteTs,
+          updated_at: remoteTs,
+        },
+      ],
+      pages: [
+        {
+          user_id: 'usr_a',
+          page_title: 'Alice Portal',
+          logo_url: fullLogo,
+          wallpaper_url: fullWall,
+          updated_at: remoteTs,
+        },
+      ],
+      connections: [],
+      sessions: [],
+    });
+
+    db.restoreSettingsSnapshot(
+      { multi_tenant_platform_snapshot_v1: remoteFullSnap },
+      { settingTimestamps: { multi_tenant_platform_snapshot_v1: remoteTs } }
+    );
+
+    const afterFull = JSON.parse(db.getSettings().multi_tenant_platform_snapshot_v1);
+    assert.equal(afterFull.users.length, 2, 'Both Bot Creators must be restored even after empty local boot');
+    assert.equal(afterFull.pages[0].logo_url, fullLogo);
+    assert.equal(afterFull.pages[0].wallpaper_url, fullWall);
+    assert.ok(restoredCallbacks.length >= 1, 'onTenantSnapshotRestored callback must fire with merged snapshot');
+
+    // 3. Compacted SettingsVault snapshot arrives afterwards with stripped base64 media -> must NOT blank out logos/wallpapers!
+    const compactedForSettingsVault = db.getSettingsSnapshotForSettingsVault(false);
+    // Simulate a second DB with full snapshot receiving a newer compacted snapshot
+    const newerCompacted = JSON.parse(compactedForSettingsVault.multi_tenant_platform_snapshot_v1);
+    newerCompacted.compactedMedia = true;
+    newerCompacted.configs[0].bot_name = 'ALICE MD PRO';
+    newerCompacted.configs[0].logo_url = '';
+    newerCompacted.configs[0].updated_at = remoteTs + 5000;
+    newerCompacted.pages[0].logo_url = '';
+    newerCompacted.pages[0].wallpaper_url = '';
+    newerCompacted.pages[0].updated_at = remoteTs + 5000;
+
+    db.restoreSettingsSnapshot({
+      multi_tenant_platform_snapshot_v1: JSON.stringify(newerCompacted),
+    });
+
+    const afterCompacted = JSON.parse(db.getSettings().multi_tenant_platform_snapshot_v1);
+    assert.equal(afterCompacted.users.length, 2);
+    assert.equal(afterCompacted.configs[0].bot_name, 'ALICE MD PRO');
+    assert.equal(afterCompacted.configs[0].logo_url, fullLogo, 'Compacted SettingsVault must never wipe full creator logo');
+    assert.equal(afterCompacted.pages[0].wallpaper_url, fullWall, 'Compacted SettingsVault must never wipe full creator wallpaper');
+
+    // 4. Empty incoming snapshot must NEVER wipe restored Bot Creators
+    db.restoreSettingsSnapshot({
+      multi_tenant_platform_snapshot_v1: emptySnap,
+    });
+    const afterEmptyAttempt = JSON.parse(db.getSettings().multi_tenant_platform_snapshot_v1);
+    assert.equal(afterEmptyAttempt.users.length, 2, 'Empty snapshot must never delete restored Bot Creators');
+
+    db.close();
+  } finally {
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(`${dbPath}${suffix}`)) fs.unlinkSync(`${dbPath}${suffix}`);
+    }
+  }
+});
+
 

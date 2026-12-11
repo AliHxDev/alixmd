@@ -20,6 +20,10 @@ import {
   mirrorCustomCommandsToSupabase,
   mirrorTenantAccountsToSupabase,
 } from './supabaseVault.ts';
+import {
+  mergeTenantPlatformSnapshotJson,
+  countTenantUsersInSnapshot,
+} from './tenantSnapshotMerge.ts';
 
 export interface VaultSessionEntry {
   phone: string;
@@ -250,11 +254,13 @@ export function evaluateCloudVaultPushSafety(
   const hasLocalSessionsOrWorkers = input.sessionCount > 0 || input.workerVaultCount > 0;
   const hasExplicitAdminChange = Boolean(input.allowEmptySessions && input.hasPendingAdminMutation);
 
-  if (input.lastPullFailed && !hasLocalSessionsOrWorkers && !input.isResetting) {
+  if (input.lastPullFailed && !input.isResetting) {
     return {
       allowPush: false,
-      shouldPreserveRemoteSessions: false,
-      reason: 'initial_pull_failed_empty_local',
+      shouldPreserveRemoteSessions: hasLocalSessionsOrWorkers,
+      reason: hasLocalSessionsOrWorkers
+        ? 'initial_pull_failed_merge_required'
+        : 'initial_pull_failed_empty_local',
     };
   }
 
@@ -1045,6 +1051,128 @@ export function mergeLegacyGistVaultIntoRedisVault(
 }
 
 /**
+ * Pure non-destructive vault guard applied right before pushing a local MultiSessionVault
+ * to Cloud Vault so a freshly booted, partially restored, or single-paired node NEVER erases
+ * remote paired WhatsApp sessions, worker server vaults, cluster URLs, custom commands, or
+ * Bot Creator accounts (`multi_tenant_platform_snapshot_v1`).
+ */
+export function mergeRemoteVaultProtection(
+  localVault: MultiSessionVault,
+  remoteVault: MultiSessionVault | null | undefined,
+  options?: {
+    isResetting?: boolean;
+    isWorkerNode?: boolean;
+    explicitlyRemovedPhones?: Iterable<string> | null;
+    explicitlyClearedAllTenants?: boolean;
+  }
+): MultiSessionVault {
+  if (!remoteVault || options?.isResetting || options?.isWorkerNode) {
+    return localVault;
+  }
+
+  // 1. Non-destructive session union (honoring explicit disconnects / unlinks)
+  const mergedSessions = mergePreservedVaultSessions({
+    localSessions: localVault.sessions || {},
+    lastKnownSessions: remoteVault.sessions || {},
+    explicitlyRemovedPhones: options?.explicitlyRemovedPhones,
+    localPrimaryPhone: localVault.primaryPhone,
+    isResetting: false,
+    isWorkerNode: false,
+  });
+
+  // 2. Non-destructive workerVaults union (per worker URL + per phone)
+  const mergedWorkerVaults: Record<string, WorkerVaultBackupEntry> = {};
+  const addWorkerVaults = (source?: Record<string, WorkerVaultBackupEntry>) => {
+    if (!source || typeof source !== 'object') return;
+    for (const [rawKey, entry] of Object.entries(source)) {
+      if (!entry?.sessions || typeof entry.sessions !== 'object') continue;
+      const normKey = normalizeClusterUrlKey(entry.workerUrl || rawKey) || rawKey;
+      if (!normKey) continue;
+      const existing = mergedWorkerVaults[normKey];
+      if (!existing) {
+        mergedWorkerVaults[normKey] = {
+          workerUrl: normKey,
+          updatedAt: entry.updatedAt || Date.now(),
+          sessions: { ...entry.sessions },
+          ...(entry.userSettings ? { userSettings: { ...entry.userSettings } } : {}),
+        };
+      } else {
+        const combinedSessions: Record<string, VaultSessionEntry> = { ...existing.sessions };
+        for (const [p, s] of Object.entries(entry.sessions)) {
+          if (!s?.files?.['creds.json']) continue;
+          const prev = combinedSessions[p];
+          if (!prev || (s.updatedAt || 0) >= (prev.updatedAt || 0)) {
+            combinedSessions[p] = s;
+          }
+        }
+        const mergedUserSettings =
+          (entry.updatedAt || 0) >= (existing.updatedAt || 0)
+            ? { ...(existing.userSettings || {}), ...(entry.userSettings || {}) }
+            : { ...(entry.userSettings || {}), ...(existing.userSettings || {}) };
+        mergedWorkerVaults[normKey] = {
+          workerUrl: normKey,
+          updatedAt: Math.max(existing.updatedAt || 0, entry.updatedAt || 0),
+          sessions: combinedSessions,
+          ...(Object.keys(mergedUserSettings).length > 0 ? { userSettings: mergedUserSettings } : {}),
+        };
+      }
+    }
+  };
+  addWorkerVaults(remoteVault.workerVaults);
+  addWorkerVaults(localVault.workerVaults);
+
+  // 3. Union knownWorkerUrls
+  const knownWorkerUrls = Array.from(
+    new Set(
+      [...(remoteVault.knownWorkerUrls || []), ...(localVault.knownWorkerUrls || [])]
+        .map((u) => normalizeClusterUrlKey(u))
+        .filter(Boolean)
+    )
+  );
+
+  // 4. Protect botSettings: specifically merge multi_tenant_platform_snapshot_v1 & cluster_worker_urls
+  const mergedBotSettings: Record<string, string> = {
+    ...(localVault.botSettings || {}),
+  };
+  const remoteSettings = remoteVault.botSettings || {};
+  const localTenantSnap = mergedBotSettings.multi_tenant_platform_snapshot_v1;
+  const remoteTenantSnap = remoteSettings.multi_tenant_platform_snapshot_v1;
+  if (remoteTenantSnap && countTenantUsersInSnapshot(remoteTenantSnap) > 0) {
+    if (!options?.explicitlyClearedAllTenants) {
+      mergedBotSettings.multi_tenant_platform_snapshot_v1 = mergeTenantPlatformSnapshotJson(
+        localTenantSnap,
+        remoteTenantSnap,
+        { allowDeletion: false }
+      );
+    }
+  }
+  if (!String(mergedBotSettings.cluster_worker_urls || '').trim() && String(remoteSettings.cluster_worker_urls || '').trim()) {
+    mergedBotSettings.cluster_worker_urls = remoteSettings.cluster_worker_urls;
+  }
+
+  // 5. Preserve remote customCommands & customCategories if local is empty
+  const mergedCustomCommands =
+    Array.isArray(localVault.customCommands) && localVault.customCommands.length > 0
+      ? localVault.customCommands
+      : remoteVault.customCommands;
+  const mergedCustomCategories =
+    Array.isArray(localVault.customCategories) && localVault.customCategories.length > 0
+      ? localVault.customCategories
+      : remoteVault.customCategories;
+
+  return {
+    ...localVault,
+    primaryPhone: localVault.primaryPhone || remoteVault.primaryPhone || null,
+    knownWorkerUrls: knownWorkerUrls.length > 0 ? knownWorkerUrls : localVault.knownWorkerUrls,
+    sessions: mergedSessions,
+    workerVaults: Object.keys(mergedWorkerVaults).length > 0 ? mergedWorkerVaults : localVault.workerVaults,
+    botSettings: Object.keys(mergedBotSettings).length > 0 ? mergedBotSettings : localVault.botSettings,
+    customCommands: mergedCustomCommands,
+    customCategories: mergedCustomCategories,
+  };
+}
+
+/**
  * Picks the canonical encryption secret for the active provider.
  * CRITICAL: When `provider === 'upstash'`, this intentionally excludes `GITHUB_TOKEN`
  * so migrating from GitHub Gist -> Upstash Redis and subsequently deleting `GITHUB_TOKEN`
@@ -1153,6 +1281,7 @@ export class SessionCloudSyncService {
   private lastKnownSessions: Record<string, VaultSessionEntry> = {};
   private explicitlyRemovedPhones = new Set<string>();
   private lastKnownWorkerVaults: Record<string, WorkerVaultBackupEntry> = {};
+  private lastPulledVault: MultiSessionVault | null = null;
   private lastKnownOwnerUrl: string | null = null;
   private lastKnownWorkerUrls: string[] = [];
   private workerNodeFlag = false;
@@ -1186,6 +1315,10 @@ export class SessionCloudSyncService {
 
   public getLastKnownWorkerVaults(): Record<string, WorkerVaultBackupEntry> {
     return { ...this.lastKnownWorkerVaults };
+  }
+
+  public getLastPulledVault(): MultiSessionVault | null {
+    return this.lastPulledVault;
   }
 
   public recordClusterTopology(meta?: {
@@ -1572,6 +1705,7 @@ export class SessionCloudSyncService {
         if (vault.workerVaults && typeof vault.workerVaults === 'object') {
           this.lastKnownWorkerVaults = { ...vault.workerVaults };
         }
+        this.lastPulledVault = vaultToPush;
         this.lastPushAt = Date.now();
         this.lastError = null;
         return true;
@@ -1878,6 +2012,7 @@ export class SessionCloudSyncService {
         if (vault.workerVaults && typeof vault.workerVaults === 'object') {
           this.lastKnownWorkerVaults = { ...vault.workerVaults };
         }
+        this.lastPulledVault = vault;
         this.recordClusterTopology(vault);
         // Self-healing key upgrade: if vault was encrypted with a legacy secret (e.g. old UPSTASH or GITHUB token),
         // re-encrypt in place with the canonical provider secret!
