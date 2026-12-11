@@ -312,6 +312,10 @@ export function isVaultOwnedByAnotherNode(
     return false;
   }
 
+  if (selfApp && ownerApp && selfApp === ownerApp) {
+    return false;
+  }
+
   if (selfApp && ownerApp && selfApp !== ownerApp) {
     return true;
   }
@@ -332,6 +336,133 @@ export function isVaultOwnedByAnotherNode(
     }
   }
   return false;
+}
+
+export interface MergePreservedVaultSessionsInput {
+  localSessions: Record<string, VaultSessionEntry>;
+  lastKnownSessions?: Record<string, VaultSessionEntry> | null;
+  explicitlyRemovedPhones?: Iterable<string> | null;
+  localPrimaryPhone?: string | null;
+  isResetting?: boolean;
+  isWorkerNode?: boolean;
+}
+
+/**
+ * Merges currently active on-disk sessions with known un-removed vault sessions so a
+ * partial startup/update state (e.g., Primary connected before Secondaries finish restoring)
+ * NEVER overwrites and deletes the remaining Cloud Vault sessions.
+ */
+export function mergePreservedVaultSessions(
+  input: MergePreservedVaultSessionsInput
+): Record<string, VaultSessionEntry> {
+  const merged: Record<string, VaultSessionEntry> = {};
+  for (const [k, v] of Object.entries(input.localSessions || {})) {
+    const clean = String(v?.phone || k).replace(/\D/g, '');
+    if (!clean || !v?.files?.['creds.json']) continue;
+    merged[clean] = { ...v, phone: clean };
+  }
+
+  if (input.isResetting || input.isWorkerNode) {
+    return merged;
+  }
+
+  const removed = new Set<string>();
+  if (input.explicitlyRemovedPhones) {
+    for (const p of input.explicitlyRemovedPhones) {
+      const clean = String(p || '').replace(/\D/g, '');
+      if (clean) removed.add(clean);
+    }
+  }
+
+  const cleanLocalPrimary = String(input.localPrimaryPhone || '').replace(/\D/g, '');
+  const hasLocalPrimary = Boolean(
+    cleanLocalPrimary && merged[cleanLocalPrimary]?.role === 'primary'
+  );
+
+  for (const [k, v] of Object.entries(input.lastKnownSessions || {})) {
+    const clean = String(v?.phone || k).replace(/\D/g, '');
+    if (!clean || !v?.files?.['creds.json']) continue;
+    if (removed.has(clean)) continue;
+    if (merged[clean]) continue;
+
+    // Avoid dual 'primary' entries if local node already owns an active primary number
+    const normalizedRole: 'primary' | 'secondary' =
+      hasLocalPrimary && clean !== cleanLocalPrimary ? 'secondary' : v.role;
+
+    merged[clean] = {
+      ...v,
+      phone: clean,
+      role: normalizedRole,
+      userJid: v.userJid || `${clean}@s.whatsapp.net`,
+    };
+  }
+
+  return merged;
+}
+
+export interface PlannedVaultSessionRestore {
+  phone: string;
+  targetRole: 'primary' | 'secondary';
+  entry: VaultSessionEntry;
+}
+
+/**
+ * Classifies Cloud Vault sessions into primary vs secondary restore targets without ever
+ * dropping sessions when a primary session already exists on disk or when multiple entries
+ * claim role='primary'.
+ */
+export function planVaultSessionRestore(params: {
+  sessions: Record<string, VaultSessionEntry>;
+  vaultPrimaryPhone?: string | null;
+  hasLocalPrimary: boolean;
+  localPrimaryPhone?: string | null;
+  foreignVault?: boolean;
+  isCredsValid?: (credsJson: string) => boolean;
+}): PlannedVaultSessionRestore[] {
+  const plan: PlannedVaultSessionRestore[] = [];
+  const seenPhones = new Set<string>();
+  let primaryAssigned = Boolean(params.hasLocalPrimary);
+  const cleanVaultPrimary = String(params.vaultPrimaryPhone || '').replace(/\D/g, '');
+  let cleanLocalPrimary = String(params.localPrimaryPhone || '').replace(/\D/g, '');
+
+  const entries = Object.entries(params.sessions || {});
+  // Sort so explicit primary candidate comes first when primary slot is unclaimed
+  entries.sort(([kA, a], [kB, b]) => {
+    const pA = String(a?.phone || kA).replace(/\D/g, '');
+    const pB = String(b?.phone || kB).replace(/\D/g, '');
+    const score = (p: string, e?: VaultSessionEntry) =>
+      (!params.foreignVault && cleanVaultPrimary && p === cleanVaultPrimary ? 2 : 0) +
+      (e?.role === 'primary' ? 1 : 0);
+    return score(pB, b) - score(pA, a);
+  });
+
+  for (const [phoneKey, entry] of entries) {
+    const credsJson = entry?.files?.['creds.json'];
+    if (!credsJson || typeof credsJson !== 'string') continue;
+    if (params.isCredsValid && !params.isCredsValid(credsJson)) continue;
+
+    const cleanPhone = String(entry.phone || phoneKey).replace(/\D/g, '');
+    if (!cleanPhone || seenPhones.has(cleanPhone)) continue;
+    seenPhones.add(cleanPhone);
+
+    const claimsPrimary =
+      entry.role === 'primary' ||
+      (!params.foreignVault && Boolean(cleanVaultPrimary) && cleanPhone === cleanVaultPrimary);
+
+    if (!primaryAssigned && (claimsPrimary || plan.length === 0)) {
+      primaryAssigned = true;
+      cleanLocalPrimary = cleanPhone;
+      plan.push({ phone: cleanPhone, targetRole: 'primary', entry });
+    } else if (primaryAssigned && cleanLocalPrimary && cleanPhone === cleanLocalPrimary) {
+      // Matches active primary phone: allow startup/import to supplement missing key files cleanly
+      plan.push({ phone: cleanPhone, targetRole: 'primary', entry });
+    } else {
+      // Never drop extra sessions (even if entry.role === 'primary'): restore to secondary slot
+      plan.push({ phone: cleanPhone, targetRole: 'secondary', entry });
+    }
+  }
+
+  return plan;
 }
 
 export const PAIRING_DB_SYNC_DELAY_MS = 400;
@@ -1020,6 +1151,7 @@ export class SessionCloudSyncService {
   private pushInFlight: Promise<boolean> | null = null;
   private settingsPushInFlight: Promise<boolean> | null = null;
   private lastKnownSessions: Record<string, VaultSessionEntry> = {};
+  private explicitlyRemovedPhones = new Set<string>();
   private lastKnownWorkerVaults: Record<string, WorkerVaultBackupEntry> = {};
   private lastKnownOwnerUrl: string | null = null;
   private lastKnownWorkerUrls: string[] = [];
@@ -1111,17 +1243,31 @@ export class SessionCloudSyncService {
     return Array.from(urls);
   }
 
+  public getExplicitlyRemovedPhones(): string[] {
+    return Array.from(this.explicitlyRemovedPhones);
+  }
+
   public recordKnownSessions(sessions: Record<string, VaultSessionEntry>): void {
-    this.lastKnownSessions = { ...sessions };
+    for (const [k, v] of Object.entries(sessions || {})) {
+      const clean = String(v?.phone || k).replace(/\D/g, '');
+      if (!clean || !v?.files?.['creds.json']) continue;
+      this.explicitlyRemovedPhones.delete(clean);
+      this.lastKnownSessions[clean] = { ...v, phone: clean };
+    }
   }
 
   public removeKnownSession(phone: string): void {
     const clean = String(phone || '').replace(/\D/g, '');
     if (!clean) return;
     delete this.lastKnownSessions[clean];
+    this.explicitlyRemovedPhones.add(clean);
   }
 
   public clearAllKnownSessions(): void {
+    for (const key of Object.keys(this.lastKnownSessions)) {
+      const clean = String(key || '').replace(/\D/g, '');
+      if (clean) this.explicitlyRemovedPhones.add(clean);
+    }
     this.lastKnownSessions = {};
   }
 
@@ -1415,7 +1561,13 @@ export class SessionCloudSyncService {
         }
 
         if (vault.sessions && typeof vault.sessions === 'object') {
-          this.lastKnownSessions = { ...vault.sessions };
+          const nextKnown: Record<string, VaultSessionEntry> = {};
+          for (const [k, v] of Object.entries(vault.sessions)) {
+            const clean = String(v?.phone || k).replace(/\D/g, '');
+            if (!clean || this.explicitlyRemovedPhones.has(clean)) continue;
+            nextKnown[clean] = v;
+          }
+          this.lastKnownSessions = nextKnown;
         }
         if (vault.workerVaults && typeof vault.workerVaults === 'object') {
           this.lastKnownWorkerVaults = { ...vault.workerVaults };
@@ -1716,7 +1868,12 @@ export class SessionCloudSyncService {
           }
         }
         if (vault.sessions && typeof vault.sessions === 'object') {
-          this.lastKnownSessions = { ...vault.sessions };
+          for (const [k, v] of Object.entries(vault.sessions)) {
+            const clean = String(v?.phone || k).replace(/\D/g, '');
+            if (!clean || !v?.files?.['creds.json']) continue;
+            if (this.explicitlyRemovedPhones.has(clean)) continue;
+            this.lastKnownSessions[clean] = v;
+          }
         }
         if (vault.workerVaults && typeof vault.workerVaults === 'object') {
           this.lastKnownWorkerVaults = { ...vault.workerVaults };

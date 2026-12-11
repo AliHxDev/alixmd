@@ -1553,6 +1553,7 @@ apiRouter.delete('/cluster/sessions/:id', requireClusterAuth, (req: Request, res
     botDb.removeConnectedAccount(targetPhone);
     botDb.deleteSessionBackup(targetPhone);
     botDb.deleteSessionAuthFiles(targetPhone);
+    whatsappService.notifySessionRecordDeleted(targetPhone);
     res.json({ success: true, message: `Removed worker session record for +${targetPhone}.` });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to delete worker session' });
@@ -2339,6 +2340,7 @@ apiRouter.delete('/admin/sessions/:id', requireAdminAuth, async (req: Request, r
     botDb.removeConnectedAccount(phone);
     botDb.deleteSessionBackup(phone);
     botDb.deleteSessionAuthFiles(phone);
+    whatsappService.notifySessionRecordDeleted(phone);
     botDb.logAudit('SESSION_DELETE', `Session record removed for +${phone}`, ip);
     res.json({ success: true, message: 'Session history record removed.' });
   } catch (err: any) {

@@ -11,6 +11,8 @@ import {
   isVaultOwnedByAnotherNode,
   evaluateForeignVaultTakeover,
   evaluateCloudVaultPushSafety,
+  mergePreservedVaultSessions,
+  planVaultSessionRestore,
   hasMeaningfulVaultData,
   resolveVaultEncryptionSecret,
   getCandidateVaultDecryptionSecrets,
@@ -942,6 +944,126 @@ test('sub-second pairing sync delays and default-password legacy vault recovery 
   assert.ok(recovered, 'Should recover vault originally encrypted with default app.json password');
   assert.equal(recovered.vault.primaryPhone, '923001112233');
 });
+
+test('mergePreservedVaultSessions preserves remaining Cloud Vault sessions during partial updates while honoring explicit deletions', () => {
+  const svc = new SessionCloudSyncService();
+  svc.recordKnownSessions({
+    '923001112233': {
+      phone: '923001112233',
+      role: 'primary',
+      updatedAt: 1000,
+      files: { 'creds.json': '{"registered":true}' },
+    },
+    '923004445566': {
+      phone: '923004445566',
+      role: 'secondary',
+      updatedAt: 1000,
+      files: { 'creds.json': '{"registered":true}' },
+    },
+    '923007778899': {
+      phone: '923007778899',
+      role: 'secondary',
+      updatedAt: 1000,
+      files: { 'creds.json': '{"registered":true}' },
+    },
+  });
+
+  // Explicitly disconnect 923004445566; leave 923007778899 absent only transiently on local disk during update
+  svc.removeKnownSession('923004445566');
+
+  // Partial local disk only sees primary right now; recording local must NOT erase 923007778899 from lastKnownSessions
+  svc.recordKnownSessions({
+    '923001112233': {
+      phone: '923001112233',
+      role: 'primary',
+      updatedAt: 2000,
+      files: { 'creds.json': '{"registered":true,"fresh":true}' },
+    },
+  });
+
+  const merged = mergePreservedVaultSessions({
+    localSessions: {
+      '923001112233': {
+        phone: '923001112233',
+        role: 'primary',
+        updatedAt: 2000,
+        files: { 'creds.json': '{"registered":true,"fresh":true}' },
+      },
+    },
+    lastKnownSessions: svc.getLastKnownSessions(),
+    explicitlyRemovedPhones: svc.getExplicitlyRemovedPhones(),
+    localPrimaryPhone: '923001112233',
+    isResetting: false,
+    isWorkerNode: false,
+  });
+
+  assert.equal(Object.keys(merged).length, 2);
+  assert.ok(merged['923001112233'], 'Active primary must be included');
+  assert.ok(merged['923007778899'], 'Un-removed secondary absent on partial local disk must be preserved');
+  assert.equal(merged['923004445566'], undefined, 'Explicitly disconnected session must remain removed');
+});
+
+test('planVaultSessionRestore never drops extra sessions even when local primary already exists or multiple entries claim primary', () => {
+  const plan = planVaultSessionRestore({
+    sessions: {
+      '923001112233': {
+        phone: '923001112233',
+        role: 'primary',
+        updatedAt: 1000,
+        files: { 'creds.json': '{"registered":true}' },
+      },
+      '923004445566': {
+        phone: '923004445566',
+        role: 'primary',
+        updatedAt: 900,
+        files: { 'creds.json': '{"registered":true}' },
+      },
+      '923007778899': {
+        phone: '923007778899',
+        role: 'secondary',
+        updatedAt: 800,
+        files: { 'creds.json': '{"registered":true}' },
+      },
+      '923009990000': {
+        phone: '923009990000',
+        role: 'secondary',
+        updatedAt: 700,
+        files: { 'creds.json': '{"registered":false}' },
+      },
+    },
+    vaultPrimaryPhone: '923001112233',
+    hasLocalPrimary: true,
+    localPrimaryPhone: '923008881111',
+    foreignVault: false,
+    isCredsValid: (raw) => JSON.parse(raw).registered === true,
+  });
+
+  // 3 valid sessions -> none dropped even though local primary 923008881111 is already registered!
+  assert.equal(plan.length, 3);
+  assert.equal(plan.every((p) => p.targetRole === 'secondary'), true);
+  assert.deepEqual(
+    plan.map((p) => p.phone).sort(),
+    ['923001112233', '923004445566', '923007778899']
+  );
+});
+
+test('isVaultOwnedByAnotherNode keeps same HEROKU_APP_NAME as Primary even if deploy domain URL changed', () => {
+  const foreign = isVaultOwnedByAnotherNode(
+    {
+      ownerUrl: 'https://alixbot.site',
+      ownerAppName: 'aligillani-mdbot',
+      knownWorkerUrls: [],
+    },
+    {
+      selfUrl: 'https://aligillani-mdbot-50e58574e195.herokuapp.com',
+      selfAppName: 'aligillani-mdbot',
+      isWorkerNode: false,
+      isSelfUrlFallback: false,
+    }
+  );
+  assert.equal(foreign, false);
+});
+
 
 
 
