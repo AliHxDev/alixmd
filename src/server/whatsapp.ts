@@ -27,6 +27,7 @@ import {
   isMenuCommand,
   isMenuOverviewQuery,
   shouldSendMenuGooglePromo,
+  shouldAttachBannerToCommandReply,
   buildMenuGooglePromoPayload,
   isSwipeCarouselCommand,
   isPairCommand,
@@ -11575,18 +11576,21 @@ class WhatsAppService {
                 }
               } else {
                 // All other commands (.ping, .ram, .runtime, .owner, .info, .support, custom commands, etc.):
+                // Never attach the banner picture to unknown-command, disabled, timeout, or error replies.
+                const allowBannerForReply = shouldAttachBannerToCommandReply(responseText);
                 // ONLY use cached CDN banner image if it is ALREADY warm in preparedMediaCache (0ms instant send!).
                 // If not warm yet, warm it in the background and send the text reply immediately with zero delay!
                 const warmEntry = this.preparedMediaCache.get(sock);
                 const isBannerAlreadyWarm = Boolean(
-                  menuImageEnabled &&
+                  allowBannerForReply &&
+                    menuImageEnabled &&
                     menuImageUrl &&
                     warmEntry &&
                     warmEntry.cacheKey === `${menuImageCacheVersion}:${menuImageCacheKey}` &&
                     Date.now() - warmEntry.cachedAt < 25 * 60 * 1000
                 );
 
-                if (menuImageEnabled && menuImageUrl && !isBannerAlreadyWarm) {
+                if (allowBannerForReply && menuImageEnabled && menuImageUrl && !isBannerAlreadyWarm) {
                   void resolveImageBuffer(menuImageUrl)
                     .then((buf) => {
                       if (buf && buf.length > 0) {
@@ -11597,7 +11601,9 @@ class WhatsAppService {
                 }
 
                 const cmdImageBuffer =
-                  isBannerAlreadyWarm && menuImageUrl ? await resolveImageBuffer(menuImageUrl) : null;
+                  allowBannerForReply && isBannerAlreadyWarm && menuImageUrl
+                    ? await resolveImageBuffer(menuImageUrl)
+                    : null;
                 hasImageAttachment = Boolean(cmdImageBuffer && cmdImageBuffer.length > 0);
 
                 if (cmdImageBuffer && cmdImageBuffer.length > 0 && responseText.length <= 3500) {

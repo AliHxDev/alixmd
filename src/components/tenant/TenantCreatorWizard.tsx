@@ -39,6 +39,7 @@ import {
   formatPairingCode,
 } from '../../utils/phone';
 import { TENANT_STUDIO_PRESETS, getPresetByKey } from '../../utils/tenantPresets';
+import { writeCachedPublicTenant } from './TenantPublicPairPage';
 
 export const TENANT_AUTH_TOKEN_KEY = 'ali_md_tenant_token';
 
@@ -605,6 +606,40 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
       setShowConfirmModal(false);
       const bundle = json.data.bundle;
       const slug = bundle?.botConfig?.custom_slug || sanitizeSlugDraft(customSlug);
+      const savedCust = bundle?.pageCustomization || bundle?.customization;
+      if (slug && savedCust) {
+        writeCachedPublicTenant(slug, {
+          slug,
+          botName: bundle?.botConfig?.bot_name || botName.trim(),
+          ownerName: bundle?.botConfig?.owner_name || ownerName.trim(),
+          description: bundle?.botConfig?.description || description.trim(),
+          logoUrl: savedCust.logo_url || bundle?.botConfig?.logo_url || logoUrl || '',
+          channelUrl: bundle?.botConfig?.channel_url || channelUrl.trim(),
+          channelName: bundle?.botConfig?.channel_name || channelPreview?.name || botName.trim(),
+          channelVerified: Boolean(bundle?.botConfig?.channel_url || channelUrl.trim()),
+          connectionMode: bundle?.botConfig?.connection_method || connectionMode,
+          connectionStatus: 'ready',
+          customPairingCode: bundle?.botConfig?.custom_pairing_code || '',
+          hasCustomPairingCode: Boolean(bundle?.botConfig?.custom_pairing_code),
+          customization: {
+            page_title: savedCust.page_title || `${botName.trim()} — Pairing Portal`,
+            page_heading: savedCust.page_heading || `Connect to ${botName.trim()}`,
+            page_description: savedCust.page_description || description.trim(),
+            primary_color: savedCust.primary_color || '#10b981',
+            secondary_color: savedCust.secondary_color || '#06b6d4',
+            accent_color: savedCust.accent_color || '#34d399',
+            background_style: savedCust.background_style || 'obsidian',
+            button_style: savedCust.button_style || 'rounded-gradient',
+            button_label: savedCust.button_label || 'Generate 8-Digit Pairing Code',
+            font_family: savedCust.font_family || 'Plus Jakarta Sans',
+            theme_mode: savedCust.theme_mode === 'light' ? 'light' : 'dark',
+            preset_key: savedCust.preset_key || savedCust.preset_name || selectedPresetKey,
+            custom_logo_url: savedCust.custom_logo_url || savedCust.logo_url || logoUrl || '',
+            wallpaper_url: savedCust.wallpaper_url || '',
+            show_channel_banner: savedCust.show_channel_banner !== 0 ? 1 : 0,
+          },
+        });
+      }
       setCreatedLinks({
         publicPairPath: buildMountedPath(json.data.links?.publicPairPath || `/pair/${slug}`),
         dashboardPath: buildMountedPath(json.data.links?.dashboardPath || '/dashboard'),

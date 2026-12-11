@@ -1380,3 +1380,103 @@ test('restorePlatformSnapshotJson preserves existing WhatsApp user toggles (auto
   assert.equal(botDb.getSessionBotMode(userPhone), 'private');
 });
 
+test('POST /wizard/complete and GET /public/:slug return fast without blocking on slow channel scrape or remote worker probes', async () => {
+  const suffix = `${Date.now().toString().slice(-5)}f`;
+  const creator = tenantPlatform.registerUser({
+    username: `fastbot_${suffix}`,
+    email: `fastbot_${suffix}@example.com`,
+    password: 'PasswordFast123!',
+  });
+
+  const slug = `fast-bot-${suffix}`;
+  const ownerPhone = `92345${suffix.slice(0, 5)}99`;
+  let liveProbeCalls = 0;
+  let channelScrapeCalls = 0;
+
+  const router = createTenantRouter({
+    syncClusterState: () => {},
+    pairWhatsAppPhone: async ({ phone }) => ({
+      phone,
+      pairingCode: '11223344',
+      formattedCode: '1122-3344',
+      node: 'Server 1',
+      routedNodeId: 'local',
+    }),
+    checkPhoneLiveStatus: async () => {
+      liveProbeCalls += 1;
+      await new Promise((r) => setTimeout(r, 3000));
+      return { connected: true, serverName: 'Server 1' };
+    },
+    getPhoneSessionDetails: (phone) => ({
+      connected: phone === ownerPhone,
+      node: 'Server 1',
+      connectedAt: Date.now(),
+    }),
+    disconnectPhoneSession: async () => {},
+    reconnectPhoneSession: async () => {},
+    fetchChannelPreview: async (url) => {
+      channelScrapeCalls += 1;
+      await new Promise((r) => setTimeout(r, 150));
+      return {
+        name: 'Async Resolved Channel',
+        subscribers: null,
+        description: '',
+        imageUrl: null,
+        inviteCode: url.split('/').pop() || '',
+      };
+    },
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/tenants', router);
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const baseUrl = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}/api/tenants`;
+
+  try {
+    const t0 = Date.now();
+    const wizRes = await fetch(`${baseUrl}/wizard/complete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${creator.token}`,
+      },
+      body: JSON.stringify({
+        botName: 'TURBO BOT MD',
+        ownerName: 'Speed Tester',
+        customSlug: slug,
+        whatsappNumber: ownerPhone,
+        channelUrl: `https://whatsapp.com/channel/0029VbFast${suffix}`,
+        presetKey: 'arctic-frost',
+      }),
+    });
+    const wizElapsed = Date.now() - t0;
+    assert.equal(wizRes.status, 200);
+    assert.ok(wizElapsed < 500, `Expected POST /wizard/complete < 500ms, got ${wizElapsed}ms`);
+    assert.equal(liveProbeCalls, 0, 'POST /wizard/complete must not trigger blocking remote live probes');
+
+    const t1 = Date.now();
+    const pubRes = await fetch(`${baseUrl}/public/${slug}`);
+    const pubElapsed = Date.now() - t1;
+    assert.equal(pubRes.status, 200);
+    assert.ok(pubElapsed < 300, `Expected GET /public/:slug < 300ms, got ${pubElapsed}ms`);
+    assert.equal(liveProbeCalls, 0, 'GET /public/:slug must not call blocking remote checkPhoneLiveStatus');
+    assert.match(pubRes.headers.get('cache-control') || '', /stale-while-revalidate/i);
+
+    const pubJson = await pubRes.json();
+    assert.equal(pubJson.data?.botOnline, true);
+    assert.equal(pubJson.data?.botName, 'TURBO BOT MD');
+    assert.equal(pubJson.data?.customization?.preset_name, 'arctic-frost');
+
+    // Wait briefly for the non-blocking background channel preview to finish
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(channelScrapeCalls, 1, 'Background channel scrape should still run asynchronously');
+    const updatedCfg = tenantPlatform.getBotConfigBySlug(slug);
+    assert.equal(updatedCfg?.channel_name, 'Async Resolved Channel');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    tenantPlatform.deleteAccount(creator.user.id);
+  }
+});

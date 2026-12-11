@@ -3164,7 +3164,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       const { identifier, email, username, password } = req.body || {};
       const loginId = identifier || email || username || '';
       const { token, user } = await tenantPlatform.loginUserAsync({ identifier: loginId, password, ip });
-      const bundle = await buildTenantBundle(user.id);
+      const bundle = await buildTenantBundle(user.id, { skipLiveProbe: true });
       return res.json({
         success: true,
         token,
@@ -3326,12 +3326,20 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
     try {
       const userId = req.tenantUser!.id;
       const body = req.body || {};
-      const resolvedChannel = await resolveOptionalChannelFields(
-        userId,
-        body.channelUrl ?? body.channel_url,
-        body.channelJid ?? body.channel_jid,
-        body.channelName ?? body.channel_name
-      );
+      const rawChannelUrl = body.channelUrl ?? body.channel_url;
+      const rawChannelJid = body.channelJid ?? body.channel_jid;
+      const rawChannelName = body.channelName ?? body.channel_name;
+      const existingCfg = tenantPlatform.getBotConfigByUserId(userId);
+      const chVal = rawChannelUrl !== undefined ? validateWhatsAppChannelUrl(String(rawChannelUrl || '')) : null;
+      const normalizedChannelUrl = chVal?.valid ? chVal.normalizedUrl : '';
+      const sameUrl = Boolean(normalizedChannelUrl && existingCfg?.channel_url === normalizedChannelUrl);
+      const immediateChannelJid =
+        (rawChannelJid !== undefined ? String(rawChannelJid || '').trim() : '') ||
+        (sameUrl ? existingCfg?.channel_jid || '' : '');
+      const immediateChannelName =
+        (rawChannelName !== undefined ? String(rawChannelName || '').trim() : '') ||
+        (sameUrl ? existingCfg?.channel_name || '' : '');
+
       const updatedConfig = tenantPlatform.upsertBotConfiguration(userId, {
         bot_name: body.botName ?? body.bot_name,
         owner_name: body.ownerName ?? body.owner_name,
@@ -3340,14 +3348,29 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         whatsapp_number: body.whatsappNumber ?? body.whatsapp_number,
         connection_method: body.connectionMethod ?? body.connection_method,
         logo_url: body.logoUrl ?? body.logo_url,
-        channel_url: body.channelUrl ?? body.channel_url,
-        channel_jid: resolvedChannel.channel_jid,
-        channel_name: resolvedChannel.channel_name,
+        channel_url: rawChannelUrl,
+        ...(immediateChannelJid ? { channel_jid: immediateChannelJid } : rawChannelUrl !== undefined && !sameUrl ? { channel_jid: '' } : {}),
+        ...(immediateChannelName ? { channel_name: immediateChannelName } : rawChannelUrl !== undefined && !sameUrl ? { channel_name: '' } : {}),
         channel_forwarding_enabled:
           body.channelForwardingEnabled ?? body.channel_forwarding_enabled ?? true,
         custom_pairing_code: body.customPairingCode ?? body.custom_pairing_code,
         wizard_completed: true,
       });
+
+      // Resolve optional WhatsApp Channel JID/name in the background so bot creation returns in <30ms
+      if (normalizedChannelUrl && (!immediateChannelJid || !immediateChannelName)) {
+        void resolveOptionalChannelFields(userId, normalizedChannelUrl, immediateChannelJid || undefined, immediateChannelName || undefined)
+          .then((resolved) => {
+            if (resolved.channel_jid || resolved.channel_name) {
+              tenantPlatform.updateResolvedChannelMeta(userId, {
+                channelJid: resolved.channel_jid,
+                channelName: resolved.channel_name,
+              });
+              deps.syncClusterState();
+            }
+          })
+          .catch(() => {});
+      }
 
       if (updatedConfig.whatsapp_number) {
         tenantPlatform.updateConnectionRecord(userId, {
@@ -3374,7 +3397,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       }
 
       deps.syncClusterState();
-      const bundle = await buildTenantBundle(userId);
+      const bundle = await buildTenantBundle(userId, { skipLiveProbe: true });
       const slug = updatedConfig.custom_slug;
       return res.json({
         success: true,
@@ -3424,7 +3447,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         wizard_completed: body.wizardCompleted ?? body.wizard_completed,
       });
       deps.syncClusterState();
-      const bundle = await buildTenantBundle(userId);
+      const bundle = await buildTenantBundle(userId, { skipLiveProbe: true });
       return res.json({
         success: true,
         message: 'Bot configuration updated.',
@@ -3467,7 +3490,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       tenantPlatform.updatePageCustomization(userId, { logo_url: finalLogoUrl });
       deps.syncClusterState();
 
-      const bundle = await buildTenantBundle(userId);
+      const bundle = await buildTenantBundle(userId, { skipLiveProbe: true });
       return res.json({
         success: true,
         logoUrl: finalLogoUrl,
@@ -3489,7 +3512,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       tenantPlatform.upsertBotConfiguration(userId, { logo_url: '' });
       tenantPlatform.updatePageCustomization(userId, { logo_url: '' });
       deps.syncClusterState();
-      const bundle = await buildTenantBundle(userId);
+      const bundle = await buildTenantBundle(userId, { skipLiveProbe: true });
       return res.json({
         success: true,
         message: 'Bot logo removed.',
@@ -3582,7 +3605,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         show_channel_banner: b.showChannelBanner ?? b.show_channel_banner,
       });
       deps.syncClusterState();
-      const bundle = await buildTenantBundle(userId);
+      const bundle = await buildTenantBundle(userId, { skipLiveProbe: true });
       return res.json({
         success: true,
         message: 'Pairing page customization saved.',
@@ -4113,14 +4136,18 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       const conn = tenantPlatform.getConnectionRecord(cfg.user_id);
       const ownerPhone = conn.connected_phone || cfg.whatsapp_number || '';
       let isBotOnline = conn.connection_status === 'connected';
-      if (ownerPhone) {
+      // 0ms local live check only — NEVER block public pairing portal load on slow remote worker HTTP probes
+      if (ownerPhone && !isBotOnline && deps.getPhoneSessionDetails) {
         try {
-          const live = await deps.checkPhoneLiveStatus(ownerPhone);
-          isBotOnline = live.connected;
+          const localDetail = deps.getPhoneSessionDetails(ownerPhone);
+          if (localDetail?.connected) {
+            isBotOnline = true;
+          }
         } catch {}
       }
 
       const customPairingCode = tenantPlatform.getTenantCustomPairingCode(cfg.user_id);
+      res.setHeader('Cache-Control', 'public, max-age=10, stale-while-revalidate=60');
 
       // Strictly sanitized public payload: NEVER expose email, user_id, password_hash, tokens, or private phone numbers
       return res.json({

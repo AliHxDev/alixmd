@@ -65,6 +65,72 @@ interface TenantPublicPairPageProps {
   onNavigateCreate?: () => void;
 }
 
+const PUBLIC_TENANT_CACHE_PREFIX = 'alix_pair_public_v1:';
+const PUBLIC_THEME_HINT_KEY = 'alix_pair_theme_hint_v1';
+
+interface StoredThemeHint {
+  theme_mode: 'dark' | 'light';
+  primary_color: string;
+  secondary_color: string;
+  background_style: string;
+}
+
+export function writeCachedPublicTenant(slug: string, payload: PublicTenantPayload): void {
+  if (typeof window === 'undefined' || !slug || !payload) return;
+  try {
+    const cleanSlug = slug.trim().toLowerCase();
+    window.localStorage.setItem(
+      `${PUBLIC_TENANT_CACHE_PREFIX}${cleanSlug}`,
+      JSON.stringify({ ts: Date.now(), payload })
+    );
+    const c = payload.customization;
+    if (c) {
+      const hint: StoredThemeHint = {
+        theme_mode: c.theme_mode === 'light' ? 'light' : 'dark',
+        primary_color: c.primary_color || '#10b981',
+        secondary_color: c.secondary_color || '#06b6d4',
+        background_style: c.background_style || 'obsidian',
+      };
+      window.localStorage.setItem(PUBLIC_THEME_HINT_KEY, JSON.stringify(hint));
+    }
+  } catch {}
+}
+
+export function readCachedPublicTenant(slug: string): PublicTenantPayload | null {
+  if (typeof window === 'undefined' || !slug) return null;
+  try {
+    const raw = window.localStorage.getItem(
+      `${PUBLIC_TENANT_CACHE_PREFIX}${slug.trim().toLowerCase()}`
+    );
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { ts?: number; payload?: PublicTenantPayload };
+    if (!parsed?.payload?.slug || !parsed.payload.customization) return null;
+    // Accept cached profile up to 24 hours old while refreshing silently in background
+    if (parsed.ts && Date.now() - parsed.ts > 24 * 60 * 60 * 1000) return null;
+    return parsed.payload;
+  } catch {
+    return null;
+  }
+}
+
+function readStoredThemeHint(): StoredThemeHint | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(PUBLIC_THEME_HINT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredThemeHint>;
+    if (!parsed?.primary_color) return null;
+    return {
+      theme_mode: parsed.theme_mode === 'light' ? 'light' : 'dark',
+      primary_color: parsed.primary_color,
+      secondary_color: parsed.secondary_color || '#06b6d4',
+      background_style: parsed.background_style || 'obsidian',
+    };
+  } catch {
+    return null;
+  }
+}
+
 function getFontFamilyCss(fontKey: string): string {
   switch (fontKey) {
     case 'Inter':
@@ -236,8 +302,12 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
   isLivePreview = false,
   onNavigateCreate,
 }) => {
-  const [tenant, setTenant] = useState<PublicTenantPayload | null>(previewOverride);
-  const [loading, setLoading] = useState<boolean>(!previewOverride);
+  const initialCached = useMemo(
+    () => previewOverride || readCachedPublicTenant(slug),
+    [previewOverride, slug]
+  );
+  const [tenant, setTenant] = useState<PublicTenantPayload | null>(initialCached);
+  const [loading, setLoading] = useState<boolean>(!initialCached);
   const [notFoundError, setNotFoundError] = useState<string | null>(null);
   const [logoFailed, setLogoFailed] = useState(false);
 
@@ -264,7 +334,9 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
-  const [liveConnected, setLiveConnected] = useState(false);
+  const [liveConnected, setLiveConnected] = useState(
+    Boolean(initialCached?.connectionStatus === 'connected')
+  );
   const [connectedPhoneLabel, setConnectedPhoneLabel] = useState<string | null>(null);
 
   const fetchTenantProfile = useCallback(async () => {
@@ -274,24 +346,39 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
       return;
     }
     if (!slug) return;
+    const cached = readCachedPublicTenant(slug);
+    if (cached) {
+      setTenant(cached);
+      setLoading(false);
+    }
     try {
       const res = await apiFetch(`/api/tenants/public/${encodeURIComponent(slug)}`);
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success || !json.data) {
-        setNotFoundError(
-          json.message || json.error || `No bot configuration found for /pair/${slug}`
-        );
+        if (!cached) {
+          setNotFoundError(
+            json.message || json.error || `No bot configuration found for /pair/${slug}`
+          );
+        } else if (res.status === 404) {
+          setTenant(null);
+          setNotFoundError(
+            json.message || json.error || `No bot configuration found for /pair/${slug}`
+          );
+        }
         setLoading(false);
         return;
       }
       setTenant(json.data);
+      writeCachedPublicTenant(slug, json.data);
       setLogoFailed(false);
       setNotFoundError(null);
       if (json.data.connectionStatus === 'connected') {
         setLiveConnected(true);
       }
     } catch (err: any) {
-      setNotFoundError(err?.message || 'Unable to load pairing portal');
+      if (!cached) {
+        setNotFoundError(err?.message || 'Unable to load pairing portal');
+      }
     } finally {
       setLoading(false);
     }
@@ -467,12 +554,17 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
     }
   };
 
+  const fallbackThemeHint = useMemo(() => readStoredThemeHint(), []);
   const customization = tenant?.customization;
-  const isLight = customization?.theme_mode === 'light';
-  const primaryColor = customization?.primary_color || '#10b981';
-  const secondaryColor = customization?.secondary_color || '#06b6d4';
-  const accentColor = customization?.accent_color || '#34d399';
-  const bgStyleKey = customization?.background_style || 'obsidian';
+  const isLight = customization
+    ? customization.theme_mode === 'light'
+    : fallbackThemeHint?.theme_mode === 'light';
+  const primaryColor = customization?.primary_color || fallbackThemeHint?.primary_color || '#10b981';
+  const secondaryColor =
+    customization?.secondary_color || fallbackThemeHint?.secondary_color || '#06b6d4';
+  const accentColor = customization?.accent_color || primaryColor || '#34d399';
+  const bgStyleKey =
+    customization?.background_style || fallbackThemeHint?.background_style || 'obsidian';
 
   const atmosphere = useMemo(
     () => resolveTemplateAtmosphere(bgStyleKey, isLight, primaryColor, secondaryColor),
@@ -480,14 +572,175 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
   );
 
   if (loading) {
+    const shimmerBar = isLight ? 'bg-slate-200/80' : 'bg-white/10';
+    const shimmerSoft = isLight ? 'bg-slate-200/55' : 'bg-white/[0.06]';
     return (
-      <div className="min-h-screen bg-[#080B12] text-slate-100 flex items-center justify-center p-6">
-        <div className="flex flex-col items-center gap-3">
-          <Loader2 className="w-8 h-8 text-emerald-400 animate-spin" />
-          <p className="text-xs font-mono uppercase tracking-widest text-slate-400">
-            Loading Bot Pairing Gateway...
-          </p>
-        </div>
+      <div
+        id="tenant-pair-loading-skeleton"
+        style={{
+          backgroundColor: atmosphere.baseBg,
+          backgroundImage: atmosphere.backdropImage,
+          backgroundSize: atmosphere.backdropSize || 'cover',
+        }}
+        className={`min-h-screen relative overflow-hidden flex flex-col ${
+          isLight ? 'text-slate-900' : 'text-slate-100'
+        }`}
+      >
+        <div
+          aria-hidden="true"
+          style={{ backgroundColor: atmosphere.orbOneColor }}
+          className="pointer-events-none absolute -top-24 -left-24 w-72 h-72 rounded-full blur-3xl opacity-60"
+        />
+        <div
+          aria-hidden="true"
+          style={{ backgroundColor: atmosphere.orbTwoColor }}
+          className="pointer-events-none absolute -bottom-24 -right-24 w-72 h-72 rounded-full blur-3xl opacity-55"
+        />
+
+        {/* Theme-Matched Header Skeleton */}
+        <header
+          style={{
+            backgroundColor: atmosphere.headerBg,
+            borderColor: atmosphere.cardBorder,
+          }}
+          className="relative z-10 border-b backdrop-blur-xl"
+        >
+          <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div
+                style={{
+                  backgroundImage: `linear-gradient(135deg, ${primaryColor}55, ${secondaryColor}55)`,
+                }}
+                className="w-10 h-10 rounded-xl shrink-0 animate-pulse"
+              />
+              <div className="space-y-1.5">
+                <div className={`h-3.5 w-36 sm:w-48 rounded-md animate-pulse ${shimmerBar}`} />
+                <div className={`h-2.5 w-24 sm:w-32 rounded-md animate-pulse ${shimmerSoft}`} />
+              </div>
+            </div>
+            <div className={`h-9 w-24 rounded-xl animate-pulse ${shimmerBar}`} />
+          </div>
+        </header>
+
+        {/* Theme-Matched 2-Column Skeleton Mirroring Exact Pairing Portal Geometry */}
+        <main className="relative z-10 flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-10 grid grid-cols-1 lg:grid-cols-12 lg:grid-rows-[auto_1fr] gap-5 sm:gap-7 lg:gap-x-9 lg:gap-y-6 items-start">
+          <div className="lg:col-span-6 lg:col-start-1 lg:row-start-1 space-y-3 pt-1">
+            <div className={`h-3 w-44 rounded-md animate-pulse ${shimmerSoft}`} />
+            <div className={`h-9 w-72 max-w-full rounded-xl animate-pulse ${shimmerBar}`} />
+            <div className="space-y-2 pt-1">
+              <div className={`h-3.5 w-full rounded-md animate-pulse ${shimmerSoft}`} />
+              <div className={`h-3.5 w-4/5 rounded-md animate-pulse ${shimmerSoft}`} />
+            </div>
+          </div>
+
+          <div className="lg:col-span-6 lg:col-start-1 lg:row-start-2 space-y-5">
+            <div
+              style={{
+                backgroundColor: atmosphere.cardBg,
+                borderColor: atmosphere.cardBorder,
+              }}
+              className="rounded-2xl border p-5 backdrop-blur-md shadow-lg"
+            >
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <div className={`w-11 h-11 rounded-xl animate-pulse ${shimmerBar}`} />
+                  <div className="space-y-1.5">
+                    <div className={`h-3 w-24 rounded animate-pulse ${shimmerBar}`} />
+                    <div className={`h-2.5 w-20 rounded animate-pulse ${shimmerSoft}`} />
+                  </div>
+                </div>
+                <div className={`h-1 flex-1 max-w-[90px] rounded-full animate-pulse ${shimmerSoft}`} />
+                <div className="flex items-center gap-3">
+                  <div className="space-y-1.5">
+                    <div className={`h-3 w-20 rounded animate-pulse ${shimmerBar}`} />
+                    <div className={`h-2.5 w-16 rounded animate-pulse ${shimmerSoft}`} />
+                  </div>
+                  <div
+                    style={{
+                      backgroundImage: `linear-gradient(135deg, ${primaryColor}55, ${secondaryColor}55)`,
+                    }}
+                    className="w-11 h-11 rounded-xl animate-pulse"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div
+              style={{
+                backgroundColor: atmosphere.cardBg,
+                borderColor: atmosphere.cardBorder,
+              }}
+              className="rounded-2xl border p-5 space-y-3.5 backdrop-blur-md shadow-lg"
+            >
+              <div className={`h-3 w-36 rounded animate-pulse ${shimmerBar}`} />
+              <div className="space-y-2.5">
+                <div className={`h-4 w-full rounded animate-pulse ${shimmerSoft}`} />
+                <div className={`h-4 w-11/12 rounded animate-pulse ${shimmerSoft}`} />
+                <div className={`h-4 w-4/5 rounded animate-pulse ${shimmerSoft}`} />
+              </div>
+            </div>
+          </div>
+
+          <div className="lg:col-span-6 lg:col-start-7 lg:row-start-1 lg:row-span-2">
+            <div
+              style={{
+                backgroundColor: atmosphere.cardBg,
+                borderColor: atmosphere.cardBorder,
+              }}
+              className="rounded-2xl border p-5 sm:p-7 space-y-5 shadow-2xl backdrop-blur-md"
+            >
+              <div
+                style={{ borderColor: atmosphere.cardBorder }}
+                className="flex items-center gap-3 border-b pb-4"
+              >
+                <div
+                  style={{
+                    backgroundImage: `linear-gradient(135deg, ${primaryColor}55, ${secondaryColor}55)`,
+                  }}
+                  className="w-11 h-11 rounded-xl shrink-0 animate-pulse"
+                />
+                <div className="space-y-1.5 flex-1">
+                  <div className={`h-4 w-40 rounded-md animate-pulse ${shimmerBar}`} />
+                  <div className={`h-3 w-52 max-w-full rounded-md animate-pulse ${shimmerSoft}`} />
+                </div>
+              </div>
+
+              <div
+                style={{
+                  backgroundColor: atmosphere.subCardBg,
+                  borderColor: atmosphere.cardBorder,
+                }}
+                className="grid grid-cols-2 gap-1.5 p-1 rounded-xl border"
+              >
+                <div
+                  style={{
+                    backgroundImage: `linear-gradient(135deg, ${primaryColor}66, ${secondaryColor}66)`,
+                  }}
+                  className="h-[42px] rounded-lg animate-pulse"
+                />
+                <div className={`h-[42px] rounded-lg animate-pulse ${shimmerSoft}`} />
+              </div>
+
+              <div
+                style={{
+                  backgroundColor: atmosphere.subCardBg,
+                  borderColor: atmosphere.cardBorder,
+                }}
+                className="rounded-2xl border p-5 space-y-4"
+              >
+                <div className="space-y-2">
+                  <div className={`h-3 w-20 rounded animate-pulse ${shimmerSoft}`} />
+                  <div className={`h-5 w-48 rounded animate-pulse ${shimmerBar}`} />
+                  <div className={`h-3 w-full rounded animate-pulse ${shimmerSoft}`} />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className={`h-24 rounded-xl animate-pulse ${shimmerSoft}`} />
+                  <div className={`h-24 rounded-xl animate-pulse ${shimmerSoft}`} />
+                </div>
+              </div>
+            </div>
+          </div>
+        </main>
       </div>
     );
   }

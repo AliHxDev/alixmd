@@ -1286,6 +1286,22 @@ export function shouldSendMenuGooglePromo(text: string | null | undefined, custo
   return isMenuOverviewQuery(text, customPrefix);
 }
 
+/**
+ * Returns false for unknown-command, disabled-command, timeout, and error/warning replies
+ * so the bot sends clean text without attaching the owner's menu banner picture.
+ */
+export function shouldAttachBannerToCommandReply(responseText: string | null | undefined): boolean {
+  const clean = String(responseText || '').trim();
+  if (!clean) return false;
+  if (/^(?:⚠️|❌|🚫|⛔|⏱️|❗|error:|failed\b)/i.test(clean)) {
+    return false;
+  }
+  if (/(?:not recognized|is disabled|timed out|unknown command|command failed)/i.test(clean)) {
+    return false;
+  }
+  return true;
+}
+
 export function buildMenuGooglePromoMessage(
   botName?: string,
   channelUrl?: string,

@@ -5,6 +5,7 @@ import {
   isMenuOverviewQuery,
   MENU_GOOGLE_SEARCH_URL,
   shouldSendMenuGooglePromo,
+  shouldAttachBannerToCommandReply,
   buildMenuGooglePromoMessage,
   buildMenuGooglePromoPayload,
   isSwipeCarouselCommand,
@@ -522,6 +523,22 @@ test('shouldSendMenuGooglePromo and buildMenuGooglePromoMessage produce VIP foll
     isTenantBrand: true,
   });
   assert.equal(tenantPromoPayload.linkPreview, null);
+});
+
+test('shouldAttachBannerToCommandReply skips banner image on unknown command, disabled, timeout, and error replies', () => {
+  assert.equal(
+    shouldAttachBannerToCommandReply(
+      '⚠️ Command *.doesnotexist* not recognized.\nType *.menu* or *.swipemenu* to view available commands.'
+    ),
+    false
+  );
+  assert.equal(shouldAttachBannerToCommandReply('⚠️ Command *.test* is disabled.'), false);
+  assert.equal(shouldAttachBannerToCommandReply('⏱️ Command *.yt* timed out. Please try again.'), false);
+  assert.equal(shouldAttachBannerToCommandReply('❌ Failed to process request.'), false);
+  assert.equal(shouldAttachBannerToCommandReply(''), false);
+
+  assert.equal(shouldAttachBannerToCommandReply('🏓 *Pong!* Latency: 12ms'), true);
+  assert.equal(shouldAttachBannerToCommandReply('👑 *MR ALI MD* — Bot Info'), true);
 });
 
 test('formatBotLocalTime and formatBotLocalDate render accurate Pakistan Standard Time (Asia/Karachi, UTC+5) regardless of UTC server clock', () => {

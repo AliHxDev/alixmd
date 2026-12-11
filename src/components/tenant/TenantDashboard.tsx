@@ -44,6 +44,7 @@ import {
 } from '../../utils/phone';
 import {
   TenantPublicPairPage,
+  writeCachedPublicTenant,
   type PublicTenantPayload,
 } from './TenantPublicPairPage';
 import {
@@ -479,6 +480,43 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
         throw new Error(json.message || 'Failed to save web settings.');
       }
       onBundleUpdated(json.data);
+      try {
+        const updatedSlug = json.data?.botConfig?.custom_slug || bundle.botConfig?.custom_slug;
+        const updatedCust = json.data?.pageCustomization || json.data?.customization;
+        if (updatedSlug && updatedCust) {
+          writeCachedPublicTenant(updatedSlug, {
+            slug: updatedSlug,
+            botName: json.data?.botConfig?.bot_name || bundle.botConfig?.bot_name || 'Bot',
+            ownerName: json.data?.botConfig?.owner_name || bundle.botConfig?.owner_name || 'Owner',
+            description: json.data?.botConfig?.description || bundle.botConfig?.description || '',
+            logoUrl: updatedCust.logo_url || json.data?.botConfig?.logo_url || '',
+            channelUrl: json.data?.botConfig?.channel_url || bundle.botConfig?.channel_url || '',
+            channelName: json.data?.botConfig?.channel_name || bundle.botConfig?.channel_name || '',
+            channelVerified: Boolean(json.data?.botConfig?.channel_url || bundle.botConfig?.channel_url),
+            connectionMode: json.data?.botConfig?.connection_method || 'code',
+            connectionStatus: json.data?.connection?.connection_status || 'ready',
+            customPairingCode: json.data?.botConfig?.custom_pairing_code || '',
+            hasCustomPairingCode: Boolean(json.data?.botConfig?.custom_pairing_code),
+            customization: {
+              page_title: updatedCust.page_title || pageTitle,
+              page_heading: updatedCust.page_heading || pageHeading,
+              page_description: updatedCust.page_description || pageDescription,
+              primary_color: updatedCust.primary_color || primaryColor,
+              secondary_color: updatedCust.secondary_color || secondaryColor,
+              accent_color: updatedCust.accent_color || accentColor,
+              background_style: updatedCust.background_style || backgroundStyle,
+              button_style: updatedCust.button_style || buttonStyle,
+              button_label: updatedCust.button_label || buttonLabel,
+              font_family: updatedCust.font_family || fontFamily,
+              theme_mode: updatedCust.theme_mode === 'light' ? 'light' : 'dark',
+              preset_key: updatedCust.preset_key || updatedCust.preset_name || presetKey,
+              custom_logo_url: updatedCust.custom_logo_url || updatedCust.logo_url || customLogoUrl,
+              wallpaper_url: updatedCust.wallpaper_url || wallpaperUrl,
+              show_channel_banner: updatedCust.show_channel_banner !== 0 ? 1 : 0,
+            },
+          });
+        }
+      } catch {}
       showNotice('Web settings and pairing site published!');
     } catch (err: any) {
       showNotice(err?.message || 'Error saving web settings.', 'error');
