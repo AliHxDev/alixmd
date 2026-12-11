@@ -5252,6 +5252,7 @@ class WhatsAppService {
 
       let headerObj: any = {
         title: options.title || '',
+        subtitle: options.title || '',
         hasMediaAttachment: false,
       };
 
@@ -5280,6 +5281,7 @@ class WhatsAppService {
         if (preparedVid?.videoMessage) {
           headerObj = {
             title: options.title || '',
+            subtitle: options.title || '',
             hasMediaAttachment: true,
             videoMessage: preparedVid.videoMessage,
           };
@@ -5295,6 +5297,7 @@ class WhatsAppService {
         if (preparedImg) {
           headerObj = {
             title: options.title || '',
+            subtitle: options.title || '',
             hasMediaAttachment: true,
             imageMessage: preparedImg,
           };
@@ -5313,12 +5316,24 @@ class WhatsAppService {
         header: proto.Message.InteractiveMessage.Header.create(headerObj),
         nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
           buttons: validButtons,
+          messageParamsJson: JSON.stringify({
+            from: 'api',
+            templateId: `alimd_${Date.now()}`,
+          }),
         }),
         ...(options.contextInfo ? { contextInfo: options.contextInfo } : {}),
       });
 
       const messageContent = {
-        interactiveMessage,
+        viewOnceMessage: {
+          message: {
+            messageContextInfo: {
+              deviceListMetadata: {},
+              deviceListMetadataVersion: 2,
+            },
+            interactiveMessage,
+          },
+        },
       };
 
       const relayInteractive = async (quotedArg?: any) => {
@@ -5331,37 +5346,26 @@ class WhatsAppService {
           this.botSentMessageIds.add(waMsg.key.id);
         }
 
-        const isGroupChat = remoteJid.endsWith('@g.us');
-        const additionalNodes: any[] = [
-          {
-            tag: 'biz',
-            attrs: {},
-            content: [
-              {
-                tag: 'interactive',
-                attrs: { type: 'native_flow', v: '1' },
-                content: [
-                  {
-                    tag: 'native_flow',
-                    attrs: { v: '9', name: 'mixed' },
-                  },
-                ],
-              },
-            ],
-          },
-          ...(!isGroupChat
-            ? [
-                {
-                  tag: 'bot',
-                  attrs: { biz_bot: '1' },
-                },
-              ]
-            : []),
-        ];
-
         await sock.relayMessage(remoteJid, waMsg.message!, {
           messageId: waMsg.key.id!,
-          additionalNodes,
+          additionalNodes: [
+            {
+              tag: 'biz',
+              attrs: {},
+              content: [
+                {
+                  tag: 'interactive',
+                  attrs: { type: 'native_flow', v: '1' },
+                  content: [
+                    {
+                      tag: 'native_flow',
+                      attrs: { v: '9', name: 'mixed' },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
         } as any);
 
         return waMsg;
@@ -13698,8 +13702,7 @@ class WhatsAppService {
         portalUrl,
       });
 
-      // Send interactive Copy Code + Open Pairing Portal buttons using clean native_flow protocol
-      // (without forwardedNewsletterMessageInfo or viewOnceMessage wrapper) so it delivers reliably with buttons.
+      // Send interactive Copy Code + Open Pairing Portal buttons cleanly (no forwardedNewsletterMessageInfo)
       let sentCard = await this.sendInteractiveMessage(sock, remoteJid, {
         bodyText: cardBodyText,
         title: `🔗 ${botName.toUpperCase()} PAIRING CODE`,
@@ -13709,6 +13712,7 @@ class WhatsAppService {
             name: 'cta_copy',
             buttonParamsJson: JSON.stringify({
               display_text: `📋 Copy Code (${formattedDisplay})`,
+              id: `copy_pair_${rawCode}`,
               copy_code: rawCode,
             }),
           },
@@ -13724,7 +13728,8 @@ class WhatsAppService {
         quoted: quotedMsg,
       });
 
-      if (!sentCard?.key?.id) {
+      const usedButtonCard = Boolean(sentCard?.key?.id);
+      if (!usedButtonCard) {
         try {
           sentCard = await sock.sendMessage(
             remoteJid,
@@ -13736,6 +13741,17 @@ class WhatsAppService {
         }
       }
       if (sentCard?.key?.id) this.botSentMessageIds.add(sentCard.key.id);
+
+      // Guaranteed double-tick plain-text delivery summary so even if a recipient's WhatsApp
+      // client filters native_flow button cards in 1:1 chats, they still receive code + portal link!
+      if (usedButtonCard) {
+        const plainSummarySent = await sock
+          .sendMessage(remoteJid, {
+            text: `🔑 *Pairing Code (+${parsed.phone}):* *${formattedDisplay}*\n📲 *App:* ${selectedAppLabel} • ⏱️ *Expires:* ${expiresIn}s\n🌐 *Portal:* ${portalUrl}`,
+          })
+          .catch(() => null);
+        if (plainSummarySent?.key?.id) this.botSentMessageIds.add(plainSummarySent.key.id);
+      }
 
       // Send standalone copy-only code message right underneath for effortless mobile tap-to-copy
       const copyOnlySent = await sock.sendMessage(remoteJid, { text: rawCode });
