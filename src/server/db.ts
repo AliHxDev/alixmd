@@ -829,11 +829,12 @@ export class BotDatabase {
       !existingMenuImg ||
       !existingMenuImg.value ||
       existingMenuImg.value.includes('WhatsApp_Image_2026-11-27_at_10.02.08_AM') ||
+      existingMenuImg.value.includes('media-generation-i-have-provided-you-with-two-p') ||
       existingMenuImg.value.includes('images.unsplash.com')
     ) {
       this.db
         .prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)')
-        .run('menu_image_url', '/assets/aistudio/media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp');
+        .run('menu_image_url', '/assets/aistudio/file_00000000de588208b20749b6aeb2ed64_7f8debe1.png');
     }
     if (!getSetting.get('menu_image_enabled')) {
       this.db.prepare('INSERT INTO bot_settings (key, value) VALUES (?, ?)').run('menu_image_enabled', 'true');
@@ -1786,9 +1787,10 @@ export class BotDatabase {
     if (
       !map.menu_image_url ||
       map.menu_image_url.includes('images.unsplash.com') ||
+      map.menu_image_url.includes('media-generation-i-have-provided-you-with-two-p') ||
       map.menu_image_url.includes('WhatsApp_Image_2026-11-27_at_10.02.08_AM')
     ) {
-      map.menu_image_url = '/assets/aistudio/media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp';
+      map.menu_image_url = '/assets/aistudio/file_00000000de588208b20749b6aeb2ed64_7f8debe1.png';
     }
     if (!map.menu_image_enabled) {
       map.menu_image_enabled = 'true';

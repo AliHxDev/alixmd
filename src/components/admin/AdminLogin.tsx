@@ -12,6 +12,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { apiFetch } from '../../config/backendUrl';
+import { OWNER_PROFILE_IMAGE_URL } from '../../utils/pairingPortal';
 
 interface AdminLoginProps {
   onLoginSuccess: (token: string) => void;
@@ -96,9 +97,13 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
             <span>Security Gateway</span>
           </div>
 
-          {/* Midnight Navy Rounded-2xl Shield Emblem Box */}
-          <div className="w-14 h-14 rounded-2xl exec-navy flex items-center justify-center shadow-lg shadow-slate-900/20 ring-1 ring-white/10">
-            <ShieldCheck className="w-7 h-7 text-blue-400" />
+          {/* Official AliXBot Brand Emblem */}
+          <div className="w-16 h-16 rounded-2xl overflow-hidden shadow-lg shadow-slate-900/20 ring-2 ring-blue-500/30 bg-white">
+            <img
+              src={OWNER_PROFILE_IMAGE_URL}
+              alt="AliXBot — by Ali Gillani"
+              className="w-full h-full object-cover block"
+            />
           </div>
 
           {/* Bold Heading & Concise Subtitle */}

@@ -23,6 +23,7 @@ import {
   normalizePairingCodeDraft,
 } from '../../utils/phone';
 import { getContrastTextForHex } from '../../utils/tenantPresets';
+import { OWNER_PROFILE_IMAGE_URL } from '../../utils/pairingPortal';
 
 export interface PublicTenantCustomization {
   page_title: string;
@@ -885,25 +886,15 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
       >
         <div className="max-w-5xl mx-auto px-4 sm:px-6 min-h-16 py-2.5 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
-            {logoToUse ? (
-              <img
-                src={logoToUse}
-                alt={tenant.botName}
-                referrerPolicy="no-referrer"
-                onError={() => setLogoFailed(true)}
-                className="w-10 h-10 rounded-xl object-cover border border-white/15 shrink-0 bg-slate-900"
-              />
-            ) : (
-              <div
-                style={{
-                  backgroundImage: `linear-gradient(135deg, ${primaryColor}, ${secondaryColor})`,
-                  color: ctaTextColor,
-                }}
-                className="w-10 h-10 rounded-xl flex items-center justify-center font-black shrink-0 shadow-sm"
-              >
-                <Bot className="w-5 h-5" />
-              </div>
-            )}
+            <img
+              src={logoToUse || OWNER_PROFILE_IMAGE_URL}
+              alt={tenant.botName || 'AliXBot — by Ali Gillani'}
+              referrerPolicy="no-referrer"
+              onError={() => {
+                if (logoToUse) setLogoFailed(true);
+              }}
+              className="w-10 h-10 rounded-xl object-cover border border-white/15 shrink-0 bg-white"
+            />
             <div className="min-w-0">
               <div className="text-sm sm:text-base font-extrabold tracking-tight truncate">
                 {c.page_title || tenant.botName}
@@ -1049,15 +1040,12 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
                     24/7 Cloud Bot
                   </div>
                 </div>
-                <div
-                  style={{
-                    backgroundImage: `linear-gradient(135deg, ${primaryColor}, ${secondaryColor})`,
-                    color: ctaTextColor,
-                  }}
-                  className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0 shadow-sm"
-                >
-                  <Bot className="w-5 h-5" />
-                </div>
+                <img
+                  src={logoToUse || OWNER_PROFILE_IMAGE_URL}
+                  alt={tenant.botName || 'AliXBot'}
+                  referrerPolicy="no-referrer"
+                  className="w-11 h-11 rounded-xl object-cover border border-white/15 shrink-0 shadow-sm bg-white"
+                />
               </div>
             </div>
           </div>
@@ -1187,25 +1175,15 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
               className="flex items-center justify-between border-b pb-4 gap-3"
             >
               <div className="flex items-center gap-3 min-w-0">
-                {logoToUse ? (
-                  <img
-                    src={logoToUse}
-                    alt={tenant.botName}
-                    referrerPolicy="no-referrer"
-                    onError={() => setLogoFailed(true)}
-                    className="w-11 h-11 rounded-xl object-cover border border-white/15 shrink-0"
-                  />
-                ) : (
-                  <div
-                    style={{
-                      backgroundImage: `linear-gradient(135deg, ${primaryColor}, ${secondaryColor})`,
-                      color: ctaTextColor,
-                    }}
-                    className="w-11 h-11 rounded-xl flex items-center justify-center font-black shrink-0"
-                  >
-                    <KeyRound className="w-5 h-5" />
-                  </div>
-                )}
+                <img
+                  src={logoToUse || OWNER_PROFILE_IMAGE_URL}
+                  alt={tenant.botName || 'AliXBot Pairing'}
+                  referrerPolicy="no-referrer"
+                  onError={() => {
+                    if (logoToUse) setLogoFailed(true);
+                  }}
+                  className="w-11 h-11 rounded-xl object-cover border border-white/15 shrink-0 bg-white"
+                />
                 <div className="min-w-0">
                   <h2 className="text-base sm:text-lg font-extrabold tracking-tight truncate">
                     {tenant.botName} Pairing

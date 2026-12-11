@@ -48,7 +48,7 @@ import {
 export { formatUptime, FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS, normalizeSectionKey };
 
 export const CONNECTION_WELCOME_IMAGE_URL =
-  '/assets/aistudio/media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp';
+  '/assets/aistudio/file_00000000de588208b20749b6aeb2ed64_7f8debe1.png';
 
 export const DEFAULT_MENU_IMAGE_URL = CONNECTION_WELCOME_IMAGE_URL;
 

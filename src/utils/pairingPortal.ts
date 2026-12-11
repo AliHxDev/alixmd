@@ -15,14 +15,14 @@ export {
 };
 
 const DEFAULT_OWNER_PROFILE_IMAGE_URL =
-  '/assets/aistudio/media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp';
+  '/assets/aistudio/file_00000000de588208b20749b6aeb2ed64_7f8debe1.png';
 
 export function getOwnerProfileImageUrl(): string {
   if (typeof window !== 'undefined' && window.location) {
     const pathname = window.location.pathname || '';
     const hostname = (window.location.hostname || '').toLowerCase();
     if (pathname.startsWith('/bot-static')) {
-      return '/bot-static/assets/owner-avatar.webp';
+      return '/bot-static/assets/alixbot-logo.png';
     }
     if (
       pathname.startsWith('/bot') ||
@@ -30,13 +30,14 @@ export function getOwnerProfileImageUrl(): string {
       hostname.includes('alixbot.site') ||
       hostname.includes('aligillani.dev')
     ) {
-      return '/bot/assets/owner-avatar.webp';
+      return '/bot/assets/alixbot-logo.png';
     }
   }
   return DEFAULT_OWNER_PROFILE_IMAGE_URL;
 }
 
 export const OWNER_PROFILE_IMAGE_URL = getOwnerProfileImageUrl();
+export const ALIXBOT_BRAND_LOGO_URL = OWNER_PROFILE_IMAGE_URL;
 
 export interface ClusterNodeInfo {
   id: string;

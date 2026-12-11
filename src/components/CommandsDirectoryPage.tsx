@@ -48,15 +48,15 @@ export const CommandsDirectoryPage: React.FC<CommandsDirectoryPageProps> = ({
               <img
                 id="header-owner-avatar"
                 src={OWNER_PROFILE_IMAGE_URL}
-                alt="MR ALI MD"
+                alt="AliXBot — by Ali Gillani"
                 referrerPolicy="no-referrer"
-                className="h-8 w-8 sm:h-9 sm:w-9 rounded-[9px] sm:rounded-[10px] object-cover object-top block bg-slate-100"
+                className="h-8 w-8 sm:h-9 sm:w-9 rounded-[9px] sm:rounded-[10px] object-cover object-top block bg-white"
               />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 sm:gap-2">
                 <span className="text-sm sm:text-base font-extrabold tracking-tight text-slate-900 whitespace-nowrap">
-                  MR ALI <span className="text-blue-700">MD</span>
+                  AliXBot <span className="text-blue-700">· Ali Gillani</span>
                 </span>
                 <span className="hidden sm:inline-flex items-center gap-1 rounded-md bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[10px] font-bold text-amber-700">
                   <Crown className="w-3 h-3" />

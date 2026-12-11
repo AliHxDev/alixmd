@@ -82,6 +82,28 @@ if (!fs.existsSync(uploadsDir)) {
 }
 app.use('/uploads', express.static(uploadsDir));
 app.use('/assets', express.static(path.resolve(__dirname, 'public', 'assets')));
+app.get('/favicon.ico', (_req, res) => {
+  const ico = path.resolve(__dirname, 'public', 'favicon.ico');
+  if (fs.existsSync(ico)) return res.type('image/x-icon').sendFile(ico);
+  const png48 = path.resolve(__dirname, 'public', 'assets', 'favicon-48x48.png');
+  if (fs.existsSync(png48)) return res.type('image/png').sendFile(png48);
+  res.status(404).end();
+});
+app.get('/favicon.png', (_req, res) => {
+  const png192 = path.resolve(__dirname, 'public', 'assets', 'favicon-192x192.png');
+  if (fs.existsSync(png192)) return res.type('image/png').sendFile(png192);
+  res.status(404).end();
+});
+app.get('/apple-touch-icon.png', (_req, res) => {
+  const apple = path.resolve(__dirname, 'public', 'assets', 'apple-touch-icon.png');
+  if (fs.existsSync(apple)) return res.type('image/png').sendFile(apple);
+  res.status(404).end();
+});
+app.get('/site.webmanifest', (_req, res) => {
+  const manifest = path.resolve(__dirname, 'public', 'site.webmanifest');
+  if (fs.existsSync(manifest)) return res.type('application/manifest+json').sendFile(manifest);
+  res.status(404).end();
+});
 app.get('/robots.txt', (_req, res) => {
   const file = path.resolve(__dirname, 'public', 'robots.txt');
   if (fs.existsSync(file)) return res.type('text/plain').sendFile(file);
@@ -368,7 +390,13 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MR ALI MD — Heroku Bot Server (24/7 Full Speed)</title>
+  <title>AliXBot — Ali Gillani WhatsApp MD Bot Server</title>
+  <meta name="application-name" content="AliXBot — by Ali Gillani" />
+  <meta property="og:site_name" content="AliXBot — by Ali Gillani" />
+  <meta property="og:image" content="${originUrl}/assets/alixbot-og-banner.png" />
+  <link rel="icon" href="/favicon.ico" sizes="48x48" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/assets/favicon-192x192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png" />
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -390,6 +418,21 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
       padding: 28px;
       box-shadow: 0 0 40px -10px rgba(16, 185, 129, 0.2);
       text-align: center;
+    }
+    .logo-wrap {
+      width: 72px;
+      height: 72px;
+      margin: 0 auto 14px;
+      border-radius: 18px;
+      overflow: hidden;
+      border: 2px solid rgba(96, 165, 250, 0.5);
+      box-shadow: 0 10px 25px -5px rgba(37, 99, 235, 0.35);
+    }
+    .logo-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
     }
     .badge {
       display: inline-flex;
@@ -463,9 +506,10 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
 </head>
 <body>
   <div class="card">
+    <div class="logo-wrap"><img src="/assets/alixbot-logo.png" alt="AliXBot — by Ali Gillani" /></div>
     <div class="badge"><span class="dot"></span> HEROKU SERVER ONLINE • FULL SPEED</div>
-    <h1>⚡ MR ALI MD — Bot Server</h1>
-    <p class="sub">Heroku 24/7 Bot Engine is running at full speed without artificial memory limits.</p>
+    <h1>AliXBot — by Ali Gillani</h1>
+    <p class="sub">24/7 Ali Gillani WhatsApp MD Bot engine running at full speed for multi-device pairing.</p>
     <div class="grid">
       <div class="stat">
         <div class="stat-label">WhatsApp Socket</div>

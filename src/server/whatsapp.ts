@@ -846,10 +846,11 @@ async function getFallbackOwnerPortraitBuffer(): Promise<Buffer | null> {
       'public',
       'assets',
       'aistudio',
-      'media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp'
+      'file_00000000de588208b20749b6aeb2ed64_7f8debe1.png'
     ),
-    path.resolve(process.cwd(), 'public', 'bot', 'assets', 'owner-avatar.webp'),
-    path.resolve(process.cwd(), 'dist', 'bot', 'assets', 'owner-avatar.webp'),
+    path.resolve(process.cwd(), 'public', 'assets', 'alixbot-logo.png'),
+    path.resolve(process.cwd(), 'public', 'bot', 'assets', 'alixbot-logo.png'),
+    path.resolve(process.cwd(), 'dist', 'bot', 'assets', 'alixbot-logo.png'),
   ];
   for (const candidate of portraitCandidates) {
     if (fs.existsSync(candidate)) {

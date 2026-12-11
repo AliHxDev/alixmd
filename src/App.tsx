@@ -140,29 +140,34 @@ export default function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  // Dynamically update canonical link, og:url, and document.title per active route
+  // Dynamically update canonical link, OpenGraph/Twitter tags, and document.title per active route
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const canonicalBase = 'https://alixbot.site';
     let canonicalPath = '/';
-    let pageTitle =
-      'AliXBot (MR ALI MD) — WhatsApp MD Bot Pairing & Create Your Own WhatsApp MD Bot | Ali Gillani';
+    let pageTitle = 'AliXBot — Ali Gillani WhatsApp MD Bot & Free Bot Studio';
+    let pageDescription =
+      'Pair Ali Gillani WhatsApp MD Bot (Ali MD Bot) for free or learn how to create your own WhatsApp MD Bot free on AliXBot — instant 8-digit pairing & 24/7 cloud.';
 
     if (viewMode === 'tenant-create') {
       canonicalPath = '/create';
-      pageTitle =
-        'Create Your Own WhatsApp MD Bot Free — AliXBot Studio (MR ALI MD) | Ali Gillani';
+      pageTitle = 'How to Create Own WhatsApp MD Bot Free — AliXBot by Ali Gillani';
+      pageDescription =
+        'Create your own WhatsApp MD Bot for free in 3 minutes with AliXBot Studio by Ali Gillani. Custom bot logo, 8-digit pairing code, QR scanner & 24/7 cloud.';
     } else if (viewMode === 'tenant-dashboard') {
       canonicalPath = '/studio';
-      pageTitle =
-        'AliXBot Studio Dashboard — Manage Your Custom WhatsApp MD Bot | Ali Gillani';
+      pageTitle = 'AliXBot Studio Dashboard — Manage WhatsApp MD Bot | Ali Gillani';
+      pageDescription =
+        'Customize your WhatsApp MD Bot prefix, menu logo, custom pairing code, and auto-reply rules in AliXBot Studio by Ali Gillani.';
     } else if (viewMode === 'tenant-pair' && pairSlug) {
       canonicalPath = `/pair/${pairSlug}`;
-      pageTitle = `Pair ${pairSlug.toUpperCase()} WhatsApp MD Bot — AliXBot Studio | Ali Gillani`;
+      pageTitle = `Pair ${pairSlug.toUpperCase()} WhatsApp MD Bot — AliXBot by Ali Gillani`;
+      pageDescription = `Pair ${pairSlug.toUpperCase()} WhatsApp MD Bot free in seconds using an 8-digit code or live QR scanner powered by AliXBot (by Ali Gillani).`;
     } else if (viewMode === 'commands') {
       canonicalPath = '/#commands';
-      pageTitle =
-        'MR ALI MD WhatsApp Bot Commands Directory (200+ Commands) — AliXBot | Ali Gillani';
+      pageTitle = 'Ali Gillani WhatsApp MD Bot Commands (200+) — AliXBot';
+      pageDescription =
+        'Browse 200+ free WhatsApp MD Bot commands on AliXBot by Ali Gillani across AI assistants, media downloaders, stickers, and group protection.';
     }
 
     document.title = pageTitle;
@@ -174,6 +179,16 @@ export default function App() {
     if (ogUrlEl) {
       ogUrlEl.content = `${canonicalBase}${canonicalPath}`;
     }
+    const setMeta = (selector: string, val: string) => {
+      const el = document.querySelector(selector) as HTMLMetaElement | null;
+      if (el) el.content = val;
+    };
+    setMeta('meta[name="description"]', pageDescription);
+    setMeta('meta[property="og:site_name"]', 'AliXBot — by Ali Gillani');
+    setMeta('meta[property="og:title"]', pageTitle);
+    setMeta('meta[property="og:description"]', pageDescription);
+    setMeta('meta[name="twitter:title"]', pageTitle);
+    setMeta('meta[name="twitter:description"]', pageDescription);
   }, [viewMode, pairSlug]);
 
   // Verify Tenant Session

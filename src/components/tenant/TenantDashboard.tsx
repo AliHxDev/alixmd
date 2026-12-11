@@ -53,6 +53,7 @@ import {
   normalizePresetKey,
   type TenantThemePresetDefinition,
 } from '../../utils/tenantPresets';
+import { OWNER_PROFILE_IMAGE_URL } from '../../utils/pairingPortal';
 import type {
   TenantBotBehaviorConfig,
   TenantBotTemplatesConfig,
@@ -1131,24 +1132,18 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
               className="flex items-center gap-3 text-left cursor-pointer min-h-[44px] min-w-0 group"
               aria-label="ALIX CLOUD Studio Home"
             >
-              {logoUrl ? (
-                <img
-                  src={logoUrl}
-                  alt={botName || 'Bot Logo'}
-                  className="w-9 h-9 rounded-xl object-cover border border-slate-200 shrink-0"
-                />
-              ) : (
-                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#0F172A] via-[#1E1B4B] to-[#4338CA] flex items-center justify-center text-white shadow-md shrink-0 ring-1 ring-indigo-500/20 group-hover:scale-105 transition-transform duration-200">
-                  <Bot className="w-4.5 h-4.5 text-emerald-300" />
-                </div>
-              )}
+              <img
+                src={logoUrl || OWNER_PROFILE_IMAGE_URL}
+                alt={botName || 'AliXBot — by Ali Gillani'}
+                className="w-9 h-9 rounded-xl object-cover border border-slate-200 shrink-0 bg-white"
+              />
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="font-extrabold text-sm sm:text-base tracking-tight text-[#0F172A] truncate">
                     AliXBot Studio
                   </span>
                   <span className="hidden md:inline-block text-[11px] font-semibold text-[#64748B] border-l border-slate-300 pl-2">
-                    alixbot.site
+                    by Ali Gillani
                   </span>
                 </div>
                 <p className="text-[11px] text-[#64748B] truncate">
@@ -1250,17 +1245,11 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
             {/* Executive Hero Bot Summary Card */}
             <div className="alix-dark-showcase rounded-3xl p-6 sm:p-7 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-5">
               <div className="flex items-center gap-4 min-w-0">
-                {logoUrl ? (
-                  <img
-                    src={logoUrl}
-                    alt={botName}
-                    className="w-16 h-16 rounded-2xl object-cover border border-white/20 shrink-0 shadow-lg"
-                  />
-                ) : (
-                  <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-[#4338CA] to-[#059669] flex items-center justify-center text-white font-extrabold shrink-0 shadow-lg ring-1 ring-white/20">
-                    <Bot className="w-8 h-8" />
-                  </div>
-                )}
+                <img
+                  src={logoUrl || OWNER_PROFILE_IMAGE_URL}
+                  alt={botName || 'AliXBot — by Ali Gillani'}
+                  className="w-16 h-16 rounded-2xl object-cover border border-white/20 shrink-0 shadow-lg bg-white"
+                />
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2.5">
                     <h1 className="text-xl sm:text-2xl font-extrabold text-white truncate">

@@ -39,6 +39,7 @@ import {
   formatPairingCode,
 } from '../../utils/phone';
 import { TENANT_STUDIO_PRESETS, getPresetByKey } from '../../utils/tenantPresets';
+import { OWNER_PROFILE_IMAGE_URL } from '../../utils/pairingPortal';
 import { writeCachedPublicTenant } from './TenantPublicPairPage';
 
 export const TENANT_AUTH_TOKEN_KEY = 'ali_md_tenant_token';
@@ -721,20 +722,24 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
               className="flex items-center gap-3 text-left cursor-pointer group min-h-[44px]"
               aria-label="ALIX CLOUD Home"
             >
-              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#0F172A] via-[#1E1B4B] to-[#4338CA] flex items-center justify-center text-white shadow-md shrink-0 ring-1 ring-indigo-500/20 group-hover:scale-105 transition-transform duration-200">
-                <Bot className="w-4.5 h-4.5 text-emerald-300" />
+              <div className="w-9 h-9 rounded-xl overflow-hidden shadow-md shrink-0 ring-1 ring-indigo-500/20 group-hover:scale-105 transition-transform duration-200 bg-white">
+                <img
+                  src={OWNER_PROFILE_IMAGE_URL}
+                  alt="AliXBot — by Ali Gillani"
+                  className="w-full h-full object-cover block"
+                />
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="font-extrabold text-sm sm:text-base tracking-tight text-[#0F172A] truncate">
-                    AliXBot Studio
+                    AliXBot — by Ali Gillani
                   </span>
                   <span className="hidden md:inline-block text-[11px] font-semibold text-[#64748B] border-l border-slate-300 pl-2">
                     alixbot.site
                   </span>
                 </div>
                 <p className="text-[11px] text-[#64748B] hidden sm:block truncate">
-                  MR ALI MD · Create Your Own WhatsApp MD Bot
+                  Free WhatsApp MD Bot Creator Studio
                 </p>
               </div>
             </button>
@@ -838,12 +843,12 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
                       strokeDasharray="5 5"
                     />
                   </svg>
-                  <div className="absolute inset-2 rounded-xl bg-gradient-to-br from-[#4338CA] to-[#059669] flex items-center justify-center text-white shadow-lg overflow-hidden">
-                    {logoUrl && !shouldShowAuthForms ? (
-                      <img src={logoUrl} alt="Preview Logo" className="w-full h-full object-cover" />
-                    ) : (
-                      <Bot className="w-5 h-5" />
-                    )}
+                  <div className="absolute inset-2 rounded-xl bg-white flex items-center justify-center shadow-lg overflow-hidden">
+                    <img
+                      src={logoUrl && !shouldShowAuthForms ? logoUrl : OWNER_PROFILE_IMAGE_URL}
+                      alt="AliXBot — by Ali Gillani"
+                      className="w-full h-full object-cover"
+                    />
                   </div>
                 </div>
                 <div className="min-w-0 flex-1">

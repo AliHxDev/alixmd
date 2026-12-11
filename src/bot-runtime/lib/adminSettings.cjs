@@ -56,7 +56,7 @@ function imagePath() {
     'public',
     'assets',
     'aistudio',
-    'media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp'
+    'file_00000000de588208b20749b6aeb2ed64_7f8debe1.png'
   );
   return fs.existsSync(fallback) ? fallback : null;
 }

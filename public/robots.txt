@@ -1,6 +1,12 @@
 User-agent: *
 Allow: /
+Allow: /create
+Allow: /studio
+Allow: /assets/
+Allow: /favicon.ico
+Allow: /site.webmanifest
 Disallow: /api/
 Disallow: /admin
+Disallow: /bot/admin
 
 Sitemap: https://alixbot.site/sitemap.xml

@@ -1,5 +1,6 @@
 import React from 'react';
-import { Bot, Wifi, RefreshCw, Shield } from 'lucide-react';
+import { Wifi, RefreshCw, Shield } from 'lucide-react';
+import { OWNER_PROFILE_IMAGE_URL } from '../utils/pairingPortal';
 import type { BotStatus } from '../types';
 
 interface NavbarProps {
@@ -24,9 +25,11 @@ export const Navbar: React.FC<NavbarProps> = ({
         {/* Brand identity */}
         <div className="flex items-center gap-3 group min-w-0">
           <div className="relative shrink-0">
-            <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-full glass-orb glass-orb-blue flex items-center justify-center">
-              <Bot className="w-4 h-4 sm:w-5 sm:h-5 text-white" />
-            </div>
+            <img
+              src={OWNER_PROFILE_IMAGE_URL}
+              alt="AliXBot — by Ali Gillani"
+              className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl object-cover border border-slate-200/80 shadow-sm block bg-white"
+            />
             <span
               className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white ${
                 isConnected

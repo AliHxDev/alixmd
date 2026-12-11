@@ -911,20 +911,20 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
               <a
                 href="#top"
                 className="flex items-center gap-2 sm:gap-3 min-w-0 whitespace-nowrap shrink group"
-                aria-label="MR ALI MD Pairing Studio"
+                aria-label="AliXBot — by Ali Gillani Pairing Studio"
               >
                 <div className="vip-portrait-frame !rounded-xl !p-[2px] shrink-0">
                   <img
                     id="header-owner-avatar"
                     src={OWNER_PROFILE_IMAGE_URL}
-                    alt="MR ALI MD"
+                    alt="AliXBot — by Ali Gillani"
                     referrerPolicy="no-referrer"
-                    className="h-8 w-8 sm:h-9 sm:w-9 rounded-[9px] sm:rounded-[10px] object-cover object-top block bg-slate-100"
+                    className="h-8 w-8 sm:h-9 sm:w-9 rounded-[9px] sm:rounded-[10px] object-cover object-top block bg-white"
                   />
                 </div>
                 <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
                   <span className="text-sm sm:text-base font-extrabold tracking-tight text-slate-900">
-                    AliXBot · MR ALI <span className="text-blue-700">MD</span>
+                    AliXBot <span className="text-blue-700">· Ali Gillani</span>
                   </span>
                 </div>
               </a>
@@ -1033,21 +1033,21 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                 <div className="inline-flex items-center gap-2 text-[11px] sm:text-xs font-bold text-blue-700 max-w-full">
                   <span className="break-words leading-snug">
                     {isBotConnected
-                      ? '24/7 Cloud Online · AliXBot (MR ALI MD) Multi-Device Engine'
-                      : 'Baileys v7 Multi-Device · 24/7 Cloud Sync · alixbot.site'}
+                      ? '24/7 Cloud Online · AliXBot — by Ali Gillani (Ali MD Bot)'
+                      : 'Free WhatsApp MD Bot · AliXBot by Ali Gillani · alixbot.site'}
                   </span>
                 </div>
 
                 <div className="space-y-2">
                   <h1 className="portal-hero-title font-extrabold text-slate-900">
-                    MR ALI MD — Pair Your <span className="text-blue-700">WhatsApp MD Bot</span> in Seconds.
+                    AliXBot — <span className="text-blue-700">Ali Gillani WhatsApp MD Bot</span> Free.
                   </h1>
                   <p className="portal-hero-lead text-slate-600">
-                    Connect instantly using an encrypted 8-digit pairing code or live QR scanner, or launch your own custom branded WhatsApp MD Bot free in AliXBot Studio by Ali Gillani.
+                    Pair Ali MD Bot (MR ALI MD) free in seconds using an 8-digit pairing code or live QR scanner, or create your own custom WhatsApp MD Bot for free in AliXBot Studio.
                   </p>
                 </div>
 
-                {/* Bespoke MR ALI VIP Founder Card (Zero truncation on mobile) */}
+                {/* Bespoke Ali Gillani VIP Founder Card (Zero truncation on mobile) */}
                 <div
                   id="vip-owner-card"
                   className="card-2d-lift rounded-2xl border border-blue-100 bg-gradient-to-br from-blue-50/75 via-white to-amber-50/45 p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
@@ -1058,9 +1058,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                         <img
                           id="vip-owner-avatar"
                           src={OWNER_PROFILE_IMAGE_URL}
-                          alt="MR ALI"
+                          alt="AliXBot — by Ali Gillani Official Logo"
                           referrerPolicy="no-referrer"
-                          className="h-12 w-12 sm:h-14 sm:w-14 rounded-[14px] sm:rounded-[15px] object-cover object-top block bg-slate-100"
+                          className="h-12 w-12 sm:h-14 sm:w-14 rounded-[14px] sm:rounded-[15px] object-cover object-top block bg-white"
                         />
                       </div>
                       <span
@@ -1070,14 +1070,14 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
-                        <h2 className="text-sm font-extrabold text-slate-900">MR ALI</h2>
+                        <h2 className="text-sm font-extrabold text-slate-900">Ali Gillani</h2>
                         <CheckCircle2 className="w-4 h-4 text-blue-600 shrink-0" />
                       </div>
                       <p className="text-xs font-medium text-slate-600 leading-snug">
-                        Lead Architect · MR ALI MD
+                        Creator · AliXBot (MR ALI MD)
                       </p>
                       <p className="text-[11px] text-amber-700 font-semibold mt-0.5 leading-snug">
-                        Official VIP Pairing Edition
+                        Free WhatsApp MD Bot &amp; Studio
                       </p>
                     </div>
                   </div>
@@ -2379,10 +2379,10 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                     id="howto-heading"
                     className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900"
                   >
-                    How to Create Your Own WhatsApp MD Bot
+                    How to Create Your Own WhatsApp MD Bot for Free
                   </h2>
                   <p className="text-xs sm:text-sm text-slate-600">
-                    Launch your own branded WhatsApp Multi-Device Bot with custom menu picture, channel forwarding, custom pairing code, and private Studio controls in 5 simple steps.
+                    Learn how to create your own WhatsApp Bot &amp; MD Bot for free with custom menu picture, channel forwarding, custom pairing code, and private AliXBot Studio controls in 5 easy steps.
                   </p>
                 </div>
 
@@ -2477,27 +2477,27 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                   id="faq-heading"
                   className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900"
                 >
-                  Everything About MR ALI MD &amp; Creating Your Own WhatsApp MD Bot
+                  Everything About Ali Gillani Bot &amp; Creating Your Own WhatsApp MD Bot
                 </h2>
               </div>
 
               <div className="divide-y divide-slate-200/80">
                 {[
                   {
-                    q: 'What is MR ALI MD (Ali Gillani WhatsApp MD Bot)?',
-                    a: 'MR ALI MD (hosted on alixbot.site and created by Ali Gillani) is a 24/7 cloud-powered WhatsApp Multi-Device (MD) automation platform featuring 200+ built-in commands across AI assistants, media downloaders, sticker makers, and group management—plus a free multi-tenant Studio where anyone can create their own branded WhatsApp bot.',
+                    q: 'What is AliXBot (Ali Gillani WhatsApp MD Bot / Ali MD Bot)?',
+                    a: 'AliXBot (MR ALI MD, built by Ali Gillani) is a free 24/7 cloud-hosted Ali WhatsApp MD Bot featuring 200+ commands across AI assistants, TikTok/YouTube/Instagram downloaders, sticker tools, and group protection—plus a free studio where anyone can create their own branded WhatsApp MD bot.',
                   },
                   {
-                    q: 'How to create my own WhatsApp MD Bot for free?',
-                    a: 'Simply open alixbot.site/create, sign up for a free creator account, and complete the 5-step bot builder. You can upload your own bot menu picture, attach your WhatsApp Channel, pick a custom 8-character pairing code, and customize prefixes, auto-replies, and connected welcome messages from your private Studio dashboard.',
+                    q: 'How to create my own WhatsApp bot or MD bot for free?',
+                    a: 'Visit alixbot.site/create, sign up for a free account, and complete the 5-step builder with your bot name, custom 8-character pairing code, menu picture, and WhatsApp channel. You get your own free public pairing portal and Studio dashboard in under 3 minutes without coding.',
                   },
                   {
-                    q: 'How do I connect using an 8-digit WhatsApp pairing code?',
-                    a: 'Select WhatsApp or WhatsApp Business in the Pairing Studio above, enter your phone number with country code (e.g. 923001234567), and click Get 8-Digit Code. Then open WhatsApp on your phone → Linked Devices → Link a Device → Link with phone number instead, and type the 8-character code.',
+                    q: 'How do I pair Ali WhatsApp Bot using an 8-digit pairing code or QR?',
+                    a: 'Select WhatsApp or WhatsApp Business on alixbot.site, enter your phone number with country code, and tap Get 8-Digit Code (or Scan QR Code). Then open WhatsApp on your phone, tap Linked Devices → Link a Device → Link with phone number instead, and enter the code.',
                   },
                   {
-                    q: 'Is AliXBot safe and does it run 24/7?',
-                    a: 'Yes. AliXBot connects through WhatsApp’s official Linked Devices multi-device protocol with isolated workspace credentials and automatic multi-server load balancing, keeping your bot active 24/7 in the cloud without draining your phone battery.',
+                    q: 'Is Ali Gillani WhatsApp MD Bot free and online 24/7?',
+                    a: 'Yes. AliXBot (MR ALI MD) lets you pair and create your own WhatsApp MD Bot for free on multi-server 24/7 cloud infrastructure with automatic reconnect protection so your bot stays online even when your phone is off.',
                   },
                 ].map((faq, idx) => {
                   const isOpen = openFaqIndex === idx;
@@ -2532,8 +2532,12 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
           <footer className="border-t border-slate-200/80 bg-white/90 py-6 mt-6 anim-2d-enter anim-2d-delay-5">
             <div className="mx-auto max-w-[1060px] px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600 text-center sm:text-left">
               <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 font-bold text-slate-900">
-                <Shield className="w-4 h-4 text-blue-700 shrink-0" />
-                <span>AliXBot (MR ALI MD) · WhatsApp MD Bot Pairing &amp; Creator Studio</span>
+                <img
+                  src={OWNER_PROFILE_IMAGE_URL}
+                  alt="AliXBot"
+                  className="w-5 h-5 rounded-md object-cover border border-slate-200 shrink-0"
+                />
+                <span>AliXBot — by Ali Gillani · Free WhatsApp MD Bot &amp; Studio</span>
               </div>
               <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5">
                 <a

@@ -27,20 +27,65 @@ const sourceHash = computeFrontendSourceHash(rootDir);
 function buildHtml({ title, viewMode, isSubdirAdmin }) {
   const defaultAssetBase = isSubdirAdmin ? '../assets' : './assets';
   const defaultConfigBase = isSubdirAdmin ? '../config.js' : './config.js';
+  const rootPrefix = isSubdirAdmin ? '../' : './';
+  const iconLinks = `<link rel="icon" href="${rootPrefix}favicon.ico" sizes="48x48" />
+  <link rel="shortcut icon" href="${rootPrefix}favicon.ico" />
+  <link rel="icon" type="image/png" sizes="48x48" href="${defaultAssetBase}/favicon-48x48.png" />
+  <link rel="icon" type="image/png" sizes="96x96" href="${defaultAssetBase}/favicon-96x96.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="${defaultAssetBase}/favicon-192x192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="${defaultAssetBase}/apple-touch-icon.png" />
+  <link rel="manifest" href="${rootPrefix}site.webmanifest" />`;
+
   const seoMeta = isSubdirAdmin
-    ? `<meta name="robots" content="noindex, nofollow" />`
-    : `<meta name="robots" content="index, follow" />
+    ? `<meta name="robots" content="noindex, nofollow" />
+  ${iconLinks}`
+    : `<meta name="application-name" content="AliXBot — by Ali Gillani" />
+  <meta name="apple-mobile-web-app-title" content="AliXBot — by Ali Gillani" />
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1" />
   <meta name="author" content="Ali Gillani" />
-  <meta name="description" content="Pair MR ALI MD WhatsApp Bot in seconds with an 8-digit code or QR, or learn how to create your own WhatsApp MD Bot free in AliXBot Studio by Ali Gillani." />
+  <meta name="keywords" content="AliXBot, Ali Gillani, Ali Gillani bot, Ali MD bot, Ali WhatsApp bot, WhatsApp MD bot for free, how to create own WhatsApp bot, how to create MD bot for free, MR ALI MD" />
+  <meta name="description" content="Pair Ali Gillani WhatsApp MD Bot (Ali MD Bot) for free or learn how to create your own WhatsApp MD Bot free on AliXBot — instant 8-digit pairing & 24/7 cloud." />
   <link rel="canonical" id="canonical-link" href="https://alixbot.site/" />
+  ${iconLinks}
   <meta property="og:type" content="website" />
-  <meta property="og:site_name" content="AliXBot (MR ALI MD)" />
+  <meta property="og:site_name" content="AliXBot — by Ali Gillani" />
   <meta property="og:url" id="og-url-meta" content="https://alixbot.site/" />
   <meta property="og:title" content="${title}" />
-  <meta property="og:description" content="Pair MR ALI MD WhatsApp Bot in seconds with an 8-digit code or QR, or learn how to create your own WhatsApp MD Bot free in AliXBot Studio by Ali Gillani." />
+  <meta property="og:description" content="Pair Ali Gillani WhatsApp MD Bot (Ali MD Bot) for free or learn how to create your own WhatsApp MD Bot free on AliXBot — instant 8-digit pairing & 24/7 cloud." />
+  <meta property="og:image" content="https://alixbot.site/assets/alixbot-og-banner.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="${title}" />
-  <meta name="twitter:description" content="Pair MR ALI MD WhatsApp Bot in seconds with an 8-digit code or QR, or learn how to create your own WhatsApp MD Bot free in AliXBot Studio by Ali Gillani." />`;
+  <meta name="twitter:description" content="Pair Ali Gillani WhatsApp MD Bot (Ali MD Bot) for free or learn how to create your own WhatsApp MD Bot free on AliXBot — instant 8-digit pairing & 24/7 cloud." />
+  <meta name="twitter:image" content="https://alixbot.site/assets/alixbot-og-banner.png" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "@id": "https://alixbot.site/#website",
+        "url": "https://alixbot.site/",
+        "name": "AliXBot — by Ali Gillani",
+        "alternateName": ["AliXBot", "Ali Gillani Bot", "Ali MD Bot", "MR ALI MD"],
+        "publisher": { "@id": "https://alixbot.site/#organization" }
+      },
+      {
+        "@type": "Organization",
+        "@id": "https://alixbot.site/#organization",
+        "name": "AliXBot — by Ali Gillani",
+        "url": "https://alixbot.site/",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://alixbot.site/assets/alixbot-logo.png",
+          "width": 512,
+          "height": 512
+        }
+      }
+    ]
+  }
+  </script>`;
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -64,7 +109,7 @@ function buildHtml({ title, viewMode, isSubdirAdmin }) {
     window.BOT_CONFIG = window.BOT_CONFIG || {
       BACKEND_API_URL: "https://aligillani-mdbot-50e58574e195.herokuapp.com",
       BOT_NAME: "MR ALI MD",
-      OWNER_NAME: "Mr Ali"
+      OWNER_NAME: "Ali Gillani"
     };
     window.BOT_BACKEND_URL = window.BOT_CONFIG.BACKEND_API_URL;
     window.__INITIAL_VIEW_MODE__ = "${viewMode}";
@@ -117,13 +162,13 @@ function buildHtml({ title, viewMode, isSubdirAdmin }) {
 }
 
 const portalHtml = buildHtml({
-  title: 'AliXBot (MR ALI MD) — WhatsApp MD Bot Pairing & Create Your Own WhatsApp MD Bot | Ali Gillani',
+  title: 'AliXBot — Ali Gillani WhatsApp MD Bot & Free Bot Studio',
   viewMode: 'portal',
   isSubdirAdmin: false,
 });
 
 const adminHtml = buildHtml({
-  title: 'AliXBot (MR ALI MD) — Official Master Admin Control Panel',
+  title: 'AliXBot — by Ali Gillani · Official Master Admin Control Panel',
   viewMode: 'admin',
   isSubdirAdmin: true,
 });
@@ -148,16 +193,31 @@ if (botConfigContent && /ais-(dev|pre)-|\.run\.app|onrender\.com/i.test(botConfi
   fs.writeFileSync(botConfigPath, botConfigContent, 'utf8');
 }
 
-const ownerAvatarSrc = path.resolve(
-  rootDir,
-  'public',
-  'assets',
-  'aistudio',
-  'media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp'
-);
-const hasOwnerAvatar = fs.existsSync(ownerAvatarSrc);
-const robotsSrc = path.resolve(rootDir, 'public', 'robots.txt');
-const sitemapSrc = path.resolve(rootDir, 'public', 'sitemap.xml');
+const brandAssetsToCopy = [
+  ['alixbot-logo.png', path.resolve(rootDir, 'public', 'assets', 'alixbot-logo.png')],
+  ['favicon-48x48.png', path.resolve(rootDir, 'public', 'assets', 'favicon-48x48.png')],
+  ['favicon-96x96.png', path.resolve(rootDir, 'public', 'assets', 'favicon-96x96.png')],
+  ['favicon-192x192.png', path.resolve(rootDir, 'public', 'assets', 'favicon-192x192.png')],
+  ['apple-touch-icon.png', path.resolve(rootDir, 'public', 'assets', 'apple-touch-icon.png')],
+  ['alixbot-og-banner.png', path.resolve(rootDir, 'public', 'assets', 'alixbot-og-banner.png')],
+  [
+    'owner-avatar.webp',
+    path.resolve(
+      rootDir,
+      'public',
+      'assets',
+      'aistudio',
+      'media-generation-i-have-provided-you-with-two-p-0-5019ea9d-5025-4684-9024-5178e6421f3a_57c743b8.webp'
+    ),
+  ],
+];
+
+const rootBrandFiles = [
+  ['robots.txt', path.resolve(rootDir, 'public', 'robots.txt')],
+  ['sitemap.xml', path.resolve(rootDir, 'public', 'sitemap.xml')],
+  ['favicon.ico', path.resolve(rootDir, 'public', 'favicon.ico')],
+  ['site.webmanifest', path.resolve(rootDir, 'public', 'site.webmanifest')],
+];
 
 for (const target of targetRoots) {
   const assetsDir = path.join(target, 'assets');
@@ -176,14 +236,15 @@ for (const target of targetRoots) {
     fs.writeFileSync(path.join(target, 'config.js'), botConfigContent, 'utf8');
   }
 
-  if (hasOwnerAvatar) {
-    fs.copyFileSync(ownerAvatarSrc, path.join(assetsDir, 'owner-avatar.webp'));
+  for (const [destName, srcPath] of brandAssetsToCopy) {
+    if (fs.existsSync(srcPath)) {
+      fs.copyFileSync(srcPath, path.join(assetsDir, destName));
+    }
   }
-  if (fs.existsSync(robotsSrc)) {
-    fs.copyFileSync(robotsSrc, path.join(target, 'robots.txt'));
-  }
-  if (fs.existsSync(sitemapSrc)) {
-    fs.copyFileSync(sitemapSrc, path.join(target, 'sitemap.xml'));
+  for (const [destName, srcPath] of rootBrandFiles) {
+    if (fs.existsSync(srcPath)) {
+      fs.copyFileSync(srcPath, path.join(target, destName));
+    }
   }
 
   fs.writeFileSync(path.join(assetsDir, 'app.js'), jsContent, 'utf8');
