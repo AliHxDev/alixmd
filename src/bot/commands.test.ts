@@ -16,6 +16,8 @@ import {
   resolvePendingPairModeReply,
   formatPairAppSelectionMessage,
   formatPairCodeMessage,
+  buildPairStep1InteractiveOptions,
+  buildPairStep2InteractiveOptions,
   extractSenderPhoneForPair,
   resolveRenderPairingApiUrl,
   isBotCommand,
@@ -212,6 +214,46 @@ test('parsePairCommandArgs and resolveRenderPairingApiUrl parse phone, companion
   });
   assert.ok(codeMsgInteractive.includes('Tap *Copy Code* button'));
   assert.ok(!codeMsgInteractive.includes('Powered by *darkprince*'));
+  assert.ok(!codeMsgInteractive.includes('https://alixbot.site/pair/darkprince'));
+
+  const step1 = buildPairStep1InteractiveOptions({
+    phone: '923001234567',
+    prefix: '.',
+    botName: 'DARKPRINCE MD',
+    ownerName: 'darkprince',
+    customCode: 'AL1XMD24',
+    buttonCodeToken: 'AL1XMD24',
+  });
+  assert.equal(step1.buttons.length, 2);
+  assert.equal(step1.buttons[0].name, 'quick_reply');
+  assert.equal(JSON.parse(step1.buttons[0].buttonParamsJson).id, '.pair 923001234567 wa AL1XMD24');
+  assert.equal(JSON.parse(step1.buttons[1].buttonParamsJson).id, '.pair 923001234567 business AL1XMD24');
+
+  const step2 = buildPairStep2InteractiveOptions({
+    phone: '263789016433',
+    rawCode: 'AL1XMD24',
+    expiresIn: 120,
+    botName: 'DARKPRINCE MD',
+    ownerName: 'darkprince',
+    isCustomCode: true,
+    companionMode: 'android',
+    portalUrl: 'https://alixbot.site/pair/darkprince',
+  });
+  assert.equal(step2.formattedDisplay, 'AL1X-MD24');
+  assert.equal(step2.buttons.length, 2);
+  assert.equal(step2.buttons[0].name, 'cta_copy');
+  assert.deepEqual(JSON.parse(step2.buttons[0].buttonParamsJson), {
+    display_text: '📋 Copy Code (AL1X-MD24)',
+    copy_code: 'AL1XMD24',
+  });
+  assert.equal(step2.buttons[1].name, 'cta_url');
+  assert.deepEqual(JSON.parse(step2.buttons[1].buttonParamsJson), {
+    display_text: '🌐 Open Pairing Portal',
+    url: 'https://alixbot.site/pair/darkprince',
+    merchant_url: 'https://alixbot.site/pair/darkprince',
+  });
+  assert.ok(step2.readySummaryText.includes('AL1X-MD24'));
+  assert.ok(step2.readySummaryText.includes('https://alixbot.site/pair/darkprince'));
 
   assert.equal(resolvePendingPairModeReply('1'), 'wa');
   assert.equal(resolvePendingPairModeReply('wa'), 'wa');

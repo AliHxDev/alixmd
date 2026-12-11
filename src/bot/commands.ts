@@ -1267,13 +1267,14 @@ export function formatPairCodeMessage(params: {
   const modeLine = params.isCustomCode
     ? `┃ ✨ *Mode:* Custom 8-Char Code`
     : `┃ 🟢 *Mode:* Auto Pairing Code`;
-  const portalLine = params.portalUrl ? `\n┃ 🌐 *Portal:* ${params.portalUrl}` : '';
+  const portalLine =
+    !params.omitFooter && params.portalUrl ? `\n┃ 🌐 *Portal:* ${params.portalUrl}` : '';
   const adjustNote =
     params.adjustedFrom && params.adjustedFrom !== params.rawCode
       ? `\nℹ️ _Note: WhatsApp keypad does not support 0/I/O/U, so \`${params.adjustedFrom}\` was adjusted to *${formatted}*._\n`
       : '';
   const step1Instruction = params.omitFooter
-    ? '1️⃣ Tap *Copy Code* button (or copy the code message below)'
+    ? '1️⃣ Tap *Copy Code* button below (or copy the code below)'
     : '1️⃣ Copy the standalone code message sent right below';
   const footerLine = params.omitFooter ? '' : `\n\n👑 Powered by *${ownerName}*`;
 
@@ -1290,6 +1291,141 @@ ${step1Instruction}
 2️⃣ Open *${params.companionMode === 'smb_android' ? 'WhatsApp Business' : 'WhatsApp'} → Linked Devices*
 3️⃣ Tap *Link a Device → Link with phone number instead*
 4️⃣ Enter *${formatted}* & wait 5 seconds ✅${footerLine}`;
+}
+
+export interface PairInteractiveButtonSpec {
+  name: 'quick_reply' | 'cta_copy' | 'cta_url';
+  buttonParamsJson: string;
+}
+
+export function buildPairStep1InteractiveOptions(params: {
+  phone: string;
+  prefix?: string;
+  botName?: string;
+  ownerName?: string;
+  customCode?: string;
+  buttonCodeToken?: string;
+}): {
+  title: string;
+  bodyText: string;
+  fallbackText: string;
+  footer: string;
+  buttons: PairInteractiveButtonSpec[];
+} {
+  const prefix = params.prefix || '.';
+  const botName = (params.botName || 'MR ALI MD').trim() || 'MR ALI MD';
+  const ownerName = (params.ownerName || botName).trim() || botName;
+  const suffix = params.buttonCodeToken ? ` ${params.buttonCodeToken}` : '';
+
+  return {
+    title: `🔗 ${botName.toUpperCase()} · CHOOSE WHATSAPP APP`,
+    bodyText: formatPairAppSelectionMessage({
+      phone: params.phone,
+      prefix,
+      botName,
+      ownerName,
+      customCode: params.customCode,
+      omitFooter: true,
+    }),
+    fallbackText: formatPairAppSelectionMessage({
+      phone: params.phone,
+      prefix,
+      botName,
+      ownerName,
+      customCode: params.customCode,
+    }),
+    footer: `Step 1 of 2 · Powered by ${ownerName}`,
+    buttons: [
+      {
+        name: 'quick_reply',
+        buttonParamsJson: JSON.stringify({
+          display_text: '📱 WhatsApp (Simple)',
+          id: `${prefix}pair ${params.phone} wa${suffix}`,
+        }),
+      },
+      {
+        name: 'quick_reply',
+        buttonParamsJson: JSON.stringify({
+          display_text: '💼 WhatsApp Business',
+          id: `${prefix}pair ${params.phone} business${suffix}`,
+        }),
+      },
+    ],
+  };
+}
+
+export function buildPairStep2InteractiveOptions(params: {
+  phone: string;
+  rawCode: string;
+  expiresIn?: number;
+  botName?: string;
+  ownerName?: string;
+  isCustomCode?: boolean;
+  adjustedFrom?: string;
+  companionMode?: 'android' | 'smb_android';
+  portalUrl: string;
+}): {
+  title: string;
+  bodyText: string;
+  fallbackText: string;
+  footer: string;
+  readySummaryText: string;
+  formattedDisplay: string;
+  buttons: PairInteractiveButtonSpec[];
+} {
+  const botName = (params.botName || 'MR ALI MD').trim() || 'MR ALI MD';
+  const ownerName = (params.ownerName || botName).trim() || botName;
+  const formattedDisplay = formatPairingCode(params.rawCode);
+  const expires = params.expiresIn && params.expiresIn > 0 ? params.expiresIn : 120;
+  const appLabel =
+    params.companionMode === 'smb_android' ? 'WhatsApp Business' : 'WhatsApp (Simple)';
+
+  return {
+    title: `🔗 ${botName.toUpperCase()} PAIRING CODE`,
+    bodyText: formatPairCodeMessage({
+      phone: params.phone,
+      rawCode: params.rawCode,
+      expiresIn: expires,
+      botName,
+      ownerName,
+      isCustomCode: params.isCustomCode,
+      adjustedFrom: params.adjustedFrom,
+      companionMode: params.companionMode,
+      portalUrl: params.portalUrl,
+      omitFooter: true,
+    }),
+    fallbackText: formatPairCodeMessage({
+      phone: params.phone,
+      rawCode: params.rawCode,
+      expiresIn: expires,
+      botName,
+      ownerName,
+      isCustomCode: params.isCustomCode,
+      adjustedFrom: params.adjustedFrom,
+      companionMode: params.companionMode,
+      portalUrl: params.portalUrl,
+    }),
+    footer: `👑 Powered by ${ownerName}`,
+    readySummaryText: `✅ *Pairing Code Ready (+${params.phone}):* *${formattedDisplay}*\n📲 ${appLabel} • ⏱️ ${expires}s • 🌐 ${params.portalUrl}`,
+    formattedDisplay,
+    buttons: [
+      {
+        name: 'cta_copy',
+        buttonParamsJson: JSON.stringify({
+          display_text: `📋 Copy Code (${formattedDisplay})`,
+          copy_code: params.rawCode,
+        }),
+      },
+      {
+        name: 'cta_url',
+        buttonParamsJson: JSON.stringify({
+          display_text: '🌐 Open Pairing Portal',
+          url: params.portalUrl,
+          merchant_url: params.portalUrl,
+        }),
+      },
+    ],
+  };
 }
 
 export function isSwipeCarouselCommand(text: string | null | undefined, customPrefix?: string): boolean {
