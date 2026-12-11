@@ -3850,16 +3850,28 @@ function buildBotFolderZipBuffer(req: Request): Buffer {
 
   addRecursive(sourceDir, 'bot');
 
-  // Also place index.html, config.js, robots.txt, and sitemap.xml at the root of the ZIP so https://alixbot.site/ works even without rewrites
-  for (const rootFile of ['index.html', 'config.js', 'robots.txt', 'sitemap.xml']) {
+  // Also place index.html, config.js, robots.txt, sitemap.xml, favicon.ico, site.webmanifest, and Google verification at the root of the ZIP so https://alixbot.site/ works even without rewrites
+  for (const rootFile of [
+    'index.html',
+    'config.js',
+    'robots.txt',
+    'sitemap.xml',
+    'favicon.ico',
+    'site.webmanifest',
+    'googlee24c5c34d5808843.html',
+  ]) {
     const candidate = path.join(sourceDir, rootFile);
     if (fs.existsSync(candidate)) {
-      const raw = fs.readFileSync(candidate, 'utf8');
-      const injected = raw.replace(
-        /BACKEND_API_URL:\s*"[^"]*"/g,
-        `BACKEND_API_URL: "${activeBackendUrl}"`
-      );
-      zip.addFile(rootFile, Buffer.from(injected, 'utf8'));
+      if (rootFile.endsWith('.js') || rootFile === 'index.html') {
+        const raw = fs.readFileSync(candidate, 'utf8');
+        const injected = raw.replace(
+          /BACKEND_API_URL:\s*"[^"]*"/g,
+          `BACKEND_API_URL: "${activeBackendUrl}"`
+        );
+        zip.addFile(rootFile, Buffer.from(injected, 'utf8'));
+      } else {
+        zip.addLocalFile(candidate, '');
+      }
     }
   }
 
@@ -3870,6 +3882,8 @@ function buildBotFolderZipBuffer(req: Request): Buffer {
       rewrites: [
         { source: '/api/:path*', destination: `${activeBackendUrl}/api/:path*` },
         { source: '/uploads/:path*', destination: `${activeBackendUrl}/uploads/:path*` },
+        { source: '/favicon.png', destination: '/bot/assets/favicon-192x192.png' },
+        { source: '/apple-touch-icon.png', destination: '/bot/assets/apple-touch-icon.png' },
         { source: '/', destination: '/bot/index.html' },
         { source: '/admin', destination: '/bot/admin/index.html' },
         { source: '/admin/', destination: '/bot/admin/index.html' },
@@ -3891,7 +3905,11 @@ function buildBotFolderZipBuffer(req: Request): Buffer {
         { source: '/admindemohx', destination: '/bot/index.html' },
         { source: '/studio', destination: '/bot/index.html' },
         { source: '/pair/:slug*', destination: '/bot/index.html' },
-        { source: '/(.*)', destination: '/bot/index.html' },
+        {
+          source:
+            '/((?!api/|uploads/|assets/|bot/|favicon\\.ico|favicon\\.png|apple-touch-icon\\.png|robots\\.txt|sitemap\\.xml|site\\.webmanifest|google[a-zA-Z0-9_-]+\\.html).*)',
+          destination: '/bot/index.html',
+        },
       ],
     },
     null,

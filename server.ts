@@ -398,6 +398,7 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AliXBot — Ali Gillani WhatsApp MD Bot Server</title>
+  <meta name="google-site-verification" content="yLiHFKvwEDyED7ss8N_cOEGgszWAiyOSJGQPTCA1-HY" />
   <meta name="application-name" content="AliXBot — by Ali Gillani" />
   <meta property="og:site_name" content="AliXBot — by Ali Gillani" />
   <meta property="og:image" content="${originUrl}/assets/alixbot-og-banner.png" />

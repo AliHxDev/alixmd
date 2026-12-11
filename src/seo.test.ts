@@ -24,10 +24,19 @@ test('index.html has zero-error SEO, Google Site Name AliXBot — by Ali Gillani
   assert.match(descText, /Ali MD Bot/i);
   assert.match(descText, /create your own WhatsApp MD Bot/i);
 
-  // 3. Google Site Name consistency across og:site_name, application-name, and apple-mobile-web-app-title
+  // 3. Google Site Name consistency & Search Console verification meta tag
   assert.match(html, /<meta\s+property="og:site_name"\s+content="AliXBot — by Ali Gillani"/);
   assert.match(html, /<meta\s+name="application-name"\s+content="AliXBot — by Ali Gillani"/);
   assert.match(html, /<meta\s+name="apple-mobile-web-app-title"\s+content="AliXBot — by Ali Gillani"/);
+  assert.match(
+    html,
+    /<meta\s+name="google-site-verification"\s+content="yLiHFKvwEDyED7ss8N_cOEGgszWAiyOSJGQPTCA1-HY"\s*\/>/
+  );
+  const botHtml = fs.readFileSync(path.resolve('bot/index.html'), 'utf8');
+  assert.match(
+    botHtml,
+    /<meta\s+name="google-site-verification"\s+content="yLiHFKvwEDyED7ss8N_cOEGgszWAiyOSJGQPTCA1-HY"\s*\/>/
+  );
 
   // 4. Target SEO keywords
   for (const kw of [
