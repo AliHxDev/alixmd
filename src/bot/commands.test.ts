@@ -200,7 +200,18 @@ test('parsePairCommandArgs and resolveRenderPairingApiUrl parse phone, companion
   assert.ok(codeMsgBiz.includes('WhatsApp Business'));
   assert.ok(codeMsgBiz.includes('https://alixbot.site/pair/darkprince'));
   assert.ok(codeMsgBiz.includes('Copy the standalone code message sent right below'));
-  assert.ok(!codeMsgBiz.includes('Tap *Copy Code* button'));
+  assert.ok(codeMsgBiz.includes('Powered by'));
+
+  const codeMsgInteractive = formatPairCodeMessage({
+    phone: '923001234567',
+    rawCode: 'MRAL1V1P',
+    ownerName: 'darkprince',
+    companionMode: 'android',
+    portalUrl: 'https://alixbot.site/pair/darkprince',
+    omitFooter: true,
+  });
+  assert.ok(codeMsgInteractive.includes('Tap *Copy Code* button'));
+  assert.ok(!codeMsgInteractive.includes('Powered by *darkprince*'));
 
   assert.equal(resolvePendingPairModeReply('1'), 'wa');
   assert.equal(resolvePendingPairModeReply('wa'), 'wa');

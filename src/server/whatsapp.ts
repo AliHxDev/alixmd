@@ -5252,7 +5252,6 @@ class WhatsAppService {
 
       let headerObj: any = {
         title: options.title || '',
-        subtitle: options.title || '',
         hasMediaAttachment: false,
       };
 
@@ -5281,7 +5280,6 @@ class WhatsAppService {
         if (preparedVid?.videoMessage) {
           headerObj = {
             title: options.title || '',
-            subtitle: options.title || '',
             hasMediaAttachment: true,
             videoMessage: preparedVid.videoMessage,
           };
@@ -5297,7 +5295,6 @@ class WhatsAppService {
         if (preparedImg) {
           headerObj = {
             title: options.title || '',
-            subtitle: options.title || '',
             hasMediaAttachment: true,
             imageMessage: preparedImg,
           };
@@ -5316,38 +5313,26 @@ class WhatsAppService {
         header: proto.Message.InteractiveMessage.Header.create(headerObj),
         nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
           buttons: validButtons,
-          messageParamsJson: JSON.stringify({
-            from: 'api',
-            templateId: `alimd_${Date.now()}`,
-          }),
         }),
         ...(options.contextInfo ? { contextInfo: options.contextInfo } : {}),
       });
 
       const messageContent = {
-        viewOnceMessage: {
-          message: {
-            messageContextInfo: {
-              deviceListMetadata: {},
-              deviceListMetadataVersion: 2,
-            },
-            interactiveMessage,
-          },
-        },
+        interactiveMessage,
       };
 
-      const waMsg = generateWAMessageFromContent(remoteJid, messageContent, {
-        quoted: options.quoted,
-        userJid: sock.user?.id || this.userJid || '123456789@s.whatsapp.net',
-      } as any);
+      const relayInteractive = async (quotedArg?: any) => {
+        const waMsg = generateWAMessageFromContent(remoteJid, messageContent, {
+          ...(quotedArg ? { quoted: quotedArg } : {}),
+          userJid: sock.user?.id || this.userJid || '123456789@s.whatsapp.net',
+        } as any);
 
-      if (waMsg?.key?.id) {
-        this.botSentMessageIds.add(waMsg.key.id);
-      }
+        if (waMsg?.key?.id) {
+          this.botSentMessageIds.add(waMsg.key.id);
+        }
 
-      await sock.relayMessage(remoteJid, waMsg.message!, {
-        messageId: waMsg.key.id!,
-        additionalNodes: [
+        const isGroupChat = remoteJid.endsWith('@g.us');
+        const additionalNodes: any[] = [
           {
             tag: 'biz',
             attrs: {},
@@ -5364,10 +5349,32 @@ class WhatsAppService {
               },
             ],
           },
-        ],
-      } as any);
+          ...(!isGroupChat
+            ? [
+                {
+                  tag: 'bot',
+                  attrs: { biz_bot: '1' },
+                },
+              ]
+            : []),
+        ];
 
-      return waMsg;
+        await sock.relayMessage(remoteJid, waMsg.message!, {
+          messageId: waMsg.key.id!,
+          additionalNodes,
+        } as any);
+
+        return waMsg;
+      };
+
+      try {
+        return await relayInteractive(options.quoted);
+      } catch (quotedErr) {
+        if (options.quoted) {
+          return await relayInteractive(undefined);
+        }
+        throw quotedErr;
+      }
     } catch (interactiveErr: any) {
       console.warn(`[sendInteractiveMessage] Interactive message relay notice: ${interactiveErr?.message}`);
       return null;
@@ -13460,24 +13467,58 @@ class WhatsAppService {
       this.pendingPairSelections.set(senderKey, pendingPayload);
       this.pendingPairSelections.set(remoteJid, pendingPayload);
 
-      const selectionBody = formatPairAppSelectionMessage({
+      const selectionCardBody = formatPairAppSelectionMessage({
+        phone: parsed.phone,
+        prefix: configuredPrefix,
+        botName,
+        ownerName,
+        customCode: parsed.customCode,
+        omitFooter: true,
+      });
+      const selectionFallbackBody = formatPairAppSelectionMessage({
         phone: parsed.phone,
         prefix: configuredPrefix,
         botName,
         ownerName,
         customCode: parsed.customCode,
       });
+      const buttonCodeToken = parsed.rawCustomCode || parsed.customCode;
+      const customCmdSuffix = buttonCodeToken ? ` ${buttonCodeToken}` : '';
 
       try {
-        let sentPrompt: any = null;
-        try {
-          sentPrompt = await sock.sendMessage(
-            remoteJid,
-            { text: selectionBody },
-            { quoted: quotedMsg }
-          );
-        } catch {
-          sentPrompt = await sock.sendMessage(remoteJid, { text: selectionBody });
+        let sentPrompt = await this.sendInteractiveMessage(sock, remoteJid, {
+          title: `🔗 ${botName.toUpperCase()} · CHOOSE WHATSAPP APP`,
+          bodyText: selectionCardBody,
+          footer: `Step 1 of 2 · Powered by ${ownerName}`,
+          buttons: [
+            {
+              name: 'quick_reply',
+              buttonParamsJson: JSON.stringify({
+                display_text: '📱 WhatsApp (Simple)',
+                id: `${configuredPrefix}pair ${parsed.phone} wa${customCmdSuffix}`,
+              }),
+            },
+            {
+              name: 'quick_reply',
+              buttonParamsJson: JSON.stringify({
+                display_text: '💼 WhatsApp Business',
+                id: `${configuredPrefix}pair ${parsed.phone} business${customCmdSuffix}`,
+              }),
+            },
+          ],
+          quoted: quotedMsg,
+        });
+
+        if (!sentPrompt?.key?.id) {
+          try {
+            sentPrompt = await sock.sendMessage(
+              remoteJid,
+              { text: selectionFallbackBody },
+              { quoted: quotedMsg }
+            );
+          } catch {
+            sentPrompt = await sock.sendMessage(remoteJid, { text: selectionFallbackBody });
+          }
         }
         if (sentPrompt?.key?.id) this.botSentMessageIds.add(sentPrompt.key.id);
         this.executedCommandsCount++;
@@ -13627,7 +13668,22 @@ class WhatsAppService {
         ? `${primaryPortalBase}/pair/${pairTenantBrand.slug}`
         : 'https://alixbot.site';
 
-      const bodyText = formatPairCodeMessage({
+      const cardBodyText = formatPairCodeMessage({
+        phone: parsed.phone,
+        rawCode,
+        expiresIn,
+        botName,
+        ownerName,
+        isCustomCode: Boolean(parsed.customCode),
+        adjustedFrom:
+          parsed.rawCustomCode && parsed.rawCustomCode !== rawCode
+            ? parsed.rawCustomCode
+            : undefined,
+        companionMode: parsed.companionMode,
+        portalUrl,
+        omitFooter: true,
+      });
+      const fallbackBodyText = formatPairCodeMessage({
         phone: parsed.phone,
         rawCode,
         expiresIn,
@@ -13642,13 +13698,42 @@ class WhatsAppService {
         portalUrl,
       });
 
-      // Deliver as standard WhatsApp text (never nativeFlow interactive cards / newsletter forward metadata)
-      // so recipient devices always receive the pairing code reliably with double ticks.
-      let sentCard: any = null;
-      try {
-        sentCard = await sock.sendMessage(remoteJid, { text: bodyText }, { quoted: quotedMsg });
-      } catch {
-        sentCard = await sock.sendMessage(remoteJid, { text: bodyText });
+      // Send interactive Copy Code + Open Pairing Portal buttons using clean native_flow protocol
+      // (without forwardedNewsletterMessageInfo or viewOnceMessage wrapper) so it delivers reliably with buttons.
+      let sentCard = await this.sendInteractiveMessage(sock, remoteJid, {
+        bodyText: cardBodyText,
+        title: `🔗 ${botName.toUpperCase()} PAIRING CODE`,
+        footer: `👑 Powered by ${ownerName}`,
+        buttons: [
+          {
+            name: 'cta_copy',
+            buttonParamsJson: JSON.stringify({
+              display_text: `📋 Copy Code (${formattedDisplay})`,
+              copy_code: rawCode,
+            }),
+          },
+          {
+            name: 'cta_url',
+            buttonParamsJson: JSON.stringify({
+              display_text: '🌐 Open Pairing Portal',
+              url: portalUrl,
+              merchant_url: portalUrl,
+            }),
+          },
+        ],
+        quoted: quotedMsg,
+      });
+
+      if (!sentCard?.key?.id) {
+        try {
+          sentCard = await sock.sendMessage(
+            remoteJid,
+            { text: fallbackBodyText },
+            { quoted: quotedMsg }
+          );
+        } catch {
+          sentCard = await sock.sendMessage(remoteJid, { text: fallbackBodyText });
+        }
       }
       if (sentCard?.key?.id) this.botSentMessageIds.add(sentCard.key.id);
 
