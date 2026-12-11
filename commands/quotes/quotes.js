@@ -32,8 +32,29 @@ const L = {
 const one = (key, title) => () => `${title}\n\n${pick(L[key])}`;
 
 module.exports = make('quotes', [
-  { n: 'jokex', a: ['funnyjoke'], d: 'A random joke', ex: '', run: one('joke', '😂 *Joke*') },
-  { n: 'dadjoke', d: 'A dad joke', ex: '', run: one('dadjoke', '👨 *Dad joke*') },
+  {
+    n: 'jokex',
+    a: ['funnyjoke'],
+    d: 'A random joke',
+    ex: '',
+    run: async ({ args, extra, msg, sock }) => {
+      const { getLocalizedJoke } = require('../../utils/jokesEngine');
+      const chatId = extra?.from || msg?.key?.remoteJid;
+      const { joke } = await getLocalizedJoke({ sock, extra, args, chatId, style: 'joke', preferLive: true });
+      return `😂 *Joke*\n\n${joke}`;
+    },
+  },
+  {
+    n: 'dadjoke',
+    d: 'A dad joke',
+    ex: '',
+    run: async ({ args, extra, msg, sock }) => {
+      const { getLocalizedJoke } = require('../../utils/jokesEngine');
+      const chatId = extra?.from || msg?.key?.remoteJid;
+      const { joke } = await getLocalizedJoke({ sock, extra, args, chatId, style: 'dadjoke', preferLive: false });
+      return `👨 *Dad Joke*\n\n${joke}`;
+    },
+  },
   { n: 'randfact',  d: 'A random fun fact', ex: '', run: one('fact', '🧠 *Did you know?*') },
   { n: 'motivateme',  d: 'A motivation quote', ex: '', run: one('motivation', '💪 *Motivation*') },
   { n: 'proverb', d: 'A proverb', ex: '', run: one('proverb', '📜 *Proverb*') },
@@ -44,12 +65,13 @@ module.exports = make('quotes', [
     a: ['truthquestion'],
     d: 'A fresh AI truth question',
     ex: '',
-    run: async ({ args, extra, msg }) => {
+    run: async ({ args, extra, msg, sock }) => {
       const tod = require('../../utils/truthOrDareEngine');
       const chatId = extra?.from || msg?.key?.remoteJid;
       const { mode, customTopic } = tod.parseTruthOrDareArgs(args, 'classic');
+      const language = tod.resolveTruthOrDareLanguage(args, sock, extra, mode);
       const targetPlayer = tod.extractTargetPlayer(msg, extra);
-      const result = await tod.getTruthOrDare({ type: 'truth', mode, customTopic, chatId });
+      const result = await tod.getTruthOrDare({ type: 'truth', mode, language, customTopic, chatId });
       return tod.formatTruthOrDareMessage({
         type: 'truth',
         mode: result.mode,
@@ -66,12 +88,13 @@ module.exports = make('quotes', [
     a: ['darechallenge'],
     d: 'A fresh AI dare challenge',
     ex: '',
-    run: async ({ args, extra, msg }) => {
+    run: async ({ args, extra, msg, sock }) => {
       const tod = require('../../utils/truthOrDareEngine');
       const chatId = extra?.from || msg?.key?.remoteJid;
       const { mode, customTopic } = tod.parseTruthOrDareArgs(args, 'classic');
+      const language = tod.resolveTruthOrDareLanguage(args, sock, extra, mode);
       const targetPlayer = tod.extractTargetPlayer(msg, extra);
-      const result = await tod.getTruthOrDare({ type: 'dare', mode, customTopic, chatId });
+      const result = await tod.getTruthOrDare({ type: 'dare', mode, language, customTopic, chatId });
       return tod.formatTruthOrDareMessage({
         type: 'dare',
         mode: result.mode,

@@ -4,14 +4,19 @@
 
 const { define: cmd } = require('../../utils/adapter');
 const axios = require('axios');
+const {
+    fetchPlayableGifMedia,
+    buildBaileysGifMessage,
+} = require('../../utils/gifToMp4');
 
 const NEKOS_BEST = 'https://nekos.best/api/v2';
 const WAIFU_PICS = 'https://api.waifu.pics/sfw';
+const OTAKU_GIFS = 'https://api.otakugifs.xyz/gif';
 const UA = '' + require('../../config').botName + '/3.0';
 
 async function get(url) {
     const res = await axios.get(url, {
-        timeout: 12000,
+        timeout: 10000,
         headers: { 'User-Agent': UA }
     });
     return res.data;
@@ -19,47 +24,70 @@ async function get(url) {
 
 const isUrl = v => typeof v === 'string' && /^https?:\/\//i.test(v);
 
-// ═══════════════════════════════════════════
-//  GIF FETCHER — tries Nekos.best then waifu.pics
-//  Same category → same emotion
-// ═══════════════════════════════════════════
-async function fetchGif(category) {
-    // 1. Nekos.best (primary)
-    try {
-        const d = await get(`${NEKOS_BEST}/${category}?amount=1`);
-        const r = d?.results?.[0];
-        if (r?.url && isUrl(r.url)) {
-            return { url: r.url, artist: r.artist_name, anime: r.anime_name };
-        }
-    } catch (e) { /* silent */ }
+const WAIFU_ALT = {
+    happy: 'happy', smile: 'smile', laugh: 'happy',
+    cry: 'cry', sad: 'cry', dance: 'dance', wink: 'wink',
+    wave: 'wave', hug: 'hug', kiss: 'kiss', cuddle: 'cuddle',
+    pat: 'pat', handhold: 'handhold', blush: 'blush',
+    slap: 'slap', punch: 'bonk', kick: 'kick', bite: 'bite',
+    poke: 'poke', nom: 'nom', sleep: 'sleep', yawn: 'sleep',
+    stare: 'stare', smug: 'smug', think: 'think',
+    tickle: 'tickle', pout: 'bully', facepalm: 'bonk',
+    nope: 'bonk', shrug: 'bonk', highfive: 'highfive',
+    thumbsup: 'highfive', yeet: 'yeet'
+};
 
-    // 2. waifu.pics (fallback — same category name)
-    try {
-        const d = await get(`${WAIFU_PICS}/${category}`);
-        if (d?.url && isUrl(d.url)) return { url: d.url };
-    } catch (e) { /* silent */ }
+// ═══════════════════════════════════════════
+//  GIF FETCHER — fetches & converts to WhatsApp H.264 MP4
+//  Tries Nekos.best → waifu.pics → otakugifs.xyz
+// ═══════════════════════════════════════════
+async function fetchPlayableEmotion(category) {
+    const metaByUrl = new Map();
+    const providers = [
+        async () => {
+            const d = await get(`${NEKOS_BEST}/${encodeURIComponent(category)}?amount=1`);
+            const r = d?.results?.[0];
+            if (r?.url && isUrl(r.url)) {
+                metaByUrl.set(r.url, { artist: r.artist_name, anime: r.anime_name });
+                return r.url;
+            }
+            return '';
+        },
+        async () => {
+            const d = await get(`${WAIFU_PICS}/${encodeURIComponent(category)}`);
+            return d?.url && isUrl(d.url) ? d.url : '';
+        },
+        async () => {
+            const altCat = WAIFU_ALT[category];
+            if (!altCat || altCat === category) return '';
+            const d = await get(`${WAIFU_PICS}/${encodeURIComponent(altCat)}`);
+            return d?.url && isUrl(d.url) ? d.url : '';
+        },
+        async () => {
+            const d = await get(`${OTAKU_GIFS}?reaction=${encodeURIComponent(category)}`);
+            return d?.url && isUrl(d.url) ? d.url : '';
+        },
+    ];
 
-    // 3. waifu.pics alternate mapping (some categories differ)
-    const alt = {
-        happy: 'happy', smile: 'smile', laugh: 'happy',
-        cry: 'cry', sad: 'cry', dance: 'dance', wink: 'wink',
-        wave: 'wave', hug: 'hug', kiss: 'kiss', cuddle: 'cuddle',
-        pat: 'pat', handhold: 'handhold', blush: 'blush',
-        slap: 'slap', punch: 'bonk', kick: 'kick', bite: 'bite',
-        poke: 'poke', nom: 'nom', sleep: 'sleep', yawn: 'sleep',
-        stare: 'stare', smug: 'smug', think: 'think',
-        tickle: 'tickle', pout: 'bully', facepalm: 'bonk',
-        nope: 'bonk', shrug: 'bonk', highfive: 'highfive',
-        thumbsup: 'highfive', yeet: 'yeet'
+    const media = await fetchPlayableGifMedia(providers, { timeoutMs: 14000 });
+    const meta = metaByUrl.get(media.url) || {};
+    return { media, anime: meta.anime, artist: meta.artist };
+}
+
+function resolveEmotionMentions(mek, ctx) {
+    const ctxInfo =
+        mek?.message?.extendedTextMessage?.contextInfo ||
+        mek?.message?.imageMessage?.contextInfo ||
+        mek?.message?.videoMessage?.contextInfo ||
+        null;
+    const mentioned = Array.isArray(ctxInfo?.mentionedJid) ? ctxInfo.mentionedJid : [];
+    const targetJid = mentioned[0] || (ctxInfo?.stanzaId ? ctxInfo?.participant : null);
+    if (!targetJid) return { targetTag: '', mentions: [] };
+    const cleanNum = String(targetJid).split('@')[0].split(':')[0];
+    return {
+        targetTag: cleanNum ? `@${cleanNum}` : '',
+        mentions: [targetJid],
     };
-    if (alt[category] && alt[category] !== category) {
-        try {
-            const d = await get(`${WAIFU_PICS}/${alt[category]}`);
-            if (d?.url && isUrl(d.url)) return { url: d.url };
-        } catch (e) { /* silent */ }
-    }
-
-    return null;
 }
 
 // ═══════════════════════════════════════════
@@ -76,24 +104,25 @@ function emotion(pattern, aliases, category, emoji, caption) {
         filename: __filename
     }, async (conn, mek, m, ctx) => {
         try {
-            const r = await fetchGif(category);
-            if (!r?.url) {
+            const r = await fetchPlayableEmotion(category);
+            if (!r?.media) {
                 return ctx.reply(`❌ *${caption}* GIF unavailable. Dobara try karo.`);
             }
 
-            let cap = `${emoji} ${caption}`;
+            const { targetTag, mentions } = resolveEmotionMentions(mek, ctx);
+            let cap = targetTag ? `${emoji} ${caption} → ${targetTag}` : `${emoji} ${caption}`;
             if (r.anime) cap += `\n📺 ${String(r.anime).slice(0, 80)}`;
             if (r.artist) cap += `\n🎨 ${String(r.artist).slice(0, 60)}`;
 
-            return conn.sendMessage(ctx.from, {
-                video: { url: r.url },
-                gifPlayback: true,
-                caption: cap
-            }, { quoted: mek });
+            return conn.sendMessage(
+                ctx.from,
+                buildBaileysGifMessage(r.media, cap, mentions),
+                { quoted: mek }
+            );
 
         } catch (e) {
             console.warn(`[feelings] ${pattern}:`, e.message);
-            return ctx.reply(`❌ ${caption} GIF fail.`);
+            return ctx.reply(`❌ ${caption} GIF unavailable right now. Please try again.`);
         }
     });
 }
@@ -255,21 +284,22 @@ cmd({
     }
 
     try {
-        const r = await fetchGif(map[name]);
-        if (!r?.url) return ctx.reply('❌ GIF unavailable.');
+        const r = await fetchPlayableEmotion(map[name]);
+        if (!r?.media) return ctx.reply('❌ GIF unavailable.');
 
-        let cap = `💫 *${name.toUpperCase()}*`;
+        const { targetTag, mentions } = resolveEmotionMentions(mek, ctx);
+        let cap = targetTag ? `💫 *${name.toUpperCase()}* → ${targetTag}` : `💫 *${name.toUpperCase()}*`;
         if (r.anime) cap += `\n📺 ${String(r.anime).slice(0, 80)}`;
         if (r.artist) cap += `\n🎨 ${String(r.artist).slice(0, 60)}`;
 
-        return conn.sendMessage(ctx.from, {
-            video: { url: r.url },
-            gifPlayback: true,
-            caption: cap
-        }, { quoted: mek });
+        return conn.sendMessage(
+            ctx.from,
+            buildBaileysGifMessage(r.media, cap, mentions),
+            { quoted: mek }
+        );
 
     } catch (e) {
-        return ctx.reply('❌ Failed.');
+        return ctx.reply('❌ GIF unavailable right now. Please try again.');
     }
 });
 

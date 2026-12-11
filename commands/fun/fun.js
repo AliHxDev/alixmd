@@ -501,42 +501,28 @@ define({
 define({
     pattern: "joke",
     alias: ["jokes", "laugh"],
-    desc: "Get a random joke",
+    desc: "Get a random joke (Urglish for PK/IN bots, English for other countries)",
     category: "fun",
     react: "😂",
     filename: __filename
-}, async (conn, mek, m, { from, reply }) => {
+}, async (conn, mek, m, extra) => {
+    const { from, args, reply } = extra;
     try {
-        let jokes = [
-            "Why don't scientists trust atoms? Because they make up everything! 🧪",
-            "What do you call a fake noodle? An impasta! 🍝",
-            "Why did the scarecrow win an award? Because he was outstanding in his field! 🌾",
-            "What do you call a bear with no teeth? A gummy bear! 🐻",
-            "Why don't eggs tell jokes? They'd crack each other up! 🥚",
-            "How does a penguin build its house? Igloos it together! 🐧",
-            "Why did the math book look so sad? Because it had too many problems! 📚",
-            "What do you call a sleeping bull? A bulldozer! 🐂",
-            "Why can't you give Elsa a balloon? Because she will let it go! 🎈",
-            "What's orange and sounds like a parrot? A carrot! 🥕",
-            "How do you organize a space party? You planet! 🚀",
-            "What do you call a fish with no eyes? A fsh! 🐟",
-            "Why did the bicycle fall over? Because it was two-tired! 🚲",
-            "What do you call a pig that does karate? A pork chop! 🐷",
-            "Why did the coffee file a police report? It got mugged! ☕",
-            "What do you call a cow with no legs? Ground beef! 🐄",
-            "Why did the golfer wear two pairs of pants? In case he got a hole in one! ⛳",
-            "What do you call a belt made of watches? A waist of time! ⌚",
-            "Why did the banana go to the doctor? It wasn't peeling well! 🍌",
-            "What do you call a snowman with a six-pack? An abdominal snowman! ⛄"
-        ];
+        const { getLocalizedJoke } = require('../../utils/jokesEngine');
+        const { joke } = await getLocalizedJoke({
+            sock: conn,
+            extra,
+            args: args || [],
+            chatId: from || mek?.key?.remoteJid,
+            style: 'joke',
+            preferLive: true,
+        });
 
-        let randomJoke = jokes[Math.floor(Math.random() * jokes.length)];
-
-        await reply(boxStyle('Joke', randomJoke, '😂'));
+        await reply(boxStyle('Joke', joke, '😂'));
 
         await conn.sendMessage(from, {
             react: { text: "✅", key: mek.key }
-        });
+        }).catch(() => {});
 
     } catch (error) {
         console.log(error);

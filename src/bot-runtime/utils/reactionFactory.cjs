@@ -1,5 +1,6 @@
 const axios = require('axios');
 const config = require('../config.cjs');
+const { fetchPlayableGifMedia, buildBaileysGifMessage } = require('./gifToMp4.cjs');
 
 function createReactionCommand(opts = {}) {
   const pattern = String(opts.pattern || 'hug').toLowerCase();
@@ -26,15 +27,23 @@ function createReactionCommand(opts = {}) {
       const mentions = [extra.sender, ...(targetJid ? [targetJid] : [])].filter(Boolean);
 
       try {
-        const res = await axios.get(`https://api.waifu.pics/sfw/${encodeURIComponent(gifName)}`, { timeout: 10000 });
-        const imgUrl = res.data?.url;
-        if (imgUrl) {
-          const bufRes = await axios.get(imgUrl, { responseType: 'arraybuffer', timeout: 15000 });
-          const buf = Buffer.from(bufRes.data);
-          if (/\.gif$/i.test(imgUrl)) {
-            return sock.sendMessage(extra.from, { image: buf, caption, mentions }, { quoted: msg });
-          }
-          return sock.sendMessage(extra.from, { image: buf, caption, mentions }, { quoted: msg });
+        const providers = [
+          async () => {
+            const res = await axios.get(`https://nekos.best/api/v2/${encodeURIComponent(gifName)}?amount=1`, { timeout: 10000 });
+            return res.data?.results?.[0]?.url || '';
+          },
+          async () => {
+            const res = await axios.get(`https://api.waifu.pics/sfw/${encodeURIComponent(gifName)}`, { timeout: 10000 });
+            return res.data?.url || '';
+          },
+        ];
+        const media = await fetchPlayableGifMedia(providers, { timeoutMs: 14000 });
+        if (media) {
+          return sock.sendMessage(
+            extra.from,
+            buildBaileysGifMessage(media, caption, mentions),
+            { quoted: msg }
+          );
         }
       } catch {}
 

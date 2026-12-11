@@ -154,16 +154,18 @@ cmd({
   category: 'fun',
   react: '😂',
   filename: __filename,
-}, async (sock, mek, m, { from, reply }) => {
+}, async (sock, mek, m, extra) => {
+  const { from, args, reply } = extra;
   try {
-    const res = await axios.get('https://v2.jokeapi.dev/joke/Any?safe-mode', { timeout: 10000 });
-    const j = res.data || {};
-    let jokeText = '';
-    if (j.type === 'single') {
-      jokeText = j.joke;
-    } else {
-      jokeText = `• ${j.setup}\n\n😂 *${j.delivery}*`;
-    }
+    const { getLocalizedJoke } = require('../../utils/jokesEngine');
+    const { joke: jokeText } = await getLocalizedJoke({
+      sock,
+      extra,
+      args: args || [],
+      chatId: from || mek?.key?.remoteJid,
+      style: 'joke',
+      preferLive: true,
+    });
     const bot = config.botName || 'ALI-MD';
     const out = `╭───❮ 😂 *CLEAN JOKE & PUN* ❯───╮\n│\n│ ${jokeText.replace(/\n/g, '\n│ ')}\n│\n╰─────────────────────────╯\n> ⚡ *Powered by ${bot}*`;
     await sock.sendMessage(from, { text: out }, { quoted: mek });

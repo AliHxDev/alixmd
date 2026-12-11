@@ -76,6 +76,7 @@ const TIOO_YT_ENDPOINT = 'https://backend1.tioo.eu.org/YouTube';
 const TIOO_YTS_ENDPOINT = 'https://backend1.tioo.eu.org/yts';
 const TIOO_PIN_ENDPOINT = 'https://backend1.tioo.eu.org/pinterest';
 const ASWIN_YTV_ENDPOINT = 'https://api-aswin-sparky.koyeb.app/api/downloader/ytv';
+const DAVID_YTMP3_ENDPOINT = 'https://apis.davidcyriltech.my.id/download/ytmp3';
 const YTDOWNLOADER_RESOLVE_ENDPOINT = 'https://ytdownloader.tech/api/resolve';
 const JIOSAAVN_OFFICIAL_API = 'https://www.jiosaavn.com/api.php';
 const SAAVN_SEARCH_ENDPOINT = 'https://saavn.sumit.co/api/search/songs';
@@ -621,7 +622,7 @@ async function resolveArslanYoutubeAudio(targetUrl, metaFromSearch = null, hintQ
   const res = await axios.get('https://arslan-apis-v2.vercel.app/download/ytmp3', {
     params: { url: targetUrl },
     httpsAgent: ipv4FreshAgent,
-    timeout: 5500,
+    timeout: 8000,
     headers: { 'User-Agent': STD_UA },
   });
   const d = res.data?.result;
@@ -641,6 +642,37 @@ async function resolveArslanYoutubeAudio(targetUrl, metaFromSearch = null, hintQ
       audioMime: 'audio/mpeg',
       sourceUrl: targetUrl,
       provider: 'arslan-ytmp3',
+    };
+  }
+  return null;
+}
+
+async function resolveDavidYoutubeAudio(targetUrl, metaFromSearch = null, hintQuery = '') {
+  const vidId = extractYouTubeId(targetUrl);
+  const res = await axios.get(DAVID_YTMP3_ENDPOINT, {
+    params: { url: targetUrl },
+    httpsAgent: ipv4FreshAgent,
+    timeout: 8500,
+    headers: { Accept: 'application/json', 'User-Agent': STD_UA },
+  });
+  const d = res.data?.result || res.data?.data || res.data;
+  const dlUrl = d?.download_url || d?.downloadUrl || d?.download?.url || d?.url;
+  if (typeof dlUrl === 'string' && /^https?:\/\//i.test(dlUrl)) {
+    return {
+      status: true,
+      title: d?.title || metaFromSearch?.title || hintQuery || 'YouTube Audio',
+      author: metaFromSearch?.author?.name || 'Unknown',
+      thumbnail:
+        d?.thumbnail ||
+        metaFromSearch?.thumbnail ||
+        (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : null),
+      duration: metaFromSearch?.timestamp || '',
+      views: metaFromSearch?.views || '',
+      mp3: dlUrl,
+      mp4: null,
+      audioMime: 'audio/mpeg',
+      sourceUrl: targetUrl,
+      provider: 'david-ytmp3',
     };
   }
   return null;
@@ -783,15 +815,12 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
   let metaFromSearch = null;
   const hintQuery = String(options.queryHint || '').trim();
   const excludeUrls = options.excludeUrls instanceof Set ? options.excludeUrls : null;
+  const excludeProviders = options.excludeProviders instanceof Set ? options.excludeProviders : null;
   const isExcluded = (u) => Boolean(excludeUrls && u && excludeUrls.has(String(u)));
+  const isProviderExcluded = (p) => Boolean(excludeProviders && p && excludeProviders.has(String(p)));
 
   if (!extractYouTubeId(targetUrl)) {
-    // If audio is requested for a search query, check official JioSaavn first (~380ms-2.5s)!
-    if (!options.videoOnly) {
-      const fastSaavn = await resolveSaavnAudio(targetUrl, { requireStrongMatch: true }).catch(() => null);
-      if (fastSaavn?.mp3 && !isExcluded(fastSaavn.mp3)) return fastSaavn;
-    }
-
+    // Always search YouTube first so songs match the exact requested track (not random JioSaavn karaoke/sequels)
     try {
       const search = await Promise.race([
         yts(targetUrl).catch(() => null),
@@ -821,19 +850,19 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
           metaFromSearch = vid;
           tiooYtsCircuitOpenUntil = 0;
         } else {
-          tiooYtsCircuitOpenUntil = Date.now() + 300_000;
+          tiooYtsCircuitOpenUntil = Date.now() + 60_000;
         }
       } catch {
-        tiooYtsCircuitOpenUntil = Date.now() + 300_000;
+        tiooYtsCircuitOpenUntil = Date.now() + 60_000;
       }
     }
 
     if (!extractYouTubeId(targetUrl)) {
       if (!options.videoOnly) {
         const saavn = await resolveSaavnAudio(targetUrl, { requireStrongMatch: true }).catch(() => null);
-        if (saavn?.mp3 && !isExcluded(saavn.mp3)) return saavn;
+        if (saavn?.mp3 && !isExcluded(saavn.mp3) && !isProviderExcluded('saavn')) return saavn;
         const audius = await resolveAudiusAudio(targetUrl, { requireStrongMatch: true }).catch(() => null);
-        if (audius?.mp3 && !isExcluded(audius.mp3)) return audius;
+        if (audius?.mp3 && !isExcluded(audius.mp3) && !isProviderExcluded('audius')) return audius;
       }
       throw new Error('No YouTube results found');
     }
@@ -849,7 +878,7 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
   const cachedRes = !options.bypassCache && cacheKey ? getCachedYtResolution(cacheKey) : null;
   if (cachedRes) {
     const cachedStream = options.videoOnly ? cachedRes.mp4 : (cachedRes.mp3 || cachedRes.mp4);
-    if (!isExcluded(cachedStream)) {
+    if (!isExcluded(cachedStream) && !isProviderExcluded(cachedRes.provider)) {
       return cachedRes;
     }
     if (cacheKey) ytResolvedCache.delete(cacheKey);
@@ -897,7 +926,7 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
 
   if (options.videoOnly) {
     const tryDirectFirst = canUseDirectYtDownloader();
-    if (tryDirectFirst) {
+    if (tryDirectFirst && !isProviderExcluded('ytdownloader-direct')) {
       const directVideo = await resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
       if (directVideo?.mp4 && !isExcluded(directVideo.mp4)) {
         if (cacheKey) setCachedYtResolution(cacheKey, directVideo);
@@ -905,29 +934,29 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
       }
     }
 
-    // Circuit-breaker fallback chain: tioo (2.8s cap) -> aswin (4.5s cap) -> direct ytdownloader
-    if (Date.now() >= tiooVideoCircuitOpenUntil) {
+    // Circuit-breaker fallback chain: tioo (5.5s cap) -> aswin (4.5s cap) -> direct ytdownloader
+    if (Date.now() >= tiooVideoCircuitOpenUntil && !isProviderExcluded('tioo')) {
       try {
-        const tiooVid = await fetchTiooOnce(2800);
+        const tiooVid = await fetchTiooOnce(5500);
         if (tiooVid?.mp4 && !isExcluded(tiooVid.mp4)) {
           tiooVideoCircuitOpenUntil = 0;
           if (cacheKey) setCachedYtResolution(cacheKey, tiooVid);
           return tiooVid;
         }
       } catch {}
-      if (!isAxiosMocked()) tiooVideoCircuitOpenUntil = Date.now() + 300_000;
+      if (!isAxiosMocked()) tiooVideoCircuitOpenUntil = Date.now() + 60_000;
     }
 
-    if (Date.now() >= aswinVideoCircuitOpenUntil) {
+    if (Date.now() >= aswinVideoCircuitOpenUntil && !isProviderExcluded('aswin-ytv')) {
       const aswinVideo = await resolveAswinYoutubeVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
       if (aswinVideo?.mp4 && !isExcluded(aswinVideo.mp4)) {
         if (cacheKey) setCachedYtResolution(cacheKey, aswinVideo);
         return aswinVideo;
       }
-      if (!isAxiosMocked()) aswinVideoCircuitOpenUntil = Date.now() + 300_000;
+      if (!isAxiosMocked()) aswinVideoCircuitOpenUntil = Date.now() + 60_000;
     }
 
-    if (canUseDirectYtDownloader()) {
+    if (canUseDirectYtDownloader() && !isProviderExcluded('ytdownloader-direct')) {
       const directVideo = await resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
       if (directVideo?.mp4 && !isExcluded(directVideo.mp4)) {
         if (cacheKey) setCachedYtResolution(cacheKey, directVideo);
@@ -939,37 +968,47 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
     throw new Error('YouTube downloader returned no media stream');
   }
 
-  // Fast path for audio: race direct ytdownloader.tech M4A, Arslan YTMP3, official JioSaavn, and tioo in parallel!
+  // Fast path for exact YouTube audio: race independent YouTube audio servers (never hijack with unrelated Saavn tracks!)
+  // - David Cyril (savetube.vip CDN, live mode)
+  // - Arslan YTMP3 (123tokyo.xyz CDN)
+  // - Tioo YT (ytsdownloader.com CDN, 8.5s timeout so 4-5s responses succeed cleanly)
+  // - ytdownloader.tech direct M4A
   const fastAudioCandidates = [];
-  if (canUseDirectYtDownloader()) {
+  if (!isAxiosMocked() && !isProviderExcluded('david-ytmp3')) {
     fastAudioCandidates.push(
-      resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery).then((d) => {
-        if (!d?.mp3 || isExcluded(d.mp3)) throw new Error('direct m4a empty');
+      resolveDavidYoutubeAudio(targetUrl, metaFromSearch, hintQuery).then((d) => {
+        if (!d?.mp3 || isExcluded(d.mp3)) throw new Error('david mp3 empty');
         return d;
-      }),
-      resolveArslanYoutubeAudio(targetUrl, metaFromSearch, hintQuery).then((a) => {
-        if (!a?.mp3 || isExcluded(a.mp3)) throw new Error('arslan mp3 empty');
-        return a;
       })
     );
   }
-  if (initialQueryCandidate) {
-    fastAudioCandidates.push(
-      resolveSaavnAudio(initialQueryCandidate, { requireStrongMatch: true }).then((s) => {
-        if (!s?.mp3 || isExcluded(s.mp3)) throw new Error('saavn strong empty');
-        return s;
-      })
-    );
+  if (canUseDirectYtDownloader()) {
+    if (!isProviderExcluded('arslan-ytmp3')) {
+      fastAudioCandidates.push(
+        resolveArslanYoutubeAudio(targetUrl, metaFromSearch, hintQuery).then((a) => {
+          if (!a?.mp3 || isExcluded(a.mp3)) throw new Error('arslan mp3 empty');
+          return a;
+        })
+      );
+    }
+    if (!isProviderExcluded('ytdownloader-direct')) {
+      fastAudioCandidates.push(
+        resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery).then((d) => {
+          if (!d?.mp3 || isExcluded(d.mp3)) throw new Error('direct m4a empty');
+          return d;
+        })
+      );
+    }
   }
-  if (!skipTiooForAudio) {
+  if (!skipTiooForAudio && !isProviderExcluded('tioo')) {
     fastAudioCandidates.push(
-      fetchTiooOnce(2800).then((t) => {
+      fetchTiooOnce(8500).then((t) => {
         const streamUrl = t?.mp3 || t?.mp4;
         if (!streamUrl || isExcluded(streamUrl)) throw new Error('tioo excluded/empty');
         return t;
       }).catch((err) => {
         if (!isAxiosMocked() && !String(err?.message || '').includes('excluded')) {
-          tiooAudioCircuitOpenUntil = Date.now() + 300_000;
+          tiooAudioCircuitOpenUntil = Date.now() + 45_000;
         }
         throw err;
       })
@@ -984,31 +1023,43 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
         return fastWinner;
       }
     } catch {
-      if (!isAxiosMocked() && !excludeUrls) tiooAudioCircuitOpenUntil = Date.now() + 300_000;
+      if (!isAxiosMocked() && !excludeUrls && !excludeProviders) {
+        tiooAudioCircuitOpenUntil = Date.now() + 45_000;
+      }
     }
   }
 
-  // On bypassCache/404 retry in live mode, try backup audio APIs (Prince & Hector) before giving up
-  if (!isAxiosMocked() && (options.bypassCache || excludeUrls)) {
-    try {
-      const backupWinner = await Promise.any([
+  // Backup YouTube audio APIs (Prince & Hector) when primary YouTube resolvers fail
+  if (!isAxiosMocked()) {
+    const backupCandidates = [];
+    if (!isProviderExcluded('prince-ytmp3')) {
+      backupCandidates.push(
         resolvePrinceYoutubeAudioLive(targetUrl, metaFromSearch, hintQuery).then((pRes) => {
           if (!pRes?.mp3 || isExcluded(pRes.mp3)) throw new Error('prince empty');
           return pRes;
-        }),
+        })
+      );
+    }
+    if (!isProviderExcluded('hector-ytmp3')) {
+      backupCandidates.push(
         resolveHectorYoutubeAudioLive(targetUrl, metaFromSearch, hintQuery).then((hRes) => {
           if (!hRes?.mp3 || isExcluded(hRes.mp3)) throw new Error('hector empty');
           return hRes;
-        }),
-      ]);
-      if (backupWinner?.mp3) {
-        if (cacheKey) setCachedYtResolution(cacheKey, backupWinner);
-        return backupWinner;
-      }
-    } catch {}
+        })
+      );
+    }
+    if (backupCandidates.length > 0) {
+      try {
+        const backupWinner = await Promise.any(backupCandidates);
+        if (backupWinner?.mp3) {
+          if (cacheKey) setCachedYtResolution(cacheKey, backupWinner);
+          return backupWinner;
+        }
+      } catch {}
+    }
   }
 
-  // Fallback for audio requests when primary race didn't match
+  // Final fallback for audio ONLY when every YouTube audio server failed (strict non-karaoke/non-sequel match)
   let songQuery = initialQueryCandidate;
   if (!songQuery && targetUrl) {
     const oembed = await fetchYoutubeOembedMeta(targetUrl);
@@ -1024,10 +1075,14 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
     }
   }
   if (songQuery) {
-    const saavn = await resolveSaavnAudio(songQuery, { requireStrongMatch: true }).catch(() => null);
-    if (saavn?.mp3 && !isExcluded(saavn.mp3)) return saavn;
-    const audius = await resolveAudiusAudio(songQuery, { requireStrongMatch: true }).catch(() => null);
-    if (audius?.mp3 && !isExcluded(audius.mp3)) return audius;
+    if (!isProviderExcluded('saavn')) {
+      const saavn = await resolveSaavnAudio(songQuery, { requireStrongMatch: true }).catch(() => null);
+      if (saavn?.mp3 && !isExcluded(saavn.mp3)) return saavn;
+    }
+    if (!isProviderExcluded('audius')) {
+      const audius = await resolveAudiusAudio(songQuery, { requireStrongMatch: true }).catch(() => null);
+      if (audius?.mp3 && !isExcluded(audius.mp3)) return audius;
+    }
   }
 
   void lastData;
@@ -2406,6 +2461,7 @@ module.exports = {
   resolveOfficialJioSaavnAudio,
   resolveSaavnAudio,
   resolveArslanYoutubeAudio,
+  resolveDavidYoutubeAudio,
   resolveAudiusAudio,
   cleanSongQuery,
   resolveTikTokLive,
@@ -2418,6 +2474,7 @@ module.exports = {
   TIOO_YT_ENDPOINT,
   TIOO_YTS_ENDPOINT,
   ASWIN_YTV_ENDPOINT,
+  DAVID_YTMP3_ENDPOINT,
   YTDOWNLOADER_RESOLVE_ENDPOINT,
   JIOSAAVN_OFFICIAL_API,
   SAAVN_SEARCH_ENDPOINT,

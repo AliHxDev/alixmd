@@ -170,6 +170,9 @@ function buildAdapterContext(sock, msg, args, extra) {
     reply,
     react,
     botName: extra.botName || config.botName,
+    sessionPhone: extra.sessionPhone || sock?.__sessionPhoneOverride || '',
+    botNumber: extra.botNumber || sock?.user?.id || '',
+    ownerPhone: extra.ownerPhone || '',
     config,
   };
 

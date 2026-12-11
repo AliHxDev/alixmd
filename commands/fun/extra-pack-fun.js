@@ -125,8 +125,9 @@ cmd({
     const tod = require('../../utils/truthOrDareEngine');
     const chatId = ctx?.from || mek?.key?.remoteJid;
     const { mode, customTopic } = tod.parseTruthOrDareArgs(ctx?.args || [], 'hard');
+    const language = tod.resolveTruthOrDareLanguage(ctx?.args || [], conn, ctx, mode);
     const targetPlayer = tod.extractTargetPlayer(mek, ctx);
-    const result = await tod.getTruthOrDare({ type: 'dare', mode, customTopic, chatId });
+    const result = await tod.getTruthOrDare({ type: 'dare', mode, language, customTopic, chatId });
     const text = tod.formatTruthOrDareMessage({
         type: 'dare',
         mode: result.mode,
@@ -153,8 +154,9 @@ cmd({
     const tod = require('../../utils/truthOrDareEngine');
     const chatId = ctx?.from || mek?.key?.remoteJid;
     const { mode, customTopic } = tod.parseTruthOrDareArgs(ctx?.args || [], 'hard');
+    const language = tod.resolveTruthOrDareLanguage(ctx?.args || [], conn, ctx, mode);
     const targetPlayer = tod.extractTargetPlayer(mek, ctx);
-    const result = await tod.getTruthOrDare({ type: 'truth', mode, customTopic, chatId });
+    const result = await tod.getTruthOrDare({ type: 'truth', mode, language, customTopic, chatId });
     const text = tod.formatTruthOrDareMessage({
         type: 'truth',
         mode: result.mode,

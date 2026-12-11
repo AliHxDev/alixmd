@@ -10,6 +10,7 @@
 const axios = require('axios');
 const https = require('https');
 const crypto = require('crypto');
+const { resolveBotFunLanguage, detectExplicitLanguageArg } = require('./regionLanguage.cjs');
 
 const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
 
@@ -42,11 +43,14 @@ const MODE_ALIASES = {
   romantic: 'couple',
   flirt: 'couple',
   urdu: 'urdu',
+  urglish: 'urdu',
+  hinglish: 'urdu',
   roman: 'urdu',
   romanurdu: 'urdu',
   desi: 'urdu',
   hindi: 'urdu',
   pk: 'urdu',
+  in: 'urdu',
 };
 
 const MODE_LABELS = {
@@ -54,7 +58,7 @@ const MODE_LABELS = {
   funny: 'Funny 😂',
   hard: 'Hard 🔥',
   couple: 'Couple 💘',
-  urdu: 'Roman Urdu 🇵🇰',
+  urdu: 'Urglish 🇵🇰🇮🇳',
 };
 
 const CREATIVE_THEMES = [
@@ -116,6 +120,16 @@ const FALLBACK_BANK = {
       'Aakhri baar kis ki Instagram profile ya WhatsApp status chhup kar check kiya tha?',
       'Apna koi aisa secret batao jo is group me kisi ko bhi nahi pata.',
       'Sach batao, kya tumne kabhi is group ko mute karke "busy tha" wala bahana lagaya hai?',
+      'Apne ex ya purane crush ka naam liye bina uske baare me sabse ajeeb baat batao.',
+      'Tumne zindagi me sabse mehangi cheez kaunsi kharidi jiska baad me pachtawa hua?',
+      'Sach batao, kya kabhi kisi ke phone ka password chori se dekhne ki koshish ki hai?',
+      'Agar is chat me kisi ek bande ke saath phone 24 ghante exchange karna ho to kisko choose karoge?',
+      'Tumhara sabse bada jhoot kaunsa tha jo tumne apne ghar walon se bola aur pakde nahi gaye?',
+      'Kaunsa aisa gaana hai jo tum akele me full volume par gaate ho par sab ke samne nahi maante?',
+      'Aakhri baar tum kis baat par itna hanse thay ke pet me dard ho gaya tha?',
+      'Agar tumhe kal se ek superpower mil jaye to mind-reading chuno ge ya time-travel? Kyun?',
+      'Sach batao, kya tumne kabhi kisi ko sirf free khane ya treat ke liye haan bola hai?',
+      'Tumhari sabse ajeeb aadat kaunsi hai jo sirf tumhare kareebi logon ko pata hai?',
     ],
   },
   dare: {
@@ -142,7 +156,7 @@ const FALLBACK_BANK = {
       'Let the person who ran this command choose your WhatsApp sticker reply for the next 3 messages.',
     ],
     urdu: [
-      '10 second ka voice note bhejo jis me apna favourite Urdu/Punjabi gaana ga rahe ho 🎤',
+      '10 second ka voice note bhejo jis me apna favourite Urdu/Punjabi/Hindi gaana ga rahe ho 🎤',
       'Agle 5 messages sirf emojis me bhejo — ek bhi lafz likha to dare fail! 😜',
       'Apne phone ke top 6 recent emojis ka screenshot abhi group me bhejo 📱',
       'Apne se upar message karne wale bande ki tareef me 4 line ki shaayari likho ✍️',
@@ -157,6 +171,15 @@ const FALLBACK_BANK = {
       'Apne WhatsApp About par 1 ghante ke liye "Dared & Survived 🔥" lagao aur screenshot bhejo.',
       'Kisi random sticker ko bhej kar uske peechay ek full filmy kahani banao 🎬',
       'Voice note me ek toote hue charger ko 50,000 rupay me bechne ki full marketing pitch do 💼',
+      'Voice note me cricket commentator ban kar apne kamre ka live match commentary sunao 🏏',
+      'Apne recent chats me 3rd number wale dost ko "Bhai kal ka plan pakka hai na?" bhejo aur reply dikhao 📩',
+      'Agle 5 messages me apna naam le kar third-person me baat karo jaise "Ali ko bhook lagi hai" 😅',
+      'Ek voice note me kisi famous drama ya movie ka emotional dialogue full acting ke saath bolo 🎭',
+      'Apne phone ke charger se 3 lines ka emotional maafi-nama likho kyunki tum 100% par bhi nahi utarte 🔌',
+      'Is chat me kisi ek bande ko bina wajah 2 lines ki royal tareef likho jaise woh badshah ho 👑',
+      'Ek voice note me bina hansi roke 3 baar tezi se bolo: "Kacha papad pakka papad" 👅',
+      'Apne favourite food ke baare me aise likho jaise us se tumhari mohabbat ho 🍛',
+      'Agle 3 messages sirf ulte (reverse) words me ya full CAPS me bhejo 🔊',
     ],
   },
 };
@@ -233,6 +256,8 @@ function parseTruthOrDareArgs(args, defaultMode = 'classic') {
     // Ignore @mentions (handled separately by extractTargetPlayer)
     if (token.startsWith('@')) continue;
     const lower = token.toLowerCase().replace(/[^a-z0-9]/g, '');
+    // Ignore pure language override flags from custom topic
+    if (['en', 'eng', 'english'].includes(lower)) continue;
     if (!modeExplicit && MODE_ALIASES[lower]) {
       mode = MODE_ALIASES[lower];
       modeExplicit = true;
@@ -243,6 +268,13 @@ function parseTruthOrDareArgs(args, defaultMode = 'classic') {
 
   const customTopic = topicParts.join(' ').trim().slice(0, 60);
   return { mode, customTopic };
+}
+
+function resolveTruthOrDareLanguage(args, sock, extra, mode = 'classic') {
+  const explicitLang = detectExplicitLanguageArg(args);
+  if (explicitLang) return explicitLang;
+  if (mode === 'urdu') return 'urglish';
+  return resolveBotFunLanguage(sock, extra);
 }
 
 function extractTargetPlayer(msg, extra) {
@@ -328,8 +360,9 @@ function parseAiBatchResponse(rawText) {
   return results;
 }
 
-function buildAiSystemAndUserPrompt(type, mode, { count = 10, recentItems = [], customTopic = '' } = {}) {
+function buildAiSystemAndUserPrompt(type, mode, { count = 10, recentItems = [], customTopic = '', language = 'english' } = {}) {
   const isTruth = type === 'truth';
+  const isUrglish = language === 'urglish' || mode === 'urdu';
   const themeA = CREATIVE_THEMES[crypto.randomInt(CREATIVE_THEMES.length)];
   const themeB = CREATIVE_THEMES[crypto.randomInt(CREATIVE_THEMES.length)];
   const nonce = crypto.randomBytes(4).toString('hex');
@@ -339,8 +372,12 @@ function buildAiSystemAndUserPrompt(type, mode, { count = 10, recentItems = [], 
     funny: 'Hilarious, witty, playful, comedy-focused, guaranteed to make a WhatsApp group laugh.',
     hard: 'Bold, daring, deeply honest, spicy/savage, high-stakes yet safe and non-harmful.',
     couple: 'Romantic, sweet, flirty, playful crush/couple vibes suitable for partners or crushes.',
-    urdu: 'Write naturally in conversational Roman Urdu (Pakistani/Desi WhatsApp style, e.g. "Sach batao..." / "Voice note bhejo..."). Do NOT use Urdu script, use Roman English letters only.',
+    urdu: 'Engaging, playful, witty Pakistani/Indian WhatsApp friends vibe.',
   };
+
+  const languageLine = isUrglish
+    ? 'LANGUAGE RULE (STRICT): Write EVERY item naturally in conversational Urglish (Roman Urdu / Hinglish using English A-Z letters only, e.g. "Sach batao..." / "Voice note bhejo..."). Do NOT write pure English and do NOT use Urdu/Devanagari script.'
+    : 'LANGUAGE RULE (STRICT): Write EVERY item in natural, clear English.';
 
   const typeDesc = isTruth
     ? 'original Truth questions that spark interesting confessions or stories'
@@ -363,6 +400,7 @@ function buildAiSystemAndUserPrompt(type, mode, { count = 10, recentItems = [], 
   const userPrompt = [
     `Generate ${count} completely fresh, unique ${typeDesc}.`,
     `Style/Mode: ${modeInstructions[mode] || modeInstructions.classic}`,
+    languageLine,
     topicLine,
     avoidSnippet,
     `Session seed: ${nonce}. Return strictly a JSON array of ${count} strings.`,
@@ -432,6 +470,7 @@ async function fetchAiTruthOrDareBatch(type, mode, options = {}) {
     count,
     recentItems: options.recentItems || [],
     customTopic: options.customTopic || '',
+    language: options.language || (mode === 'urdu' ? 'urglish' : 'english'),
   });
 
   // 1. Optional Groq / Gemini API keys if user configured them on Heroku (fastest, unlimited)
@@ -522,9 +561,10 @@ async function fetchLiveApiTruthOrDare(type, mode) {
   return { question, source: 'api' };
 }
 
-function pickFromFallbackBank(type, mode, chatId) {
+function pickFromFallbackBank(type, mode, chatId, language = 'english') {
   const bucket = FALLBACK_BANK[type === 'dare' ? 'dare' : 'truth'];
-  const list = mode === 'urdu' ? bucket.urdu : bucket.english;
+  const isUrglish = language === 'urglish' || mode === 'urdu';
+  const list = isUrglish ? bucket.urdu : bucket.english;
   const unseen = list.filter((q) => !hasChatSeenPrompt(chatId, q));
   const pool = unseen.length > 0 ? unseen : list;
   const picked = pool[crypto.randomInt(pool.length)];
@@ -560,10 +600,10 @@ function popUnseenFromQueue(queueKey, chatId) {
   return null;
 }
 
-function triggerBackgroundRefill(type, mode, recentItems = []) {
-  const queueKey = `${type}:${mode}`;
+function triggerBackgroundRefill(type, mode, recentItems = [], language = 'english') {
+  const queueKey = `${type}:${mode}:${language}`;
   if (inflightRefills.has(queueKey)) return;
-  const job = fetchAiTruthOrDareBatch(type, mode, { count: 10, recentItems, timeout: 9000 })
+  const job = fetchAiTruthOrDareBatch(type, mode, { count: 10, recentItems, timeout: 9000, language })
     .then((items) => enqueueAiItems(queueKey, items))
     .catch(() => {})
     .finally(() => {
@@ -582,13 +622,21 @@ function sleep(ms) {
 async function getTruthOrDare({
   type = 'truth',
   mode = 'classic',
+  language = null,
   customTopic = '',
   chatId = 'global',
   disablePrefetch = false,
 } = {}) {
   const safeType = type === 'dare' ? 'dare' : 'truth';
   const safeMode = VALID_MODES.includes(mode) ? mode : 'classic';
-  const queueKey = `${safeType}:${safeMode}`;
+  const effectiveLang =
+    language === 'urglish' || language === 'english'
+      ? language
+      : safeMode === 'urdu'
+      ? 'urglish'
+      : 'english';
+  const isUrglish = effectiveLang === 'urglish';
+  const queueKey = `${safeType}:${safeMode}:${effectiveLang}`;
   const recentItems = getChatHistorySet(chatId);
 
   // 1. Instant hit (<5ms) from AI prefetch queue (standard modes)
@@ -598,11 +646,12 @@ async function getTruthOrDare({
       recordChatPrompt(chatId, cached);
       const remaining = aiQueues.get(queueKey)?.length || 0;
       if (!disablePrefetch && remaining <= 4) {
-        triggerBackgroundRefill(safeType, safeMode, recentItems);
+        triggerBackgroundRefill(safeType, safeMode, recentItems, effectiveLang);
       }
       return {
         type: safeType,
         mode: safeMode,
+        language: effectiveLang,
         question: cached,
         source: 'ai',
       };
@@ -616,6 +665,7 @@ async function getTruthOrDare({
     count: customTopic ? 2 : 10,
     recentItems,
     customTopic,
+    language: effectiveLang,
     timeout: customTopic ? 5500 : 8500,
   })
     .then((batch) => {
@@ -647,15 +697,13 @@ async function getTruthOrDare({
     return {
       type: safeType,
       mode: safeMode,
+      language: effectiveLang,
       question: chosen,
       source: 'ai',
     };
   };
 
   // 3. Fast hedged race so cold calls NEVER feel slow!
-  //    - Give AI a 120ms head start (instant hit for fast keyed AI or cached tests).
-  //    - If AI fails early OR is still thinking after 120ms, fire TruthOrDareBot live API (~150ms)
-  //      immediately, while AI continues silently in the background to fill the 10-item queue!
   const activeTimers = [];
   let raceSettled = false;
   let wakeHedgeEarly = null;
@@ -680,7 +728,8 @@ async function getTruthOrDare({
     aiPromise.then((batch) => pickFromAiBatch(batch)),
   ];
 
-  if (!disablePrefetch && safeMode !== 'urdu' && !customTopic) {
+  // Only query the English-only TruthOrDareBot live API when language is English
+  if (!disablePrefetch && !isUrglish && !customTopic) {
     raceCandidates.push(
       (async () => {
         await cancellableSleep(120, true);
@@ -692,6 +741,7 @@ async function getTruthOrDare({
           return {
             type: safeType,
             mode: safeMode,
+            language: effectiveLang,
             question: live.question,
             source: 'api',
           };
@@ -703,6 +753,7 @@ async function getTruthOrDare({
           return {
             type: safeType,
             mode: safeMode,
+            language: effectiveLang,
             question: retry.question,
             source: 'api',
           };
@@ -714,16 +765,17 @@ async function getTruthOrDare({
 
   // Soft speed cap for non-custom modes: never keep the user waiting > 1.4s on a slow network
   if (!disablePrefetch && !customTopic) {
-    const softBudgetMs = safeMode === 'urdu' ? 1400 : 1200;
+    const softBudgetMs = isUrglish ? 1400 : 1200;
     raceCandidates.push(
       (async () => {
-        await cancellableSleep(softBudgetMs, safeMode === 'urdu');
+        await cancellableSleep(softBudgetMs, isUrglish);
         if (raceSettled) throw new Error('race settled');
-        const fb = pickFromFallbackBank(safeType, safeMode, chatId);
+        const fb = pickFromFallbackBank(safeType, safeMode, chatId, effectiveLang);
         recordChatPrompt(chatId, fb.question);
         return {
           type: safeType,
           mode: safeMode,
+          language: effectiveLang,
           question: fb.question,
           source: 'fallback',
         };
@@ -736,7 +788,7 @@ async function getTruthOrDare({
   } catch (aggErr) {
     const firstErr = Array.isArray(aggErr?.errors) ? aggErr.errors[0] : aggErr;
     if (!String(firstErr?.message || '').includes('cooldown')) {
-      console.warn(`[truthOrDare] Fallback triggered (${safeType}/${safeMode}):`, firstErr?.message || firstErr);
+      console.warn(`[truthOrDare] Fallback triggered (${safeType}/${safeMode}/${effectiveLang}):`, firstErr?.message || firstErr);
     }
   } finally {
     raceSettled = true;
@@ -744,8 +796,8 @@ async function getTruthOrDare({
     for (const t of activeTimers) clearTimeout(t);
   }
 
-  // 4. Direct live API fallback when disablePrefetch is true or race failed
-  if (safeMode !== 'urdu' && !customTopic) {
+  // 4. Direct live API fallback when disablePrefetch is true or race failed (English only)
+  if (!isUrglish && !customTopic) {
     try {
       const live = await fetchLiveApiTruthOrDare(safeType, safeMode);
       if (live?.question) {
@@ -753,6 +805,7 @@ async function getTruthOrDare({
         return {
           type: safeType,
           mode: safeMode,
+          language: effectiveLang,
           question: live.question,
           source: 'api',
         };
@@ -760,12 +813,13 @@ async function getTruthOrDare({
     } catch {}
   }
 
-  // 5. Guaranteed non-repeating curated fallback bank
-  const fb = pickFromFallbackBank(safeType, safeMode, chatId);
+  // 5. Guaranteed non-repeating curated fallback bank (Urglish for PK/IN, English for others)
+  const fb = pickFromFallbackBank(safeType, safeMode, chatId, effectiveLang);
   recordChatPrompt(chatId, fb.question);
   return {
     type: safeType,
     mode: safeMode,
+    language: effectiveLang,
     question: fb.question,
     source: 'fallback',
   };
@@ -806,12 +860,14 @@ function formatTruthOrDareMessage({
 module.exports = {
   getTruthOrDare,
   parseTruthOrDareArgs,
+  resolveTruthOrDareLanguage,
   extractTargetPlayer,
   parseAiBatchResponse,
   formatTruthOrDareMessage,
   fetchAiTruthOrDareBatch,
   fetchLiveApiTruthOrDare,
   clearTruthOrDareState,
+  FALLBACK_BANK,
   POLLINATIONS_OPENAI_ENDPOINT,
   TRUTH_OR_DARE_API_BASE,
   VALID_MODES,

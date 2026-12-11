@@ -6,6 +6,7 @@
 const {
   getTruthOrDare,
   parseTruthOrDareArgs,
+  resolveTruthOrDareLanguage,
   extractTargetPlayer,
   formatTruthOrDareMessage,
 } = require('../../utils/truthOrDareEngine');
@@ -14,13 +15,14 @@ module.exports = {
   name: 'dare',
   aliases: [],
   category: 'fun',
-  desc: 'Get a fresh AI-generated dare challenge (modes: funny, hard, couple, urdu, or any topic)',
-  usage: 'dare [funny|hard|couple|urdu|topic] [@user]',
+  desc: 'Get a fresh AI-generated dare challenge (Urglish for PK/IN bots, English for other countries)',
+  usage: 'dare [funny|hard|couple|urdu|english|topic] [@user]',
   execute: async (sock, msg, args, extra) => {
     const chatId = extra?.from || msg?.key?.remoteJid;
     const prefix = extra?.prefix || '.';
     try {
       const { mode, customTopic } = parseTruthOrDareArgs(args, 'classic');
+      const language = resolveTruthOrDareLanguage(args, sock, extra, mode);
       const targetPlayer = extractTargetPlayer(msg, extra);
 
       if (sock?.sendMessage && msg?.key) {
@@ -30,6 +32,7 @@ module.exports = {
       const result = await getTruthOrDare({
         type: 'dare',
         mode,
+        language,
         customTopic,
         chatId,
       });
