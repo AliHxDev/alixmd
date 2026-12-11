@@ -341,13 +341,16 @@ function buildSupabaseHeaders(
 
 export function isSupabaseMissingTableError(status: number, bodyText: string): boolean {
   const lower = String(bodyText || '').toLowerCase();
-  return (
-    status === 404 ||
+  if (
     lower.includes('pgrst205') ||
     lower.includes('42p01') ||
     lower.includes('could not find the table') ||
     lower.includes('does not exist')
-  );
+  ) {
+    return true;
+  }
+  // Only treat HTTP 404 as missing table when PostgREST explicitly references the table/schema cache
+  return status === 404 && (lower.includes('schema cache') || lower.includes('relation "'));
 }
 
 export function isSupabaseRlsError(status: number, bodyText: string): boolean {

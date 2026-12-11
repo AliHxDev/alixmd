@@ -11,6 +11,7 @@ import { keepAliveService, registerWhatsAppService, isPlaceholderUrl } from './s
 import { whatsappService, getImageBufferCacheStats } from './src/server/whatsapp.ts';
 import { clusterBalancer } from './src/server/clusterBalancer.ts';
 import { botDb } from './src/server/db.ts';
+import { PROCESS_BOOT_INSTANCE_ID } from './src/server/sessionCloudSync.ts';
 
 dotenv.config({ override: true });
 
@@ -168,6 +169,7 @@ const healthResponse = () => {
     status: 'ok',
     message: 'API Working',
     bot: 'MR ALI MD',
+    instanceId: PROCESS_BOOT_INSTANCE_ID,
     connected: botState.connected,
     connectionState: botState.connectionState,
     activeSessions,

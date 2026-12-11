@@ -546,9 +546,12 @@ export function evaluateForeignVaultTakeover(
   return { treatAsWorker: false, reason: 'owner_unreachable_takeover' };
 }
 
+export const PROCESS_BOOT_INSTANCE_ID = crypto.randomUUID();
+
 export async function probeVaultOwnerHealth(
   ownerUrl: string | null | undefined,
-  timeoutMs = 3500
+  timeoutMs = 3500,
+  selfInstanceId?: string | null
 ): Promise<boolean> {
   const cleanKey = normalizeClusterUrlKey(ownerUrl);
   if (!cleanKey || isEphemeralPreviewOrPlaceholderUrl(cleanKey)) {
@@ -560,7 +563,21 @@ export async function probeVaultOwnerHealth(
       headers: { Accept: 'application/json', 'User-Agent': 'mr-ali-md-vault-probe/1.0' },
       signal: AbortSignal.timeout(Math.max(1000, timeoutMs)),
     });
-    return res.ok || res.status === 401 || res.status === 403;
+    if (res.ok) {
+      if (selfInstanceId) {
+        try {
+          const data = (await res.json()) as { instanceId?: string } | null;
+          if (data?.instanceId && String(data.instanceId) === String(selfInstanceId)) {
+            // Self-ping matched our own running process UUID: this dyno IS the owner node, NOT a worker!
+            return false;
+          }
+        } catch {
+          // Non-JSON 200 response still counts as reachable remote server
+        }
+      }
+      return true;
+    }
+    return res.status === 401 || res.status === 403;
   } catch {
     return false;
   }
@@ -1050,11 +1067,296 @@ export function mergeLegacyGistVaultIntoRedisVault(
   };
 }
 
+const FACTORY_DEFAULT_AUTO_JOIN_INVITE = '0029Vb78kB48kyyJDcRGII1m';
+
+export const FACTORY_DEFAULT_BOT_SETTINGS: Readonly<Record<string, string>> = Object.freeze({
+  bot_name: 'ALI-MD BOT',
+  prefix: '.',
+  owner_name: 'ALI-MD Owner',
+  welcome_msg_enabled: 'true',
+  response_footer: '⚡ Powered by ALI-MD BOT',
+  menu_image_url: '/assets/aistudio/file_00000000de588208b20749b6aeb2ed64_7f8debe1.png',
+  menu_image_enabled: 'true',
+  bot_mode: 'public',
+  keep_alive_enabled: 'true',
+  keep_alive_interval_minutes: '5',
+  custom_pairing_code_enabled: 'false',
+  custom_pairing_code: '',
+  auto_join_on_connect_enabled: 'true',
+  menu_forward_channel_enabled: 'true',
+  menu_forward_channel_link: 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+  menu_forward_channel_jid: '',
+  menu_forward_channel_name: '',
+  menu_forward_channel_server_msg_id: '',
+  render_url: DEFAULT_FALLBACK_RENDER_URL,
+  reset_foreign_channel_jid_v3: 'true',
+  cluster_load_balancer_strategy: 'least_loaded',
+  max_local_sessions: 'auto',
+  is_cluster_worker: 'false',
+  primary_server_url: '',
+  cluster_worker_urls: '',
+});
+
+export function isFactoryDefaultBotSetting(key: string, value: string | undefined | null): boolean {
+  const normalized = String(value ?? '').trim();
+  if (!normalized) return true;
+  if (key === 'render_url') {
+    return (
+      normalizeClusterUrlKey(normalized) === normalizeClusterUrlKey(DEFAULT_FALLBACK_RENDER_URL) ||
+      isEphemeralPreviewOrPlaceholderUrl(normalized)
+    );
+  }
+  const def = FACTORY_DEFAULT_BOT_SETTINGS[key];
+  if (def !== undefined) {
+    return normalized === def;
+  }
+  return false;
+}
+
+function parseSettingTimestampsBlob(
+  settings?: Record<string, string> | null,
+  explicit?: Record<string, number> | null
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  const rawJson = settings?.bot_settings_timestamps_v1;
+  if (rawJson && typeof rawJson === 'string') {
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          const n = Number(v);
+          if (k && Number.isFinite(n) && n > 0) out[k] = n;
+        }
+      }
+    } catch {}
+  }
+  if (explicit && typeof explicit === 'object') {
+    for (const [k, v] of Object.entries(explicit)) {
+      const n = Number(v);
+      if (k && Number.isFinite(n) && n > 0) {
+        out[k] = Math.max(out[k] || 0, n);
+      }
+    }
+  }
+  return out;
+}
+
+function extractNormalizedWorkerUrlList(
+  rawSetting?: string | null,
+  extraList?: string[] | null
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (u?: string | null) => {
+    const clean = normalizeClusterUrlKey(u);
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  };
+  if (typeof rawSetting === 'string' && rawSetting.trim()) {
+    for (const part of rawSetting.split(/[\r\n,;]+/)) {
+      push(part);
+    }
+  }
+  if (Array.isArray(extraList)) {
+    for (const u of extraList) push(u);
+  }
+  return out;
+}
+
+export interface MergeProtectedBotSettingsResult {
+  botSettings: Record<string, string>;
+  settingTimestamps: Record<string, number>;
+  knownWorkerUrls: string[];
+}
+
+/**
+ * Pure non-destructive settings merger that prevents a freshly booted/crashed dyno holding
+ * factory-default SQLite settings from EVER overwriting custom remote bot settings,
+ * Heroku cluster worker URLs, per-session prefs, or Bot Creator accounts.
+ */
+export function mergeProtectedBotSettings(
+  localSettings: Record<string, string> | null | undefined,
+  remoteSettings: Record<string, string> | null | undefined,
+  options?: {
+    localTimestamps?: Record<string, number> | null;
+    remoteTimestamps?: Record<string, number> | null;
+    localKnownWorkerUrls?: string[] | null;
+    remoteKnownWorkerUrls?: string[] | null;
+    explicitlyRemovedWorkerUrls?: Iterable<string> | null;
+    explicitlyClearedAllTenants?: boolean;
+  }
+): MergeProtectedBotSettingsResult {
+  const localMap: Record<string, string> = { ...(localSettings || {}) };
+  const remoteMap: Record<string, string> = { ...(remoteSettings || {}) };
+  const localTsMap = parseSettingTimestampsBlob(localMap, options?.localTimestamps);
+  const remoteTsMap = parseSettingTimestampsBlob(remoteMap, options?.remoteTimestamps);
+
+  const merged: Record<string, string> = {};
+  const mergedTs: Record<string, number> = {};
+
+  // 1. Protect multi-tenant Bot Creator accounts & configs
+  const localTenantSnap = localMap.multi_tenant_platform_snapshot_v1;
+  const remoteTenantSnap = remoteMap.multi_tenant_platform_snapshot_v1;
+  if (remoteTenantSnap && countTenantUsersInSnapshot(remoteTenantSnap) > 0 && !options?.explicitlyClearedAllTenants) {
+    merged.multi_tenant_platform_snapshot_v1 = mergeTenantPlatformSnapshotJson(
+      localTenantSnap,
+      remoteTenantSnap,
+      { allowDeletion: false }
+    );
+    const ts = Math.max(
+      localTsMap.multi_tenant_platform_snapshot_v1 || 0,
+      remoteTsMap.multi_tenant_platform_snapshot_v1 || 0
+    );
+    if (ts > 0) mergedTs.multi_tenant_platform_snapshot_v1 = ts;
+  } else if (localTenantSnap !== undefined) {
+    merged.multi_tenant_platform_snapshot_v1 = localTenantSnap;
+    if (localTsMap.multi_tenant_platform_snapshot_v1) {
+      mergedTs.multi_tenant_platform_snapshot_v1 = localTsMap.multi_tenant_platform_snapshot_v1;
+    }
+  } else if (remoteTenantSnap !== undefined) {
+    merged.multi_tenant_platform_snapshot_v1 = remoteTenantSnap;
+    if (remoteTsMap.multi_tenant_platform_snapshot_v1) {
+      mergedTs.multi_tenant_platform_snapshot_v1 = remoteTsMap.multi_tenant_platform_snapshot_v1;
+    }
+  }
+
+  // 2. Non-destructive Heroku worker server pool merge (honors explicit admin removals only)
+  const removedWorkerSet = new Set<string>();
+  if (options?.explicitlyRemovedWorkerUrls) {
+    for (const u of options.explicitlyRemovedWorkerUrls) {
+      const clean = normalizeClusterUrlKey(u);
+      if (clean) removedWorkerSet.add(clean);
+    }
+  }
+  const localWorkers = extractNormalizedWorkerUrlList(
+    localMap.cluster_worker_urls,
+    options?.localKnownWorkerUrls
+  );
+  const remoteWorkers = extractNormalizedWorkerUrlList(
+    remoteMap.cluster_worker_urls,
+    options?.remoteKnownWorkerUrls
+  );
+  const mergedWorkersSet = new Set<string>();
+  for (const w of remoteWorkers) {
+    if (!removedWorkerSet.has(w)) mergedWorkersSet.add(w);
+  }
+  for (const w of localWorkers) {
+    mergedWorkersSet.add(w);
+  }
+  const knownWorkerUrls = Array.from(mergedWorkersSet);
+  if (knownWorkerUrls.length > 0) {
+    merged.cluster_worker_urls = knownWorkerUrls.join('\n');
+    const ts = Math.max(localTsMap.cluster_worker_urls || 0, remoteTsMap.cluster_worker_urls || 0);
+    if (ts > 0) mergedTs.cluster_worker_urls = ts;
+  } else if (localMap.cluster_worker_urls !== undefined || remoteMap.cluster_worker_urls !== undefined) {
+    merged.cluster_worker_urls = '';
+    const ts = Math.max(localTsMap.cluster_worker_urls || 0, remoteTsMap.cluster_worker_urls || 0);
+    if (ts > 0) mergedTs.cluster_worker_urls = ts;
+  }
+
+  // 3. Protect all remaining bot settings using per-key timestamps + factory-default awareness
+  const allKeys = new Set<string>([...Object.keys(remoteMap), ...Object.keys(localMap)]);
+  allKeys.delete('bot_settings_timestamps_v1');
+  allKeys.delete('multi_tenant_platform_snapshot_v1');
+  allKeys.delete('cluster_worker_urls');
+
+  for (const key of allKeys) {
+    const hasLocal = Object.prototype.hasOwnProperty.call(localMap, key) && localMap[key] !== undefined;
+    const hasRemote = Object.prototype.hasOwnProperty.call(remoteMap, key) && remoteMap[key] !== undefined;
+    const localVal = hasLocal ? String(localMap[key]) : '';
+    const remoteVal = hasRemote ? String(remoteMap[key]) : '';
+    const lTs = localTsMap[key] || 0;
+    const rTs = remoteTsMap[key] || 0;
+
+    if (!hasLocal && hasRemote) {
+      merged[key] = remoteVal;
+      if (rTs > 0) mergedTs[key] = rTs;
+      continue;
+    }
+    if (hasLocal && !hasRemote) {
+      merged[key] = localVal;
+      if (lTs > 0) mergedTs[key] = lTs;
+      continue;
+    }
+    if (localVal === remoteVal) {
+      merged[key] = localVal;
+      const ts = Math.max(lTs, rTs);
+      if (ts > 0) mergedTs[key] = ts;
+      continue;
+    }
+
+    const localIsDefault = isFactoryDefaultBotSetting(key, localVal);
+    const remoteIsDefault = isFactoryDefaultBotSetting(key, remoteVal);
+
+    // Low-priority auto-detected render_url (timestamp <= 1) must never beat a real saved remote render_url
+    if (key === 'render_url' && lTs <= 1 && !remoteIsDefault) {
+      merged[key] = remoteVal;
+      if (rTs > 0) mergedTs[key] = rTs;
+      continue;
+    }
+
+    if (lTs > rTs && !(localIsDefault && !remoteIsDefault && lTs <= 1)) {
+      merged[key] = localVal;
+      if (lTs > 0) mergedTs[key] = lTs;
+    } else if (rTs > lTs) {
+      merged[key] = remoteVal;
+      if (rTs > 0) mergedTs[key] = rTs;
+    } else {
+      // Tie (including both untimestamped / 0 on fresh dyno): never overwrite custom remote setting with factory default!
+      if (localIsDefault && !remoteIsDefault) {
+        merged[key] = remoteVal;
+        if (rTs > 0) mergedTs[key] = rTs;
+      } else if (!localIsDefault && remoteIsDefault) {
+        merged[key] = localVal;
+        if (lTs > 0) mergedTs[key] = lTs;
+      } else if (
+        (key.startsWith('session_prefs_') ||
+          key === 'group_moderation_store_json' ||
+          key === 'group_time_schedules_v1') &&
+        remoteVal.length > localVal.length
+      ) {
+        merged[key] = remoteVal;
+        if (rTs > 0) mergedTs[key] = rTs;
+      } else {
+        merged[key] = localVal;
+        const ts = Math.max(lTs, rTs);
+        if (ts > 0) mergedTs[key] = ts;
+      }
+    }
+  }
+
+  if (Object.keys(mergedTs).length > 0) {
+    merged.bot_settings_timestamps_v1 = JSON.stringify(mergedTs);
+  }
+
+  return {
+    botSettings: merged,
+    settingTimestamps: mergedTs,
+    knownWorkerUrls,
+  };
+}
+
+function isOnlyFactoryDefaultAutoJoins(entries?: VaultAutoJoinEntry[] | null): boolean {
+  if (!Array.isArray(entries) || entries.length === 0) return true;
+  if (entries.length === 1) {
+    const item = entries[0];
+    if (
+      item?.invite_code === FACTORY_DEFAULT_AUTO_JOIN_INVITE ||
+      String(item?.original_link || '').includes(FACTORY_DEFAULT_AUTO_JOIN_INVITE)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Pure non-destructive vault guard applied right before pushing a local MultiSessionVault
  * to Cloud Vault so a freshly booted, partially restored, or single-paired node NEVER erases
- * remote paired WhatsApp sessions, worker server vaults, cluster URLs, custom commands, or
- * Bot Creator accounts (`multi_tenant_platform_snapshot_v1`).
+ * remote paired WhatsApp sessions, worker server vaults, cluster URLs, custom bot settings,
+ * custom commands, auto-joins, or Bot Creator accounts (`multi_tenant_platform_snapshot_v1`).
  */
 export function mergeRemoteVaultProtection(
   localVault: MultiSessionVault,
@@ -1063,6 +1365,7 @@ export function mergeRemoteVaultProtection(
     isResetting?: boolean;
     isWorkerNode?: boolean;
     explicitlyRemovedPhones?: Iterable<string> | null;
+    explicitlyRemovedWorkerUrls?: Iterable<string> | null;
     explicitlyClearedAllTenants?: boolean;
   }
 ): MultiSessionVault {
@@ -1121,54 +1424,166 @@ export function mergeRemoteVaultProtection(
   addWorkerVaults(remoteVault.workerVaults);
   addWorkerVaults(localVault.workerVaults);
 
-  // 3. Union knownWorkerUrls
-  const knownWorkerUrls = Array.from(
-    new Set(
-      [...(remoteVault.knownWorkerUrls || []), ...(localVault.knownWorkerUrls || [])]
-        .map((u) => normalizeClusterUrlKey(u))
-        .filter(Boolean)
-    )
+  // 3 & 4. Protect ALL botSettings + knownWorkerUrls + cluster_worker_urls + Bot Creator accounts
+  const protectedSettings = mergeProtectedBotSettings(
+    localVault.botSettings,
+    remoteVault.botSettings,
+    {
+      localKnownWorkerUrls: localVault.knownWorkerUrls,
+      remoteKnownWorkerUrls: remoteVault.knownWorkerUrls,
+      explicitlyRemovedWorkerUrls: options?.explicitlyRemovedWorkerUrls,
+      explicitlyClearedAllTenants: options?.explicitlyClearedAllTenants,
+    }
   );
 
-  // 4. Protect botSettings: specifically merge multi_tenant_platform_snapshot_v1 & cluster_worker_urls
-  const mergedBotSettings: Record<string, string> = {
-    ...(localVault.botSettings || {}),
-  };
-  const remoteSettings = remoteVault.botSettings || {};
-  const localTenantSnap = mergedBotSettings.multi_tenant_platform_snapshot_v1;
-  const remoteTenantSnap = remoteSettings.multi_tenant_platform_snapshot_v1;
-  if (remoteTenantSnap && countTenantUsersInSnapshot(remoteTenantSnap) > 0) {
-    if (!options?.explicitlyClearedAllTenants) {
-      mergedBotSettings.multi_tenant_platform_snapshot_v1 = mergeTenantPlatformSnapshotJson(
-        localTenantSnap,
-        remoteTenantSnap,
-        { allowDeletion: false }
-      );
+  // 5. Preserve remote autoJoins if local only has empty or factory-default channel
+  const mergedAutoJoins =
+    isOnlyFactoryDefaultAutoJoins(localVault.autoJoins) &&
+    Array.isArray(remoteVault.autoJoins) &&
+    !isOnlyFactoryDefaultAutoJoins(remoteVault.autoJoins)
+      ? remoteVault.autoJoins
+      : localVault.autoJoins ?? remoteVault.autoJoins;
+
+  // 6. Union customCommands, customCategories, and deletedBuiltInCommands safely
+  let mergedCustomCommands = localVault.customCommands;
+  if (Array.isArray(remoteVault.customCommands) && remoteVault.customCommands.length > 0) {
+    if (!Array.isArray(localVault.customCommands) || localVault.customCommands.length === 0) {
+      mergedCustomCommands = remoteVault.customCommands;
+    } else {
+      const cmdMap = new Map<string, VaultCommandEntry>();
+      for (const c of remoteVault.customCommands) {
+        if (c?.name) cmdMap.set(c.name.toLowerCase(), c);
+      }
+      for (const c of localVault.customCommands) {
+        if (!c?.name) continue;
+        const key = c.name.toLowerCase();
+        const prev = cmdMap.get(key);
+        if (!prev || (c.updated_at || 0) >= (prev.updated_at || 0)) {
+          cmdMap.set(key, c);
+        }
+      }
+      mergedCustomCommands = Array.from(cmdMap.values());
     }
   }
-  if (!String(mergedBotSettings.cluster_worker_urls || '').trim() && String(remoteSettings.cluster_worker_urls || '').trim()) {
-    mergedBotSettings.cluster_worker_urls = remoteSettings.cluster_worker_urls;
+
+  let mergedCustomCategories = localVault.customCategories;
+  if (Array.isArray(remoteVault.customCategories) && remoteVault.customCategories.length > 0) {
+    if (!Array.isArray(localVault.customCategories) || localVault.customCategories.length === 0) {
+      mergedCustomCategories = remoteVault.customCategories;
+    } else {
+      const catMap = new Map<string, VaultCategoryEntry>();
+      for (const c of remoteVault.customCategories) {
+        if (c?.name) catMap.set(c.name.toLowerCase(), c);
+      }
+      for (const c of localVault.customCategories) {
+        if (c?.name) catMap.set(c.name.toLowerCase(), c);
+      }
+      mergedCustomCategories = Array.from(catMap.values());
+    }
   }
 
-  // 5. Preserve remote customCommands & customCategories if local is empty
-  const mergedCustomCommands =
-    Array.isArray(localVault.customCommands) && localVault.customCommands.length > 0
-      ? localVault.customCommands
-      : remoteVault.customCommands;
-  const mergedCustomCategories =
-    Array.isArray(localVault.customCategories) && localVault.customCategories.length > 0
-      ? localVault.customCategories
-      : remoteVault.customCategories;
+  const mergedDeletedBuiltIns =
+    Array.isArray(localVault.deletedBuiltInCommands) || Array.isArray(remoteVault.deletedBuiltInCommands)
+      ? Array.from(
+          new Set([
+            ...(remoteVault.deletedBuiltInCommands || []),
+            ...(localVault.deletedBuiltInCommands || []),
+          ])
+        )
+      : localVault.deletedBuiltInCommands;
 
   return {
     ...localVault,
     primaryPhone: localVault.primaryPhone || remoteVault.primaryPhone || null,
-    knownWorkerUrls: knownWorkerUrls.length > 0 ? knownWorkerUrls : localVault.knownWorkerUrls,
+    knownWorkerUrls:
+      protectedSettings.knownWorkerUrls.length > 0
+        ? protectedSettings.knownWorkerUrls
+        : localVault.knownWorkerUrls,
     sessions: mergedSessions,
     workerVaults: Object.keys(mergedWorkerVaults).length > 0 ? mergedWorkerVaults : localVault.workerVaults,
-    botSettings: Object.keys(mergedBotSettings).length > 0 ? mergedBotSettings : localVault.botSettings,
+    botSettings:
+      Object.keys(protectedSettings.botSettings).length > 0
+        ? protectedSettings.botSettings
+        : localVault.botSettings,
+    autoJoins: mergedAutoJoins,
     customCommands: mergedCustomCommands,
     customCategories: mergedCustomCategories,
+    deletedBuiltInCommands: mergedDeletedBuiltIns,
+  };
+}
+
+/**
+ * Pure non-destructive SettingsVault guard applied right before pushing SettingsVault
+ * so a freshly booted dyno NEVER clobbers remote bot settings, Heroku worker URLs, or tenant accounts.
+ */
+export function mergeRemoteSettingsVaultProtection(
+  localVault: SettingsVault,
+  remoteSettingsVault?: SettingsVault | null,
+  remoteMainVault?: MultiSessionVault | null,
+  options?: {
+    isWorkerNode?: boolean;
+    explicitlyRemovedWorkerUrls?: Iterable<string> | null;
+    explicitlyClearedAllTenants?: boolean;
+  }
+): SettingsVault {
+  if (options?.isWorkerNode || (!remoteSettingsVault && !remoteMainVault)) {
+    return localVault;
+  }
+
+  // Combine remote SettingsVault over remote MainVault as the freshest known remote baseline
+  const remoteBaseline = remoteSettingsVault && remoteMainVault
+    ? mergeProtectedBotSettings(remoteSettingsVault.botSettings, remoteMainVault.botSettings, {
+        localTimestamps: remoteSettingsVault.settingTimestamps,
+        localKnownWorkerUrls: remoteSettingsVault.knownWorkerUrls,
+        remoteKnownWorkerUrls: remoteMainVault.knownWorkerUrls,
+      })
+    : remoteSettingsVault
+    ? {
+        botSettings: remoteSettingsVault.botSettings || {},
+        settingTimestamps: parseSettingTimestampsBlob(
+          remoteSettingsVault.botSettings,
+          remoteSettingsVault.settingTimestamps
+        ),
+        knownWorkerUrls: extractNormalizedWorkerUrlList(
+          remoteSettingsVault.botSettings?.cluster_worker_urls,
+          remoteSettingsVault.knownWorkerUrls
+        ),
+      }
+    : {
+        botSettings: remoteMainVault?.botSettings || {},
+        settingTimestamps: parseSettingTimestampsBlob(remoteMainVault?.botSettings),
+        knownWorkerUrls: extractNormalizedWorkerUrlList(
+          remoteMainVault?.botSettings?.cluster_worker_urls,
+          remoteMainVault?.knownWorkerUrls
+        ),
+      };
+
+  const merged = mergeProtectedBotSettings(localVault.botSettings, remoteBaseline.botSettings, {
+    localTimestamps: localVault.settingTimestamps,
+    remoteTimestamps: remoteBaseline.settingTimestamps,
+    localKnownWorkerUrls: localVault.knownWorkerUrls,
+    remoteKnownWorkerUrls: remoteBaseline.knownWorkerUrls,
+    explicitlyRemovedWorkerUrls: options?.explicitlyRemovedWorkerUrls,
+    explicitlyClearedAllTenants: options?.explicitlyClearedAllTenants,
+  });
+
+  return {
+    ...localVault,
+    ownerUrl:
+      localVault.ownerUrl && !isEphemeralPreviewOrPlaceholderUrl(localVault.ownerUrl)
+        ? localVault.ownerUrl
+        : remoteSettingsVault?.ownerUrl || remoteMainVault?.ownerUrl || localVault.ownerUrl || null,
+    ownerAppName:
+      localVault.ownerAppName ||
+      remoteSettingsVault?.ownerAppName ||
+      remoteMainVault?.ownerAppName ||
+      null,
+    knownWorkerUrls: merged.knownWorkerUrls,
+    botSettings: merged.botSettings,
+    settingTimestamps:
+      Object.keys(merged.settingTimestamps).length > 0
+        ? merged.settingTimestamps
+        : localVault.settingTimestamps,
   };
 }
 
@@ -1280,8 +1695,10 @@ export class SessionCloudSyncService {
   private settingsPushInFlight: Promise<boolean> | null = null;
   private lastKnownSessions: Record<string, VaultSessionEntry> = {};
   private explicitlyRemovedPhones = new Set<string>();
+  private explicitlyRemovedWorkerUrls = new Set<string>();
   private lastKnownWorkerVaults: Record<string, WorkerVaultBackupEntry> = {};
   private lastPulledVault: MultiSessionVault | null = null;
+  private lastPulledSettingsVault: SettingsVault | null = null;
   private lastKnownOwnerUrl: string | null = null;
   private lastKnownWorkerUrls: string[] = [];
   private workerNodeFlag = false;
@@ -1319,6 +1736,34 @@ export class SessionCloudSyncService {
 
   public getLastPulledVault(): MultiSessionVault | null {
     return this.lastPulledVault;
+  }
+
+  public getLastPulledSettingsVault(): SettingsVault | null {
+    return this.lastPulledSettingsVault;
+  }
+
+  /**
+   * Tracks explicit admin additions/removals of Heroku cluster worker URLs so intentional deletions
+   * are honored during Cloud Vault merges while accidental empty local state NEVER erases workers.
+   */
+  public recordClusterWorkerListChange(previousUrls: string[], nextUrls: string[]): void {
+    const nextSet = new Set(
+      (nextUrls || []).map((u) => normalizeClusterUrlKey(u)).filter(Boolean)
+    );
+    for (const u of nextSet) {
+      this.explicitlyRemovedWorkerUrls.delete(u);
+    }
+    for (const u of previousUrls || []) {
+      const clean = normalizeClusterUrlKey(u);
+      if (clean && !nextSet.has(clean)) {
+        this.explicitlyRemovedWorkerUrls.add(clean);
+      }
+    }
+    this.lastKnownWorkerUrls = Array.from(nextSet);
+  }
+
+  public getExplicitlyRemovedWorkerUrls(): string[] {
+    return Array.from(this.explicitlyRemovedWorkerUrls);
   }
 
   public recordClusterTopology(meta?: {
@@ -1767,8 +2212,10 @@ export class SessionCloudSyncService {
         const sbRes = await supabaseGetVaultPayload(upstashKey);
         this.supabaseNeedsTable = sbRes.needsTableSetup;
         if (sbRes.needsTableSetup) {
+          this.lastPullFailed = true;
           this.lastError =
             'Supabase table "alix_cloud_vault" not created yet — run the Setup SQL in Supabase SQL Editor once.';
+          return null;
         }
         rawEnvelope = sbRes.payload;
       } else if (provider === 'upstash') {
@@ -2117,6 +2564,7 @@ export class SessionCloudSyncService {
             throw new Error(`Custom Cloud Settings PUT failed (${res.status})`);
           }
         }
+        this.lastPulledSettingsVault = vault;
         return true;
       } catch (err: any) {
         console.warn(`[SessionCloudSync:pushSettings:${provider}] ${err?.message || err}`);
@@ -2147,6 +2595,10 @@ export class SessionCloudSyncService {
       if (provider === 'supabase') {
         const sbRes = await supabaseGetVaultPayload(upstashSettingsKey, process.env, 8000);
         this.supabaseNeedsTable = sbRes.needsTableSetup;
+        if (sbRes.needsTableSetup) {
+          this.lastSettingsPullFailed = true;
+          return null;
+        }
         rawEnvelope = sbRes.payload;
         // Zero-loss fallback: if Supabase Settings Vault is empty and Upstash Redis is still configured,
         // pull Settings Vault from Upstash Redis and copy it directly into Supabase!
@@ -2156,6 +2608,7 @@ export class SessionCloudSyncService {
             if (legacyRaw && legacyRaw.trim() && legacyRaw.trim() !== '{}') {
               const legacyDec = decryptSettingsWithFallbackSecrets(legacyRaw, candidateSecrets);
               if (legacyDec?.vault) {
+                this.lastPulledSettingsVault = legacyDec.vault;
                 this.recordClusterTopology(legacyDec.vault);
                 void this.pushSettingsVault(legacyDec.vault);
                 this.lastSettingsPullFailed = false;
@@ -2215,6 +2668,7 @@ export class SessionCloudSyncService {
         return null;
       }
       if (decrypted.vault) {
+        this.lastPulledSettingsVault = decrypted.vault;
         this.recordClusterTopology(decrypted.vault);
       }
       return decrypted.vault || null;
@@ -2223,6 +2677,41 @@ export class SessionCloudSyncService {
       console.warn(`[SessionCloudSync:pullSettings:${provider}] ${err?.message || err}`);
       return null;
     }
+  }
+
+  /**
+   * Startup-resilient pull with bounded exponential backoff so transient Heroku cold-boot
+   * network/Supabase/Upstash hiccups recover cleanly before settling bootstrap.
+   */
+  public async pullVaultWithRetry(maxAttempts = 3, baseDelayMs = 700): Promise<MultiSessionVault | null> {
+    const attempts = Math.max(1, Math.min(5, Math.floor(maxAttempts)));
+    let result: MultiSessionVault | null = null;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      result = await this.pullVault();
+      if (!this.lastPullFailed) return result;
+      // Do not waste boot time retrying permanent schema/key errors
+      if (this.supabaseNeedsTable || (this.lastError && this.lastError.includes('could not be decrypted'))) {
+        return result;
+      }
+      if (attempt < attempts) {
+        await new Promise((r) => setTimeout(r, Math.max(50, baseDelayMs * attempt)));
+      }
+    }
+    return result;
+  }
+
+  public async pullSettingsVaultWithRetry(maxAttempts = 3, baseDelayMs = 700): Promise<SettingsVault | null> {
+    const attempts = Math.max(1, Math.min(5, Math.floor(maxAttempts)));
+    let result: SettingsVault | null = null;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      result = await this.pullSettingsVault();
+      if (!this.lastSettingsPullFailed) return result;
+      if (this.supabaseNeedsTable) return result;
+      if (attempt < attempts) {
+        await new Promise((r) => setTimeout(r, Math.max(50, baseDelayMs * attempt)));
+      }
+    }
+    return result;
   }
 
   /**

@@ -1828,8 +1828,13 @@ export class BotDatabase {
 
     if (payload.primaryUrl && typeof payload.primaryUrl === 'string' && payload.primaryUrl.trim()) {
       const cleanPrimary = payload.primaryUrl.trim().replace(/\/+$/, '');
-      const selfUrl = String(this.getSettings().render_url || '').trim().replace(/\/+$/, '');
-      if (!selfUrl || cleanPrimary.toLowerCase() !== selfUrl.toLowerCase()) {
+      const currentSettings = this.getSettings();
+      const selfUrl = String(currentSettings.render_url || '').trim().replace(/\/+$/, '');
+      const hasOwnConfiguredWorkers = Boolean(String(currentSettings.cluster_worker_urls || '').trim());
+      if (
+        !hasOwnConfiguredWorkers &&
+        (!selfUrl || cleanPrimary.toLowerCase() !== selfUrl.toLowerCase())
+      ) {
         this.updateSetting('primary_server_url', cleanPrimary);
         this.updateSetting('is_cluster_worker', 'true');
       }

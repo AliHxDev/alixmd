@@ -4,15 +4,20 @@ import {
   SessionCloudSyncService,
   detectCloudVaultProvider,
   encryptVaultPayload,
+  encryptSettingsVaultAsync,
   decryptVaultPayload,
   selectEssentialAuthFiles,
   resolveExplicitGistId,
   getVaultNodeScope,
   isVaultOwnedByAnotherNode,
   evaluateForeignVaultTakeover,
+  probeVaultOwnerHealth,
   evaluateCloudVaultPushSafety,
   mergePreservedVaultSessions,
   mergeRemoteVaultProtection,
+  mergeProtectedBotSettings,
+  mergeRemoteSettingsVaultProtection,
+  FACTORY_DEFAULT_BOT_SETTINGS,
   planVaultSessionRestore,
   hasMeaningfulVaultData,
   resolveVaultEncryptionSecret,
@@ -24,6 +29,7 @@ import {
   type MultiSessionVault,
   type SettingsVault,
 } from './sessionCloudSync.ts';
+import { supabaseGetVaultPayload } from './supabaseVault.ts';
 
 test('selectEssentialAuthFiles preserves creds, Signal keys, LID mappings, and caps pre-keys cleanly', () => {
   const rawFiles: Record<string, string> = {
@@ -1200,6 +1206,346 @@ test('evaluateCloudVaultPushSafety blocks overwrite after failed pull even if 1 
   assert.equal(merged.customCommands?.length, 1);
   const mergedTenants = JSON.parse(merged.botSettings!.multi_tenant_platform_snapshot_v1);
   assert.equal(mergedTenants.users.length, 2, 'Both remote Bot Creators must survive partial local push');
+});
+
+test('mergeProtectedBotSettings & mergeRemoteVaultProtection never let a fresh dyno overwrite custom bot settings, Heroku workers, or custom auto-joins with factory defaults', () => {
+  const now = Date.now();
+  const remoteVault: MultiSessionVault = {
+    version: 1,
+    updatedAt: now - 10_000,
+    primaryPhone: '923001112233',
+    knownWorkerUrls: ['https://worker-1.herokuapp.com', 'https://worker-2.herokuapp.com'],
+    sessions: {
+      '923001112233': {
+        phone: '923001112233',
+        role: 'primary',
+        updatedAt: now - 10_000,
+        files: { 'creds.json': '{"registered":true}' },
+      },
+    },
+    botSettings: {
+      bot_name: 'DARKPRINCE MD',
+      prefix: '!',
+      owner_name: 'DarkPrince',
+      bot_mode: 'private',
+      menu_image_url: 'https://cdn.example.com/custom-menu.jpg',
+      cluster_worker_urls: 'https://worker-1.herokuapp.com\nhttps://worker-2.herokuapp.com',
+      session_prefs_923001112233: JSON.stringify({ autovv: true, antilink: true }),
+      render_url: 'https://my-primary-bot.herokuapp.com',
+    },
+    autoJoins: [
+      {
+        type: 'channel',
+        original_link: 'https://whatsapp.com/channel/CUSTOMCHANNEL12345',
+        invite_code: 'CUSTOMCHANNEL12345',
+        resolved_jid: '120363999999999@newsletter',
+        title: 'Owner Custom Channel',
+        enabled: 1,
+        last_joined_at: now - 10_000,
+        last_status: 'joined',
+        last_error: null,
+        created_at: now - 10_000,
+        updated_at: now - 10_000,
+      },
+    ],
+  };
+
+  // Freshly restarted dyno seeded with factory defaults & empty workers + low-priority auto-detected render_url (ts=1)
+  const freshLocalVault: MultiSessionVault = {
+    version: 1,
+    updatedAt: now,
+    primaryPhone: null,
+    knownWorkerUrls: [],
+    sessions: {},
+    botSettings: {
+      ...FACTORY_DEFAULT_BOT_SETTINGS,
+      render_url: 'https://temp-preview.example.com',
+      bot_settings_timestamps_v1: JSON.stringify({ render_url: 1 }),
+    },
+    autoJoins: [
+      {
+        type: 'channel',
+        original_link: 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+        invite_code: '0029Vb78kB48kyyJDcRGII1m',
+        resolved_jid: null,
+        title: 'Official Default',
+        enabled: 1,
+        last_joined_at: null,
+        last_status: 'pending',
+        last_error: null,
+        created_at: now,
+        updated_at: now,
+      },
+    ],
+  };
+
+  const merged = mergeRemoteVaultProtection(freshLocalVault, remoteVault, {
+    isResetting: false,
+    isWorkerNode: false,
+  });
+
+  assert.equal(merged.botSettings?.bot_name, 'DARKPRINCE MD');
+  assert.equal(merged.botSettings?.prefix, '!');
+  assert.equal(merged.botSettings?.owner_name, 'DarkPrince');
+  assert.equal(merged.botSettings?.bot_mode, 'private');
+  assert.equal(merged.botSettings?.menu_image_url, 'https://cdn.example.com/custom-menu.jpg');
+  assert.equal(merged.botSettings?.render_url, 'https://my-primary-bot.herokuapp.com');
+  assert.ok(merged.botSettings?.session_prefs_923001112233?.includes('autovv'));
+  assert.deepEqual(merged.knownWorkerUrls, [
+    'https://worker-1.herokuapp.com',
+    'https://worker-2.herokuapp.com',
+  ]);
+  assert.equal(
+    merged.botSettings?.cluster_worker_urls,
+    'https://worker-1.herokuapp.com\nhttps://worker-2.herokuapp.com'
+  );
+  assert.equal(merged.autoJoins?.[0]?.invite_code, 'CUSTOMCHANNEL12345');
+  assert.ok(merged.sessions['923001112233'], 'Remote primary session must survive fresh dyno push');
+});
+
+test('mergeRemoteSettingsVaultProtection preserves remote settings & Heroku workers while honoring explicit admin worker removals', () => {
+  const svc = new SessionCloudSyncService();
+  const remoteSettings: SettingsVault = {
+    version: 1,
+    updatedAt: 1000,
+    ownerUrl: 'https://primary.herokuapp.com',
+    knownWorkerUrls: ['https://worker-a.herokuapp.com', 'https://worker-b.herokuapp.com'],
+    botSettings: {
+      bot_name: 'CUSTOM ULTRA BOT',
+      prefix: '#',
+      cluster_worker_urls: 'https://worker-a.herokuapp.com\nhttps://worker-b.herokuapp.com',
+    },
+    settingTimestamps: {
+      bot_name: 1000,
+      prefix: 1000,
+      cluster_worker_urls: 1000,
+    },
+  };
+
+  // Case 1: Fresh dyno with factory defaults & empty workers (NO explicit removal) -> ALL remote settings & workers preserved!
+  const freshPush: SettingsVault = {
+    version: 1,
+    updatedAt: 2000,
+    ownerUrl: DEFAULT_FALLBACK_RENDER_URL,
+    knownWorkerUrls: [],
+    botSettings: {
+      bot_name: 'ALI-MD BOT',
+      prefix: '.',
+      cluster_worker_urls: '',
+    },
+    settingTimestamps: {},
+  };
+
+  const protectedFresh = mergeRemoteSettingsVaultProtection(freshPush, remoteSettings, null, {
+    explicitlyRemovedWorkerUrls: svc.getExplicitlyRemovedWorkerUrls(),
+  });
+  assert.equal(protectedFresh.botSettings.bot_name, 'CUSTOM ULTRA BOT');
+  assert.equal(protectedFresh.botSettings.prefix, '#');
+  assert.deepEqual(protectedFresh.knownWorkerUrls, [
+    'https://worker-a.herokuapp.com',
+    'https://worker-b.herokuapp.com',
+  ]);
+
+  // Case 2: Admin explicitly deletes worker-b and renames bot_name with a newer timestamp -> respected cleanly!
+  svc.recordClusterWorkerListChange(
+    ['https://worker-a.herokuapp.com', 'https://worker-b.herokuapp.com'],
+    ['https://worker-a.herokuapp.com']
+  );
+  const adminEditPush: SettingsVault = {
+    version: 1,
+    updatedAt: 3000,
+    ownerUrl: 'https://primary.herokuapp.com',
+    knownWorkerUrls: ['https://worker-a.herokuapp.com'],
+    botSettings: {
+      bot_name: 'RENAMED BOT V2',
+      prefix: '#',
+      cluster_worker_urls: 'https://worker-a.herokuapp.com',
+    },
+    settingTimestamps: {
+      bot_name: 3000,
+      cluster_worker_urls: 3000,
+    },
+  };
+
+  const protectedEdit = mergeRemoteSettingsVaultProtection(adminEditPush, remoteSettings, null, {
+    explicitlyRemovedWorkerUrls: svc.getExplicitlyRemovedWorkerUrls(),
+  });
+  assert.equal(protectedEdit.botSettings.bot_name, 'RENAMED BOT V2');
+  assert.deepEqual(protectedEdit.knownWorkerUrls, ['https://worker-a.herokuapp.com']);
+  assert.equal(protectedEdit.botSettings.cluster_worker_urls, 'https://worker-a.herokuapp.com');
+});
+
+test('probeVaultOwnerHealth returns false on self-ping matching instanceId to prevent Primary self-lockout as worker', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // 1. Self-ping: /api/health returns our own PROCESS_BOOT_INSTANCE_ID -> must return false (NOT another live server)
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ status: 'ok', instanceId: 'proc-self-uuid-123' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    const selfResult = await probeVaultOwnerHealth(
+      'https://primary-bot.herokuapp.com',
+      2000,
+      'proc-self-uuid-123'
+    );
+    assert.equal(selfResult, false, 'Self-ping must return false so Primary never demotes itself to Worker');
+
+    // 2. Different live server: /api/health returns a DIFFERENT instanceId -> must return true
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ status: 'ok', instanceId: 'proc-other-uuid-999' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    const otherResult = await probeVaultOwnerHealth(
+      'https://primary-bot.herokuapp.com',
+      2000,
+      'proc-self-uuid-123'
+    );
+    assert.equal(otherResult, true, 'Distinct live Primary instanceId must return true');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('pullVaultWithRetry & pullSettingsVaultWithRetry recover automatically after transient startup network/503 failure', async () => {
+  const originalFetch = globalThis.fetch;
+  const savedEnv = { ...process.env };
+  try {
+    process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.example.com';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'retry-test-token';
+    delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    delete process.env.DATABASE_URL;
+    delete process.env.SUPABASE_DB_URL;
+    delete process.env.ADMIN_PASSWORD;
+    delete process.env.SESSION_ENCRYPTION_KEY;
+
+    const sampleVault: MultiSessionVault = {
+      version: 1,
+      updatedAt: Date.now(),
+      primaryPhone: '923001234567',
+      knownWorkerUrls: ['https://worker-retry.herokuapp.com'],
+      sessions: {
+        '923001234567': {
+          phone: '923001234567',
+          role: 'primary',
+          updatedAt: Date.now(),
+          files: { 'creds.json': '{"registered":true}' },
+        },
+      },
+      botSettings: { bot_name: 'RECOVERED BOT' },
+    };
+    const sampleSettings: SettingsVault = {
+      version: 1,
+      updatedAt: Date.now(),
+      knownWorkerUrls: ['https://worker-retry.herokuapp.com'],
+      botSettings: { bot_name: 'RECOVERED BOT', cluster_worker_urls: 'https://worker-retry.herokuapp.com' },
+    };
+
+    const encryptedMain = JSON.stringify(encryptVaultPayload(sampleVault, 'retry-test-token'));
+    const encryptedSettings = JSON.stringify(
+      await encryptSettingsVaultAsync(sampleSettings, 'retry-test-token')
+    );
+
+    let mainCalls = 0;
+    let settingsCalls = 0;
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.includes('settings')) {
+        settingsCalls++;
+        if (settingsCalls === 1) {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        return new Response(JSON.stringify({ result: encryptedSettings }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      mainCalls++;
+      if (mainCalls === 1) {
+        return new Response('Bad Gateway', { status: 502 });
+      }
+      return new Response(JSON.stringify({ result: encryptedMain }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const svc = new SessionCloudSyncService();
+    const [pulledMain, pulledSettings] = await Promise.all([
+      svc.pullVaultWithRetry(3, 50),
+      svc.pullSettingsVaultWithRetry(3, 50),
+    ]);
+
+    assert.equal(mainCalls, 2);
+    assert.equal(settingsCalls, 2);
+    assert.equal(svc.didLastPullFail(), false);
+    assert.equal(svc.didLastSettingsPullFail(), false);
+    assert.equal(pulledMain?.botSettings?.bot_name, 'RECOVERED BOT');
+    assert.equal(pulledSettings?.botSettings?.cluster_worker_urls, 'https://worker-retry.herokuapp.com');
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.env = savedEnv;
+  }
+});
+
+test('supabaseGetVaultPayload throws on generic proxy HTTP 404 (keeping write-protection active) while still detecting genuine PGRST205 missing table', async () => {
+  const originalFetch = globalThis.fetch;
+  const mockEnv: NodeJS.ProcessEnv = {
+    SUPABASE_URL: 'https://demo-proxy-test.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_proxy_test_key',
+  };
+  try {
+    // 1. Generic CDN/proxy 404 (e.g. Supabase project waking up / transient gateway error) -> MUST THROW!
+    globalThis.fetch = (async () =>
+      new Response('<html>404 Not Found - nginx</html>', { status: 404 })) as typeof fetch;
+
+    await assert.rejects(
+      () => supabaseGetVaultPayload('mr_ali_md:session_vault:v1', mockEnv, 3000),
+      /Supabase GET failed \(404\)/
+    );
+
+    // 2. Authentic PostgREST PGRST205 missing table -> returns needsTableSetup=true cleanly
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          code: 'PGRST205',
+          message: "Could not find the table 'public.alix_cloud_vault' in the schema cache",
+        }),
+        { status: 404, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const missingRes = await supabaseGetVaultPayload('mr_ali_md:session_vault:v1', mockEnv, 3000);
+    assert.equal(missingRes.needsTableSetup, true);
+    assert.equal(missingRes.payload, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('mergeProtectedBotSettings honors newer local timestamp edits while preserving untimestamped remote settings', () => {
+  const res = mergeProtectedBotSettings(
+    {
+      bot_name: 'NEW ADMIN NAME',
+      prefix: '.',
+      owner_name: 'ALI-MD Owner',
+    },
+    {
+      bot_name: 'OLD NAME',
+      prefix: '!',
+      owner_name: 'Real Owner',
+    },
+    {
+      localTimestamps: { bot_name: 5000 },
+      remoteTimestamps: { bot_name: 2000, prefix: 2000, owner_name: 2000 },
+    }
+  );
+  assert.equal(res.botSettings.bot_name, 'NEW ADMIN NAME');
+  assert.equal(res.botSettings.prefix, '!');
+  assert.equal(res.botSettings.owner_name, 'Real Owner');
 });
 
 

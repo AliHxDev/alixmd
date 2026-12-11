@@ -48,6 +48,7 @@ import {
   selectClusterNodeForPairing,
 } from './clusterBalancer.ts';
 import { createTenantRouter, tenantPlatform } from './tenantPlatform.ts';
+import { sessionCloudSync } from './sessionCloudSync.ts';
 import { SUPABASE_SETUP_SQL, testSupabaseVaultConnection } from './supabaseVault.ts';
 
 export const apiRouter = Router();
@@ -454,7 +455,12 @@ const handlePairingRequest = async (req: Request, res: Response) => {
     const primaryPublicUrl = resolvePrimaryPublicUrl();
     if (isForwarded && typeof req.body?.primaryOrigin === 'string' && req.body.primaryOrigin.trim()) {
       const incomingPrimary = normalizeWorkerBaseUrl(req.body.primaryOrigin);
-      if (incomingPrimary && (!primaryPublicUrl || incomingPrimary.toLowerCase() !== primaryPublicUrl.toLowerCase())) {
+      const localHasConfiguredWorkers = Boolean(String(settings.cluster_worker_urls || '').trim());
+      if (
+        incomingPrimary &&
+        !localHasConfiguredWorkers &&
+        (!primaryPublicUrl || incomingPrimary.toLowerCase() !== primaryPublicUrl.toLowerCase())
+      ) {
         botDb.updateSetting('primary_server_url', incomingPrimary);
         botDb.updateSetting('is_cluster_worker', 'true');
         void clusterBalancer.ensureSyncedFromPrimary({
@@ -709,7 +715,12 @@ apiRouter.post('/pair/qr', async (req: Request, res: Response) => {
     const primaryPublicUrl = resolvePrimaryPublicUrl();
     if (isForwarded && typeof req.body?.primaryOrigin === 'string' && req.body.primaryOrigin.trim()) {
       const incomingPrimary = normalizeWorkerBaseUrl(req.body.primaryOrigin);
-      if (incomingPrimary && (!primaryPublicUrl || incomingPrimary.toLowerCase() !== primaryPublicUrl.toLowerCase())) {
+      const localHasConfiguredWorkers = Boolean(String(botDb.getSettings().cluster_worker_urls || '').trim());
+      if (
+        incomingPrimary &&
+        !localHasConfiguredWorkers &&
+        (!primaryPublicUrl || incomingPrimary.toLowerCase() !== primaryPublicUrl.toLowerCase())
+      ) {
         botDb.updateSetting('primary_server_url', incomingPrimary);
         botDb.updateSetting('is_cluster_worker', 'true');
         void clusterBalancer.ensureSyncedFromPrimary({
@@ -1108,6 +1119,7 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
     let normalizedRaw = workerUrls;
     if (workerUrls !== undefined) {
       const trimmedInput = workerUrls.trim();
+      const previousWorkers = parseClusterWorkerUrls(settings.cluster_worker_urls, settings.render_url);
       const parsedWithoutSelfFilter = parseClusterWorkerUrls(trimmedInput);
       const cleanedList = parseClusterWorkerUrls(trimmedInput, settings.render_url);
       if (trimmedInput.length > 0 && parsedWithoutSelfFilter.length === 0) {
@@ -1123,6 +1135,7 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
         });
       }
       normalizedRaw = cleanedList.join('\n');
+      sessionCloudSync.recordClusterWorkerListChange(previousWorkers, cleanedList);
       botDb.updateSetting('cluster_worker_urls', normalizedRaw);
     }
 
@@ -1137,7 +1150,7 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
         `Updated Heroku worker pool (${parseClusterWorkerUrls(normalizedRaw || '', settings.render_url).length} worker URLs)`,
         ip
       );
-      await whatsappService.syncAdminStateToCloudVault(4000);
+      await whatsappService.syncAdminStateToCloudVault(6000);
     }
 
     // Push commands, categories & settings to any newly connected or out-of-sync workers immediately
@@ -1587,8 +1600,11 @@ apiRouter.post('/cluster/vault-restore', requireClusterAuth, async (req: Request
       return res.status(400).json({ success: false, error: 'Invalid sessions payload.' });
     }
     if (typeof primaryOrigin === 'string' && primaryOrigin.trim()) {
-      botDb.updateSetting('primary_server_url', primaryOrigin.trim());
-      botDb.updateSetting('is_cluster_worker', 'true');
+      const localHasConfiguredWorkers = Boolean(String(botDb.getSettings().cluster_worker_urls || '').trim());
+      if (!localHasConfiguredWorkers) {
+        botDb.updateSetting('primary_server_url', primaryOrigin.trim());
+        botDb.updateSetting('is_cluster_worker', 'true');
+      }
     }
     if (userSettings && typeof userSettings === 'object' && !Array.isArray(userSettings)) {
       botDb.restoreSettingsSnapshot(userSettings);

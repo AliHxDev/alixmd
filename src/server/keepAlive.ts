@@ -131,7 +131,7 @@ export class KeepAliveService {
       console.log(`[Keep-Alive 24/7] Auto-detected Heroku App URL: ${validation.url}`);
       this.renderUrl = validation.url;
       if (!isPlaceholderUrl(validation.url)) {
-        botDb.updateSetting('render_url', validation.url);
+        botDb.updateSetting('render_url', validation.url, force ? undefined : { timestamp: 1 });
         try {
           this.syncVercelRewrites(validation.url);
         } catch {}
