@@ -3144,21 +3144,89 @@ export class BotDatabase {
     workerUrl: string,
     sessions: Record<string, any>,
     updatedAt = Date.now(),
-    userSettings?: Record<string, string>
+    userSettings?: Record<string, string>,
+    options?: {
+      replace?: boolean;
+      removedPhones?: Iterable<string> | null;
+    }
   ): void {
     const cleanUrl = String(workerUrl || '').trim().replace(/\/+$/, '').toLowerCase();
     if (!cleanUrl || !sessions || typeof sessions !== 'object') return;
-    const compactedSessions = compactWorkerVaultSessions(sessions).sessions;
-    const count = Object.keys(compactedSessions).length;
+    const incomingCompacted = compactWorkerVaultSessions(sessions).sessions;
+    const removedSet = new Set<string>();
+    if (options?.removedPhones) {
+      for (const p of options.removedPhones) {
+        const clean = String(p || '').replace(/\D/g, '');
+        if (clean) removedSet.add(clean);
+      }
+    }
+
     try {
-      const existingSettingsRow = !userSettings
-        ? (this.db
-            .prepare('SELECT user_settings_json FROM worker_vault_backups WHERE worker_url = ?')
-            .get(cleanUrl) as { user_settings_json?: string | null } | undefined)
-        : undefined;
-      const serializedSettings = userSettings
-        ? JSON.stringify(userSettings)
-        : existingSettingsRow?.user_settings_json || null;
+      const existingRow = this.db
+        .prepare('SELECT sessions_json, user_settings_json FROM worker_vault_backups WHERE worker_url = ?')
+        .get(cleanUrl) as { sessions_json?: string | null; user_settings_json?: string | null } | undefined;
+
+      let mergedSessions: Record<string, any> = {};
+      if (options?.replace === true) {
+        mergedSessions = { ...incomingCompacted };
+      } else {
+        // CRITICAL ANTI-WIPE MERGE:
+        // Never allow an empty or partially restored worker push to erase previously backed-up
+        // sessions on this worker unless explicitly listed in removedPhones or replace: true.
+        if (existingRow?.sessions_json) {
+          try {
+            const parsedExisting = JSON.parse(existingRow.sessions_json);
+            if (parsedExisting && typeof parsedExisting === 'object' && !Array.isArray(parsedExisting)) {
+              for (const [phone, entry] of Object.entries(parsedExisting)) {
+                const cleanPhone = String(phone || '').replace(/\D/g, '');
+                if (!cleanPhone || removedSet.has(cleanPhone)) continue;
+                if (entry && typeof entry === 'object') {
+                  mergedSessions[cleanPhone] = entry;
+                }
+              }
+            }
+          } catch {}
+        }
+        for (const [phone, entry] of Object.entries(incomingCompacted)) {
+          const cleanPhone = String(phone || '').replace(/\D/g, '');
+          if (!cleanPhone) continue;
+          const prev = mergedSessions[cleanPhone];
+          if (!prev) {
+            mergedSessions[cleanPhone] = entry;
+          } else {
+            const prevTs = Number(prev?.updatedAt || 0);
+            const nextTs = Number((entry as any)?.updatedAt || 0);
+            if (nextTs >= prevTs || !prev?.files?.['creds.json']) {
+              mergedSessions[cleanPhone] = entry;
+            }
+          }
+        }
+      }
+
+      const finalCompacted = compactWorkerVaultSessions(mergedSessions).sessions;
+      const count = Object.keys(finalCompacted).length;
+
+      let existingUserSettings: Record<string, string> | undefined;
+      if (existingRow?.user_settings_json) {
+        try {
+          const parsedSettings = JSON.parse(existingRow.user_settings_json);
+          if (parsedSettings && typeof parsedSettings === 'object' && !Array.isArray(parsedSettings)) {
+            existingUserSettings = parsedSettings;
+          }
+        } catch {}
+      }
+
+      let mergedUserSettings: Record<string, string> | undefined;
+      if (options?.replace === true) {
+        mergedUserSettings = userSettings && typeof userSettings === 'object' ? userSettings : existingUserSettings;
+      } else if (existingUserSettings || (userSettings && typeof userSettings === 'object')) {
+        mergedUserSettings = {
+          ...(existingUserSettings || {}),
+          ...(userSettings && typeof userSettings === 'object' ? userSettings : {}),
+        };
+      }
+      const serializedSettings = mergedUserSettings ? JSON.stringify(mergedUserSettings) : null;
+
       this.db
         .prepare(
           `INSERT OR REPLACE INTO worker_vault_backups (worker_url, sessions_json, session_count, updated_at, user_settings_json)
@@ -3166,7 +3234,7 @@ export class BotDatabase {
         )
         .run(
           cleanUrl,
-          JSON.stringify(compactedSessions),
+          JSON.stringify(finalCompacted),
           count,
           updatedAt,
           serializedSettings

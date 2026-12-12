@@ -360,7 +360,7 @@ export function mergeClusterServerStates(
   };
 }
 
-class SupabaseHybridVault {
+export class SupabaseHybridVault {
   private pool: Pool | null = null;
   private poolUrl: string | null = null;
   private schemaReady = false;
@@ -405,7 +405,7 @@ class SupabaseHybridVault {
     const config: PoolConfig = {
       connectionString: dbUrl,
       ssl: isLocalHost ? false : { rejectUnauthorized: false },
-      max: 5,
+      max: 3,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,
     };
@@ -624,10 +624,16 @@ class SupabaseHybridVault {
     }
 
     return await this.enqueueWrite(async () => {
-      // Read-Before-Write non-destructive merge so a fresh/restarted dyno NEVER erases Supabase users
+      // Read-Before-Write non-destructive merge so a fresh/restarted dyno NEVER erases Supabase users.
+      // CRITICAL ANTI-WIPE GUARD: If pre-write read verification fails (!pulled.ok), ALWAYS abort
+      // so a restarted dyno with 1 new signup can NEVER overwrite 12+ existing Bot Creator accounts!
       const pulled = await this.pullBotAccounts(env);
-      if (!pulled.ok && countTenantUsersInSnapshot(localSnapshotJson) === 0 && !options?.allowDeletion) {
-        return { ok: false, mergedSnapshotJson: localSnapshotJson, userCount: 0 };
+      if (!pulled.ok) {
+        return {
+          ok: false,
+          mergedSnapshotJson: localSnapshotJson,
+          userCount: countTenantUsersInSnapshot(localSnapshotJson),
+        };
       }
 
       const mergedJson = pulled.snapshotJson
@@ -899,8 +905,10 @@ class SupabaseHybridVault {
     }
 
     return await this.enqueueWrite(async () => {
+      // CRITICAL ANTI-WIPE GUARD: If pre-write read verification fails (!pulled.ok), ALWAYS abort
+      // so a restarted dyno with 1 local server can NEVER overwrite all 9+ saved Heroku worker servers!
       const pulled = await this.pullClusterServers(env);
-      if (!pulled.ok && localState.workerUrls.length === 0 && !options?.allowEmptyOverwrite) {
+      if (!pulled.ok) {
         return { ok: false, mergedState: localState };
       }
 

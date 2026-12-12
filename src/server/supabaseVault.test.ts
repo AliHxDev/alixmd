@@ -6,6 +6,7 @@ import {
   sanitizeSupabaseError,
   buildNormalizedCreatorRowsFromSnapshot,
   mergeClusterServerStates,
+  SupabaseHybridVault,
 } from './supabaseVault';
 
 test('getSupabaseVaultConfig detects Postgres, REST, or hybrid modes cleanly', () => {
@@ -164,3 +165,54 @@ test('mergeClusterServerStates honors explicit worker removal and explicit clear
   assert.deepEqual(afterClear.workerUrls, []);
   assert.equal(afterClear.explicitEmpty, true);
 });
+
+test('SupabaseHybridVault aborts pushBotAccounts and pushClusterServers whenever pre-write read fails even with non-empty local data', async () => {
+  const svc = new SupabaseHybridVault();
+  const fakeEnv = {
+    SUPABASE_URL: 'https://testproj.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-test-key',
+  } as unknown as NodeJS.ProcessEnv;
+
+  let writeAttempts = 0;
+  (svc as any).restRequest = async () => {
+    writeAttempts++;
+    return { ok: true, status: 200, data: [], missingTable: false, errorText: '' };
+  };
+  svc.pullBotAccounts = async () => ({
+    ok: false,
+    snapshotJson: null,
+    userCount: 0,
+    updatedAt: 0,
+  });
+  svc.pullClusterServers = async () => ({
+    ok: false,
+    state: null,
+  });
+
+  // 1. Restarted dyno has 1 local Bot Creator account while Supabase read fails -> MUST ABORT (0 writes)
+  const oneUserSnapshot = JSON.stringify({
+    v: 1,
+    users: [{ id: 'u-new', username: 'newuser', email: 'new@example.com', created_at: 1000, updated_at: 2000 }],
+    configs: [],
+    pages: [],
+    connections: [],
+    sessions: [],
+  });
+  const accRes = await svc.pushBotAccounts(oneUserSnapshot, { allowDeletion: true, env: fakeEnv });
+  assert.equal(accRes.ok, false, 'pushBotAccounts must abort when pre-write read fails');
+  assert.equal(writeAttempts, 0, 'No write request may be issued when pullBotAccounts fails');
+
+  // 2. Restarted dyno has 1 local Heroku server while Supabase read fails -> MUST ABORT (0 writes)
+  const srvRes = await svc.pushClusterServers(
+    {
+      workerUrls: ['https://worker-1.herokuapp.com'],
+      strategy: 'least_loaded',
+      primaryUrl: 'https://primary.herokuapp.com',
+      updatedAt: Date.now(),
+    },
+    { allowEmptyOverwrite: true, env: fakeEnv }
+  );
+  assert.equal(srvRes.ok, false, 'pushClusterServers must abort when pre-write read fails');
+  assert.equal(writeAttempts, 0, 'No write request may be issued when pullClusterServers fails');
+});
+

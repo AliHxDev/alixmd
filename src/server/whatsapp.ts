@@ -1733,7 +1733,7 @@ class WhatsAppService {
       }
 
       if (sessionCloudSync.isConfigured()) {
-        if (vault && Array.isArray(vault.autoJoins)) {
+        if (vault && Array.isArray(vault.autoJoins) && vault.autoJoins.length > 0) {
           try {
             const restoredAutoJoins = botDb.restoreAutoJoinPersistenceSnapshot(vault.autoJoins);
             this.addLog(
@@ -1916,7 +1916,11 @@ class WhatsAppService {
             invalidateMenuImageCache();
             reloadRuntimeDatabaseFromBridge();
           }
-          if (localMirrorVault?.autoJoins && Array.isArray(localMirrorVault.autoJoins)) {
+          if (
+            localMirrorVault?.autoJoins &&
+            Array.isArray(localMirrorVault.autoJoins) &&
+            localMirrorVault.autoJoins.length > 0
+          ) {
             botDb.restoreAutoJoinPersistenceSnapshot(localMirrorVault.autoJoins);
           }
           if (
@@ -2613,7 +2617,7 @@ class WhatsAppService {
     const immediateDecision = evaluateDisconnectAutoClear({
       statusCode,
       consecutiveFailures: this.reconnectAttempts,
-      isShuttingDown: this.isShuttingDown,
+      isShuttingDown: this.isShuttingDown || this.isApplyingVaultRestore,
     });
 
     if (immediateDecision.shouldAutoClear) {
@@ -2627,14 +2631,14 @@ class WhatsAppService {
         'Pairing accepted by WhatsApp! Flushing credentials & finalizing connection...',
         flushCreds
       );
-    } else if (this.isShuttingDown) {
+    } else if (this.isShuttingDown || this.isApplyingVaultRestore) {
       return;
     } else if (!this.isResetting && this.hasRegisteredSession()) {
       this.reconnectAttempts++;
       const retryDecision = evaluateDisconnectAutoClear({
         statusCode,
         consecutiveFailures: this.reconnectAttempts,
-        isShuttingDown: this.isShuttingDown,
+        isShuttingDown: this.isShuttingDown || this.isApplyingVaultRestore,
       });
       if (retryDecision.shouldAutoClear) {
         this.purgePrimarySession(retryDecision.reason);
@@ -3552,12 +3556,22 @@ class WhatsAppService {
     try {
       const sessions = this.exportLocalVaultSessions();
       const userSettings = botDb.exportUserAndGroupSettingsSnapshot();
+      const removedPhones = sessionCloudSync.getExplicitlyRemovedPhones();
+      // Never push a blank empty payload from a cold-booted worker with zero sessions and no explicit removals
+      if (
+        Object.keys(sessions).length === 0 &&
+        removedPhones.length === 0 &&
+        Object.keys(userSettings).length === 0
+      ) {
+        return false;
+      }
       return await clusterBalancer.pushWorkerVaultToPrimary(
         primaryUrl,
         selfUrl,
         sessions,
         timeoutMs,
-        userSettings
+        userSettings,
+        removedPhones
       );
     } catch {
       return false;
@@ -4754,7 +4768,7 @@ class WhatsAppService {
         }
       }
 
-      if (Array.isArray(vault?.autoJoins)) {
+      if (Array.isArray(vault?.autoJoins) && vault.autoJoins.length > 0) {
         restoredAutoJoins = botDb.restoreAutoJoinPersistenceSnapshot(vault.autoJoins);
       }
       if (
@@ -13399,7 +13413,7 @@ class WhatsAppService {
           const immediateDecision = evaluateDisconnectAutoClear({
             statusCode,
             consecutiveFailures: this.secondaryReconnectAttempts.get(targetPhone) || 0,
-            isShuttingDown: this.isShuttingDown,
+            isShuttingDown: this.isShuttingDown || this.isApplyingVaultRestore,
           });
 
           if (immediateDecision.shouldAutoClear) {
@@ -13429,7 +13443,7 @@ class WhatsAppService {
             const retryDecision = evaluateDisconnectAutoClear({
               statusCode,
               consecutiveFailures: nextAttempts,
-              isShuttingDown: this.isShuttingDown,
+              isShuttingDown: this.isShuttingDown || this.isApplyingVaultRestore,
             });
 
             if (retryDecision.shouldAutoClear) {

@@ -929,4 +929,70 @@ test('Multi-tenant Bot Creator snapshot survives fresh empty boot, untimestamped
   }
 });
 
+test('upsertWorkerVaultBackup never wipes saved worker sessions on empty or partial worker restart pushes and honors removedPhones', () => {
+  const dbPath = path.join(os.tmpdir(), `ali-md-worker-merge-${Date.now()}.sqlite`);
+  try {
+    const db = new BotDatabase(dbPath);
+    const workerUrl = 'https://worker-3.herokuapp.com';
+    const baseTs = Date.now() - 10_000;
 
+    // 1. Seed 8 paired sessions + saved userSettings on Worker #3
+    const initialSessions: Record<string, any> = {};
+    for (let i = 1; i <= 8; i++) {
+      const phone = `92300111110${i}`;
+      initialSessions[phone] = {
+        phone,
+        role: i === 1 ? 'primary' : 'secondary',
+        updatedAt: baseTs,
+        files: { 'creds.json': JSON.stringify({ registered: true, me: { id: `${phone}@s.whatsapp.net` } }) },
+      };
+    }
+    db.upsertWorkerVaultBackup(workerUrl, initialSessions, baseTs, {
+      session_prefs_923001111101: '{"autoVv":true}',
+    });
+    assert.equal(db.getWorkerVaultBackup(workerUrl)?.sessionCount, 8);
+
+    // 2. Worker #3 restarts (ephemeral disk wiped) and pushes empty {} -> must NEVER wipe the 8 sessions!
+    db.upsertWorkerVaultBackup(workerUrl, {}, baseTs + 1000);
+    const afterEmptyPush = db.getWorkerVaultBackup(workerUrl);
+    assert.equal(afterEmptyPush?.sessionCount, 8, 'Empty worker push must never wipe saved sessions');
+    assert.equal(afterEmptyPush?.userSettings?.session_prefs_923001111101, '{"autoVv":true}');
+
+    // 3. Before Primary restores the 8, a new user pairs on Worker #3 -> must merge to 9 sessions!
+    db.upsertWorkerVaultBackup(
+      workerUrl,
+      {
+        '923009999999': {
+          phone: '923009999999',
+          role: 'primary',
+          updatedAt: baseTs + 2000,
+          files: { 'creds.json': JSON.stringify({ registered: true, me: { id: '923009999999@s.whatsapp.net' } }) },
+        },
+      },
+      baseTs + 2000,
+      { session_prefs_923009999999: '{"autoStatusView":true}' }
+    );
+    const afterPartialPush = db.getWorkerVaultBackup(workerUrl);
+    assert.equal(afterPartialPush?.sessionCount, 9, 'Partial worker push must merge to 9 sessions instead of wiping 8');
+    assert.ok(afterPartialPush?.sessions['923001111101'], 'Existing session #1 must remain intact');
+    assert.ok(afterPartialPush?.sessions['923009999999'], 'Newly paired session must be added');
+    assert.equal(afterPartialPush?.userSettings?.session_prefs_923001111101, '{"autoVv":true}');
+    assert.equal(afterPartialPush?.userSettings?.session_prefs_923009999999, '{"autoStatusView":true}');
+
+    // 4. Explicit unlink via removedPhones removes ONLY that specific phone
+    db.upsertWorkerVaultBackup(workerUrl, {}, baseTs + 3000, undefined, {
+      removedPhones: ['923001111101'],
+    });
+    const afterExplicitRemove = db.getWorkerVaultBackup(workerUrl);
+    assert.equal(afterExplicitRemove?.sessionCount, 8);
+    assert.equal(afterExplicitRemove?.sessions['923001111101'], undefined);
+    assert.ok(afterExplicitRemove?.sessions['923001111102']);
+    assert.ok(afterExplicitRemove?.sessions['923009999999']);
+
+    db.close();
+  } finally {
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(`${dbPath}${suffix}`)) fs.unlinkSync(`${dbPath}${suffix}`);
+    }
+  }
+});

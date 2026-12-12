@@ -1634,13 +1634,17 @@ class ClusterLoadBalancerService {
     workerUrl: string | null | undefined,
     sessions: Record<string, any>,
     timeoutMs = 4000,
-    userSettings?: Record<string, string>
+    userSettings?: Record<string, string>,
+    removedPhones?: string[]
   ): Promise<boolean> {
     const cleanPrimary = normalizeWorkerBaseUrl(primaryUrl);
     const cleanSelf = normalizeWorkerBaseUrl(workerUrl || '');
     if (!cleanPrimary || !cleanSelf) return false;
     if (cleanPrimary === cleanSelf) return false;
     const reqPath = '/api/cluster/worker-vault';
+    const cleanRemoved = Array.isArray(removedPhones)
+      ? removedPhones.map((p) => String(p || '').replace(/\D/g, '')).filter(Boolean)
+      : [];
     try {
       const authHeaders = createClusterAuthHeaders('POST', reqPath);
       const resp = await axios.post(
@@ -1650,6 +1654,7 @@ class ClusterLoadBalancerService {
           sessions,
           updatedAt: Date.now(),
           ...(userSettings && typeof userSettings === 'object' ? { userSettings } : {}),
+          ...(cleanRemoved.length > 0 ? { removedPhones: cleanRemoved } : {}),
         },
         {
           timeout: Math.max(1000, timeoutMs),

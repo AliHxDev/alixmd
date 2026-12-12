@@ -141,8 +141,37 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
         try {
           const exported = await clusterBalancer.fetchWorkerVaultExport(w.url);
           if (exported.ok && Object.keys(exported.sessions).length > 0) {
+            // Detect sessions backed up on Primary that are missing from this worker (e.g. worker
+            // restarted & got 1 new pairing before Primary finished restoring its previous sessions).
+            const missingSessions: Record<string, any> = {};
+            if (existingBackup?.sessions) {
+              const livePhones = new Set(
+                Object.keys(exported.sessions).map((p) => String(p || '').replace(/\D/g, '')).filter(Boolean)
+              );
+              for (const [savedPhone, savedEntry] of Object.entries(existingBackup.sessions)) {
+                const cleanSaved = String(savedPhone || '').replace(/\D/g, '');
+                if (cleanSaved && !livePhones.has(cleanSaved) && savedEntry?.files?.['creds.json']) {
+                  missingSessions[cleanSaved] = savedEntry;
+                }
+              }
+            }
+            // Non-destructive merge preserves all backed-up sessions while adding new ones
             botDb.upsertWorkerVaultBackup(wKey, exported.sessions, Date.now(), exported.userSettings);
             anyBackupUpdated = true;
+            if (Object.keys(missingSessions).length > 0) {
+              const lastRestore = lastWorkerVaultRestoreAt.get(wKey) || 0;
+              if (now - lastRestore >= 45_000) {
+                lastWorkerVaultRestoreAt.set(wKey, now);
+                try {
+                  await clusterBalancer.pushWorkerVaultRestore(
+                    w.url,
+                    missingSessions,
+                    primaryUrl || undefined,
+                    existingBackup?.userSettings
+                  );
+                } catch {}
+              }
+            }
           }
         } catch {}
       }
@@ -1294,19 +1323,20 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
     let totalSessionsBackedUp = Object.keys(whatsappService.exportLocalVaultSessions()).length;
 
     const onlineWorkers = workers.filter((w) => w.online && w.url);
-    await Promise.all(
-      onlineWorkers.map(async (w) => {
-        const exported = await clusterBalancer.fetchWorkerVaultExport(w.url);
-        if (exported.ok) {
-          const count = Object.keys(exported.sessions).length;
-          if (count > 0) {
-            botDb.upsertWorkerVaultBackup(w.url, exported.sessions, Date.now(), exported.userSettings);
-            totalSessionsBackedUp += count;
-          }
-          backedUpWorkers++;
+    // Fetch worker vaults strictly SEQUENTIALLY so 9+ worker exports never spike V8 heap simultaneously!
+    for (const w of onlineWorkers) {
+      const exported = await clusterBalancer.fetchWorkerVaultExport(w.url);
+      if (exported.ok) {
+        const count = Object.keys(exported.sessions).length;
+        if (count > 0) {
+          botDb.upsertWorkerVaultBackup(w.url, exported.sessions, Date.now(), exported.userSettings);
+          const mergedBackup = botDb.getWorkerVaultBackup(w.url);
+          totalSessionsBackedUp += mergedBackup ? mergedBackup.sessionCount : count;
         }
-      })
-    );
+        backedUpWorkers++;
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
 
     const vaultSaved = await whatsappService.syncAdminStateToCloudVault(15000);
     const cloudVault = whatsappService.getCloudVaultStatus();
@@ -1668,7 +1698,7 @@ apiRouter.post('/cluster/vault-restore', requireClusterAuth, async (req: Request
 
 apiRouter.post('/cluster/worker-vault', requireClusterAuth, (req: Request, res: Response) => {
   try {
-    const { workerUrl, sessions, updatedAt, userSettings } = req.body || {};
+    const { workerUrl, sessions, updatedAt, userSettings, removedPhones } = req.body || {};
     const authorizedUrl = resolveAuthorizedClusterWorkerUrl(
       typeof workerUrl === 'string' ? workerUrl : undefined
     );
@@ -1682,14 +1712,20 @@ apiRouter.post('/cluster/worker-vault', requireClusterAuth, (req: Request, res: 
       userSettings && typeof userSettings === 'object' && !Array.isArray(userSettings)
         ? userSettings
         : undefined;
+    const validRemovedPhones = Array.isArray(removedPhones)
+      ? removedPhones.map((p: any) => String(p || '').replace(/\D/g, '')).filter(Boolean)
+      : undefined;
     const ts = typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? updatedAt : Date.now();
-    botDb.upsertWorkerVaultBackup(authorizedUrl, sessions, ts, validUserSettings);
+    botDb.upsertWorkerVaultBackup(authorizedUrl, sessions, ts, validUserSettings, {
+      removedPhones: validRemovedPhones,
+    });
+    const mergedBackup = botDb.getWorkerVaultBackup(authorizedUrl);
     whatsappService.scheduleCloudVaultSync(1500, true);
     res.json({
       success: true,
       data: {
         workerUrl: authorizedUrl,
-        sessionCount: Object.keys(sessions).length,
+        sessionCount: mergedBackup ? mergedBackup.sessionCount : Object.keys(sessions).length,
       },
     });
   } catch (err: any) {
