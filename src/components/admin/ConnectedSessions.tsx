@@ -246,13 +246,18 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
         const cv = clusterSummary?.cloudVault;
         const isConfigured = cv?.configured === true;
         const providerLabel =
-          cv?.provider === 'github-gist'
+          cv?.provider === 'supabase'
+            ? 'Supabase PostgreSQL'
+            : cv?.provider === 'github-repo'
+            ? 'GitHub Private Repo'
+            : cv?.provider === 'github-gist'
             ? 'GitHub Encrypted Gist'
             : cv?.provider === 'upstash'
             ? 'Upstash Redis'
             : cv?.provider === 'custom-url'
             ? 'Custom Cloud Vault'
             : 'Not Configured';
+        const hasDualMirror = Boolean(cv?.githubMirrorConfigured && cv?.provider !== 'github-repo');
 
         return (
           <div
@@ -283,14 +288,26 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                       ? 'Local SQLite Only — Cloud Backup Not Set'
                       : `Cloud Session Vault Active (${providerLabel})`}
                   </span>
+                  {hasDualMirror && (
+                    <span className="text-[10px] font-extrabold text-emerald-900 bg-emerald-100 border border-emerald-300 px-2 py-0.5 rounded-full">
+                      Dual-Mirror: {cv?.githubRepo || 'GitHub Repo'}
+                    </span>
+                  )}
+                  {cv?.provider === 'github-repo' && cv?.githubRepo && (
+                    <span className="text-[10px] font-mono font-bold text-emerald-800 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-full">
+                      {cv.githubRepo}
+                    </span>
+                  )}
                   {cv?.lastPushAt && (
                     <span className="text-[10px] font-mono font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-full">
                       Synced {new Date(cv.lastPushAt).toLocaleTimeString()}
                     </span>
                   )}
-                  {(cv?.lastMigratedFrom === 'github-gist' || cv?.migrationStatus === 'migrated') && (
+                  {(cv?.lastMigratedFrom === 'github-gist' ||
+                    cv?.lastMigratedFrom === 'upstash' ||
+                    cv?.migrationStatus === 'migrated') && (
                     <span className="text-[10px] font-extrabold text-emerald-800 bg-emerald-100 border border-emerald-300 px-2 py-0.5 rounded-full">
-                      Migrated from GitHub Gist
+                      Migrated from {cv?.lastMigratedFrom === 'upstash' ? 'Upstash Redis' : 'GitHub Gist'}
                     </span>
                   )}
                   {cv?.provider === 'upstash' &&
@@ -320,15 +337,20 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                   ) : cv && !isConfigured ? (
                     <>
                       Heroku wipes local disks on every redeploy. Add{' '}
-                      <code className="font-mono font-bold text-slate-900">UPSTASH_REDIS_REST_URL</code> +{' '}
-                      <code className="font-mono font-bold text-slate-900">UPSTASH_REDIS_REST_TOKEN</code> (or{' '}
-                      <code className="font-mono font-bold text-slate-900">GITHUB_TOKEN</code>) in Server 1
-                      Heroku Config Vars so Server 1 &amp; all worker servers survive every code update automatically.
+                      <code className="font-mono font-bold text-slate-900">GITHUB_TOKEN</code> +{' '}
+                      <code className="font-mono font-bold text-slate-900">GITHUB_BACKUP_REPO</code> (or{' '}
+                      <code className="font-mono font-bold text-slate-900">SUPABASE_URL</code> +{' '}
+                      <code className="font-mono font-bold text-slate-900">SUPABASE_SERVICE_ROLE_KEY</code>) in Server 1
+                      Heroku Config Vars so all sessions, worker servers, settings &amp; Bot Creators survive every restart forever.
                     </>
                   ) : (
                     <>
                       All Baileys keypairs &amp; credentials across Server 1 and worker servers are backed up to{' '}
-                      <span className="font-bold text-slate-800">{providerLabel}</span> and auto-restored on every redeploy.
+                      <span className="font-bold text-slate-800">
+                        {providerLabel}
+                        {hasDualMirror ? ' + GitHub Private Repo Mirror' : ''}
+                      </span>{' '}
+                      and auto-restored on every redeploy.
                     </>
                   )}
                 </span>

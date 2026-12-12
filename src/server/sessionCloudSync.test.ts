@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   SessionCloudSyncService,
   detectCloudVaultProvider,
@@ -13,6 +16,7 @@ import {
   evaluateForeignVaultTakeover,
   probeVaultOwnerHealth,
   evaluateCloudVaultPushSafety,
+  evaluateVaultShrinkGuard,
   mergePreservedVaultSessions,
   mergeRemoteVaultProtection,
   mergeProtectedBotSettings,
@@ -30,6 +34,7 @@ import {
   type SettingsVault,
 } from './sessionCloudSync.ts';
 import { supabaseGetVaultPayload } from './supabaseVault.ts';
+import { clearGitHubRepoVaultCaches } from './githubRepoVault.ts';
 
 test('selectEssentialAuthFiles preserves creds, Signal keys, LID mappings, and caps pre-keys cleanly', () => {
   const rawFiles: Record<string, string> = {
@@ -1547,6 +1552,385 @@ test('mergeProtectedBotSettings honors newer local timestamp edits while preserv
   assert.equal(res.botSettings.prefix, '!');
   assert.equal(res.botSettings.owner_name, 'Real Owner');
 });
+
+test('detectCloudVaultProvider prioritizes supabase -> github-repo -> upstash -> github-gist -> custom-url', () => {
+  assert.equal(
+    detectCloudVaultProvider({
+      SUPABASE_URL: 'https://demo.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_123',
+      GITHUB_TOKEN: 'ghp_123',
+      GITHUB_BACKUP_REPO: 'user/vault',
+    }),
+    'supabase'
+  );
+  assert.equal(
+    detectCloudVaultProvider({
+      GITHUB_TOKEN: 'ghp_123',
+      GITHUB_BACKUP_REPO: 'user/vault',
+      UPSTASH_REDIS_REST_URL: 'https://demo.upstash.io',
+      UPSTASH_REDIS_REST_TOKEN: 'tok_123',
+    }),
+    'github-repo'
+  );
+  assert.equal(
+    detectCloudVaultProvider({
+      GITHUB_TOKEN: 'ghp_123',
+    }),
+    'github-gist'
+  );
+});
+
+test('GitHub Private Repo Vault round-trip encrypts payload, writes non-secret manifest, and falls back to last-known-good snapshot', async () => {
+  clearGitHubRepoVaultCaches();
+  const savedEnv = { ...process.env };
+  const originalFetch = globalThis.fetch;
+
+  // In-memory mock GitHub Repo store (path -> { content, sha })
+  const repoFiles = new Map<string, { content: string; sha: string }>();
+  let shaSeq = 1;
+
+  try {
+    delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    delete process.env.SUPABASE_DB_URL;
+    delete process.env.DATABASE_URL;
+    delete process.env.UPSTASH_REDIS_REST_URL;
+    delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    process.env.GITHUB_TOKEN = 'ghp_repo_vault_secret_123';
+    process.env.GITHUB_BACKUP_REPO = 'alixowner/alixbot-private-vault';
+    process.env.ADMIN_PASSWORD = 'super-vault-password';
+
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url === 'https://api.github.com/repos/alixowner/alixbot-private-vault' && method === 'GET') {
+        return new Response(JSON.stringify({ private: true, default_branch: 'main' }), { status: 200 });
+      }
+      const match = url.match(/\/contents\/([^?]+)/);
+      if (match) {
+        const filePath = decodeURIComponent(match[1]);
+        if (method === 'GET') {
+          const item = repoFiles.get(filePath);
+          if (!item) return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+          return new Response(
+            JSON.stringify({
+              sha: item.sha,
+              content: Buffer.from(item.content, 'utf-8').toString('base64'),
+              encoding: 'base64',
+            }),
+            { status: 200 }
+          );
+        }
+        if (method === 'PUT') {
+          const body = JSON.parse(String(init?.body || '{}'));
+          const decoded = Buffer.from(body.content, 'base64').toString('utf-8');
+          const nextSha = `sha_${shaSeq++}`;
+          repoFiles.set(filePath, { content: decoded, sha: nextSha });
+          return new Response(
+            JSON.stringify({ content: { sha: nextSha }, commit: { sha: `commit_${nextSha}` } }),
+            { status: 200 }
+          );
+        }
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch;
+
+    const svc = new SessionCloudSyncService();
+    assert.equal(svc.getProvider(), 'github-repo');
+
+    const sampleVault: MultiSessionVault = {
+      version: 1,
+      updatedAt: 1765000000000,
+      primaryPhone: '923001112233',
+      ownerUrl: 'https://main-bot.herokuapp.com',
+      knownWorkerUrls: ['https://worker-a.herokuapp.com', 'https://worker-b.herokuapp.com'],
+      sessions: {
+        '923001112233': {
+          phone: '923001112233',
+          role: 'primary',
+          updatedAt: 1765000000000,
+          files: { 'creds.json': '{"registered":true,"secretNoise":"sensitive_key_xyz"}' },
+        },
+      },
+      botSettings: {
+        bot_name: 'DARKPRINCE MD',
+        cluster_worker_urls: 'https://worker-a.herokuapp.com\nhttps://worker-b.herokuapp.com',
+        multi_tenant_platform_snapshot_v1: JSON.stringify({
+          v: 1,
+          updatedAt: 1765000000000,
+          users: [{ id: 'u1', username: 'creator1', email: 'creator1@example.com' }],
+          configs: [],
+          pages: [],
+          connections: [],
+        }),
+      },
+    };
+
+    const pushed = await svc.pushVault(sampleVault);
+    assert.equal(pushed, true);
+
+    const rawVaultFile = repoFiles.get('alix-vault/vault-primary.enc.json')?.content || '';
+    const rawLkgFile = repoFiles.get('alix-vault/last-known-good-primary.enc.json')?.content || '';
+    const rawManifestFile = repoFiles.get('alix-vault/manifest-primary.json')?.content || '';
+
+    assert.ok(rawVaultFile.includes('"aes-256-gcm+gzip"'));
+    assert.equal(rawVaultFile.includes('923001112233'), false, 'Encrypted vault must not expose plaintext phone');
+    assert.equal(rawVaultFile.includes('sensitive_key_xyz'), false, 'Encrypted vault must not expose plaintext creds');
+    assert.ok(rawLkgFile.includes('"aes-256-gcm+gzip"'), 'Must write monotonic last-known-good snapshot');
+
+    // Verify manifest contains aggregate counts ONLY (zero PII / secrets)
+    const manifest = JSON.parse(rawManifestFile);
+    assert.equal(manifest.sessionCount, 1);
+    assert.equal(manifest.workerServerCount, 2);
+    assert.equal(manifest.tenantCount, 1);
+    assert.equal(rawManifestFile.includes('923001112233'), false, 'Manifest must never leak phone numbers');
+    assert.equal(rawManifestFile.includes('creator1@example.com'), false, 'Manifest must never leak emails');
+
+    // Simulate main vault file getting corrupted/emptied -> must recover automatically from last-known-good!
+    repoFiles.set('alix-vault/vault-primary.enc.json', { content: '{}', sha: 'corrupt_sha' });
+    const freshSvc = new SessionCloudSyncService();
+    const recovered = await freshSvc.pullVault();
+    assert.ok(recovered, 'Must recover from last-known-good snapshot when main file is empty');
+    assert.equal(recovered!.primaryPhone, '923001112233');
+    assert.equal(recovered!.botSettings?.bot_name, 'DARKPRINCE MD');
+    assert.deepEqual(recovered!.knownWorkerUrls, [
+      'https://worker-a.herokuapp.com',
+      'https://worker-b.herokuapp.com',
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.env = savedEnv;
+  }
+});
+
+test('Dual-Mirror redundancy writes to both Supabase & GitHub Repo and recovers automatically when Supabase fails', async () => {
+  clearGitHubRepoVaultCaches();
+  const savedEnv = { ...process.env };
+  const originalFetch = globalThis.fetch;
+
+  const repoFiles = new Map<string, { content: string; sha: string }>();
+  let supabaseRows = new Map<string, string>();
+  let supabaseDown = false;
+  let shaSeq = 1;
+
+  try {
+    process.env.SUPABASE_URL = 'https://dual-mirror-test.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_dual_mirror_key';
+    process.env.GITHUB_TOKEN = 'ghp_dual_mirror_token_456';
+    process.env.GITHUB_BACKUP_REPO = 'alixowner/alixbot-mirror';
+    process.env.ADMIN_PASSWORD = 'dual-mirror-admin-pass';
+
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+
+      // Supabase REST mock
+      if (url.startsWith('https://dual-mirror-test.supabase.co/rest/v1/')) {
+        if (supabaseDown) {
+          return new Response('Supabase Paused / 503', { status: 503 });
+        }
+        if (method === 'POST') {
+          const payload = JSON.parse(String(init?.body || '{}'));
+          const row = Array.isArray(payload) ? payload[0] : payload;
+          if (row?.vault_key && row?.payload) {
+            supabaseRows.set(row.vault_key, row.payload);
+          }
+          return new Response(JSON.stringify([row]), { status: 201 });
+        }
+        if (method === 'GET') {
+          const keyMatch = url.match(/vault_key=eq\.([^&]+)/);
+          const key = keyMatch ? decodeURIComponent(keyMatch[1]) : '';
+          const payload = supabaseRows.get(key);
+          return new Response(JSON.stringify(payload ? [{ payload }] : []), { status: 200 });
+        }
+      }
+
+      // GitHub Repo API mock
+      if (url === 'https://api.github.com/repos/alixowner/alixbot-mirror' && method === 'GET') {
+        return new Response(JSON.stringify({ private: true, default_branch: 'main' }), { status: 200 });
+      }
+      const ghMatch = url.match(/\/contents\/([^?]+)/);
+      if (ghMatch) {
+        const filePath = decodeURIComponent(ghMatch[1]);
+        if (method === 'GET') {
+          const item = repoFiles.get(filePath);
+          if (!item) return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+          return new Response(
+            JSON.stringify({
+              sha: item.sha,
+              content: Buffer.from(item.content, 'utf-8').toString('base64'),
+              encoding: 'base64',
+            }),
+            { status: 200 }
+          );
+        }
+        if (method === 'PUT') {
+          const body = JSON.parse(String(init?.body || '{}'));
+          const decoded = Buffer.from(body.content, 'base64').toString('utf-8');
+          const nextSha = `msha_${shaSeq++}`;
+          repoFiles.set(filePath, { content: decoded, sha: nextSha });
+          return new Response(
+            JSON.stringify({ content: { sha: nextSha }, commit: { sha: `mcommit_${nextSha}` } }),
+            { status: 200 }
+          );
+        }
+      }
+
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch;
+
+    const svc = new SessionCloudSyncService();
+    assert.equal(svc.getProvider(), 'supabase');
+    assert.equal(svc.getStatus().githubMirrorConfigured, true);
+
+    const vault: MultiSessionVault = {
+      version: 1,
+      updatedAt: 1766000000000,
+      primaryPhone: '923445556677',
+      knownWorkerUrls: ['https://worker-dual.herokuapp.com'],
+      sessions: {
+        '923445556677': {
+          phone: '923445556677',
+          role: 'primary',
+          updatedAt: 1766000000000,
+          files: { 'creds.json': '{"registered":true}' },
+        },
+      },
+      botSettings: { bot_name: 'DUAL MIRROR BOT' },
+    };
+
+    const ok = await svc.pushVault(vault);
+    assert.equal(ok, true);
+    assert.ok(supabaseRows.size > 0, 'Primary Supabase must receive vault');
+    assert.ok(repoFiles.has('alix-vault/vault-primary.enc.json'), 'GitHub Repo Mirror must ALSO receive vault');
+
+    // Now simulate total Supabase outage -> cold boot dyno MUST recover from GitHub Private Repo!
+    supabaseDown = true;
+    const coldBootSvc = new SessionCloudSyncService();
+    const recovered = await coldBootSvc.pullVault();
+    assert.ok(recovered, 'Must automatically recover from GitHub Repo mirror during Supabase outage');
+    assert.equal(coldBootSvc.didLastPullFail(), false);
+    assert.equal(recovered!.primaryPhone, '923445556677');
+    assert.equal(recovered!.botSettings?.bot_name, 'DUAL MIRROR BOT');
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.env = savedEnv;
+  }
+});
+
+test('evaluateVaultShrinkGuard blocks unexplained session, worker, and tenant wipes while honoring explicit removals', () => {
+  const remote: MultiSessionVault = {
+    version: 1,
+    updatedAt: 1000,
+    primaryPhone: '923001112233',
+    knownWorkerUrls: ['https://w1.herokuapp.com', 'https://w2.herokuapp.com'],
+    sessions: {
+      '923001112233': {
+        phone: '923001112233',
+        role: 'primary',
+        updatedAt: 1000,
+        files: { 'creds.json': '{"registered":true}' },
+      },
+      '923004445566': {
+        phone: '923004445566',
+        role: 'secondary',
+        updatedAt: 1000,
+        files: { 'creds.json': '{"registered":true}' },
+      },
+    },
+    botSettings: {
+      cluster_worker_urls: 'https://w1.herokuapp.com\nhttps://w2.herokuapp.com',
+      multi_tenant_platform_snapshot_v1: JSON.stringify({
+        v: 1,
+        users: [{ id: 'u1' }, { id: 'u2' }],
+      }),
+    },
+  };
+
+  // Unexplained drop of sessions -> BLOCKED
+  const droppedSession = evaluateVaultShrinkGuard({
+    outgoing: { ...remote, sessions: { '923001112233': remote.sessions['923001112233'] } },
+    remoteBaseline: remote,
+    explicitlyRemovedPhones: [],
+  });
+  assert.equal(droppedSession.blocked, true);
+
+  // Explicit removal of 923004445566 -> ALLOWED
+  const explicitRemoval = evaluateVaultShrinkGuard({
+    outgoing: { ...remote, sessions: { '923001112233': remote.sessions['923001112233'] } },
+    remoteBaseline: remote,
+    explicitlyRemovedPhones: ['923004445566'],
+  });
+  assert.equal(explicitRemoval.blocked, false);
+
+  // Unexplained wipe of Heroku worker URLs -> BLOCKED
+  const wipedWorkers = evaluateVaultShrinkGuard({
+    outgoing: {
+      ...remote,
+      knownWorkerUrls: [],
+      botSettings: { ...remote.botSettings, cluster_worker_urls: '' },
+    },
+    remoteBaseline: remote,
+    explicitlyRemovedWorkerUrls: [],
+  });
+  assert.equal(wipedWorkers.blocked, true);
+
+  // Unexplained wipe of Bot Creator tenant accounts -> BLOCKED
+  const wipedTenants = evaluateVaultShrinkGuard({
+    outgoing: {
+      ...remote,
+      botSettings: {
+        ...remote.botSettings,
+        multi_tenant_platform_snapshot_v1: JSON.stringify({ v: 1, users: [] }),
+      },
+    },
+    remoteBaseline: remote,
+    explicitlyClearedAllTenants: false,
+  });
+  assert.equal(wipedTenants.blocked, true);
+});
+
+test('local encrypted disaster-recovery mirror round-trips vault and settings atomically', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alixbot-mirror-'));
+  try {
+    const svc = new SessionCloudSyncService();
+    const vault: MultiSessionVault = {
+      version: 1,
+      updatedAt: 1767000000000,
+      primaryPhone: '923112223344',
+      knownWorkerUrls: ['https://w-local.herokuapp.com'],
+      sessions: {
+        '923112223344': {
+          phone: '923112223344',
+          role: 'primary',
+          updatedAt: 1767000000000,
+          files: { 'creds.json': '{"registered":true}' },
+        },
+      },
+      botSettings: { bot_name: 'LOCAL MIRROR BOT' },
+    };
+    const settingsVault: SettingsVault = {
+      version: 1,
+      updatedAt: 1767000000000,
+      botSettings: { bot_name: 'LOCAL MIRROR BOT', prefix: '!' },
+    };
+
+    assert.equal(svc.writeLocalEncryptedVaultMirror(vault, tmpDir), true);
+    assert.equal(svc.writeLocalEncryptedSettingsMirror(settingsVault, tmpDir), true);
+
+    const restoredVault = svc.readLocalEncryptedVaultMirror(tmpDir);
+    const restoredSettings = svc.readLocalEncryptedSettingsMirror(tmpDir);
+    assert.ok(restoredVault);
+    assert.equal(restoredVault!.primaryPhone, '923112223344');
+    assert.equal(restoredVault!.botSettings?.bot_name, 'LOCAL MIRROR BOT');
+    assert.ok(restoredSettings);
+    assert.equal(restoredSettings!.botSettings.prefix, '!');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

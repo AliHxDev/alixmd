@@ -117,16 +117,23 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
       {cv && (() => {
         const isUpstash = cv.provider === 'upstash';
         const isMigrated =
-          cv.lastMigratedFrom === 'github-gist' || cv.migrationStatus === 'migrated';
+          cv.lastMigratedFrom === 'github-gist' ||
+          cv.lastMigratedFrom === 'upstash' ||
+          cv.migrationStatus === 'migrated';
         const canTriggerMigration = isUpstash && Boolean(cv.hasLegacyGitHubToken);
         const providerLabel =
-          cv.provider === 'upstash'
+          cv.provider === 'supabase'
+            ? 'Supabase PostgreSQL'
+            : cv.provider === 'github-repo'
+            ? 'GitHub Private Repo'
+            : cv.provider === 'upstash'
             ? 'Upstash Redis'
             : cv.provider === 'github-gist'
             ? 'GitHub Encrypted Gist'
             : cv.provider === 'custom-url'
             ? 'Custom Cloud Vault'
             : 'Local SQLite Only';
+        const hasDualMirror = Boolean(cv.githubMirrorConfigured && cv.provider !== 'github-repo');
 
         return (
           <div
@@ -159,10 +166,25 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                       : 'Cloud Vault Not Configured'}
                   </span>
 
+                  {hasDualMirror && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300 text-emerald-900 text-[10px] font-extrabold">
+                      <CheckCircle2 className="w-3 h-3 shrink-0" />
+                      <span>Dual-Mirror: {cv.githubRepo || 'GitHub Repo'}</span>
+                    </span>
+                  )}
+
+                  {cv.provider === 'github-repo' && cv.githubRepo && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-mono font-bold">
+                      <span>{cv.githubRepo}</span>
+                    </span>
+                  )}
+
                   {isMigrated && (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300 text-emerald-800 text-[10px] font-extrabold">
                       <CheckCircle2 className="w-3 h-3 shrink-0" />
-                      <span>Migrated from GitHub Gist</span>
+                      <span>
+                        Migrated from {cv.lastMigratedFrom === 'upstash' ? 'Upstash Redis' : 'GitHub Gist'}
+                      </span>
                     </span>
                   )}
 
@@ -191,8 +213,8 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                   {cv.migrationMessage
                     ? cv.migrationMessage
                     : cv.configured
-                    ? `Server 1 & all connected worker servers automatically sync paired sessions and commands to ${providerLabel}.`
-                    : 'Add UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN on Server 1 so all sessions and custom commands survive Heroku redeploys.'}
+                    ? `Server 1 & all connected worker servers automatically sync paired sessions, settings, workers & Bot Creators to ${providerLabel}${hasDualMirror ? ' + GitHub Repo Mirror' : ''}.`
+                    : 'Set GITHUB_TOKEN + GITHUB_BACKUP_REPO (or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) in Server 1 Heroku Config Vars so all sessions, worker servers, settings & Bot Creators survive restarts forever.'}
                 </p>
               </div>
             </div>

@@ -20,6 +20,7 @@ import {
   AlertTriangle,
   Database,
   Copy,
+  GitBranch,
 } from 'lucide-react';
 import { apiFetch } from '../../config/backendUrl';
 import type { CloudVaultStatusInfo } from '../../types.ts';
@@ -451,6 +452,48 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
     }
   };
 
+  const handleVerifyGitHubRepo = async () => {
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch('/api/admin/cluster/github-repo-status', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `GitHub Repo check failed (HTTP ${res.status}).`);
+      }
+      const health = json.data?.health;
+      if (health?.connected && health?.repoExists) {
+        const m = health.manifest;
+        const summary = m
+          ? ` · ${m.sessionCount} session(s), ${m.workerServerCount} worker(s), ${m.tenantCount} creator(s)`
+          : health.hasVaultFile
+          ? ' · Encrypted vault verified'
+          : ' · Ready for first backup';
+        setFeedback({
+          type: 'success',
+          text: `GitHub Repo Vault connected (${health.repo} · ${health.isPrivate ? 'Private' : 'Public'}${summary}).`,
+        });
+      } else {
+        setFeedback({
+          type: health?.connected ? 'success' : 'error',
+          text: health?.error || 'GitHub Repo Vault check completed.',
+        });
+      }
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Could not verify GitHub Repo Vault connection.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
   const handleExportBackup = async () => {
     setIsBusy(true);
     setFeedback(null);
@@ -626,6 +669,19 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
                 </span>
               </button>
             )}
+          {(cluster?.cloudVault?.provider === 'github-repo' ||
+            cluster?.cloudVault?.githubMirrorConfigured) && (
+            <button
+              type="button"
+              onClick={handleVerifyGitHubRepo}
+              disabled={isBusy || isLoading}
+              className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+              title="Verify live GitHub Private Repo Vault access & permissions"
+            >
+              <GitBranch className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Verify GitHub Repo</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={handleBackupAllServers}
@@ -698,6 +754,8 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
         const providerLabel =
           cv.provider === 'supabase'
             ? 'Supabase PostgreSQL'
+            : cv.provider === 'github-repo'
+            ? 'GitHub Private Repo'
             : cv.provider === 'upstash'
             ? 'Upstash Redis'
             : cv.provider === 'github-gist'
@@ -706,6 +764,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
             ? 'Custom Cloud Vault'
             : cv.provider;
         const needsSetupWarning = cv.provider === 'supabase' && cv.supabaseNeedsTable;
+        const hasDualMirror = Boolean(cv.githubMirrorConfigured && cv.provider !== 'github-repo');
         return (
           <div
             className={`p-3 rounded-xl border text-[11px] flex items-start sm:items-center gap-2.5 ${
@@ -733,6 +792,21 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
                         ? 'Click "Supabase SQL" above, paste & run it once in Supabase -> SQL Editor, then click Backup All Servers.'
                         : `Server 1 + all worker server sessions (${cluster.backedUpWorkerSessions ?? 0} worker session(s) backed up), custom commands & user accounts auto-restore cleanly on every code deploy.`}
                     </span>
+                    {hasDualMirror && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300 text-emerald-900 text-[10px] font-extrabold">
+                        <GitBranch className="w-3 h-3 shrink-0" />
+                        <span>Dual-Mirror: {cv.githubRepo || 'GitHub Repo'}</span>
+                      </span>
+                    )}
+                    {cv.provider === 'github-repo' && cv.githubRepo && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100/80 border border-emerald-300/80 text-emerald-900 text-[10px] font-mono font-bold">
+                        <GitBranch className="w-3 h-3 shrink-0" />
+                        <span>
+                          {cv.githubRepo}
+                          {cv.githubBranch ? ` · ${cv.githubBranch}` : ''}
+                        </span>
+                      </span>
+                    )}
                     {isMigrated && (
                       <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300/80 text-emerald-800 text-[10px] font-extrabold">
                         Migrated from {migratedFromLabel}
@@ -792,10 +866,11 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
               ) : (
                 <span>
                   <span className="font-extrabold">Cloud Vault Not Configured on Server 1:</span>{' '}
-                  Set <code className="font-mono font-bold">SUPABASE_URL</code> +{' '}
-                  <code className="font-mono font-bold">SUPABASE_SERVICE_ROLE_KEY</code> (recommended, 500MB free) or{' '}
-                  <code className="font-mono font-bold">UPSTASH_REDIS_REST_URL</code> +{' '}
-                  <code className="font-mono font-bold">UPSTASH_REDIS_REST_TOKEN</code> in Server 1 Config Vars so all commands, accounts &amp; sessions stay safe forever.
+                  Set <code className="font-mono font-bold">GITHUB_TOKEN</code> +{' '}
+                  <code className="font-mono font-bold">GITHUB_BACKUP_REPO</code> (e.g.{' '}
+                  <code className="font-mono">username/alixbot-vault-backup</code> — auto-created private, free forever) or{' '}
+                  <code className="font-mono font-bold">SUPABASE_URL</code> +{' '}
+                  <code className="font-mono font-bold">SUPABASE_SERVICE_ROLE_KEY</code> in Server 1 Heroku Config Vars so all sessions, worker servers, settings &amp; created bots stay permanently safe.
                 </span>
               )}
             </div>
@@ -943,7 +1018,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
         )}
 
         <p className="text-[11px] text-slate-500 font-medium leading-relaxed">
-          Tip: Deploy the same GitHub repo to extra Heroku worker apps, set the same <code className="font-mono text-slate-700 font-bold">ADMIN_PASSWORD</code> across all apps, and set <code className="font-mono text-slate-700 font-bold">UPSTASH_REDIS_REST_URL</code> + <code className="font-mono text-slate-700 font-bold">UPSTASH_REDIS_REST_TOKEN</code> only on <span className="font-bold text-slate-700">Server 1</span> (keep Redis &amp; GitHub tokens unset on workers). Server 1 automatically backs up and restores every worker server&apos;s paired sessions after redeploys!
+          Tip: Deploy the same GitHub repo to extra Heroku worker apps, set the same <code className="font-mono text-slate-700 font-bold">ADMIN_PASSWORD</code> across all apps, and set <code className="font-mono text-slate-700 font-bold">GITHUB_TOKEN</code> + <code className="font-mono text-slate-700 font-bold">GITHUB_BACKUP_REPO</code> (or Supabase/Upstash) only on <span className="font-bold text-slate-700">Server 1</span> (keep GitHub/Redis/DB vault vars unset on workers). Server 1 automatically backs up and restores every worker server&apos;s paired sessions after redeploys!
         </p>
       </div>
 

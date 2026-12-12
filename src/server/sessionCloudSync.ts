@@ -10,6 +10,8 @@
  *   3. GitHub Private Gist (`GITHUB_TOKEN` + optional `SESSION_GIST_ID`)
  *   4. Custom Cloud KV URL (`SESSION_CLOUD_URL` + optional `SESSION_CLOUD_TOKEN`)
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import {
@@ -20,6 +22,15 @@ import {
   mirrorCustomCommandsToSupabase,
   mirrorTenantAccountsToSupabase,
 } from './supabaseVault.ts';
+import {
+  isGitHubRepoConfigured,
+  getGitHubRepoConfig,
+  resolveGitHubRepoToken,
+  buildGitHubVaultFilePaths,
+  githubRepoGetFile,
+  githubRepoPutFile,
+  type GitHubRepoManifest,
+} from './githubRepoVault.ts';
 import {
   mergeTenantPlatformSnapshotJson,
   countTenantUsersInSnapshot,
@@ -112,7 +123,7 @@ export interface EncryptedVaultEnvelope {
   sessionCount: number;
 }
 
-export type CloudVaultProvider = 'supabase' | 'upstash' | 'github-gist' | 'custom-url' | 'none';
+export type CloudVaultProvider = 'supabase' | 'github-repo' | 'upstash' | 'github-gist' | 'custom-url' | 'none';
 
 export type CloudVaultMigrationStatus =
   | 'migrated'
@@ -131,6 +142,13 @@ export interface CloudVaultStatus {
   lastRestoredCount: number;
   lastError: string | null;
   gistId?: string | null;
+  githubRepo?: string | null;
+  githubBranch?: string | null;
+  githubBasePath?: string | null;
+  githubMirrorConfigured?: boolean;
+  lastGithubMirrorPushAt?: number | null;
+  lastGithubCommitSha?: string | null;
+  lastGithubMirrorError?: string | null;
   lastMigratedFrom?: CloudVaultProvider | null;
   lastMigratedAt?: number | null;
   hasLegacyGitHubToken?: boolean;
@@ -742,6 +760,28 @@ export async function encryptSettingsVaultAsync(
   };
 }
 
+export function encryptSettingsVaultPayload(
+  vault: SettingsVault,
+  secret: string
+): EncryptedVaultEnvelope {
+  const key = deriveAesKey(secret);
+  const iv = crypto.randomBytes(12);
+  const raw = Buffer.from(JSON.stringify(vault), 'utf8');
+  const compressed = zlib.gzipSync(raw, { level: 1 });
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    v: 1,
+    alg: 'aes-256-gcm+gzip',
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    data: encrypted.toString('base64'),
+    updatedAt: vault.updatedAt || Date.now(),
+    sessionCount: 0,
+  };
+}
+
 export function decryptSettingsVaultPayload(
   envelope: EncryptedVaultEnvelope | string,
   secret: string
@@ -888,6 +928,9 @@ export function detectCloudVaultProvider(env: NodeJS.ProcessEnv = process.env): 
   if (isSupabaseConfigured(env)) {
     return 'supabase';
   }
+  if (isGitHubRepoConfigured(env)) {
+    return 'github-repo';
+  }
   if (sanitizeUpstashRestConfig(env)) {
     return 'upstash';
   }
@@ -908,11 +951,117 @@ export function hasMeaningfulVaultData(vault: MultiSessionVault | null | undefin
       if (entry?.sessions && Object.keys(entry.sessions).length > 0) return true;
     }
   }
+  if (Array.isArray(vault.knownWorkerUrls) && vault.knownWorkerUrls.length > 0) return true;
+  if (vault.botSettings?.cluster_worker_urls && vault.botSettings.cluster_worker_urls.trim().length > 0) return true;
+  if (countTenantUsersInSnapshot(vault.botSettings?.multi_tenant_platform_snapshot_v1) > 0) return true;
   if (Array.isArray(vault.customCommands) && vault.customCommands.length > 0) return true;
   if (Array.isArray(vault.customCategories) && vault.customCategories.length > 0) return true;
   if (Array.isArray(vault.deletedBuiltInCommands) && vault.deletedBuiltInCommands.length > 0) return true;
   if (Array.isArray(vault.autoJoins) && vault.autoJoins.length > 0) return true;
   return false;
+}
+
+export function scoreVaultRichness(vault: MultiSessionVault | null | undefined): number {
+  if (!vault || typeof vault !== 'object') return 0;
+  const sessionCount = Object.keys(vault.sessions || {}).length;
+  const workerSessions = countWorkerVaultSessions(vault.workerVaults);
+  const workerUrls = extractNormalizedWorkerUrlList(
+    vault.botSettings?.cluster_worker_urls,
+    vault.knownWorkerUrls
+  ).length;
+  const tenantUsers = countTenantUsersInSnapshot(vault.botSettings?.multi_tenant_platform_snapshot_v1);
+  const customCommands = Array.isArray(vault.customCommands) ? vault.customCommands.length : 0;
+  const autoJoins = Array.isArray(vault.autoJoins) ? vault.autoJoins.length : 0;
+  return (
+    sessionCount * 100 +
+    workerSessions * 80 +
+    tenantUsers * 50 +
+    workerUrls * 30 +
+    customCommands * 10 +
+    autoJoins * 5
+  );
+}
+
+/**
+ * Pure anti-catastrophic-shrink check: ensures an outgoing vault push can NEVER
+ * collapse a previously populated remote vault down to 0 sessions, 0 workers, or 0 tenants
+ * unless explicitly resetting or every removed item was explicitly deleted by the admin.
+ */
+export function evaluateVaultShrinkGuard(params: {
+  outgoing: MultiSessionVault;
+  remoteBaseline: MultiSessionVault | null | undefined;
+  isResetting?: boolean;
+  isWorkerNode?: boolean;
+  explicitlyRemovedPhones?: Iterable<string> | null;
+  explicitlyRemovedWorkerUrls?: Iterable<string> | null;
+  explicitlyClearedAllTenants?: boolean;
+}): { blocked: boolean; reason: string } {
+  if (!params.remoteBaseline || params.isResetting || params.isWorkerNode) {
+    return { blocked: false, reason: 'ok' };
+  }
+
+  const removedPhones = new Set<string>();
+  for (const p of params.explicitlyRemovedPhones || []) {
+    const clean = String(p || '').replace(/\D/g, '');
+    if (clean) removedPhones.add(clean);
+  }
+  const remoteSessionPhones = Object.keys(params.remoteBaseline.sessions || {})
+    .map((p) => p.replace(/\D/g, ''))
+    .filter(Boolean);
+  const outgoingSessionPhones = new Set(
+    Object.keys(params.outgoing.sessions || {})
+      .map((p) => p.replace(/\D/g, ''))
+      .filter(Boolean)
+  );
+  const unexplainedMissingSessions = remoteSessionPhones.filter(
+    (p) => !outgoingSessionPhones.has(p) && !removedPhones.has(p)
+  );
+  if (remoteSessionPhones.length > 0 && unexplainedMissingSessions.length > 0) {
+    return {
+      blocked: true,
+      reason: `unexplained_session_drop:${unexplainedMissingSessions.length}`,
+    };
+  }
+
+  const removedWorkers = new Set<string>();
+  for (const u of params.explicitlyRemovedWorkerUrls || []) {
+    const clean = normalizeClusterUrlKey(u);
+    if (clean) removedWorkers.add(clean);
+  }
+  const remoteWorkers = extractNormalizedWorkerUrlList(
+    params.remoteBaseline.botSettings?.cluster_worker_urls,
+    params.remoteBaseline.knownWorkerUrls
+  );
+  const outgoingWorkers = new Set(
+    extractNormalizedWorkerUrlList(
+      params.outgoing.botSettings?.cluster_worker_urls,
+      params.outgoing.knownWorkerUrls
+    )
+  );
+  const unexplainedMissingWorkers = remoteWorkers.filter(
+    (u) => !outgoingWorkers.has(u) && !removedWorkers.has(u)
+  );
+  if (remoteWorkers.length > 0 && unexplainedMissingWorkers.length > 0) {
+    return {
+      blocked: true,
+      reason: `unexplained_worker_drop:${unexplainedMissingWorkers.length}`,
+    };
+  }
+
+  const remoteTenants = countTenantUsersInSnapshot(
+    params.remoteBaseline.botSettings?.multi_tenant_platform_snapshot_v1
+  );
+  const outgoingTenants = countTenantUsersInSnapshot(
+    params.outgoing.botSettings?.multi_tenant_platform_snapshot_v1
+  );
+  if (remoteTenants > 0 && outgoingTenants < remoteTenants && !params.explicitlyClearedAllTenants) {
+    return {
+      blocked: true,
+      reason: `unexplained_tenant_drop:${remoteTenants}->${outgoingTenants}`,
+    };
+  }
+
+  return { blocked: false, reason: 'ok' };
 }
 
 export function countWorkerVaultSessions(
@@ -1608,6 +1757,9 @@ export function resolveVaultEncryptionSecret(
   if (provider === 'supabase') {
     return resolveSupabaseServiceKey(env) || 'mr-ali-md-default-vault-key-v1';
   }
+  if (provider === 'github-repo') {
+    return resolveGitHubRepoToken(env) || 'mr-ali-md-default-vault-key-v1';
+  }
   if (provider === 'upstash') {
     return env.UPSTASH_REDIS_REST_TOKEN?.trim() || 'mr-ali-md-default-vault-key-v1';
   }
@@ -1619,6 +1771,7 @@ export function resolveVaultEncryptionSecret(
   }
   return (
     resolveSupabaseServiceKey(env) ||
+    resolveGitHubRepoToken(env) ||
     env.GITHUB_TOKEN?.trim() ||
     env.GH_TOKEN?.trim() ||
     env.UPSTASH_REDIS_REST_TOKEN?.trim() ||
@@ -1628,7 +1781,7 @@ export function resolveVaultEncryptionSecret(
 
 /**
  * Ordered deduplicated candidate secrets used during decryption / auto-migration
- * (e.g. decrypting an older Upstash Redis or GitHub Gist vault while migrating to Supabase).
+ * (e.g. decrypting an older Upstash Redis or GitHub Gist vault while migrating to Supabase or GitHub Repo).
  */
 export function getCandidateVaultDecryptionSecrets(
   env: NodeJS.ProcessEnv = process.env,
@@ -1639,6 +1792,7 @@ export function getCandidateVaultDecryptionSecrets(
     env.SESSION_ENCRYPTION_KEY?.trim(),
     env.ADMIN_PASSWORD?.trim(),
     resolveSupabaseServiceKey(env),
+    resolveGitHubRepoToken(env),
     env.UPSTASH_REDIS_REST_TOKEN?.trim(),
     env.GITHUB_TOKEN?.trim(),
     env.GH_TOKEN?.trim(),
@@ -1709,6 +1863,10 @@ export class SessionCloudSyncService {
   private supabaseNeedsTable = false;
   private migrationStatus: CloudVaultMigrationStatus | null = null;
   private migrationMessage: string | null = null;
+  private lastGithubMirrorPushAt: number | null = null;
+  private lastGithubCommitSha: string | null = null;
+  private lastGithubMirrorError: string | null = null;
+  private lastKnownGoodRichness = 0;
 
   public didLastPullFail(): boolean {
     return this.lastPullFailed;
@@ -1849,10 +2007,14 @@ export class SessionCloudSyncService {
     this.lastKnownSessions = {};
   }
 
-  private getScopedUpstashKey(): string {
-    const scope = this.workerNodeFlag && getVaultNodeScope(process.env) === 'primary'
+  private getVaultScopeName(): string {
+    return this.workerNodeFlag && getVaultNodeScope(process.env) === 'primary'
       ? 'worker'
       : getVaultNodeScope(process.env);
+  }
+
+  private getScopedUpstashKey(): string {
+    const scope = this.getVaultScopeName();
     return scope === 'primary' ? UPSTASH_KEY : `${UPSTASH_KEY}:${scope}`;
   }
 
@@ -1861,17 +2023,318 @@ export class SessionCloudSyncService {
   }
 
   private getScopedGistFilename(): string {
-    const scope = this.workerNodeFlag && getVaultNodeScope(process.env) === 'primary'
-      ? 'worker'
-      : getVaultNodeScope(process.env);
+    const scope = this.getVaultScopeName();
     return scope === 'primary' ? GIST_FILENAME : `mr-ali-md-session-vault.${scope}.enc.json`;
   }
 
   private getScopedSettingsGistFilename(): string {
-    const scope = this.workerNodeFlag && getVaultNodeScope(process.env) === 'primary'
-      ? 'worker'
-      : getVaultNodeScope(process.env);
+    const scope = this.getVaultScopeName();
     return scope === 'primary' ? GIST_SETTINGS_FILENAME : `mr-ali-md-settings-vault.${scope}.enc.json`;
+  }
+
+  private getLocalMirrorDir(customDir?: string): string {
+    if (customDir && customDir.trim()) return path.resolve(customDir);
+    return process.env.DATA_DIR
+      ? path.resolve(process.env.DATA_DIR)
+      : path.resolve(process.cwd(), 'data');
+  }
+
+  private shouldSkipDefaultLocalDiskMirror(customDir?: string): boolean {
+    if (customDir && customDir.trim()) return false;
+    return process.execArgv.includes('--test') || process.env.NODE_ENV === 'test';
+  }
+
+  public writeLocalEncryptedVaultMirror(vault: MultiSessionVault, customDir?: string): boolean {
+    if (this.shouldSkipDefaultLocalDiskMirror(customDir)) return false;
+    if (!hasMeaningfulVaultData(vault)) return false;
+    try {
+      const dir = this.getLocalMirrorDir(customDir);
+      fs.mkdirSync(dir, { recursive: true });
+      const scope = this.getVaultScopeName();
+      const target = path.join(dir, `vault-snapshot-${scope}.enc.json`);
+      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+      const envelope = encryptVaultPayload(vault, this.getSecret());
+      fs.writeFileSync(tmp, JSON.stringify(envelope), 'utf-8');
+      fs.renameSync(tmp, target);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public readLocalEncryptedVaultMirror(customDir?: string): MultiSessionVault | null {
+    if (this.shouldSkipDefaultLocalDiskMirror(customDir)) return null;
+    try {
+      const dir = this.getLocalMirrorDir(customDir);
+      const scope = this.getVaultScopeName();
+      const target = path.join(dir, `vault-snapshot-${scope}.enc.json`);
+      if (!fs.existsSync(target)) return null;
+      const raw = fs.readFileSync(target, 'utf-8');
+      if (!raw || !raw.trim()) return null;
+      const secrets = getCandidateVaultDecryptionSecrets(process.env, this.getProvider());
+      const dec = decryptVaultWithFallbackSecrets(raw, secrets);
+      return dec?.vault || null;
+    } catch {
+      return null;
+    }
+  }
+
+  public writeLocalEncryptedSettingsMirror(vault: SettingsVault, customDir?: string): boolean {
+    if (this.shouldSkipDefaultLocalDiskMirror(customDir)) return false;
+    if (!vault?.botSettings || Object.keys(vault.botSettings).length === 0) return false;
+    try {
+      const dir = this.getLocalMirrorDir(customDir);
+      fs.mkdirSync(dir, { recursive: true });
+      const scope = this.getVaultScopeName();
+      const target = path.join(dir, `settings-snapshot-${scope}.enc.json`);
+      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+      const envelope = encryptSettingsVaultPayload(vault, this.getSecret());
+      fs.writeFileSync(tmp, JSON.stringify(envelope), 'utf-8');
+      fs.renameSync(tmp, target);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public readLocalEncryptedSettingsMirror(customDir?: string): SettingsVault | null {
+    if (this.shouldSkipDefaultLocalDiskMirror(customDir)) return null;
+    try {
+      const dir = this.getLocalMirrorDir(customDir);
+      const scope = this.getVaultScopeName();
+      const target = path.join(dir, `settings-snapshot-${scope}.enc.json`);
+      if (!fs.existsSync(target)) return null;
+      const raw = fs.readFileSync(target, 'utf-8');
+      if (!raw || !raw.trim()) return null;
+      const secrets = getCandidateVaultDecryptionSecrets(process.env, this.getProvider());
+      const dec = decryptSettingsWithFallbackSecrets(raw, secrets);
+      return dec?.vault || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private buildGitHubManifest(vault: MultiSessionVault, scope: string): GitHubRepoManifest {
+    const workerUrls = new Set<string>();
+    for (const u of vault.knownWorkerUrls || []) {
+      const c = normalizeClusterUrlKey(u);
+      if (c) workerUrls.add(c);
+    }
+    if (vault.botSettings?.cluster_worker_urls) {
+      for (const part of String(vault.botSettings.cluster_worker_urls).split(/[\r\n,;]+/)) {
+        const c = normalizeClusterUrlKey(part);
+        if (c) workerUrls.add(c);
+      }
+    }
+    const updatedAt = vault.updatedAt || Date.now();
+    return {
+      v: 1,
+      updatedAt,
+      updatedAtIso: new Date(updatedAt).toISOString(),
+      nodeScope: scope,
+      encryption: 'aes-256-gcm+gzip',
+      sessionCount: Object.keys(vault.sessions || {}).length,
+      workerServerCount: workerUrls.size,
+      workerSessionCount: countWorkerVaultSessions(vault.workerVaults),
+      commandCount: Array.isArray(vault.customCommands) ? vault.customCommands.length : 0,
+      tenantCount: countTenantUsersInSnapshot(
+        vault.botSettings?.multi_tenant_platform_snapshot_v1
+      ),
+      autoJoinCount: Array.isArray(vault.autoJoins) ? vault.autoJoins.length : 0,
+    };
+  }
+
+  private async pushVaultToGitHubRepo(
+    vaultToPush: MultiSessionVault,
+    scope: string
+  ): Promise<{ ok: boolean; commitSha: string | null; error?: string }> {
+    const cfg = getGitHubRepoConfig(process.env);
+    if (!cfg) {
+      return { ok: false, commitSha: null, error: 'GitHub Repo Vault is not configured' };
+    }
+    const paths = buildGitHubVaultFilePaths(cfg.basePath, scope);
+    const repoSecret = resolveVaultEncryptionSecret(process.env, 'github-repo');
+    const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, 'github-repo');
+    const envelope = await encryptVaultPayloadAsync(vaultToPush, repoSecret);
+    const serialized = JSON.stringify(envelope);
+    const sessionCount = Object.keys(vaultToPush.sessions || {}).length;
+    const workerCount = Array.isArray(vaultToPush.knownWorkerUrls) ? vaultToPush.knownWorkerUrls.length : 0;
+
+    const putRes = await githubRepoPutFile(
+      paths.vaultPath,
+      serialized,
+      `vault(${scope}): sync ${sessionCount} session(s), ${workerCount} worker(s)`,
+      {
+        env: process.env,
+        onConflictMerge: (remoteRaw) => {
+          const remoteDec = decryptVaultWithFallbackSecrets(remoteRaw, candidateSecrets);
+          if (!remoteDec?.vault) return serialized;
+          const merged = mergeRemoteVaultProtection(vaultToPush, remoteDec.vault, {
+            isWorkerNode: this.isWorkerNode(),
+            explicitlyRemovedPhones: this.getExplicitlyRemovedPhones(),
+            explicitlyRemovedWorkerUrls: this.getExplicitlyRemovedWorkerUrls(),
+          });
+          return JSON.stringify(encryptVaultPayload(merged, repoSecret));
+        },
+      }
+    );
+
+    if (!putRes.ok) {
+      this.lastGithubMirrorError = putRes.error || 'GitHub Repo vault write failed';
+      return { ok: false, commitSha: null, error: this.lastGithubMirrorError };
+    }
+
+    this.lastGithubMirrorPushAt = Date.now();
+    this.lastGithubCommitSha = putRes.commitSha || this.lastGithubCommitSha;
+    this.lastGithubMirrorError = null;
+
+    // Monotonic Last-Known-Good snapshot: never shrinks if an accidental partial snapshot ever slips through
+    const richness = scoreVaultRichness(vaultToPush);
+    if (hasMeaningfulVaultData(vaultToPush) && richness >= this.lastKnownGoodRichness) {
+      this.lastKnownGoodRichness = richness;
+      await githubRepoPutFile(
+        paths.lastKnownGoodPath,
+        serialized,
+        `vault(${scope}): update last-known-good snapshot (${sessionCount} session(s))`,
+        { env: process.env }
+      ).catch(() => {});
+    }
+
+    // Best-effort non-secret aggregate manifest (zero PII/tokens/phone numbers)
+    const manifest = this.buildGitHubManifest(vaultToPush, scope);
+    await githubRepoPutFile(
+      paths.manifestPath,
+      JSON.stringify(manifest, null, 2),
+      `vault(${scope}): update manifest (${manifest.sessionCount} sessions, ${manifest.tenantCount} creators)`,
+      { env: process.env }
+    ).catch(() => {});
+
+    return { ok: true, commitSha: putRes.commitSha || null };
+  }
+
+  private async pullVaultFromGitHubRepo(
+    scope: string,
+    candidateSecrets: string[]
+  ): Promise<{
+    vault: MultiSessionVault | null;
+    usedSecret?: string;
+    rawFound: boolean;
+    decryptFailed: boolean;
+  }> {
+    const cfg = getGitHubRepoConfig(process.env);
+    if (!cfg) {
+      return { vault: null, rawFound: false, decryptFailed: false };
+    }
+    const paths = buildGitHubVaultFilePaths(cfg.basePath, scope);
+
+    const tryPath = async (filePath: string) => {
+      const fileRes = await githubRepoGetFile(filePath, process.env);
+      if (!fileRes.exists || !fileRes.content || !fileRes.content.trim() || fileRes.content.trim() === '{}') {
+        return { vault: null as MultiSessionVault | null, usedSecret: undefined as string | undefined, rawFound: false, decryptFailed: false };
+      }
+      const dec = decryptVaultWithFallbackSecrets(fileRes.content, candidateSecrets);
+      if (!dec) {
+        return { vault: null as MultiSessionVault | null, usedSecret: undefined as string | undefined, rawFound: true, decryptFailed: true };
+      }
+      return { vault: dec.vault, usedSecret: dec.usedSecret, rawFound: true, decryptFailed: false };
+    };
+
+    const primaryAttempt = await tryPath(paths.vaultPath);
+    if (primaryAttempt.vault && hasMeaningfulVaultData(primaryAttempt.vault)) {
+      this.lastKnownGoodRichness = Math.max(
+        this.lastKnownGoodRichness,
+        scoreVaultRichness(primaryAttempt.vault)
+      );
+      return primaryAttempt;
+    }
+
+    // Fallback to monotonic last-known-good snapshot if main file is missing, empty, or corrupt
+    const lkgAttempt = await tryPath(paths.lastKnownGoodPath).catch(() => ({
+      vault: null as MultiSessionVault | null,
+      usedSecret: undefined as string | undefined,
+      rawFound: false,
+      decryptFailed: false,
+    }));
+    if (lkgAttempt.vault) {
+      this.lastKnownGoodRichness = Math.max(
+        this.lastKnownGoodRichness,
+        scoreVaultRichness(lkgAttempt.vault)
+      );
+      return lkgAttempt;
+    }
+
+    if (primaryAttempt.vault) {
+      this.lastKnownGoodRichness = Math.max(
+        this.lastKnownGoodRichness,
+        scoreVaultRichness(primaryAttempt.vault)
+      );
+      return primaryAttempt;
+    }
+
+    return primaryAttempt.decryptFailed ? primaryAttempt : lkgAttempt;
+  }
+
+  private async pushSettingsVaultToGitHubRepo(
+    vault: SettingsVault,
+    scope: string
+  ): Promise<{ ok: boolean; commitSha: string | null; error?: string }> {
+    const cfg = getGitHubRepoConfig(process.env);
+    if (!cfg) {
+      return { ok: false, commitSha: null, error: 'GitHub Repo Vault is not configured' };
+    }
+    const paths = buildGitHubVaultFilePaths(cfg.basePath, scope);
+    const repoSecret = resolveVaultEncryptionSecret(process.env, 'github-repo');
+    const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, 'github-repo');
+    const envelope = await encryptSettingsVaultAsync(vault, repoSecret);
+    const serialized = JSON.stringify(envelope);
+
+    const putRes = await githubRepoPutFile(
+      paths.settingsPath,
+      serialized,
+      `vault(${scope}): sync settings (${Object.keys(vault.botSettings || {}).length} keys)`,
+      {
+        env: process.env,
+        onConflictMerge: (remoteRaw) => {
+          const remoteDec = decryptSettingsWithFallbackSecrets(remoteRaw, candidateSecrets);
+          if (!remoteDec?.vault) return serialized;
+          const merged = mergeRemoteSettingsVaultProtection(vault, remoteDec.vault, this.lastPulledVault, {
+            isWorkerNode: this.isWorkerNode(),
+            explicitlyRemovedWorkerUrls: this.getExplicitlyRemovedWorkerUrls(),
+          });
+          return JSON.stringify(encryptSettingsVaultPayload(merged, repoSecret));
+        },
+      }
+    );
+
+    if (!putRes.ok) {
+      this.lastGithubMirrorError = putRes.error || 'GitHub Repo settings write failed';
+      return { ok: false, commitSha: null, error: this.lastGithubMirrorError };
+    }
+
+    this.lastGithubMirrorPushAt = Date.now();
+    this.lastGithubCommitSha = putRes.commitSha || this.lastGithubCommitSha;
+    this.lastGithubMirrorError = null;
+    return { ok: true, commitSha: putRes.commitSha || null };
+  }
+
+  private async pullSettingsVaultFromGitHubRepo(
+    scope: string,
+    candidateSecrets: string[]
+  ): Promise<{ vault: SettingsVault | null; rawFound: boolean; decryptFailed: boolean }> {
+    const cfg = getGitHubRepoConfig(process.env);
+    if (!cfg) {
+      return { vault: null, rawFound: false, decryptFailed: false };
+    }
+    const paths = buildGitHubVaultFilePaths(cfg.basePath, scope);
+    const fileRes = await githubRepoGetFile(paths.settingsPath, process.env);
+    if (!fileRes.exists || !fileRes.content || !fileRes.content.trim() || fileRes.content.trim() === '{}') {
+      return { vault: null, rawFound: false, decryptFailed: false };
+    }
+    const dec = decryptSettingsWithFallbackSecrets(fileRes.content, candidateSecrets);
+    if (!dec) {
+      return { vault: null, rawFound: true, decryptFailed: true };
+    }
+    return { vault: dec.vault, rawFound: true, decryptFailed: false };
   }
 
   private getSecret(): string {
@@ -1888,6 +2351,7 @@ export class SessionCloudSyncService {
 
   public getStatus(): CloudVaultStatus {
     const provider = this.getProvider();
+    const githubRepoCfg = getGitHubRepoConfig(process.env);
     const hasLegacyGitHubToken = Boolean(this.getGitHubToken());
     const hasLegacyUpstashRedis = this.hasLegacyUpstashRedis();
     let derivedMigrationStatus: CloudVaultMigrationStatus = 'not_needed';
@@ -1900,7 +2364,10 @@ export class SessionCloudSyncService {
       derivedMigrationStatus = 'migrated';
     } else if (this.migrationStatus) {
       derivedMigrationStatus = this.migrationStatus;
-    } else if (provider === 'supabase' && (hasLegacyUpstashRedis || hasLegacyGitHubToken)) {
+    } else if (
+      (provider === 'supabase' || provider === 'github-repo') &&
+      (hasLegacyUpstashRedis || hasLegacyGitHubToken)
+    ) {
       derivedMigrationStatus = 'pending';
     } else if (provider === 'upstash' && hasLegacyGitHubToken) {
       derivedMigrationStatus = 'pending';
@@ -1913,6 +2380,17 @@ export class SessionCloudSyncService {
       lastRestoredCount: this.lastRestoredCount,
       lastError: this.lastError,
       gistId: resolveExplicitGistId(process.env) || this.discoveredGistId,
+      githubRepo: githubRepoCfg
+        ? githubRepoCfg.owner
+          ? `${githubRepoCfg.owner}/${githubRepoCfg.repo}`
+          : githubRepoCfg.repo
+        : null,
+      githubBranch: githubRepoCfg ? githubRepoCfg.branch : null,
+      githubBasePath: githubRepoCfg ? githubRepoCfg.basePath : null,
+      githubMirrorConfigured: Boolean(githubRepoCfg),
+      lastGithubMirrorPushAt: this.lastGithubMirrorPushAt,
+      lastGithubCommitSha: this.lastGithubCommitSha,
+      lastGithubMirrorError: this.lastGithubMirrorError,
       lastMigratedFrom: this.lastMigratedFrom,
       lastMigratedAt: this.lastMigratedAt,
       hasLegacyGitHubToken,
@@ -1924,7 +2402,7 @@ export class SessionCloudSyncService {
   }
 
   private getGitHubToken(): string {
-    return (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim();
+    return resolveGitHubRepoToken(process.env);
   }
 
   private hasLegacyUpstashRedis(): boolean {
@@ -2044,8 +2522,10 @@ export class SessionCloudSyncService {
   public async pushVault(vault: MultiSessionVault): Promise<boolean> {
     const provider = this.getProvider();
     if (provider === 'none') return false;
+    const scope = this.getVaultScopeName();
     const upstashKey = this.getScopedUpstashKey();
     const scopedGistFilename = this.getScopedGistFilename();
+    const hasGitHubMirror = provider !== 'github-repo' && isGitHubRepoConfigured(process.env);
 
     const run = async (): Promise<boolean> => {
       try {
@@ -2058,83 +2538,120 @@ export class SessionCloudSyncService {
             ? { migratedFromUpstashAt: this.migratedFromUpstashAt }
             : {}),
         };
-        const envelope = await encryptVaultPayloadAsync(vaultToPush, this.getSecret());
-        const serialized = JSON.stringify(envelope);
+        let primaryOk = false;
+        let primaryError: string | null = null;
 
-        if (provider === 'supabase') {
-          const itemCount =
-            Object.keys(vaultToPush.sessions || {}).length +
-            (Array.isArray(vaultToPush.customCommands) ? vaultToPush.customCommands.length : 0);
-          const upRes = await supabaseUpsertVaultPayload(upstashKey, serialized, {
-            kind: 'vault',
-            itemCount,
-            updatedAt: vaultToPush.updatedAt || Date.now(),
-          });
-          this.supabaseNeedsTable = upRes.needsTableSetup;
-          if (!upRes.ok) {
-            throw new Error(upRes.error || 'Supabase vault UPSERT failed');
+        if (provider === 'github-repo') {
+          const ghRes = await this.pushVaultToGitHubRepo(vaultToPush, scope);
+          if (!ghRes.ok) {
+            throw new Error(ghRes.error || 'GitHub Private Repo vault push failed');
           }
-          // Non-blocking best-effort mirrors so custom commands & created bot accounts
-          // are also browsable directly inside Supabase Table Editor
-          if (Array.isArray(vaultToPush.customCommands) && vaultToPush.customCommands.length > 0) {
-            void mirrorCustomCommandsToSupabase(vaultToPush.customCommands);
+          primaryOk = true;
+        } else {
+          const envelope = await encryptVaultPayloadAsync(vaultToPush, this.getSecret());
+          const serialized = JSON.stringify(envelope);
+
+          try {
+            if (provider === 'supabase') {
+              const itemCount =
+                Object.keys(vaultToPush.sessions || {}).length +
+                (Array.isArray(vaultToPush.customCommands) ? vaultToPush.customCommands.length : 0);
+              const upRes = await supabaseUpsertVaultPayload(upstashKey, serialized, {
+                kind: 'vault',
+                itemCount,
+                updatedAt: vaultToPush.updatedAt || Date.now(),
+              });
+              this.supabaseNeedsTable = upRes.needsTableSetup;
+              if (!upRes.ok) {
+                throw new Error(upRes.error || 'Supabase vault UPSERT failed');
+              }
+              if (Array.isArray(vaultToPush.customCommands) && vaultToPush.customCommands.length > 0) {
+                void mirrorCustomCommandsToSupabase(vaultToPush.customCommands);
+              }
+              if (vaultToPush.botSettings?.multi_tenant_platform_snapshot_v1) {
+                void mirrorTenantAccountsToSupabase(vaultToPush.botSettings.multi_tenant_platform_snapshot_v1);
+              }
+              primaryOk = true;
+            } else if (provider === 'upstash') {
+              const cfg = sanitizeUpstashRestConfig(process.env);
+              if (!cfg) throw new Error('Upstash Redis REST URL/token is missing or invalid');
+              const { baseUrl, token } = cfg;
+              const res = await fetch(`${baseUrl}/set/${encodeURIComponent(upstashKey)}`, {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  'Content-Type': 'text/plain',
+                },
+                body: serialized,
+                signal: AbortSignal.timeout(12000),
+              });
+              if (!res.ok) {
+                const detail = extractUpstashErrorDetail(await res.text().catch(() => ''));
+                throw new UpstashHttpError(res.status, detail, 'SET');
+              }
+              primaryOk = true;
+            } else if (provider === 'github-gist') {
+              const gistId = await this.resolveGitHubGistId(true);
+              if (!gistId) throw new Error('Could not resolve or create private GitHub Gist');
+              const token = this.getGitHubToken();
+              const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+                method: 'PATCH',
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  Accept: 'application/vnd.github+json',
+                  'Content-Type': 'application/json',
+                  'User-Agent': 'mr-ali-md-bot',
+                },
+                body: JSON.stringify({
+                  description: GIST_DESCRIPTION,
+                  files: {
+                    [scopedGistFilename]: { content: serialized },
+                  },
+                }),
+                signal: AbortSignal.timeout(12000),
+              });
+              if (!res.ok) {
+                throw new Error(`GitHub Gist PATCH failed (${res.status})`);
+              }
+              primaryOk = true;
+            } else if (provider === 'custom-url') {
+              const url = process.env.SESSION_CLOUD_URL!.trim();
+              const token = (process.env.SESSION_CLOUD_TOKEN || '').trim();
+              const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+              if (token) headers.Authorization = `Bearer ${token}`;
+              const res = await fetch(url, {
+                method: 'PUT',
+                headers,
+                body: serialized,
+                signal: AbortSignal.timeout(12000),
+              });
+              if (!res.ok) {
+                throw new Error(`Custom Cloud PUT failed (${res.status})`);
+              }
+              primaryOk = true;
+            }
+          } catch (primErr: any) {
+            primaryOk = false;
+            primaryError = primErr?.message || 'Primary cloud vault push failed';
+            if (!hasGitHubMirror) {
+              throw primErr;
+            }
+            console.warn(`[SessionCloudSync:push:${provider}] Primary failed, falling back to GitHub Repo mirror: ${primaryError}`);
           }
-          if (vaultToPush.botSettings?.multi_tenant_platform_snapshot_v1) {
-            void mirrorTenantAccountsToSupabase(vaultToPush.botSettings.multi_tenant_platform_snapshot_v1);
-          }
-        } else if (provider === 'upstash') {
-          const cfg = sanitizeUpstashRestConfig(process.env);
-          if (!cfg) throw new Error('Upstash Redis REST URL/token is missing or invalid');
-          const { baseUrl, token } = cfg;
-          const res = await fetch(`${baseUrl}/set/${encodeURIComponent(upstashKey)}`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'text/plain',
-            },
-            body: serialized,
-            signal: AbortSignal.timeout(12000),
-          });
-          if (!res.ok) {
-            const detail = extractUpstashErrorDetail(await res.text().catch(() => ''));
-            throw new UpstashHttpError(res.status, detail, 'SET');
-          }
-        } else if (provider === 'github-gist') {
-          const gistId = await this.resolveGitHubGistId(true);
-          if (!gistId) throw new Error('Could not resolve or create private GitHub Gist');
-          const token = this.getGitHubToken();
-          const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
-            method: 'PATCH',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              Accept: 'application/vnd.github+json',
-              'Content-Type': 'application/json',
-              'User-Agent': 'mr-ali-md-bot',
-            },
-            body: JSON.stringify({
-              description: GIST_DESCRIPTION,
-              files: {
-                [scopedGistFilename]: { content: serialized },
-              },
-            }),
-            signal: AbortSignal.timeout(12000),
-          });
-          if (!res.ok) {
-            throw new Error(`GitHub Gist PATCH failed (${res.status})`);
-          }
-        } else if (provider === 'custom-url') {
-          const url = process.env.SESSION_CLOUD_URL!.trim();
-          const token = (process.env.SESSION_CLOUD_TOKEN || '').trim();
-          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-          if (token) headers.Authorization = `Bearer ${token}`;
-          const res = await fetch(url, {
-            method: 'PUT',
-            headers,
-            body: serialized,
-            signal: AbortSignal.timeout(12000),
-          });
-          if (!res.ok) {
-            throw new Error(`Custom Cloud PUT failed (${res.status})`);
+
+          // Dual-Mirror Redundancy: always mirror to GitHub Private Repo when configured alongside Primary
+          if (hasGitHubMirror) {
+            const mirrorRes = await this.pushVaultToGitHubRepo(vaultToPush, scope).catch((e: any) => ({
+              ok: false,
+              commitSha: null,
+              error: e?.message || 'GitHub Repo mirror failed',
+            }));
+            if (!primaryOk && !mirrorRes.ok) {
+              throw new Error(`${primaryError || 'Primary push failed'} | GitHub mirror: ${mirrorRes.error}`);
+            }
+            if (!primaryOk && mirrorRes.ok) {
+              this.lastError = `${primaryError} (safely mirrored to GitHub Repo)`;
+            }
           }
         }
 
@@ -2152,7 +2669,9 @@ export class SessionCloudSyncService {
         }
         this.lastPulledVault = vaultToPush;
         this.lastPushAt = Date.now();
-        this.lastError = null;
+        if (primaryOk) {
+          this.lastError = null;
+        }
         return true;
       } catch (err: any) {
         this.lastError = err?.message || 'Cloud vault push failed';
@@ -2200,64 +2719,119 @@ export class SessionCloudSyncService {
   public async pullVault(): Promise<MultiSessionVault | null> {
     const provider = this.getProvider();
     if (provider === 'none') return null;
+    const scope = this.getVaultScopeName();
     const upstashKey = this.getScopedUpstashKey();
     const scopedGistFilename = this.getScopedGistFilename();
     const primarySecret = this.getSecret();
     const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, provider);
+    const hasGitHubMirror = provider !== 'github-repo' && isGitHubRepoConfigured(process.env);
 
     try {
       let rawEnvelope: string | null = null;
+      let decrypted: { vault: MultiSessionVault; usedSecret: string } | null = null;
+      let primaryThrewError: Error | null = null;
+      let recoveredFromGitHubMirror = false;
 
-      if (provider === 'supabase') {
-        const sbRes = await supabaseGetVaultPayload(upstashKey);
-        this.supabaseNeedsTable = sbRes.needsTableSetup;
-        if (sbRes.needsTableSetup) {
+      if (provider === 'github-repo') {
+        const ghPull = await this.pullVaultFromGitHubRepo(scope, candidateSecrets);
+        this.lastPullAt = Date.now();
+        if (ghPull.vault) {
+          this.lastPullFailed = false;
+          decrypted = { vault: ghPull.vault, usedSecret: ghPull.usedSecret || primarySecret };
+        } else if (ghPull.decryptFailed) {
           this.lastPullFailed = true;
           this.lastError =
-            'Supabase table "alix_cloud_vault" not created yet — run the Setup SQL in Supabase SQL Editor once.';
+            'Remote GitHub Repo Vault exists but could not be decrypted with current ADMIN_PASSWORD / SESSION_ENCRYPTION_KEY — write protection active.';
+          console.warn(`[SessionCloudSync:pull:github-repo] ${this.lastError}`);
+        } else {
+          this.lastPullFailed = false;
+        }
+      } else {
+        try {
+          if (provider === 'supabase') {
+            const sbRes = await supabaseGetVaultPayload(upstashKey);
+            this.supabaseNeedsTable = sbRes.needsTableSetup;
+            if (sbRes.needsTableSetup) {
+              this.lastPullFailed = true;
+              this.lastError =
+                'Supabase table "alix_cloud_vault" not created yet — run the Setup SQL in Supabase SQL Editor once.';
+            } else {
+              rawEnvelope = sbRes.payload;
+            }
+          } else if (provider === 'upstash') {
+            rawEnvelope = await this.pullRawFromUpstash(upstashKey, 12000);
+          } else if (provider === 'github-gist') {
+            rawEnvelope = await this.pullRawFromGitHubGist(scopedGistFilename);
+          } else if (provider === 'custom-url') {
+            const url = process.env.SESSION_CLOUD_URL!.trim();
+            const token = (process.env.SESSION_CLOUD_TOKEN || '').trim();
+            const headers: Record<string, string> = { Accept: 'application/json' };
+            if (token) headers.Authorization = `Bearer ${token}`;
+            const res = await fetch(url, {
+              headers,
+              signal: AbortSignal.timeout(12000),
+            });
+            if (!res.ok) throw new Error(`Custom Cloud GET failed (${res.status})`);
+            rawEnvelope = await res.text();
+          }
+
+          this.lastPullAt = Date.now();
+          if (!this.supabaseNeedsTable) {
+            this.lastPullFailed = false;
+          }
+
+          const hasNonEmptyRemoteEnvelope = Boolean(rawEnvelope && rawEnvelope.trim() && rawEnvelope.trim() !== '{}');
+          if (hasNonEmptyRemoteEnvelope) {
+            decrypted = decryptVaultWithFallbackSecrets(rawEnvelope!, candidateSecrets);
+            if (!decrypted) {
+              this.lastPullFailed = true;
+              this.lastError =
+                'Remote Cloud Vault exists but could not be decrypted with current ADMIN_PASSWORD / SESSION_ENCRYPTION_KEY — write protection active.';
+              console.warn(`[SessionCloudSync:pull:${provider}] ${this.lastError}`);
+            }
+          }
+        } catch (err: any) {
+          primaryThrewError = err instanceof Error ? err : new Error(String(err));
+          this.lastPullFailed = true;
+          this.lastError = primaryThrewError.message || 'Cloud vault pull failed';
+          if (!hasGitHubMirror) {
+            throw primaryThrewError;
+          }
+        }
+
+        // Dual-Mirror Auto-Fallback: if Primary failed, returned empty, or had fewer sessions than GitHub Repo mirror,
+        // recover automatically from GitHub Private Repo and self-heal Primary!
+        if (hasGitHubMirror && (!decrypted?.vault || !hasMeaningfulVaultData(decrypted.vault))) {
+          try {
+            const ghSecrets = getCandidateVaultDecryptionSecrets(process.env, 'github-repo');
+            const ghPull = await this.pullVaultFromGitHubRepo(scope, ghSecrets);
+            if (ghPull.vault && hasMeaningfulVaultData(ghPull.vault)) {
+              decrypted = {
+                vault: ghPull.vault,
+                usedSecret: ghPull.usedSecret || primarySecret,
+              };
+              this.lastPullAt = Date.now();
+              this.lastPullFailed = false;
+              recoveredFromGitHubMirror = true;
+              console.log(
+                `[SessionCloudSync] 🛡️ Recovered vault from GitHub Private Repo mirror after ${provider} ${primaryThrewError ? 'outage' : 'empty response'}.`
+              );
+            } else if (primaryThrewError) {
+              throw primaryThrewError;
+            }
+          } catch (mirrorErr: any) {
+            if (primaryThrewError) throw primaryThrewError;
+            console.warn(`[SessionCloudSync:pull:github-mirror] ${mirrorErr?.message || mirrorErr}`);
+          }
+        } else if (this.supabaseNeedsTable && !decrypted?.vault) {
           return null;
         }
-        rawEnvelope = sbRes.payload;
-      } else if (provider === 'upstash') {
-        rawEnvelope = await this.pullRawFromUpstash(upstashKey, 12000);
-      } else if (provider === 'github-gist') {
-        rawEnvelope = await this.pullRawFromGitHubGist(scopedGistFilename);
-      } else if (provider === 'custom-url') {
-        const url = process.env.SESSION_CLOUD_URL!.trim();
-        const token = (process.env.SESSION_CLOUD_TOKEN || '').trim();
-        const headers: Record<string, string> = { Accept: 'application/json' };
-        if (token) headers.Authorization = `Bearer ${token}`;
-        const res = await fetch(url, {
-          headers,
-          signal: AbortSignal.timeout(12000),
-        });
-        if (!res.ok) throw new Error(`Custom Cloud GET failed (${res.status})`);
-        rawEnvelope = await res.text();
       }
 
-      this.lastPullAt = Date.now();
-      this.lastPullFailed = false;
-
-      let decrypted: { vault: MultiSessionVault; usedSecret: string } | null = null;
-      const hasNonEmptyRemoteEnvelope = Boolean(rawEnvelope && rawEnvelope.trim() && rawEnvelope.trim() !== '{}');
-      if (hasNonEmptyRemoteEnvelope) {
-        decrypted = decryptVaultWithFallbackSecrets(rawEnvelope!, candidateSecrets);
-        if (!decrypted) {
-          // CRITICAL: Remote vault EXISTS with encrypted data, but could not be decrypted with current keys!
-          // Flag lastPullFailed = true so subsequent pushes REFUSE to overwrite the populated remote vault with empty defaults.
-          this.lastPullFailed = true;
-          this.lastError =
-            'Remote Cloud Vault exists but could not be decrypted with current ADMIN_PASSWORD / SESSION_ENCRYPTION_KEY — write protection active.';
-          console.warn(`[SessionCloudSync:pull:${provider}] ${this.lastError}`);
-        }
-      }
-
-      // Automatic zero-loss migration: Upstash Redis -> Supabase (carries ALL sessions, worker vaults,
-      // custom commands, categories, auto-joins, settings & created tenant bot accounts into Supabase
-      // so the owner can safely delete Upstash Redis afterwards!).
+      // Automatic zero-loss migration: Upstash Redis -> Supabase or GitHub Repo
       if (
-        provider === 'supabase' &&
-        !this.supabaseNeedsTable &&
+        (provider === 'supabase' || provider === 'github-repo') &&
+        !(provider === 'supabase' && this.supabaseNeedsTable) &&
         !this.lastPullFailed &&
         !decrypted?.vault?.migratedFromUpstashAt &&
         this.hasLegacyUpstashRedis()
@@ -2332,33 +2906,36 @@ export class SessionCloudSyncService {
             this.lastMigratedFrom = 'upstash';
             this.lastMigratedAt = migratedAt;
             this.migrationStatus = 'migrated';
+            const targetLabel = provider === 'github-repo' ? 'GitHub Private Repo' : 'Supabase';
             const sessionCount = Object.keys(migratedVault.sessions || {}).length;
             const workerSessionCount = countWorkerVaultSessions(migratedVault.workerVaults);
             const cmdCount = Array.isArray(migratedVault.customCommands)
               ? migratedVault.customCommands.length
               : 0;
-            this.migrationMessage = `Migrated ${sessionCount} session(s), ${workerSessionCount} worker session(s) & ${cmdCount} custom command(s) from Upstash Redis to Supabase (safe to delete Redis now).`;
+            this.migrationMessage = `Migrated ${sessionCount} session(s), ${workerSessionCount} worker session(s) & ${cmdCount} custom command(s) from Upstash Redis to ${targetLabel}.`;
             console.log(
-              `[SessionCloudSync] ✅ Auto-migrated ${sessionCount} session(s), ${workerSessionCount} worker session(s), & ${cmdCount} custom command(s) from Upstash Redis → Supabase (${pushed ? 'saved to Supabase' : 'will retry'}).`
+              `[SessionCloudSync] ✅ Auto-migrated ${sessionCount} session(s), ${workerSessionCount} worker session(s), & ${cmdCount} custom command(s) from Upstash Redis → ${targetLabel} (${pushed ? 'saved' : 'will retry'}).`
             );
             decrypted = { vault: migratedVault, usedSecret: primarySecret };
           } else {
             this.migrationStatus = 'no_legacy_redis';
-            this.migrationMessage = 'No previous Upstash Redis vault data found — Supabase is active.';
+            this.migrationMessage = `No previous Upstash Redis vault data found — ${provider === 'github-repo' ? 'GitHub Private Repo' : 'Supabase'} is active.`;
           }
         } catch (migErr: any) {
           const formatted = formatLegacyUpstashFailure(migErr, Boolean(decrypted?.vault));
           this.migrationStatus = formatted.status;
           this.migrationMessage = formatted.message;
           console.warn(
-            `[SessionCloudSync] Upstash Redis → Supabase migration check skipped: ${migErr?.message || migErr}`
+            `[SessionCloudSync] Upstash Redis migration check skipped: ${migErr?.message || migErr}`
           );
         }
       }
 
-      // Automatic zero-loss migration: legacy GitHub Gist -> active target (Upstash Redis OR Supabase)
+      // Automatic zero-loss migration: legacy GitHub Gist -> active target (Upstash Redis, Supabase, or GitHub Repo)
       if (
-        (provider === 'upstash' || (provider === 'supabase' && !this.supabaseNeedsTable)) &&
+        (provider === 'upstash' ||
+          provider === 'github-repo' ||
+          (provider === 'supabase' && !this.supabaseNeedsTable)) &&
         !this.lastPullFailed &&
         !decrypted?.vault?.migratedFromGistAt &&
         this.getGitHubToken()
@@ -2390,7 +2967,12 @@ export class SessionCloudSyncService {
                 this.lastMigratedAt = migratedAt;
               }
               this.migrationStatus = 'migrated';
-              const targetLabel = provider === 'supabase' ? 'Supabase' : 'Upstash Redis';
+              const targetLabel =
+                provider === 'github-repo'
+                  ? 'GitHub Private Repo'
+                  : provider === 'supabase'
+                  ? 'Supabase'
+                  : 'Upstash Redis';
               const sessionCount = Object.keys(migratedVault.sessions || {}).length;
               const workerSessionCount = countWorkerVaultSessions(migratedVault.workerVaults);
               const cmdCount = Array.isArray(migratedVault.customCommands)
@@ -2404,7 +2986,7 @@ export class SessionCloudSyncService {
             } else {
               this.migrationStatus = 'no_legacy_gist';
               this.migrationMessage = legacyDecrypted
-                ? `Legacy GitHub Gist was empty — ${provider === 'supabase' ? 'Supabase' : 'Upstash Redis'} is active.`
+                ? `Legacy GitHub Gist was empty — ${provider === 'github-repo' ? 'GitHub Private Repo' : provider === 'supabase' ? 'Supabase' : 'Upstash Redis'} is active.`
                 : 'Could not decrypt legacy GitHub Gist with current keys.';
             }
           } else if (provider === 'upstash') {
@@ -2423,7 +3005,9 @@ export class SessionCloudSyncService {
       const vault = decrypted?.vault || null;
       if (vault) {
         this.lastRestoredCount = Object.keys(vault.sessions || {}).length;
-        this.lastError = null;
+        if (!primaryThrewError) {
+          this.lastError = null;
+        }
         if (vault.migratedFromUpstashAt && !this.migratedFromUpstashAt) {
           this.migratedFromUpstashAt = vault.migratedFromUpstashAt;
           this.lastMigratedFrom = 'upstash';
@@ -2433,7 +3017,8 @@ export class SessionCloudSyncService {
             const sc = Object.keys(vault.sessions || {}).length;
             const wc = countWorkerVaultSessions(vault.workerVaults);
             const cc = Array.isArray(vault.customCommands) ? vault.customCommands.length : 0;
-            this.migrationMessage = `Verified in Supabase (${sc} primary/secondary, ${wc} worker session(s), ${cc} custom command(s)).`;
+            const targetLabel = provider === 'github-repo' ? 'GitHub Private Repo' : 'Supabase';
+            this.migrationMessage = `Verified in ${targetLabel} (${sc} primary/secondary, ${wc} worker session(s), ${cc} custom command(s)).`;
           }
         } else if (vault.migratedFromGistAt && !this.migratedFromGistAt) {
           this.migratedFromGistAt = vault.migratedFromGistAt;
@@ -2444,7 +3029,12 @@ export class SessionCloudSyncService {
             const sc = Object.keys(vault.sessions || {}).length;
             const wc = countWorkerVaultSessions(vault.workerVaults);
             const cc = Array.isArray(vault.customCommands) ? vault.customCommands.length : 0;
-            const targetLabel = provider === 'supabase' ? 'Supabase' : 'Upstash Redis';
+            const targetLabel =
+              provider === 'github-repo'
+                ? 'GitHub Private Repo'
+                : provider === 'supabase'
+                ? 'Supabase'
+                : 'Upstash Redis';
             this.migrationMessage = `Verified in ${targetLabel} (${sc} primary/secondary, ${wc} worker session(s), ${cc} custom command(s)).`;
           }
         }
@@ -2461,9 +3051,15 @@ export class SessionCloudSyncService {
         }
         this.lastPulledVault = vault;
         this.recordClusterTopology(vault);
-        // Self-healing key upgrade: if vault was encrypted with a legacy secret (e.g. old UPSTASH or GITHUB token),
-        // re-encrypt in place with the canonical provider secret!
-        if ((provider === 'supabase' || provider === 'upstash') && decrypted && decrypted.usedSecret !== primarySecret) {
+        // Self-heal Primary if recovered from GitHub Repo mirror while Primary is healthy,
+        // or re-encrypt in place if decrypted via legacy key.
+        if (recoveredFromGitHubMirror && !primaryThrewError && !this.supabaseNeedsTable) {
+          void this.pushVault(vault);
+        } else if (
+          (provider === 'supabase' || provider === 'upstash' || provider === 'github-repo') &&
+          decrypted &&
+          decrypted.usedSecret !== primarySecret
+        ) {
           void this.pushVault(vault);
         }
       }
@@ -2488,82 +3084,116 @@ export class SessionCloudSyncService {
       return false;
     }
 
+    const scope = this.getVaultScopeName();
     const upstashSettingsKey = this.getScopedSettingsUpstashKey();
     const scopedSettingsFilename = this.getScopedSettingsGistFilename();
+    const hasGitHubMirror = provider !== 'github-repo' && isGitHubRepoConfigured(process.env);
 
     const run = async (): Promise<boolean> => {
       try {
+        if (provider === 'github-repo') {
+          const ghRes = await this.pushSettingsVaultToGitHubRepo(vault, scope);
+          if (!ghRes.ok) {
+            throw new Error(ghRes.error || 'GitHub Private Repo settings push failed');
+          }
+          this.lastPulledSettingsVault = vault;
+          return true;
+        }
+
         const envelope = await encryptSettingsVaultAsync(vault, this.getSecret());
         const serialized = JSON.stringify(envelope);
+        let primaryOk = false;
+        let primaryErr: string | null = null;
 
-        if (provider === 'supabase') {
-          const upRes = await supabaseUpsertVaultPayload(upstashSettingsKey, serialized, {
-            kind: 'settings',
-            itemCount: Object.keys(vault.botSettings || {}).length,
-            updatedAt: vault.updatedAt || Date.now(),
-          });
-          this.supabaseNeedsTable = upRes.needsTableSetup;
-          if (!upRes.ok) {
-            throw new Error(upRes.error || 'Supabase Settings UPSERT failed');
-          }
-          if (vault.botSettings?.multi_tenant_platform_snapshot_v1) {
-            void mirrorTenantAccountsToSupabase(vault.botSettings.multi_tenant_platform_snapshot_v1);
-          }
-        } else if (provider === 'upstash') {
-          const cfg = sanitizeUpstashRestConfig(process.env);
-          if (!cfg) throw new Error('Upstash Redis REST URL/token is missing or invalid');
-          const { baseUrl, token } = cfg;
-          const res = await fetch(`${baseUrl}/set/${encodeURIComponent(upstashSettingsKey)}`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'text/plain',
-            },
-            body: serialized,
-            signal: AbortSignal.timeout(8000),
-          });
-          if (!res.ok) {
-            const detail = extractUpstashErrorDetail(await res.text().catch(() => ''));
-            throw new UpstashHttpError(res.status, detail, 'Settings SET');
-          }
-        } else if (provider === 'github-gist') {
-          const gistId = await this.resolveGitHubGistId(true);
-          if (!gistId) throw new Error('Could not resolve GitHub Gist for Settings Vault');
-          const token = this.getGitHubToken();
-          const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
-            method: 'PATCH',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              Accept: 'application/vnd.github+json',
-              'Content-Type': 'application/json',
-              'User-Agent': 'mr-ali-md-bot',
-            },
-            body: JSON.stringify({
-              description: GIST_DESCRIPTION,
-              files: {
-                [scopedSettingsFilename]: { content: serialized },
+        try {
+          if (provider === 'supabase') {
+            const upRes = await supabaseUpsertVaultPayload(upstashSettingsKey, serialized, {
+              kind: 'settings',
+              itemCount: Object.keys(vault.botSettings || {}).length,
+              updatedAt: vault.updatedAt || Date.now(),
+            });
+            this.supabaseNeedsTable = upRes.needsTableSetup;
+            if (!upRes.ok) {
+              throw new Error(upRes.error || 'Supabase Settings UPSERT failed');
+            }
+            if (vault.botSettings?.multi_tenant_platform_snapshot_v1) {
+              void mirrorTenantAccountsToSupabase(vault.botSettings.multi_tenant_platform_snapshot_v1);
+            }
+            primaryOk = true;
+          } else if (provider === 'upstash') {
+            const cfg = sanitizeUpstashRestConfig(process.env);
+            if (!cfg) throw new Error('Upstash Redis REST URL/token is missing or invalid');
+            const { baseUrl, token } = cfg;
+            const res = await fetch(`${baseUrl}/set/${encodeURIComponent(upstashSettingsKey)}`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'text/plain',
               },
-            }),
-            signal: AbortSignal.timeout(10000),
-          });
-          if (!res.ok) {
-            throw new Error(`GitHub Gist Settings PATCH failed (${res.status})`);
+              body: serialized,
+              signal: AbortSignal.timeout(8000),
+            });
+            if (!res.ok) {
+              const detail = extractUpstashErrorDetail(await res.text().catch(() => ''));
+              throw new UpstashHttpError(res.status, detail, 'Settings SET');
+            }
+            primaryOk = true;
+          } else if (provider === 'github-gist') {
+            const gistId = await this.resolveGitHubGistId(true);
+            if (!gistId) throw new Error('Could not resolve GitHub Gist for Settings Vault');
+            const token = this.getGitHubToken();
+            const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+              method: 'PATCH',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: 'application/vnd.github+json',
+                'Content-Type': 'application/json',
+                'User-Agent': 'mr-ali-md-bot',
+              },
+              body: JSON.stringify({
+                description: GIST_DESCRIPTION,
+                files: {
+                  [scopedSettingsFilename]: { content: serialized },
+                },
+              }),
+              signal: AbortSignal.timeout(10000),
+            });
+            if (!res.ok) {
+              throw new Error(`GitHub Gist Settings PATCH failed (${res.status})`);
+            }
+            primaryOk = true;
+          } else if (provider === 'custom-url') {
+            const url = process.env.SESSION_CLOUD_SETTINGS_URL!.trim();
+            const token = (process.env.SESSION_CLOUD_TOKEN || '').trim();
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (token) headers.Authorization = `Bearer ${token}`;
+            const res = await fetch(url, {
+              method: 'PUT',
+              headers,
+              body: serialized,
+              signal: AbortSignal.timeout(8000),
+            });
+            if (!res.ok) {
+              throw new Error(`Custom Cloud Settings PUT failed (${res.status})`);
+            }
+            primaryOk = true;
           }
-        } else if (provider === 'custom-url') {
-          const url = process.env.SESSION_CLOUD_SETTINGS_URL!.trim();
-          const token = (process.env.SESSION_CLOUD_TOKEN || '').trim();
-          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-          if (token) headers.Authorization = `Bearer ${token}`;
-          const res = await fetch(url, {
-            method: 'PUT',
-            headers,
-            body: serialized,
-            signal: AbortSignal.timeout(8000),
-          });
-          if (!res.ok) {
-            throw new Error(`Custom Cloud Settings PUT failed (${res.status})`);
+        } catch (err: any) {
+          primaryErr = err?.message || 'Settings push failed';
+          if (!hasGitHubMirror) throw err;
+        }
+
+        if (hasGitHubMirror) {
+          const ghRes = await this.pushSettingsVaultToGitHubRepo(vault, scope).catch((e: any) => ({
+            ok: false,
+            commitSha: null,
+            error: e?.message || 'GitHub Repo settings mirror failed',
+          }));
+          if (!primaryOk && !ghRes.ok) {
+            throw new Error(`${primaryErr} | GitHub mirror: ${ghRes.error}`);
           }
         }
+
         this.lastPulledSettingsVault = vault;
         return true;
       } catch (err: any) {
@@ -2586,92 +3216,136 @@ export class SessionCloudSyncService {
       return null;
     }
 
+    const scope = this.getVaultScopeName();
     const upstashSettingsKey = this.getScopedSettingsUpstashKey();
     const scopedSettingsFilename = this.getScopedSettingsGistFilename();
     const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, provider);
+    const hasGitHubMirror = provider !== 'github-repo' && isGitHubRepoConfigured(process.env);
 
     try {
-      let rawEnvelope: string | null = null;
-      if (provider === 'supabase') {
-        const sbRes = await supabaseGetVaultPayload(upstashSettingsKey, process.env, 8000);
-        this.supabaseNeedsTable = sbRes.needsTableSetup;
-        if (sbRes.needsTableSetup) {
+      if (provider === 'github-repo') {
+        const ghRes = await this.pullSettingsVaultFromGitHubRepo(scope, candidateSecrets);
+        if (ghRes.decryptFailed) {
           this.lastSettingsPullFailed = true;
           return null;
         }
-        rawEnvelope = sbRes.payload;
-        // Zero-loss fallback: if Supabase Settings Vault is empty and Upstash Redis is still configured,
-        // pull Settings Vault from Upstash Redis and copy it directly into Supabase!
-        if ((!rawEnvelope || !rawEnvelope.trim()) && !sbRes.needsTableSetup && this.hasLegacyUpstashRedis()) {
-          try {
-            const legacyRaw = await this.pullRawFromUpstash(upstashSettingsKey, 8000);
-            if (legacyRaw && legacyRaw.trim() && legacyRaw.trim() !== '{}') {
-              const legacyDec = decryptSettingsWithFallbackSecrets(legacyRaw, candidateSecrets);
-              if (legacyDec?.vault) {
-                this.lastPulledSettingsVault = legacyDec.vault;
-                this.recordClusterTopology(legacyDec.vault);
-                void this.pushSettingsVault(legacyDec.vault);
-                this.lastSettingsPullFailed = false;
-                return legacyDec.vault;
-              }
-            }
-          } catch {}
+        this.lastSettingsPullFailed = false;
+        if (ghRes.vault) {
+          this.lastPulledSettingsVault = ghRes.vault;
+          this.recordClusterTopology(ghRes.vault);
         }
-      } else if (provider === 'upstash') {
-        rawEnvelope = await this.pullRawFromUpstash(upstashSettingsKey, 8000);
-      } else if (provider === 'github-gist') {
-        const token = this.getGitHubToken();
-        const gistId = await this.resolveGitHubGistId(false);
-        if (token && gistId) {
-          const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
-            headers: {
-              Authorization: `Bearer ${token}`,
-              Accept: 'application/vnd.github+json',
-              'User-Agent': 'mr-ali-md-bot',
-            },
-            signal: AbortSignal.timeout(10000),
-          });
-          if (!res.ok) throw new Error(`GitHub Gist Settings GET failed (${res.status})`);
-          const gist = (await res.json()) as any;
-          const fileEntry =
-            gist?.files?.[scopedSettingsFilename] || gist?.files?.[GIST_SETTINGS_FILENAME];
-          if (fileEntry?.truncated && fileEntry?.raw_url) {
-            const rawRes = await fetch(fileEntry.raw_url, {
-              headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'mr-ali-md-bot' },
-              signal: AbortSignal.timeout(10000),
-            });
-            if (rawRes.ok) rawEnvelope = await rawRes.text();
-          } else if (typeof fileEntry?.content === 'string') {
-            rawEnvelope = fileEntry.content;
-          }
-        }
-      } else if (provider === 'custom-url') {
-        const url = process.env.SESSION_CLOUD_SETTINGS_URL!.trim();
-        const token = (process.env.SESSION_CLOUD_TOKEN || '').trim();
-        const headers: Record<string, string> = { Accept: 'application/json' };
-        if (token) headers.Authorization = `Bearer ${token}`;
-        const res = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
-        if (!res.ok) throw new Error(`Custom Cloud Settings GET failed (${res.status})`);
-        rawEnvelope = await res.text();
+        return ghRes.vault || null;
       }
 
-      this.lastSettingsPullFailed = false;
-      if (!rawEnvelope || !rawEnvelope.trim() || rawEnvelope.trim() === '{}') {
-        return null;
-      }
-      const decrypted = decryptSettingsWithFallbackSecrets(rawEnvelope, candidateSecrets);
-      if (!decrypted) {
+      let rawEnvelope: string | null = null;
+      let primaryThrew: Error | null = null;
+
+      try {
+        if (provider === 'supabase') {
+          const sbRes = await supabaseGetVaultPayload(upstashSettingsKey, process.env, 8000);
+          this.supabaseNeedsTable = sbRes.needsTableSetup;
+          if (sbRes.needsTableSetup) {
+            this.lastSettingsPullFailed = true;
+          } else {
+            rawEnvelope = sbRes.payload;
+          }
+          if ((!rawEnvelope || !rawEnvelope.trim()) && !sbRes.needsTableSetup && this.hasLegacyUpstashRedis()) {
+            try {
+              const legacyRaw = await this.pullRawFromUpstash(upstashSettingsKey, 8000);
+              if (legacyRaw && legacyRaw.trim() && legacyRaw.trim() !== '{}') {
+                const legacyDec = decryptSettingsWithFallbackSecrets(legacyRaw, candidateSecrets);
+                if (legacyDec?.vault) {
+                  this.lastPulledSettingsVault = legacyDec.vault;
+                  this.recordClusterTopology(legacyDec.vault);
+                  void this.pushSettingsVault(legacyDec.vault);
+                  this.lastSettingsPullFailed = false;
+                  return legacyDec.vault;
+                }
+              }
+            } catch {}
+          }
+        } else if (provider === 'upstash') {
+          rawEnvelope = await this.pullRawFromUpstash(upstashSettingsKey, 8000);
+        } else if (provider === 'github-gist') {
+          const token = this.getGitHubToken();
+          const gistId = await this.resolveGitHubGistId(false);
+          if (token && gistId) {
+            const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: 'application/vnd.github+json',
+                'User-Agent': 'mr-ali-md-bot',
+              },
+              signal: AbortSignal.timeout(10000),
+            });
+            if (!res.ok) throw new Error(`GitHub Gist Settings GET failed (${res.status})`);
+            const gist = (await res.json()) as any;
+            const fileEntry =
+              gist?.files?.[scopedSettingsFilename] || gist?.files?.[GIST_SETTINGS_FILENAME];
+            if (fileEntry?.truncated && fileEntry?.raw_url) {
+              const rawRes = await fetch(fileEntry.raw_url, {
+                headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'mr-ali-md-bot' },
+                signal: AbortSignal.timeout(10000),
+              });
+              if (rawRes.ok) rawEnvelope = await rawRes.text();
+            } else if (typeof fileEntry?.content === 'string') {
+              rawEnvelope = fileEntry.content;
+            }
+          }
+        } else if (provider === 'custom-url') {
+          const url = process.env.SESSION_CLOUD_SETTINGS_URL!.trim();
+          const token = (process.env.SESSION_CLOUD_TOKEN || '').trim();
+          const headers: Record<string, string> = { Accept: 'application/json' };
+          if (token) headers.Authorization = `Bearer ${token}`;
+          const res = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
+          if (!res.ok) throw new Error(`Custom Cloud Settings GET failed (${res.status})`);
+          rawEnvelope = await res.text();
+        }
+      } catch (err: any) {
+        primaryThrew = err instanceof Error ? err : new Error(String(err));
         this.lastSettingsPullFailed = true;
-        console.warn(
-          `[SessionCloudSync:pullSettings:${provider}] Remote Settings Vault exists but could not be decrypted — write protection active.`
-        );
-        return null;
+        if (!hasGitHubMirror) throw primaryThrew;
       }
-      if (decrypted.vault) {
-        this.lastPulledSettingsVault = decrypted.vault;
-        this.recordClusterTopology(decrypted.vault);
+
+      if (!primaryThrew && !this.supabaseNeedsTable) {
+        this.lastSettingsPullFailed = false;
       }
-      return decrypted.vault || null;
+
+      if (rawEnvelope && rawEnvelope.trim() && rawEnvelope.trim() !== '{}') {
+        const decrypted = decryptSettingsWithFallbackSecrets(rawEnvelope, candidateSecrets);
+        if (!decrypted) {
+          this.lastSettingsPullFailed = true;
+          console.warn(
+            `[SessionCloudSync:pullSettings:${provider}] Remote Settings Vault exists but could not be decrypted — write protection active.`
+          );
+          return null;
+        }
+        if (decrypted.vault) {
+          this.lastPulledSettingsVault = decrypted.vault;
+          this.recordClusterTopology(decrypted.vault);
+        }
+        return decrypted.vault || null;
+      }
+
+      // Dual-Mirror Fallback for Settings Vault
+      if (hasGitHubMirror) {
+        try {
+          const ghSecrets = getCandidateVaultDecryptionSecrets(process.env, 'github-repo');
+          const ghRes = await this.pullSettingsVaultFromGitHubRepo(scope, ghSecrets);
+          if (ghRes.vault) {
+            this.lastSettingsPullFailed = false;
+            this.lastPulledSettingsVault = ghRes.vault;
+            this.recordClusterTopology(ghRes.vault);
+            if (!primaryThrew && !this.supabaseNeedsTable) {
+              void this.pushSettingsVault(ghRes.vault);
+            }
+            return ghRes.vault;
+          }
+        } catch {}
+      }
+
+      if (primaryThrew) throw primaryThrew;
+      return null;
     } catch (err: any) {
       this.lastSettingsPullFailed = true;
       console.warn(`[SessionCloudSync:pullSettings:${provider}] ${err?.message || err}`);

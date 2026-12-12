@@ -77,7 +77,23 @@
       "required": false
     },
     "GITHUB_TOKEN": {
-      "description": "Legacy backup option: GitHub Personal Access Token (gist scope).",
+      "description": "Recommended Permanent Vault (Free & Unlimited History): GitHub Personal Access Token (repo scope) used with GITHUB_BACKUP_REPO to store AES-256-GCM encrypted backups of all sessions, settings, workers & created bots.",
+      "required": false
+    },
+    "GITHUB_BACKUP_REPO": {
+      "description": "Recommended Permanent Vault: Private GitHub repository (e.g. username/alixbot-vault-backup). Auto-created as Private if missing; works standalone OR as a live Dual-Mirror alongside Supabase.",
+      "required": false
+    },
+    "GITHUB_BACKUP_BRANCH": {
+      "description": "Optional: Branch name for GitHub Repo Vault (default: main).",
+      "required": false
+    },
+    "GITHUB_BACKUP_PATH": {
+      "description": "Optional: Folder inside the private backup repo (default: vault).",
+      "required": false
+    },
+    "GITHUB_AUTO_CREATE_REPO": {
+      "description": "Optional: Auto-create the private GitHub backup repo if it does not exist yet (default: true).",
       "required": false
     },
     "SESSION_GIST_ID": {

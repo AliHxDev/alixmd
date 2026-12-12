@@ -95,6 +95,13 @@ export interface CloudVaultStatusInfo {
   lastRestoredCount: number;
   lastError: string | null;
   gistId?: string | null;
+  githubRepo?: string | null;
+  githubBranch?: string | null;
+  githubBasePath?: string | null;
+  githubMirrorConfigured?: boolean;
+  lastGithubMirrorPushAt?: number | null;
+  lastGithubCommitSha?: string | null;
+  lastGithubMirrorError?: string | null;
   lastMigratedFrom?: string | null;
   lastMigratedAt?: number | null;
   hasLegacyGitHubToken?: boolean;

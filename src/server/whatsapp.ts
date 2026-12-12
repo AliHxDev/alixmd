@@ -205,6 +205,7 @@ import {
   evaluateForeignVaultTakeover,
   probeVaultOwnerHealth,
   evaluateCloudVaultPushSafety,
+  evaluateVaultShrinkGuard,
   mergePreservedVaultSessions,
   mergeRemoteVaultProtection,
   mergeRemoteSettingsVaultProtection,
@@ -1047,6 +1048,7 @@ class WhatsAppService {
   private isApplyingVaultRestore = false;
   private cloudVaultRecoveryTimer: NodeJS.Timeout | null = null;
   private cloudVaultRecoveryAttempts = 0;
+  private periodicVaultBackupTimer: NodeJS.Timeout | null = null;
   private cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
   private phoneNumber: string | null = null;
   private userJid: string | null = null;
@@ -1198,10 +1200,11 @@ class WhatsAppService {
     // and Render redeploys NEVER reset settings or force users to re-pair!
     this.cloudVaultBootstrapPromise = this.bootstrapAllSessionsOnStartup();
 
-    // Start 24/7 continuous connection watchdog + 10s Render 350MB RAM Shield + Group Time Scheduler (.gctime)
+    // Start 24/7 continuous connection watchdog + RAM Shield + Group Time Scheduler + 5-min Auto-Backup Heartbeat
     this.startWatchdog();
     this.startRamShieldWatcher();
     this.startGroupScheduleWatcher();
+    this.startPeriodicVaultBackupHeartbeat();
 
     // Warm up live WA Web protocol version & default/configured menu banners in RAM cache for 0ms connect & menu response
     void this.getLatestWaVersion().catch(() => {});
@@ -1447,6 +1450,23 @@ class WhatsAppService {
           sessionCloudSync.setWorkerNodeFlag(false);
           botDb.updateSetting('is_cluster_worker', 'false');
           botDb.updateSetting('primary_server_url', '');
+        }
+
+        // Prevent Heroku rolling-deploy false-positive: if node is NOT explicitly a worker,
+        // has a placeholder/default URL, and is not listed in knownWorkerUrls/workerVaults,
+        // never trap Primary in permanent worker mode.
+        if (foreignVault && !envExplicitWorker && isPlaceholderUrl(selfUrl)) {
+          const selfKey = normalizeClusterUrlKey(selfUrl);
+          const listedAsWorker =
+            Boolean(selfKey) &&
+            ((ownerVaultMeta?.knownWorkerUrls || []).some((u) => normalizeClusterUrlKey(u) === selfKey) ||
+              Object.keys(vault?.workerVaults || {}).some((k) => normalizeClusterUrlKey(k) === selfKey));
+          if (!listedAsWorker) {
+            foreignVault = false;
+            sessionCloudSync.setWorkerNodeFlag(false);
+            botDb.updateSetting('is_cluster_worker', 'false');
+            botDb.updateSetting('primary_server_url', '');
+          }
         }
 
         if (!foreignVault && isSelfUrlFallback && ownerVaultMeta?.ownerUrl?.trim()) {
@@ -1707,6 +1727,63 @@ class WhatsAppService {
             );
           }
         }
+      }
+
+      // 2a. Local Encrypted Disaster-Recovery Mirror fallback: if remote Cloud Vault was unconfigured,
+      //     unreachable, or empty AND local SQLite has no sessions/workers yet, recover from local
+      //     atomic encrypted snapshot (`data/vault-snapshot-*.enc.json`).
+      if (!this.hasRegisteredSession() && botDb.getAllSessionBackups().length === 0) {
+        try {
+          const localMirrorVault = sessionCloudSync.readLocalEncryptedVaultMirror();
+          const localMirrorSettings = sessionCloudSync.readLocalEncryptedSettingsMirror();
+          let recoveredLocalSettings = 0;
+          if (localMirrorVault?.botSettings && typeof localMirrorVault.botSettings === 'object') {
+            recoveredLocalSettings += botDb.restoreSettingsSnapshot(localMirrorVault.botSettings, {
+              allowUntimestampedOverwrite: false,
+            });
+          }
+          if (localMirrorSettings?.botSettings && typeof localMirrorSettings.botSettings === 'object') {
+            recoveredLocalSettings += botDb.restoreSettingsSnapshot(localMirrorSettings.botSettings, {
+              settingTimestamps: localMirrorSettings.settingTimestamps,
+              allowUntimestampedOverwrite: false,
+            });
+          }
+          if (recoveredLocalSettings > 0) {
+            invalidateMenuImageCache();
+            reloadRuntimeDatabaseFromBridge();
+          }
+          if (localMirrorVault?.autoJoins && Array.isArray(localMirrorVault.autoJoins)) {
+            botDb.restoreAutoJoinPersistenceSnapshot(localMirrorVault.autoJoins);
+          }
+          if (
+            localMirrorVault &&
+            (Array.isArray(localMirrorVault.customCommands) ||
+              Array.isArray(localMirrorVault.deletedBuiltInCommands) ||
+              Array.isArray(localMirrorVault.customCategories))
+          ) {
+            botDb.restoreCommandPersistenceSnapshot({
+              customCommands: localMirrorVault.customCommands,
+              deletedBuiltInCommands: localMirrorVault.deletedBuiltInCommands,
+              customCategories: localMirrorVault.customCategories,
+            });
+          }
+          if (localMirrorVault?.workerVaults) {
+            botDb.restoreWorkerVaultBackupsSnapshot(localMirrorVault.workerVaults);
+          }
+          if (localMirrorVault?.sessions && Object.keys(localMirrorVault.sessions).length > 0) {
+            const restoredLocalSessions = await this.importClusterVaultSessions(
+              localMirrorVault.sessions,
+              false
+            );
+            hasLocalPrimary = this.hasRegisteredSession();
+            if (restoredLocalSessions > 0) {
+              this.addLog(
+                `🛡️ Recovered ${restoredLocalSessions} session(s) from local encrypted disaster-recovery mirror.`,
+                'success'
+              );
+            }
+          }
+        } catch {}
       }
 
       // 2b. On worker servers, pull latest commands, settings & auto-joins from Primary regardless of local session state,
@@ -3470,6 +3547,38 @@ class WhatsAppService {
             this.isApplyingVaultRestore = false;
           }
         }
+        // Read-Before-Write Guard: if this dyno has NEVER pulled remote settings/vault yet,
+        // fetch remote state first so cold local defaults can NEVER overwrite populated remote settings or workers!
+        if (
+          !sessionCloudSync.getLastPulledSettingsVault() &&
+          !sessionCloudSync.getLastPulledVault() &&
+          !sessionCloudSync.isWorkerNode() &&
+          !this.isResetting
+        ) {
+          const freshRemoteSettings = await sessionCloudSync.pullSettingsVault().catch(() => null);
+          if (sessionCloudSync.didLastSettingsPullFail()) {
+            this.addLog(
+              '🛡️ Blocked Settings Vault write because pre-write remote verification failed.',
+              'warn'
+            );
+            return false;
+          }
+          if (freshRemoteSettings?.botSettings && typeof freshRemoteSettings.botSettings === 'object') {
+            this.isApplyingVaultRestore = true;
+            try {
+              const mergedCount = botDb.restoreSettingsSnapshot(freshRemoteSettings.botSettings, {
+                settingTimestamps: freshRemoteSettings.settingTimestamps,
+                allowUntimestampedOverwrite: false,
+              });
+              if (mergedCount > 0) {
+                reloadRuntimeDatabaseFromBridge();
+              }
+            } finally {
+              this.isApplyingVaultRestore = false;
+            }
+          }
+        }
+
         const rawPayload = this.buildSettingsVaultSnapshot();
         const protectedPayload = mergeRemoteSettingsVaultProtection(
           rawPayload,
@@ -3481,6 +3590,7 @@ class WhatsAppService {
             explicitlyClearedAllTenants: tenantPlatform.didExplicitlyClearAllTenants(),
           }
         );
+        sessionCloudSync.writeLocalEncryptedSettingsMirror(protectedPayload);
         return await sessionCloudSync.pushSettingsVault(protectedPayload);
       } catch {
         return false;
@@ -3673,12 +3783,26 @@ class WhatsAppService {
           return false;
         }
 
-        // Preserve existing remote sessions, workerVaults, & Bot Creators when saving settings or partial local state
+        // Read-Before-Write Guard: preserve existing remote sessions, workerVaults, Heroku URLs & Bot Creators.
+        // If we have NEVER confirmed remote state (`remoteSnapshot === null`) OR local sessions are empty,
+        // ALWAYS pull fresh remote state BEFORE writing so a freshly booted dyno with 1 paired session
+        // can NEVER wipe 10+ other remote sessions, workers, settings, or Bot Creators!
         let remoteSnapshot: MultiSessionVault | null =
           recoveredRemoteVault || sessionCloudSync.getLastPulledVault();
-        if (safety.shouldPreserveRemoteSessions && sessionCount === 0 && !sessionCloudSync.isWorkerNode()) {
+        if (
+          !this.isResetting &&
+          !sessionCloudSync.isWorkerNode() &&
+          (remoteSnapshot === null || (safety.shouldPreserveRemoteSessions && sessionCount === 0))
+        ) {
           const freshRemote = await sessionCloudSync.pullVault().catch(() => null);
           if (sessionCloudSync.didLastPullFail()) {
+            this.addLog(
+              '🛡️ Blocked Cloud Vault write because pre-write remote verification failed — will retry automatically.',
+              'warn'
+            );
+            if (!this.isShuttingDown && (sessionCount > 0 || workerVaultCount > 0 || hasTenantUsers)) {
+              this.scheduleCloudVaultSync(20_000, true);
+            }
             return false;
           }
           if (freshRemote) {
@@ -3693,6 +3817,24 @@ class WhatsAppService {
           explicitlyRemovedWorkerUrls: sessionCloudSync.getExplicitlyRemovedWorkerUrls(),
           explicitlyClearedAllTenants: tenantPlatform.didExplicitlyClearAllTenants(),
         });
+
+        // Final Anti-Shrink / Anti-Wipe Gate before committing to Cloud Vault / GitHub Repo
+        const shrinkGuard = evaluateVaultShrinkGuard({
+          outgoing: protectedVault,
+          remoteBaseline: remoteSnapshot,
+          isResetting: this.isResetting,
+          isWorkerNode: sessionCloudSync.isWorkerNode(),
+          explicitlyRemovedPhones: sessionCloudSync.getExplicitlyRemovedPhones(),
+          explicitlyRemovedWorkerUrls: sessionCloudSync.getExplicitlyRemovedWorkerUrls(),
+          explicitlyClearedAllTenants: tenantPlatform.didExplicitlyClearAllTenants(),
+        });
+        if (shrinkGuard.blocked) {
+          this.addLog(`🛡️ Blocked unsafe Cloud Vault shrink: ${shrinkGuard.reason}`, 'warn');
+          return false;
+        }
+
+        // Write local atomic encrypted disaster-recovery mirror on every verified vault flush
+        sessionCloudSync.writeLocalEncryptedVaultMirror(protectedVault);
 
         this.cloudVaultSyncThrottle.markSynced('vault');
         const ok = await sessionCloudSync.pushVault(protectedVault);
@@ -3799,6 +3941,10 @@ class WhatsAppService {
       clearTimeout(this.cloudVaultRecoveryTimer);
       this.cloudVaultRecoveryTimer = null;
     }
+    if (this.periodicVaultBackupTimer) {
+      clearInterval(this.periodicVaultBackupTimer);
+      this.periodicVaultBackupTimer = null;
+    }
     for (const timer of this.secondaryReconnectTimers.values()) {
       clearTimeout(timer);
     }
@@ -3873,6 +4019,52 @@ class WhatsAppService {
     } catch {}
 
     await closeSupabasePgPool().catch(() => {});
+  }
+
+  /**
+   * Periodic 5-minute auto-backup heartbeat so abrupt Heroku SIGKILL / R14 OOM restarts
+   * never lose recent paired sessions, Heroku worker servers, settings, or Bot Creator accounts.
+   */
+  private startPeriodicVaultBackupHeartbeat(): void {
+    if (this.periodicVaultBackupTimer) {
+      clearInterval(this.periodicVaultBackupTimer);
+    }
+    this.periodicVaultBackupTimer = setInterval(() => {
+      if (this.isShuttingDown || !this.cloudVaultBootstrapSettled) return;
+      const hasLocalData =
+        this.hasRegisteredSession() ||
+        this.secondarySessions.size > 0 ||
+        Object.keys(botDb.getAllWorkerVaultBackups()).length > 0 ||
+        botDb.getCommandPersistenceSnapshot().customCommands.length > 0 ||
+        Boolean(botDb.getSettings().cluster_worker_urls?.trim()) ||
+        tenantPlatform.listAllTenantRecordsForAdmin().length > 0;
+      if (!hasLocalData) return;
+
+      if (!sessionCloudSync.isConfigured()) {
+        // Still keep local encrypted disaster-recovery mirrors fresh
+        void this.buildMultiSessionVaultAsync()
+          .then((v) => {
+            sessionCloudSync.writeLocalEncryptedVaultMirror(v);
+            sessionCloudSync.writeLocalEncryptedSettingsMirror(this.buildSettingsVaultSnapshot());
+          })
+          .catch(() => {});
+        return;
+      }
+
+      if (sessionCloudSync.didLastPullFail()) return;
+      const status = sessionCloudSync.getStatus();
+      const staleMs = 15 * 60 * 1000;
+      const isStale = !status.lastPushAt || Date.now() - status.lastPushAt >= staleMs;
+      if (this.hasPendingAdminMutation || isStale) {
+        void Promise.allSettled([
+          this.flushSettingsVaultNow(),
+          this.flushCloudVaultNow(true),
+        ]);
+      }
+    }, 5 * 60 * 1000);
+    if (this.periodicVaultBackupTimer.unref) {
+      this.periodicVaultBackupTimer.unref();
+    }
   }
 
   public getCloudVaultStatus() {
@@ -4016,7 +4208,8 @@ class WhatsAppService {
         restoredAutoJoins: 0,
         restoredCommands: 0,
         restoredWorkerVaults: 0,
-        message: 'Cloud Vault is not configured (set UPSTASH_REDIS_REST_URL/TOKEN or GITHUB_TOKEN).',
+        message:
+          'Cloud Vault is not configured (set GITHUB_TOKEN + GITHUB_BACKUP_REPO, or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY).',
         cloudVault: this.getCloudVaultStatus(),
       };
     }

@@ -50,6 +50,7 @@ import {
 import { createTenantRouter, tenantPlatform } from './tenantPlatform.ts';
 import { sessionCloudSync } from './sessionCloudSync.ts';
 import { SUPABASE_SETUP_SQL, testSupabaseVaultConnection } from './supabaseVault.ts';
+import { testGitHubRepoVaultConnection } from './githubRepoVault.ts';
 
 export const apiRouter = Router();
 
@@ -1316,9 +1317,9 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
       success: true,
       message: cloudVault.configured
         ? vaultSaved
-          ? `All ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) backed up to encrypted Cloud Vault!`
+          ? `All ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) backed up to encrypted Cloud Vault (${cloudVault.provider}${cloudVault.githubMirrorConfigured && cloudVault.provider !== 'github-repo' ? ' + GitHub Repo Mirror' : ''})!`
           : `Collected ${totalSessionsBackedUp} session(s) into local backup & queued Cloud Vault sync.`
-        : `Backed up ${totalSessionsBackedUp} session(s) into Server 1 SQLite. Set UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN (or GITHUB_TOKEN) on Server 1 to survive Heroku redeploys.`,
+        : `Backed up ${totalSessionsBackedUp} session(s) into Server 1 SQLite. Set GITHUB_TOKEN + GITHUB_BACKUP_REPO (or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) on Server 1 to survive Heroku redeploys forever.`,
       data: {
         backedUpWorkers,
         totalSessionsBackedUp,
@@ -1402,6 +1403,22 @@ apiRouter.get('/admin/cluster/supabase-setup', requireAdminAuth, async (_req: Re
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to check Supabase setup' });
+  }
+});
+
+// GitHub Private Repo Vault live diagnostic probe for Admin Console
+apiRouter.get('/admin/cluster/github-repo-status', requireAdminAuth, async (_req: Request, res: Response) => {
+  try {
+    const health = await testGitHubRepoVaultConnection(process.env);
+    res.json({
+      success: true,
+      data: {
+        health,
+        cloudVault: whatsappService.getCloudVaultStatus(),
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to check GitHub Repo Vault status' });
   }
 });
 
