@@ -48,6 +48,7 @@ import { sanitizePairingCode, normalizePairingCodeDraft, formatPairingCode, vali
 import { CommandsDirectoryPage } from './CommandsDirectoryPage';
 import { Pairing2DScene } from './Pairing2DScene';
 import { WhatsAppMenuCarousel } from './WhatsAppMenuCarousel';
+import { FloatingContactBall } from './FloatingContactBall';
 
 interface PairingPortalProps {
   status: BotStatus | null;
@@ -2578,12 +2579,15 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
         </div>
       )}
 
+      {/* Draggable Floating Owner Contact Ball */}
+      <FloatingContactBall />
+
       {/* Clean Floating Toast Notification */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-4 left-4 right-4 sm:left-auto sm:bottom-5 sm:right-5 z-50 rounded-xl px-4 py-2.5 text-xs font-bold shadow-lg border transition-all text-center sm:text-left ${
+          className={`fixed bottom-20 left-4 right-4 sm:left-auto sm:bottom-24 sm:right-5 z-50 rounded-xl px-4 py-2.5 text-xs font-bold shadow-lg border transition-all text-center sm:text-left ${
             toast.type === 'error'
               ? 'bg-rose-600 text-white border-rose-500'
               : toast.type === 'warn'

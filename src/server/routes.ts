@@ -315,6 +315,40 @@ apiRouter.get('/status', (_req: Request, res: Response) => {
   });
 });
 
+// Public official owner contact profile for the pairing website's Floating Contact Ball
+apiRouter.get('/public/contact', (_req: Request, res: Response) => {
+  const settings = botDb.getSettings();
+  const rawOwnerName = String(settings.owner_name || '').trim();
+  const isGenericDefaultName =
+    !rawOwnerName ||
+    rawOwnerName.toLowerCase() === 'ali-md owner' ||
+    rawOwnerName.toLowerCase() === 'ali-md bot';
+  const rawOwnerNum = String(
+    (settings as unknown as Record<string, string>).owner_number ||
+      process.env.OWNER_NUMBER ||
+      '923402748529'
+  )
+    .split(',')[0]
+    .replace(/\D/g, '');
+  const rawChannel = String(settings.menu_forward_channel_link || '').trim();
+  const validChannel =
+    rawChannel.startsWith('https://whatsapp.com/channel/') ||
+    rawChannel.startsWith('https://chat.whatsapp.com/')
+      ? rawChannel
+      : 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m';
+
+  res.json({
+    success: true,
+    data: {
+      name: isGenericDefaultName ? 'Ali Gillani' : rawOwnerName,
+      role: `Creator · ${settings.bot_name && settings.bot_name !== 'ALI-MD BOT' ? settings.bot_name : 'AliXBot (MR ALI MD)'}`,
+      phone: rawOwnerNum.length >= 8 ? rawOwnerNum : '923402748529',
+      channelUrl: validChannel,
+      websiteUrl: 'https://aligillani.dev',
+    },
+  });
+});
+
 // Privacy-safe scoped pairing status check (NEVER exposes other users' phone numbers, JIDs, or codes)
 apiRouter.get('/pairing/status', async (req: Request, res: Response) => {
   const reqPhone = String(req.query.phone || '').replace(/\D/g, '');
