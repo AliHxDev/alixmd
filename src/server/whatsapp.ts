@@ -1146,11 +1146,11 @@ class WhatsAppService {
     if (this.ramShieldInterval) {
       clearInterval(this.ramShieldInterval);
     }
-    // Lightweight background dedupe-set housekeeping every 2 minutes (zero GC pauses or throttling)
+    // Lightweight background dedupe-set & RAM shield housekeeping every 45 seconds
     this.ramShieldInterval = setInterval(() => {
       if (this.isShuttingDown) return;
       this.checkAndRelieveMemoryPressure();
-    }, 120_000);
+    }, 45_000);
     if (this.ramShieldInterval.unref) {
       this.ramShieldInterval.unref();
     }
@@ -1158,22 +1158,22 @@ class WhatsAppService {
 
   private checkAndRelieveMemoryPressure(): void {
     try {
-      // Gentle housekeeping only on unbounded dedupe sets — never blocks event loop or drops active sessions
-      this.trimSetToMax(this.processedMessageIds, 5000);
-      this.trimSetToMax(this.botSentMessageIds, 2000);
-      this.trimSetToMax(this.claimedPublicCommandIds, 3000);
-      this.trimSetToMax(this.claimedAutoTiktokIds, 2000);
-      this.trimSetToMax(this.claimedAutoDlIds, 2000);
-      this.trimSetToMax(this.handledCallIds, 1000);
-      this.trimSetToMax(this.handledRevokeIds, 2000);
-      this.trimSetToMax(this.handledEditKeys, 2000);
-      this.trimSetToMax(this.handledAutoVvIds, 2000);
-      this.trimSetToMax(this.handledVvReactionIds, 2000);
-      this.trimMapToMax(this.afkReplyCooldowns, 1000);
-      this.trimMapToMax(this.autoReplyCooldowns, 1000);
-      this.trimMapToMax(this.bugBurstTrackers, 1000);
-      this.trimMapToMax(this.bugAlertCooldowns, 1000);
-      this.trimMapToMax(this.handledGroupEventKeys, 1000);
+      // Gentle housekeeping on unbounded dedupe sets — never blocks event loop or drops active sessions
+      this.trimSetToMax(this.processedMessageIds, 4000);
+      this.trimSetToMax(this.botSentMessageIds, 1500);
+      this.trimSetToMax(this.claimedPublicCommandIds, 2500);
+      this.trimSetToMax(this.claimedAutoTiktokIds, 1500);
+      this.trimSetToMax(this.claimedAutoDlIds, 1500);
+      this.trimSetToMax(this.handledCallIds, 800);
+      this.trimSetToMax(this.handledRevokeIds, 1500);
+      this.trimSetToMax(this.handledEditKeys, 1500);
+      this.trimSetToMax(this.handledAutoVvIds, 1500);
+      this.trimSetToMax(this.handledVvReactionIds, 1500);
+      this.trimMapToMax(this.afkReplyCooldowns, 800);
+      this.trimMapToMax(this.autoReplyCooldowns, 800);
+      this.trimMapToMax(this.bugBurstTrackers, 800);
+      this.trimMapToMax(this.bugAlertCooldowns, 800);
+      this.trimMapToMax(this.handledGroupEventKeys, 800);
       this.trimMapToMax(this.channelAutoReactDedup, 500);
 
       const mem = process.memoryUsage();
@@ -1186,10 +1186,16 @@ class WhatsAppService {
         elevatedHeapMb: hw.elevatedHeapMb,
         criticalHeapMb: hw.criticalHeapMb,
       });
-      if (level === 'critical') {
-        trimMemoryCachesForPressure('critical');
+      if (level === 'elevated' || level === 'critical') {
+        trimMemoryCachesForPressure(level);
         menuImageCache.pruneExpired();
-        pruneMediaStreamTempFiles(60_000);
+        botDb.shrinkMemory();
+        pruneMediaStreamTempFiles(level === 'critical' ? 30_000 : 120_000);
+        if (level === 'critical' && typeof (globalThis as any).gc === 'function') {
+          try {
+            (globalThis as any).gc();
+          } catch {}
+        }
       }
     } catch {}
   }

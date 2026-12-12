@@ -6,14 +6,29 @@ import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 import dotenv from 'dotenv';
-import { apiRouter } from './src/server/routes.ts';
-import { keepAliveService, registerWhatsAppService, isPlaceholderUrl } from './src/server/keepAlive.ts';
-import { whatsappService, getImageBufferCacheStats } from './src/server/whatsapp.ts';
-import { clusterBalancer } from './src/server/clusterBalancer.ts';
-import { botDb } from './src/server/db.ts';
-import { PROCESS_BOOT_INSTANCE_ID } from './src/server/sessionCloudSync.ts';
 
 dotenv.config({ override: true });
+
+// Process crash resilience MUST be registered before heavy backend modules load
+process.on('uncaughtException', (err: any) => {
+  console.error('[MR ALI MD 24/7 Guardian] Caught uncaughtException:', err?.message || err);
+});
+process.on('unhandledRejection', (reason: any) => {
+  console.error('[MR ALI MD 24/7 Guardian] Caught unhandledRejection:', reason?.message || reason);
+});
+
+// Lazy-loaded backend singletons so Heroku binds PORT immediately (<100ms, never hits R10 boot timeout)
+let apiRouterRef: any = null;
+let keepAliveServiceRef: any = null;
+let isPlaceholderUrlFn: (rawUrl: string | null | undefined) => boolean = () => true;
+let whatsappServiceRef: any = null;
+let getImageBufferCacheStatsFn: () => any = () => ({ entries: 0, bytes: 0 });
+let clusterBalancerRef: any = null;
+let botDbRef: any = null;
+let processBootInstanceId = `boot_${Date.now()}`;
+let backendLoadError: Error | null = null;
+let backendReady = false;
+let backendReadyPromise: Promise<void> | null = null;
 
 // Ensure bundled ffmpeg-static binary is available on PATH (Heroku-24 has no system ffmpeg by default)
 try {
@@ -27,17 +42,6 @@ try {
     }
   }
 } catch {}
-
-// Bridge WhatsApp socket presence with 24/7 KeepAlive worker
-registerWhatsAppService(whatsappService);
-
-// Process crash resilience: catch uncaught errors to ensure 24/7 continuous uptime on Heroku
-process.on('uncaughtException', (err: any) => {
-  console.error('[MR ALI MD 24/7 Guardian] Caught uncaughtException:', err?.message || err);
-});
-process.on('unhandledRejection', (reason: any) => {
-  console.error('[MR ALI MD 24/7 Guardian] Caught unhandledRejection:', reason?.message || reason);
-});
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -143,41 +147,71 @@ app.use((req, res, next) => {
 app.use((req, _res, next) => {
   const host = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
   const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
-  if (host && host.includes('.herokuapp.com') && !isPlaceholderUrl(host)) {
-    keepAliveService.updateAutoDetectedUrl(`${proto}://${host}`);
+  if (host && host.includes('.herokuapp.com') && keepAliveServiceRef && !isPlaceholderUrlFn(host)) {
+    keepAliveServiceRef.updateAutoDetectedUrl(`${proto}://${host}`);
   }
   next();
 });
 
+let cachedCmdStatsRevision = -1;
+let cachedCustomCommandsCount = 0;
+let cachedTotalCommandsCount = 0;
+
 // Public health check and ping endpoints for Render.com / Cloud VPS zero-downtime & cluster load-balancer
 const healthResponse = () => {
-  const botState = whatsappService.getStatus();
   const mem = process.memoryUsage();
-  const hw = clusterBalancer.getHardwareProfile();
-  const cloudVault = whatsappService.getCloudVaultStatus();
-  const cmds = botDb.getCommands();
-  let customCommandsCount = 0;
-  for (let i = 0; i < cmds.length; i++) {
-    if (cmds[i].is_js === 1) customCommandsCount++;
+  if (!backendReady || !whatsappServiceRef || !botDbRef || !clusterBalancerRef || !keepAliveServiceRef) {
+    return {
+      status: backendLoadError ? 'degraded' : 'ok',
+      booting: !backendLoadError,
+      message: backendLoadError ? 'Backend recovering' : 'API Booting',
+      bot: 'MR ALI MD',
+      instanceId: processBootInstanceId,
+      connected: false,
+      connectionState: 'connecting',
+      activeSessions: 0,
+      registeredSessions: 0,
+      maxSessions: 50,
+      timestamp: Date.now(),
+      uptime: Math.floor(process.uptime()),
+      memoryUsageMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+      heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+      service: '24/7 Active',
+    };
   }
-  const activeSessions = whatsappService.getActiveSessionCount();
+
+  const botState = whatsappServiceRef.getStatus();
+  const hw = clusterBalancerRef.getHardwareProfile();
+  const cloudVault = whatsappServiceRef.getCloudVaultStatus();
+  const currentRev = typeof botDbRef.getCommandsRevision === 'function' ? botDbRef.getCommandsRevision() : -1;
+  if (currentRev !== cachedCmdStatsRevision || cachedCmdStatsRevision < 0) {
+    const cmds = botDbRef.getCommands();
+    let customCount = 0;
+    for (let i = 0; i < cmds.length; i++) {
+      if (cmds[i].is_js === 1) customCount++;
+    }
+    cachedCustomCommandsCount = customCount;
+    cachedTotalCommandsCount = cmds.length;
+    cachedCmdStatsRevision = currentRev;
+  }
+  const activeSessions = whatsappServiceRef.getActiveSessionCount();
   const registeredSessions = Math.max(
     activeSessions,
-    whatsappService.getAllLocalSessionDetails().length
+    whatsappServiceRef.getAllLocalSessionDetails().length
   );
   return {
     status: 'ok',
     message: 'API Working',
     bot: 'MR ALI MD',
-    instanceId: PROCESS_BOOT_INSTANCE_ID,
+    instanceId: processBootInstanceId,
     connected: botState.connected,
     connectionState: botState.connectionState,
     activeSessions,
     registeredSessions,
-    maxSessions: whatsappService.getMaxLocalSessionCapacity(),
-    syncHash: botDb.getClusterConfigSyncHash(),
-    customCommandsCount,
-    totalCommandsCount: cmds.length,
+    maxSessions: whatsappServiceRef.getMaxLocalSessionCapacity(),
+    syncHash: botDbRef.getClusterConfigSyncHash(),
+    customCommandsCount: cachedCustomCommandsCount,
+    totalCommandsCount: cachedTotalCommandsCount,
     detectedRamMb: hw.detectedRamMb,
     provider: hw.provider,
     hardware: hw,
@@ -185,11 +219,11 @@ const healthResponse = () => {
     uptime: Math.floor(process.uptime()),
     memoryUsageMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
     heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
-    imageCache: getImageBufferCacheStats(),
+    imageCache: getImageBufferCacheStatsFn(),
     cloudVault: {
       configured: Boolean(cloudVault?.configured),
     },
-    keepAlive: keepAliveService.getStatus().enabled,
+    keepAlive: keepAliveServiceRef.getStatus().enabled,
     service: '24/7 Active',
   };
 };
@@ -229,8 +263,19 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
-// API endpoints
-app.use('/api', apiRouter);
+// API endpoints (await brief async boot if a request arrives within the first second after bind)
+app.use('/api', (req, res, next) => {
+  if (backendReady && apiRouterRef) {
+    return apiRouterRef(req, res, next);
+  }
+  const wait = backendReadyPromise || Promise.resolve();
+  wait
+    .then(() => {
+      if (apiRouterRef) return apiRouterRef(req, res, next);
+      return res.status(503).json({ success: false, error: 'Server is warming up. Please retry in a second.' });
+    })
+    .catch((err) => next(err));
+});
 
 // Serve standalone lightweight '/bot' folder (contains both /bot and /bot/admin for aligillani.dev)
 function resolveBotBundleDir(): string {
@@ -389,7 +434,10 @@ if (isProd || isExplicitHerokuOrApiOnly) {
 
 // Ultra-lightweight Heroku API status page HTML
 function renderMinimalApiWorkingHtml(originUrl: string): string {
-  const botState = whatsappService.getStatus();
+  const botState = whatsappServiceRef
+    ? whatsappServiceRef.getStatus()
+    : { connected: false, connectionState: 'connecting' };
+  const keepAliveEnabled = keepAliveServiceRef ? keepAliveServiceRef.getStatus().enabled : true;
   const uptimeSec = Math.floor(process.uptime());
   const h = Math.floor(uptimeSec / 3600);
   const m = Math.floor((uptimeSec % 3600) / 60);
@@ -537,7 +585,7 @@ function renderMinimalApiWorkingHtml(originUrl: string): string {
       </div>
       <div class="stat">
         <div class="stat-label">24/7 Keep-Alive</div>
-        <div class="stat-val">${keepAliveService.getStatus().enabled ? '🟢 Enabled' : 'Paused'}</div>
+        <div class="stat-val">${keepAliveEnabled ? '🟢 Enabled' : 'Paused'}</div>
       </div>
     </div>
     <div class="url-box">API Status: Online · Ready for Multi-Device Pairing</div>
@@ -616,10 +664,51 @@ async function startServer() {
   }
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[MR ALI MD] Heroku Full-Speed Bot & API Server running on http://0.0.0.0:${PORT}`);
-    // Start 24/7 Keep-Alive self-pinger worker
-    keepAliveService.start();
+    console.log(`[MR ALI MD] Heroku Full-Speed Bot & API Server bound immediately on http://0.0.0.0:${PORT}`);
   });
+
+  // Prevent Heroku router (55s) / AWS ALB (60s) premature connection resets (random 502/503s)
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+
+  async function initBackendModules() {
+    try {
+      const [
+        routesMod,
+        keepAliveMod,
+        whatsappMod,
+        clusterMod,
+        dbMod,
+        cloudMod,
+      ] = await Promise.all([
+        import('./src/server/routes.ts'),
+        import('./src/server/keepAlive.ts'),
+        import('./src/server/whatsapp.ts'),
+        import('./src/server/clusterBalancer.ts'),
+        import('./src/server/db.ts'),
+        import('./src/server/sessionCloudSync.ts'),
+      ]);
+
+      apiRouterRef = routesMod.apiRouter;
+      keepAliveServiceRef = keepAliveMod.keepAliveService;
+      isPlaceholderUrlFn = keepAliveMod.isPlaceholderUrl;
+      whatsappServiceRef = whatsappMod.whatsappService;
+      getImageBufferCacheStatsFn = whatsappMod.getImageBufferCacheStats;
+      clusterBalancerRef = clusterMod.clusterBalancer;
+      botDbRef = dbMod.botDb;
+      processBootInstanceId = cloudMod.PROCESS_BOOT_INSTANCE_ID;
+
+      keepAliveMod.registerWhatsAppService(whatsappMod.whatsappService);
+      keepAliveMod.keepAliveService.start();
+      backendLoadError = null;
+      backendReady = true;
+    } catch (err: any) {
+      backendLoadError = err instanceof Error ? err : new Error(String(err));
+      console.error('[MR ALI MD] Backend module initialization notice:', backendLoadError.message);
+    }
+  }
+
+  backendReadyPromise = initBackendModules();
 
   // Graceful handoff for Heroku dyno restarts (30s SIGTERM window): flush all primary & secondary
   // WhatsApp sessions to SQLite + encrypted Cloud Vault and close sockets cleanly so
@@ -631,14 +720,18 @@ async function startServer() {
     console.log(`[MR ALI MD] Received ${signal}. Flushing sessions & closing sockets cleanly...`);
     try {
       await Promise.allSettled([
-        whatsappService.gracefulShutdown(signal),
+        whatsappServiceRef && typeof whatsappServiceRef.gracefulShutdown === 'function'
+          ? whatsappServiceRef.gracefulShutdown(signal)
+          : Promise.resolve(),
         viteServer && typeof viteServer.close === 'function' ? viteServer.close() : Promise.resolve(),
       ]);
     } catch (err: any) {
       console.error('[MR ALI MD] Graceful shutdown error:', err?.message || err);
     }
     try {
-      botDb.close();
+      if (botDbRef && typeof botDbRef.close === 'function') {
+        botDbRef.close();
+      }
     } catch {}
     try {
       if (typeof (httpServer as any).closeAllConnections === 'function') {

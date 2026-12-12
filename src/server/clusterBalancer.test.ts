@@ -59,7 +59,20 @@ test('detectServerHardwareProfile auto-detects real Heroku dyno RAM and enforces
   assert.equal(vps16Gb.is16GbTier, true);
   assert.equal(vps16Gb.recommendedMaxSessions, 50);
 
-  // 4. resolveEffectiveLocalMaxSessions defaults to 50 and clamps overrides to 1..50
+  // 4. Heroku Eco/Basic 512MB dyno (cgroup max & no MEMORY_AVAILABLE, WEB_MEMORY=512)
+  const heroku512Mb = detectServerHardwareProfile({
+    cgroupV2Text: 'max',
+    cgroupV1Text: null,
+    osTotalMemBytes: 32 * 1024 * 1024 * 1024,
+    env: { DYNO: 'web.1', WEB_MEMORY: '512' },
+  });
+  assert.equal(heroku512Mb.provider, 'Heroku');
+  assert.equal(heroku512Mb.detectedRamMb, 512);
+  assert.equal(heroku512Mb.ramSource, 'web-memory');
+  assert.equal(heroku512Mb.isLowRam512MbTier, true);
+  assert.ok(heroku512Mb.criticalRssMb <= 460);
+
+  // 5. resolveEffectiveLocalMaxSessions defaults to 50 and clamps overrides to 1..50
   assert.equal(resolveEffectiveLocalMaxSessions('auto', heroku1Gb), 50);
   assert.equal(resolveEffectiveLocalMaxSessions('auto', vps16Gb), 50);
   assert.equal(resolveEffectiveLocalMaxSessions('250', heroku1Gb), 50);

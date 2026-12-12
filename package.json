@@ -11,7 +11,7 @@
     "build": "node scripts/patch-baileys-smb.mjs && vite build && node scripts/sync-bot-bundle.mjs",
     "postinstall": "node scripts/patch-baileys-smb.mjs && node scripts/ensure-bot-bundle.mjs",
     "vercel-build": "npm run build",
-    "start": "tsx server.ts",
+    "start": "node --import tsx --expose-gc --max-old-space-size=360 server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist session",
     "lint": "tsc --noEmit",

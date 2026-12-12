@@ -225,10 +225,9 @@ export function readContainerMemoryLimitDetails(options?: {
     return { bytes: Math.min(herokuAvailableBytes, osTotal), source: 'heroku-memory-available' };
   }
 
-  // 4. WEB_MEMORY only if explicitly set above default or no host RAM info available
+  // 4. WEB_MEMORY fallback when neither cgroup nor MEMORY_AVAILABLE specifies a container limit
   const webMemoryMb = Number(env.WEB_MEMORY || 0);
-  const isHerokuEnv = Boolean(env.DYNO || env.HEROKU_APP_NAME || env.HEROKU_SLUG_COMMIT);
-  if (Number.isFinite(webMemoryMb) && webMemoryMb >= 256 && (!isHerokuEnv || webMemoryMb > 512)) {
+  if (Number.isFinite(webMemoryMb) && webMemoryMb >= 256) {
     return { bytes: Math.min(webMemoryMb * 1024 * 1024, osTotal), source: 'web-memory' };
   }
 
@@ -276,7 +275,7 @@ export function detectServerHardwareProfile(options?: {
   }
 
   const is16GbTier = detectedRamMb >= 12000;
-  const isLowRam512MbTier = false; // Artificial low-RAM throttling disabled for full speed
+  const isLowRam512MbTier = detectedRamMb <= 640;
 
   // Cap each server at MAX_SESSIONS_PER_SERVER (50) for consistently fast, bug-free multi-device performance
   const recommendedMaxSessions = MAX_SESSIONS_PER_SERVER;
@@ -289,11 +288,11 @@ export function detectServerHardwareProfile(options?: {
     ramSource,
     is16GbTier,
     isLowRam512MbTier,
-    ramShieldTargetCeilingMb: Math.round(detectedRamMb * 0.92),
-    elevatedRssMb: Math.round(detectedRamMb * 0.88),
-    criticalRssMb: Math.round(detectedRamMb * 0.95),
-    elevatedHeapMb: Math.round(detectedRamMb * 0.85),
-    criticalHeapMb: Math.round(detectedRamMb * 0.92),
+    ramShieldTargetCeilingMb: Math.round(detectedRamMb * (isLowRam512MbTier ? 0.85 : 0.92)),
+    elevatedRssMb: Math.round(detectedRamMb * (isLowRam512MbTier ? 0.78 : 0.88)),
+    criticalRssMb: Math.round(detectedRamMb * (isLowRam512MbTier ? 0.88 : 0.95)),
+    elevatedHeapMb: Math.round(detectedRamMb * (isLowRam512MbTier ? 0.62 : 0.85)),
+    criticalHeapMb: Math.round(detectedRamMb * (isLowRam512MbTier ? 0.72 : 0.92)),
     recommendedMaxSessions,
     cpuCores,
   };
