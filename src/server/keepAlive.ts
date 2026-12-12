@@ -261,8 +261,17 @@ export class KeepAliveService {
       // safe ignore
     }
 
-    // 3. If no external URL or placeholder URL is targeted during automated keep-alive:
-    if (!targetBase || isPlaceholderUrl(targetBase)) {
+    // 3. If no external URL, placeholder URL, or unconfirmed fallback URL in non-Heroku dev/test:
+    const savedDbUrl = (botDb.getSettings().render_url || '').trim();
+    const isUnconfirmedFallbackInDev =
+      !isManualTest &&
+      targetBase === 'https://aligillani-mdbot-50e58574e195.herokuapp.com' &&
+      !process.env.DYNO &&
+      !process.env.HEROKU_APP_NAME &&
+      !(process.env.APP_URL && !isPlaceholderUrl(process.env.APP_URL)) &&
+      isPlaceholderUrl(savedDbUrl);
+
+    if (!targetBase || isPlaceholderUrl(targetBase) || isUnconfirmedFallbackInDev) {
       if (isManualTest && targetBase) {
         const cleanResult = KeepAliveService.cleanUrl(targetBase);
         if (!cleanResult.valid) {
