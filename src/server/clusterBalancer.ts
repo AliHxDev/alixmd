@@ -197,42 +197,51 @@ export function readContainerMemoryLimitDetails(options?: {
   const v1Bytes = !v2Bytes ? parseCgroupBytes(v1Raw) : null;
 
   // Heroku's official dyno RAM env var (actual dyno quota in MB: 512, 1024, 2560, 14336, etc.)
+  // CRITICAL: On Heroku Eco/Basic/Standard-1X (512MB) dynos, Linux cgroup limits often reflect
+  // the host EC2 machine or the R15 hard-kill ceiling (1024MB-14GB), NOT the 512MB R14 quota!
+  // Always trust Heroku's official MEMORY_AVAILABLE when present so the 512MB RAM Shield stays active.
   const herokuAvailableMb = Number(env.MEMORY_AVAILABLE || 0);
   const herokuAvailableBytes =
     Number.isFinite(herokuAvailableMb) && herokuAvailableMb >= 256
       ? herokuAvailableMb * 1024 * 1024
       : null;
 
-  // 2. Real cgroup v2/v1 limit (if MEMORY_AVAILABLE is also present and larger, trust the higher true dyno limit)
+  if (herokuAvailableBytes) {
+    return { bytes: Math.min(herokuAvailableBytes, osTotal), source: 'heroku-memory-available' };
+  }
+
+  // 2. Real cgroup v2/v1 limit
   if (v2Bytes) {
     const cappedV2 = Math.min(v2Bytes, osTotal);
-    if (herokuAvailableBytes && herokuAvailableBytes > cappedV2) {
-      return { bytes: Math.min(herokuAvailableBytes, osTotal), source: 'heroku-memory-available' };
-    }
     return { bytes: cappedV2, source: 'cgroup-v2' };
   }
 
   if (v1Bytes) {
     const cappedV1 = Math.min(v1Bytes, osTotal);
-    if (herokuAvailableBytes && herokuAvailableBytes > cappedV1) {
-      return { bytes: Math.min(herokuAvailableBytes, osTotal), source: 'heroku-memory-available' };
-    }
     return { bytes: cappedV1, source: 'cgroup-v1' };
   }
 
-  // 3. Heroku MEMORY_AVAILABLE when cgroup is unbounded ('max') or unreadable
-  if (herokuAvailableBytes) {
-    return { bytes: Math.min(herokuAvailableBytes, osTotal), source: 'heroku-memory-available' };
-  }
-
-  // 4. WEB_MEMORY fallback when neither cgroup nor MEMORY_AVAILABLE specifies a container limit
+  // 3. WEB_MEMORY fallback when neither cgroup nor MEMORY_AVAILABLE specifies a container limit
   const webMemoryMb = Number(env.WEB_MEMORY || 0);
   if (Number.isFinite(webMemoryMb) && webMemoryMb >= 256) {
     return { bytes: Math.min(webMemoryMb * 1024 * 1024, osTotal), source: 'web-memory' };
   }
 
-  // 5. Fallback to full OS total RAM
+  // 4. Fallback to full OS total RAM
   return { bytes: osTotal, source: 'os-totalmem' };
+}
+
+/**
+ * Computes a safe Node.js V8 `--max-old-space-size` (MB) for the container's true RAM limit
+ * so V8 triggers Mark-Sweep GC well before total RSS (V8 heap + native Baileys/Sharp/SQLite)
+ * crosses Heroku's R14 memory quota.
+ */
+export function computeSafeV8OldSpaceMb(detectedRamMb: number): number {
+  const ram = Math.max(512, Math.round(Number(detectedRamMb) || 512));
+  if (ram <= 640) return 220;
+  if (ram <= 1280) return 560;
+  if (ram <= 3072) return 1536;
+  return Math.min(4096, Math.round(ram * 0.6));
 }
 
 /**
@@ -249,8 +258,8 @@ export function readContainerMemoryLimitBytes(options?: {
 }
 
 /**
- * Auto-detects the Heroku dyno or host hardware profile in Full-Speed Uncapped mode
- * (no artificial 350MB RAM shield or 20-session choke).
+ * Auto-detects the Heroku dyno or host hardware profile with proactive R14/R15 OOM protection
+ * for 512MB dynos and full-speed headroom on 1GB+ dynos.
  */
 export function detectServerHardwareProfile(options?: {
   cgroupV2Text?: string | null;
@@ -280,6 +289,24 @@ export function detectServerHardwareProfile(options?: {
   // Cap each server at MAX_SESSIONS_PER_SERVER (50) for consistently fast, bug-free multi-device performance
   const recommendedMaxSessions = MAX_SESSIONS_PER_SERVER;
 
+  // On 512MB Heroku dynos, activate RAM Shield well before the 512MB R14 cliff so
+  // caches shrink and GC reclaims heap before swap thrashing or R15 SIGKILL occurs.
+  const ramShieldTargetCeilingMb = isLowRam512MbTier
+    ? Math.min(410, Math.round(detectedRamMb * 0.8))
+    : Math.round(detectedRamMb * 0.88);
+  const elevatedRssMb = isLowRam512MbTier
+    ? Math.min(330, Math.round(detectedRamMb * 0.65))
+    : Math.round(detectedRamMb * 0.82);
+  const criticalRssMb = isLowRam512MbTier
+    ? Math.min(395, Math.round(detectedRamMb * 0.77))
+    : Math.round(detectedRamMb * 0.9);
+  const elevatedHeapMb = isLowRam512MbTier
+    ? Math.min(155, Math.round(detectedRamMb * 0.31))
+    : Math.round(detectedRamMb * 0.68);
+  const criticalHeapMb = isLowRam512MbTier
+    ? Math.min(195, Math.round(detectedRamMb * 0.38))
+    : Math.round(detectedRamMb * 0.78);
+
   return {
     provider,
     detectedRamMb,
@@ -288,11 +315,11 @@ export function detectServerHardwareProfile(options?: {
     ramSource,
     is16GbTier,
     isLowRam512MbTier,
-    ramShieldTargetCeilingMb: Math.round(detectedRamMb * (isLowRam512MbTier ? 0.85 : 0.92)),
-    elevatedRssMb: Math.round(detectedRamMb * (isLowRam512MbTier ? 0.78 : 0.88)),
-    criticalRssMb: Math.round(detectedRamMb * (isLowRam512MbTier ? 0.88 : 0.95)),
-    elevatedHeapMb: Math.round(detectedRamMb * (isLowRam512MbTier ? 0.62 : 0.85)),
-    criticalHeapMb: Math.round(detectedRamMb * (isLowRam512MbTier ? 0.72 : 0.92)),
+    ramShieldTargetCeilingMb,
+    elevatedRssMb,
+    criticalRssMb,
+    elevatedHeapMb,
+    criticalHeapMb,
     recommendedMaxSessions,
     cpuCores,
   };

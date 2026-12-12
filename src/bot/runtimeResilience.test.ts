@@ -14,6 +14,8 @@ import {
   SessionSyncThrottle,
   AsyncConcurrencyLimiter,
   evaluateMemoryPressureLevel,
+  BoundedTtlCache,
+  selectEssentialAuthFileNames,
 } from './runtimeResilience.ts';
 
 test('withTimeout resolves fast promises and rejects stalled promises cleanly', async () => {
@@ -395,6 +397,55 @@ test('evaluateDisconnectAutoClear only purges on explicit 401 logout and preserv
     shouldAutoClear: false,
     reason: 'keep_reconnecting',
   });
+});
+
+test('BoundedTtlCache enforces maxEntries eviction, del, flushAll, and TTL expiration without timers', () => {
+  const cache = new BoundedTtlCache<number>({ maxEntries: 16, ttlMs: 60_000 });
+  for (let i = 1; i <= 25; i++) {
+    cache.set(`k${i}`, i);
+  }
+  assert.equal(cache.size(), 16);
+  assert.equal(cache.get('k1'), undefined);
+  assert.equal(cache.get('k25'), 25);
+
+  cache.del('k25');
+  assert.equal(cache.get('k25'), undefined);
+
+  cache.set('short', 99, 0.001);
+  cache.prune(Date.now() + 5000);
+  assert.equal(cache.get('short'), undefined);
+
+  cache.flushAll();
+  assert.equal(cache.size(), 0);
+});
+
+test('selectEssentialAuthFileNames filters non-essential files and caps pre-keys before reading disk', () => {
+  const names = [
+    'creds.json',
+    'companion_mode.json',
+    'session-123.json',
+    'sender-key-abc.json',
+    'lid-mapping-1.json',
+    'random-temp.txt',
+    'junk.json',
+    'pre-key-1.json',
+    'pre-key-2.json',
+    'pre-key-10.json',
+    'pre-key-99.json',
+    'pre-key-50.json',
+  ];
+  const selected = selectEssentialAuthFileNames(names, 2);
+  assert.ok(selected.includes('creds.json'));
+  assert.ok(selected.includes('companion_mode.json'));
+  assert.ok(selected.includes('session-123.json'));
+  assert.ok(selected.includes('sender-key-abc.json'));
+  assert.ok(selected.includes('lid-mapping-1.json'));
+  assert.ok(selected.includes('pre-key-99.json'));
+  assert.ok(selected.includes('pre-key-50.json'));
+  assert.ok(!selected.includes('pre-key-1.json'));
+  assert.ok(!selected.includes('pre-key-2.json'));
+  assert.ok(!selected.includes('junk.json'));
+  assert.ok(!selected.includes('random-temp.txt'));
 });
 
 

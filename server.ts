@@ -44,7 +44,12 @@ try {
 } catch {}
 
 const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __rawDir = path.dirname(__filename);
+// When running pre-bundled dist/server.mjs in production, resolve project root one level up
+const __dirname =
+  path.basename(__rawDir) === 'dist' && fs.existsSync(path.resolve(__rawDir, '..', 'package.json'))
+    ? path.resolve(__rawDir, '..')
+    : __rawDir;
 
 const app = express();
 const isProd = process.env.NODE_ENV === 'production';
@@ -234,7 +239,7 @@ app.get('/api/health', (_req, res) => res.json(healthResponse()));
 app.get('/api/ping', (_req, res) => res.json(healthResponse()));
 app.get('/api', (_req, res) => res.json(healthResponse()));
 
-// Lightweight gzip compression for JSON/text API responses >= 1KB (shrinks 480KB commands list to ~22KB)
+// Lightweight async gzip compression for JSON/text API responses >= 1KB (never blocks event loop on large payloads)
 app.use('/api', (req, res, next) => {
   const acceptEncoding = String(req.headers['accept-encoding'] || '');
   if (!acceptEncoding.includes('gzip')) {
@@ -250,12 +255,21 @@ app.use('/api', (req, res, next) => {
       if (!rawStr || rawStr.length < 1024) {
         return origJson(body);
       }
-      const gz = zlib.gzipSync(Buffer.from(rawStr, 'utf8'), { level: 1 });
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Encoding', 'gzip');
-      res.setHeader('Vary', 'Accept-Encoding');
-      res.setHeader('Content-Length', String(gz.length));
-      return res.send(gz);
+      const rawBuf = Buffer.from(rawStr, 'utf8');
+      zlib.gzip(rawBuf, { level: 1 }, (err, gz) => {
+        if (err || !gz || res.headersSent) {
+          if (!res.headersSent) {
+            origJson(body);
+          }
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Length', String(gz.length));
+        res.send(gz);
+      });
+      return res;
     } catch {
       return origJson(body);
     }

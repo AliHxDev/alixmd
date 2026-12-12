@@ -4,6 +4,7 @@ import http from 'node:http';
 import {
   MAX_SESSIONS_PER_SERVER,
   clusterBalancer,
+  computeSafeV8OldSpaceMb,
   detectServerHardwareProfile,
   formatRamLabel,
   mergeClusterSessions,
@@ -71,6 +72,26 @@ test('detectServerHardwareProfile auto-detects real Heroku dyno RAM and enforces
   assert.equal(heroku512Mb.ramSource, 'web-memory');
   assert.equal(heroku512Mb.isLowRam512MbTier, true);
   assert.ok(heroku512Mb.criticalRssMb <= 460);
+
+  // 4b. Heroku Eco/Basic 512MB dyno where cgroup reports host/R15 ceiling (12GB) while MEMORY_AVAILABLE=512
+  const heroku512WithLargeCgroup = detectServerHardwareProfile({
+    cgroupV2Text: null,
+    cgroupV1Text: String(12 * 1024 * 1024 * 1024),
+    osTotalMemBytes: 32 * 1024 * 1024 * 1024,
+    env: { DYNO: 'web.1', MEMORY_AVAILABLE: '512', WEB_MEMORY: '512' },
+  });
+  assert.equal(heroku512WithLargeCgroup.provider, 'Heroku');
+  assert.equal(heroku512WithLargeCgroup.detectedRamMb, 512);
+  assert.equal(heroku512WithLargeCgroup.ramSource, 'heroku-memory-available');
+  assert.equal(heroku512WithLargeCgroup.isLowRam512MbTier, true);
+  assert.ok(heroku512WithLargeCgroup.elevatedRssMb <= 340);
+  assert.ok(heroku512WithLargeCgroup.criticalRssMb <= 405);
+  assert.ok(heroku512WithLargeCgroup.criticalHeapMb <= 200);
+
+  // 4c. computeSafeV8OldSpaceMb picks safe heap ceilings per dyno RAM tier
+  assert.equal(computeSafeV8OldSpaceMb(512), 220);
+  assert.equal(computeSafeV8OldSpaceMb(1024), 560);
+  assert.equal(computeSafeV8OldSpaceMb(2560), 1536);
 
   // 5. resolveEffectiveLocalMaxSessions defaults to 50 and clamps overrides to 1..50
   assert.equal(resolveEffectiveLocalMaxSessions('auto', heroku1Gb), 50);

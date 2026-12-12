@@ -210,14 +210,19 @@ export class BotDatabase {
 
   private applyWalPragmas(instance: DatabaseSync, targetPath: string): void {
     if (targetPath === ':memory:') return;
+    const herokuMemMb = Number(process.env.MEMORY_AVAILABLE || process.env.CONTAINER_RAM_MB || process.env.WEB_MEMORY || 0);
+    const isLowRamHeroku =
+      (Number.isFinite(herokuMemMb) && herokuMemMb > 0 && herokuMemMb <= 640) ||
+      (Boolean(process.env.DYNO || process.env.HEROKU_APP_NAME) && (!Number.isFinite(herokuMemMb) || herokuMemMb <= 640));
+
     instance.exec('PRAGMA busy_timeout = 10000;');
     instance.exec('PRAGMA journal_mode = WAL;');
     instance.exec('PRAGMA synchronous = NORMAL;');
     instance.exec('PRAGMA wal_autocheckpoint = 200;');
     instance.exec('PRAGMA journal_size_limit = 2097152;');
-    // Keep SQLite page cache at 16MB in RAM for instant full-speed command & session reads on Heroku
-    instance.exec('PRAGMA cache_size = -16000;');
-    instance.exec('PRAGMA temp_store = MEMORY;');
+    // Keep SQLite page cache compact on 512MB Heroku dynos (2MB) so native RSS never spikes toward R14/R15
+    instance.exec(isLowRamHeroku ? 'PRAGMA cache_size = -2000;' : 'PRAGMA cache_size = -8000;');
+    instance.exec(isLowRamHeroku ? 'PRAGMA temp_store = FILE;' : 'PRAGMA temp_store = MEMORY;');
     instance.exec('PRAGMA mmap_size = 0;');
   }
 

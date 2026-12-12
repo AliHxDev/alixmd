@@ -24,6 +24,14 @@
       "description": "Runs Express + prebuilt React pairing/admin UI in fast production mode.",
       "value": "production"
     },
+    "MALLOC_ARENA_MAX": {
+      "description": "Limits glibc native memory arenas to prevent R14/R15 RAM spikes on 512MB Heroku dynos.",
+      "value": "2"
+    },
+    "UV_THREADPOOL_SIZE": {
+      "description": "Keeps libuv threadpool compact for low-RAM Heroku dynos.",
+      "value": "4"
+    },
     "ADMIN_PASSWORD": {
       "description": "Password for your /bot/admin dashboard.",
       "value": "admin123"

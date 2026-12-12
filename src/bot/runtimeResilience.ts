@@ -489,3 +489,110 @@ export function evaluateMemoryPressureLevel(params: {
   }
   return 'normal';
 }
+
+/**
+ * Lightweight, zero-timer bounded TTL cache implementing Baileys' CacheStore interface
+ * (`get`, `set`, `del`, `flushAll`). Avoids per-socket `NodeCache` background intervals
+ * and unbounded heap growth across multi-session reconnects on 512 MB Heroku dynos.
+ */
+export class BoundedTtlCache<V = any> {
+  private readonly store = new Map<string, { value: V; expiresAt: number }>();
+  private readonly maxEntries: number;
+  private readonly ttlMs: number;
+
+  constructor(options?: { maxEntries?: number; ttlMs?: number }) {
+    this.maxEntries = Math.max(16, Math.floor(options?.maxEntries ?? 300));
+    this.ttlMs = Math.max(5_000, Math.floor(options?.ttlMs ?? 5 * 60 * 1000));
+  }
+
+  public get<T = V>(key: string): T | undefined {
+    const entry = this.store.get(key);
+    if (!entry) return undefined;
+    if (Date.now() > entry.expiresAt) {
+      this.store.delete(key);
+      return undefined;
+    }
+    return entry.value as unknown as T;
+  }
+
+  public set<T = V>(key: string, value: T, ttlSeconds?: number): void {
+    const now = Date.now();
+    const ttlMs =
+      typeof ttlSeconds === 'number' && Number.isFinite(ttlSeconds) && ttlSeconds > 0
+        ? ttlSeconds * 1000
+        : this.ttlMs;
+    if (this.store.has(key)) {
+      this.store.delete(key);
+    }
+    this.store.set(key, { value: value as unknown as V, expiresAt: now + ttlMs });
+    if (this.store.size > this.maxEntries) {
+      this.prune(now);
+      while (this.store.size > this.maxEntries) {
+        const oldest = this.store.keys().next().value;
+        if (oldest === undefined) break;
+        this.store.delete(oldest);
+      }
+    }
+  }
+
+  public del(key: string): void {
+    this.store.delete(key);
+  }
+
+  public flushAll(): void {
+    this.store.clear();
+  }
+
+  public prune(now = Date.now()): void {
+    for (const [k, entry] of this.store.entries()) {
+      if (now > entry.expiresAt) {
+        this.store.delete(k);
+      }
+    }
+  }
+
+  public size(): number {
+    return this.store.size;
+  }
+}
+
+/**
+ * Filters a Baileys auth directory filename list BEFORE reading files from disk so
+ * hundreds of stale `pre-key-*.json` or temporary files are never loaded into RAM.
+ */
+export function selectEssentialAuthFileNames(
+  fileNames: string[],
+  maxPreKeys = 60
+): string[] {
+  const kept: string[] = [];
+  const preKeys: Array<{ name: string; num: number }> = [];
+
+  for (const name of fileNames) {
+    if (typeof name !== 'string' || !name.endsWith('.json')) continue;
+    if (name === 'creds.json' || name === 'companion_mode.json') {
+      kept.push(name);
+      continue;
+    }
+    const preKeyMatch = /^pre-key-(\d+)\.json$/.exec(name);
+    if (preKeyMatch) {
+      preKeys.push({ name, num: Number(preKeyMatch[1]) || 0 });
+      continue;
+    }
+    if (
+      name.startsWith('session-') ||
+      name.startsWith('sender-key-') ||
+      name.startsWith('app-state-sync-') ||
+      name.startsWith('lid-mapping-') ||
+      name.startsWith('device-list-') ||
+      name.startsWith('tctoken-')
+    ) {
+      kept.push(name);
+    }
+  }
+
+  preKeys.sort((a, b) => b.num - a.num);
+  for (const pk of preKeys.slice(0, Math.max(0, maxPreKeys))) {
+    kept.push(pk.name);
+  }
+  return kept;
+}

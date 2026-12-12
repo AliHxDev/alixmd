@@ -15,6 +15,7 @@
 import axios from 'axios';
 import http from 'http';
 import https from 'https';
+import path from 'path';
 import { createRequire } from 'module';
 import { isValidVideoBuffer } from './autoTiktok.ts';
 
@@ -773,7 +774,9 @@ async function resolveYouTubeViaDavidCyril(targetUrl: string, watchUrl: string):
 
 async function resolveYouTubeViaDirect(targetUrl: string, watchUrl: string): Promise<SocialResolvedMedia | null> {
   try {
-    const { resolveDirectYtDownloaderVideo } = require('../bot-runtime/utils/ytFallbackAxios.cjs');
+    const { resolveDirectYtDownloaderVideo } = require(
+      path.resolve(process.cwd(), 'src', 'bot-runtime', 'utils', 'ytFallbackAxios.cjs')
+    );
     if (typeof resolveDirectYtDownloaderVideo !== 'function') return null;
     const direct = await withProviderTimeout<any>(resolveDirectYtDownloaderVideo(watchUrl), 10000);
     if (!direct?.mp4 || !/^https?:\/\//i.test(direct.mp4)) return null;

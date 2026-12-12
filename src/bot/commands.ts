@@ -1999,8 +1999,9 @@ export function handleCommand(
           let channelCmd = findFolderCommand(cmd, true) || findFolderCommand('getcid') || findFolderCommand('chinfo');
           if (!channelCmd) {
             const { createRequire } = await import('module');
+            const nodePath = await import('path');
             const req = createRequire(import.meta.url);
-            const channelTools = req('../bot-runtime/utils/channelTools.cjs');
+            const channelTools = req(nodePath.resolve(process.cwd(), 'src', 'bot-runtime', 'utils', 'channelTools.cjs'));
             channelCmd = {
               name: cmd === 'chinfo' || cmd === 'channelstats' ? 'chinfo' : 'getcid',
               aliases: ['cid', 'getchannelid', 'channelid', 'chinfo', 'channelstats'],
@@ -2086,8 +2087,9 @@ export function handleCommand(
     return (async () => {
       try {
         const { createRequire } = await import('module');
+        const nodePath = await import('path');
         const req = createRequire(import.meta.url);
-        const channelTools = req('../bot-runtime/utils/channelTools.cjs');
+        const channelTools = req(nodePath.resolve(process.cwd(), 'src', 'bot-runtime', 'utils', 'channelTools.cjs'));
 
         const { triggerSettingsVaultSync, getRuntimeLiveSessions } = await import('./folderCommandExecutor.ts');
 

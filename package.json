@@ -8,10 +8,10 @@
   },
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "node scripts/patch-baileys-smb.mjs && vite build && node scripts/sync-bot-bundle.mjs",
+    "build": "node scripts/patch-baileys-smb.mjs && vite build && node scripts/sync-bot-bundle.mjs && node scripts/build-server.mjs",
     "postinstall": "node scripts/patch-baileys-smb.mjs && node scripts/ensure-bot-bundle.mjs",
     "vercel-build": "npm run build",
-    "start": "node --import tsx --expose-gc --max-old-space-size=360 server.ts",
+    "start": "sh scripts/start-heroku.sh",
     "preview": "vite preview",
     "clean": "rm -rf dist session",
     "lint": "tsc --noEmit",

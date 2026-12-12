@@ -59,6 +59,7 @@ import {
   runGroupParticipantsHooks,
   isBotGroupAdmin,
   isGroupAdminProtectedCommand,
+  invalidateGroupMetadataCache,
 } from '../bot/folderCommandExecutor.ts';
 import {
   buildTenantBrandConfig,
@@ -241,6 +242,8 @@ import {
   SessionSyncThrottle,
   AsyncConcurrencyLimiter,
   evaluateMemoryPressureLevel,
+  BoundedTtlCache,
+  selectEssentialAuthFileNames,
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 import { keepAliveService, isPlaceholderUrl } from './keepAlive.ts';
@@ -1114,6 +1117,10 @@ class WhatsAppService {
   private mediaDownloadLimiter = new AsyncConcurrencyLimiter(1);
   private primaryWatchdogProbeFailures = 0;
   private secondaryWatchdogProbeFailures = new Map<string, number>();
+  // Shared zero-timer bounded caches for Baileys sockets (prevents per-socket NodeCache intervals & heap leaks)
+  private baileysMsgRetryCache = new BoundedTtlCache<number>({ maxEntries: 300, ttlMs: 5 * 60 * 1000 });
+  private baileysUserDevicesCache = new BoundedTtlCache<any>({ maxEntries: 300, ttlMs: 10 * 60 * 1000 });
+  private lastElevatedGcAt = 0;
 
   private recordBotSentId(sentId?: string | null): void {
     const clean = String(sentId || '').trim();
@@ -1159,22 +1166,35 @@ class WhatsAppService {
   private checkAndRelieveMemoryPressure(): void {
     try {
       // Gentle housekeeping on unbounded dedupe sets — never blocks event loop or drops active sessions
-      this.trimSetToMax(this.processedMessageIds, 4000);
-      this.trimSetToMax(this.botSentMessageIds, 1500);
-      this.trimSetToMax(this.claimedPublicCommandIds, 2500);
-      this.trimSetToMax(this.claimedAutoTiktokIds, 1500);
-      this.trimSetToMax(this.claimedAutoDlIds, 1500);
-      this.trimSetToMax(this.handledCallIds, 800);
-      this.trimSetToMax(this.handledRevokeIds, 1500);
-      this.trimSetToMax(this.handledEditKeys, 1500);
-      this.trimSetToMax(this.handledAutoVvIds, 1500);
-      this.trimSetToMax(this.handledVvReactionIds, 1500);
-      this.trimMapToMax(this.afkReplyCooldowns, 800);
-      this.trimMapToMax(this.autoReplyCooldowns, 800);
-      this.trimMapToMax(this.bugBurstTrackers, 800);
-      this.trimMapToMax(this.bugAlertCooldowns, 800);
-      this.trimMapToMax(this.handledGroupEventKeys, 800);
-      this.trimMapToMax(this.channelAutoReactDedup, 500);
+      this.trimSetToMax(this.processedMessageIds, 2500);
+      this.trimSetToMax(this.botSentMessageIds, 1000);
+      this.trimSetToMax(this.claimedPublicCommandIds, 1500);
+      this.trimSetToMax(this.claimedAutoTiktokIds, 1000);
+      this.trimSetToMax(this.claimedAutoDlIds, 1000);
+      this.trimSetToMax(this.handledCallIds, 500);
+      this.trimSetToMax(this.handledRevokeIds, 1000);
+      this.trimSetToMax(this.handledEditKeys, 1000);
+      this.trimSetToMax(this.handledAutoVvIds, 1000);
+      this.trimSetToMax(this.handledVvReactionIds, 1000);
+      this.trimMapToMax(this.afkReplyCooldowns, 500);
+      this.trimMapToMax(this.autoReplyCooldowns, 500);
+      this.trimMapToMax(this.bugBurstTrackers, 500);
+      this.trimMapToMax(this.bugAlertCooldowns, 500);
+      this.trimMapToMax(this.handledGroupEventKeys, 500);
+      this.trimMapToMax(this.channelAutoReactDedup, 300);
+      this.baileysMsgRetryCache.prune();
+      this.baileysUserDevicesCache.prune();
+
+      // Clean up abandoned pairing sockets older than 5 minutes
+      const now = Date.now();
+      for (const [pKey, entry] of Array.from(this.activePairSessions.entries())) {
+        if (now - entry.createdAt > 5 * 60 * 1000) {
+          try {
+            entry.sock?.end(undefined);
+          } catch {}
+          this.activePairSessions.delete(pKey);
+        }
+      }
 
       const mem = process.memoryUsage();
       const hw = clusterBalancer.getHardwareProfile();
@@ -1191,7 +1211,20 @@ class WhatsAppService {
         menuImageCache.pruneExpired();
         botDb.shrinkMemory();
         pruneMediaStreamTempFiles(level === 'critical' ? 30_000 : 120_000);
-        if (level === 'critical' && typeof (globalThis as any).gc === 'function') {
+        if (level === 'critical') {
+          invalidateGroupMetadataCache();
+          this.baileysMsgRetryCache.flushAll();
+          this.baileysUserDevicesCache.flushAll();
+          if (typeof (globalThis as any).gc === 'function') {
+            try {
+              (globalThis as any).gc();
+            } catch {}
+          }
+        } else if (
+          now - this.lastElevatedGcAt >= 60_000 &&
+          typeof (globalThis as any).gc === 'function'
+        ) {
+          this.lastElevatedGcAt = now;
           try {
             (globalThis as any).gc();
           } catch {}
@@ -3056,10 +3089,11 @@ class WhatsAppService {
     } catch {
       return {};
     }
+    // Pre-filter filenames BEFORE reading disk so hundreds of stale pre-key files are never loaded into RAM
+    const essentialNames = selectEssentialAuthFileNames(files);
     const rawFiles: Record<string, string> = {};
     let readCount = 0;
-    for (const f of files) {
-      if (!f.endsWith('.json')) continue;
+    for (const f of essentialNames) {
       try {
         rawFiles[f] = await fs.promises.readFile(path.join(dir, f), 'utf-8');
       } catch {
@@ -3148,18 +3182,16 @@ class WhatsAppService {
     const cleanPhone = phone.replace(/\D/g, '') || phone;
     this.sessionDbSyncThrottle.markSynced(cleanPhone);
     try {
-      const files = fs.readdirSync(dir);
+      const files = selectEssentialAuthFileNames(fs.readdirSync(dir));
       const rawFiles: Record<string, string> = {};
 
       for (const f of files) {
-        if (f.endsWith('.json')) {
-          const filePath = path.join(dir, f);
-          try {
-            const content = fs.readFileSync(filePath, 'utf-8');
-            rawFiles[f] = content;
-          } catch {
-            // ignore individual read issue
-          }
+        const filePath = path.join(dir, f);
+        try {
+          const content = fs.readFileSync(filePath, 'utf-8');
+          rawFiles[f] = content;
+        } catch {
+          // ignore individual read issue
         }
       }
 
@@ -6460,6 +6492,8 @@ class WhatsAppService {
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
         keepAliveIntervalMs: 15000,
+        msgRetryCounterCache: this.baileysMsgRetryCache,
+        userDevicesCache: this.baileysUserDevicesCache,
         getMessage: async (key: any) => getBaileysMessageForRetry(key),
       });
 
@@ -13059,6 +13093,8 @@ class WhatsAppService {
         connectTimeoutMs: 45000,
         defaultQueryTimeoutMs: 45000,
         keepAliveIntervalMs: 15000,
+        msgRetryCounterCache: this.baileysMsgRetryCache,
+        userDevicesCache: this.baileysUserDevicesCache,
         getMessage: async (key: any) => getBaileysMessageForRetry(key),
       });
 

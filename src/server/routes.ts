@@ -4329,7 +4329,7 @@ apiRouter.use(
     fetchChannelPreview: async (channelUrl: string) => {
       const { createRequire } = await import('module');
       const req = createRequire(import.meta.url);
-      const channelTools = req('../bot-runtime/utils/channelTools.cjs');
+      const channelTools = req(path.resolve(process.cwd(), 'src', 'bot-runtime', 'utils', 'channelTools.cjs'));
       const match = String(channelUrl || '').match(/\/channel\/([a-zA-Z0-9_-]{8,64})/i);
       const inviteCode = match ? match[1] : '';
       let name = 'Verified WhatsApp Channel';
