@@ -3,6 +3,7 @@ import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import zlib from 'zlib';
+import v8 from 'v8';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 import dotenv from 'dotenv';
@@ -165,6 +166,9 @@ let cachedTotalCommandsCount = 0;
 // Public health check and ping endpoints for Render.com / Cloud VPS zero-downtime & cluster load-balancer
 const healthResponse = () => {
   const mem = process.memoryUsage();
+  const heapLimitMb = Math.round((v8.getHeapStatistics().heap_size_limit / (1024 * 1024)) * 10) / 10;
+  const externalMb = Math.round((mem.external / (1024 * 1024)) * 10) / 10;
+  const arrayBuffersMb = Math.round((mem.arrayBuffers / (1024 * 1024)) * 10) / 10;
   if (!backendReady || !whatsappServiceRef || !botDbRef || !clusterBalancerRef || !keepAliveServiceRef) {
     return {
       status: backendLoadError ? 'degraded' : 'ok',
@@ -181,6 +185,9 @@ const healthResponse = () => {
       uptime: Math.floor(process.uptime()),
       memoryUsageMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
       heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+      heapLimitMb,
+      externalMb,
+      arrayBuffersMb,
       service: '24/7 Active',
     };
   }
@@ -224,6 +231,9 @@ const healthResponse = () => {
     uptime: Math.floor(process.uptime()),
     memoryUsageMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
     heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+    heapLimitMb,
+    externalMb,
+    arrayBuffersMb,
     imageCache: getImageBufferCacheStatsFn(),
     cloudVault: {
       configured: Boolean(cloudVault?.configured),
@@ -679,6 +689,10 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[MR ALI MD] Heroku Full-Speed Bot & API Server bound immediately on http://0.0.0.0:${PORT}`);
+  });
+
+  httpServer.on('error', (err: any) => {
+    console.error('[MR ALI MD] HTTP server socket error:', err?.message || err);
   });
 
   // Prevent Heroku router (55s) / AWS ALB (60s) premature connection resets (random 502/503s)

@@ -138,7 +138,7 @@ async function queryLiveAI(promptText, systemPrompt = '') {
 const sharp = require('sharp');
 try {
   sharp.cache(false);
-  sharp.concurrency(2);
+  sharp.concurrency(1);
 } catch {}
 
 function escapeXml(unsafe) {

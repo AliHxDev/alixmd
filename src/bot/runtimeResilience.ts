@@ -539,7 +539,42 @@ export class BoundedTtlCache<V = any> {
     this.store.delete(key);
   }
 
+  public mget<T = V>(keys: string[]): Record<string, T> {
+    const out: Record<string, T> = {};
+    if (!Array.isArray(keys)) return out;
+    const now = Date.now();
+    for (const key of keys) {
+      const entry = this.store.get(key);
+      if (!entry) continue;
+      if (now > entry.expiresAt) {
+        this.store.delete(key);
+        continue;
+      }
+      out[key] = entry.value as unknown as T;
+    }
+    return out;
+  }
+
+  public mset<T = V>(entries: Array<{ key: string; value: T; ttl?: number }>): void {
+    if (!Array.isArray(entries)) return;
+    for (const item of entries) {
+      if (!item || typeof item.key !== 'string') continue;
+      this.set(item.key, item.value, item.ttl);
+    }
+  }
+
+  public mdel(keys: string[]): void {
+    if (!Array.isArray(keys)) return;
+    for (const key of keys) {
+      this.store.delete(key);
+    }
+  }
+
   public flushAll(): void {
+    this.store.clear();
+  }
+
+  public close(): void {
     this.store.clear();
   }
 

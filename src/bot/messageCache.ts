@@ -26,6 +26,8 @@ export interface CachedViewOnceBufferEntry {
 const viewOnceBufferStore = new Map<string, CachedViewOnceBufferEntry>();
 let viewOnceBufferTotalBytes = 0;
 const inFlightPreDownloads = new Set<string>();
+const MAX_CONCURRENT_PRE_DOWNLOADS = 2;
+const MAX_EAGER_VO_PRE_DOWNLOAD_BYTES = 2.5 * 1024 * 1024;
 const knownViewOnceIds = new Set<string>();
 interface RecentViewOnceRecord {
   msgId: string;
@@ -475,7 +477,17 @@ function triggerEagerViewOncePreDownload(
   mediaEntry: { key: string; node: any; isViewOnce: boolean }
 ): void {
   if (!msgId || !mediaEntry?.node) return;
-  if (viewOnceBufferStore.has(msgId) || inFlightPreDownloads.has(msgId)) return;
+  if (
+    viewOnceBufferStore.has(msgId) ||
+    inFlightPreDownloads.has(msgId) ||
+    inFlightPreDownloads.size >= MAX_CONCURRENT_PRE_DOWNLOADS
+  ) {
+    return;
+  }
+
+  const fileLen = Number(mediaEntry.node?.fileLength || mediaEntry.node?.file_length || 0);
+  // Skip huge view-once videos for eager RAM pre-download; .vv still downloads them on demand
+  if (fileLen > MAX_EAGER_VO_PRE_DOWNLOAD_BYTES) return;
 
   const spec = MEDIA_SPEC_MAP[mediaEntry.key];
   if (!spec) return;
@@ -1077,7 +1089,12 @@ export function getPreviousTextForEditedMessage(
   return null;
 }
 
-export function cacheIncomingMessage(msg: any): void {
+export interface CacheIncomingMessageOptions {
+  skipPersistence?: boolean;
+  skipEagerDownload?: boolean;
+}
+
+export function cacheIncomingMessage(msg: any, options?: CacheIncomingMessageOptions): void {
   if (!msg || !msg.key?.id) return;
   const msgId = String(msg.key.id).trim();
   const remoteJid = normalizeCacheJid(msg.key.remoteJid);
@@ -1231,11 +1248,13 @@ export function cacheIncomingMessage(msg: any): void {
   setMemoryEntry(msgId, clonedEntry);
 
   if (mediaEntry && (incomingHasPath || isVO)) {
-    const b64 = encodeMessageToBase64(msg.message);
-    if (b64) {
-      botDb.saveCachedMediaProto(msgId, remoteJid, b64);
+    if (!options?.skipPersistence) {
+      const b64 = encodeMessageToBase64(msg.message);
+      if (b64) {
+        botDb.saveCachedMediaProto(msgId, remoteJid, b64);
+      }
     }
-    if (isVO && incomingHasPath) {
+    if (isVO && incomingHasPath && !options?.skipEagerDownload) {
       triggerEagerViewOncePreDownload(msgId, remoteJid, {
         ...mediaEntry,
         isViewOnce: true,
@@ -1486,7 +1505,13 @@ export function getCachedGeneralMediaBuffer(msgId?: string | null): CachedMediaB
 
 export function triggerGeneralMediaPreDownload(msgId: string, remoteJid: string, msgObj: any): void {
   const cleanId = String(msgId || '').trim();
-  if (!cleanId || !msgObj || generalMediaBufferStore.has(cleanId) || inFlightPreDownloads.has(`gen:${cleanId}`)) {
+  if (
+    !cleanId ||
+    !msgObj ||
+    generalMediaBufferStore.has(cleanId) ||
+    inFlightPreDownloads.has(`gen:${cleanId}`) ||
+    inFlightPreDownloads.size >= MAX_CONCURRENT_PRE_DOWNLOADS
+  ) {
     return;
   }
   const entry = findMediaEntry(msgObj);

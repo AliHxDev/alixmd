@@ -417,6 +417,17 @@ test('BoundedTtlCache enforces maxEntries eviction, del, flushAll, and TTL expir
 
   cache.flushAll();
   assert.equal(cache.size(), 0);
+
+  cache.mset([
+    { key: 'u1', value: 10 },
+    { key: 'u2', value: 20 },
+    { key: 'u3', value: 30 },
+  ]);
+  assert.deepEqual(cache.mget(['u1', 'u3', 'missing']), { u1: 10, u3: 30 });
+  cache.mdel(['u1', 'u2']);
+  assert.deepEqual(cache.mget(['u1', 'u2', 'u3']), { u3: 30 });
+  cache.close();
+  assert.equal(cache.size(), 0);
 });
 
 test('selectEssentialAuthFileNames filters non-essential files and caps pre-keys before reading disk', () => {

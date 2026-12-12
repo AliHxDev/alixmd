@@ -1118,9 +1118,29 @@ class WhatsAppService {
   private primaryWatchdogProbeFailures = 0;
   private secondaryWatchdogProbeFailures = new Map<string, number>();
   // Shared zero-timer bounded caches for Baileys sockets (prevents per-socket NodeCache intervals & heap leaks)
-  private baileysMsgRetryCache = new BoundedTtlCache<number>({ maxEntries: 300, ttlMs: 5 * 60 * 1000 });
-  private baileysUserDevicesCache = new BoundedTtlCache<any>({ maxEntries: 300, ttlMs: 10 * 60 * 1000 });
+  private baileysMsgRetryCache = new BoundedTtlCache<number>({ maxEntries: 250, ttlMs: 5 * 60 * 1000 });
+  private baileysUserDevicesCache = new BoundedTtlCache<any>({ maxEntries: 250, ttlMs: 10 * 60 * 1000 });
+  private baileysPlaceholderResendCache = new BoundedTtlCache<any>({ maxEntries: 150, ttlMs: 10 * 60 * 1000 });
+  private baileysCallOfferCache = new BoundedTtlCache<any>({ maxEntries: 100, ttlMs: 5 * 60 * 1000 });
+  private trackedSignalKeyCaches = new Set<BoundedTtlCache<any>>();
   private lastElevatedGcAt = 0;
+  private lastCriticalRamLogAt = 0;
+
+  private createBoundedSignalKeyCache(): BoundedTtlCache<any> {
+    const isLowRam = clusterBalancer.getHardwareProfile().isLowRam512MbTier;
+    const cache = new BoundedTtlCache<any>({
+      maxEntries: isLowRam ? 220 : 600,
+      ttlMs: isLowRam ? 3 * 60 * 1000 : 5 * 60 * 1000,
+    });
+    this.trackedSignalKeyCaches.add(cache);
+    while (this.trackedSignalKeyCaches.size > 60) {
+      const oldest = this.trackedSignalKeyCaches.values().next().value;
+      if (!oldest) break;
+      oldest.flushAll();
+      this.trackedSignalKeyCaches.delete(oldest);
+    }
+    return cache;
+  }
 
   private recordBotSentId(sentId?: string | null): void {
     const clean = String(sentId || '').trim();
@@ -1184,6 +1204,11 @@ class WhatsAppService {
       this.trimMapToMax(this.channelAutoReactDedup, 300);
       this.baileysMsgRetryCache.prune();
       this.baileysUserDevicesCache.prune();
+      this.baileysPlaceholderResendCache.prune();
+      this.baileysCallOfferCache.prune();
+      for (const sigCache of this.trackedSignalKeyCaches) {
+        sigCache.prune();
+      }
 
       // Clean up abandoned pairing sockets older than 5 minutes
       const now = Date.now();
@@ -1215,6 +1240,21 @@ class WhatsAppService {
           invalidateGroupMetadataCache();
           this.baileysMsgRetryCache.flushAll();
           this.baileysUserDevicesCache.flushAll();
+          this.baileysPlaceholderResendCache.flushAll();
+          this.baileysCallOfferCache.flushAll();
+          for (const sigCache of this.trackedSignalKeyCaches) {
+            sigCache.flushAll();
+          }
+          if (now - this.lastCriticalRamLogAt >= 60_000) {
+            this.lastCriticalRamLogAt = now;
+            const rssMb = (mem.rss / 1048576).toFixed(1);
+            const heapMb = (mem.heapUsed / 1048576).toFixed(1);
+            const extMb = (mem.external / 1048576).toFixed(1);
+            const abMb = (mem.arrayBuffers / 1048576).toFixed(1);
+            console.warn(
+              `[RAM Shield] Critical pressure relieved: rss=${rssMb}MB heap=${heapMb}MB ext=${extMb}MB ab=${abMb}MB sessions=${this.getActiveSessionCount()} limit=${hw.detectedRamMb}MB`
+            );
+          }
           if (typeof (globalThis as any).gc === 'function') {
             try {
               (globalThis as any).gc();
@@ -2096,20 +2136,40 @@ class WhatsAppService {
           `🔄 Auto-reconnecting ${secondaryMap.size} paired secondary WhatsApp user(s) seamlessly...`,
           'info'
         );
+        const hw = clusterBalancer.getHardwareProfile();
+        const staggerMs = hw.isLowRam512MbTier ? 2500 : 1200;
         const maxSecondaryToRestore = Math.max(10, this.getMaxLocalSessionCapacity() - 1);
         let idx = 0;
         for (const [secPhone, secDir] of secondaryMap.entries()) {
-          if (idx >= maxSecondaryToRestore) break; // Adaptive capacity per hardware profile (20 on 512MB Render, 450 on 16GB HF)
-          const delayMs = 1200 * (idx + 1);
+          if (idx >= maxSecondaryToRestore) break;
+          const delayMs = staggerMs * (idx + 1);
           idx++;
-          const t = setTimeout(() => {
-            if (!this.isShuttingDown) {
+          const scheduleRestore = (waitMs: number, deferCount = 0) => {
+            const t = setTimeout(() => {
+              if (this.isShuttingDown) return;
+              if (hw.isLowRam512MbTier && deferCount < 3) {
+                const mem = process.memoryUsage();
+                const lvl = evaluateMemoryPressureLevel({
+                  rssBytes: mem.rss,
+                  heapUsedBytes: mem.heapUsed,
+                  elevatedRssMb: hw.elevatedRssMb,
+                  criticalRssMb: hw.criticalRssMb,
+                  elevatedHeapMb: hw.elevatedHeapMb,
+                  criticalHeapMb: hw.criticalHeapMb,
+                });
+                if (lvl === 'critical') {
+                  this.checkAndRelieveMemoryPressure();
+                  scheduleRestore(10_000, deferCount + 1);
+                  return;
+                }
+              }
               this.finalizeSecondarySessionAfterPairing(secDir, secPhone, 'Pairing Code', {
                 isRestore: true,
               }).catch(() => {});
-            }
-          }, delayMs);
-          if (t.unref) t.unref();
+            }, waitMs);
+            if (t.unref) t.unref();
+          };
+          scheduleRestore(delayMs);
         }
       }
     } catch (err: any) {
@@ -5655,7 +5715,11 @@ class WhatsAppService {
     }
   }
 
-  private warmUpSocketForInstantMenu(sock: WASocket, phoneOverride?: string): void {
+  private warmUpSocketForInstantMenu(
+    sock: WASocket,
+    phoneOverride?: string,
+    options?: { skipImageWarmup?: boolean }
+  ): void {
     // 1. Immediately flush Baileys initial event buffer so live commands & welcomes are never held back
     for (const delay of [50, 450]) {
       const flushTimer = setTimeout(() => {
@@ -5678,6 +5742,7 @@ class WhatsAppService {
           await this.ensureForwardChannelResolved(sock, 5000);
         }
       } catch {}
+      if (options?.skipImageWarmup) return;
       try {
         const hasTenantLogo = Boolean(branding.tenantBrand?.logoUrl);
         if (!hasTenantLogo && branding.globalSettings.menu_image_enabled === 'false') return;
@@ -6478,7 +6543,7 @@ class WhatsAppService {
         version: waVersion,
         auth: {
           creds: state.creds,
-          keys: makeCacheableSignalKeyStore(state.keys, logger),
+          keys: makeCacheableSignalKeyStore(state.keys, logger, this.createBoundedSignalKeyCache()),
         },
         logger,
         printQRInTerminal: false,
@@ -6489,11 +6554,14 @@ class WhatsAppService {
         shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
         markOnlineOnConnect: true,
         generateHighQualityLinkPreview: false,
+        enableRecentMessageCache: false,
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
         keepAliveIntervalMs: 15000,
         msgRetryCounterCache: this.baileysMsgRetryCache,
         userDevicesCache: this.baileysUserDevicesCache,
+        placeholderResendCache: this.baileysPlaceholderResendCache,
+        callOfferCache: this.baileysCallOfferCache,
         getMessage: async (key: any) => getBaileysMessageForRetry(key),
       });
 
@@ -10833,16 +10901,24 @@ class WhatsAppService {
 
       try {
         sock.ev.on('messaging-history.set', ({ messages: histMsgs }: { messages?: any[] }) => {
-          if (Array.isArray(histMsgs)) {
-            for (const hm of histMsgs) {
-              cacheIncomingMessage(hm);
-              if (hm?.message && hm?.key?.id) {
+          if (Array.isArray(histMsgs) && histMsgs.length > 0) {
+            // Cap history processing to the most recent 60 messages and skip synchronous SQLite / eager
+            // downloads so reconnect history sync bursts never freeze the event loop or spike RAM.
+            const recentHist = histMsgs.length > 60 ? histMsgs.slice(-60) : histMsgs;
+            let voRefreshCount = 0;
+            for (const hm of recentHist) {
+              cacheIncomingMessage(hm, { skipPersistence: true, skipEagerDownload: true });
+              if (voRefreshCount < 3 && hm?.message && hm?.key?.id) {
                 const hMeta = inspectMessageMediaMeta(hm.message);
                 if (hMeta.isViewOnce && !hMeta.hasUrl && !hMeta.hasDirectPath && hMeta.hasMediaKey) {
+                  voRefreshCount++;
                   void refreshViewOnceMediaSafely(sock, hm)
                     .then((refreshedMessage) => {
                       if (refreshedMessage) {
-                        cacheIncomingMessage({ key: hm.key, message: refreshedMessage });
+                        cacheIncomingMessage(
+                          { key: hm.key, message: refreshedMessage },
+                          { skipEagerDownload: true }
+                        );
                       }
                     })
                     .catch(() => {});
@@ -13080,7 +13156,7 @@ class WhatsAppService {
         version: waVersion,
         auth: {
           creds: state.creds,
-          keys: makeCacheableSignalKeyStore(state.keys, logger),
+          keys: makeCacheableSignalKeyStore(state.keys, logger, this.createBoundedSignalKeyCache()),
         },
         logger,
         printQRInTerminal: false,
@@ -13090,11 +13166,14 @@ class WhatsAppService {
         shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
         markOnlineOnConnect: true,
         generateHighQualityLinkPreview: false,
+        enableRecentMessageCache: false,
         connectTimeoutMs: 45000,
         defaultQueryTimeoutMs: 45000,
         keepAliveIntervalMs: 15000,
         msgRetryCounterCache: this.baileysMsgRetryCache,
         userDevicesCache: this.baileysUserDevicesCache,
+        placeholderResendCache: this.baileysPlaceholderResendCache,
+        callOfferCache: this.baileysCallOfferCache,
         getMessage: async (key: any) => getBaileysMessageForRetry(key),
       });
 
@@ -13264,7 +13343,9 @@ class WhatsAppService {
 
           // Persist credentials & keys to SQLite + encrypted Cloud Vault asynchronously (never block connect hot path)
           scheduleSecDbSync(true);
-          this.warmUpSocketForInstantMenu(liveSock, linkedPhone);
+          this.warmUpSocketForInstantMenu(liveSock, linkedPhone, {
+            skipImageWarmup: Boolean(options.isRestore && clusterBalancer.getHardwareProfile().isLowRam512MbTier),
+          });
 
           if (!options.isRestore) {
             this.lastPairedEvent = {
@@ -13421,7 +13502,7 @@ class WhatsAppService {
       version: waVersion,
       auth: {
         creds: state.creds,
-        keys: makeCacheableSignalKeyStore(state.keys, logger),
+        keys: makeCacheableSignalKeyStore(state.keys, logger, this.createBoundedSignalKeyCache()),
       },
       logger,
       printQRInTerminal: false,
@@ -13430,9 +13511,14 @@ class WhatsAppService {
       shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
+      enableRecentMessageCache: false,
       connectTimeoutMs: 30000,
       defaultQueryTimeoutMs: 30000,
       keepAliveIntervalMs: 15000,
+      msgRetryCounterCache: this.baileysMsgRetryCache,
+      userDevicesCache: this.baileysUserDevicesCache,
+      placeholderResendCache: this.baileysPlaceholderResendCache,
+      callOfferCache: this.baileysCallOfferCache,
       getMessage: async (key: any) => getBaileysMessageForRetry(key),
     });
 
@@ -13700,7 +13786,7 @@ class WhatsAppService {
       version: waVersion,
       auth: {
         creds: state.creds,
-        keys: makeCacheableSignalKeyStore(state.keys, logger),
+        keys: makeCacheableSignalKeyStore(state.keys, logger, this.createBoundedSignalKeyCache()),
       },
       logger,
       printQRInTerminal: false,
@@ -13710,9 +13796,14 @@ class WhatsAppService {
       shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
+      enableRecentMessageCache: false,
       connectTimeoutMs: 45000,
       defaultQueryTimeoutMs: 45000,
       keepAliveIntervalMs: 15000,
+      msgRetryCounterCache: this.baileysMsgRetryCache,
+      userDevicesCache: this.baileysUserDevicesCache,
+      placeholderResendCache: this.baileysPlaceholderResendCache,
+      callOfferCache: this.baileysCallOfferCache,
       getMessage: async (key: any) => getBaileysMessageForRetry(key),
     });
 

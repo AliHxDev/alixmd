@@ -238,7 +238,7 @@ export function readContainerMemoryLimitDetails(options?: {
  */
 export function computeSafeV8OldSpaceMb(detectedRamMb: number): number {
   const ram = Math.max(512, Math.round(Number(detectedRamMb) || 512));
-  if (ram <= 640) return 220;
+  if (ram <= 640) return 288;
   if (ram <= 1280) return 560;
   if (ram <= 3072) return 1536;
   return Math.min(4096, Math.round(ram * 0.6));
@@ -290,21 +290,21 @@ export function detectServerHardwareProfile(options?: {
   const recommendedMaxSessions = MAX_SESSIONS_PER_SERVER;
 
   // On 512MB Heroku dynos, activate RAM Shield well before the 512MB R14 cliff so
-  // caches shrink and GC reclaims heap before swap thrashing or R15 SIGKILL occurs.
+  // caches shrink and GC reclaims heap before swap thrashing, V8 SIGABRT, or R15 SIGKILL occurs.
   const ramShieldTargetCeilingMb = isLowRam512MbTier
-    ? Math.min(410, Math.round(detectedRamMb * 0.8))
+    ? Math.min(420, Math.round(detectedRamMb * 0.82))
     : Math.round(detectedRamMb * 0.88);
   const elevatedRssMb = isLowRam512MbTier
-    ? Math.min(330, Math.round(detectedRamMb * 0.65))
+    ? Math.min(340, Math.round(detectedRamMb * 0.67))
     : Math.round(detectedRamMb * 0.82);
   const criticalRssMb = isLowRam512MbTier
-    ? Math.min(395, Math.round(detectedRamMb * 0.77))
+    ? Math.min(410, Math.round(detectedRamMb * 0.8))
     : Math.round(detectedRamMb * 0.9);
   const elevatedHeapMb = isLowRam512MbTier
-    ? Math.min(155, Math.round(detectedRamMb * 0.31))
+    ? Math.min(175, Math.round(detectedRamMb * 0.35))
     : Math.round(detectedRamMb * 0.68);
   const criticalHeapMb = isLowRam512MbTier
-    ? Math.min(195, Math.round(detectedRamMb * 0.38))
+    ? Math.min(230, Math.round(detectedRamMb * 0.45))
     : Math.round(detectedRamMb * 0.78);
 
   return {
