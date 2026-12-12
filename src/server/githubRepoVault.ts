@@ -507,7 +507,7 @@ export async function githubRepoPutFile(
           ).catch(() => ({ exists: false, content: null, sha: null }));
 
       for (let attempt = 1; attempt <= maxRetries; attempt++) {
-        const bodyPayload: Record<string, string> = {
+        let bodyPayload: Record<string, string> | null = {
           message: commitMessage,
           content: Buffer.from(currentContent, 'utf8').toString('base64'),
           branch: effectiveBranch,
@@ -515,11 +515,13 @@ export async function githubRepoPutFile(
         if (existing.sha) {
           bodyPayload.sha = existing.sha;
         }
+        const requestBodyJson = JSON.stringify(bodyPayload);
+        bodyPayload = null;
 
         const res = await fetch(putUrl, {
           method: 'PUT',
           headers: buildGitHubHeaders(cfg.token, { 'Content-Type': 'application/json' }),
-          body: JSON.stringify(bodyPayload),
+          body: requestBodyJson,
           signal: AbortSignal.timeout(timeoutMs),
         });
 

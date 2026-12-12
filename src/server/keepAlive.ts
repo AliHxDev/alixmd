@@ -57,6 +57,7 @@ export class KeepAliveService {
   private intervalMinutes: number;
   private timer: NodeJS.Timeout | null = null;
   private warmupTimer: NodeJS.Timeout | null = null;
+  private startedSignature: string | null = null;
   private lastPingAt: number | null = null;
   private lastPingStatus: 'success' | 'failed' | 'idle' = 'idle';
   private lastPingLatencyMs: number = 0;
@@ -168,12 +169,19 @@ export class KeepAliveService {
    * Starts the 24/7 background self-ping worker
    */
   public start(): void {
-    this.stop();
-
+    const signature = `${this.enabled}|${this.renderUrl}|${this.intervalMinutes}`;
     if (!this.enabled) {
+      this.stop();
       console.log('[Keep-Alive 24/7] Self-pinger is currently disabled in settings.');
       return;
     }
+
+    if (this.timer && this.startedSignature === signature) {
+      return;
+    }
+
+    this.stop();
+    this.startedSignature = signature;
 
     console.log(
       `[Keep-Alive 24/7] Worker started. Target: ${this.renderUrl || 'Local Heroku Loopback'} (Interval: ${this.intervalMinutes}m)`
@@ -202,6 +210,7 @@ export class KeepAliveService {
    * Stops the background worker
    */
   public stop(): void {
+    this.startedSignature = null;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -234,12 +243,12 @@ export class KeepAliveService {
       // safe ignore
     }
 
-    // 1b. Keep all configured Multi-Server Cluster Worker Nodes awake 24/7 in parallel
+    // 1b. Keep all configured Multi-Server Cluster Worker Nodes awake 24/7 (respecting 90s probe cache)
     if (!isManualTest) {
       try {
         const rawWorkers = resolveEffectiveClusterWorkerUrls(botDb.getSettings().cluster_worker_urls);
         if (rawWorkers) {
-          void clusterBalancer.getOrProbeWorkers(rawWorkers, this.renderUrl, true).catch(() => {});
+          void clusterBalancer.getOrProbeWorkers(rawWorkers, this.renderUrl, false, 90_000).catch(() => {});
         }
       } catch {}
     }

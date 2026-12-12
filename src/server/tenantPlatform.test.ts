@@ -1634,4 +1634,100 @@ test('Admin listing returns lazy /api/tenants/logo/:userId URL for >32KB logos, 
   }
 });
 
+test('Public portal routes wait for waitForBootstrap before returning 404 and pass skipFullCloudVault=true during pairing', async () => {
+  const suffix = `${Date.now().toString().slice(-5)}b`;
+  const delayedSlug = `bootwait-${suffix}`;
+  let restoredUserId: string | null = null;
+  let syncCalls: Array<any> = [];
+  let waitBootstrapCalled = 0;
+
+  let triggerRestore!: () => void;
+  const restorePromise = new Promise<void>((resolve) => {
+    triggerRestore = resolve;
+  });
+
+  const router = createTenantRouter({
+    syncClusterState: (opts) => {
+      syncCalls.push(opts ?? null);
+    },
+    waitForBootstrap: async () => {
+      waitBootstrapCalled++;
+      await restorePromise;
+    },
+    pairWhatsAppPhone: async ({ phone }) => ({
+      pairingCode: 'BOOT1234',
+      formattedCode: 'BOOT-1234',
+      phone,
+      node: 'Server 1',
+      routedNodeId: 'local',
+    }),
+    checkPhoneLiveStatus: async () => ({ connected: false }),
+    disconnectPhoneSession: async () => {},
+    reconnectPhoneSession: async () => {},
+    fetchChannelPreview: async () => ({
+      name: 'Preview',
+      subscribers: null,
+      description: '',
+      imageUrl: null,
+      inviteCode: '',
+    }),
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/tenants', router);
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const baseUrl = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}/api/tenants`;
+
+  try {
+    // Request arrives BEFORE bootstrap restores the creator account
+    const pendingReq = fetch(`${baseUrl}/public/${delayedSlug}`);
+
+    // Simulate async cloud restore finishing after 40ms
+    await new Promise((r) => setTimeout(r, 40));
+    const creator = tenantPlatform.registerUser({
+      username: `bootuser_${suffix}`,
+      email: `bootuser_${suffix}@example.com`,
+      password: 'StrongPassword123!',
+    });
+    restoredUserId = creator.user.id;
+    tenantPlatform.upsertBotConfiguration(creator.user.id, {
+      bot_name: 'BOOT WAIT BOT',
+      owner_name: 'Boot Tester',
+      custom_slug: delayedSlug,
+      whatsapp_number: `92301${suffix.slice(0, 5)}01`,
+      wizard_completed: true,
+    });
+    triggerRestore();
+
+    const getRes = await pendingReq;
+    assert.equal(getRes.status, 200, 'GET /public/:slug must wait for bootstrap instead of returning transient 404');
+    assert.equal(waitBootstrapCalled, 1);
+    const getJson = (await getRes.json()) as any;
+    assert.equal(getJson.success, true);
+    assert.equal(getJson.data.slug, delayedSlug);
+
+    // Pairing must succeed and pass { skipFullCloudVault: true } to avoid heavy vault sync mid-handshake
+    const pairRes = await fetch(`${baseUrl}/public/${delayedSlug}/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phoneNumber: `92302${suffix.slice(0, 5)}02` }),
+    });
+    assert.equal(pairRes.status, 200);
+    const pairJson = (await pairRes.json()) as any;
+    assert.equal(pairJson.code, 'BOOT1234');
+    assert.deepEqual(syncCalls[syncCalls.length - 1], { skipFullCloudVault: true });
+
+    // Unknown slug still returns 404 cleanly once bootstrap settles
+    const missRes = await fetch(`${baseUrl}/public/non-existent-${suffix}`);
+    assert.equal(missRes.status, 404);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (restoredUserId) tenantPlatform.deleteAccount(restoredUserId);
+  }
+});
+
+
 

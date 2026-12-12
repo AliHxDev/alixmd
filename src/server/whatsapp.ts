@@ -1138,11 +1138,12 @@ class WhatsAppService {
   private createBoundedSignalKeyCache(): BoundedTtlCache<any> {
     const isLowRam = clusterBalancer.getHardwareProfile().isLowRam512MbTier;
     const cache = new BoundedTtlCache<any>({
-      maxEntries: isLowRam ? 220 : 600,
-      ttlMs: isLowRam ? 3 * 60 * 1000 : 5 * 60 * 1000,
+      maxEntries: isLowRam ? 140 : 600,
+      ttlMs: isLowRam ? 2 * 60 * 1000 : 5 * 60 * 1000,
     });
     this.trackedSignalKeyCaches.add(cache);
-    while (this.trackedSignalKeyCaches.size > 60) {
+    const maxTrackedCaches = isLowRam ? 20 : 60;
+    while (this.trackedSignalKeyCaches.size > maxTrackedCaches) {
       const oldest = this.trackedSignalKeyCaches.values().next().value;
       if (!oldest) break;
       oldest.flushAll();
@@ -1182,11 +1183,12 @@ class WhatsAppService {
     if (this.ramShieldInterval) {
       clearInterval(this.ramShieldInterval);
     }
-    // Lightweight background dedupe-set & RAM shield housekeeping every 45 seconds
+    // Check every 20s on 512MB dynos (45s on >=1GB dynos) so temporary spikes never build toward R14/R15
+    const checkMs = clusterBalancer.getHardwareProfile().isLowRam512MbTier ? 20_000 : 45_000;
     this.ramShieldInterval = setInterval(() => {
       if (this.isShuttingDown) return;
       this.checkAndRelieveMemoryPressure();
-    }, 45_000);
+    }, checkMs);
     if (this.ramShieldInterval.unref) {
       this.ramShieldInterval.unref();
     }
@@ -1314,15 +1316,17 @@ class WhatsAppService {
     this.startGroupScheduleWatcher();
     this.startPeriodicVaultBackupHeartbeat();
 
-    // Warm up live WA Web protocol version & default/configured menu banners in RAM cache for 0ms connect & menu response
+    // Warm up live WA Web protocol version; defer eager menu banner RAM pre-loads on 512MB dynos
     void this.getLatestWaVersion().catch(() => {});
-    resolveImageBuffer(DEFAULT_MENU_IMAGE_URL).catch(() => {});
-    try {
-      const configuredImg = (botDb.getSettings().menu_image_url || '').trim();
-      if (configuredImg && configuredImg !== DEFAULT_MENU_IMAGE_URL) {
-        resolveImageBuffer(configuredImg).catch(() => {});
-      }
-    } catch {}
+    if (!clusterBalancer.getHardwareProfile().isLowRam512MbTier) {
+      resolveImageBuffer(DEFAULT_MENU_IMAGE_URL).catch(() => {});
+      try {
+        const configuredImg = (botDb.getSettings().menu_image_url || '').trim();
+        if (configuredImg && configuredImg !== DEFAULT_MENU_IMAGE_URL) {
+          resolveImageBuffer(configuredImg).catch(() => {});
+        }
+      } catch {}
+    }
 
     // Expose live primary & secondary sockets to folder runtime commands (.pair, .sessions, .server, .cforward)
     setRuntimeSessionBridge({
@@ -2331,6 +2335,7 @@ class WhatsAppService {
           (globalThis as any).gc();
         } catch {}
       }
+      this.checkAndRelieveMemoryPressure();
       const bootMem = process.memoryUsage();
       const topSettingsSummary = botDb
         .getLargestSettingsSummary(3)
@@ -4350,6 +4355,9 @@ class WhatsAppService {
           }
         }
 
+        if (clusterBalancer.getHardwareProfile().isLowRam512MbTier) {
+          this.checkAndRelieveMemoryPressure();
+        }
         const vault = await this.buildMultiSessionVaultAsync();
         const sessionCount = Object.keys(vault.sessions || {}).length;
         const workerVaultCount = Object.keys(vault.workerVaults || {}).length;
@@ -5930,6 +5938,9 @@ class WhatsAppService {
         }
       } catch {}
       if (options?.skipImageWarmup) return;
+      if (clusterBalancer.getHardwareProfile().isLowRam512MbTier && this.getMemoryPressureLevel() !== 'normal') {
+        return;
+      }
       try {
         const hasTenantLogo = Boolean(branding.tenantBrand?.logoUrl);
         if (!hasTenantLogo && branding.globalSettings.menu_image_enabled === 'false') return;
@@ -5985,6 +5996,13 @@ class WhatsAppService {
   private attachOutgoingRetryCache(sock: WASocket | null | undefined): void {
     if (!sock || (sock as any).__outgoingRetryCacheAttached) return;
     (sock as any).__outgoingRetryCacheAttached = true;
+    try {
+      const ws = (sock as any).ws;
+      if (ws && typeof ws.on === 'function' && !(ws as any).__safeErrGuard) {
+        (ws as any).__safeErrGuard = true;
+        ws.on('error', () => {});
+      }
+    } catch {}
     const origSend = sock.sendMessage.bind(sock);
     (sock as any).sendMessage = async (jid: string, content: any, options?: any) => {
       const sent = await origSend(jid, content, options);

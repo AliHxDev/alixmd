@@ -1865,7 +1865,7 @@ export class BotDatabase {
         this.updateSetting('is_cluster_worker', 'true');
       }
     }
-    this.updateSetting('last_cluster_sync_at', String(Date.now()));
+    this.updateSetting('last_cluster_sync_at', String(Date.now()), { skipTimestamp: true });
 
     return {
       restoredSettings,
@@ -2483,7 +2483,7 @@ export class BotDatabase {
     for (const [k, v] of Object.entries(all)) {
       if (typeof v !== 'string') continue;
       if (k === 'menu_image_data_uri' && !allowLargePayload && v.length > 32 * 1024) continue;
-      if (k === 'multi_tenant_platform_snapshot_v1') continue;
+      if (k === 'multi_tenant_platform_snapshot_v1' || k === 'last_cluster_sync_at') continue;
       out[k] = v;
     }
     const menuImgUri = this.getSetting('menu_image_data_uri');
@@ -3211,9 +3211,9 @@ export class BotDatabase {
       replace?: boolean;
       removedPhones?: Iterable<string> | null;
     }
-  ): void {
+  ): boolean {
     const cleanUrl = String(workerUrl || '').trim().replace(/\/+$/, '').toLowerCase();
-    if (!cleanUrl || !sessions || typeof sessions !== 'object') return;
+    if (!cleanUrl || !sessions || typeof sessions !== 'object') return false;
     const incomingCompacted = compactWorkerVaultSessions(sessions).sessions;
     const removedSet = new Set<string>();
     if (options?.removedPhones) {
@@ -3222,12 +3222,12 @@ export class BotDatabase {
         if (clean) removedSet.add(clean);
       }
     }
-
     try {
       const existingRow = this.db
         .prepare('SELECT sessions_json, user_settings_json FROM worker_vault_backups WHERE worker_url = ?')
         .get(cleanUrl) as { sessions_json?: string | null; user_settings_json?: string | null } | undefined;
 
+      let parsedExistingSessions: Record<string, any> | null = null;
       let mergedSessions: Record<string, any> = {};
       if (options?.replace === true) {
         mergedSessions = { ...incomingCompacted };
@@ -3239,6 +3239,7 @@ export class BotDatabase {
           try {
             const parsedExisting = JSON.parse(existingRow.sessions_json);
             if (parsedExisting && typeof parsedExisting === 'object' && !Array.isArray(parsedExisting)) {
+              parsedExistingSessions = parsedExisting;
               for (const [phone, entry] of Object.entries(parsedExisting)) {
                 const cleanPhone = String(phone || '').replace(/\D/g, '');
                 if (!cleanPhone || removedSet.has(cleanPhone)) continue;
@@ -3288,6 +3289,27 @@ export class BotDatabase {
         };
       }
       const serializedSettings = mergedUserSettings ? JSON.stringify(mergedUserSettings) : null;
+      const serializedSessions = JSON.stringify(finalCompacted);
+
+      const normalizeForDiff = (map: Record<string, any> | null | undefined): string => {
+        if (!map || typeof map !== 'object') return '{}';
+        const norm: Record<string, any> = {};
+        for (const key of Object.keys(map).sort()) {
+          const item = map[key];
+          if (item && typeof item === 'object') {
+            norm[key] = { ...item, updatedAt: 0 };
+          }
+        }
+        return JSON.stringify(norm);
+      };
+
+      let contentChanged = !existingRow;
+      if (existingRow) {
+        const prevNorm = normalizeForDiff(parsedExistingSessions);
+        const nextNorm = normalizeForDiff(finalCompacted);
+        const prevSettings = existingRow.user_settings_json || null;
+        contentChanged = prevNorm !== nextNorm || prevSettings !== serializedSettings;
+      }
 
       this.db
         .prepare(
@@ -3296,13 +3318,14 @@ export class BotDatabase {
         )
         .run(
           cleanUrl,
-          JSON.stringify(finalCompacted),
+          serializedSessions,
           count,
           updatedAt,
           serializedSettings
         );
+      return contentChanged;
     } catch {
-      // non-fatal
+      return false;
     }
   }
 

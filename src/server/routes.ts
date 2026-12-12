@@ -134,9 +134,9 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
       const needsBackupRefresh =
         !existingBackup ||
         existingBackup.sessionCount !== reportedCount ||
-        now - existingBackup.updatedAt >= 300_000;
+        now - existingBackup.updatedAt >= 900_000;
       const lastFetch = lastWorkerVaultBackupAt.get(wKey) || 0;
-      if (needsBackupRefresh && now - lastFetch >= 20_000) {
+      if (needsBackupRefresh && now - lastFetch >= 30_000) {
         lastWorkerVaultBackupAt.set(wKey, now);
         try {
           const exported = await clusterBalancer.fetchWorkerVaultExport(w.url);
@@ -156,8 +156,15 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
               }
             }
             // Non-destructive merge preserves all backed-up sessions while adding new ones
-            botDb.upsertWorkerVaultBackup(wKey, exported.sessions, Date.now(), exported.userSettings);
-            anyBackupUpdated = true;
+            const backupChanged = botDb.upsertWorkerVaultBackup(
+              wKey,
+              exported.sessions,
+              Date.now(),
+              exported.userSettings
+            );
+            if (backupChanged || Object.keys(missingSessions).length > 0) {
+              anyBackupUpdated = true;
+            }
             if (Object.keys(missingSessions).length > 0) {
               const lastRestore = lastWorkerVaultRestoreAt.get(wKey) || 0;
               if (now - lastRestore >= 45_000) {
@@ -181,19 +188,20 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
   }
 
   if (anyBackupUpdated) {
-    whatsappService.scheduleCloudVaultSync(5000, true);
+    whatsappService.scheduleCloudVaultSync(8000, true);
   }
 });
 
 const runClusterMaintenanceSweep = () => {
   try {
+    if (whatsappService.getMemoryPressureLevel() === 'critical') return;
     const settings = botDb.getSettings();
     if (settings.is_cluster_worker === 'true') return;
     const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
     if (!rawWorkers) return;
     const selfOrigin = resolvePrimaryPublicUrl();
     void clusterBalancer
-      .getOrProbeWorkers(rawWorkers, selfOrigin, true)
+      .getOrProbeWorkers(rawWorkers, selfOrigin, false, 45_000)
       .then((workers) => {
         const primaryHash = botDb.getClusterConfigSyncHash();
         const outOfSync = workers.filter(
@@ -211,12 +219,12 @@ const runClusterMaintenanceSweep = () => {
   } catch {}
 };
 
-// Post-boot cluster sweep (staggered 18s after startup so primary WhatsApp socket + GC settle first)
+// Post-boot cluster sweep (staggered 25s after startup so primary WhatsApp socket + KeepAlive settle first)
 const startupClusterSweepTimer = setTimeout(() => {
   void whatsappService.waitForCloudVaultBootstrap(6000).then(() => {
     runClusterMaintenanceSweep();
   });
-}, 18_000);
+}, 25_000);
 if (startupClusterSweepTimer.unref) startupClusterSweepTimer.unref();
 
 // Background worker health, config sync & session backup sweep (every 3 minutes on Primary)
@@ -1716,11 +1724,13 @@ apiRouter.post('/cluster/worker-vault', requireClusterAuth, (req: Request, res: 
       ? removedPhones.map((p: any) => String(p || '').replace(/\D/g, '')).filter(Boolean)
       : undefined;
     const ts = typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? updatedAt : Date.now();
-    botDb.upsertWorkerVaultBackup(authorizedUrl, sessions, ts, validUserSettings, {
+    const backupChanged = botDb.upsertWorkerVaultBackup(authorizedUrl, sessions, ts, validUserSettings, {
       removedPhones: validRemovedPhones,
     });
     const mergedBackup = botDb.getWorkerVaultBackup(authorizedUrl);
-    whatsappService.scheduleCloudVaultSync(1500, true);
+    if (backupChanged) {
+      whatsappService.scheduleCloudVaultSync(5000, true);
+    }
     res.json({
       success: true,
       data: {
@@ -4189,12 +4199,15 @@ apiRouter.post('/admin/render-url/test', requireAdminAuth, async (req: Request, 
 apiRouter.use(
   '/tenants',
   createTenantRouter({
-    syncClusterState: () => {
+    waitForBootstrap: (timeoutMs?: number) => whatsappService.waitForCloudVaultBootstrap(timeoutMs),
+    syncClusterState: (options?: { skipFullCloudVault?: boolean }) => {
       try {
         flushTenantSnapshotToDbNow();
-        whatsappService.scheduleSupabaseSync(250, { syncAccounts: true, syncServers: false });
-        whatsappService.scheduleSettingsVaultSync(350);
-        whatsappService.scheduleCloudVaultSync(1500, true);
+        whatsappService.scheduleSupabaseSync(800, { syncAccounts: true, syncServers: false });
+        whatsappService.scheduleSettingsVaultSync(1200);
+        if (!options?.skipFullCloudVault) {
+          whatsappService.scheduleCloudVaultSync(5000, true);
+        }
         scheduleClusterPushSync();
       } catch {}
     },

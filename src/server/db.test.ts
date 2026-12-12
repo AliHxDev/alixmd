@@ -1054,3 +1054,75 @@ test('BotDatabase excludes >64KB blobs from settingsCache while preserving SQLit
   }
 });
 
+test('upsertWorkerVaultBackup returns false when only updatedAt bumps and true when sessions or userSettings change', () => {
+  const dbPath = path.join(os.tmpdir(), `ali-md-worker-diff-${Date.now()}.sqlite`);
+  try {
+    const db = new BotDatabase(dbPath);
+    const workerUrl = 'https://worker-diff.herokuapp.com';
+    const baseTs = 1720000000000;
+    const baseSession = {
+      '923005551122': {
+        phone: '923005551122',
+        role: 'primary',
+        updatedAt: baseTs,
+        files: { 'creds.json': '{"registered":true,"me":{"id":"923005551122@s.whatsapp.net"}}' },
+      },
+    };
+    const baseSettings = { session_prefs_923005551122: '{"autoVv":true}' };
+
+    // Initial insert -> true
+    assert.equal(db.upsertWorkerVaultBackup(workerUrl, baseSession, baseTs, baseSettings), true);
+
+    // Timestamp-only bump with identical session files and settings -> false
+    assert.equal(
+      db.upsertWorkerVaultBackup(
+        workerUrl,
+        {
+          '923005551122': {
+            ...baseSession['923005551122'],
+            updatedAt: baseTs + 90_000,
+          },
+        },
+        baseTs + 90_000,
+        { ...baseSettings }
+      ),
+      false,
+      'Timestamp-only worker push must return contentChanged=false'
+    );
+
+    // Changed userSettings -> true
+    assert.equal(
+      db.upsertWorkerVaultBackup(workerUrl, baseSession, baseTs + 120_000, {
+        session_prefs_923005551122: '{"autoVv":false}',
+      }),
+      true,
+      'Changed worker userSettings must return contentChanged=true'
+    );
+
+    // Changed session file -> true
+    assert.equal(
+      db.upsertWorkerVaultBackup(
+        workerUrl,
+        {
+          '923005551122': {
+            ...baseSession['923005551122'],
+            updatedAt: baseTs + 180_000,
+            files: { 'creds.json': '{"registered":true,"rotated":2}' },
+          },
+        },
+        baseTs + 180_000,
+        { session_prefs_923005551122: '{"autoVv":false}' }
+      ),
+      true,
+      'Changed worker session file must return contentChanged=true'
+    );
+
+    db.close();
+  } finally {
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(`${dbPath}${suffix}`)) fs.unlinkSync(`${dbPath}${suffix}`);
+    }
+  }
+});
+
+

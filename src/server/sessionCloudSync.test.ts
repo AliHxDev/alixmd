@@ -1951,4 +1951,163 @@ test('BotDatabase caches getClusterConfigSyncHash, invalidates on mutations, and
   assert.ok(Object.keys(restored!.sessions['923007778899'].files).length <= 26);
 });
 
+test('github-repo ignores nested volatile timestamps (session/worker updatedAt, last_cluster_sync_at) and throttles duplicate LKG uploads within 6h', async () => {
+  const prevEnv = { ...process.env };
+  const originalFetch = globalThis.fetch;
+  let vaultPutCount = 0;
+  let lkgPutCount = 0;
+
+  try {
+    delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    delete process.env.UPSTASH_REDIS_REST_URL;
+    delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    process.env.ADMIN_PASSWORD = 'nested-dedupe-password';
+    process.env.GITHUB_TOKEN = 'ghp_nested_dedupe_token';
+    process.env.GITHUB_BACKUP_REPO = 'dedupeowner/nested-vault-dedupe';
+
+    clearGitHubRepoVaultCaches();
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      const method = String(init?.method || 'GET').toUpperCase();
+      if (url === 'https://api.github.com/repos/dedupeowner/nested-vault-dedupe' && method === 'GET') {
+        return new Response(JSON.stringify({ private: true, default_branch: 'main' }), { status: 200 });
+      }
+      if (url.includes('/contents/') && method === 'GET') {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (url.includes('/contents/alix-vault/vault-primary.enc.json') && method === 'PUT') {
+        vaultPutCount++;
+        return new Response(
+          JSON.stringify({ content: { sha: `vsha_${vaultPutCount}` }, commit: { sha: `vc_${vaultPutCount}` } }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/contents/alix-vault/last-known-good-primary.enc.json') && method === 'PUT') {
+        lkgPutCount++;
+        return new Response(
+          JSON.stringify({ content: { sha: `lsha_${lkgPutCount}` }, commit: { sha: `lc_${lkgPutCount}` } }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/contents/') && method === 'PUT') {
+        return new Response(
+          JSON.stringify({ content: { sha: 'sha_aux' }, commit: { sha: 'c_aux' } }),
+          { status: 200 }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as any;
+
+    const svc = new SessionCloudSyncService();
+    const baseTime = 1710000000000;
+    const baseVault: MultiSessionVault = {
+      version: 1,
+      updatedAt: baseTime,
+      primaryPhone: '923001112233',
+      knownWorkerUrls: ['https://w1.herokuapp.com'],
+      sessions: {
+        '923001112233': {
+          phone: '923001112233',
+          role: 'primary',
+          updatedAt: baseTime,
+          files: { 'creds.json': '{"registered":true}' },
+        },
+      },
+      workerVaults: {
+        'https://w1.herokuapp.com': {
+          workerUrl: 'https://w1.herokuapp.com',
+          updatedAt: baseTime,
+          sessions: {
+            '923441112233': {
+              phone: '923441112233',
+              role: 'primary',
+              updatedAt: baseTime,
+              files: { 'creds.json': '{"registered":true}' },
+            },
+          },
+        },
+      },
+      botSettings: {
+        bot_name: 'NESTED DEDUPE BOT',
+        last_cluster_sync_at: String(baseTime),
+        bot_settings_timestamps_v1: JSON.stringify({
+          bot_name: baseTime,
+          last_cluster_sync_at: baseTime,
+          master_prompt_generated_at: baseTime,
+        }),
+      },
+    };
+
+    assert.equal(await svc.pushVault(baseVault), true);
+    assert.equal(vaultPutCount, 1);
+    assert.equal(lkgPutCount, 1);
+
+    // Bump ONLY nested session/worker updatedAt & last_cluster_sync_at timestamps -> must NOT commit!
+    assert.equal(
+      await svc.pushVault({
+        ...baseVault,
+        updatedAt: baseTime + 60_000,
+        sessions: {
+          '923001112233': {
+            ...baseVault.sessions['923001112233'],
+            updatedAt: baseTime + 60_000,
+          },
+        },
+        workerVaults: {
+          'https://w1.herokuapp.com': {
+            workerUrl: 'https://w1.herokuapp.com',
+            updatedAt: baseTime + 60_000,
+            sessions: {
+              '923441112233': {
+                ...baseVault.workerVaults!['https://w1.herokuapp.com'].sessions['923441112233'],
+                updatedAt: baseTime + 60_000,
+              },
+            },
+          },
+        },
+        botSettings: {
+          bot_name: 'NESTED DEDUPE BOT',
+          last_cluster_sync_at: String(baseTime + 60_000),
+          bot_settings_timestamps_v1: JSON.stringify({
+            bot_name: baseTime,
+            last_cluster_sync_at: baseTime + 60_000,
+            master_prompt_generated_at: baseTime + 60_000,
+          }),
+        },
+      }),
+      true
+    );
+    assert.equal(vaultPutCount, 1, 'Volatile nested updatedAt and cluster sync timestamps must not trigger GitHub commits');
+
+    // Change actual session creds with same richness -> main vault commits immediately, duplicate LKG skipped within 6h!
+    assert.equal(
+      await svc.pushVault({
+        ...baseVault,
+        updatedAt: baseTime + 120_000,
+        sessions: {
+          '923001112233': {
+            phone: '923001112233',
+            role: 'primary',
+            updatedAt: baseTime + 120_000,
+            files: { 'creds.json': '{"registered":true,"noiseKey":"rotated"}' },
+          },
+        },
+      }),
+      true
+    );
+    assert.equal(vaultPutCount, 2, 'Real creds.json change must commit immediately');
+    assert.equal(lkgPutCount, 1, 'Same-richness LKG commit should be throttled within 6h');
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const k of Object.keys(process.env)) {
+      if (!(k in prevEnv)) delete process.env[k];
+    }
+    Object.assign(process.env, prevEnv);
+    clearGitHubRepoVaultCaches();
+  }
+});
+
+
 

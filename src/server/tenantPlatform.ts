@@ -3039,7 +3039,8 @@ export function requireTenantAuth(req: TenantAuthedRequest, res: Response, next:
 }
 
 export interface TenantRouterDependencies {
-  syncClusterState: () => void;
+  syncClusterState: (options?: { skipFullCloudVault?: boolean }) => void;
+  waitForBootstrap?: (timeoutMs?: number) => Promise<void>;
   pairWhatsAppPhone: (params: {
     phone: string;
     customCode?: string;
@@ -3091,6 +3092,19 @@ export interface TenantRouterDependencies {
 
 export function createTenantRouter(deps: TenantRouterDependencies): Router {
   const router = Router();
+
+  const resolveBotConfigBySlugWithBootWait = async (slug: string) => {
+    const clean = String(slug || '').trim().toLowerCase();
+    if (!clean) return undefined;
+    let cfg = tenantPlatform.getBotConfigBySlug(clean);
+    if (!cfg && deps.waitForBootstrap) {
+      try {
+        await deps.waitForBootstrap(7000);
+      } catch {}
+      cfg = tenantPlatform.getBotConfigBySlug(clean);
+    }
+    return cfg;
+  };
 
   // Serve creator logo on demand so /api/admin/tenants never serializes multi-MB base64 blobs in JSON
   router.get('/logo/:userId', (req: Request, res: Response) => {
@@ -3279,6 +3293,11 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       });
     }
     try {
+      if (tenantPlatform.getTenantUserCount() === 0 && deps.waitForBootstrap) {
+        try {
+          await deps.waitForBootstrap(7000);
+        } catch {}
+      }
       const { identifier, email, username, password } = req.body || {};
       const loginId = identifier || email || username || '';
       const { token, user } = await tenantPlatform.loginUserAsync({ identifier: loginId, password, ip });
@@ -4067,7 +4086,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       }
 
       tenantPlatform.recordPhonePairedForTenant(userId, phoneVal.normalized, pairRes.node);
-      deps.syncClusterState();
+      deps.syncClusterState({ skipFullCloudVault: true });
 
       const bundle = await buildTenantBundle(userId);
       return res.json({
@@ -4240,7 +4259,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
   router.get('/public/:slug', async (req: Request, res: Response) => {
     try {
       const slug = String(req.params.slug || '').trim().toLowerCase();
-      const cfg = tenantPlatform.getBotConfigBySlug(slug);
+      const cfg = await resolveBotConfigBySlugWithBootWait(slug);
       if (!cfg) {
         return res.status(404).json({
           success: false,
@@ -4333,7 +4352,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
     }
     try {
       const slug = String(req.params.slug || '').trim().toLowerCase();
-      const cfg = tenantPlatform.getBotConfigBySlug(slug);
+      const cfg = await resolveBotConfigBySlugWithBootWait(slug);
       if (!cfg) {
         return res.status(404).json({
           success: false,
@@ -4404,9 +4423,9 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
         throw pairErr;
       }
 
-      // Persist routed node assignment & sync across cluster workers
+      // Persist routed node assignment & sync metadata without triggering urgent multi-MB full vault rewrite mid-handshake
       tenantPlatform.recordPhonePairedForTenant(cfg.user_id, phoneVal.normalized, pairRes.node);
-      deps.syncClusterState();
+      deps.syncClusterState({ skipFullCloudVault: true });
       const updatedControls = tenantPlatform.getTenantBotControls(cfg.user_id);
       const pairedCount = updatedControls.pairedPhones.length;
       const effectivePairedLimit = updatedControls.effectivePairedLimit;
@@ -4451,7 +4470,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
     }
     try {
       const slug = String(req.params.slug || '').trim().toLowerCase();
-      const cfg = tenantPlatform.getBotConfigBySlug(slug);
+      const cfg = await resolveBotConfigBySlugWithBootWait(slug);
       if (!cfg) {
         return res.status(404).json({
           success: false,
@@ -4520,7 +4539,7 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
   router.get('/public/:slug/status', async (req: Request, res: Response) => {
     try {
       const slug = String(req.params.slug || '').trim().toLowerCase();
-      const cfg = tenantPlatform.getBotConfigBySlug(slug);
+      const cfg = await resolveBotConfigBySlugWithBootWait(slug);
       if (!cfg) {
         return res.status(404).json({
           success: false,

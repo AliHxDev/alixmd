@@ -1754,6 +1754,7 @@ export class SessionCloudSyncService {
   private lastGithubCommitSha: string | null = null;
   private lastGithubMirrorError: string | null = null;
   private lastKnownGoodRichness = 0;
+  private lastKnownGoodPushedAt: number | null = null;
   private lastGithubVaultContentHash: string | null = null;
   private lastGithubSettingsContentHash: string | null = null;
 
@@ -2092,24 +2093,75 @@ export class SessionCloudSyncService {
     };
   }
 
-  private serializeAndFingerprintPayload(
+  private computeNormalizedPayloadHash(
     keyPrefix: string,
     payload: Record<string, unknown>
-  ): { rawJson: string; fingerprint: string } {
-    // Serialize ONCE so multi-worker vaults never allocate 2-3x redundant JSON strings on 512MB dynos.
+  ): string {
+    // Strip volatile timestamps (top-level updatedAt, per-session updatedAt, per-worker updatedAt,
+    // and volatile node-local timestamp keys) without copying large auth/credential strings.
     const stablePayload: Record<string, unknown> = { ...payload };
-    const origUpdatedAt = stablePayload.updatedAt;
     delete stablePayload.updatedAt;
+
+    if (stablePayload.sessions && typeof stablePayload.sessions === 'object') {
+      const normSessions: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(stablePayload.sessions as Record<string, any>)) {
+        if (v && typeof v === 'object') {
+          normSessions[k] = { ...v, updatedAt: 0 };
+        }
+      }
+      stablePayload.sessions = normSessions;
+    }
+
+    if (stablePayload.workerVaults && typeof stablePayload.workerVaults === 'object') {
+      const normWorkers: Record<string, unknown> = {};
+      for (const [wk, wv] of Object.entries(stablePayload.workerVaults as Record<string, any>)) {
+        if (!wv || typeof wv !== 'object') continue;
+        const normWSess: Record<string, unknown> = {};
+        if (wv.sessions && typeof wv.sessions === 'object') {
+          for (const [sk, sv] of Object.entries(wv.sessions as Record<string, any>)) {
+            if (sv && typeof sv === 'object') {
+              normWSess[sk] = { ...sv, updatedAt: 0 };
+            }
+          }
+        }
+        normWorkers[wk] = { ...wv, updatedAt: 0, sessions: normWSess };
+      }
+      stablePayload.workerVaults = normWorkers;
+    }
+
+    if (stablePayload.settingTimestamps && typeof stablePayload.settingTimestamps === 'object') {
+      const cleanTs: Record<string, unknown> = {
+        ...(stablePayload.settingTimestamps as Record<string, unknown>),
+      };
+      delete cleanTs.last_cluster_sync_at;
+      delete cleanTs.master_prompt_generated_at;
+      stablePayload.settingTimestamps = cleanTs;
+    }
+
+    if (stablePayload.botSettings && typeof stablePayload.botSettings === 'object') {
+      const origSettings = stablePayload.botSettings as Record<string, string>;
+      if ('last_cluster_sync_at' in origSettings || 'bot_settings_timestamps_v1' in origSettings) {
+        const cleanSettings: Record<string, string> = { ...origSettings };
+        delete cleanSettings.last_cluster_sync_at;
+        if (typeof cleanSettings.bot_settings_timestamps_v1 === 'string') {
+          try {
+            const tsObj = JSON.parse(cleanSettings.bot_settings_timestamps_v1);
+            if (tsObj && typeof tsObj === 'object') {
+              delete tsObj.last_cluster_sync_at;
+              delete tsObj.master_prompt_generated_at;
+              cleanSettings.bot_settings_timestamps_v1 = JSON.stringify(tsObj);
+            }
+          } catch {}
+        }
+        stablePayload.botSettings = cleanSettings;
+      }
+    }
+
     const stableJson = JSON.stringify(stablePayload);
-    const fingerprint = crypto
+    return crypto
       .createHash('sha256')
       .update(keyPrefix + ':' + stableJson, 'utf8')
       .digest('hex');
-    const rawJson =
-      typeof origUpdatedAt === 'number' && Number.isFinite(origUpdatedAt)
-        ? `{"updatedAt":${origUpdatedAt},${stableJson.slice(1)}`
-        : stableJson;
-    return { rawJson, fingerprint };
   }
 
   private async pushVaultToGitHubRepo(
@@ -2121,7 +2173,7 @@ export class SessionCloudSyncService {
     if (!cfg) {
       return { ok: false, commitSha: null, error: 'GitHub Repo Vault is not configured' };
     }
-    const { rawJson, fingerprint } = this.serializeAndFingerprintPayload(
+    const fingerprint = this.computeNormalizedPayloadHash(
       `${cfg.fullName}:${cfg.branch}:${cfg.basePath}:${scope}`,
       vaultToPush as unknown as Record<string, unknown>
     );
@@ -2136,6 +2188,7 @@ export class SessionCloudSyncService {
     const repoSecret = resolveVaultEncryptionSecret(process.env, 'github-repo');
     const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, 'github-repo');
     const sessionCount = Object.keys(vaultToPush.sessions || {}).length;
+    const rawJson = JSON.stringify(vaultToPush);
     const envelope = await encryptSerializedJsonAsync(
       rawJson,
       { updatedAt: vaultToPush.updatedAt || Date.now(), sessionCount },
@@ -2171,15 +2224,19 @@ export class SessionCloudSyncService {
       return { ok: false, commitSha: null, error: this.lastGithubMirrorError };
     }
 
-    this.lastGithubMirrorPushAt = Date.now();
+    const now = Date.now();
+    this.lastGithubMirrorPushAt = now;
     this.lastGithubCommitSha = putRes.commitSha || this.lastGithubCommitSha;
     this.lastGithubMirrorError = null;
     this.lastGithubVaultContentHash = fingerprint;
 
-    // Monotonic Last-Known-Good snapshot: never shrinks if an accidental partial snapshot ever slips through
+    // Monotonic Last-Known-Good snapshot: write on first seed, richness growth, or every 6 hours
+    // (skipping duplicate multi-MB uploads on routine session updates keeps peak 512MB RAM low).
     const richness = scoreVaultRichness(vaultToPush);
-    if (hasMeaningfulVaultData(vaultToPush) && richness >= this.lastKnownGoodRichness) {
-      this.lastKnownGoodRichness = richness;
+    const lkgStale = !this.lastKnownGoodPushedAt || now - this.lastKnownGoodPushedAt >= 6 * 60 * 60 * 1000;
+    if (hasMeaningfulVaultData(vaultToPush) && (richness > this.lastKnownGoodRichness || (richness >= this.lastKnownGoodRichness && lkgStale))) {
+      this.lastKnownGoodRichness = Math.max(this.lastKnownGoodRichness, richness);
+      this.lastKnownGoodPushedAt = now;
       await githubRepoPutFile(
         paths.lastKnownGoodPath,
         serialized,
@@ -2287,7 +2344,7 @@ export class SessionCloudSyncService {
     if (!cfg) {
       return { ok: false, commitSha: null, error: 'GitHub Repo Vault is not configured' };
     }
-    const { rawJson, fingerprint } = this.serializeAndFingerprintPayload(
+    const fingerprint = this.computeNormalizedPayloadHash(
       `${cfg.fullName}:${cfg.branch}:${cfg.basePath}:${scope}:settings`,
       vault as unknown as Record<string, unknown>
     );
@@ -2301,6 +2358,7 @@ export class SessionCloudSyncService {
     const paths = buildGitHubVaultFilePaths(cfg.basePath, scope);
     const repoSecret = resolveVaultEncryptionSecret(process.env, 'github-repo');
     const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, 'github-repo');
+    const rawJson = JSON.stringify(vault);
     const envelope = await encryptSerializedJsonAsync(
       rawJson,
       { updatedAt: vault.updatedAt || Date.now(), sessionCount: 0 },

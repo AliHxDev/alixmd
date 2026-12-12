@@ -84,12 +84,12 @@ test('detectServerHardwareProfile auto-detects real Heroku dyno RAM and enforces
   assert.equal(heroku512WithLargeCgroup.detectedRamMb, 512);
   assert.equal(heroku512WithLargeCgroup.ramSource, 'heroku-memory-available');
   assert.equal(heroku512WithLargeCgroup.isLowRam512MbTier, true);
-  assert.ok(heroku512WithLargeCgroup.elevatedRssMb <= 345);
-  assert.ok(heroku512WithLargeCgroup.criticalRssMb <= 415);
-  assert.ok(heroku512WithLargeCgroup.criticalHeapMb <= 235);
+  assert.ok(heroku512WithLargeCgroup.elevatedRssMb <= 330);
+  assert.ok(heroku512WithLargeCgroup.criticalRssMb <= 390);
+  assert.ok(heroku512WithLargeCgroup.criticalHeapMb <= 200);
 
   // 4c. computeSafeV8OldSpaceMb picks safe heap ceilings per dyno RAM tier
-  assert.equal(computeSafeV8OldSpaceMb(512), 288);
+  assert.equal(computeSafeV8OldSpaceMb(512), 240);
   assert.equal(computeSafeV8OldSpaceMb(1024), 560);
   assert.equal(computeSafeV8OldSpaceMb(2560), 1536);
 

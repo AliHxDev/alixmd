@@ -69,9 +69,9 @@ OLD_SPACE_OVERRIDE="$(parse_int_mb "${NODE_MAX_OLD_SPACE_MB:-}")"
 if [ -n "$OLD_SPACE_OVERRIDE" ] && [ "$OLD_SPACE_OVERRIDE" -ge 160 ] 2>/dev/null; then
   OLD_SPACE_MB="$OLD_SPACE_OVERRIDE"
 elif [ "$RAM_MB" -le 640 ] 2>/dev/null; then
-  # 288MB gives V8 enough headroom for multi-session reconnects + GitHub Vault JSON without SIGABRT
-  # while keeping total RSS well under Heroku's 512MB R14 / 1024MB R15 ceiling.
-  OLD_SPACE_MB="288"
+  # 240MB forces V8 Mark-Sweep GC early enough that V8 heap + native Baileys/Sharp/SQLite
+  # stays comfortably below Heroku's 512MB R14 quota even under multi-session traffic.
+  OLD_SPACE_MB="240"
 elif [ "$RAM_MB" -le 1280 ] 2>/dev/null; then
   OLD_SPACE_MB="560"
 elif [ "$RAM_MB" -le 3072 ] 2>/dev/null; then
