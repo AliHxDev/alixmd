@@ -1997,6 +1997,25 @@ class WhatsAppService {
         (sessionCloudSync.didLastPullFail() || sessionCloudSync.didLastSettingsPullFail())
       ) {
         this.scheduleCloudVaultStartupRecovery();
+      } else if (
+        !this.isShuttingDown &&
+        sessionCloudSync.isConfigured() &&
+        !sessionCloudSync.isWorkerNode() &&
+        sessionCloudSync.getStatus().githubMirrorConfigured &&
+        !sessionCloudSync.getLastPulledVault()
+      ) {
+        // Fresh GitHub Private Repo with no alix-vault/ folder yet: seed initial backup automatically after boot
+        const hasAnySeedData =
+          this.hasRegisteredSession() ||
+          this.secondarySessions.size > 0 ||
+          Object.keys(botDb.getAllWorkerVaultBackups()).length > 0 ||
+          Boolean(botDb.getSettings().cluster_worker_urls?.trim()) ||
+          botDb.getCommandPersistenceSnapshot().customCommands.length > 0 ||
+          tenantPlatform.listAllTenantRecordsForAdmin().length > 0;
+        if (hasAnySeedData) {
+          this.scheduleSettingsVaultSync(1500);
+          this.scheduleCloudVaultSync(2500, true);
+        }
       }
     }
   }
@@ -2951,6 +2970,7 @@ class WhatsAppService {
       if (force) {
         botDb.checkpointWal('PASSIVE');
         this.scheduleWorkerVaultPushToPrimary(PAIRING_DB_SYNC_DELAY_MS + 200);
+        this.scheduleSettingsVaultSync(PAIRING_CLOUD_SYNC_DELAY_MS);
       }
       this.scheduleCloudVaultSync(force ? PAIRING_CLOUD_SYNC_DELAY_MS : 60_000, force);
     } catch (err: any) {
@@ -3508,6 +3528,20 @@ class WhatsAppService {
               : Promise.resolve(sessionCloudSync.getLastPulledVault()),
           ]);
           if (sessionCloudSync.didLastSettingsPullFail() || sessionCloudSync.didLastPullFail()) {
+            const ghStatus = sessionCloudSync.getStatus();
+            if (ghStatus.githubMirrorConfigured && ghStatus.provider !== 'github-repo') {
+              const rawForMirror = this.buildSettingsVaultSnapshot();
+              const mirrored = await sessionCloudSync.mirrorSettingsToGitHubRepoSafely(rawForMirror, {
+                explicitlyClearedAllTenants: tenantPlatform.didExplicitlyClearAllTenants(),
+              });
+              if (mirrored) {
+                this.addLog(
+                  `☁️ Primary (${ghStatus.provider}) pull unavailable — mirrored settings safely to GitHub Private Repo (${ghStatus.githubRepo}).`,
+                  'info'
+                );
+                return true;
+              }
+            }
             this.addLog(
               '🛡️ Skipped Settings Vault write to protect existing remote settings & Heroku workers after pull/decryption failure.',
               'warn'
@@ -3613,7 +3647,7 @@ class WhatsAppService {
    * Immediately flushes admin mutations (settings, auto-join channels/groups, menu image, commands)
    * to the Cloud Vault with a bounded wait so changes are durably saved before the HTTP response returns.
    */
-  public async syncAdminStateToCloudVault(timeoutMs = 4000): Promise<boolean> {
+  public async syncAdminStateToCloudVault(timeoutMs = 12000): Promise<boolean> {
     if (!sessionCloudSync.isConfigured() || this.isShuttingDown) return false;
     this.hasPendingAdminMutation = true;
     if (this.settingsSyncTimer) {
@@ -3772,6 +3806,24 @@ class WhatsAppService {
             safety.reason === 'initial_pull_failed_empty_local' ||
             safety.reason === 'initial_pull_failed_merge_required'
           ) {
+            const ghStatus = sessionCloudSync.getStatus();
+            if (
+              ghStatus.githubMirrorConfigured &&
+              ghStatus.provider !== 'github-repo' &&
+              (sessionCount > 0 || workerVaultCount > 0 || hasCommandsOrDeletions)
+            ) {
+              const mirrored = await sessionCloudSync.mirrorVaultToGitHubRepoSafely(vault, {
+                isResetting: this.isResetting,
+                explicitlyClearedAllTenants: tenantPlatform.didExplicitlyClearAllTenants(),
+              });
+              if (mirrored) {
+                this.addLog(
+                  `☁️ Primary (${ghStatus.provider}) unavailable — safely saved ${sessionCount} session(s) directly to GitHub Private Repo (${ghStatus.githubRepo}/${ghStatus.githubBasePath || 'alix-vault'}).`,
+                  'success'
+                );
+                return true;
+              }
+            }
             this.addLog(
               '🛡️ Blocked Cloud Vault overwrite after pull/decryption failure to protect remote sessions & Bot Creators.',
               'warn'
@@ -3796,6 +3848,24 @@ class WhatsAppService {
         ) {
           const freshRemote = await sessionCloudSync.pullVault().catch(() => null);
           if (sessionCloudSync.didLastPullFail()) {
+            const ghStatus = sessionCloudSync.getStatus();
+            if (
+              ghStatus.githubMirrorConfigured &&
+              ghStatus.provider !== 'github-repo' &&
+              (sessionCount > 0 || workerVaultCount > 0 || hasCommandsOrDeletions)
+            ) {
+              const mirrored = await sessionCloudSync.mirrorVaultToGitHubRepoSafely(vault, {
+                isResetting: this.isResetting,
+                explicitlyClearedAllTenants: tenantPlatform.didExplicitlyClearAllTenants(),
+              });
+              if (mirrored) {
+                this.addLog(
+                  `☁️ Primary (${ghStatus.provider}) verification failed — safely mirrored ${sessionCount} session(s) to GitHub Private Repo (${ghStatus.githubRepo}).`,
+                  'success'
+                );
+                return true;
+              }
+            }
             this.addLog(
               '🛡️ Blocked Cloud Vault write because pre-write remote verification failed — will retry automatically.',
               'warn'
@@ -3838,10 +3908,22 @@ class WhatsAppService {
 
         this.cloudVaultSyncThrottle.markSynced('vault');
         const ok = await sessionCloudSync.pushVault(protectedVault);
+        const postStatus = sessionCloudSync.getStatus();
         if (ok) {
           this.hasPendingAdminMutation = false;
-        } else if (!this.isShuttingDown && (sessionCount > 0 || workerVaultCount > 0 || hasTenantUsers)) {
-          this.scheduleCloudVaultSync(15_000, true);
+          if (postStatus.githubMirrorConfigured && postStatus.githubRepo) {
+            const folder = postStatus.githubBasePath || 'alix-vault';
+            this.addLog(
+              `☁️ Synced ${Object.keys(protectedVault.sessions || {}).length} session(s) to ${postStatus.provider === 'github-repo' ? `GitHub Private Repo (${postStatus.githubRepo}/${folder})` : `${postStatus.provider} + GitHub Mirror (${postStatus.githubRepo}/${folder})`}.`,
+              'success'
+            );
+          }
+        } else {
+          const errDetail = postStatus.lastGithubMirrorError || postStatus.lastError || 'Unknown cloud vault error';
+          this.addLog(`⚠️ Cloud Vault / GitHub Repo backup failed: ${errDetail}`, 'warn');
+          if (!this.isShuttingDown && (sessionCount > 0 || workerVaultCount > 0 || hasTenantUsers)) {
+            this.scheduleCloudVaultSync(15_000, true);
+          }
         }
         return ok;
       } catch {
@@ -12805,6 +12887,21 @@ class WhatsAppService {
               console.warn(`[upgradePrimaryToAndroid] ${upgradeErr?.message}`);
             }
           }
+
+          // Flush latest registered creds.json to disk BEFORE promoting to durable dir so
+          // buildMultiSessionVaultAsync() always sees registered=true immediately after pairing!
+          try {
+            await pendingSecCredsSave;
+            await saveCreds();
+            if (path.resolve(authStateDir) !== path.resolve(activeDir) && fs.existsSync(authStateDir)) {
+              fs.mkdirSync(activeDir, { recursive: true });
+              for (const f of fs.readdirSync(authStateDir)) {
+                if (f.endsWith('.json')) {
+                  fs.copyFileSync(path.join(authStateDir, f), path.join(activeDir, f));
+                }
+              }
+            }
+          } catch {}
 
           // Ensure QR-paired users whose phone was only known after connect are also promoted to durable dir
           if (linkedPhone && /^\d{7,16}$/.test(linkedPhone)) {

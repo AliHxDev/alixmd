@@ -169,6 +169,9 @@ export function getGitHubRepoConfig(env: NodeJS.ProcessEnv = process.env): GitHu
   const rawRepo =
     env.GITHUB_BACKUP_REPO ||
     env.GITHUB_REPO ||
+    env.GITHUB_VAULT_REPO ||
+    env.BACKUP_GITHUB_REPO ||
+    env.GITHUB_REPO_URL ||
     env.SESSION_GITHUB_REPO ||
     env.VAULT_GITHUB_REPO ||
     '';
@@ -213,6 +216,7 @@ function buildGitHubHeaders(token: string, extra?: Record<string, string>): Reco
 const cachedOwnerByTokenHash = new Map<string, string>();
 const ensuredRepoSet = new Set<string>();
 const cachedDefaultBranchByRepo = new Map<string, string>();
+const cachedFileShaByKey = new Map<string, string>();
 // Per-repo write queue so concurrent vault + settings commits never collide on the same branch HEAD (HTTP 409)
 const repoWriteQueues = new Map<string, Promise<unknown>>();
 
@@ -488,12 +492,16 @@ export async function githubRepoPutFile(
         cfg.repo
       )}/contents/${encodedPath}`;
 
+      const shaCacheKey = `${repoKey}:${effectiveBranch}:${relPath}`;
       let currentContent = content;
-      let existing = await githubRepoGetFile(
-        relPath,
-        { ...env, GITHUB_BACKUP_BRANCH: effectiveBranch },
-        timeoutMs
-      ).catch(() => ({ exists: false, content: null, sha: null }));
+      const cachedSha = cachedFileShaByKey.get(shaCacheKey) || null;
+      let existing: GitHubRepoFileResult = cachedSha
+        ? { exists: true, content: null, sha: cachedSha }
+        : await githubRepoGetFile(
+            relPath,
+            { ...env, GITHUB_BACKUP_BRANCH: effectiveBranch },
+            timeoutMs
+          ).catch(() => ({ exists: false, content: null, sha: null }));
 
       for (let attempt = 1; attempt <= maxRetries; attempt++) {
         const bodyPayload: Record<string, string> = {
@@ -517,17 +525,22 @@ export async function githubRepoPutFile(
             content?: { sha?: string };
             commit?: { sha?: string };
           } | null;
+          const nextSha = resJson?.content?.sha || null;
+          if (nextSha) {
+            cachedFileShaByKey.set(shaCacheKey, nextSha);
+          }
           return {
             ok: true,
-            sha: resJson?.content?.sha || null,
+            sha: nextSha,
             commitSha: resJson?.commit?.sha || null,
           };
         }
 
         const errText = await res.text().catch(() => '');
-        // HTTP 409 Conflict or 422 SHA mismatch (concurrent push from overlapping dyno):
-        // Re-fetch latest remote file + SHA, optionally merge non-destructively, and retry!
+        // HTTP 409 Conflict or 422 SHA mismatch (concurrent push from overlapping dyno or stale cached SHA):
+        // Invalidate cached SHA, re-fetch latest remote file + SHA, optionally merge non-destructively, and retry!
         if ((res.status === 409 || res.status === 422) && attempt < maxRetries) {
+          cachedFileShaByKey.delete(shaCacheKey);
           const refreshed = await githubRepoGetFile(
             relPath,
             { ...env, GITHUB_BACKUP_BRANCH: effectiveBranch },
@@ -543,11 +556,20 @@ export async function githubRepoPutFile(
           continue;
         }
 
+        const hint =
+          res.status === 403
+            ? ' (Check GITHUB_TOKEN permissions: Classic PAT needs "repo" scope; Fine-grained PAT needs "Contents: Read and write" on this repo)'
+            : res.status === 401
+            ? ' (GITHUB_TOKEN is invalid or expired)'
+            : res.status === 404
+            ? ` (Repo "${cfg.fullName}" or branch "${effectiveBranch}" not accessible by GITHUB_TOKEN)`
+            : '';
+
         return {
           ok: false,
           sha: null,
           commitSha: null,
-          error: `GitHub Repo PUT ${relPath} failed (${res.status}): ${errText.slice(0, 140)}`,
+          error: `GitHub Repo PUT ${relPath} failed (${res.status}): ${errText.slice(0, 120)}${hint}`,
         };
       }
 
@@ -706,5 +728,6 @@ export function clearGitHubRepoVaultCaches(): void {
   cachedOwnerByTokenHash.clear();
   ensuredRepoSet.clear();
   cachedDefaultBranchByRepo.clear();
+  cachedFileShaByKey.clear();
   repoWriteQueues.clear();
 }

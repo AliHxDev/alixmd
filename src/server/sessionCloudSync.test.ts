@@ -2015,3 +2015,81 @@ test('github-repo content-hash deduplication skips redundant commits on periodic
     clearGitHubRepoVaultCaches();
   }
 });
+
+test('Dual-Mirror unblocks and creates alix-vault/ in GitHub Repo immediately even when Supabase Primary is down or missing table', async () => {
+  const prevEnv = { ...process.env };
+  const originalFetch = globalThis.fetch;
+  const writtenPaths: string[] = [];
+
+  try {
+    process.env.SUPABASE_URL = 'https://broken-supabase-project.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.sig';
+    process.env.ADMIN_PASSWORD = 'dual-unblock-password';
+    process.env.GITHUB_TOKEN = 'ghp_dual_unblock_123';
+    process.env.GITHUB_BACKUP_REPO = 'aligillanidev/alixbot';
+    clearGitHubRepoVaultCaches();
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      const method = String(init?.method || 'GET').toUpperCase();
+      // Simulate Supabase returning HTTP 500 outage on every request
+      if (url.includes('broken-supabase-project.supabase.co')) {
+        return new Response('Internal Server Error', { status: 500 });
+      }
+      if (url === 'https://api.github.com/repos/aligillanidev/alixbot' && method === 'GET') {
+        return new Response(JSON.stringify({ private: true, default_branch: 'main' }), { status: 200 });
+      }
+      if (url.includes('/contents/') && method === 'GET') {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (url.includes('/contents/') && method === 'PUT') {
+        const match = url.match(/\/contents\/(.+)$/);
+        if (match) writtenPaths.push(decodeURIComponent(match[1]));
+        return new Response(
+          JSON.stringify({ content: { sha: 'sha_ok_1' }, commit: { sha: 'commit_ok_1' } }),
+          { status: 201 }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as any;
+
+    const svc = new SessionCloudSyncService();
+    assert.equal(svc.getProvider(), 'supabase');
+    assert.equal(svc.getStatus().githubMirrorConfigured, true);
+
+    // Boot pull fails because Supabase is 500 and GitHub Repo is brand-new (empty)
+    const pulled = await svc.pullVault();
+    assert.equal(pulled, null);
+    assert.equal(svc.didLastPullFail(), true);
+
+    // Newly paired session MUST still mirror safely into aligillanidev/alixbot -> alix-vault/
+    const pairedVault: MultiSessionVault = {
+      version: 1,
+      updatedAt: Date.now(),
+      primaryPhone: '923009998877',
+      sessions: {
+        '923009998877': {
+          phone: '923009998877',
+          role: 'primary',
+          updatedAt: Date.now(),
+          files: { 'creds.json': '{"registered":true,"me":{"id":"923009998877:1@s.whatsapp.net"}}' },
+        },
+      },
+      botSettings: { bot_name: 'ALIXBOT' },
+    };
+
+    const mirrored = await svc.mirrorVaultToGitHubRepoSafely(pairedVault);
+    assert.equal(mirrored, true, 'GitHub Repo mirror must succeed even when Supabase Primary is down');
+    assert.ok(writtenPaths.includes('alix-vault/vault-primary.enc.json'));
+    assert.ok(writtenPaths.includes('alix-vault/last-known-good-primary.enc.json'));
+    assert.ok(writtenPaths.includes('alix-vault/manifest-primary.json'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const k of Object.keys(process.env)) {
+      if (!(k in prevEnv)) delete process.env[k];
+    }
+    Object.assign(process.env, prevEnv);
+    clearGitHubRepoVaultCaches();
+  }
+});
+

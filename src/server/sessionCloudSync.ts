@@ -925,6 +925,10 @@ export function formatLegacyUpstashFailure(
 }
 
 export function detectCloudVaultProvider(env: NodeJS.ProcessEnv = process.env): CloudVaultProvider {
+  const forced = String(env.CLOUD_VAULT_PROVIDER || '').trim().toLowerCase();
+  if (forced === 'github-repo' || forced === 'github') {
+    if (isGitHubRepoConfigured(env)) return 'github-repo';
+  }
   if (isSupabaseConfigured(env)) {
     return 'supabase';
   }
@@ -2372,6 +2376,85 @@ export class SessionCloudSyncService {
     return { vault: dec.vault, rawFound: true, decryptFailed: false };
   }
 
+  /**
+   * Safely mirrors a vault directly to the configured GitHub Private Repo even when Primary
+   * (e.g. Supabase/Upstash) is temporarily down or missing its table. Always performs a
+   * Read-Before-Write against GitHub Repo first so existing GitHub backups can never be overwritten.
+   */
+  public async mirrorVaultToGitHubRepoSafely(
+    vault: MultiSessionVault,
+    options?: { isResetting?: boolean; explicitlyClearedAllTenants?: boolean }
+  ): Promise<boolean> {
+    if (!isGitHubRepoConfigured(process.env)) return false;
+    const scope = this.getVaultScopeName();
+    const ghSecrets = getCandidateVaultDecryptionSecrets(process.env, 'github-repo');
+    try {
+      const existingGh = await this.pullVaultFromGitHubRepo(scope, ghSecrets);
+      if (existingGh.decryptFailed) {
+        this.lastGithubMirrorError =
+          'GitHub Repo Vault exists but could not be decrypted with current ADMIN_PASSWORD / SESSION_ENCRYPTION_KEY — mirror write blocked.';
+        return false;
+      }
+      const protectedVault = mergeRemoteVaultProtection(vault, existingGh.vault, {
+        isResetting: Boolean(options?.isResetting),
+        isWorkerNode: this.isWorkerNode(),
+        explicitlyRemovedPhones: this.getExplicitlyRemovedPhones(),
+        explicitlyRemovedWorkerUrls: this.getExplicitlyRemovedWorkerUrls(),
+        explicitlyClearedAllTenants: Boolean(options?.explicitlyClearedAllTenants),
+      });
+      const shrinkGuard = evaluateVaultShrinkGuard({
+        outgoing: protectedVault,
+        remoteBaseline: existingGh.vault,
+        isResetting: Boolean(options?.isResetting),
+        isWorkerNode: this.isWorkerNode(),
+        explicitlyRemovedPhones: this.getExplicitlyRemovedPhones(),
+        explicitlyRemovedWorkerUrls: this.getExplicitlyRemovedWorkerUrls(),
+        explicitlyClearedAllTenants: Boolean(options?.explicitlyClearedAllTenants),
+      });
+      if (shrinkGuard.blocked) {
+        this.lastGithubMirrorError = `Blocked unsafe GitHub mirror shrink: ${shrinkGuard.reason}`;
+        return false;
+      }
+      const res = await this.pushVaultToGitHubRepo(protectedVault, scope);
+      return res.ok;
+    } catch (err: any) {
+      this.lastGithubMirrorError = err?.message || 'GitHub Repo direct mirror failed';
+      return false;
+    }
+  }
+
+  public async mirrorSettingsToGitHubRepoSafely(
+    vault: SettingsVault,
+    options?: { explicitlyClearedAllTenants?: boolean }
+  ): Promise<boolean> {
+    if (!isGitHubRepoConfigured(process.env)) return false;
+    const scope = this.getVaultScopeName();
+    const ghSecrets = getCandidateVaultDecryptionSecrets(process.env, 'github-repo');
+    try {
+      const existingGh = await this.pullSettingsVaultFromGitHubRepo(scope, ghSecrets);
+      if (existingGh.decryptFailed) {
+        this.lastGithubMirrorError =
+          'GitHub Repo Settings Vault exists but could not be decrypted — mirror write blocked.';
+        return false;
+      }
+      const protectedSettings = mergeRemoteSettingsVaultProtection(
+        vault,
+        existingGh.vault,
+        this.lastPulledVault,
+        {
+          isWorkerNode: this.isWorkerNode(),
+          explicitlyRemovedWorkerUrls: this.getExplicitlyRemovedWorkerUrls(),
+          explicitlyClearedAllTenants: Boolean(options?.explicitlyClearedAllTenants),
+        }
+      );
+      const res = await this.pushSettingsVaultToGitHubRepo(protectedSettings, scope);
+      return res.ok;
+    } catch (err: any) {
+      this.lastGithubMirrorError = err?.message || 'GitHub Repo direct settings mirror failed';
+      return false;
+    }
+  }
+
   private getSecret(): string {
     return resolveVaultEncryptionSecret(process.env, this.getProvider());
   }
@@ -2851,6 +2934,11 @@ export class SessionCloudSyncService {
               console.log(
                 `[SessionCloudSync] 🛡️ Recovered vault from GitHub Private Repo mirror after ${provider} ${primaryThrewError ? 'outage' : 'empty response'}.`
               );
+            } else if (this.supabaseNeedsTable && !ghPull.decryptFailed) {
+              // Supabase table doesn't exist yet (so Supabase holds 0 rows) AND GitHub Repo is reachable & cleanly empty:
+              // unblock pushes so GitHub Repo Mirror immediately receives & persists all sessions and settings!
+              this.lastPullAt = Date.now();
+              this.lastPullFailed = false;
             } else if (primaryThrewError) {
               throw primaryThrewError;
             }
@@ -3375,6 +3463,10 @@ export class SessionCloudSyncService {
               void this.pushSettingsVault(ghRes.vault);
             }
             return ghRes.vault;
+          }
+          if (this.supabaseNeedsTable && !ghRes.decryptFailed) {
+            this.lastSettingsPullFailed = false;
+            return null;
           }
         } catch {}
       }

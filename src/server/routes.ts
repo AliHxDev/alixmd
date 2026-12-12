@@ -1302,14 +1302,15 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
       })
     );
 
-    const vaultSaved = await whatsappService.syncAdminStateToCloudVault(6000);
+    const vaultSaved = await whatsappService.syncAdminStateToCloudVault(15000);
     const cloudVault = whatsappService.getCloudVaultStatus();
     const cluster = await buildAdminClusterSnapshot(false);
+    const vaultErr = cloudVault.lastGithubMirrorError || cloudVault.lastError || '';
 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
       'CLUSTER_VAULT_BACKUP',
-      `Backed up ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) (Cloud Vault: ${cloudVault.configured ? (vaultSaved ? cloudVault.provider : 'queued') : 'local SQLite only'})`,
+      `Backed up ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) (Cloud Vault: ${cloudVault.configured ? (vaultSaved ? cloudVault.provider : `error/queued${vaultErr ? ': ' + vaultErr.slice(0, 120) : ''}`) : 'local SQLite only'})`,
       ip
     );
 
@@ -1318,6 +1319,8 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
       message: cloudVault.configured
         ? vaultSaved
           ? `All ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) backed up to encrypted Cloud Vault (${cloudVault.provider}${cloudVault.githubMirrorConfigured && cloudVault.provider !== 'github-repo' ? ' + GitHub Repo Mirror' : ''})!`
+          : vaultErr
+          ? `Local backup saved (${totalSessionsBackedUp} session(s)), but Cloud/GitHub push failed: ${vaultErr}`
           : `Collected ${totalSessionsBackedUp} session(s) into local backup & queued Cloud Vault sync.`
         : `Backed up ${totalSessionsBackedUp} session(s) into Server 1 SQLite. Set GITHUB_TOKEN + GITHUB_BACKUP_REPO (or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) on Server 1 to survive Heroku redeploys forever.`,
       data: {
