@@ -954,6 +954,41 @@ export class TenantPlatformService {
     }
   }
 
+  public clearRuntimeCaches(): void {
+    this.cacheBuilt = false;
+    this.phoneToTenantCache.clear();
+  }
+
+  public getTenantUserCount(): number {
+    try {
+      const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM tenant_users').get() as { cnt?: number } | undefined;
+      return Number(row?.cnt || 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  public resolveTenantLogoDataUrl(logoRef: string): string {
+    const clean = String(logoRef || '').trim();
+    if (!clean.startsWith('tenant-logo://')) return clean;
+    const userId = clean.slice('tenant-logo://'.length).trim();
+    if (!userId) return '';
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT COALESCE(NULLIF(p.logo_url, ''), b.logo_url, '') AS effective_logo_url
+           FROM bot_configurations b
+           LEFT JOIN page_customizations p ON p.user_id = b.user_id
+           WHERE b.user_id = ?
+           LIMIT 1`
+        )
+        .get(userId) as { effective_logo_url?: string } | undefined;
+      return String(row?.effective_logo_url || '').trim();
+    } catch {
+      return '';
+    }
+  }
+
   private invalidateCacheAndNotify(): void {
     this.cacheBuilt = false;
     this.phoneToTenantCache.clear();
@@ -969,7 +1004,14 @@ export class TenantPlatformService {
     try {
       const rows = this.db
         .prepare(
-          `SELECT b.*, c.connected_phone, c.provider_account_id, p.logo_url AS page_logo_url
+          `SELECT
+             b.id, b.user_id, b.bot_name, b.owner_name, b.description,
+             CASE WHEN b.logo_url LIKE 'data:%' AND LENGTH(b.logo_url) > 32768 THEN 'tenant-logo://' || b.user_id ELSE b.logo_url END AS logo_url,
+             b.whatsapp_number, b.connection_method, b.whatsapp_config_json,
+             b.channel_url, b.channel_jid, b.channel_name, b.channel_forwarding_enabled,
+             b.custom_slug, b.wizard_completed, b.created_at, b.updated_at,
+             c.connected_phone, c.provider_account_id,
+             CASE WHEN p.logo_url LIKE 'data:%' AND LENGTH(p.logo_url) > 32768 THEN 'tenant-logo://' || b.user_id ELSE p.logo_url END AS page_logo_url
            FROM bot_configurations b
            LEFT JOIN connection_records c ON c.user_id = b.user_id
            LEFT JOIN page_customizations p ON p.user_id = b.user_id
@@ -984,7 +1026,12 @@ export class TenantPlatformService {
         >;
 
       for (const row of rows) {
-        const effectiveLogoUrl = String(row.page_logo_url || row.logo_url || '').trim();
+        const rawLogoUrl = String(row.page_logo_url || row.logo_url || '').trim();
+        // Never pin multi-MB base64 data URIs in phoneToTenantCache on 512MB dynos; resolve lazily on demand
+        const effectiveLogoUrl =
+          rawLogoUrl.startsWith('data:') && rawLogoUrl.length > 32 * 1024
+            ? `tenant-logo://${row.user_id}`
+            : rawLogoUrl;
         const customPairingCode = extractTenantCustomPairingCode(row.whatsapp_config_json);
         const behavior = extractTenantBehavior(row.whatsapp_config_json);
         const templates = extractTenantTemplates(row.whatsapp_config_json);
@@ -2843,7 +2890,7 @@ export function flushTenantSnapshotToDbNow(): void {
     const exportedUserCount = countTenantUsersInSnapshot(snap);
 
     if (exportedUserCount === 0 && !tenantPlatform.didExplicitlyClearAllTenants()) {
-      const existingRaw = botDb.getSettings()[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
+      const existingRaw = botDb.getSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY);
       if (countTenantUsersInSnapshot(existingRaw) > 0) {
         // Never let an empty/unhydrated container overwrite populated Bot Creator records in bot_settings!
         // Instead, hydrate local SQLite tables immediately from the preserved snapshot.
@@ -2862,7 +2909,7 @@ export function flushTenantSnapshotToDbNow(): void {
 
 // Wire automatic Cloud Vault & Cluster sync persistence for tenant accounts & configurations
 try {
-  const existingSnapshot = botDb.getSettings()[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
+  const existingSnapshot = botDb.getSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY);
   if (existingSnapshot && countTenantUsersInSnapshot(existingSnapshot) > 0) {
     tenantPlatform.restorePlatformSnapshotJson(existingSnapshot);
   }

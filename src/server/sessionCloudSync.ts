@@ -733,10 +733,67 @@ export function compactMultiSessionVault(vault: MultiSessionVault): {
     nextWorkerVaults = compactedWorkers;
   }
 
+  let nextBotSettings = vault.botSettings;
+  const rawTenantSnap = vault.botSettings?.multi_tenant_platform_snapshot_v1;
+  if (typeof rawTenantSnap === 'string' && rawTenantSnap.length > 2 * 1024 * 1024) {
+    try {
+      const parsed = JSON.parse(rawTenantSnap);
+      if (parsed && typeof parsed === 'object') {
+        let strippedMediaCount = 0;
+        if (Array.isArray(parsed.configs)) {
+          for (const cfg of parsed.configs) {
+            if (!cfg || typeof cfg !== 'object') continue;
+            if (typeof cfg.logo_url === 'string' && cfg.logo_url.startsWith('data:') && cfg.logo_url.length > 4096) {
+              cfg.logo_url = '';
+              strippedMediaCount++;
+            }
+            if (
+              typeof cfg.background_image_url === 'string' &&
+              cfg.background_image_url.startsWith('data:') &&
+              cfg.background_image_url.length > 4096
+            ) {
+              cfg.background_image_url = '';
+              strippedMediaCount++;
+            }
+          }
+        }
+        if (Array.isArray(parsed.pages)) {
+          for (const page of parsed.pages) {
+            if (!page || typeof page !== 'object') continue;
+            if (typeof page.logo_url === 'string' && page.logo_url.startsWith('data:') && page.logo_url.length > 4096) {
+              page.logo_url = '';
+              strippedMediaCount++;
+            }
+            if (
+              typeof page.wallpaper_url === 'string' &&
+              page.wallpaper_url.startsWith('data:') &&
+              page.wallpaper_url.length > 4096
+            ) {
+              page.wallpaper_url = '';
+              strippedMediaCount++;
+            }
+          }
+        }
+        if (strippedMediaCount > 0) {
+          parsed.compactedMedia = true;
+          nextBotSettings = {
+            ...vault.botSettings,
+            multi_tenant_platform_snapshot_v1: JSON.stringify(parsed),
+          };
+          // Mark as significant compaction so bloated GitHub Vault re-saves compactly after boot
+          trimmedFiles += Math.max(100, strippedMediaCount);
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
   return {
     vault: {
       ...vault,
       sessions: nextSessions,
+      ...(nextBotSettings !== undefined ? { botSettings: nextBotSettings } : {}),
       ...(nextWorkerVaults !== undefined ? { workerVaults: nextWorkerVaults } : {}),
     },
     trimmedFiles,
@@ -2483,11 +2540,7 @@ export class SessionCloudSyncService {
         this.setLastPulledVaultCompressed(vault);
         this.recordClusterTopology(vault);
         if (provider === 'github-repo' && decrypted && decrypted.usedSecret !== primarySecret) {
-          const t = setTimeout(() => {
-            const latest = this.getLastPulledVault();
-            if (latest) void this.pushVault(latest);
-          }, 25_000);
-          if (t.unref) t.unref();
+          this.scheduleLegacySecretReencrypt();
         }
         return vault;
       }
@@ -2498,6 +2551,14 @@ export class SessionCloudSyncService {
       console.warn(`[SessionCloudSync:pull:${provider}] ${this.lastError}`);
       return null;
     }
+  }
+
+  private scheduleLegacySecretReencrypt(): void {
+    const t = setTimeout(() => {
+      const latest = this.getLastPulledVault();
+      if (latest) void this.pushVault(latest);
+    }, 25_000);
+    if (t.unref) t.unref();
   }
 
   /**

@@ -1481,3 +1481,49 @@ test('POST /wizard/complete and GET /public/:slug return fast without blocking o
     tenantPlatform.deleteAccount(creator.user.id);
   }
 });
+
+test('phoneToTenantCache stores lazy tenant-logo://<userId> ref for >32KB base64 logos and resolves on demand', () => {
+  const suffix = String(Date.now()).slice(-6);
+  const creator = tenantPlatform.registerUser({
+    username: `biglogo_${suffix}`,
+    email: `biglogo_${suffix}@example.com`,
+    password: 'StrongPassword123!',
+  });
+
+  try {
+    const ownerPhone = `92308${suffix.slice(0, 5)}88`;
+    const bigBase64Logo = 'data:image/png;base64,' + 'A'.repeat(48_000);
+    tenantPlatform.upsertBotConfiguration(creator.user.id, {
+      bot_name: 'BIGLOGO MD',
+      owner_name: 'Logo Tester',
+      custom_slug: `biglogo-md-${suffix}`,
+      whatsapp_number: ownerPhone,
+      logo_url: bigBase64Logo,
+      wizard_completed: true,
+    });
+    tenantPlatform.updatePageCustomization(creator.user.id, {
+      logo_url: bigBase64Logo,
+    });
+
+    assert.ok(tenantPlatform.getTenantUserCount() >= 1);
+    const brand = tenantPlatform.resolveTenantBrandByPhone(ownerPhone);
+    assert.ok(brand, 'Brand should resolve by owner phone');
+    assert.equal(
+      brand.logoUrl,
+      `tenant-logo://${creator.user.id}`,
+      'Large >32KB base64 logo must NOT be pinned directly inside phoneToTenantCache'
+    );
+    assert.equal(
+      tenantPlatform.resolveTenantLogoDataUrl(brand.logoUrl),
+      bigBase64Logo,
+      'resolveTenantLogoDataUrl must fetch the full base64 data URI lazily from SQLite'
+    );
+
+    tenantPlatform.clearRuntimeCaches();
+    const reResolved = tenantPlatform.resolveTenantBrandByPhone(ownerPhone);
+    assert.equal(reResolved?.logoUrl, `tenant-logo://${creator.user.id}`);
+  } finally {
+    tenantPlatform.deleteAccount(creator.user.id);
+  }
+});
+

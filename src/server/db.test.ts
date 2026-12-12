@@ -996,3 +996,61 @@ test('upsertWorkerVaultBackup never wipes saved worker sessions on empty or part
     }
   }
 });
+
+test('BotDatabase excludes >64KB blobs from settingsCache while preserving SQLite persistence, getSetting(), getLargestSettingsSummary(), and shrinkMemory()', () => {
+  const dbPath = path.join(os.tmpdir(), `ali-md-ram-guard-${Date.now()}.sqlite`);
+  try {
+    const db = new BotDatabase(dbPath);
+    const hugeLogo = 'data:image/png;base64,' + 'B'.repeat(220_000);
+    const hugeTenantSnapshot = JSON.stringify({
+      v: 1,
+      users: [{ id: 'u-ram-1', username: 'ramcreator', email: 'ram@example.com', password_hash: 'h', created_at: 1, updated_at: 1 }],
+      configs: [{ id: 'c-ram-1', user_id: 'u-ram-1', bot_name: 'RAM MD', owner_name: 'Ram', logo_url: hugeLogo, custom_slug: 'ram-md', created_at: 1, updated_at: 1 }],
+      pages: [{ user_id: 'u-ram-1', logo_url: hugeLogo, wallpaper_url: hugeLogo, updated_at: 1 }],
+    });
+
+    db.updateSetting('bot_name', 'LOW RAM MD');
+    db.updateSetting('multi_tenant_platform_snapshot_v1', hugeTenantSnapshot);
+    db.updateSetting('menu_image_data_uri', hugeLogo);
+
+    // 1. Default getSettings() must NOT pin >64KB blobs in V8 heap settingsCache
+    const fastSettings = db.getSettings();
+    assert.equal(fastSettings.bot_name, 'LOW RAM MD');
+    assert.equal(fastSettings.multi_tenant_platform_snapshot_v1, undefined, 'Huge tenant snapshot must stay out of settingsCache');
+    assert.equal(fastSettings.menu_image_data_uri, undefined, 'Huge menu_image_data_uri must stay out of settingsCache');
+
+    // 2. On-demand getSetting() and getSettings({ includeLargeBlobs: true }) return full persisted blobs
+    assert.equal(db.getSetting('multi_tenant_platform_snapshot_v1'), hugeTenantSnapshot);
+    assert.equal(db.getSetting('menu_image_data_uri'), hugeLogo);
+    const fullSettings = db.getSettings({ includeLargeBlobs: true });
+    assert.equal(fullSettings.multi_tenant_platform_snapshot_v1, hugeTenantSnapshot);
+    assert.equal(fullSettings.menu_image_data_uri, hugeLogo);
+
+    // 3. getSettingsSnapshotForSettingsVault still includes compacted tenant snapshot cleanly
+    const compactVaultSettings = db.getSettingsSnapshotForSettingsVault(false);
+    assert.ok(compactVaultSettings.multi_tenant_platform_snapshot_v1, 'Compacted tenant snapshot must be included');
+    assert.ok(
+      compactVaultSettings.multi_tenant_platform_snapshot_v1.length < 10_000,
+      'Compacted tenant snapshot should strip >4KB base64 media'
+    );
+    assert.equal(compactVaultSettings.menu_image_data_uri, undefined, 'Huge menu_image_data_uri omitted when allowLargePayload=false');
+
+    // 4. getLargestSettingsSummary accurately reports top DB blobs
+    const largest = db.getLargestSettingsSummary(2);
+    assert.equal(largest[0]?.key, 'multi_tenant_platform_snapshot_v1');
+    assert.ok((largest[0]?.bytes || 0) > 600_000);
+    assert.equal(largest[1]?.key, 'menu_image_data_uri');
+
+    // 5. shrinkMemory(true) drops internal V8 caches while keeping SQLite data 100% intact
+    db.shrinkMemory(true);
+    assert.equal(db.getSettings().bot_name, 'LOW RAM MD');
+    assert.equal(db.getSetting('multi_tenant_platform_snapshot_v1'), hugeTenantSnapshot);
+
+    db.close();
+  } finally {
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(`${dbPath}${suffix}`)) fs.unlinkSync(`${dbPath}${suffix}`);
+    }
+  }
+});
+

@@ -14,6 +14,8 @@ import {
 } from './tenantSnapshotMerge.ts';
 import { compactWorkerVaultSessions } from './sessionCloudSync.ts';
 
+export const LARGE_SETTING_CACHE_LIMIT_BYTES = 64 * 1024;
+
 export const NODE_LOCAL_SETTING_KEYS = new Set<string>([
   'cluster_worker_urls',
   'cluster_load_balancer_strategy',
@@ -230,8 +232,18 @@ export class BotDatabase {
     instance.exec('PRAGMA mmap_size = 0;');
   }
 
-  public shrinkMemory(): void {
+  public shrinkMemory(aggressive = false): void {
     try {
+      this.settingsCache = null;
+      this.settingTimestampsCache = null;
+      this.sessionPrefsCache.clear();
+      this.clusterConfigSyncHashCache = null;
+      if (aggressive) {
+        this.commandsCache = null;
+        this.enabledCommandsCache = null;
+        this.commandNameLookup = null;
+        this.deletedCommandsCache = null;
+      }
       this.db.exec('PRAGMA shrink_memory;');
       this.checkpointWal('PASSIVE');
     } catch {
@@ -1921,11 +1933,43 @@ export class BotDatabase {
   }
 
   // --- Bot Settings ---
-  public getSettings(): Record<string, string> {
-    if (this.settingsCache) {
+  public getSetting(key: string): string | undefined {
+    const cleanKey = String(key || '').trim();
+    if (!cleanKey) return undefined;
+    if (this.settingsCache && Object.prototype.hasOwnProperty.call(this.settingsCache, cleanKey)) {
+      return this.settingsCache[cleanKey];
+    }
+    const row = this.db
+      .prepare('SELECT value FROM bot_settings WHERE key = ? LIMIT 1')
+      .get(cleanKey) as { value?: string } | undefined;
+    return typeof row?.value === 'string' ? row.value : undefined;
+  }
+
+  public getLargestSettingsSummary(limit = 3): Array<{ key: string; bytes: number }> {
+    try {
+      const safeLimit = Math.max(1, Math.min(20, Math.floor(limit)));
+      const rows = this.db
+        .prepare('SELECT key, LENGTH(value) AS bytes FROM bot_settings ORDER BY bytes DESC LIMIT ?')
+        .all(safeLimit) as unknown as Array<{ key: string; bytes: number }>;
+      return rows.map((r) => ({
+        key: String(r.key || ''),
+        bytes: Number(r.bytes || 0),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  public getSettings(options?: { includeLargeBlobs?: boolean }): Record<string, string> {
+    const includeLargeBlobs = Boolean(options?.includeLargeBlobs);
+    if (!includeLargeBlobs && this.settingsCache) {
       return { ...this.settingsCache };
     }
-    const rows = this.db.prepare('SELECT key, value FROM bot_settings').all() as unknown as { key: string; value: string }[];
+    const rows = includeLargeBlobs
+      ? (this.db.prepare('SELECT key, value FROM bot_settings').all() as unknown as { key: string; value: string }[])
+      : (this.db
+          .prepare('SELECT key, value FROM bot_settings WHERE LENGTH(value) <= ?')
+          .all(LARGE_SETTING_CACHE_LIMIT_BYTES) as unknown as { key: string; value: string }[]);
     const map: Record<string, string> = {};
     for (const r of rows) {
       map[r.key] = r.value;
@@ -1989,8 +2033,11 @@ export class BotDatabase {
     if (!map.bot_mode || (map.bot_mode !== 'public' && map.bot_mode !== 'private')) {
       map.bot_mode = 'public';
     }
-    this.settingsCache = map;
-    return { ...this.settingsCache };
+    if (!includeLargeBlobs) {
+      this.settingsCache = map;
+      return { ...this.settingsCache };
+    }
+    return map;
   }
 
   public getSettingTimestamps(): Record<string, number> {
@@ -2026,7 +2073,11 @@ export class BotDatabase {
   ): void {
     this.db.prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)').run(key, value);
     if (this.settingsCache) {
-      this.settingsCache[key] = value;
+      if (typeof value === 'string' && value.length <= LARGE_SETTING_CACHE_LIMIT_BYTES) {
+        this.settingsCache[key] = value;
+      } else {
+        delete this.settingsCache[key];
+      }
     }
     this.clusterConfigSyncHashCache = null;
     if (key.startsWith('session_prefs_')) {
@@ -2043,7 +2094,11 @@ export class BotDatabase {
         .prepare('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)')
         .run('bot_settings_timestamps_v1', serializedTs);
       if (this.settingsCache) {
-        this.settingsCache['bot_settings_timestamps_v1'] = serializedTs;
+        if (serializedTs.length <= LARGE_SETTING_CACHE_LIMIT_BYTES) {
+          this.settingsCache['bot_settings_timestamps_v1'] = serializedTs;
+        } else {
+          delete this.settingsCache['bot_settings_timestamps_v1'];
+        }
       }
     } else if (key === 'bot_settings_timestamps_v1') {
       this.settingTimestampsCache = null;
@@ -2204,15 +2259,13 @@ export class BotDatabase {
     } = {}
   ): number {
     if (!settings || typeof settings !== 'object') return 0;
-    const localRows = this.db
-      .prepare('SELECT key, value FROM bot_settings')
-      .all() as unknown as Array<{ key: string; value: string }>;
-    const localRaw: Record<string, string> = {};
-    for (const r of localRows) {
-      localRaw[r.key] = r.value;
-    }
+    const selectOneStmt = this.db.prepare('SELECT value FROM bot_settings WHERE key = ? LIMIT 1');
+    const getLocalRawValue = (settingKey: string): string | undefined => {
+      const row = selectOneStmt.get(settingKey) as { value?: string } | undefined;
+      return typeof row?.value === 'string' ? row.value : undefined;
+    };
 
-    const localTs = this.parseSettingTimestampsJson(localRaw['bot_settings_timestamps_v1']);
+    const localTs = this.parseSettingTimestampsJson(getLocalRawValue('bot_settings_timestamps_v1'));
     const incomingTs = {
       ...this.parseSettingTimestampsJson(settings['bot_settings_timestamps_v1']),
       ...(options.settingTimestamps || {}),
@@ -2230,11 +2283,13 @@ export class BotDatabase {
         const kLocalTs = Number(localTs[k] || 0);
         const kIncTs = Number(incomingTs[k] || 0);
 
+        const localVal = getLocalRawValue(k);
+
         if (k === 'multi_tenant_platform_snapshot_v1') {
-          const mergedTenantJson = mergeTenantPlatformSnapshotJson(localRaw[k], v, {
+          const mergedTenantJson = mergeTenantPlatformSnapshotJson(localVal, v, {
             allowDeletion: false,
           });
-          if (mergedTenantJson && mergedTenantJson !== localRaw[k]) {
+          if (mergedTenantJson && mergedTenantJson !== localVal) {
             upsertStmt.run(k, mergedTenantJson);
             if (countTenantUsersInSnapshot(mergedTenantJson) > 0 && Math.max(kLocalTs, kIncTs) > 0) {
               mergedTs[k] = Math.max(kLocalTs, kIncTs);
@@ -2249,8 +2304,8 @@ export class BotDatabase {
         }
 
         if (k === 'group_moderation_store_json') {
-          const mergedGroupJson = this.mergeGroupModerationStoreJson(localRaw[k], v);
-          if (mergedGroupJson !== localRaw[k]) {
+          const mergedGroupJson = this.mergeGroupModerationStoreJson(localVal, v);
+          if (mergedGroupJson !== localVal) {
             upsertStmt.run(k, mergedGroupJson);
             mergedTs[k] = Math.max(kLocalTs, kIncTs);
             applied++;
@@ -2259,8 +2314,8 @@ export class BotDatabase {
         }
 
         if (k === 'group_time_schedules_v1') {
-          const mergedSchedJson = this.mergeGroupTimeSchedulesJson(localRaw[k], v);
-          if (mergedSchedJson !== localRaw[k]) {
+          const mergedSchedJson = this.mergeGroupTimeSchedulesJson(localVal, v);
+          if (mergedSchedJson !== localVal) {
             upsertStmt.run(k, mergedSchedJson);
             mergedTs[k] = Math.max(kLocalTs, kIncTs);
             applied++;
@@ -2269,8 +2324,8 @@ export class BotDatabase {
         }
 
         if (k.startsWith('session_prefs_')) {
-          const hasLocal = Boolean(localRaw[k]);
-          const localIsFactory = this.isFactoryDefaultSessionPrefsJson(localRaw[k]);
+          const hasLocal = Boolean(localVal);
+          const localIsFactory = this.isFactoryDefaultSessionPrefsJson(localVal);
           const incomingIsFactory = this.isFactoryDefaultSessionPrefsJson(v);
           const shouldTakeIncoming =
             !hasLocal ||
@@ -2285,12 +2340,12 @@ export class BotDatabase {
         }
 
         if (k.startsWith('bot_mode_session_')) {
-          const hasLocal = Boolean(localRaw[k]);
+          const hasLocal = Boolean(localVal);
           const shouldTakeIncoming =
             !hasLocal ||
             kIncTs > kLocalTs ||
-            (kLocalTs <= 1 && v !== localRaw[k]) ||
-            (kLocalTs === 0 && localRaw[k] === 'public' && v === 'private');
+            (kLocalTs <= 1 && v !== localVal) ||
+            (kLocalTs === 0 && localVal === 'public' && v === 'private');
           if (!shouldTakeIncoming) continue;
           upsertStmt.run(k, v);
           if (kIncTs > 0) mergedTs[k] = kIncTs;
@@ -2299,7 +2354,7 @@ export class BotDatabase {
         }
 
         if (k === 'cluster_worker_urls') {
-          const localHasWorkers = Boolean(String(localRaw[k] || '').trim());
+          const localHasWorkers = Boolean(String(localVal || '').trim());
           const incomingEmpty = !String(v || '').trim();
           // Never wipe configured cluster worker servers unless a strictly newer timestamped update cleared them
           if (localHasWorkers && incomingEmpty && !(kIncTs > kLocalTs && kLocalTs > 0)) {
@@ -2315,7 +2370,7 @@ export class BotDatabase {
           if (kLocalTs > 1) {
             continue;
           }
-          if (localRaw[k] && localRaw[k].trim() !== '' && v.trim() === '') {
+          if (localVal && localVal.trim() !== '' && v.trim() === '') {
             continue;
           }
         }
@@ -2428,14 +2483,21 @@ export class BotDatabase {
     for (const [k, v] of Object.entries(all)) {
       if (typeof v !== 'string') continue;
       if (k === 'menu_image_data_uri' && !allowLargePayload && v.length > 32 * 1024) continue;
-      if (k === 'multi_tenant_platform_snapshot_v1') {
-        out[k] = this.compactTenantSnapshotForVault(
-          v,
-          allowLargePayload ? 8 * 1024 * 1024 : 120 * 1024
-        );
-        continue;
-      }
+      if (k === 'multi_tenant_platform_snapshot_v1') continue;
       out[k] = v;
+    }
+    const menuImgUri = this.getSetting('menu_image_data_uri');
+    if (typeof menuImgUri === 'string' && menuImgUri.length > 0) {
+      if (allowLargePayload || menuImgUri.length <= 32 * 1024) {
+        out.menu_image_data_uri = menuImgUri;
+      }
+    }
+    const tenantSnap = this.getSetting('multi_tenant_platform_snapshot_v1');
+    if (typeof tenantSnap === 'string' && tenantSnap.length > 0) {
+      out.multi_tenant_platform_snapshot_v1 = this.compactTenantSnapshotForVault(
+        tenantSnap,
+        allowLargePayload ? 2 * 1024 * 1024 : 120 * 1024
+      );
     }
     return out;
   }
@@ -3435,7 +3497,7 @@ export class BotDatabase {
     return {
       version: 1,
       exportedAt: Date.now(),
-      botSettings: this.getSettings(),
+      botSettings: this.getSettings({ includeLargeBlobs: true }),
       settingTimestamps: this.getSettingTimestamps(),
       autoJoins: this.getAutoJoinPersistenceSnapshot(),
       customCommands: cmdSnap.customCommands,

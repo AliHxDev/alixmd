@@ -916,23 +916,30 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
 
   try {
     let normalizedJpeg: Buffer | null = null;
+    const effectiveSource = clean.startsWith('tenant-logo://')
+      ? tenantPlatform.resolveTenantLogoDataUrl(clean)
+      : clean;
+
+    if (!effectiveSource) {
+      return getFallbackOwnerPortraitBuffer();
+    }
 
     // 2. Base64 Data URI
-    if (clean.startsWith('data:image/')) {
-      const parts = clean.split(',');
+    if (effectiveSource.startsWith('data:image/')) {
+      const parts = effectiveSource.split(',');
       if (parts.length > 1) {
         const rawBuffer = Buffer.from(parts[1], 'base64');
         normalizedJpeg = await normalizeImageStreamToJpeg(Readable.from([rawBuffer]));
       }
     }
     // 3. Local uploads path (streamed from disk instead of fs.readFileSync, with SQLite fallback for Render restarts)
-    else if (clean.startsWith('/uploads/') || clean.startsWith('uploads/')) {
-      const filename = clean.replace(/^\/?uploads\//, '');
+    else if (effectiveSource.startsWith('/uploads/') || effectiveSource.startsWith('uploads/')) {
+      const filename = effectiveSource.replace(/^\/?uploads\//, '');
       const localPath = path.resolve(process.cwd(), 'data', 'uploads', filename);
       if (fs.existsSync(localPath)) {
         normalizedJpeg = await normalizeImageStreamToJpeg(fs.createReadStream(localPath));
       } else {
-        const persistedUri = botDb.getSettings().menu_image_data_uri;
+        const persistedUri = botDb.getSetting('menu_image_data_uri');
         if (persistedUri && persistedUri.startsWith('data:image/')) {
           const parts = persistedUri.split(',');
           if (parts.length > 1) {
@@ -1234,9 +1241,10 @@ class WhatsAppService {
       if (level === 'elevated' || level === 'critical') {
         trimMemoryCachesForPressure(level);
         menuImageCache.pruneExpired();
-        botDb.shrinkMemory();
+        botDb.shrinkMemory(level === 'critical');
         pruneMediaStreamTempFiles(level === 'critical' ? 30_000 : 120_000);
         if (level === 'critical') {
+          tenantPlatform.clearRuntimeCaches();
           invalidateGroupMetadataCache();
           this.baileysMsgRetryCache.flushAll();
           this.baileysUserDevicesCache.flushAll();
@@ -1433,7 +1441,7 @@ class WhatsAppService {
    */
   private async bootstrapAllSessionsOnStartup(): Promise<void> {
     this.isApplyingVaultRestore = true;
-    let sbAccountsStartupRes: Awaited<ReturnType<typeof supabaseVault.pullBotAccounts>> | null = null;
+    let sbAccountsStartupSummary: { ok: boolean; userCount: number } | null = null;
     let sbServersStartupRes: Awaited<ReturnType<typeof supabaseVault.pullClusterServers>> | null = null;
     try {
       // 1. Try local disk + SQLite restore for primary session first
@@ -1458,17 +1466,50 @@ class WhatsAppService {
         sessionCloudSync.setWorkerNodeFlag(true);
       }
 
-      // 2. Hybrid Cloud Restore:
-      //    - Supabase: Bot Creator accounts + Added Heroku worker servers
+      // 2. Hybrid Cloud Restore (sequentially streamed to minimize peak V8 heap on 512MB Heroku dynos):
+      //    - Supabase: Added Heroku worker servers + Bot Creator accounts
       //    - GitHub Private Repo Vault: Baileys WhatsApp sessions + user/group settings + commands + auto-joins
-      const [vault, settingsVault, pulledSbAccounts, pulledSbServers] = await Promise.all([
-        sessionCloudSync.isConfigured() ? sessionCloudSync.pullVaultWithRetry(3, 700) : Promise.resolve(null),
-        sessionCloudSync.isConfigured() ? sessionCloudSync.pullSettingsVaultWithRetry(3, 700) : Promise.resolve(null),
-        isSupabaseVaultConfigured() ? supabaseVault.pullBotAccounts().catch(() => null) : Promise.resolve(null),
-        isSupabaseVaultConfigured() ? supabaseVault.pullClusterServers().catch(() => null) : Promise.resolve(null),
-      ]);
-      sbAccountsStartupRes = pulledSbAccounts;
-      sbServersStartupRes = pulledSbServers;
+      sbServersStartupRes = isSupabaseVaultConfigured()
+        ? await supabaseVault.pullClusterServers().catch(() => null)
+        : null;
+
+      let settingsVault = sessionCloudSync.isConfigured()
+        ? await sessionCloudSync.pullSettingsVaultWithRetry(3, 700)
+        : null;
+      const settingsMeta = settingsVault
+        ? {
+            ownerUrl: settingsVault.ownerUrl,
+            ownerAppName: settingsVault.ownerAppName,
+            knownWorkerUrls: settingsVault.knownWorkerUrls,
+          }
+        : null;
+      let settingsBotSettings: Record<string, string> | null = settingsVault?.botSettings || null;
+      const settingsTimestamps = settingsVault?.settingTimestamps;
+      let settingsTenantSnapshot: string | null =
+        settingsBotSettings && typeof settingsBotSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY] === 'string'
+          ? settingsBotSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY]
+          : null;
+      if (settingsBotSettings && MULTI_TENANT_SNAPSHOT_SETTING_KEY in settingsBotSettings) {
+        const { [MULTI_TENANT_SNAPSHOT_SETTING_KEY]: _omit, ...restSettings } = settingsBotSettings;
+        settingsBotSettings = restSettings;
+      }
+      settingsVault = null;
+
+      let vault = sessionCloudSync.isConfigured()
+        ? await sessionCloudSync.pullVaultWithRetry(3, 700)
+        : null;
+      let vaultTenantSnapshot: string | null =
+        vault?.botSettings && typeof vault.botSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY] === 'string'
+          ? vault.botSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY]
+          : null;
+      const vaultKnownWorkerUrls = Array.isArray(vault?.knownWorkerUrls) ? [...vault.knownWorkerUrls] : [];
+      const vaultWorkerVaultUrls: string[] = [];
+      if (vault?.workerVaults && typeof vault.workerVaults === 'object') {
+        for (const [wk, wv] of Object.entries(vault.workerVaults)) {
+          if (wk) vaultWorkerVaultUrls.push(wk);
+          if (wv?.workerUrl) vaultWorkerVaultUrls.push(wv.workerUrl);
+        }
+      }
 
       const selfUrl = keepAliveService.getStatus().renderUrl;
       const selfAppName = process.env.HEROKU_APP_NAME || null;
@@ -1482,10 +1523,11 @@ class WhatsAppService {
             normalizeClusterUrlKey(DEFAULT_FALLBACK_RENDER_URL)) &&
           normalizeClusterUrlKey(selfUrl) === normalizeClusterUrlKey(DEFAULT_FALLBACK_RENDER_URL)) ||
           renderUrlTimestamp <= 1);
-      const ownerVaultMeta = vault || settingsVault;
+      const ownerVaultMeta = vault || settingsMeta;
+      const ownerUrlForNode = ownerVaultMeta?.ownerUrl || null;
       let foreignVault = false;
 
-      if (sessionCloudSync.isConfigured() && (vault || settingsVault)) {
+      if (sessionCloudSync.isConfigured() && (vault || settingsMeta)) {
         foreignVault = isVaultOwnedByAnotherNode(ownerVaultMeta, {
           selfUrl,
           selfAppName,
@@ -1587,11 +1629,14 @@ class WhatsAppService {
       }
 
       const sanitizeVaultSettingsForNode = (rawSettings: Record<string, string>) => {
-        if (!foreignVault) return rawSettings;
         const copy = { ...rawSettings };
-        delete copy.render_url;
-        delete copy.primary_server_url;
-        delete copy.is_cluster_worker;
+        // Handle multi_tenant_platform_snapshot_v1 in a single consolidated merge below (prevents 3x redundant parses!)
+        delete copy[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
+        if (foreignVault) {
+          delete copy.render_url;
+          delete copy.primary_server_url;
+          delete copy.is_cluster_worker;
+        }
         return copy;
       };
 
@@ -1606,134 +1651,23 @@ class WhatsAppService {
           console.warn('[CloudVault:restoreSettings]', settingsRestoreErr?.message || settingsRestoreErr);
         }
       }
-      if (settingsVault?.botSettings && typeof settingsVault.botSettings === 'object') {
+      if (settingsBotSettings && typeof settingsBotSettings === 'object') {
         try {
           restoredSettingsTotal += botDb.restoreSettingsSnapshot(
-            sanitizeVaultSettingsForNode(settingsVault.botSettings),
+            sanitizeVaultSettingsForNode(settingsBotSettings),
             {
-              settingTimestamps: settingsVault.settingTimestamps,
+              settingTimestamps: settingsTimestamps,
               allowUntimestampedOverwrite: true,
             }
           );
         } catch (settingsRestoreErr: any) {
           console.warn('[SettingsVault:restoreSettings]', settingsRestoreErr?.message || settingsRestoreErr);
         }
+        settingsBotSettings = null;
       }
 
-      // 2-Hybrid-A: Merge & Restore Bot Creator Accounts from Supabase + GitHub Repo + Local SQLite
-      try {
-        flushTenantSnapshotToDbNow();
-        const candidateTenantSnapshots = [
-          botDb.getSettings()[MULTI_TENANT_SNAPSHOT_SETTING_KEY],
-          vault?.botSettings?.[MULTI_TENANT_SNAPSHOT_SETTING_KEY],
-          settingsVault?.botSettings?.[MULTI_TENANT_SNAPSHOT_SETTING_KEY],
-          sbAccountsStartupRes?.snapshotJson,
-        ].filter((s): s is string => typeof s === 'string' && s.trim().length > 2);
-
-        if (candidateTenantSnapshots.length > 0) {
-          let mergedTenantsJson = candidateTenantSnapshots[0];
-          for (let i = 1; i < candidateTenantSnapshots.length; i++) {
-            mergedTenantsJson = mergeTenantPlatformSnapshotJson(mergedTenantsJson, candidateTenantSnapshots[i], {
-              allowDeletion: true,
-            });
-          }
-          const mergedUserCount = countTenantUsersInSnapshot(mergedTenantsJson);
-          if (mergedUserCount > 0 || sbAccountsStartupRes?.snapshotJson) {
-            botDb.updateSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY, mergedTenantsJson, { timestamp: Date.now() });
-            const restoredCreatorCount = tenantPlatform.restorePlatformSnapshotJson(mergedTenantsJson);
-            if (restoredCreatorCount > 0 && sbAccountsStartupRes?.snapshotJson) {
-              this.addLog(
-                `🗄️ Restored ${restoredCreatorCount} Bot Creator account(s) from Supabase Hybrid Vault.`,
-                'success'
-              );
-            }
-          }
-        }
-      } catch (sbAcctErr: any) {
-        console.warn('[SupabaseVault:restoreBotAccounts]', sbAcctErr?.message || sbAcctErr);
-      }
-
-      // Re-assert primary_server_url on worker nodes after settings restore
-      if (foreignVault && ownerVaultMeta?.ownerUrl?.trim()) {
-        botDb.updateSetting('primary_server_url', ownerVaultMeta.ownerUrl.trim().replace(/\/+$/, ''));
-        botDb.updateSetting('is_cluster_worker', 'true');
-      }
-
-      // 2-Hybrid-B: Merge & Auto-Recover Heroku Worker Servers from Supabase + GitHub Repo + Local SQLite + Env
-      if (!foreignVault && !sessionCloudSync.isWorkerNode()) {
-        try {
-          const postSettings = botDb.getSettings();
-          const candidateWorkerSet = new Set<string>();
-          for (const u of parseClusterWorkerUrls(postSettings.cluster_worker_urls, selfUrl || undefined)) {
-            const clean = normalizeWorkerBaseUrl(u);
-            if (clean) candidateWorkerSet.add(clean);
-          }
-          for (const u of vault?.knownWorkerUrls || []) {
-            const clean = normalizeWorkerBaseUrl(u);
-            if (clean) candidateWorkerSet.add(clean);
-          }
-          for (const u of settingsVault?.knownWorkerUrls || []) {
-            const clean = normalizeWorkerBaseUrl(u);
-            if (clean) candidateWorkerSet.add(clean);
-          }
-          for (const [wk, wv] of Object.entries(vault?.workerVaults || {})) {
-            const c1 = normalizeWorkerBaseUrl(wk);
-            const c2 = normalizeWorkerBaseUrl(wv?.workerUrl || '');
-            if (c1) candidateWorkerSet.add(c1);
-            if (c2) candidateWorkerSet.add(c2);
-          }
-          if (process.env.CLUSTER_WORKER_URLS) {
-            for (const u of parseClusterWorkerUrls(process.env.CLUSTER_WORKER_URLS, selfUrl || undefined)) {
-              const clean = normalizeWorkerBaseUrl(u);
-              if (clean) candidateWorkerSet.add(clean);
-            }
-          }
-
-          const localServerState = {
-            workerUrls: Array.from(candidateWorkerSet),
-            strategy:
-              postSettings.cluster_load_balancer_strategy === 'fill_local_first'
-                ? ('fill_local_first' as const)
-                : ('least_loaded' as const),
-            primaryUrl: selfUrl || postSettings.render_url || '',
-            updatedAt: botDb.getSettingTimestamps().cluster_worker_urls || 0,
-          };
-          const mergedServerState = mergeClusterServerStates(localServerState, sbServersStartupRes?.state || null, {
-            allowEmptyOverwrite: Boolean(sbServersStartupRes?.state?.explicitEmpty),
-          });
-          if (mergedServerState.workerUrls.length > 0) {
-            botDb.updateSetting('cluster_worker_urls', mergedServerState.workerUrls.join('\n'), {
-              timestamp: mergedServerState.updatedAt || Date.now(),
-            });
-            botDb.updateSetting('cluster_load_balancer_strategy', mergedServerState.strategy, {
-              timestamp: mergedServerState.updatedAt || Date.now(),
-            });
-            if (sbServersStartupRes?.state?.workerUrls.length) {
-              this.addLog(
-                `🗄️ Restored ${mergedServerState.workerUrls.length} Heroku worker server(s) from Supabase Hybrid Vault.`,
-                'success'
-              );
-            }
-          }
-        } catch (sbSrvErr: any) {
-          console.warn('[SupabaseVault:restoreClusterServers]', sbSrvErr?.message || sbSrvErr);
-        }
-      }
-
-      if (restoredSettingsTotal > 0) {
-        invalidateMenuImageCache();
-        reloadRuntimeDatabaseFromBridge();
-        try {
-          keepAliveService.reloadFromDb();
-        } catch {}
-        this.addLog(
-          `☁️ Restored ${restoredSettingsTotal} bot/user setting(s) automatically from Cloud Vault.`,
-          'success'
-        );
-      }
-
-      if (sessionCloudSync.isConfigured()) {
-        if (vault && Array.isArray(vault.autoJoins) && vault.autoJoins.length > 0) {
+      if (sessionCloudSync.isConfigured() && vault) {
+        if (Array.isArray(vault.autoJoins) && vault.autoJoins.length > 0) {
           try {
             const restoredAutoJoins = botDb.restoreAutoJoinPersistenceSnapshot(vault.autoJoins);
             this.addLog(
@@ -1745,10 +1679,9 @@ class WhatsAppService {
           }
         }
         if (
-          vault &&
-          (Array.isArray(vault.customCommands) ||
-            Array.isArray(vault.deletedBuiltInCommands) ||
-            Array.isArray(vault.customCategories))
+          Array.isArray(vault.customCommands) ||
+          Array.isArray(vault.deletedBuiltInCommands) ||
+          Array.isArray(vault.customCategories)
         ) {
           try {
             botDb.restoreCommandPersistenceSnapshot({
@@ -1761,7 +1694,7 @@ class WhatsAppService {
           }
         }
 
-        if (vault && vault.workerVaults) {
+        if (vault.workerVaults) {
           try {
             const restoredWorkerCount = botDb.restoreWorkerVaultBackupsSnapshot(vault.workerVaults);
             if (restoredWorkerCount > 0 && !foreignVault) {
@@ -1774,9 +1707,9 @@ class WhatsAppService {
         }
 
         let sessionsToRestore: Record<string, VaultSessionEntry> | null = null;
-        if (vault && !foreignVault && vault.sessions && Object.keys(vault.sessions).length > 0) {
+        if (!foreignVault && vault.sessions && Object.keys(vault.sessions).length > 0) {
           sessionsToRestore = vault.sessions;
-        } else if (vault && foreignVault && vault.workerVaults) {
+        } else if (foreignVault && vault.workerVaults) {
           const selfKey = normalizeClusterUrlKey(selfUrl);
           const matchedEntry =
             (selfKey && vault.workerVaults[selfKey]) ||
@@ -1792,7 +1725,7 @@ class WhatsAppService {
         if (sessionsToRestore && Object.keys(sessionsToRestore).length > 0) {
           const restorePlan = planVaultSessionRestore({
             sessions: sessionsToRestore,
-            vaultPrimaryPhone: vault?.primaryPhone,
+            vaultPrimaryPhone: vault.primaryPhone,
             hasLocalPrimary: this.hasRegisteredSession(),
             localPrimaryPhone: this.phoneNumber,
             foreignVault,
@@ -1891,6 +1824,159 @@ class WhatsAppService {
             );
           }
         }
+      }
+      // Release decrypted GitHub Vault object BEFORE pulling Supabase Bot Accounts so peak V8 heap stays low!
+      vault = null;
+
+      // 2-Hybrid-A: Pull & Merge Bot Creator Accounts ONCE (Supabase + GitHub Repo + Local SQLite)
+      try {
+        let pulledSbAccounts = isSupabaseVaultConfigured()
+          ? await supabaseVault.pullBotAccounts().catch(() => null)
+          : null;
+        if (pulledSbAccounts) {
+          sbAccountsStartupSummary = {
+            ok: Boolean(pulledSbAccounts.ok),
+            userCount: Number(pulledSbAccounts.userCount || 0),
+          };
+        }
+
+        let localTenantSnap = botDb.getSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY) || null;
+        if (!localTenantSnap && tenantPlatform.getTenantUserCount() > 0) {
+          flushTenantSnapshotToDbNow();
+          localTenantSnap = botDb.getSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY) || null;
+        }
+
+        const rawCandidates = [
+          localTenantSnap,
+          vaultTenantSnapshot,
+          settingsTenantSnapshot,
+          pulledSbAccounts?.snapshotJson || null,
+        ].filter((s): s is string => typeof s === 'string' && s.trim().length > 2);
+
+        // Deduplicate identical strings so we never waste CPU/RAM parsing the exact same snapshot twice
+        const uniqueCandidates: string[] = [];
+        for (const cand of rawCandidates) {
+          if (!uniqueCandidates.includes(cand)) {
+            uniqueCandidates.push(cand);
+          }
+        }
+        const hadSbAccountsSnapshot = Boolean(pulledSbAccounts?.snapshotJson);
+        localTenantSnap = null;
+        vaultTenantSnapshot = null;
+        settingsTenantSnapshot = null;
+        pulledSbAccounts = null;
+
+        if (uniqueCandidates.length > 0) {
+          let mergedTenantsJson = uniqueCandidates[0];
+          for (let i = 1; i < uniqueCandidates.length; i++) {
+            mergedTenantsJson = mergeTenantPlatformSnapshotJson(mergedTenantsJson, uniqueCandidates[i], {
+              allowDeletion: true,
+            });
+            uniqueCandidates[i] = '';
+          }
+          uniqueCandidates.length = 0;
+
+          const mergedUserCount = countTenantUsersInSnapshot(mergedTenantsJson);
+          if (mergedUserCount > 0 || hadSbAccountsSnapshot) {
+            botDb.updateSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY, mergedTenantsJson, { timestamp: Date.now() });
+            const restoredCreatorCount = tenantPlatform.restorePlatformSnapshotJson(mergedTenantsJson);
+            if (restoredCreatorCount > 0 && hadSbAccountsSnapshot) {
+              this.addLog(
+                `🗄️ Restored ${restoredCreatorCount} Bot Creator account(s) from Supabase Hybrid Vault.`,
+                'success'
+              );
+            }
+          }
+          mergedTenantsJson = '';
+        }
+      } catch (sbAcctErr: any) {
+        console.warn('[SupabaseVault:restoreBotAccounts]', sbAcctErr?.message || sbAcctErr);
+      }
+
+      // Re-assert primary_server_url on worker nodes after settings restore
+      if (foreignVault && ownerUrlForNode?.trim()) {
+        botDb.updateSetting('primary_server_url', ownerUrlForNode.trim().replace(/\/+$/, ''));
+        botDb.updateSetting('is_cluster_worker', 'true');
+      }
+
+      // 2-Hybrid-B: Merge & Auto-Recover Heroku Worker Servers from Supabase + GitHub Repo + Local SQLite + Env
+      if (!foreignVault && !sessionCloudSync.isWorkerNode()) {
+        try {
+          const postSettings = botDb.getSettings();
+          const candidateWorkerSet = new Set<string>();
+          for (const u of parseClusterWorkerUrls(postSettings.cluster_worker_urls, selfUrl || undefined)) {
+            const clean = normalizeWorkerBaseUrl(u);
+            if (clean) candidateWorkerSet.add(clean);
+          }
+          for (const u of vaultKnownWorkerUrls) {
+            const clean = normalizeWorkerBaseUrl(u);
+            if (clean) candidateWorkerSet.add(clean);
+          }
+          for (const u of settingsMeta?.knownWorkerUrls || []) {
+            const clean = normalizeWorkerBaseUrl(u);
+            if (clean) candidateWorkerSet.add(clean);
+          }
+          for (const u of vaultWorkerVaultUrls) {
+            const clean = normalizeWorkerBaseUrl(u);
+            if (clean) candidateWorkerSet.add(clean);
+          }
+          if (process.env.CLUSTER_WORKER_URLS) {
+            for (const u of parseClusterWorkerUrls(process.env.CLUSTER_WORKER_URLS, selfUrl || undefined)) {
+              const clean = normalizeWorkerBaseUrl(u);
+              if (clean) candidateWorkerSet.add(clean);
+            }
+          }
+
+          const localServerState = {
+            workerUrls: Array.from(candidateWorkerSet),
+            strategy:
+              postSettings.cluster_load_balancer_strategy === 'fill_local_first'
+                ? ('fill_local_first' as const)
+                : ('least_loaded' as const),
+            primaryUrl: selfUrl || postSettings.render_url || '',
+            updatedAt: botDb.getSettingTimestamps().cluster_worker_urls || 0,
+          };
+          const mergedServerState = mergeClusterServerStates(localServerState, sbServersStartupRes?.state || null, {
+            allowEmptyOverwrite: Boolean(sbServersStartupRes?.state?.explicitEmpty),
+          });
+          if (mergedServerState.workerUrls.length > 0) {
+            botDb.updateSetting('cluster_worker_urls', mergedServerState.workerUrls.join('\n'), {
+              timestamp: mergedServerState.updatedAt || Date.now(),
+            });
+            botDb.updateSetting('cluster_load_balancer_strategy', mergedServerState.strategy, {
+              timestamp: mergedServerState.updatedAt || Date.now(),
+            });
+            if (sbServersStartupRes?.state?.workerUrls.length) {
+              this.addLog(
+                `🗄️ Restored ${mergedServerState.workerUrls.length} Heroku worker server(s) from Supabase Hybrid Vault.`,
+                'success'
+              );
+            }
+          }
+        } catch (sbSrvErr: any) {
+          console.warn('[SupabaseVault:restoreClusterServers]', sbSrvErr?.message || sbSrvErr);
+        }
+      }
+
+      if (restoredSettingsTotal > 0) {
+        invalidateMenuImageCache();
+        reloadRuntimeDatabaseFromBridge();
+        try {
+          keepAliveService.reloadFromDb();
+        } catch {}
+        this.addLog(
+          `☁️ Restored ${restoredSettingsTotal} bot/user setting(s) automatically from Cloud Vault.`,
+          'success'
+        );
+      }
+
+      // Reclaim temporary boot JSON buffers & SQLite caches BEFORE spinning up Baileys WebSockets!
+      botDb.shrinkMemory(false);
+      tenantPlatform.clearRuntimeCaches();
+      if (typeof (globalThis as any).gc === 'function') {
+        try {
+          (globalThis as any).gc();
+        } catch {}
       }
 
       // 2a. Local Encrypted Disaster-Recovery Mirror fallback: if remote Cloud Vault was unconfigured,
@@ -2189,13 +2275,14 @@ class WhatsAppService {
       ) {
         this.scheduleCloudVaultStartupRecovery();
       } else if (!this.isShuttingDown) {
+        const localTenantsCount = tenantPlatform.getTenantUserCount();
         const hasAnySeedData =
           this.hasRegisteredSession() ||
           this.secondarySessions.size > 0 ||
           botDb.hasWorkerVaultBackups() ||
           Boolean(botDb.getSettings().cluster_worker_urls?.trim()) ||
           botDb.getCommandPersistenceSnapshot().customCommands.length > 0 ||
-          tenantPlatform.listAllTenantRecordsForAdmin().length > 0 ||
+          localTenantsCount > 0 ||
           Object.keys(botDb.exportUserAndGroupSettingsSnapshot()).length > 0 ||
           Object.keys(botDb.getSettingTimestamps()).length > 0;
 
@@ -2218,11 +2305,10 @@ class WhatsAppService {
         }
 
         if (isSupabaseVaultConfigured() && !sessionCloudSync.isWorkerNode()) {
-          const localTenantsCount = tenantPlatform.listAllTenantRecordsForAdmin().length;
           const localWorkersCount = parseClusterWorkerUrls(botDb.getSettings().cluster_worker_urls).length;
           const needsSbAccountsSeed =
             localTenantsCount > 0 &&
-            (!sbAccountsStartupRes?.ok || sbAccountsStartupRes.userCount < localTenantsCount);
+            (!sbAccountsStartupSummary?.ok || sbAccountsStartupSummary.userCount < localTenantsCount);
           const needsSbServersSeed =
             localWorkersCount > 0 &&
             (!sbServersStartupRes?.ok ||
@@ -2236,9 +2322,20 @@ class WhatsAppService {
           }
         }
       }
+      botDb.shrinkMemory(false);
+      if (typeof (globalThis as any).gc === 'function') {
+        try {
+          (globalThis as any).gc();
+        } catch {}
+      }
       const bootMem = process.memoryUsage();
+      const topSettingsSummary = botDb
+        .getLargestSettingsSummary(3)
+        .filter((s) => s.bytes >= 4096)
+        .map((s) => `${s.key}:${Math.round(s.bytes / 1024)}KB`)
+        .join(', ');
       this.addLog(
-        `📊 Boot restore settled (RSS: ${Math.round(bootMem.rss / 1024 / 1024)}MB, Heap: ${Math.round(bootMem.heapUsed / 1024 / 1024)}MB/${Math.round(bootMem.heapTotal / 1024 / 1024)}MB).`,
+        `📊 Boot restore settled (RSS: ${Math.round(bootMem.rss / 1024 / 1024)}MB, Heap: ${Math.round(bootMem.heapUsed / 1024 / 1024)}MB/${Math.round(bootMem.heapTotal / 1024 / 1024)}MB, Ext: ${Math.round(bootMem.external / 1024 / 1024)}MB${topSettingsSummary ? `, TopDB: ${topSettingsSummary}` : ''}).`,
         'info'
       );
     }
@@ -2316,7 +2413,7 @@ class WhatsAppService {
             });
           }
           if (sbAcc?.snapshotJson) {
-            const localTenants = botDb.getSettings()[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
+            const localTenants = botDb.getSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY);
             const mergedJson = mergeTenantPlatformSnapshotJson(localTenants, sbAcc.snapshotJson, {
               allowDeletion: false,
             });
@@ -4005,7 +4102,7 @@ class WhatsAppService {
 
         if (doAccounts && !sessionCloudSync.isWorkerNode()) {
           const snapJson =
-            curSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY] ||
+            botDb.getSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY) ||
             tenantPlatform.exportPlatformSnapshotJson();
           let hasTombstones = allowDel || tenantPlatform.didExplicitlyClearAllTenants();
           if (!hasTombstones) {
@@ -4494,13 +4591,14 @@ class WhatsAppService {
     const shutdownFlushTasks: Promise<unknown>[] = [
       this.pushWorkerVaultToPrimaryNow(4500).catch(() => false),
     ];
+    const localTenantCountForShutdown = tenantPlatform.getTenantUserCount();
     const hasLocalPersistentDataForShutdown =
       hadLocalPrimary ||
       hadSecondaryCount > 0 ||
       Object.keys(botDb.getAllWorkerVaultBackups()).length > 0 ||
       botDb.getCommandPersistenceSnapshot().customCommands.length > 0 ||
       Boolean(botDb.getSettings().cluster_worker_urls?.trim()) ||
-      tenantPlatform.listAllTenantRecordsForAdmin().length > 0 ||
+      localTenantCountForShutdown > 0 ||
       Object.keys(botDb.exportUserAndGroupSettingsSnapshot()).length > 0 ||
       Object.keys(botDb.getSettingTimestamps()).length > 0;
     if (
@@ -4521,7 +4619,7 @@ class WhatsAppService {
       isSupabaseVaultConfigured() &&
       this.cloudVaultBootstrapSettled &&
       !sessionCloudSync.isWorkerNode() &&
-      (tenantPlatform.listAllTenantRecordsForAdmin().length > 0 ||
+      (localTenantCountForShutdown > 0 ||
         Boolean(botDb.getSettings().cluster_worker_urls?.trim()) ||
         this.supabaseDirtyAccounts ||
         this.supabaseDirtyServers ||
@@ -4529,7 +4627,7 @@ class WhatsAppService {
     ) {
       shutdownFlushTasks.push(
         this.flushSupabaseSyncNow({
-          syncAccounts: tenantPlatform.listAllTenantRecordsForAdmin().length > 0 || this.supabaseDirtyAccounts,
+          syncAccounts: localTenantCountForShutdown > 0 || this.supabaseDirtyAccounts,
           syncServers: Boolean(botDb.getSettings().cluster_worker_urls?.trim()) || this.supabaseDirtyServers,
         }).catch(() => false)
       );
@@ -4553,13 +4651,14 @@ class WhatsAppService {
     }
     this.periodicVaultBackupTimer = setInterval(() => {
       if (this.isShuttingDown || !this.cloudVaultBootstrapSettled) return;
+      const localTenantsCount = tenantPlatform.getTenantUserCount();
       const hasLocalData =
         this.hasRegisteredSession() ||
         this.secondarySessions.size > 0 ||
         Object.keys(botDb.getAllWorkerVaultBackups()).length > 0 ||
         botDb.getCommandPersistenceSnapshot().customCommands.length > 0 ||
         Boolean(botDb.getSettings().cluster_worker_urls?.trim()) ||
-        tenantPlatform.listAllTenantRecordsForAdmin().length > 0 ||
+        localTenantsCount > 0 ||
         Object.keys(botDb.exportUserAndGroupSettingsSnapshot()).length > 0 ||
         Object.keys(botDb.getSettingTimestamps()).length > 0;
       if (!hasLocalData) return;
@@ -4573,7 +4672,7 @@ class WhatsAppService {
           this.supabaseDirtyServers;
         if (!supabaseVault.didLastPullFail() && (this.hasPendingAdminMutation || sbStale)) {
           void this.flushSupabaseSyncNow({
-            syncAccounts: tenantPlatform.listAllTenantRecordsForAdmin().length > 0 || this.supabaseDirtyAccounts,
+            syncAccounts: localTenantsCount > 0 || this.supabaseDirtyAccounts,
             syncServers: Boolean(botDb.getSettings().cluster_worker_urls?.trim()) || this.supabaseDirtyServers,
           }).catch(() => false);
         }
@@ -4714,7 +4813,7 @@ class WhatsAppService {
       }
 
       if (sbAccountsRes?.snapshotJson) {
-        const localTenants = botDb.getSettings()[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
+        const localTenants = botDb.getSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY);
         const mergedJson = mergeTenantPlatformSnapshotJson(localTenants, sbAccountsRes.snapshotJson, {
           allowDeletion: true,
         });
