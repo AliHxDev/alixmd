@@ -1169,7 +1169,8 @@ class ClusterLoadBalancerService {
   public async syncStateToWorker(
     workerUrl: string,
     index: number,
-    payload: any
+    payload: any,
+    preSerializedJson?: string
   ): Promise<ClusterSyncWorkerResult> {
     const cleanUrl = normalizeWorkerBaseUrl(workerUrl);
     const serverId = String(index + 2);
@@ -1190,7 +1191,8 @@ class ClusterLoadBalancerService {
 
     try {
       const authHeaders = createClusterAuthHeaders('POST', requestPath);
-      const resp = await axios.post(`${cleanUrl}${requestPath}`, payload, {
+      const bodyToSend = typeof preSerializedJson === 'string' ? preSerializedJson : payload;
+      const resp = await axios.post(`${cleanUrl}${requestPath}`, bodyToSend, {
         timeout: 7000,
         headers: {
           'Content-Type': 'application/json',
@@ -1198,6 +1200,7 @@ class ClusterLoadBalancerService {
           'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
           ...authHeaders,
         },
+        ...(typeof preSerializedJson === 'string' ? { transformRequest: [(d: unknown) => d] } : {}),
       });
       const remoteHash = resp.data?.data?.syncHash || payload?.syncHash || null;
       this.workerSyncStatus.set(cleanUrl.toLowerCase(), {
@@ -1254,6 +1257,8 @@ class ClusterLoadBalancerService {
 
   /**
    * Pushes updated commands, categories, settings & auto-joins to all configured worker servers.
+   * Pre-serializes the snapshot JSON ONCE and bounds concurrency to 2 workers at a time so
+   * syncing 9+ worker dynos never spikes V8 heap on 512MB Heroku dynos.
    */
   public async syncStateToAllWorkers(params: {
     rawWorkerUrls: string;
@@ -1289,9 +1294,26 @@ class ClusterLoadBalancerService {
       return { totalWorkers: urls.length, syncedCount: urls.length, failedCount: 0, results: [] };
     }
 
-    const results = await Promise.all(
-      targets.map(({ url, idx }) => this.syncStateToWorker(url, idx, payload))
-    );
+    const preSerializedJson = JSON.stringify(payload);
+    const results: ClusterSyncWorkerResult[] = new Array(targets.length);
+    const maxConcurrency = Math.min(2, targets.length);
+    let cursor = 0;
+
+    const workerLoop = async () => {
+      while (true) {
+        const myIndex = cursor++;
+        if (myIndex >= targets.length) break;
+        const target = targets[myIndex];
+        results[myIndex] = await this.syncStateToWorker(
+          target.url,
+          target.idx,
+          payload,
+          preSerializedJson
+        );
+      }
+    };
+
+    await Promise.all(Array.from({ length: maxConcurrency }, () => workerLoop()));
     const syncedCount = results.filter((r) => r.ok).length;
     const failedCount = results.length - syncedCount;
     return {

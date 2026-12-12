@@ -591,16 +591,52 @@ export class BoundedTtlCache<V = any> {
   }
 }
 
+export interface EssentialAuthLimits {
+  maxPreKeys?: number;
+  maxSessions?: number;
+  maxSenderKeys?: number;
+  maxLidMappings?: number;
+  maxDeviceLists?: number;
+  maxTcTokens?: number;
+  maxAppStateSync?: number;
+}
+
+const DEFAULT_AUTH_LIMITS: Required<EssentialAuthLimits> = {
+  maxPreKeys: 30,
+  maxSessions: 80,
+  maxSenderKeys: 60,
+  maxLidMappings: 80,
+  maxDeviceLists: 40,
+  maxTcTokens: 30,
+  maxAppStateSync: 40,
+};
+
 /**
  * Filters a Baileys auth directory filename list BEFORE reading files from disk so
- * hundreds of stale `pre-key-*.json` or temporary files are never loaded into RAM.
+ * hundreds/thousands of stale Signal ratchet files (`pre-key-*`, `session-*`, `sender-key-*`, etc.)
+ * are never loaded into RAM on 512MB dynos.
  */
 export function selectEssentialAuthFileNames(
   fileNames: string[],
-  maxPreKeys = 60
+  maxPreKeys = DEFAULT_AUTH_LIMITS.maxPreKeys,
+  limits?: EssentialAuthLimits
 ): string[] {
+  const effectiveMaxPreKeys = Math.max(0, limits?.maxPreKeys ?? maxPreKeys);
+  const maxSessions = Math.max(0, limits?.maxSessions ?? DEFAULT_AUTH_LIMITS.maxSessions);
+  const maxSenderKeys = Math.max(0, limits?.maxSenderKeys ?? DEFAULT_AUTH_LIMITS.maxSenderKeys);
+  const maxLidMappings = Math.max(0, limits?.maxLidMappings ?? DEFAULT_AUTH_LIMITS.maxLidMappings);
+  const maxDeviceLists = Math.max(0, limits?.maxDeviceLists ?? DEFAULT_AUTH_LIMITS.maxDeviceLists);
+  const maxTcTokens = Math.max(0, limits?.maxTcTokens ?? DEFAULT_AUTH_LIMITS.maxTcTokens);
+  const maxAppStateSync = Math.max(0, limits?.maxAppStateSync ?? DEFAULT_AUTH_LIMITS.maxAppStateSync);
+
   const kept: string[] = [];
   const preKeys: Array<{ name: string; num: number }> = [];
+  const appState: string[] = [];
+  const sessions: string[] = [];
+  const senderKeys: string[] = [];
+  const lidMappings: string[] = [];
+  const deviceLists: string[] = [];
+  const tcTokens: string[] = [];
 
   for (const name of fileNames) {
     if (typeof name !== 'string' || !name.endsWith('.json')) continue;
@@ -613,21 +649,29 @@ export function selectEssentialAuthFileNames(
       preKeys.push({ name, num: Number(preKeyMatch[1]) || 0 });
       continue;
     }
-    if (
-      name.startsWith('session-') ||
-      name.startsWith('sender-key-') ||
-      name.startsWith('app-state-sync-') ||
-      name.startsWith('lid-mapping-') ||
-      name.startsWith('device-list-') ||
-      name.startsWith('tctoken-')
-    ) {
-      kept.push(name);
+    if (name.startsWith('app-state-sync-')) {
+      appState.push(name);
+    } else if (name.startsWith('session-')) {
+      sessions.push(name);
+    } else if (name.startsWith('sender-key-')) {
+      senderKeys.push(name);
+    } else if (name.startsWith('lid-mapping-')) {
+      lidMappings.push(name);
+    } else if (name.startsWith('device-list-')) {
+      deviceLists.push(name);
+    } else if (name.startsWith('tctoken-')) {
+      tcTokens.push(name);
     }
   }
 
   preKeys.sort((a, b) => b.num - a.num);
-  for (const pk of preKeys.slice(0, Math.max(0, maxPreKeys))) {
-    kept.push(pk.name);
-  }
+  for (const name of appState.slice(0, maxAppStateSync)) kept.push(name);
+  for (const pk of preKeys.slice(0, effectiveMaxPreKeys)) kept.push(pk.name);
+  for (const name of sessions.slice(0, maxSessions)) kept.push(name);
+  for (const name of senderKeys.slice(0, maxSenderKeys)) kept.push(name);
+  for (const name of lidMappings.slice(0, maxLidMappings)) kept.push(name);
+  for (const name of deviceLists.slice(0, maxDeviceLists)) kept.push(name);
+  for (const name of tcTokens.slice(0, maxTcTokens)) kept.push(name);
   return kept;
 }
+

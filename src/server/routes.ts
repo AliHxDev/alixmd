@@ -107,7 +107,10 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
   if (settings.is_cluster_worker === 'true') return;
   const primaryUrl = resolvePrimaryPublicUrl();
   const now = Date.now();
+  let anyBackupUpdated = false;
 
+  // Process workers strictly SEQUENTIALLY (1 worker at a time) so 9+ worker servers never
+  // deserialize, fetch, and JSON.stringify multi-MB session payloads simultaneously on 512MB dynos!
   for (const w of workers) {
     if (!w.online || !w.url) continue;
     const wKey = w.url.trim().replace(/\/+$/, '').toLowerCase();
@@ -118,12 +121,14 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
       const lastRestore = lastWorkerVaultRestoreAt.get(wKey) || 0;
       if (now - lastRestore >= 45_000) {
         lastWorkerVaultRestoreAt.set(wKey, now);
-        void clusterBalancer.pushWorkerVaultRestore(
-          w.url,
-          existingBackup.sessions,
-          primaryUrl || undefined,
-          existingBackup.userSettings
-        );
+        try {
+          await clusterBalancer.pushWorkerVaultRestore(
+            w.url,
+            existingBackup.sessions,
+            primaryUrl || undefined,
+            existingBackup.userSettings
+          );
+        } catch {}
       }
     } else if (reportedCount > 0) {
       const needsBackupRefresh =
@@ -133,17 +138,21 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
       const lastFetch = lastWorkerVaultBackupAt.get(wKey) || 0;
       if (needsBackupRefresh && now - lastFetch >= 20_000) {
         lastWorkerVaultBackupAt.set(wKey, now);
-        void clusterBalancer
-          .fetchWorkerVaultExport(w.url)
-          .then((exported) => {
-            if (exported.ok && Object.keys(exported.sessions).length > 0) {
-              botDb.upsertWorkerVaultBackup(wKey, exported.sessions, Date.now(), exported.userSettings);
-              whatsappService.scheduleCloudVaultSync(2500, true);
-            }
-          })
-          .catch(() => {});
+        try {
+          const exported = await clusterBalancer.fetchWorkerVaultExport(w.url);
+          if (exported.ok && Object.keys(exported.sessions).length > 0) {
+            botDb.upsertWorkerVaultBackup(wKey, exported.sessions, Date.now(), exported.userSettings);
+            anyBackupUpdated = true;
+          }
+        } catch {}
       }
     }
+    // Let GC reclaim each worker's temporary JSON buffer before moving to the next worker
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+
+  if (anyBackupUpdated) {
+    whatsappService.scheduleCloudVaultSync(5000, true);
   }
 });
 
@@ -173,12 +182,12 @@ const runClusterMaintenanceSweep = () => {
   } catch {}
 };
 
-// Immediate post-boot cluster sweep (pulls live worker sessions & restores wiped workers within seconds)
+// Post-boot cluster sweep (staggered 18s after startup so primary WhatsApp socket + GC settle first)
 const startupClusterSweepTimer = setTimeout(() => {
   void whatsappService.waitForCloudVaultBootstrap(6000).then(() => {
     runClusterMaintenanceSweep();
   });
-}, 7000);
+}, 18_000);
 if (startupClusterSweepTimer.unref) startupClusterSweepTimer.unref();
 
 // Background worker health, config sync & session backup sweep (every 3 minutes on Primary)

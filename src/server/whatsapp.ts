@@ -1819,9 +1819,9 @@ class WhatsAppService {
                     fs.writeFileSync(destPath, content, 'utf-8');
                     wroteAnyPrimaryFile = true;
                   }
-                  botDb.saveSessionAuthFile(cleanPhone, fname, content);
                 }
               }
+              botDb.saveSessionAuthFilesBatch(cleanPhone, entry.files);
               this.phoneNumber = cleanPhone;
               this.userJid = entry.userJid || `${cleanPhone}@s.whatsapp.net`;
               botDb.saveSessionBackup({
@@ -1863,9 +1863,9 @@ class WhatsAppService {
                     fs.writeFileSync(destPath, content, 'utf-8');
                     wroteAnySecFile = true;
                   }
-                  botDb.saveSessionAuthFile(cleanPhone, fname, content);
                 }
               }
+              botDb.saveSessionAuthFilesBatch(cleanPhone, entry.files);
               botDb.saveSessionBackup({
                 sessionId: cleanPhone,
                 phoneNumber: cleanPhone,
@@ -2188,7 +2188,7 @@ class WhatsAppService {
         const hasAnySeedData =
           this.hasRegisteredSession() ||
           this.secondarySessions.size > 0 ||
-          Object.keys(botDb.getAllWorkerVaultBackups()).length > 0 ||
+          botDb.hasWorkerVaultBackups() ||
           Boolean(botDb.getSettings().cluster_worker_urls?.trim()) ||
           botDb.getCommandPersistenceSnapshot().customCommands.length > 0 ||
           tenantPlatform.listAllTenantRecordsForAdmin().length > 0 ||
@@ -2198,12 +2198,19 @@ class WhatsAppService {
         if (
           sessionCloudSync.isConfigured() &&
           !sessionCloudSync.isWorkerNode() &&
-          !sessionCloudSync.getLastPulledVault() &&
+          !sessionCloudSync.hasLastPulledVault() &&
           hasAnySeedData
         ) {
           // Fresh GitHub Private Repo with no alix-vault/ folder yet: seed initial backup automatically after boot
           this.scheduleSettingsVaultSync(1500);
           this.scheduleCloudVaultSync(2500, true);
+        } else if (
+          sessionCloudSync.isConfigured() &&
+          !sessionCloudSync.isWorkerNode() &&
+          sessionCloudSync.didLastPullCompactBloatedVault()
+        ) {
+          // Permanently save the compacted vault back to GitHub Repo once boot settles so future cold boots are tiny & fast
+          this.scheduleCloudVaultSync(35_000, false);
         }
 
         if (isSupabaseVaultConfigured() && !sessionCloudSync.isWorkerNode()) {
@@ -2225,6 +2232,11 @@ class WhatsAppService {
           }
         }
       }
+      const bootMem = process.memoryUsage();
+      this.addLog(
+        `📊 Boot restore settled (RSS: ${Math.round(bootMem.rss / 1024 / 1024)}MB, Heap: ${Math.round(bootMem.heapUsed / 1024 / 1024)}MB/${Math.round(bootMem.heapTotal / 1024 / 1024)}MB).`,
+        'info'
+      );
     }
   }
 
@@ -3309,8 +3321,8 @@ class WhatsAppService {
       if (!dir || !fs.existsSync(dir)) return {};
       const rawFiles: Record<string, string> = {};
       try {
-        for (const f of fs.readdirSync(dir)) {
-          if (!f.endsWith('.json')) continue;
+        const essentialNames = selectEssentialAuthFileNames(fs.readdirSync(dir));
+        for (const f of essentialNames) {
           try {
             rawFiles[f] = fs.readFileSync(path.join(dir, f), 'utf-8');
           } catch {}
@@ -3826,8 +3838,8 @@ class WhatsAppService {
         // Read-Before-Write Guard: if this dyno has NEVER pulled remote settings/vault yet,
         // fetch remote state first so cold local defaults can NEVER overwrite populated remote settings or workers!
         if (
-          !sessionCloudSync.getLastPulledSettingsVault() &&
-          !sessionCloudSync.getLastPulledVault() &&
+          !sessionCloudSync.hasLastPulledSettingsVault() &&
+          !sessionCloudSync.hasLastPulledVault() &&
           !sessionCloudSync.isWorkerNode() &&
           !this.isResetting
         ) {
@@ -4293,11 +4305,13 @@ class WhatsAppService {
           return false;
         }
 
-        // Write local atomic encrypted disaster-recovery mirror on every verified vault flush
-        sessionCloudSync.writeLocalEncryptedVaultMirror(protectedVault);
-
+        // Single-pass serialize + gzip + AES-256-GCM: pushVault writes local disaster-recovery mirror
+        // from the exact same encrypted envelope to avoid doubling peak JSON.stringify RAM on 512MB dynos!
         this.cloudVaultSyncThrottle.markSynced('vault');
-        const ok = await sessionCloudSync.pushVault(protectedVault);
+        const ok = await sessionCloudSync.pushVault(protectedVault, { writeLocalMirror: true });
+        if (!ok) {
+          sessionCloudSync.writeLocalEncryptedVaultMirror(protectedVault);
+        }
         const postStatus = sessionCloudSync.getStatus();
         if (ok) {
           this.hasPendingAdminMutation = false;

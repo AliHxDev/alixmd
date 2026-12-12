@@ -12,6 +12,7 @@ import {
   mergeTenantPlatformSnapshotJson,
   countTenantUsersInSnapshot,
 } from './tenantSnapshotMerge.ts';
+import { compactWorkerVaultSessions } from './sessionCloudSync.ts';
 
 export const NODE_LOCAL_SETTING_KEYS = new Set<string>([
   'cluster_worker_urls',
@@ -168,6 +169,7 @@ export class BotDatabase {
   private enabledCommandsCache: DynamicCommandRecord[] | null = null;
   private commandNameLookup: Map<string, DynamicCommandRecord> | null = null;
   private deletedCommandsCache: Set<string> | null = null;
+  private clusterConfigSyncHashCache: string | null = null;
   private commandsRevision = 1;
 
   public getCommandsRevision(): number {
@@ -179,6 +181,7 @@ export class BotDatabase {
     this.settingTimestampsCache = null;
     this.sessionPrefsCache.clear();
     this.deletedCommandsCache = null;
+    this.clusterConfigSyncHashCache = null;
   }
 
   public invalidateCommandCache(): void {
@@ -186,6 +189,7 @@ export class BotDatabase {
     this.enabledCommandsCache = null;
     this.commandNameLookup = null;
     this.deletedCommandsCache = null;
+    this.clusterConfigSyncHashCache = null;
     this.commandsRevision++;
   }
 
@@ -1742,6 +1746,9 @@ export class BotDatabase {
   }
 
   public getClusterConfigSyncHash(): string {
+    if (this.clusterConfigSyncHashCache) {
+      return this.clusterConfigSyncHashCache;
+    }
     const syncableSettings = filterSyncableClusterSettings(this.getSettings());
     const cmdSnap = this.getCommandPersistenceSnapshot();
     const autoJoins = this.getAutoJoinPersistenceSnapshot();
@@ -1776,11 +1783,13 @@ export class BotDatabase {
         })),
     };
 
-    return crypto
+    const hash = crypto
       .createHash('sha256')
       .update(JSON.stringify(canonical), 'utf8')
       .digest('hex')
       .slice(0, 16);
+    this.clusterConfigSyncHashCache = hash;
+    return hash;
   }
 
   public getClusterSyncSnapshot(primaryUrl?: string): ClusterSyncSnapshot {
@@ -2019,6 +2028,7 @@ export class BotDatabase {
     if (this.settingsCache) {
       this.settingsCache[key] = value;
     }
+    this.clusterConfigSyncHashCache = null;
     if (key.startsWith('session_prefs_')) {
       this.sessionPrefsCache.delete(key);
     }
@@ -2328,6 +2338,7 @@ export class BotDatabase {
     this.settingsCache = null;
     this.settingTimestampsCache = null;
     this.sessionPrefsCache.clear();
+    this.clusterConfigSyncHashCache = null;
 
     // If a custom menu image was uploaded to /uploads/... and persisted as menu_image_data_uri,
     // recreate the file on disk so both WhatsApp menu commands and Admin Panel previews work after redeploy
@@ -2891,6 +2902,7 @@ export class BotDatabase {
           now,
           existing.id
         );
+      this.clusterConfigSyncHashCache = null;
       return this.getAutoJoinById(existing.id)!;
     }
 
@@ -2912,6 +2924,7 @@ export class BotDatabase {
       now
     );
 
+    this.clusterConfigSyncHashCache = null;
     const newId = Number(result.lastInsertRowid);
     return this.getAutoJoinById(newId)!;
   }
@@ -2931,6 +2944,7 @@ export class BotDatabase {
         WHERE id = ?
       `).run(resolvedJid, now, id);
     }
+    this.clusterConfigSyncHashCache = null;
   }
 
   public updateAutoJoinInviteCode(id: number, inviteCode: string): void {
@@ -2940,6 +2954,7 @@ export class BotDatabase {
       SET invite_code = ?, updated_at = ?
       WHERE id = ?
     `).run(inviteCode, now, id);
+    this.clusterConfigSyncHashCache = null;
   }
 
   public updateAutoJoinStatus(
@@ -2962,18 +2977,22 @@ export class BotDatabase {
         WHERE id = ?
       `).run(status, error || null, status, now, now, id);
     }
+    this.clusterConfigSyncHashCache = null;
   }
 
   public toggleAutoJoin(id: number, enabled: boolean): AutoJoinRecord {
     const now = Date.now();
     this.db.prepare('UPDATE bot_auto_joins SET enabled = ?, updated_at = ? WHERE id = ?')
       .run(enabled ? 1 : 0, now, id);
+    this.clusterConfigSyncHashCache = null;
     return this.getAutoJoinById(id)!;
   }
 
   public deleteAutoJoin(id: number): boolean {
     const stmt = this.db.prepare('DELETE FROM bot_auto_joins WHERE id = ?');
-    return Number(stmt.run(id).changes ?? 0) > 0;
+    const deleted = Number(stmt.run(id).changes ?? 0) > 0;
+    if (deleted) this.clusterConfigSyncHashCache = null;
+    return deleted;
   }
 
   /**
@@ -3062,6 +3081,7 @@ export class BotDatabase {
         restored++;
       }
       this.db.exec('COMMIT');
+      this.clusterConfigSyncHashCache = null;
     } catch (err) {
       try {
         this.db.exec('ROLLBACK');
@@ -3109,6 +3129,17 @@ export class BotDatabase {
     }
   }
 
+  public hasWorkerVaultBackups(): boolean {
+    try {
+      const row = this.db
+        .prepare('SELECT 1 AS present FROM worker_vault_backups WHERE session_count > 0 LIMIT 1')
+        .get() as { present?: number } | undefined;
+      return Boolean(row?.present);
+    } catch {
+      return false;
+    }
+  }
+
   public upsertWorkerVaultBackup(
     workerUrl: string,
     sessions: Record<string, any>,
@@ -3117,10 +3148,17 @@ export class BotDatabase {
   ): void {
     const cleanUrl = String(workerUrl || '').trim().replace(/\/+$/, '').toLowerCase();
     if (!cleanUrl || !sessions || typeof sessions !== 'object') return;
-    const count = Object.keys(sessions).length;
+    const compactedSessions = compactWorkerVaultSessions(sessions).sessions;
+    const count = Object.keys(compactedSessions).length;
     try {
-      const existing = !userSettings ? this.getWorkerVaultBackup(cleanUrl) : null;
-      const effectiveSettings = userSettings || existing?.userSettings || undefined;
+      const existingSettingsRow = !userSettings
+        ? (this.db
+            .prepare('SELECT user_settings_json FROM worker_vault_backups WHERE worker_url = ?')
+            .get(cleanUrl) as { user_settings_json?: string | null } | undefined)
+        : undefined;
+      const serializedSettings = userSettings
+        ? JSON.stringify(userSettings)
+        : existingSettingsRow?.user_settings_json || null;
       this.db
         .prepare(
           `INSERT OR REPLACE INTO worker_vault_backups (worker_url, sessions_json, session_count, updated_at, user_settings_json)
@@ -3128,10 +3166,10 @@ export class BotDatabase {
         )
         .run(
           cleanUrl,
-          JSON.stringify(sessions),
+          JSON.stringify(compactedSessions),
           count,
           updatedAt,
-          effectiveSettings ? JSON.stringify(effectiveSettings) : null
+          serializedSettings
         );
     } catch {
       // non-fatal

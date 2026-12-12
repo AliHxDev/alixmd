@@ -10,6 +10,8 @@ import {
   encryptSettingsVaultAsync,
   decryptVaultPayload,
   selectEssentialAuthFiles,
+  compactMultiSessionVault,
+  compactWorkerVaultSessions,
   getVaultNodeScope,
   isVaultOwnedByAnotherNode,
   evaluateForeignVaultTakeover,
@@ -33,6 +35,7 @@ import {
   type SettingsVault,
 } from './sessionCloudSync.ts';
 import { clearGitHubRepoVaultCaches } from './githubRepoVault.ts';
+import { BotDatabase } from './db.ts';
 
 test('selectEssentialAuthFiles preserves creds, Signal keys, LID mappings, and caps pre-keys cleanly', () => {
   const rawFiles: Record<string, string> = {
@@ -1785,4 +1788,167 @@ test('GitHub Private Repo handles brand-new empty repo HTTP 409 on boot pull and
     clearGitHubRepoVaultCaches();
   }
 });
+
+test('compactMultiSessionVault trims bloated 9-worker Signal ratchet files while preserving all 9 workers, sessions, 12 Bot Creators, and 192 settings', () => {
+  const now = Date.now();
+  const makeBloatedFiles = (phone: string): Record<string, string> => {
+    const files: Record<string, string> = {
+      'creds.json': JSON.stringify({ registered: true, me: { id: `${phone}:1@s.whatsapp.net` } }),
+      'companion_mode.json': JSON.stringify({ mode: 'android', updatedAt: now }),
+      'app-state-sync-key-AAAA.json': '{"keyData":"abc"}',
+    };
+    const filler = 'x'.repeat(1800);
+    for (let i = 1; i <= 120; i++) {
+      files[`pre-key-${i}.json`] = JSON.stringify({ id: i, k: filler.slice(0, 400) });
+      files[`session-92300${String(i).padStart(7, '0')}.0.json`] = JSON.stringify({ c: filler });
+      files[`sender-key-120363${i}@g.us--${phone}.json`] = JSON.stringify({ s: filler });
+      files[`lid-mapping-${i}.json`] = `"${phone}"`;
+    }
+    return files;
+  };
+
+  const workerVaults: NonNullable<MultiSessionVault['workerVaults']> = {};
+  const workerUrls: string[] = [];
+  for (let w = 1; w <= 9; w++) {
+    const url = `https://worker-${w}-alixbot.herokuapp.com`;
+    workerUrls.push(url);
+    const wSessions: Record<string, any> = {};
+    for (let s = 1; s <= 4; s++) {
+      const phone = `9230${w}000000${s}`;
+      wSessions[phone] = {
+        phone,
+        role: s === 1 ? 'primary' : 'secondary',
+        userJid: `${phone}@s.whatsapp.net`,
+        updatedAt: now,
+        files: makeBloatedFiles(phone),
+      };
+    }
+    workerVaults[url] = { workerUrl: url, updatedAt: now, sessions: wSessions };
+  }
+
+  const botSettings: Record<string, string> = {
+    cluster_worker_urls: workerUrls.join('\n'),
+    multi_tenant_platform_snapshot_v1: JSON.stringify({
+      v: 1,
+      updatedAt: now,
+      users: Array.from({ length: 12 }, (_, idx) => ({
+        id: `usr_${idx + 1}`,
+        username: `creator_${idx + 1}`,
+        email: `creator_${idx + 1}@alixbot.site`,
+        password_hash: 'hash_ok',
+        created_at: now,
+        updated_at: now,
+      })),
+      configs: [],
+      pages: [],
+      connections: [],
+    }),
+  };
+  for (let i = 1; i <= 190; i++) {
+    botSettings[`setting_key_${i}`] = `🚀 value_${i}`;
+  }
+
+  const bloatedVault: MultiSessionVault = {
+    version: 1,
+    updatedAt: now,
+    primaryPhone: '923001112233',
+    knownWorkerUrls: workerUrls,
+    sessions: {
+      '923001112233': {
+        phone: '923001112233',
+        role: 'primary',
+        updatedAt: now,
+        files: makeBloatedFiles('923001112233'),
+      },
+      '923004445566': {
+        phone: '923004445566',
+        role: 'secondary',
+        updatedAt: now,
+        files: makeBloatedFiles('923004445566'),
+      },
+    },
+    workerVaults,
+    botSettings,
+  };
+
+  const beforeBytes = JSON.stringify(bloatedVault).length;
+  const { vault: compacted, trimmedFiles } = compactMultiSessionVault(bloatedVault);
+  const afterBytes = JSON.stringify(compacted).length;
+
+  assert.ok(trimmedFiles > 10_000, `Expected >10,000 stale auth files trimmed, got ${trimmedFiles}`);
+  assert.ok(afterBytes < beforeBytes * 0.25, `Expected >75% size reduction (${beforeBytes} -> ${afterBytes})`);
+  assert.equal(Object.keys(compacted.sessions).length, 2);
+  assert.equal(Object.keys(compacted.workerVaults || {}).length, 9);
+  assert.equal(Object.keys(compacted.botSettings || {}).length, 192);
+  const creators = JSON.parse(compacted.botSettings!.multi_tenant_platform_snapshot_v1);
+  assert.equal(creators.users.length, 12);
+
+  for (const wUrl of workerUrls) {
+    const wEntry = compacted.workerVaults![wUrl];
+    assert.equal(Object.keys(wEntry.sessions).length, 4);
+    for (const sess of Object.values(wEntry.sessions)) {
+      assert.ok(sess.files['creds.json'], 'creds.json must always survive compaction');
+      assert.ok(sess.files['companion_mode.json'], 'companion_mode.json must always survive compaction');
+      assert.ok(sess.files['app-state-sync-key-AAAA.json'], 'app-state-sync keys must survive compaction');
+      assert.ok(sess.files['pre-key-120.json'], 'highest-numbered pre-key must survive compaction');
+      assert.equal(sess.files['pre-key-1.json'], undefined, 'oldest pre-key must be trimmed');
+      const sessFileBytes = Object.entries(sess.files).reduce((acc, [k, v]) => acc + k.length + v.length, 0);
+      assert.ok(sessFileBytes <= 170 * 1024, `Worker backup session must stay compact (got ${sessFileBytes} bytes)`);
+    }
+  }
+});
+
+test('BotDatabase caches getClusterConfigSyncHash, invalidates on mutations, and compacts worker vault backups', () => {
+  const db = new BotDatabase(':memory:');
+  assert.equal(db.hasWorkerVaultBackups(), false);
+
+  const hash1 = db.getClusterConfigSyncHash();
+  const hash2 = db.getClusterConfigSyncHash();
+  assert.equal(hash1, hash2);
+
+  db.updateSetting('bot_name', 'ALIX ULTRA BOT');
+  const hash3 = db.getClusterConfigSyncHash();
+  assert.notEqual(hash3, hash1, 'Updating a syncable setting must invalidate cached syncHash');
+
+  const addedJoin = db.createAutoJoin({
+    type: 'channel',
+    original_link: 'https://whatsapp.com/channel/0029VaTEST123456',
+    title: 'Test Channel',
+    enabled: true,
+  });
+  const hash4 = db.getClusterConfigSyncHash();
+  assert.notEqual(hash4, hash3, 'Adding an auto-join rule must invalidate cached syncHash');
+
+  db.deleteAutoJoin(addedJoin.id);
+  const hash5 = db.getClusterConfigSyncHash();
+  assert.equal(hash5, hash3, 'Deleting the auto-join rule must restore the previous hash');
+
+  const bloatedWorkerSessions: Record<string, any> = {
+    '923007778899': {
+      phone: '923007778899',
+      role: 'primary',
+      updatedAt: Date.now(),
+      files: {
+        'creds.json': '{"registered":true}',
+        ...Object.fromEntries(
+          Array.from({ length: 150 }, (_, i) => [`session-peer-${i}.0.json`, JSON.stringify({ d: 'a'.repeat(1200) })])
+        ),
+      },
+    },
+  };
+  const { sessions: expectedCompact } = compactWorkerVaultSessions(bloatedWorkerSessions);
+  db.upsertWorkerVaultBackup('https://worker-a.herokuapp.com', bloatedWorkerSessions);
+  assert.equal(db.hasWorkerVaultBackups(), true);
+
+  const restored = db.getWorkerVaultBackup('https://worker-a.herokuapp.com');
+  assert.ok(restored);
+  assert.equal(restored!.sessionCount, 1);
+  assert.ok(restored!.sessions['923007778899'].files['creds.json']);
+  assert.equal(
+    Object.keys(restored!.sessions['923007778899'].files).length,
+    Object.keys(expectedCompact['923007778899'].files).length
+  );
+  assert.ok(Object.keys(restored!.sessions['923007778899'].files).length <= 26);
+});
+
 

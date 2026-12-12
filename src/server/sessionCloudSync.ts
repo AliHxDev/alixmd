@@ -562,18 +562,48 @@ export async function probeVaultOwnerHealth(
   }
 }
 
+export interface SelectEssentialAuthOptions {
+  compactForWorkerVault?: boolean;
+  maxSessions?: number;
+  maxSenderKeys?: number;
+  maxLidMappings?: number;
+  maxDeviceLists?: number;
+  maxTcTokens?: number;
+  maxAppStateSync?: number;
+  maxTotalBytes?: number;
+}
+
 /**
  * Filters a Baileys auth directory map down to essential cryptographic keys so
- * multi-user vaults stay compact, fast to upload, and well within free-tier limits.
+ * multi-user & multi-worker vaults stay compact, fast to upload, and well within 512MB RAM limits.
+ * Always preserves creds.json, companion_mode.json, and app-state-sync-* unconditionally while
+ * capping regeneratable Signal ratchet files (`pre-key-*`, `session-*`, `sender-key-*`, etc.).
  */
 export function selectEssentialAuthFiles(
   files: Record<string, string>,
-  maxPreKeys = 60
+  maxPreKeys = 30,
+  options?: SelectEssentialAuthOptions
 ): Record<string, string> {
+  const compact = Boolean(options?.compactForWorkerVault);
+  const effectiveMaxPreKeys = Math.max(0, compact ? Math.min(maxPreKeys, 15) : maxPreKeys);
+  const maxSessions = Math.max(0, options?.maxSessions ?? (compact ? 25 : 80));
+  const maxSenderKeys = Math.max(0, options?.maxSenderKeys ?? (compact ? 15 : 60));
+  const maxLidMappings = Math.max(0, options?.maxLidMappings ?? (compact ? 25 : 80));
+  const maxDeviceLists = Math.max(0, options?.maxDeviceLists ?? (compact ? 15 : 40));
+  const maxTcTokens = Math.max(0, options?.maxTcTokens ?? (compact ? 10 : 30));
+  const maxAppStateSync = Math.max(0, options?.maxAppStateSync ?? (compact ? 16 : 40));
+  const maxTotalBytes = Math.max(32 * 1024, options?.maxTotalBytes ?? (compact ? 160 * 1024 : 512 * 1024));
+
   const result: Record<string, string> = {};
   const preKeys: Array<{ name: string; num: number; content: string }> = [];
+  const appState: Array<{ name: string; content: string }> = [];
+  const sessions: Array<{ name: string; content: string }> = [];
+  const senderKeys: Array<{ name: string; content: string }> = [];
+  const lidMappings: Array<{ name: string; content: string }> = [];
+  const deviceLists: Array<{ name: string; content: string }> = [];
+  const tcTokens: Array<{ name: string; content: string }> = [];
 
-  for (const [name, content] of Object.entries(files)) {
+  for (const [name, content] of Object.entries(files || {})) {
     if (!name.endsWith('.json') || typeof content !== 'string' || !content) continue;
     if (name === 'creds.json' || name === 'companion_mode.json') {
       result[name] = content;
@@ -584,26 +614,133 @@ export function selectEssentialAuthFiles(
       preKeys.push({ name, num: Number(preKeyMatch[1]) || 0, content });
       continue;
     }
-    // Keep all critical Signal session, sender-key, LID mapping, and app-state keys
-    if (
-      name.startsWith('session-') ||
-      name.startsWith('sender-key-') ||
-      name.startsWith('app-state-sync-') ||
-      name.startsWith('lid-mapping-') ||
-      name.startsWith('device-list-') ||
-      name.startsWith('tctoken-')
-    ) {
-      result[name] = content;
+    if (name.startsWith('app-state-sync-')) {
+      appState.push({ name, content });
+    } else if (name.startsWith('session-')) {
+      sessions.push({ name, content });
+    } else if (name.startsWith('sender-key-')) {
+      senderKeys.push({ name, content });
+    } else if (name.startsWith('lid-mapping-')) {
+      lidMappings.push({ name, content });
+    } else if (name.startsWith('device-list-')) {
+      deviceLists.push({ name, content });
+    } else if (name.startsWith('tctoken-')) {
+      tcTokens.push({ name, content });
     }
   }
 
-  // Keep highest-numbered (most recent) pre-keys
-  preKeys.sort((a, b) => b.num - a.num);
-  for (const pk of preKeys.slice(0, maxPreKeys)) {
-    result[pk.name] = pk.content;
+  let totalBytes = 0;
+  for (const [k, v] of Object.entries(result)) {
+    totalBytes += k.length + v.length;
   }
 
+  // App-state-sync keys are tiny and important for chat sync; keep them right after creds.json
+  for (const item of appState.slice(0, maxAppStateSync)) {
+    result[item.name] = item.content;
+    totalBytes += item.name.length + item.content.length;
+  }
+
+  const addWithinBudget = (items: Array<{ name: string; content: string }>, cap: number) => {
+    let added = 0;
+    for (const item of items) {
+      if (added >= cap) break;
+      const sz = item.name.length + item.content.length;
+      if (totalBytes + sz > maxTotalBytes) continue;
+      result[item.name] = item.content;
+      totalBytes += sz;
+      added++;
+    }
+  };
+
+  // Keep highest-numbered (most recent) pre-keys first
+  preKeys.sort((a, b) => b.num - a.num);
+  addWithinBudget(preKeys, effectiveMaxPreKeys);
+  addWithinBudget(sessions, maxSessions);
+  addWithinBudget(senderKeys, maxSenderKeys);
+  addWithinBudget(lidMappings, maxLidMappings);
+  addWithinBudget(deviceLists, maxDeviceLists);
+  addWithinBudget(tcTokens, maxTcTokens);
+
   return result;
+}
+
+export function compactVaultSessionEntry(
+  entry: VaultSessionEntry,
+  options?: { compactForWorkerVault?: boolean }
+): { entry: VaultSessionEntry; trimmedFiles: number } {
+  if (!entry || typeof entry !== 'object' || !entry.files || typeof entry.files !== 'object') {
+    return { entry, trimmedFiles: 0 };
+  }
+  const beforeCount = Object.keys(entry.files).length;
+  const compactedFiles = selectEssentialAuthFiles(
+    entry.files,
+    options?.compactForWorkerVault ? 15 : 30,
+    { compactForWorkerVault: Boolean(options?.compactForWorkerVault) }
+  );
+  const afterCount = Object.keys(compactedFiles).length;
+  const trimmedFiles = Math.max(0, beforeCount - afterCount);
+  if (trimmedFiles === 0) {
+    return { entry, trimmedFiles: 0 };
+  }
+  return {
+    entry: {
+      ...entry,
+      files: compactedFiles,
+    },
+    trimmedFiles,
+  };
+}
+
+export function compactWorkerVaultSessions(
+  sessions: Record<string, VaultSessionEntry>
+): { sessions: Record<string, VaultSessionEntry>; trimmedFiles: number } {
+  const out: Record<string, VaultSessionEntry> = {};
+  let trimmedFiles = 0;
+  for (const [k, v] of Object.entries(sessions || {})) {
+    if (!v || typeof v !== 'object') continue;
+    const res = compactVaultSessionEntry(v, { compactForWorkerVault: true });
+    out[k] = res.entry;
+    trimmedFiles += res.trimmedFiles;
+  }
+  return { sessions: out, trimmedFiles };
+}
+
+export function compactMultiSessionVault(vault: MultiSessionVault): {
+  vault: MultiSessionVault;
+  trimmedFiles: number;
+} {
+  let trimmedFiles = 0;
+  const nextSessions: Record<string, VaultSessionEntry> = {};
+  for (const [k, v] of Object.entries(vault.sessions || {})) {
+    if (!v || typeof v !== 'object') continue;
+    const res = compactVaultSessionEntry(v, { compactForWorkerVault: false });
+    nextSessions[k] = res.entry;
+    trimmedFiles += res.trimmedFiles;
+  }
+
+  let nextWorkerVaults: MultiSessionVault['workerVaults'] = vault.workerVaults;
+  if (vault.workerVaults && typeof vault.workerVaults === 'object') {
+    const compactedWorkers: Record<string, WorkerVaultBackupEntry> = {};
+    for (const [wk, wv] of Object.entries(vault.workerVaults)) {
+      if (!wv || typeof wv !== 'object' || !wv.sessions) continue;
+      const wRes = compactWorkerVaultSessions(wv.sessions);
+      trimmedFiles += wRes.trimmedFiles;
+      compactedWorkers[wk] = {
+        ...wv,
+        sessions: wRes.sessions,
+      };
+    }
+    nextWorkerVaults = compactedWorkers;
+  }
+
+  return {
+    vault: {
+      ...vault,
+      sessions: nextSessions,
+      ...(nextWorkerVaults !== undefined ? { workerVaults: nextWorkerVaults } : {}),
+    },
+    trimmedFiles,
+  };
 }
 
 function deriveAesKey(secret: string): Buffer {
@@ -630,13 +767,14 @@ export function encryptVaultPayload(vault: MultiSessionVault, secret: string): E
   };
 }
 
-export async function encryptVaultPayloadAsync(
-  vault: MultiSessionVault,
+async function encryptSerializedJsonAsync(
+  rawJson: string,
+  meta: { updatedAt: number; sessionCount: number },
   secret: string
 ): Promise<EncryptedVaultEnvelope> {
   const key = deriveAesKey(secret);
   const iv = crypto.randomBytes(12);
-  const raw = Buffer.from(JSON.stringify(vault), 'utf8');
+  const raw = Buffer.from(rawJson, 'utf8');
   const compressed = await new Promise<Buffer>((resolve, reject) => {
     zlib.gzip(raw, { level: 1 }, (err, out) => {
       if (err) reject(err);
@@ -654,9 +792,23 @@ export async function encryptVaultPayloadAsync(
     iv: iv.toString('base64'),
     tag: tag.toString('base64'),
     data: encrypted.toString('base64'),
-    updatedAt: vault.updatedAt || Date.now(),
-    sessionCount: Object.keys(vault.sessions || {}).length,
+    updatedAt: meta.updatedAt || Date.now(),
+    sessionCount: meta.sessionCount,
   };
+}
+
+export async function encryptVaultPayloadAsync(
+  vault: MultiSessionVault,
+  secret: string
+): Promise<EncryptedVaultEnvelope> {
+  return encryptSerializedJsonAsync(
+    JSON.stringify(vault),
+    {
+      updatedAt: vault.updatedAt || Date.now(),
+      sessionCount: Object.keys(vault.sessions || {}).length,
+    },
+    secret
+  );
 }
 
 export function decryptVaultPayload(
@@ -1530,12 +1682,14 @@ export class SessionCloudSyncService {
   private lastSettingsPullFailed = false;
   private pushInFlight: Promise<boolean> | null = null;
   private settingsPushInFlight: Promise<boolean> | null = null;
-  private lastKnownSessions: Record<string, VaultSessionEntry> = {};
+  private lastKnownSessionsGzip: Buffer | null = null;
+  private lastKnownSessionPhones = new Set<string>();
   private explicitlyRemovedPhones = new Set<string>();
   private explicitlyRemovedWorkerUrls = new Set<string>();
-  private lastKnownWorkerVaults: Record<string, WorkerVaultBackupEntry> = {};
-  private lastPulledVault: MultiSessionVault | null = null;
-  private lastPulledSettingsVault: SettingsVault | null = null;
+  private lastKnownWorkerVaultsGzip: Buffer | null = null;
+  private lastPulledVaultGzip: Buffer | null = null;
+  private lastPulledSettingsVaultGzip: Buffer | null = null;
+  private lastPulledVaultCompactedTrimmed = 0;
   private lastKnownOwnerUrl: string | null = null;
   private lastKnownWorkerUrls: string[] = [];
   private workerNodeFlag = false;
@@ -1546,12 +1700,72 @@ export class SessionCloudSyncService {
   private lastGithubVaultContentHash: string | null = null;
   private lastGithubSettingsContentHash: string | null = null;
 
+  private gzipObjectToOffHeapBuffer(obj: unknown): Buffer | null {
+    try {
+      return zlib.gzipSync(Buffer.from(JSON.stringify(obj), 'utf8'), { level: 1 });
+    } catch {
+      return null;
+    }
+  }
+
+  private gunzipOffHeapBuffer<T>(buf: Buffer | null): T | null {
+    if (!buf || buf.length === 0) return null;
+    try {
+      return JSON.parse(zlib.gunzipSync(buf).toString('utf8')) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  private setLastKnownSessionsMap(sessions: Record<string, VaultSessionEntry>): void {
+    const keys = Object.keys(sessions || {});
+    this.lastKnownSessionPhones = new Set(keys);
+    this.lastKnownSessionsGzip = keys.length > 0 ? this.gzipObjectToOffHeapBuffer(sessions) : null;
+  }
+
+  private setLastKnownWorkerVaultsMap(workerVaults: Record<string, WorkerVaultBackupEntry> | null | undefined): void {
+    if (!workerVaults || typeof workerVaults !== 'object' || Object.keys(workerVaults).length === 0) {
+      this.lastKnownWorkerVaultsGzip = null;
+      return;
+    }
+    const compacted: Record<string, WorkerVaultBackupEntry> = {};
+    for (const [wk, wv] of Object.entries(workerVaults)) {
+      if (!wv?.sessions || Object.keys(wv.sessions).length === 0) continue;
+      compacted[wk] = {
+        ...wv,
+        sessions: compactWorkerVaultSessions(wv.sessions).sessions,
+      };
+    }
+    this.lastKnownWorkerVaultsGzip =
+      Object.keys(compacted).length > 0 ? this.gzipObjectToOffHeapBuffer(compacted) : null;
+  }
+
+  private setLastPulledVaultCompressed(vault: MultiSessionVault | null): void {
+    this.lastPulledVaultGzip = vault ? this.gzipObjectToOffHeapBuffer(vault) : null;
+  }
+
+  private setLastPulledSettingsVaultCompressed(vault: SettingsVault | null): void {
+    this.lastPulledSettingsVaultGzip = vault ? this.gzipObjectToOffHeapBuffer(vault) : null;
+  }
+
   public didLastPullFail(): boolean {
     return this.lastPullFailed;
   }
 
   public didLastSettingsPullFail(): boolean {
     return this.lastSettingsPullFailed;
+  }
+
+  public hasLastPulledVault(): boolean {
+    return this.lastPulledVaultGzip !== null;
+  }
+
+  public hasLastPulledSettingsVault(): boolean {
+    return this.lastPulledSettingsVaultGzip !== null;
+  }
+
+  public didLastPullCompactBloatedVault(): boolean {
+    return this.lastPulledVaultCompactedTrimmed >= 100;
   }
 
   public setWorkerNodeFlag(isWorker: boolean): void {
@@ -1563,19 +1777,19 @@ export class SessionCloudSyncService {
   }
 
   public getLastKnownSessions(): Record<string, VaultSessionEntry> {
-    return { ...this.lastKnownSessions };
+    return this.gunzipOffHeapBuffer<Record<string, VaultSessionEntry>>(this.lastKnownSessionsGzip) || {};
   }
 
   public getLastKnownWorkerVaults(): Record<string, WorkerVaultBackupEntry> {
-    return { ...this.lastKnownWorkerVaults };
+    return this.gunzipOffHeapBuffer<Record<string, WorkerVaultBackupEntry>>(this.lastKnownWorkerVaultsGzip) || {};
   }
 
   public getLastPulledVault(): MultiSessionVault | null {
-    return this.lastPulledVault;
+    return this.gunzipOffHeapBuffer<MultiSessionVault>(this.lastPulledVaultGzip);
   }
 
   public getLastPulledSettingsVault(): SettingsVault | null {
-    return this.lastPulledSettingsVault;
+    return this.gunzipOffHeapBuffer<SettingsVault>(this.lastPulledSettingsVaultGzip);
   }
 
   /**
@@ -1648,12 +1862,6 @@ export class SessionCloudSyncService {
       const clean = normalizeClusterUrlKey(u);
       if (clean) urls.add(clean);
     }
-    for (const [wk, wv] of Object.entries(this.lastKnownWorkerVaults)) {
-      const c1 = normalizeClusterUrlKey(wk);
-      const c2 = normalizeClusterUrlKey(wv?.workerUrl);
-      if (c1) urls.add(c1);
-      if (c2) urls.add(c2);
-    }
     return Array.from(urls);
   }
 
@@ -1662,27 +1870,40 @@ export class SessionCloudSyncService {
   }
 
   public recordKnownSessions(sessions: Record<string, VaultSessionEntry>): void {
-    for (const [k, v] of Object.entries(sessions || {})) {
+    const entries = Object.entries(sessions || {});
+    if (entries.length === 0) return;
+    const current = this.getLastKnownSessions();
+    let changed = false;
+    for (const [k, v] of entries) {
       const clean = String(v?.phone || k).replace(/\D/g, '');
       if (!clean || !v?.files?.['creds.json']) continue;
       this.explicitlyRemovedPhones.delete(clean);
-      this.lastKnownSessions[clean] = { ...v, phone: clean };
+      const compacted = compactVaultSessionEntry({ ...v, phone: clean }, { compactForWorkerVault: false }).entry;
+      current[clean] = compacted;
+      changed = true;
+    }
+    if (changed) {
+      this.setLastKnownSessionsMap(current);
     }
   }
 
   public removeKnownSession(phone: string): void {
     const clean = String(phone || '').replace(/\D/g, '');
     if (!clean) return;
-    delete this.lastKnownSessions[clean];
     this.explicitlyRemovedPhones.add(clean);
+    if (!this.lastKnownSessionPhones.has(clean)) return;
+    const current = this.getLastKnownSessions();
+    delete current[clean];
+    this.setLastKnownSessionsMap(current);
   }
 
   public clearAllKnownSessions(): void {
-    for (const key of Object.keys(this.lastKnownSessions)) {
+    for (const key of this.lastKnownSessionPhones) {
       const clean = String(key || '').replace(/\D/g, '');
       if (clean) this.explicitlyRemovedPhones.add(clean);
     }
-    this.lastKnownSessions = {};
+    this.lastKnownSessionPhones.clear();
+    this.lastKnownSessionsGzip = null;
   }
 
   private getVaultScopeName(): string {
@@ -1703,19 +1924,30 @@ export class SessionCloudSyncService {
     return process.execArgv.includes('--test') || process.env.NODE_ENV === 'test';
   }
 
-  public writeLocalEncryptedVaultMirror(vault: MultiSessionVault, customDir?: string): boolean {
+  public writeLocalEncryptedVaultMirrorFromSerialized(serializedEnvelope: string, customDir?: string): boolean {
     if (this.shouldSkipDefaultLocalDiskMirror(customDir)) return false;
-    if (!hasMeaningfulVaultData(vault)) return false;
+    if (!serializedEnvelope || !serializedEnvelope.trim()) return false;
     try {
       const dir = this.getLocalMirrorDir(customDir);
       fs.mkdirSync(dir, { recursive: true });
       const scope = this.getVaultScopeName();
       const target = path.join(dir, `vault-snapshot-${scope}.enc.json`);
       const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-      const envelope = encryptVaultPayload(vault, this.getSecret());
-      fs.writeFileSync(tmp, JSON.stringify(envelope), 'utf-8');
+      fs.writeFileSync(tmp, serializedEnvelope, 'utf-8');
       fs.renameSync(tmp, target);
       return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public writeLocalEncryptedVaultMirror(vault: MultiSessionVault, customDir?: string): boolean {
+    if (this.shouldSkipDefaultLocalDiskMirror(customDir)) return false;
+    if (!hasMeaningfulVaultData(vault)) return false;
+    try {
+      const compacted = compactMultiSessionVault(vault).vault;
+      const envelope = encryptVaultPayload(compacted, this.getSecret());
+      return this.writeLocalEncryptedVaultMirrorFromSerialized(JSON.stringify(envelope), customDir);
     } catch {
       return false;
     }
@@ -1803,24 +2035,36 @@ export class SessionCloudSyncService {
     };
   }
 
-  private computeStableVaultFingerprint(keyPrefix: string, payload: Record<string, unknown>): string {
-    const clone: Record<string, unknown> = { ...payload };
-    delete clone.updatedAt;
-    return crypto
+  private serializeAndFingerprintPayload(
+    keyPrefix: string,
+    payload: Record<string, unknown>
+  ): { rawJson: string; fingerprint: string } {
+    // Serialize ONCE so multi-worker vaults never allocate 2-3x redundant JSON strings on 512MB dynos.
+    const stablePayload: Record<string, unknown> = { ...payload };
+    const origUpdatedAt = stablePayload.updatedAt;
+    delete stablePayload.updatedAt;
+    const stableJson = JSON.stringify(stablePayload);
+    const fingerprint = crypto
       .createHash('sha256')
-      .update(keyPrefix + ':' + JSON.stringify(clone), 'utf8')
+      .update(keyPrefix + ':' + stableJson, 'utf8')
       .digest('hex');
+    const rawJson =
+      typeof origUpdatedAt === 'number' && Number.isFinite(origUpdatedAt)
+        ? `{"updatedAt":${origUpdatedAt},${stableJson.slice(1)}`
+        : stableJson;
+    return { rawJson, fingerprint };
   }
 
   private async pushVaultToGitHubRepo(
     vaultToPush: MultiSessionVault,
-    scope: string
+    scope: string,
+    options?: { writeLocalMirror?: boolean }
   ): Promise<{ ok: boolean; commitSha: string | null; error?: string }> {
     const cfg = getGitHubRepoConfig(process.env);
     if (!cfg) {
       return { ok: false, commitSha: null, error: 'GitHub Repo Vault is not configured' };
     }
-    const fingerprint = this.computeStableVaultFingerprint(
+    const { rawJson, fingerprint } = this.serializeAndFingerprintPayload(
       `${cfg.fullName}:${cfg.branch}:${cfg.basePath}:${scope}`,
       vaultToPush as unknown as Record<string, unknown>
     );
@@ -1834,9 +2078,16 @@ export class SessionCloudSyncService {
     const paths = buildGitHubVaultFilePaths(cfg.basePath, scope);
     const repoSecret = resolveVaultEncryptionSecret(process.env, 'github-repo');
     const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, 'github-repo');
-    const envelope = await encryptVaultPayloadAsync(vaultToPush, repoSecret);
-    const serialized = JSON.stringify(envelope);
     const sessionCount = Object.keys(vaultToPush.sessions || {}).length;
+    const envelope = await encryptSerializedJsonAsync(
+      rawJson,
+      { updatedAt: vaultToPush.updatedAt || Date.now(), sessionCount },
+      repoSecret
+    );
+    const serialized = JSON.stringify(envelope);
+    if (options?.writeLocalMirror && hasMeaningfulVaultData(vaultToPush)) {
+      this.writeLocalEncryptedVaultMirrorFromSerialized(serialized);
+    }
     const workerCount = Array.isArray(vaultToPush.knownWorkerUrls) ? vaultToPush.knownWorkerUrls.length : 0;
 
     const putRes = await githubRepoPutFile(
@@ -1979,7 +2230,7 @@ export class SessionCloudSyncService {
     if (!cfg) {
       return { ok: false, commitSha: null, error: 'GitHub Repo Vault is not configured' };
     }
-    const fingerprint = this.computeStableVaultFingerprint(
+    const { rawJson, fingerprint } = this.serializeAndFingerprintPayload(
       `${cfg.fullName}:${cfg.branch}:${cfg.basePath}:${scope}:settings`,
       vault as unknown as Record<string, unknown>
     );
@@ -1993,7 +2244,11 @@ export class SessionCloudSyncService {
     const paths = buildGitHubVaultFilePaths(cfg.basePath, scope);
     const repoSecret = resolveVaultEncryptionSecret(process.env, 'github-repo');
     const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, 'github-repo');
-    const envelope = await encryptSettingsVaultAsync(vault, repoSecret);
+    const envelope = await encryptSerializedJsonAsync(
+      rawJson,
+      { updatedAt: vault.updatedAt || Date.now(), sessionCount: 0 },
+      repoSecret
+    );
     const serialized = JSON.stringify(envelope);
 
     const putRes = await githubRepoPutFile(
@@ -2005,7 +2260,7 @@ export class SessionCloudSyncService {
         onConflictMerge: (remoteRaw) => {
           const remoteDec = decryptSettingsWithFallbackSecrets(remoteRaw, candidateSecrets);
           if (!remoteDec?.vault) return serialized;
-          const merged = mergeRemoteSettingsVaultProtection(vault, remoteDec.vault, this.lastPulledVault, {
+          const merged = mergeRemoteSettingsVaultProtection(vault, remoteDec.vault, this.getLastPulledVault(), {
             isWorkerNode: this.isWorkerNode(),
             explicitlyRemovedWorkerUrls: this.getExplicitlyRemovedWorkerUrls(),
           });
@@ -2085,23 +2340,31 @@ export class SessionCloudSyncService {
     };
   }
 
-  public async pushVault(vault: MultiSessionVault): Promise<boolean> {
+  public async pushVault(
+    vault: MultiSessionVault,
+    options?: { writeLocalMirror?: boolean }
+  ): Promise<boolean> {
     const provider = this.getProvider();
     if (provider === 'none') return false;
     const scope = this.getVaultScopeName();
 
     const run = async (): Promise<boolean> => {
       try {
-        const vaultToPush: MultiSessionVault = { ...vault };
+        const vaultToPush = compactMultiSessionVault(vault).vault;
 
         if (provider === 'github-repo') {
-          const ghRes = await this.pushVaultToGitHubRepo(vaultToPush, scope);
+          const ghRes = await this.pushVaultToGitHubRepo(vaultToPush, scope, {
+            writeLocalMirror: options?.writeLocalMirror,
+          });
           if (!ghRes.ok) {
             throw new Error(ghRes.error || 'GitHub Private Repo vault push failed');
           }
         } else if (provider === 'custom-url') {
           const envelope = await encryptVaultPayloadAsync(vaultToPush, this.getSecret());
           const serialized = JSON.stringify(envelope);
+          if (options?.writeLocalMirror && hasMeaningfulVaultData(vaultToPush)) {
+            this.writeLocalEncryptedVaultMirrorFromSerialized(serialized);
+          }
           const url = process.env.SESSION_CLOUD_URL!.trim();
           const token = (process.env.SESSION_CLOUD_TOKEN || '').trim();
           const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -2117,19 +2380,20 @@ export class SessionCloudSyncService {
           }
         }
 
-        if (vault.sessions && typeof vault.sessions === 'object') {
+        if (vaultToPush.sessions && typeof vaultToPush.sessions === 'object') {
           const nextKnown: Record<string, VaultSessionEntry> = {};
-          for (const [k, v] of Object.entries(vault.sessions)) {
+          for (const [k, v] of Object.entries(vaultToPush.sessions)) {
             const clean = String(v?.phone || k).replace(/\D/g, '');
             if (!clean || this.explicitlyRemovedPhones.has(clean)) continue;
             nextKnown[clean] = v;
           }
-          this.lastKnownSessions = nextKnown;
+          this.setLastKnownSessionsMap(nextKnown);
         }
-        if (vault.workerVaults && typeof vault.workerVaults === 'object') {
-          this.lastKnownWorkerVaults = { ...vault.workerVaults };
+        if (vaultToPush.workerVaults && typeof vaultToPush.workerVaults === 'object') {
+          this.setLastKnownWorkerVaultsMap(vaultToPush.workerVaults);
         }
-        this.lastPulledVault = vaultToPush;
+        this.setLastPulledVaultCompressed(vaultToPush);
+        this.recordClusterTopology(vaultToPush);
         this.lastPushAt = Date.now();
         this.lastError = null;
         return true;
@@ -2194,28 +2458,40 @@ export class SessionCloudSyncService {
         }
       }
 
-      const vault = decrypted?.vault || null;
-      if (vault) {
+      const rawVault = decrypted?.vault || null;
+      if (rawVault) {
+        // Immediately compact bloated Signal ratchet keys across all local & 9-worker vaults
+        // so stale session/pre-key/sender-key files are never pinned in V8 heap on 512MB dynos!
+        const compacted = compactMultiSessionVault(rawVault);
+        const vault = compacted.vault;
+        this.lastPulledVaultCompactedTrimmed = compacted.trimmedFiles;
         this.lastRestoredCount = Object.keys(vault.sessions || {}).length;
         this.lastError = null;
         if (vault.sessions && typeof vault.sessions === 'object') {
+          const mergedKnown = this.getLastKnownSessions();
           for (const [k, v] of Object.entries(vault.sessions)) {
             const clean = String(v?.phone || k).replace(/\D/g, '');
             if (!clean || !v?.files?.['creds.json']) continue;
             if (this.explicitlyRemovedPhones.has(clean)) continue;
-            this.lastKnownSessions[clean] = v;
+            mergedKnown[clean] = v;
           }
+          this.setLastKnownSessionsMap(mergedKnown);
         }
         if (vault.workerVaults && typeof vault.workerVaults === 'object') {
-          this.lastKnownWorkerVaults = { ...vault.workerVaults };
+          this.setLastKnownWorkerVaultsMap(vault.workerVaults);
         }
-        this.lastPulledVault = vault;
+        this.setLastPulledVaultCompressed(vault);
         this.recordClusterTopology(vault);
         if (provider === 'github-repo' && decrypted && decrypted.usedSecret !== primarySecret) {
-          void this.pushVault(vault);
+          const t = setTimeout(() => {
+            const latest = this.getLastPulledVault();
+            if (latest) void this.pushVault(latest);
+          }, 25_000);
+          if (t.unref) t.unref();
         }
+        return vault;
       }
-      return vault;
+      return null;
     } catch (err: any) {
       this.lastPullFailed = true;
       this.lastError = err?.message || 'Cloud vault pull failed';
@@ -2245,7 +2521,7 @@ export class SessionCloudSyncService {
           if (!ghRes.ok) {
             throw new Error(ghRes.error || 'GitHub Private Repo settings push failed');
           }
-          this.lastPulledSettingsVault = vault;
+          this.setLastPulledSettingsVaultCompressed(vault);
           return true;
         }
 
@@ -2264,7 +2540,7 @@ export class SessionCloudSyncService {
         if (!res.ok) {
           throw new Error(`Custom Cloud Settings PUT failed (${res.status})`);
         }
-        this.lastPulledSettingsVault = vault;
+        this.setLastPulledSettingsVaultCompressed(vault);
         return true;
       } catch (err: any) {
         console.warn(`[SessionCloudSync:pushSettings:${provider}] ${err?.message || err}`);
@@ -2298,7 +2574,7 @@ export class SessionCloudSyncService {
         }
         this.lastSettingsPullFailed = false;
         if (ghRes.vault) {
-          this.lastPulledSettingsVault = ghRes.vault;
+          this.setLastPulledSettingsVaultCompressed(ghRes.vault);
           this.recordClusterTopology(ghRes.vault);
         }
         return ghRes.vault || null;
@@ -2323,7 +2599,7 @@ export class SessionCloudSyncService {
           return null;
         }
         if (decrypted.vault) {
-          this.lastPulledSettingsVault = decrypted.vault;
+          this.setLastPulledSettingsVaultCompressed(decrypted.vault);
           this.recordClusterTopology(decrypted.vault);
         }
         return decrypted.vault || null;
