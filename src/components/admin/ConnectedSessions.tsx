@@ -208,10 +208,12 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
         </button>
       </div>
 
-      {/* GitHub Private Repo Vault & Multi-Server Redeploy Persistence Banner */}
+      {/* Hybrid Cloud Vault (GitHub Private Repo + Supabase) Banner */}
       {(() => {
         const cv = clusterSummary?.cloudVault;
+        const sb = cv?.supabase;
         const isConfigured = cv?.configured === true;
+        const sbConfigured = Boolean(sb?.configured);
         const providerLabel =
           cv?.provider === 'github-repo'
             ? 'GitHub Private Repo'
@@ -222,7 +224,7 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
         return (
           <div
             className={`rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 text-xs border ${
-              cv && !isConfigured
+              cv && !isConfigured && !sbConfigured
                 ? 'bg-amber-50/90 border-amber-200/90'
                 : 'exec-glass border-slate-200/80'
             }`}
@@ -244,14 +246,23 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-extrabold text-slate-950">
-                    {cv && !isConfigured
-                      ? 'Local SQLite Only — GitHub Repo Vault Not Set'
-                      : `Cloud Session Vault Active (${providerLabel})`}
+                    {isConfigured && sbConfigured
+                      ? `Hybrid Vault Active (${providerLabel} + Supabase)`
+                      : isConfigured
+                      ? `Cloud Session Vault Active (${providerLabel})`
+                      : sbConfigured
+                      ? 'Supabase Accounts Active · GitHub Repo Vault Not Set'
+                      : 'Local SQLite Only — Hybrid Cloud Vault Not Set'}
                   </span>
                   {cv?.provider === 'github-repo' && cv?.githubRepo && (
                     <span className="text-[10px] font-mono font-bold text-emerald-800 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-full">
                       {cv.githubRepo}
                       {cv.githubBranch ? ` · ${cv.githubBranch}` : ''}
+                    </span>
+                  )}
+                  {sbConfigured && (
+                    <span className="text-[10px] font-mono font-bold text-blue-800 bg-blue-50 border border-blue-200/80 px-2 py-0.5 rounded-full">
+                      Supabase: {sb?.accountCount ?? 0} Accounts · {sb?.serverCount ?? 0} Workers
                     </span>
                   )}
                   {cv?.lastPushAt && (
@@ -265,13 +276,15 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                     <>
                       Heroku wipes local disks on every redeploy. Add{' '}
                       <code className="font-mono font-bold text-slate-900">GITHUB_TOKEN</code> +{' '}
-                      <code className="font-mono font-bold text-slate-900">GITHUB_BACKUP_REPO</code> in Server 1
-                      Heroku Config Vars so all sessions, settings, worker servers &amp; created bots survive every restart forever.
+                      <code className="font-mono font-bold text-slate-900">GITHUB_BACKUP_REPO</code> for WhatsApp sessions &amp; settings alongside{' '}
+                      <code className="font-mono font-bold text-slate-900">SUPABASE_DB_URL</code> for Bot Creator accounts &amp; servers.
                     </>
                   ) : (
                     <>
-                      All Baileys keypairs, settings &amp; created bots across Server 1 and worker servers are backed up to{' '}
-                      <span className="font-bold text-slate-800">{providerLabel}</span> and auto-restored on every redeploy.
+                      WhatsApp keypairs &amp; settings back up to{' '}
+                      <span className="font-bold text-slate-800">{providerLabel}</span>
+                      {sbConfigured ? ' while Bot Creator accounts & worker servers sync to Supabase' : ''}{' '}
+                      and auto-restore cleanly on every restart.
                     </>
                   )}
                 </span>

@@ -50,6 +50,7 @@ import {
 import { createTenantRouter, flushTenantSnapshotToDbNow, tenantPlatform } from './tenantPlatform.ts';
 import { sessionCloudSync } from './sessionCloudSync.ts';
 import { testGitHubRepoVaultConnection } from './githubRepoVault.ts';
+import { supabaseVault, isSupabaseVaultConfigured } from './supabaseVault.ts';
 
 export const apiRouter = Router();
 
@@ -1151,6 +1152,8 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
     const strategy = typeof req.body?.strategy === 'string' ? req.body.strategy : undefined;
 
     let normalizedRaw = workerUrls;
+    let removedWorkerUrls: string[] = [];
+    let cleanedWorkerList: string[] = [];
     if (workerUrls !== undefined) {
       const trimmedInput = workerUrls.trim();
       const previousWorkers = parseClusterWorkerUrls(settings.cluster_worker_urls, settings.render_url);
@@ -1168,6 +1171,10 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
           error: 'That URL is already your Primary Server (Server 1). Enter a separate Heroku worker app URL.',
         });
       }
+      cleanedWorkerList = cleanedList;
+      removedWorkerUrls = previousWorkers.filter(
+        (prev) => !cleanedList.some((cur) => cur.toLowerCase() === prev.toLowerCase())
+      );
       normalizedRaw = cleanedList.join('\n');
       sessionCloudSync.recordClusterWorkerListChange(previousWorkers, cleanedList);
       botDb.updateSetting('cluster_worker_urls', normalizedRaw);
@@ -1184,6 +1191,14 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
         `Updated Heroku worker pool (${parseClusterWorkerUrls(normalizedRaw || '', settings.render_url).length} worker URLs)`,
         ip
       );
+      if (workerUrls !== undefined) {
+        whatsappService.scheduleSupabaseSync(50, {
+          syncAccounts: false,
+          syncServers: true,
+          allowEmptyServers: cleanedWorkerList.length === 0,
+          removedUrls: removedWorkerUrls,
+        });
+      }
       await whatsappService.syncAdminStateToCloudVault(6000);
     }
 
@@ -1288,23 +1303,29 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
     const cloudVault = whatsappService.getCloudVaultStatus();
     const cluster = await buildAdminClusterSnapshot(false);
     const vaultErr = cloudVault.lastGithubMirrorError || cloudVault.lastError || '';
+    const sbStatus = cloudVault.supabase;
+    const sbConfigured = Boolean(sbStatus?.configured);
 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
       'CLUSTER_VAULT_BACKUP',
-      `Backed up ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) (Cloud Vault: ${cloudVault.configured ? (vaultSaved ? cloudVault.provider : `error/queued${vaultErr ? ': ' + vaultErr.slice(0, 120) : ''}`) : 'local SQLite only'})`,
+      `Backed up ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) (GitHub: ${cloudVault.configured ? (vaultSaved ? cloudVault.provider : `error/queued${vaultErr ? ': ' + vaultErr.slice(0, 120) : ''}`) : 'not set'}, Supabase: ${sbConfigured ? (sbStatus?.lastError ? `error: ${sbStatus.lastError}` : 'synced') : 'not set'})`,
       ip
     );
 
+    const hybridMsg = cloudVault.configured
+      ? vaultSaved
+        ? `All ${totalSessionsBackedUp} session(s) & settings backed up to GitHub Private Repo (${cloudVault.githubRepo || cloudVault.provider})${sbConfigured ? ' and Bot Creator accounts + servers synced to Supabase' : ''}!`
+        : vaultErr
+        ? `Local backup saved (${totalSessionsBackedUp} session(s)), GitHub Repo error: ${vaultErr}${sbConfigured && !sbStatus?.lastError ? ' (Supabase accounts/servers synced)' : ''}`
+        : `Collected ${totalSessionsBackedUp} session(s) into local backup & queued cloud sync.`
+      : sbConfigured
+      ? `Bot Creator accounts & servers synced to Supabase; ${totalSessionsBackedUp} WhatsApp session(s) saved in Server 1 SQLite. Set GITHUB_TOKEN + GITHUB_BACKUP_REPO for full WhatsApp session persistence.`
+      : `Backed up ${totalSessionsBackedUp} session(s) into Server 1 SQLite. Set GITHUB_TOKEN + GITHUB_BACKUP_REPO + SUPABASE_DB_URL in Config Vars.`;
+
     res.json({
       success: true,
-      message: cloudVault.configured
-        ? vaultSaved
-          ? `All ${totalSessionsBackedUp} session(s), settings & bots across Server 1 & ${backedUpWorkers} worker(s) backed up to GitHub Private Repo (${cloudVault.githubRepo || cloudVault.provider})!`
-          : vaultErr
-          ? `Local backup saved (${totalSessionsBackedUp} session(s)), but GitHub Repo push failed: ${vaultErr}`
-          : `Collected ${totalSessionsBackedUp} session(s) into local backup & queued GitHub Repo sync.`
-        : `Backed up ${totalSessionsBackedUp} session(s) into Server 1 SQLite. Set GITHUB_TOKEN + GITHUB_BACKUP_REPO on Server 1 to survive Heroku redeploys forever.`,
+      message: hybridMsg,
       data: {
         backedUpWorkers,
         totalSessionsBackedUp,
@@ -1331,6 +1352,58 @@ apiRouter.get('/admin/cluster/github-repo-status', requireAdminAuth, async (_req
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to check GitHub Repo Vault status' });
+  }
+});
+
+// Supabase Hybrid Vault live diagnostic probe for Admin Console
+apiRouter.get('/admin/cluster/supabase-status', requireAdminAuth, async (_req: Request, res: Response) => {
+  try {
+    const health = await supabaseVault.testConnection(process.env);
+    res.json({
+      success: true,
+      data: {
+        health,
+        cloudVault: whatsappService.getCloudVaultStatus(),
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to check Supabase Vault status' });
+  }
+});
+
+// Force immediate push of Bot Creator accounts & added Heroku worker servers to Supabase
+apiRouter.post('/admin/cluster/supabase-sync', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    await whatsappService.waitForCloudVaultBootstrap(3000);
+    if (!isSupabaseVaultConfigured()) {
+      return res.status(400).json({
+        success: false,
+        error: 'Supabase is not configured. Set SUPABASE_DB_URL (or DATABASE_URL) or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY in Heroku Config Vars.',
+      });
+    }
+    const synced = await whatsappService.flushSupabaseSyncNow({ syncAccounts: true, syncServers: true });
+    const health = await supabaseVault.testConnection(process.env);
+    const cluster = await buildAdminClusterSnapshot(false);
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit(
+      'SUPABASE_HYBRID_SYNC',
+      `Supabase sync (${health.mode}): accounts=${health.accountCount}, servers=${health.serverCount}, ok=${synced}`,
+      ip
+    );
+    res.json({
+      success: true,
+      message: synced
+        ? `Supabase synced (${health.accountCount} Bot Creator account(s), ${health.serverCount} Heroku server(s)).`
+        : health.lastError || 'Supabase sync finished with warnings.',
+      data: {
+        synced,
+        health,
+        cloudVault: whatsappService.getCloudVaultStatus(),
+        cluster,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to sync Supabase Hybrid Vault' });
   }
 });
 
@@ -4080,6 +4153,7 @@ apiRouter.use(
     syncClusterState: () => {
       try {
         flushTenantSnapshotToDbNow();
+        whatsappService.scheduleSupabaseSync(250, { syncAccounts: true, syncServers: false });
         whatsappService.scheduleSettingsVaultSync(350);
         whatsappService.scheduleCloudVaultSync(1500, true);
         scheduleClusterPushSync();

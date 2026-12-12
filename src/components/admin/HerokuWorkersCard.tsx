@@ -19,6 +19,8 @@ import {
   ShieldCheck,
   AlertTriangle,
   GitBranch,
+  Database,
+  Copy,
 } from 'lucide-react';
 import { apiFetch } from '../../config/backendUrl';
 import type { CloudVaultStatusInfo } from '../../types.ts';
@@ -114,6 +116,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
   const [newWorkerUrl, setNewWorkerUrl] = useState('');
   const [bulkMode, setBulkMode] = useState(false);
   const [bulkText, setBulkText] = useState('');
+  const [supabaseSetupSql, setSupabaseSetupSql] = useState<string | null>(null);
   const backupFileInputRef = useRef<HTMLInputElement | null>(null);
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
@@ -392,6 +395,90 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
     }
   };
 
+  const handleVerifySupabase = async () => {
+    setIsBusy(true);
+    setFeedback(null);
+    setSupabaseSetupSql(null);
+    try {
+      const res = await apiFetch('/api/admin/cluster/supabase-status', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `Supabase check failed (HTTP ${res.status}).`);
+      }
+      const health = json.data?.health;
+      if (json.data?.cloudVault && cluster) {
+        setCluster({ ...cluster, cloudVault: json.data.cloudVault });
+      }
+      if (health?.needsSqlSetup && health?.setupSql) {
+        setSupabaseSetupSql(health.setupSql);
+      }
+      if (health?.connected && health?.tablesReady) {
+        setFeedback({
+          type: 'success',
+          text: `Supabase connected (${health.mode}${health.hostLabel ? ` · ${health.hostLabel}` : ''}) · ${health.accountCount} Bot Creator account(s), ${health.serverCount} Heroku server(s)${health.latencyMs != null ? ` (${health.latencyMs}ms)` : ''}.`,
+        });
+      } else {
+        setFeedback({
+          type: 'error',
+          text:
+            health?.lastError ||
+            (health?.needsSqlSetup
+              ? 'Supabase REST reachable, but tables need one-time SQL setup below.'
+              : 'Supabase is not configured or unreachable yet.'),
+        });
+      }
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Could not verify Supabase connection.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleSyncSupabase = async () => {
+    setIsBusy(true);
+    setFeedback(null);
+    setSupabaseSetupSql(null);
+    try {
+      const res = await apiFetch('/api/admin/cluster/supabase-sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `Supabase sync failed (HTTP ${res.status}).`);
+      }
+      if (json.data?.cluster) {
+        setCluster(json.data.cluster);
+      }
+      if (json.data?.health?.needsSqlSetup && json.data?.health?.setupSql) {
+        setSupabaseSetupSql(json.data.health.setupSql);
+      }
+      setFeedback({
+        type: json.data?.synced ? 'success' : 'error',
+        text: json.message || 'Supabase sync completed.',
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Could not sync Bot Creator accounts & servers to Supabase.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
   const handleExportBackup = async () => {
     setIsBusy(true);
     setFeedback(null);
@@ -537,6 +624,28 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
           )}
           <button
             type="button"
+            onClick={handleVerifySupabase}
+            disabled={isBusy || isLoading}
+            className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+            title="Verify live Supabase connection for Bot Creator accounts & worker servers"
+          >
+            <Database className="w-3.5 h-3.5 text-blue-600" />
+            <span>Verify Supabase</span>
+          </button>
+          {cluster?.cloudVault?.supabase?.configured && (
+            <button
+              type="button"
+              onClick={handleSyncSupabase}
+              disabled={isBusy || isLoading}
+              className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
+              title="Push Bot Creator accounts & added Heroku servers to Supabase now"
+            >
+              <CloudUpload className="w-3.5 h-3.5 text-blue-600" />
+              <span>Sync Supabase</span>
+            </button>
+          )}
+          <button
+            type="button"
             onClick={handleBackupAllServers}
             disabled={isBusy || isLoading}
             className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
@@ -544,7 +653,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
             <CloudUpload className="w-3.5 h-3.5 text-emerald-600" />
             <span>Backup All Servers</span>
           </button>
-          {cluster?.cloudVault?.configured && (
+          {(cluster?.cloudVault?.configured || cluster?.cloudVault?.supabase?.configured) && (
             <button
               type="button"
               onClick={handleRestoreFromVault}
@@ -595,9 +704,12 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
         </div>
       </div>
 
-      {/* Redeploy Persistence Status Strip */}
+      {/* Hybrid Redeploy Persistence Status Strip (Supabase + GitHub Private Repo) */}
       {cluster?.cloudVault && (() => {
         const cv = cluster.cloudVault;
+        const sb = cv.supabase;
+        const sbConfigured = Boolean(sb?.configured);
+        const anyConfigured = cv.configured || sbConfigured;
         const providerLabel =
           cv.provider === 'github-repo'
             ? 'GitHub Private Repo'
@@ -605,59 +717,108 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
             ? 'Custom Cloud Vault'
             : cv.provider;
         return (
-          <div
-            className={`p-3 rounded-xl border text-[11px] flex items-start sm:items-center gap-2.5 ${
-              cv.configured
-                ? 'bg-emerald-50/80 border-emerald-200/80 text-emerald-900'
-                : 'bg-amber-50/90 border-amber-200/90 text-amber-900'
-            }`}
-          >
-            {cv.configured ? (
-              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
-            ) : (
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
-            )}
-            <div className="min-w-0 leading-relaxed space-y-0.5">
-              {cv.configured ? (
-                <>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-extrabold">
-                      Redeploy Protection Active ({providerLabel}):
-                    </span>
-                    <span>
-                      Server 1 + all worker server sessions ({cluster.backedUpWorkerSessions ?? 0} worker session(s) backed up), autovv/antilink/antisticker/autostatus settings, custom commands &amp; created bots auto-restore cleanly on every code deploy.
-                    </span>
-                    {cv.provider === 'github-repo' && cv.githubRepo && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100/80 border border-emerald-300/80 text-emerald-900 text-[10px] font-mono font-bold">
-                        <GitBranch className="w-3 h-3 shrink-0" />
-                        <span>
-                          {cv.githubRepo}
-                          {cv.githubBranch ? ` · ${cv.githubBranch}` : ''}
-                          {cv.githubBasePath ? `/${cv.githubBasePath}` : ''}
-                        </span>
-                      </span>
-                    )}
-                    {cv.lastGithubCommitSha && (
-                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-white/80 border border-emerald-300/70 text-emerald-900 text-[10px] font-mono font-bold">
-                        Commit {cv.lastGithubCommitSha.slice(0, 7)}
-                      </span>
-                    )}
-                  </div>
-                  {cv.lastError && (
-                    <p className="text-[11px] font-semibold text-amber-800">
-                      Last sync notice: {cv.lastError}
-                    </p>
-                  )}
-                </>
+          <div className="space-y-2.5">
+            <div
+              className={`p-3 rounded-xl border text-[11px] flex items-start sm:items-center gap-2.5 ${
+                anyConfigured
+                  ? 'bg-emerald-50/80 border-emerald-200/80 text-emerald-900'
+                  : 'bg-amber-50/90 border-amber-200/90 text-amber-900'
+              }`}
+            >
+              {anyConfigured ? (
+                <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
               ) : (
-                <span>
-                  <span className="font-extrabold">GitHub Repo Vault Not Configured on Server 1:</span>{' '}
-                  Set <code className="font-mono font-bold">GITHUB_TOKEN</code> +{' '}
-                  <code className="font-mono font-bold">GITHUB_BACKUP_REPO</code> (e.g.{' '}
-                  <code className="font-mono">username/alixbot-vault-backup</code> — auto-created private, free forever) in Server 1 Heroku Config Vars so all sessions, worker servers, settings &amp; created bots stay permanently safe.
-                </span>
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
               )}
+              <div className="min-w-0 leading-relaxed space-y-1">
+                {anyConfigured ? (
+                  <>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-extrabold">
+                        {cv.configured && sbConfigured
+                          ? 'Hybrid Protection Active (Supabase + GitHub Repo):'
+                          : cv.configured
+                          ? `Redeploy Protection Active (${providerLabel}):`
+                          : 'Supabase Accounts & Servers Active:'}
+                      </span>
+                      <span>
+                        {cv.configured && sbConfigured
+                          ? `Bot Creator accounts (${sb?.accountCount ?? 0}) & added Heroku servers (${sb?.serverCount ?? workers.length}) sync to Supabase; WhatsApp sessions (${cluster.backedUpWorkerSessions ?? 0} worker session(s)), autovv/antilink/antisticker/autostatus settings & custom commands persist in ${providerLabel}.`
+                          : cv.configured
+                          ? `Server 1 + worker server sessions (${cluster.backedUpWorkerSessions ?? 0} worker session(s) backed up), settings & custom commands auto-restore cleanly. Add SUPABASE_DB_URL (or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) for dedicated Supabase storage of Bot Creator accounts & servers.`
+                          : `Bot Creator accounts (${sb?.accountCount ?? 0}) & Heroku servers (${sb?.serverCount ?? workers.length}) sync to Supabase. Add GITHUB_TOKEN + GITHUB_BACKUP_REPO so WhatsApp sessions & settings also survive redeploys.`}
+                      </span>
+                      {sbConfigured && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-100/80 border border-blue-300/80 text-blue-900 text-[10px] font-mono font-bold">
+                          <Database className="w-3 h-3 shrink-0" />
+                          <span>
+                            Supabase ({sb?.mode})
+                            {sb?.hostLabel ? ` · ${sb.hostLabel}` : ''}
+                          </span>
+                        </span>
+                      )}
+                      {cv.provider === 'github-repo' && cv.githubRepo && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100/80 border border-emerald-300/80 text-emerald-900 text-[10px] font-mono font-bold">
+                          <GitBranch className="w-3 h-3 shrink-0" />
+                          <span>
+                            {cv.githubRepo}
+                            {cv.githubBranch ? ` · ${cv.githubBranch}` : ''}
+                          </span>
+                        </span>
+                      )}
+                      {cv.lastGithubCommitSha && (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-white/80 border border-emerald-300/70 text-emerald-900 text-[10px] font-mono font-bold">
+                          Commit {cv.lastGithubCommitSha.slice(0, 7)}
+                        </span>
+                      )}
+                    </div>
+                    {cv.lastError && (
+                      <p className="text-[11px] font-semibold text-amber-800">
+                        GitHub Repo notice: {cv.lastError}
+                      </p>
+                    )}
+                    {sb?.lastError && (
+                      <p className="text-[11px] font-semibold text-amber-800">
+                        Supabase notice: {sb.lastError}
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  <span>
+                    <span className="font-extrabold">Hybrid Cloud Vault Not Configured on Server 1:</span>{' '}
+                    Set <code className="font-mono font-bold">GITHUB_TOKEN</code> +{' '}
+                    <code className="font-mono font-bold">GITHUB_BACKUP_REPO</code> for WhatsApp sessions/settings and{' '}
+                    <code className="font-mono font-bold">SUPABASE_DB_URL</code> (or{' '}
+                    <code className="font-mono font-bold">SUPABASE_URL</code> +{' '}
+                    <code className="font-mono font-bold">SUPABASE_SERVICE_ROLE_KEY</code>) for Bot Creator accounts &amp; Heroku servers.
+                  </span>
+                )}
+              </div>
             </div>
+
+            {supabaseSetupSql && (
+              <div className="p-3 rounded-xl bg-slate-900 text-slate-100 border border-slate-700 space-y-2 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-amber-300">
+                    Run once in Supabase SQL Editor (needed only when using REST keys without SUPABASE_DB_URL):
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(supabaseSetupSql);
+                      setFeedback({ type: 'success', text: 'Supabase setup SQL copied to clipboard.' });
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>Copy SQL</span>
+                  </button>
+                </div>
+                <pre className="p-2.5 rounded-lg bg-slate-950/90 border border-slate-800 overflow-x-auto font-mono text-[10px] leading-relaxed text-emerald-300">
+                  {supabaseSetupSql}
+                </pre>
+              </div>
+            )}
           </div>
         );
       })()}
@@ -802,7 +963,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
         )}
 
         <p className="text-[11px] text-slate-500 font-medium leading-relaxed">
-          Tip: Deploy the same GitHub repo to extra Heroku worker apps, set the same <code className="font-mono text-slate-700 font-bold">ADMIN_PASSWORD</code> across all apps, and set <code className="font-mono text-slate-700 font-bold">GITHUB_TOKEN</code> + <code className="font-mono text-slate-700 font-bold">GITHUB_BACKUP_REPO</code> only on <span className="font-bold text-slate-700">Server 1</span> (keep vault vars unset on workers). Server 1 automatically backs up and restores every worker server&apos;s paired sessions after redeploys!
+          Tip: Deploy the same GitHub repo to extra Heroku worker apps, set the same <code className="font-mono text-slate-700 font-bold">ADMIN_PASSWORD</code> across all apps, and set <code className="font-mono text-slate-700 font-bold">GITHUB_TOKEN</code> + <code className="font-mono text-slate-700 font-bold">GITHUB_BACKUP_REPO</code> + <code className="font-mono text-slate-700 font-bold">SUPABASE_DB_URL</code> only on <span className="font-bold text-slate-700">Server 1</span> (keep vault vars unset on workers). Server 1 persists Bot Creator accounts &amp; worker servers in Supabase while backing up all WhatsApp sessions &amp; settings to GitHub!
         </p>
       </div>
 

@@ -12,6 +12,7 @@ import {
   Cpu,
   AlertTriangle,
   GitBranch,
+  Database,
 } from 'lucide-react';
 import type { AdminOverviewData } from '../../types.ts';
 import { formatUptime } from '../../utils/format.ts';
@@ -30,6 +31,7 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
   const isConnected = data?.bot.connected ?? false;
   const connectionState = data?.bot.connectionState ?? 'idle';
   const cv = data?.cloudVault;
+  const sb = cv?.supabase;
 
   return (
     <div className="space-y-4 sm:space-y-6">
@@ -108,7 +110,7 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
         </div>
       </div>
 
-      {/* GitHub Private Repo Cloud Vault Status Card */}
+      {/* Hybrid Cloud Vault Status Card (GitHub Private Repo + Supabase) */}
       {cv && (() => {
         const providerLabel =
           cv.provider === 'github-repo'
@@ -116,11 +118,14 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
             : cv.provider === 'custom-url'
             ? 'Custom Cloud Vault'
             : 'Local SQLite Only';
+        const sbConfigured = Boolean(sb?.configured);
+        const bothConfigured = cv.configured && sbConfigured;
+        const anyConfigured = cv.configured || sbConfigured;
 
         return (
           <div
             className={`rounded-2xl p-4 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
-              !cv.configured
+              !anyConfigured
                 ? 'bg-amber-50/90 border-amber-200/90 text-amber-950'
                 : 'exec-glass border-emerald-200/80'
             }`}
@@ -128,24 +133,28 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
             <div className="flex items-start sm:items-center gap-3 min-w-0">
               <div
                 className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
-                  !cv.configured
+                  !anyConfigured
                     ? 'bg-amber-100 border-amber-300 text-amber-700'
                     : 'bg-emerald-50 border-emerald-200 text-emerald-600'
                 }`}
               >
-                {cv.configured ? (
+                {anyConfigured ? (
                   <ShieldCheck className="w-5 h-5" />
                 ) : (
                   <AlertTriangle className="w-5 h-5" />
                 )}
               </div>
 
-              <div className="min-w-0 space-y-1">
+              <div className="min-w-0 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-extrabold text-slate-950 text-xs sm:text-sm">
-                    {cv.configured
+                    {bothConfigured
+                      ? 'Hybrid Cloud Protection Active (Supabase + GitHub Repo)'
+                      : cv.configured
                       ? `Cloud Vault Active (${providerLabel})`
-                      : 'GitHub Repo Vault Not Configured'}
+                      : sbConfigured
+                      ? 'Supabase Active (Bot Accounts & Servers)'
+                      : 'Hybrid Cloud Vault Not Configured'}
                   </span>
 
                   {cv.provider === 'github-repo' && cv.githubRepo && (
@@ -154,7 +163,16 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                       <span>
                         {cv.githubRepo}
                         {cv.githubBranch ? ` · ${cv.githubBranch}` : ''}
-                        {cv.githubBasePath ? `/${cv.githubBasePath}` : ''}
+                      </span>
+                    </span>
+                  )}
+
+                  {sbConfigured && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-[10px] font-mono font-bold">
+                      <Database className="w-3 h-3 shrink-0" />
+                      <span>
+                        Supabase · {sb?.accountCount ?? data?.totalCreatedBots ?? 0} Accounts ·{' '}
+                        {sb?.serverCount ?? Math.max(0, (data?.clusterTotalServers ?? 1) - 1)} Workers
                       </span>
                     </span>
                   )}
@@ -167,13 +185,22 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                 </div>
 
                 <p className="text-[11px] text-slate-600 font-medium leading-relaxed">
-                  {cv.configured
-                    ? `All paired WhatsApp sessions, autovv/antilink/antisticker/autostatus settings, Heroku workers & created bots sync directly to ${providerLabel}${cv.githubRepo ? ` (${cv.githubRepo})` : ''}.`
-                    : 'Set GITHUB_TOKEN + GITHUB_BACKUP_REPO in Server 1 Heroku Config Vars so all sessions, settings, worker servers & created bots survive restarts forever.'}
+                  {bothConfigured
+                    ? 'Bot Creator accounts & added Heroku worker servers persist in Supabase, while WhatsApp sessions, autovv/antilink/antisticker/autostatus settings & custom commands persist in your encrypted GitHub Private Repo.'
+                    : cv.configured
+                    ? `All paired WhatsApp sessions & settings sync to ${providerLabel}. Add SUPABASE_DB_URL (or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) in Heroku Config Vars for dedicated Supabase storage of Bot Creator accounts & worker servers.`
+                    : sbConfigured
+                    ? 'Bot Creator accounts & Heroku worker servers are backed up to Supabase. Add GITHUB_TOKEN + GITHUB_BACKUP_REPO in Heroku Config Vars so WhatsApp sessions & settings also survive redeploys.'
+                    : 'Set GITHUB_TOKEN + GITHUB_BACKUP_REPO and SUPABASE_DB_URL (or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) in Server 1 Heroku Config Vars so all accounts, servers, sessions & settings survive restarts forever.'}
                 </p>
                 {cv.configured && cv.lastError && (
                   <p className="text-[11px] font-semibold text-amber-800">
-                    Last sync notice: {cv.lastError}
+                    GitHub Vault notice: {cv.lastError}
+                  </p>
+                )}
+                {sbConfigured && sb?.lastError && (
+                  <p className="text-[11px] font-semibold text-amber-800">
+                    Supabase notice: {sb.lastError}
                   </p>
                 )}
               </div>

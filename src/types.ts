@@ -87,6 +87,21 @@ export interface SessionBackupInfo {
   updatedAt: number;
 }
 
+export interface SupabaseVaultStatusInfo {
+  configured: boolean;
+  mode: 'postgres+rest' | 'postgres' | 'rest' | 'none';
+  scope: string;
+  hostLabel: string | null;
+  lastAccountsPushAt: number | null;
+  lastAccountsPullAt: number | null;
+  lastServersPushAt: number | null;
+  lastServersPullAt: number | null;
+  accountCount: number;
+  serverCount: number;
+  lastError: string | null;
+  needsSqlSetup: boolean;
+}
+
 export interface CloudVaultStatusInfo {
   configured: boolean;
   provider: string;
@@ -100,6 +115,7 @@ export interface CloudVaultStatusInfo {
   lastGithubMirrorPushAt?: number | null;
   lastGithubCommitSha?: string | null;
   lastGithubMirrorError?: string | null;
+  supabase?: SupabaseVaultStatusInfo | null;
 }
 
 export interface ConnectedSessionClusterSummary {

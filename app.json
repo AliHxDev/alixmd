@@ -64,6 +64,18 @@
       "description": "Optional: Fixed secret key to encrypt/decrypt your GitHub Repo Cloud Vault even if ADMIN_PASSWORD changes.",
       "required": false
     },
+    "SUPABASE_DB_URL": {
+      "description": "Recommended Hybrid DB (for Bot Creator Accounts & Heroku Servers): Supabase Postgres URI (Settings -> Database -> Connection string, use Transaction/Session Pooler for IPv4 on Heroku). Auto-creates tables cleanly.",
+      "required": false
+    },
+    "SUPABASE_URL": {
+      "description": "Optional Hybrid REST Fallback: Your Supabase Project URL (https://xxx.supabase.co) used together with SUPABASE_SERVICE_ROLE_KEY.",
+      "required": false
+    },
+    "SUPABASE_SERVICE_ROLE_KEY": {
+      "description": "Optional Hybrid REST Fallback: Supabase service_role secret key from Project Settings -> API.",
+      "required": false
+    },
     "CLUSTER_WORKER_URLS": {
       "description": "Optional (Main Server): Comma or newline separated Heroku worker app URLs.",
       "required": false
