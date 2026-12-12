@@ -15,6 +15,8 @@ import {
   validateTenantEmail,
   validateWhatsAppChannelUrl,
   validateAndDecodeLogoUpload,
+  markTenantSnapshotClean,
+  flushTenantSnapshotToDbNow,
 } from './tenantPlatform.ts';
 import {
   TENANT_STUDIO_PRESETS,
@@ -1526,4 +1528,110 @@ test('phoneToTenantCache stores lazy tenant-logo://<userId> ref for >32KB base64
     tenantPlatform.deleteAccount(creator.user.id);
   }
 });
+
+test('Admin listing returns lazy /api/tenants/logo/:userId URL for >32KB logos, streams image, counts overview lightly, and skips clean snapshot flushes', async () => {
+  const suffix = `${Date.now().toString().slice(-5)}k`;
+  const beforeCounts = tenantPlatform.getAdminTenantCountsSummary();
+  const creator = tenantPlatform.registerUser({
+    username: `adminram_${suffix}`,
+    email: `adminram_${suffix}@example.com`,
+    password: 'StrongPassword123!',
+  });
+
+  const ownerPhone = `92327${suffix.slice(0, 5)}27`;
+  const linkedPhone = `92328${suffix.slice(0, 5)}28`;
+  // Valid PNG magic bytes + padding > 32KB base64 so lazy logo substitution triggers
+  const pngPayload = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(36_000, 0x42),
+  ]);
+  const bigPngDataUrl = `data:image/png;base64,${pngPayload.toString('base64')}`;
+
+  const router = createTenantRouter({
+    syncClusterState: () => {},
+    pairWhatsAppPhone: async ({ phone }) => ({
+      pairingCode: 'TEST1234',
+      formattedCode: 'TEST-1234',
+      phone,
+      node: 'Server 1',
+      routedNodeId: 'local',
+    }),
+    checkPhoneLiveStatus: async () => ({ connected: false }),
+    disconnectPhoneSession: async () => {},
+    reconnectPhoneSession: async () => {},
+    fetchChannelPreview: async () => ({
+      name: 'Preview',
+      subscribers: null,
+      description: '',
+      imageUrl: null,
+      inviteCode: '',
+    }),
+  });
+  const app = express();
+  app.use(express.json());
+  app.use('/api/tenants', router);
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const baseUrl = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}/api/tenants`;
+
+  const origExport = tenantPlatform.exportPlatformSnapshotJson.bind(tenantPlatform);
+  let exportCalls = 0;
+
+  try {
+    tenantPlatform.upsertBotConfiguration(creator.user.id, {
+      bot_name: 'ADMIN RAM MD',
+      owner_name: 'RAM Guard',
+      custom_slug: `admin-ram-${suffix}`,
+      whatsapp_number: ownerPhone,
+      logo_url: bigPngDataUrl,
+      wizard_completed: true,
+    });
+    tenantPlatform.updatePageCustomization(creator.user.id, {
+      logo_url: bigPngDataUrl,
+    });
+    tenantPlatform.recordPhonePairedForTenant(creator.user.id, linkedPhone, 'Server 1');
+
+    // 1. listAllTenantRecordsForAdmin() must NOT embed the >32KB raw base64 logo
+    const rows = tenantPlatform.listAllTenantRecordsForAdmin();
+    const row = rows.find((r) => r.userId === creator.user.id);
+    assert.ok(row, 'Creator should appear in admin tenant listing');
+    assert.equal(
+      row.logoUrl,
+      `/api/tenants/logo/${creator.user.id}`,
+      'Admin listing must return lazy URL for >32KB logos instead of raw base64'
+    );
+
+    // 2. getAdminTenantCountsSummary() reflects the new creator & paired phone without loading logos
+    const afterCounts = tenantPlatform.getAdminTenantCountsSummary();
+    assert.equal(afterCounts.totalCreatedBots, beforeCounts.totalCreatedBots + 1);
+    assert.ok(afterCounts.totalTenantPairedPhones >= beforeCounts.totalTenantPairedPhones + 1);
+
+    // 3. Public lazy logo endpoint streams binary image/png with long cache header
+    const logoRes = await fetch(`${baseUrl}/logo/${creator.user.id}`);
+    assert.equal(logoRes.status, 200);
+    assert.match(logoRes.headers.get('content-type') || '', /image\/png/i);
+    assert.match(logoRes.headers.get('cache-control') || '', /max-age=3600/i);
+    const streamedBytes = Buffer.from(await logoRes.arrayBuffer());
+    assert.equal(streamedBytes.length, pngPayload.length);
+    assert.equal(streamedBytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+
+    // 4. markTenantSnapshotClean() causes flushTenantSnapshotToDbNow() to skip redundant export
+    (tenantPlatform as any).exportPlatformSnapshotJson = () => {
+      exportCalls++;
+      return origExport();
+    };
+    markTenantSnapshotClean();
+    flushTenantSnapshotToDbNow(false);
+    assert.equal(exportCalls, 0, 'Clean snapshot must skip redundant exportPlatformSnapshotJson()');
+
+    flushTenantSnapshotToDbNow(true);
+    assert.equal(exportCalls, 1, 'Forced flush must still export when explicitly requested');
+  } finally {
+    (tenantPlatform as any).exportPlatformSnapshotJson = origExport;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    tenantPlatform.deleteAccount(creator.user.id);
+  }
+});
+
 

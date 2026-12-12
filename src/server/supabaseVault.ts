@@ -18,6 +18,7 @@
  *   - Parameterized queries & sanitized error messages (never leaks DB passwords or API keys).
  */
 
+import crypto from 'node:crypto';
 import { Pool, type PoolConfig } from 'pg';
 import {
   mergeTenantPlatformSnapshotJson,
@@ -373,6 +374,7 @@ export class SupabaseHybridVault {
   private lastServersPullAt: number | null = null;
   private lastKnownAccountCount = 0;
   private lastKnownServerCount = 0;
+  private lastAccountsSnapshotHash: string | null = null;
   private lastError: string | null = null;
   private needsSqlSetup = false;
   private lastAccountsPullFailed = false;
@@ -550,6 +552,10 @@ export class SupabaseHybridVault {
         }
         const cnt = countTenantUsersInSnapshot(row.snapshot_json);
         this.lastKnownAccountCount = cnt;
+        this.lastAccountsSnapshotHash = crypto
+          .createHash('sha256')
+          .update(row.snapshot_json, 'utf8')
+          .digest('hex');
         return {
           ok: true,
           snapshotJson: row.snapshot_json,
@@ -584,6 +590,10 @@ export class SupabaseHybridVault {
           }
           const cnt = countTenantUsersInSnapshot(row.snapshot_json);
           this.lastKnownAccountCount = cnt;
+          this.lastAccountsSnapshotHash = crypto
+            .createHash('sha256')
+            .update(row.snapshot_json, 'utf8')
+            .digest('hex');
           return {
             ok: true,
             snapshotJson: row.snapshot_json,
@@ -624,6 +634,23 @@ export class SupabaseHybridVault {
     }
 
     return await this.enqueueWrite(async () => {
+      // Fast-path RAM guard: if local snapshot is byte-for-byte identical to the last
+      // confirmed pulled/pushed snapshot and no deletion was requested, skip pulling
+      // and re-uploading a 78MB JSON payload over HTTP/Postgres.
+      const localHash = crypto.createHash('sha256').update(localSnapshotJson, 'utf8').digest('hex');
+      if (
+        !options?.allowDeletion &&
+        !this.lastAccountsPullFailed &&
+        this.lastAccountsSnapshotHash &&
+        this.lastAccountsSnapshotHash === localHash
+      ) {
+        const userCount =
+          this.lastKnownAccountCount > 0
+            ? this.lastKnownAccountCount
+            : countTenantUsersInSnapshot(localSnapshotJson);
+        return { ok: true, mergedSnapshotJson: localSnapshotJson, userCount };
+      }
+
       // Read-Before-Write non-destructive merge so a fresh/restarted dyno NEVER erases Supabase users.
       // CRITICAL ANTI-WIPE GUARD: If pre-write read verification fails (!pulled.ok), ALWAYS abort
       // so a restarted dyno with 1 new signup can NEVER overwrite 12+ existing Bot Creator accounts!
@@ -636,15 +663,27 @@ export class SupabaseHybridVault {
         };
       }
 
-      const mergedJson = pulled.snapshotJson
+      const identicalToRemote = Boolean(pulled.snapshotJson && pulled.snapshotJson === localSnapshotJson);
+      const mergedJson = identicalToRemote
+        ? localSnapshotJson
+        : pulled.snapshotJson
         ? mergeTenantPlatformSnapshotJson(pulled.snapshotJson, localSnapshotJson, {
             allowDeletion: Boolean(options?.allowDeletion),
           })
         : localSnapshotJson;
+      // Release pulled string early so V8 can reclaim it before Postgres/REST network I/O
+      const pulledUserCount = pulled.userCount;
+      pulled.snapshotJson = null;
 
-      const userCount = countTenantUsersInSnapshot(mergedJson);
-      if (pulled.userCount > 0 && userCount === 0 && !options?.allowDeletion) {
-        return { ok: false, mergedSnapshotJson: pulled.snapshotJson || mergedJson, userCount: pulled.userCount };
+      const userCount = identicalToRemote ? pulledUserCount : countTenantUsersInSnapshot(mergedJson);
+      if (pulledUserCount > 0 && userCount === 0 && !options?.allowDeletion) {
+        return { ok: false, mergedSnapshotJson: mergedJson, userCount: pulledUserCount };
+      }
+
+      const mergedHash = crypto.createHash('sha256').update(mergedJson, 'utf8').digest('hex');
+      if (identicalToRemote && this.lastAccountsPushAt && this.lastAccountsSnapshotHash === mergedHash) {
+        this.lastKnownAccountCount = userCount;
+        return { ok: true, mergedSnapshotJson: mergedJson, userCount };
       }
 
       const now = Date.now();
@@ -728,6 +767,7 @@ export class SupabaseHybridVault {
           }
 
           this.lastAccountsPushAt = now;
+          this.lastAccountsSnapshotHash = mergedHash;
           this.lastKnownAccountCount = userCount;
           this.lastError = null;
           this.needsSqlSetup = false;
@@ -762,6 +802,7 @@ export class SupabaseHybridVault {
               }).catch(() => {});
             }
             this.lastAccountsPushAt = now;
+            this.lastAccountsSnapshotHash = mergedHash;
             this.lastKnownAccountCount = userCount;
             this.lastError = null;
             this.needsSqlSetup = false;

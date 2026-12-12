@@ -216,3 +216,47 @@ test('SupabaseHybridVault aborts pushBotAccounts and pushClusterServers whenever
   assert.equal(writeAttempts, 0, 'No write request may be issued when pullClusterServers fails');
 });
 
+test('SupabaseHybridVault.pushBotAccounts skips redundant writes when snapshot matches last pushed hash or remote copy', async () => {
+  const svc = new SupabaseHybridVault();
+  const fakeEnv = {
+    SUPABASE_URL: 'https://testproj.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-test-key',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const snap = JSON.stringify({
+    v: 1,
+    users: [{ id: 'u1', username: 'ali', email: 'ali@example.com', created_at: 1000, updated_at: 2000 }],
+    configs: [],
+    pages: [],
+    connections: [],
+    sessions: [],
+  });
+
+  let pullCalls = 0;
+  let writeCalls = 0;
+  svc.pullBotAccounts = async () => {
+    pullCalls++;
+    return { ok: true, snapshotJson: snap, userCount: 1, updatedAt: 2000 };
+  };
+  (svc as any).restRequest = async () => {
+    writeCalls++;
+    return { ok: true, status: 200, data: [], missingTable: false, errorText: '' };
+  };
+
+  // First push: remote already has exact same snapshot, so after recording hash it should still succeed cleanly
+  const first = await svc.pushBotAccounts(snap, { env: fakeEnv });
+  assert.equal(first.ok, true);
+  assert.equal(first.userCount, 1);
+
+  const pullsAfterFirst = pullCalls;
+  const writesAfterFirst = writeCalls;
+
+  // Second push with identical snapshot: must short-circuit with 0 extra pulls and 0 extra writes!
+  const second = await svc.pushBotAccounts(snap, { env: fakeEnv });
+  assert.equal(second.ok, true);
+  assert.equal(second.userCount, 1);
+  assert.equal(pullCalls, pullsAfterFirst, 'Identical snapshot must skip redundant remote pull');
+  assert.equal(writeCalls, writesAfterFirst, 'Identical snapshot must skip redundant remote write');
+});
+
+

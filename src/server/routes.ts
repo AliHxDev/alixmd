@@ -2121,13 +2121,7 @@ apiRouter.get('/admin/overview', requireAdminAuth, async (_req: Request, res: Re
   const totalConnectedAccounts = localDetails.length + remoteRegistered;
   const onlineSessionsCount = localActiveCount + remoteActive;
 
-  const allTenants = tenantPlatform.listAllTenantRecordsForAdmin();
-  const tenantPairedSet = new Set<string>();
-  for (const t of allTenants) {
-    if (t.whatsappNumber) tenantPairedSet.add(t.whatsappNumber);
-    if (t.connectedPhone) tenantPairedSet.add(t.connectedPhone);
-    for (const p of t.pairedPhones) tenantPairedSet.add(p);
-  }
+  const tenantSummary = tenantPlatform.getAdminTenantCountsSummary();
 
   res.json({
     success: true,
@@ -2138,8 +2132,8 @@ apiRouter.get('/admin/overview', requireAdminAuth, async (_req: Request, res: Re
       totalCategories: categories.length,
       totalConnectedAccounts,
       onlineSessionsCount,
-      totalCreatedBots: allTenants.length,
-      totalTenantPairedPhones: tenantPairedSet.size,
+      totalCreatedBots: tenantSummary.totalCreatedBots,
+      totalTenantPairedPhones: tenantSummary.totalTenantPairedPhones,
       clusterTotalServers: 1 + workers.length,
       clusterOnlineServers: 1 + onlineWorkers.length,
       clusterOutOfSyncCount: onlineWorkers.filter((w) => w.inSync === false).length,

@@ -1600,6 +1600,45 @@ export class TenantPlatformService {
     return safe;
   }
 
+  public getAdminTenantCountsSummary(): {
+    totalCreatedBots: number;
+    totalTenantPairedPhones: number;
+  } {
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT
+             b.whatsapp_number AS whatsapp_number,
+             b.whatsapp_config_json AS whatsapp_config_json,
+             c.connected_phone AS connected_phone
+           FROM tenant_users u
+           LEFT JOIN bot_configurations b ON b.user_id = u.id
+           LEFT JOIN connection_records c ON c.user_id = u.id`
+        )
+        .all() as Array<Record<string, any>>;
+      const pairedSet = new Set<string>();
+      for (const row of rows) {
+        const ownerNum = String(row.whatsapp_number || '').replace(/\D/g, '');
+        const connNum = String(row.connected_phone || '').replace(/\D/g, '');
+        if (ownerNum) pairedSet.add(ownerNum);
+        if (connNum) pairedSet.add(connNum);
+        const cfgJson = parseWhatsappConfigJson(row.whatsapp_config_json);
+        if (Array.isArray(cfgJson.pairedPhones)) {
+          for (const p of cfgJson.pairedPhones) {
+            const cleanP = String(p || '').replace(/\D/g, '');
+            if (cleanP) pairedSet.add(cleanP);
+          }
+        }
+      }
+      return {
+        totalCreatedBots: rows.length,
+        totalTenantPairedPhones: pairedSet.size,
+      };
+    } catch {
+      return { totalCreatedBots: 0, totalTenantPairedPhones: 0 };
+    }
+  }
+
   public listAllTenantRecordsForAdmin(): AdminTenantRecordSummary[] {
     try {
       const rows = this.db
@@ -1612,7 +1651,7 @@ export class TenantPlatformService {
              b.bot_name AS bot_name,
              b.owner_name AS owner_name,
              b.description AS description,
-             b.logo_url AS logo_url,
+             CASE WHEN b.logo_url LIKE 'data:%' AND LENGTH(b.logo_url) > 32768 THEN '/api/tenants/logo/' || u.id ELSE b.logo_url END AS logo_url,
              b.whatsapp_number AS whatsapp_number,
              b.connection_method AS connection_method,
              b.whatsapp_config_json AS whatsapp_config_json,
@@ -1624,7 +1663,7 @@ export class TenantPlatformService {
              b.wizard_completed AS wizard_completed,
              b.created_at AS bot_created_at,
              b.updated_at AS bot_updated_at,
-             p.logo_url AS page_logo_url,
+             CASE WHEN p.logo_url LIKE 'data:%' AND LENGTH(p.logo_url) > 32768 THEN '/api/tenants/logo/' || u.id ELSE p.logo_url END AS page_logo_url,
              c.connection_status AS connection_status,
              c.connected_phone AS connected_phone,
              c.routed_node AS routed_node,
@@ -2882,10 +2921,28 @@ export class TenantPlatformService {
 export const tenantPlatform = new TenantPlatformService();
 
 let tenantSnapshotSyncPending = false;
+let tenantSnapshotDirty = false;
 
-export function flushTenantSnapshotToDbNow(): void {
+export function markTenantSnapshotClean(): void {
+  tenantSnapshotDirty = false;
+  tenantSnapshotSyncPending = false;
+}
+
+export function flushTenantSnapshotToDbNow(force = false): void {
+  const wasPending = tenantSnapshotSyncPending;
+  const wasDirty = tenantSnapshotDirty;
   tenantSnapshotSyncPending = false;
   try {
+    if (!force && !wasPending && !wasDirty) {
+      const existingRaw = botDb.getSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY);
+      if (existingRaw && existingRaw.length > 2) {
+        return;
+      }
+      if (tenantPlatform.getTenantUserCount() === 0 && !tenantPlatform.didExplicitlyClearAllTenants()) {
+        return;
+      }
+    }
+
     const snap = tenantPlatform.exportPlatformSnapshotJson();
     const exportedUserCount = countTenantUsersInSnapshot(snap);
 
@@ -2895,15 +2952,18 @@ export function flushTenantSnapshotToDbNow(): void {
         // Never let an empty/unhydrated container overwrite populated Bot Creator records in bot_settings!
         // Instead, hydrate local SQLite tables immediately from the preserved snapshot.
         tenantPlatform.restorePlatformSnapshotJson(existingRaw);
+        tenantSnapshotDirty = false;
         return;
       }
       // When genuinely empty on a fresh container boot, do NOT stamp Date.now() in bot_settings_timestamps_v1
       // so a subsequent Cloud Vault restore is never rejected as "older than local"!
       botDb.updateSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY, snap, { skipTimestamp: true });
+      tenantSnapshotDirty = false;
       return;
     }
 
     botDb.updateSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY, snap);
+    tenantSnapshotDirty = false;
   } catch {}
 }
 
@@ -2915,8 +2975,10 @@ try {
   }
   botDb.setOnTenantSnapshotRestored((json) => {
     tenantPlatform.restorePlatformSnapshotJson(json);
+    tenantSnapshotDirty = false;
   });
   tenantPlatform.setOnMutate(() => {
+    tenantSnapshotDirty = true;
     if (tenantSnapshotSyncPending) return;
     tenantSnapshotSyncPending = true;
     // Defer full-table JSON snapshot export off the HTTP hot path so signup/login/saves reply in <30ms
@@ -3029,6 +3091,27 @@ export interface TenantRouterDependencies {
 
 export function createTenantRouter(deps: TenantRouterDependencies): Router {
   const router = Router();
+
+  // Serve creator logo on demand so /api/admin/tenants never serializes multi-MB base64 blobs in JSON
+  router.get('/logo/:userId', (req: Request, res: Response) => {
+    const userId = String(req.params.userId || '').trim();
+    if (!userId) return res.status(404).end();
+    const raw = tenantPlatform.resolveTenantLogoDataUrl(`tenant-logo://${userId}`);
+    if (!raw) return res.status(404).end();
+    if (raw.startsWith('data:')) {
+      const match = /^data:([^;]+);base64,(.+)$/s.exec(raw);
+      if (!match) return res.status(404).end();
+      const mime = match[1] || 'image/png';
+      const buf = Buffer.from(match[2], 'base64');
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      return res.send(buf);
+    }
+    if (raw.startsWith('http://') || raw.startsWith('https://') || raw.startsWith('/')) {
+      return res.redirect(302, raw);
+    }
+    return res.status(404).end();
+  });
 
   const buildPairedDevicesList = async (
     userId: string,
