@@ -4435,6 +4435,201 @@ test('.song recovers when first CDN URL returns 404, and .video delivers >90MB v
   }
 });
 
+test('.remini, .enhance, .hd, and .hdr enhance quoted, direct-captioned, view-once, and sticker images reliably without dead external APIs', async () => {
+  const fs = await import('fs');
+
+  const smallJpg = await sharp({
+    create: { width: 200, height: 150, channels: 3, background: { r: 45, g: 110, b: 195 } },
+  })
+    .jpeg({ quality: 75 })
+    .toBuffer();
+
+  const stickerWebp = await sharp({
+    create: { width: 128, height: 128, channels: 4, background: { r: 220, g: 80, b: 90, alpha: 0.5 } },
+  })
+    .webp()
+    .toBuffer();
+
+  const encJpg = await baileys.encryptedStream(smallJpg, 'image');
+  const encJpgBuf = fs.readFileSync(encJpg.encFilePath);
+  try { fs.unlinkSync(encJpg.encFilePath); } catch {}
+
+  const encSticker = await baileys.encryptedStream(stickerWebp, 'sticker');
+  const encStickerBuf = fs.readFileSync(encSticker.encFilePath);
+  try { fs.unlinkSync(encSticker.encFilePath); } catch {}
+
+  const server = http.createServer((req, res) => {
+    const buf = req.url?.includes('sticker') ? encStickerBuf : encJpgBuf;
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': buf.length });
+    res.end(buf);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as any;
+  const imgUrl = `http://127.0.0.1:${addr.port}/img.enc`;
+  const stickerUrl = `http://127.0.0.1:${addr.port}/sticker.enc`;
+
+  try {
+    const jid = '923002222222@s.whatsapp.net';
+
+    // 1. .remini replying to a quoted imageMessage -> sends to valid chatJid with upscaled HD JPEG
+    const { sock: sock1, sentMessages: msgs1 } = createMockSock('923000000001');
+    await handleCommand('.remini', {
+      sock: sock1,
+      senderName: 'Ali',
+      remoteJid: jid,
+      senderJid: jid,
+      rawMessage: {
+        key: { id: 'rem_1', remoteJid: jid, fromMe: false },
+        message: {
+          extendedTextMessage: {
+            text: '.remini',
+            contextInfo: {
+              stanzaId: 'q_img_1',
+              participant: jid,
+              quotedMessage: {
+                imageMessage: {
+                  url: imgUrl,
+                  mediaKey: encJpg.mediaKey,
+                  fileEncSha256: encJpg.fileEncSha256,
+                  fileSha256: encJpg.fileSha256,
+                  mimetype: 'image/jpeg',
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    const out1 = msgs1.find((m) => Buffer.isBuffer(m.content?.image));
+    assert.ok(out1, 'Expected .remini to send an enhanced image buffer');
+    assert.equal(out1.jid, jid, 'Expected .remini to send to exact remoteJid (never undefined)');
+    const meta1 = await sharp(out1.content.image).metadata();
+    assert.ok((meta1.width || 0) >= 600 && (meta1.height || 0) >= 450, `Expected 3x HD upscale, got ${meta1.width}x${meta1.height}`);
+
+    // 2. .enhance sent directly as caption on an imageMessage (no quotedMessage)
+    const { sock: sock2, sentMessages: msgs2 } = createMockSock('923000000001');
+    await handleCommand('.enhance', {
+      sock: sock2,
+      senderName: 'Ali',
+      remoteJid: jid,
+      senderJid: jid,
+      rawMessage: {
+        key: { id: 'enh_1', remoteJid: jid, fromMe: false },
+        message: {
+          imageMessage: {
+            caption: '.enhance',
+            url: imgUrl,
+            mediaKey: encJpg.mediaKey,
+            fileEncSha256: encJpg.fileEncSha256,
+            fileSha256: encJpg.fileSha256,
+            mimetype: 'image/jpeg',
+          },
+        },
+      },
+    });
+    const out2 = msgs2.find((m) => Buffer.isBuffer(m.content?.image));
+    assert.ok(out2, 'Expected direct captioned .enhance to send enhanced image buffer');
+    assert.equal(out2.jid, jid);
+    const meta2 = await sharp(out2.content.image).metadata();
+    assert.ok((meta2.width || 0) >= 600);
+
+    // 3. .hd replying to a View-Once wrapped imageMessage inside ephemeral chat
+    const { sock: sock3, sentMessages: msgs3 } = createMockSock('923000000001');
+    await handleCommand('.hd', {
+      sock: sock3,
+      senderName: 'Ali',
+      remoteJid: jid,
+      senderJid: jid,
+      rawMessage: {
+        key: { id: 'hd_1', remoteJid: jid, fromMe: false },
+        message: {
+          ephemeralMessage: {
+            message: {
+              extendedTextMessage: {
+                text: '.hd',
+                contextInfo: {
+                  stanzaId: 'q_vo_1',
+                  participant: jid,
+                  quotedMessage: {
+                    viewOnceMessageV2: {
+                      message: {
+                        imageMessage: {
+                          url: imgUrl,
+                          mediaKey: encJpg.mediaKey,
+                          fileEncSha256: encJpg.fileEncSha256,
+                          fileSha256: encJpg.fileSha256,
+                          mimetype: 'image/jpeg',
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    const out3 = msgs3.find((m) => Buffer.isBuffer(m.content?.image));
+    assert.ok(out3, `Expected .hd to send enhanced image buffer, got: ${JSON.stringify(msgs3.map((m) => m.content?.text))}`);
+    assert.equal(out3.jid, jid);
+    const meta3 = await sharp(out3.content.image).metadata();
+    assert.ok((meta3.width || 0) >= 600 && (meta3.height || 0) >= 450);
+
+    // 4. .hdr replying to a WebP stickerMessage -> enhances cleanly to HD JPEG
+    const { sock: sock4, sentMessages: msgs4 } = createMockSock('923000000001');
+    await handleCommand('.hdr', {
+      sock: sock4,
+      senderName: 'Ali',
+      remoteJid: jid,
+      senderJid: jid,
+      rawMessage: {
+        key: { id: 'hdr_1', remoteJid: jid, fromMe: false },
+        message: {
+          extendedTextMessage: {
+            text: '.hdr',
+            contextInfo: {
+              stanzaId: 'q_stk_1',
+              participant: jid,
+              quotedMessage: {
+                stickerMessage: {
+                  url: stickerUrl,
+                  mediaKey: encSticker.mediaKey,
+                  fileEncSha256: encSticker.fileEncSha256,
+                  fileSha256: encSticker.fileSha256,
+                  mimetype: 'image/webp',
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    const out4 = msgs4.find((m) => Buffer.isBuffer(m.content?.image));
+    assert.ok(out4, 'Expected .hdr on sticker to send enhanced JPEG image');
+    const meta4 = await sharp(out4.content.image).metadata();
+    assert.equal(meta4.format, 'jpeg');
+    assert.ok((meta4.width || 0) >= 384);
+
+    // 5. Missing image -> sends helpful prompt instead of crashing
+    const { sock: sock5, sentMessages: msgs5 } = createMockSock('923000000001');
+    await handleCommand('.remini', {
+      sock: sock5,
+      senderName: 'Ali',
+      remoteJid: jid,
+      senderJid: jid,
+      rawMessage: {
+        key: { id: 'rem_empty', remoteJid: jid, fromMe: false },
+        message: { conversation: '.remini' },
+      },
+    });
+    assert.ok(msgs5.some((m) => /reply to an image/i.test(String(m.content?.text || ''))));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+
 
 
 
