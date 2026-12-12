@@ -408,6 +408,9 @@ export async function githubRepoGetFile(
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+    if (res.status === 409 && /empty/i.test(errText)) {
+      return { exists: false, content: null, sha: null };
+    }
     throw new Error(`GitHub Repo GET ${relPath} failed (${res.status}): ${errText.slice(0, 140)}`);
   }
 

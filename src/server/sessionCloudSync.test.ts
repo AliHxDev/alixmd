@@ -10,7 +10,6 @@ import {
   encryptSettingsVaultAsync,
   decryptVaultPayload,
   selectEssentialAuthFiles,
-  resolveExplicitGistId,
   getVaultNodeScope,
   isVaultOwnedByAnotherNode,
   evaluateForeignVaultTakeover,
@@ -33,7 +32,6 @@ import {
   type MultiSessionVault,
   type SettingsVault,
 } from './sessionCloudSync.ts';
-import { supabaseGetVaultPayload } from './supabaseVault.ts';
 import { clearGitHubRepoVaultCaches } from './githubRepoVault.ts';
 
 test('selectEssentialAuthFiles preserves creds, Signal keys, LID mappings, and caps pre-keys cleanly', () => {
@@ -115,16 +113,25 @@ test('encryptVaultPayload and decryptVaultPayload round-trip primary + multiple 
   );
 });
 
-test('detectCloudVaultProvider picks upstash, github-gist, custom-url, or none deterministically', () => {
+test('detectCloudVaultProvider picks github-repo, custom-url, or none deterministically (ignoring legacy Supabase/Upstash vars)', () => {
   assert.equal(detectCloudVaultProvider({}), 'none');
   assert.equal(
     detectCloudVaultProvider({
+      SUPABASE_URL: 'https://demo.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_123',
       UPSTASH_REDIS_REST_URL: 'https://demo.upstash.io',
       UPSTASH_REDIS_REST_TOKEN: 'tok',
+      GITHUB_TOKEN: 'ghp_test123',
     }),
-    'upstash'
+    'none'
   );
-  assert.equal(detectCloudVaultProvider({ GITHUB_TOKEN: 'ghp_test123' }), 'github-gist');
+  assert.equal(
+    detectCloudVaultProvider({
+      GITHUB_TOKEN: 'ghp_test123',
+      GITHUB_BACKUP_REPO: 'owner/vault-repo',
+    }),
+    'github-repo'
+  );
   assert.equal(
     detectCloudVaultProvider({ SESSION_CLOUD_URL: 'https://kv.example.com/vault' }),
     'custom-url'
@@ -191,9 +198,7 @@ test('encryptVaultPayload and decryptVaultPayload preserve autoJoins and all bot
   assert.equal(restored.autoJoins?.[1].enabled, 0);
 });
 
-test('resolveExplicitGistId supports both SESSION_GIST_ID and GITHUB_GIST_ID, and worker nodes stay isolated from Primary vaults', () => {
-  assert.equal(resolveExplicitGistId({ SESSION_GIST_ID: 'gist_a' }), 'gist_a');
-  assert.equal(resolveExplicitGistId({ GITHUB_GIST_ID: 'gist_b' }), 'gist_b');
+test('worker nodes stay isolated from Primary vaults and preserve workerVaults', () => {
   assert.equal(getVaultNodeScope({}), 'primary');
   assert.equal(
     getVaultNodeScope({
@@ -260,305 +265,8 @@ test('resolveExplicitGistId supports both SESSION_GIST_ID and GITHUB_GIST_ID, an
   );
 });
 
-test('auto-migrates primary sessions, worker server sessions, & custom commands from GitHub Gist to Upstash Redis even if Redis already had default settings, and survives GITHUB_TOKEN removal', async () => {
-  // 1. Verify Redis encryption secret never depends on GITHUB_TOKEN
-  assert.equal(
-    resolveVaultEncryptionSecret(
-      {
-        UPSTASH_REDIS_REST_URL: 'https://demo.upstash.io',
-        UPSTASH_REDIS_REST_TOKEN: 'upstash_tok_999',
-        GITHUB_TOKEN: 'ghp_old_token_123',
-      },
-      'upstash'
-    ),
-    'upstash_tok_999'
-  );
-
-  assert.equal(hasMeaningfulVaultData(null), false);
-  assert.equal(
-    hasMeaningfulVaultData({
-      version: 1,
-      updatedAt: Date.now(),
-      primaryPhone: null,
-      sessions: {},
-      botSettings: { bot_name: 'DEFAULT' },
-    }),
-    false
-  );
-
-  // 2. End-to-end auto-migration test with mocked Upstash + GitHub Gist APIs
-  const legacyVault: MultiSessionVault = {
-    version: 1,
-    updatedAt: 1735000000000,
-    primaryPhone: '923402748529',
-    knownWorkerUrls: ['https://worker2-bot.herokuapp.com'],
-    sessions: {
-      '923402748529': {
-        phone: '923402748529',
-        role: 'primary',
-        userJid: '923402748529@s.whatsapp.net',
-        updatedAt: 1735000000000,
-        files: {
-          'creds.json': '{"registered":true,"me":{"id":"923402748529:1@s.whatsapp.net"}}',
-          'companion_mode.json': '{"mode":"android","updatedAt":1735000000000}',
-        },
-      },
-    },
-    workerVaults: {
-      'https://worker2-bot.herokuapp.com': {
-        workerUrl: 'https://worker2-bot.herokuapp.com',
-        updatedAt: 1735000000500,
-        sessions: {
-          '923112223334': {
-            phone: '923112223334',
-            role: 'primary',
-            userJid: '923112223334@s.whatsapp.net',
-            updatedAt: 1735000000500,
-            files: {
-              'creds.json': '{"registered":true,"me":{"id":"923112223334:1@s.whatsapp.net"}}',
-              'companion_mode.json': '{"mode":"android","updatedAt":1735000000500}',
-            },
-          },
-        },
-      },
-    },
-    customCommands: [
-      {
-        name: 'vipinfo',
-        description: 'Custom VIP command',
-        category: 'General',
-        response: 'Welcome VIP!',
-        aliases: 'vinfo',
-        enabled: 1,
-        source_code: null,
-        file_name: null,
-        is_js: 0,
-        created_at: 1735000000000,
-        updated_at: 1735000000000,
-      },
-    ],
-    botSettings: { bot_name: 'MR ALI MD', prefix: '.', cluster_worker_urls: 'https://worker2-bot.herokuapp.com' },
-  };
-
-  // Legacy vault was encrypted using old GITHUB_TOKEN (before Upstash Redis existed)
-  const legacyEncrypted = JSON.stringify(encryptVaultPayload(legacyVault, 'ghp_old_token_123'));
-
-  // Simulate user ALREADY adding Upstash Redis to Server 1 BEFORE deploying migration code:
-  // Redis already contains a factory-default snapshot with 0 sessions and default botSettings!
-  const preExistingDefaultRedisVault: MultiSessionVault = {
-    version: 1,
-    updatedAt: 1735000009000,
-    primaryPhone: null,
-    sessions: {},
-    botSettings: { bot_name: 'FACTORY DEFAULT', prefix: '!' },
-  };
-  const redisStore = new Map<string, string>([
-    [
-      'mr_ali_md:session_vault:v1',
-      JSON.stringify(encryptVaultPayload(preExistingDefaultRedisVault, 'upstash_tok_999')),
-    ],
-  ]);
-  let githubCalls = 0;
-
-  const origFetch = globalThis.fetch;
-  const origEnv = { ...process.env };
-  try {
-    process.env.UPSTASH_REDIS_REST_URL = 'https://demo-mig.upstash.io';
-    process.env.UPSTASH_REDIS_REST_TOKEN = 'upstash_tok_999';
-    process.env.GITHUB_TOKEN = 'ghp_old_token_123';
-    process.env.SESSION_GIST_ID = 'gist_legacy_1';
-    delete process.env.SESSION_ENCRYPTION_KEY;
-    delete process.env.ADMIN_PASSWORD;
-
-    (globalThis as any).fetch = async (url: string, init?: any) => {
-      const target = String(url);
-      if (target.startsWith('https://demo-mig.upstash.io/get/')) {
-        const key = decodeURIComponent(target.split('/get/')[1]);
-        return new Response(JSON.stringify({ result: redisStore.get(key) ?? null }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (target.startsWith('https://demo-mig.upstash.io/set/')) {
-        const key = decodeURIComponent(target.split('/set/')[1]);
-        redisStore.set(key, String(init?.body || ''));
-        return new Response(JSON.stringify({ result: 'OK' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (target.startsWith('https://api.github.com/gists/gist_legacy_1')) {
-        githubCalls++;
-        return new Response(
-          JSON.stringify({
-            id: 'gist_legacy_1',
-            files: {
-              'mr-ali-md-session-vault.enc.json': { content: legacyEncrypted },
-            },
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
-      throw new Error(`Unexpected fetch URL in test: ${target}`);
-    };
-
-    // Restart #1: Redis had factory-default botSettings + 0 sessions -> STILL auto-migrates EVERYTHING from GitHub Gist!
-    const svc1 = new SessionCloudSyncService();
-    const restored1 = await svc1.pullVault();
-    assert.ok(restored1, 'Expected auto-migrated vault from GitHub Gist');
-    assert.equal(restored1.primaryPhone, '923402748529');
-    assert.equal(restored1.customCommands?.[0]?.name, 'vipinfo');
-    assert.equal(restored1.botSettings?.bot_name, 'MR ALI MD');
-    assert.equal(
-      restored1.workerVaults?.['https://worker2-bot.herokuapp.com']?.sessions['923112223334']?.phone,
-      '923112223334',
-      'Expected worker server paired session to migrate into Upstash Redis'
-    );
-    assert.ok(restored1.migratedFromGistAt, 'Expected migratedFromGistAt marker to be stamped');
-    assert.equal(svc1.getStatus().lastMigratedFrom, 'github-gist');
-    assert.equal(redisStore.size, 1, 'Expected migrated vault to be persisted to Upstash Redis');
-    assert.equal(githubCalls, 1, 'Expected exactly 1 GitHub Gist read during migration');
-
-    // Restart #2: GITHUB_TOKEN is STILL set -> because migratedFromGistAt is stamped, 0 extra GitHub calls happen!
-    const svc2 = new SessionCloudSyncService();
-    const restored2 = await svc2.pullVault();
-    assert.ok(restored2);
-    assert.equal(githubCalls, 1, 'Expected zero repeat GitHub API calls once migratedFromGistAt is stamped');
-    assert.equal(svc2.getStatus().lastMigratedFrom, 'github-gist');
-
-    // Restart #3: User deletes GITHUB_TOKEN completely -> Redis alone restores primary + worker sessions with 0 GitHub calls!
-    delete process.env.GITHUB_TOKEN;
-    delete process.env.SESSION_GIST_ID;
-    const svc3 = new SessionCloudSyncService();
-    const restored3 = await svc3.pullVault();
-    assert.ok(restored3, 'Expected Redis vault to decrypt cleanly even after GITHUB_TOKEN is deleted');
-    assert.equal(restored3.primaryPhone, '923402748529');
-    assert.equal(
-      restored3.sessions['923402748529'].files['companion_mode.json'],
-      '{"mode":"android","updatedAt":1735000000000}'
-    );
-    assert.equal(
-      restored3.workerVaults?.['https://worker2-bot.herokuapp.com']?.sessions['923112223334']?.phone,
-      '923112223334'
-    );
-    assert.equal(restored3.customCommands?.[0]?.name, 'vipinfo');
-    assert.equal(svc3.getStatus().lastMigratedFrom, 'github-gist');
-    assert.equal(svc3.getStatus().migrationStatus, 'migrated');
-    assert.equal(githubCalls, 1, 'Expected zero GitHub API calls after GITHUB_TOKEN deletion');
-  } finally {
-    globalThis.fetch = origFetch;
-    for (const k of Object.keys(process.env)) {
-      if (!(k in origEnv)) delete process.env[k];
-    }
-    Object.assign(process.env, origEnv);
-  }
-});
-
-test('runManualGitHubGistMigration triggers live on-demand merge into Upstash Redis and sets migrationStatus=migrated', async () => {
-  const legacyVault: MultiSessionVault = {
-    version: 1,
-    updatedAt: 1735000001000,
-    primaryPhone: '923402748529',
-    sessions: {
-      '923402748529': {
-        phone: '923402748529',
-        role: 'primary',
-        updatedAt: 1735000001000,
-        files: { 'creds.json': '{"registered":true}' },
-      },
-    },
-    workerVaults: {
-      'https://node2.herokuapp.com': {
-        workerUrl: 'https://node2.herokuapp.com',
-        updatedAt: 1735000001000,
-        sessions: {
-          '923009998877': {
-            phone: '923009998877',
-            role: 'primary',
-            updatedAt: 1735000001000,
-            files: { 'creds.json': '{"registered":true}' },
-          },
-        },
-      },
-    },
-  };
-  const legacyEncrypted = JSON.stringify(encryptVaultPayload(legacyVault, 'ghp_manual_tok'));
-  const redisStore = new Map<string, string>();
-
-  const origFetch = globalThis.fetch;
-  const origEnv = { ...process.env };
-  try {
-    process.env.UPSTASH_REDIS_REST_URL = 'https://manual-mig.upstash.io';
-    process.env.UPSTASH_REDIS_REST_TOKEN = 'upstash_manual_tok';
-    process.env.GITHUB_TOKEN = 'ghp_manual_tok';
-    delete process.env.SESSION_GIST_ID;
-    delete process.env.ADMIN_PASSWORD;
-    delete process.env.SESSION_ENCRYPTION_KEY;
-
-    (globalThis as any).fetch = async (url: string, init?: any) => {
-      const target = String(url);
-      if (target.startsWith('https://manual-mig.upstash.io/get/')) {
-        const key = decodeURIComponent(target.split('/get/')[1]);
-        return new Response(JSON.stringify({ result: redisStore.get(key) ?? null }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (target.startsWith('https://manual-mig.upstash.io/set/')) {
-        const key = decodeURIComponent(target.split('/set/')[1]);
-        redisStore.set(key, String(init?.body || ''));
-        return new Response(JSON.stringify({ result: 'OK' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (target.startsWith('https://api.github.com/gists?per_page=100')) {
-        return new Response(
-          JSON.stringify([
-            {
-              id: 'discovered_gist_77',
-              description: 'MR ALI MD Multi-Session Encrypted Vault',
-              files: { 'mr-ali-md-session-vault.enc.json': {} },
-            },
-          ]),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
-      if (target === 'https://api.github.com/gists/discovered_gist_77') {
-        return new Response(
-          JSON.stringify({
-            id: 'discovered_gist_77',
-            files: {
-              'mr-ali-md-session-vault.enc.json': { content: legacyEncrypted },
-            },
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
-      throw new Error(`Unexpected fetch URL: ${target}`);
-    };
-
-    const svc = new SessionCloudSyncService();
-    assert.equal(svc.getStatus().hasLegacyGitHubToken, true);
-    assert.equal(svc.getStatus().migrationStatus, 'pending');
-
-    const res = await svc.runManualGitHubGistMigration();
-    assert.equal(res.migrated, true);
-    assert.equal(res.sessionCount, 1);
-    assert.equal(res.workerSessionCount, 1);
-    assert.equal(svc.getStatus().migrationStatus, 'migrated');
-    assert.equal(svc.getStatus().lastMigratedFrom, 'github-gist');
-    assert.ok(svc.getStatus().migrationMessage?.includes('1 worker session'));
-  } finally {
-    globalThis.fetch = origFetch;
-    for (const k of Object.keys(process.env)) {
-      if (!(k in origEnv)) delete process.env[k];
-    }
-    Object.assign(process.env, origEnv);
-  }
-});
-
-test('SettingsVault pushes and pulls independently via Upstash Redis, and Primary fallback URL does not falsely flip Primary to Worker', async () => {
+test('SettingsVault pushes and pulls autovv/antilink/antisticker/autostatus & group schedules independently via GitHub Repo, and Primary fallback URL does not falsely flip Primary to Worker', async () => {
+  clearGitHubRepoVaultCaches();
   const realOwnerVault: MultiSessionVault = {
     version: 1,
     updatedAt: Date.now(),
@@ -569,7 +277,6 @@ test('SettingsVault pushes and pulls independently via Upstash Redis, and Primar
     sessions: {},
   };
 
-  // Primary without APP_URL/HEROKU_APP_NAME using DEFAULT_FALLBACK_RENDER_URL must NOT falsely flip to worker
   assert.equal(
     isVaultOwnedByAnotherNode(realOwnerVault, {
       selfUrl: DEFAULT_FALLBACK_RENDER_URL,
@@ -579,7 +286,6 @@ test('SettingsVault pushes and pulls independently via Upstash Redis, and Primar
     }),
     false
   );
-  // Upgrading / redeploying primary on a new AI Studio preview container (.run.app / ais-dev-*) must NOT falsely flip to worker
   assert.equal(
     isVaultOwnedByAnotherNode(realOwnerVault, {
       selfUrl: 'https://ais-dev-newaccount-123.asia-southeast1.run.app',
@@ -589,7 +295,6 @@ test('SettingsVault pushes and pulls independently via Upstash Redis, and Primar
     }),
     false
   );
-  // Real worker URL MUST still be isolated as worker
   assert.equal(
     isVaultOwnedByAnotherNode(realOwnerVault, {
       selfUrl: 'https://worker2-node.herokuapp.com',
@@ -600,32 +305,47 @@ test('SettingsVault pushes and pulls independently via Upstash Redis, and Primar
     true
   );
 
-  const redisStore = new Map<string, string>();
+  const repoFiles = new Map<string, { content: string; sha: string }>();
+  let shaSeq = 1;
   const origFetch = globalThis.fetch;
   const origEnv = { ...process.env };
   try {
-    process.env.UPSTASH_REDIS_REST_URL = 'https://settings-vault.upstash.io';
-    process.env.UPSTASH_REDIS_REST_TOKEN = 'settings_tok_123';
-    delete process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = 'ghp_settings_vault_tok_123';
+    process.env.GITHUB_BACKUP_REPO = 'alixowner/settings-vault-test';
     delete process.env.ADMIN_PASSWORD;
     delete process.env.SESSION_ENCRYPTION_KEY;
 
     (globalThis as any).fetch = async (url: string, init?: any) => {
       const target = String(url);
-      if (target.startsWith('https://settings-vault.upstash.io/get/')) {
-        const key = decodeURIComponent(target.split('/get/')[1]);
-        return new Response(JSON.stringify({ result: redisStore.get(key) ?? null }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+      const method = String(init?.method || 'GET').toUpperCase();
+      if (target === 'https://api.github.com/repos/alixowner/settings-vault-test' && method === 'GET') {
+        return new Response(JSON.stringify({ private: true, default_branch: 'main' }), { status: 200 });
       }
-      if (target.startsWith('https://settings-vault.upstash.io/set/')) {
-        const key = decodeURIComponent(target.split('/set/')[1]);
-        redisStore.set(key, String(init?.body || ''));
-        return new Response(JSON.stringify({ result: 'OK' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+      const match = target.match(/\/contents\/([^?]+)/);
+      if (match) {
+        const filePath = decodeURIComponent(match[1]);
+        if (method === 'GET') {
+          const item = repoFiles.get(filePath);
+          if (!item) return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+          return new Response(
+            JSON.stringify({
+              sha: item.sha,
+              content: Buffer.from(item.content, 'utf-8').toString('base64'),
+              encoding: 'base64',
+            }),
+            { status: 200 }
+          );
+        }
+        if (method === 'PUT') {
+          const body = JSON.parse(String(init?.body || '{}'));
+          const decoded = Buffer.from(body.content, 'base64').toString('utf-8');
+          const nextSha = `ssha_${shaSeq++}`;
+          repoFiles.set(filePath, { content: decoded, sha: nextSha });
+          return new Response(
+            JSON.stringify({ content: { sha: nextSha }, commit: { sha: `c_${nextSha}` } }),
+            { status: 200 }
+          );
+        }
       }
       throw new Error(`Unexpected fetch URL: ${target}`);
     };
@@ -640,6 +360,11 @@ test('SettingsVault pushes and pulls independently via Upstash Redis, and Primar
       botSettings: {
         bot_name: 'VIP SAVED',
         prefix: '!',
+        auto_view_once: 'true',
+        auto_status_view: 'true',
+        anti_link: 'true',
+        anti_sticker: 'true',
+        group_moderation_store_json: JSON.stringify({ '120363000@g.us': { antilink: true, antisticker: true } }),
         bot_mode_session_923001112233: 'private',
         session_prefs_923001112233: JSON.stringify({
           autoViewOnce: true,
@@ -650,13 +375,16 @@ test('SettingsVault pushes and pulls independently via Upstash Redis, and Primar
       },
       settingTimestamps: {
         bot_name: 1750000000000,
+        auto_view_once: 1750000000200,
+        anti_link: 1750000000300,
+        anti_sticker: 1750000000400,
         bot_mode_session_923001112233: 1750000000500,
         session_prefs_923001112233: 1750000000600,
       },
     };
     const pushed = await svc1.pushSettingsVault(sv);
     assert.equal(pushed, true);
-    assert.ok(redisStore.has('mr_ali_md:session_vault:v1:settings'));
+    assert.ok(repoFiles.has('alix-vault/settings-primary.enc.json'));
 
     // Fresh service on simulated container restart pulls SettingsVault cleanly
     const svc2 = new SessionCloudSyncService();
@@ -664,6 +392,9 @@ test('SettingsVault pushes and pulls independently via Upstash Redis, and Primar
     assert.ok(pulled);
     assert.equal(svc2.didLastSettingsPullFail(), false);
     assert.equal(pulled?.botSettings?.bot_name, 'VIP SAVED');
+    assert.equal(pulled?.botSettings?.auto_view_once, 'true');
+    assert.equal(pulled?.botSettings?.anti_link, 'true');
+    assert.equal(pulled?.botSettings?.anti_sticker, 'true');
     assert.equal(pulled?.botSettings?.bot_mode_session_923001112233, 'private');
     assert.equal(pulled?.settingTimestamps?.session_prefs_923001112233, 1750000000600);
   } finally {
@@ -672,6 +403,7 @@ test('SettingsVault pushes and pulls independently via Upstash Redis, and Primar
       if (!(k in origEnv)) delete process.env[k];
     }
     Object.assign(process.env, origEnv);
+    clearGitHubRepoVaultCaches();
   }
 });
 
@@ -786,15 +518,13 @@ test('evaluateCloudVaultPushSafety blocks empty vault overwrites during boot, sh
 });
 
 test('pullVault and pullSettingsVault mark pull failed when remote encrypted envelope cannot be decrypted (never overwriting populated vaults)', async () => {
-  const prevUrl = process.env.UPSTASH_REDIS_REST_URL;
-  const prevToken = process.env.UPSTASH_REDIS_REST_TOKEN;
-  const prevEncKey = process.env.SESSION_ENCRYPTION_KEY;
-  const prevAdminPass = process.env.ADMIN_PASSWORD;
+  clearGitHubRepoVaultCaches();
+  const prevEnv = { ...process.env };
   const prevFetch = globalThis.fetch;
 
   try {
-    process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.example.test';
-    process.env.UPSTASH_REDIS_REST_TOKEN = 'upstash-token-new';
+    process.env.GITHUB_TOKEN = 'ghp_decrypt_fail_tok_123';
+    process.env.GITHUB_BACKUP_REPO = 'alixowner/decrypt-fail-test';
     process.env.SESSION_ENCRYPTION_KEY = 'new-wrong-key-after-change';
     process.env.ADMIN_PASSWORD = 'different-password';
 
@@ -815,14 +545,42 @@ test('pullVault and pullSettingsVault mark pull failed when remote encrypted env
       },
       'old-secret-before-change'
     );
+    const originalSettings = await encryptSettingsVaultAsync(
+      {
+        version: 1,
+        updatedAt: Date.now(),
+        botSettings: { bot_name: 'MY SAVED BOT', anti_link: 'true' },
+      },
+      'old-secret-before-change'
+    );
 
-    globalThis.fetch = (async () =>
-      ({
-        ok: true,
-        status: 200,
-        json: async () => ({ result: JSON.stringify(originalVault) }),
-        text: async () => JSON.stringify(originalVault),
-      }) as any) as typeof fetch;
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url === 'https://api.github.com/repos/alixowner/decrypt-fail-test') {
+        return new Response(JSON.stringify({ private: true, default_branch: 'main' }), { status: 200 });
+      }
+      if (url.includes('settings-primary.enc.json')) {
+        return new Response(
+          JSON.stringify({
+            sha: 'sha_s_1',
+            content: Buffer.from(JSON.stringify(originalSettings), 'utf-8').toString('base64'),
+            encoding: 'base64',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('vault-primary.enc.json')) {
+        return new Response(
+          JSON.stringify({
+            sha: 'sha_v_1',
+            content: Buffer.from(JSON.stringify(originalVault), 'utf-8').toString('base64'),
+            encoding: 'base64',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch;
 
     const svc = new SessionCloudSyncService();
     const pulled = await svc.pullVault();
@@ -852,14 +610,11 @@ test('pullVault and pullSettingsVault mark pull failed when remote encrypted env
     assert.equal(decision.reason, 'initial_pull_failed_empty_local');
   } finally {
     globalThis.fetch = prevFetch;
-    if (prevUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL;
-    else process.env.UPSTASH_REDIS_REST_URL = prevUrl;
-    if (prevToken === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN;
-    else process.env.UPSTASH_REDIS_REST_TOKEN = prevToken;
-    if (prevEncKey === undefined) delete process.env.SESSION_ENCRYPTION_KEY;
-    else process.env.SESSION_ENCRYPTION_KEY = prevEncKey;
-    if (prevAdminPass === undefined) delete process.env.ADMIN_PASSWORD;
-    else process.env.ADMIN_PASSWORD = prevAdminPass;
+    for (const k of Object.keys(process.env)) {
+      if (!(k in prevEnv)) delete process.env[k];
+    }
+    Object.assign(process.env, prevEnv);
+    clearGitHubRepoVaultCaches();
   }
 });
 
@@ -946,11 +701,11 @@ test('sub-second pairing sync delays and default-password legacy vault recovery 
   const envelope = encryptVaultPayload(vault, 'admin123');
   const candidates = getCandidateVaultDecryptionSecrets(
     {
-      SUPABASE_URL: 'https://demo.supabase.co',
-      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_new_key',
+      GITHUB_TOKEN: 'ghp_repo_secret',
+      GITHUB_BACKUP_REPO: 'owner/repo',
       ADMIN_PASSWORD: 'MyNewRotatedPassword99',
     },
-    'supabase'
+    'github-repo'
   );
   const recovered = decryptVaultWithFallbackSecrets(envelope, candidates);
   assert.ok(recovered, 'Should recover vault originally encrypted with default app.json password');
@@ -1415,17 +1170,14 @@ test('probeVaultOwnerHealth returns false on self-ping matching instanceId to pr
   }
 });
 
-test('pullVaultWithRetry & pullSettingsVaultWithRetry recover automatically after transient startup network/503 failure', async () => {
+test('pullVaultWithRetry & pullSettingsVaultWithRetry recover automatically after transient startup network/503 failure on GitHub Repo', async () => {
+  clearGitHubRepoVaultCaches();
   const originalFetch = globalThis.fetch;
   const savedEnv = { ...process.env };
   try {
-    process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.example.com';
-    process.env.UPSTASH_REDIS_REST_TOKEN = 'retry-test-token';
-    delete process.env.SUPABASE_URL;
-    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
-    delete process.env.DATABASE_URL;
-    delete process.env.SUPABASE_DB_URL;
-    delete process.env.ADMIN_PASSWORD;
+    process.env.GITHUB_TOKEN = 'ghp_retry_test_token';
+    process.env.GITHUB_BACKUP_REPO = 'alixowner/retry-test-vault';
+    process.env.ADMIN_PASSWORD = 'retry-admin-password';
     delete process.env.SESSION_ENCRYPTION_KEY;
 
     const sampleVault: MultiSessionVault = {
@@ -1450,33 +1202,46 @@ test('pullVaultWithRetry & pullSettingsVaultWithRetry recover automatically afte
       botSettings: { bot_name: 'RECOVERED BOT', cluster_worker_urls: 'https://worker-retry.herokuapp.com' },
     };
 
-    const encryptedMain = JSON.stringify(encryptVaultPayload(sampleVault, 'retry-test-token'));
-    const encryptedSettings = JSON.stringify(
-      await encryptSettingsVaultAsync(sampleSettings, 'retry-test-token')
-    );
+    const secret = resolveVaultEncryptionSecret(process.env, 'github-repo');
+    const encryptedMain = JSON.stringify(encryptVaultPayload(sampleVault, secret));
+    const encryptedSettings = JSON.stringify(await encryptSettingsVaultAsync(sampleSettings, secret));
 
     let mainCalls = 0;
     let settingsCalls = 0;
     globalThis.fetch = (async (input: any) => {
       const url = String(input);
-      if (url.includes('settings')) {
+      if (url === 'https://api.github.com/repos/alixowner/retry-test-vault') {
+        return new Response(JSON.stringify({ private: true, default_branch: 'main' }), { status: 200 });
+      }
+      if (url.includes('settings-primary.enc.json')) {
         settingsCalls++;
         if (settingsCalls === 1) {
           return new Response('Service Unavailable', { status: 503 });
         }
-        return new Response(JSON.stringify({ result: encryptedSettings }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return new Response(
+          JSON.stringify({
+            sha: 's_1',
+            content: Buffer.from(encryptedSettings, 'utf-8').toString('base64'),
+            encoding: 'base64',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
       }
-      mainCalls++;
-      if (mainCalls === 1) {
-        return new Response('Bad Gateway', { status: 502 });
+      if (url.includes('vault-primary.enc.json')) {
+        mainCalls++;
+        if (mainCalls === 1) {
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        return new Response(
+          JSON.stringify({
+            sha: 'v_1',
+            content: Buffer.from(encryptedMain, 'utf-8').toString('base64'),
+            encoding: 'base64',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
       }
-      return new Response(JSON.stringify({ result: encryptedMain }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return new Response('Not Found', { status: 404 });
     }) as typeof fetch;
 
     const svc = new SessionCloudSyncService();
@@ -1494,40 +1259,7 @@ test('pullVaultWithRetry & pullSettingsVaultWithRetry recover automatically afte
   } finally {
     globalThis.fetch = originalFetch;
     process.env = savedEnv;
-  }
-});
-
-test('supabaseGetVaultPayload throws on generic proxy HTTP 404 (keeping write-protection active) while still detecting genuine PGRST205 missing table', async () => {
-  const originalFetch = globalThis.fetch;
-  const mockEnv: NodeJS.ProcessEnv = {
-    SUPABASE_URL: 'https://demo-proxy-test.supabase.co',
-    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_proxy_test_key',
-  };
-  try {
-    // 1. Generic CDN/proxy 404 (e.g. Supabase project waking up / transient gateway error) -> MUST THROW!
-    globalThis.fetch = (async () =>
-      new Response('<html>404 Not Found - nginx</html>', { status: 404 })) as typeof fetch;
-
-    await assert.rejects(
-      () => supabaseGetVaultPayload('mr_ali_md:session_vault:v1', mockEnv, 3000),
-      /Supabase GET failed \(404\)/
-    );
-
-    // 2. Authentic PostgREST PGRST205 missing table -> returns needsTableSetup=true cleanly
-    globalThis.fetch = (async () =>
-      new Response(
-        JSON.stringify({
-          code: 'PGRST205',
-          message: "Could not find the table 'public.alix_cloud_vault' in the schema cache",
-        }),
-        { status: 404, headers: { 'Content-Type': 'application/json' } }
-      )) as typeof fetch;
-
-    const missingRes = await supabaseGetVaultPayload('mr_ali_md:session_vault:v1', mockEnv, 3000);
-    assert.equal(missingRes.needsTableSetup, true);
-    assert.equal(missingRes.payload, null);
-  } finally {
-    globalThis.fetch = originalFetch;
+    clearGitHubRepoVaultCaches();
   }
 });
 
@@ -1553,30 +1285,26 @@ test('mergeProtectedBotSettings honors newer local timestamp edits while preserv
   assert.equal(res.botSettings.owner_name, 'Real Owner');
 });
 
-test('detectCloudVaultProvider prioritizes supabase -> github-repo -> upstash -> github-gist -> custom-url', () => {
-  assert.equal(
-    detectCloudVaultProvider({
-      SUPABASE_URL: 'https://demo.supabase.co',
-      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_123',
-      GITHUB_TOKEN: 'ghp_123',
-      GITHUB_BACKUP_REPO: 'user/vault',
-    }),
-    'supabase'
-  );
+test('detectCloudVaultProvider prioritizes github-repo -> custom-url -> none exclusively', () => {
   assert.equal(
     detectCloudVaultProvider({
       GITHUB_TOKEN: 'ghp_123',
       GITHUB_BACKUP_REPO: 'user/vault',
-      UPSTASH_REDIS_REST_URL: 'https://demo.upstash.io',
-      UPSTASH_REDIS_REST_TOKEN: 'tok_123',
+      SESSION_CLOUD_URL: 'https://kv.example.com/vault',
     }),
     'github-repo'
   );
   assert.equal(
     detectCloudVaultProvider({
+      SESSION_CLOUD_URL: 'https://kv.example.com/vault',
+    }),
+    'custom-url'
+  );
+  assert.equal(
+    detectCloudVaultProvider({
       GITHUB_TOKEN: 'ghp_123',
     }),
-    'github-gist'
+    'none'
   );
 });
 
@@ -1704,91 +1432,25 @@ test('GitHub Private Repo Vault round-trip encrypts payload, writes non-secret m
   }
 });
 
-test('Dual-Mirror redundancy writes to both Supabase & GitHub Repo and recovers automatically when Supabase fails', async () => {
+test('GitHub Private Repo Vault automatically falls back to legacy vault/ path when GITHUB_BACKUP_PATH is unset', async () => {
   clearGitHubRepoVaultCaches();
   const savedEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
 
   const repoFiles = new Map<string, { content: string; sha: string }>();
-  let supabaseRows = new Map<string, string>();
-  let supabaseDown = false;
-  let shaSeq = 1;
 
   try {
-    process.env.SUPABASE_URL = 'https://dual-mirror-test.supabase.co';
-    process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_dual_mirror_key';
-    process.env.GITHUB_TOKEN = 'ghp_dual_mirror_token_456';
-    process.env.GITHUB_BACKUP_REPO = 'alixowner/alixbot-mirror';
-    process.env.ADMIN_PASSWORD = 'dual-mirror-admin-pass';
+    process.env.GITHUB_TOKEN = 'ghp_legacy_vault_path_tok';
+    process.env.GITHUB_BACKUP_REPO = 'alixowner/alixbot-legacy-path';
+    process.env.ADMIN_PASSWORD = 'legacy-path-admin-pass';
+    delete process.env.GITHUB_BACKUP_PATH;
 
-    globalThis.fetch = (async (input: any, init?: RequestInit) => {
-      const url = String(input);
-      const method = (init?.method || 'GET').toUpperCase();
-
-      // Supabase REST mock
-      if (url.startsWith('https://dual-mirror-test.supabase.co/rest/v1/')) {
-        if (supabaseDown) {
-          return new Response('Supabase Paused / 503', { status: 503 });
-        }
-        if (method === 'POST') {
-          const payload = JSON.parse(String(init?.body || '{}'));
-          const row = Array.isArray(payload) ? payload[0] : payload;
-          if (row?.vault_key && row?.payload) {
-            supabaseRows.set(row.vault_key, row.payload);
-          }
-          return new Response(JSON.stringify([row]), { status: 201 });
-        }
-        if (method === 'GET') {
-          const keyMatch = url.match(/vault_key=eq\.([^&]+)/);
-          const key = keyMatch ? decodeURIComponent(keyMatch[1]) : '';
-          const payload = supabaseRows.get(key);
-          return new Response(JSON.stringify(payload ? [{ payload }] : []), { status: 200 });
-        }
-      }
-
-      // GitHub Repo API mock
-      if (url === 'https://api.github.com/repos/alixowner/alixbot-mirror' && method === 'GET') {
-        return new Response(JSON.stringify({ private: true, default_branch: 'main' }), { status: 200 });
-      }
-      const ghMatch = url.match(/\/contents\/([^?]+)/);
-      if (ghMatch) {
-        const filePath = decodeURIComponent(ghMatch[1]);
-        if (method === 'GET') {
-          const item = repoFiles.get(filePath);
-          if (!item) return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
-          return new Response(
-            JSON.stringify({
-              sha: item.sha,
-              content: Buffer.from(item.content, 'utf-8').toString('base64'),
-              encoding: 'base64',
-            }),
-            { status: 200 }
-          );
-        }
-        if (method === 'PUT') {
-          const body = JSON.parse(String(init?.body || '{}'));
-          const decoded = Buffer.from(body.content, 'base64').toString('utf-8');
-          const nextSha = `msha_${shaSeq++}`;
-          repoFiles.set(filePath, { content: decoded, sha: nextSha });
-          return new Response(
-            JSON.stringify({ content: { sha: nextSha }, commit: { sha: `mcommit_${nextSha}` } }),
-            { status: 200 }
-          );
-        }
-      }
-
-      return new Response('Not Found', { status: 404 });
-    }) as typeof fetch;
-
-    const svc = new SessionCloudSyncService();
-    assert.equal(svc.getProvider(), 'supabase');
-    assert.equal(svc.getStatus().githubMirrorConfigured, true);
-
-    const vault: MultiSessionVault = {
+    const secret = resolveVaultEncryptionSecret(process.env, 'github-repo');
+    const legacyVault: MultiSessionVault = {
       version: 1,
       updatedAt: 1766000000000,
       primaryPhone: '923445556677',
-      knownWorkerUrls: ['https://worker-dual.herokuapp.com'],
+      knownWorkerUrls: ['https://worker-legacy.herokuapp.com'],
       sessions: {
         '923445556677': {
           phone: '923445556677',
@@ -1797,25 +1459,63 @@ test('Dual-Mirror redundancy writes to both Supabase & GitHub Repo and recovers 
           files: { 'creds.json': '{"registered":true}' },
         },
       },
-      botSettings: { bot_name: 'DUAL MIRROR BOT' },
+      botSettings: { bot_name: 'LEGACY FOLDER BOT', anti_link: 'true' },
+    };
+    const legacySettings: SettingsVault = {
+      version: 1,
+      updatedAt: 1766000000000,
+      knownWorkerUrls: ['https://worker-legacy.herokuapp.com'],
+      botSettings: { bot_name: 'LEGACY FOLDER BOT', anti_link: 'true' },
     };
 
-    const ok = await svc.pushVault(vault);
-    assert.equal(ok, true);
-    assert.ok(supabaseRows.size > 0, 'Primary Supabase must receive vault');
-    assert.ok(repoFiles.has('alix-vault/vault-primary.enc.json'), 'GitHub Repo Mirror must ALSO receive vault');
+    repoFiles.set('vault/vault-primary.enc.json', {
+      content: JSON.stringify(encryptVaultPayload(legacyVault, secret)),
+      sha: 'l_sha_1',
+    });
+    repoFiles.set('vault/settings-primary.enc.json', {
+      content: JSON.stringify(await encryptSettingsVaultAsync(legacySettings, secret)),
+      sha: 'l_sha_2',
+    });
 
-    // Now simulate total Supabase outage -> cold boot dyno MUST recover from GitHub Private Repo!
-    supabaseDown = true;
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url === 'https://api.github.com/repos/alixowner/alixbot-legacy-path' && method === 'GET') {
+        return new Response(JSON.stringify({ private: true, default_branch: 'main' }), { status: 200 });
+      }
+      const ghMatch = url.match(/\/contents\/([^?]+)/);
+      if (ghMatch && method === 'GET') {
+        const filePath = decodeURIComponent(ghMatch[1]);
+        const item = repoFiles.get(filePath);
+        if (!item) return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+        return new Response(
+          JSON.stringify({
+            sha: item.sha,
+            content: Buffer.from(item.content, 'utf-8').toString('base64'),
+            encoding: 'base64',
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch;
+
     const coldBootSvc = new SessionCloudSyncService();
-    const recovered = await coldBootSvc.pullVault();
-    assert.ok(recovered, 'Must automatically recover from GitHub Repo mirror during Supabase outage');
+    const [recoveredVault, recoveredSettings] = await Promise.all([
+      coldBootSvc.pullVault(),
+      coldBootSvc.pullSettingsVault(),
+    ]);
+    assert.ok(recoveredVault, 'Must recover vault stored under legacy vault/ folder');
     assert.equal(coldBootSvc.didLastPullFail(), false);
-    assert.equal(recovered!.primaryPhone, '923445556677');
-    assert.equal(recovered!.botSettings?.bot_name, 'DUAL MIRROR BOT');
+    assert.equal(recoveredVault!.primaryPhone, '923445556677');
+    assert.equal(recoveredVault!.botSettings?.anti_link, 'true');
+    assert.ok(recoveredSettings, 'Must recover settings stored under legacy vault/ folder');
+    assert.equal(coldBootSvc.didLastSettingsPullFail(), false);
+    assert.equal(recoveredSettings!.botSettings.bot_name, 'LEGACY FOLDER BOT');
   } finally {
     globalThis.fetch = originalFetch;
     process.env = savedEnv;
+    clearGitHubRepoVaultCaches();
   }
 });
 
@@ -2016,31 +1716,25 @@ test('github-repo content-hash deduplication skips redundant commits on periodic
   }
 });
 
-test('Dual-Mirror unblocks and creates alix-vault/ in GitHub Repo immediately even when Supabase Primary is down or missing table', async () => {
+test('GitHub Private Repo handles brand-new empty repo HTTP 409 on boot pull and commits initial paired session + settings cleanly', async () => {
   const prevEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
   const writtenPaths: string[] = [];
 
   try {
-    process.env.SUPABASE_URL = 'https://broken-supabase-project.supabase.co';
-    process.env.SUPABASE_SERVICE_ROLE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.sig';
-    process.env.ADMIN_PASSWORD = 'dual-unblock-password';
-    process.env.GITHUB_TOKEN = 'ghp_dual_unblock_123';
+    process.env.ADMIN_PASSWORD = 'empty-repo-password';
+    process.env.GITHUB_TOKEN = 'ghp_empty_repo_123';
     process.env.GITHUB_BACKUP_REPO = 'aligillanidev/alixbot';
     clearGitHubRepoVaultCaches();
 
     globalThis.fetch = (async (input: any, init?: any) => {
       const url = String(input);
       const method = String(init?.method || 'GET').toUpperCase();
-      // Simulate Supabase returning HTTP 500 outage on every request
-      if (url.includes('broken-supabase-project.supabase.co')) {
-        return new Response('Internal Server Error', { status: 500 });
-      }
       if (url === 'https://api.github.com/repos/aligillanidev/alixbot' && method === 'GET') {
         return new Response(JSON.stringify({ private: true, default_branch: 'main' }), { status: 200 });
       }
       if (url.includes('/contents/') && method === 'GET') {
-        return new Response('Not Found', { status: 404 });
+        return new Response(JSON.stringify({ message: 'This repository is empty.' }), { status: 409 });
       }
       if (url.includes('/contents/') && method === 'PUT') {
         const match = url.match(/\/contents\/(.+)$/);
@@ -2054,15 +1748,14 @@ test('Dual-Mirror unblocks and creates alix-vault/ in GitHub Repo immediately ev
     }) as any;
 
     const svc = new SessionCloudSyncService();
-    assert.equal(svc.getProvider(), 'supabase');
-    assert.equal(svc.getStatus().githubMirrorConfigured, true);
+    assert.equal(svc.getProvider(), 'github-repo');
 
-    // Boot pull fails because Supabase is 500 and GitHub Repo is brand-new (empty)
+    // Brand-new empty repo returns HTTP 409 -> must return null cleanly WITHOUT flagging pull failed!
     const pulled = await svc.pullVault();
     assert.equal(pulled, null);
-    assert.equal(svc.didLastPullFail(), true);
+    assert.equal(svc.didLastPullFail(), false);
 
-    // Newly paired session MUST still mirror safely into aligillanidev/alixbot -> alix-vault/
+    // Newly paired session & settings MUST push cleanly into alix-vault/
     const pairedVault: MultiSessionVault = {
       version: 1,
       updatedAt: Date.now(),
@@ -2075,11 +1768,11 @@ test('Dual-Mirror unblocks and creates alix-vault/ in GitHub Repo immediately ev
           files: { 'creds.json': '{"registered":true,"me":{"id":"923009998877:1@s.whatsapp.net"}}' },
         },
       },
-      botSettings: { bot_name: 'ALIXBOT' },
+      botSettings: { bot_name: 'ALIXBOT', auto_view_once: 'true', anti_link: 'true' },
     };
 
-    const mirrored = await svc.mirrorVaultToGitHubRepoSafely(pairedVault);
-    assert.equal(mirrored, true, 'GitHub Repo mirror must succeed even when Supabase Primary is down');
+    const ok = await svc.pushVault(pairedVault);
+    assert.equal(ok, true, 'Empty GitHub repo must accept first vault push cleanly');
     assert.ok(writtenPaths.includes('alix-vault/vault-primary.enc.json'));
     assert.ok(writtenPaths.includes('alix-vault/last-known-good-primary.enc.json'));
     assert.ok(writtenPaths.includes('alix-vault/manifest-primary.json'));

@@ -69,7 +69,6 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
   const [serverFilter, setServerFilter] = useState<string>('all');
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [isBackingUp, setIsBackingUp] = useState(false);
-  const [isMigratingGist, setIsMigratingGist] = useState(false);
   const [vaultFeedback, setVaultFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const handleBackupAllServers = async () => {
@@ -101,38 +100,6 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
       });
     } finally {
       setIsBackingUp(false);
-    }
-  };
-
-  const handleMigrateFromGist = async () => {
-    if (!token) return;
-    setIsMigratingGist(true);
-    setVaultFeedback(null);
-    try {
-      const res = await apiFetch('/api/admin/cluster/migrate-gist', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-        },
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !json.success) {
-        throw new Error(json.error || `Migration failed (HTTP ${res.status}).`);
-      }
-      setVaultFeedback({
-        type: json.migrated ? 'success' : 'error',
-        text: json.message || 'Migration check completed.',
-      });
-      onRefresh();
-    } catch (err: any) {
-      setVaultFeedback({
-        type: 'error',
-        text: err?.message || 'Failed to migrate from GitHub Gist.',
-      });
-    } finally {
-      setIsMigratingGist(false);
     }
   };
 
@@ -241,23 +208,16 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
         </button>
       </div>
 
-      {/* Cloud Vault & Multi-Server Redeploy Persistence Banner */}
+      {/* GitHub Private Repo Vault & Multi-Server Redeploy Persistence Banner */}
       {(() => {
         const cv = clusterSummary?.cloudVault;
         const isConfigured = cv?.configured === true;
         const providerLabel =
-          cv?.provider === 'supabase'
-            ? 'Supabase PostgreSQL'
-            : cv?.provider === 'github-repo'
+          cv?.provider === 'github-repo'
             ? 'GitHub Private Repo'
-            : cv?.provider === 'github-gist'
-            ? 'GitHub Encrypted Gist'
-            : cv?.provider === 'upstash'
-            ? 'Upstash Redis'
             : cv?.provider === 'custom-url'
             ? 'Custom Cloud Vault'
             : 'Not Configured';
-        const hasDualMirror = Boolean(cv?.githubMirrorConfigured && cv?.provider !== 'github-repo');
 
         return (
           <div
@@ -285,17 +245,13 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-extrabold text-slate-950">
                     {cv && !isConfigured
-                      ? 'Local SQLite Only — Cloud Backup Not Set'
+                      ? 'Local SQLite Only — GitHub Repo Vault Not Set'
                       : `Cloud Session Vault Active (${providerLabel})`}
                   </span>
-                  {hasDualMirror && (
-                    <span className="text-[10px] font-extrabold text-emerald-900 bg-emerald-100 border border-emerald-300 px-2 py-0.5 rounded-full">
-                      Dual-Mirror: {cv?.githubRepo || 'GitHub Repo'}
-                    </span>
-                  )}
                   {cv?.provider === 'github-repo' && cv?.githubRepo && (
                     <span className="text-[10px] font-mono font-bold text-emerald-800 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-full">
                       {cv.githubRepo}
+                      {cv.githubBranch ? ` · ${cv.githubBranch}` : ''}
                     </span>
                   )}
                   {cv?.lastPushAt && (
@@ -303,54 +259,19 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                       Synced {new Date(cv.lastPushAt).toLocaleTimeString()}
                     </span>
                   )}
-                  {(cv?.lastMigratedFrom === 'github-gist' ||
-                    cv?.lastMigratedFrom === 'upstash' ||
-                    cv?.migrationStatus === 'migrated') && (
-                    <span className="text-[10px] font-extrabold text-emerald-800 bg-emerald-100 border border-emerald-300 px-2 py-0.5 rounded-full">
-                      Migrated from {cv?.lastMigratedFrom === 'upstash' ? 'Upstash Redis' : 'GitHub Gist'}
-                    </span>
-                  )}
-                  {cv?.provider === 'upstash' &&
-                    cv?.lastMigratedFrom !== 'github-gist' &&
-                    cv?.migrationStatus !== 'migrated' &&
-                    cv?.hasLegacyGitHubToken && (
-                      <span className="text-[10px] font-bold text-blue-700 bg-blue-50 border border-blue-200/80 px-2 py-0.5 rounded-full">
-                        {cv.migrationStatus === 'failed'
-                          ? 'Gist Migration Retry Needed'
-                          : cv.migrationStatus === 'no_legacy_gist'
-                          ? 'No Legacy Gist Found'
-                          : 'Gist Ready to Migrate'}
-                      </span>
-                    )}
-                  {cv?.provider === 'upstash' &&
-                    cv?.lastMigratedFrom !== 'github-gist' &&
-                    cv?.migrationStatus !== 'migrated' &&
-                    !cv?.hasLegacyGitHubToken && (
-                      <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-full">
-                        Pure Upstash Redis
-                      </span>
-                    )}
                 </div>
                 <span className="text-slate-600 font-medium text-[11px] leading-relaxed block mt-0.5">
-                  {cv?.migrationMessage ? (
-                    cv.migrationMessage
-                  ) : cv && !isConfigured ? (
+                  {cv && !isConfigured ? (
                     <>
                       Heroku wipes local disks on every redeploy. Add{' '}
                       <code className="font-mono font-bold text-slate-900">GITHUB_TOKEN</code> +{' '}
-                      <code className="font-mono font-bold text-slate-900">GITHUB_BACKUP_REPO</code> (or{' '}
-                      <code className="font-mono font-bold text-slate-900">SUPABASE_URL</code> +{' '}
-                      <code className="font-mono font-bold text-slate-900">SUPABASE_SERVICE_ROLE_KEY</code>) in Server 1
-                      Heroku Config Vars so all sessions, worker servers, settings &amp; Bot Creators survive every restart forever.
+                      <code className="font-mono font-bold text-slate-900">GITHUB_BACKUP_REPO</code> in Server 1
+                      Heroku Config Vars so all sessions, settings, worker servers &amp; created bots survive every restart forever.
                     </>
                   ) : (
                     <>
-                      All Baileys keypairs &amp; credentials across Server 1 and worker servers are backed up to{' '}
-                      <span className="font-bold text-slate-800">
-                        {providerLabel}
-                        {hasDualMirror ? ' + GitHub Private Repo Mirror' : ''}
-                      </span>{' '}
-                      and auto-restored on every redeploy.
+                      All Baileys keypairs, settings &amp; created bots across Server 1 and worker servers are backed up to{' '}
+                      <span className="font-bold text-slate-800">{providerLabel}</span> and auto-restored on every redeploy.
                     </>
                   )}
                 </span>
@@ -359,31 +280,10 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
 
             {token && (
               <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-center">
-                {cv?.provider === 'upstash' && cv?.hasLegacyGitHubToken && (
-                  <button
-                    type="button"
-                    onClick={handleMigrateFromGist}
-                    disabled={isMigratingGist || isBackingUp || isLoading}
-                    className="exec-emerald-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    {isMigratingGist ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                    )}
-                    <span>
-                      {isMigratingGist
-                        ? 'Migrating...'
-                        : cv.lastMigratedFrom === 'github-gist'
-                        ? 'Re-Sync Gist'
-                        : 'Migrate from Gist'}
-                    </span>
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={handleBackupAllServers}
-                  disabled={isBackingUp || isMigratingGist || isLoading}
+                  disabled={isBackingUp || isLoading}
                   className="exec-util-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   {isBackingUp ? (

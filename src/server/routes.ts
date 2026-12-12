@@ -47,9 +47,8 @@ import {
   resolveManualServerSelection,
   selectClusterNodeForPairing,
 } from './clusterBalancer.ts';
-import { createTenantRouter, tenantPlatform } from './tenantPlatform.ts';
+import { createTenantRouter, flushTenantSnapshotToDbNow, tenantPlatform } from './tenantPlatform.ts';
 import { sessionCloudSync } from './sessionCloudSync.ts';
-import { SUPABASE_SETUP_SQL, testSupabaseVaultConnection } from './supabaseVault.ts';
 import { testGitHubRepoVaultConnection } from './githubRepoVault.ts';
 
 export const apiRouter = Router();
@@ -1257,27 +1256,10 @@ apiRouter.post('/admin/cluster/sync', requireAdminAuth, async (req: Request, res
   }
 });
 
-// Force snapshot & encrypted Cloud Vault backup of Server 1 + all configured Worker Servers
+// Force snapshot & encrypted GitHub Private Repo Vault backup of Server 1 + all configured Worker Servers
 apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, res: Response) => {
   try {
     await whatsappService.waitForCloudVaultBootstrap(3000);
-    const preStatus = whatsappService.getCloudVaultStatus();
-    const canRetryLegacySupabaseMigration =
-      (preStatus.hasLegacyUpstashRedis && preStatus.migrationStatus !== 'legacy_redis_unreachable') ||
-      preStatus.hasLegacyGitHubToken;
-    if (
-      preStatus.provider === 'supabase' &&
-      canRetryLegacySupabaseMigration &&
-      preStatus.lastMigratedFrom !== 'upstash'
-    ) {
-      await whatsappService.runManualMigrationToSupabase();
-    } else if (
-      preStatus.provider === 'upstash' &&
-      preStatus.hasLegacyGitHubToken &&
-      preStatus.lastMigratedFrom !== 'github-gist'
-    ) {
-      await whatsappService.runManualGitHubGistMigrationToRedis();
-    }
     const settings = botDb.getSettings();
     const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
     const workers = rawWorkers
@@ -1318,11 +1300,11 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
       success: true,
       message: cloudVault.configured
         ? vaultSaved
-          ? `All ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) backed up to encrypted Cloud Vault (${cloudVault.provider}${cloudVault.githubMirrorConfigured && cloudVault.provider !== 'github-repo' ? ' + GitHub Repo Mirror' : ''})!`
+          ? `All ${totalSessionsBackedUp} session(s), settings & bots across Server 1 & ${backedUpWorkers} worker(s) backed up to GitHub Private Repo (${cloudVault.githubRepo || cloudVault.provider})!`
           : vaultErr
-          ? `Local backup saved (${totalSessionsBackedUp} session(s)), but Cloud/GitHub push failed: ${vaultErr}`
-          : `Collected ${totalSessionsBackedUp} session(s) into local backup & queued Cloud Vault sync.`
-        : `Backed up ${totalSessionsBackedUp} session(s) into Server 1 SQLite. Set GITHUB_TOKEN + GITHUB_BACKUP_REPO (or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) on Server 1 to survive Heroku redeploys forever.`,
+          ? `Local backup saved (${totalSessionsBackedUp} session(s)), but GitHub Repo push failed: ${vaultErr}`
+          : `Collected ${totalSessionsBackedUp} session(s) into local backup & queued GitHub Repo sync.`
+        : `Backed up ${totalSessionsBackedUp} session(s) into Server 1 SQLite. Set GITHUB_TOKEN + GITHUB_BACKUP_REPO on Server 1 to survive Heroku redeploys forever.`,
       data: {
         backedUpWorkers,
         totalSessionsBackedUp,
@@ -1333,79 +1315,6 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to back up cluster sessions' });
-  }
-});
-
-// Live on-demand GitHub Gist -> Upstash Redis migration trigger from Admin Panel
-apiRouter.post('/admin/cluster/migrate-gist', requireAdminAuth, async (req: Request, res: Response) => {
-  try {
-    await whatsappService.waitForCloudVaultBootstrap(3000);
-    const result = await whatsappService.runManualGitHubGistMigrationToRedis();
-    const cluster = await buildAdminClusterSnapshot(false);
-    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
-    botDb.logAudit(
-      'CLOUD_VAULT_MIGRATE',
-      result.message,
-      ip
-    );
-    res.json({
-      success: true,
-      migrated: result.migrated,
-      message: result.message,
-      data: {
-        migrated: result.migrated,
-        sessionCount: result.sessionCount,
-        workerSessionCount: result.workerSessionCount,
-        commandCount: result.commandCount,
-        cloudVault: result.cloudVault,
-        cluster,
-      },
-    });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to migrate GitHub Gist to Upstash Redis' });
-  }
-});
-
-// Live on-demand Upstash Redis / GitHub Gist -> Supabase migration trigger from Admin Panel
-apiRouter.post('/admin/cluster/migrate-supabase', requireAdminAuth, async (req: Request, res: Response) => {
-  try {
-    await whatsappService.waitForCloudVaultBootstrap(3000);
-    const result = await whatsappService.runManualMigrationToSupabase();
-    const cluster = await buildAdminClusterSnapshot(false);
-    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
-    botDb.logAudit('CLOUD_VAULT_MIGRATE_SUPABASE', result.message, ip);
-    res.json({
-      success: true,
-      migrated: result.migrated,
-      message: result.message,
-      data: {
-        migrated: result.migrated,
-        sessionCount: result.sessionCount,
-        workerSessionCount: result.workerSessionCount,
-        commandCount: result.commandCount,
-        tenantCount: result.tenantCount,
-        cloudVault: result.cloudVault,
-        cluster,
-      },
-    });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to migrate data to Supabase' });
-  }
-});
-
-// Supabase live connection probe + 1-click Setup SQL for Admin Console
-apiRouter.get('/admin/cluster/supabase-setup', requireAdminAuth, async (_req: Request, res: Response) => {
-  try {
-    const health = await testSupabaseVaultConnection();
-    res.json({
-      success: true,
-      data: {
-        health,
-        sql: SUPABASE_SETUP_SQL,
-      },
-    });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to check Supabase setup' });
   }
 });
 
@@ -4170,6 +4079,7 @@ apiRouter.use(
   createTenantRouter({
     syncClusterState: () => {
       try {
+        flushTenantSnapshotToDbNow();
         whatsappService.scheduleSettingsVaultSync(350);
         whatsappService.scheduleCloudVaultSync(1500, true);
         scheduleClusterPushSync();

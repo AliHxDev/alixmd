@@ -11,8 +11,7 @@ import {
   CheckCircle2,
   Cpu,
   AlertTriangle,
-  Database,
-  Loader2,
+  GitBranch,
 } from 'lucide-react';
 import type { AdminOverviewData } from '../../types.ts';
 import { formatUptime } from '../../utils/format.ts';
@@ -21,16 +20,12 @@ interface AdminOverviewProps {
   data: AdminOverviewData | null;
   onNavigateTab: (tab: string) => void;
   onQuickRestart: () => void;
-  onMigrateFromGist?: () => void;
-  isMigratingGist?: boolean;
 }
 
 export const AdminOverview: React.FC<AdminOverviewProps> = ({
   data,
   onNavigateTab,
   onQuickRestart,
-  onMigrateFromGist,
-  isMigratingGist = false,
 }) => {
   const isConnected = data?.bot.connected ?? false;
   const connectionState = data?.bot.connectionState ?? 'idle';
@@ -113,27 +108,14 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
         </div>
       </div>
 
-      {/* Cloud Vault & Upstash Redis Migration Status Card */}
+      {/* GitHub Private Repo Cloud Vault Status Card */}
       {cv && (() => {
-        const isUpstash = cv.provider === 'upstash';
-        const isMigrated =
-          cv.lastMigratedFrom === 'github-gist' ||
-          cv.lastMigratedFrom === 'upstash' ||
-          cv.migrationStatus === 'migrated';
-        const canTriggerMigration = isUpstash && Boolean(cv.hasLegacyGitHubToken);
         const providerLabel =
-          cv.provider === 'supabase'
-            ? 'Supabase PostgreSQL'
-            : cv.provider === 'github-repo'
+          cv.provider === 'github-repo'
             ? 'GitHub Private Repo'
-            : cv.provider === 'upstash'
-            ? 'Upstash Redis'
-            : cv.provider === 'github-gist'
-            ? 'GitHub Encrypted Gist'
             : cv.provider === 'custom-url'
             ? 'Custom Cloud Vault'
             : 'Local SQLite Only';
-        const hasDualMirror = Boolean(cv.githubMirrorConfigured && cv.provider !== 'github-repo');
 
         return (
           <div
@@ -163,83 +145,39 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                   <span className="font-extrabold text-slate-950 text-xs sm:text-sm">
                     {cv.configured
                       ? `Cloud Vault Active (${providerLabel})`
-                      : 'Cloud Vault Not Configured'}
+                      : 'GitHub Repo Vault Not Configured'}
                   </span>
-
-                  {hasDualMirror && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300 text-emerald-900 text-[10px] font-extrabold">
-                      <CheckCircle2 className="w-3 h-3 shrink-0" />
-                      <span>Dual-Mirror: {cv.githubRepo || 'GitHub Repo'}</span>
-                    </span>
-                  )}
 
                   {cv.provider === 'github-repo' && cv.githubRepo && (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-mono font-bold">
-                      <span>{cv.githubRepo}</span>
-                    </span>
-                  )}
-
-                  {isMigrated && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300 text-emerald-800 text-[10px] font-extrabold">
-                      <CheckCircle2 className="w-3 h-3 shrink-0" />
+                      <GitBranch className="w-3 h-3 shrink-0" />
                       <span>
-                        Migrated from {cv.lastMigratedFrom === 'upstash' ? 'Upstash Redis' : 'GitHub Gist'}
+                        {cv.githubRepo}
+                        {cv.githubBranch ? ` · ${cv.githubBranch}` : ''}
+                        {cv.githubBasePath ? `/${cv.githubBasePath}` : ''}
                       </span>
                     </span>
                   )}
 
-                  {isUpstash && !isMigrated && cv.hasLegacyGitHubToken && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-[10px] font-bold">
-                      <Database className="w-3 h-3 shrink-0" />
-                      <span>
-                        {cv.migrationStatus === 'failed'
-                          ? 'Gist Migration Retry Needed'
-                          : cv.migrationStatus === 'no_legacy_gist'
-                          ? 'No Legacy Gist Found'
-                          : 'GitHub Gist Ready to Migrate'}
-                      </span>
-                    </span>
-                  )}
-
-                  {isUpstash && !isMigrated && !cv.hasLegacyGitHubToken && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold">
-                      <CheckCircle2 className="w-3 h-3 shrink-0" />
-                      <span>Pure Upstash Redis</span>
+                  {cv.lastGithubCommitSha && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-700 text-[10px] font-mono font-bold">
+                      <span>Commit {cv.lastGithubCommitSha.slice(0, 7)}</span>
                     </span>
                   )}
                 </div>
 
                 <p className="text-[11px] text-slate-600 font-medium leading-relaxed">
-                  {cv.migrationMessage
-                    ? cv.migrationMessage
-                    : cv.configured
-                    ? `Server 1 & all connected worker servers automatically sync paired sessions, settings, workers & Bot Creators to ${providerLabel}${hasDualMirror ? ' + GitHub Repo Mirror' : ''}.`
-                    : 'Set GITHUB_TOKEN + GITHUB_BACKUP_REPO (or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) in Server 1 Heroku Config Vars so all sessions, worker servers, settings & Bot Creators survive restarts forever.'}
+                  {cv.configured
+                    ? `All paired WhatsApp sessions, autovv/antilink/antisticker/autostatus settings, Heroku workers & created bots sync directly to ${providerLabel}${cv.githubRepo ? ` (${cv.githubRepo})` : ''}.`
+                    : 'Set GITHUB_TOKEN + GITHUB_BACKUP_REPO in Server 1 Heroku Config Vars so all sessions, settings, worker servers & created bots survive restarts forever.'}
                 </p>
+                {cv.configured && cv.lastError && (
+                  <p className="text-[11px] font-semibold text-amber-800">
+                    Last sync notice: {cv.lastError}
+                  </p>
+                )}
               </div>
             </div>
-
-            {canTriggerMigration && onMigrateFromGist && (
-              <button
-                type="button"
-                onClick={onMigrateFromGist}
-                disabled={isMigratingGist}
-                className="exec-emerald-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 min-h-[38px]"
-              >
-                {isMigratingGist ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Database className="w-3.5 h-3.5" />
-                )}
-                <span>
-                  {isMigratingGist
-                    ? 'Migrating...'
-                    : isMigrated
-                    ? 'Re-Sync from Gist'
-                    : 'Migrate from Gist Now'}
-                </span>
-              </button>
-            )}
           </div>
         );
       })()}

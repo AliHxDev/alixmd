@@ -349,30 +349,32 @@ test('evaluateMemoryPressureLevel detects normal, elevated, and critical RAM thr
   assert.equal(evaluateMemoryPressureLevel({ rssBytes: mb(300), heapUsedBytes: mb(225) }), 'critical');
 });
 
-test('evaluateDisconnectAutoClear only purges permanent logout/ban/mismatch immediately and preserves sessions across 440/transient redeploy drops', () => {
-  // Immediate auto-clear codes (irreversible WhatsApp revocations)
+test('evaluateDisconnectAutoClear only purges on explicit 401 logout and preserves sessions across 403/411/500/440/transient drops', () => {
+  // Explicit phone-side device unlink (401 loggedOut)
   assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 401 }), {
     shouldAutoClear: true,
     reason: 'logged_out',
   });
-  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 403 }), {
-    shouldAutoClear: true,
-    reason: 'forbidden',
-  });
-  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 411 }), {
-    shouldAutoClear: true,
-    reason: 'multidevice_mismatch',
-  });
 
-  // 500 badSession: tolerates transient restart resets (< 6 failures), clears after >= 6
-  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 500, consecutiveFailures: 1 }), {
+  // 403, 411, 500, 440, 428 must keep reconnecting by default so transient WA errors never wipe saved sessions
+  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 403, consecutiveFailures: 10 }), {
     shouldAutoClear: false,
     reason: 'keep_reconnecting',
   });
-  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 500, consecutiveFailures: 6 }), {
-    shouldAutoClear: true,
-    reason: 'bad_session',
+  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 411, consecutiveFailures: 10 }), {
+    shouldAutoClear: false,
+    reason: 'keep_reconnecting',
   });
+  assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 500, consecutiveFailures: 12 }), {
+    shouldAutoClear: false,
+    reason: 'keep_reconnecting',
+  });
+
+  // Explicit caller bound still works when provided
+  assert.deepEqual(
+    evaluateDisconnectAutoClear({ statusCode: 500, consecutiveFailures: 6, maxBadSessionFailures: 6 }),
+    { shouldAutoClear: true, reason: 'bad_session' }
+  );
 
   // Never auto-clear during 515 post-pair restart or server shutdown
   assert.deepEqual(evaluateDisconnectAutoClear({ statusCode: 515, consecutiveFailures: 10 }), {

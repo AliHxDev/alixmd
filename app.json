@@ -40,28 +40,28 @@
       "description": "Optional: Your Heroku app URL (e.g. https://your-app.herokuapp.com) for 24/7 keep-alive.",
       "required": false
     },
-    "SUPABASE_URL": {
-      "description": "Recommended (Free 500MB): Your Supabase Project URL (https://xxx.supabase.co) or PostgreSQL URI so WhatsApp sessions, settings & commands survive restarts/redeploys forever.",
+    "GITHUB_TOKEN": {
+      "description": "Recommended Permanent Vault (Free & Unlimited History): GitHub Personal Access Token (repo scope) used with GITHUB_BACKUP_REPO to store AES-256-GCM encrypted backups of all sessions, settings, workers & created bots.",
       "required": false
     },
-    "SUPABASE_SERVICE_ROLE_KEY": {
-      "description": "Recommended: Your Supabase service_role secret key (required with HTTPS SUPABASE_URL).",
+    "GITHUB_BACKUP_REPO": {
+      "description": "Recommended Permanent Vault: Private GitHub repository (e.g. username/alixbot-vault-backup). Auto-created as Private if missing so all WhatsApp sessions, settings & created bots survive restarts/redeploys forever.",
       "required": false
     },
-    "SUPABASE_DB_URL": {
-      "description": "Optional: Direct Supabase PostgreSQL connection string for automatic table setup.",
+    "GITHUB_BACKUP_BRANCH": {
+      "description": "Optional: Branch name for GitHub Repo Vault (default: main).",
       "required": false
     },
-    "UPSTASH_REDIS_REST_URL": {
-      "description": "Alternative Cloud Vault: Upstash Redis REST URL for auto-saving sessions across dyno restarts.",
+    "GITHUB_BACKUP_PATH": {
+      "description": "Optional: Folder inside the private backup repo (default: alix-vault).",
       "required": false
     },
-    "UPSTASH_REDIS_REST_TOKEN": {
-      "description": "Alternative Cloud Vault: Upstash Redis REST Token.",
+    "GITHUB_AUTO_CREATE_REPO": {
+      "description": "Optional: Auto-create the private GitHub backup repo if it does not exist yet (default: true).",
       "required": false
     },
     "SESSION_ENCRYPTION_KEY": {
-      "description": "Optional: Fixed secret key to encrypt/decrypt your Cloud Vault even if ADMIN_PASSWORD changes.",
+      "description": "Optional: Fixed secret key to encrypt/decrypt your GitHub Repo Cloud Vault even if ADMIN_PASSWORD changes.",
       "required": false
     },
     "CLUSTER_WORKER_URLS": {
@@ -74,30 +74,6 @@
     },
     "IS_CLUSTER_WORKER": {
       "description": "Optional (Worker Server only): Set to true only on extra worker servers.",
-      "required": false
-    },
-    "GITHUB_TOKEN": {
-      "description": "Recommended Permanent Vault (Free & Unlimited History): GitHub Personal Access Token (repo scope) used with GITHUB_BACKUP_REPO to store AES-256-GCM encrypted backups of all sessions, settings, workers & created bots.",
-      "required": false
-    },
-    "GITHUB_BACKUP_REPO": {
-      "description": "Recommended Permanent Vault: Private GitHub repository (e.g. username/alixbot-vault-backup). Auto-created as Private if missing; works standalone OR as a live Dual-Mirror alongside Supabase.",
-      "required": false
-    },
-    "GITHUB_BACKUP_BRANCH": {
-      "description": "Optional: Branch name for GitHub Repo Vault (default: main).",
-      "required": false
-    },
-    "GITHUB_BACKUP_PATH": {
-      "description": "Optional: Folder inside the private backup repo (default: vault).",
-      "required": false
-    },
-    "GITHUB_AUTO_CREATE_REPO": {
-      "description": "Optional: Auto-create the private GitHub backup repo if it does not exist yet (default: true).",
-      "required": false
-    },
-    "SESSION_GIST_ID": {
-      "description": "Optional: Existing private Gist ID for legacy GitHub Gist Vault restore.",
       "required": false
     },
     "GEMINI_API_KEY": {

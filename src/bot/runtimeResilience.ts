@@ -260,14 +260,12 @@ export interface DisconnectAutoClearDecision {
  * (removing socket, disk folder, SQLite records, connected_accounts row, and Cloud Vault entry)
  * vs. retrying reconnect.
  *
- * Redeploy Safety Rule:
- * - Immediate clear (0ms) ONLY on irreversible WhatsApp revocation:
- *   401 (loggedOut), 403 (forbidden/banned), 411 (multideviceMismatch).
- * - 500 (badSession): allow several retries first because Baileys can emit transient 500
- *   during dyno restarts / stream handoffs; auto-clear only after repeated consecutive failures.
- * - NEVER auto-clear on 440 (deploy overlap / connectionReplaced), 515 (post-pair restart),
- *   graceful shutdown, or transient network drops (408/428/503/undefined) unless explicitly
- *   requested by caller bounds.
+ * Persistence Safety Rule:
+ * - Immediate clear (0ms) ONLY on explicit phone-side device unlink: 401 (loggedOut).
+ * - NEVER auto-clear on 403, 411, 500 (badSession), 440 (deploy overlap / connectionReplaced),
+ *   515 (post-pair restart), graceful shutdown, or transient network drops (408/428/503/undefined)
+ *   unless explicitly requested by caller bounds — transient WhatsApp/Baileys errors retry with
+ *   backoff instead of erasing paired sessions from SQLite and GitHub Repo Vault.
  */
 export function evaluateDisconnectAutoClear(params: {
   statusCode?: number;
@@ -289,19 +287,14 @@ export function evaluateDisconnectAutoClear(params: {
   if (code === 401) {
     return { shouldAutoClear: true, reason: 'logged_out' };
   }
-  if (code === 403) {
-    return { shouldAutoClear: true, reason: 'forbidden' };
-  }
-  if (code === 411) {
-    return { shouldAutoClear: true, reason: 'multidevice_mismatch' };
-  }
 
   const failures = Math.max(0, Math.floor(params.consecutiveFailures || 0));
 
   if (code === 500) {
-    const maxBadSession = Math.max(1, params.maxBadSessionFailures ?? 6);
-    if (failures >= maxBadSession) {
-      return { shouldAutoClear: true, reason: 'bad_session' };
+    if (typeof params.maxBadSessionFailures === 'number' && params.maxBadSessionFailures > 0) {
+      if (failures >= params.maxBadSessionFailures) {
+        return { shouldAutoClear: true, reason: 'bad_session' };
+      }
     }
     return { shouldAutoClear: false, reason: 'keep_reconnecting' };
   }

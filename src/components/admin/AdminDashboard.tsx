@@ -83,7 +83,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [tabLoading, setTabLoading] = useState<AdminTab | null>(null);
   const [isDownloadingCommandsZip, setIsDownloadingCommandsZip] = useState(false);
-  const [isMigratingGist, setIsMigratingGist] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   useEffect(() => {
@@ -223,26 +222,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       // Handled
     }
   }, [authFetch]);
-
-  // Live GitHub Gist -> Upstash Redis migration trigger
-  const handleMigrateFromGist = useCallback(async () => {
-    setIsMigratingGist(true);
-    try {
-      const res = await authFetch('/api/admin/cluster/migrate-gist', {
-        method: 'POST',
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !json.success) {
-        throw new Error(json.error || `Migration failed (HTTP ${res.status}).`);
-      }
-      addToast(json.migrated ? 'success' : 'info', json.message || 'Migration check complete.');
-      await Promise.all([fetchOverview(), fetchSessions(), fetchCommands(), fetchSettings()]);
-    } catch (err: any) {
-      addToast('error', err?.message || 'Could not migrate from GitHub Gist.');
-    } finally {
-      setIsMigratingGist(false);
-    }
-  }, [authFetch, addToast, fetchOverview, fetchSessions, fetchCommands, fetchSettings]);
 
   // Load only the data needed for a specific tab
   const loadTabData = useCallback(
@@ -1037,8 +1016,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onQuickRestart={() =>
                     handleRestartWorker('Quick restart from Overview Dashboard')
                   }
-                  onMigrateFromGist={handleMigrateFromGist}
-                  isMigratingGist={isMigratingGist}
                 />
               )}
 

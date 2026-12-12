@@ -239,7 +239,6 @@ import {
 import { botDb, type AutoJoinRecord } from './db.ts';
 import { keepAliveService, isPlaceholderUrl } from './keepAlive.ts';
 import { tenantPlatform, flushTenantSnapshotToDbNow, type TenantRuntimeBrand } from './tenantPlatform.ts';
-import { closeSupabasePgPool } from './supabaseVault.ts';
 
 // Optimize libvips (Sharp) native memory footprint for 512MB Render containers
 sharp.cache(false);
@@ -1358,26 +1357,13 @@ class WhatsAppService {
         sessionCloudSync.setWorkerNodeFlag(true);
       }
 
-      // 2. If Cloud Session Vault is configured (Supabase / Upstash Redis / GitHub Gist / Custom KV),
-      //    pull BOTH the full encrypted vault and the fast lightweight Settings Vault
-      //    to recover ALL users, created bots, custom commands & settings after an ephemeral redeploy or restart!
+      // 2. If GitHub Private Repo Cloud Vault is configured, pull BOTH the full encrypted vault
+      //    and the fast lightweight Settings Vault to recover ALL users, created bots, custom commands & settings!
       if (sessionCloudSync.isConfigured()) {
-        const preVaultStatus = sessionCloudSync.getStatus();
-        let vault: MultiSessionVault | null = null;
-        let settingsVault: SettingsVault | null = null;
-        if (
-          (preVaultStatus.provider === 'supabase' || preVaultStatus.provider === 'github-repo') &&
-          (preVaultStatus.hasLegacyUpstashRedis || preVaultStatus.hasLegacyGitHubToken)
-        ) {
-          // Run sequentially during migration so pullVault() completes atomic legacy migration first
-          vault = await sessionCloudSync.pullVaultWithRetry(3, 700);
-          settingsVault = await sessionCloudSync.pullSettingsVaultWithRetry(3, 700);
-        } else {
-          [vault, settingsVault] = await Promise.all([
-            sessionCloudSync.pullVaultWithRetry(3, 700),
-            sessionCloudSync.pullSettingsVaultWithRetry(3, 700),
-          ]);
-        }
+        const [vault, settingsVault] = await Promise.all([
+          sessionCloudSync.pullVaultWithRetry(3, 700),
+          sessionCloudSync.pullSettingsVaultWithRetry(3, 700),
+        ]);
         const selfUrl = keepAliveService.getStatus().renderUrl;
         const selfAppName = process.env.HEROKU_APP_NAME || null;
         const rawConfiguredRenderUrl = (botDb.getSettings().render_url || '').trim();
@@ -1928,12 +1914,14 @@ class WhatsAppService {
             }
 
             if (!recoveredFromDb) {
-              // Auto-clear corrupt or unpaired stale folder so it never clogs disk or slots
+              // Remove invalid/empty local folder only; preserve SQLite session_backups so transient disk issues never delete saved accounts
               try {
                 fs.rmSync(dir, { recursive: true, force: true });
-                botDb.removeConnectedAccount(cleanPhone);
-                botDb.deleteSessionBackup(cleanPhone);
-                botDb.deleteSessionAuthFiles(cleanPhone);
+                if (!sessionCloudSync.didLastPullFail() && botDb.getSessionBackup(cleanPhone)?.is_active !== 1) {
+                  botDb.removeConnectedAccount(cleanPhone);
+                  botDb.deleteSessionBackup(cleanPhone);
+                  botDb.deleteSessionAuthFiles(cleanPhone);
+                }
               } catch {}
             }
           }
@@ -2001,7 +1989,6 @@ class WhatsAppService {
         !this.isShuttingDown &&
         sessionCloudSync.isConfigured() &&
         !sessionCloudSync.isWorkerNode() &&
-        sessionCloudSync.getStatus().githubMirrorConfigured &&
         !sessionCloudSync.getLastPulledVault()
       ) {
         // Fresh GitHub Private Repo with no alix-vault/ folder yet: seed initial backup automatically after boot
@@ -2011,7 +1998,9 @@ class WhatsAppService {
           Object.keys(botDb.getAllWorkerVaultBackups()).length > 0 ||
           Boolean(botDb.getSettings().cluster_worker_urls?.trim()) ||
           botDb.getCommandPersistenceSnapshot().customCommands.length > 0 ||
-          tenantPlatform.listAllTenantRecordsForAdmin().length > 0;
+          tenantPlatform.listAllTenantRecordsForAdmin().length > 0 ||
+          Object.keys(botDb.exportUserAndGroupSettingsSnapshot()).length > 0 ||
+          Object.keys(botDb.getSettingTimestamps()).length > 0;
         if (hasAnySeedData) {
           this.scheduleSettingsVaultSync(1500);
           this.scheduleCloudVaultSync(2500, true);
@@ -2022,7 +2011,7 @@ class WhatsAppService {
 
   /**
    * Background self-healing recovery loop when Heroku cold-boot experienced a transient
-   * Supabase/Upstash/network outage. Keeps write-protection active while retrying until
+   * GitHub Repo/network outage. Keeps write-protection active while retrying until
    * settings, Heroku worker servers, commands, auto-joins, and paired sessions are restored.
    */
   private scheduleCloudVaultStartupRecovery(): void {
@@ -3455,8 +3444,8 @@ class WhatsAppService {
 
   private buildSettingsVaultSnapshot(): SettingsVault {
     flushTenantSnapshotToDbNow();
-    const isSupabase = sessionCloudSync.getProvider() === 'supabase';
-    const currentSettings = botDb.getSettingsSnapshotForSettingsVault(isSupabase);
+    const allowLargePayload = sessionCloudSync.getProvider() !== 'custom-url';
+    const currentSettings = botDb.getSettingsSnapshotForSettingsVault(allowLargePayload);
     const settingTimestamps = botDb.getSettingTimestamps();
     const selfUrl = keepAliveService.getStatus().renderUrl || currentSettings.render_url || null;
     const knownWorkerUrls = parseClusterWorkerUrls(
@@ -3528,22 +3517,8 @@ class WhatsAppService {
               : Promise.resolve(sessionCloudSync.getLastPulledVault()),
           ]);
           if (sessionCloudSync.didLastSettingsPullFail() || sessionCloudSync.didLastPullFail()) {
-            const ghStatus = sessionCloudSync.getStatus();
-            if (ghStatus.githubMirrorConfigured && ghStatus.provider !== 'github-repo') {
-              const rawForMirror = this.buildSettingsVaultSnapshot();
-              const mirrored = await sessionCloudSync.mirrorSettingsToGitHubRepoSafely(rawForMirror, {
-                explicitlyClearedAllTenants: tenantPlatform.didExplicitlyClearAllTenants(),
-              });
-              if (mirrored) {
-                this.addLog(
-                  `☁️ Primary (${ghStatus.provider}) pull unavailable — mirrored settings safely to GitHub Private Repo (${ghStatus.githubRepo}).`,
-                  'info'
-                );
-                return true;
-              }
-            }
             this.addLog(
-              '🛡️ Skipped Settings Vault write to protect existing remote settings & Heroku workers after pull/decryption failure.',
+              '🛡️ Skipped Settings Vault write to protect existing remote GitHub Repo settings & Heroku workers after pull/decryption failure.',
               'warn'
             );
             return false;
@@ -3806,26 +3781,8 @@ class WhatsAppService {
             safety.reason === 'initial_pull_failed_empty_local' ||
             safety.reason === 'initial_pull_failed_merge_required'
           ) {
-            const ghStatus = sessionCloudSync.getStatus();
-            if (
-              ghStatus.githubMirrorConfigured &&
-              ghStatus.provider !== 'github-repo' &&
-              (sessionCount > 0 || workerVaultCount > 0 || hasCommandsOrDeletions)
-            ) {
-              const mirrored = await sessionCloudSync.mirrorVaultToGitHubRepoSafely(vault, {
-                isResetting: this.isResetting,
-                explicitlyClearedAllTenants: tenantPlatform.didExplicitlyClearAllTenants(),
-              });
-              if (mirrored) {
-                this.addLog(
-                  `☁️ Primary (${ghStatus.provider}) unavailable — safely saved ${sessionCount} session(s) directly to GitHub Private Repo (${ghStatus.githubRepo}/${ghStatus.githubBasePath || 'alix-vault'}).`,
-                  'success'
-                );
-                return true;
-              }
-            }
             this.addLog(
-              '🛡️ Blocked Cloud Vault overwrite after pull/decryption failure to protect remote sessions & Bot Creators.',
+              '🛡️ Blocked GitHub Repo Vault overwrite after pull/decryption failure to protect remote sessions, settings & Bot Creators.',
               'warn'
             );
             if (!this.isShuttingDown && (sessionCount > 0 || workerVaultCount > 0 || hasTenantUsers)) {
@@ -3848,26 +3805,8 @@ class WhatsAppService {
         ) {
           const freshRemote = await sessionCloudSync.pullVault().catch(() => null);
           if (sessionCloudSync.didLastPullFail()) {
-            const ghStatus = sessionCloudSync.getStatus();
-            if (
-              ghStatus.githubMirrorConfigured &&
-              ghStatus.provider !== 'github-repo' &&
-              (sessionCount > 0 || workerVaultCount > 0 || hasCommandsOrDeletions)
-            ) {
-              const mirrored = await sessionCloudSync.mirrorVaultToGitHubRepoSafely(vault, {
-                isResetting: this.isResetting,
-                explicitlyClearedAllTenants: tenantPlatform.didExplicitlyClearAllTenants(),
-              });
-              if (mirrored) {
-                this.addLog(
-                  `☁️ Primary (${ghStatus.provider}) verification failed — safely mirrored ${sessionCount} session(s) to GitHub Private Repo (${ghStatus.githubRepo}).`,
-                  'success'
-                );
-                return true;
-              }
-            }
             this.addLog(
-              '🛡️ Blocked Cloud Vault write because pre-write remote verification failed — will retry automatically.',
+              '🛡️ Blocked GitHub Repo Vault write because pre-write remote verification failed — will retry automatically.',
               'warn'
             );
             if (!this.isShuttingDown && (sessionCount > 0 || workerVaultCount > 0 || hasTenantUsers)) {
@@ -3911,16 +3850,16 @@ class WhatsAppService {
         const postStatus = sessionCloudSync.getStatus();
         if (ok) {
           this.hasPendingAdminMutation = false;
-          if (postStatus.githubMirrorConfigured && postStatus.githubRepo) {
+          if (postStatus.provider === 'github-repo' && postStatus.githubRepo) {
             const folder = postStatus.githubBasePath || 'alix-vault';
             this.addLog(
-              `☁️ Synced ${Object.keys(protectedVault.sessions || {}).length} session(s) to ${postStatus.provider === 'github-repo' ? `GitHub Private Repo (${postStatus.githubRepo}/${folder})` : `${postStatus.provider} + GitHub Mirror (${postStatus.githubRepo}/${folder})`}.`,
+              `☁️ Synced ${Object.keys(protectedVault.sessions || {}).length} session(s) to GitHub Private Repo (${postStatus.githubRepo}/${folder}).`,
               'success'
             );
           }
         } else {
-          const errDetail = postStatus.lastGithubMirrorError || postStatus.lastError || 'Unknown cloud vault error';
-          this.addLog(`⚠️ Cloud Vault / GitHub Repo backup failed: ${errDetail}`, 'warn');
+          const errDetail = postStatus.lastGithubMirrorError || postStatus.lastError || 'Unknown GitHub Repo vault error';
+          this.addLog(`⚠️ GitHub Repo Vault backup failed: ${errDetail}`, 'warn');
           if (!this.isShuttingDown && (sessionCount > 0 || workerVaultCount > 0 || hasTenantUsers)) {
             this.scheduleCloudVaultSync(15_000, true);
           }
@@ -4078,7 +4017,9 @@ class WhatsAppService {
       Object.keys(botDb.getAllWorkerVaultBackups()).length > 0 ||
       botDb.getCommandPersistenceSnapshot().customCommands.length > 0 ||
       Boolean(botDb.getSettings().cluster_worker_urls?.trim()) ||
-      tenantPlatform.listAllTenantRecordsForAdmin().length > 0;
+      tenantPlatform.listAllTenantRecordsForAdmin().length > 0 ||
+      Object.keys(botDb.exportUserAndGroupSettingsSnapshot()).length > 0 ||
+      Object.keys(botDb.getSettingTimestamps()).length > 0;
     if (
       sessionCloudSync.isConfigured() &&
       this.cloudVaultBootstrapSettled &&
@@ -4096,11 +4037,9 @@ class WhatsAppService {
     try {
       await Promise.race([
         Promise.allSettled(shutdownFlushTasks),
-        new Promise((resolve) => setTimeout(resolve, 9000)),
+        new Promise((resolve) => setTimeout(resolve, 18000)),
       ]);
     } catch {}
-
-    await closeSupabasePgPool().catch(() => {});
   }
 
   /**
@@ -4119,7 +4058,9 @@ class WhatsAppService {
         Object.keys(botDb.getAllWorkerVaultBackups()).length > 0 ||
         botDb.getCommandPersistenceSnapshot().customCommands.length > 0 ||
         Boolean(botDb.getSettings().cluster_worker_urls?.trim()) ||
-        tenantPlatform.listAllTenantRecordsForAdmin().length > 0;
+        tenantPlatform.listAllTenantRecordsForAdmin().length > 0 ||
+        Object.keys(botDb.exportUserAndGroupSettingsSnapshot()).length > 0 ||
+        Object.keys(botDb.getSettingTimestamps()).length > 0;
       if (!hasLocalData) return;
 
       if (!sessionCloudSync.isConfigured()) {
@@ -4164,120 +4105,10 @@ class WhatsAppService {
     };
   }
 
-  public async runManualGitHubGistMigrationToRedis() {
-    const result = await sessionCloudSync.runManualGitHubGistMigration();
-    const vault = result.vault;
-    if (result.migrated && vault) {
-      if (vault.botSettings && typeof vault.botSettings === 'object') {
-        try {
-          botDb.restoreSettingsSnapshot(vault.botSettings);
-          invalidateMenuImageCache();
-          reloadRuntimeDatabaseFromBridge();
-          try {
-            keepAliveService.reloadFromDb();
-          } catch {}
-        } catch {}
-      }
-      if (Array.isArray(vault.autoJoins)) {
-        try {
-          botDb.restoreAutoJoinPersistenceSnapshot(vault.autoJoins);
-        } catch {}
-      }
-      if (
-        Array.isArray(vault.customCommands) ||
-        Array.isArray(vault.deletedBuiltInCommands) ||
-        Array.isArray(vault.customCategories)
-      ) {
-        try {
-          botDb.restoreCommandPersistenceSnapshot({
-            customCommands: vault.customCommands,
-            deletedBuiltInCommands: vault.deletedBuiltInCommands,
-            customCategories: vault.customCategories,
-          });
-        } catch {}
-      }
-      if (vault.workerVaults && !sessionCloudSync.isWorkerNode()) {
-        try {
-          botDb.restoreWorkerVaultBackupsSnapshot(vault.workerVaults);
-        } catch {}
-      }
-      if (vault.sessions && Object.keys(vault.sessions).length > 0 && !sessionCloudSync.isWorkerNode()) {
-        try {
-          await this.importClusterVaultSessions(vault.sessions, true);
-        } catch {}
-      }
-      this.addLog(`☁️ ${result.message}`, 'success');
-    }
-    return {
-      ...result,
-      cloudVault: this.getCloudVaultStatus(),
-    };
-  }
-
-  public async runManualMigrationToSupabase() {
-    const result = await sessionCloudSync.runManualMigrationToSupabase();
-    const vault = result.vault;
-    if (result.migrated && vault) {
-      this.isApplyingVaultRestore = true;
-      try {
-        if (vault.botSettings && typeof vault.botSettings === 'object') {
-          try {
-            botDb.restoreSettingsSnapshot(vault.botSettings);
-            invalidateMenuImageCache();
-            reloadRuntimeDatabaseFromBridge();
-            try {
-              keepAliveService.reloadFromDb();
-            } catch {}
-          } catch {}
-        }
-        if (Array.isArray(vault.autoJoins)) {
-          try {
-            botDb.restoreAutoJoinPersistenceSnapshot(vault.autoJoins);
-          } catch {}
-        }
-        if (
-          Array.isArray(vault.customCommands) ||
-          Array.isArray(vault.deletedBuiltInCommands) ||
-          Array.isArray(vault.customCategories)
-        ) {
-          try {
-            botDb.restoreCommandPersistenceSnapshot({
-              customCommands: vault.customCommands,
-              deletedBuiltInCommands: vault.deletedBuiltInCommands,
-              customCategories: vault.customCategories,
-            });
-          } catch {}
-        }
-        if (vault.workerVaults && !sessionCloudSync.isWorkerNode()) {
-          try {
-            botDb.restoreWorkerVaultBackupsSnapshot(vault.workerVaults);
-          } catch {}
-        }
-        if (vault.sessions && Object.keys(vault.sessions).length > 0 && !sessionCloudSync.isWorkerNode()) {
-          try {
-            await this.importClusterVaultSessions(vault.sessions, true);
-          } catch {}
-        }
-      } finally {
-        this.isApplyingVaultRestore = false;
-      }
-      this.addLog(`☁️ ${result.message}`, 'success');
-    } else if (sessionCloudSync.getProvider() === 'supabase' && !this.getCloudVaultStatus().supabaseNeedsTable) {
-      // Even if Upstash had no extra data, ensure all current local commands, tenants & sessions are backed up to Supabase!
-      try {
-        await this.syncAdminStateToCloudVault(6000);
-      } catch {}
-    }
-    return {
-      ...result,
-      cloudVault: this.getCloudVaultStatus(),
-    };
-  }
-
   /**
    * On-demand Cloud Vault Restore triggered from Admin Panel: pulls both encrypted Cloud Vault
-   * and Settings Vault, recovers settings, worker server URLs, custom commands, auto-joins,
-   * multi-tenant bots, and WhatsApp sessions without overwriting newer local changes.
+   * and Settings Vault from GitHub Private Repo, recovers settings, worker server URLs, custom commands,
+   * auto-joins, multi-tenant bots, and WhatsApp sessions without overwriting newer local changes.
    */
   public async forceRestoreFromCloudVault(): Promise<{
     restored: boolean;
@@ -4298,7 +4129,7 @@ class WhatsAppService {
         restoredCommands: 0,
         restoredWorkerVaults: 0,
         message:
-          'Cloud Vault is not configured (set GITHUB_TOKEN + GITHUB_BACKUP_REPO, or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY).',
+          'GitHub Repo Cloud Vault is not configured (set GITHUB_TOKEN + GITHUB_BACKUP_REPO in environment variables).',
         cloudVault: this.getCloudVaultStatus(),
       };
     }
