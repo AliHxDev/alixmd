@@ -1867,6 +1867,8 @@ export class SessionCloudSyncService {
   private lastGithubCommitSha: string | null = null;
   private lastGithubMirrorError: string | null = null;
   private lastKnownGoodRichness = 0;
+  private lastGithubVaultContentHash: string | null = null;
+  private lastGithubSettingsContentHash: string | null = null;
 
   public didLastPullFail(): boolean {
     return this.lastPullFailed;
@@ -2144,6 +2146,15 @@ export class SessionCloudSyncService {
     };
   }
 
+  private computeStableVaultFingerprint(keyPrefix: string, payload: Record<string, unknown>): string {
+    const clone: Record<string, unknown> = { ...payload };
+    delete clone.updatedAt;
+    return crypto
+      .createHash('sha256')
+      .update(keyPrefix + ':' + JSON.stringify(clone), 'utf8')
+      .digest('hex');
+  }
+
   private async pushVaultToGitHubRepo(
     vaultToPush: MultiSessionVault,
     scope: string
@@ -2151,6 +2162,17 @@ export class SessionCloudSyncService {
     const cfg = getGitHubRepoConfig(process.env);
     if (!cfg) {
       return { ok: false, commitSha: null, error: 'GitHub Repo Vault is not configured' };
+    }
+    const fingerprint = this.computeStableVaultFingerprint(
+      `${cfg.fullName}:${cfg.branch}:${cfg.basePath}:${scope}`,
+      vaultToPush as unknown as Record<string, unknown>
+    );
+    if (
+      this.lastGithubVaultContentHash === fingerprint &&
+      !this.lastGithubMirrorError &&
+      this.lastGithubMirrorPushAt
+    ) {
+      return { ok: true, commitSha: this.lastGithubCommitSha };
     }
     const paths = buildGitHubVaultFilePaths(cfg.basePath, scope);
     const repoSecret = resolveVaultEncryptionSecret(process.env, 'github-repo');
@@ -2187,6 +2209,7 @@ export class SessionCloudSyncService {
     this.lastGithubMirrorPushAt = Date.now();
     this.lastGithubCommitSha = putRes.commitSha || this.lastGithubCommitSha;
     this.lastGithubMirrorError = null;
+    this.lastGithubVaultContentHash = fingerprint;
 
     // Monotonic Last-Known-Good snapshot: never shrinks if an accidental partial snapshot ever slips through
     const richness = scoreVaultRichness(vaultToPush);
@@ -2282,6 +2305,17 @@ export class SessionCloudSyncService {
     if (!cfg) {
       return { ok: false, commitSha: null, error: 'GitHub Repo Vault is not configured' };
     }
+    const fingerprint = this.computeStableVaultFingerprint(
+      `${cfg.fullName}:${cfg.branch}:${cfg.basePath}:${scope}:settings`,
+      vault as unknown as Record<string, unknown>
+    );
+    if (
+      this.lastGithubSettingsContentHash === fingerprint &&
+      !this.lastGithubMirrorError &&
+      this.lastGithubMirrorPushAt
+    ) {
+      return { ok: true, commitSha: this.lastGithubCommitSha };
+    }
     const paths = buildGitHubVaultFilePaths(cfg.basePath, scope);
     const repoSecret = resolveVaultEncryptionSecret(process.env, 'github-repo');
     const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, 'github-repo');
@@ -2314,6 +2348,7 @@ export class SessionCloudSyncService {
     this.lastGithubMirrorPushAt = Date.now();
     this.lastGithubCommitSha = putRes.commitSha || this.lastGithubCommitSha;
     this.lastGithubMirrorError = null;
+    this.lastGithubSettingsContentHash = fingerprint;
     return { ok: true, commitSha: putRes.commitSha || null };
   }
 

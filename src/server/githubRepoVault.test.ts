@@ -271,3 +271,112 @@ test('testGitHubRepoVaultConnection reports clear diagnostic status', async () =
     globalThis.fetch = originalFetch;
   }
 });
+
+test('master default_branch repo recovers cleanly after cold-boot cache wipe without GITHUB_BACKUP_BRANCH', async () => {
+  clearGitHubRepoVaultCaches();
+  const originalFetch = globalThis.fetch;
+  let storedContent = '';
+  let storedBranch = '';
+
+  try {
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      const method = String(init?.method || 'GET').toUpperCase();
+      if (url === 'https://api.github.com/repos/legacyowner/old-repo' && method === 'GET') {
+        return new Response(JSON.stringify({ private: true, default_branch: 'master' }), { status: 200 });
+      }
+      if (url.includes('/contents/alix-vault/vault-primary.enc.json') && method === 'PUT') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        storedBranch = body.branch;
+        storedContent = Buffer.from(body.content, 'base64').toString('utf8');
+        return new Response(
+          JSON.stringify({ content: { sha: 'sha_master_1' }, commit: { sha: 'commit_master_1' } }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/contents/alix-vault/vault-primary.enc.json') && method === 'GET') {
+        // Simulate GitHub returning 404 if caller wrongly passed ?ref=main on a master-only repo
+        if (url.includes('ref=main')) {
+          return new Response('Not Found', { status: 404 });
+        }
+        if (!storedContent) {
+          return new Response('Not Found', { status: 404 });
+        }
+        return new Response(
+          JSON.stringify({
+            sha: 'sha_master_1',
+            content: Buffer.from(storedContent, 'utf8').toString('base64'),
+            encoding: 'base64',
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as any;
+
+    const env = {
+      GITHUB_TOKEN: 'ghp_master_test_123',
+      GITHUB_BACKUP_REPO: 'legacyowner/old-repo',
+    };
+
+    const putRes = await githubRepoPutFile('alix-vault/vault-primary.enc.json', '{"ok":true}', 'save', { env });
+    assert.equal(putRes.ok, true);
+    assert.equal(storedBranch, 'master');
+
+    // Simulate 24h Heroku dyno cold restart wiping all in-memory caches
+    clearGitHubRepoVaultCaches();
+
+    const getRes = await githubRepoGetFile('alix-vault/vault-primary.enc.json', env);
+    assert.equal(getRes.exists, true);
+    assert.equal(getRes.content, '{"ok":true}');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('concurrent githubRepoPutFile calls to the same repo are strictly serialized to prevent HTTP 409 collisions', async () => {
+  clearGitHubRepoVaultCaches();
+  const originalFetch = globalThis.fetch;
+  let activePutCount = 0;
+  let maxConcurrentPuts = 0;
+
+  try {
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      const method = String(init?.method || 'GET').toUpperCase();
+      if (url === 'https://api.github.com/repos/owner1/serial-vault' && method === 'GET') {
+        return new Response(JSON.stringify({ private: true, default_branch: 'main' }), { status: 200 });
+      }
+      if (url.includes('/contents/') && method === 'GET') {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (url.includes('/contents/') && method === 'PUT') {
+        activePutCount++;
+        maxConcurrentPuts = Math.max(maxConcurrentPuts, activePutCount);
+        await new Promise((r) => setTimeout(r, 25));
+        activePutCount--;
+        return new Response(
+          JSON.stringify({ content: { sha: 'sha_ok' }, commit: { sha: 'commit_ok' } }),
+          { status: 200 }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as any;
+
+    const env = {
+      GITHUB_TOKEN: 'ghp_serial_test_123',
+      GITHUB_BACKUP_REPO: 'owner1/serial-vault',
+    };
+
+    const [r1, r2] = await Promise.all([
+      githubRepoPutFile('alix-vault/vault-primary.enc.json', '{"v":1}', 'vault', { env }),
+      githubRepoPutFile('alix-vault/settings-primary.enc.json', '{"s":1}', 'settings', { env }),
+    ]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(maxConcurrentPuts, 1, 'PUT commits to the same repo must never overlap');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

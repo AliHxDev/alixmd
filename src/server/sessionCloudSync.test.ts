@@ -1931,10 +1931,87 @@ test('local encrypted disaster-recovery mirror round-trips vault and settings at
   }
 });
 
+test('github-repo content-hash deduplication skips redundant commits on periodic heartbeat and commits immediately on real data changes', async () => {
+  const prevEnv = { ...process.env };
+  const originalFetch = globalThis.fetch;
+  let vaultPutCount = 0;
 
+  try {
+    delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    delete process.env.UPSTASH_REDIS_REST_URL;
+    delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    process.env.ADMIN_PASSWORD = 'dedupe-test-password';
+    process.env.GITHUB_TOKEN = 'ghp_dedupe_test_token';
+    process.env.GITHUB_BACKUP_REPO = 'dedupeowner/vault-dedupe';
 
+    clearGitHubRepoVaultCaches();
 
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      const method = String(init?.method || 'GET').toUpperCase();
+      if (url === 'https://api.github.com/repos/dedupeowner/vault-dedupe' && method === 'GET') {
+        return new Response(JSON.stringify({ private: true, default_branch: 'main' }), { status: 200 });
+      }
+      if (url.includes('/contents/') && method === 'GET') {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (url.includes('/contents/alix-vault/vault-primary.enc.json') && method === 'PUT') {
+        vaultPutCount++;
+        return new Response(
+          JSON.stringify({ content: { sha: `sha_${vaultPutCount}` }, commit: { sha: `c_${vaultPutCount}` } }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/contents/') && method === 'PUT') {
+        return new Response(
+          JSON.stringify({ content: { sha: 'sha_aux' }, commit: { sha: 'c_aux' } }),
+          { status: 200 }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as any;
 
+    const svc = new SessionCloudSyncService();
+    const baseVault: MultiSessionVault = {
+      version: 1,
+      updatedAt: 1700000001000,
+      primaryPhone: '923001112233',
+      knownWorkerUrls: ['https://w1.herokuapp.com'],
+      sessions: {
+        '923001112233': {
+          phone: '923001112233',
+          role: 'primary',
+          updatedAt: 1700000001000,
+          files: { 'creds.json': '{"registered":true}' },
+        },
+      },
+      botSettings: { bot_name: 'DEDUPE BOT' },
+    };
 
+    assert.equal(await svc.pushVault(baseVault), true);
+    assert.equal(vaultPutCount, 1);
 
+    // Periodic heartbeat with identical data (only updatedAt bumped) -> must skip redundant commit!
+    assert.equal(await svc.pushVault({ ...baseVault, updatedAt: 1700000999000 }), true);
+    assert.equal(vaultPutCount, 1, 'Identical vault content must not trigger redundant GitHub commits');
 
+    // Real data change (new worker server added) -> must commit immediately!
+    assert.equal(
+      await svc.pushVault({
+        ...baseVault,
+        updatedAt: 1700001999000,
+        knownWorkerUrls: ['https://w1.herokuapp.com', 'https://w2.herokuapp.com'],
+      }),
+      true
+    );
+    assert.equal(vaultPutCount, 2, 'Changed vault content must commit immediately to GitHub Repo');
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const k of Object.keys(process.env)) {
+      if (!(k in prevEnv)) delete process.env[k];
+    }
+    Object.assign(process.env, prevEnv);
+    clearGitHubRepoVaultCaches();
+  }
+});

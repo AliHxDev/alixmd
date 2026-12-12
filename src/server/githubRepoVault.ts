@@ -29,6 +29,7 @@ export interface GitHubRepoVaultConfig {
   fullName: string; // owner/repo (or bare repo until resolved)
   needsOwnerLookup: boolean;
   branch: string;
+  explicitBranch: boolean;
   basePath: string;
   autoCreateRepo: boolean;
 }
@@ -174,7 +175,9 @@ export function getGitHubRepoConfig(env: NodeJS.ProcessEnv = process.env): GitHu
   const parsed = parseGitHubRepoSpec(rawRepo);
   if (!parsed) return null;
 
-  const branch = sanitizeGitHubBranch(env.GITHUB_BACKUP_BRANCH || env.GITHUB_BRANCH);
+  const rawExplicitBranch = stripEnvQuotes(env.GITHUB_BACKUP_BRANCH || env.GITHUB_BRANCH);
+  const explicitBranch = rawExplicitBranch.length > 0;
+  const branch = sanitizeGitHubBranch(rawExplicitBranch);
   const basePath = sanitizeGitHubVaultPath(env.GITHUB_BACKUP_PATH);
   const autoCreateRaw = stripEnvQuotes(env.GITHUB_AUTO_CREATE_REPO).toLowerCase();
   const autoCreateRepo = autoCreateRaw !== 'false' && autoCreateRaw !== '0';
@@ -186,6 +189,7 @@ export function getGitHubRepoConfig(env: NodeJS.ProcessEnv = process.env): GitHu
     fullName: parsed.owner ? `${parsed.owner}/${parsed.repo}` : parsed.repo,
     needsOwnerLookup: parsed.needsOwnerLookup,
     branch,
+    explicitBranch,
     basePath,
     autoCreateRepo,
   };
@@ -208,6 +212,25 @@ function buildGitHubHeaders(token: string, extra?: Record<string, string>): Reco
 // Cache owner login per token fingerprint so bare repo names only call /user once
 const cachedOwnerByTokenHash = new Map<string, string>();
 const ensuredRepoSet = new Set<string>();
+const cachedDefaultBranchByRepo = new Map<string, string>();
+// Per-repo write queue so concurrent vault + settings commits never collide on the same branch HEAD (HTTP 409)
+const repoWriteQueues = new Map<string, Promise<unknown>>();
+
+function enqueueRepoWrite<T>(repoKey: string, task: () => Promise<T>): Promise<T> {
+  const prev = repoWriteQueues.get(repoKey) || Promise.resolve();
+  const next = prev.catch(() => undefined).then(() => task());
+  const marker = next.then(
+    () => undefined,
+    () => undefined
+  );
+  repoWriteQueues.set(repoKey, marker);
+  void marker.finally(() => {
+    if (repoWriteQueues.get(repoKey) === marker) {
+      repoWriteQueues.delete(repoKey);
+    }
+  });
+  return next;
+}
 
 function encodeRepoPath(relPath: string): string {
   return relPath
@@ -263,7 +286,7 @@ async function ensurePrivateRepoExistsIfAllowed(
 ): Promise<{ created: boolean; branch: string }> {
   const repoKey = `${cfg.owner}/${cfg.repo}`.toLowerCase();
   if (ensuredRepoSet.has(repoKey)) {
-    return { created: false, branch: cfg.branch };
+    return { created: false, branch: cachedDefaultBranchByRepo.get(repoKey) || cfg.branch };
   }
 
   const checkRes = await fetch(
@@ -277,10 +300,12 @@ async function ensurePrivateRepoExistsIfAllowed(
 
   if (checkRes.ok) {
     const repoJson = (await checkRes.json().catch(() => null)) as { default_branch?: string } | null;
+    const resolvedBranch = repoJson?.default_branch || cfg.branch;
     ensuredRepoSet.add(repoKey);
+    cachedDefaultBranchByRepo.set(repoKey, resolvedBranch);
     return {
       created: false,
-      branch: repoJson?.default_branch || cfg.branch,
+      branch: resolvedBranch,
     };
   }
 
@@ -310,10 +335,12 @@ async function ensurePrivateRepoExistsIfAllowed(
   }
 
   const created = (await createRes.json().catch(() => null)) as { default_branch?: string } | null;
+  const resolvedBranch = created?.default_branch || cfg.branch;
   ensuredRepoSet.add(repoKey);
+  cachedDefaultBranchByRepo.set(repoKey, resolvedBranch);
   return {
     created: true,
-    branch: created?.default_branch || cfg.branch,
+    branch: resolvedBranch,
   };
 }
 
@@ -351,9 +378,18 @@ export async function githubRepoGetFile(
   }
   const cfg = await resolveOwnerForConfig(rawCfg, timeoutMs);
   const encodedPath = encodeRepoPath(relPath);
+  const repoKey = `${cfg.owner}/${cfg.repo}`.toLowerCase();
+  const cachedBranch = cachedDefaultBranchByRepo.get(repoKey);
+  // Only append ?ref= when user explicitly configured GITHUB_BACKUP_BRANCH or we already know default_branch.
+  // Omitting ?ref= lets GitHub automatically read the repository's actual default branch (main OR master)!
+  const refQuery = cfg.explicitBranch
+    ? `?ref=${encodeURIComponent(cfg.branch)}`
+    : cachedBranch
+    ? `?ref=${encodeURIComponent(cachedBranch)}`
+    : '';
   const url = `${GITHUB_API_BASE}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(
     cfg.repo
-  )}/contents/${encodedPath}?ref=${encodeURIComponent(cfg.branch)}`;
+  )}/contents/${encodedPath}${refQuery}`;
 
   const res = await fetch(url, {
     method: 'GET',
@@ -439,78 +475,84 @@ export async function githubRepoPutFile(
 
   try {
     const cfg = await resolveOwnerForConfig(rawCfg, timeoutMs);
-    const repoInfo = await ensurePrivateRepoExistsIfAllowed(cfg, timeoutMs);
-    const effectiveBranch = env.GITHUB_BACKUP_BRANCH?.trim() || env.GITHUB_BRANCH?.trim()
-      ? cfg.branch
-      : repoInfo.branch || cfg.branch;
+    const repoKey = `${cfg.owner}/${cfg.repo}`.toLowerCase();
 
-    const encodedPath = encodeRepoPath(relPath);
-    const putUrl = `${GITHUB_API_BASE}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(
-      cfg.repo
-    )}/contents/${encodedPath}`;
+    return await enqueueRepoWrite(repoKey, async () => {
+      const repoInfo = await ensurePrivateRepoExistsIfAllowed(cfg, timeoutMs);
+      const effectiveBranch = cfg.explicitBranch
+        ? cfg.branch
+        : repoInfo.branch || cfg.branch;
 
-    let currentContent = content;
-    let existing = await githubRepoGetFile(relPath, { ...env, GITHUB_BACKUP_BRANCH: effectiveBranch }, timeoutMs).catch(
-      () => ({ exists: false, content: null, sha: null })
-    );
+      const encodedPath = encodeRepoPath(relPath);
+      const putUrl = `${GITHUB_API_BASE}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(
+        cfg.repo
+      )}/contents/${encodedPath}`;
 
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      const bodyPayload: Record<string, string> = {
-        message: commitMessage,
-        content: Buffer.from(currentContent, 'utf8').toString('base64'),
-        branch: effectiveBranch,
-      };
-      if (existing.sha) {
-        bodyPayload.sha = existing.sha;
-      }
+      let currentContent = content;
+      let existing = await githubRepoGetFile(
+        relPath,
+        { ...env, GITHUB_BACKUP_BRANCH: effectiveBranch },
+        timeoutMs
+      ).catch(() => ({ exists: false, content: null, sha: null }));
 
-      const res = await fetch(putUrl, {
-        method: 'PUT',
-        headers: buildGitHubHeaders(cfg.token, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify(bodyPayload),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        const bodyPayload: Record<string, string> = {
+          message: commitMessage,
+          content: Buffer.from(currentContent, 'utf8').toString('base64'),
+          branch: effectiveBranch,
+        };
+        if (existing.sha) {
+          bodyPayload.sha = existing.sha;
+        }
 
-      if (res.ok) {
-        const resJson = (await res.json().catch(() => null)) as {
-          content?: { sha?: string };
-          commit?: { sha?: string };
-        } | null;
+        const res = await fetch(putUrl, {
+          method: 'PUT',
+          headers: buildGitHubHeaders(cfg.token, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify(bodyPayload),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+
+        if (res.ok) {
+          const resJson = (await res.json().catch(() => null)) as {
+            content?: { sha?: string };
+            commit?: { sha?: string };
+          } | null;
+          return {
+            ok: true,
+            sha: resJson?.content?.sha || null,
+            commitSha: resJson?.commit?.sha || null,
+          };
+        }
+
+        const errText = await res.text().catch(() => '');
+        // HTTP 409 Conflict or 422 SHA mismatch (concurrent push from overlapping dyno):
+        // Re-fetch latest remote file + SHA, optionally merge non-destructively, and retry!
+        if ((res.status === 409 || res.status === 422) && attempt < maxRetries) {
+          const refreshed = await githubRepoGetFile(
+            relPath,
+            { ...env, GITHUB_BACKUP_BRANCH: effectiveBranch },
+            timeoutMs
+          ).catch(() => ({ exists: false, content: null, sha: null }));
+          existing = refreshed;
+          if (refreshed.content && options?.onConflictMerge) {
+            try {
+              currentContent = await options.onConflictMerge(refreshed.content);
+            } catch {}
+          }
+          await new Promise((r) => setTimeout(r, 250 * attempt));
+          continue;
+        }
+
         return {
-          ok: true,
-          sha: resJson?.content?.sha || null,
-          commitSha: resJson?.commit?.sha || null,
+          ok: false,
+          sha: null,
+          commitSha: null,
+          error: `GitHub Repo PUT ${relPath} failed (${res.status}): ${errText.slice(0, 140)}`,
         };
       }
 
-      const errText = await res.text().catch(() => '');
-      // HTTP 409 Conflict or 422 SHA mismatch (concurrent push from overlapping dyno):
-      // Re-fetch latest remote file + SHA, optionally merge non-destructively, and retry!
-      if ((res.status === 409 || res.status === 422) && attempt < maxRetries) {
-        const refreshed = await githubRepoGetFile(
-          relPath,
-          { ...env, GITHUB_BACKUP_BRANCH: effectiveBranch },
-          timeoutMs
-        ).catch(() => ({ exists: false, content: null, sha: null }));
-        existing = refreshed;
-        if (refreshed.content && options?.onConflictMerge) {
-          try {
-            currentContent = await options.onConflictMerge(refreshed.content);
-          } catch {}
-        }
-        await new Promise((r) => setTimeout(r, 250 * attempt));
-        continue;
-      }
-
-      return {
-        ok: false,
-        sha: null,
-        commitSha: null,
-        error: `GitHub Repo PUT ${relPath} failed (${res.status}): ${errText.slice(0, 140)}`,
-      };
-    }
-
-    return { ok: false, sha: null, commitSha: null, error: 'GitHub Repo PUT exhausted retries after conflict' };
+      return { ok: false, sha: null, commitSha: null, error: 'GitHub Repo PUT exhausted retries after conflict' };
+    });
   } catch (err: any) {
     return {
       ok: false,
@@ -663,4 +705,6 @@ export async function testGitHubRepoVaultConnection(
 export function clearGitHubRepoVaultCaches(): void {
   cachedOwnerByTokenHash.clear();
   ensuredRepoSet.clear();
+  cachedDefaultBranchByRepo.clear();
+  repoWriteQueues.clear();
 }

@@ -1366,10 +1366,10 @@ class WhatsAppService {
         let vault: MultiSessionVault | null = null;
         let settingsVault: SettingsVault | null = null;
         if (
-          preVaultStatus.provider === 'supabase' &&
+          (preVaultStatus.provider === 'supabase' || preVaultStatus.provider === 'github-repo') &&
           (preVaultStatus.hasLegacyUpstashRedis || preVaultStatus.hasLegacyGitHubToken)
         ) {
-          // Run sequentially during Supabase migration so pullVault() completes atomic Redis->Supabase migration first
+          // Run sequentially during migration so pullVault() completes atomic legacy migration first
           vault = await sessionCloudSync.pullVaultWithRetry(3, 700);
           settingsVault = await sessionCloudSync.pullSettingsVaultWithRetry(3, 700);
         } else {
@@ -4051,7 +4051,14 @@ class WhatsAppService {
         return;
       }
 
-      if (sessionCloudSync.didLastPullFail()) return;
+      if (sessionCloudSync.didLastPullFail() || sessionCloudSync.didLastSettingsPullFail()) {
+        // Never overwrite remote data while pull failed — instead gently re-probe recovery if paused!
+        if (!this.cloudVaultRecoveryTimer) {
+          this.cloudVaultRecoveryAttempts = Math.min(this.cloudVaultRecoveryAttempts, 7);
+          this.scheduleCloudVaultStartupRecovery();
+        }
+        return;
+      }
       const status = sessionCloudSync.getStatus();
       const staleMs = 15 * 60 * 1000;
       const isStale = !status.lastPushAt || Date.now() - status.lastPushAt >= staleMs;
