@@ -855,6 +855,29 @@ test('resolveEffectivePairCustomCode and .pair honor Admin Panel and Bot Creator
   assert.ok(step2?.includes('MRAL-1V1P'), `Expected Step 2 to include Admin custom code, got:\n${step2}`);
 });
 
+test('parsePairCommandArgs handles spaced international chunks, 00 prefixes, bidi copy-paste, and Arabic/Urdu numerals', () => {
+  const spaced00De = parsePairCommandArgs('0049 151234 56789');
+  assert.equal(spaced00De.valid, true);
+  assert.equal(spaced00De.phone, '4915123456789');
 
+  const spaced00Bd = parsePairCommandArgs('00880 17123 45678');
+  assert.equal(spaced00Bd.valid, true);
+  assert.equal(spaced00Bd.phone, '8801712345678');
 
+  const split8De = parsePairCommandArgs('+49 1512 34567890');
+  assert.equal(split8De.valid, true);
+  assert.equal(split8De.phone, '49151234567890');
 
+  const bidiCopy = parsePairCommandArgs('\u202a+971 50 123 4567\u202c business');
+  assert.equal(bidiCopy.valid, true);
+  assert.equal(bidiCopy.phone, '971501234567');
+  assert.equal(bidiCopy.companionMode, 'smb_android');
+
+  const urduDigits = parsePairCommandArgs('+۹۲ ۳۰۰ ۱۲۳۴۵۶۷');
+  assert.equal(urduDigits.valid, true);
+  assert.equal(urduDigits.phone, '923001234567');
+
+  const niue7Digits = parsePairCommandArgs('+683 4123');
+  assert.equal(niue7Digits.valid, true);
+  assert.equal(niue7Digits.phone, '6834123');
+});

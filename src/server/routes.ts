@@ -733,7 +733,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
       });
     }
 
-    // 3. Local Node Baileys WhatsApp handshake (up to 25s)
+    // 3. Local Node Baileys WhatsApp handshake (up to 35s to accommodate automatic format/version retry)
     const rawCode = await Promise.race([
       whatsappService.requestPairingCode(validation.normalized, requestedCode, companionMode),
       new Promise<string>((_, reject) =>
@@ -744,7 +744,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
                 'WhatsApp pairing server took too long to respond. Please retry in a few seconds.'
               )
             ),
-          25000
+          35000
         )
       ),
     ]);
@@ -4287,7 +4287,7 @@ apiRouter.use(
       const rawCode = await Promise.race([
         whatsappService.requestPairingCode(phone, effectiveCustomCode, companionMode),
         new Promise<string>((_, reject) =>
-          setTimeout(() => reject(new Error('WhatsApp pairing server timed out. Please retry.')), 25_000)
+          setTimeout(() => reject(new Error('WhatsApp pairing server timed out. Please retry.')), 35_000)
         ),
       ]);
       const cleanCode = (rawCode || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();

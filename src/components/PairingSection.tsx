@@ -24,6 +24,7 @@ interface PairingSectionProps {
 }
 
 const COMMON_COUNTRIES = [
+  { code: '', name: 'Auto-Detect (Any Country +)' },
   { code: '+92', name: 'Pakistan (+92)' },
   { code: '+91', name: 'India (+91)' },
   { code: '+1', name: 'US / Canada (+1)' },
@@ -33,7 +34,12 @@ const COMMON_COUNTRIES = [
   { code: '+234', name: 'Nigeria (+234)' },
   { code: '+62', name: 'Indonesia (+62)' },
   { code: '+55', name: 'Brazil (+55)' },
+  { code: '+54', name: 'Argentina (+54)' },
+  { code: '+52', name: 'Mexico (+52)' },
   { code: '+27', name: 'South Africa (+27)' },
+  { code: '+880', name: 'Bangladesh (+880)' },
+  { code: '+49', name: 'Germany (+49)' },
+  { code: '+90', name: 'Turkey (+90)' },
 ];
 
 export const PairingSection: React.FC<PairingSectionProps> = ({
@@ -218,12 +224,14 @@ export const PairingSection: React.FC<PairingSectionProps> = ({
                   <input
                     id="phone-input"
                     type="tel"
+                    inputMode="tel"
+                    maxLength={28}
                     value={phoneNumber}
                     onChange={(e) => {
                       setPhoneNumber(e.target.value);
                       if (localError) setLocalError(null);
                     }}
-                    placeholder="e.g. 0317 7348529 or 300 1234567"
+                    placeholder={selectedCountryCode ? 'e.g. 0300 1234567' : 'e.g. +971 50 123 4567'}
                     disabled={isPairingLoading}
                     required
                     className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700/80 text-white placeholder-slate-500 text-xs font-mono focus:outline-none focus:border-cyan-400"
@@ -231,7 +239,7 @@ export const PairingSection: React.FC<PairingSectionProps> = ({
                 </div>
               </div>
               <p className="text-[11px] text-slate-400 mt-1.5">
-                Pakistan (+92) ke lye number <code className="text-cyan-300">0300...</code> ya <code className="text-cyan-300">300...</code> likhein.
+                Any country supported: choose <code className="text-cyan-300">Auto-Detect</code> and enter with country code (e.g. <code className="text-cyan-300">+44...</code>, <code className="text-cyan-300">+971...</code>, <code className="text-cyan-300">+55...</code>).
               </p>
             </div>
 

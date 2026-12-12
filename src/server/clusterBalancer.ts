@@ -963,7 +963,7 @@ class ClusterLoadBalancerService {
         forwardedByCluster: true,
       },
       {
-        timeout: 30_000,
+        timeout: 38_000,
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',

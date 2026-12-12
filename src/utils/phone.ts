@@ -10,7 +10,7 @@ const ALL_E164_COUNTRY_CODES: readonly string[] = [
   '245', '246', '247', '248', '249', '250', '251', '252', '253', '254', '255', '256', '257', '258', '260',
   '261', '262', '263', '264', '265', '266', '267', '268', '269', '290', '291', '297', '298', '299',
   '350', '351', '352', '353', '354', '355', '356', '357', '358', '359',
-  '370', '371', '372', '373', '374', '375', '376', '377', '378', '380', '381', '382', '383', '385', '386', '387', '389',
+  '370', '371', '372', '373', '374', '375', '376', '377', '378', '379', '380', '381', '382', '383', '385', '386', '387', '389',
   '420', '421', '423',
   '500', '501', '502', '503', '504', '505', '506', '507', '508', '509',
   '590', '591', '592', '593', '594', '595', '596', '597', '598', '599',
@@ -27,19 +27,37 @@ const ALL_E164_COUNTRY_CODES: readonly string[] = [
   '1', '7',
 ];
 
-// Countries where national dialing uses a leading trunk '0' that users often accidentally keep after the country code
-// (Sorted longest-first; deliberately excludes countries like Italy '39', US/Canada '1', Russia '7')
+// Countries where national dialing uses a leading trunk '0' that users often accidentally keep after the country code.
+// Deliberately excludes countries where subscriber numbers legitimately start with '0' (Italy '39', Ivory Coast '225',
+// Burkina Faso '226', Benin '229', San Marino '378') or no trunk '0' is used ('1', '7', '34', '65', etc.).
 const TRUNK_ZERO_COUNTRY_CODES: readonly string[] = [
-  '212', '213', '233', '234', '254', '255', '256', '263',
-  '353', '358', '380', '880', '886',
-  '962', '964', '966', '970', '971', '972', '977',
+  '211', '212', '213', '218', '233', '234', '243', '249', '250', '251', '252', '254', '255', '256',
+  '260', '261', '263', '264', '265',
+  '353', '355', '358', '359', '373', '374', '380', '381', '382', '383', '385', '386', '387', '389',
+  '421', '855', '856', '880', '886',
+  '961', '962', '963', '964', '966', '967', '970', '971', '972', '977', '994', '996',
   '20', '27', '31', '32', '33', '36', '40', '41', '43', '44', '46', '49',
   '51', '54', '58', '60', '61', '62', '63', '64', '66',
   '81', '82', '84', '90', '91', '92', '93', '94', '95', '98',
 ];
 
+/**
+ * Strips invisible Unicode bidi/formatting marks (very common when copy-pasting from WhatsApp/iOS Contacts)
+ * and converts Eastern Arabic (٠-٩), Persian/Urdu (۰-۹), and Fullwidth (０-９) numerals into ASCII 0-9.
+ */
+export function stripInvisibleAndNormalizeDigits(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '')
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0))
+    .replace(/[\uFF10-\uFF19]/g, (d) => String(d.charCodeAt(0) - 0xFF10))
+    .replace(/\u00A0/g, ' ')
+    .trim();
+}
+
 export function detectCountryDialCode(digits: string): string {
-  const clean = String(digits || '').replace(/\D/g, '');
+  const clean = stripInvisibleAndNormalizeDigits(String(digits || '')).replace(/\D/g, '');
   if (!clean || clean.startsWith('0')) return '';
   for (const cc of ALL_E164_COUNTRY_CODES) {
     if (clean.startsWith(cc)) return cc;
@@ -52,16 +70,6 @@ export function detectCountryDialCode(digits: string): string {
  *
  * IMPORTANT: When `selectedCountryCode` is omitted or empty (default `''`), this function
  * treats input as a full international E.164 number and NEVER forces `+92` onto other countries.
- *
- * Examples:
- * - "+92 317 7348529" -> "923177348529"
- * - "+92 0300 1234567" -> "923001234567" (strips accidental trunk 0 after country code)
- * - "97455123456" -> "97455123456" (Qatar — preserved cleanly!)
- * - "254712345678" -> "254712345678" (Kenya — preserved cleanly!)
- * - "93701234567" -> "93701234567" (Afghanistan — preserved cleanly!)
- * - "0317 7348529" with selectedCountryCode "+92" -> "923177348529"
- * - "00971501234567" -> "971501234567" (strips 00 international exit prefix)
- * - "07123 456789" with selectedCountryCode "+44" -> "447123456789"
  */
 export function normalizePhoneNumber(
   raw: string,
@@ -69,22 +77,26 @@ export function normalizePhoneNumber(
 ): string {
   if (!raw || typeof raw !== 'string') return '';
 
-  let str = raw.trim();
+  let str = stripInvisibleAndNormalizeDigits(raw);
   if (!str) return '';
 
   // Convert international exit prefix "00..." (e.g. 0092..., 0044..., 00974...) into "+..."
   if (str.startsWith('00')) {
-    str = '+' + str.slice(2);
+    str = '+' + str.slice(2).trimStart();
   }
 
   // Optional country code digits from an explicit UI selector (e.g. "+92" -> "92")
-  const ccDigits = String(selectedCountryCode || '').replace(/\D/g, '');
+  const ccDigits = stripInvisibleAndNormalizeDigits(String(selectedCountryCode || '')).replace(/\D/g, '');
 
   let digits: string;
 
   if (str.startsWith('+')) {
     // Explicit full international number provided by user
     digits = str.replace(/\D/g, '');
+    // Handle "+ 00..." accidentally entered together
+    if (digits.startsWith('00') && digits.length >= 10) {
+      digits = digits.slice(2);
+    }
   } else {
     const rawDigits = str.replace(/\D/g, '');
     if (!rawDigits) return '';
@@ -108,10 +120,10 @@ export function normalizePhoneNumber(
     }
   }
 
-  // Strip accidental national trunk '0' placed immediately after a country code (e.g. +92 0300..., +44 07123..., 25407...)
-  // Only applies to countries that use trunk '0' AND when remaining length is a valid mobile/phone length.
+  // Strip accidental national trunk '0' placed immediately after a country code (e.g. +92 0300..., +44 07123..., +961 03...)
+  // Only applies to countries that use trunk '0' AND when remaining subscriber part is at least 7 digits.
   for (const cc of TRUNK_ZERO_COUNTRY_CODES) {
-    if (digits.startsWith(cc + '0') && digits.length >= cc.length + 9 && digits.length <= 16) {
+    if (digits.startsWith(cc + '0') && digits.length >= cc.length + 8 && digits.length <= 16) {
       digits = cc + digits.slice(cc.length + 1);
       break;
     }
@@ -128,7 +140,7 @@ export function validatePhoneNumber(
   error?: string;
   normalized?: string;
 } {
-  if (!raw || typeof raw !== 'string' || !raw.trim()) {
+  if (!raw || typeof raw !== 'string' || !stripInvisibleAndNormalizeDigits(raw)) {
     return { valid: false, error: 'Phone number is required' };
   }
 
@@ -147,8 +159,8 @@ export function validatePhoneNumber(
     };
   }
 
-  // International phone numbers typically range from 8 to 15 digits (E.164 standard)
-  if (normalized.length < 8) {
+  // ITU-T E.164 international numbers range from 7 digits (e.g. +683/+690/+290) up to 15 digits
+  if (normalized.length < 7) {
     return {
       valid: false,
       error: 'Phone number is too short. Please include a valid number with country code.',
@@ -170,6 +182,159 @@ export function validatePhoneNumber(
   }
 
   return { valid: true, normalized };
+}
+
+/**
+ * Generates alternate WhatsApp JID phone candidates for countries where WhatsApp's
+ * registered server JID frequently differs from standard E.164 dialing
+ * (Argentina +54 vs 549 / local 15, Mexico +52 vs 521, Brazil +55 9th digit, Russia/KZ +7 trunk 8).
+ *
+ * Used strictly as an automatic fallback ONLY when WhatsApp rejects the primary number's pairing IQ.
+ */
+export function getAlternateWhatsAppPairingPhones(normalizedPhone: string): string[] {
+  const clean = String(normalizedPhone || '').replace(/\D/g, '');
+  if (!clean) return [];
+
+  const candidates: string[] = [];
+  const push = (c: string) => {
+    if (c && c !== clean && c.length >= 7 && c.length <= 15 && !candidates.includes(c)) {
+      candidates.push(c);
+    }
+  };
+
+  // 1. Argentina (+54): WhatsApp mobile JIDs use 549 + 10 digits (13 digits), without domestic '15'
+  if (clean.startsWith('54')) {
+    if (!clean.startsWith('549')) {
+      if (clean.length === 12) {
+        push(`549${clean.slice(2)}`);
+      } else if (clean.length === 14) {
+        // User entered 54 + area + 15 + subscriber without the 9
+        for (const areaLen of [2, 3, 4]) {
+          const idx = 2 + areaLen;
+          if (clean.slice(idx, idx + 2) === '15') {
+            push(`549${clean.slice(2, idx)}${clean.slice(idx + 2)}`);
+          }
+        }
+      }
+    } else {
+      if (clean.length === 15) {
+        // User entered 549 + area + 15 + subscriber
+        for (const areaLen of [2, 3, 4]) {
+          const idx = 3 + areaLen;
+          if (clean.slice(idx, idx + 2) === '15') {
+            push(`549${clean.slice(3, idx)}${clean.slice(idx + 2)}`);
+          }
+        }
+      }
+      if (clean.length === 13) {
+        // Fallback for fixed-line / WhatsApp Business numbers registered without 9
+        push(`54${clean.slice(3)}`);
+      }
+    }
+  }
+
+  // 2. Mexico (+52): Older WA accounts use 521 + 10 digits (13 digits); newer accounts use 52 + 10 digits (12 digits)
+  if (clean.startsWith('52')) {
+    if (clean.startsWith('521') && clean.length === 13) {
+      push(`52${clean.slice(3)}`);
+    } else if (!clean.startsWith('521') && clean.length === 12) {
+      push(`521${clean.slice(2)}`);
+    }
+  }
+
+  // 3. Brazil (+55): Many DDD regions / older WA accounts omit or include the extra mobile '9' (12 vs 13 digits)
+  if (clean.startsWith('55')) {
+    if (clean.length === 13 && clean[4] === '9') {
+      push(`55${clean.slice(2, 4)}${clean.slice(5)}`);
+    } else if (clean.length === 12 && /^[6-9]$/.test(clean[4])) {
+      push(`55${clean.slice(2, 4)}9${clean.slice(4)}`);
+    }
+  }
+
+  // 4. Russia / Kazakhstan (+7): Users sometimes include domestic trunk '8' right after +7 (12 digits: 78XXXXXXXXXX)
+  if (clean.startsWith('78') && clean.length === 12) {
+    push(`7${clean.slice(2)}`);
+  }
+
+  return candidates;
+}
+
+export interface WhatsAppPairingErrorDecision {
+  iqCode: number;
+  retryAlternatePhone: boolean;
+  retryTransient: boolean;
+  userMessage: string;
+}
+
+/**
+ * Classifies WhatsApp Baileys IQ / WebSocket pairing failures into actionable retry decisions
+ * and clear user-facing diagnostics.
+ */
+export function classifyWhatsAppPairingError(err: any, phone: string): WhatsAppPairingErrorDecision {
+  const cleanPhone = String(phone || '').replace(/\D/g, '');
+  const iqCode = Number(err?.iqCode || err?.data || err?.output?.statusCode || 0);
+  const rawMsg = String(err?.message || '');
+
+  if (iqCode === 429 || /rate-overlimit|rate-limit|429/i.test(rawMsg)) {
+    return {
+      iqCode: 429,
+      retryAlternatePhone: false,
+      retryTransient: false,
+      userMessage:
+        'WhatsApp temporarily rate-limited pairing codes for this number. Please wait 2–3 minutes and try once.',
+    };
+  }
+
+  if (iqCode === 400 || iqCode === 404 || /bad-request|item-not-found/i.test(rawMsg)) {
+    return {
+      iqCode: iqCode || 400,
+      retryAlternatePhone: true,
+      retryTransient: false,
+      userMessage: `WhatsApp could not pair +${cleanPhone}. Please verify the country code & number digits, and ensure WhatsApp is active on this number.`,
+    };
+  }
+
+  if (iqCode === 406 || /not-acceptable/i.test(rawMsg)) {
+    return {
+      iqCode: 406,
+      retryAlternatePhone: true,
+      retryTransient: false,
+      userMessage: `WhatsApp declined the pairing request for +${cleanPhone}. Try switching Regular WhatsApp vs WhatsApp Business or retry in a minute.`,
+    };
+  }
+
+  if (iqCode === 401 || iqCode === 403 || iqCode === 475 || /not-authorized|forbidden/i.test(rawMsg)) {
+    return {
+      iqCode: iqCode || 401,
+      retryAlternatePhone: false,
+      retryTransient: false,
+      userMessage: `WhatsApp blocked device linking for +${cleanPhone}. Check that you have not reached the 4 Linked Devices limit on your phone.`,
+    };
+  }
+
+  if (
+    iqCode === 405 ||
+    iqCode === 408 ||
+    iqCode === 500 ||
+    iqCode === 502 ||
+    iqCode === 503 ||
+    iqCode === 515 ||
+    /timed out|connection closed|closed before pairing|internal-server-error|unavailable|405|408|515/i.test(rawMsg)
+  ) {
+    return {
+      iqCode: iqCode || 503,
+      retryAlternatePhone: false,
+      retryTransient: true,
+      userMessage: 'WhatsApp pairing server is temporarily busy or took too long. Please retry in a few seconds.',
+    };
+  }
+
+  return {
+    iqCode,
+    retryAlternatePhone: false,
+    retryTransient: false,
+    userMessage: rawMsg || `Failed to generate WhatsApp pairing code for +${cleanPhone}. Please check the number and try again.`,
+  };
 }
 
 export const CROCKFORD_PAIRING_CHARS = '123456789ABCDEFGHJKLMNPQRSTVWXYZ';

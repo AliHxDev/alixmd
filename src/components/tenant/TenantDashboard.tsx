@@ -40,6 +40,7 @@ import {
   sanitizePairingCode,
   normalizePairingCodeDraft,
   formatPairingCode,
+  validatePhoneNumber,
 } from '../../utils/phone';
 import {
   TenantPublicPairPage,
@@ -385,8 +386,10 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
     const errors: Record<string, string> = {};
     if (botName.trim().length < 2) errors.botName = 'Enter a Bot Name (at least 2 characters).';
     if (ownerName.trim().length < 2) errors.ownerName = 'Enter an Owner Name (at least 2 characters).';
-    if (whatsappNumber.replace(/[^\d]/g, '').length < 8) {
-      errors.whatsappNumber = 'Enter a valid WhatsApp number with country code.';
+    const phoneValidation = validatePhoneNumber(whatsappNumber);
+    if (!phoneValidation.valid || !phoneValidation.normalized) {
+      errors.whatsappNumber =
+        phoneValidation.error || 'Enter a valid WhatsApp number with country code.';
     }
     if (customSlug.trim().length < 3) {
       errors.customSlug = 'Custom URL slug must be at least 3 characters.';
@@ -414,7 +417,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
           botName: botName.trim(),
           ownerName: ownerName.trim(),
           description: description.trim(),
-          whatsappNumber: whatsappNumber.replace(/[^\d]/g, ''),
+          whatsappNumber: phoneValidation.normalized!,
           logoUrl,
           customSlug: customSlug.trim(),
           customPairingCode: normalizedCustomCode,

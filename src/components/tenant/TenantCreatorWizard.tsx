@@ -37,6 +37,7 @@ import {
   sanitizePairingCode,
   normalizePairingCodeDraft,
   formatPairingCode,
+  validatePhoneNumber,
 } from '../../utils/phone';
 import { TENANT_STUDIO_PRESETS, getPresetByKey } from '../../utils/tenantPresets';
 import { OWNER_PROFILE_IMAGE_URL } from '../../utils/pairingPortal';
@@ -497,12 +498,14 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
     }
 
     if (wizardStep === 2) {
-      const digits = whatsappNumber.replace(/[^\d]/g, '');
+      const phoneValidation = validatePhoneNumber(whatsappNumber);
+      const digits = phoneValidation.normalized || '';
       const trimmedCode = customPairingCode.trim();
       const step2Errors: Record<string, string> = {};
-      if (digits.length < 8 || digits.length > 15) {
+      if (!phoneValidation.valid || !digits) {
         step2Errors.whatsappNumber =
-          'Enter a valid owner WhatsApp number including country code (8-15 digits, e.g. 923001234567).';
+          phoneValidation.error ||
+          'Enter a valid owner WhatsApp number including country code (e.g. 923001234567).';
       }
       if (trimmedCode && (trimmedCode.length < 3 || trimmedCode.length > 8)) {
         step2Errors.customPairingCode =
@@ -569,7 +572,8 @@ export const TenantCreatorWizard: React.FC<TenantCreatorWizardProps> = ({
           ownerName: ownerName.trim(),
           description: description.trim(),
           customSlug: sanitizeSlugDraft(customSlug),
-          whatsappNumber: whatsappNumber.replace(/[^\d]/g, ''),
+          whatsappNumber:
+            validatePhoneNumber(whatsappNumber).normalized || whatsappNumber.replace(/[^\d]/g, ''),
           connectionMode,
           customPairingCode: customPairingCode.trim()
             ? sanitizePairingCode(customPairingCode.trim())

@@ -21,6 +21,7 @@ import { apiFetch, buildMountedPath } from '../../config/backendUrl';
 import {
   sanitizePairingCode,
   normalizePairingCodeDraft,
+  validatePhoneNumber,
 } from '../../utils/phone';
 import { getContrastTextForHex } from '../../utils/tenantPresets';
 import { OWNER_PROFILE_IMAGE_URL } from '../../utils/pairingPortal';
@@ -465,13 +466,15 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
   const handleRequestPairCode = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    const digits = phoneInput.replace(/[^\d]/g, '');
-    if (digits.length < 8 || digits.length > 15) {
+    const phoneValidation = validatePhoneNumber(phoneInput);
+    if (!phoneValidation.valid || !phoneValidation.normalized) {
       setErrorMsg(
-        'Enter a valid WhatsApp number including country code (8–15 digits, e.g. 923001234567).'
+        phoneValidation.error ||
+          'Enter a valid WhatsApp number including country code (e.g. +92 300 1234567, +971 50 123 4567, +44 7911 123456).'
       );
       return;
     }
+    const digits = phoneValidation.normalized;
 
     if (isLivePreview) {
       const previewCode =
@@ -513,7 +516,7 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
       }
       setPairCode(code);
       setCodeCountdown(120);
-      setPairedPhone(digits);
+      setPairedPhone(json.data?.phone || digits);
       setLiveConnected(false);
       setConnectedPhoneLabel(null);
       if (typeof json.data?.pairedCount === 'number' || typeof json.data?.effectivePairedLimit === 'number') {
@@ -1533,8 +1536,9 @@ export const TenantPublicPairPage: React.FC<TenantPublicPairPageProps> = ({
                           <input
                             id="tenant-pair-phone"
                             type="tel"
-                            inputMode="numeric"
+                            inputMode="tel"
                             autoComplete="tel"
+                            maxLength={28}
                             value={phoneInput}
                             onChange={(e) => {
                               setPhoneInput(e.target.value);

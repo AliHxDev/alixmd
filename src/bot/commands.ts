@@ -6,7 +6,13 @@
 import os from 'os';
 import { botDb, type DynamicCommandRecord } from '../server/db.ts';
 import { formatUptime } from '../utils/format.ts';
-import { validatePhoneNumber, sanitizePairingCode, formatPairingCode } from '../utils/phone.ts';
+import {
+  validatePhoneNumber,
+  normalizePhoneNumber,
+  stripInvisibleAndNormalizeDigits,
+  sanitizePairingCode,
+  formatPairingCode,
+} from '../utils/phone.ts';
 import { executeJsCommand } from '../server/commandRunner.ts';
 import {
   clusterBalancer,
@@ -939,7 +945,7 @@ export function extractSenderPhoneForPair(params: {
 }
 
 export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
-  const trimmed = String(argString || '').trim();
+  const trimmed = stripInvisibleAndNormalizeDigits(String(argString || ''));
   if (!trimmed) {
     return { valid: false, error: 'Missing phone number with country code.' };
   }
@@ -980,7 +986,7 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
         .trim()
     )
     .filter(Boolean);
-  if (delimitedParts.length >= 2 && delimitedParts[0].replace(/\D/g, '').length >= 8) {
+  if (delimitedParts.length >= 2 && normalizePhoneNumber(delimitedParts[0]).length >= 7) {
     rawPhoneCandidate = delimitedParts[0];
     explicitCodeCandidate = delimitedParts.slice(1).join('');
   } else {
@@ -991,10 +997,10 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
     if (tokens.length >= 3) {
       const t1 = tokens[tokens.length - 2].replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
       const t2 = tokens[tokens.length - 1].replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-      const restDigits = tokens.slice(0, -2).join('').replace(/\D/g, '');
+      const restNormalized = normalizePhoneNumber(tokens.slice(0, -2).join(' '));
       const hasLetter = /[A-Z]/.test(t1 + t2);
 
-      if (t1.length === 4 && t2.length === 4 && (restDigits.length >= 10 || (hasLetter && restDigits.length >= 8))) {
+      if (t1.length === 4 && t2.length === 4 && (restNormalized.length >= 10 || (hasLetter && restNormalized.length >= 7))) {
         phoneTokens = tokens.slice(0, -2);
         explicitCodeCandidate = t1 + t2;
       }
@@ -1004,26 +1010,26 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
     if (explicitCodeCandidate === null && tokens.length >= 2) {
       const lastToken = tokens[tokens.length - 1];
       const cleanLast = lastToken.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-      const restDigits = tokens.slice(0, -1).join('').replace(/\D/g, '');
+      const restNormalized = normalizePhoneNumber(tokens.slice(0, -1).join(' '));
       const hasLetter = /[A-Z]/.test(cleanLast);
 
       const isLikelyPhoneTailGroup =
         !hasLetter &&
         cleanLast.length >= 1 &&
-        cleanLast.length <= 4 &&
-        restDigits.length + cleanLast.length <= 15;
+        (cleanLast.length <= 4 || (cleanLast.length <= 7 && restNormalized.length < 10)) &&
+        restNormalized.length + cleanLast.length <= 15;
 
       if (
         cleanLast.length === 8 &&
-        restDigits.length >= 8 &&
-        (hasLetter || restDigits.length >= 10 || restDigits.length + cleanLast.length > 15)
+        restNormalized.length >= 7 &&
+        (hasLetter || restNormalized.length >= 10 || restNormalized.length + cleanLast.length > 15)
       ) {
         phoneTokens = tokens.slice(0, -1);
         explicitCodeCandidate = cleanLast;
       } else if (
         cleanLast.length > 0 &&
         !isLikelyPhoneTailGroup &&
-        ((hasLetter && restDigits.length >= 8) || restDigits.length >= 10)
+        ((hasLetter && restNormalized.length >= 7) || restNormalized.length >= 10)
       ) {
         // User clearly appended a custom code token after a full phone number, but it's not 8 chars
         return {
@@ -1034,7 +1040,7 @@ export function parsePairCommandArgs(argString: string): ParsedPairCommandArgs {
       }
     }
 
-    rawPhoneCandidate = phoneTokens.join('');
+    rawPhoneCandidate = phoneTokens.join(' ');
   }
 
   let customCode: string | undefined;

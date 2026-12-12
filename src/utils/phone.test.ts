@@ -4,6 +4,9 @@ import {
   normalizePhoneNumber,
   validatePhoneNumber,
   detectCountryDialCode,
+  stripInvisibleAndNormalizeDigits,
+  getAlternateWhatsAppPairingPhones,
+  classifyWhatsAppPairingError,
   normalizePairingCodeDraft,
   sanitizePairingCode,
   parseAutoJoinLink,
@@ -117,3 +120,80 @@ test('parseAutoJoinLink handles WhatsApp channel links, newsletter JIDs, and gro
   assert.equal(grp.type, 'group');
   assert.equal(grp.inviteCode, 'AbCdEf123456789');
 });
+
+test('handles invisible bidi marks, Arabic/Urdu digits, 7-digit E.164, and expanded trunk-0 vs significant-0 countries', () => {
+  // WhatsApp / iOS copy-paste invisible directional characters
+  assert.equal(
+    validatePhoneNumber('\u202a+971 50 123 4567\u202c').normalized,
+    '971501234567'
+  );
+  assert.equal(
+    validatePhoneNumber('\u200f00971 50 123 4567\u200e').normalized,
+    '971501234567'
+  );
+
+  // Eastern Arabic & Persian/Urdu digits
+  assert.equal(stripInvisibleAndNormalizeDigits('+\u202a۹۲ ۳۰۰ ۱۲۳۴۵۶۷\u202c'), '+92 300 1234567');
+  assert.equal(validatePhoneNumber('۹۲۳۰۰۱۲۳۴۵۶۷').normalized, '923001234567');
+  assert.equal(validatePhoneNumber('+٩٧١ ٥٠ ١٢٣ ٤٥٦٧').normalized, '971501234567');
+
+  // Valid 7-digit E.164 countries & Vatican +379
+  assert.equal(validatePhoneNumber('+683 4123').normalized, '6834123');
+  assert.equal(validatePhoneNumber('+690 2345').normalized, '6902345');
+  assert.equal(validatePhoneNumber('+290 22123').normalized, '29022123');
+  assert.equal(validatePhoneNumber('+379 0669812345').normalized, '3790669812345');
+
+  // Newly supported trunk-0 countries strip accidental 0 (including 8-digit Lebanon +961 03)
+  assert.equal(validatePhoneNumber('+961 03 123456').normalized, '9613123456');
+  assert.equal(validatePhoneNumber('+963 0944 123456').normalized, '963944123456');
+  assert.equal(validatePhoneNumber('+967 0771 234567').normalized, '967771234567');
+  assert.equal(validatePhoneNumber('+249 091 2345678').normalized, '249912345678');
+  assert.equal(validatePhoneNumber('+251 091 1234567').normalized, '251911234567');
+  assert.equal(validatePhoneNumber('+218 091 2345678').normalized, '218912345678');
+  assert.equal(validatePhoneNumber('+855 012 123456').normalized, '85512123456');
+  assert.equal(validatePhoneNumber('+381 064 1234567').normalized, '381641234567');
+  assert.equal(validatePhoneNumber('+387 061 123456').normalized, '38761123456');
+  assert.equal(validatePhoneNumber('+355 069 1234567').normalized, '355691234567');
+
+  // Countries where leading '0' in national subscriber number MUST be preserved
+  assert.equal(validatePhoneNumber('+39 02 12345678').normalized, '390212345678');
+  assert.equal(validatePhoneNumber('+225 07 12 34 56 78').normalized, '2250712345678');
+  assert.equal(validatePhoneNumber('+229 01 61 23 45 67').normalized, '2290161234567');
+  assert.equal(validatePhoneNumber('+226 07 12 34 56').normalized, '22607123456');
+});
+
+test('getAlternateWhatsAppPairingPhones and classifyWhatsAppPairingError handle Argentina, Mexico, Brazil, Russia, and IQ errors', () => {
+  // Argentina +54 <-> 549 and domestic '15' stripping
+  assert.deepEqual(getAlternateWhatsAppPairingPhones('541112345678'), ['5491112345678']);
+  assert.deepEqual(getAlternateWhatsAppPairingPhones('549111512345678'), ['5491112345678']);
+  assert.deepEqual(getAlternateWhatsAppPairingPhones('5491112345678'), ['541112345678']);
+
+  // Mexico +52 <-> 521
+  assert.deepEqual(getAlternateWhatsAppPairingPhones('525512345678'), ['5215512345678']);
+  assert.deepEqual(getAlternateWhatsAppPairingPhones('5215512345678'), ['525512345678']);
+
+  // Brazil +55 9th mobile digit toggle
+  assert.deepEqual(getAlternateWhatsAppPairingPhones('5511987654321'), ['551187654321']);
+  assert.deepEqual(getAlternateWhatsAppPairingPhones('551187654321'), ['5511987654321']);
+
+  // Russia / Kazakhstan +7 trunk 8
+  assert.deepEqual(getAlternateWhatsAppPairingPhones('789161234567'), ['79161234567']);
+
+  // Standard countries should NOT generate spurious alternate numbers
+  assert.deepEqual(getAlternateWhatsAppPairingPhones('923001234567'), []);
+  assert.deepEqual(getAlternateWhatsAppPairingPhones('971501234567'), []);
+
+  // Error classification
+  const iq400 = classifyWhatsAppPairingError({ data: 400, message: 'bad-request' }, '541112345678');
+  assert.equal(iq400.retryAlternatePhone, true);
+  assert.equal(iq400.retryTransient, false);
+
+  const iq429 = classifyWhatsAppPairingError({ data: 429, message: 'rate-overlimit' }, '923001234567');
+  assert.equal(iq429.retryAlternatePhone, false);
+  assert.equal(iq429.retryTransient, false);
+  assert.ok(/rate-limited/i.test(iq429.userMessage));
+
+  const iq503 = classifyWhatsAppPairingError({ data: 503, message: 'unavailable' }, '447911123456');
+  assert.equal(iq503.retryTransient, true);
+});
+

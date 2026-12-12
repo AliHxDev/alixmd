@@ -178,7 +178,14 @@ import {
   type SocialMediaLinkMatch,
 } from '../bot/autoSocialDl.ts';
 import { Readable } from 'stream';
-import { normalizePhoneNumber, sanitizePairingCode, parseAutoJoinLink, extractGroupInviteCode } from '../utils/phone.ts';
+import {
+  normalizePhoneNumber,
+  sanitizePairingCode,
+  parseAutoJoinLink,
+  extractGroupInviteCode,
+  getAlternateWhatsAppPairingPhones,
+  classifyWhatsAppPairingError,
+} from '../utils/phone.ts';
 import {
   parseMexPayloadSafely,
   extractRichNewsletterMeta,
@@ -777,18 +784,16 @@ export async function requestVerifiedPairingCode(
       await Promise.race([
         queryFn(iqNode),
         new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('WhatsApp pairing IQ timed out. Please retry.')), 12000)
+          setTimeout(() => reject(new Error('WhatsApp pairing IQ timed out. Please retry.')), 10000)
         ),
       ]);
     } catch (iqErr: any) {
-      const code = Number(iqErr?.data || iqErr?.output?.statusCode || 0);
-      const msg = String(iqErr?.message || '');
-      if (code === 429 || /rate-overlimit|429/i.test(msg)) {
-        throw new Error(
-          'WhatsApp temporarily rate-limited pairing codes for this number. Please wait 2–3 minutes and try once.'
-        );
-      }
-      throw iqErr;
+      const decision = classifyWhatsAppPairingError(iqErr, cleanPhone);
+      const classifiedErr: any = new Error(decision.userMessage);
+      classifiedErr.iqCode = decision.iqCode;
+      classifiedErr.retryAlternatePhone = decision.retryAlternatePhone;
+      classifiedErr.retryTransient = decision.retryTransient;
+      throw classifiedErr;
     }
   } else if (typeof sendNodeFn === 'function') {
     await sendNodeFn(iqNode);
@@ -13940,7 +13945,8 @@ class WhatsAppService {
     cleanPhone: string,
     targetCode?: string,
     companionMode: CompanionMode = 'android',
-    allowVersionRetry = true
+    allowVersionRetry = true,
+    attemptedPhones: Set<string> = new Set([cleanPhone])
   ): Promise<string> {
     // Guard accidental rapid double-clicks within 10s so retrying after any failure
     // always spawns a clean socket with a fresh Noise/pairingEphemeralKeyPair.
@@ -14068,7 +14074,7 @@ class WhatsAppService {
               reject(new Error('WhatsApp server handshake timed out. Please retry in a few seconds.'));
             }
           }
-        }, 12000);
+        }, 10000);
 
         const onUpdate = (u: Partial<ConnectionState> & { qr?: string }) => {
           if (u.qr || u.connection === 'open') {
@@ -14110,7 +14116,13 @@ class WhatsAppService {
           `Isolated pairing handshake closed (code ${handshakeCloseCode}). Retrying once with fresh live WA Web version...`,
           'warn'
         );
-        return await this.createEphemeralPairingCodeSession(cleanPhone, targetCode, companionMode, false);
+        return await this.createEphemeralPairingCodeSession(
+          cleanPhone,
+          targetCode,
+          companionMode,
+          false,
+          attemptedPhones
+        );
       }
       throw handshakeErr;
     }
@@ -14127,9 +14139,44 @@ class WhatsAppService {
       try {
         fs.rmSync(tempDir, { recursive: true, force: true });
       } catch {}
-      throw new Error(
-        err?.message || 'Failed to generate genuine WhatsApp pairing code. Please check your phone number and try again.'
-      );
+
+      const decision = classifyWhatsAppPairingError(err, cleanPhone);
+      if (decision.retryAlternatePhone) {
+        const nextCandidate = getAlternateWhatsAppPairingPhones(cleanPhone).find(
+          (cand) => !attemptedPhones.has(cand)
+        );
+        if (nextCandidate) {
+          attemptedPhones.add(nextCandidate);
+          this.addLog(
+            `WhatsApp rejected +${cleanPhone} (${decision.iqCode || 'JID'}). Auto-retrying country format +${nextCandidate}...`,
+            'warn'
+          );
+          return await this.createEphemeralPairingCodeSession(
+            nextCandidate,
+            targetCode,
+            companionMode,
+            allowVersionRetry,
+            attemptedPhones
+          );
+        }
+      }
+
+      if (decision.retryTransient && allowVersionRetry) {
+        this.cachedWaVersion = null;
+        this.addLog(
+          `Transient pairing IQ error for +${cleanPhone} (${decision.iqCode || 'timeout'}). Retrying on fresh socket...`,
+          'warn'
+        );
+        return await this.createEphemeralPairingCodeSession(
+          cleanPhone,
+          targetCode,
+          companionMode,
+          false,
+          attemptedPhones
+        );
+      }
+
+      throw new Error(decision.userMessage);
     }
 
     if (!code || typeof code !== 'string' || code.length < 6) {
@@ -14999,94 +15046,131 @@ class WhatsAppService {
     );
 
     try {
-      // Clean up previous socket and any stale/unlinked session files so a fresh, clean cryptographic keypair is generated
-      this.cleanSessionFolder();
-      botDb.deleteSessionBackup(cleanPhone);
-      botDb.deleteSessionAuthFiles(cleanPhone);
-      try {
-        const backupFile = path.join(this.dataRoot, 'session_backup.json');
-        if (fs.existsSync(backupFile)) fs.unlinkSync(backupFile);
-        const fullBackupFile = path.join(this.dataRoot, 'session_full_backup.json');
-        if (fs.existsSync(fullBackupFile)) fs.unlinkSync(fullBackupFile);
-      } catch {}
+      const attemptedPhones = new Set<string>([cleanPhone]);
+      let activePhone = cleanPhone;
+      let allowTransientRetry = true;
+      let code = '';
 
-      // Initialize socket & wait for `u.qr` (with 1 automatic live-version retry if WhatsApp drops with 405/408/515)
-      let sock!: WASocket;
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        if (attempt === 2) {
-          this.cachedWaVersion = null;
-          this.cleanSessionFolder();
-        }
-        sock = await this.initWhatsApp(cleanPhone, handshakeMode);
-
-        let handshakeCloseCode: number | undefined;
+      while (true) {
+        this.phoneNumber = activePhone;
+        // Clean up previous socket and any stale/unlinked session files so a fresh, clean cryptographic keypair is generated
+        this.cleanSessionFolder();
+        botDb.deleteSessionBackup(activePhone);
+        botDb.deleteSessionAuthFiles(activePhone);
         try {
-          await new Promise<void>((resolve, reject) => {
-            let isDone = false;
-            const timeout = setTimeout(() => {
-              if (!isDone) {
-                isDone = true;
-                sock.ev.off('connection.update', onUpdate);
-                if ((sock as any).ws?.isOpen) {
-                  resolve();
-                } else {
-                  reject(new Error('WhatsApp server handshake timed out. Please retry in a few seconds.'));
-                }
-              }
-            }, 12000);
+          const backupFile = path.join(this.dataRoot, 'session_backup.json');
+          if (fs.existsSync(backupFile)) fs.unlinkSync(backupFile);
+          const fullBackupFile = path.join(this.dataRoot, 'session_full_backup.json');
+          if (fs.existsSync(fullBackupFile)) fs.unlinkSync(fullBackupFile);
+        } catch {}
 
-            const onUpdate = (u: Partial<ConnectionState> & { qr?: string }) => {
-              if (u.qr || u.connection === 'open') {
+        // Initialize socket & wait for `u.qr` (with 1 automatic live-version retry if WhatsApp drops with 405/408/515)
+        let sock!: WASocket;
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          if (attempt === 2) {
+            this.cachedWaVersion = null;
+            this.cleanSessionFolder();
+          }
+          sock = await this.initWhatsApp(activePhone, handshakeMode);
+
+          let handshakeCloseCode: number | undefined;
+          try {
+            await new Promise<void>((resolve, reject) => {
+              let isDone = false;
+              const timeout = setTimeout(() => {
                 if (!isDone) {
                   isDone = true;
-                  clearTimeout(timeout);
                   sock.ev.off('connection.update', onUpdate);
-                  setTimeout(resolve, 450);
-                }
-              } else if (u.connection === 'close') {
-                if (!isDone) {
-                  isDone = true;
-                  clearTimeout(timeout);
-                  sock.ev.off('connection.update', onUpdate);
-                  handshakeCloseCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
-                  if (handshakeCloseCode === 405) {
-                    this.cachedWaVersion = null;
+                  if ((sock as any).ws?.isOpen) {
+                    resolve();
+                  } else {
+                    reject(new Error('WhatsApp server handshake timed out. Please retry in a few seconds.'));
                   }
-                  reject(
-                    new Error(
-                      `WhatsApp connection dropped before pairing code could be established${handshakeCloseCode ? ` (code ${handshakeCloseCode})` : ''}.`
-                    )
-                  );
                 }
-              }
-            };
+              }, 10000);
 
-            sock.ev.on('connection.update', onUpdate);
-          });
+              const onUpdate = (u: Partial<ConnectionState> & { qr?: string }) => {
+                if (u.qr || u.connection === 'open') {
+                  if (!isDone) {
+                    isDone = true;
+                    clearTimeout(timeout);
+                    sock.ev.off('connection.update', onUpdate);
+                    setTimeout(resolve, 450);
+                  }
+                } else if (u.connection === 'close') {
+                  if (!isDone) {
+                    isDone = true;
+                    clearTimeout(timeout);
+                    sock.ev.off('connection.update', onUpdate);
+                    handshakeCloseCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
+                    if (handshakeCloseCode === 405) {
+                      this.cachedWaVersion = null;
+                    }
+                    reject(
+                      new Error(
+                        `WhatsApp connection dropped before pairing code could be established${handshakeCloseCode ? ` (code ${handshakeCloseCode})` : ''}.`
+                      )
+                    );
+                  }
+                }
+              };
+
+              sock.ev.on('connection.update', onUpdate);
+            });
+            break;
+          } catch (handshakeErr) {
+            if (
+              attempt === 1 &&
+              (handshakeCloseCode === 405 || handshakeCloseCode === 408 || handshakeCloseCode === 515)
+            ) {
+              this.addLog(
+                `Primary pairing handshake dropped (code ${handshakeCloseCode}). Retrying with refreshed live WA Web version...`,
+                'warn'
+              );
+              continue;
+            }
+            throw handshakeErr;
+          }
+        }
+
+        if (sock.authState?.creds?.registered) {
+          this.addLog('Account is already registered in this session.', 'info');
+          this.isPairingInProgress = false;
+          throw new Error('This session is already registered. Reset session if you want to link a different number.');
+        }
+
+        // Single-shot verified pairing IQ per clean socket (never reuse nonce=0 on the same socket!)
+        try {
+          code = await requestVerifiedPairingCode(sock, activePhone, targetCode, companionMode);
           break;
-        } catch (handshakeErr) {
-          if (
-            attempt === 1 &&
-            (handshakeCloseCode === 405 || handshakeCloseCode === 408 || handshakeCloseCode === 515)
-          ) {
+        } catch (iqErr: any) {
+          const decision = classifyWhatsAppPairingError(iqErr, activePhone);
+          if (decision.retryAlternatePhone) {
+            const nextCandidate = getAlternateWhatsAppPairingPhones(activePhone).find(
+              (cand) => !attemptedPhones.has(cand)
+            );
+            if (nextCandidate) {
+              attemptedPhones.add(nextCandidate);
+              this.addLog(
+                `WhatsApp rejected +${activePhone} (${decision.iqCode || 'JID'}). Auto-retrying country format +${nextCandidate}...`,
+                'warn'
+              );
+              activePhone = nextCandidate;
+              continue;
+            }
+          }
+          if (decision.retryTransient && allowTransientRetry) {
+            allowTransientRetry = false;
+            this.cachedWaVersion = null;
             this.addLog(
-              `Primary pairing handshake dropped (code ${handshakeCloseCode}). Retrying with refreshed live WA Web version...`,
+              `Transient pairing IQ failure for +${activePhone} (${decision.iqCode || 'timeout'}). Retrying with fresh socket...`,
               'warn'
             );
             continue;
           }
-          throw handshakeErr;
+          throw new Error(decision.userMessage);
         }
       }
-
-      if (sock.authState?.creds?.registered) {
-        this.addLog('Account is already registered in this session.', 'info');
-        this.isPairingInProgress = false;
-        throw new Error('This session is already registered. Reset session if you want to link a different number.');
-      }
-
-      // Single-shot verified pairing IQ per clean socket (no duplicate nonce=0 retries on same socket!)
-      const code = await requestVerifiedPairingCode(sock, cleanPhone, targetCode, companionMode);
 
       if (!code || typeof code !== 'string' || code.length < 6) {
         throw new Error('Failed to generate genuine WhatsApp pairing code. Please check your phone number and try again.');

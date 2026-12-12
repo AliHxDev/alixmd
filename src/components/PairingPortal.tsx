@@ -1439,9 +1439,9 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                               ref={phoneInputRef}
                               id="phone-input"
                               type="tel"
-                              inputMode="numeric"
+                              inputMode="tel"
                               autoComplete="tel"
-                              maxLength={16}
+                              maxLength={28}
                               value={phoneInput}
                               onChange={(e) => setPhoneInput(e.target.value)}
                               onKeyDown={(e) => {
@@ -1450,7 +1450,7 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
                                   handleRequestPairingCode();
                                 }
                               }}
-                              placeholder="e.g. 923001234567"
+                              placeholder="e.g. +92 300 1234567"
                               className="portal-input-clean py-3 pl-10 pr-4 text-base sm:text-sm font-mono font-semibold tabular-nums"
                             />
                           </div>
