@@ -73,6 +73,8 @@ import {
   normalizeChannelAutoReactConfig,
   findMatchingAutoReactRule,
   extractNewsletterPostInfo,
+  extractNewsletterServerIds,
+  findNewChannelPostServerIds,
   boostChannelPostAcrossSessions,
   mergeBoostResults,
   normalizeNewsletterJidStrict,
@@ -1120,6 +1122,10 @@ class WhatsAppService {
   private bugAlertCooldowns = new Map<string, number>();
   private handledGroupEventKeys = new Map<string, number>();
   private channelAutoReactDedup = new Map<string, number>();
+  private channelAutoReactLastSeenPostId = new Map<string, number>();
+  private channelAutoReactSubscribedJids = new Set<string>();
+  private channelAutoReactWatcherTimer: NodeJS.Timeout | null = null;
+  private isChannelAutoReactPollRunning = false;
   private alwaysOnlineTimers = new Map<string, NodeJS.Timeout>();
   private presencePulseTimers = new Map<
     string,
@@ -1232,6 +1238,8 @@ class WhatsAppService {
       this.trimMapToMax(this.bugAlertCooldowns, 500);
       this.trimMapToMax(this.handledGroupEventKeys, 500);
       this.trimMapToMax(this.channelAutoReactDedup, 300);
+      this.trimMapToMax(this.channelAutoReactLastSeenPostId, 100);
+      this.trimSetToMax(this.channelAutoReactSubscribedJids, 100);
       this.baileysMsgRetryCache.prune();
       this.baileysUserDevicesCache.prune();
       this.baileysPlaceholderResendCache.prune();
@@ -1334,6 +1342,7 @@ class WhatsAppService {
     this.startRamShieldWatcher();
     this.startGroupScheduleWatcher();
     this.startPeriodicVaultBackupHeartbeat();
+    this.startChannelAutoReactWatcher();
 
     // Warm up live WA Web protocol version; defer eager menu banner RAM pre-loads on 512MB dynos
     void this.getLatestWaVersion().catch(() => {});
@@ -4985,6 +4994,10 @@ class WhatsAppService {
     if (this.supabaseSyncTimer) {
       clearTimeout(this.supabaseSyncTimer);
       this.supabaseSyncTimer = null;
+    }
+    if (this.channelAutoReactWatcherTimer) {
+      clearInterval(this.channelAutoReactWatcherTimer);
+      this.channelAutoReactWatcherTimer = null;
     }
     for (const timer of this.secondaryReconnectTimers.values()) {
       clearTimeout(timer);
@@ -9424,7 +9437,11 @@ class WhatsAppService {
       sessions.map(async (s) => {
         if (typeof s.sock?.newsletterFollow === 'function') {
           try {
-            await s.sock.newsletterFollow(jid);
+            await withTimeout(
+              Promise.resolve(s.sock.newsletterFollow(jid)),
+              3500,
+              'newsletterFollow timeout'
+            );
             followed += 1;
           } catch (fErr: any) {
             if (/409|already|following|Unexpected token|not valid JSON/i.test(String(fErr?.message || ''))) {
@@ -9438,35 +9455,154 @@ class WhatsAppService {
   }
 
   /**
+   * Starts a lightweight 20-second fallback watcher on Primary so permanent channels set via
+   * `.chreactboost set` / `.autochreact add` ALWAYS react to every new post even if WhatsApp
+   * does not push a real-time `messages.upsert` event (e.g. channel owner posting from phone).
+   * Zero-load no-op when disabled or no permanent channels are configured.
+   */
+  private startChannelAutoReactWatcher(): void {
+    if (this.channelAutoReactWatcherTimer) {
+      clearInterval(this.channelAutoReactWatcherTimer);
+      this.channelAutoReactWatcherTimer = null;
+    }
+    this.channelAutoReactWatcherTimer = setInterval(() => {
+      if (this.isShuttingDown) return;
+      void this.pollPermanentChannelAutoReactsOnce().catch(() => {});
+    }, 20_000);
+    if (this.channelAutoReactWatcherTimer.unref) {
+      this.channelAutoReactWatcherTimer.unref();
+    }
+  }
+
+  public async pollPermanentChannelAutoReactsOnce(): Promise<number> {
+    if (this.isShuttingDown || this.isChannelAutoReactPollRunning) return 0;
+    if (sessionCloudSync.isWorkerNode()) return 0;
+
+    const settings = botDb.getSettings();
+    const cfg = normalizeChannelAutoReactConfig(settings[CHANNEL_AUTO_REACT_SETTING_KEY]);
+    if (!cfg.enabled) return 0;
+
+    const enabledChannels = cfg.channels.filter((c) => c.enabled && c.jid.endsWith('@newsletter'));
+    if (enabledChannels.length === 0) return 0;
+
+    const liveSessions = this.getLocalLiveBoostSessions();
+    const pollSession = liveSessions.find((s) => typeof s.sock?.newsletterFetchMessages === 'function');
+    if (!pollSession?.sock) return 0;
+
+    this.isChannelAutoReactPollRunning = true;
+    let triggeredPosts = 0;
+    try {
+      const sock = pollSession.sock;
+      const now = Date.now();
+      for (const rule of enabledChannels) {
+        if (this.isShuttingDown) break;
+        try {
+          // Best-effort subscribe to WhatsApp live newsletter updates once per channel per boot
+          if (
+            !this.channelAutoReactSubscribedJids.has(rule.jid) &&
+            typeof sock.subscribeNewsletterUpdates === 'function'
+          ) {
+            this.channelAutoReactSubscribedJids.add(rule.jid);
+            void withTimeout(
+              Promise.resolve(sock.subscribeNewsletterUpdates(rule.jid)),
+              2500,
+              'subscribeNewsletterUpdates timeout'
+            ).catch(() => {});
+          }
+
+          const res = await withTimeout(
+            Promise.resolve(sock.newsletterFetchMessages(rule.jid, 3)),
+            4000,
+            'newsletterFetchMessages poll timeout'
+          );
+          const fetchedIds = extractNewsletterServerIds(res);
+
+          let prevSeen = this.channelAutoReactLastSeenPostId.get(rule.jid);
+          // If the channel was freshly added in the last 5 minutes with a seeded baseline, honor it immediately
+          if (
+            prevSeen === undefined &&
+            typeof rule.baselineServerId === 'number' &&
+            rule.baselineServerId >= 0 &&
+            now - Number(rule.addedAt || 0) <= 5 * 60_000
+          ) {
+            prevSeen = rule.baselineServerId;
+          }
+
+          const diff = findNewChannelPostServerIds(fetchedIds, prevSeen, 3);
+          this.channelAutoReactLastSeenPostId.set(rule.jid, diff.nextBaseline);
+
+          for (const newSid of diff.newServerIds) {
+            if (this.isShuttingDown) break;
+            triggeredPosts += 1;
+            await this.triggerChannelAutoReactForPost(sock, rule.jid, String(newSid)).catch(() => {});
+          }
+        } catch {
+          // Ignore transient network/timeout error on individual channel poll
+        }
+      }
+    } finally {
+      this.isChannelAutoReactPollRunning = false;
+    }
+    return triggeredPosts;
+  }
+
+  /**
    * Automatically reacts to newly arriving WhatsApp Channel (@newsletter) posts
    * using configured custom emojis across ALL connected sessions (local + all cluster servers).
    */
   private async handleIncomingChannelAutoReact(triggerSock: WASocket, msg: any): Promise<void> {
     const postInfo = extractNewsletterPostInfo(msg);
     if (!postInfo) return;
+    await this.triggerChannelAutoReactForPost(triggerSock, postInfo.jid, postInfo.serverId);
+  }
+
+  public async triggerChannelAutoReactForPost(
+    triggerSock: WASocket,
+    jidRaw: string,
+    serverIdRaw: string
+  ): Promise<void> {
+    const jid = normalizeNewsletterJidStrict(jidRaw);
+    const serverId = String(serverIdRaw || '').replace(/\D/g, '');
+    if (!jid || !serverId) return;
 
     const settings = botDb.getSettings();
     const cfg = normalizeChannelAutoReactConfig(settings[CHANNEL_AUTO_REACT_SETTING_KEY]);
-    const rule = findMatchingAutoReactRule(cfg, postInfo.jid);
+    const rule = findMatchingAutoReactRule(cfg, jid);
     if (!rule) return;
+
+    // Advance watcher watermark immediately so periodic polling never re-triggers the same post
+    const numericSid = Number(serverId);
+    if (Number.isFinite(numericSid) && numericSid > 0) {
+      const prevSeen = this.channelAutoReactLastSeenPostId.get(rule.jid) || 0;
+      if (numericSid > prevSeen) {
+        this.channelAutoReactLastSeenPostId.set(rule.jid, numericSid);
+      }
+    }
+
+    // Deduplicate once BEFORE both local boost and cluster fan-out so multiple local sessions
+    // receiving the same messages.upsert (or real-time + watcher overlap) never double-react!
+    const now = Date.now();
+    const dedupKey = `${jid}:${serverId}`;
+    const prevTs = this.channelAutoReactDedup.get(dedupKey) || 0;
+    if (prevTs && now - prevTs < 10 * 60_000) return;
+    this.channelAutoReactDedup.set(dedupKey, now);
+    if (this.channelAutoReactDedup.size > 500) {
+      const oldestKey = this.channelAutoReactDedup.keys().next().value;
+      if (oldestKey) this.channelAutoReactDedup.delete(oldestKey);
+    }
 
     const useAllSessions = cfg.allSessions && rule.allSessions !== false;
 
     if (!useAllSessions) {
-      // Single-session mode: deduplicate and react only via the receiving socket
-      const now = Date.now();
-      const dedupKey = `${postInfo.jid}:${postInfo.serverId}`;
-      const prevTs = this.channelAutoReactDedup.get(dedupKey) || 0;
-      if (prevTs && now - prevTs < 10 * 60_000) return;
-      this.channelAutoReactDedup.set(dedupKey, now);
       const trigPhone =
         String((triggerSock as any)?.__sessionPhoneOverride || triggerSock?.user?.id || 'primary')
           .split(':')[0]
           .split('@')[0]
           .replace(/\D/g, '') || 'primary';
       const singleRes = await boostChannelPostAcrossSessions({
-        jid: postInfo.jid,
-        serverId: postInfo.serverId,
+        jid,
+        serverId,
+        inviteCode: rule.inviteCode,
         emojis: rule.emojis,
         sessions: [{ number: trigPhone, sock: triggerSock }],
         minDelayMs: 500,
@@ -9474,7 +9610,7 @@ class WhatsAppService {
         autoFollowOnRetry: true,
       });
       if (singleRes.reactedCount > 0) {
-        this.recordAutoReactStats(postInfo.jid, rule.name, postInfo.serverId, singleRes);
+        this.recordAutoReactStats(jid, rule.name, serverId, singleRes);
       }
       return;
     }
@@ -9500,13 +9636,13 @@ class WhatsAppService {
 
     const [localRes, clusterRes] = await Promise.all([
       this.boostLocalSessionsForChannel({
-        jid: postInfo.jid,
-        serverId: postInfo.serverId,
+        jid,
+        serverId,
         inviteCode: rule.inviteCode,
         emojis: rule.emojis,
-        minDelayMs: 150,
-        maxDelayMs: 450,
-        skipDedup: false,
+        minDelayMs: 120,
+        maxDelayMs: 350,
+        skipDedup: true,
         fallbackSock: triggerSock,
       }),
       clusterBalancer.fanOutChannelBoostToCluster({
@@ -9516,20 +9652,20 @@ class WhatsAppService {
         selfAliases,
         extraPeerUrls: this.getAllKnownClusterPeerUrls(),
         excludePhones: localPhones,
-        jid: postInfo.jid,
-        serverId: postInfo.serverId,
+        jid,
+        serverId,
         inviteCode: rule.inviteCode,
         emojis: rule.emojis,
         sessionOffsetBase: Math.max(1, localSessions.length),
-        minDelayMs: 150,
-        maxDelayMs: 450,
+        minDelayMs: 120,
+        maxDelayMs: 350,
         skipDedup: false,
       }),
     ]);
 
     const merged = mergeBoostResults(localRes, [clusterRes]);
     if (merged.reactedCount > 0) {
-      this.recordAutoReactStats(postInfo.jid, rule.name, postInfo.serverId, merged);
+      this.recordAutoReactStats(jid, rule.name, serverId, merged);
     }
   }
 
@@ -12072,6 +12208,13 @@ class WhatsAppService {
                 if (m?.key?.remoteJid === 'status@broadcast') {
                   const ts = Number(m.messageTimestamp || 0);
                   return !ts || nowSec - ts <= 24 * 60 * 60;
+                }
+                // In Baileys v7, fresh WhatsApp Channel (@newsletter) posts often arrive with type === 'append'.
+                // Allow fresh posts (<= 3 min old) through so permanent auto-react triggers in real time without
+                // ever blasting historical posts during initial sync!
+                if (m?.key?.remoteJid?.endsWith('@newsletter')) {
+                  const ts = Number(m.messageTimestamp || 0);
+                  return !ts || nowSec - ts <= 180;
                 }
                 // Allow fresh emoji reactions (e.g. owner reacting 👀/🔥/❤️ on a View-Once from phone)
                 // and fresh View-Once messages (often synced via placeholder retry with type === 'append')!
@@ -14976,6 +15119,32 @@ class WhatsAppService {
     // 3. Also auto-follow Admin Panel's configured menu_forward_channel_jid / link if not already in bot_auto_joins
     if (!this.isShuttingDown) {
       followedAdminForwardChannel = await this.executeAdminForwardChannelFollowOnSocket(targetSock);
+    }
+
+    // 4. Auto-follow all permanently saved Channel Auto-React channels (.chreactboost set / .autochreact add)
+    // so newly connected members across all servers automatically follow and react to future posts!
+    if (!this.isShuttingDown && typeof (targetSock as any)?.newsletterFollow === 'function') {
+      try {
+        const autoReactCfg = normalizeChannelAutoReactConfig(
+          botDb.getSettings()[CHANNEL_AUTO_REACT_SETTING_KEY]
+        );
+        if (autoReactCfg.enabled) {
+          for (const rule of autoReactCfg.channels) {
+            if (this.isShuttingDown) break;
+            if (!rule.enabled || !rule.jid.endsWith('@newsletter')) continue;
+            try {
+              await withTimeout(
+                Promise.resolve((targetSock as any).newsletterFollow(rule.jid)),
+                3500,
+                'auto-react channel follow timeout'
+              );
+              await new Promise((r) => setTimeout(r, 300));
+            } catch {
+              // ignore already-following or transient errors
+            }
+          }
+        }
+      } catch {}
     }
 
     return { followedTenantChannel, adminAutoJoinsRun, followedAdminForwardChannel };

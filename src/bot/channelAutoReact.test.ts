@@ -11,6 +11,8 @@ import {
   removeChannelAutoReactRule,
   findMatchingAutoReactRule,
   extractNewsletterPostInfo,
+  extractNewsletterServerIds,
+  findNewChannelPostServerIds,
   pickDistributedEmoji,
   boostChannelPostAcrossSessions,
   formatAutoReactStatusCard,
@@ -660,4 +662,209 @@ test('boostChannelPostAcrossSessions enforces totalTimeoutMs and skips follow re
   assert.equal(followCalledOnHung, false, 'Must not waste time retrying newsletterFollow after socket timeout');
   assert.ok(elapsedMs < 1300, `totalTimeoutMs must strictly cap runtime (took ${elapsedMs}ms)`);
 });
+
+test('extractNewsletterServerIds and findNewChannelPostServerIds seed baseline safely and detect only new posts', () => {
+  const xmlPayload = {
+    tag: 'iq',
+    content: [
+      {
+        tag: 'message_updates',
+        content: [
+          { tag: 'message', attrs: { server_id: '245' } },
+          { tag: 'message', attrs: { server_id: '248' } },
+          { tag: 'message', attrs: { server_id: '246' } },
+          { tag: 'message', attrs: { server_id: '248' } },
+        ],
+      },
+    ],
+  };
+
+  assert.deepEqual(extractNewsletterServerIds(xmlPayload), [245, 246, 248]);
+  assert.deepEqual(extractNewsletterServerIds({ messages: [{ serverMessageId: 12 }, { serverId: 15 }] }), [12, 15]);
+  assert.deepEqual(extractNewsletterServerIds(null), []);
+
+  // First cold poll with no baseline must NEVER spam historical posts
+  const firstPoll = findNewChannelPostServerIds([245, 246, 248], undefined, 3);
+  assert.deepEqual(firstPoll, { nextBaseline: 248, newServerIds: [] });
+
+  // Empty channel first poll sets baseline to 0 so the very first post triggers
+  const emptyChannelPoll = findNewChannelPostServerIds([], undefined, 3);
+  assert.deepEqual(emptyChannelPoll, { nextBaseline: 0, newServerIds: [] });
+  const veryFirstPost = findNewChannelPostServerIds([101], emptyChannelPoll.nextBaseline, 3);
+  assert.deepEqual(veryFirstPost, { nextBaseline: 101, newServerIds: [101] });
+
+  // Subsequent poll with no new posts
+  const noChange = findNewChannelPostServerIds([245, 246, 248], 248, 3);
+  assert.deepEqual(noChange, { nextBaseline: 248, newServerIds: [] });
+
+  // Subsequent poll with 2 new posts returns both in ascending order
+  const twoNew = findNewChannelPostServerIds([248, 249, 250], 248, 3);
+  assert.deepEqual(twoNew, { nextBaseline: 250, newServerIds: [249, 250] });
+
+  // Burst of 5 new posts is capped to 3 newest while advancing baseline to latest
+  const burst = findNewChannelPostServerIds([251, 252, 253, 254, 255], 250, 3);
+  assert.deepEqual(burst, { nextBaseline: 255, newServerIds: [253, 254, 255] });
+});
+
+test('.chreactboost set/list/emojis/on/off/mode/remove manages permanent 24/7 auto-react channels with ⏳ -> ✅', async () => {
+  const { clusterBalancer } = await import('../server/clusterBalancer');
+  const origFollowFanOut = clusterBalancer.fanOutChannelFollowToCluster.bind(clusterBalancer);
+
+  try {
+    botDb.updateSetting(CHANNEL_AUTO_REACT_SETTING_KEY, '');
+
+    (clusterBalancer as any).fanOutChannelFollowToCluster = async () => ({
+      totalSessions: 4,
+      followedSessions: 4,
+      serversReached: 2,
+      serversAttempted: 2,
+    });
+
+    const cmdReacts: string[] = [];
+    const followedJids: string[] = [];
+    const subscribedJids: string[] = [];
+
+    const mockSock1: any = {
+      user: { id: '923001111111:1@s.whatsapp.net' },
+      sendMessage: async (_jid: string, payload: any) => {
+        if (payload?.react?.text) cmdReacts.push(payload.react.text);
+      },
+      newsletterMetadata: async (_type: string, key: string) => ({
+        id: '120363409033956049@newsletter',
+        name: 'ALI-MD Official',
+        invite: key.includes('@') ? '0029Vb78kB48kyyJDcRGII1m' : key,
+      }),
+      newsletterFollow: async (jid: string) => {
+        followedJids.push(`s1:${jid}`);
+      },
+      subscribeNewsletterUpdates: async (jid: string) => {
+        subscribedJids.push(jid);
+        return { duration: '3600' };
+      },
+      newsletterFetchMessages: async () => ({
+        tag: 'iq',
+        content: [{ tag: 'message_updates', content: [{ tag: 'message', attrs: { server_id: '320' } }] }],
+      }),
+    };
+
+    const mockSock2: any = {
+      user: { id: '923002222222:1@s.whatsapp.net' },
+      newsletterFollow: async (jid: string) => {
+        followedJids.push(`s2:${jid}`);
+      },
+    };
+
+    setRuntimeSessionBridge({
+      getLiveSessions: () => [
+        { number: '923001111111', sock: mockSock1, getSock: () => mockSock1 },
+        { number: '923002222222', sock: mockSock2, getSock: () => mockSock2 },
+      ],
+    } as any);
+
+    // 1. Permanently set channel via .chreactboost set <link> 🔥❤️👑⚡
+    const setOut = await handleCommand(
+      '.chreactboost set https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m 🔥❤️👑⚡',
+      {
+        senderName: 'Ali',
+        sock: mockSock1,
+        remoteJid: '923001111111@s.whatsapp.net',
+        rawMessage: {
+          key: { remoteJid: '923001111111@s.whatsapp.net', id: 'cmd_set_perm' },
+          message: { conversation: '.chreactboost set https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m 🔥❤️👑⚡' },
+        },
+      }
+    );
+    assert.ok(typeof setOut === 'string' && setOut.includes('CHANNEL AUTO-REACT ADDED'));
+    assert.ok(setOut.includes('PERMANENT ACTIVE (24/7)'));
+    assert.deepEqual(cmdReacts, ['⏳', '✅']);
+    assert.deepEqual(followedJids, [
+      's1:120363409033956049@newsletter',
+      's2:120363409033956049@newsletter',
+    ]);
+    assert.deepEqual(subscribedJids, ['120363409033956049@newsletter']);
+
+    const saved = normalizeChannelAutoReactConfig(botDb.getSettings()[CHANNEL_AUTO_REACT_SETTING_KEY]);
+    assert.equal(saved.enabled, true);
+    assert.equal(saved.channels.length, 1);
+    assert.equal(saved.channels[0].jid, '120363409033956049@newsletter');
+    assert.equal(saved.channels[0].baselineServerId, 320);
+    assert.deepEqual(saved.channels[0].emojis, ['🔥', '❤️', '👑', '⚡']);
+
+    // 2. .chreactboost list shows saved channel
+    const listOut = await handleCommand('.chreactboost list', {
+      senderName: 'Ali',
+      sock: mockSock1,
+      remoteJid: '923001111111@s.whatsapp.net',
+    });
+    assert.ok(typeof listOut === 'string' && listOut.includes('ALI-MD Official'));
+    assert.ok(listOut.includes('120363409033956049@newsletter'));
+
+    // 3. .chreactboost emojis 1 💯🚀
+    const emojiOut = await handleCommand('.chreactboost emojis 1 💯🚀', {
+      senderName: 'Ali',
+      sock: mockSock1,
+      remoteJid: '923001111111@s.whatsapp.net',
+    });
+    assert.ok(typeof emojiOut === 'string' && emojiOut.includes('💯 🚀'));
+
+    // 4. .chreactboost set 🔥👑 replying to a forwarded channel post updates it seamlessly
+    const replySetOut = await handleCommand('.chreactboost set 🔥👑', {
+      senderName: 'Ali',
+      sock: mockSock1,
+      remoteJid: '923001111111@s.whatsapp.net',
+      rawMessage: {
+        key: { remoteJid: '923001111111@s.whatsapp.net', id: 'cmd_set_reply' },
+        message: {
+          extendedTextMessage: {
+            text: '.chreactboost set 🔥👑',
+            contextInfo: {
+              quotedMessage: {
+                extendedTextMessage: {
+                  text: 'Channel broadcast',
+                  contextInfo: {
+                    forwardedNewsletterMessageInfo: {
+                      newsletterJid: '120363409033956049@newsletter',
+                      newsletterName: 'ALI-MD Official',
+                      serverMessageId: 325,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    assert.ok(typeof replySetOut === 'string' && replySetOut.includes('CHANNEL AUTO-REACT UPDATED'));
+    const afterReply = normalizeChannelAutoReactConfig(botDb.getSettings()[CHANNEL_AUTO_REACT_SETTING_KEY]);
+    assert.deepEqual(afterReply.channels[0].emojis, ['🔥', '👑']);
+
+    // 5. .chreactboost off / on / remove 1
+    const offOut = await handleCommand('.chreactboost off', {
+      senderName: 'Ali',
+      sock: mockSock1,
+      remoteJid: '923001111111@s.whatsapp.net',
+    });
+    assert.ok(typeof offOut === 'string' && offOut.includes('OFF'));
+
+    const onOut = await handleCommand('.chreactboost on', {
+      senderName: 'Ali',
+      sock: mockSock1,
+      remoteJid: '923001111111@s.whatsapp.net',
+    });
+    assert.ok(typeof onOut === 'string' && onOut.includes('ACTIVE (24/7)'));
+
+    const rmOut = await handleCommand('.chreactboost remove 1', {
+      senderName: 'Ali',
+      sock: mockSock1,
+      remoteJid: '923001111111@s.whatsapp.net',
+    });
+    assert.ok(typeof rmOut === 'string' && rmOut.includes('Removed'));
+    const finalCfg = normalizeChannelAutoReactConfig(botDb.getSettings()[CHANNEL_AUTO_REACT_SETTING_KEY]);
+    assert.equal(finalCfg.channels.length, 0);
+  } finally {
+    (clusterBalancer as any).fanOutChannelFollowToCluster = origFollowFanOut;
+  }
+});
+
 

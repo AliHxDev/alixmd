@@ -23,6 +23,7 @@ export interface ChannelAutoReactRule {
   totalReactions: number;
   lastBoostAt: number;
   addedAt: number;
+  baselineServerId?: number;
 }
 
 export interface ChannelAutoReactConfig {
@@ -138,6 +139,9 @@ export function normalizeChannelAutoReactConfig(raw: unknown): ChannelAutoReactC
         totalReactions: Number.isFinite(Number(item.totalReactions)) ? Math.max(0, Math.floor(Number(item.totalReactions))) : 0,
         lastBoostAt: Number.isFinite(Number(item.lastBoostAt)) ? Math.max(0, Math.floor(Number(item.lastBoostAt))) : 0,
         addedAt: Number.isFinite(Number(item.addedAt)) && Number(item.addedAt) > 0 ? Math.floor(Number(item.addedAt)) : Date.now(),
+        ...(Number.isFinite(Number(item.baselineServerId)) && Number(item.baselineServerId) >= 0
+          ? { baselineServerId: Math.floor(Number(item.baselineServerId)) }
+          : {}),
       });
       if (channels.length >= MAX_CHANNEL_RULES) break;
     }
@@ -160,6 +164,7 @@ export function upsertChannelAutoReactRule(
     emojis?: string[];
     enabled?: boolean;
     allSessions?: boolean;
+    baselineServerId?: number;
   }
 ): { config: ChannelAutoReactConfig; rule: ChannelAutoReactRule; isNew: boolean } {
   const jid = normalizeNewsletterJidStrict(input.jid);
@@ -170,6 +175,10 @@ export function upsertChannelAutoReactRule(
   const next = normalizeChannelAutoReactConfig(config);
   const existingIdx = next.channels.findIndex((c) => c.jid === jid);
   const parsedEmojis = input.emojis && input.emojis.length > 0 ? parseEmojiList(input.emojis) : [];
+  const validBaseline =
+    typeof input.baselineServerId === 'number' && Number.isFinite(input.baselineServerId) && input.baselineServerId >= 0
+      ? Math.floor(input.baselineServerId)
+      : undefined;
 
   if (existingIdx >= 0) {
     const prev = next.channels[existingIdx];
@@ -180,6 +189,8 @@ export function upsertChannelAutoReactRule(
       emojis: parsedEmojis.length > 0 ? parsedEmojis : prev.emojis,
       enabled: typeof input.enabled === 'boolean' ? input.enabled : true,
       allSessions: typeof input.allSessions === 'boolean' ? input.allSessions : prev.allSessions,
+      addedAt: Date.now(),
+      ...(validBaseline !== undefined ? { baselineServerId: validBaseline } : {}),
     };
     next.channels[existingIdx] = updated;
     next.enabled = true;
@@ -200,6 +211,7 @@ export function upsertChannelAutoReactRule(
     totalReactions: 0,
     lastBoostAt: 0,
     addedAt: Date.now(),
+    ...(validBaseline !== undefined ? { baselineServerId: validBaseline } : {}),
   };
   next.channels.push(rule);
   next.enabled = true;
@@ -548,6 +560,71 @@ export function mergeBoostResults(
   return merged;
 }
 
+/**
+ * Extracts all valid numeric channel post server IDs (ascending, unique) from a
+ * Baileys `newsletterFetchMessages` XML node or JSON response.
+ */
+export function extractNewsletterServerIds(node: any): number[] {
+  if (!node || typeof node !== 'object') return [];
+  const found = new Set<number>();
+  const walk = (n: any, depth: number) => {
+    if (!n || depth > 8) return;
+    if (Array.isArray(n)) {
+      for (const item of n) walk(item, depth + 1);
+      return;
+    }
+    if (typeof n !== 'object') return;
+    const rawSid = n.attrs?.server_id ?? n.server_id ?? n.serverMessageId ?? n.serverId;
+    if (rawSid !== undefined && rawSid !== null) {
+      const parsed = Number(rawSid);
+      if (Number.isFinite(parsed) && parsed > 0 && parsed < 2_000_000_000) {
+        found.add(Math.floor(parsed));
+      }
+    }
+    if (n.content) walk(n.content, depth + 1);
+    if (n.messages) walk(n.messages, depth + 1);
+    if (n.data) walk(n.data, depth + 1);
+  };
+  walk(node, 0);
+  return Array.from(found).sort((a, b) => a - b);
+}
+
+/**
+ * Pure diff helper for the periodic permanent-channel watcher:
+ * - On the first poll (`previousMaxId === undefined`), seeds a baseline without reacting to historical posts.
+ * - On subsequent polls, returns up to `maxToReturn` newest post IDs strictly greater than `previousMaxId`.
+ */
+export function findNewChannelPostServerIds(
+  fetchedIds: number[],
+  previousMaxId: number | undefined,
+  maxToReturn = 3
+): { nextBaseline: number; newServerIds: number[] } {
+  const valid = Array.from(
+    new Set(
+      (fetchedIds || [])
+        .map((v) => Math.floor(Number(v)))
+        .filter((v) => Number.isFinite(v) && v > 0 && v < 2_000_000_000)
+    )
+  ).sort((a, b) => a - b);
+
+  if (previousMaxId === undefined || !Number.isFinite(previousMaxId) || previousMaxId < 0) {
+    const baseline = valid.length > 0 ? valid[valid.length - 1] : 0;
+    return { nextBaseline: baseline, newServerIds: [] };
+  }
+
+  const prev = Math.floor(previousMaxId);
+  const newer = valid.filter((id) => id > prev);
+  if (newer.length === 0) {
+    return { nextBaseline: prev, newServerIds: [] };
+  }
+  const limit = Math.max(1, Math.floor(maxToReturn || 3));
+  const capped = newer.length > limit ? newer.slice(newer.length - limit) : newer;
+  return {
+    nextBaseline: newer[newer.length - 1],
+    newServerIds: capped,
+  };
+}
+
 export function formatAutoReactStatusCard(
   config: ChannelAutoReactConfig,
   liveSessionCount: number,
@@ -587,11 +664,11 @@ export function formatAutoReactStatusCard(
     `╰────────────────────────`,
     ``,
     `📌 *Quick Commands:*`,
-    `• \`${prefix}autochreact add <channel-link> 🔥❤️👑⚡\``,
-    `• \`${prefix}autochreact emojis <1|link> 🔥😍💯🚀\``,
-    `• \`${prefix}autochreact on\` / \`${prefix}autochreact off\``,
-    `• \`${prefix}autochreact remove <1|link>\``,
-    `• \`${prefix}autochreact mode all\` / \`single\``,
+    `• \`${prefix}chreactboost set <channel-link> 🔥❤️👑⚡\` _(Permanent 24/7)_`,
+    `• \`${prefix}chreactboost emojis <1|link> 🔥😍💯🚀\``,
+    `• \`${prefix}chreactboost on\` / \`${prefix}chreactboost off\``,
+    `• \`${prefix}chreactboost remove <1|link>\``,
+    `• \`${prefix}chreactboost mode all\` / \`single\``,
     `• \`${prefix}chreactboost <post-link> 🔥❤️👑⚡\` _(Instant Boost!)_`,
     `• _Or reply to any forwarded channel post with \`${prefix}chreactboost\`_`,
     ``,
