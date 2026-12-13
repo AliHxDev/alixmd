@@ -1346,6 +1346,11 @@ class WhatsAppService {
           });
         }
         for (const [phone, info] of this.secondarySessions.entries()) {
+          if (!info?.sock) continue;
+          const ws = (info.sock as any)?.ws;
+          const wsState = ws?.readyState;
+          const wsClosed = wsState === 2 || wsState === 3 || ws?.isOpen === false;
+          if (wsClosed) continue;
           sessions.push({
             number: phone,
             sock: info.sock,
@@ -1952,6 +1957,7 @@ class WhatsAppService {
             allowEmptyOverwrite: Boolean(sbServersStartupRes?.state?.explicitEmpty),
           });
           if (mergedServerState.workerUrls.length > 0) {
+            clusterBalancer.recordKnownPeerUrls(mergedServerState.workerUrls);
             botDb.updateSetting('cluster_worker_urls', mergedServerState.workerUrls.join('\n'), {
               timestamp: mergedServerState.updatedAt || Date.now(),
             });
@@ -8841,7 +8847,11 @@ class WhatsAppService {
       });
     }
     for (const [phone, info] of this.secondarySessions.entries()) {
-      if (info?.sock) {
+      if (!info?.sock) continue;
+      const ws = (info.sock as any)?.ws;
+      const wsState = ws?.readyState;
+      const wsClosed = wsState === 2 || wsState === 3 || ws?.isOpen === false;
+      if (!wsClosed) {
         sessions.push({ number: phone, sock: info.sock });
       }
     }
@@ -8849,7 +8859,7 @@ class WhatsAppService {
   }
 
   /**
-   * Returns all known peer server URLs across Primary, configured workers, worker vault backups, and Cloud Vault.
+   * Returns all known peer server URLs across Primary, configured workers, worker vault backups, balancer sync, and Cloud Vault.
    */
   public getAllKnownClusterPeerUrls(): string[] {
     const settings = botDb.getSettings();
@@ -8862,12 +8872,15 @@ class WhatsAppService {
       add(u);
     }
     add(settings.primary_server_url);
-    add(settings.render_url);
+    add(process.env.PRIMARY_SERVER_URL);
     for (const [wk, wv] of Object.entries(botDb.getAllWorkerVaultBackups())) {
       add(wk);
       add(wv?.workerUrl);
     }
     for (const u of sessionCloudSync.getKnownClusterUrls()) {
+      add(u);
+    }
+    for (const u of clusterBalancer.getKnownPeerUrls()) {
       add(u);
     }
     return Array.from(urls);
@@ -8880,6 +8893,7 @@ class WhatsAppService {
   public async boostLocalSessionsForChannel(params: {
     jid: string;
     serverId: string;
+    inviteCode?: string;
     emojis?: string[];
     sessionOffset?: number;
     minDelayMs?: number;
@@ -8887,6 +8901,8 @@ class WhatsAppService {
     skipDedup?: boolean;
     fallbackSock?: WASocket;
     excludePhones?: string[];
+    concurrency?: number;
+    opTimeoutMs?: number;
   }): Promise<BoostPostResult & { ignoredSelf?: boolean }> {
     const jid = normalizeNewsletterJidStrict(params.jid);
     const serverId = String(params.serverId || '').trim();
@@ -8956,12 +8972,15 @@ class WhatsAppService {
     return await boostChannelPostAcrossSessions({
       jid,
       serverId,
+      inviteCode: params.inviteCode,
       emojis: params.emojis,
       sessions,
       sessionOffset: params.sessionOffset ?? 0,
-      minDelayMs: params.minDelayMs ?? 300,
-      maxDelayMs: params.maxDelayMs ?? 900,
+      minDelayMs: params.minDelayMs ?? 100,
+      maxDelayMs: params.maxDelayMs ?? 320,
       autoFollowOnRetry: true,
+      concurrency: params.concurrency ?? 5,
+      opTimeoutMs: params.opTimeoutMs ?? 7000,
     });
   }
 
@@ -9056,6 +9075,12 @@ class WhatsAppService {
           settings.render_url ||
           ''
       );
+    const primaryNorm = normalizeWorkerBaseUrl(settings.primary_server_url || process.env.PRIMARY_SERVER_URL || '');
+    const renderNorm = normalizeWorkerBaseUrl(settings.render_url || '');
+    const selfAliases = [
+      selfOrigin,
+      ...(renderNorm && (!primaryNorm || renderNorm !== primaryNorm) ? [renderNorm] : []),
+    ].filter(Boolean);
     const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
     const localSessions = this.getLocalLiveBoostSessions();
     const localPhones = localSessions.map((s) => String(s.number || '').replace(/\D/g, '')).filter(Boolean);
@@ -9064,24 +9089,27 @@ class WhatsAppService {
       this.boostLocalSessionsForChannel({
         jid: postInfo.jid,
         serverId: postInfo.serverId,
+        inviteCode: rule.inviteCode,
         emojis: rule.emojis,
-        minDelayMs: 650,
-        maxDelayMs: 2100,
+        minDelayMs: 150,
+        maxDelayMs: 450,
         skipDedup: false,
         fallbackSock: triggerSock,
       }),
       clusterBalancer.fanOutChannelBoostToCluster({
         rawWorkerUrls: rawWorkers,
-        primaryServerUrl: settings.primary_server_url,
+        primaryServerUrl: settings.primary_server_url || process.env.PRIMARY_SERVER_URL,
         selfOrigin,
+        selfAliases,
         extraPeerUrls: this.getAllKnownClusterPeerUrls(),
         excludePhones: localPhones,
         jid: postInfo.jid,
         serverId: postInfo.serverId,
+        inviteCode: rule.inviteCode,
         emojis: rule.emojis,
         sessionOffsetBase: Math.max(1, localSessions.length),
-        minDelayMs: 650,
-        maxDelayMs: 2100,
+        minDelayMs: 150,
+        maxDelayMs: 450,
         skipDedup: false,
       }),
     ]);

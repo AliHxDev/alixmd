@@ -2101,6 +2101,9 @@ export function handleCommand(
 
         const getClusterContext = () => {
           const curSettings = botDb.getSettings();
+          const primaryServerUrl = curSettings.primary_server_url || process.env.PRIMARY_SERVER_URL || '';
+          const primaryNorm = normalizeWorkerBaseUrl(primaryServerUrl);
+          const renderNorm = normalizeWorkerBaseUrl(curSettings.render_url || '');
           const selfOrigin =
             clusterBalancer.getDetectedSelfOrigin() ||
             normalizeWorkerBaseUrl(
@@ -2109,16 +2112,25 @@ export function handleCommand(
                 curSettings.render_url ||
                 ''
             );
+          const selfAliases = [
+            selfOrigin,
+            ...(renderNorm && (!primaryNorm || renderNorm !== primaryNorm) ? [renderNorm] : []),
+          ].filter(Boolean);
+          const selfAliasSet = new Set(
+            clusterBalancer.getSelfOriginAliases(selfAliases).map((u) => u.toLowerCase())
+          );
+
           const peerSet = new Set<string>();
           const addPeer = (raw?: string | null) => {
             const clean = normalizeWorkerBaseUrl(raw || '');
-            if (clean) peerSet.add(clean);
+            if (!clean) return;
+            if (selfAliasSet.has(clean.toLowerCase())) return;
+            peerSet.add(clean);
           };
           for (const u of parseClusterWorkerUrls(curSettings.cluster_worker_urls || '')) {
             addPeer(u);
           }
-          addPeer(curSettings.primary_server_url);
-          addPeer(curSettings.render_url);
+          addPeer(primaryServerUrl);
           try {
             for (const [wk, wv] of Object.entries(botDb.getAllWorkerVaultBackups())) {
               addPeer(wk);
@@ -2130,13 +2142,17 @@ export function handleCommand(
               addPeer(u);
             }
           } catch {}
+          try {
+            for (const u of clusterBalancer.getKnownPeerUrls()) {
+              addPeer(u);
+            }
+          } catch {}
 
           const extraPeerUrls = Array.from(peerSet);
           const rawWorkerUrls =
             resolveEffectiveClusterWorkerUrls(curSettings.cluster_worker_urls) || extraPeerUrls.join('\n');
-          const primaryServerUrl = curSettings.primary_server_url || '';
           const remoteSummary = clusterBalancer.getCachedRemoteOnlineSummary(rawWorkerUrls, selfOrigin);
-          return { selfOrigin, rawWorkerUrls, primaryServerUrl, extraPeerUrls, remoteSummary };
+          return { selfOrigin, selfAliases, rawWorkerUrls, primaryServerUrl, extraPeerUrls, remoteSummary };
         };
 
         const loadAutoCfg = (): ChannelAutoReactConfig =>
@@ -2444,6 +2460,7 @@ export function handleCommand(
                     rawWorkerUrls: clusterCtx.rawWorkerUrls,
                     primaryServerUrl: clusterCtx.primaryServerUrl,
                     selfOrigin: clusterCtx.selfOrigin,
+                    selfAliases: clusterCtx.selfAliases,
                     extraPeerUrls: clusterCtx.extraPeerUrls,
                     excludePhones: sessionsToFollow.map((s) => String(s.number || '').replace(/\D/g, '')).filter(Boolean),
                     jid: resolvedJid,
@@ -2551,32 +2568,38 @@ export function handleCommand(
 
         const useAll = cfg.allSessions !== false;
         const sessionsToUse = collectLiveSessions(useAll);
+        const inviteCode = String(resolved?.meta?.invite || target?.inviteCode || matchingRule?.inviteCode || '').trim();
 
         // Execute local boost AND fan out across all cluster worker/primary servers in parallel!
         const [localBoostResult, clusterBoostResult] = await Promise.all([
           boostChannelPostAcrossSessions({
             jid,
             serverId,
+            inviteCode,
             emojis: boostEmojis,
             sessions: sessionsToUse,
             sessionOffset: 0,
-            minDelayMs: 200,
-            maxDelayMs: 650,
+            minDelayMs: 80,
+            maxDelayMs: 220,
             autoFollowOnRetry: true,
+            concurrency: 5,
+            opTimeoutMs: 7000,
           }),
           useAll
             ? clusterBalancer.fanOutChannelBoostToCluster({
                 rawWorkerUrls: clusterCtx.rawWorkerUrls,
                 primaryServerUrl: clusterCtx.primaryServerUrl,
                 selfOrigin: clusterCtx.selfOrigin,
+                selfAliases: clusterCtx.selfAliases,
                 extraPeerUrls: clusterCtx.extraPeerUrls,
                 excludePhones: sessionsToUse.map((s) => String(s.number || '').replace(/\D/g, '')).filter(Boolean),
                 jid,
                 serverId,
+                inviteCode,
                 emojis: boostEmojis,
                 sessionOffsetBase: Math.max(1, sessionsToUse.length),
-                minDelayMs: 200,
-                maxDelayMs: 650,
+                minDelayMs: 80,
+                maxDelayMs: 220,
                 skipDedup: true,
               })
             : Promise.resolve({
@@ -2592,6 +2615,8 @@ export function handleCommand(
 
         const boostResult = mergeBoostResults(localBoostResult, [clusterBoostResult]);
         const activeServersCount = 1 + Number(clusterBoostResult?.serversReached || 0);
+        const attemptedServersCount = 1 + Number(clusterBoostResult?.serversAttempted || 0);
+        const unreachableServersCount = Math.max(0, attemptedServersCount - activeServersCount - Number(clusterBoostResult?.outdatedWorkers || 0));
 
         // Update stats if channel is registered in Auto-React config
         if (boostResult.reactedCount > 0 && matchingRule) {
@@ -2618,7 +2643,7 @@ export function handleCommand(
           `╭───〔 🚀 *CHANNEL POST BOOSTED!* 〕`,
           `│ 📢 *Channel:* ${channelDisplayName}`,
           `│ 🆔 *Post ID:* #${serverId}`,
-          `│ ⚡ *Boosted:* ${boostResult.reactedCount} / ${boostResult.totalSessions} live session(s)${activeServersCount > 1 ? ` (${activeServersCount} servers)` : ''}`,
+          `│ ⚡ *Boosted:* ${boostResult.reactedCount} / ${boostResult.totalSessions} live session(s)${activeServersCount > 1 ? ` (${activeServersCount}/${attemptedServersCount} servers)` : ''}`,
           `│ 🎭 *Reactions:* ${breakdownLine}`,
           `╰────────────────────────`,
         ];
@@ -2627,10 +2652,14 @@ export function handleCommand(
           lines.push(
             `⚠️ _${clusterBoostResult.outdatedWorkers} worker server(s) need the latest code re-deployed to join cluster boosts._`
           );
+        } else if (unreachableServersCount > 0) {
+          lines.push(
+            `⚠️ _${unreachableServersCount} remote server(s) could not be reached (offline or ADMIN_PASSWORD mismatch)._`
+          );
         } else if (boostResult.totalSessions === 1) {
           lines.push(``, `💡 _Tip: Connect more sessions via \`${configuredPrefix}pair\` to boost every post with multiple accounts at once!_`);
         }
-        if (boostResult.errors.length > 0 && Number(clusterBoostResult?.outdatedWorkers || 0) === 0) {
+        if (boostResult.errors.length > 0 && Number(clusterBoostResult?.outdatedWorkers || 0) === 0 && unreachableServersCount === 0) {
           lines.push(`⚠️ _${boostResult.errors.length} session(s) could not react (e.g. session reconnecting)._`);
         }
         lines.push(``, `> ⚡ _Powered by ${botName}_`);

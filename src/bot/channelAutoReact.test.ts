@@ -420,7 +420,123 @@ test('cluster fan-out boosts all 15 sessions (4 local + 11 remote worker session
     });
 
     assert.equal(localReactions.length, 4, 'All 4 local sessions must react');
-    assert.ok(typeof out === 'string' && out.includes('15 / 15 live session(s) (10 servers)'));
+    assert.ok(typeof out === 'string' && out.includes('15 / 15 live session(s) (10/10 servers)'));
+  } finally {
+    (clusterBalancer as any).fanOutChannelBoostToCluster = origFanOut;
+  }
+});
+
+test('boostChannelPostAcrossSessions isolates hung sockets via opTimeoutMs, uses bounded concurrency, and passes inviteCode on auto-follow retry', async () => {
+  const metadataCalls: Array<{ type: string; key: string }> = [];
+  const followCalls: string[] = [];
+
+  const fastSessions = Array.from({ length: 20 }, (_, i) => ({
+    number: `923001000${String(i).padStart(3, '0')}`,
+    sock: {
+      newsletterReactMessage: async () => {
+        await new Promise((r) => setTimeout(r, 15));
+      },
+    },
+  }));
+
+  const hungSock = {
+    newsletterReactMessage: () => new Promise<void>(() => {
+      // Simulate stuck Baileys websocket query that never resolves
+    }),
+  };
+
+  let retryFirstTry = true;
+  const unfollowedSock = {
+    newsletterMetadata: async (type: string, key: string) => {
+      metadataCalls.push({ type, key });
+      return { id: '120363409033956049@newsletter', invite: key };
+    },
+    newsletterFollow: async (jid: string) => {
+      followCalls.push(jid);
+    },
+    newsletterReactMessage: async () => {
+      if (retryFirstTry) {
+        retryFirstTry = false;
+        throw new Error('not following channel');
+      }
+    },
+  };
+
+  const startedAt = Date.now();
+  const res = await boostChannelPostAcrossSessions({
+    jid: '120363409033956049@newsletter',
+    serverId: '777',
+    inviteCode: '0029Vb78kB48kyyJDcRGII1m',
+    emojis: ['🔥', '❤️', '👑', '⚡'],
+    sessions: [
+      { number: '923009990000', sock: hungSock },
+      { number: '923009990001', sock: unfollowedSock },
+      ...fastSessions,
+    ],
+    minDelayMs: 0,
+    maxDelayMs: 0,
+    concurrency: 5,
+    opTimeoutMs: 500,
+    autoFollowOnRetry: true,
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(res.totalSessions, 22);
+  assert.equal(res.reactedCount, 21, 'All 20 fast sessions + 1 recovered session must react despite hung socket');
+  assert.equal(res.errors.length, 1);
+  assert.equal(res.errors[0].session, '923009990000');
+  assert.match(res.errors[0].error, /timeout/i);
+  assert.deepEqual(metadataCalls, [{ type: 'invite', key: '0029Vb78kB48kyyJDcRGII1m' }]);
+  assert.deepEqual(followCalls, ['120363409033956049@newsletter']);
+  assert.ok(elapsedMs < 1800, `Bounded concurrency + 500ms timeout should complete quickly (took ${elapsedMs}ms)`);
+});
+
+test('.chreactboost forwards inviteCode + selfAliases and warns when remote servers are unreachable', async () => {
+  const { clusterBalancer } = await import('../server/clusterBalancer');
+  const origFanOut = clusterBalancer.fanOutChannelBoostToCluster.bind(clusterBalancer);
+  let capturedFanOutParams: any = null;
+
+  try {
+    const localSock: any = {
+      user: { id: '923001234567:1@s.whatsapp.net' },
+      newsletterMetadata: async (_type: string, key: string) => ({
+        id: '120363409033956049@newsletter',
+        name: 'ALI-MD Official',
+        invite: key,
+      }),
+      newsletterReactMessage: async () => {},
+    };
+
+    setRuntimeSessionBridge({
+      getLiveSessions: () => [{ number: '923001234567', sock: localSock, getSock: () => localSock }],
+    } as any);
+
+    (clusterBalancer as any).fanOutChannelBoostToCluster = async (params: any) => {
+      capturedFanOutParams = params;
+      return {
+        totalSessions: 7,
+        reactedCount: 7,
+        emojiBreakdown: { '🔥': 4, '❤️': 3 },
+        errors: [{ session: 'server_9', error: 'Auth mismatch (HTTP 401)' }],
+        serversAttempted: 9,
+        serversReached: 7,
+        outdatedWorkers: 0,
+      };
+    };
+
+    const out = await handleCommand(
+      '.chreactboost https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/456 🔥❤️',
+      {
+        senderName: 'Ali',
+        sock: localSock,
+        remoteJid: '923001234567@s.whatsapp.net',
+      }
+    );
+
+    assert.equal(capturedFanOutParams?.inviteCode, '0029Vb78kB48kyyJDcRGII1m');
+    assert.ok(Array.isArray(capturedFanOutParams?.selfAliases));
+    assert.ok(typeof out === 'string' && out.includes('8 / 8 live session(s) (8/10 servers)'));
+    assert.ok(out.includes('2 remote server(s) could not be reached'));
   } finally {
     (clusterBalancer as any).fanOutChannelBoostToCluster = origFanOut;
   }

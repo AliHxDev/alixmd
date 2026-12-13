@@ -78,6 +78,12 @@ const resolvePrimaryPublicUrl = (): string => {
 };
 
 const applyIncomingClusterSnapshot = (payload: any) => {
+  if (payload?.primaryUrl) {
+    clusterBalancer.recordKnownPeerUrls([payload.primaryUrl]);
+  }
+  if (Array.isArray(payload?.clusterPeers)) {
+    clusterBalancer.recordKnownPeerUrls(payload.clusterPeers);
+  }
   const result = botDb.applyClusterSyncSnapshot(payload);
   reloadRuntimeDatabaseFromBridge();
   invalidateMenuImageCache();
@@ -1836,16 +1842,20 @@ apiRouter.post('/cluster/channel/boost', requireClusterAuth, async (req: Request
       return res.status(400).json({ success: false, error: 'Valid @newsletter jid and numeric serverId required.' });
     }
 
+    const inviteCode = typeof body.inviteCode === 'string' ? body.inviteCode.trim() : '';
     const emojis = Array.isArray(body.emojis) ? body.emojis.map((e: any) => String(e)) : undefined;
     const excludePhones = Array.isArray(body.excludePhones)
       ? body.excludePhones.map((p: any) => String(p || '').replace(/\D/g, '')).filter(Boolean)
       : [];
     const sessionOffset = Math.max(0, Math.floor(Number(body.sessionOffset || 0)));
-    const minDelayMs = Number.isFinite(Number(body.minDelayMs)) ? Number(body.minDelayMs) : 200;
-    const maxDelayMs = Number.isFinite(Number(body.maxDelayMs)) ? Number(body.maxDelayMs) : 650;
+    const minDelayMs = Number.isFinite(Number(body.minDelayMs)) ? Number(body.minDelayMs) : 100;
+    const maxDelayMs = Number.isFinite(Number(body.maxDelayMs)) ? Number(body.maxDelayMs) : 320;
     const skipDedup = Boolean(body.skipDedup);
     const relayToCluster = Boolean(body.relayToCluster);
     const originUrl = typeof body.originUrl === 'string' ? body.originUrl : undefined;
+    const visitedOrigins = Array.isArray(body.visitedOrigins)
+      ? body.visitedOrigins.map((u: any) => String(u || '').trim()).filter(Boolean)
+      : [];
 
     const settings = botDb.getSettings();
     const extraPeers = whatsappService.getAllKnownClusterPeerUrls();
@@ -1853,6 +1863,18 @@ apiRouter.post('/cluster/channel/boost', requireClusterAuth, async (req: Request
       ? resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls) || extraPeers.join('\n')
       : '';
     const selfOrigin = clusterBalancer.getDetectedSelfOrigin() || resolvePrimaryPublicUrl();
+    const primaryUrlNorm = normalizeWorkerBaseUrl(settings.primary_server_url || '');
+    const renderUrlNorm = normalizeWorkerBaseUrl(settings.render_url || '');
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    const reqProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const reqOriginNorm = reqHost ? normalizeWorkerBaseUrl(`${reqProto}://${reqHost}`) : '';
+    const selfAliases = [
+      selfOrigin,
+      resolvePrimaryPublicUrl(),
+      ...(reqOriginNorm ? [reqOriginNorm] : []),
+      ...(renderUrlNorm && (!primaryUrlNorm || renderUrlNorm !== primaryUrlNorm) ? [renderUrlNorm] : []),
+    ].filter(Boolean);
+
     const localPhones = whatsappService
       .getLocalLiveBoostSessions()
       .map((s) => String(s.number || '').replace(/\D/g, ''))
@@ -1863,6 +1885,7 @@ apiRouter.post('/cluster/channel/boost', requireClusterAuth, async (req: Request
       whatsappService.boostLocalSessionsForChannel({
         jid,
         serverId,
+        inviteCode,
         emojis,
         sessionOffset,
         minDelayMs,
@@ -1873,29 +1896,37 @@ apiRouter.post('/cluster/channel/boost', requireClusterAuth, async (req: Request
       relayToCluster && (rawWorkers || extraPeers.length > 0)
         ? clusterBalancer.fanOutChannelBoostToCluster({
             rawWorkerUrls: rawWorkers,
+            primaryServerUrl: settings.primary_server_url,
             selfOrigin,
+            selfAliases,
             excludeOrigin: originUrl,
+            visitedOrigins,
             extraPeerUrls: extraPeers,
             excludePhones: combinedExcludePhones,
             jid,
             serverId,
+            inviteCode,
             emojis: emojis || [],
             sessionOffsetBase: sessionOffset + Math.max(1, localPhones.length),
             minDelayMs,
             maxDelayMs,
             skipDedup,
+            isRelayHop: true,
+            timeoutMs: 17_000,
           })
         : Promise.resolve(null),
     ]);
 
     const merged = relayedRes ? mergeBoostResults(localRes, [relayedRes]) : localRes;
+    const localReached = localRes.ignoredSelf ? 0 : 1;
+    const localAttempted = localRes.ignoredSelf ? 0 : 1;
     res.json({
       success: true,
       data: {
         ...merged,
-        ignoredSelf: Boolean(localRes.ignoredSelf && !relayedRes),
-        serversAttempted: (localRes.ignoredSelf ? 0 : 1) + Number(relayedRes?.serversAttempted || 0),
-        serversReached: (localRes.ignoredSelf ? 0 : 1) + Number(relayedRes?.serversReached || 0),
+        ignoredSelf: Boolean(localRes.ignoredSelf && (!relayedRes || relayedRes.serversReached === 0)),
+        serversAttempted: localAttempted + Number(relayedRes?.serversAttempted || 0),
+        serversReached: localReached + Number(relayedRes?.serversReached || 0),
         outdatedWorkers: Number(relayedRes?.outdatedWorkers || 0),
       },
     });
@@ -1916,6 +1947,9 @@ apiRouter.post('/cluster/channel/follow', requireClusterAuth, async (req: Reques
     }
     const relayToCluster = Boolean(body.relayToCluster);
     const originUrl = typeof body.originUrl === 'string' ? body.originUrl : undefined;
+    const visitedOrigins = Array.isArray(body.visitedOrigins)
+      ? body.visitedOrigins.map((u: any) => String(u || '').trim()).filter(Boolean)
+      : [];
     const excludePhones = Array.isArray(body.excludePhones)
       ? body.excludePhones.map((p: any) => String(p || '').replace(/\D/g, '')).filter(Boolean)
       : [];
@@ -1926,6 +1960,17 @@ apiRouter.post('/cluster/channel/follow', requireClusterAuth, async (req: Reques
       ? resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls) || extraPeers.join('\n')
       : '';
     const selfOrigin = clusterBalancer.getDetectedSelfOrigin() || resolvePrimaryPublicUrl();
+    const primaryUrlNorm = normalizeWorkerBaseUrl(settings.primary_server_url || '');
+    const renderUrlNorm = normalizeWorkerBaseUrl(settings.render_url || '');
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    const reqProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const reqOriginNorm = reqHost ? normalizeWorkerBaseUrl(`${reqProto}://${reqHost}`) : '';
+    const selfAliases = [
+      selfOrigin,
+      resolvePrimaryPublicUrl(),
+      ...(reqOriginNorm ? [reqOriginNorm] : []),
+      ...(renderUrlNorm && (!primaryUrlNorm || renderUrlNorm !== primaryUrlNorm) ? [renderUrlNorm] : []),
+    ].filter(Boolean);
     const localPhones = whatsappService
       .getLocalLiveBoostSessions()
       .map((s) => String(s.number || '').replace(/\D/g, ''))
@@ -1937,23 +1982,29 @@ apiRouter.post('/cluster/channel/follow', requireClusterAuth, async (req: Reques
       relayToCluster && (rawWorkers || extraPeers.length > 0)
         ? clusterBalancer.fanOutChannelFollowToCluster({
             rawWorkerUrls: rawWorkers,
+            primaryServerUrl: settings.primary_server_url,
             selfOrigin,
+            selfAliases,
             excludeOrigin: originUrl,
+            visitedOrigins,
             extraPeerUrls: extraPeers,
             excludePhones: combinedExcludePhones,
             jid,
+            isRelayHop: true,
           })
         : Promise.resolve(null),
     ]);
 
+    const localReached = localRes.ignoredSelf ? 0 : 1;
+    const localAttempted = localRes.ignoredSelf ? 0 : 1;
     res.json({
       success: true,
       data: {
         total: localRes.total + Number(relayedRes?.totalSessions || 0),
         followed: localRes.followed + Number(relayedRes?.followedSessions || 0),
-        ignoredSelf: Boolean(localRes.ignoredSelf && !relayedRes),
-        serversAttempted: (localRes.ignoredSelf ? 0 : 1) + Number(relayedRes?.serversAttempted || 0),
-        serversReached: (localRes.ignoredSelf ? 0 : 1) + Number(relayedRes?.serversReached || 0),
+        ignoredSelf: Boolean(localRes.ignoredSelf && (!relayedRes || relayedRes.serversReached === 0)),
+        serversAttempted: localAttempted + Number(relayedRes?.serversAttempted || 0),
+        serversReached: localReached + Number(relayedRes?.serversReached || 0),
       },
     });
   } catch (err: any) {

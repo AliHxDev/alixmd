@@ -69,6 +69,7 @@ export interface ClusterSyncSnapshot {
   updatedAt: number;
   syncHash: string;
   primaryUrl?: string;
+  clusterPeers?: string[];
   botSettings: Record<string, string>;
   commandSnapshot: ReturnType<BotDatabase['getCommandPersistenceSnapshot']>;
   autoJoins: ReturnType<BotDatabase['getAutoJoinPersistenceSnapshot']>;
@@ -1805,14 +1806,32 @@ export class BotDatabase {
   }
 
   public getClusterSyncSnapshot(primaryUrl?: string): ClusterSyncSnapshot {
-    const botSettings = filterSyncableClusterSettings(this.getSettings());
+    const rawSettings = this.getSettings();
+    const botSettings = filterSyncableClusterSettings(rawSettings);
     const commandSnapshot = this.getCommandPersistenceSnapshot();
     const autoJoins = this.getAutoJoinPersistenceSnapshot();
+    const peerList: string[] = [];
+    const seen = new Set<string>();
+    const addPeer = (raw?: string | null) => {
+      const clean = String(raw || '').trim().replace(/\/+$/, '');
+      if (!clean) return;
+      const normalized = /^https?:\/\//i.test(clean) ? clean : `https://${clean}`;
+      const lower = normalized.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        peerList.push(normalized);
+      }
+    };
+    addPeer(primaryUrl || rawSettings.render_url);
+    for (const part of String(rawSettings.cluster_worker_urls || '').split(/[\r\n,;]+/)) {
+      addPeer(part);
+    }
     return {
       version: 1,
       updatedAt: Date.now(),
       syncHash: this.getClusterConfigSyncHash(),
       ...(primaryUrl ? { primaryUrl } : {}),
+      ...(peerList.length > 0 ? { clusterPeers: peerList } : {}),
       botSettings,
       commandSnapshot,
       autoJoins,

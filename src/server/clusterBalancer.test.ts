@@ -693,3 +693,277 @@ test('Worker pull sync fetches Primary commands via HMAC GET /api/cluster/sync, 
   }
 });
 
+test('pullClusterSyncFromPrimary records clusterPeers & primaryUrl into knownPeerUrls', async () => {
+  const server = http.createServer((req, res) => {
+    const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+    if (req.method === 'GET' && urlObj.pathname === '/api/cluster/sync') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          upToDate: false,
+          data: {
+            version: 1,
+            syncHash: 'hash-peers-1',
+            primaryUrl: 'https://primary-hub-test.herokuapp.com',
+            clusterPeers: [
+              'https://worker-a-test.herokuapp.com',
+              'https://worker-b-test.herokuapp.com',
+            ],
+            botSettings: {},
+            commandSnapshot: { customCommands: [], deletedBuiltInCommands: [], customCategories: [] },
+            autoJoins: [],
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    const pulled = await clusterBalancer.pullClusterSyncFromPrimary({
+      primaryUrl: baseUrl,
+    });
+    assert.equal(pulled.ok, true);
+    const known = clusterBalancer.getKnownPeerUrls();
+    assert.ok(known.includes('https://primary-hub-test.herokuapp.com'));
+    assert.ok(known.includes('https://worker-a-test.herokuapp.com'));
+    assert.ok(known.includes('https://worker-b-test.herokuapp.com'));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('fanOutChannelBoostToCluster relays through Primary using visitedOrigins without duplicate hits even when Worker knows multiple URLs', async () => {
+  const primaryHits: any[] = [];
+  const worker2Hits: any[] = [];
+  const worker3Hits: any[] = [];
+
+  const readJsonBody = (req: http.IncomingMessage): Promise<any> =>
+    new Promise((resolve) => {
+      let body = '';
+      req.on('data', (c) => {
+        body += c;
+      });
+      req.on('end', () => {
+        try {
+          resolve(JSON.parse(body || '{}'));
+        } catch {
+          resolve({});
+        }
+      });
+    });
+
+  let primaryUrl = '';
+  let worker2Url = '';
+  let worker3Url = '';
+
+  const worker2Server = http.createServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/api/cluster/channel/boost') {
+      const payload = await readJsonBody(req);
+      worker2Hits.push(payload);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          data: {
+            totalSessions: 4,
+            reactedCount: 4,
+            emojiBreakdown: { '🔥': 2, '❤️': 2 },
+            errors: [],
+            serversAttempted: 1,
+            serversReached: 1,
+            outdatedWorkers: 0,
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const worker3Server = http.createServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/api/cluster/channel/boost') {
+      const payload = await readJsonBody(req);
+      worker3Hits.push(payload);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          data: {
+            totalSessions: 6,
+            reactedCount: 6,
+            emojiBreakdown: { '👑': 3, '⚡': 3 },
+            errors: [],
+            serversAttempted: 1,
+            serversReached: 1,
+            outdatedWorkers: 0,
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const primaryServer = http.createServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/api/cluster/channel/boost') {
+      const payload = await readJsonBody(req);
+      primaryHits.push(payload);
+
+      // Simulate Primary /api/cluster/channel/boost relaying only to unvisited workers
+      const relayed = payload.relayToCluster
+        ? await clusterBalancer.fanOutChannelBoostToCluster({
+            rawWorkerUrls: `${worker2Url}\n${worker3Url}`,
+            primaryServerUrl: primaryUrl,
+            selfOrigin: primaryUrl,
+            excludeOrigin: payload.originUrl,
+            visitedOrigins: payload.visitedOrigins,
+            jid: payload.jid,
+            serverId: payload.serverId,
+            inviteCode: payload.inviteCode,
+            emojis: payload.emojis,
+            isRelayHop: true,
+            timeoutMs: 8000,
+          })
+        : null;
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          data: {
+            totalSessions: 5 + Number(relayed?.totalSessions || 0),
+            reactedCount: 5 + Number(relayed?.reactedCount || 0),
+            emojiBreakdown: {
+              '🔥': 5,
+              ...(relayed?.emojiBreakdown || {}),
+            },
+            errors: relayed?.errors || [],
+            serversAttempted: 1 + Number(relayed?.serversAttempted || 0),
+            serversReached: 1 + Number(relayed?.serversReached || 0),
+            outdatedWorkers: Number(relayed?.outdatedWorkers || 0),
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await Promise.all([
+    new Promise<void>((r) => worker2Server.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => worker3Server.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => primaryServer.listen(0, '127.0.0.1', r)),
+  ]);
+
+  primaryUrl = `http://127.0.0.1:${(primaryServer.address() as any).port}`;
+  worker2Url = `http://127.0.0.1:${(worker2Server.address() as any).port}`;
+  worker3Url = `http://127.0.0.1:${(worker3Server.address() as any).port}`;
+
+  // Clear knownPeerUrls side effects from previous test temporarily by ensuring self/visited skips them,
+  // or clear via private field check? Wait: knownPeerUrls might have https://worker-a-test.herokuapp.com!
+  // Let's make sure we snapshot & restore knownPeerUrls so test doesn't hit non-existent test URLs.
+  const knownSet: Set<string> = (clusterBalancer as any).knownPeerUrls;
+  const savedKnown = Array.from(knownSet);
+  knownSet.clear();
+
+  try {
+    // Worker 1 knows BOTH primaryUrl and worker2Url (2 targets — previously broke peerUrls.length === 1!),
+    // while worker3Url is only known to Primary.
+    const boostRes = await clusterBalancer.fanOutChannelBoostToCluster({
+      rawWorkerUrls: worker2Url,
+      primaryServerUrl: primaryUrl,
+      selfOrigin: 'http://127.0.0.1:59999',
+      excludeOrigin: 'http://127.0.0.1:59999',
+      jid: '120363409033956049@newsletter',
+      serverId: '999',
+      inviteCode: '0029Vb78kB48kyyJDcRGII1m',
+      emojis: ['🔥', '❤️', '👑', '⚡'],
+      minDelayMs: 0,
+      maxDelayMs: 0,
+    });
+
+    assert.equal(primaryHits.length, 1, 'Primary must be called once');
+    assert.equal(primaryHits[0].relayToCluster, true, 'Primary target must relay to remaining workers');
+    assert.equal(worker2Hits.length, 1, 'Worker 2 must be called once (not duplicated by Primary relay)');
+    assert.equal(worker3Hits.length, 1, 'Worker 3 must be reached via Primary relay');
+    assert.equal(worker3Hits[0].inviteCode, '0029Vb78kB48kyyJDcRGII1m');
+    assert.equal(worker3Hits[0].relayToCluster, false, 'Relay hop must not cause recursive fan-out');
+
+    assert.equal(boostRes.totalSessions, 15);
+    assert.equal(boostRes.reactedCount, 15);
+    assert.equal(boostRes.serversAttempted, 3);
+    assert.equal(boostRes.serversReached, 3);
+    assert.equal(boostRes.outdatedWorkers, 0);
+  } finally {
+    knownSet.clear();
+    for (const u of savedKnown) knownSet.add(u);
+    await Promise.all([
+      new Promise<void>((r) => primaryServer.close(() => r())),
+      new Promise<void>((r) => worker2Server.close(() => r())),
+      new Promise<void>((r) => worker3Server.close(() => r())),
+    ]);
+  }
+});
+
+test('fanOutChannelBoostToCluster excludes selfAliases and categorizes HTTP 401 auth mismatch vs HTTP 404 outdated worker', async () => {
+  const err401Server = http.createServer((_req, res) => {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Invalid cluster signature' }));
+  });
+  const err404Server = http.createServer((_req, res) => {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Not found' }));
+  });
+
+  await Promise.all([
+    new Promise<void>((r) => err401Server.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => err404Server.listen(0, '127.0.0.1', r)),
+  ]);
+
+  const url401 = `http://127.0.0.1:${(err401Server.address() as any).port}`;
+  const url404 = `http://127.0.0.1:${(err404Server.address() as any).port}`;
+
+  const knownSet: Set<string> = (clusterBalancer as any).knownPeerUrls;
+  const savedKnown = Array.from(knownSet);
+  knownSet.clear();
+
+  try {
+    // Also include selfAliases custom domain + heroku domain to verify they are excluded and never attempted
+    const res = await clusterBalancer.fanOutChannelBoostToCluster({
+      rawWorkerUrls: `${url401}\n${url404}\nhttps://alixbot.site\nhttps://aligillani-mdbot.herokuapp.com`,
+      primaryServerUrl: 'https://alixbot.site',
+      selfAliases: ['https://alixbot.site', 'https://aligillani-mdbot.herokuapp.com'],
+      jid: '120363409033956049@newsletter',
+      serverId: '101',
+      emojis: ['🔥'],
+      minDelayMs: 0,
+      maxDelayMs: 0,
+    });
+
+    assert.equal(res.serversAttempted, 2, 'Self aliases must be skipped, leaving only the 2 peer servers');
+    assert.equal(res.serversReached, 0);
+    assert.equal(res.outdatedWorkers, 1);
+    assert.equal(res.errors.length, 2);
+    assert.ok(res.errors.some((e) => /Auth mismatch/i.test(e.error)));
+    assert.ok(res.errors.some((e) => /latest code deploy/i.test(e.error)));
+  } finally {
+    knownSet.clear();
+    for (const u of savedKnown) knownSet.add(u);
+    await Promise.all([
+      new Promise<void>((r) => err401Server.close(() => r())),
+      new Promise<void>((r) => err404Server.close(() => r())),
+    ]);
+  }
+});
+

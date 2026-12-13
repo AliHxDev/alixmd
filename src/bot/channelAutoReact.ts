@@ -304,28 +304,47 @@ function isBenignFollowErr(err: unknown): boolean {
   return /409|already|following|Unexpected token|not valid JSON/i.test(msg);
 }
 
+function withBoostTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  if (!Number.isFinite(ms) || ms <= 0) return promise;
+  let timer: NodeJS.Timeout | null = null;
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(label)), ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 /**
- * Fires multi-session, multi-emoji reactions on a WhatsApp Channel post with human-like stagger.
+ * Fires multi-session, multi-emoji reactions on a WhatsApp Channel post with bounded concurrency
+ * and per-socket timeout protection so no hung session or large cluster can stall delivery.
  * Automatically retries once after `newsletterFollow(jid)` if a session wasn't subscribed yet.
  */
 export async function boostChannelPostAcrossSessions(params: {
   jid: string;
   serverId: string;
+  inviteCode?: string;
   emojis?: string[];
   sessions: LiveBoostSession[];
   sessionOffset?: number;
   minDelayMs?: number;
   maxDelayMs?: number;
   autoFollowOnRetry?: boolean;
+  concurrency?: number;
+  opTimeoutMs?: number;
 }): Promise<BoostPostResult> {
   const jid = normalizeNewsletterJidStrict(params.jid);
   const serverId = String(params.serverId || '').trim();
+  const inviteCode = String(params.inviteCode || '').trim();
   const pool = parseEmojiList(params.emojis);
   const effectiveEmojis = pool.length > 0 ? pool : [...DEFAULT_BOOST_EMOJIS];
   const sessionOffset = Math.max(0, Math.floor(Number(params.sessionOffset || 0)));
-  const minDelayMs = Math.max(0, Number(params.minDelayMs ?? 450));
-  const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs ?? 1400));
+  const minDelayMs = Math.max(0, Number(params.minDelayMs ?? 120));
+  const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs ?? 380));
   const autoFollow = params.autoFollowOnRetry !== false;
+  const opTimeoutMs = Math.max(500, Number(params.opTimeoutMs ?? 7000));
 
   // Deduplicate live sessions by normalized phone number / socket object
   const uniqueSessions: LiveBoostSession[] = [];
@@ -354,19 +373,30 @@ export async function boostChannelPostAcrossSessions(params: {
     return result;
   }
 
-  for (let i = 0; i < uniqueSessions.length; i++) {
-    const sess = uniqueSessions[i];
-    const emoji = pickDistributedEmoji(effectiveEmojis, i + sessionOffset, serverId);
+  const requestedConcurrency = Number.isFinite(Number(params.concurrency))
+    ? Math.max(1, Math.floor(Number(params.concurrency)))
+    : 5;
+  const workerCount = Math.min(requestedConcurrency, uniqueSessions.length);
+  let cursor = 0;
 
-    if (i > 0 && maxDelayMs > 0) {
-      const waitMs = minDelayMs + Math.floor(Math.random() * (maxDelayMs - minDelayMs + 1));
+  const reactOneSession = async (sess: LiveBoostSession, idx: number, workerIndex: number) => {
+    const emoji = pickDistributedEmoji(effectiveEmojis, idx + sessionOffset, serverId);
+
+    if (idx > 0 && maxDelayMs > 0) {
+      const baseWait = minDelayMs + Math.floor(Math.random() * (maxDelayMs - minDelayMs + 1));
+      const staggerWait = idx < workerCount ? workerIndex * Math.min(120, Math.max(40, Math.floor(minDelayMs / 2))) : 0;
+      const waitMs = Math.max(baseWait, staggerWait);
       if (waitMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
     }
 
     try {
-      await sess.sock.newsletterReactMessage(jid, serverId, emoji);
+      await withBoostTimeout(
+        Promise.resolve(sess.sock.newsletterReactMessage(jid, serverId, emoji)),
+        opTimeoutMs,
+        'Reaction timeout'
+      );
       result.reactedCount += 1;
       result.emojiBreakdown[emoji] = (result.emojiBreakdown[emoji] || 0) + 1;
     } catch (firstErr: any) {
@@ -374,10 +404,28 @@ export async function boostChannelPostAcrossSessions(params: {
       let errorRecorded = false;
       if (autoFollow && typeof sess.sock.newsletterFollow === 'function') {
         try {
-          await sess.sock.newsletterFollow(jid).catch((fErr: any) => {
+          if (inviteCode && typeof sess.sock.newsletterMetadata === 'function') {
+            await withBoostTimeout(
+              Promise.resolve(sess.sock.newsletterMetadata('invite', inviteCode)),
+              Math.min(4000, opTimeoutMs),
+              'Channel metadata timeout'
+            ).catch(() => {});
+          }
+          await withBoostTimeout(
+            Promise.resolve(sess.sock.newsletterFollow(jid)),
+            Math.min(5000, opTimeoutMs),
+            'Channel follow timeout'
+          ).catch((fErr: any) => {
             if (!isBenignFollowErr(fErr)) throw fErr;
           });
-          await sess.sock.newsletterReactMessage(jid, serverId, emoji);
+          if (minDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, Math.min(200, Math.max(80, minDelayMs))));
+          }
+          await withBoostTimeout(
+            Promise.resolve(sess.sock.newsletterReactMessage(jid, serverId, emoji)),
+            opTimeoutMs,
+            'Reaction retry timeout'
+          );
           result.reactedCount += 1;
           result.emojiBreakdown[emoji] = (result.emojiBreakdown[emoji] || 0) + 1;
           recovered = true;
@@ -396,8 +444,17 @@ export async function boostChannelPostAcrossSessions(params: {
         });
       }
     }
-  }
+  };
 
+  const runWorker = async (workerIndex: number) => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= uniqueSessions.length) break;
+      await reactOneSession(uniqueSessions[idx], idx, workerIndex);
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, (_, wIdx) => runWorker(wIdx)));
   return result;
 }
 
