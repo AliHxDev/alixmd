@@ -2114,7 +2114,8 @@ class ClusterLoadBalancerService {
         const isPrimaryTarget = Boolean(cleanPrimary && cleanUrl.toLowerCase() === cleanPrimary.toLowerCase());
         const shouldRelayOnThisTarget = !params.isRelayHop && (isPrimaryTarget || peerUrls.length === 1);
         const hopTimeoutMs =
-          params.timeoutMs ?? (shouldRelayOnThisTarget ? 24_000 : 17_000);
+          params.timeoutMs ?? (shouldRelayOnThisTarget ? 18_000 : 13_000);
+        const workerBudgetMs = Math.max(4000, Math.min(12_000, hopTimeoutMs - 2500));
 
         try {
           const authHeaders = createClusterAuthHeaders('POST', reqPath);
@@ -2126,8 +2127,9 @@ class ClusterLoadBalancerService {
               ...(params.inviteCode ? { inviteCode: params.inviteCode } : {}),
               emojis: params.emojis,
               sessionOffset: baseOffset + (idx + 1) * 3,
-              minDelayMs: params.minDelayMs ?? 100,
-              maxDelayMs: params.maxDelayMs ?? 320,
+              minDelayMs: params.minDelayMs ?? 40,
+              maxDelayMs: params.maxDelayMs ?? 120,
+              totalTimeoutMs: workerBudgetMs,
               skipDedup: Boolean(params.skipDedup),
               relayToCluster: shouldRelayOnThisTarget,
               originUrl: cleanSelf || undefined,

@@ -259,4 +259,142 @@ test('SupabaseHybridVault.pushBotAccounts skips redundant writes when snapshot m
   assert.equal(writeCalls, writesAfterFirst, 'Identical snapshot must skip redundant remote write');
 });
 
+test('Lightweight Supabase Row Store: AES-256-GCM+gzip roundtrip, per-row session CRUD, and bot-state hash dedup', async () => {
+  const {
+    encryptSupabaseRowPayload,
+    decryptSupabaseRowPayload,
+    sanitizeNodeScope,
+  } = await import('./supabaseVault');
+
+  assert.equal(sanitizeNodeScope('https://Worker-1.HerokuApp.com/api'), 'worker-1.herokuapp.com');
+  assert.equal(sanitizeNodeScope(''), 'primary');
+
+  const envA = {
+    SESSION_CLOUD_SECRET: 'super-strong-test-secret',
+    SUPABASE_URL: 'https://testproj.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-test-key',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const original = {
+    phone: '923001234567',
+    role: 'primary',
+    files: { 'creds.json': '{"registered":true,"me":{"id":"923001234567@s.whatsapp.net"}}' },
+  };
+  const encrypted = encryptSupabaseRowPayload(original, envA);
+  assert.equal(encrypted.includes('923001234567'), false, 'Encrypted row must not leak phone or creds in plaintext');
+  const decrypted = decryptSupabaseRowPayload<typeof original>(encrypted, envA);
+  assert.deepEqual(decrypted, original);
+
+  // In-memory mock of Supabase REST rows for alix_wa_sessions & alix_bot_state
+  const sessionStore = new Map<string, any>();
+  const stateStore = new Map<string, any>();
+  let sessionWrites = 0;
+  let stateWrites = 0;
+
+  const svc = new SupabaseHybridVault();
+  (svc as any).restRequest = async (_cfg: any, relPath: string, init?: RequestInit) => {
+    const method = (init?.method || 'GET').toUpperCase();
+    if (relPath.startsWith('alix_wa_sessions')) {
+      if (method === 'POST') {
+        sessionWrites++;
+        const rows = JSON.parse(String(init?.body || '[]'));
+        for (const r of rows) {
+          sessionStore.set(`${r.scope}:${r.node_scope}:${r.phone}`, r);
+        }
+        return { ok: true, status: 201, data: [], missingTable: false, errorText: '' };
+      }
+      if (method === 'GET') {
+        const match = relPath.match(/node_scope=eq\.([^&]+)/);
+        const targetNode = match ? decodeURIComponent(match[1]) : 'primary';
+        const rows = Array.from(sessionStore.values()).filter((r) => r.node_scope === targetNode);
+        return { ok: true, status: 200, data: rows, missingTable: false, errorText: '' };
+      }
+      if (method === 'DELETE') {
+        const phoneMatch = relPath.match(/phone=eq\.([^&]+)/);
+        const nodeMatch = relPath.match(/node_scope=eq\.([^&]+)/);
+        const key = `primary:${decodeURIComponent(nodeMatch?.[1] || '')}:${decodeURIComponent(phoneMatch?.[1] || '')}`;
+        sessionStore.delete(key);
+        return { ok: true, status: 204, data: null, missingTable: false, errorText: '' };
+      }
+    }
+    if (relPath.startsWith('alix_bot_state')) {
+      if (method === 'POST') {
+        stateWrites++;
+        const rows = JSON.parse(String(init?.body || '[]'));
+        for (const r of rows) {
+          stateStore.set(`${r.scope}:${r.state_key}`, r);
+        }
+        return { ok: true, status: 201, data: [], missingTable: false, errorText: '' };
+      }
+      if (method === 'GET') {
+        return { ok: true, status: 200, data: Array.from(stateStore.values()), missingTable: false, errorText: '' };
+      }
+    }
+    return { ok: false, status: 404, data: null, missingTable: true, errorText: 'not found' };
+  };
+
+  // 1. Upsert single session row + verify identical second upsert skips network write
+  const up1 = await svc.upsertSessionRow(
+    'worker-w1',
+    {
+      phone: '923001112233',
+      role: 'primary',
+      userJid: '923001112233@s.whatsapp.net',
+      updatedAt: 1000,
+      files: { 'creds.json': '{"registered":true}' },
+    },
+    envA
+  );
+  assert.equal(up1, true);
+  assert.equal(sessionWrites, 1);
+  assert.equal(svc.isIncrementalStoreActive(), true);
+
+  const up2 = await svc.upsertSessionRow(
+    'worker-w1',
+    {
+      phone: '923001112233',
+      role: 'primary',
+      userJid: '923001112233@s.whatsapp.net',
+      updatedAt: 2000,
+      files: { 'creds.json': '{"registered":true}' },
+    },
+    envA
+  );
+  assert.equal(up2, true);
+  assert.equal(sessionWrites, 1, 'Identical session auth files must skip redundant Supabase write');
+
+  // 2. Pull only worker-w1 sessions
+  const pulled = await svc.pullNodeSessions('worker-w1', envA);
+  assert.equal(pulled.ok, true);
+  assert.equal(pulled.tableReady, true);
+  assert.equal(pulled.primaryPhone, '923001112233');
+  assert.equal(pulled.sessions['923001112233']?.files['creds.json'], '{"registered":true}');
+
+  // 3. Delete single session row
+  const delOk = await svc.deleteSessionRow('worker-w1', '923001112233', envA);
+  assert.equal(delOk, true);
+  const pulledAfterDel = await svc.pullNodeSessions('worker-w1', envA);
+  assert.equal(Object.keys(pulledAfterDel.sessions).length, 0);
+
+  // 4. Bot state independent row upsert + hash dedup + pull
+  const st1 = await svc.upsertBotStateRow(
+    'bot_settings',
+    { botSettings: { prefix: '!', bot_name: 'ALI MD' }, updatedAt: 1000 },
+    envA
+  );
+  const st2 = await svc.upsertBotStateRow(
+    'bot_settings',
+    { botSettings: { prefix: '!', bot_name: 'ALI MD' }, updatedAt: 9999 },
+    envA
+  );
+  assert.equal(st1, true);
+  assert.equal(st2, true);
+  assert.equal(stateWrites, 1, 'Identical bot_settings ignoring updatedAt must skip redundant write');
+
+  const pulledState = await svc.pullAllBotStateRows(envA);
+  assert.equal(pulledState.ok, true);
+  assert.equal(pulledState.botSettings?.botSettings?.prefix, '!');
+});
+
+
 

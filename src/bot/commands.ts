@@ -2520,13 +2520,61 @@ export function handleCommand(
           return `⚠️ WhatsApp session is not connected right now. Connect your bot first to boost channel posts.`;
         }
 
+        const reactCommandMessage = async (emoji: string): Promise<void> => {
+          const targetChatJid = options.remoteJid || msgObj?.key?.remoteJid;
+          if (!targetChatJid || !msgObj?.key?.id || typeof options.sock?.sendMessage !== 'function') return;
+          try {
+            let reactTimer: ReturnType<typeof setTimeout> | null = null;
+            await Promise.race([
+              Promise.resolve(
+                options.sock.sendMessage(targetChatJid, {
+                  react: { text: emoji, key: msgObj.key },
+                })
+              ),
+              new Promise<void>((resolve) => {
+                reactTimer = setTimeout(resolve, 2500);
+                if (reactTimer.unref) reactTimer.unref();
+              }),
+            ]).finally(() => {
+              if (reactTimer) clearTimeout(reactTimer);
+            });
+          } catch {}
+        };
+
+        const runBoundedStep = async <T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> => {
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            return await Promise.race([
+              promise,
+              new Promise<T>((resolve) => {
+                timer = setTimeout(() => resolve(fallback), timeoutMs);
+                if (timer.unref) timer.unref();
+              }),
+            ]);
+          } catch {
+            return fallback;
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        };
+
+        // Immediately react with waiting emoji so user sees instant feedback
+        void reactCommandMessage('⏳');
+
         const lookupInput = target?.inviteCode || target?.jid || (savedMatch ? savedMatch.jid : firstTok);
-        const resolved = await channelTools.resolve(options.sock, lookupInput, {
-          needMeta: true,
-          requireInput: true,
-        });
-        const jid = normalizeNewsletterJidStrict(resolved?.jid || target?.jid);
+        const resolved = await runBoundedStep<any>(
+          Promise.resolve().then(() =>
+            channelTools.resolve(options.sock, lookupInput, {
+              needMeta: !target?.forwardedName,
+              requireInput: true,
+            })
+          ),
+          8000,
+          null
+        );
+        const jid = normalizeNewsletterJidStrict(resolved?.jid || target?.jid || savedMatch?.jid);
         if (!jid) {
+          await reactCommandMessage('❌');
           return `❌ Could not resolve that WhatsApp Channel. Please double-check the post or channel link.`;
         }
 
@@ -2536,8 +2584,12 @@ export function handleCommand(
           serverId = String(cmdArgs[1]).trim();
         }
         if (!serverId && typeof options.sock.newsletterFetchMessages === 'function') {
-          try {
-            const recent = await options.sock.newsletterFetchMessages('jid', jid, 5);
+          const recent = await runBoundedStep<any>(
+            Promise.resolve().then(() => options.sock.newsletterFetchMessages('jid', jid, 5)),
+            5500,
+            null
+          );
+          if (recent) {
             const posts = channelTools.postsOf(recent);
             for (const p of posts) {
               const sid = String(p?.server_id || p?.serverId || p?.key?.server_id || '').trim();
@@ -2546,10 +2598,11 @@ export function handleCommand(
                 break;
               }
             }
-          } catch {}
+          }
         }
 
         if (!serverId) {
+          await reactCommandMessage('❌');
           return (
             `❌ *Post ID not found!*\n\n` +
             `Please copy a specific *Channel Post Link* (ending with \`/123\`) or *reply to a forwarded channel post* and run \`${configuredPrefix}chreactboost 🔥❤️👑⚡\`.`
@@ -2570,7 +2623,17 @@ export function handleCommand(
         const sessionsToUse = collectLiveSessions(useAll);
         const inviteCode = String(resolved?.meta?.invite || target?.inviteCode || matchingRule?.inviteCode || '').trim();
 
-        // Execute local boost AND fan out across all cluster worker/primary servers in parallel!
+        const emptyClusterResult = {
+          totalSessions: 0,
+          reactedCount: 0,
+          emojiBreakdown: {} as Record<string, number>,
+          errors: [] as Array<{ session: string; error: string }>,
+          serversAttempted: 0,
+          serversReached: 0,
+          outdatedWorkers: 0,
+        };
+
+        // Execute local boost AND fan out across all cluster worker/primary servers in parallel with strict budgets
         const [localBoostResult, clusterBoostResult] = await Promise.all([
           boostChannelPostAcrossSessions({
             jid,
@@ -2579,38 +2642,39 @@ export function handleCommand(
             emojis: boostEmojis,
             sessions: sessionsToUse,
             sessionOffset: 0,
-            minDelayMs: 80,
-            maxDelayMs: 220,
+            minDelayMs: 40,
+            maxDelayMs: 120,
             autoFollowOnRetry: true,
-            concurrency: 5,
-            opTimeoutMs: 7000,
+            concurrency: 10,
+            opTimeoutMs: 4200,
+            totalTimeoutMs: 14_000,
           }),
           useAll
-            ? clusterBalancer.fanOutChannelBoostToCluster({
-                rawWorkerUrls: clusterCtx.rawWorkerUrls,
-                primaryServerUrl: clusterCtx.primaryServerUrl,
-                selfOrigin: clusterCtx.selfOrigin,
-                selfAliases: clusterCtx.selfAliases,
-                extraPeerUrls: clusterCtx.extraPeerUrls,
-                excludePhones: sessionsToUse.map((s) => String(s.number || '').replace(/\D/g, '')).filter(Boolean),
-                jid,
-                serverId,
-                inviteCode,
-                emojis: boostEmojis,
-                sessionOffsetBase: Math.max(1, sessionsToUse.length),
-                minDelayMs: 80,
-                maxDelayMs: 220,
-                skipDedup: true,
-              })
-            : Promise.resolve({
-                totalSessions: 0,
-                reactedCount: 0,
-                emojiBreakdown: {} as Record<string, number>,
-                errors: [] as Array<{ session: string; error: string }>,
-                serversAttempted: 0,
-                serversReached: 0,
-                outdatedWorkers: 0,
-              }),
+            ? runBoundedStep(
+                clusterBalancer.fanOutChannelBoostToCluster({
+                  rawWorkerUrls: clusterCtx.rawWorkerUrls,
+                  primaryServerUrl: clusterCtx.primaryServerUrl,
+                  selfOrigin: clusterCtx.selfOrigin,
+                  selfAliases: clusterCtx.selfAliases,
+                  extraPeerUrls: clusterCtx.extraPeerUrls,
+                  excludePhones: sessionsToUse.map((s) => String(s.number || '').replace(/\D/g, '')).filter(Boolean),
+                  jid,
+                  serverId,
+                  inviteCode,
+                  emojis: boostEmojis,
+                  sessionOffsetBase: Math.max(1, sessionsToUse.length),
+                  minDelayMs: 40,
+                  maxDelayMs: 120,
+                  skipDedup: true,
+                  timeoutMs: 17_000,
+                }),
+                19_500,
+                {
+                  ...emptyClusterResult,
+                  errors: [{ session: 'cluster', error: 'Remote cluster boost timed out' }],
+                }
+              )
+            : Promise.resolve(emptyClusterResult),
         ]);
 
         const boostResult = mergeBoostResults(localBoostResult, [clusterBoostResult]);
@@ -2627,6 +2691,7 @@ export function handleCommand(
 
         const channelDisplayName = resolved?.meta?.name || target?.forwardedName || matchingRule?.name || 'WhatsApp Channel';
         if (boostResult.reactedCount === 0) {
+          await reactCommandMessage('❌');
           const errDetail = boostResult.errors[0]?.error || 'WhatsApp rejected the reaction';
           return (
             `❌ *Boost Failed* for *${channelDisplayName}* (Post #${serverId})\n` +
@@ -2634,6 +2699,8 @@ export function handleCommand(
             `💡 _Make sure the channel allows reactions and the post link is valid._`
           );
         }
+
+        await reactCommandMessage('✅');
 
         const breakdownLine = Object.entries(boostResult.emojiBreakdown)
           .map(([em, count]) => `${em}×${count}`)

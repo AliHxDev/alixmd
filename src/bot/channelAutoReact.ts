@@ -317,9 +317,17 @@ function withBoostTimeout<T>(promise: Promise<T>, ms: number, label: string): Pr
   });
 }
 
+function isFatalOrTimeoutReactErr(err: any): boolean {
+  const msg = String(err?.message || err || '');
+  return /timeout|timed out|connection closed|not connected|socket closed|stream errored|logged out|disconnect|401|403|404|429|rate.?limit/i.test(
+    msg
+  );
+}
+
 /**
- * Fires multi-session, multi-emoji reactions on a WhatsApp Channel post with bounded concurrency
- * and per-socket timeout protection so no hung session or large cluster can stall delivery.
+ * Fires multi-session, multi-emoji reactions on a WhatsApp Channel post with bounded concurrency,
+ * per-socket timeout protection, and an overall deadline budget so no hung session or large cluster
+ * can stall delivery or trigger command timeouts.
  * Automatically retries once after `newsletterFollow(jid)` if a session wasn't subscribed yet.
  */
 export async function boostChannelPostAcrossSessions(params: {
@@ -334,6 +342,7 @@ export async function boostChannelPostAcrossSessions(params: {
   autoFollowOnRetry?: boolean;
   concurrency?: number;
   opTimeoutMs?: number;
+  totalTimeoutMs?: number;
 }): Promise<BoostPostResult> {
   const jid = normalizeNewsletterJidStrict(params.jid);
   const serverId = String(params.serverId || '').trim();
@@ -341,10 +350,16 @@ export async function boostChannelPostAcrossSessions(params: {
   const pool = parseEmojiList(params.emojis);
   const effectiveEmojis = pool.length > 0 ? pool : [...DEFAULT_BOOST_EMOJIS];
   const sessionOffset = Math.max(0, Math.floor(Number(params.sessionOffset || 0)));
-  const minDelayMs = Math.max(0, Number(params.minDelayMs ?? 120));
-  const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs ?? 380));
+  const minDelayMs = Math.max(0, Number(params.minDelayMs ?? 80));
+  const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs ?? 220));
   const autoFollow = params.autoFollowOnRetry !== false;
-  const opTimeoutMs = Math.max(500, Number(params.opTimeoutMs ?? 7000));
+  const opTimeoutMs = Math.max(400, Number(params.opTimeoutMs ?? 4500));
+  const totalTimeoutMs =
+    Number.isFinite(Number(params.totalTimeoutMs)) && Number(params.totalTimeoutMs) > 0
+      ? Math.max(500, Number(params.totalTimeoutMs))
+      : 0;
+  const deadlineAt = totalTimeoutMs > 0 ? Date.now() + totalTimeoutMs : 0;
+  const getRemainingMs = () => (deadlineAt > 0 ? deadlineAt - Date.now() : Number.POSITIVE_INFINITY);
 
   // Deduplicate live sessions by normalized phone number / socket object
   const uniqueSessions: LiveBoostSession[] = [];
@@ -375,7 +390,7 @@ export async function boostChannelPostAcrossSessions(params: {
 
   const requestedConcurrency = Number.isFinite(Number(params.concurrency))
     ? Math.max(1, Math.floor(Number(params.concurrency)))
-    : 5;
+    : 8;
   const workerCount = Math.min(requestedConcurrency, uniqueSessions.length);
   let cursor = 0;
 
@@ -383,18 +398,29 @@ export async function boostChannelPostAcrossSessions(params: {
     const emoji = pickDistributedEmoji(effectiveEmojis, idx + sessionOffset, serverId);
 
     if (idx > 0 && maxDelayMs > 0) {
+      const remBeforeDelay = getRemainingMs();
+      if (remBeforeDelay <= 250) {
+        result.errors.push({ session: sess.number, error: 'Boost deadline reached' });
+        return;
+      }
       const baseWait = minDelayMs + Math.floor(Math.random() * (maxDelayMs - minDelayMs + 1));
-      const staggerWait = idx < workerCount ? workerIndex * Math.min(120, Math.max(40, Math.floor(minDelayMs / 2))) : 0;
-      const waitMs = Math.max(baseWait, staggerWait);
+      const staggerWait = idx < workerCount ? workerIndex * Math.min(90, Math.max(30, Math.floor(minDelayMs / 2))) : 0;
+      const waitMs = Math.min(Math.max(baseWait, staggerWait), Math.max(0, remBeforeDelay - 400));
       if (waitMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
     }
 
+    const firstBudget = Math.min(opTimeoutMs, Math.max(350, getRemainingMs()));
+    if (deadlineAt > 0 && getRemainingMs() <= 200) {
+      result.errors.push({ session: sess.number, error: 'Boost deadline reached' });
+      return;
+    }
+
     try {
       await withBoostTimeout(
         Promise.resolve(sess.sock.newsletterReactMessage(jid, serverId, emoji)),
-        opTimeoutMs,
+        firstBudget,
         'Reaction timeout'
       );
       result.reactedCount += 1;
@@ -402,28 +428,40 @@ export async function boostChannelPostAcrossSessions(params: {
     } catch (firstErr: any) {
       let recovered = false;
       let errorRecorded = false;
-      if (autoFollow && typeof sess.sock.newsletterFollow === 'function') {
+      const shouldRetryFollow =
+        autoFollow &&
+        typeof sess.sock.newsletterFollow === 'function' &&
+        !isFatalOrTimeoutReactErr(firstErr) &&
+        getRemainingMs() > 900;
+
+      if (shouldRetryFollow) {
         try {
-          if (inviteCode && typeof sess.sock.newsletterMetadata === 'function') {
+          if (inviteCode && typeof sess.sock.newsletterMetadata === 'function' && getRemainingMs() > 800) {
             await withBoostTimeout(
               Promise.resolve(sess.sock.newsletterMetadata('invite', inviteCode)),
-              Math.min(4000, opTimeoutMs),
+              Math.min(2800, opTimeoutMs, Math.max(400, getRemainingMs() - 400)),
               'Channel metadata timeout'
             ).catch(() => {});
           }
-          await withBoostTimeout(
-            Promise.resolve(sess.sock.newsletterFollow(jid)),
-            Math.min(5000, opTimeoutMs),
-            'Channel follow timeout'
-          ).catch((fErr: any) => {
-            if (!isBenignFollowErr(fErr)) throw fErr;
-          });
-          if (minDelayMs > 0) {
-            await new Promise((resolve) => setTimeout(resolve, Math.min(200, Math.max(80, minDelayMs))));
+          if (getRemainingMs() > 600) {
+            await withBoostTimeout(
+              Promise.resolve(sess.sock.newsletterFollow(jid)),
+              Math.min(3500, opTimeoutMs, Math.max(400, getRemainingMs() - 300)),
+              'Channel follow timeout'
+            ).catch((fErr: any) => {
+              if (!isBenignFollowErr(fErr)) throw fErr;
+            });
+          }
+          if (minDelayMs > 0 && getRemainingMs() > 500) {
+            await new Promise((resolve) => setTimeout(resolve, Math.min(150, Math.max(50, minDelayMs))));
+          }
+          const retryBudget = Math.min(opTimeoutMs, Math.max(350, getRemainingMs()));
+          if (deadlineAt > 0 && getRemainingMs() <= 200) {
+            throw new Error('Boost deadline reached');
           }
           await withBoostTimeout(
             Promise.resolve(sess.sock.newsletterReactMessage(jid, serverId, emoji)),
-            opTimeoutMs,
+            retryBudget,
             'Reaction retry timeout'
           );
           result.reactedCount += 1;
@@ -448,13 +486,25 @@ export async function boostChannelPostAcrossSessions(params: {
 
   const runWorker = async (workerIndex: number) => {
     while (true) {
+      if (deadlineAt > 0 && Date.now() >= deadlineAt) break;
       const idx = cursor++;
       if (idx >= uniqueSessions.length) break;
       await reactOneSession(uniqueSessions[idx], idx, workerIndex);
     }
   };
 
-  await Promise.all(Array.from({ length: workerCount }, (_, wIdx) => runWorker(wIdx)));
+  const workersPromise = Promise.all(Array.from({ length: workerCount }, (_, wIdx) => runWorker(wIdx)));
+  if (totalTimeoutMs > 0) {
+    await Promise.race([
+      workersPromise,
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, totalTimeoutMs + 150);
+        if (t.unref) t.unref();
+      }),
+    ]);
+  } else {
+    await workersPromise;
+  }
   return result;
 }
 

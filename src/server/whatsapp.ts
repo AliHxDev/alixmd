@@ -234,6 +234,7 @@ import {
   supabaseVault,
   isSupabaseVaultConfigured,
   mergeClusterServerStates,
+  sanitizeNodeScope,
 } from './supabaseVault.ts';
 import {
   AbsentRecoveryLimiter,
@@ -1078,6 +1079,9 @@ class WhatsAppService {
   private periodicVaultBackupTimer: NodeJS.Timeout | null = null;
   private isPeriodicBackupRunning = false;
   private supabaseSyncTimer: NodeJS.Timeout | null = null;
+  private supabaseStateSyncTimer: NodeJS.Timeout | null = null;
+  private isFlushingSupabaseState = false;
+  private supabaseStateDirtyAfterFlush = false;
   private isFlushingSupabase = false;
   private supabaseDirtyAfterFlush = false;
   private supabaseDirtyAccounts = false;
@@ -1477,6 +1481,7 @@ class WhatsAppService {
     this.isApplyingVaultRestore = true;
     let sbAccountsStartupSummary: { ok: boolean; userCount: number } | null = null;
     let sbServersStartupRes: Awaited<ReturnType<typeof supabaseVault.pullClusterServers>> | null = null;
+    let shouldMigrateToSupabaseIncremental = false;
     try {
       // 1. Try local disk + SQLite restore for primary session first
       let hasLocalPrimary = this.restoreSessionIfNeeded();
@@ -1500,25 +1505,58 @@ class WhatsAppService {
         sessionCloudSync.setWorkerNodeFlag(true);
       }
 
-      // 2. Hybrid Cloud Restore (sequentially streamed to minimize peak V8 heap on 512MB Heroku dynos):
-      //    - Supabase: Added Heroku worker servers + Bot Creator accounts
-      //    - GitHub Private Repo Vault: Baileys WhatsApp sessions + user/group settings + commands + auto-joins
+      // 2. Hybrid Cloud Restore (Lightweight Incremental Supabase Rows FIRST -> GitHub Vault Fallback):
+      //    - Supabase incremental rows (`alix_wa_sessions`, `alix_bot_state`, `alix_cluster_servers`) use <3MB RAM!
+      //    - Once migrated into Supabase, skip pulling giant multi-MB GitHub monolithic vault blobs on every boot!
+      const earlyNodeScope = this.getSupabaseNodeScope();
       sbServersStartupRes = isSupabaseVaultConfigured()
         ? await supabaseVault.pullClusterServers().catch(() => null)
         : null;
-
-      let settingsVault = sessionCloudSync.isConfigured()
-        ? await sessionCloudSync.pullSettingsVaultWithRetry(3, 700)
+      const sbNodeSessionsRes = isSupabaseVaultConfigured()
+        ? await supabaseVault.pullNodeSessions(earlyNodeScope).catch(() => null)
         : null;
+      const sbBotStateRes = isSupabaseVaultConfigured()
+        ? await supabaseVault.pullAllBotStateRows().catch(() => null)
+        : null;
+
+      const sbIncrementalSessions = sbNodeSessionsRes?.ok ? sbNodeSessionsRes.sessions : {};
+      const sbIncrementalSessionCount = Object.keys(sbIncrementalSessions).length;
+      const sbHasIncrementalState = Boolean(
+        sbBotStateRes?.ok && (sbBotStateRes.botSettings || sbBotStateRes.commands || sbBotStateRes.autoJoins)
+      );
+      const sbIncrementalReadyAndPopulated = Boolean(
+        isSupabaseVaultConfigured() &&
+          supabaseVault.isIncrementalStoreActive() &&
+          (sbIncrementalSessionCount > 0 || sbHasIncrementalState) &&
+          process.env.FORCE_GITHUB_VAULT_BOOT_PULL !== 'true'
+      );
+      shouldMigrateToSupabaseIncremental = Boolean(
+        isSupabaseVaultConfigured() &&
+          (sbNodeSessionsRes?.tableReady || sbBotStateRes?.tableReady) &&
+          (sbIncrementalSessionCount === 0 || !sbHasIncrementalState)
+      );
+
+      let settingsVault =
+        !sbIncrementalReadyAndPopulated && sessionCloudSync.isConfigured()
+          ? await sessionCloudSync.pullSettingsVaultWithRetry(3, 700)
+          : null;
       const settingsMeta = settingsVault
         ? {
             ownerUrl: settingsVault.ownerUrl,
             ownerAppName: settingsVault.ownerAppName,
             knownWorkerUrls: settingsVault.knownWorkerUrls,
           }
+        : sbBotStateRes?.botSettings
+        ? {
+            ownerUrl: sbBotStateRes.botSettings.ownerUrl || null,
+            ownerAppName: sbBotStateRes.botSettings.ownerAppName || null,
+            knownWorkerUrls: sbBotStateRes.botSettings.knownWorkerUrls || [],
+          }
         : null;
-      let settingsBotSettings: Record<string, string> | null = settingsVault?.botSettings || null;
-      const settingsTimestamps = settingsVault?.settingTimestamps;
+      let settingsBotSettings: Record<string, string> | null =
+        settingsVault?.botSettings || sbBotStateRes?.botSettings?.botSettings || null;
+      const settingsTimestamps =
+        settingsVault?.settingTimestamps || sbBotStateRes?.botSettings?.settingTimestamps;
       let settingsTenantSnapshot: string | null =
         settingsBotSettings && typeof settingsBotSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY] === 'string'
           ? settingsBotSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY]
@@ -1529,9 +1567,10 @@ class WhatsAppService {
       }
       settingsVault = null;
 
-      let vault = sessionCloudSync.isConfigured()
-        ? await sessionCloudSync.pullVaultWithRetry(3, 700)
-        : null;
+      let vault =
+        !sbIncrementalReadyAndPopulated && sessionCloudSync.isConfigured()
+          ? await sessionCloudSync.pullVaultWithRetry(3, 700)
+          : null;
       let vaultTenantSnapshot: string | null =
         vault?.botSettings && typeof vault.botSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY] === 'string'
           ? vault.botSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY]
@@ -1698,6 +1737,130 @@ class WhatsAppService {
           console.warn('[SettingsVault:restoreSettings]', settingsRestoreErr?.message || settingsRestoreErr);
         }
         settingsBotSettings = null;
+      }
+
+      // 2-Incremental: Restore commands, auto-joins & this node's sessions from Lightweight Supabase Rows if present
+      if (sbBotStateRes?.ok) {
+        if (sbBotStateRes.autoJoins?.autoJoins?.length) {
+          try {
+            const restoredSbAutoJoins = botDb.restoreAutoJoinPersistenceSnapshot(sbBotStateRes.autoJoins.autoJoins);
+            if (restoredSbAutoJoins > 0) {
+              this.addLog(
+                `⚡ Restored ${restoredSbAutoJoins} auto-join rule(s) from Lightweight Supabase Store.`,
+                'success'
+              );
+            }
+          } catch {}
+        }
+        if (sbBotStateRes.commands) {
+          try {
+            botDb.restoreCommandPersistenceSnapshot({
+              customCommands: sbBotStateRes.commands.customCommands,
+              deletedBuiltInCommands: sbBotStateRes.commands.deletedBuiltInCommands,
+              customCategories: sbBotStateRes.commands.customCategories,
+            });
+          } catch {}
+        }
+      }
+
+      if (sbIncrementalSessionCount > 0) {
+        try {
+          const sbPlan = planVaultSessionRestore({
+            sessions: sbIncrementalSessions,
+            vaultPrimaryPhone: sbNodeSessionsRes?.primaryPhone || null,
+            hasLocalPrimary: this.hasRegisteredSession(),
+            localPrimaryPhone: this.phoneNumber,
+            foreignVault: false,
+            isCredsValid: (credsJson) => {
+              try {
+                return this.isCredsPaired(JSON.parse(credsJson));
+              } catch {
+                return false;
+              }
+            },
+          });
+          let sbRestoredCount = 0;
+          for (const item of sbPlan) {
+            const { phone: cleanPhone, targetRole, entry } = item;
+            if (targetRole === 'primary') {
+              const primaryAlreadyExists = this.hasRegisteredSession();
+              fs.mkdirSync(this.sessionDir, { recursive: true });
+              let wroteAny = false;
+              for (const [fname, content] of Object.entries(entry.files)) {
+                if (fname.endsWith('.json') && typeof content === 'string') {
+                  const destPath = path.join(this.sessionDir, fname);
+                  if (!primaryAlreadyExists || !fs.existsSync(destPath)) {
+                    fs.writeFileSync(destPath, content, 'utf-8');
+                    wroteAny = true;
+                  }
+                }
+              }
+              botDb.saveSessionAuthFilesBatch(cleanPhone, entry.files);
+              this.phoneNumber = cleanPhone;
+              this.userJid = entry.userJid || `${cleanPhone}@s.whatsapp.net`;
+              botDb.saveSessionBackup({
+                sessionId: cleanPhone,
+                phoneNumber: cleanPhone,
+                userJid: this.userJid,
+                credsJson: entry.files['creds.json'],
+                sessionString: 'ALIXMD~' + Buffer.from(entry.files['creds.json']).toString('base64'),
+                connectedAt: entry.updatedAt || Date.now(),
+              });
+              botDb.upsertConnectedAccount({
+                phoneNumber: cleanPhone,
+                userJid: this.userJid,
+                status: 'active',
+              });
+              hasLocalPrimary = true;
+              if (!primaryAlreadyExists || wroteAny) sbRestoredCount++;
+            } else {
+              const secDir = path.join(this.secondarySessionsRoot, cleanPhone);
+              const secCredsPath = path.join(secDir, 'creds.json');
+              let localSecValid = false;
+              if (fs.existsSync(secCredsPath)) {
+                try {
+                  localSecValid = this.isCredsPaired(JSON.parse(fs.readFileSync(secCredsPath, 'utf-8')));
+                } catch {
+                  localSecValid = false;
+                }
+              }
+              fs.mkdirSync(secDir, { recursive: true });
+              let wroteAnySec = false;
+              for (const [fname, content] of Object.entries(entry.files)) {
+                if (fname.endsWith('.json') && typeof content === 'string') {
+                  const destPath = path.join(secDir, fname);
+                  if (!localSecValid || !fs.existsSync(destPath)) {
+                    fs.writeFileSync(destPath, content, 'utf-8');
+                    wroteAnySec = true;
+                  }
+                }
+              }
+              botDb.saveSessionAuthFilesBatch(cleanPhone, entry.files);
+              botDb.saveSessionBackup({
+                sessionId: cleanPhone,
+                phoneNumber: cleanPhone,
+                userJid: entry.userJid || `${cleanPhone}@s.whatsapp.net`,
+                credsJson: entry.files['creds.json'],
+                sessionString: 'ALIXMD~' + Buffer.from(entry.files['creds.json']).toString('base64'),
+                connectedAt: entry.updatedAt || Date.now(),
+              });
+              botDb.upsertConnectedAccount({
+                phoneNumber: cleanPhone,
+                userJid: entry.userJid || `${cleanPhone}@s.whatsapp.net`,
+                status: 'active',
+              });
+              if (!localSecValid || wroteAnySec) sbRestoredCount++;
+            }
+          }
+          if (sbRestoredCount > 0) {
+            this.addLog(
+              `⚡ Restored ${sbRestoredCount} WhatsApp session(s) directly from Lightweight Supabase Store (Low-RAM mode)!`,
+              'success'
+            );
+          }
+        } catch (sbSessErr: any) {
+          console.warn('[SupabaseVault:restoreNodeSessions]', sbSessErr?.message || sbSessErr);
+        }
       }
 
       if (sessionCloudSync.isConfigured() && vault) {
@@ -2323,6 +2486,7 @@ class WhatsAppService {
           Object.keys(botDb.getSettingTimestamps()).length > 0;
 
         if (
+          !this.isLightweightSupabasePrimaryActive() &&
           sessionCloudSync.isConfigured() &&
           !sessionCloudSync.isWorkerNode() &&
           !sessionCloudSync.hasLastPulledVault() &&
@@ -2332,12 +2496,23 @@ class WhatsAppService {
           this.scheduleSettingsVaultSync(1500);
           this.scheduleCloudVaultSync(2500, true);
         } else if (
+          !this.isLightweightSupabasePrimaryActive() &&
           sessionCloudSync.isConfigured() &&
           !sessionCloudSync.isWorkerNode() &&
           sessionCloudSync.didLastPullCompactBloatedVault()
         ) {
           // Permanently save the compacted vault back to GitHub Repo once boot settles so future cold boots are tiny & fast
           this.scheduleCloudVaultSync(35_000, false);
+        }
+
+        // One-time zero-downtime migration from monolithic GitHub Vault -> Lightweight Supabase Per-Row Store
+        if (shouldMigrateToSupabaseIncremental && hasAnySeedData) {
+          const migrateTimer = setTimeout(() => {
+            if (!this.isShuttingDown) {
+              void this.migrateLocalSessionsAndStateToSupabaseAsync().catch(() => {});
+            }
+          }, 4000);
+          if (migrateTimer.unref) migrateTimer.unref();
         }
 
         if (isSupabaseVaultConfigured() && !sessionCloudSync.isWorkerNode()) {
@@ -2661,6 +2836,9 @@ class WhatsAppService {
     );
     if (clearedPhone) {
       sessionCloudSync.removeKnownSession(clearedPhone);
+      if (isSupabaseVaultConfigured()) {
+        void supabaseVault.deleteSessionRow(this.getSupabaseNodeScope(), clearedPhone).catch(() => {});
+      }
     }
     this.addLog(
       `🧹 Primary number${clearedPhone ? ` (+${clearedPhone})` : ''} disconnected (${reason}) — auto-cleared cleanly & slot freed!`,
@@ -2726,6 +2904,9 @@ class WhatsAppService {
     } catch {}
 
     sessionCloudSync.removeKnownSession(cleanPhone);
+    if (isSupabaseVaultConfigured()) {
+      void supabaseVault.deleteSessionRow(this.getSupabaseNodeScope(), cleanPhone).catch(() => {});
+    }
     botDb.logAudit('SESSION_AUTO_CLEAR', `Secondary number +${cleanPhone} auto-cleared (${reason})`);
     this.addLog(
       `🧹 Disconnected number (+${cleanPhone}) auto-cleared (${reason}) — session purged & slot freed instantly!`,
@@ -3354,6 +3535,17 @@ class WhatsAppService {
               sessionString: 'ALIXMD~' + Buffer.from(essential['creds.json']).toString('base64'),
               connectedAt: Date.now(),
             });
+            if (!options?.skipCloudSync && isSupabaseVaultConfigured()) {
+              void supabaseVault
+                .upsertSessionRow(this.getSupabaseNodeScope(), {
+                  phone: cleanPhone,
+                  role: isPrimary ? 'primary' : 'secondary',
+                  userJid,
+                  updatedAt: Date.now(),
+                  files: essential,
+                })
+                .catch(() => {});
+            }
           }
         } catch {}
       }
@@ -3659,7 +3851,7 @@ class WhatsAppService {
   }
 
   public scheduleWorkerVaultPushToPrimary(delayMs = 3000): void {
-    if (this.isShuttingDown) return;
+    if (this.isShuttingDown || this.isLightweightSupabasePrimaryActive()) return;
     const primaryUrl = (
       botDb.getSettings().primary_server_url ||
       process.env.PRIMARY_SERVER_URL ||
@@ -3898,9 +4090,126 @@ class WhatsAppService {
     };
   }
 
+  private getSupabaseNodeScope(): string {
+    if (!sessionCloudSync.isWorkerNode()) return 'primary';
+    const rawId =
+      process.env.SESSION_CLOUD_NAMESPACE?.trim() ||
+      process.env.HEROKU_APP_NAME?.trim() ||
+      keepAliveService.getStatus().renderUrl ||
+      'worker';
+    return sanitizeNodeScope(`worker-${rawId}`);
+  }
+
+  public isLightweightSupabasePrimaryActive(): boolean {
+    if (process.env.DISABLE_LIGHTWEIGHT_SUPABASE_SESSIONS === 'true') return false;
+    return Boolean(isSupabaseVaultConfigured() && supabaseVault.isIncrementalStoreActive());
+  }
+
+  public scheduleSupabaseBotStateSync(delayMs = 800): void {
+    if (!isSupabaseVaultConfigured() || this.isShuttingDown || this.isApplyingVaultRestore) return;
+    if (sessionCloudSync.isWorkerNode()) return;
+    if (this.isFlushingSupabaseState) {
+      this.supabaseStateDirtyAfterFlush = true;
+      return;
+    }
+    if (this.supabaseStateSyncTimer) {
+      clearTimeout(this.supabaseStateSyncTimer);
+    }
+    this.supabaseStateSyncTimer = setTimeout(() => {
+      this.supabaseStateSyncTimer = null;
+      void this.flushSupabaseBotStateNow();
+    }, Math.max(100, delayMs));
+    if (this.supabaseStateSyncTimer.unref) this.supabaseStateSyncTimer.unref();
+  }
+
+  public async flushSupabaseBotStateNow(): Promise<boolean> {
+    if (!isSupabaseVaultConfigured() || this.isApplyingVaultRestore || sessionCloudSync.isWorkerNode()) {
+      return false;
+    }
+    if (!this.isShuttingDown) {
+      await this.waitForCloudVaultBootstrap(5000);
+    }
+    if (!this.cloudVaultBootstrapSettled && !this.isResetting) return false;
+    if (this.isFlushingSupabaseState) {
+      this.supabaseStateDirtyAfterFlush = true;
+      return false;
+    }
+    this.isFlushingSupabaseState = true;
+    this.supabaseStateDirtyAfterFlush = false;
+    try {
+      const settingsSnap = this.buildSettingsVaultSnapshot();
+      const leanSettings = { ...settingsSnap.botSettings };
+      delete leanSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
+      const cmdSnap = botDb.getCommandPersistenceSnapshot();
+      const autoJoins = botDb.getAutoJoinPersistenceSnapshot();
+
+      const ok1 = await supabaseVault.upsertBotStateRow('bot_settings', {
+        botSettings: leanSettings,
+        settingTimestamps: settingsSnap.settingTimestamps,
+        ownerUrl: settingsSnap.ownerUrl || null,
+        ownerAppName: settingsSnap.ownerAppName || null,
+        knownWorkerUrls: settingsSnap.knownWorkerUrls || [],
+        updatedAt: Date.now(),
+      });
+      const ok2 = await supabaseVault.upsertBotStateRow('commands_snapshot', {
+        customCommands: cmdSnap.customCommands,
+        deletedBuiltInCommands: cmdSnap.deletedBuiltInCommands,
+        customCategories: cmdSnap.customCategories,
+        updatedAt: Date.now(),
+      });
+      const ok3 = await supabaseVault.upsertBotStateRow('auto_joins', {
+        autoJoins,
+        updatedAt: Date.now(),
+      });
+      if (ok1 || ok2 || ok3) {
+        this.hasPendingAdminMutation = false;
+      }
+      return Boolean(ok1 && ok2 && ok3);
+    } catch {
+      return false;
+    } finally {
+      this.isFlushingSupabaseState = false;
+      if (this.supabaseStateDirtyAfterFlush && !this.isShuttingDown) {
+        this.supabaseStateDirtyAfterFlush = false;
+        this.scheduleSupabaseBotStateSync(1000);
+      }
+    }
+  }
+
+  private async migrateLocalSessionsAndStateToSupabaseAsync(): Promise<void> {
+    if (!isSupabaseVaultConfigured() || this.isShuttingDown) return;
+    const nodeScope = this.getSupabaseNodeScope();
+    let migratedSessions = 0;
+    try {
+      const localSessions = this.exportLocalVaultSessions();
+      for (const entry of Object.values(localSessions)) {
+        if (this.isShuttingDown) break;
+        const ok = await supabaseVault.upsertSessionRow(nodeScope, entry).catch(() => false);
+        if (ok) migratedSessions++;
+      }
+      if (!sessionCloudSync.isWorkerNode()) {
+        await this.flushSupabaseBotStateNow().catch(() => false);
+      }
+      if (migratedSessions > 0) {
+        this.addLog(
+          `⚡ Migrated ${migratedSessions} session(s) + bot state to Lightweight Supabase Row Store (Zero Heavy Cloud Vault Load active!).`,
+          'success'
+        );
+      }
+    } catch {}
+  }
+
   public scheduleSettingsVaultSync(delayMs = 500): void {
-    if (!sessionCloudSync.isConfigured() || this.isShuttingDown || this.isApplyingVaultRestore) return;
+    if (this.isShuttingDown || this.isApplyingVaultRestore) return;
     this.hasPendingAdminMutation = true;
+    if (isSupabaseVaultConfigured() && !sessionCloudSync.isWorkerNode()) {
+      this.scheduleSupabaseBotStateSync(Math.max(400, delayMs));
+    }
+    if (this.isLightweightSupabasePrimaryActive()) {
+      // Lightweight Supabase row store handles settings incrementally (~10KB); skip heavy monolithic GitHub push!
+      return;
+    }
+    if (!sessionCloudSync.isConfigured()) return;
     if (this.isFlushingSettingsVault) {
       this.settingsVaultDirtyAfterFlush = true;
       return;
@@ -4262,17 +4571,31 @@ class WhatsAppService {
       clearTimeout(this.supabaseSyncTimer);
       this.supabaseSyncTimer = null;
     }
+    if (this.supabaseStateSyncTimer) {
+      clearTimeout(this.supabaseStateSyncTimer);
+      this.supabaseStateSyncTimer = null;
+    }
+    const useLightweightSbOnly = this.isLightweightSupabasePrimaryActive();
     try {
       const runSequentialSync = async (): Promise<[boolean, boolean, boolean]> => {
-        const sOk = sessionCloudSync.isConfigured() ? await this.flushSettingsVaultNow().catch(() => false) : false;
-        const fOk = sessionCloudSync.isConfigured() ? await this.flushCloudVaultNow(true).catch(() => false) : false;
+        const sbStateOk = isSupabaseVaultConfigured()
+          ? await this.flushSupabaseBotStateNow().catch(() => false)
+          : false;
+        const sOk =
+          !useLightweightSbOnly && sessionCloudSync.isConfigured()
+            ? await this.flushSettingsVaultNow().catch(() => false)
+            : sbStateOk;
+        const fOk =
+          !useLightweightSbOnly && sessionCloudSync.isConfigured()
+            ? await this.flushCloudVaultNow(true).catch(() => false)
+            : sbStateOk;
         const sbOk = isSupabaseVaultConfigured()
           ? await this.flushSupabaseSyncNow({
               syncAccounts: this.supabaseDirtyAccounts,
               syncServers: true,
             }).catch(() => false)
           : false;
-        return [sOk, fOk, sbOk];
+        return [sOk, fOk, Boolean(sbOk || sbStateOk)];
       };
       const [settingsOk, fullOk, sbOk] = await Promise.race([
         runSequentialSync(),
@@ -4281,7 +4604,7 @@ class WhatsAppService {
           if (t.unref) t.unref();
         }),
       ]);
-      if (sessionCloudSync.isConfigured()) {
+      if (!useLightweightSbOnly && sessionCloudSync.isConfigured()) {
         if (!fullOk) {
           this.scheduleCloudVaultSync(1500, true);
         }
@@ -4290,15 +4613,17 @@ class WhatsAppService {
         }
       }
       if (isSupabaseVaultConfigured() && !sbOk) {
+        this.scheduleSupabaseBotStateSync(1000);
         this.scheduleSupabaseSync(1200, { syncAccounts: true, syncServers: true });
       }
       return Boolean(settingsOk || fullOk || sbOk);
     } catch {
-      if (sessionCloudSync.isConfigured()) {
+      if (!useLightweightSbOnly && sessionCloudSync.isConfigured()) {
         this.scheduleSettingsVaultSync(800);
         this.scheduleCloudVaultSync(1500, true);
       }
       if (isSupabaseVaultConfigured()) {
+        this.scheduleSupabaseBotStateSync(1000);
         this.scheduleSupabaseSync(1200, { syncAccounts: true, syncServers: true });
       }
       return false;
@@ -4306,10 +4631,19 @@ class WhatsAppService {
   }
 
   public scheduleCloudVaultSync(delayMs = 4500, urgent = false): void {
-    if (!sessionCloudSync.isConfigured() || this.isShuttingDown || this.isApplyingVaultRestore) return;
+    if (this.isShuttingDown || this.isApplyingVaultRestore) return;
     if (urgent) {
       this.hasPendingAdminMutation = true;
+      if (isSupabaseVaultConfigured() && !sessionCloudSync.isWorkerNode()) {
+        this.scheduleSupabaseBotStateSync(Math.max(500, Math.min(delayMs, 1500)));
+      }
     }
+    if (this.isLightweightSupabasePrimaryActive()) {
+      // Sessions are already synced individually per-row (~15KB) & state rows incrementally in Supabase.
+      // Skip monolithic multi-MB GitHub Cloud Vault rebuilds to keep 512MB dynos fast & crash-free!
+      return;
+    }
+    if (!sessionCloudSync.isConfigured()) return;
     if (this.isFlushingCloudVault) {
       this.cloudVaultDirtyAfterFlush = true;
       if (urgent) this.cloudVaultDirtyUrgent = true;
@@ -4706,8 +5040,12 @@ class WhatsAppService {
       Object.keys(botDb.getSettingTimestamps()).length > 0;
 
     const runShutdownFlushesSequentially = async (): Promise<void> => {
-      await this.pushWorkerVaultToPrimaryNow(4500).catch(() => false);
+      const lightweightSbActive = this.isLightweightSupabasePrimaryActive();
+      if (!lightweightSbActive) {
+        await this.pushWorkerVaultToPrimaryNow(4500).catch(() => false);
+      }
       if (
+        !lightweightSbActive &&
         sessionCloudSync.isConfigured() &&
         this.cloudVaultBootstrapSettled &&
         (hasLocalPersistentDataForShutdown || this.hasPendingAdminMutation)
@@ -4721,23 +5059,25 @@ class WhatsAppService {
           ).catch(() => false);
         }
       }
-      if (
-        isSupabaseVaultConfigured() &&
-        this.cloudVaultBootstrapSettled &&
-        !sessionCloudSync.isWorkerNode() &&
-        (this.supabaseDirtyAccounts ||
+      if (isSupabaseVaultConfigured() && this.cloudVaultBootstrapSettled && !sessionCloudSync.isWorkerNode()) {
+        if (this.hasPendingAdminMutation) {
+          await this.flushSupabaseBotStateNow().catch(() => false);
+        }
+        if (
+          this.supabaseDirtyAccounts ||
           this.supabaseDirtyServers ||
           this.hasPendingAdminMutation ||
-          !supabaseVault.getStatus().lastAccountsPullAt)
-      ) {
-        await this.flushSupabaseSyncNow({
-          syncAccounts:
-            this.supabaseDirtyAccounts ||
-            (localTenantCountForShutdown > 0 && !supabaseVault.getStatus().lastAccountsPullAt),
-          syncServers:
-            this.supabaseDirtyServers ||
-            (Boolean(botDb.getSettings().cluster_worker_urls?.trim()) && !supabaseVault.getStatus().lastServersPullAt),
-        }).catch(() => false);
+          !supabaseVault.getStatus().lastAccountsPullAt
+        ) {
+          await this.flushSupabaseSyncNow({
+            syncAccounts:
+              this.supabaseDirtyAccounts ||
+              (localTenantCountForShutdown > 0 && !supabaseVault.getStatus().lastAccountsPullAt),
+            syncServers:
+              this.supabaseDirtyServers ||
+              (Boolean(botDb.getSettings().cluster_worker_urls?.trim()) && !supabaseVault.getStatus().lastServersPullAt),
+          }).catch(() => false);
+        }
       }
     };
 
@@ -4800,6 +5140,15 @@ class WhatsAppService {
             }
           }
 
+          // 1b. Lightweight Supabase Incremental Row Mode: flush only dirty ~10KB state rows and skip heavy
+          //     monolithic GitHub Cloud Vault serialization completely on 512MB dynos!
+          if (this.isLightweightSupabasePrimaryActive()) {
+            if (!sessionCloudSync.isWorkerNode() && this.hasPendingAdminMutation) {
+              await this.flushSupabaseBotStateNow().catch(() => false);
+            }
+            return;
+          }
+
           if (!sessionCloudSync.isConfigured()) {
             // Still keep local encrypted disaster-recovery mirrors fresh sequentially
             const v = await this.buildMultiSessionVaultAsync().catch(() => null);
@@ -4819,8 +5168,7 @@ class WhatsAppService {
             return;
           }
 
-          // 2. GitHub Repo Vault: measure staleness from last push OR last pull so freshly booted dynos
-          //    don't immediately trigger a redundant push at T+5m, and always run Settings -> Sessions sequentially!
+          // 2. GitHub Repo Vault (fallback when Lightweight Supabase Store is not active):
           const status = sessionCloudSync.getStatus();
           const lastVaultTouchAt = Math.max(status.lastPushAt || 0, status.lastPullAt || 0);
           const staleMs = 15 * 60 * 1000;
@@ -8966,6 +9314,7 @@ class WhatsAppService {
     excludePhones?: string[];
     concurrency?: number;
     opTimeoutMs?: number;
+    totalTimeoutMs?: number;
   }): Promise<BoostPostResult & { ignoredSelf?: boolean }> {
     const jid = normalizeNewsletterJidStrict(params.jid);
     const serverId = String(params.serverId || '').trim();
@@ -9039,11 +9388,12 @@ class WhatsAppService {
       emojis: params.emojis,
       sessions,
       sessionOffset: params.sessionOffset ?? 0,
-      minDelayMs: params.minDelayMs ?? 100,
-      maxDelayMs: params.maxDelayMs ?? 320,
+      minDelayMs: params.minDelayMs ?? 50,
+      maxDelayMs: params.maxDelayMs ?? 150,
       autoFollowOnRetry: true,
-      concurrency: params.concurrency ?? 5,
-      opTimeoutMs: params.opTimeoutMs ?? 7000,
+      concurrency: params.concurrency ?? 8,
+      opTimeoutMs: params.opTimeoutMs ?? 4500,
+      totalTimeoutMs: params.totalTimeoutMs ?? 12_000,
     });
   }
 

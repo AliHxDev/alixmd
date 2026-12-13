@@ -541,3 +541,123 @@ test('.chreactboost forwards inviteCode + selfAliases and warns when remote serv
     (clusterBalancer as any).fanOutChannelBoostToCluster = origFanOut;
   }
 });
+
+test('.chreactboost sends ⏳ waiting emoji immediately and ✅ complete (or ❌ on failure) after boost', async () => {
+  const { clusterBalancer } = await import('../server/clusterBalancer');
+  const origFanOut = clusterBalancer.fanOutChannelBoostToCluster.bind(clusterBalancer);
+
+  try {
+    (clusterBalancer as any).fanOutChannelBoostToCluster = async () => ({
+      totalSessions: 0,
+      reactedCount: 0,
+      emojiBreakdown: {},
+      errors: [],
+      serversAttempted: 0,
+      serversReached: 0,
+      outdatedWorkers: 0,
+    });
+
+    const sentCmdReacts: string[] = [];
+    const okSock: any = {
+      user: { id: '923001234567:1@s.whatsapp.net' },
+      sendMessage: async (_jid: string, payload: any) => {
+        if (payload?.react?.text) sentCmdReacts.push(payload.react.text);
+      },
+      newsletterMetadata: async () => ({
+        id: '120363409033956049@newsletter',
+        name: 'ALI-MD Official',
+        invite: '0029Vb78kB48kyyJDcRGII1m',
+      }),
+      newsletterReactMessage: async () => {},
+    };
+
+    setRuntimeSessionBridge({
+      getLiveSessions: () => [{ number: '923001234567', sock: okSock, getSock: () => okSock }],
+    } as any);
+
+    const okOut = await handleCommand(
+      '.chreactboost https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/555 🔥❤️',
+      {
+        senderName: 'Ali',
+        sock: okSock,
+        remoteJid: '923001234567@s.whatsapp.net',
+        rawMessage: {
+          key: { remoteJid: '923001234567@s.whatsapp.net', id: 'cmd_wait_ok' },
+          message: { conversation: '.chreactboost https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/555 🔥❤️' },
+        },
+      }
+    );
+    assert.ok(typeof okOut === 'string' && okOut.includes('CHANNEL POST BOOSTED'));
+    assert.deepEqual(sentCmdReacts, ['⏳', '✅']);
+
+    // Failure case: reaction rejected -> must react ⏳ then ❌
+    const failReacts: string[] = [];
+    const failSock: any = {
+      user: { id: '923001234567:1@s.whatsapp.net' },
+      sendMessage: async (_jid: string, payload: any) => {
+        if (payload?.react?.text) failReacts.push(payload.react.text);
+      },
+      newsletterMetadata: async () => ({
+        id: '120363409033956049@newsletter',
+        name: 'ALI-MD Official',
+      }),
+      newsletterReactMessage: async () => {
+        throw new Error('403 forbidden');
+      },
+    };
+    setRuntimeSessionBridge({
+      getLiveSessions: () => [{ number: '923001234567', sock: failSock, getSock: () => failSock }],
+    } as any);
+
+    const failOut = await handleCommand(
+      '.chreactboost https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/556 🔥',
+      {
+        senderName: 'Ali',
+        sock: failSock,
+        remoteJid: '923001234567@s.whatsapp.net',
+        rawMessage: {
+          key: { remoteJid: '923001234567@s.whatsapp.net', id: 'cmd_wait_fail' },
+          message: { conversation: '.chreactboost https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/556 🔥' },
+        },
+      }
+    );
+    assert.ok(typeof failOut === 'string' && failOut.includes('Boost Failed'));
+    assert.deepEqual(failReacts, ['⏳', '❌']);
+  } finally {
+    (clusterBalancer as any).fanOutChannelBoostToCluster = origFanOut;
+  }
+});
+
+test('boostChannelPostAcrossSessions enforces totalTimeoutMs and skips follow retry on timed-out sockets', async () => {
+  let followCalledOnHung = false;
+  const hungSessions = Array.from({ length: 12 }, (_, i) => ({
+    number: `9230088800${String(i).padStart(2, '0')}`,
+    sock: {
+      newsletterFollow: async () => {
+        followCalledOnHung = true;
+      },
+      newsletterReactMessage: () => new Promise<void>(() => {}),
+    },
+  }));
+
+  const startedAt = Date.now();
+  const res = await boostChannelPostAcrossSessions({
+    jid: '120363409033956049@newsletter',
+    serverId: '999',
+    emojis: ['🔥', '👑'],
+    sessions: hungSessions,
+    minDelayMs: 0,
+    maxDelayMs: 0,
+    concurrency: 4,
+    opTimeoutMs: 450,
+    totalTimeoutMs: 700,
+    autoFollowOnRetry: true,
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(res.totalSessions, 12);
+  assert.equal(res.reactedCount, 0);
+  assert.equal(followCalledOnHung, false, 'Must not waste time retrying newsletterFollow after socket timeout');
+  assert.ok(elapsedMs < 1300, `totalTimeoutMs must strictly cap runtime (took ${elapsedMs}ms)`);
+});
+

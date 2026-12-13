@@ -2084,10 +2084,17 @@ apiRouter.post('/cluster/channel/boost', requireClusterAuth, async (req: Request
       ? body.excludePhones.map((p: any) => String(p || '').replace(/\D/g, '')).filter(Boolean)
       : [];
     const sessionOffset = Math.max(0, Math.floor(Number(body.sessionOffset || 0)));
-    const minDelayMs = Number.isFinite(Number(body.minDelayMs)) ? Number(body.minDelayMs) : 100;
-    const maxDelayMs = Number.isFinite(Number(body.maxDelayMs)) ? Number(body.maxDelayMs) : 320;
+    const minDelayMs = Number.isFinite(Number(body.minDelayMs)) ? Number(body.minDelayMs) : 40;
+    const maxDelayMs = Number.isFinite(Number(body.maxDelayMs)) ? Number(body.maxDelayMs) : 120;
     const skipDedup = Boolean(body.skipDedup);
     const relayToCluster = Boolean(body.relayToCluster);
+    const requestedBudget = Number(body.totalTimeoutMs);
+    const localBudgetMs =
+      Number.isFinite(requestedBudget) && requestedBudget >= 2500
+        ? Math.min(14_000, Math.floor(requestedBudget))
+        : relayToCluster
+        ? 9_500
+        : 11_000;
     const originUrl = typeof body.originUrl === 'string' ? body.originUrl : undefined;
     const visitedOrigins = Array.isArray(body.visitedOrigins)
       ? body.visitedOrigins.map((u: any) => String(u || '').trim()).filter(Boolean)
@@ -2128,6 +2135,9 @@ apiRouter.post('/cluster/channel/boost', requireClusterAuth, async (req: Request
         maxDelayMs,
         skipDedup,
         excludePhones,
+        concurrency: 10,
+        opTimeoutMs: 4000,
+        totalTimeoutMs: localBudgetMs,
       }),
       relayToCluster && (rawWorkers || extraPeers.length > 0)
         ? clusterBalancer.fanOutChannelBoostToCluster({
@@ -2148,7 +2158,7 @@ apiRouter.post('/cluster/channel/boost', requireClusterAuth, async (req: Request
             maxDelayMs,
             skipDedup,
             isRelayHop: true,
-            timeoutMs: 17_000,
+            timeoutMs: 12_500,
           })
         : Promise.resolve(null),
     ]);
