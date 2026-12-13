@@ -1383,7 +1383,9 @@ class ClusterLoadBalancerService {
       const payload = this.syncSnapshotProvider();
       if (!payload) return;
       const cached = this.workerCache.get(cleanUrl.toLowerCase());
-      if (cached?.syncHash && cached.syncHash === payload.syncHash && cached.inSync) {
+      const lastVerifiedAt = Math.max(cached?.lastCheckedAt || 0, cached?.lastSyncedAt || 0);
+      const recentlyChecked = Boolean(lastVerifiedAt && Date.now() - lastVerifiedAt < 15_000);
+      if (recentlyChecked && cached?.syncHash && cached.syncHash === payload.syncHash && cached.inSync) {
         return;
       }
       await Promise.race([
@@ -2362,6 +2364,219 @@ class ClusterLoadBalancerService {
     }
 
     return { totalSessions: 0, followedSessions: 0, serversReached: 0, serversAttempted: 0 };
+  }
+
+  /**
+   * Fans out an immediate Auto-Join execution (single added/enabled item or full run-now)
+   * across all configured & discovered peer servers in the cluster so every connected
+   * member across Primary + Workers joins immediately without waiting for reconnect.
+   */
+  public async fanOutAutoJoinRunToCluster(params: {
+    rawWorkerUrls?: string | null;
+    primaryServerUrl?: string | null;
+    selfOrigin?: string | null;
+    selfAliases?: string[];
+    excludeOrigin?: string | null;
+    visitedOrigins?: string[];
+    extraPeerUrls?: string[];
+    item?: {
+      type: 'channel' | 'group';
+      original_link: string;
+      invite_code?: string | null;
+      resolved_jid?: string | null;
+      title?: string | null;
+      enabled?: number;
+    };
+    syncSnapshot?: any;
+    isRelayHop?: boolean;
+    timeoutMs?: number;
+  }): Promise<{
+    followedChannels: number;
+    joinedGroups: number;
+    failed: number;
+    serversAttempted: number;
+    serversReached: number;
+    outdatedWorkers: number;
+    errors: Array<{ server: string; error: string }>;
+  }> {
+    const verifiedSelf = this.getDetectedSelfOrigin();
+    const cleanSelf = normalizeWorkerBaseUrl(verifiedSelf || params.selfOrigin || '');
+    const cleanExclude = normalizeWorkerBaseUrl(params.excludeOrigin || '');
+    const cleanPrimary = normalizeWorkerBaseUrl(params.primaryServerUrl || '');
+
+    const skipOriginSet = new Set<string>();
+    for (const alias of this.getSelfOriginAliases(params.selfAliases)) {
+      skipOriginSet.add(alias.toLowerCase());
+    }
+    if (cleanExclude) skipOriginSet.add(cleanExclude.toLowerCase());
+    if (Array.isArray(params.visitedOrigins)) {
+      for (const vo of params.visitedOrigins) {
+        const cleanVo = normalizeWorkerBaseUrl(vo || '');
+        if (cleanVo) skipOriginSet.add(cleanVo.toLowerCase());
+      }
+    }
+
+    const targetUrlSet = new Map<string, string>();
+    const addCandidate = (raw?: string | null) => {
+      const clean = normalizeWorkerBaseUrl(raw || '');
+      if (!clean) return;
+      const lower = clean.toLowerCase();
+      if (skipOriginSet.has(lower)) return;
+      if (!targetUrlSet.has(lower)) {
+        targetUrlSet.set(lower, clean);
+      }
+    };
+
+    for (const u of parseClusterWorkerUrls(params.rawWorkerUrls || '')) {
+      addCandidate(u);
+    }
+    if (Array.isArray(params.extraPeerUrls)) {
+      for (const u of params.extraPeerUrls) {
+        addCandidate(u);
+      }
+    }
+    for (const u of this.knownPeerUrls) {
+      addCandidate(u);
+    }
+    if (cleanPrimary) {
+      addCandidate(cleanPrimary);
+    }
+    if (!verifiedSelf && cleanSelf && targetUrlSet.size > 1) {
+      targetUrlSet.delete(cleanSelf.toLowerCase());
+    }
+
+    const peerUrls = Array.from(targetUrlSet.values());
+    if (peerUrls.length === 0) {
+      return {
+        followedChannels: 0,
+        joinedGroups: 0,
+        failed: 0,
+        serversAttempted: 0,
+        serversReached: 0,
+        outdatedWorkers: 0,
+        errors: [],
+      };
+    }
+
+    const reqPath = '/api/cluster/auto-joins/run';
+    const syncPayload = params.syncSnapshot ?? this.syncSnapshotProvider?.() ?? undefined;
+    const outboundVisitedSet = new Set<string>(Array.from(skipOriginSet));
+    if (cleanSelf) outboundVisitedSet.add(cleanSelf.toLowerCase());
+    for (const p of peerUrls) outboundVisitedSet.add(p.toLowerCase());
+    const outboundVisited = Array.from(outboundVisitedSet);
+
+    const results = await Promise.all(
+      peerUrls.map(async (url, idx) => {
+        const cleanUrl = normalizeWorkerBaseUrl(url);
+        if (!cleanUrl) {
+          return {
+            reached: false,
+            ignoredSelf: false,
+            outdated: false,
+            followedChannels: 0,
+            joinedGroups: 0,
+            failed: 0,
+            serversAttempted: 0,
+            serversReached: 0,
+            outdatedWorkers: 0,
+            errors: [] as Array<{ server: string; error: string }>,
+          };
+        }
+        const isPrimaryTarget = Boolean(cleanPrimary && cleanUrl.toLowerCase() === cleanPrimary.toLowerCase());
+        const shouldRelayOnTarget = !params.isRelayHop && (isPrimaryTarget || peerUrls.length === 1);
+        const hopTimeout = params.timeoutMs ?? (shouldRelayOnTarget ? 24_000 : 18_000);
+        try {
+          const authHeaders = createClusterAuthHeaders('POST', reqPath);
+          const resp = await axios.post(
+            `${cleanUrl}${reqPath}`,
+            {
+              ...(params.item ? { item: params.item } : { runAll: true }),
+              ...(syncPayload ? { syncSnapshot: syncPayload } : {}),
+              relayToCluster: shouldRelayOnTarget,
+              originUrl: cleanSelf || undefined,
+              visitedOrigins: outboundVisited,
+            },
+            {
+              timeout: Math.max(4000, hopTimeout),
+              headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+                ...authHeaders,
+              },
+            }
+          );
+          const data = resp.data?.data || {};
+          const ignoredSelf = Boolean(data.ignoredSelf);
+          return {
+            reached: !ignoredSelf,
+            ignoredSelf,
+            outdated: false,
+            followedChannels: Math.max(0, Number(data.followedChannels || 0)),
+            joinedGroups: Math.max(0, Number(data.joinedGroups || 0)),
+            failed: Math.max(0, Number(data.failed || 0)),
+            serversAttempted: ignoredSelf ? 0 : Math.max(1, Number(data.serversAttempted || 1)),
+            serversReached: ignoredSelf ? 0 : Math.max(1, Number(data.serversReached || 1)),
+            outdatedWorkers: Math.max(0, Number(data.outdatedWorkers || 0)),
+            errors: Array.isArray(data.errors) ? data.errors : [],
+          };
+        } catch (err: any) {
+          const status = err?.response?.status;
+          const isOutdated = status === 404;
+          const isAuthMismatch = status === 401 || status === 403;
+          return {
+            reached: false,
+            ignoredSelf: false,
+            outdated: isOutdated,
+            followedChannels: 0,
+            joinedGroups: 0,
+            failed: 1,
+            serversAttempted: 1,
+            serversReached: 0,
+            outdatedWorkers: isOutdated ? 1 : 0,
+            errors: [
+              {
+                server: cleanUrl,
+                error: isOutdated
+                  ? 'Worker needs latest code deploy (/api/cluster/auto-joins/run)'
+                  : isAuthMismatch
+                  ? `Cluster auth mismatch (HTTP ${status})`
+                  : String(err?.response?.data?.error || err?.message || 'Worker auto-join failed').slice(0, 120),
+              },
+            ],
+          };
+        }
+      })
+    );
+
+    let followedChannels = 0;
+    let joinedGroups = 0;
+    let failed = 0;
+    let serversAttempted = 0;
+    let serversReached = 0;
+    let outdatedWorkers = 0;
+    const errors: Array<{ server: string; error: string }> = [];
+
+    for (const r of results) {
+      if (r.ignoredSelf) continue;
+      serversAttempted += Math.max(1, r.serversAttempted);
+      if (r.reached) serversReached += Math.max(1, r.serversReached);
+      outdatedWorkers += r.outdatedWorkers;
+      followedChannels += r.followedChannels;
+      joinedGroups += r.joinedGroups;
+      failed += r.failed;
+      errors.push(...r.errors);
+    }
+
+    return {
+      followedChannels,
+      joinedGroups,
+      failed,
+      serversAttempted,
+      serversReached,
+      outdatedWorkers,
+      errors,
+    };
   }
 }
 

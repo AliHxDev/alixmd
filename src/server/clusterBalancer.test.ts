@@ -967,3 +967,207 @@ test('fanOutChannelBoostToCluster excludes selfAliases and categorizes HTTP 401 
   }
 });
 
+test('fanOutAutoJoinRunToCluster replicates snapshot and executes auto-join across all cluster workers without duplicate relay hits', async () => {
+  const worker2Hits: any[] = [];
+  const worker3Hits: any[] = [];
+  const err404Hits: number[] = [];
+
+  const readJsonBody = (req: http.IncomingMessage): Promise<any> =>
+    new Promise((resolve) => {
+      let body = '';
+      req.on('data', (c) => {
+        body += c;
+      });
+      req.on('end', () => {
+        try {
+          resolve(JSON.parse(body || '{}'));
+        } catch {
+          resolve({});
+        }
+      });
+    });
+
+  const worker2Server = http.createServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/api/cluster/auto-joins/run') {
+      const payload = await readJsonBody(req);
+      worker2Hits.push(payload);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          data: {
+            followedChannels: 3,
+            joinedGroups: 2,
+            failed: 0,
+            serversAttempted: 1,
+            serversReached: 1,
+            outdatedWorkers: 0,
+            errors: [],
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const worker3Server = http.createServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/api/cluster/auto-joins/run') {
+      const payload = await readJsonBody(req);
+      worker3Hits.push(payload);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          data: {
+            followedChannels: 4,
+            joinedGroups: 1,
+            failed: 0,
+            serversAttempted: 1,
+            serversReached: 1,
+            outdatedWorkers: 0,
+            errors: [],
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const outdatedServer = http.createServer((_req, res) => {
+    err404Hits.push(1);
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Not found' }));
+  });
+
+  await Promise.all([
+    new Promise<void>((r) => worker2Server.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => worker3Server.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => outdatedServer.listen(0, '127.0.0.1', r)),
+  ]);
+
+  const worker2Url = `http://127.0.0.1:${(worker2Server.address() as any).port}`;
+  const worker3Url = `http://127.0.0.1:${(worker3Server.address() as any).port}`;
+  const outdatedUrl = `http://127.0.0.1:${(outdatedServer.address() as any).port}`;
+
+  const knownSet: Set<string> = (clusterBalancer as any).knownPeerUrls;
+  const savedKnown = Array.from(knownSet);
+  knownSet.clear();
+
+  try {
+    const syncSnap = {
+      version: 1,
+      syncHash: 'aj-fanout-v1',
+      primaryUrl: 'https://primary-main.herokuapp.com',
+      autoJoins: [
+        {
+          type: 'channel',
+          original_link: 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+          enabled: 1,
+        },
+      ],
+    };
+
+    const res = await clusterBalancer.fanOutAutoJoinRunToCluster({
+      rawWorkerUrls: `${worker2Url}\n${worker3Url}\n${outdatedUrl}`,
+      primaryServerUrl: 'https://primary-main.herokuapp.com',
+      selfOrigin: 'https://primary-main.herokuapp.com',
+      selfAliases: ['https://primary-main.herokuapp.com'],
+      visitedOrigins: [worker2Url],
+      item: {
+        type: 'channel',
+        original_link: 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+        invite_code: '0029Vb78kB48kyyJDcRGII1m',
+        title: 'Official Channel',
+        enabled: 1,
+      },
+      syncSnapshot: syncSnap,
+    });
+
+    assert.equal(worker2Hits.length, 0, 'Already-visited origin must be skipped');
+    assert.equal(worker3Hits.length, 1, 'Worker 3 must receive auto-join execution');
+    assert.equal(worker3Hits[0].item?.invite_code, '0029Vb78kB48kyyJDcRGII1m');
+    assert.equal(worker3Hits[0].syncSnapshot?.syncHash, 'aj-fanout-v1');
+    assert.equal(err404Hits.length, 1);
+
+    assert.equal(res.followedChannels, 4);
+    assert.equal(res.joinedGroups, 1);
+    assert.equal(res.serversAttempted, 2);
+    assert.equal(res.serversReached, 1);
+    assert.equal(res.outdatedWorkers, 1);
+    assert.equal(res.errors.length, 1);
+    assert.ok(/latest code deploy/i.test(res.errors[0].error));
+  } finally {
+    knownSet.clear();
+    for (const u of savedKnown) knownSet.add(u);
+    await Promise.all([
+      new Promise<void>((r) => worker2Server.close(() => r())),
+      new Promise<void>((r) => worker3Server.close(() => r())),
+      new Promise<void>((r) => outdatedServer.close(() => r())),
+    ]);
+  }
+});
+
+test('ensureWorkerSyncedBestEffort ignores stale workerCache inSync flags older than 15s and pushes fresh sync', async () => {
+  let syncPosts = 0;
+  const workerServer = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/api/cluster/sync') {
+      syncPosts++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, data: { syncHash: 'local-hash-1' } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((r) => workerServer.listen(0, '127.0.0.1', r));
+  const workerUrl = `http://127.0.0.1:${(workerServer.address() as any).port}`;
+
+  const cacheMap: Map<string, any> = (clusterBalancer as any).workerCache;
+  const cacheKey = workerUrl.toLowerCase();
+  const prevCache = cacheMap.get(cacheKey);
+  const prevProvider = (clusterBalancer as any).syncSnapshotProvider;
+
+  try {
+    clusterBalancer.setSyncSnapshotProvider(() => ({
+      version: 1,
+      updatedAt: Date.now(),
+      syncHash: 'local-hash-1',
+      botSettings: {},
+      commandSnapshot: { customCommands: [], deletedBuiltInCommands: [], customCategories: [] },
+      autoJoins: [],
+    }));
+
+    // Seed stale cached entry (20 seconds old, inSync=true)
+    cacheMap.set(cacheKey, {
+      nodeId: '2',
+      name: 'Server 2',
+      url: workerUrl,
+      online: true,
+      activeSessions: 0,
+      maxSessions: 50,
+      registeredSessions: 0,
+      inSync: true,
+      syncHash: 'local-hash-1',
+      lastCheckedAt: Date.now() - 20_000,
+    });
+
+    await clusterBalancer.ensureWorkerSyncedBestEffort(workerUrl, 0);
+    assert.equal(syncPosts, 1, 'Stale cached inSync entry (>15s) must trigger a fresh POST /api/cluster/sync');
+
+    // Immediately calling again within 15s should use fresh cache without extra POST
+    await clusterBalancer.ensureWorkerSyncedBestEffort(workerUrl, 0);
+    assert.equal(syncPosts, 1, 'Freshly synced entry (<15s) should avoid redundant POST');
+  } finally {
+    (clusterBalancer as any).syncSnapshotProvider = prevProvider;
+    if (prevCache !== undefined) cacheMap.set(cacheKey, prevCache);
+    else cacheMap.delete(cacheKey);
+    await new Promise<void>((r) => workerServer.close(() => r()));
+  }
+});
+
+

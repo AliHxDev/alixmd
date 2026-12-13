@@ -1839,7 +1839,11 @@ export class BotDatabase {
   }
 
   public applyClusterSyncSnapshot(
-    payload: Partial<ClusterSyncSnapshot>
+    payload: Partial<ClusterSyncSnapshot>,
+    options?: {
+      selfOrigin?: string | null;
+      allowPrimaryUrlSave?: boolean;
+    }
   ): {
     restoredSettings: number;
     restoredCommands: number;
@@ -1874,11 +1878,24 @@ export class BotDatabase {
     if (payload.primaryUrl && typeof payload.primaryUrl === 'string' && payload.primaryUrl.trim()) {
       const cleanPrimary = payload.primaryUrl.trim().replace(/\/+$/, '');
       const currentSettings = this.getSettings();
-      const selfUrl = String(currentSettings.render_url || '').trim().replace(/\/+$/, '');
+      const rawSelfUrl = String(currentSettings.render_url || '').trim().replace(/\/+$/, '');
+      const renderTs = this.getSettingTimestamps().render_url || 0;
+      const isFallbackDefaultSelf =
+        rawSelfUrl.toLowerCase() === 'https://aligillani-mdbot-50e58574e195.herokuapp.com' &&
+        renderTs <= 1 &&
+        !process.env.HEROKU_APP_NAME?.trim() &&
+        !process.env.APP_URL?.trim();
+      const effectiveSelf = String(
+        options?.selfOrigin || (isFallbackDefaultSelf ? '' : rawSelfUrl)
+      )
+        .trim()
+        .replace(/\/+$/, '');
       const hasOwnConfiguredWorkers = Boolean(String(currentSettings.cluster_worker_urls || '').trim());
       if (
         !hasOwnConfiguredWorkers &&
-        (!selfUrl || cleanPrimary.toLowerCase() !== selfUrl.toLowerCase())
+        (options?.allowPrimaryUrlSave ||
+          !effectiveSelf ||
+          cleanPrimary.toLowerCase() !== effectiveSelf.toLowerCase())
       ) {
         this.updateSetting('primary_server_url', cleanPrimary);
         this.updateSetting('is_cluster_worker', 'true');

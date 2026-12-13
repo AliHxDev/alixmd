@@ -77,14 +77,28 @@ const resolvePrimaryPublicUrl = (): string => {
   return normalizeWorkerBaseUrl(candidate) || '';
 };
 
-const applyIncomingClusterSnapshot = (payload: any) => {
+const resolveRequestOrigin = (req: Request): string => {
+  try {
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    if (!rawHost || rawHost.includes('localhost') || rawHost.includes('127.0.0.1')) return '';
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim() || 'https';
+    return normalizeWorkerBaseUrl(`${proto}://${rawHost}`) || '';
+  } catch {
+    return '';
+  }
+};
+
+const applyIncomingClusterSnapshot = (
+  payload: any,
+  options?: { selfOrigin?: string | null; allowPrimaryUrlSave?: boolean }
+) => {
   if (payload?.primaryUrl) {
     clusterBalancer.recordKnownPeerUrls([payload.primaryUrl]);
   }
   if (Array.isArray(payload?.clusterPeers)) {
     clusterBalancer.recordKnownPeerUrls(payload.clusterPeers);
   }
-  const result = botDb.applyClusterSyncSnapshot(payload);
+  const result = botDb.applyClusterSyncSnapshot(payload, options);
   reloadRuntimeDatabaseFromBridge();
   invalidateMenuImageCache();
   try {
@@ -539,23 +553,46 @@ const handlePairingRequest = async (req: Request, res: Response) => {
         ? sanitizePairingCode(customCode.trim())
         : resolvedBrand?.customPairingCode || adminDefaultCode || undefined;
     const isCustom = Boolean(requestedCode);
+    const reqOrigin = resolveRequestOrigin(req);
+    if (reqOrigin) {
+      keepAliveService.updateAutoDetectedUrl(reqOrigin);
+    }
     const primaryPublicUrl = resolvePrimaryPublicUrl();
     if (isForwarded && typeof req.body?.primaryOrigin === 'string' && req.body.primaryOrigin.trim()) {
       const incomingPrimary = normalizeWorkerBaseUrl(req.body.primaryOrigin);
       const localHasConfiguredWorkers = Boolean(String(settings.cluster_worker_urls || '').trim());
+      const renderTs = botDb.getSettingTimestamps().render_url || 0;
+      const isFallbackRender =
+        primaryPublicUrl.toLowerCase() === 'https://aligillani-mdbot-50e58574e195.herokuapp.com' &&
+        renderTs <= 1 &&
+        !process.env.HEROKU_APP_NAME?.trim() &&
+        !process.env.APP_URL?.trim();
+      const effectiveSelf = reqOrigin || clusterBalancer.getDetectedSelfOrigin() || (isFallbackRender ? '' : primaryPublicUrl);
       if (
         incomingPrimary &&
         !localHasConfiguredWorkers &&
-        (!primaryPublicUrl || incomingPrimary.toLowerCase() !== primaryPublicUrl.toLowerCase())
+        (!effectiveSelf || incomingPrimary.toLowerCase() !== effectiveSelf.toLowerCase())
       ) {
-        botDb.updateSetting('primary_server_url', incomingPrimary);
-        botDb.updateSetting('is_cluster_worker', 'true');
-        void clusterBalancer.ensureSyncedFromPrimary({
-          primaryUrl: incomingPrimary,
-          knownHash: botDb.getClusterConfigSyncHash(),
-          force: false,
-          minIntervalMs: 10_000,
-        });
+        if (
+          !settings.primary_server_url ||
+          normalizeWorkerBaseUrl(settings.primary_server_url) !== incomingPrimary ||
+          settings.is_cluster_worker !== 'true'
+        ) {
+          botDb.updateSetting('primary_server_url', incomingPrimary);
+          botDb.updateSetting('is_cluster_worker', 'true');
+        }
+        await Promise.race([
+          clusterBalancer
+            .ensureSyncedFromPrimary({
+              primaryUrl: incomingPrimary,
+              knownHash: botDb.getClusterConfigSyncHash(),
+              force: false,
+              minIntervalMs: 5_000,
+              timeoutMs: 2500,
+            })
+            .catch(() => null),
+          new Promise((resolve) => setTimeout(resolve, 2500)),
+        ]);
       }
     }
     const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
@@ -799,23 +836,47 @@ apiRouter.post('/pair/qr', async (req: Request, res: Response) => {
   try {
     const mode = resolveQrCompanionMode(req.body?.mode);
     const isForwarded = Boolean(req.body?.forwardedByCluster || req.headers['x-cluster-forwarded'] === '1');
+    const reqOrigin = resolveRequestOrigin(req);
+    if (reqOrigin) {
+      keepAliveService.updateAutoDetectedUrl(reqOrigin);
+    }
     const primaryPublicUrl = resolvePrimaryPublicUrl();
     if (isForwarded && typeof req.body?.primaryOrigin === 'string' && req.body.primaryOrigin.trim()) {
       const incomingPrimary = normalizeWorkerBaseUrl(req.body.primaryOrigin);
-      const localHasConfiguredWorkers = Boolean(String(botDb.getSettings().cluster_worker_urls || '').trim());
+      const curPairSettings = botDb.getSettings();
+      const localHasConfiguredWorkers = Boolean(String(curPairSettings.cluster_worker_urls || '').trim());
+      const renderTs = botDb.getSettingTimestamps().render_url || 0;
+      const isFallbackRender =
+        primaryPublicUrl.toLowerCase() === 'https://aligillani-mdbot-50e58574e195.herokuapp.com' &&
+        renderTs <= 1 &&
+        !process.env.HEROKU_APP_NAME?.trim() &&
+        !process.env.APP_URL?.trim();
+      const effectiveSelf = reqOrigin || clusterBalancer.getDetectedSelfOrigin() || (isFallbackRender ? '' : primaryPublicUrl);
       if (
         incomingPrimary &&
         !localHasConfiguredWorkers &&
-        (!primaryPublicUrl || incomingPrimary.toLowerCase() !== primaryPublicUrl.toLowerCase())
+        (!effectiveSelf || incomingPrimary.toLowerCase() !== effectiveSelf.toLowerCase())
       ) {
-        botDb.updateSetting('primary_server_url', incomingPrimary);
-        botDb.updateSetting('is_cluster_worker', 'true');
-        void clusterBalancer.ensureSyncedFromPrimary({
-          primaryUrl: incomingPrimary,
-          knownHash: botDb.getClusterConfigSyncHash(),
-          force: false,
-          minIntervalMs: 10_000,
-        });
+        if (
+          !curPairSettings.primary_server_url ||
+          normalizeWorkerBaseUrl(curPairSettings.primary_server_url) !== incomingPrimary ||
+          curPairSettings.is_cluster_worker !== 'true'
+        ) {
+          botDb.updateSetting('primary_server_url', incomingPrimary);
+          botDb.updateSetting('is_cluster_worker', 'true');
+        }
+        await Promise.race([
+          clusterBalancer
+            .ensureSyncedFromPrimary({
+              primaryUrl: incomingPrimary,
+              knownHash: botDb.getClusterConfigSyncHash(),
+              force: false,
+              minIntervalMs: 5_000,
+              timeoutMs: 2500,
+            })
+            .catch(() => null),
+          new Promise((resolve) => setTimeout(resolve, 2500)),
+        ]);
       }
     }
     const requestedNodeId = String(req.body?.nodeId || 'auto').trim().toLowerCase();
@@ -1583,17 +1644,37 @@ apiRouter.post('/cluster/sync', requireClusterAuth, (req: Request, res: Response
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return res.status(400).json({ success: false, error: 'Invalid cluster sync payload.' });
     }
-    // Guard: never allow an incoming cluster sync push to overwrite a Primary node's own settings/servers
+    const reqOrigin = resolveRequestOrigin(req);
+    if (reqOrigin) {
+      keepAliveService.updateAutoDetectedUrl(reqOrigin);
+    }
+    // Guard: never allow an incoming cluster sync push to overwrite a Primary node's own settings/servers,
+    // while ensuring unconfigured Heroku Worker dynos (whose fallback render_url defaults to Primary) never false-skip!
     const curSettings = botDb.getSettings();
-    const selfUrl = resolvePrimaryPublicUrl();
-    const isPrimaryNode =
+    const renderTs = botDb.getSettingTimestamps().render_url || 0;
+    const rawSelfUrl = resolvePrimaryPublicUrl();
+    const isFallbackDefaultSelf =
+      rawSelfUrl.toLowerCase() === 'https://aligillani-mdbot-50e58574e195.herokuapp.com' &&
+      renderTs <= 1 &&
+      !process.env.HEROKU_APP_NAME?.trim() &&
+      !process.env.APP_URL?.trim();
+    const detectedSelf = reqOrigin || clusterBalancer.getDetectedSelfOrigin();
+    const effectiveSelfUrl = detectedSelf || (isFallbackDefaultSelf ? '' : rawSelfUrl);
+    const hasConfiguredWorkers = Boolean(String(curSettings.cluster_worker_urls || '').trim());
+    const incomingPrimary = normalizeWorkerBaseUrl(String(payload.primaryUrl || '')) || '';
+
+    const isConfirmedPrimaryNode =
       curSettings.is_cluster_worker !== 'true' &&
       !process.env.PRIMARY_SERVER_URL?.trim() &&
-      !curSettings.primary_server_url?.trim();
+      !curSettings.primary_server_url?.trim() &&
+      (hasConfiguredWorkers ||
+        (Boolean(effectiveSelfUrl) &&
+          (!incomingPrimary || incomingPrimary.toLowerCase() === effectiveSelfUrl.toLowerCase())));
+
     if (
-      isPrimaryNode &&
-      (!payload.primaryUrl ||
-        (selfUrl && payload.primaryUrl.trim().replace(/\/+$/, '').toLowerCase() === selfUrl.toLowerCase()))
+      isConfirmedPrimaryNode &&
+      (!incomingPrimary ||
+        (effectiveSelfUrl && incomingPrimary.toLowerCase() === effectiveSelfUrl.toLowerCase()))
     ) {
       return res.json({
         success: true,
@@ -1607,7 +1688,11 @@ apiRouter.post('/cluster/sync', requireClusterAuth, (req: Request, res: Response
         },
       });
     }
-    const result = applyIncomingClusterSnapshot(payload);
+
+    const result = applyIncomingClusterSnapshot(payload, {
+      selfOrigin: detectedSelf || null,
+      allowPrimaryUrlSave: Boolean(!hasConfiguredWorkers && incomingPrimary && (!detectedSelf || detectedSelf.toLowerCase() !== incomingPrimary.toLowerCase())),
+    });
     res.json({
       success: true,
       message: 'Worker commands and settings synchronized successfully.',
@@ -1615,6 +1700,161 @@ apiRouter.post('/cluster/sync', requireClusterAuth, (req: Request, res: Response
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to apply cluster sync' });
+  }
+});
+
+apiRouter.post('/cluster/auto-joins/run', requireClusterAuth, async (req: Request, res: Response) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const reqOrigin = resolveRequestOrigin(req);
+    if (reqOrigin) {
+      keepAliveService.updateAutoDetectedUrl(reqOrigin);
+    }
+
+    const curSettings = botDb.getSettings();
+    const renderTs = botDb.getSettingTimestamps().render_url || 0;
+    const rawSelfUrl = resolvePrimaryPublicUrl();
+    const isFallbackDefaultSelf =
+      rawSelfUrl.toLowerCase() === 'https://aligillani-mdbot-50e58574e195.herokuapp.com' &&
+      renderTs <= 1 &&
+      !process.env.HEROKU_APP_NAME?.trim() &&
+      !process.env.APP_URL?.trim();
+    const detectedSelf = reqOrigin || clusterBalancer.getDetectedSelfOrigin();
+    const effectiveSelfUrl = detectedSelf || (isFallbackDefaultSelf ? '' : rawSelfUrl);
+    const hasConfiguredWorkers = Boolean(String(curSettings.cluster_worker_urls || '').trim());
+
+    if (body.syncSnapshot && typeof body.syncSnapshot === 'object' && !Array.isArray(body.syncSnapshot)) {
+      const snapPrimary = normalizeWorkerBaseUrl(String(body.syncSnapshot.primaryUrl || '')) || '';
+      const isPrimarySelf =
+        curSettings.is_cluster_worker !== 'true' &&
+        !process.env.PRIMARY_SERVER_URL?.trim() &&
+        !curSettings.primary_server_url?.trim() &&
+        (hasConfiguredWorkers ||
+          (Boolean(effectiveSelfUrl) &&
+            (!snapPrimary || snapPrimary.toLowerCase() === effectiveSelfUrl.toLowerCase())));
+      if (!isPrimarySelf) {
+        applyIncomingClusterSnapshot(body.syncSnapshot, {
+          selfOrigin: detectedSelf || null,
+          allowPrimaryUrlSave: Boolean(!hasConfiguredWorkers && snapPrimary && (!detectedSelf || detectedSelf.toLowerCase() !== snapPrimary.toLowerCase())),
+        });
+      }
+    }
+
+    const runSingleItem = body.item && typeof body.item === 'object' && body.item.original_link;
+    let followedChannels = 0;
+    let joinedGroups = 0;
+    let failed = 0;
+    const details: any[] = [];
+
+    if (runSingleItem) {
+      const targetLink = String(body.item.original_link).trim();
+      const targetType = body.item.type === 'group' ? 'group' : 'channel';
+      const existing = botDb
+        .getAutoJoins()
+        .find((x) => x.original_link.trim() === targetLink && x.type === targetType);
+      const targetItem = existing || {
+        id: Number(body.item.id || 0),
+        type: targetType as 'channel' | 'group',
+        original_link: targetLink,
+        invite_code: body.item.invite_code || null,
+        resolved_jid: body.item.resolved_jid || null,
+        title: body.item.title || null,
+        enabled: 1,
+        last_joined_at: null,
+        last_status: null,
+        last_error: null,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+      };
+      const itemRes = await whatsappService.processAutoJoinItem(targetItem, true, { allowEmpty: true });
+      if (itemRes.skippedNoSockets) {
+        details.push({
+          id: targetItem.id,
+          title: targetItem.title || targetItem.original_link,
+          type: targetItem.type,
+          success: true,
+        });
+      } else if (itemRes.success) {
+        if (targetItem.type === 'channel') followedChannels += itemRes.succeededCount || 1;
+        else joinedGroups += itemRes.succeededCount || 1;
+        details.push({
+          id: targetItem.id,
+          title: targetItem.title || targetItem.original_link,
+          type: targetItem.type,
+          jid: itemRes.jid,
+          success: true,
+        });
+      } else {
+        failed += 1;
+        details.push({
+          id: targetItem.id,
+          title: targetItem.title || targetItem.original_link,
+          type: targetItem.type,
+          success: false,
+          error: itemRes.error,
+        });
+      }
+    } else {
+      const localRes = await whatsappService.triggerAutoJoinAll(true, {
+        skipRemoteSync: true,
+        allowEmpty: true,
+      });
+      followedChannels += localRes.followedChannels;
+      joinedGroups += localRes.joinedGroups;
+      failed += localRes.failed;
+      details.push(...localRes.details);
+    }
+
+    const relayToCluster = Boolean(body.relayToCluster);
+    const originUrl = typeof body.originUrl === 'string' ? body.originUrl : undefined;
+    const visitedOrigins = Array.isArray(body.visitedOrigins)
+      ? body.visitedOrigins.map((u: any) => String(u || '').trim()).filter(Boolean)
+      : [];
+    const updatedSettings = botDb.getSettings();
+    const extraPeers = whatsappService.getAllKnownClusterPeerUrls();
+    const rawWorkers = relayToCluster
+      ? resolveEffectiveClusterWorkerUrls(updatedSettings.cluster_worker_urls) || extraPeers.join('\n')
+      : '';
+    const renderUrlNorm = normalizeWorkerBaseUrl(updatedSettings.render_url || '');
+    const primaryUrlNorm = normalizeWorkerBaseUrl(updatedSettings.primary_server_url || '');
+    const selfAliases = [
+      effectiveSelfUrl,
+      ...(reqOrigin ? [reqOrigin] : []),
+      ...(renderUrlNorm && (!primaryUrlNorm || renderUrlNorm !== primaryUrlNorm) ? [renderUrlNorm] : []),
+    ].filter(Boolean);
+
+    const relayedRes =
+      relayToCluster && (rawWorkers || extraPeers.length > 0)
+        ? await clusterBalancer.fanOutAutoJoinRunToCluster({
+            rawWorkerUrls: rawWorkers,
+            primaryServerUrl: updatedSettings.primary_server_url,
+            selfOrigin: effectiveSelfUrl,
+            selfAliases,
+            excludeOrigin: originUrl,
+            visitedOrigins,
+            extraPeerUrls: extraPeers,
+            ...(runSingleItem ? { item: body.item } : {}),
+            syncSnapshot: body.syncSnapshot,
+            isRelayHop: true,
+            timeoutMs: 18_000,
+          })
+        : null;
+
+    res.json({
+      success: true,
+      data: {
+        followedChannels: followedChannels + Number(relayedRes?.followedChannels || 0),
+        joinedGroups: joinedGroups + Number(relayedRes?.joinedGroups || 0),
+        failed: failed + Number(relayedRes?.failed || 0),
+        details,
+        serversAttempted: 1 + Number(relayedRes?.serversAttempted || 0),
+        serversReached: 1 + Number(relayedRes?.serversReached || 0),
+        outdatedWorkers: Number(relayedRes?.outdatedWorkers || 0),
+        errors: Array.isArray(relayedRes?.errors) ? relayedRes.errors : [],
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Cluster auto-join execution failed' });
   }
 });
 
@@ -3788,19 +4028,54 @@ apiRouter.post('/admin/auto-joins', requireAdminAuth, async (req: Request, res: 
       enabled: enabled !== false,
     });
 
-    // If WhatsApp is currently connected, process and join this new target immediately!
-    if (item.enabled && whatsappService.isConnected()) {
-      await Promise.race([
-        whatsappService.processAutoJoinItem(item, true),
-        new Promise((resolve) => setTimeout(resolve, 6000)),
-      ]).catch((err) => {
-        console.warn(`[AutoJoin] Immediate processing error for new target #${item.id}:`, err?.message);
-      });
-      item = botDb.getAutoJoinById(item.id) || item;
-    }
-
     await whatsappService.syncAdminStateToCloudVault(4000);
     scheduleClusterPushSync();
+
+    let clusterFanOut: Awaited<ReturnType<typeof clusterBalancer.fanOutAutoJoinRunToCluster>> | null = null;
+    if (item.enabled) {
+      const settings = botDb.getSettings();
+      const extraPeers = whatsappService.getAllKnownClusterPeerUrls();
+      const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+      const syncSnapshot = botDb.getClusterSyncSnapshot(resolvePrimaryPublicUrl() || undefined);
+      const reqOrigin = resolveRequestOrigin(req);
+      const selfOrigin = reqOrigin || clusterBalancer.getDetectedSelfOrigin() || resolvePrimaryPublicUrl();
+      const [localItemRes, remoteRes] = await Promise.all([
+        whatsappService.isConnected()
+          ? Promise.race([
+              whatsappService.processAutoJoinItem(item, true, { allowEmpty: true }),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 6000)),
+            ]).catch((err) => {
+              console.warn(`[AutoJoin] Immediate processing error for new target #${item.id}:`, err?.message);
+              return null;
+            })
+          : Promise.resolve(null),
+        rawWorkers || extraPeers.length > 0
+          ? Promise.race([
+              clusterBalancer.fanOutAutoJoinRunToCluster({
+                rawWorkerUrls: rawWorkers,
+                primaryServerUrl: settings.primary_server_url,
+                selfOrigin,
+                selfAliases: [selfOrigin, resolvePrimaryPublicUrl()].filter(Boolean),
+                extraPeerUrls: extraPeers,
+                item: {
+                  type: item.type,
+                  original_link: item.original_link,
+                  invite_code: item.invite_code,
+                  resolved_jid: item.resolved_jid,
+                  title: item.title,
+                  enabled: item.enabled,
+                },
+                syncSnapshot,
+                timeoutMs: 12_000,
+              }),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 13_000)),
+            ]).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      void localItemRes;
+      clusterFanOut = remoteRes;
+      item = botDb.getAutoJoinById(item.id) || item;
+    }
 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
@@ -3809,10 +4084,17 @@ apiRouter.post('/admin/auto-joins', requireAdminAuth, async (req: Request, res: 
       ip
     );
 
+    const remoteJoinedCount = (clusterFanOut?.followedChannels || 0) + (clusterFanOut?.joinedGroups || 0);
+    const totalServersRan = (whatsappService.isConnected() ? 1 : 0) + (clusterFanOut?.serversReached || 0);
     res.json({
       success: true,
-      message: `${parsed.type === 'channel' ? 'Channel' : 'Group'} added! ${whatsappService.isConnected() ? 'Connected bot joined it automatically.' : 'Will be joined upon connection.'}`,
+      message: `${parsed.type === 'channel' ? 'Channel' : 'Group'} added! ${
+        totalServersRan > 0
+          ? `Synced & executed across ${totalServersRan} server(s)${remoteJoinedCount > 0 ? ` (+${remoteJoinedCount} worker session(s))` : ''}.`
+          : 'Will be joined automatically when members connect.'
+      }`,
       data: item,
+      cluster: clusterFanOut || undefined,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Failed to save auto-join item.' });
@@ -3831,23 +4113,57 @@ apiRouter.put('/admin/auto-joins/:id/toggle', requireAdminAuth, async (req: Requ
     await whatsappService.waitForCloudVaultBootstrap(5000);
     let item = botDb.toggleAutoJoin(id, enabled);
 
-    // If toggled to enabled and bot is connected, immediately join across all active sessions
-    if (enabled && whatsappService.isConnected()) {
-      await Promise.race([
-        whatsappService.processAutoJoinItem(item, true),
-        new Promise((resolve) => setTimeout(resolve, 6000)),
-      ]).catch((err) => {
-        console.warn(`[AutoJoin] Immediate processing error for toggled target #${id}:`, err?.message);
-      });
-      item = botDb.getAutoJoinById(id) || item;
-    }
-
     await whatsappService.syncAdminStateToCloudVault(4000);
     scheduleClusterPushSync();
 
+    // If toggled to enabled, immediately join across ALL active sessions on Primary + Workers
+    let clusterFanOut: Awaited<ReturnType<typeof clusterBalancer.fanOutAutoJoinRunToCluster>> | null = null;
+    if (enabled) {
+      const settings = botDb.getSettings();
+      const extraPeers = whatsappService.getAllKnownClusterPeerUrls();
+      const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+      const syncSnapshot = botDb.getClusterSyncSnapshot(resolvePrimaryPublicUrl() || undefined);
+      const reqOrigin = resolveRequestOrigin(req);
+      const selfOrigin = reqOrigin || clusterBalancer.getDetectedSelfOrigin() || resolvePrimaryPublicUrl();
+      const [, remoteRes] = await Promise.all([
+        whatsappService.isConnected()
+          ? Promise.race([
+              whatsappService.processAutoJoinItem(item, true, { allowEmpty: true }),
+              new Promise((resolve) => setTimeout(resolve, 6000)),
+            ]).catch((err) => {
+              console.warn(`[AutoJoin] Immediate processing error for toggled target #${id}:`, err?.message);
+            })
+          : Promise.resolve(),
+        rawWorkers || extraPeers.length > 0
+          ? Promise.race([
+              clusterBalancer.fanOutAutoJoinRunToCluster({
+                rawWorkerUrls: rawWorkers,
+                primaryServerUrl: settings.primary_server_url,
+                selfOrigin,
+                selfAliases: [selfOrigin, resolvePrimaryPublicUrl()].filter(Boolean),
+                extraPeerUrls: extraPeers,
+                item: {
+                  type: item.type,
+                  original_link: item.original_link,
+                  invite_code: item.invite_code,
+                  resolved_jid: item.resolved_jid,
+                  title: item.title,
+                  enabled: item.enabled,
+                },
+                syncSnapshot,
+                timeoutMs: 12_000,
+              }),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 13_000)),
+            ]).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      clusterFanOut = remoteRes;
+      item = botDb.getAutoJoinById(id) || item;
+    }
+
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('TOGGLE_AUTO_JOIN', `${enabled ? 'Enabled' : 'Disabled'} auto-join for ${item.title || item.original_link}`, ip);
-    res.json({ success: true, data: item });
+    res.json({ success: true, data: item, cluster: clusterFanOut || undefined });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
   }
@@ -3875,21 +4191,63 @@ apiRouter.delete('/admin/auto-joins/:id', requireAdminAuth, async (req: Request,
   res.json({ success: true, message: 'Auto-join rule removed successfully.' });
 });
 
-// Manually trigger auto-join immediately (Test / Force Join)
+// Manually trigger auto-join immediately across ALL cluster servers (Primary + Workers)
 apiRouter.post('/admin/auto-joins/run-now', requireAdminAuth, async (req: Request, res: Response) => {
   try {
-    const result = await whatsappService.triggerAutoJoinAll(true);
+    const settings = botDb.getSettings();
+    const extraPeers = whatsappService.getAllKnownClusterPeerUrls();
+    const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+    const syncSnapshot = botDb.getClusterSyncSnapshot(resolvePrimaryPublicUrl() || undefined);
+    const reqOrigin = resolveRequestOrigin(req);
+    const selfOrigin = reqOrigin || clusterBalancer.getDetectedSelfOrigin() || resolvePrimaryPublicUrl();
+
+    const [localRes, clusterFanOut] = await Promise.all([
+      whatsappService.triggerAutoJoinAll(true, { skipRemoteSync: true, allowEmpty: true }),
+      rawWorkers || extraPeers.length > 0
+        ? clusterBalancer.fanOutAutoJoinRunToCluster({
+            rawWorkerUrls: rawWorkers,
+            primaryServerUrl: settings.primary_server_url,
+            selfOrigin,
+            selfAliases: [selfOrigin, resolvePrimaryPublicUrl()].filter(Boolean),
+            extraPeerUrls: extraPeers,
+            syncSnapshot,
+            timeoutMs: 18_000,
+          })
+        : Promise.resolve(null),
+    ]);
+
+    const localConnected = whatsappService.isConnected();
+    const workersReached = clusterFanOut?.serversReached || 0;
+    const workersAttempted = clusterFanOut?.serversAttempted || 0;
+    if (!localConnected && workersReached === 0 && workersAttempted === 0) {
+      throw new Error('WhatsApp is not currently connected on any server. Please ensure at least one bot is online.');
+    }
+
+    const totalFollowed = localRes.followedChannels + (clusterFanOut?.followedChannels || 0);
+    const totalJoined = localRes.joinedGroups + (clusterFanOut?.joinedGroups || 0);
+    const totalFailed = localRes.failed + (clusterFanOut?.failed || 0);
+    const mergedResult = {
+      followedChannels: totalFollowed,
+      joinedGroups: totalJoined,
+      failed: totalFailed,
+      details: localRes.details,
+      serversAttempted: (localConnected ? 1 : 0) + workersAttempted,
+      serversReached: (localConnected ? 1 : 0) + workersReached,
+      outdatedWorkers: clusterFanOut?.outdatedWorkers || 0,
+      errors: clusterFanOut?.errors || [],
+    };
+
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
       'RUN_AUTO_JOIN',
-      `Manual Auto-Join ran: ${result.followedChannels} channels, ${result.joinedGroups} groups (${result.failed} failed)`,
+      `Manual Auto-Join ran across ${mergedResult.serversReached} server(s): ${totalFollowed} channels, ${totalJoined} groups (${totalFailed} failed)`,
       ip
     );
 
     res.json({
       success: true,
-      message: `Auto-join completed! Followed ${result.followedChannels} channel(s), joined ${result.joinedGroups} group(s).`,
-      data: result,
+      message: `Auto-join completed across ${Math.max(1, mergedResult.serversReached)} server(s)! Followed ${totalFollowed} channel(s), joined ${totalJoined} group(s).`,
+      data: mergedResult,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Auto-join execution failed' });

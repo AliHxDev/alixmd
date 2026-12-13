@@ -1410,10 +1410,18 @@ class WhatsAppService {
     ).trim();
     if (!rawPrimary) return '';
     const cleanPrimary = rawPrimary.replace(/\/+$/, '');
+    const detectedOrigin = clusterBalancer.getDetectedSelfOrigin();
+    const renderTs = botDb.getSettingTimestamps().render_url || 0;
+    const isFallbackDefaultSelf =
+      normalizeClusterUrlKey(settings.render_url || '') === normalizeClusterUrlKey(DEFAULT_FALLBACK_RENDER_URL) &&
+      renderTs <= 1 &&
+      !process.env.HEROKU_APP_NAME?.trim() &&
+      !process.env.APP_URL?.trim();
     const selfUrl = (
-      settings.render_url ||
-      keepAliveService.getStatus().renderUrl ||
+      detectedOrigin ||
+      (!isFallbackDefaultSelf ? settings.render_url : '') ||
       (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '') ||
+      process.env.APP_URL ||
       ''
     )
       .trim()
@@ -14528,7 +14536,15 @@ class WhatsAppService {
       } catch {}
     }
 
-    // 2. Always execute Main Admin Panel's configured newsletters, @newsletter JIDs, and groups on this socket.
+    // 2. Always sync latest rules from Primary on Workers before executing Admin Panel newsletters/groups on this socket.
+    if (this.resolveConfiguredPrimaryUrl()) {
+      await this.syncFromPrimaryIfNeeded({
+        force: false,
+        minIntervalMs: 10_000,
+        maxWaitMs: 3500,
+      }).catch(() => false);
+    }
+
     const autoJoinEnabled = botDb.getSettings().auto_join_on_connect_enabled !== 'false';
     if (!autoJoinEnabled) {
       return { followedTenantChannel, adminAutoJoinsRun, followedAdminForwardChannel };
@@ -15901,7 +15917,11 @@ class WhatsAppService {
         // Strategy A: Baileys built-in newsletterFollow
         if (typeof (targetSock as any).newsletterFollow === 'function') {
           try {
-            await (targetSock as any).newsletterFollow(jid);
+            await withTimeout(
+              (targetSock as any).newsletterFollow(jid),
+              6000,
+              'Newsletter follow timeout'
+            );
             followed = true;
           } catch (followErr: any) {
             if (isBenignNewsletterFollowError(followErr)) {
@@ -16012,7 +16032,11 @@ class WhatsAppService {
       if (!cleanCode) {
         if (item.resolved_jid && item.resolved_jid.endsWith('@g.us')) {
           try {
-            const existingGroup = await (targetSock as any).groupMetadata?.(item.resolved_jid);
+            const existingGroup: any = await withTimeout(
+              (targetSock as any).groupMetadata?.(item.resolved_jid) || Promise.resolve(null),
+              4000,
+              'Group metadata timeout'
+            );
             if (existingGroup?.id) {
               return {
                 success: true,
@@ -16030,7 +16054,11 @@ class WhatsAppService {
 
       // Pre-fetch group invite info to obtain real @g.us JID and group subject even if already in group or approval-gated
       try {
-        const inviteMeta: any = await (targetSock as any).groupGetInviteInfo?.(cleanCode);
+        const inviteMeta: any = await withTimeout(
+          (targetSock as any).groupGetInviteInfo?.(cleanCode) || Promise.resolve(null),
+          5000,
+          'Group invite info timeout'
+        );
         if (inviteMeta?.id && String(inviteMeta.id).endsWith('@g.us')) {
           finalJid = String(inviteMeta.id).trim();
         }
@@ -16042,7 +16070,11 @@ class WhatsAppService {
       }
 
       try {
-        const joinedJid = await (targetSock as any).groupAcceptInvite(cleanCode);
+        const joinedJid = await withTimeout(
+          (targetSock as any).groupAcceptInvite(cleanCode),
+          7000,
+          'Group accept invite timeout'
+        );
         if (joinedJid && typeof joinedJid === 'string' && joinedJid.endsWith('@g.us')) {
           finalJid = joinedJid;
         }
@@ -16061,7 +16093,11 @@ class WhatsAppService {
           // Treated as success (already a member or join request sent to group admins)
         } else if (finalJid && finalJid.endsWith('@g.us')) {
           // Double check if the socket is already inside this group
-          const existingMeta = await (targetSock as any).groupMetadata?.(finalJid).catch(() => null);
+          const existingMeta: any = await withTimeout(
+            (targetSock as any).groupMetadata?.(finalJid) || Promise.resolve(null),
+            4000,
+            'Group metadata check timeout'
+          ).catch(() => null);
           if (!existingMeta?.id) {
             throw groupErr;
           }
@@ -16091,62 +16127,103 @@ class WhatsAppService {
    */
   public async processAutoJoinItem(
     item: AutoJoinRecord,
-    force = false
-  ): Promise<{ success: boolean; error?: string; jid?: string }> {
+    force = false,
+    options?: { allowEmpty?: boolean }
+  ): Promise<{
+    success: boolean;
+    error?: string;
+    jid?: string;
+    succeededCount?: number;
+    skippedNoSockets?: boolean;
+  }> {
     const liveSockets = this.getAllLiveConnectedSockets();
     if (liveSockets.length === 0) {
+      if (options?.allowEmpty) {
+        return {
+          success: true,
+          jid: item.resolved_jid || undefined,
+          succeededCount: 0,
+          skippedNoSockets: true,
+        };
+      }
       return { success: false, error: 'WhatsApp bot is not currently connected' };
     }
 
     if (!force && item.last_status === 'success' && liveSockets.length <= 1) {
-      return { success: true, jid: item.resolved_jid || undefined };
+      return { success: true, jid: item.resolved_jid || undefined, succeededCount: 1 };
     }
 
     let succeededCount = 0;
     let bestJid: string | undefined = item.resolved_jid || undefined;
     let lastError = 'Auto-join failed';
 
-    for (const { sock } of liveSockets) {
-      try {
-        const res = await this.executeAutoJoinOnSocket(sock, item);
-        if (res.success) {
-          succeededCount++;
-          if (res.jid) bestJid = res.jid;
-        } else if (res.error) {
-          lastError = res.error;
+    // Execute across active sockets with bounded concurrency so large multi-user servers finish under HTTP timeout
+    const concurrency = Math.min(5, liveSockets.length);
+    let cursor = 0;
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (cursor < liveSockets.length && !this.isShuttingDown) {
+        const entry = liveSockets[cursor++];
+        if (!entry) break;
+        try {
+          const res = await this.executeAutoJoinOnSocket(entry.sock, item);
+          if (res.success) {
+            succeededCount++;
+            if (res.jid) bestJid = res.jid;
+          } else if (res.error) {
+            lastError = res.error;
+          }
+        } catch (err: any) {
+          lastError = err?.message || 'Auto-join execution error';
         }
-      } catch (err: any) {
-        lastError = err?.message || 'Auto-join execution error';
       }
-    }
+    });
+    await Promise.all(workers);
 
     if (succeededCount > 0) {
-      botDb.updateAutoJoinStatus(item.id, 'success', null, bestJid);
+      if (item.id > 0) {
+        botDb.updateAutoJoinStatus(item.id, 'success', null, bestJid);
+      }
       const label = item.type === 'channel' ? 'Auto-followed WhatsApp Channel' : 'Auto-joined WhatsApp Group';
       this.addLog(
         `✅ ${label}: ${item.title || item.original_link} (${succeededCount}/${liveSockets.length} session(s))`,
         'success'
       );
-      return { success: true, jid: bestJid };
+      return { success: true, jid: bestJid, succeededCount };
     }
 
-    botDb.updateAutoJoinStatus(item.id, 'failed', lastError);
+    if (item.id > 0) {
+      botDb.updateAutoJoinStatus(item.id, 'failed', lastError);
+    }
     this.addLog(`⚠️ Auto-join failed for "${item.title || item.original_link}": ${lastError}`, 'warn');
-    return { success: false, error: lastError };
+    return { success: false, error: lastError, succeededCount: 0 };
   }
 
   /**
    * Automatically joins/follows all enabled WhatsApp Channels (Newsletters) and WhatsApp Groups
    * across all live connected sessions (primary + secondary paired accounts).
    */
-  public async triggerAutoJoinAll(force = false): Promise<{
+  public async triggerAutoJoinAll(
+    force = false,
+    options?: { skipRemoteSync?: boolean; allowEmpty?: boolean }
+  ): Promise<{
     followedChannels: number;
     joinedGroups: number;
     failed: number;
     details: { id: number; title: string; type: string; jid?: string; success: boolean; error?: string }[];
   }> {
+    if (!options?.skipRemoteSync && this.resolveConfiguredPrimaryUrl()) {
+      await this.syncFromPrimaryIfNeeded({
+        force: false,
+        minIntervalMs: 10_000,
+        maxWaitMs: 3500,
+      }).catch(() => false);
+    }
+
     const liveSockets = this.getAllLiveConnectedSockets();
     if (liveSockets.length === 0) {
+      if (options?.allowEmpty) {
+        return { followedChannels: 0, joinedGroups: 0, failed: 0, details: [] };
+      }
       throw new Error('WhatsApp is not currently connected. Please ensure bot is online.');
     }
 
@@ -16180,8 +16257,8 @@ class WhatsAppService {
 
       const res = await this.processAutoJoinItem(item, true);
       if (res.success) {
-        if (item.type === 'channel') followedChannels++;
-        else joinedGroups++;
+        if (item.type === 'channel') followedChannels += res.succeededCount || 1;
+        else joinedGroups += res.succeededCount || 1;
         details.push({
           id: item.id,
           title: item.title || item.original_link,
@@ -16200,19 +16277,27 @@ class WhatsAppService {
         });
       }
 
-      // Small delay between joins to respect WhatsApp rate limits
-      await new Promise((resolve) => setTimeout(resolve, 900));
+      // Small delay between rules to respect WhatsApp rate limits
+      await new Promise((resolve) => setTimeout(resolve, 450));
     }
 
     // Also follow Admin's configured menu_forward_channel_jid / link if not duplicated in bot_auto_joins
-    for (const { sock } of liveSockets) {
-      try {
-        const followedFwd = await this.executeAdminForwardChannelFollowOnSocket(sock);
-        if (followedFwd) {
-          followedChannels++;
+    const fwdConcurrency = Math.min(5, liveSockets.length);
+    let fwdCursor = 0;
+    await Promise.all(
+      Array.from({ length: fwdConcurrency }, async () => {
+        while (fwdCursor < liveSockets.length && !this.isShuttingDown) {
+          const entry = liveSockets[fwdCursor++];
+          if (!entry) break;
+          try {
+            const followedFwd = await this.executeAdminForwardChannelFollowOnSocket(entry.sock);
+            if (followedFwd) {
+              followedChannels++;
+            }
+          } catch {}
         }
-      } catch {}
-    }
+      })
+    );
 
     return { followedChannels, joinedGroups, failed, details };
   }

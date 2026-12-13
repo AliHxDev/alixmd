@@ -1125,4 +1125,118 @@ test('upsertWorkerVaultBackup returns false when only updatedAt bumps and true w
   }
 });
 
+test('applyClusterSyncSnapshot sets primary_server_url and replicates autoJoins on fresh Worker DB even when render_url defaults to fallback Primary URL', () => {
+  const dbPath = path.join(os.tmpdir(), `ali-md-worker-sync-autojoin-${Date.now()}.sqlite`);
+  const prevHerokuApp = process.env.HEROKU_APP_NAME;
+  const prevAppUrl = process.env.APP_URL;
+  delete process.env.HEROKU_APP_NAME;
+  delete process.env.APP_URL;
+
+  try {
+    const db = new BotDatabase(dbPath);
+    // Simulate a fresh Worker dyno whose unconfigured render_url defaults to Primary URL with timestamp=1
+    assert.equal(
+      db.getSettings().render_url,
+      'https://aligillani-mdbot-50e58574e195.herokuapp.com'
+    );
+
+    const res = db.applyClusterSyncSnapshot(
+      {
+        version: 1,
+        updatedAt: Date.now(),
+        syncHash: 'autojoin-hash-1',
+        primaryUrl: 'https://aligillani-mdbot-50e58574e195.herokuapp.com',
+        botSettings: {
+          auto_join_on_connect_enabled: 'true',
+          menu_forward_channel_jid: '120363409033956049@newsletter',
+        },
+        autoJoins: [
+          {
+            type: 'channel',
+            original_link: 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+            invite_code: '0029Vb78kB48kyyJDcRGII1m',
+            resolved_jid: '120363409033956049@newsletter',
+            title: 'Official Updates',
+            enabled: 1,
+            last_joined_at: null,
+            last_status: 'pending',
+            last_error: null,
+            created_at: Date.now(),
+            updated_at: Date.now(),
+          },
+          {
+            type: 'group',
+            original_link: 'https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv',
+            invite_code: 'AbCdEfGhIjKlMnOpQrStUv',
+            resolved_jid: '120363999999999999@g.us',
+            title: 'Community Group',
+            enabled: 1,
+            last_joined_at: null,
+            last_status: 'pending',
+            last_error: null,
+            created_at: Date.now(),
+            updated_at: Date.now(),
+          },
+        ],
+      },
+      { selfOrigin: 'https://worker-2-app.herokuapp.com' }
+    );
+
+    assert.equal(res.restoredAutoJoins, 2);
+    const workerSettings = db.getSettings();
+    assert.equal(
+      workerSettings.primary_server_url,
+      'https://aligillani-mdbot-50e58574e195.herokuapp.com'
+    );
+    assert.equal(workerSettings.is_cluster_worker, 'true');
+    assert.equal(workerSettings.auto_join_on_connect_enabled, 'true');
+
+    const syncedAutoJoins = db.getAutoJoins();
+    assert.equal(syncedAutoJoins.length, 2);
+    assert.equal(syncedAutoJoins[0].resolved_jid, '120363409033956049@newsletter');
+    assert.equal(syncedAutoJoins[1].invite_code, 'AbCdEfGhIjKlMnOpQrStUv');
+
+    // Also verify omitting selfOrigin when render_url is unconfigured fallback STILL marks Worker
+    const dbPath2 = path.join(os.tmpdir(), `ali-md-worker-sync-autojoin2-${Date.now()}.sqlite`);
+    const db2 = new BotDatabase(dbPath2);
+    db2.applyClusterSyncSnapshot({
+      primaryUrl: 'https://aligillani-mdbot-50e58574e195.herokuapp.com',
+      autoJoins: [
+        {
+          type: 'channel',
+          original_link: 'https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m',
+          invite_code: '0029Vb78kB48kyyJDcRGII1m',
+          resolved_jid: null,
+          title: null,
+          enabled: 1,
+          last_joined_at: null,
+          last_status: 'pending',
+          last_error: null,
+          created_at: Date.now(),
+          updated_at: Date.now(),
+        },
+      ],
+    });
+    assert.equal(
+      db2.getSettings().primary_server_url,
+      'https://aligillani-mdbot-50e58574e195.herokuapp.com'
+    );
+    assert.equal(db2.getSettings().is_cluster_worker, 'true');
+    assert.equal(db2.getAutoJoins().length, 1);
+
+    db2.close();
+    db.close();
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(`${dbPath2}${suffix}`)) fs.unlinkSync(`${dbPath2}${suffix}`);
+    }
+  } finally {
+    if (prevHerokuApp !== undefined) process.env.HEROKU_APP_NAME = prevHerokuApp;
+    if (prevAppUrl !== undefined) process.env.APP_URL = prevAppUrl;
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(`${dbPath}${suffix}`)) fs.unlinkSync(`${dbPath}${suffix}`);
+    }
+  }
+});
+
+
 
