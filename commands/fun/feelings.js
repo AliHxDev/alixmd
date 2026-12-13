@@ -114,7 +114,7 @@ function emotion(pattern, aliases, category, emoji, caption) {
             if (r.anime) cap += `\n📺 ${String(r.anime).slice(0, 80)}`;
             if (r.artist) cap += `\n🎨 ${String(r.artist).slice(0, 60)}`;
 
-            return conn.sendMessage(
+            return await conn.sendMessage(
                 ctx.from,
                 buildBaileysGifMessage(r.media, cap, mentions),
                 { quoted: mek }
@@ -122,6 +122,9 @@ function emotion(pattern, aliases, category, emoji, caption) {
 
         } catch (e) {
             console.warn(`[feelings] ${pattern}:`, e.message);
+            if (/rate[-_\s]?overlimit|rate[-_\s]?limit|\b429\b/i.test(String(e?.message || ''))) {
+                return ctx.reply('⏳ WhatsApp temporarily rate-limited this request. Please wait 3–5 seconds and try again.');
+            }
             return ctx.reply(`❌ ${caption} GIF unavailable right now. Please try again.`);
         }
     });
@@ -292,13 +295,16 @@ cmd({
         if (r.anime) cap += `\n📺 ${String(r.anime).slice(0, 80)}`;
         if (r.artist) cap += `\n🎨 ${String(r.artist).slice(0, 60)}`;
 
-        return conn.sendMessage(
+        return await conn.sendMessage(
             ctx.from,
             buildBaileysGifMessage(r.media, cap, mentions),
             { quoted: mek }
         );
 
     } catch (e) {
+        if (/rate[-_\s]?overlimit|rate[-_\s]?limit|\b429\b/i.test(String(e?.message || ''))) {
+            return ctx.reply('⏳ WhatsApp temporarily rate-limited this request. Please wait 3–5 seconds and try again.');
+        }
         return ctx.reply('❌ GIF unavailable right now. Please try again.');
     }
 });

@@ -93,14 +93,27 @@ async (sock, mek, m, { from, reply, text, isGroup, sender, args, pushname, isRep
         // ============================================
 
         let ppUrl = null;
+        const isRateLimitErr = (err) =>
+            err?.output?.statusCode === 429 ||
+            err?.data === 429 ||
+            /rate[-_\s]?overlimit|rate[-_\s]?limit|too many requests|\b429\b/i.test(String(err?.message || ''));
         try {
             ppUrl = await sock.profilePictureUrl(target, 'image');
         } catch (e) {
-            // Try with participant format
+            if (isRateLimitErr(e)) {
+                return reply(`⏳ WhatsApp temporarily rate-limited profile picture lookup. Please wait a few seconds and try again.`);
+            }
+            const participantJid = target.includes('@') ? target : `${target}@s.whatsapp.net`;
             try {
-                const participantJid = target.includes('@') ? target : `${target}@s.whatsapp.net`;
-                ppUrl = await sock.profilePictureUrl(participantJid, 'image');
+                if (participantJid !== target) {
+                    ppUrl = await sock.profilePictureUrl(participantJid, 'image');
+                } else {
+                    ppUrl = await sock.profilePictureUrl(target, 'preview');
+                }
             } catch (e2) {
+                if (isRateLimitErr(e2)) {
+                    return reply(`⏳ WhatsApp temporarily rate-limited profile picture lookup. Please wait a few seconds and try again.`);
+                }
                 return reply(`🌸 No profile picture found for *${displayName}* ${displayNumber ? `(${displayNumber})` : ''} 💕`);
             }
         }
@@ -139,10 +152,13 @@ ${displayNumber ? `│  ✿ 📱 *Number:* ${displayNumber}` : ''}
         // ── Reaction ──
         await sock.sendMessage(from, {
             react: { text: '💖', key: mek.key }
-        });
+        }).catch(() => {});
 
     } catch (err) {
         console.error('🌸 GetPP Error:', err);
+        if (err?.output?.statusCode === 429 || err?.data === 429 || /rate[-_\s]?overlimit|rate[-_\s]?limit|\b429\b/i.test(String(err?.message || ''))) {
+            return reply(`⏳ WhatsApp temporarily rate-limited this request. Please wait a few seconds and try again.`);
+        }
         reply(`🌸 Failed to fetch profile picture.\nError: ${err.message || 'Unknown error'} 💕`);
     }
 });
@@ -175,15 +191,20 @@ async (sock, mek, m, { from, reply, isGroup, groupName, participants, isOwner })
         const total = participants.length;
 
         for (const participant of participants) {
+            const pJid = typeof participant === 'string' ? participant : (participant?.id || participant?.jid || '');
+            if (!pJid) continue;
             try {
-                const pp = await sock.profilePictureUrl(participant, 'image');
+                const pp = await sock.profilePictureUrl(pJid, 'image');
                 if (pp) {
-                    const name = await sock.getName(participant);
-                    ppList += `👤 ${name || participant.split('@')[0]}\n📸 ${pp}\n\n`;
+                    const name = await sock.getName(pJid);
+                    ppList += `👤 ${name || pJid.split('@')[0]}\n📸 ${pp}\n\n`;
                     count++;
                 }
+                await new Promise((r) => setTimeout(r, 250));
             } catch (e) {
-                // Skip if no PP
+                if (e?.output?.statusCode === 429 || e?.data === 429 || /rate[-_\s]?overlimit/i.test(String(e?.message || ''))) {
+                    break;
+                }
             }
         }
 
@@ -259,6 +280,9 @@ async (sock, mek, m, { from, reply, text, sender, isOwner, isCreator, isReply, q
         try {
             ppUrl = await sock.profilePictureUrl(target, 'image');
         } catch (e) {
+            if (e?.output?.statusCode === 429 || e?.data === 429 || /rate[-_\s]?overlimit|rate[-_\s]?limit|\b429\b/i.test(String(e?.message || ''))) {
+                return reply(`⏳ WhatsApp temporarily rate-limited profile picture lookup. Please wait a few seconds and try again.`);
+            }
             return reply(`🌸 No profile picture found! 💕`);
         }
 
@@ -280,10 +304,13 @@ async (sock, mek, m, { from, reply, text, sender, isOwner, isCreator, isReply, q
 
         await sock.sendMessage(from, {
             react: { text: "💖", key: mek.key }
-        });
+        }).catch(() => {});
 
     } catch (err) {
         console.error('🌸 SavePP Error:', err);
+        if (err?.output?.statusCode === 429 || err?.data === 429 || /rate[-_\s]?overlimit|rate[-_\s]?limit|\b429\b/i.test(String(err?.message || ''))) {
+            return reply(`⏳ WhatsApp temporarily rate-limited this request. Please wait a few seconds and try again.`);
+        }
         reply(`🌸 Error: ${err.message} 💕`);
     }
 });

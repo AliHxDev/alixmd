@@ -60,6 +60,11 @@ import {
   isBotGroupAdmin,
   isGroupAdminProtectedCommand,
   invalidateGroupMetadataCache,
+  getCachedGroupMetadata,
+  primeGroupMetadataCache,
+  patchGroupMetadataCache,
+  patchGroupMetadataParticipantsCache,
+  getCachedProfilePictureUrl,
 } from '../bot/folderCommandExecutor.ts';
 import {
   buildTenantBrandConfig,
@@ -256,6 +261,8 @@ import {
   evaluateMemoryPressureLevel,
   BoundedTtlCache,
   selectEssentialAuthFileNames,
+  isRateOverlimitError,
+  retryOnRateOverlimit,
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 import { keepAliveService, isPlaceholderUrl } from './keepAlive.ts';
@@ -1145,8 +1152,8 @@ class WhatsAppService {
   private primaryWatchdogProbeFailures = 0;
   private secondaryWatchdogProbeFailures = new Map<string, number>();
   // Shared zero-timer bounded caches for Baileys sockets (prevents per-socket NodeCache intervals & heap leaks)
-  private baileysMsgRetryCache = new BoundedTtlCache<number>({ maxEntries: 250, ttlMs: 5 * 60 * 1000 });
-  private baileysUserDevicesCache = new BoundedTtlCache<any>({ maxEntries: 250, ttlMs: 10 * 60 * 1000 });
+  private baileysMsgRetryCache = new BoundedTtlCache<number>({ maxEntries: 300, ttlMs: 5 * 60 * 1000 });
+  private baileysUserDevicesCache = new BoundedTtlCache<any>({ maxEntries: 1500, ttlMs: 25 * 60 * 1000 });
   private baileysPlaceholderResendCache = new BoundedTtlCache<any>({ maxEntries: 150, ttlMs: 10 * 60 * 1000 });
   private baileysCallOfferCache = new BoundedTtlCache<any>({ maxEntries: 100, ttlMs: 5 * 60 * 1000 });
   private trackedSignalKeyCaches = new Set<BoundedTtlCache<any>>();
@@ -6426,6 +6433,7 @@ class WhatsAppService {
   private attachOutgoingRetryCache(sock: WASocket | null | undefined): void {
     if (!sock || (sock as any).__outgoingRetryCacheAttached) return;
     (sock as any).__outgoingRetryCacheAttached = true;
+    (sock as any).__rateLimitGuarded = true;
     try {
       const ws = (sock as any).ws;
       if (ws && typeof ws.on === 'function' && !(ws as any).__safeErrGuard) {
@@ -6433,9 +6441,53 @@ class WhatsAppService {
         ws.on('error', () => {});
       }
     } catch {}
+    const origGroupMetadata =
+      typeof (sock as any).groupMetadata === 'function'
+        ? (sock as any).groupMetadata.bind(sock)
+        : null;
+    if (origGroupMetadata) {
+      (sock as any).__rawGroupMetadata = origGroupMetadata;
+      (sock as any).groupMetadata = async (jid: string) => getCachedGroupMetadata(sock, jid);
+    }
+    const origProfilePictureUrl =
+      typeof (sock as any).profilePictureUrl === 'function'
+        ? (sock as any).profilePictureUrl.bind(sock)
+        : null;
+    if (origProfilePictureUrl) {
+      (sock as any).__rawProfilePictureUrl = origProfilePictureUrl;
+      (sock as any).profilePictureUrl = async (jid: string, type: 'image' | 'preview' = 'image', timeoutMs?: number) =>
+        getCachedProfilePictureUrl(sock, jid, type, timeoutMs);
+    }
     const origSend = sock.sendMessage.bind(sock);
     (sock as any).sendMessage = async (jid: string, content: any, options?: any) => {
-      const sent = await origSend(jid, content, options);
+      const isDecorativeReact = Boolean(
+        content &&
+          typeof content === 'object' &&
+          content.react &&
+          !content.text &&
+          !content.image &&
+          !content.video &&
+          !content.audio &&
+          !content.document &&
+          !content.sticker
+      );
+      let sent: any;
+      if (isDecorativeReact) {
+        try {
+          sent = await origSend(jid, content, options);
+        } catch (reactErr) {
+          if (isRateOverlimitError(reactErr)) {
+            return undefined;
+          }
+          throw reactErr;
+        }
+      } else {
+        sent = await retryOnRateOverlimit(() => origSend(jid, content, options), {
+          maxRetries: 2,
+          baseDelayMs: 1200,
+          maxDelayMs: 4500,
+        });
+      }
       try {
         if (sent?.key?.id && sent?.message) {
           cacheIncomingMessage(sent);
@@ -6446,7 +6498,11 @@ class WhatsAppService {
     const origRelay = typeof sock.relayMessage === 'function' ? sock.relayMessage.bind(sock) : null;
     if (origRelay) {
       (sock as any).relayMessage = async (jid: string, message: any, opts?: any) => {
-        const msgId = await origRelay(jid, message, opts);
+        const msgId = await retryOnRateOverlimit(() => origRelay(jid, message, opts), {
+          maxRetries: 2,
+          baseDelayMs: 1200,
+          maxDelayMs: 4500,
+        });
         try {
           if (msgId && message && !message.protocolMessage && !message.reactionMessage) {
             cacheIncomingMessage({
@@ -7174,6 +7230,7 @@ class WhatsAppService {
       // Use makeCacheableSignalKeyStore to prevent signal key caching desyncs
       // Skip heavy RECENT/PUSH_NAME/STATUS history blobs (keep INITIAL_BOOTSTRAP for LID mappings)
       // so newly paired devices respond to .menu immediately without a 20s sync storm!
+      let primarySockRef: WASocket | null = null;
       const sock = makeWASocket({
         version: waVersion,
         auth: {
@@ -7197,8 +7254,11 @@ class WhatsAppService {
         userDevicesCache: this.baileysUserDevicesCache,
         placeholderResendCache: this.baileysPlaceholderResendCache,
         callOfferCache: this.baileysCallOfferCache,
+        cachedGroupMetadata: async (jid: string) =>
+          (await getCachedGroupMetadata(primarySockRef, jid).catch(() => undefined)) || undefined,
         getMessage: async (key: any) => getBaileysMessageForRetry(key),
       });
+      primarySockRef = sock;
 
       (sock as any).__isAndroidCompanion = isAndroidCompanionMode(companionMode);
       this.attachOutgoingRetryCache(sock);
@@ -11386,9 +11446,24 @@ class WhatsAppService {
       (sock as any).__messageHandlerAttached = true;
       if (!(sock as any).__groupHooksAttached) {
         (sock as any).__groupHooksAttached = true;
+        sock.ev.on('groups.upsert', (groups: any[]) => {
+          if (!Array.isArray(groups)) return;
+          for (const g of groups) {
+            primeGroupMetadataCache(g);
+          }
+        });
+        sock.ev.on('groups.update', (updates: any[]) => {
+          if (!Array.isArray(updates)) return;
+          for (const u of updates) {
+            patchGroupMetadataCache(u);
+          }
+        });
         sock.ev.on('group-participants.update', (update: any) => {
           const groupId = String(update?.id || '');
           const action = String(update?.action || '');
+          if (groupId && action && Array.isArray(update?.participants)) {
+            patchGroupMetadataParticipantsCache(groupId, action, update.participants);
+          }
           const participantsKey = Array.isArray(update?.participants)
             ? update.participants
                 .map((p: any) => (typeof p === 'string' ? p : p?.id || p?.jid || ''))
@@ -13952,6 +14027,7 @@ class WhatsAppService {
       };
 
       const secCompanionMode = readCompanionMode(activeDir);
+      let secSockRef: WASocket | null = null;
       const liveSock: WASocket = makeWASocket({
         version: waVersion,
         auth: {
@@ -13974,8 +14050,11 @@ class WhatsAppService {
         userDevicesCache: this.baileysUserDevicesCache,
         placeholderResendCache: this.baileysPlaceholderResendCache,
         callOfferCache: this.baileysCallOfferCache,
+        cachedGroupMetadata: async (jid: string) =>
+          (await getCachedGroupMetadata(secSockRef, jid).catch(() => undefined)) || undefined,
         getMessage: async (key: any) => getBaileysMessageForRetry(key),
       });
+      secSockRef = liveSock;
 
       (liveSock as any).__isAndroidCompanion = isAndroidCompanionMode(secCompanionMode);
       this.attachOutgoingRetryCache(liveSock);

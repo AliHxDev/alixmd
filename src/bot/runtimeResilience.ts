@@ -675,3 +675,328 @@ export function selectEssentialAuthFileNames(
   return kept;
 }
 
+/**
+ * Detects WhatsApp / Baileys / Boom / HTTP 429 `rate-overlimit` errors across all common
+ * error object shapes (Boom output.statusCode, stanza data=429, axios response.status, message text).
+ */
+export function isRateOverlimitError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof err === 'string') {
+    return /rate[-_\s]?overlimit|rate[-_\s]?limit|too many requests|\b429\b/i.test(err);
+  }
+  if (typeof err !== 'object') return false;
+  const e = err as Record<string, any>;
+  if (
+    e.output?.statusCode === 429 ||
+    e.statusCode === 429 ||
+    e.status === 429 ||
+    e.data === 429 ||
+    e.data?.statusCode === 429 ||
+    e.data?.code === 429 ||
+    String(e.data?.attrs?.code || '') === '429' ||
+    e.response?.status === 429
+  ) {
+    return true;
+  }
+  const combined = `${e.message || ''} ${e.output?.payload?.message || ''} ${e.output?.payload?.error || ''} ${typeof e.data === 'string' ? e.data : ''}`;
+  return /rate[-_\s]?overlimit|rate[-_\s]?limit|too many requests|\b429\b/i.test(combined);
+}
+
+/**
+ * Distinguishes genuine "user has no public profile picture" errors (401/404/item-not-found/not-authorized)
+ * from transient network or rate-overlimit errors so callers never retry 404s or misreport 429s as "no DP".
+ */
+export function isProfilePicUnavailableError(err: unknown): boolean {
+  if (!err || isRateOverlimitError(err)) return false;
+  const e = typeof err === 'object' ? (err as Record<string, any>) : null;
+  const code = e?.output?.statusCode ?? e?.statusCode ?? e?.data ?? e?.status;
+  if (code === 401 || code === 404 || code === 403) {
+    return true;
+  }
+  const msg = typeof err === 'string' ? err : `${e?.message || ''} ${e?.output?.payload?.message || ''}`;
+  return /item-not-found|not-authorized|picture-not-found|no profile picture|privacy/i.test(msg);
+}
+
+export interface RetryRateOverlimitOptions {
+  maxRetries?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  jitterFn?: () => number;
+  onRetry?: (attempt: number, delayMs: number, err: unknown) => void;
+}
+
+const defaultSleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    if (typeof (t as any)?.unref === 'function') (t as any).unref();
+  });
+
+/**
+ * Retries an async WhatsApp IQ / send operation ONLY when it fails with `429 rate-overlimit`,
+ * using bounded exponential backoff + jitter. Non-429 errors propagate immediately with 0ms delay.
+ */
+export async function retryOnRateOverlimit<T>(
+  task: () => Promise<T>,
+  options?: RetryRateOverlimitOptions
+): Promise<T> {
+  const maxRetries = Math.max(0, Math.floor(options?.maxRetries ?? 2));
+  const baseDelayMs = Math.max(50, Math.floor(options?.baseDelayMs ?? 1100));
+  const maxDelayMs = Math.max(baseDelayMs, Math.floor(options?.maxDelayMs ?? 4800));
+  const sleepFn = options?.sleep ?? defaultSleep;
+  const jitterFn = options?.jitterFn ?? (() => Math.random());
+
+  let attempt = 0;
+  while (true) {
+    try {
+      return await task();
+    } catch (err) {
+      if (attempt >= maxRetries || !isRateOverlimitError(err)) {
+        throw err;
+      }
+      const expDelay = baseDelayMs * Math.pow(2, attempt);
+      const jitter = Math.floor(Math.max(0, Math.min(1, jitterFn())) * 400);
+      const delayMs = Math.min(maxDelayMs, expDelay + jitter);
+      attempt++;
+      try {
+        options?.onRetry?.(attempt, delayMs, err);
+      } catch {}
+      await sleepFn(delayMs);
+    }
+  }
+}
+
+/**
+ * Applies partial `groups.update` fields onto a cached GroupMetadata object without invalidating
+ * the cache and forcing an immediate `groupMetadata` IQ on the next message.
+ */
+export function patchCachedGroupMetadataFields<T extends Record<string, any>>(
+  existing: T | null | undefined,
+  update: Record<string, any> | null | undefined
+): T | null {
+  if (!existing || typeof existing !== 'object') return null;
+  if (!update || typeof update !== 'object') return existing;
+  const next: Record<string, any> = { ...existing };
+  const copyKeys = [
+    'subject',
+    'subjectOwner',
+    'subjectTime',
+    'desc',
+    'descId',
+    'restrict',
+    'announce',
+    'ephemeralDuration',
+    'addressingMode',
+    'joinApprovalMode',
+    'memberAddMode',
+    'size',
+  ];
+  for (const key of copyKeys) {
+    if (update[key] !== undefined) {
+      next[key] = update[key];
+    }
+  }
+  return next as T;
+}
+
+function normalizeParticipantId(raw: any): { id: string; num: string } {
+  const id = typeof raw === 'string' ? raw : String(raw?.id || raw?.jid || raw?.participant || '');
+  const num = id.split('@')[0].split(':')[0].replace(/\D/g, '');
+  return { id, num };
+}
+
+/**
+ * Updates cached group participants in-place on `group-participants.update` events (add/remove/promote/demote)
+ * so Baileys `cachedGroupMetadata` stays accurate without triggering a fresh network IQ burst.
+ */
+export function patchCachedGroupMetadataParticipants<T extends Record<string, any>>(
+  existing: T | null | undefined,
+  action: string | undefined,
+  rawParticipants: any[] | undefined
+): T | null {
+  if (!existing || typeof existing !== 'object' || !Array.isArray(existing.participants)) {
+    return null;
+  }
+  if (!action || !Array.isArray(rawParticipants) || rawParticipants.length === 0) {
+    return existing;
+  }
+
+  const normalizedAction = String(action).toLowerCase();
+  const targets = rawParticipants
+    .map((p) => {
+      const base = normalizeParticipantId(p);
+      const phoneNum = typeof p === 'object' && p?.phoneNumber
+        ? String(p.phoneNumber).split('@')[0].split(':')[0].replace(/\D/g, '')
+        : '';
+      return { ...base, phoneNum, raw: p };
+    })
+    .filter((t) => Boolean(t.id));
+
+  if (targets.length === 0) return existing;
+
+  const matchesTarget = (p: any, t: { id: string; num: string; phoneNum: string }): boolean => {
+    const pId = String(p?.id || '');
+    const pLid = String(p?.lid || '');
+    const pNum = pId.split('@')[0].split(':')[0].replace(/\D/g, '');
+    const pPhone = String(p?.phoneNumber || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+    return (
+      pId === t.id ||
+      (pLid && pLid === t.id) ||
+      Boolean(t.num && (pNum === t.num || pPhone === t.num)) ||
+      Boolean(t.phoneNum && (pNum === t.phoneNum || pPhone === t.phoneNum))
+    );
+  };
+
+  let nextParticipants = existing.participants.map((p: any) => ({ ...p }));
+
+  if (normalizedAction === 'add') {
+    for (const t of targets) {
+      if (!nextParticipants.some((p: any) => matchesTarget(p, t))) {
+        const entry: Record<string, any> =
+          typeof t.raw === 'object' && t.raw
+            ? { admin: null, ...t.raw, id: t.id }
+            : { id: t.id, admin: null };
+        nextParticipants.push(entry);
+      }
+    }
+  } else if (normalizedAction === 'remove' || normalizedAction === 'leave') {
+    nextParticipants = nextParticipants.filter((p: any) => !targets.some((t) => matchesTarget(p, t)));
+  } else if (normalizedAction === 'promote') {
+    for (const p of nextParticipants) {
+      if (targets.some((t) => matchesTarget(p, t))) {
+        p.admin = 'admin';
+      }
+    }
+  } else if (normalizedAction === 'demote') {
+    for (const p of nextParticipants) {
+      if (targets.some((t) => matchesTarget(p, t))) {
+        p.admin = null;
+      }
+    }
+  } else {
+    return existing;
+  }
+
+  return {
+    ...existing,
+    participants: nextParticipants,
+    size: nextParticipants.length,
+  } as T;
+}
+
+interface ProfilePicEntry {
+  url: string | null;
+  expiresAt: number;
+}
+
+/**
+ * Bounded TTL cache + in-flight deduplicator + 429 cooldown for `sock.profilePictureUrl`.
+ * Prevents `.getpp`, welcome cards, and repeated profile checks from hammering WhatsApp's `picture` IQ.
+ */
+export class ProfilePictureCache {
+  private readonly entries = new Map<string, ProfilePicEntry>();
+  private readonly inFlight = new Map<string, Promise<string | undefined>>();
+  private readonly rateLimitUntil = new Map<string, number>();
+  private readonly maxEntries: number;
+  private readonly positiveTtlMs: number;
+  private readonly negativeTtlMs: number;
+  private readonly rateLimitCooldownMs: number;
+
+  constructor(options?: {
+    maxEntries?: number;
+    positiveTtlMs?: number;
+    negativeTtlMs?: number;
+    rateLimitCooldownMs?: number;
+  }) {
+    this.maxEntries = Math.max(32, Math.floor(options?.maxEntries ?? 300));
+    this.positiveTtlMs = Math.max(5_000, Math.floor(options?.positiveTtlMs ?? 5 * 60 * 1000));
+    this.negativeTtlMs = Math.max(5_000, Math.floor(options?.negativeTtlMs ?? 60 * 1000));
+    this.rateLimitCooldownMs = Math.max(1_000, Math.floor(options?.rateLimitCooldownMs ?? 15 * 1000));
+  }
+
+  public clear(): void {
+    this.entries.clear();
+    this.inFlight.clear();
+    this.rateLimitUntil.clear();
+  }
+
+  private setEntry(key: string, url: string | null, ttlMs: number, now: number): void {
+    if (this.entries.has(key)) this.entries.delete(key);
+    this.entries.set(key, { url, expiresAt: now + ttlMs });
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  public async getOrFetch(
+    key: string,
+    fetcher: () => Promise<string | undefined>,
+    options?: { now?: () => number; retryOptions?: RetryRateOverlimitOptions }
+  ): Promise<string | undefined> {
+    const nowFn = options?.now ?? Date.now;
+    const now = nowFn();
+
+    const cached = this.entries.get(key);
+    if (cached && cached.expiresAt > now) {
+      if (cached.url === null) {
+        throw new Error('item-not-found');
+      }
+      return cached.url;
+    }
+
+    const cooldownUntil = this.rateLimitUntil.get(key);
+    if (cooldownUntil && cooldownUntil > now) {
+      // Serve slightly stale cached URL during 429 cooldown if available
+      if (cached?.url) return cached.url;
+      throw new Error('rate-overlimit');
+    }
+
+    const existingFlight = this.inFlight.get(key);
+    if (existingFlight) return existingFlight;
+
+    const task = (async () => {
+      try {
+        const url = await retryOnRateOverlimit(fetcher, {
+          maxRetries: 2,
+          baseDelayMs: 900,
+          maxDelayMs: 3200,
+          ...(options?.retryOptions || {}),
+        });
+        const doneAt = nowFn();
+        this.rateLimitUntil.delete(key);
+        if (url && typeof url === 'string') {
+          this.setEntry(key, url, this.positiveTtlMs, doneAt);
+          return url;
+        }
+        this.setEntry(key, null, this.negativeTtlMs, doneAt);
+        return undefined;
+      } catch (err) {
+        const errAt = nowFn();
+        if (isProfilePicUnavailableError(err)) {
+          this.setEntry(key, null, this.negativeTtlMs, errAt);
+        } else if (isRateOverlimitError(err)) {
+          this.rateLimitUntil.set(key, errAt + this.rateLimitCooldownMs);
+          if (this.rateLimitUntil.size > this.maxEntries) {
+            const oldest = this.rateLimitUntil.keys().next().value;
+            if (oldest) this.rateLimitUntil.delete(oldest);
+          }
+          if (cached?.url) {
+            return cached.url;
+          }
+        }
+        throw err;
+      }
+    })().finally(() => {
+      if (this.inFlight.get(key) === task) {
+        this.inFlight.delete(key);
+      }
+    });
+
+    this.inFlight.set(key, task);
+    return task;
+  }
+}
+
+

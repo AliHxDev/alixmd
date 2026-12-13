@@ -29,7 +29,7 @@ import {
   shouldForwardCommandReply,
   shouldPreserveChannelData,
 } from './brandingSanitizer.ts';
-import { evaluateMemoryPressureLevel } from './runtimeResilience.ts';
+import { evaluateMemoryPressureLevel, isRateOverlimitError } from './runtimeResilience.ts';
 import {
   FEI_COMMANDS_CATALOG,
   FEI_MENU_SECTIONS,
@@ -3332,6 +3332,9 @@ export function handleCommand(
         if (typeof botDb !== 'undefined') {
           botDb.updateCommandError(dynamicCmd.id, errMsg);
         }
+        if (isRateOverlimitError(err)) {
+          return `⏳ WhatsApp temporarily rate-limited *${configuredPrefix}${dynamicCmd.name}*. Please wait 3–5 seconds and try again.`;
+        }
         return `⚠️ Error executing command *${configuredPrefix}${dynamicCmd.name}*:\n_${errMsg}_`;
       }
     })();
@@ -3395,6 +3398,9 @@ export function handleCommand(
       } catch (err: any) {
         const errMsg = err?.message || 'Command execution failed';
         console.error(`[FolderCommand:${cmd}]`, errMsg, err?.stack || '');
+        if (isRateOverlimitError(err)) {
+          return `⏳ WhatsApp temporarily rate-limited *${configuredPrefix}${cmd}*. Please wait 3–5 seconds and try again.`;
+        }
         return `⚠️ Error running *${configuredPrefix}${cmd}*:\n_${errMsg}_`;
       }
       if (dynamicCmd) {

@@ -16,7 +16,22 @@ import {
   evaluateMemoryPressureLevel,
   BoundedTtlCache,
   selectEssentialAuthFileNames,
+  isRateOverlimitError,
+  isProfilePicUnavailableError,
+  retryOnRateOverlimit,
+  patchCachedGroupMetadataFields,
+  patchCachedGroupMetadataParticipants,
+  ProfilePictureCache,
 } from './runtimeResilience.ts';
+import {
+  getCachedGroupMetadata,
+  primeGroupMetadataCache,
+  patchGroupMetadataCache,
+  patchGroupMetadataParticipantsCache,
+  invalidateGroupMetadataCache,
+  clearProfilePictureCache,
+  getCachedProfilePictureUrl,
+} from './folderCommandExecutor.ts';
 
 test('withTimeout resolves fast promises and rejects stalled promises cleanly', async () => {
   const fastResult = await withTimeout(Promise.resolve('ok'), 250, 'should not timeout');
@@ -458,6 +473,223 @@ test('selectEssentialAuthFileNames filters non-essential files and caps pre-keys
   assert.ok(!selected.includes('junk.json'));
   assert.ok(!selected.includes('random-temp.txt'));
 });
+
+test('isRateOverlimitError and isProfilePicUnavailableError distinguish 429 from 404/401 across Baileys shapes', () => {
+  assert.equal(isRateOverlimitError(new Error('rate-overlimit')), true);
+  assert.equal(isRateOverlimitError({ output: { statusCode: 429 }, message: 'Too Many Requests' }), true);
+  assert.equal(isRateOverlimitError({ data: 429 }), true);
+  assert.equal(isRateOverlimitError({ response: { status: 429 } }), true);
+  assert.equal(isRateOverlimitError(new Error('item-not-found')), false);
+  assert.equal(isRateOverlimitError({ output: { statusCode: 404 } }), false);
+
+  assert.equal(isProfilePicUnavailableError(new Error('item-not-found')), true);
+  assert.equal(isProfilePicUnavailableError({ output: { statusCode: 404 } }), true);
+  assert.equal(isProfilePicUnavailableError({ output: { statusCode: 401 }, message: 'not-authorized' }), true);
+  assert.equal(isProfilePicUnavailableError(new Error('rate-overlimit')), false);
+  assert.equal(isProfilePicUnavailableError({ output: { statusCode: 429 } }), false);
+});
+
+test('retryOnRateOverlimit retries transient 429 errors with backoff and never retries non-429 errors', async () => {
+  const delays: number[] = [];
+  let attempts = 0;
+  const result = await retryOnRateOverlimit(
+    async () => {
+      attempts++;
+      if (attempts < 3) {
+        const err: any = new Error('rate-overlimit');
+        err.data = 429;
+        throw err;
+      }
+      return 'delivered';
+    },
+    {
+      maxRetries: 2,
+      baseDelayMs: 500,
+      maxDelayMs: 3000,
+      jitterFn: () => 0.5,
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
+    }
+  );
+  assert.equal(result, 'delivered');
+  assert.equal(attempts, 3);
+  assert.deepEqual(delays, [700, 1200]);
+
+  // Non-429 error must throw immediately with 0 retries and 0 sleeps
+  let non429Attempts = 0;
+  const non429Delays: number[] = [];
+  await assert.rejects(
+    retryOnRateOverlimit(
+      async () => {
+        non429Attempts++;
+        throw new Error('item-not-found');
+      },
+      {
+        maxRetries: 2,
+        sleep: async (ms) => {
+          non429Delays.push(ms);
+        },
+      }
+    ),
+    /item-not-found/
+  );
+  assert.equal(non429Attempts, 1);
+  assert.equal(non429Delays.length, 0);
+});
+
+test('patchCachedGroupMetadataFields and patchCachedGroupMetadataParticipants keep group cache fresh without extra IQs', () => {
+  const base: Record<string, any> = {
+    id: '120363000001@g.us',
+    subject: 'Old Title',
+    participants: [
+      { id: '923001111111@s.whatsapp.net', admin: 'superadmin' },
+      { id: '222222222@lid', phoneNumber: '923002222222@s.whatsapp.net', admin: null },
+    ],
+    size: 2,
+  };
+
+  const renamed = patchCachedGroupMetadataFields(base, { subject: 'New Title', announce: true });
+  assert.equal(renamed?.subject, 'New Title');
+  assert.equal(renamed?.announce, true);
+
+  const afterAdd = patchCachedGroupMetadataParticipants(renamed, 'add', ['923003333333@s.whatsapp.net']);
+  assert.equal(afterAdd?.participants.length, 3);
+  assert.equal(afterAdd?.size, 3);
+
+  const afterPromote = patchCachedGroupMetadataParticipants(afterAdd, 'promote', ['222222222@lid']);
+  assert.equal(afterPromote?.participants.find((p: any) => p.id === '222222222@lid')?.admin, 'admin');
+
+  const afterDemote = patchCachedGroupMetadataParticipants(afterPromote, 'demote', ['923002222222@s.whatsapp.net']);
+  assert.equal(afterDemote?.participants.find((p: any) => p.id === '222222222@lid')?.admin, null);
+
+  const afterRemove = patchCachedGroupMetadataParticipants(afterDemote, 'remove', ['923003333333@s.whatsapp.net']);
+  assert.equal(afterRemove?.participants.length, 2);
+});
+
+test('ProfilePictureCache caches hits, deduplicates concurrent fetches, caches 404 negatives, and recovers from transient 429', async () => {
+  let now = 1_000_000;
+  const cache = new ProfilePictureCache({
+    positiveTtlMs: 60_000,
+    negativeTtlMs: 30_000,
+    rateLimitCooldownMs: 15_000,
+  });
+
+  // 1) Transient 429 succeeds on retry and caches positive URL for subsequent calls
+  let picFetches = 0;
+  const fetchFn = async () => {
+    picFetches++;
+    if (picFetches === 1) throw new Error('rate-overlimit');
+    return 'https://pps.whatsapp.net/dp1.jpg';
+  };
+  const [u1, u2] = await Promise.all([
+    cache.getOrFetch('v1|923001@s.whatsapp.net|image', fetchFn, {
+      now: () => now,
+      retryOptions: { sleep: async () => {}, jitterFn: () => 0 },
+    }),
+    cache.getOrFetch('v1|923001@s.whatsapp.net|image', fetchFn, {
+      now: () => now,
+      retryOptions: { sleep: async () => {}, jitterFn: () => 0 },
+    }),
+  ]);
+  assert.equal(u1, 'https://pps.whatsapp.net/dp1.jpg');
+  assert.equal(u2, 'https://pps.whatsapp.net/dp1.jpg');
+  assert.equal(picFetches, 2); // 1 fail + 1 retry, deduplicated across concurrent callers
+
+  // Next call within TTL hits cache with 0 network fetches
+  const u3 = await cache.getOrFetch('v1|923001@s.whatsapp.net|image', fetchFn, { now: () => now + 5_000 });
+  assert.equal(u3, 'https://pps.whatsapp.net/dp1.jpg');
+  assert.equal(picFetches, 2);
+
+  // 2) Negative 404 is cached so repeated lookups don't hammer WhatsApp
+  let missingFetches = 0;
+  const missingFn = async () => {
+    missingFetches++;
+    throw new Error('item-not-found');
+  };
+  await assert.rejects(
+    cache.getOrFetch('v1|923002@s.whatsapp.net|image', missingFn, { now: () => now }),
+    /item-not-found/
+  );
+  await assert.rejects(
+    cache.getOrFetch('v1|923002@s.whatsapp.net|image', missingFn, { now: () => now + 5_000 }),
+    /item-not-found/
+  );
+  assert.equal(missingFetches, 1);
+
+  // 3) Stale URL is served during 429 cooldown instead of failing
+  now += 70_000; // expire positive TTL
+  const staleRes = await cache.getOrFetch(
+    'v1|923001@s.whatsapp.net|image',
+    async () => {
+      throw new Error('rate-overlimit');
+    },
+    { now: () => now, retryOptions: { maxRetries: 0 } }
+  );
+  assert.equal(staleRes, 'https://pps.whatsapp.net/dp1.jpg');
+});
+
+test('Shared groupMetadata & profilePictureUrl helpers serve Baileys cache without recursion or redundant IQs', async () => {
+  const gid = '120363999888777@g.us';
+  invalidateGroupMetadataCache(gid);
+  clearProfilePictureCache();
+
+  let rawGroupCalls = 0;
+  const mockSock: any = {
+    user: { id: '923009999999:1@s.whatsapp.net' },
+    __rawGroupMetadata: async (id: string) => {
+      rawGroupCalls++;
+      return {
+        id,
+        subject: 'VIP Test Group',
+        participants: [{ id: '923009999999@s.whatsapp.net', admin: 'admin' }],
+      };
+    },
+    groupMetadata: async () => {
+      throw new Error('Should call __rawGroupMetadata to avoid wrapper recursion');
+    },
+    __rawProfilePictureUrl: async (jid: string) => `https://pps.whatsapp.net/${jid}.jpg`,
+  };
+
+  // First call fetches once via __rawGroupMetadata
+  const m1 = await getCachedGroupMetadata(mockSock, gid);
+  assert.equal(m1?.subject, 'VIP Test Group');
+  assert.equal(rawGroupCalls, 1);
+
+  // Subsequent calls (simulating Baileys cachedGroupMetadata on sendMessage + react) hit cache with 0 extra IQs
+  const m2 = await getCachedGroupMetadata(mockSock, gid);
+  assert.equal(m2?.subject, 'VIP Test Group');
+  assert.equal(rawGroupCalls, 1);
+
+  // Event updates mutate cache in-place without triggering a new IQ
+  patchGroupMetadataCache({ id: gid, subject: 'Updated VIP Group' });
+  patchGroupMetadataParticipantsCache(gid, 'add', ['923001234567@s.whatsapp.net']);
+  const m3 = await getCachedGroupMetadata(mockSock, gid);
+  assert.equal(m3?.subject, 'Updated VIP Group');
+  assert.equal(m3?.participants.length, 2);
+  assert.equal(rawGroupCalls, 1);
+
+  // primeGroupMetadataCache preloads a brand-new group with 0 IQs
+  const gid2 = '120363999888778@g.us';
+  invalidateGroupMetadataCache(gid2);
+  primeGroupMetadataCache({
+    id: gid2,
+    subject: 'Primed Group',
+    participants: [{ id: '923001111111@s.whatsapp.net', admin: null }],
+  });
+  const mPrimed = await getCachedGroupMetadata(mockSock, gid2);
+  assert.equal(mPrimed?.subject, 'Primed Group');
+  assert.equal(rawGroupCalls, 1);
+
+  // getCachedProfilePictureUrl uses __rawProfilePictureUrl and caches result
+  const p1 = await getCachedProfilePictureUrl(mockSock, '923001234567@s.whatsapp.net', 'image');
+  assert.equal(p1, 'https://pps.whatsapp.net/923001234567@s.whatsapp.net.jpg');
+
+  invalidateGroupMetadataCache(gid);
+  invalidateGroupMetadataCache(gid2);
+  clearProfilePictureCache();
+});
+
 
 
 
