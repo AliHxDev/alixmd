@@ -2099,6 +2099,12 @@ test('github-repo ignores nested volatile timestamps (session/worker updatedAt, 
     );
     assert.equal(vaultPutCount, 2, 'Real creds.json change must commit immediately');
     assert.equal(lkgPutCount, 1, 'Same-richness LKG commit should be throttled within 6h');
+    const baseline = svc.getLastPulledVaultSettingsBaseline();
+    assert.ok(baseline, 'Lightweight settings baseline should be populated after pushVault');
+    assert.equal(baseline?.botSettings?.bot_name, 'NESTED DEDUPE BOT');
+    assert.deepEqual(baseline?.knownWorkerUrls, ['https://w1.herokuapp.com']);
+    assert.deepEqual(baseline?.sessions, {});
+    assert.equal(baseline?.workerVaults, undefined);
   } finally {
     globalThis.fetch = originalFetch;
     for (const k of Object.keys(process.env)) {

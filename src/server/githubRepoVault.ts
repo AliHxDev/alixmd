@@ -515,7 +515,7 @@ export async function githubRepoPutFile(
         if (existing.sha) {
           bodyPayload.sha = existing.sha;
         }
-        const requestBodyJson = JSON.stringify(bodyPayload);
+        let requestBodyJson: string | null = JSON.stringify(bodyPayload);
         bodyPayload = null;
 
         const res = await fetch(putUrl, {
@@ -524,6 +524,7 @@ export async function githubRepoPutFile(
           body: requestBodyJson,
           signal: AbortSignal.timeout(timeoutMs),
         });
+        requestBodyJson = null;
 
         if (res.ok) {
           const resJson = (await res.json().catch(() => null)) as {

@@ -238,7 +238,7 @@ export function readContainerMemoryLimitDetails(options?: {
  */
 export function computeSafeV8OldSpaceMb(detectedRamMb: number): number {
   const ram = Math.max(512, Math.round(Number(detectedRamMb) || 512));
-  if (ram <= 640) return 240;
+  if (ram <= 640) return 272;
   if (ram <= 1280) return 560;
   if (ram <= 3072) return 1536;
   return Math.min(4096, Math.round(ram * 0.6));

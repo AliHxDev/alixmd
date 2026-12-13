@@ -1627,12 +1627,8 @@ apiRouter.get('/cluster/sync', requireClusterAuth, async (req: Request, res: Res
         },
       });
     }
-    const snapshot = botDb.getClusterSyncSnapshot(primaryUrl);
-    res.json({
-      success: true,
-      upToDate: false,
-      data: snapshot,
-    });
+    const { responseJson } = botDb.getClusterSyncResponseJson(primaryUrl);
+    res.status(200).type('application/json').send(responseJson);
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to build cluster sync snapshot' });
   }

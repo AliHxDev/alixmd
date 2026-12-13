@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { BotDatabase } from './db.ts';
+import { BotDatabase, isNodeLocalSettingKey } from './db.ts';
 
 test('BotDatabase initializes schema, seeds defaults, and performs command CRUD', () => {
   const tempDbPath = path.resolve(process.cwd(), 'temp_test_db_unit.sqlite');
@@ -1232,6 +1232,62 @@ test('applyClusterSyncSnapshot sets primary_server_url and replicates autoJoins 
   } finally {
     if (prevHerokuApp !== undefined) process.env.HEROKU_APP_NAME = prevHerokuApp;
     if (prevAppUrl !== undefined) process.env.APP_URL = prevAppUrl;
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(`${dbPath}${suffix}`)) fs.unlinkSync(`${dbPath}${suffix}`);
+    }
+  }
+});
+
+test('getClusterSyncResponseJson and compactedTenantSnapshotCache reuse cached strings and invalidate on writes', () => {
+  assert.equal(isNodeLocalSettingKey('multi_tenant_platform_snapshot_v1'), true);
+  const dbPath = path.join(os.tmpdir(), `ali-md-cache-test-${Date.now()}.sqlite`);
+  const db = new BotDatabase(dbPath);
+  try {
+    const bigDataUri = 'data:image/png;base64,' + 'A'.repeat(160 * 1024);
+    const snap1 = JSON.stringify({
+      v: 1,
+      updatedAt: 1000,
+      users: [{ id: 'u1', username: 'alice', email: 'a@test.com', password_hash: 'h', updated_at: 1000 }],
+      configs: [{ id: 'c1', user_id: 'u1', logo_url: bigDataUri, updated_at: 1000 }],
+      pages: [],
+      connections: [],
+    });
+    db.updateSetting('multi_tenant_platform_snapshot_v1', snap1, { timestamp: 1000 });
+
+    const vault1 = db.getSettingsSnapshotForSettingsVault(false);
+    const vault2 = db.getSettingsSnapshotForSettingsVault(false);
+    assert.ok(vault1.multi_tenant_platform_snapshot_v1);
+    assert.equal(vault1.multi_tenant_platform_snapshot_v1, vault2.multi_tenant_platform_snapshot_v1);
+    assert.ok(vault1.multi_tenant_platform_snapshot_v1.includes('"compactedMedia":true'));
+
+    const snap2 = JSON.stringify({
+      v: 1,
+      updatedAt: 2000,
+      users: [
+        { id: 'u1', username: 'alice', email: 'a@test.com', password_hash: 'h', updated_at: 1000 },
+        { id: 'u2', username: 'bob', email: 'b@test.com', password_hash: 'h2', updated_at: 2000 },
+      ],
+      configs: [],
+      pages: [],
+      connections: [],
+    });
+    db.updateSetting('multi_tenant_platform_snapshot_v1', snap2, { timestamp: 2000 });
+    const vault3 = db.getSettingsSnapshotForSettingsVault(false);
+    assert.ok(vault3.multi_tenant_platform_snapshot_v1.includes('"bob"'));
+
+    const firstResp = db.getClusterSyncResponseJson('https://primary-cache.herokuapp.com');
+    const secondResp = db.getClusterSyncResponseJson('https://primary-cache.herokuapp.com');
+    assert.equal(firstResp.responseJson, secondResp.responseJson);
+    const parsedFirst = JSON.parse(firstResp.responseJson);
+    assert.equal(parsedFirst.success, true);
+    assert.equal(parsedFirst.data.botSettings.multi_tenant_platform_snapshot_v1, undefined);
+
+    db.updateSetting('bot_name', 'CACHE INVALIDATED BOT');
+    const thirdResp = db.getClusterSyncResponseJson('https://primary-cache.herokuapp.com');
+    assert.notEqual(thirdResp.syncHash, firstResp.syncHash);
+    assert.equal(JSON.parse(thirdResp.responseJson).data.botSettings.bot_name, 'CACHE INVALIDATED BOT');
+  } finally {
+    db.close();
     for (const suffix of ['', '-wal', '-shm']) {
       if (fs.existsSync(`${dbPath}${suffix}`)) fs.unlinkSync(`${dbPath}${suffix}`);
     }

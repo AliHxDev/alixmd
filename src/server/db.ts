@@ -35,6 +35,7 @@ export const NODE_LOCAL_SETTING_KEYS = new Set<string>([
   'master_prompt_generated_at',
   'group_moderation_store_json',
   'bot_settings_timestamps_v1',
+  'multi_tenant_platform_snapshot_v1',
 ]);
 
 export function isNodeLocalSettingKey(key: string): boolean {
@@ -173,6 +174,8 @@ export class BotDatabase {
   private commandNameLookup: Map<string, DynamicCommandRecord> | null = null;
   private deletedCommandsCache: Set<string> | null = null;
   private clusterConfigSyncHashCache: string | null = null;
+  private clusterSyncSnapshotJsonCache: { key: string; syncHash: string; responseJson: string } | null = null;
+  private compactedTenantSnapshotCache: { allowLargePayload: boolean; maxBytes: number; compacted: string } | null = null;
   private commandsRevision = 1;
 
   public getCommandsRevision(): number {
@@ -185,6 +188,8 @@ export class BotDatabase {
     this.sessionPrefsCache.clear();
     this.deletedCommandsCache = null;
     this.clusterConfigSyncHashCache = null;
+    this.clusterSyncSnapshotJsonCache = null;
+    this.compactedTenantSnapshotCache = null;
   }
 
   public invalidateCommandCache(): void {
@@ -193,6 +198,7 @@ export class BotDatabase {
     this.commandNameLookup = null;
     this.deletedCommandsCache = null;
     this.clusterConfigSyncHashCache = null;
+    this.clusterSyncSnapshotJsonCache = null;
     this.commandsRevision++;
   }
 
@@ -239,11 +245,13 @@ export class BotDatabase {
       this.settingTimestampsCache = null;
       this.sessionPrefsCache.clear();
       this.clusterConfigSyncHashCache = null;
+      this.clusterSyncSnapshotJsonCache = null;
       if (aggressive) {
         this.commandsCache = null;
         this.enabledCommandsCache = null;
         this.commandNameLookup = null;
         this.deletedCommandsCache = null;
+        this.compactedTenantSnapshotCache = null;
       }
       this.db.exec('PRAGMA shrink_memory;');
       this.checkpointWal('PASSIVE');
@@ -1838,6 +1846,36 @@ export class BotDatabase {
     };
   }
 
+  public getClusterSyncResponseJson(primaryUrl?: string): { syncHash: string; responseJson: string } {
+    const syncHash = this.getClusterConfigSyncHash();
+    const cacheKey = `${primaryUrl || ''}:${syncHash}`;
+    if (
+      this.clusterSyncSnapshotJsonCache &&
+      this.clusterSyncSnapshotJsonCache.key === cacheKey &&
+      this.clusterSyncSnapshotJsonCache.syncHash === syncHash
+    ) {
+      return {
+        syncHash,
+        responseJson: this.clusterSyncSnapshotJsonCache.responseJson,
+      };
+    }
+    const snapshot = this.getClusterSyncSnapshot(primaryUrl);
+    const responseJson = JSON.stringify({
+      success: true,
+      upToDate: false,
+      data: snapshot,
+    });
+    this.clusterSyncSnapshotJsonCache = {
+      key: cacheKey,
+      syncHash: snapshot.syncHash,
+      responseJson,
+    };
+    return {
+      syncHash: snapshot.syncHash,
+      responseJson,
+    };
+  }
+
   public applyClusterSyncSnapshot(
     payload: Partial<ClusterSyncSnapshot>,
     options?: {
@@ -2116,6 +2154,10 @@ export class BotDatabase {
       }
     }
     this.clusterConfigSyncHashCache = null;
+    this.clusterSyncSnapshotJsonCache = null;
+    if (key === 'multi_tenant_platform_snapshot_v1') {
+      this.compactedTenantSnapshotCache = null;
+    }
     if (key.startsWith('session_prefs_')) {
       this.sessionPrefsCache.delete(key);
     }
@@ -2322,11 +2364,18 @@ export class BotDatabase {
         const localVal = getLocalRawValue(k);
 
         if (k === 'multi_tenant_platform_snapshot_v1') {
+          if (localVal && localVal === v) {
+            if (countTenantUsersInSnapshot(localVal) > 0) {
+              mergedTenantSnapshotForCallback = localVal;
+            }
+            continue;
+          }
           const mergedTenantJson = mergeTenantPlatformSnapshotJson(localVal, v, {
             allowDeletion: false,
           });
           if (mergedTenantJson && mergedTenantJson !== localVal) {
             upsertStmt.run(k, mergedTenantJson);
+            this.compactedTenantSnapshotCache = null;
             if (countTenantUsersInSnapshot(mergedTenantJson) > 0 && Math.max(kLocalTs, kIncTs) > 0) {
               mergedTs[k] = Math.max(kLocalTs, kIncTs);
             }
@@ -2430,6 +2479,8 @@ export class BotDatabase {
     this.settingTimestampsCache = null;
     this.sessionPrefsCache.clear();
     this.clusterConfigSyncHashCache = null;
+    this.clusterSyncSnapshotJsonCache = null;
+    this.compactedTenantSnapshotCache = null;
 
     // If a custom menu image was uploaded to /uploads/... and persisted as menu_image_data_uri,
     // recreate the file on disk so both WhatsApp menu commands and Admin Panel previews work after redeploy
@@ -2528,12 +2579,34 @@ export class BotDatabase {
         out.menu_image_data_uri = menuImgUri;
       }
     }
+    const maxTenantVaultBytes = allowLargePayload ? 2 * 1024 * 1024 : 120 * 1024;
+    if (
+      this.compactedTenantSnapshotCache &&
+      this.compactedTenantSnapshotCache.allowLargePayload === allowLargePayload &&
+      this.compactedTenantSnapshotCache.maxBytes === maxTenantVaultBytes
+    ) {
+      if (this.compactedTenantSnapshotCache.compacted) {
+        out.multi_tenant_platform_snapshot_v1 = this.compactedTenantSnapshotCache.compacted;
+      }
+      return out;
+    }
     const tenantSnap = this.getSetting('multi_tenant_platform_snapshot_v1');
     if (typeof tenantSnap === 'string' && tenantSnap.length > 0) {
-      out.multi_tenant_platform_snapshot_v1 = this.compactTenantSnapshotForVault(
-        tenantSnap,
-        allowLargePayload ? 2 * 1024 * 1024 : 120 * 1024
-      );
+      const compacted = this.compactTenantSnapshotForVault(tenantSnap, maxTenantVaultBytes);
+      out.multi_tenant_platform_snapshot_v1 = compacted;
+      if (!allowLargePayload || compacted.length <= 256 * 1024) {
+        this.compactedTenantSnapshotCache = {
+          allowLargePayload,
+          maxBytes: maxTenantVaultBytes,
+          compacted,
+        };
+      }
+    } else {
+      this.compactedTenantSnapshotCache = {
+        allowLargePayload,
+        maxBytes: maxTenantVaultBytes,
+        compacted: '',
+      };
     }
     return out;
   }

@@ -109,6 +109,14 @@ export function mergeTenantPlatformSnapshotJson(
   incomingRawJson?: string | null,
   options?: { allowDeletion?: boolean; now?: number }
 ): string {
+  if (
+    localRawJson &&
+    incomingRawJson &&
+    localRawJson === incomingRawJson &&
+    options?.now === undefined
+  ) {
+    return localRawJson;
+  }
   const now = options?.now ?? Date.now();
   const local = parseSnapshot(localRawJson);
   const incoming = parseSnapshot(incomingRawJson);

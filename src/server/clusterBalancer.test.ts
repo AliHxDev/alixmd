@@ -89,7 +89,7 @@ test('detectServerHardwareProfile auto-detects real Heroku dyno RAM and enforces
   assert.ok(heroku512WithLargeCgroup.criticalHeapMb <= 200);
 
   // 4c. computeSafeV8OldSpaceMb picks safe heap ceilings per dyno RAM tier
-  assert.equal(computeSafeV8OldSpaceMb(512), 240);
+  assert.equal(computeSafeV8OldSpaceMb(512), 272);
   assert.equal(computeSafeV8OldSpaceMb(1024), 560);
   assert.equal(computeSafeV8OldSpaceMb(2560), 1536);
 

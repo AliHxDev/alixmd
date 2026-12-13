@@ -1260,7 +1260,14 @@ export function mergeProtectedBotSettings(
   // 1. Protect multi-tenant Bot Creator accounts & configs
   const localTenantSnap = localMap.multi_tenant_platform_snapshot_v1;
   const remoteTenantSnap = remoteMap.multi_tenant_platform_snapshot_v1;
-  if (remoteTenantSnap && countTenantUsersInSnapshot(remoteTenantSnap) > 0 && !options?.explicitlyClearedAllTenants) {
+  if (localTenantSnap && remoteTenantSnap && localTenantSnap === remoteTenantSnap && !options?.explicitlyClearedAllTenants) {
+    merged.multi_tenant_platform_snapshot_v1 = localTenantSnap;
+    const ts = Math.max(
+      localTsMap.multi_tenant_platform_snapshot_v1 || 0,
+      remoteTsMap.multi_tenant_platform_snapshot_v1 || 0
+    );
+    if (ts > 0) mergedTs.multi_tenant_platform_snapshot_v1 = ts;
+  } else if (remoteTenantSnap && countTenantUsersInSnapshot(remoteTenantSnap) > 0 && !options?.explicitlyClearedAllTenants) {
     merged.multi_tenant_platform_snapshot_v1 = mergeTenantPlatformSnapshotJson(
       localTenantSnap,
       remoteTenantSnap,
@@ -1745,6 +1752,7 @@ export class SessionCloudSyncService {
   private explicitlyRemovedWorkerUrls = new Set<string>();
   private lastKnownWorkerVaultsGzip: Buffer | null = null;
   private lastPulledVaultGzip: Buffer | null = null;
+  private lastPulledVaultSettingsOnly: MultiSessionVault | null = null;
   private lastPulledSettingsVaultGzip: Buffer | null = null;
   private lastPulledVaultCompactedTrimmed = 0;
   private lastKnownOwnerUrl: string | null = null;
@@ -1800,6 +1808,18 @@ export class SessionCloudSyncService {
 
   private setLastPulledVaultCompressed(vault: MultiSessionVault | null): void {
     this.lastPulledVaultGzip = vault ? this.gzipObjectToOffHeapBuffer(vault) : null;
+    this.lastPulledVaultSettingsOnly = vault
+      ? {
+          version: vault.version ?? 1,
+          updatedAt: vault.updatedAt,
+          ownerUrl: vault.ownerUrl ?? null,
+          ownerAppName: vault.ownerAppName ?? null,
+          primaryPhone: vault.primaryPhone ?? null,
+          knownWorkerUrls: Array.isArray(vault.knownWorkerUrls) ? [...vault.knownWorkerUrls] : [],
+          sessions: {},
+          botSettings: vault.botSettings && typeof vault.botSettings === 'object' ? { ...vault.botSettings } : {},
+        }
+      : null;
   }
 
   private setLastPulledSettingsVaultCompressed(vault: SettingsVault | null): void {
@@ -1844,6 +1864,20 @@ export class SessionCloudSyncService {
 
   public getLastPulledVault(): MultiSessionVault | null {
     return this.gunzipOffHeapBuffer<MultiSessionVault>(this.lastPulledVaultGzip);
+  }
+
+  public getLastPulledVaultSettingsBaseline(): MultiSessionVault | null {
+    if (!this.lastPulledVaultSettingsOnly) return null;
+    return {
+      ...this.lastPulledVaultSettingsOnly,
+      sessions: {},
+      knownWorkerUrls: this.lastPulledVaultSettingsOnly.knownWorkerUrls
+        ? [...this.lastPulledVaultSettingsOnly.knownWorkerUrls]
+        : [],
+      botSettings: this.lastPulledVaultSettingsOnly.botSettings
+        ? { ...this.lastPulledVaultSettingsOnly.botSettings }
+        : {},
+    };
   }
 
   public getLastPulledSettingsVault(): SettingsVault | null {
@@ -2097,71 +2131,179 @@ export class SessionCloudSyncService {
     keyPrefix: string,
     payload: Record<string, unknown>
   ): string {
-    // Strip volatile timestamps (top-level updatedAt, per-session updatedAt, per-worker updatedAt,
-    // and volatile node-local timestamp keys) without copying large auth/credential strings.
-    const stablePayload: Record<string, unknown> = { ...payload };
-    delete stablePayload.updatedAt;
+    // Stream canonical SHA-256 chunks directly without cloning multi-MB session/worker maps
+    // or building a monolithic JSON string in V8 heap, while still ignoring volatile timestamps.
+    const hasher = crypto.createHash('sha256');
+    hasher.update(keyPrefix, 'utf8');
+    hasher.update(':', 'utf8');
 
-    if (stablePayload.sessions && typeof stablePayload.sessions === 'object') {
-      const normSessions: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(stablePayload.sessions as Record<string, any>)) {
-        if (v && typeof v === 'object') {
-          normSessions[k] = { ...v, updatedAt: 0 };
-        }
+    const streamValue = (val: unknown): void => {
+      if (val === null || val === undefined) {
+        hasher.update('null', 'utf8');
+        return;
       }
-      stablePayload.sessions = normSessions;
-    }
-
-    if (stablePayload.workerVaults && typeof stablePayload.workerVaults === 'object') {
-      const normWorkers: Record<string, unknown> = {};
-      for (const [wk, wv] of Object.entries(stablePayload.workerVaults as Record<string, any>)) {
-        if (!wv || typeof wv !== 'object') continue;
-        const normWSess: Record<string, unknown> = {};
-        if (wv.sessions && typeof wv.sessions === 'object') {
-          for (const [sk, sv] of Object.entries(wv.sessions as Record<string, any>)) {
-            if (sv && typeof sv === 'object') {
-              normWSess[sk] = { ...sv, updatedAt: 0 };
-            }
+      const t = typeof val;
+      if (t === 'string' || t === 'number' || t === 'boolean') {
+        hasher.update(JSON.stringify(val), 'utf8');
+        return;
+      }
+      if (Array.isArray(val)) {
+        hasher.update('[', 'utf8');
+        for (let i = 0; i < val.length; i++) {
+          if (i > 0) hasher.update(',', 'utf8');
+          const el = val[i];
+          if (el === undefined || typeof el === 'function' || typeof el === 'symbol') {
+            hasher.update('null', 'utf8');
+          } else {
+            streamValue(el);
           }
         }
-        normWorkers[wk] = { ...wv, updatedAt: 0, sessions: normWSess };
+        hasher.update(']', 'utf8');
+        return;
       }
-      stablePayload.workerVaults = normWorkers;
-    }
-
-    if (stablePayload.settingTimestamps && typeof stablePayload.settingTimestamps === 'object') {
-      const cleanTs: Record<string, unknown> = {
-        ...(stablePayload.settingTimestamps as Record<string, unknown>),
-      };
-      delete cleanTs.last_cluster_sync_at;
-      delete cleanTs.master_prompt_generated_at;
-      stablePayload.settingTimestamps = cleanTs;
-    }
-
-    if (stablePayload.botSettings && typeof stablePayload.botSettings === 'object') {
-      const origSettings = stablePayload.botSettings as Record<string, string>;
-      if ('last_cluster_sync_at' in origSettings || 'bot_settings_timestamps_v1' in origSettings) {
-        const cleanSettings: Record<string, string> = { ...origSettings };
-        delete cleanSettings.last_cluster_sync_at;
-        if (typeof cleanSettings.bot_settings_timestamps_v1 === 'string') {
-          try {
-            const tsObj = JSON.parse(cleanSettings.bot_settings_timestamps_v1);
-            if (tsObj && typeof tsObj === 'object') {
-              delete tsObj.last_cluster_sync_at;
-              delete tsObj.master_prompt_generated_at;
-              cleanSettings.bot_settings_timestamps_v1 = JSON.stringify(tsObj);
-            }
-          } catch {}
+      if (t === 'object') {
+        const obj = val as Record<string, unknown>;
+        hasher.update('{', 'utf8');
+        let first = true;
+        for (const k of Object.keys(obj)) {
+          const propVal = obj[k];
+          if (propVal === undefined || typeof propVal === 'function' || typeof propVal === 'symbol') {
+            continue;
+          }
+          if (!first) hasher.update(',', 'utf8');
+          first = false;
+          hasher.update(JSON.stringify(k), 'utf8');
+          hasher.update(':', 'utf8');
+          streamValue(propVal);
         }
-        stablePayload.botSettings = cleanSettings;
+        hasher.update('}', 'utf8');
+        return;
+      }
+      hasher.update('null', 'utf8');
+    };
+
+    const streamObjectExcluding = (
+      obj: Record<string, unknown>,
+      overrideProp: (k: string, v: unknown) => { skip?: boolean; value?: unknown }
+    ): void => {
+      hasher.update('{', 'utf8');
+      let first = true;
+      for (const k of Object.keys(obj).sort()) {
+        const rawV = obj[k];
+        if (rawV === undefined || typeof rawV === 'function' || typeof rawV === 'symbol') continue;
+        const decision = overrideProp(k, rawV);
+        if (decision.skip) continue;
+        if (!first) hasher.update(',', 'utf8');
+        first = false;
+        hasher.update(JSON.stringify(k), 'utf8');
+        hasher.update(':', 'utf8');
+        streamValue(decision.value !== undefined ? decision.value : rawV);
+      }
+      hasher.update('}', 'utf8');
+    };
+
+    const streamNormalizedSessionMap = (sessionsObj: Record<string, any>): void => {
+      hasher.update('{', 'utf8');
+      let first = true;
+      for (const sk of Object.keys(sessionsObj).sort()) {
+        const sv = sessionsObj[sk];
+        if (!sv || typeof sv !== 'object') continue;
+        if (!first) hasher.update(',', 'utf8');
+        first = false;
+        hasher.update(JSON.stringify(sk), 'utf8');
+        hasher.update(':', 'utf8');
+        streamObjectExcluding(sv as Record<string, unknown>, (k, v) =>
+          k === 'updatedAt' ? { value: 0 } : { value: v }
+        );
+      }
+      hasher.update('}', 'utf8');
+    };
+
+    hasher.update('{', 'utf8');
+    let firstTop = true;
+    for (const topKey of Object.keys(payload).sort()) {
+      if (topKey === 'updatedAt') continue;
+      const topVal = payload[topKey];
+      if (topVal === undefined || typeof topVal === 'function' || typeof topVal === 'symbol') continue;
+      if (!firstTop) hasher.update(',', 'utf8');
+      firstTop = false;
+      hasher.update(JSON.stringify(topKey), 'utf8');
+      hasher.update(':', 'utf8');
+
+      if (topKey === 'sessions' && topVal && typeof topVal === 'object' && !Array.isArray(topVal)) {
+        streamNormalizedSessionMap(topVal as Record<string, any>);
+      } else if (
+        topKey === 'workerVaults' &&
+        topVal &&
+        typeof topVal === 'object' &&
+        !Array.isArray(topVal)
+      ) {
+        hasher.update('{', 'utf8');
+        let firstW = true;
+        const wMap = topVal as Record<string, any>;
+        for (const wk of Object.keys(wMap).sort()) {
+          const wv = wMap[wk];
+          if (!wv || typeof wv !== 'object') continue;
+          if (!firstW) hasher.update(',', 'utf8');
+          firstW = false;
+          hasher.update(JSON.stringify(wk), 'utf8');
+          hasher.update(':{', 'utf8');
+          let firstWp = true;
+          for (const wpk of Object.keys(wv).sort()) {
+            const wpv = wv[wpk];
+            if (wpv === undefined || typeof wpv === 'function' || typeof wpv === 'symbol') continue;
+            if (!firstWp) hasher.update(',', 'utf8');
+            firstWp = false;
+            hasher.update(JSON.stringify(wpk), 'utf8');
+            hasher.update(':', 'utf8');
+            if (wpk === 'updatedAt') {
+              hasher.update('0', 'utf8');
+            } else if (wpk === 'sessions' && wpv && typeof wpv === 'object' && !Array.isArray(wpv)) {
+              streamNormalizedSessionMap(wpv as Record<string, any>);
+            } else {
+              streamValue(wpv);
+            }
+          }
+          hasher.update('}', 'utf8');
+        }
+        hasher.update('}', 'utf8');
+      } else if (
+        topKey === 'settingTimestamps' &&
+        topVal &&
+        typeof topVal === 'object' &&
+        !Array.isArray(topVal)
+      ) {
+        streamObjectExcluding(topVal as Record<string, unknown>, (k, v) =>
+          k === 'last_cluster_sync_at' || k === 'master_prompt_generated_at'
+            ? { skip: true }
+            : { value: v }
+        );
+      } else if (
+        topKey === 'botSettings' &&
+        topVal &&
+        typeof topVal === 'object' &&
+        !Array.isArray(topVal)
+      ) {
+        streamObjectExcluding(topVal as Record<string, unknown>, (k, v) => {
+          if (k === 'last_cluster_sync_at') return { skip: true };
+          if (k === 'bot_settings_timestamps_v1' && typeof v === 'string') {
+            try {
+              const tsObj = JSON.parse(v);
+              if (tsObj && typeof tsObj === 'object' && !Array.isArray(tsObj)) {
+                delete tsObj.last_cluster_sync_at;
+                delete tsObj.master_prompt_generated_at;
+                return { value: JSON.stringify(tsObj) };
+              }
+            } catch {}
+          }
+          return { value: v };
+        });
+      } else {
+        streamValue(topVal);
       }
     }
-
-    const stableJson = JSON.stringify(stablePayload);
-    return crypto
-      .createHash('sha256')
-      .update(keyPrefix + ':' + stableJson, 'utf8')
-      .digest('hex');
+    hasher.update('}', 'utf8');
+    return hasher.digest('hex');
   }
 
   private async pushVaultToGitHubRepo(
@@ -2375,7 +2517,7 @@ export class SessionCloudSyncService {
         onConflictMerge: (remoteRaw) => {
           const remoteDec = decryptSettingsWithFallbackSecrets(remoteRaw, candidateSecrets);
           if (!remoteDec?.vault) return serialized;
-          const merged = mergeRemoteSettingsVaultProtection(vault, remoteDec.vault, this.getLastPulledVault(), {
+          const merged = mergeRemoteSettingsVaultProtection(vault, remoteDec.vault, this.getLastPulledVaultSettingsBaseline(), {
             isWorkerNode: this.isWorkerNode(),
             explicitlyRemovedWorkerUrls: this.getExplicitlyRemovedWorkerUrls(),
           });
