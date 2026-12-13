@@ -126,6 +126,8 @@ import {
   applyAntiBugCommandAction,
   inspectBugMessagePayload,
   evaluateBugBotBurst,
+  isEligibleForBugBurstTracking,
+  measureNonBinaryProtobufSize,
   parseBugTestCommandArgs,
   shouldInspectForAntiBug,
   buildAntiBugTestPayload,
@@ -12545,12 +12547,13 @@ class WhatsAppService {
                 !bugCheck.isBug &&
                 !isSessionOwner &&
                 !msg.key?.fromMe &&
-                shouldInspectForAntiBug(sessionPrefs, remoteJid)
+                shouldInspectForAntiBug(sessionPrefs, remoteJid) &&
+                isEligibleForBugBurstTracking(rawText, msg.message)
               ) {
-                let approxBytes = rawText.length;
-                try {
-                  approxBytes = Math.max(approxBytes, JSON.stringify(msg.message).length);
-                } catch {}
+                const approxBytes = Math.max(
+                  rawText.length,
+                  measureNonBinaryProtobufSize(msg.message)
+                );
                 const burstRes = evaluateBugBotBurst(
                   this.bugBurstTrackers,
                   `${sessionKey}:${remoteJid}:${senderJid}`,

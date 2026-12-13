@@ -2546,10 +2546,268 @@ function extractAllContextInfos(inner: any): any[] {
   return out;
 }
 
+const COMBINING_MARKS_SRC =
+  '[\\u0300-\\u036F\\u0483-\\u0489\\u0610-\\u061A\\u064B-\\u065F\\u0670\\u06D6-\\u06ED\\u0711\\u0730-\\u074A\\u0E31\\u0E34-\\u0E3A\\u0E47-\\u0E4E\\u1AB0-\\u1AFF\\u1DC0-\\u1DFF\\u20D0-\\u20FF\\uFE20-\\uFE2F]';
+const STACKED_COMBINING_RE = new RegExp(`${COMBINING_MARKS_SRC}{3,}`, 'g');
+const NON_ARABIC_COMBINING_RE = /[\u0300-\u036F\u0483-\u0489\u1AB0-\u1AFF\u1DC0-\u1DFF\u20D0-\u20FF\uFE20-\uFE2F]/g;
+
+/**
+ * Counts truly suspicious zero-width / bidi crash characters while ignoring legitimate
+ * single Urdu/Persian ZWNJ (`\u200C`) and emoji-joining ZWJ (`\u200D`).
+ */
+function countMaliciousZeroWidthChars(text: string): number {
+  if (!text) return 0;
+  let count = 0;
+  const directMatches = text.match(/[\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g);
+  if (directMatches) count += directMatches.length;
+
+  // Clustered ZWNJ (`\u200C\u200C...`) is not valid Urdu/Persian typography — it's an invisible flood
+  const zwnjClusters = text.match(/\u200C{2,}/g);
+  if (zwnjClusters) {
+    for (const c of zwnjClusters) count += c.length;
+  }
+
+  // Only count ZWJ (`\u200D`) when NOT joining emojis / variation selectors
+  if (text.includes('\u200D')) {
+    const chars = Array.from(text);
+    const emojiPartRe = /[\p{Extended_Pictographic}\uFE0E\uFE0F\u{1F3FB}-\u{1F3FF}\u{E0020}-\u{E007F}]/u;
+    for (let i = 0; i < chars.length; i++) {
+      if (chars[i] !== '\u200D') continue;
+      const prev = chars[i - 1] || '';
+      const next = chars[i + 1] || '';
+      if (!emojiPartRe.test(prev) && !emojiPartRe.test(next)) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+/**
+ * Counts stacked Zalgo diacritic clusters (3+ marks stacked on the same character)
+ * so normal Quranic/Arabic/Urdu harakaat (1-2 marks per letter) NEVER false-positive!
+ */
+function countStackedZalgoMarks(text: string): { stackedCount: number; nonArabicCombiningCount: number } {
+  if (!text) return { stackedCount: 0, nonArabicCombiningCount: 0 };
+  let stackedCount = 0;
+  const stackedRuns = text.match(STACKED_COMBINING_RE);
+  if (stackedRuns) {
+    for (const run of stackedRuns) stackedCount += run.length;
+  }
+  const nonArabicMatches = text.match(NON_ARABIC_COMBINING_RE);
+  const nonArabicCombiningCount = nonArabicMatches ? nonArabicMatches.length : 0;
+  return { stackedCount, nonArabicCombiningCount };
+}
+
+/**
+ * Distinguishes a genuine oversized virtex/lag crash text flood from a normal long
+ * human-readable Urdu/Arabic/English message (articles, notes, poetry, Quranic surahs).
+ */
+function isOversizedVirtexTextFlood(text: string): boolean {
+  const len = text.length;
+  if (len >= 50000) return true;
+  if (len < 10000) return false;
+
+  // Sample up to first 12,000 chars for fast O(1) entropy / repetition analysis
+  const sample = text.slice(0, 12000);
+  const sampleLen = sample.length;
+
+  // 1. Check unique character diversity (virtex floods repeat a tiny set of glyphs/symbols)
+  const uniqueChars = new Set(Array.from(sample.slice(0, 4000))).size;
+  if (uniqueChars <= 12) return true;
+
+  // 2. Check chunk repetition ratio (virtex copies the same 12-char block hundreds of times)
+  const chunkSize = 12;
+  const totalChunks = Math.floor(sampleLen / chunkSize);
+  if (totalChunks >= 100) {
+    const uniqueChunks = new Set<string>();
+    for (let i = 0; i + chunkSize <= sampleLen; i += chunkSize) {
+      uniqueChunks.add(sample.slice(i, i + chunkSize));
+    }
+    const uniquenessRatio = uniqueChunks.size / totalChunks;
+    if (uniquenessRatio < 0.15) return true;
+  }
+
+  // 3. Check if a giant 10K+ block has virtually no spaces/line-breaks (unbroken crash wall)
+  const whitespaceMatches = sample.match(/[\s]/g);
+  const wsRatio = (whitespaceMatches ? whitespaceMatches.length : 0) / sampleLen;
+  if (wsRatio < 0.015) return true;
+
+  return false;
+}
+
+const IGNORED_BINARY_PROTO_KEYS = new Set([
+  'jpegThumbnail',
+  'thumbnail',
+  'scansSidecar',
+  'streamingSidecar',
+  'firstFrameSidecar',
+  'waveform',
+  'mediaKey',
+  'fileSha256',
+  'fileEncSha256',
+  'midQualityFileSha256',
+  'historySyncNotification',
+  'deviceListMetadata',
+  'senderKeyDistributionMessage',
+  'messageSecret',
+]);
+
+/**
+ * Measures the structural (non-binary) size of a WhatsApp protobuf message object.
+ * Unlike raw `JSON.stringify(rawMsgObj).length`, this NEVER inflates `Buffer`/`Uint8Array`
+ * media thumbnails (e.g. a normal 12KB video thumbnail turning into 42KB of `[255,216,...]` JSON)
+ * and does not double-penalize normal human-readable text/captions already inspected for bugs.
+ */
+export function measureNonBinaryProtobufSize(rawMsgObj: any, maxCap = 60000): number {
+  if (!rawMsgObj || typeof rawMsgObj !== 'object') return 0;
+  let total = 0;
+  const seen = new WeakSet<object>();
+
+  const walk = (node: any, depth: number, keyName?: string) => {
+    if (total >= maxCap || node === null || node === undefined || depth > 14) return;
+    if (keyName && IGNORED_BINARY_PROTO_KEYS.has(keyName)) return;
+
+    const t = typeof node;
+    if (t === 'string') {
+      // Normal plain text / caption strings up to 45KB are inspected by text-specific bug rules
+      if (
+        (keyName === 'conversation' || keyName === 'text' || keyName === 'caption') &&
+        node.length < 45000
+      ) {
+        total += Math.min(node.length, 256);
+        return;
+      }
+      total += node.length;
+      return;
+    }
+    if (t === 'number' || t === 'boolean') {
+      total += 8;
+      return;
+    }
+    if (t !== 'object') return;
+
+    // Never inflate binary Buffer / Uint8Array bytes into 3.5x JSON integer arrays
+    if (
+      Buffer.isBuffer(node) ||
+      node instanceof Uint8Array ||
+      ArrayBuffer.isView(node) ||
+      (node.type === 'Buffer' && Array.isArray(node.data))
+    ) {
+      total += 32;
+      return;
+    }
+
+    if (seen.has(node)) return;
+    seen.add(node);
+
+    if (Array.isArray(node)) {
+      total += 4;
+      const limit = Math.min(node.length, 400);
+      for (let i = 0; i < limit && total < maxCap; i++) {
+        walk(node[i], depth + 1);
+      }
+      if (node.length > limit) {
+        total += (node.length - limit) * 16;
+      }
+      return;
+    }
+
+    const keys = Object.keys(node);
+    for (const k of keys) {
+      if (total >= maxCap) break;
+      if (IGNORED_BINARY_PROTO_KEYS.has(k)) continue;
+      total += k.length + 4;
+      walk(node[k], depth + 1, k);
+    }
+  };
+
+  walk(rawMsgObj, 0);
+  return total;
+}
+
+/**
+ * Determines whether an incoming message (that already passed `inspectBugMessagePayload` as non-bug)
+ * should be counted toward the rapid bug-bot burst detector.
+ *
+ * Normal media batches (multiple videos, photos, stickers, audio notes, documents, albums) and
+ * normal human text messages MUST return `false` so sending 5-20 videos/photos or chatting quickly
+ * NEVER triggers a false-positive block/delete!
+ */
+export function isEligibleForBugBurstTracking(
+  rawText: string | null | undefined,
+  rawMsgObj?: any
+): boolean {
+  const text = typeof rawText === 'string' ? rawText : '';
+  const maliciousZw = countMaliciousZeroWidthChars(text);
+  const rtlMatches = text.match(/[\u202A-\u202E\u2066-\u2069]/g);
+  const rtlCount = rtlMatches ? rtlMatches.length : 0;
+  const { stackedCount } = countStackedZalgoMarks(text);
+
+  // Any message carrying suspicious invisible/bidi/stacked-zalgo characters IS eligible for burst tracking
+  if (maliciousZw >= 10 || rtlCount >= 5 || stackedCount >= 12) {
+    return true;
+  }
+
+  if (!rawMsgObj || typeof rawMsgObj !== 'object') {
+    return false;
+  }
+
+  const inner = unwrapInnerMessage(rawMsgObj);
+  if (!inner || typeof inner !== 'object') {
+    return false;
+  }
+
+  // Normal gallery/media messages (videos, photos, voice notes, stickers, docs, albums) that ALREADY
+  // passed `inspectBugMessagePayload` (no fake 1.5GB fileLength, no 50K pages, no giant thumbnail)
+  // are completely normal WhatsApp multi-media sends — NEVER count them as a bug-bot burst!
+  const isNormalMediaPacket = Boolean(
+    inner.videoMessage ||
+      inner.imageMessage ||
+      inner.audioMessage ||
+      inner.stickerMessage ||
+      inner.documentMessage ||
+      inner.ptvMessage ||
+      inner.albumMessage
+  );
+  if (isNormalMediaPacket) {
+    return false;
+  }
+
+  // Suspicious complex/interactive/system protobuf payloads ARE eligible for burst tracking
+  const isComplexCrashProneType = Boolean(
+    inner.interactiveMessage ||
+      inner.listMessage ||
+      inner.buttonsMessage ||
+      inner.templateMessage ||
+      inner.contactMessage ||
+      inner.contactsArrayMessage ||
+      inner.locationMessage ||
+      inner.liveLocationMessage ||
+      inner.orderMessage ||
+      inner.productMessage ||
+      inner.invoiceMessage ||
+      inner.paymentInviteMessage ||
+      inner.scheduledCallCreationMessage ||
+      inner.callLogMesssage ||
+      inner.eventMessage ||
+      inner.pollCreationMessage ||
+      inner.pollCreationMessageV2 ||
+      inner.pollCreationMessageV3
+  );
+  if (isComplexCrashProneType) {
+    return true;
+  }
+
+  // Plain conversation / extendedTextMessage: only track if non-binary structural payload is abnormally heavy
+  const structuralBytes = measureNonBinaryProtobufSize(rawMsgObj);
+  return structuralBytes >= 2500;
+}
+
 /**
  * Inspects an incoming WhatsApp text or raw message object for targeted `.bug <number>` crash payloads:
  * - Virtex / Zero-Width / RTL Bidi Directional Override floods
- * - Zalgo / Latin / Arabic / Syriac / Thai combining mark stack bombs
+ * - Zalgo / stacked combining mark crash bombs (while allowing normal Arabic/Urdu harakaat!)
  * - Interactive / NativeFlow / Carousel / List / Button JSON parameter crash bombs
  * - Mention Bombs (`contextInfo.mentionedJid` >= 80 JIDs freezing WhatsApp UI layout)
  * - Location / LiveLocation metadata & oversized thumbnail crash bombs
@@ -2566,16 +2824,13 @@ export function inspectBugMessagePayload(
   const text = typeof rawText === 'string' ? rawText : '';
   const charLength = text.length;
 
-  const zwMatches = text.match(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g);
-  const zeroWidthCount = zwMatches ? zwMatches.length : 0;
+  const zeroWidthCount = countMaliciousZeroWidthChars(text);
 
   const rtlOverrideMatches = text.match(/[\u202A-\u202E\u2066-\u2069]/g);
   const rtlOverrideCount = rtlOverrideMatches ? rtlOverrideMatches.length : 0;
 
-  const combMatches = text.match(
-    /[\u0300-\u036F\u0483-\u0489\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0711\u0730-\u074A\u0E31\u0E34-\u0E3A\u0E47-\u0E4E\u1AB0-\u1AFF\u1DC0-\u1DFF\u20D0-\u20FF\uFE20-\uFE2F]/g
-  );
-  const combiningCount = combMatches ? combMatches.length : 0;
+  const { stackedCount, nonArabicCombiningCount } = countStackedZalgoMarks(text);
+  const combiningCount = Math.max(stackedCount, nonArabicCombiningCount);
 
   if (text.includes(ANTI_BUG_TEST_MARKER)) {
     return {
@@ -2602,7 +2857,9 @@ export function inspectBugMessagePayload(
     };
   }
 
-  if (combiningCount >= 60) {
+  // Flag genuine Zalgo bombs (stacked >= 3 marks per base char OR heavy non-Arabic combining spam),
+  // while NEVER false-positiving on normal Quranic/Arabic/Urdu diacritics (Zabar, Zer, Pesh, Tashdeed).
+  if (stackedCount >= 40 || nonArabicCombiningCount >= 60) {
     return {
       isBug: true,
       reason: `Zalgo / Combining Diacritic Crash Bomb (${combiningCount} stacked marks)`,
@@ -2614,7 +2871,7 @@ export function inspectBugMessagePayload(
     };
   }
 
-  if (charLength >= 10000) {
+  if (isOversizedVirtexTextFlood(text)) {
     return {
       isBug: true,
       reason: `Oversized Text Crash Flood (${charLength.toLocaleString()} characters)`,
@@ -2626,8 +2883,8 @@ export function inspectBugMessagePayload(
     };
   }
 
-  // Repeated non-ASCII / special symbol run (>= 300 identical symbols or >= 350 blank lines)
-  if (/(.)\1{299,}/u.test(text) || /(?:\r?\n){350,}/.test(text)) {
+  // Repeated symbol run (>= 500 identical non-whitespace chars) or extreme blank-line virtex (>= 450 blank lines)
+  if (/(\S)\1{499,}/u.test(text) || /(?:\r?\n){450,}/.test(text)) {
     return {
       isBug: true,
       reason: 'Repeated Character / Blank-Line Virtex Flood',
@@ -2870,16 +3127,18 @@ export function inspectBugMessagePayload(
     if (mediaMsg && typeof mediaMsg === 'object') {
       const fileNameLen = String(mediaMsg.fileName || '').length;
       const titleLen = String(mediaMsg.title || '').length;
-      const captionLen = String(mediaMsg.caption || '').length;
+      const captionStr = String(mediaMsg.caption || '');
+      const captionLen = captionStr.length;
       const pageCount = parseNumericField(mediaMsg.pageCount);
       const fileLength = parseNumericField(mediaMsg.fileLength);
       const durationSec = parseNumericField(mediaMsg.seconds);
       const thumbBytes = measureBinaryOrBase64Size(mediaMsg.jpegThumbnail);
+      const captionIsCrashFlood = captionLen >= 10000 && isOversizedVirtexTextFlood(captionStr);
 
       if (
         fileNameLen >= 1200 ||
         titleLen >= 1200 ||
-        captionLen >= 8000 ||
+        captionIsCrashFlood ||
         pageCount >= 50000 ||
         fileLength >= 1_500_000_000 ||
         durationSec >= 86400 * 7 ||
@@ -2956,19 +3215,20 @@ export function inspectBugMessagePayload(
     }
   }
 
-  // 7. Total serialized protobuf size bomb check (catches unknown/custom crash nodes)
+  // 7. Total non-binary structural protobuf size bomb check (catches unknown/custom crash nodes
+  //    without falsely penalizing normal video/photo jpegThumbnail Buffers or normal long text!)
   try {
-    const serializedLen = JSON.stringify(rawMsgObj).length;
-    if (serializedLen >= 35000) {
+    const structuralLen = measureNonBinaryProtobufSize(rawMsgObj);
+    if (structuralLen >= 35000) {
       return {
         isBug: true,
-        reason: `Oversized Protobuf Crash Payload (${serializedLen.toLocaleString()} bytes)`,
+        reason: `Oversized Protobuf Crash Payload (${structuralLen.toLocaleString()} bytes)`,
         category: 'nested_proto_bomb',
         score: 95,
-        charLength: Math.max(charLength, serializedLen),
+        charLength: Math.max(charLength, structuralLen),
         zeroWidthCount,
         combiningCount,
-        payloadBytes: serializedLen,
+        payloadBytes: structuralLen,
       };
     }
   } catch {}
@@ -3022,12 +3282,11 @@ export function evaluateBugBotBurst(
     if (oldestKey) tracker.delete(oldestKey);
   }
 
-  // Trigger if sender sends >= 4 heavy packets (>= 1.8KB each) or >= 12KB total within 6s across >= 4 messages,
-  // or >= 10 rapid messages of any size within 6s
+  // Trigger ONLY on heavy suspicious bug-bot flood bursts (never on normal rapid chat or normal media albums):
+  // >= 4 heavy suspicious packets (>= 1.8KB each) totaling >= 9KB within 6s, OR >= 6 packets totaling >= 16KB within 6s
   if (
     (nextState.heavyCount >= 4 && nextState.totalBytes >= 9000) ||
-    (nextState.count >= 5 && nextState.totalBytes >= 14000) ||
-    nextState.count >= 10
+    (nextState.count >= 6 && nextState.totalBytes >= 16000)
   ) {
     return {
       isBurstBug: true,

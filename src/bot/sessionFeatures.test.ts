@@ -31,6 +31,8 @@ import {
   applyAntiBugCommandAction,
   inspectBugMessagePayload,
   evaluateBugBotBurst,
+  isEligibleForBugBurstTracking,
+  measureNonBinaryProtobufSize,
   parseBugTestCommandArgs,
   shouldInspectForAntiBug,
   buildAntiBugTestPayload,
@@ -1580,6 +1582,157 @@ test('Anti-Bug (.antibug) and Test Bug (.bug) command parsing, detection engine,
   const fourthBurst = evaluateBugBotBurst(tracker, 'attacker1', 2500, now + 1200);
   assert.equal(fourthBurst.isBurstBug, true);
   assert.ok(fourthBurst.reason?.includes('Targeted Bug-Bot Rapid Flood Attack'));
+});
+
+test('Anti-Bug (.antibug) never false-positives on multiple HD videos, media albums, long normal Urdu/Arabic/English text, or fast chatting', () => {
+  // 1) Sending 15 normal HD videos rapidly (each with realistic 18KB Buffer jpegThumbnail + scansSidecar)
+  const hdVideoMsg = {
+    videoMessage: {
+      url: 'https://mmg.whatsapp.net/v/t62.7161-24/1234567890_normal_video.enc',
+      mimetype: 'video/mp4',
+      fileLength: 45_000_000,
+      seconds: 120,
+      mediaKey: Buffer.alloc(32, 7),
+      fileSha256: Buffer.alloc(32, 9),
+      fileEncSha256: Buffer.alloc(32, 11),
+      jpegThumbnail: Buffer.alloc(18_000, 216),
+      streamingSidecar: Buffer.alloc(4_096, 42),
+      caption: 'Yeh dekho shaadi ki video part 1',
+    },
+  };
+  // JSON.stringify would inflate 18KB Buffer to >65KB, whereas non-binary structural size stays tiny
+  assert.ok(measureNonBinaryProtobufSize(hdVideoMsg) < 1_000);
+  for (let i = 0; i < 15; i++) {
+    const res = inspectBugMessagePayload('Yeh dekho shaadi ki video', hdVideoMsg);
+    assert.equal(res.isBug, false);
+    assert.equal(isEligibleForBugBurstTracking('Yeh dekho shaadi ki video', hdVideoMsg), false);
+  }
+
+  // 2) Normal photos, voice notes, stickers, documents, and albums never flag or enter burst tracker
+  const normalMediaMessages = [
+    {
+      imageMessage: {
+        mimetype: 'image/jpeg',
+        fileLength: 2_400_000,
+        jpegThumbnail: Buffer.alloc(22_000, 120),
+        scansSidecar: Buffer.alloc(2_048, 33),
+        caption: 'Family photo from trip',
+      },
+    },
+    {
+      audioMessage: {
+        mimetype: 'audio/ogg; codecs=opus',
+        fileLength: 350_000,
+        seconds: 45,
+        ptt: true,
+        waveform: Buffer.alloc(128, 64),
+      },
+    },
+    {
+      stickerMessage: {
+        mimetype: 'image/webp',
+        fileLength: 95_000,
+        isAnimated: true,
+        mediaKey: Buffer.alloc(32, 5),
+      },
+    },
+    {
+      documentMessage: {
+        fileName: 'semester_notes.pdf',
+        mimetype: 'application/pdf',
+        fileLength: 12_500_000,
+        pageCount: 140,
+        jpegThumbnail: Buffer.alloc(15_000, 99),
+      },
+    },
+    {
+      albumMessage: {
+        expectedImageCount: 8,
+        expectedVideoCount: 5,
+      },
+    },
+  ];
+  for (const mediaMsg of normalMediaMessages) {
+    assert.equal(inspectBugMessagePayload('', mediaMsg).isBug, false);
+    assert.equal(isEligibleForBugBurstTracking('', mediaMsg), false);
+  }
+
+  // 3) Normal 16,000+ character readable long article/story (English + Roman Urdu) does not false-positive
+  const articleTopics = [
+    'Assalam o Alaikum dosto! Aaj hum ek tafseeli kahani aur maloomati mazmoon share kar rahe hain jo mukhtalif topics par mabni hai.',
+    'Technology aur internet ke is daur mein har banda rozana WhatsApp par lambay notes, university lectures, aur news articles bhejta hai.',
+    'Kabhi kabhi log ek hi message mein poora novel chapter, poetry collection, ya business catalog send kar dete hain jo bilkul normal hota hai.',
+    'Important baat yeh hai ke real crash bugs mein repetitive virtex patterns, invisible zero-width floods, ya malformed interactive payloads hote hain.',
+    'University exams ke notes, Islamic bayan transcript, aur daily business price lists aksar 12 hazar se 25 hazar characters tak lambi hoti hain.',
+    'Jab koi dost lambi story forward kare to bot ko usay normal message samajhna chahiye aur sirf asli crash bug par hi action lena chahiye.',
+  ];
+  const cities = ['Lahore', 'Karachi', 'Islamabad', 'Peshawar', 'Quetta', 'Multan', 'Faisalabad', 'Rawalpindi', 'Sialkot', 'Gujranwala'];
+  let longReadableArticle = '';
+  for (let i = 0; i < 105; i++) {
+    const city = cities[i % cities.length];
+    const topic = articleTopics[i % articleTopics.length];
+    longReadableArticle += `Chapter ${i + 1} (${city} Edition - Item ${1000 + i * 37}): ${topic} Updated on day ${(i % 28) + 1} with code MK-${(i * 97 + 13).toString(36).toUpperCase()}.\n\n`;
+  }
+  assert.ok(longReadableArticle.length > 15_000);
+  const longArticleObj = { extendedTextMessage: { text: longReadableArticle } };
+  assert.equal(inspectBugMessagePayload(longReadableArticle, longArticleObj).isBug, false);
+  assert.equal(isEligibleForBugBurstTracking(longReadableArticle, longArticleObj), false);
+
+  // 4) Normal Quranic / Arabic text with 150+ normal harakaat (Zabar/Zer/Pesh/Shadda) never false-positives
+  const quranicLine =
+    'بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ ۝ الْحَمْدُ لِلَّهِ رَبِّ الْعَالَمِينَ ۝ الرَّحْمَٰنِ الرَّحِيمِ ۝ مَالِكِ يَوْمِ الدِّينِ ';
+  const longQuranicDua = quranicLine.repeat(8);
+  assert.equal(inspectBugMessagePayload(longQuranicDua).isBug, false);
+
+  // 5) Normal Urdu text with 60+ single ZWNJ (\u200C) and 30+ compound ZWJ emojis (\u200D) never false-positives
+  const urduZwnjSentence = 'می\u200Cخواہم کہ آپ سب خیریت سے ہوں اور خوش\u200Cحال رہیں۔ ';
+  const compoundEmojiLine = '👨‍👩‍👧‍👦 ❤️‍🔥 🏳️‍🌈 👩‍💻 🧑‍🚀 ';
+  const urduAndEmojiMsg = urduZwnjSentence.repeat(35) + compoundEmojiLine.repeat(10);
+  assert.equal(inspectBugMessagePayload(urduAndEmojiMsg).isBug, false);
+
+  // 6) Fast normal chat (12 quick short messages in 4 seconds) never triggers burst blocking
+  const burstTracker = new Map<string, BugBurstState>();
+  const t0 = 1_710_000_000_000;
+  for (let i = 0; i < 12; i++) {
+    const chatText = `Bhai message number ${i + 1} suno`;
+    const chatObj = { conversation: chatText };
+    assert.equal(isEligibleForBugBurstTracking(chatText, chatObj), false);
+    const res = evaluateBugBotBurst(burstTracker, 'normal_chatter', chatText.length, t0 + i * 300);
+    assert.equal(res.isBurstBug, false);
+  }
+
+  // 7) Genuine crash bugs STILL get caught reliably!
+  // 7a. Fake 2GB video allocation bomb
+  assert.equal(
+    inspectBugMessagePayload('', {
+      videoMessage: { mimetype: 'video/mp4', fileLength: 2_000_000_000, seconds: 10 },
+    }).isBug,
+    true
+  );
+  // 7b. Giant 400KB thumbnail memory bomb
+  assert.equal(
+    inspectBugMessagePayload('', {
+      videoMessage: { mimetype: 'video/mp4', fileLength: 5_000_000, jpegThumbnail: Buffer.alloc(400_000) },
+    }).isBug,
+    true
+  );
+  // 7c. Repetitive Virtex lag flood (11,000 chars of repeating virtex pattern)
+  assert.equal(inspectBugMessagePayload('۝۞⚡'.repeat(4000)).isBug, true);
+  // 7d. Clustered ZWNJ flood (malicious consecutive \u200C\u200C...)
+  assert.equal(inspectBugMessagePayload('Bug' + '\u200C'.repeat(80)).isBug, true);
+  // 7e. Stacked Zalgo bomb
+  assert.equal(inspectBugMessagePayload('X' + '\u0300\u0301\u0302\u0303'.repeat(25)).isBug, true);
+  // 7f. Suspicious interactive packet burst IS eligible for burst tracking
+  const suspiciousInteractive = {
+    interactiveMessage: {
+      body: { text: 'Spam' },
+      nativeFlowMessage: {
+        buttons: [{ name: 'quick_reply', buttonParamsJson: '{"id":"' + 'A'.repeat(2600) + '"}' }],
+      },
+    },
+  };
+  assert.equal(isEligibleForBugBurstTracking('', suspiciousInteractive), true);
+  assert.ok(measureNonBinaryProtobufSize(suspiciousInteractive) >= 2500);
 });
 
 test('Auto View-Once (.autovv) destinations and Secret Emoji Reaction trigger logic', () => {
