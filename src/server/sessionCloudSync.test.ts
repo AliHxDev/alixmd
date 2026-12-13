@@ -37,10 +37,11 @@ import {
 import { clearGitHubRepoVaultCaches } from './githubRepoVault.ts';
 import { BotDatabase } from './db.ts';
 
-test('selectEssentialAuthFiles preserves creds, Signal keys, LID mappings, and caps pre-keys cleanly', () => {
+test('selectEssentialAuthFiles preserves creds, Signal keys, LID mappings, tenant_binding, and caps pre-keys cleanly', () => {
   const rawFiles: Record<string, string> = {
     'creds.json': '{"registered":true,"me":{"id":"923001234567:1@s.whatsapp.net"}}',
     'companion_mode.json': '{"mode":"android","updatedAt":1730000000000}',
+    'tenant_binding.json': '{"tenantUserId":"u-1","tenantBrand":{"botName":"ZAIN MD"}}',
     'session-923111111111.0.json': '{"chains":{}}',
     'sender-key-120363@g.us--923001234567.json': '{"key":1}',
     'lid-mapping-12345.json': '"923001234567"',
@@ -54,11 +55,15 @@ test('selectEssentialAuthFiles preserves creds, Signal keys, LID mappings, and c
   const filtered = selectEssentialAuthFiles(rawFiles, 25);
   assert.ok(filtered['creds.json']);
   assert.ok(filtered['companion_mode.json']);
+  assert.ok(filtered['tenant_binding.json']);
   assert.ok(filtered['session-923111111111.0.json']);
   assert.ok(filtered['sender-key-120363@g.us--923001234567.json']);
   assert.ok(filtered['lid-mapping-12345.json']);
   assert.ok(filtered['app-state-sync-key-AAAA.json']);
   assert.equal(filtered['random-junk.txt'], undefined);
+
+  const workerCompact = selectEssentialAuthFiles(rawFiles, 15, { compactForWorkerVault: true });
+  assert.equal(workerCompact['tenant_binding.json'], rawFiles['tenant_binding.json']);
 
   // Kept the 25 highest-numbered pre-keys (76..100), dropped 1..75
   assert.ok(filtered['pre-key-100.json']);

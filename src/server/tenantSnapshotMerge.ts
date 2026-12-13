@@ -26,6 +26,10 @@ function safeParseObject(raw?: string | null): Record<string, any> {
   }
 }
 
+export function isCompactedTenantLogoRef(val: unknown): boolean {
+  return typeof val === 'string' && val.trim().startsWith('tenant-logo://');
+}
+
 export function countTenantUsersInSnapshot(rawJson?: string | null): number {
   if (!rawJson || typeof rawJson !== 'string') return 0;
   try {
@@ -34,6 +38,148 @@ export function countTenantUsersInSnapshot(rawJson?: string | null): number {
   } catch {
     return 0;
   }
+}
+
+export function hasTenantRecordsInSnapshot(rawJson?: string | null): boolean {
+  if (!rawJson || typeof rawJson !== 'string') return false;
+  try {
+    const parsed = JSON.parse(rawJson);
+    const hasUsers = Array.isArray(parsed?.users) && parsed.users.some((u: any) => Boolean(u?.id));
+    if (hasUsers) return true;
+    return Array.isArray(parsed?.configs) && parsed.configs.some((c: any) => Boolean(c?.user_id && c?.custom_slug));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Picks the best media value when merging two tenant config/page records:
+ * - Never lets an empty string OR a compacted `tenant-logo://<userId>` pointer overwrite
+ *   a concrete `data:image/...`, `http(s)://...`, or `/uploads/...` image URL.
+ * - Still preserves `tenant-logo://<userId>` over an empty string so Workers know the
+ *   creator has a custom DP hosted on Primary (`/api/tenants/logo/:userId`).
+ */
+export function pickBestMediaValue(
+  preferred: unknown,
+  fallback: unknown,
+  _incomingCompacted = false
+): string {
+  const prefRaw = typeof preferred === 'string' ? preferred : '';
+  const fallRaw = typeof fallback === 'string' ? fallback : '';
+  const prefTrim = prefRaw.trim();
+  const fallTrim = fallRaw.trim();
+
+  const prefIsReal = Boolean(prefTrim) && !isCompactedTenantLogoRef(prefTrim);
+  const fallIsReal = Boolean(fallTrim) && !isCompactedTenantLogoRef(fallTrim);
+
+  if (prefIsReal) return prefRaw;
+  if (fallIsReal) return fallRaw;
+  if (prefTrim) return prefRaw;
+  if (fallTrim) return fallRaw;
+  return '';
+}
+
+/**
+ * Builds a deterministic, secret-free, ultra-compact tenant branding snapshot suitable for
+ * Primary -> Worker `ClusterSyncSnapshot` propagation on 512MB dynos.
+ * - Omits `users` (password hashes) and `sessions` (auth tokens).
+ * - Preserves `configs` (bot name, owner name, channel URL/JID/name, behavior, templates, pairedPhones),
+ *   minimal `pages` (logo_url only, no wallpapers), and `connections` (connected_phone).
+ * - Replaces large inline base64 `logo_url` (> 12KB) with `tenant-logo://<userId>` so Workers
+ *   can resolve the creator's exact DP on demand via Primary's `/api/tenants/logo/:userId` endpoint.
+ */
+export function compactTenantSnapshotForClusterSync(rawJson?: string | null): string {
+  if (!rawJson || typeof rawJson !== 'string' || !rawJson.trim()) return '';
+  let parsed: TenantSnapshotPayload | null = null;
+  try {
+    const obj = JSON.parse(rawJson);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+    parsed = obj as TenantSnapshotPayload;
+  } catch {
+    return '';
+  }
+
+  const rawConfigs = Array.isArray(parsed.configs) ? parsed.configs : [];
+  const rawPages = Array.isArray(parsed.pages) ? parsed.pages : [];
+  const rawConnections = Array.isArray(parsed.connections) ? parsed.connections : [];
+
+  if (rawConfigs.length === 0) return '';
+
+  const compactLogo = (val: unknown, userId: string): string => {
+    const clean = typeof val === 'string' ? val.trim() : '';
+    if (!clean) return '';
+    if (isCompactedTenantLogoRef(clean)) return `tenant-logo://${userId}`;
+    if (clean.startsWith('data:') && clean.length > 12 * 1024) {
+      return `tenant-logo://${userId}`;
+    }
+    return clean;
+  };
+
+  const configs = rawConfigs
+    .filter((c) => c && typeof c === 'object' && c.id && c.user_id && c.custom_slug)
+    .map((c) => {
+      const uid = String(c.user_id);
+      return {
+        id: String(c.id),
+        user_id: uid,
+        bot_name: String(c.bot_name || 'Custom MD Bot'),
+        owner_name: String(c.owner_name || 'Owner'),
+        description: String(c.description || '').slice(0, 240),
+        logo_url: compactLogo(c.logo_url, uid),
+        whatsapp_number: String(c.whatsapp_number || ''),
+        connection_method: String(c.connection_method || 'cloud_companion'),
+        whatsapp_config_json: String(c.whatsapp_config_json || '{}'),
+        channel_url: String(c.channel_url || ''),
+        channel_jid: String(c.channel_jid || ''),
+        channel_name: String(c.channel_name || ''),
+        channel_forwarding_enabled: c.channel_forwarding_enabled ?? 1,
+        custom_slug: String(c.custom_slug),
+        wizard_completed: c.wizard_completed ?? 0,
+        created_at: Number(c.created_at || 0),
+        updated_at: Number(c.updated_at || c.created_at || 0),
+      };
+    })
+    .sort((a, b) => a.user_id.localeCompare(b.user_id));
+
+  if (configs.length === 0) return '';
+
+  const validUserIds = new Set(configs.map((c) => c.user_id));
+
+  const pages = rawPages
+    .filter((p) => p && typeof p === 'object' && p.user_id && validUserIds.has(String(p.user_id)))
+    .map((p) => {
+      const uid = String(p.user_id);
+      return {
+        user_id: uid,
+        logo_url: compactLogo(p.logo_url, uid),
+        updated_at: Number(p.updated_at || 0),
+      };
+    })
+    .filter((p) => Boolean(p.logo_url))
+    .sort((a, b) => a.user_id.localeCompare(b.user_id));
+
+  const connections = rawConnections
+    .filter((cn) => cn && typeof cn === 'object' && cn.id && cn.user_id && validUserIds.has(String(cn.user_id)))
+    .map((cn) => ({
+      id: String(cn.id),
+      user_id: String(cn.user_id),
+      connection_status: String(cn.connection_status || 'disconnected'),
+      provider_account_id: String(cn.provider_account_id || ''),
+      connected_phone: String(cn.connected_phone || ''),
+      routed_node: String(cn.routed_node || ''),
+      last_error: '',
+      created_at: Number(cn.created_at || 0),
+      updated_at: Number(cn.updated_at || cn.created_at || 0),
+    }))
+    .sort((a, b) => a.user_id.localeCompare(b.user_id));
+
+  return JSON.stringify({
+    v: 1,
+    compactedMedia: true,
+    configs,
+    pages,
+    connections,
+  });
 }
 
 /**
@@ -83,13 +229,7 @@ function parseSnapshot(rawJson?: string | null): TenantSnapshotPayload | null {
 }
 
 function pickStringPreserveNonEmpty(preferred: unknown, fallback: unknown, incomingCompacted: boolean): string {
-  const prefStr = typeof preferred === 'string' ? preferred.trim() : '';
-  const fallStr = typeof fallback === 'string' ? fallback.trim() : '';
-  if (prefStr) return typeof preferred === 'string' ? preferred : prefStr;
-  if (incomingCompacted || !prefStr) {
-    return typeof fallback === 'string' ? fallback : fallStr;
-  }
-  return '';
+  return pickBestMediaValue(preferred, fallback, incomingCompacted);
 }
 
 /**

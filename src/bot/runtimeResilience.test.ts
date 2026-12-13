@@ -449,6 +449,7 @@ test('selectEssentialAuthFileNames filters non-essential files and caps pre-keys
   const names = [
     'creds.json',
     'companion_mode.json',
+    'tenant_binding.json',
     'session-123.json',
     'sender-key-abc.json',
     'lid-mapping-1.json',
@@ -463,6 +464,7 @@ test('selectEssentialAuthFileNames filters non-essential files and caps pre-keys
   const selected = selectEssentialAuthFileNames(names, 2);
   assert.ok(selected.includes('creds.json'));
   assert.ok(selected.includes('companion_mode.json'));
+  assert.ok(selected.includes('tenant_binding.json'));
   assert.ok(selected.includes('session-123.json'));
   assert.ok(selected.includes('sender-key-abc.json'));
   assert.ok(selected.includes('lid-mapping-1.json'));

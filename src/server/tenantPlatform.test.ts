@@ -1,7 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import express from 'express';
 import http from 'node:http';
+import { BotDatabase } from './db.ts';
+import {
+  compactTenantSnapshotForClusterSync,
+  mergeTenantPlatformSnapshotJson,
+  pickBestMediaValue,
+} from './tenantSnapshotMerge.ts';
+import {
+  compactTenantBrandForBindingFile,
+  writeTenantBinding,
+  readTenantBinding,
+  ensureTenantBindingFileForPhone,
+  applyTenantBindingForPhone,
+} from './whatsapp.ts';
 import {
   tenantPlatform,
   createTenantRouter,
@@ -1728,6 +1744,199 @@ test('Public portal routes wait for waitForBootstrap before returning 404 and pa
     if (restoredUserId) tenantPlatform.deleteAccount(restoredUserId);
   }
 });
+
+test('Cluster sync propagates tenant branding & pairedPhones to workers without leaking secrets or overwriting with main owner settings', () => {
+  const tmpSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const primaryDbPath = path.join(os.tmpdir(), `ali-md-tenant-primary-${tmpSuffix}.sqlite`);
+  const workerDbPath = path.join(os.tmpdir(), `ali-md-tenant-worker-${tmpSuffix}.sqlite`);
+
+  try {
+    const primaryDb = new BotDatabase(primaryDbPath);
+    const workerDb = new BotDatabase(workerDbPath);
+
+    const largeLogo = `data:image/png;base64,${'A'.repeat(24 * 1024)}`;
+    const giantWallpaper = `data:image/png;base64,${'W'.repeat(420 * 1024)}`;
+    const tenantSnapshot = JSON.stringify({
+      v: 1,
+      updatedAt: 1760000000000,
+      users: [
+        {
+          id: 'tenant-u1',
+          username: 'zainbot',
+          email: 'zain@example.com',
+          password_hash: 'SECRET_HASH_MUST_NOT_SYNC',
+          created_at: 1760000000000,
+          updated_at: 1760000000000,
+        },
+      ],
+      configs: [
+        {
+          id: 'cfg-1',
+          user_id: 'tenant-u1',
+          bot_name: 'ZAIN XMD',
+          owner_name: 'Zain Malik',
+          description: 'Custom bot',
+          logo_url: largeLogo,
+          whatsapp_number: '923009991122',
+          connection_method: 'cloud_companion',
+          whatsapp_config_json: JSON.stringify({ pairedPhones: ['923009991122', '923118882233'] }),
+          channel_url: 'https://whatsapp.com/channel/0029VaZainCustom123',
+          channel_jid: '120363999111222333@newsletter',
+          channel_name: 'Zain Official Channel',
+          channel_forwarding_enabled: 1,
+          custom_slug: 'zain-xmd',
+          wizard_completed: 1,
+          created_at: 1760000000000,
+          updated_at: 1760000000000,
+        },
+      ],
+      pages: [
+        {
+          user_id: 'tenant-u1',
+          logo_url: largeLogo,
+          wallpaper_url: giantWallpaper,
+          updated_at: 1760000000000,
+        },
+      ],
+      connections: [
+        {
+          id: 'conn-1',
+          user_id: 'tenant-u1',
+          connection_status: 'connected',
+          connected_phone: '923009991122',
+          routed_node: 'Server 2',
+          created_at: 1760000000000,
+          updated_at: 1760000000000,
+        },
+      ],
+      sessions: [{ token: 'SECRET_SESSION_TOKEN', user_id: 'tenant-u1', expires_at: Date.now() + 999999 }],
+    });
+
+    primaryDb.updateSetting('multi_tenant_platform_snapshot_v1', tenantSnapshot);
+
+    // 1. Vault compaction strips giant wallpaper FIRST and preserves tenant logo instead of blanking it!
+    const vaultSnap = primaryDb.getSettingsSnapshotForSettingsVault(false);
+    const parsedVaultTenant = JSON.parse(vaultSnap.multi_tenant_platform_snapshot_v1);
+    assert.equal(parsedVaultTenant.pages[0].wallpaper_url, '', 'Giant wallpaper must be stripped first');
+    assert.equal(
+      parsedVaultTenant.configs[0].logo_url,
+      largeLogo,
+      'Tenant DP must survive vault compaction once giant wallpaper is stripped'
+    );
+
+    // 2. Cluster sync snapshot includes compact secret-free tenantSnapshot with tenant-logo:// pointer
+    const compactCluster = compactTenantSnapshotForClusterSync(tenantSnapshot);
+    assert.ok(compactCluster.length > 10 && compactCluster.length < 4096);
+    assert.ok(!compactCluster.includes('SECRET_HASH_MUST_NOT_SYNC'));
+    assert.ok(!compactCluster.includes('SECRET_SESSION_TOKEN'));
+    const parsedCluster = JSON.parse(compactCluster);
+    assert.equal(parsedCluster.configs[0].bot_name, 'ZAIN XMD');
+    assert.equal(parsedCluster.configs[0].logo_url, 'tenant-logo://tenant-u1');
+    assert.equal(parsedCluster.configs[0].channel_url, 'https://whatsapp.com/channel/0029VaZainCustom123');
+
+    // 3. Merging a compacted pointer into a full snapshot NEVER overwrites the real base64 DP!
+    assert.equal(pickBestMediaValue('tenant-logo://tenant-u1', largeLogo, true), largeLogo);
+    assert.equal(pickBestMediaValue('', 'tenant-logo://tenant-u1', true), 'tenant-logo://tenant-u1');
+    const mergedBack = mergeTenantPlatformSnapshotJson(tenantSnapshot, compactCluster, { allowDeletion: false });
+    const parsedMergedBack = JSON.parse(mergedBack);
+    assert.equal(parsedMergedBack.configs[0].logo_url, largeLogo);
+
+    // 4. Primary updates Main Owner settings -> Worker syncs BOTH main owner settings AND tenant branding
+    let workerRestoredTenantJson = '';
+    workerDb.setOnTenantSnapshotRestored((json) => {
+      workerRestoredTenantJson = json;
+    });
+    primaryDb.updateSetting('bot_name', 'MAIN OWNER UPDATED MD');
+    primaryDb.updateSetting('menu_forward_channel_link', 'https://whatsapp.com/channel/0029VaOwnerMain999');
+
+    const clusterSnap = primaryDb.getClusterSyncSnapshot('https://primary.herokuapp.com');
+    assert.ok(clusterSnap.tenantSnapshot, 'Cluster sync snapshot must carry compact tenant branding');
+    const applied = workerDb.applyClusterSyncSnapshot(clusterSnap);
+    assert.equal(applied.syncHash, primaryDb.getClusterConfigSyncHash());
+    assert.equal(
+      workerDb.getClusterConfigSyncHash(),
+      primaryDb.getClusterConfigSyncHash(),
+      'Worker and Primary cluster sync hashes must match after applying tenantSnapshot'
+    );
+    assert.ok(workerRestoredTenantJson, 'Worker must invoke onTenantSnapshotRestored after cluster sync');
+    const workerTenant = JSON.parse(workerDb.getSetting('multi_tenant_platform_snapshot_v1') || '{}');
+    assert.equal(workerTenant.configs[0].bot_name, 'ZAIN XMD');
+    assert.equal(workerTenant.configs[0].owner_name, 'Zain Malik');
+    assert.equal(workerTenant.configs[0].logo_url, 'tenant-logo://tenant-u1');
+    assert.equal(workerTenant.configs[0].channel_url, 'https://whatsapp.com/channel/0029VaZainCustom123');
+    assert.deepEqual(JSON.parse(workerTenant.configs[0].whatsapp_config_json).pairedPhones, [
+      '923009991122',
+      '923118882233',
+    ]);
+
+    primaryDb.close();
+    workerDb.close();
+  } finally {
+    for (const base of [primaryDbPath, workerDbPath]) {
+      for (const suffix of ['', '-wal', '-shm']) {
+        if (fs.existsSync(`${base}${suffix}`)) fs.unlinkSync(`${base}${suffix}`);
+      }
+    }
+  }
+});
+
+test('tenant_binding.json compacts large DPs, writes for pairing code sessions, and restores branding after cache clear', () => {
+  const suffix = `${Date.now().toString().slice(-5)}c`;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `ali-md-binding-${suffix}-`));
+  const phone = `92309${suffix.slice(0, 5)}77`;
+  const bigLogo = `data:image/png;base64,${'B'.repeat(20 * 1024)}`;
+
+  try {
+    const compacted = compactTenantBrandForBindingFile({
+      userId: `u-bind-${suffix}`,
+      slug: `bind-${suffix}`,
+      botName: 'BIND TEST MD',
+      ownerName: 'Bind Owner',
+      description: 'Test',
+      logoUrl: bigLogo,
+      whatsappNumber: phone,
+      channelUrl: 'https://whatsapp.com/channel/0029VaBindTest999',
+      channelJid: '120363888777666555@newsletter',
+      channelName: 'Bind Channel',
+      channelForwardingEnabled: true,
+    });
+    assert.equal(compacted?.logoUrl, `tenant-logo://u-bind-${suffix}`);
+
+    // Register external brand (simulating Worker forwarded pairing), write binding file, then clear caches
+    tenantPlatform.registerExternalPhoneBrand(phone, compacted!);
+    ensureTenantBindingFileForPhone(tmpDir, phone);
+
+    const readBack = readTenantBinding(tmpDir);
+    assert.ok(readBack, 'tenant_binding.json must be written by ensureTenantBindingFileForPhone');
+    assert.equal(readBack?.tenantUserId, `u-bind-${suffix}`);
+    assert.equal(readBack?.tenantBrand?.botName, 'BIND TEST MD');
+    assert.equal(readBack?.tenantBrand?.logoUrl, `tenant-logo://u-bind-${suffix}`);
+    assert.equal(readBack?.tenantBrand?.channelUrl, 'https://whatsapp.com/channel/0029VaBindTest999');
+
+    // Simulate Worker reboot where RAM caches & externalPhoneBrands were wiped
+    (tenantPlatform as any).externalPhoneBrands.delete(phone);
+    tenantPlatform.clearRuntimeCaches();
+    assert.equal(tenantPlatform.resolveTenantBrandByPhone(phone), null);
+
+    // Re-applying tenant_binding.json restores exact tenant branding immediately
+    applyTenantBindingForPhone(tmpDir, phone);
+    const restored = tenantPlatform.resolveTenantBrandByPhone(phone);
+    assert.ok(restored, 'applyTenantBindingForPhone must restore tenant brand after restart');
+    assert.equal(restored?.botName, 'BIND TEST MD');
+    assert.equal(restored?.ownerName, 'Bind Owner');
+    assert.equal(restored?.logoUrl, `tenant-logo://u-bind-${suffix}`);
+    assert.equal(restored?.channelUrl, 'https://whatsapp.com/channel/0029VaBindTest999');
+
+    // Clean up external binding
+    writeTenantBinding(tmpDir, null);
+    assert.equal(readTenantBinding(tmpDir), null);
+  } finally {
+    (tenantPlatform as any).externalPhoneBrands.delete(phone);
+    tenantPlatform.clearRuntimeCaches();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

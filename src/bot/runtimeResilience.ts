@@ -640,7 +640,7 @@ export function selectEssentialAuthFileNames(
 
   for (const name of fileNames) {
     if (typeof name !== 'string' || !name.endsWith('.json')) continue;
-    if (name === 'creds.json' || name === 'companion_mode.json') {
+    if (name === 'creds.json' || name === 'companion_mode.json' || name === 'tenant_binding.json') {
       kept.push(name);
       continue;
     }

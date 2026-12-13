@@ -1243,7 +1243,7 @@ test('getClusterSyncResponseJson and compactedTenantSnapshotCache reuse cached s
   const dbPath = path.join(os.tmpdir(), `ali-md-cache-test-${Date.now()}.sqlite`);
   const db = new BotDatabase(dbPath);
   try {
-    const bigDataUri = 'data:image/png;base64,' + 'A'.repeat(160 * 1024);
+    const bigDataUri = 'data:image/png;base64,' + 'A'.repeat(420 * 1024);
     const snap1 = JSON.stringify({
       v: 1,
       updatedAt: 1000,
@@ -1259,6 +1259,7 @@ test('getClusterSyncResponseJson and compactedTenantSnapshotCache reuse cached s
     assert.ok(vault1.multi_tenant_platform_snapshot_v1);
     assert.equal(vault1.multi_tenant_platform_snapshot_v1, vault2.multi_tenant_platform_snapshot_v1);
     assert.ok(vault1.multi_tenant_platform_snapshot_v1.includes('"compactedMedia":true'));
+    assert.ok(vault1.multi_tenant_platform_snapshot_v1.includes('tenant-logo://u1'));
 
     const snap2 = JSON.stringify({
       v: 1,

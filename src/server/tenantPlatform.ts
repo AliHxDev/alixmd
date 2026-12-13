@@ -7,7 +7,10 @@ import { botDb } from './db.ts';
 import { validatePhoneNumber, sanitizePairingCode } from '../utils/phone.ts';
 import {
   countTenantUsersInSnapshot,
+  hasTenantRecordsInSnapshot,
+  isCompactedTenantLogoRef,
   mergePairedPhonesIntoConfigJson,
+  pickBestMediaValue,
 } from './tenantSnapshotMerge.ts';
 
 export const MULTI_TENANT_SNAPSHOT_SETTING_KEY = 'multi_tenant_platform_snapshot_v1';
@@ -976,14 +979,18 @@ export class TenantPlatformService {
     try {
       const row = this.db
         .prepare(
-          `SELECT COALESCE(NULLIF(p.logo_url, ''), b.logo_url, '') AS effective_logo_url
+          `SELECT p.logo_url AS page_logo_url, b.logo_url AS bot_logo_url
            FROM bot_configurations b
            LEFT JOIN page_customizations p ON p.user_id = b.user_id
            WHERE b.user_id = ?
            LIMIT 1`
         )
-        .get(userId) as { effective_logo_url?: string } | undefined;
-      return String(row?.effective_logo_url || '').trim();
+        .get(userId) as { page_logo_url?: string; bot_logo_url?: string } | undefined;
+      const pageLogo = String(row?.page_logo_url || '').trim();
+      if (pageLogo && !isCompactedTenantLogoRef(pageLogo)) return pageLogo;
+      const botLogo = String(row?.bot_logo_url || '').trim();
+      if (botLogo && !isCompactedTenantLogoRef(botLogo)) return botLogo;
+      return '';
     } catch {
       return '';
     }
@@ -2718,13 +2725,8 @@ export class TenantPlatformService {
 
     const now = Date.now();
     const isCompacted = Boolean(parsed.compactedMedia);
-    const pickMediaField = (incomingVal: unknown, existingVal: unknown): string => {
-      const inc = typeof incomingVal === 'string' ? incomingVal.trim() : '';
-      const cur = typeof existingVal === 'string' ? existingVal.trim() : '';
-      if (inc) return typeof incomingVal === 'string' ? incomingVal : inc;
-      if (isCompacted || !inc) return typeof existingVal === 'string' ? existingVal : cur;
-      return '';
-    };
+    const pickMediaField = (incomingVal: unknown, existingVal: unknown): string =>
+      pickBestMediaValue(incomingVal, existingVal, isCompacted);
 
     let restored = 0;
     this.db.exec('BEGIN IMMEDIATE');
@@ -2970,7 +2972,7 @@ export function flushTenantSnapshotToDbNow(force = false): void {
 // Wire automatic Cloud Vault & Cluster sync persistence for tenant accounts & configurations
 try {
   const existingSnapshot = botDb.getSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY);
-  if (existingSnapshot && countTenantUsersInSnapshot(existingSnapshot) > 0) {
+  if (existingSnapshot && hasTenantRecordsInSnapshot(existingSnapshot)) {
     tenantPlatform.restorePlatformSnapshotJson(existingSnapshot);
   }
   botDb.setOnTenantSnapshotRestored((json) => {

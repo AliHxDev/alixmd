@@ -352,6 +352,22 @@ export interface TenantQrBindingMeta {
   tenantBrand?: TenantRuntimeBrand | null;
 }
 
+export function compactTenantBrandForBindingFile(
+  brand?: TenantRuntimeBrand | null
+): TenantRuntimeBrand | null {
+  if (!brand || !brand.botName) return null;
+  const uid = String(brand.userId || '').trim();
+  const rawLogo = String(brand.logoUrl || '').trim();
+  const compactLogo =
+    uid && rawLogo.startsWith('data:') && rawLogo.length > 12 * 1024
+      ? `tenant-logo://${uid}`
+      : rawLogo;
+  return {
+    ...brand,
+    logoUrl: compactLogo,
+  };
+}
+
 export function writeTenantBinding(
   sessionDir: string,
   binding?: TenantQrBindingMeta | null
@@ -367,11 +383,12 @@ export function writeTenantBinding(
     if (!fs.existsSync(sessionDir)) {
       fs.mkdirSync(sessionDir, { recursive: true });
     }
+    const compactBrand = compactTenantBrandForBindingFile(binding.tenantBrand);
     fs.writeFileSync(
       filePath,
       JSON.stringify({
-        tenantUserId: binding.tenantUserId || binding.tenantBrand?.userId || '',
-        tenantBrand: binding.tenantBrand || null,
+        tenantUserId: binding.tenantUserId || compactBrand?.userId || '',
+        tenantBrand: compactBrand,
         updatedAt: Date.now(),
       }),
       'utf-8'
@@ -394,7 +411,39 @@ export function readTenantBinding(sessionDir: string): TenantQrBindingMeta | nul
   }
 }
 
-export function applyTenantBindingForPhone(sessionDir: string, phone: string): void {
+export function ensureTenantBindingFileForPhone(sessionDir: string, phone: string): void {
+  try {
+    const cleanPhone = String(phone || '').replace(/\D/g, '');
+    if (!sessionDir || !cleanPhone || !/^\d{7,16}$/.test(cleanPhone)) return;
+    const brand = tenantPlatform.resolveTenantBrandByPhone(cleanPhone);
+    if (!brand) return;
+    const compactBrand = compactTenantBrandForBindingFile(brand);
+    if (!compactBrand) return;
+    const existing = readTenantBinding(sessionDir);
+    if (
+      existing &&
+      existing.tenantUserId === (compactBrand.userId || '') &&
+      existing.tenantBrand?.botName === compactBrand.botName &&
+      existing.tenantBrand?.ownerName === compactBrand.ownerName &&
+      existing.tenantBrand?.logoUrl === compactBrand.logoUrl &&
+      existing.tenantBrand?.channelUrl === compactBrand.channelUrl &&
+      existing.tenantBrand?.channelJid === compactBrand.channelJid &&
+      existing.tenantBrand?.channelName === compactBrand.channelName
+    ) {
+      return;
+    }
+    writeTenantBinding(sessionDir, {
+      tenantUserId: compactBrand.userId || undefined,
+      tenantBrand: compactBrand,
+    });
+  } catch {}
+}
+
+export function applyTenantBindingForPhone(
+  sessionDir: string,
+  phone: string,
+  options?: { recordQrEvent?: boolean }
+): void {
   try {
     const cleanPhone = String(phone || '').replace(/\D/g, '');
     if (!cleanPhone || !/^\d{7,16}$/.test(cleanPhone)) return;
@@ -404,8 +453,12 @@ export function applyTenantBindingForPhone(sessionDir: string, phone: string): v
       tenantPlatform.registerExternalPhoneBrand(cleanPhone, binding.tenantBrand);
     }
     const targetUserId = binding.tenantUserId || binding.tenantBrand?.userId;
-    if (targetUserId) {
-      tenantPlatform.recordTenantQrScanCompleted(targetUserId, cleanPhone, 'Server 1 (Primary)');
+    if (targetUserId && tenantPlatform.getBotConfigByUserId(targetUserId)) {
+      if (options?.recordQrEvent) {
+        tenantPlatform.recordTenantQrScanCompleted(targetUserId, cleanPhone, 'Server 1 (Primary)');
+      } else if (!tenantPlatform.isPhonePairedForTenant(targetUserId, cleanPhone)) {
+        tenantPlatform.recordPhonePairedForTenant(targetUserId, cleanPhone, 'Server 1 (Primary)');
+      }
     }
   } catch {}
 }
@@ -932,11 +985,35 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
     return cached;
   }
 
+  const isTenantLogo = clean.startsWith('tenant-logo://');
+  const tenantLogoUserId = isTenantLogo ? clean.slice('tenant-logo://'.length).trim() : '';
+
+  const getPrimaryOriginForMedia = (): string => {
+    try {
+      const raw =
+        String(botDb.getSetting('primary_server_url') || '').trim() ||
+        String(process.env.PRIMARY_SERVER_URL || '').trim();
+      const normalized = raw ? normalizeWorkerBaseUrl(raw) : '';
+      return normalized ? normalized.replace(/\/+$/, '') : '';
+    } catch {
+      return '';
+    }
+  };
+
   try {
     let normalizedJpeg: Buffer | null = null;
-    const effectiveSource = clean.startsWith('tenant-logo://')
+    let effectiveSource = isTenantLogo
       ? tenantPlatform.resolveTenantLogoDataUrl(clean)
       : clean;
+
+    // On Worker nodes where large base64 tenant logos were compacted to `tenant-logo://<userId>`,
+    // fetch the creator's exact logo directly from Primary's `/api/tenants/logo/:userId` endpoint!
+    if (isTenantLogo && !effectiveSource && tenantLogoUserId) {
+      const primaryBase = getPrimaryOriginForMedia();
+      if (primaryBase) {
+        effectiveSource = `${primaryBase}/api/tenants/logo/${encodeURIComponent(tenantLogoUserId)}`;
+      }
+    }
 
     if (!effectiveSource) {
       return getFallbackOwnerPortraitBuffer();
@@ -950,31 +1027,50 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
         normalizedJpeg = await normalizeImageStreamToJpeg(Readable.from([rawBuffer]));
       }
     }
-    // 3. Local uploads path (streamed from disk instead of fs.readFileSync, with SQLite fallback for Render restarts)
+    // 3. Local uploads path (streamed from disk instead of fs.readFileSync, with owner-only SQLite fallback)
     else if (effectiveSource.startsWith('/uploads/') || effectiveSource.startsWith('uploads/')) {
       const filename = effectiveSource.replace(/^\/?uploads\//, '');
       const localPath = path.resolve(process.cwd(), 'data', 'uploads', filename);
       if (fs.existsSync(localPath)) {
         normalizedJpeg = await normalizeImageStreamToJpeg(fs.createReadStream(localPath));
       } else {
-        const persistedUri = botDb.getSetting('menu_image_data_uri');
-        if (persistedUri && persistedUri.startsWith('data:image/')) {
-          const parts = persistedUri.split(',');
-          if (parts.length > 1) {
-            const rawBuffer = Buffer.from(parts[1], 'base64');
-            normalizedJpeg = await normalizeImageStreamToJpeg(Readable.from([rawBuffer]));
+        const ownerMenuUrl = String(botDb.getSetting('menu_image_url') || '').trim();
+        const normalizedEff = effectiveSource.startsWith('/') ? effectiveSource : `/${effectiveSource}`;
+        if (!isTenantLogo && ownerMenuUrl && normalizedEff === ownerMenuUrl) {
+          const persistedUri = botDb.getSetting('menu_image_data_uri');
+          if (persistedUri && persistedUri.startsWith('data:image/')) {
+            const parts = persistedUri.split(',');
+            if (parts.length > 1) {
+              const rawBuffer = Buffer.from(parts[1], 'base64');
+              normalizedJpeg = await normalizeImageStreamToJpeg(Readable.from([rawBuffer]));
+            }
+          }
+        } else {
+          // On a Worker node or after redeploy, try fetching missing `/uploads/...` from Primary
+          const primaryBase = getPrimaryOriginForMedia();
+          if (primaryBase) {
+            try {
+              const response = await axios.get(`${primaryBase}${normalizedEff}`, {
+                responseType: 'stream',
+                timeout: 4000,
+                maxContentLength: 8 * 1024 * 1024,
+              });
+              if (response.status >= 200 && response.status < 300 && response.data) {
+                normalizedJpeg = await normalizeImageStreamToJpeg(response.data as Readable);
+              }
+            } catch {}
           }
         }
       }
     }
     // 3b. Local public/dist assets path (/assets/... or /bot/assets/...)
     else if (
-      clean.startsWith('/assets/') ||
-      clean.startsWith('assets/') ||
-      clean.startsWith('/bot/assets/') ||
-      clean.startsWith('bot/assets/')
+      effectiveSource.startsWith('/assets/') ||
+      effectiveSource.startsWith('assets/') ||
+      effectiveSource.startsWith('/bot/assets/') ||
+      effectiveSource.startsWith('bot/assets/')
     ) {
-      const relAsset = clean.replace(/^\/+/, '');
+      const relAsset = effectiveSource.replace(/^\/+/, '');
       const candidates = [
         path.resolve(process.cwd(), 'public', relAsset),
         path.resolve(process.cwd(), 'dist', relAsset),
@@ -986,15 +1082,15 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
       }
     }
     // 4. Absolute or relative disk file path (streamed from disk)
-    else if (fs.existsSync(clean)) {
-      normalizedJpeg = await normalizeImageStreamToJpeg(fs.createReadStream(clean));
+    else if (fs.existsSync(effectiveSource)) {
+      normalizedJpeg = await normalizeImageStreamToJpeg(fs.createReadStream(effectiveSource));
     }
     // 5. Remote HTTP/HTTPS URL (streamed via responseType: 'stream' instead of 'arraybuffer')
-    else if (clean.startsWith('http://') || clean.startsWith('https://')) {
+    else if (effectiveSource.startsWith('http://') || effectiveSource.startsWith('https://')) {
       try {
-        const response = await axios.get(clean, {
+        const response = await axios.get(effectiveSource, {
           responseType: 'stream',
-          timeout: 3500,
+          timeout: 4500,
           maxContentLength: 8 * 1024 * 1024,
           headers: {
             'User-Agent':
@@ -1008,7 +1104,7 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
           normalizedJpeg = await normalizeImageStreamToJpeg(response.data as Readable);
         }
       } catch (httpErr: any) {
-        console.warn(`[resolveImageBuffer] Remote stream warning for ${clean}: ${httpErr.message}`);
+        console.warn(`[resolveImageBuffer] Remote stream warning for ${effectiveSource}: ${httpErr.message}`);
       }
     }
 
@@ -1020,10 +1116,12 @@ export async function resolveImageBuffer(imgSrc: string): Promise<Buffer | null>
     console.warn(`[resolveImageBuffer] Stream normalization warning for ${clean}: ${err.message}`);
   }
 
-  // 6. Offline fallback: prefer owner's bundled portrait so bot always sends user's picture
+  // 6. Offline fallback: NEVER poison a tenant-logo:// or custom HTTP URL cache entry with the main owner's DP!
   const fallback = await getFallbackOwnerPortraitBuffer();
   if (fallback) {
-    menuImageCache.set(clean, fallback);
+    if (!isTenantLogo && !clean.startsWith('http://') && !clean.startsWith('https://')) {
+      menuImageCache.set(clean, fallback);
+    }
     return fallback;
   }
 
@@ -3355,6 +3453,7 @@ class WhatsAppService {
             this.phoneNumber = String(creds.me.id).split(':')[0].split('@')[0].replace(/\D/g, '');
             this.userJid = `${this.phoneNumber}@s.whatsapp.net`;
             if (this.phoneNumber) {
+              applyTenantBindingForPhone(this.sessionDir, this.phoneNumber);
               this.syncSessionFilesToDatabase(this.phoneNumber);
             }
           }
@@ -3388,6 +3487,9 @@ class WhatsAppService {
               this.phoneNumber = String(latestBackup.phone_number).replace(/\D/g, '');
               this.userJid = latestBackup.user_jid || `${this.phoneNumber}@s.whatsapp.net`;
             }
+            if (this.phoneNumber) {
+              applyTenantBindingForPhone(this.sessionDir, this.phoneNumber);
+            }
             this.addLog(`⚡ Automatically restored complete WhatsApp session (+${this.phoneNumber || 'paired'}) with ${authFiles.length} cryptographic keys from database!`, 'success');
             return true;
           }
@@ -3407,8 +3509,10 @@ class WhatsAppService {
               fs.writeFileSync(path.join(this.sessionDir, fname), content as string, 'utf-8');
             }
             if (parsed.phoneNumber) {
-              this.phoneNumber = parsed.phoneNumber;
-              this.userJid = parsed.userJid || `${this.phoneNumber}@s.whatsapp.net`;
+              const restoredPhone = String(parsed.phoneNumber);
+              this.phoneNumber = restoredPhone;
+              this.userJid = parsed.userJid || `${restoredPhone}@s.whatsapp.net`;
+              applyTenantBindingForPhone(this.sessionDir, restoredPhone);
             }
             this.addLog(`⚡ Automatically restored WhatsApp session (+${this.phoneNumber || 'paired'}) from full archive!`, 'success');
             return true;
@@ -3535,6 +3639,7 @@ class WhatsAppService {
     }
     this.sessionDbSyncThrottle.markSynced(cleanPhone);
     try {
+      ensureTenantBindingFileForPhone(dir, cleanPhone);
       const essential = await this.readSessionJsonFilesAsync(dir);
       if (Object.keys(essential).length === 0) return;
 
@@ -3607,6 +3712,7 @@ class WhatsAppService {
     const cleanPhone = phone.replace(/\D/g, '') || phone;
     this.sessionDbSyncThrottle.markSynced(cleanPhone);
     try {
+      ensureTenantBindingFileForPhone(dir, cleanPhone);
       const files = selectEssentialAuthFileNames(fs.readdirSync(dir));
       const rawFiles: Record<string, string> = {};
 
@@ -3786,6 +3892,7 @@ class WhatsAppService {
         this.phoneNumber = cleanPhone;
         this.userJid = entry.userJid || `${cleanPhone}@s.whatsapp.net`;
         this.welcomeMessageSent = true;
+        applyTenantBindingForPhone(this.sessionDir, cleanPhone);
         botDb.saveSessionBackup({
           sessionId: cleanPhone,
           phoneNumber: cleanPhone,
@@ -3828,6 +3935,7 @@ class WhatsAppService {
               botDb.saveSessionAuthFile(cleanPhone, fname, content);
             }
           }
+          applyTenantBindingForPhone(secDir, cleanPhone);
           botDb.saveSessionBackup({
             sessionId: cleanPhone,
             phoneNumber: cleanPhone,
@@ -14474,7 +14582,7 @@ class WhatsAppService {
             const linkedJid = tempSock.user?.id || '';
             const linkedPhone = linkedJid ? linkedJid.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
             if (linkedPhone) {
-              applyTenantBindingForPhone(tempDir, linkedPhone);
+              applyTenantBindingForPhone(tempDir, linkedPhone, { recordQrEvent: true });
               (tempSock as any).__sessionPhoneOverride = linkedPhone;
               const currentPrimaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
               if (currentPrimaryPhone && linkedPhone === currentPrimaryPhone) {
@@ -14652,6 +14760,7 @@ class WhatsAppService {
     const tempDir = path.join(tempRoot, `pair_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
     fs.mkdirSync(tempDir, { recursive: true });
     writeCompanionMode(tempDir, handshakeMode);
+    ensureTenantBindingFileForPhone(tempDir, cleanPhone);
 
     const logger = pino({ level: 'silent' });
     const { state, saveCreds } = await useMultiFileAuthState(tempDir);
@@ -15774,6 +15883,7 @@ class WhatsAppService {
             this.cachedWaVersion = null;
             this.cleanSessionFolder();
           }
+          ensureTenantBindingFileForPhone(this.sessionDir, activePhone);
           sock = await this.initWhatsApp(activePhone, handshakeMode);
 
           let handshakeCloseCode: number | undefined;

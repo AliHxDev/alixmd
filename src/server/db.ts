@@ -11,6 +11,8 @@ import { sanitizePairingCode } from '../utils/phone.ts';
 import {
   mergeTenantPlatformSnapshotJson,
   countTenantUsersInSnapshot,
+  hasTenantRecordsInSnapshot,
+  compactTenantSnapshotForClusterSync,
 } from './tenantSnapshotMerge.ts';
 import { compactWorkerVaultSessions } from './sessionCloudSync.ts';
 
@@ -74,6 +76,7 @@ export interface ClusterSyncSnapshot {
   botSettings: Record<string, string>;
   commandSnapshot: ReturnType<BotDatabase['getCommandPersistenceSnapshot']>;
   autoJoins: ReturnType<BotDatabase['getAutoJoinPersistenceSnapshot']>;
+  tenantSnapshot?: string;
 }
 
 export interface DynamicCommandRecord {
@@ -1770,12 +1773,17 @@ export class BotDatabase {
     if (this.clusterConfigSyncHashCache) {
       return this.clusterConfigSyncHashCache;
     }
-    const syncableSettings = filterSyncableClusterSettings(this.getSettings());
+    const allSettings = this.getSettings();
+    const syncableSettings = filterSyncableClusterSettings(allSettings);
     const cmdSnap = this.getCommandPersistenceSnapshot();
     const autoJoins = this.getAutoJoinPersistenceSnapshot();
+    const compactTenantSnapshot = compactTenantSnapshotForClusterSync(
+      this.getSetting('multi_tenant_platform_snapshot_v1')
+    );
 
     const canonical = {
       botSettings: syncableSettings,
+      ...(compactTenantSnapshot ? { tenantSnapshot: compactTenantSnapshot } : {}),
       customCommands: [...cmdSnap.customCommands]
         .sort((a, b) => a.name.localeCompare(b.name))
         .map((c) => ({
@@ -1818,6 +1826,9 @@ export class BotDatabase {
     const botSettings = filterSyncableClusterSettings(rawSettings);
     const commandSnapshot = this.getCommandPersistenceSnapshot();
     const autoJoins = this.getAutoJoinPersistenceSnapshot();
+    const tenantSnapshot = compactTenantSnapshotForClusterSync(
+      this.getSetting('multi_tenant_platform_snapshot_v1')
+    );
     const peerList: string[] = [];
     const seen = new Set<string>();
     const addPeer = (raw?: string | null) => {
@@ -1843,6 +1854,7 @@ export class BotDatabase {
       botSettings,
       commandSnapshot,
       autoJoins,
+      ...(tenantSnapshot ? { tenantSnapshot } : {}),
     };
   }
 
@@ -1897,6 +1909,13 @@ export class BotDatabase {
       restoredSettings = this.restoreSettingsSnapshot(safeSettings, {
         allowUntimestampedOverwrite: true,
       });
+    }
+
+    if (typeof payload.tenantSnapshot === 'string' && payload.tenantSnapshot.trim().length > 2) {
+      restoredSettings += this.restoreSettingsSnapshot(
+        { multi_tenant_platform_snapshot_v1: payload.tenantSnapshot },
+        { allowUntimestampedOverwrite: true }
+      );
     }
 
     if (payload.commandSnapshot && typeof payload.commandSnapshot === 'object') {
@@ -2365,7 +2384,7 @@ export class BotDatabase {
 
         if (k === 'multi_tenant_platform_snapshot_v1') {
           if (localVal && localVal === v) {
-            if (countTenantUsersInSnapshot(localVal) > 0) {
+            if (hasTenantRecordsInSnapshot(localVal)) {
               mergedTenantSnapshotForCallback = localVal;
             }
             continue;
@@ -2376,12 +2395,12 @@ export class BotDatabase {
           if (mergedTenantJson && mergedTenantJson !== localVal) {
             upsertStmt.run(k, mergedTenantJson);
             this.compactedTenantSnapshotCache = null;
-            if (countTenantUsersInSnapshot(mergedTenantJson) > 0 && Math.max(kLocalTs, kIncTs) > 0) {
+            if (hasTenantRecordsInSnapshot(mergedTenantJson) && Math.max(kLocalTs, kIncTs) > 0) {
               mergedTs[k] = Math.max(kLocalTs, kIncTs);
             }
             mergedTenantSnapshotForCallback = mergedTenantJson;
             applied++;
-          } else if (countTenantUsersInSnapshot(mergedTenantJson) > 0) {
+          } else if (hasTenantRecordsInSnapshot(mergedTenantJson)) {
             // Even when bot_settings string matched, still notify callback to ensure SQLite creator tables are hydrated
             mergedTenantSnapshotForCallback = mergedTenantJson;
           }
@@ -2515,19 +2534,17 @@ export class BotDatabase {
     return applied;
   }
 
-  private compactTenantSnapshotForVault(rawJson: string, maxBytes = 120 * 1024): string {
+  private compactTenantSnapshotForVault(rawJson: string, maxBytes = 384 * 1024): string {
     if (!rawJson || rawJson.length <= maxBytes) return rawJson;
     try {
       const parsed = JSON.parse(rawJson);
       if (!parsed || typeof parsed !== 'object') return rawJson;
       let compacted = false;
+
+      // Pass 1: Strip oversized web wallpapers / background images FIRST while keeping tenant DPs intact
       if (Array.isArray(parsed.configs)) {
         for (const cfg of parsed.configs) {
           if (!cfg || typeof cfg !== 'object') continue;
-          if (typeof cfg.logo_url === 'string' && cfg.logo_url.startsWith('data:') && cfg.logo_url.length > 4096) {
-            cfg.logo_url = '';
-            compacted = true;
-          }
           if (
             typeof cfg.background_image_url === 'string' &&
             cfg.background_image_url.startsWith('data:') &&
@@ -2541,10 +2558,6 @@ export class BotDatabase {
       if (Array.isArray(parsed.pages)) {
         for (const page of parsed.pages) {
           if (!page || typeof page !== 'object') continue;
-          if (typeof page.logo_url === 'string' && page.logo_url.startsWith('data:') && page.logo_url.length > 4096) {
-            page.logo_url = '';
-            compacted = true;
-          }
           if (
             typeof page.wallpaper_url === 'string' &&
             page.wallpaper_url.startsWith('data:') &&
@@ -2555,10 +2568,53 @@ export class BotDatabase {
           }
         }
       }
+
       if (compacted) {
         parsed.compactedMedia = true;
       }
-      return JSON.stringify(parsed);
+      let outJson = JSON.stringify(parsed);
+      if (outJson.length <= maxBytes) {
+        return outJson;
+      }
+
+      // Pass 2: Only if still above budget, replace oversized base64 logo_url with a `tenant-logo://<userId>`
+      // pointer (NEVER blank `''`!) so Workers & restarts still know this creator has a custom DP!
+      for (const logoThreshold of [32 * 1024, 4096]) {
+        if (Array.isArray(parsed.configs)) {
+          for (const cfg of parsed.configs) {
+            if (!cfg || typeof cfg !== 'object') continue;
+            if (
+              typeof cfg.logo_url === 'string' &&
+              cfg.logo_url.startsWith('data:') &&
+              cfg.logo_url.length > logoThreshold
+            ) {
+              cfg.logo_url = cfg.user_id ? `tenant-logo://${cfg.user_id}` : '';
+              compacted = true;
+            }
+          }
+        }
+        if (Array.isArray(parsed.pages)) {
+          for (const page of parsed.pages) {
+            if (!page || typeof page !== 'object') continue;
+            if (
+              typeof page.logo_url === 'string' &&
+              page.logo_url.startsWith('data:') &&
+              page.logo_url.length > logoThreshold
+            ) {
+              page.logo_url = page.user_id ? `tenant-logo://${page.user_id}` : '';
+              compacted = true;
+            }
+          }
+        }
+        if (compacted) {
+          parsed.compactedMedia = true;
+        }
+        outJson = JSON.stringify(parsed);
+        if (outJson.length <= maxBytes) {
+          return outJson;
+        }
+      }
+      return outJson;
     } catch {
       return rawJson;
     }
@@ -2579,7 +2635,7 @@ export class BotDatabase {
         out.menu_image_data_uri = menuImgUri;
       }
     }
-    const maxTenantVaultBytes = allowLargePayload ? 2 * 1024 * 1024 : 120 * 1024;
+    const maxTenantVaultBytes = allowLargePayload ? 3 * 1024 * 1024 : 384 * 1024;
     if (
       this.compactedTenantSnapshotCache &&
       this.compactedTenantSnapshotCache.allowLargePayload === allowLargePayload &&

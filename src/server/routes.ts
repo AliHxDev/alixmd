@@ -4618,6 +4618,7 @@ apiRouter.use(
     syncClusterState: (options?: { skipFullCloudVault?: boolean }) => {
       try {
         flushTenantSnapshotToDbNow();
+        invalidateMenuImageCache();
         whatsappService.scheduleSupabaseSync(800, { syncAccounts: true, syncServers: false });
         whatsappService.scheduleSettingsVaultSync(1200);
         if (!options?.skipFullCloudVault) {
