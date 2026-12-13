@@ -1711,6 +1711,7 @@ export async function executeJsCommand(
     allowChannelForward?: boolean;
     preserveChannelData?: boolean;
     onMessageSent?: (sentId: string, text: string) => void;
+    fetchClusterConnectedNumbers?: () => Promise<any>;
   }
 ): Promise<string | null> {
   let alreadySent = false;
@@ -1981,6 +1982,48 @@ export async function executeJsCommand(
         });
       }
     },
+    cluster: (() => {
+      const fetchAll = async () => {
+        if (typeof botContext.fetchClusterConnectedNumbers === 'function') {
+          return await botContext.fetchClusterConnectedNumbers();
+        }
+        const localNum = String(safeSock?.user?.id || '')
+          .split(':')[0]
+          .split('@')[0]
+          .replace(/\D/g, '');
+        const numbers = localNum ? [localNum] : [];
+        return {
+          totalConnected: numbers.length,
+          totalServers: 1,
+          onlineServers: 1,
+          offlineServers: 0,
+          numbers,
+          sessions: numbers.map((phoneNumber) => ({
+            phoneNumber,
+            serverName: 'Server 1 (Primary)',
+            serverId: '1',
+            status: 'open',
+            isLocal: true,
+          })),
+          servers: [
+            {
+              serverId: '1',
+              serverName: 'Server 1 (Primary)',
+              online: true,
+              connectedCount: numbers.length,
+              maxSessions: 50,
+              numbers,
+            },
+          ],
+        };
+      };
+      return {
+        getAllNumbers: fetchAll,
+        getConnectedNumbers: fetchAll,
+        getAllSessions: fetchAll,
+        getConnectedSessions: fetchAll,
+      };
+    })(),
   };
 
   // Full composite message object compatible with classic Baileys msg, contextInfo, and key

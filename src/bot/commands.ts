@@ -53,6 +53,8 @@ import {
 } from './channelAutoReact.ts';
 import {
   buildClusterUsersReport,
+  buildClusterUsersReportFromPrimaryStatus,
+  buildClusterConnectedNumbersResult,
   formatClusterUsersMessage,
 } from './clusterUsersSummary.ts';
 
@@ -2220,7 +2222,7 @@ export function handleCommand(
         );
         const localIsPrimary = !sessionCloudSync.isWorkerNode();
 
-        const report = buildClusterUsersReport({
+        let report = buildClusterUsersReport({
           localConnectedUsers: localPhones.size,
           localMaxSessions,
           localOrigin: selfOrigin,
@@ -2229,6 +2231,31 @@ export function handleCommand(
           primaryUrl: primaryNorm || undefined,
           remoteWorkers,
         });
+
+        // If triggered on a Worker server that doesn't yet know every peer URL locally,
+        // fetch Primary's authoritative `/api/cluster/status` so ALL servers are included!
+        if (!localIsPrimary && primaryNorm) {
+          try {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), 5000);
+            if (t.unref) t.unref();
+            try {
+              const resp = await fetch(`${primaryNorm}/api/cluster/status`, {
+                headers: { Accept: 'application/json' },
+                signal: ctrl.signal,
+              });
+              if (resp.ok) {
+                const json = await resp.json();
+                const primaryReport = buildClusterUsersReportFromPrimaryStatus(json);
+                if (primaryReport && primaryReport.totalServers > report.totalServers) {
+                  report = primaryReport;
+                }
+              }
+            } finally {
+              clearTimeout(t);
+            }
+          } catch {}
+        }
 
         await reactCmd('✅');
         return formatClusterUsersMessage(report, {
@@ -3185,6 +3212,115 @@ export function handleCommand(
             ),
             preserveChannelData: shouldPreserveChannelData(cmd),
             onMessageSent: options.onMessageSent,
+            fetchClusterConnectedNumbers: async () => {
+              const { getRuntimeLiveSessions } = await import('./folderCommandExecutor.ts');
+              const curSettings = botDb.getSettings();
+              const primaryServerUrl = curSettings.primary_server_url || process.env.PRIMARY_SERVER_URL || '';
+              const primaryNorm = normalizeWorkerBaseUrl(primaryServerUrl);
+              const renderNorm = normalizeWorkerBaseUrl(curSettings.render_url || '');
+              const selfOrigin =
+                clusterBalancer.getDetectedSelfOrigin() ||
+                normalizeWorkerBaseUrl(
+                  (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '') ||
+                    process.env.APP_URL ||
+                    curSettings.render_url ||
+                    ''
+                );
+              const selfAliases = [
+                selfOrigin,
+                ...(renderNorm && (!primaryNorm || renderNorm !== primaryNorm) ? [renderNorm] : []),
+              ].filter(Boolean);
+              const selfAliasSet = new Set(
+                clusterBalancer.getSelfOriginAliases(selfAliases).map((u) => u.toLowerCase())
+              );
+
+              const peerUrls: string[] = [];
+              const seenPeers = new Set<string>();
+              const addPeer = (raw?: string | null) => {
+                const clean = normalizeWorkerBaseUrl(raw || '');
+                if (!clean) return;
+                const key = clean.toLowerCase();
+                if (selfAliasSet.has(key) || seenPeers.has(key)) return;
+                seenPeers.add(key);
+                peerUrls.push(clean);
+              };
+
+              for (const u of parseClusterWorkerUrls(
+                resolveEffectiveClusterWorkerUrls(curSettings.cluster_worker_urls)
+              )) {
+                addPeer(u);
+              }
+              addPeer(primaryServerUrl);
+              try {
+                for (const [wk, wv] of Object.entries(botDb.getAllWorkerVaultBackups())) {
+                  addPeer(wk);
+                  addPeer(wv?.workerUrl);
+                }
+              } catch {}
+              try {
+                for (const u of sessionCloudSync.getKnownClusterUrls()) addPeer(u);
+              } catch {}
+              try {
+                for (const u of clusterBalancer.getKnownPeerUrls()) addPeer(u);
+              } catch {}
+
+              const localNumbers: string[] = [];
+              try {
+                for (const s of getRuntimeLiveSessions()) {
+                  const realSock = typeof s?.getSock === 'function' ? s.getSock() : s?.sock;
+                  if (!realSock) continue;
+                  const cleanNum = String(s.number || realSock?.user?.id || '')
+                    .split(':')[0]
+                    .split('@')[0]
+                    .replace(/\D/g, '');
+                  if (cleanNum) localNumbers.push(cleanNum);
+                }
+              } catch {}
+              if (localNumbers.length === 0 && options.sock) {
+                const fallbackNum = String(options.ownerPhone || options.sock?.user?.id || '')
+                  .split(':')[0]
+                  .split('@')[0]
+                  .replace(/\D/g, '');
+                if (fallbackNum) localNumbers.push(fallbackNum);
+              }
+
+              let remoteWorkers: Awaited<ReturnType<typeof clusterBalancer.getOrProbeWorkers>> = [];
+              let remoteSessionResults: Awaited<ReturnType<typeof clusterBalancer.fetchAllClusterSessions>> = [];
+              if (peerUrls.length > 0) {
+                let t: ReturnType<typeof setTimeout> | null = null;
+                remoteWorkers = await Promise.race([
+                  clusterBalancer.getOrProbeWorkers(peerUrls.join('\n'), selfOrigin, true, 0).catch(() => []),
+                  new Promise<typeof remoteWorkers>((resolve) => {
+                    t = setTimeout(() => resolve([]), 6000);
+                    if (t.unref) t.unref();
+                  }),
+                ]).finally(() => {
+                  if (t) clearTimeout(t);
+                });
+
+                if (remoteWorkers.length > 0) {
+                  let st: ReturnType<typeof setTimeout> | null = null;
+                  remoteSessionResults = await Promise.race([
+                    clusterBalancer.fetchAllClusterSessions(remoteWorkers).catch(() => []),
+                    new Promise<typeof remoteSessionResults>((resolve) => {
+                      st = setTimeout(() => resolve([]), 6000);
+                      if (st.unref) st.unref();
+                    }),
+                  ]).finally(() => {
+                    if (st) clearTimeout(st);
+                  });
+                }
+              }
+
+              const hw = clusterBalancer.getHardwareProfile();
+              return buildClusterConnectedNumbersResult({
+                localNumbers,
+                localMaxSessions: resolveEffectiveLocalMaxSessions(curSettings.cluster_max_local_sessions, hw),
+                localIsPrimary: !sessionCloudSync.isWorkerNode(),
+                remoteWorkers,
+                remoteSessionResults,
+              });
+            },
           }
         );
         if (dynamicCmd.last_error && typeof botDb !== 'undefined') {

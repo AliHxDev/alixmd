@@ -6,7 +6,38 @@
  * total connected WhatsApp users across Primary + ALL Worker servers in one command.
  */
 
-import type { ClusterWorkerNodeStatus } from '../server/clusterBalancer.ts';
+import type {
+  ClusterWorkerNodeStatus,
+  WorkerSessionsFetchResult,
+} from '../server/clusterBalancer.ts';
+
+export interface ClusterConnectedNumberEntry {
+  phoneNumber: string;
+  serverName: string;
+  serverId: string;
+  status: string;
+  isLocal: boolean;
+}
+
+export interface ClusterConnectedServerNumbers {
+  serverId: string;
+  serverName: string;
+  online: boolean;
+  connectedCount: number;
+  maxSessions: number;
+  numbers: string[];
+  error?: string;
+}
+
+export interface ClusterConnectedNumbersResult {
+  totalConnected: number;
+  totalServers: number;
+  onlineServers: number;
+  offlineServers: number;
+  numbers: string[];
+  sessions: ClusterConnectedNumberEntry[];
+  servers: ClusterConnectedServerNumbers[];
+}
 
 export interface ClusterServerUsersRow {
   serverLabel: string;
@@ -153,6 +184,63 @@ export function buildClusterUsersReport(params: {
   };
 }
 
+/**
+ * Converts a Primary server's `/api/cluster/status` or `/api/cluster/ping` JSON response
+ * into a unified `ClusterUsersReport` so Worker nodes always see every server in the cluster.
+ */
+export function buildClusterUsersReportFromPrimaryStatus(payload: any): ClusterUsersReport | null {
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.nodes) || payload.nodes.length === 0) {
+    return null;
+  }
+
+  const servers: ClusterServerUsersRow[] = payload.nodes.map((n: any, idx: number) => {
+    const online = n?.online === true;
+    const connected = online ? Math.max(0, Math.floor(Number(n?.paired || 0))) : 0;
+    const maxCap = online ? Math.max(1, Math.floor(Number(n?.maxCapacity || 50))) : 0;
+    const isPrimary = Boolean(n?.isPrimary || idx === 0);
+    const label =
+      String(n?.name || '').trim() ||
+      (isPrimary ? 'Server 1 (Primary)' : `Server ${idx + 1}`);
+    return {
+      serverLabel: label,
+      url: '',
+      isLocal: false,
+      isPrimary,
+      online,
+      connectedUsers: connected,
+      registeredUsers: connected,
+      maxSessions: maxCap,
+      latencyMs: typeof n?.latency === 'number' && Number.isFinite(n.latency) ? Math.round(n.latency) : null,
+      provider: String(n?.host || (online ? 'Cluster' : 'Offline')).trim(),
+    };
+  });
+
+  let totalConnectedUsers = 0;
+  let totalCapacity = 0;
+  let onlineServers = 0;
+  let offlineServers = 0;
+  for (const s of servers) {
+    if (s.online) {
+      onlineServers += 1;
+      totalConnectedUsers += s.connectedUsers;
+      totalCapacity += s.maxSessions;
+    } else {
+      offlineServers += 1;
+    }
+  }
+
+  return {
+    totalConnectedUsers,
+    totalRegisteredUsers: totalConnectedUsers,
+    totalCapacity,
+    freeSlots: Math.max(0, totalCapacity - totalConnectedUsers),
+    onlineServers,
+    offlineServers,
+    totalServers: servers.length,
+    servers,
+  };
+}
+
 export function formatClusterUsersMessage(
   report: ClusterUsersReport,
   options: { botName?: string; prefix?: string } = {}
@@ -196,3 +284,126 @@ export function formatClusterUsersMessage(
 
   return lines.join('\n');
 }
+
+/**
+ * Pure aggregator for Admin Panel custom commands (`ctx.cluster.getAllNumbers()`):
+ * merges live connected WhatsApp numbers from THIS server + all online Worker servers,
+ * deduplicating phone numbers while preserving per-server grouping.
+ */
+export function buildClusterConnectedNumbersResult(params: {
+  localNumbers: string[];
+  localMaxSessions: number;
+  localIsPrimary?: boolean;
+  remoteWorkers: ClusterWorkerNodeStatus[];
+  remoteSessionResults: WorkerSessionsFetchResult[];
+}): ClusterConnectedNumbersResult {
+  const cleanPhone = (raw?: string | null): string =>
+    String(raw || '')
+      .split(':')[0]
+      .split('@')[0]
+      .replace(/\D/g, '');
+
+  const seenGlobal = new Set<string>();
+  const allNumbers: string[] = [];
+  const allSessions: ClusterConnectedNumberEntry[] = [];
+  const servers: ClusterConnectedServerNumbers[] = [];
+
+  const localServerName = params.localIsPrimary !== false ? 'Server 1 (Primary)' : 'This Server (Local)';
+  const localUnique: string[] = [];
+  for (const raw of params.localNumbers || []) {
+    const num = cleanPhone(raw);
+    if (!num || seenGlobal.has(num)) continue;
+    seenGlobal.add(num);
+    localUnique.push(num);
+    allNumbers.push(num);
+    allSessions.push({
+      phoneNumber: num,
+      serverName: localServerName,
+      serverId: '1',
+      status: 'open',
+      isLocal: true,
+    });
+  }
+
+  servers.push({
+    serverId: '1',
+    serverName: localServerName,
+    online: true,
+    connectedCount: localUnique.length,
+    maxSessions: Math.max(1, Math.floor(Number(params.localMaxSessions || 50))),
+    numbers: localUnique,
+  });
+
+  const workerStatusByUrl = new Map<string, ClusterWorkerNodeStatus>();
+  for (const w of params.remoteWorkers || []) {
+    if (w?.url) {
+      workerStatusByUrl.set(w.url.trim().replace(/\/+$/, '').toLowerCase(), w);
+    }
+  }
+
+  let onlineServers = 1;
+  let offlineServers = 0;
+
+  (params.remoteSessionResults || []).forEach((res, idx) => {
+    const serverId = String(res?.serverId || idx + 2);
+    const serverName = String(res?.serverName || `Server ${serverId}`);
+    const urlKey = String(res?.workerUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+    const health = urlKey ? workerStatusByUrl.get(urlKey) : undefined;
+    const isOnline = Boolean(res?.online || health?.online);
+    const maxCap = Math.max(1, Math.floor(Number(health?.maxSessions || 50)));
+
+    if (!isOnline) {
+      offlineServers += 1;
+      servers.push({
+        serverId,
+        serverName,
+        online: false,
+        connectedCount: 0,
+        maxSessions: 0,
+        numbers: [],
+        error: res?.error || health?.error || 'Offline',
+      });
+      return;
+    }
+
+    onlineServers += 1;
+    const srvNums: string[] = [];
+    for (const s of Array.isArray(res?.sessions) ? res.sessions : []) {
+      const status = String((s as any)?.connectionStatus || (s as any)?.status || '').toLowerCase();
+      if (status && status !== 'open' && status !== 'connected') continue;
+      const num = cleanPhone((s as any)?.phoneNumber || (s as any)?.phone || (s as any)?.number);
+      if (!num || seenGlobal.has(num)) continue;
+      seenGlobal.add(num);
+      srvNums.push(num);
+      allNumbers.push(num);
+      allSessions.push({
+        phoneNumber: num,
+        serverName,
+        serverId,
+        status: 'open',
+        isLocal: false,
+      });
+    }
+
+    servers.push({
+      serverId,
+      serverName,
+      online: true,
+      connectedCount: Math.max(srvNums.length, Number(res?.activeCount || health?.activeSessions || 0)),
+      maxSessions: maxCap,
+      numbers: srvNums,
+      ...(res?.error ? { error: res.error } : {}),
+    });
+  });
+
+  return {
+    totalConnected: allNumbers.length,
+    totalServers: servers.length,
+    onlineServers,
+    offlineServers,
+    numbers: allNumbers,
+    sessions: allSessions,
+    servers,
+  };
+}
+
