@@ -51,6 +51,10 @@ import {
   type ChannelAutoReactConfig,
   type LiveBoostSession,
 } from './channelAutoReact.ts';
+import {
+  buildClusterUsersReport,
+  formatClusterUsersMessage,
+} from './clusterUsersSummary.ts';
 
 export { formatUptime, FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS, normalizeSectionKey };
 
@@ -2070,6 +2074,172 @@ export function handleCommand(
       ? '❌ *Invalid link! Please enter a valid WhatsApp Channel link.*'
       : '❌ *Please enter a WhatsApp Channel link!*';
     return `${header}\n\n📌 *Usage:*\n• \`${configuredPrefix}${cmd} https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m\`\n• Or reply to a forwarded channel post with \`${configuredPrefix}${cmd}\``;
+  }
+
+  // 1c2. Built-in Live Cluster Connected Users Counter (.totalusers / .connectedusers / .allusers)
+  const isTotalUsersCmd =
+    cmd === 'totalusers' ||
+    cmd === 'connectedusers' ||
+    cmd === 'allusers' ||
+    cmd === 'botusers' ||
+    cmd === 'liveusers' ||
+    cmd === 'clusterusers' ||
+    cmd === 'userscount';
+
+  if (isTotalUsersCmd) {
+    return (async () => {
+      const msgObj = options.rawMessage || {
+        key: { remoteJid: options.remoteJid || '', id: '' },
+      };
+      const reactCmd = async (emoji: string): Promise<void> => {
+        const chatJid = options.remoteJid || msgObj?.key?.remoteJid;
+        if (!chatJid || !msgObj?.key?.id || typeof options.sock?.sendMessage !== 'function') return;
+        try {
+          let t: ReturnType<typeof setTimeout> | null = null;
+          await Promise.race([
+            Promise.resolve(
+              options.sock.sendMessage(chatJid, { react: { text: emoji, key: msgObj.key } })
+            ),
+            new Promise<void>((resolve) => {
+              t = setTimeout(resolve, 2500);
+              if (t.unref) t.unref();
+            }),
+          ]).finally(() => {
+            if (t) clearTimeout(t);
+          });
+        } catch {}
+      };
+
+      try {
+        void reactCmd('⏳');
+        const { getRuntimeLiveSessions } = await import('./folderCommandExecutor.ts');
+
+        const curSettings = botDb.getSettings();
+        const primaryServerUrl = curSettings.primary_server_url || process.env.PRIMARY_SERVER_URL || '';
+        const primaryNorm = normalizeWorkerBaseUrl(primaryServerUrl);
+        const renderNorm = normalizeWorkerBaseUrl(curSettings.render_url || '');
+        const selfOrigin =
+          clusterBalancer.getDetectedSelfOrigin() ||
+          normalizeWorkerBaseUrl(
+            (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '') ||
+              process.env.APP_URL ||
+              curSettings.render_url ||
+              ''
+          );
+        const selfAliases = [
+          selfOrigin,
+          ...(renderNorm && (!primaryNorm || renderNorm !== primaryNorm) ? [renderNorm] : []),
+        ].filter(Boolean);
+        const selfAliasSet = new Set(
+          clusterBalancer.getSelfOriginAliases(selfAliases).map((u) => u.toLowerCase())
+        );
+
+        // Collect every known peer server URL (Primary + all configured & discovered Workers)
+        const peerUrls: string[] = [];
+        const seenPeers = new Set<string>();
+        const addPeer = (raw?: string | null) => {
+          const clean = normalizeWorkerBaseUrl(raw || '');
+          if (!clean) return;
+          const key = clean.toLowerCase();
+          if (selfAliasSet.has(key) || seenPeers.has(key)) return;
+          seenPeers.add(key);
+          peerUrls.push(clean);
+        };
+
+        for (const u of parseClusterWorkerUrls(
+          resolveEffectiveClusterWorkerUrls(curSettings.cluster_worker_urls)
+        )) {
+          addPeer(u);
+        }
+        addPeer(primaryServerUrl);
+        try {
+          for (const [wk, wv] of Object.entries(botDb.getAllWorkerVaultBackups())) {
+            addPeer(wk);
+            addPeer(wv?.workerUrl);
+          }
+        } catch {}
+        try {
+          for (const u of sessionCloudSync.getKnownClusterUrls()) {
+            addPeer(u);
+          }
+        } catch {}
+        try {
+          for (const u of clusterBalancer.getKnownPeerUrls()) {
+            addPeer(u);
+          }
+        } catch {}
+
+        // Count unique live connected WhatsApp sessions on THIS server
+        const localPhones = new Set<string>();
+        try {
+          for (const s of getRuntimeLiveSessions()) {
+            const realSock = typeof s?.getSock === 'function' ? s.getSock() : s?.sock;
+            if (!realSock) continue;
+            const cleanNum = String(s.number || realSock?.user?.id || '')
+              .split(':')[0]
+              .split('@')[0]
+              .replace(/\D/g, '');
+            localPhones.add(cleanNum || `session_${localPhones.size + 1}`);
+          }
+        } catch {}
+        if (localPhones.size === 0 && options.sock) {
+          const fallbackNum = String(options.ownerPhone || options.sock?.user?.id || 'primary')
+            .split(':')[0]
+            .split('@')[0]
+            .replace(/\D/g, '');
+          localPhones.add(fallbackNum || 'primary');
+        }
+
+        // Probe every peer server live in parallel with a strict 6s cap so command never hangs
+        let remoteWorkers: Awaited<ReturnType<typeof clusterBalancer.getOrProbeWorkers>> = [];
+        if (peerUrls.length > 0) {
+          let probeTimer: ReturnType<typeof setTimeout> | null = null;
+          remoteWorkers = await Promise.race([
+            clusterBalancer
+              .getOrProbeWorkers(peerUrls.join('\n'), selfOrigin, true, 0)
+              .catch(() => []),
+            new Promise<typeof remoteWorkers>((resolve) => {
+              probeTimer = setTimeout(() => {
+                // Fall back to cached worker statuses if live probe exceeds 6s
+                void clusterBalancer
+                  .getOrProbeWorkers(peerUrls.join('\n'), selfOrigin, false, 60 * 60_000)
+                  .then(resolve)
+                  .catch(() => resolve([]));
+              }, 6000);
+              if (probeTimer.unref) probeTimer.unref();
+            }),
+          ]).finally(() => {
+            if (probeTimer) clearTimeout(probeTimer);
+          });
+        }
+
+        const hw = clusterBalancer.getHardwareProfile();
+        const localMaxSessions = resolveEffectiveLocalMaxSessions(
+          curSettings.cluster_max_local_sessions,
+          hw
+        );
+        const localIsPrimary = !sessionCloudSync.isWorkerNode();
+
+        const report = buildClusterUsersReport({
+          localConnectedUsers: localPhones.size,
+          localMaxSessions,
+          localOrigin: selfOrigin,
+          localProvider: hw.provider,
+          localIsPrimary,
+          primaryUrl: primaryNorm || undefined,
+          remoteWorkers,
+        });
+
+        await reactCmd('✅');
+        return formatClusterUsersMessage(report, {
+          botName,
+          prefix: configuredPrefix,
+        });
+      } catch (err: any) {
+        await reactCmd('❌');
+        return `❌ Failed to fetch connected users: ${err?.message || 'Unknown error'}`;
+      }
+    })();
   }
 
   // 1d. Built-in Channel Auto-React & Multi-Emoji Booster (.autochreact / .chreactboost)
