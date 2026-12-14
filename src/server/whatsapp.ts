@@ -353,6 +353,8 @@ const TENANT_BINDING_FILE = 'tenant_binding.json';
 export interface TenantQrBindingMeta {
   tenantUserId?: string;
   tenantBrand?: TenantRuntimeBrand | null;
+  mainSiteOnly?: boolean;
+  updatedAt?: number;
 }
 
 export function compactTenantBrandForBindingFile(
@@ -377,7 +379,7 @@ export function writeTenantBinding(
 ): void {
   try {
     const filePath = path.join(sessionDir, TENANT_BINDING_FILE);
-    if (!binding || (!binding.tenantUserId && !binding.tenantBrand)) {
+    if (!binding || (!binding.mainSiteOnly && !binding.tenantUserId && !binding.tenantBrand)) {
       if (fs.existsSync(filePath)) {
         fs.unlinkSync(filePath);
       }
@@ -386,13 +388,25 @@ export function writeTenantBinding(
     if (!fs.existsSync(sessionDir)) {
       fs.mkdirSync(sessionDir, { recursive: true });
     }
+    const updatedAt = Number(binding.updatedAt || 0) > 0 ? Number(binding.updatedAt) : Date.now();
+    if (binding.mainSiteOnly) {
+      fs.writeFileSync(
+        filePath,
+        JSON.stringify({
+          mainSiteOnly: true,
+          updatedAt,
+        }),
+        'utf-8'
+      );
+      return;
+    }
     const compactBrand = compactTenantBrandForBindingFile(binding.tenantBrand);
     fs.writeFileSync(
       filePath,
       JSON.stringify({
         tenantUserId: binding.tenantUserId || compactBrand?.userId || '',
         tenantBrand: compactBrand,
-        updatedAt: Date.now(),
+        updatedAt,
       }),
       'utf-8'
     );
@@ -404,10 +418,18 @@ export function readTenantBinding(sessionDir: string): TenantQrBindingMeta | nul
     const filePath = path.join(sessionDir, TENANT_BINDING_FILE);
     if (!fs.existsSync(filePath)) return null;
     const raw = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    if (!raw || (!raw.tenantUserId && !raw.tenantBrand)) return null;
+    if (!raw || (!raw.mainSiteOnly && !raw.tenantUserId && !raw.tenantBrand)) return null;
+    const updatedAt = Number(raw.updatedAt || 0);
+    if (raw.mainSiteOnly) {
+      return {
+        mainSiteOnly: true,
+        updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : undefined,
+      };
+    }
     return {
       tenantUserId: typeof raw.tenantUserId === 'string' ? raw.tenantUserId : undefined,
       tenantBrand: raw.tenantBrand || null,
+      updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : undefined,
     };
   } catch {
     return null;
@@ -419,12 +441,20 @@ export function ensureTenantBindingFileForPhone(sessionDir: string, phone: strin
     const cleanPhone = String(phone || '').replace(/\D/g, '');
     if (!sessionDir || !cleanPhone || !/^\d{7,16}$/.test(cleanPhone)) return;
     const brand = tenantPlatform.resolveTenantBrandByPhone(cleanPhone);
-    if (!brand) return;
+    const existing = readTenantBinding(sessionDir);
+    if (!brand) {
+      // Only remove stale tenant_binding.json when the phone has an explicit newer Main-Site unbind tombstone.
+      // Do NOT delete during Worker cold reboot before cluster sync hydrates bot_configurations!
+      if (existing && !existing.mainSiteOnly && tenantPlatform.isPhoneUnboundSince(cleanPhone, existing.updatedAt || 0)) {
+        writeTenantBinding(sessionDir, null);
+      }
+      return;
+    }
     const compactBrand = compactTenantBrandForBindingFile(brand);
     if (!compactBrand) return;
-    const existing = readTenantBinding(sessionDir);
     if (
       existing &&
+      !existing.mainSiteOnly &&
       existing.tenantUserId === (compactBrand.userId || '') &&
       existing.tenantBrand?.botName === compactBrand.botName &&
       existing.tenantBrand?.ownerName === compactBrand.ownerName &&
@@ -438,6 +468,7 @@ export function ensureTenantBindingFileForPhone(sessionDir: string, phone: strin
     writeTenantBinding(sessionDir, {
       tenantUserId: compactBrand.userId || undefined,
       tenantBrand: compactBrand,
+      updatedAt: Date.now(),
     });
   } catch {}
 }
@@ -452,15 +483,34 @@ export function applyTenantBindingForPhone(
     if (!cleanPhone || !/^\d{7,16}$/.test(cleanPhone)) return;
     const binding = readTenantBinding(sessionDir);
     if (!binding) return;
-    if (binding.tenantBrand) {
-      tenantPlatform.registerExternalPhoneBrand(cleanPhone, binding.tenantBrand);
+
+    if (binding.mainSiteOnly) {
+      tenantPlatform.unbindPhoneFromTenants(cleanPhone, binding.updatedAt || Date.now());
+      writeTenantBinding(sessionDir, null);
+      flushTenantSnapshotToDbNow();
+      return;
     }
-    const targetUserId = binding.tenantUserId || binding.tenantBrand?.userId;
+
+    const bindingTs = Number(binding.updatedAt || 0);
+    if (tenantPlatform.isPhoneUnboundSince(cleanPhone, bindingTs)) {
+      // Stale disk/backup tenant_binding.json predating an explicit Main-Site unbind — scrub it!
+      writeTenantBinding(sessionDir, null);
+      return;
+    }
+
+    const targetUserId = binding.tenantUserId || binding.tenantBrand?.userId || '';
+    const freshDbBrand = targetUserId ? tenantPlatform.getRuntimeBrandByUserId(targetUserId) : null;
+    const effectiveBrand = freshDbBrand || binding.tenantBrand || null;
+    if (effectiveBrand) {
+      tenantPlatform.registerExternalPhoneBrand(cleanPhone, effectiveBrand, bindingTs || Date.now());
+    }
     if (targetUserId && tenantPlatform.getBotConfigByUserId(targetUserId)) {
       if (options?.recordQrEvent) {
         tenantPlatform.recordTenantQrScanCompleted(targetUserId, cleanPhone, 'Server 1 (Primary)');
+        flushTenantSnapshotToDbNow();
       } else if (!tenantPlatform.isPhonePairedForTenant(targetUserId, cleanPhone)) {
         tenantPlatform.recordPhonePairedForTenant(targetUserId, cleanPhone, 'Server 1 (Primary)');
+        flushTenantSnapshotToDbNow();
       }
     }
   } catch {}
@@ -7622,6 +7672,7 @@ class WhatsAppService {
           this.phoneNumber = cleanMePhone || this.phoneNumber;
 
           if (this.phoneNumber) {
+            applyTenantBindingForPhone(this.sessionDir, this.phoneNumber);
             const displayName = sock.user?.name || 'ALI-MD Paired Account';
             botDb.upsertConnectedAccount({
               phoneNumber: this.phoneNumber,
@@ -14647,8 +14698,11 @@ class WhatsAppService {
     const tempDir = path.join(tempRoot, `qr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
     fs.mkdirSync(tempDir, { recursive: true });
     writeCompanionMode(tempDir, companionMode);
-    if (tenantBinding) {
+    if (tenantBinding && (tenantBinding.tenantUserId || tenantBinding.tenantBrand || tenantBinding.mainSiteOnly)) {
       writeTenantBinding(tempDir, tenantBinding);
+    } else {
+      // Explicit Main-Site QR session: detach any previous Bot Creator binding atomically once QR scan completes
+      writeTenantBinding(tempDir, { mainSiteOnly: true, updatedAt: Date.now() });
     }
 
     const logger = pino({ level: 'silent' });
@@ -14757,7 +14811,12 @@ class WhatsAppService {
             const linkedJid = tempSock.user?.id || '';
             const linkedPhone = linkedJid ? linkedJid.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
             if (linkedPhone) {
+              const wasMainSiteQr = !tenantBinding || Boolean(tenantBinding.mainSiteOnly);
               applyTenantBindingForPhone(tempDir, linkedPhone, { recordQrEvent: true });
+              if (wasMainSiteQr) {
+                this.clearTenantBindingFilesForPhone(linkedPhone);
+                this.scheduleSettingsVaultSync(1200);
+              }
               (tempSock as any).__sessionPhoneOverride = linkedPhone;
               const currentPrimaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
               if (currentPrimaryPhone && linkedPhone === currentPrimaryPhone) {
@@ -14898,7 +14957,8 @@ class WhatsAppService {
     targetCode?: string,
     companionMode: CompanionMode = 'android',
     allowVersionRetry = true,
-    attemptedPhones: Set<string> = new Set([cleanPhone])
+    attemptedPhones: Set<string> = new Set([cleanPhone]),
+    pairingBinding?: TenantQrBindingMeta | null
   ): Promise<string> {
     // Guard accidental rapid double-clicks within 10s so retrying after any failure
     // always spawns a clean socket with a fresh Noise/pairingEphemeralKeyPair.
@@ -14935,7 +14995,11 @@ class WhatsAppService {
     const tempDir = path.join(tempRoot, `pair_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
     fs.mkdirSync(tempDir, { recursive: true });
     writeCompanionMode(tempDir, handshakeMode);
-    ensureTenantBindingFileForPhone(tempDir, cleanPhone);
+    if (pairingBinding && (pairingBinding.mainSiteOnly || pairingBinding.tenantUserId || pairingBinding.tenantBrand)) {
+      writeTenantBinding(tempDir, pairingBinding);
+    } else {
+      ensureTenantBindingFileForPhone(tempDir, cleanPhone);
+    }
 
     const logger = pino({ level: 'silent' });
     const { state, saveCreds } = await useMultiFileAuthState(tempDir);
@@ -15074,7 +15138,8 @@ class WhatsAppService {
           targetCode,
           companionMode,
           false,
-          attemptedPhones
+          attemptedPhones,
+          pairingBinding
         );
       }
       throw handshakeErr;
@@ -15109,7 +15174,8 @@ class WhatsAppService {
             targetCode,
             companionMode,
             allowVersionRetry,
-            attemptedPhones
+            attemptedPhones,
+            pairingBinding
           );
         }
       }
@@ -15125,7 +15191,8 @@ class WhatsAppService {
           targetCode,
           companionMode,
           false,
-          attemptedPhones
+          attemptedPhones,
+          pairingBinding
         );
       }
 
@@ -15167,6 +15234,11 @@ class WhatsAppService {
           await saveCreds();
           const linkedJid = tempSock.user?.id || `${cleanPhone}@s.whatsapp.net`;
           const linkedPhone = linkedJid.split(':')[0].split('@')[0].replace(/\D/g, '') || cleanPhone;
+          applyTenantBindingForPhone(tempDir, linkedPhone);
+          if (pairingBinding?.mainSiteOnly) {
+            this.clearTenantBindingFilesForPhone(linkedPhone);
+            this.scheduleSettingsVaultSync(1200);
+          }
           (tempSock as any).__sessionPhoneOverride = linkedPhone;
           const currentPrimaryPhone = (this.phoneNumber || '').replace(/\D/g, '');
           if (currentPrimaryPhone && linkedPhone === currentPrimaryPhone) {
@@ -15665,7 +15737,15 @@ class WhatsAppService {
     // Running `.pair` on the main bot must NEVER inherit another creator's custom pairing code!
     const activePairTenantBrand = freshSessionBrand || null;
     if (!activePairTenantBrand && parsed.phone) {
-      tenantPlatform.unbindPhoneFromTenants(parsed.phone);
+      const liveOnCreator =
+        this.hasLiveSelfSession(parsed.phone) &&
+        Boolean(tenantPlatform.resolveTenantBrandByPhone(parsed.phone));
+      if (!liveOnCreator) {
+        tenantPlatform.unbindPhoneFromTenants(parsed.phone);
+        this.clearTenantBindingFilesForPhone(parsed.phone);
+        flushTenantSnapshotToDbNow();
+        this.scheduleSettingsVaultSync(1200);
+      }
     }
     const resolvedPairCode = resolveEffectivePairCustomCode({
       explicitCode: parsed.customCode,
@@ -15797,7 +15877,7 @@ class WhatsAppService {
               customCode: parsed.customCode,
               mode: parsed.companionMode,
               primaryOrigin: selfPrimaryOrigin || undefined,
-              ...(activePairTenantBrand ? { tenantBrand: activePairTenantBrand } : {}),
+              ...(activePairTenantBrand ? { tenantBrand: activePairTenantBrand } : { mainSiteUnbind: true }),
             });
             rawCode = forwarded.code;
             expiresIn = forwarded.expiresIn;
@@ -15816,12 +15896,27 @@ class WhatsAppService {
       }
 
       if (!routedRemotely) {
-        if (activePairTenantBrand) {
+        const pairBindingMeta: TenantQrBindingMeta = activePairTenantBrand
+          ? {
+              tenantUserId: activePairTenantBrand.userId || undefined,
+              tenantBrand: activePairTenantBrand,
+              updatedAt: Date.now(),
+            }
+          : {
+              mainSiteOnly: true,
+              updatedAt: Date.now(),
+            };
+        if (activePairTenantBrand && !this.hasLiveSelfSession(parsed.phone)) {
           tenantPlatform.registerExternalPhoneBrand(parsed.phone, activePairTenantBrand);
         }
         // Execute directly on this live WhatsApp backend
         try {
-          rawCode = await this.requestPairingCode(parsed.phone, parsed.customCode, parsed.companionMode);
+          rawCode = await this.requestPairingCode(
+            parsed.phone,
+            parsed.customCode,
+            parsed.companionMode,
+            pairBindingMeta
+          );
         } catch (localErr: any) {
           const isRateLimit = /rate-limit|429|wait 2/i.test(String(localErr?.message || ''));
           if (isRateLimit) {
@@ -15954,10 +16049,35 @@ class WhatsAppService {
     }
   }
 
+  /**
+   * Removes any stale `tenant_binding.json` from local session directories for a phone
+   * when that phone is explicitly unbound back to the Main Bot portal.
+   */
+  public clearTenantBindingFilesForPhone(phone?: string | null): void {
+    const cleanPhone = String(phone || '')
+      .split('@')[0]
+      .split(':')[0]
+      .replace(/\D/g, '');
+    if (!cleanPhone) return;
+    try {
+      const secDir = path.join(this.dataRoot, 'sessions', cleanPhone);
+      writeTenantBinding(secDir, null);
+      const primaryPhone = String(this.phoneNumber || '').replace(/\D/g, '');
+      if (primaryPhone && primaryPhone === cleanPhone) {
+        writeTenantBinding(this.sessionDir, null);
+      }
+      const existingSec = this.secondarySessions.get(cleanPhone);
+      if (existingSec?.dir) {
+        writeTenantBinding(existingSec.dir, null);
+      }
+    } catch {}
+  }
+
   public async requestPairingCode(
     phone: string,
     requestedCustomCode?: string,
-    requestedMode?: CompanionMode
+    requestedMode?: CompanionMode,
+    pairingBinding?: TenantQrBindingMeta | null
   ): Promise<string> {
     const cleanPhone = normalizePhoneNumber(phone);
     const companionMode: CompanionMode = resolvePairingCompanionMode(requestedMode);
@@ -15994,7 +16114,14 @@ class WhatsAppService {
         (this.isPairingInProgress && this.phoneNumber !== cleanPhone));
 
     if (this.connectionState === 'open' || this.hasRegisteredSession() || otherPrimaryPairingActive) {
-      return await this.createEphemeralPairingCodeSession(cleanPhone, targetCode, companionMode);
+      return await this.createEphemeralPairingCodeSession(
+        cleanPhone,
+        targetCode,
+        companionMode,
+        true,
+        new Set([cleanPhone]),
+        pairingBinding
+      );
     }
 
     // Prevent duplicate simultaneous pairing requests for the exact same primary number
@@ -16052,7 +16179,11 @@ class WhatsAppService {
             this.cachedWaVersion = null;
             this.cleanSessionFolder();
           }
-          ensureTenantBindingFileForPhone(this.sessionDir, activePhone);
+          if (pairingBinding && (pairingBinding.mainSiteOnly || pairingBinding.tenantUserId || pairingBinding.tenantBrand)) {
+            writeTenantBinding(this.sessionDir, pairingBinding);
+          } else {
+            ensureTenantBindingFileForPhone(this.sessionDir, activePhone);
+          }
           sock = await this.initWhatsApp(activePhone, handshakeMode);
 
           let handshakeCloseCode: number | undefined;
@@ -16208,6 +16339,7 @@ class WhatsAppService {
     );
     this.cleanSessionFolder();
     writeCompanionMode(this.sessionDir, companionMode);
+    writeTenantBinding(this.sessionDir, { mainSiteOnly: true, updatedAt: Date.now() });
     const sock = await this.initWhatsApp();
 
     const qrString = await new Promise<string>((resolve, reject) => {

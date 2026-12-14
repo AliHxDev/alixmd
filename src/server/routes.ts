@@ -99,6 +99,13 @@ const applyIncomingClusterSnapshot = (
     clusterBalancer.recordKnownPeerUrls(payload.clusterPeers);
   }
   const result = botDb.applyClusterSyncSnapshot(payload, options);
+  if (typeof payload?.tenantSnapshot === 'string' && payload.tenantSnapshot.trim().length > 2) {
+    try {
+      const mergedTenantSnap =
+        botDb.getSetting('multi_tenant_platform_snapshot_v1') || payload.tenantSnapshot;
+      tenantPlatform.restorePlatformSnapshotJson(mergedTenantSnap);
+    } catch {}
+  }
   reloadRuntimeDatabaseFromBridge();
   invalidateMenuImageCache();
   try {
@@ -520,7 +527,16 @@ apiRouter.get('/pairing/status', async (req: Request, res: Response) => {
 
 // Request real Baileys pairing code (supports both /pair and /pairing/request + Multi-Server Cluster Load Balancing)
 const handlePairingRequest = async (req: Request, res: Response) => {
-  const { phone, phoneNumber, customCode, forwardedByCluster, mode: requestedMode, tenantBrand } = req.body || {};
+  const {
+    phone,
+    phoneNumber,
+    customCode,
+    forwardedByCluster,
+    mode: requestedMode,
+    tenantBrand,
+    mainSiteUnbind,
+    deferBindingUntilConnect,
+  } = req.body || {};
   const companionMode = resolvePairingCompanionMode(requestedMode);
   const targetPhone = phone || phoneNumber;
 
@@ -539,13 +555,56 @@ const handlePairingRequest = async (req: Request, res: Response) => {
       tenantBrand && typeof tenantBrand === 'object' && (tenantBrand as any).botName
         ? tenantBrand
         : null;
+    const isLiveLocally = whatsappService.hasLiveSelfSession(validation.normalized);
+    const currentLiveBrand = isLiveLocally
+      ? tenantPlatform.resolveTenantBrandByPhone(validation.normalized)
+      : null;
+
+    let pairingBinding: {
+      tenantUserId?: string;
+      tenantBrand?: any;
+      mainSiteOnly?: boolean;
+      updatedAt?: number;
+    } | null = null;
+    let shouldDeferForwardBinding = Boolean(deferBindingUntilConnect);
+
     if (explicitTenantBrand) {
-      tenantPlatform.registerExternalPhoneBrand(validation.normalized, explicitTenantBrand);
+      const targetUid = String((explicitTenantBrand as any).userId || '');
+      const liveOnDifferentBrand =
+        isLiveLocally && (!currentLiveBrand || (targetUid && currentLiveBrand.userId !== targetUid));
+      if (!shouldDeferForwardBinding && !liveOnDifferentBrand) {
+        tenantPlatform.registerExternalPhoneBrand(validation.normalized, explicitTenantBrand);
+      } else {
+        shouldDeferForwardBinding = true;
+      }
+      pairingBinding = {
+        tenantUserId: targetUid || undefined,
+        tenantBrand: explicitTenantBrand,
+        updatedAt: Date.now(),
+      };
     } else {
       // Main portal pairing (NOT a /pair/:slug creator portal or Tenant Dashboard):
       // Detach any stale/hijacked creator binding so another creator's custom pairing code
       // (e.g. WAQA-R5AL) or branding can NEVER leak onto main-site pairings.
-      tenantPlatform.unbindPhoneFromTenants(validation.normalized);
+      // If this phone is ALREADY live under a Creator, defer the unbind until WhatsApp pairing
+      // actually completes so a stranger typing a live Creator user's phone on the main site
+      // cannot flip their live bot to the Main Bot!
+      const liveOnCreator = isLiveLocally && Boolean(currentLiveBrand);
+      if (!liveOnCreator) {
+        tenantPlatform.unbindPhoneFromTenants(validation.normalized);
+        whatsappService.clearTenantBindingFilesForPhone(validation.normalized);
+        if (!isForwarded || mainSiteUnbind) {
+          flushTenantSnapshotToDbNow();
+          if (!isForwarded) {
+            scheduleClusterPushSync();
+            whatsappService.scheduleSettingsVaultSync(1200);
+          }
+        }
+      }
+      pairingBinding = {
+        mainSiteOnly: true,
+        updatedAt: Date.now(),
+      };
     }
     const resolvedBrand = explicitTenantBrand;
     const adminCustomCandidate =
@@ -652,7 +711,12 @@ const handlePairingRequest = async (req: Request, res: Response) => {
               customCode: requestedCode,
               mode: companionMode,
               primaryOrigin: primaryPublicUrl,
-              ...(resolvedBrand ? { tenantBrand: resolvedBrand } : {}),
+              ...(resolvedBrand
+                ? {
+                    tenantBrand: resolvedBrand,
+                    ...(shouldDeferForwardBinding ? { deferBindingUntilConnect: true } : {}),
+                  }
+                : { mainSiteUnbind: true }),
             });
             return res.json({
               success: true,
@@ -728,7 +792,12 @@ const handlePairingRequest = async (req: Request, res: Response) => {
               customCode: requestedCode,
               mode: companionMode,
               primaryOrigin: primaryPublicUrl,
-              ...(resolvedBrand ? { tenantBrand: resolvedBrand } : {}),
+              ...(resolvedBrand
+                ? {
+                    tenantBrand: resolvedBrand,
+                    ...(shouldDeferForwardBinding ? { deferBindingUntilConnect: true } : {}),
+                  }
+                : { mainSiteUnbind: true }),
             });
             return res.json({
               success: true,
@@ -781,7 +850,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
 
     // 3. Local Node Baileys WhatsApp handshake (up to 35s to accommodate automatic format/version retry)
     const rawCode = await Promise.race([
-      whatsappService.requestPairingCode(validation.normalized, requestedCode, companionMode),
+      whatsappService.requestPairingCode(validation.normalized, requestedCode, companionMode, pairingBinding),
       new Promise<string>((_, reject) =>
         setTimeout(
           () =>
@@ -4630,7 +4699,19 @@ apiRouter.use(
         scheduleClusterPushSync();
       } catch {}
     },
-    pairWhatsAppPhone: async ({ phone, customCode, companionMode: reqCompanionMode, tenantBrand }) => {
+    isPhoneLiveOnDifferentBrand: (phone: string, targetUserId: string) => {
+      const clean = String(phone || '').replace(/\D/g, '');
+      if (!clean || !whatsappService.hasLiveSelfSession(clean)) return false;
+      const currentBrand = tenantPlatform.resolveTenantBrandByPhone(clean);
+      return !currentBrand || currentBrand.userId !== targetUserId;
+    },
+    pairWhatsAppPhone: async ({
+      phone,
+      customCode,
+      companionMode: reqCompanionMode,
+      tenantBrand,
+      deferBindingUntilConnect,
+    }) => {
       const settings = botDb.getSettings();
       const companionMode = reqCompanionMode || resolvePairingCompanionMode(settings.companion_mode);
       const localActive = whatsappService.getActiveSessionCount();
@@ -4683,6 +4764,7 @@ apiRouter.use(
               mode: companionMode,
               primaryOrigin: primaryPublicUrl,
               tenantBrand: effectiveBrand,
+              ...(deferBindingUntilConnect ? { deferBindingUntilConnect: true } : {}),
             });
             return {
               pairingCode: forwarded.code,
@@ -4703,8 +4785,16 @@ apiRouter.use(
         throw new Error(`Server 1 is full (${localActive}/${localMax} slots used).`);
       }
 
+      const pairingBinding = effectiveBrand
+        ? {
+            tenantUserId: effectiveBrand.userId || undefined,
+            tenantBrand: effectiveBrand,
+            updatedAt: Date.now(),
+          }
+        : null;
+
       const rawCode = await Promise.race([
-        whatsappService.requestPairingCode(phone, effectiveCustomCode, companionMode),
+        whatsappService.requestPairingCode(phone, effectiveCustomCode, companionMode, pairingBinding),
         new Promise<string>((_, reject) =>
           setTimeout(() => reject(new Error('WhatsApp pairing server timed out. Please retry.')), 35_000)
         ),

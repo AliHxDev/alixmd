@@ -10,6 +10,7 @@ import {
   hasTenantRecordsInSnapshot,
   isCompactedTenantLogoRef,
   mergePairedPhonesIntoConfigJson,
+  mergeTenantPlatformSnapshotJson,
   pickBestMediaValue,
 } from './tenantSnapshotMerge.ts';
 
@@ -852,6 +853,8 @@ export class TenantPlatformService {
   private db: DatabaseSync;
   private phoneToTenantCache = new Map<string, TenantRuntimeBrand>();
   private externalPhoneBrands = new Map<string, TenantRuntimeBrand>();
+  private externalPhoneBrandTimestamps = new Map<string, number>();
+  private unboundPhoneMap = new Map<string, number>();
   private recentQrPairEvents = new Map<string, { phone: string; serverName: string; pairedAt: number }>();
   private cacheBuilt = false;
   private onMutateCallback: (() => void) | null = null;
@@ -949,12 +952,48 @@ export class TenantPlatformService {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS tenant_phone_unbinds (
+        phone TEXT PRIMARY KEY,
+        unbound_at INTEGER NOT NULL
+      );
     `);
     try {
       this.db.exec(`ALTER TABLE page_customizations ADD COLUMN wallpaper_url TEXT DEFAULT ''`);
     } catch {
       // column already exists
     }
+    this.reloadUnboundPhoneMap();
+  }
+
+  private reloadUnboundPhoneMap(): void {
+    this.unboundPhoneMap.clear();
+    try {
+      const rows = this.db
+        .prepare('SELECT phone, unbound_at FROM tenant_phone_unbinds')
+        .all() as unknown as Array<{ phone?: string; unbound_at?: number }>;
+      for (const row of rows) {
+        const clean = String(row.phone || '').replace(/\D/g, '');
+        const ts = Number(row.unbound_at || 0);
+        if (clean && Number.isFinite(ts) && ts > 0) {
+          this.unboundPhoneMap.set(clean, ts);
+        }
+      }
+    } catch {}
+  }
+
+  public getPhoneUnboundAt(phone?: string | null): number {
+    const clean = String(phone || '')
+      .split('@')[0]
+      .split(':')[0]
+      .replace(/\D/g, '');
+    if (!clean) return 0;
+    return this.unboundPhoneMap.get(clean) || 0;
+  }
+
+  public isPhoneUnboundSince(phone?: string | null, referenceTs = 0): boolean {
+    const unboundAt = this.getPhoneUnboundAt(phone);
+    return unboundAt > 0 && unboundAt >= referenceTs;
   }
 
   public clearRuntimeCaches(): void {
@@ -1017,7 +1056,7 @@ export class TenantPlatformService {
              b.whatsapp_number, b.connection_method, b.whatsapp_config_json,
              b.channel_url, b.channel_jid, b.channel_name, b.channel_forwarding_enabled,
              b.custom_slug, b.wizard_completed, b.created_at, b.updated_at,
-             c.connected_phone, c.provider_account_id,
+             c.connected_phone, c.provider_account_id, c.updated_at AS conn_updated_at,
              CASE WHEN p.logo_url LIKE 'data:%' AND LENGTH(p.logo_url) > 32768 THEN 'tenant-logo://' || b.user_id ELSE p.logo_url END AS page_logo_url
            FROM bot_configurations b
            LEFT JOIN connection_records c ON c.user_id = b.user_id
@@ -1028,10 +1067,15 @@ export class TenantPlatformService {
           TenantBotConfigRecord & {
             connected_phone?: string;
             provider_account_id?: string;
+            conn_updated_at?: number;
             page_logo_url?: string;
           }
         >;
 
+      const verifiedBindings: Array<{ phone: string; brand: TenantRuntimeBrand; pairedAt: number }> = [];
+
+      // Pass 1 (LOW priority): unverified `whatsapp_number` wizard input.
+      // Never overrides an explicitly unbound phone, and ALWAYS loses to Pass 2 verified pairings.
       for (const row of rows) {
         const rawLogoUrl = String(row.page_logo_url || row.logo_url || '').trim();
         // Never pin multi-MB base64 data URIs in phoneToTenantCache on 512MB dynos; resolve lazily on demand
@@ -1066,28 +1110,51 @@ export class TenantPlatformService {
           plan,
         };
 
-        const ownerPhone = String(row.whatsapp_number || '').replace(/\D/g, '');
-        if (ownerPhone) {
-          this.phoneToTenantCache.set(ownerPhone, brand);
+        const rowTs = Number(row.updated_at || row.created_at || 0);
+        const connTs = Number(row.conn_updated_at || rowTs);
+
+        if (cleanConfigWhatsapp && !this.isPhoneUnboundSince(cleanConfigWhatsapp, rowTs)) {
+          this.phoneToTenantCache.set(cleanConfigWhatsapp, brand);
         }
-        const connectedPhone = String(row.connected_phone || '').replace(/\D/g, '');
-        if (connectedPhone) {
-          this.phoneToTenantCache.set(connectedPhone, brand);
+
+        if (cleanConnectedPhone && !this.isPhoneUnboundSince(cleanConnectedPhone, connTs)) {
+          verifiedBindings.push({ phone: cleanConnectedPhone, brand, pairedAt: connTs });
         }
-        // Any additional visitor phones paired through this tenant's /pair/:slug portal
+
+        // Verified phones paired through this tenant's /pair/:slug portal or Creator Dashboard
         try {
           const cfgJson = JSON.parse(row.whatsapp_config_json || '{}');
+          const tsMap: Record<string, number> =
+            cfgJson?.pairedPhoneTimestamps && typeof cfgJson.pairedPhoneTimestamps === 'object'
+              ? cfgJson.pairedPhoneTimestamps
+              : {};
           if (Array.isArray(cfgJson?.pairedPhones)) {
             for (const p of cfgJson.pairedPhones) {
               const cleanP = String(p || '').replace(/\D/g, '');
-              if (cleanP) {
-                this.phoneToTenantCache.set(cleanP, brand);
+              if (!cleanP) continue;
+              const explicitTs = Number(tsMap[cleanP] || 0);
+              const pairedAt = Number.isFinite(explicitTs) && explicitTs > 0 ? explicitTs : rowTs;
+              if (!this.isPhoneUnboundSince(cleanP, pairedAt)) {
+                verifiedBindings.push({ phone: cleanP, brand, pairedAt });
               }
             }
           }
         } catch {}
       }
+
+      // Pass 2 (HIGH priority): verified pairings sorted chronologically ASC so the most recent
+      // genuine pairing ALWAYS wins over unverified `whatsapp_number` claims or stale tenants!
+      verifiedBindings.sort((a, b) => a.pairedAt - b.pairedAt);
+      for (const entry of verifiedBindings) {
+        this.phoneToTenantCache.set(entry.phone, entry.brand);
+      }
+
+      // Pass 3: Worker-side external phone brands (e.g. forwarded pairings or tenant_binding.json before sync)
       for (const [extPhone, extBrand] of this.externalPhoneBrands.entries()) {
+        const extTs = this.externalPhoneBrandTimestamps.get(extPhone) || 0;
+        if (this.isPhoneUnboundSince(extPhone, extTs)) {
+          continue;
+        }
         if (!this.phoneToTenantCache.has(extPhone)) {
           this.phoneToTenantCache.set(extPhone, extBrand);
         }
@@ -1142,13 +1209,30 @@ export class TenantPlatformService {
 
   /**
    * Registers a phone->tenant brand override received from a cluster pairing forward before snapshot sync completes.
+   * Respects newer Main-Site unbind tombstones so stale disk bindings can never override an explicit unbind.
    */
-  public registerExternalPhoneBrand(phoneNumber: string, brand: TenantRuntimeBrand): void {
+  public registerExternalPhoneBrand(
+    phoneNumber: string,
+    brand: TenantRuntimeBrand,
+    updatedAt = Date.now()
+  ): void {
     const cleanPhone = String(phoneNumber || '')
       .split('@')[0]
       .split(':')[0]
       .replace(/\D/g, '');
     if (!cleanPhone || !brand || !brand.botName) return;
+    const effectiveTs = Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : Date.now();
+    if (this.isPhoneUnboundSince(cleanPhone, effectiveTs)) {
+      return;
+    }
+    // A genuinely newer creator pairing supersedes any older Main-Site unbind tombstone
+    const existingUnbind = this.unboundPhoneMap.get(cleanPhone) || 0;
+    if (existingUnbind > 0 && effectiveTs > existingUnbind) {
+      this.unboundPhoneMap.delete(cleanPhone);
+      try {
+        this.db.prepare('DELETE FROM tenant_phone_unbinds WHERE phone = ?').run(cleanPhone);
+      } catch {}
+    }
     const cleanCustomCode = brand.customPairingCode ? sanitizePairingCode(brand.customPairingCode) : '';
     const normalized: TenantRuntimeBrand = {
       userId: String(brand.userId || ''),
@@ -1171,7 +1255,10 @@ export class TenantPlatformService {
       plan: sanitizeTenantPlan(brand.plan),
     };
     this.externalPhoneBrands.set(cleanPhone, normalized);
-    this.phoneToTenantCache.set(cleanPhone, normalized);
+    this.externalPhoneBrandTimestamps.set(cleanPhone, effectiveTs);
+    if (this.cacheBuilt) {
+      this.phoneToTenantCache.set(cleanPhone, normalized);
+    }
   }
 
   /**
@@ -1216,31 +1303,46 @@ export class TenantPlatformService {
     if (!this.cacheBuilt) {
       this.rebuildPhoneToTenantCache();
     }
-    return this.phoneToTenantCache.get(cleanPhone) || this.externalPhoneBrands.get(cleanPhone) || null;
+    return this.phoneToTenantCache.get(cleanPhone) || null;
   }
 
   /**
    * Detaches a phone number from any third-party creator tenant when the user explicitly
-   * pairs on the main bot portal (alixbot.site / /api/pair/code without tenantBrand),
-   * preventing another creator's custom pairing code or branding from hijacking the phone.
+   * pairs on the main bot portal (alixbot.site / /api/pair/code without tenantBrand / Main QR / Main .pair),
+   * and writes a durable `tenant_phone_unbinds` tombstone so Cloud Vault, Supabase, and Worker
+   * snapshot merges can NEVER resurrect the old creator binding later.
    */
-  public unbindPhoneFromTenants(phone?: string | null): boolean {
+  public unbindPhoneFromTenants(phone?: string | null, unboundAt = Date.now()): boolean {
     const cleanPhone = String(phone || '')
       .split('@')[0]
       .split(':')[0]
       .replace(/\D/g, '');
     if (!cleanPhone) return false;
 
+    const now = Number.isFinite(unboundAt) && unboundAt > 0 ? unboundAt : Date.now();
+    const prevUnbind = this.unboundPhoneMap.get(cleanPhone) || 0;
+    const effectiveUnbindAt = Math.max(now, prevUnbind);
     let changed = false;
+
+    if (effectiveUnbindAt > prevUnbind) {
+      this.unboundPhoneMap.set(cleanPhone, effectiveUnbindAt);
+      try {
+        this.db
+          .prepare('INSERT OR REPLACE INTO tenant_phone_unbinds (phone, unbound_at) VALUES (?, ?)')
+          .run(cleanPhone, effectiveUnbindAt);
+      } catch {}
+      changed = true;
+    }
+
     if (this.externalPhoneBrands.delete(cleanPhone)) {
       changed = true;
     }
+    this.externalPhoneBrandTimestamps.delete(cleanPhone);
     if (this.phoneToTenantCache.delete(cleanPhone)) {
       changed = true;
     }
 
     try {
-      const now = Date.now();
       const rows = this.db
         .prepare(
           'SELECT user_id, whatsapp_number, whatsapp_config_json FROM bot_configurations'
@@ -1273,6 +1375,12 @@ export class TenantPlatformService {
                 rowModified = true;
               }
             }
+            if (parsed.pairedPhoneTimestamps && typeof parsed.pairedPhoneTimestamps === 'object') {
+              if (Object.prototype.hasOwnProperty.call(parsed.pairedPhoneTimestamps, cleanPhone)) {
+                delete parsed.pairedPhoneTimestamps[cleanPhone];
+                rowModified = true;
+              }
+            }
             if (parsed.pairedPhoneNodes && typeof parsed.pairedPhoneNodes === 'object') {
               if (Object.prototype.hasOwnProperty.call(parsed.pairedPhoneNodes, cleanPhone)) {
                 delete parsed.pairedPhoneNodes[cleanPhone];
@@ -1290,7 +1398,7 @@ export class TenantPlatformService {
             .prepare(
               'UPDATE bot_configurations SET whatsapp_number = ?, whatsapp_config_json = ?, updated_at = ? WHERE user_id = ?'
             )
-            .run(nextWhatsappNumber, nextCfgJson, now, row.user_id);
+            .run(nextWhatsappNumber, nextCfgJson, effectiveUnbindAt, row.user_id);
           changed = true;
         }
       }
@@ -1304,7 +1412,7 @@ export class TenantPlatformService {
             .prepare(
               "UPDATE connection_records SET connected_phone = '', connection_status = 'disconnected', updated_at = ? WHERE user_id = ?"
             )
-            .run(now, conn.user_id);
+            .run(effectiveUnbindAt, conn.user_id);
           changed = true;
         }
       }
@@ -2258,18 +2366,48 @@ export class TenantPlatformService {
     if (!cfg) return;
 
     const now = Date.now();
-    // Prevent duplicate pairedPhones across tenants if a phone moves to another Link 1 portal
+    // An explicit creator pairing supersedes any older Main-Site unbind tombstone for this phone
+    if (this.unboundPhoneMap.delete(cleanPhone)) {
+      try {
+        this.db.prepare('DELETE FROM tenant_phone_unbinds WHERE phone = ?').run(cleanPhone);
+      } catch {}
+    }
+
+    // Prevent duplicate bindings across tenants if a phone moves from Creator A -> Creator B
     try {
       const otherRows = this.db
-        .prepare('SELECT user_id, whatsapp_config_json FROM bot_configurations WHERE user_id != ?')
-        .all(userId) as Array<{ user_id: string; whatsapp_config_json?: string }>;
+        .prepare('SELECT user_id, whatsapp_number, whatsapp_config_json FROM bot_configurations WHERE user_id != ?')
+        .all(userId) as Array<{ user_id: string; whatsapp_number?: string; whatsapp_config_json?: string }>;
       for (const other of otherRows) {
+        let otherChanged = false;
+        let nextOtherWa = String(other.whatsapp_number || '');
+        if (nextOtherWa.replace(/\D/g, '') === cleanPhone) {
+          nextOtherWa = '';
+          otherChanged = true;
+        }
         const otherJson = parseWhatsappConfigJson(other.whatsapp_config_json);
         if (Array.isArray(otherJson.pairedPhones) && otherJson.pairedPhones.includes(cleanPhone)) {
           otherJson.pairedPhones = otherJson.pairedPhones.filter((p: string) => p !== cleanPhone);
+          otherChanged = true;
+        }
+        if (otherJson.pairedPhoneTimestamps && typeof otherJson.pairedPhoneTimestamps === 'object') {
+          if (Object.prototype.hasOwnProperty.call(otherJson.pairedPhoneTimestamps, cleanPhone)) {
+            delete otherJson.pairedPhoneTimestamps[cleanPhone];
+            otherChanged = true;
+          }
+        }
+        if (otherJson.pairedPhoneNodes && typeof otherJson.pairedPhoneNodes === 'object') {
+          if (Object.prototype.hasOwnProperty.call(otherJson.pairedPhoneNodes, cleanPhone)) {
+            delete otherJson.pairedPhoneNodes[cleanPhone];
+            otherChanged = true;
+          }
+        }
+        if (otherChanged) {
           this.db
-            .prepare('UPDATE bot_configurations SET whatsapp_config_json = ?, updated_at = ? WHERE user_id = ?')
-            .run(JSON.stringify(otherJson), now - 1, other.user_id);
+            .prepare(
+              'UPDATE bot_configurations SET whatsapp_number = ?, whatsapp_config_json = ?, updated_at = ? WHERE user_id = ?'
+            )
+            .run(nextOtherWa, JSON.stringify(otherJson), now - 1, other.user_id);
         }
       }
       this.db
@@ -2280,10 +2418,11 @@ export class TenantPlatformService {
       const extBrand = this.externalPhoneBrands.get(cleanPhone);
       if (extBrand && extBrand.userId !== userId) {
         this.externalPhoneBrands.delete(cleanPhone);
+        this.externalPhoneBrandTimestamps.delete(cleanPhone);
       }
     } catch {}
 
-    let parsed: { pairedPhones?: string[] } = {};
+    let parsed: Record<string, any> = {};
     try {
       parsed = JSON.parse(cfg.whatsapp_config_json || '{}') || {};
     } catch {
@@ -2292,6 +2431,12 @@ export class TenantPlatformService {
     const list = new Set<string>(Array.isArray(parsed.pairedPhones) ? parsed.pairedPhones : []);
     list.add(cleanPhone);
     parsed.pairedPhones = Array.from(list).slice(-200);
+    const tsMap: Record<string, number> =
+      parsed.pairedPhoneTimestamps && typeof parsed.pairedPhoneTimestamps === 'object'
+        ? { ...parsed.pairedPhoneTimestamps }
+        : {};
+    tsMap[cleanPhone] = now;
+    parsed.pairedPhoneTimestamps = tsMap;
 
     this.db
       .prepare('UPDATE bot_configurations SET whatsapp_config_json = ?, updated_at = ? WHERE user_id = ?')
@@ -2799,10 +2944,23 @@ export class TenantPlatformService {
       ip_address?: string | null;
       created_at: number;
     }>;
+    let unboundPhones: Array<{ phone: string; unboundAt: number }> = [];
+    try {
+      const rows = this.db
+        .prepare('SELECT phone, unbound_at FROM tenant_phone_unbinds ORDER BY unbound_at DESC LIMIT 500')
+        .all() as unknown as Array<{ phone?: string; unbound_at?: number }>;
+      unboundPhones = rows
+        .map((r) => ({
+          phone: String(r.phone || '').replace(/\D/g, ''),
+          unboundAt: Number(r.unbound_at || 0),
+        }))
+        .filter((r) => Boolean(r.phone) && Number.isFinite(r.unboundAt) && r.unboundAt > 0);
+    } catch {}
     return JSON.stringify({
       v: 1,
       updatedAt: now,
       ...(this.deletedUserTombstones.length > 0 ? { deletedUserIds: this.deletedUserTombstones } : {}),
+      ...(unboundPhones.length > 0 ? { unboundPhones } : {}),
       users,
       configs,
       pages,
@@ -2825,10 +2983,113 @@ export class TenantPlatformService {
     const isCompacted = Boolean(parsed.compactedMedia);
     const pickMediaField = (incomingVal: unknown, existingVal: unknown): string =>
       pickBestMediaValue(incomingVal, existingVal, isCompacted);
+    const cleanPhoneVal = (v: unknown): string =>
+      String(v || '')
+        .split('@')[0]
+        .split(':')[0]
+        .replace(/\D/g, '');
 
     let restored = 0;
+    const restoredConfigUserIds = new Set<string>();
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      // 1. Merge incoming unboundPhones tombstones FIRST so stale configs/connections cannot resurrect them
+      if (Array.isArray(parsed.unboundPhones)) {
+        const upsertUnbindStmt = this.db.prepare(
+          'INSERT OR REPLACE INTO tenant_phone_unbinds (phone, unbound_at) VALUES (?, ?)'
+        );
+        for (const item of parsed.unboundPhones) {
+          const clean = cleanPhoneVal(item?.phone);
+          const ts = Number(item?.unboundAt || 0);
+          if (!clean || !Number.isFinite(ts) || ts <= 0) continue;
+          const prev = this.unboundPhoneMap.get(clean) || 0;
+          if (ts > prev) {
+            this.unboundPhoneMap.set(clean, ts);
+            upsertUnbindStmt.run(clean, ts);
+          }
+        }
+      }
+
+      const isUnboundAt = (phone: string, recordTs: number): boolean => {
+        if (!phone) return false;
+        const uAt = this.unboundPhoneMap.get(phone);
+        return typeof uAt === 'number' && uAt >= recordTs;
+      };
+
+      // Pre-compute newest verified owner across existing DB + incoming snapshot to resolve cross-tenant moves
+      const latestVerifiedOwnerByPhone = new Map<string, { userId: string; pairedAt: number }>();
+      const recordVerifiedOwner = (phone: string, userId: string, pairedAt: number) => {
+        if (!phone || !userId) return;
+        if (isUnboundAt(phone, pairedAt)) return;
+        const prev = latestVerifiedOwnerByPhone.get(phone);
+        if (!prev || pairedAt > prev.pairedAt) {
+          latestVerifiedOwnerByPhone.set(phone, { userId, pairedAt });
+        }
+      };
+
+      const scanConfigForOwners = (c: any) => {
+        if (!c?.user_id) return;
+        const uid = String(c.user_id);
+        const cTs = Number(c.updated_at || c.created_at || 0);
+        const cfgObj = parseWhatsappConfigJson(c.whatsapp_config_json);
+        const tsMap: Record<string, number> =
+          cfgObj?.pairedPhoneTimestamps && typeof cfgObj.pairedPhoneTimestamps === 'object'
+            ? cfgObj.pairedPhoneTimestamps
+            : {};
+        if (Array.isArray(cfgObj?.pairedPhones)) {
+          for (const p of cfgObj.pairedPhones) {
+            const clean = cleanPhoneVal(p);
+            if (!clean) continue;
+            const explicitTs = Number(tsMap[clean] || 0);
+            const effectiveTs = Number.isFinite(explicitTs) && explicitTs > 0 ? explicitTs : cTs;
+            recordVerifiedOwner(clean, uid, effectiveTs);
+          }
+        }
+      };
+      const existingAllConfigs = this.db
+        .prepare('SELECT user_id, whatsapp_config_json, created_at, updated_at FROM bot_configurations')
+        .all() as unknown as Array<Record<string, any>>;
+      for (const c of existingAllConfigs) scanConfigForOwners(c);
+      if (Array.isArray(parsed.configs)) {
+        for (const c of parsed.configs) scanConfigForOwners(c);
+      }
+
+      const existingAllConns = this.db
+        .prepare('SELECT user_id, connected_phone, created_at, updated_at FROM connection_records')
+        .all() as unknown as Array<Record<string, any>>;
+      for (const cn of existingAllConns) {
+        const clean = cleanPhoneVal(cn.connected_phone);
+        if (clean && cn.user_id) {
+          recordVerifiedOwner(clean, String(cn.user_id), Number(cn.updated_at || cn.created_at || 0));
+        }
+      }
+      if (Array.isArray(parsed.connections)) {
+        for (const cn of parsed.connections) {
+          const clean = cleanPhoneVal(cn?.connected_phone);
+          if (clean && cn?.user_id) {
+            recordVerifiedOwner(clean, String(cn.user_id), Number(cn.updated_at || cn.created_at || 0));
+          }
+        }
+      }
+
+      const buildNewerOtherTenantMapFor = (targetUserId: string): Map<string, number> => {
+        const map = new Map<string, number>();
+        for (const [phone, owner] of latestVerifiedOwnerByPhone.entries()) {
+          if (owner.userId !== targetUserId) {
+            map.set(phone, owner.pairedAt);
+          }
+        }
+        return map;
+      };
+
+      const isPhoneDisallowedForTenant = (phone: string, userId: string, recordTs: number): boolean => {
+        if (!phone) return false;
+        if (isUnboundAt(phone, recordTs)) return true;
+        const owner = latestVerifiedOwnerByPhone.get(phone);
+        if (owner && owner.userId !== userId && owner.pairedAt > recordTs) return true;
+        return false;
+      };
+
       if (Array.isArray(parsed.users)) {
         const existingStmt = this.db.prepare('SELECT * FROM tenant_users WHERE id = ? LIMIT 1');
         const upsertStmt = this.db.prepare(
@@ -2873,25 +3134,50 @@ export class TenantPlatformService {
         );
         for (const c of parsed.configs) {
           if (!c?.id || !c?.user_id || !c?.custom_slug) continue;
-          const existing = existingStmt.get(c.user_id) as unknown as TenantBotConfigRecord | undefined;
+          const uid = String(c.user_id);
+          const existing = existingStmt.get(uid) as unknown as TenantBotConfigRecord | undefined;
           const curTs = Number(existing?.updated_at || existing?.created_at || 0);
           const incTs = Number(c.updated_at || c.created_at || 0);
           const preferIncoming = !existing || incTs >= curTs;
           const winner = preferIncoming ? c : existing!;
           const loser = preferIncoming ? existing : c;
+          const winnerTs = preferIncoming ? incTs : curTs;
+          const loserTs = preferIncoming ? curTs : incTs;
+          const newerOtherTenantByPhone = buildNewerOtherTenantMapFor(uid);
           const mergedConfigJson = mergePairedPhonesIntoConfigJson(
             existing?.whatsapp_config_json,
             c.whatsapp_config_json,
-            preferIncoming
+            preferIncoming,
+            {
+              unboundMap: this.unboundPhoneMap,
+              localFallbackTs: curTs,
+              incomingFallbackTs: incTs,
+              newerOtherTenantByPhone,
+            }
           );
+
+          const winnerPhone = cleanPhoneVal(winner.whatsapp_number);
+          const loserPhone = cleanPhoneVal(loser?.whatsapp_number);
+          const validWinnerWa =
+            winnerPhone && !isPhoneDisallowedForTenant(winnerPhone, uid, winnerTs)
+              ? String(winner.whatsapp_number || '').trim()
+              : '';
+          const validLoserWa =
+            loserPhone && !isPhoneDisallowedForTenant(loserPhone, uid, loserTs)
+              ? String(loser?.whatsapp_number || '').trim()
+              : '';
+          const winnerClearedWa = winnerTs > loserTs && !winnerPhone && Boolean(loserPhone);
+          const resolvedWa =
+            validWinnerWa || (winnerClearedWa && isUnboundAt(loserPhone, loserTs) ? '' : validLoserWa);
+
           upsertStmt.run(
             existing?.id || c.id,
-            c.user_id,
+            uid,
             winner.bot_name || 'Custom MD Bot',
             winner.owner_name || 'Owner',
             winner.description || '',
             pickMediaField(winner.logo_url, loser?.logo_url),
-            String(winner.whatsapp_number || '').trim() || String(loser?.whatsapp_number || ''),
+            resolvedWa,
             winner.connection_method || 'cloud_companion',
             mergedConfigJson,
             String(winner.channel_url || '').trim() || String(loser?.channel_url || ''),
@@ -2903,6 +3189,8 @@ export class TenantPlatformService {
             existing?.created_at || c.created_at || now,
             Math.max(curTs, incTs || now)
           );
+          restoredConfigUserIds.add(uid);
+          restored++;
         }
       }
 
@@ -2954,23 +3242,92 @@ export class TenantPlatformService {
         );
         for (const cn of parsed.connections) {
           if (!cn?.id || !cn?.user_id) continue;
-          const existing = existingStmt.get(cn.user_id) as unknown as TenantConnectionRecord | undefined;
+          const uid = String(cn.user_id);
+          const existing = existingStmt.get(uid) as unknown as TenantConnectionRecord | undefined;
           const curTs = Number(existing?.updated_at || existing?.created_at || 0);
           const incTs = Number(cn.updated_at || cn.created_at || 0);
           if (existing && curTs > incTs && incTs > 0) {
             continue;
           }
+          const incPhone = cleanPhoneVal(cn.connected_phone);
+          const exPhone = cleanPhoneVal(existing?.connected_phone);
+          const validIncPhone =
+            incPhone && !isPhoneDisallowedForTenant(incPhone, uid, incTs) ? incPhone : '';
+          const validExPhone =
+            exPhone && !isPhoneDisallowedForTenant(exPhone, uid, curTs) ? exPhone : '';
+          const incClearedPhone = incTs > curTs && !incPhone && Boolean(exPhone);
+          const resolvedConnPhone =
+            validIncPhone || (incClearedPhone && isUnboundAt(exPhone, curTs) ? '' : validExPhone);
+          const resolvedStatus = resolvedConnPhone
+            ? cn.connection_status || 'disconnected'
+            : 'disconnected';
+
           upsertStmt.run(
             existing?.id || cn.id,
-            cn.user_id,
-            cn.connection_status || 'disconnected',
+            uid,
+            resolvedStatus,
             cn.provider_account_id || '',
-            cn.connected_phone || existing?.connected_phone || '',
+            resolvedConnPhone,
             cn.routed_node || '',
             cn.last_error || '',
             existing?.created_at || cn.created_at || now,
             Math.max(curTs, incTs || now)
           );
+        }
+      }
+
+      // Scrub any existing DB rows whose phone is covered by a newer unboundPhone tombstone
+      if (this.unboundPhoneMap.size > 0) {
+        const dbConfigs = this.db
+          .prepare('SELECT user_id, whatsapp_number, whatsapp_config_json, created_at, updated_at FROM bot_configurations')
+          .all() as unknown as Array<{
+          user_id: string;
+          whatsapp_number?: string;
+          whatsapp_config_json?: string;
+          created_at?: number;
+          updated_at?: number;
+        }>;
+        for (const row of dbConfigs) {
+          const rowTs = Number(row.updated_at || row.created_at || 0);
+          let nextWa = String(row.whatsapp_number || '');
+          let modified = false;
+          const cleanWa = cleanPhoneVal(nextWa);
+          if (cleanWa && isUnboundAt(cleanWa, rowTs)) {
+            nextWa = '';
+            modified = true;
+          }
+          const scrubbedJson = mergePairedPhonesIntoConfigJson(row.whatsapp_config_json, null, false, {
+            unboundMap: this.unboundPhoneMap,
+            localFallbackTs: rowTs,
+          });
+          if (scrubbedJson !== (row.whatsapp_config_json || '{}')) {
+            modified = true;
+          }
+          if (modified) {
+            this.db
+              .prepare(
+                'UPDATE bot_configurations SET whatsapp_number = ?, whatsapp_config_json = ? WHERE user_id = ?'
+              )
+              .run(nextWa, scrubbedJson, row.user_id);
+          }
+        }
+
+        const dbConns = this.db
+          .prepare('SELECT user_id, connected_phone, created_at, updated_at FROM connection_records')
+          .all() as unknown as Array<{
+          user_id: string;
+          connected_phone?: string;
+          created_at?: number;
+          updated_at?: number;
+        }>;
+        for (const conn of dbConns) {
+          const cPhone = cleanPhoneVal(conn.connected_phone);
+          const cTs = Number(conn.updated_at || conn.created_at || 0);
+          if (cPhone && isUnboundAt(cPhone, cTs)) {
+            this.db
+              .prepare("UPDATE connection_records SET connected_phone = '', connection_status = 'disconnected' WHERE user_id = ?")
+              .run(conn.user_id);
+          }
         }
       }
 
@@ -3000,6 +3357,21 @@ export class TenantPlatformService {
         this.db.exec('ROLLBACK');
       } catch {}
       throw err;
+    }
+
+    // Evict stale RAM externalPhoneBrands that are now covered by an unbind tombstone
+    // or superseded by an updated DB bot_configuration (so Workers always pick up fresh Creator edits!)
+    for (const [extPhone, extBrand] of Array.from(this.externalPhoneBrands.entries())) {
+      const extTs = this.externalPhoneBrandTimestamps.get(extPhone) || 0;
+      if (this.isPhoneUnboundSince(extPhone, extTs)) {
+        this.externalPhoneBrands.delete(extPhone);
+        this.externalPhoneBrandTimestamps.delete(extPhone);
+      } else if (extBrand?.userId && restoredConfigUserIds.has(extBrand.userId)) {
+        const freshBrand = this.getRuntimeBrandByUserId(extBrand.userId);
+        if (freshBrand) {
+          this.externalPhoneBrands.set(extPhone, freshBrand);
+        }
+      }
     }
 
     if (restored > 0) {
@@ -3050,8 +3422,23 @@ export function flushTenantSnapshotToDbNow(force = false): void {
       const existingRaw = botDb.getSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY);
       if (countTenantUsersInSnapshot(existingRaw) > 0) {
         // Never let an empty/unhydrated container overwrite populated Bot Creator records in bot_settings!
-        // Instead, hydrate local SQLite tables immediately from the preserved snapshot.
-        tenantPlatform.restorePlatformSnapshotJson(existingRaw);
+        // Merge any new unboundPhones tombstones from `snap` into `existingRaw`, then hydrate local SQLite.
+        const mergedWithTombstones = mergeTenantPlatformSnapshotJson(existingRaw, snap, {
+          allowDeletion: false,
+        });
+        if (mergedWithTombstones !== existingRaw) {
+          botDb.updateSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY, mergedWithTombstones);
+        }
+        tenantPlatform.restorePlatformSnapshotJson(mergedWithTombstones);
+        tenantSnapshotDirty = false;
+        return;
+      }
+      if (hasTenantRecordsInSnapshot(snap)) {
+        // Compacted worker snapshot or Main-Site unbind tombstones — merge safely without wiping prior configs
+        const merged = existingRaw
+          ? mergeTenantPlatformSnapshotJson(existingRaw, snap, { allowDeletion: false })
+          : snap;
+        botDb.updateSetting(MULTI_TENANT_SNAPSHOT_SETTING_KEY, merged);
         tenantSnapshotDirty = false;
         return;
       }
@@ -3141,11 +3528,13 @@ export function requireTenantAuth(req: TenantAuthedRequest, res: Response, next:
 export interface TenantRouterDependencies {
   syncClusterState: (options?: { skipFullCloudVault?: boolean }) => void;
   waitForBootstrap?: (timeoutMs?: number) => Promise<void>;
+  isPhoneLiveOnDifferentBrand?: (phone: string, targetUserId: string) => boolean;
   pairWhatsAppPhone: (params: {
     phone: string;
     customCode?: string;
     companionMode?: 'android' | 'smb_android';
     tenantBrand?: TenantRuntimeBrand | null;
+    deferBindingUntilConnect?: boolean;
   }) => Promise<{
     pairingCode: string;
     formattedCode: string;
@@ -4165,10 +4554,13 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
       const customCode = explicitCustomCode || ownerCustomCode;
       const tenantBrand = tenantPlatform.getRuntimeBrandByUserId(userId);
       const wasAlreadyPaired = tenantPlatform.isPhonePairedForTenant(userId, phoneVal.normalized);
-      tenantPlatform.upsertBotConfiguration(userId, {
-        whatsapp_number: phoneVal.normalized,
-      });
-      tenantPlatform.recordPhonePairedForTenant(userId, phoneVal.normalized, 'Pending');
+      const deferBinding = Boolean(deps.isPhoneLiveOnDifferentBrand?.(phoneVal.normalized, userId));
+      if (!deferBinding) {
+        tenantPlatform.upsertBotConfiguration(userId, {
+          whatsapp_number: phoneVal.normalized,
+        });
+        tenantPlatform.recordPhonePairedForTenant(userId, phoneVal.normalized, 'Pending');
+      }
 
       let pairRes;
       try {
@@ -4177,16 +4569,19 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
           customCode,
           companionMode,
           tenantBrand,
+          deferBindingUntilConnect: deferBinding,
         });
       } catch (pairErr) {
-        if (!wasAlreadyPaired) {
+        if (!deferBinding && !wasAlreadyPaired) {
           tenantPlatform.removePhonePairedForTenant(userId, phoneVal.normalized);
         }
         throw pairErr;
       }
 
-      tenantPlatform.recordPhonePairedForTenant(userId, phoneVal.normalized, pairRes.node);
-      deps.syncClusterState({ skipFullCloudVault: true });
+      if (!deferBinding) {
+        tenantPlatform.recordPhonePairedForTenant(userId, phoneVal.normalized, pairRes.node);
+        deps.syncClusterState({ skipFullCloudVault: true });
+      }
 
       const bundle = await buildTenantBundle(userId);
       return res.json({
@@ -4502,11 +4897,14 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
             : undefined;
       const brandForSlug = tenantPlatform.getRuntimeBrandByUserId(cfg.user_id);
       const wasAlreadyPaired = tenantPlatform.isPhonePairedForTenant(cfg.user_id, phoneVal.normalized);
+      const deferBinding = Boolean(deps.isPhoneLiveOnDifferentBrand?.(phoneVal.normalized, cfg.user_id));
 
-      // Pre-bind this phone to the creator's tenant brand BEFORE requesting the pairing code
-      // so the immediate on-connect welcome portrait, menu warmup, and channel resolution
-      // already use the creator's branding when WhatsApp opens.
-      tenantPlatform.recordPhonePairedForTenant(cfg.user_id, phoneVal.normalized, 'Pending');
+      // Pre-bind only when this phone is NOT already live under another brand (Main Bot or another Creator),
+      // so a stranger typing a live user's number on /pair/:slug can NEVER hijack their active session
+      // without completing the WhatsApp pairing handshake!
+      if (!deferBinding) {
+        tenantPlatform.recordPhonePairedForTenant(cfg.user_id, phoneVal.normalized, 'Pending');
+      }
 
       let pairRes;
       try {
@@ -4515,17 +4913,20 @@ export function createTenantRouter(deps: TenantRouterDependencies): Router {
           customCode,
           companionMode,
           tenantBrand: brandForSlug,
+          deferBindingUntilConnect: deferBinding,
         });
       } catch (pairErr) {
-        if (!wasAlreadyPaired) {
+        if (!deferBinding && !wasAlreadyPaired) {
           tenantPlatform.removePhonePairedForTenant(cfg.user_id, phoneVal.normalized);
         }
         throw pairErr;
       }
 
-      // Persist routed node assignment & sync metadata without triggering urgent multi-MB full vault rewrite mid-handshake
-      tenantPlatform.recordPhonePairedForTenant(cfg.user_id, phoneVal.normalized, pairRes.node);
-      deps.syncClusterState({ skipFullCloudVault: true });
+      if (!deferBinding) {
+        // Persist routed node assignment & sync metadata without triggering urgent multi-MB full vault rewrite mid-handshake
+        tenantPlatform.recordPhonePairedForTenant(cfg.user_id, phoneVal.normalized, pairRes.node);
+        deps.syncClusterState({ skipFullCloudVault: true });
+      }
       const updatedControls = tenantPlatform.getTenantBotControls(cfg.user_id);
       const pairedCount = updatedControls.pairedPhones.length;
       const effectivePairedLimit = updatedControls.effectivePairedLimit;

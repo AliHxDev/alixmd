@@ -9,11 +9,19 @@ export interface TenantSnapshotPayload {
   updatedAt?: number;
   compactedMedia?: boolean;
   deletedUserIds?: Array<{ id: string; deletedAt: number }>;
+  unboundPhones?: Array<{ phone: string; unboundAt: number }>;
   users?: Array<Record<string, any>>;
   configs?: Array<Record<string, any>>;
   pages?: Array<Record<string, any>>;
   connections?: Array<Record<string, any>>;
   sessions?: Array<Record<string, any>>;
+}
+
+function cleanSnapshotPhone(raw: unknown): string {
+  return String(raw || '')
+    .split('@')[0]
+    .split(':')[0]
+    .replace(/\D/g, '');
 }
 
 function safeParseObject(raw?: string | null): Record<string, any> {
@@ -46,7 +54,9 @@ export function hasTenantRecordsInSnapshot(rawJson?: string | null): boolean {
     const parsed = JSON.parse(rawJson);
     const hasUsers = Array.isArray(parsed?.users) && parsed.users.some((u: any) => Boolean(u?.id));
     if (hasUsers) return true;
-    return Array.isArray(parsed?.configs) && parsed.configs.some((c: any) => Boolean(c?.user_id && c?.custom_slug));
+    const hasConfigs = Array.isArray(parsed?.configs) && parsed.configs.some((c: any) => Boolean(c?.user_id && c?.custom_slug));
+    if (hasConfigs) return true;
+    return Array.isArray(parsed?.unboundPhones) && parsed.unboundPhones.some((u: any) => Boolean(cleanSnapshotPhone(u?.phone)));
   } catch {
     return false;
   }
@@ -84,7 +94,8 @@ export function pickBestMediaValue(
  * Primary -> Worker `ClusterSyncSnapshot` propagation on 512MB dynos.
  * - Omits `users` (password hashes) and `sessions` (auth tokens).
  * - Preserves `configs` (bot name, owner name, channel URL/JID/name, behavior, templates, pairedPhones),
- *   minimal `pages` (logo_url only, no wallpapers), and `connections` (connected_phone).
+ *   minimal `pages` (logo_url only, no wallpapers), `connections` (connected_phone),
+ *   and `unboundPhones` tombstones so Main-Site unbinds propagate across all Worker nodes.
  * - Replaces large inline base64 `logo_url` (> 12KB) with `tenant-logo://<userId>` so Workers
  *   can resolve the creator's exact DP on demand via Primary's `/api/tenants/logo/:userId` endpoint.
  */
@@ -102,8 +113,29 @@ export function compactTenantSnapshotForClusterSync(rawJson?: string | null): st
   const rawConfigs = Array.isArray(parsed.configs) ? parsed.configs : [];
   const rawPages = Array.isArray(parsed.pages) ? parsed.pages : [];
   const rawConnections = Array.isArray(parsed.connections) ? parsed.connections : [];
+  const rawUnbound = Array.isArray(parsed.unboundPhones) ? parsed.unboundPhones : [];
+  const rawDeleted = Array.isArray(parsed.deletedUserIds) ? parsed.deletedUserIds : [];
 
-  if (rawConfigs.length === 0) return '';
+  const unboundMap = new Map<string, number>();
+  for (const item of rawUnbound) {
+    const cleanPhone = cleanSnapshotPhone(item?.phone);
+    const ts = Number(item?.unboundAt || 0);
+    if (!cleanPhone || !Number.isFinite(ts) || ts <= 0) continue;
+    const prev = unboundMap.get(cleanPhone) || 0;
+    if (ts > prev) unboundMap.set(cleanPhone, ts);
+  }
+  const unboundPhones = Array.from(unboundMap.entries())
+    .map(([phone, unboundAt]) => ({ phone, unboundAt }))
+    .sort((a, b) => a.phone.localeCompare(b.phone))
+    .slice(0, 500);
+
+  const deletedUserIds = rawDeleted
+    .filter((d) => d && typeof d.id === 'string' && d.id.trim() && Number(d.deletedAt || 0) > 0)
+    .map((d) => ({ id: String(d.id), deletedAt: Number(d.deletedAt) }))
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .slice(0, 100);
+
+  if (rawConfigs.length === 0 && unboundPhones.length === 0) return '';
 
   const compactLogo = (val: unknown, userId: string): string => {
     const clean = typeof val === 'string' ? val.trim() : '';
@@ -141,7 +173,7 @@ export function compactTenantSnapshotForClusterSync(rawJson?: string | null): st
     })
     .sort((a, b) => a.user_id.localeCompare(b.user_id));
 
-  if (configs.length === 0) return '';
+  if (configs.length === 0 && unboundPhones.length === 0) return '';
 
   const validUserIds = new Set(configs.map((c) => c.user_id));
 
@@ -176,44 +208,124 @@ export function compactTenantSnapshotForClusterSync(rawJson?: string | null): st
   return JSON.stringify({
     v: 1,
     compactedMedia: true,
+    ...(deletedUserIds.length > 0 ? { deletedUserIds } : {}),
+    ...(unboundPhones.length > 0 ? { unboundPhones } : {}),
     configs,
     pages,
     connections,
   });
 }
 
+export interface MergePairedPhonesOptions {
+  unboundMap?: Map<string, number>;
+  fallbackTs?: number;
+  localFallbackTs?: number;
+  incomingFallbackTs?: number;
+  newerOtherTenantByPhone?: Map<string, number>;
+}
+
 /**
  * Merges two `whatsapp_config_json` strings for the same tenant without ever dropping
- * connected visitor phone numbers (`pairedPhones`) or custom pairings across syncs.
+ * legitimately connected visitor phone numbers (`pairedPhones`) across syncs, while
+ * strictly respecting newer Main-Site unbind tombstones (`unboundMap`) and newer
+ * cross-tenant moves (`newerOtherTenantByPhone`) so unbound or moved phones are NEVER resurrected.
  */
 export function mergePairedPhonesIntoConfigJson(
   localJson?: string | null,
   incomingJson?: string | null,
-  preferIncomingScalar = true
+  preferIncomingScalar = true,
+  options?: MergePairedPhonesOptions
 ): string {
   const localObj = safeParseObject(localJson);
   const incomingObj = safeParseObject(incomingJson);
 
   const primary = preferIncomingScalar ? { ...localObj, ...incomingObj } : { ...incomingObj, ...localObj };
 
-  const phoneSet = new Set<string>();
-  const collectPhones = (src: Record<string, any>) => {
+  const localTsMap: Record<string, number> =
+    localObj.pairedPhoneTimestamps && typeof localObj.pairedPhoneTimestamps === 'object'
+      ? localObj.pairedPhoneTimestamps
+      : {};
+  const incomingTsMap: Record<string, number> =
+    incomingObj.pairedPhoneTimestamps && typeof incomingObj.pairedPhoneTimestamps === 'object'
+      ? incomingObj.pairedPhoneTimestamps
+      : {};
+
+  const phoneLatestTs = new Map<string, number>();
+  const collectPhones = (
+    src: Record<string, any>,
+    tsMap: Record<string, number>,
+    sideFallbackTs: number
+  ) => {
     if (Array.isArray(src.pairedPhones)) {
       for (const p of src.pairedPhones) {
-        const clean = String(p || '')
-          .split('@')[0]
-          .split(':')[0]
-          .replace(/\D/g, '');
-        if (clean) phoneSet.add(clean);
+        const clean = cleanSnapshotPhone(p);
+        if (!clean) continue;
+        const explicitTs = Number(tsMap[clean] || 0);
+        const effectiveTs = Number.isFinite(explicitTs) && explicitTs > 0 ? explicitTs : sideFallbackTs;
+        const prev = phoneLatestTs.get(clean);
+        if (prev === undefined || effectiveTs > prev) {
+          phoneLatestTs.set(clean, effectiveTs);
+        }
       }
     }
   };
-  collectPhones(localObj);
-  collectPhones(incomingObj);
 
-  if (phoneSet.size > 0) {
-    primary.pairedPhones = Array.from(phoneSet);
+  const localSideFallback = options?.localFallbackTs ?? options?.fallbackTs ?? 0;
+  const incomingSideFallback = options?.incomingFallbackTs ?? options?.fallbackTs ?? 0;
+  collectPhones(localObj, localTsMap, localSideFallback);
+  collectPhones(incomingObj, incomingTsMap, incomingSideFallback);
+
+  const unboundMap = options?.unboundMap;
+  const newerOtherTenant = options?.newerOtherTenantByPhone;
+
+  const keptPhones: string[] = [];
+  const keptTimestamps: Record<string, number> = {};
+  const removedPhones = new Set<string>();
+
+  for (const [clean, pairedAt] of phoneLatestTs.entries()) {
+    const unboundAt = unboundMap?.get(clean);
+    if (typeof unboundAt === 'number' && unboundAt >= pairedAt) {
+      removedPhones.add(clean);
+      continue;
+    }
+    const otherTenantPairedAt = newerOtherTenant?.get(clean);
+    if (typeof otherTenantPairedAt === 'number' && otherTenantPairedAt > pairedAt) {
+      removedPhones.add(clean);
+      continue;
+    }
+    keptPhones.push(clean);
+    if (pairedAt > 0) {
+      keptTimestamps[clean] = pairedAt;
+    }
   }
+
+  const hadPairedPhones = Array.isArray(localObj.pairedPhones) || Array.isArray(incomingObj.pairedPhones);
+  if (keptPhones.length > 0) {
+    primary.pairedPhones = keptPhones;
+  } else if (hadPairedPhones) {
+    primary.pairedPhones = [];
+  } else {
+    delete primary.pairedPhones;
+  }
+
+  if (Object.keys(keptTimestamps).length > 0) {
+    primary.pairedPhoneTimestamps = keptTimestamps;
+  } else {
+    delete primary.pairedPhoneTimestamps;
+  }
+
+  if (primary.pairedPhoneNodes && typeof primary.pairedPhoneNodes === 'object') {
+    const nextNodes: Record<string, string> = { ...primary.pairedPhoneNodes };
+    for (const removed of removedPhones) {
+      delete nextNodes[removed];
+    }
+    if (Object.keys(nextNodes).length > 0) {
+      primary.pairedPhoneNodes = nextNodes;
+    } else {
+      delete primary.pairedPhoneNodes;
+    }
+  }
+
   return JSON.stringify(primary);
 }
 
@@ -241,7 +353,9 @@ function pickStringPreserveNonEmpty(preferred: unknown, fallback: unknown, incom
  * - Newer `updated_at` wins per user, config, page, and connection record.
  * - Compacted Vault snapshots (`compactedMedia: true` or cleared base64 data URIs) NEVER blank out
  *   existing `logo_url`, `background_image_url`, or `wallpaper_url`.
- * - `pairedPhones` inside `whatsapp_config_json` are always unioned so visitor bots remain bound.
+ * - `pairedPhones` inside `whatsapp_config_json` are merged with tombstone & cross-tenant conflict
+ *   resolution so Main-Site unbinds (`unboundPhones`) and moves from Creator A -> Creator B are
+ *   NEVER resurrected by stale Cloud Vault, Supabase, or Worker snapshots.
  * - Active non-expired `tenant_sessions` are preserved across restarts/updates.
  */
 export function mergeTenantPlatformSnapshotJson(
@@ -306,10 +420,99 @@ export function mergeTenantPlatformSnapshotJson(
   recordDeleted(local.deletedUserIds);
   recordDeleted(incoming.deletedUserIds);
 
+  // Merge unboundPhones tombstones (Main-Site unbinds; capped to latest 500)
+  const unboundMap = new Map<string, number>();
+  const recordUnbound = (arr?: Array<{ phone: string; unboundAt: number }>) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      const cleanPhone = cleanSnapshotPhone(item?.phone);
+      const ts = Number(item?.unboundAt || 0);
+      if (!cleanPhone || !Number.isFinite(ts) || ts <= 0) continue;
+      const prev = unboundMap.get(cleanPhone) || 0;
+      if (ts > prev) unboundMap.set(cleanPhone, ts);
+    }
+  };
+  recordUnbound(local.unboundPhones);
+  recordUnbound(incoming.unboundPhones);
+
   const isDeleted = (userId: string, recordUpdatedAt: number): boolean => {
     if (!options?.allowDeletion && deletedMap.size === 0) return false;
     const delTs = deletedMap.get(userId);
     return typeof delTs === 'number' && delTs > recordUpdatedAt;
+  };
+
+  const isPhoneUnboundAt = (phone: string, recordTs: number): boolean => {
+    if (!phone) return false;
+    const uAt = unboundMap.get(phone);
+    return typeof uAt === 'number' && uAt >= recordTs;
+  };
+
+  // Pre-scan all non-deleted configs & connections to track the newest verified owner per phone.
+  // This ensures that if a phone moved from Creator A (t1) to Creator B (t2 > t1), a stale snapshot
+  // from Cloud Vault or another Worker cannot resurrect the phone inside Creator A!
+  const latestVerifiedOwnerByPhone = new Map<string, { userId: string; pairedAt: number }>();
+  const recordVerifiedOwner = (phone: string, userId: string, pairedAt: number) => {
+    if (!phone || !userId) return;
+    if (isPhoneUnboundAt(phone, pairedAt)) return;
+    const prev = latestVerifiedOwnerByPhone.get(phone);
+    if (!prev || pairedAt > prev.pairedAt) {
+      latestVerifiedOwnerByPhone.set(phone, { userId, pairedAt });
+    }
+  };
+
+  for (const list of [local.configs || [], incoming.configs || []]) {
+    if (!Array.isArray(list)) continue;
+    for (const c of list) {
+      if (!c?.id || !c?.user_id || !c?.custom_slug) continue;
+      const uid = String(c.user_id);
+      const cTs = Number(c.updated_at || c.created_at || 0);
+      if (isDeleted(uid, cTs)) continue;
+      const cfgObj = safeParseObject(c.whatsapp_config_json);
+      const tsMap: Record<string, number> =
+        cfgObj.pairedPhoneTimestamps && typeof cfgObj.pairedPhoneTimestamps === 'object'
+          ? cfgObj.pairedPhoneTimestamps
+          : {};
+      if (Array.isArray(cfgObj.pairedPhones)) {
+        for (const p of cfgObj.pairedPhones) {
+          const clean = cleanSnapshotPhone(p);
+          if (!clean) continue;
+          const explicitTs = Number(tsMap[clean] || 0);
+          const effectiveTs = Number.isFinite(explicitTs) && explicitTs > 0 ? explicitTs : cTs;
+          recordVerifiedOwner(clean, uid, effectiveTs);
+        }
+      }
+    }
+  }
+  for (const list of [local.connections || [], incoming.connections || []]) {
+    if (!Array.isArray(list)) continue;
+    for (const cn of list) {
+      if (!cn?.id || !cn?.user_id) continue;
+      const uid = String(cn.user_id);
+      const cnTs = Number(cn.updated_at || cn.created_at || 0);
+      if (isDeleted(uid, cnTs)) continue;
+      const clean = cleanSnapshotPhone(cn.connected_phone);
+      if (clean) {
+        recordVerifiedOwner(clean, uid, cnTs);
+      }
+    }
+  }
+
+  const buildNewerOtherTenantMapFor = (targetUserId: string): Map<string, number> => {
+    const map = new Map<string, number>();
+    for (const [phone, owner] of latestVerifiedOwnerByPhone.entries()) {
+      if (owner.userId !== targetUserId) {
+        map.set(phone, owner.pairedAt);
+      }
+    }
+    return map;
+  };
+
+  const isPhoneDisallowedForTenant = (phone: string, userId: string, recordTs: number): boolean => {
+    if (!phone) return false;
+    if (isPhoneUnboundAt(phone, recordTs)) return true;
+    const owner = latestVerifiedOwnerByPhone.get(phone);
+    if (owner && owner.userId !== userId && owner.pairedAt > recordTs) return true;
+    return false;
   };
 
   // Merge Users by id
@@ -344,9 +547,29 @@ export function mergeTenantPlatformSnapshotJson(
       const cTs = Number(c.updated_at || c.created_at || 0);
       if (isDeleted(key, cTs)) continue;
 
+      const newerOtherTenantByPhone = buildNewerOtherTenantMapFor(key);
       const prev = configMap.get(key);
       if (!prev) {
-        configMap.set(key, { ...c });
+        const sanitizedCfgJson = mergePairedPhonesIntoConfigJson(
+          c.whatsapp_config_json,
+          null,
+          false,
+          {
+            unboundMap,
+            localFallbackTs: cTs,
+            newerOtherTenantByPhone,
+          }
+        );
+        const cleanSingleWa = cleanSnapshotPhone(c.whatsapp_number);
+        const safeSingleWa =
+          cleanSingleWa && !isPhoneDisallowedForTenant(cleanSingleWa, key, cTs)
+            ? String(c.whatsapp_number || '').trim()
+            : '';
+        configMap.set(key, {
+          ...c,
+          whatsapp_number: safeSingleWa,
+          whatsapp_config_json: sanitizedCfgJson,
+        });
         continue;
       }
 
@@ -354,6 +577,8 @@ export function mergeTenantPlatformSnapshotJson(
       const preferCurrent = cTs >= prevTs;
       const winner = preferCurrent ? c : prev;
       const loser = preferCurrent ? prev : c;
+      const winnerTs = preferCurrent ? cTs : prevTs;
+      const loserTs = preferCurrent ? prevTs : cTs;
       const winnerCompacted = preferCurrent
         ? listInfo.isIncoming
           ? incomingCompacted
@@ -365,13 +590,34 @@ export function mergeTenantPlatformSnapshotJson(
       const mergedCfgJson = mergePairedPhonesIntoConfigJson(
         prev.whatsapp_config_json,
         c.whatsapp_config_json,
-        preferCurrent
+        preferCurrent,
+        {
+          unboundMap,
+          localFallbackTs: prevTs,
+          incomingFallbackTs: cTs,
+          newerOtherTenantByPhone,
+        }
       );
+
+      const winnerPhone = cleanSnapshotPhone(winner.whatsapp_number);
+      const loserPhone = cleanSnapshotPhone(loser.whatsapp_number);
+      const validWinnerWa =
+        winnerPhone && !isPhoneDisallowedForTenant(winnerPhone, key, winnerTs)
+          ? String(winner.whatsapp_number || '').trim()
+          : '';
+      const validLoserWa =
+        loserPhone && !isPhoneDisallowedForTenant(loserPhone, key, loserTs)
+          ? String(loser.whatsapp_number || '').trim()
+          : '';
+      // If the newer winner explicitly cleared whatsapp_number (e.g. unbind), NEVER resurrect loser's old number!
+      const winnerExplicitlyClearedWa = winnerTs > loserTs && !winnerPhone && Boolean(loserPhone);
+      const resolvedWhatsappNumber =
+        validWinnerWa || (winnerExplicitlyClearedWa && isPhoneUnboundAt(loserPhone, loserTs) ? '' : validLoserWa);
 
       configMap.set(key, {
         ...winner,
         logo_url: pickStringPreserveNonEmpty(winner.logo_url, loser.logo_url, winnerCompacted),
-        whatsapp_number: String(winner.whatsapp_number || '').trim() || String(loser.whatsapp_number || ''),
+        whatsapp_number: resolvedWhatsappNumber,
         channel_url: String(winner.channel_url || '').trim() || String(loser.channel_url || ''),
         channel_jid: String(winner.channel_jid || '').trim() || String(loser.channel_jid || ''),
         channel_name: String(winner.channel_name || '').trim() || String(loser.channel_name || ''),
@@ -421,7 +667,7 @@ export function mergeTenantPlatformSnapshotJson(
     }
   }
 
-  // Merge Connection Records by user_id
+  // Merge Connection Records by user_id (respecting unbind tombstones & cross-tenant moves!)
   const connMap = new Map<string, Record<string, any>>();
   for (const list of [local.connections || [], incoming.connections || []]) {
     if (!Array.isArray(list)) continue;
@@ -430,10 +676,21 @@ export function mergeTenantPlatformSnapshotJson(
       const key = String(cn.user_id);
       const cnTs = Number(cn.updated_at || cn.created_at || 0);
       if (isDeleted(key, cnTs)) continue;
+
+      const cleanCnPhone = cleanSnapshotPhone(cn.connected_phone);
+      const disallowed = Boolean(cleanCnPhone && isPhoneDisallowedForTenant(cleanCnPhone, key, cnTs));
+      const sanitizedConn = disallowed
+        ? {
+            ...cn,
+            connected_phone: '',
+            connection_status: 'disconnected',
+          }
+        : { ...cn };
+
       const prev = connMap.get(key);
       const prevTs = Number(prev?.updated_at || prev?.created_at || 0);
       if (!prev || cnTs >= prevTs) {
-        connMap.set(key, { ...cn });
+        connMap.set(key, sanitizedConn);
       }
     }
   }
@@ -462,10 +719,16 @@ export function mergeTenantPlatformSnapshotJson(
     .sort((a, b) => b.deletedAt - a.deletedAt)
     .slice(0, 100);
 
+  const unboundEntries = Array.from(unboundMap.entries())
+    .map(([phone, unboundAt]) => ({ phone, unboundAt }))
+    .sort((a, b) => b.unboundAt - a.unboundAt)
+    .slice(0, 500);
+
   return JSON.stringify({
     v: 1,
     updatedAt: Math.max(Number(local.updatedAt || 0), Number(incoming.updatedAt || 0), now),
     ...(deletedEntries.length > 0 ? { deletedUserIds: deletedEntries } : {}),
+    ...(unboundEntries.length > 0 ? { unboundPhones: unboundEntries } : {}),
     users: Array.from(userMap.values()),
     configs: Array.from(configMap.values()),
     pages: Array.from(pageMap.values()),

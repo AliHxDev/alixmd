@@ -992,6 +992,8 @@ class ClusterLoadBalancerService {
     mode?: 'android' | 'smb_android' | 'chrome';
     primaryOrigin?: string | null;
     tenantBrand?: Record<string, any> | null;
+    mainSiteUnbind?: boolean;
+    deferBindingUntilConnect?: boolean;
   }): Promise<{
     code: string;
     formattedCode: string;
@@ -1009,6 +1011,8 @@ class ClusterLoadBalancerService {
         ...(params.mode ? { mode: params.mode } : {}),
         ...(cleanPrimary ? { primaryOrigin: cleanPrimary } : {}),
         ...(params.tenantBrand ? { tenantBrand: params.tenantBrand } : {}),
+        ...(params.mainSiteUnbind ? { mainSiteUnbind: true } : {}),
+        ...(params.deferBindingUntilConnect ? { deferBindingUntilConnect: true } : {}),
         forwardedByCluster: true,
       },
       {

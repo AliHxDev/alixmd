@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import http from 'node:http';
-import { BotDatabase } from './db.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { BotDatabase, botDb } from './db.ts';
 import {
   compactTenantSnapshotForClusterSync,
   mergeTenantPlatformSnapshotJson,
@@ -19,6 +20,7 @@ import {
   applyTenantBindingForPhone,
 } from './whatsapp.ts';
 import {
+  TenantPlatformService,
   tenantPlatform,
   createTenantRouter,
   TENANT_THEME_PRESETS,
@@ -1989,6 +1991,381 @@ test('tenant_binding.json compacts large DPs, writes for pairing code sessions, 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function createIsolatedTenantService() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tenant-iso-'));
+  const dbPath = path.join(dir, 'tenant.sqlite');
+  const db = new DatabaseSync(dbPath);
+  const svc = new TenantPlatformService(db);
+  return {
+    db,
+    svc,
+    cleanup: () => {
+      try {
+        db.close();
+      } catch {}
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('Direction 1: Main-Site unbind tombstone survives Cloud Vault & Worker snapshot merges without resurrecting old creator link', () => {
+  const { svc, cleanup } = createIsolatedTenantService();
+  const phone = '923008811223';
+  try {
+    const reg = svc.registerUser({
+      username: 'creator_leak_a',
+      email: 'creator_leak_a@example.com',
+      password: 'Password123!',
+    });
+    svc.upsertBotConfiguration(reg.user.id, {
+      bot_name: 'CREATOR A MD',
+      owner_name: 'Creator A',
+      whatsapp_number: phone,
+      channel_url: 'https://whatsapp.com/channel/0029VaCreatorALeak',
+      channel_name: 'Creator A Official',
+      custom_slug: 'creator-a-leak',
+      wizard_completed: 1,
+    });
+    svc.recordPhonePairedForTenant(reg.user.id, phone, 'Server 2');
+    assert.equal(svc.resolveTenantBrandByPhone(phone)?.botName, 'CREATOR A MD');
+
+    // Simulate stale Cloud Vault / Worker snapshot captured BEFORE Main-Site unbind
+    const staleVaultSnap = svc.exportPlatformSnapshotJson();
+
+    // User reconnects on Main Site -> unbind with tombstone newer than pairing
+    const unbindTs = Date.now() + 5_000;
+    svc.unbindPhoneFromTenants(phone, unbindTs);
+    assert.equal(svc.resolveTenantBrandByPhone(phone), null, 'Phone must immediately resolve to Main Bot after unbind');
+
+    const freshLocalSnap = svc.exportPlatformSnapshotJson();
+    const parsedFresh = JSON.parse(freshLocalSnap);
+    assert.ok(
+      Array.isArray(parsedFresh.unboundPhones) &&
+        parsedFresh.unboundPhones.some((u: any) => u.phone === phone && u.unboundAt >= unbindTs),
+      'Exported snapshot must carry durable unboundPhones tombstone'
+    );
+
+    // Compact snapshot for Worker sync MUST also carry unboundPhones tombstone
+    const compacted = compactTenantSnapshotForClusterSync(freshLocalSnap);
+    const parsedCompact = JSON.parse(compacted);
+    assert.ok(
+      Array.isArray(parsedCompact.unboundPhones) &&
+        parsedCompact.unboundPhones.some((u: any) => u.phone === phone),
+      'Compacted cluster snapshot must propagate unboundPhones tombstones to Workers'
+    );
+
+    // Merge in BOTH orders against stale Cloud Vault snapshot (which still has phone in pairedPhones, whatsapp_number, connected_phone)
+    const mergedLocalFirst = mergeTenantPlatformSnapshotJson(freshLocalSnap, staleVaultSnap);
+    const mergedStaleFirst = mergeTenantPlatformSnapshotJson(staleVaultSnap, freshLocalSnap);
+
+    for (const merged of [mergedLocalFirst, mergedStaleFirst]) {
+      const mObj = JSON.parse(merged);
+      const cfg = mObj.configs.find((c: any) => c.user_id === reg.user.id);
+      const conn = mObj.connections.find((c: any) => c.user_id === reg.user.id);
+      const cfgJson = JSON.parse(cfg.whatsapp_config_json || '{}');
+      assert.equal(cfg.whatsapp_number, '', 'Stale whatsapp_number must NOT be resurrected after unbind');
+      assert.ok(
+        !Array.isArray(cfgJson.pairedPhones) || !cfgJson.pairedPhones.includes(phone),
+        'Stale pairedPhones must NOT resurrect unbound phone'
+      );
+      assert.equal(conn?.connected_phone || '', '', 'Stale connected_phone must NOT be resurrected after unbind');
+    }
+
+    // Restoring stale Cloud Vault snapshot directly into SQLite also MUST NOT resurrect the phone!
+    svc.restorePlatformSnapshotJson(staleVaultSnap);
+    assert.equal(
+      svc.resolveTenantBrandByPhone(phone),
+      null,
+      'Restoring older Cloud Vault snapshot must NEVER resurrect a Main-Site unbound phone'
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test('Direction 1: Unverified whatsapp_number wizard input cannot hijack another creator verified phone or an unbound Main-Site phone', () => {
+  const { svc, cleanup } = createIsolatedTenantService();
+  const phone = '923008811225';
+  try {
+    const a = svc.registerUser({
+      username: 'verified_owner_a',
+      email: 'verified_owner_a@example.com',
+      password: 'Password123!',
+    });
+    const b = svc.registerUser({
+      username: 'hijacker_b',
+      email: 'hijacker_b@example.com',
+      password: 'Password123!',
+    });
+
+    svc.upsertBotConfiguration(a.user.id, {
+      bot_name: 'GENUINE BOT A',
+      owner_name: 'Owner A',
+      channel_url: 'https://whatsapp.com/channel/0029VaGenuineA',
+      custom_slug: 'genuine-bot-a',
+      wizard_completed: 1,
+    });
+    // Creator A legitimately pairs the phone
+    svc.recordPhonePairedForTenant(a.user.id, phone, 'Server 1');
+
+    // Later, Creator B types the SAME phone into their wizard whatsapp_number field WITHOUT pairing it!
+    svc.upsertBotConfiguration(b.user.id, {
+      bot_name: 'FAKE HIJACK BOT B',
+      owner_name: 'Hijacker B',
+      whatsapp_number: phone,
+      channel_url: 'https://whatsapp.com/channel/0029VaHijackB',
+      custom_slug: 'fake-hijack-b',
+      wizard_completed: 1,
+    });
+
+    svc.clearRuntimeCaches();
+    assert.equal(
+      svc.resolveTenantBrandByPhone(phone)?.botName,
+      'GENUINE BOT A',
+      'Verified pairing on Creator A must ALWAYS take priority over unverified whatsapp_number on Creator B'
+    );
+
+    // Now the user moves back to Main Site -> unbind clears BOTH and prevents B from hijacking
+    svc.unbindPhoneFromTenants(phone, Date.now() + 5_000);
+    svc.clearRuntimeCaches();
+    assert.equal(
+      svc.resolveTenantBrandByPhone(phone),
+      null,
+      'After Main-Site unbind, phone must resolve to Main Bot (null)'
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test('Direction 1: Stale disk tenant_binding.json is scrubbed after Main-Site unbind, and mainSiteOnly marker cleanly detaches on connect', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tenant-unbind-disk-'));
+  const phone = `92377${Math.floor(1000000 + Math.random() * 8999999)}`;
+  const t1 = Date.now() - 10_000;
+  const t2 = Date.now() + 2_000;
+  try {
+    // 1. Write an older creator binding file on disk (as if from an older session backup)
+    writeTenantBinding(tmpDir, {
+      tenantUserId: 'u-old-creator',
+      tenantBrand: {
+        userId: 'u-old-creator',
+        slug: 'old-creator',
+        botName: 'OLD CREATOR MD',
+        ownerName: 'Old Creator',
+        description: '',
+        logoUrl: '',
+        whatsappNumber: phone,
+        channelUrl: 'https://whatsapp.com/channel/0029VaOldCreator',
+        channelJid: '',
+        channelName: 'Old Creator Channel',
+        channelForwardingEnabled: true,
+      },
+      updatedAt: t1,
+    });
+
+    // 2. User unbinds on Main Site at t2 > t1
+    tenantPlatform.unbindPhoneFromTenants(phone, t2);
+
+    // 3. Reconnect/restore calls applyTenantBindingForPhone -> stale file MUST be ignored & deleted!
+    applyTenantBindingForPhone(tmpDir, phone);
+    assert.equal(
+      tenantPlatform.resolveTenantBrandByPhone(phone),
+      null,
+      'Stale tenant_binding.json older than unbind tombstone must NEVER re-apply old creator brand'
+    );
+    assert.equal(readTenantBinding(tmpDir), null, 'Stale tenant_binding.json must be deleted from disk');
+
+    // 4. Now suppose phone legitimately pairs on a new creator at t3 > t2, then later scans Main-Site QR (mainSiteOnly: true)
+    const t3 = t2 + 5_000;
+    tenantPlatform.registerExternalPhoneBrand(
+      phone,
+      {
+        userId: 'u-new-creator',
+        slug: 'new-creator',
+        botName: 'NEW CREATOR MD',
+        ownerName: 'New Creator',
+        description: '',
+        logoUrl: '',
+        whatsappNumber: phone,
+        channelUrl: 'https://whatsapp.com/channel/0029VaNewCreator',
+        channelJid: '',
+        channelName: 'New Creator Channel',
+        channelForwardingEnabled: true,
+      },
+      t3
+    );
+    assert.equal(tenantPlatform.resolveTenantBrandByPhone(phone)?.botName, 'NEW CREATOR MD');
+
+    const t4 = t3 + 5_000;
+    writeTenantBinding(tmpDir, { mainSiteOnly: true, updatedAt: t4 });
+    applyTenantBindingForPhone(tmpDir, phone);
+    assert.equal(
+      tenantPlatform.resolveTenantBrandByPhone(phone),
+      null,
+      'mainSiteOnly binding applied on connect must cleanly detach creator branding'
+    );
+    assert.equal(readTenantBinding(tmpDir), null, 'mainSiteOnly marker file must be removed after applying');
+  } finally {
+    (tenantPlatform as any).externalPhoneBrands.delete(phone);
+    (tenantPlatform as any).externalPhoneBrandTimestamps?.delete(phone);
+    (tenantPlatform as any).unboundPhoneMap?.delete(phone);
+    try {
+      botDb.getRawDatabase().prepare('DELETE FROM tenant_phone_unbinds WHERE phone = ?').run(phone);
+    } catch {}
+    tenantPlatform.clearRuntimeCaches();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Direction 2: Worker server cluster sync hydrates Bot Creator branding & channel updates without falling back to Main Bot', () => {
+  const primaryTenant = createIsolatedTenantService();
+  const workerTenant = createIsolatedTenantService();
+  const workerDbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-cluster-hydrate-'));
+  const workerDb = new BotDatabase(path.join(workerDbDir, 'worker.sqlite'));
+  const phone = '923008811226';
+
+  try {
+    const reg = primaryTenant.svc.registerUser({
+      username: 'nova_creator',
+      email: 'nova_creator@example.com',
+      password: 'Password123!',
+    });
+    primaryTenant.svc.upsertBotConfiguration(reg.user.id, {
+      bot_name: 'NOVA MD',
+      owner_name: 'Nova Owner',
+      channel_url: 'https://whatsapp.com/channel/0029VaNovaV1',
+      channel_name: 'Nova Channel V1',
+      custom_slug: 'nova-md',
+      wizard_completed: 1,
+    });
+    primaryTenant.svc.recordPhonePairedForTenant(reg.user.id, phone, 'Server 3');
+
+    // Primary compacts tenant snapshot for Cluster Sync
+    const fullPrimarySnap = primaryTenant.svc.exportPlatformSnapshotJson();
+    const compactSnap = compactTenantSnapshotForClusterSync(fullPrimarySnap);
+    assert.ok(compactSnap.length > 20, 'Compacted cluster snapshot must be non-empty');
+
+    // Worker receives ClusterSyncSnapshot (simulating applyIncomingClusterSnapshot)
+    workerDb.applyClusterSyncSnapshot({ tenantSnapshot: compactSnap });
+    const workerMergedSnap = workerDb.getSetting('multi_tenant_platform_snapshot_v1');
+    const restoredCount = workerTenant.svc.restorePlatformSnapshotJson(workerMergedSnap);
+    assert.ok(restoredCount >= 1, 'Worker tenantPlatform must hydrate creator configs from compacted snapshot');
+
+    const resolvedV1 = workerTenant.svc.resolveTenantBrandByPhone(phone);
+    assert.ok(resolvedV1, 'Worker must resolve creator brand (never fall back to Main Bot)');
+    assert.equal(resolvedV1?.botName, 'NOVA MD');
+    assert.equal(resolvedV1?.channelUrl, 'https://whatsapp.com/channel/0029VaNovaV1');
+
+    // Creator updates channel link on Primary -> Worker receives updated snapshot and refreshes brand (even with RAM externalPhoneBrands!)
+    workerTenant.svc.registerExternalPhoneBrand(phone, resolvedV1!, Date.now());
+    primaryTenant.svc.upsertBotConfiguration(reg.user.id, {
+      bot_name: 'NOVA PRO MD',
+      channel_url: 'https://whatsapp.com/channel/0029VaNovaV2',
+      channel_name: 'Nova Channel V2',
+    });
+    // Ensure strictly newer timestamp for the updated config
+    primaryTenant.db
+      .prepare('UPDATE bot_configurations SET updated_at = updated_at + 5000 WHERE user_id = ?')
+      .run(reg.user.id);
+
+    const compactSnapV2 = compactTenantSnapshotForClusterSync(
+      primaryTenant.svc.exportPlatformSnapshotJson()
+    );
+    workerDb.applyClusterSyncSnapshot({ tenantSnapshot: compactSnapV2 });
+    workerTenant.svc.restorePlatformSnapshotJson(workerDb.getSetting('multi_tenant_platform_snapshot_v1'));
+
+    const resolvedV2 = workerTenant.svc.resolveTenantBrandByPhone(phone);
+    assert.equal(resolvedV2?.botName, 'NOVA PRO MD', 'Worker must reflect updated creator bot name');
+    assert.equal(
+      resolvedV2?.channelUrl,
+      'https://whatsapp.com/channel/0029VaNovaV2',
+      'Worker must reflect updated creator channel link'
+    );
+  } finally {
+    primaryTenant.cleanup();
+    workerTenant.cleanup();
+    workerDb.close();
+    fs.rmSync(workerDbDir, { recursive: true, force: true });
+  }
+});
+
+test('Cross-tenant move (Creator A -> Creator B) survives stale snapshot merges without Creator A resurrecting the phone', () => {
+  const { svc, db, cleanup } = createIsolatedTenantService();
+  const phone = '923008811227';
+  try {
+    const a = svc.registerUser({
+      username: 'move_creator_a',
+      email: 'move_creator_a@example.com',
+      password: 'Password123!',
+    });
+    const b = svc.registerUser({
+      username: 'move_creator_b',
+      email: 'move_creator_b@example.com',
+      password: 'Password123!',
+    });
+    svc.upsertBotConfiguration(a.user.id, {
+      bot_name: 'CREATOR A',
+      owner_name: 'A',
+      channel_url: 'https://whatsapp.com/channel/0029VaMoveA',
+      custom_slug: 'move-a',
+      wizard_completed: 1,
+    });
+    svc.upsertBotConfiguration(b.user.id, {
+      bot_name: 'CREATOR B',
+      owner_name: 'B',
+      channel_url: 'https://whatsapp.com/channel/0029VaMoveB',
+      custom_slug: 'move-b',
+      wizard_completed: 1,
+    });
+
+    // Step 1: Phone pairs on Creator A at t1
+    svc.recordPhonePairedForTenant(a.user.id, phone, 'Server 1');
+    const staleSnapA = svc.exportPlatformSnapshotJson();
+
+    // Step 2: Advance timestamps so Creator B pairing is strictly newer (t2 > t1)
+    db.prepare('UPDATE bot_configurations SET updated_at = updated_at - 10000 WHERE user_id = ?').run(a.user.id);
+    db.prepare('UPDATE connection_records SET updated_at = updated_at - 10000 WHERE user_id = ?').run(a.user.id);
+    svc.recordPhonePairedForTenant(b.user.id, phone, 'Server 2');
+    // Push B's pairedPhoneTimestamp forward slightly so it is strictly newer than staleSnapA
+    const bCfg = svc.getBotConfigByUserId(b.user.id)!;
+    const bJson = JSON.parse(bCfg.whatsapp_config_json || '{}');
+    bJson.pairedPhoneTimestamps = { ...(bJson.pairedPhoneTimestamps || {}), [phone]: Date.now() + 10_000 };
+    db.prepare('UPDATE bot_configurations SET whatsapp_config_json = ?, updated_at = ? WHERE user_id = ?').run(
+      JSON.stringify(bJson),
+      Date.now() + 10_000,
+      b.user.id
+    );
+    db.prepare('UPDATE connection_records SET updated_at = ? WHERE user_id = ?').run(
+      Date.now() + 10_000,
+      b.user.id
+    );
+
+    const freshSnapB = svc.exportPlatformSnapshotJson();
+    const merged = mergeTenantPlatformSnapshotJson(staleSnapA, freshSnapB);
+    const parsedMerged = JSON.parse(merged);
+
+    const mergedA = parsedMerged.configs.find((c: any) => c.user_id === a.user.id);
+    const mergedB = parsedMerged.configs.find((c: any) => c.user_id === b.user.id);
+    const mergedAJson = JSON.parse(mergedA.whatsapp_config_json || '{}');
+    const mergedBJson = JSON.parse(mergedB.whatsapp_config_json || '{}');
+
+    assert.ok(
+      !Array.isArray(mergedAJson.pairedPhones) || !mergedAJson.pairedPhones.includes(phone),
+      'Creator A must NOT resurrect moved phone from stale snapshot'
+    );
+    assert.ok(
+      Array.isArray(mergedBJson.pairedPhones) && mergedBJson.pairedPhones.includes(phone),
+      'Creator B must retain ownership of the moved phone'
+    );
+
+    svc.restorePlatformSnapshotJson(merged);
+    assert.equal(svc.resolveTenantBrandByPhone(phone)?.botName, 'CREATOR B');
+  } finally {
+    cleanup();
+  }
+});
+
 
 
 
