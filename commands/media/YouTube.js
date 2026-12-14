@@ -290,7 +290,11 @@ module.exports = {
             };
         try {
           await sock.sendMessage(from, payload, { quoted: msg });
-        } catch {
+        } catch (sendErr) {
+          const code = sendErr?.output?.statusCode ?? sendErr?.statusCode ?? sendErr?.data;
+          if (code === 429 || /rate[-_\s]?overlimit|too\s+many\s+requests|\b429\b/i.test(String(sendErr?.message || ''))) {
+            throw sendErr;
+          }
           await sock.sendMessage(from, payload);
         }
       } finally {
@@ -300,6 +304,12 @@ module.exports = {
       await react('✅');
     } catch (error) {
       console.error('YouTube plugin error:', error);
+      const code = error?.output?.statusCode ?? error?.statusCode ?? error?.data;
+      if (code === 429 || /rate[-_\s]?overlimit|too\s+many\s+requests|\b429\b/i.test(String(error?.message || ''))) {
+        await reply('⏳ WhatsApp temporarily throttled media delivery. Please try again in a few seconds.');
+        await react('⏳');
+        return;
+      }
       let errorMsg = '❌ Failed to download.';
       if (error.code === 'ECONNABORTED') errorMsg += ' Request timed out.';
       else errorMsg += ` ${error.message}`;

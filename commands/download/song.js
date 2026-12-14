@@ -445,22 +445,38 @@ async (sock, mek, m, { from, reply, text }) => {
         // Wait up to 350ms max for thumbnail card so card never delays audio delivery
         await raceWithTimeout(cardPromise, 350);
 
-        // STEP 4: Send Audio (retry without fakevCard quote if quoted payload fails)
+        // STEP 4: Send Audio (retry without fakevCard quote ONLY for non-429 quote errors)
         const audioPayload = {
             audio: finalBuffer,
             mimetype: finalMime,
             ptt: false,
             fileName: `${safeFileName}.${ext}`,
         };
+        const isWaRateLimit = (e) => {
+            const code = e?.output?.statusCode ?? e?.statusCode ?? e?.data;
+            if (code === 429) return true;
+            return /rate[-_\s]?overlimit|too\s+many\s+requests|\b429\b/i.test(String(e?.message || e || ''));
+        };
         try {
             await sock.sendMessage(from, audioPayload, { quoted: fakevCard });
-        } catch {
+        } catch (sendErr) {
+            if (isWaRateLimit(sendErr)) {
+                throw sendErr;
+            }
             await sock.sendMessage(from, audioPayload, mek?.key ? { quoted: mek } : undefined);
         }
 
     } catch (err) {
         console.error('🎵 Audio Error:', err);
         const errMsg = String(err?.message || err || 'Unknown error');
+
+        if (
+            err?.output?.statusCode === 429 ||
+            err?.statusCode === 429 ||
+            /rate[-_\s]?overlimit|too\s+many\s+requests|\b429\b/i.test(errMsg)
+        ) {
+            return await safeReply("⏳ WhatsApp temporarily throttled media delivery. Please try again in a few seconds.");
+        }
 
         if (err?.code === 'ECONNABORTED' || errMsg.toLowerCase().includes('timeout')) {
             return await safeReply("⏳ Audio server timeout. Please try again in a moment.");

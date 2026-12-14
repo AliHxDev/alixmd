@@ -570,6 +570,25 @@ export class BoundedTtlCache<V = any> {
     }
   }
 
+  /**
+   * Trims oldest entries down to `maxKeep` while preserving the most recently used entries.
+   * Prevents critical RAM relief from wiping warm device/group caches and triggering USync 429 storms.
+   */
+  public trimToMax(maxKeep: number): void {
+    const keep = Math.max(0, Math.floor(maxKeep));
+    const now = Date.now();
+    for (const [k, entry] of this.store.entries()) {
+      if (now > entry.expiresAt) {
+        this.store.delete(k);
+      }
+    }
+    while (this.store.size > keep) {
+      const oldest = this.store.keys().next().value;
+      if (oldest === undefined) break;
+      this.store.delete(oldest);
+    }
+  }
+
   public flushAll(): void {
     this.store.clear();
   }
@@ -998,5 +1017,161 @@ export class ProfilePictureCache {
     return task;
   }
 }
+
+export interface SocketRateLimitGateOptions {
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  maxWaitMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  jitterFn?: () => number;
+}
+
+export interface SocketRateLimitRunOptions {
+  maxRetries?: number;
+  sock?: any;
+  onRetry?: (attempt: number, delayMs: number, err: unknown) => void;
+}
+
+/**
+ * Per-socket shared 429 `rate-overlimit` backoff coordinator.
+ * Ensures concurrent sends/IQs on the same WhatsApp socket pause together during a 429
+ * instead of piling on and extending WhatsApp's rate-limit window, while decorative calls
+ * (presence, typing, auto-react) automatically yield until the window clears.
+ */
+export class SocketRateLimitGate {
+  private cooldownUntil = 0;
+  private consecutive429s = 0;
+  private readonly baseDelayMs: number;
+  private readonly maxDelayMs: number;
+  private readonly maxWaitMs: number;
+  private readonly nowFn: () => number;
+  private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly jitterFn: () => number;
+
+  constructor(options?: SocketRateLimitGateOptions) {
+    this.baseDelayMs = Math.max(50, Math.floor(options?.baseDelayMs ?? 1500));
+    this.maxDelayMs = Math.max(this.baseDelayMs, Math.floor(options?.maxDelayMs ?? 7500));
+    this.maxWaitMs = Math.max(this.maxDelayMs, Math.floor(options?.maxWaitMs ?? 8500));
+    this.nowFn = options?.now ?? Date.now;
+    this.sleepFn = options?.sleep ?? defaultSleep;
+    this.jitterFn = options?.jitterFn ?? (() => Math.random());
+  }
+
+  public getCooldownUntil(sock?: any): number {
+    let externalUntil = 0;
+    try {
+      if (sock && typeof sock.__alixGetRateLimitUntil === 'function') {
+        const val = Number(sock.__alixGetRateLimitUntil());
+        if (Number.isFinite(val)) externalUntil = val;
+      }
+    } catch {}
+    return Math.max(this.cooldownUntil, externalUntil);
+  }
+
+  public isCoolingDown(sock?: any): boolean {
+    return this.nowFn() < this.getCooldownUntil(sock);
+  }
+
+  public getStreak(): number {
+    return this.consecutive429s;
+  }
+
+  public noteSuccess(): void {
+    this.consecutive429s = 0;
+  }
+
+  public noteRateOverlimit(sock?: any): number {
+    this.consecutive429s = Math.min(4, this.consecutive429s + 1);
+    const expDelay = Math.min(
+      this.maxDelayMs,
+      Math.round(this.baseDelayMs * Math.pow(1.8, this.consecutive429s - 1))
+    );
+    const jitter = Math.floor(Math.max(0, Math.min(1, this.jitterFn())) * 450) + 120;
+    const delayMs = Math.min(this.maxWaitMs, expDelay + jitter);
+    const until = this.nowFn() + delayMs;
+    if (until > this.cooldownUntil) {
+      this.cooldownUntil = until;
+    }
+    try {
+      if (sock && typeof sock.__alixNoteExternalRateLimit === 'function') {
+        const rawExternalUntil =
+          typeof sock.__alixGetRateLimitUntil === 'function'
+            ? Number(sock.__alixGetRateLimitUntil())
+            : 0;
+        if (!Number.isFinite(rawExternalUntil) || rawExternalUntil < until) {
+          sock.__alixNoteExternalRateLimit();
+        }
+      }
+    } catch {}
+    return delayMs;
+  }
+
+  public async waitIfCoolingDown(sock?: any): Promise<number> {
+    if (sock?.ws && sock.ws.isOpen === false) return 0;
+    const remaining = this.getCooldownUntil(sock) - this.nowFn();
+    if (remaining <= 0) return 0;
+    const waitMs = Math.min(this.maxWaitMs, remaining);
+    await this.sleepFn(waitMs);
+    return waitMs;
+  }
+
+  public async runWithRetry<T>(
+    task: () => Promise<T>,
+    options?: SocketRateLimitRunOptions
+  ): Promise<T> {
+    const maxRetries = Math.max(0, Math.floor(options?.maxRetries ?? 3));
+    const sock = options?.sock;
+    let attempt = 0;
+    while (true) {
+      await this.waitIfCoolingDown(sock);
+      try {
+        const result = await task();
+        this.noteSuccess();
+        return result;
+      } catch (err) {
+        if (!isRateOverlimitError(err)) {
+          throw err;
+        }
+        const delayMs = this.noteRateOverlimit(sock);
+        if (attempt >= maxRetries || (sock?.ws && sock.ws.isOpen === false)) {
+          throw err;
+        }
+        attempt++;
+        try {
+          options?.onRetry?.(attempt, delayMs, err);
+        } catch {}
+        await this.sleepFn(delayMs);
+      }
+    }
+  }
+}
+
+const socketRateLimitGates = new WeakMap<object, SocketRateLimitGate>();
+
+export function getOrCreateSocketRateLimitGate(sock: any): SocketRateLimitGate {
+  if (!sock || typeof sock !== 'object') {
+    return new SocketRateLimitGate();
+  }
+  let gate = socketRateLimitGates.get(sock);
+  if (!gate) {
+    gate = new SocketRateLimitGate();
+    socketRateLimitGates.set(sock, gate);
+  }
+  return gate;
+}
+
+export function isSocketInRateLimitCooldown(sock: any): boolean {
+  if (!sock || typeof sock !== 'object') return false;
+  const gate = socketRateLimitGates.get(sock);
+  if (gate?.isCoolingDown(sock)) return true;
+  try {
+    if (typeof sock.__alixIsRateLimited === 'function' && sock.__alixIsRateLimited()) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 
 

@@ -30,6 +30,7 @@ import {
   withTimeout,
   isRateOverlimitError,
   retryOnRateOverlimit,
+  getOrCreateSocketRateLimitGate,
   patchCachedGroupMetadataFields,
   patchCachedGroupMetadataParticipants,
   ProfilePictureCache,
@@ -85,18 +86,18 @@ const spamTracker = new Map<string, { timestamps: number[]; lastText: string; re
 const stickerSpamTracker = new Map<string, number[]>();
 const claimedGroupEventDeliveries = new Map<string, { sessionNumber: string; at: number }>();
 const claimedGroupModerationMsgs = new Map<string, { sessionNumber: string; at: number }>();
-const GROUP_METADATA_TTL_MS = 300_000; // 5 min fresh TTL (updated incrementally on participant/group events)
-const GROUP_METADATA_STALE_TTL_MS = 1_800_000; // Serve stale immediately up to 30 min while refreshing in background
-const GROUP_METADATA_429_COOLDOWN_MS = 30_000; // Back off 30s on 429 rate-overlimit instead of hammering WhatsApp
+const GROUP_METADATA_TTL_MS = 900_000; // 15 min fresh TTL (updated incrementally on participant/group events)
+const GROUP_METADATA_STALE_TTL_MS = 3_600_000; // Serve stale immediately up to 60 min while refreshing in background
+const GROUP_METADATA_429_COOLDOWN_MS = 20_000; // Back off 20s on 429 rate-overlimit instead of hammering WhatsApp
 const MAX_GROUP_METADATA_CACHE = 300;
 const groupMetadataCache = new Map<string, { data: any; expiresAt: number; staleUntil: number }>();
 const groupMetadataInFlight = new Map<string, Promise<any>>();
 const groupMetadataRateLimitUntil = new Map<string, number>();
 const sharedProfilePicCache = new ProfilePictureCache({
   maxEntries: 300,
-  positiveTtlMs: 5 * 60 * 1000,
+  positiveTtlMs: 15 * 60 * 1000,
   negativeTtlMs: 60 * 1000,
-  rateLimitCooldownMs: 15 * 1000,
+  rateLimitCooldownMs: 6 * 1000,
 });
 
 function claimCrossSessionDelivery(
@@ -207,6 +208,25 @@ export function primeGroupMetadataCache(meta: any): void {
   });
 }
 
+/**
+ * Softly trims oldest group metadata entries under critical RAM pressure instead of wiping
+ * the entire cache and causing an immediate groupMetadata + USync 429 storm.
+ */
+export function trimGroupMetadataCache(maxKeep = 80): void {
+  const keep = Math.max(0, Math.floor(maxKeep));
+  const nowTs = Date.now();
+  for (const [gid, entry] of groupMetadataCache.entries()) {
+    if (entry.staleUntil <= nowTs) {
+      groupMetadataCache.delete(gid);
+    }
+  }
+  while (groupMetadataCache.size > keep) {
+    const oldest = groupMetadataCache.keys().next().value;
+    if (!oldest) break;
+    groupMetadataCache.delete(oldest);
+  }
+}
+
 export function patchGroupMetadataCache(update: any): void {
   const groupId = String(update?.id || '').trim();
   if (!groupId) return;
@@ -276,14 +296,15 @@ async function fetchAndCacheGroupMetadata(sock: any, groupId: string): Promise<a
 
   const task = (async () => {
     try {
-      const fresh = await retryOnRateOverlimit(
+      const rateGate = getOrCreateSocketRateLimitGate(sock);
+      const fresh = await rateGate.runWithRetry(
         () =>
           withTimeout(
             Promise.resolve(rawGroupMetaFn(groupId)),
             8000,
             'Group metadata lookup timed out'
           ),
-        { maxRetries: 2, baseDelayMs: 1100, maxDelayMs: 4200 }
+        { maxRetries: 2, sock }
       );
       if (fresh && typeof fresh === 'object') {
         const lidMap = sock?.signalRepository?.lidMapping;
@@ -868,18 +889,25 @@ function wrapSocketForTracking(
           let sent: any;
           if ((target as any).__rateLimitGuarded) {
             sent = await target.sendMessage(jid, finalContent, effectiveSendOpts);
-          } else if (isDecorativeReact) {
-            try {
-              sent = await target.sendMessage(jid, finalContent, effectiveSendOpts);
-            } catch (reactErr) {
-              if (isRateOverlimitError(reactErr)) return undefined;
-              throw reactErr;
-            }
           } else {
-            sent = await retryOnRateOverlimit(
-              () => target.sendMessage(jid, finalContent, effectiveSendOpts),
-              { maxRetries: 2, baseDelayMs: 1100, maxDelayMs: 4200 }
-            );
+            const rateGate = getOrCreateSocketRateLimitGate(target);
+            if (isDecorativeReact) {
+              if (rateGate.isCoolingDown(target)) return undefined;
+              try {
+                sent = await target.sendMessage(jid, finalContent, effectiveSendOpts);
+              } catch (reactErr) {
+                if (isRateOverlimitError(reactErr)) {
+                  rateGate.noteRateOverlimit(target);
+                  return undefined;
+                }
+                throw reactErr;
+              }
+            } else {
+              sent = await rateGate.runWithRetry(
+                () => target.sendMessage(jid, finalContent, effectiveSendOpts),
+                { maxRetries: 3, sock: target }
+              );
+            }
           }
           if (sent?.key?.id && onMessageSent) {
             const textPreview =
@@ -912,9 +940,9 @@ function wrapSocketForTracking(
           } catch {}
           const relayedId = (target as any).__rateLimitGuarded
             ? await target.relayMessage(jid, finalMessage, sendOpts)
-            : await retryOnRateOverlimit(
+            : await getOrCreateSocketRateLimitGate(target).runWithRetry(
                 () => target.relayMessage(jid, finalMessage, sendOpts),
-                { maxRetries: 2, baseDelayMs: 1100, maxDelayMs: 4200 }
+                { maxRetries: 3, sock: target }
               );
           const effectiveId = sendOpts?.messageId || (typeof relayedId === 'string' ? relayedId : null);
           if (effectiveId && onMessageSent) {

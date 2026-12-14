@@ -382,15 +382,25 @@ async function fetchVideoMediaWithRetry(videoUrl, initialResult, queryHint = '',
     throw lastErr || new Error('Failed to download video stream');
 }
 
+function isWaRateLimitError(err) {
+    if (!err) return false;
+    const code = err?.output?.statusCode ?? err?.statusCode ?? err?.data;
+    if (code === 429) return true;
+    return /rate[-_\s]?overlimit|too\s+many\s+requests|\b429\b/i.test(String(err?.message || err || ''));
+}
+
 async function sendQuotedWithFallback(sock, from, mek, payload) {
     try {
         return await sock.sendMessage(from, payload, { quoted: fakevCard });
-    } catch {
+    } catch (firstErr) {
+        if (isWaRateLimitError(firstErr)) throw firstErr;
         try {
             if (mek?.key) {
                 return await sock.sendMessage(from, payload, { quoted: mek });
             }
-        } catch {}
+        } catch (secondErr) {
+            if (isWaRateLimitError(secondErr)) throw secondErr;
+        }
         return await sock.sendMessage(from, payload);
     }
 }

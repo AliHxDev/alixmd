@@ -116,3 +116,256 @@ if (fs.existsSync(mexPath)) {
   }
 }
 
+// 3. Patch Baileys Socket/messages-send.js to fix refreshMediaConn poisoned-promise bug!
+// Without this, a single transient 429 rate-overlimit on media_conn leaves `mediaConn`
+// holding a permanently rejected Promise, causing EVERY subsequent media command
+// (.song, .kiss, .video, .tiktok, .menu, .sticker) to fail forever with `rate-overlimit`.
+const messagesSendPath = path.resolve(
+  process.cwd(),
+  'node_modules',
+  '@whiskeysockets',
+  'baileys',
+  'lib',
+  'Socket',
+  'messages-send.js'
+);
+
+if (fs.existsSync(messagesSendPath)) {
+  let msgSendSrc = fs.readFileSync(messagesSendPath, 'utf-8');
+  if (msgSendSrc.includes('__ALIX_SAFE_MEDIA_CONN__')) {
+    console.log('[patch-baileys-smb] Baileys safe refreshMediaConn patch already applied.');
+  } else {
+    const oldRefreshMediaConn = `    const refreshMediaConn = async (forceGet = false) => {
+        const media = await mediaConn;
+        if (!media || forceGet || new Date().getTime() - media.fetchDate.getTime() > media.ttl * 1000) {
+            mediaConn = (async () => {
+                const result = await query({
+                    tag: 'iq',
+                    attrs: {
+                        type: 'set',
+                        xmlns: 'w:m',
+                        to: S_WHATSAPP_NET
+                    },
+                    content: [{ tag: 'media_conn', attrs: {} }]
+                });
+                const mediaConnNode = getBinaryNodeChild(result, 'media_conn');
+                // TODO: explore full length of data that whatsapp provides
+                const node = {
+                    hosts: getBinaryNodeChildren(mediaConnNode, 'host').map(({ attrs }) => ({
+                        hostname: attrs.hostname,
+                        maxContentLengthBytes: +attrs.maxContentLengthBytes
+                    })),
+                    auth: mediaConnNode.attrs.auth,
+                    ttl: +mediaConnNode.attrs.ttl,
+                    fetchDate: new Date()
+                };
+                logger.debug('fetched media conn');
+                if (node.hosts[0]) {
+                    mediaHost = node.hosts[0].hostname;
+                }
+                return node;
+            })();
+        }
+        return mediaConn;
+    };`;
+
+    const newRefreshMediaConn = `    const refreshMediaConn = async (forceGet = false) => {
+        // __ALIX_SAFE_MEDIA_CONN__
+        let media = undefined;
+        if (mediaConn) {
+            try {
+                media = await mediaConn;
+            }
+            catch {
+                mediaConn = undefined;
+                media = undefined;
+            }
+        }
+        if (!media || forceGet || new Date().getTime() - media.fetchDate.getTime() > media.ttl * 1000) {
+            const pendingFetch = (async () => {
+                const result = await query({
+                    tag: 'iq',
+                    attrs: {
+                        type: 'set',
+                        xmlns: 'w:m',
+                        to: S_WHATSAPP_NET
+                    },
+                    content: [{ tag: 'media_conn', attrs: {} }]
+                });
+                const mediaConnNode = getBinaryNodeChild(result, 'media_conn');
+                // TODO: explore full length of data that whatsapp provides
+                const node = {
+                    hosts: getBinaryNodeChildren(mediaConnNode, 'host').map(({ attrs }) => ({
+                        hostname: attrs.hostname,
+                        maxContentLengthBytes: +attrs.maxContentLengthBytes
+                    })),
+                    auth: mediaConnNode.attrs.auth,
+                    ttl: +mediaConnNode.attrs.ttl,
+                    fetchDate: new Date()
+                };
+                logger.debug('fetched media conn');
+                if (node.hosts[0]) {
+                    mediaHost = node.hosts[0].hostname;
+                }
+                return node;
+            })();
+            mediaConn = pendingFetch;
+            pendingFetch.catch(() => {
+                if (mediaConn === pendingFetch) {
+                    mediaConn = undefined;
+                }
+            });
+        }
+        return mediaConn;
+    };`;
+
+    if (msgSendSrc.includes(oldRefreshMediaConn)) {
+      msgSendSrc = msgSendSrc.replace(oldRefreshMediaConn, newRefreshMediaConn);
+      fs.writeFileSync(messagesSendPath, msgSendSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys safe refreshMediaConn (anti-poison) patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected Baileys messages-send.js refreshMediaConn pattern not found; skipping.');
+    }
+  }
+}
+
+// 4. Patch Baileys Socket/socket.js so internal IQ queries (media_conn, USync, encrypt,
+// groupMetadata, profilePictureUrl, mex) share a per-socket 429 rate-overlimit backoff gate
+// and retry cleanly with fresh message IDs instead of hammering WhatsApp or failing commands.
+const socketPath = path.resolve(
+  process.cwd(),
+  'node_modules',
+  '@whiskeysockets',
+  'baileys',
+  'lib',
+  'Socket',
+  'socket.js'
+);
+
+if (fs.existsSync(socketPath)) {
+  let socketSrc = fs.readFileSync(socketPath, 'utf-8');
+  if (socketSrc.includes('__ALIX_SAFE_QUERY_429__')) {
+    console.log('[patch-baileys-smb] Baileys per-socket IQ 429 gate patch already applied.');
+  } else {
+    const oldQueryBlock = `    /** send a query, and wait for its response. auto-generates message ID if not provided */
+    const query = async (node, timeoutMs) => {
+        if (!node.attrs.id) {
+            node.attrs.id = generateMessageTag();
+        }
+        const msgId = node.attrs.id;
+        const result = await promiseTimeout(timeoutMs, async (resolve, reject) => {
+            const result = waitForMessage(msgId, timeoutMs).catch(reject);
+            sendNode(node)
+                .then(async () => resolve(await result))
+                .catch(reject);
+        });
+        if (result && 'tag' in result) {
+            assertNodeErrorFree(result);
+        }
+        return result;
+    };`;
+
+    const newQueryBlock = `    // __ALIX_SAFE_QUERY_429__
+    let __alixRateLimitUntil = 0;
+    let __alixRateLimitStreak = 0;
+    const __alixIsRateOverlimitErr = (err) => {
+        if (!err)
+            return false;
+        const code = err?.output?.statusCode ?? err?.statusCode ?? err?.data;
+        if (code === 429 || String(err?.data?.attrs?.code || '') === '429')
+            return true;
+        const msg = \`\${err?.message || ''} \${err?.output?.payload?.message || ''}\`;
+        return /rate[-_\\s]?overlimit|too\\s+many\\s+requests|\\b429\\b/i.test(msg);
+    };
+    const __alixCanRetryQueryOn429 = (node) => {
+        if (!node || node.tag !== 'iq')
+            return false;
+        const t = String(node.attrs?.type || '').toLowerCase();
+        const xmlns = String(node.attrs?.xmlns || '').toLowerCase();
+        if (t === 'get')
+            return true;
+        return xmlns === 'w:m' || xmlns === 'w:mex' || xmlns === 'usync' || xmlns === 'encrypt' || xmlns === 'w:g2' || xmlns === 'w:profile:picture' || xmlns === 'privacy';
+    };
+    const __alixSleep = (ms) => new Promise((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        if (typeof timer?.unref === 'function')
+            timer.unref();
+    });
+    const __alixWaitRateLimitGate = async () => {
+        const remaining = __alixRateLimitUntil - Date.now();
+        if (remaining > 0 && ws.isOpen) {
+            await __alixSleep(Math.min(8500, remaining));
+        }
+    };
+    const __alixNoteRateLimit = () => {
+        __alixRateLimitStreak = Math.min(4, __alixRateLimitStreak + 1);
+        const baseDelay = Math.min(7500, Math.round(1400 * Math.pow(1.75, __alixRateLimitStreak - 1)));
+        const jitter = Math.floor(Math.random() * 450) + 150;
+        const delayMs = Math.min(8500, baseDelay + jitter);
+        __alixRateLimitUntil = Math.max(__alixRateLimitUntil, Date.now() + delayMs);
+        return delayMs;
+    };
+    /** send a query, and wait for its response. auto-generates message ID if not provided */
+    const query = async (node, timeoutMs) => {
+        const retryable = __alixCanRetryQueryOn429(node);
+        const maxRetries = retryable ? 2 : 0;
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+            await __alixWaitRateLimitGate();
+            const attemptNode = attempt === 0
+                ? node
+                : { ...node, attrs: { ...(node.attrs || {}), id: generateMessageTag() } };
+            if (!attemptNode.attrs.id) {
+                attemptNode.attrs.id = generateMessageTag();
+            }
+            const msgId = attemptNode.attrs.id;
+            try {
+                const result = await promiseTimeout(timeoutMs, async (resolve, reject) => {
+                    const result = waitForMessage(msgId, timeoutMs).catch(reject);
+                    sendNode(attemptNode)
+                        .then(async () => resolve(await result))
+                        .catch(reject);
+                });
+                if (result && 'tag' in result) {
+                    assertNodeErrorFree(result);
+                }
+                __alixRateLimitStreak = 0;
+                return result;
+            }
+            catch (err) {
+                if (__alixIsRateOverlimitErr(err)) {
+                    const delayMs = __alixNoteRateLimit();
+                    if (attempt < maxRetries && ws.isOpen) {
+                        logger?.warn?.({ msgId, attempt: attempt + 1, delayMs, xmlns: node?.attrs?.xmlns }, 'rate-overlimit on IQ query, backing off before retry');
+                        await __alixSleep(delayMs);
+                        continue;
+                    }
+                }
+                throw err;
+            }
+        }
+    };`;
+
+    const oldReturnTail = `        fetchAccountReachoutTimelock,
+        fetchNewChatMessageCap
+    };`;
+
+    const newReturnTail = `        fetchAccountReachoutTimelock,
+        fetchNewChatMessageCap,
+        __alixIsRateLimited: () => Date.now() < __alixRateLimitUntil,
+        __alixGetRateLimitUntil: () => __alixRateLimitUntil,
+        __alixNoteExternalRateLimit: __alixNoteRateLimit
+    };`;
+
+    if (socketSrc.includes(oldQueryBlock) && socketSrc.includes(oldReturnTail)) {
+      socketSrc = socketSrc
+        .replace(oldQueryBlock, newQueryBlock)
+        .replace(oldReturnTail, newReturnTail);
+      fs.writeFileSync(socketPath, socketSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys per-socket IQ 429 gate & retry patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected Baileys socket.js query pattern not found; skipping.');
+    }
+  }
+}
+
+

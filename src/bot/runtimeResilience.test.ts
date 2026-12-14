@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   AbsentRecoveryLimiter,
   withTimeout,
@@ -22,6 +24,9 @@ import {
   patchCachedGroupMetadataFields,
   patchCachedGroupMetadataParticipants,
   ProfilePictureCache,
+  SocketRateLimitGate,
+  getOrCreateSocketRateLimitGate,
+  isSocketInRateLimitCooldown,
 } from './runtimeResilience.ts';
 import {
   getCachedGroupMetadata,
@@ -29,6 +34,7 @@ import {
   patchGroupMetadataCache,
   patchGroupMetadataParticipantsCache,
   invalidateGroupMetadataCache,
+  trimGroupMetadataCache,
   clearProfilePictureCache,
   getCachedProfilePictureUrl,
 } from './folderCommandExecutor.ts';
@@ -691,6 +697,129 @@ test('Shared groupMetadata & profilePictureUrl helpers serve Baileys cache witho
   invalidateGroupMetadataCache(gid2);
   clearProfilePictureCache();
 });
+
+test('SocketRateLimitGate coordinates shared cooldowns, recovers across transient 429s, and syncs with Baileys socket flags', async () => {
+  let fakeNow = 1_000_000;
+  const slept: number[] = [];
+  const gate = new SocketRateLimitGate({
+    baseDelayMs: 1000,
+    maxDelayMs: 5000,
+    maxWaitMs: 6000,
+    now: () => fakeNow,
+    sleep: async (ms) => {
+      slept.push(ms);
+      fakeNow += ms;
+    },
+    jitterFn: () => 0,
+  });
+
+  let externalNotified = 0;
+  const fakeSock: any = {
+    ws: { isOpen: true },
+    __alixGetRateLimitUntil: () => 0,
+    __alixNoteExternalRateLimit: () => {
+      externalNotified++;
+    },
+  };
+
+  let attempts = 0;
+  const result = await gate.runWithRetry(
+    async () => {
+      attempts++;
+      if (attempts <= 2) {
+        const err: any = new Error('rate-overlimit');
+        err.output = { statusCode: 429 };
+        throw err;
+      }
+      return 'audio-delivered';
+    },
+    { maxRetries: 3, sock: fakeSock }
+  );
+
+  assert.equal(result, 'audio-delivered');
+  assert.equal(attempts, 3);
+  assert.equal(externalNotified, 2);
+  assert.equal(gate.getStreak(), 0); // reset on success
+  assert.equal(slept.length, 2);
+  assert.ok(slept[1] > slept[0], 'backoff must escalate across consecutive 429s');
+
+  // External Baileys rate-limit clock is respected by isSocketInRateLimitCooldown
+  const sockWithExternalGate: any = {
+    __alixIsRateLimited: () => true,
+    __alixGetRateLimitUntil: () => Date.now() + 5000,
+  };
+  assert.equal(isSocketInRateLimitCooldown(sockWithExternalGate), true);
+
+  const attachedGate = getOrCreateSocketRateLimitGate(sockWithExternalGate);
+  assert.equal(attachedGate.isCoolingDown(sockWithExternalGate), true);
+  assert.equal(getOrCreateSocketRateLimitGate(sockWithExternalGate), attachedGate);
+});
+
+test('BoundedTtlCache.trimToMax and trimGroupMetadataCache preserve hottest entries instead of wiping all warm state', async () => {
+  const cache = new BoundedTtlCache<string>({ maxEntries: 50, ttlMs: 60_000 });
+  cache.set('k1', 'v1');
+  cache.set('k2', 'v2');
+  cache.set('k3', 'v3');
+  cache.set('k4', 'v4');
+  cache.trimToMax(2);
+  assert.equal(cache.get('k1'), undefined);
+  assert.equal(cache.get('k2'), undefined);
+  assert.equal(cache.get('k3'), 'v3');
+  assert.equal(cache.get('k4'), 'v4');
+
+  invalidateGroupMetadataCache();
+  for (let i = 1; i <= 5; i++) {
+    primeGroupMetadataCache({
+      id: `12036300000000${i}@g.us`,
+      subject: `Group ${i}`,
+      participants: [{ id: `92300000000${i}@s.whatsapp.net`, admin: null }],
+    });
+  }
+  trimGroupMetadataCache(2);
+  let rawCalls = 0;
+  const mockSock: any = {
+    __rawGroupMetadata: async (gid: string) => {
+      rawCalls++;
+      return { id: gid, subject: 'Refetched', participants: [] };
+    },
+  };
+  // Most recent 2 groups stay hot (0 IQs), oldest was evicted
+  const hot = await getCachedGroupMetadata(mockSock, '120363000000005@g.us');
+  assert.equal(hot?.subject, 'Group 5');
+  assert.equal(rawCalls, 0);
+  const cold = await getCachedGroupMetadata(mockSock, '120363000000001@g.us');
+  assert.equal(cold?.subject, 'Refetched');
+  assert.equal(rawCalls, 1);
+  invalidateGroupMetadataCache();
+});
+
+test('Baileys anti-poison refreshMediaConn and per-socket IQ 429 gate patches are applied cleanly', () => {
+  const msgSendPath = path.resolve(
+    process.cwd(),
+    'node_modules',
+    '@whiskeysockets',
+    'baileys',
+    'lib',
+    'Socket',
+    'messages-send.js'
+  );
+  const socketPath = path.resolve(
+    process.cwd(),
+    'node_modules',
+    '@whiskeysockets',
+    'baileys',
+    'lib',
+    'Socket',
+    'socket.js'
+  );
+  const msgSendSrc = fs.readFileSync(msgSendPath, 'utf-8');
+  const socketSrc = fs.readFileSync(socketPath, 'utf-8');
+  assert.ok(msgSendSrc.includes('__ALIX_SAFE_MEDIA_CONN__'), 'messages-send.js must include anti-poison mediaConn patch');
+  assert.ok(msgSendSrc.includes('mediaConn = undefined;'), 'messages-send.js must reset mediaConn on rejection');
+  assert.ok(socketSrc.includes('__ALIX_SAFE_QUERY_429__'), 'socket.js must include per-socket IQ 429 gate patch');
+  assert.ok(socketSrc.includes('__alixIsRateLimited'), 'socket.js must expose rate-limit status helper');
+});
+
 
 
 

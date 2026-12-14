@@ -60,6 +60,7 @@ import {
   isBotGroupAdmin,
   isGroupAdminProtectedCommand,
   invalidateGroupMetadataCache,
+  trimGroupMetadataCache,
   getCachedGroupMetadata,
   primeGroupMetadataCache,
   patchGroupMetadataCache,
@@ -263,6 +264,8 @@ import {
   selectEssentialAuthFileNames,
   isRateOverlimitError,
   retryOnRateOverlimit,
+  getOrCreateSocketRateLimitGate,
+  isSocketInRateLimitCooldown,
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 import { keepAliveService, isPlaceholderUrl } from './keepAlive.ts';
@@ -1383,13 +1386,15 @@ class WhatsAppService {
         pruneMediaStreamTempFiles(level === 'critical' ? 30_000 : 120_000);
         if (level === 'critical') {
           tenantPlatform.clearRuntimeCaches();
-          invalidateGroupMetadataCache();
-          this.baileysMsgRetryCache.flushAll();
-          this.baileysUserDevicesCache.flushAll();
+          // Soft-trim instead of full wipe: keeping hottest groups & user device lists prevents
+          // instant groupMetadata + USync IQ storms that trigger WhatsApp 429 rate-overlimit.
+          trimGroupMetadataCache(80);
+          this.baileysMsgRetryCache.trimToMax(80);
+          this.baileysUserDevicesCache.trimToMax(450);
           this.baileysPlaceholderResendCache.flushAll();
           this.baileysCallOfferCache.flushAll();
           for (const sigCache of this.trackedSignalKeyCaches) {
-            sigCache.flushAll();
+            sigCache.trimToMax(80);
           }
           if (now - this.lastCriticalRamLogAt >= 60_000) {
             this.lastCriticalRamLogAt = now;
@@ -6566,6 +6571,27 @@ class WhatsAppService {
       (sock as any).profilePictureUrl = async (jid: string, type: 'image' | 'preview' = 'image', timeoutMs?: number) =>
         getCachedProfilePictureUrl(sock, jid, type, timeoutMs);
     }
+    const rateGate = getOrCreateSocketRateLimitGate(sock);
+    const origSendPresenceUpdate =
+      typeof (sock as any).sendPresenceUpdate === 'function'
+        ? (sock as any).sendPresenceUpdate.bind(sock)
+        : null;
+    if (origSendPresenceUpdate) {
+      (sock as any).sendPresenceUpdate = async (type: any, toJid?: string) => {
+        if (rateGate.isCoolingDown(sock)) {
+          return undefined;
+        }
+        try {
+          return await origSendPresenceUpdate(type, toJid);
+        } catch (presErr) {
+          if (isRateOverlimitError(presErr)) {
+            rateGate.noteRateOverlimit(sock);
+            return undefined;
+          }
+          throw presErr;
+        }
+      };
+    }
     const origSend = sock.sendMessage.bind(sock);
     (sock as any).sendMessage = async (jid: string, content: any, options?: any) => {
       const isDecorativeReact = Boolean(
@@ -6581,19 +6607,22 @@ class WhatsAppService {
       );
       let sent: any;
       if (isDecorativeReact) {
+        if (rateGate.isCoolingDown(sock)) {
+          return undefined;
+        }
         try {
           sent = await origSend(jid, content, options);
         } catch (reactErr) {
           if (isRateOverlimitError(reactErr)) {
+            rateGate.noteRateOverlimit(sock);
             return undefined;
           }
           throw reactErr;
         }
       } else {
-        sent = await retryOnRateOverlimit(() => origSend(jid, content, options), {
-          maxRetries: 2,
-          baseDelayMs: 1200,
-          maxDelayMs: 4500,
+        sent = await rateGate.runWithRetry(() => origSend(jid, content, options), {
+          maxRetries: 3,
+          sock,
         });
       }
       try {
@@ -6606,10 +6635,9 @@ class WhatsAppService {
     const origRelay = typeof sock.relayMessage === 'function' ? sock.relayMessage.bind(sock) : null;
     if (origRelay) {
       (sock as any).relayMessage = async (jid: string, message: any, opts?: any) => {
-        const msgId = await retryOnRateOverlimit(() => origRelay(jid, message, opts), {
-          maxRetries: 2,
-          baseDelayMs: 1200,
-          maxDelayMs: 4500,
+        const msgId = await rateGate.runWithRetry(() => origRelay(jid, message, opts), {
+          maxRetries: 3,
+          sock,
         });
         try {
           if (msgId && message && !message.protocolMessage && !message.reactionMessage) {
@@ -7684,12 +7712,13 @@ class WhatsAppService {
           }
           return;
         }
+        if (isSocketInRateLimitCooldown(sock)) return;
         void sock.sendPresenceUpdate('available').catch(() => {});
       } catch {}
     };
 
     pulse();
-    const timer = setInterval(pulse, 45000);
+    const timer = setInterval(pulse, 90000);
     this.alwaysOnlineTimers.set(cleanKey, timer);
   }
 
@@ -7720,6 +7749,7 @@ class WhatsAppService {
 
     const sendState = (state: 'composing' | 'recording' | 'paused') => {
       if (!(sock as any)?.ws?.isOpen) return;
+      if (isSocketInRateLimitCooldown(sock)) return;
       for (const jid of targetJids) {
         void sock.sendPresenceUpdate(state, jid).catch(() => {});
       }
@@ -12827,12 +12857,13 @@ class WhatsAppService {
             }
 
             // 3. Auto-Read / Auto-Seen Messages (Blue Tick) & Auto-React Emoji + Auto Typing / Auto Recording presence pulse
-            if (!msg.key?.fromMe) {
+            if (!msg.key?.fromMe && !isSocketInRateLimitCooldown(sock)) {
               if (sessionPrefs.autoRead && !shouldSkipAutoReadForMessage(msg)) {
                 const msgReadKeys = buildMessageReadKeys(msg.key);
                 if (msgReadKeys.length > 0) {
                   void (async () => {
                     for (const rk of msgReadKeys) {
+                      if (isSocketInRateLimitCooldown(sock)) break;
                       try {
                         await sock.readMessages([rk]);
                       } catch {}
