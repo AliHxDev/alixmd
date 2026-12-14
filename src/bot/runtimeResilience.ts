@@ -319,7 +319,7 @@ export function evaluateDisconnectAutoClear(params: {
 
 export type WaVersionTuple = [number, number, number];
 
-export const DEFAULT_FALLBACK_WA_VERSION: WaVersionTuple = [2, 3000, 1056616254];
+export const DEFAULT_FALLBACK_WA_VERSION: WaVersionTuple = [2, 3000, 1058888057];
 
 export function isValidWaVersionTuple(candidate: unknown): candidate is WaVersionTuple {
   return (

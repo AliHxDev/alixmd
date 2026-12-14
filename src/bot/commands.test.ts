@@ -797,16 +797,16 @@ test('resolveEffectivePairCustomCode and .pair honor Admin Panel and Bot Creator
   assert.equal(fromSessionCreator.isCustomCode, true);
   assert.equal(fromSessionCreator.customCode, 'SAQ1BV1P');
 
-  // 3) Target phone registered to a creator uses that creator's custom code even when Admin global is disabled
+  // 3) Target phone registered to another creator must NEVER leak that creator's custom code when pairing from the main bot
   const fromTargetCreator = resolveEffectivePairCustomCode({
-    targetPhoneTenantBrand: { userId: 'u2', customPairingCode: 'KING7860' },
+    targetPhoneTenantBrand: { userId: 'u2', customPairingCode: 'WAQAR5AL' },
     adminSettings: {
       custom_pairing_code_enabled: 'false',
       custom_pairing_code: 'AL1XMD24',
     },
   });
-  assert.equal(fromTargetCreator.isCustomCode, true);
-  assert.equal(fromTargetCreator.customCode, 'K1NG7868');
+  assert.equal(fromTargetCreator.isCustomCode, false);
+  assert.equal(fromTargetCreator.customCode, undefined);
 
   // 4) Explicit code in `.pair <num> <code>` overrides Creator & Admin defaults
   const fromExplicit = resolveEffectivePairCustomCode({

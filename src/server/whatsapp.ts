@@ -481,13 +481,14 @@ export function resolvePairingCompanionMode(requestedMode?: unknown): CompanionM
 }
 
 /**
- * Uses the requested Android / SMBAndroid / Chrome companion mode directly during
- * 8-digit pairing code handshakes (paired with canonical companion_platform_id: '1'
- * in requestVerifiedPairingCode) so newly paired sessions retain native Android
- * Companion identity and full View-Once (.vv / .vv2) media delivery.
+ * Canonical 8-digit Phone-Number Pairing Code handshake MUST use `chrome`
+ * (`Browsers.ubuntu('Chrome')` -> `Platform.WEB` + `webInfo` + `DeviceProps.PlatformType.CHROME`)
+ * to match `companion_platform_id: '1'` (`Chrome (Ubuntu)`) in `link_code_companion_reg`.
+ * Using `Platform.ANDROID` / `SMB_ANDROID` (`ANDROID_PHONE` without `webInfo`) causes
+ * WhatsApp Messenger & Business to reject Stage-2 linking with "Couldn't link device".
  */
-export function resolvePairingHandshakeMode(requestedMode?: unknown): CompanionMode {
-  return resolvePairingCompanionMode(requestedMode);
+export function resolvePairingHandshakeMode(_requestedMode?: unknown): CompanionMode {
+  return 'chrome';
 }
 
 export function getBrowserForCompanionMode(mode: CompanionMode): [string, string, string] {
@@ -15546,21 +15547,20 @@ class WhatsAppService {
       return;
     }
 
-    const rawTargetPhoneBrand = parsed.phone ? tenantPlatform.resolveTenantBrandByPhone(parsed.phone) : null;
     const freshSessionBrand =
       pairTenantBrand?.userId
         ? tenantPlatform.getRuntimeBrandByUserId(pairTenantBrand.userId) || pairTenantBrand
         : pairTenantBrand;
-    const freshTargetPhoneBrand =
-      rawTargetPhoneBrand?.userId
-        ? tenantPlatform.getRuntimeBrandByUserId(rawTargetPhoneBrand.userId) || rawTargetPhoneBrand
-        : rawTargetPhoneBrand;
-    const activePairTenantBrand = freshSessionBrand || freshTargetPhoneBrand || null;
+    // Only preserve a creator's brand/custom code when `.pair` is run INSIDE that creator's own bot session.
+    // Running `.pair` on the main bot must NEVER inherit another creator's custom pairing code!
+    const activePairTenantBrand = freshSessionBrand || null;
+    if (!activePairTenantBrand && parsed.phone) {
+      tenantPlatform.unbindPhoneFromTenants(parsed.phone);
+    }
     const resolvedPairCode = resolveEffectivePairCustomCode({
       explicitCode: parsed.customCode,
       explicitRawCode: parsed.rawCustomCode,
       sessionTenantBrand: freshSessionBrand,
-      targetPhoneTenantBrand: freshTargetPhoneBrand,
       adminSettings: settings,
     });
     if (!parsed.customCode && resolvedPairCode.customCode) {
@@ -15853,20 +15853,15 @@ class WhatsAppService {
     const companionMode: CompanionMode = resolvePairingCompanionMode(requestedMode);
     const handshakeMode: CompanionMode = resolvePairingHandshakeMode(companionMode);
 
-    // Determine custom pairing code (ONLY when explicitly provided in request OR explicitly enabled in Admin Settings)
-    // Using fresh random Crockford codes by default prevents WhatsApp Messenger/Business "Couldn't link device" rejections!
+    // Determine custom pairing code ONLY when explicitly passed by the caller
+    // (Tenant portal/dashboard, explicit user input, or enabled Admin Panel default).
+    // Never silently pull another creator's customPairingCode from phoneToTenantCache!
     const settings = botDb.getSettings();
     const isCustomEnabled = settings.custom_pairing_code_enabled === 'true';
-    const tenantCustomCode = tenantPlatform.resolveTenantBrandByPhone(cleanPhone)?.customPairingCode;
     let targetCode: string | undefined = undefined;
 
     if (requestedCustomCode && requestedCustomCode.trim()) {
       const sanitized = sanitizePairingCode(requestedCustomCode.trim());
-      if (/^[1-9A-HJ-NP-TV-Z]{8}$/.test(sanitized)) {
-        targetCode = sanitized;
-      }
-    } else if (tenantCustomCode) {
-      const sanitized = sanitizePairingCode(tenantCustomCode);
       if (/^[1-9A-HJ-NP-TV-Z]{8}$/.test(sanitized)) {
         targetCode = sanitized;
       }

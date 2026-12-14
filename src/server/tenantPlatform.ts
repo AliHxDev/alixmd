@@ -1219,6 +1219,104 @@ export class TenantPlatformService {
     return this.phoneToTenantCache.get(cleanPhone) || this.externalPhoneBrands.get(cleanPhone) || null;
   }
 
+  /**
+   * Detaches a phone number from any third-party creator tenant when the user explicitly
+   * pairs on the main bot portal (alixbot.site / /api/pair/code without tenantBrand),
+   * preventing another creator's custom pairing code or branding from hijacking the phone.
+   */
+  public unbindPhoneFromTenants(phone?: string | null): boolean {
+    const cleanPhone = String(phone || '')
+      .split('@')[0]
+      .split(':')[0]
+      .replace(/\D/g, '');
+    if (!cleanPhone) return false;
+
+    let changed = false;
+    if (this.externalPhoneBrands.delete(cleanPhone)) {
+      changed = true;
+    }
+    if (this.phoneToTenantCache.delete(cleanPhone)) {
+      changed = true;
+    }
+
+    try {
+      const now = Date.now();
+      const rows = this.db
+        .prepare(
+          'SELECT user_id, whatsapp_number, whatsapp_config_json FROM bot_configurations'
+        )
+        .all() as unknown as Array<{
+        user_id: string;
+        whatsapp_number?: string;
+        whatsapp_config_json?: string;
+      }>;
+
+      for (const row of rows) {
+        let rowModified = false;
+        let nextWhatsappNumber = row.whatsapp_number || '';
+        const cleanRowNum = String(nextWhatsappNumber).replace(/\D/g, '');
+        if (cleanRowNum === cleanPhone) {
+          nextWhatsappNumber = '';
+          rowModified = true;
+        }
+
+        let nextCfgJson = row.whatsapp_config_json || '{}';
+        try {
+          const parsed = JSON.parse(nextCfgJson);
+          if (parsed && typeof parsed === 'object') {
+            if (Array.isArray(parsed.pairedPhones)) {
+              const filtered = parsed.pairedPhones.filter(
+                (p: unknown) => String(p || '').replace(/\D/g, '') !== cleanPhone
+              );
+              if (filtered.length !== parsed.pairedPhones.length) {
+                parsed.pairedPhones = filtered;
+                rowModified = true;
+              }
+            }
+            if (parsed.pairedPhoneNodes && typeof parsed.pairedPhoneNodes === 'object') {
+              if (Object.prototype.hasOwnProperty.call(parsed.pairedPhoneNodes, cleanPhone)) {
+                delete parsed.pairedPhoneNodes[cleanPhone];
+                rowModified = true;
+              }
+            }
+            if (rowModified) {
+              nextCfgJson = JSON.stringify(parsed);
+            }
+          }
+        } catch {}
+
+        if (rowModified) {
+          this.db
+            .prepare(
+              'UPDATE bot_configurations SET whatsapp_number = ?, whatsapp_config_json = ?, updated_at = ? WHERE user_id = ?'
+            )
+            .run(nextWhatsappNumber, nextCfgJson, now, row.user_id);
+          changed = true;
+        }
+      }
+
+      const connRows = this.db
+        .prepare('SELECT user_id, connected_phone FROM connection_records')
+        .all() as unknown as Array<{ user_id: string; connected_phone?: string }>;
+      for (const conn of connRows) {
+        if (String(conn.connected_phone || '').replace(/\D/g, '') === cleanPhone) {
+          this.db
+            .prepare(
+              "UPDATE connection_records SET connected_phone = '', connection_status = 'disconnected', updated_at = ? WHERE user_id = ?"
+            )
+            .run(now, conn.user_id);
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        this.invalidateCacheAndNotify();
+      }
+    } catch {}
+
+    return changed;
+  }
+
   // --- Authentication & Users ---
 
   public registerUser(params: {

@@ -535,12 +535,19 @@ const handlePairingRequest = async (req: Request, res: Response) => {
   try {
     const settings = botDb.getSettings();
     const isForwarded = Boolean(forwardedByCluster || req.headers['x-cluster-forwarded'] === '1');
-    if (isForwarded && tenantBrand && typeof tenantBrand === 'object') {
-      tenantPlatform.registerExternalPhoneBrand(validation.normalized, tenantBrand);
+    const explicitTenantBrand =
+      tenantBrand && typeof tenantBrand === 'object' && (tenantBrand as any).botName
+        ? tenantBrand
+        : null;
+    if (explicitTenantBrand) {
+      tenantPlatform.registerExternalPhoneBrand(validation.normalized, explicitTenantBrand);
+    } else {
+      // Main portal pairing (NOT a /pair/:slug creator portal or Tenant Dashboard):
+      // Detach any stale/hijacked creator binding so another creator's custom pairing code
+      // (e.g. WAQA-R5AL) or branding can NEVER leak onto main-site pairings.
+      tenantPlatform.unbindPhoneFromTenants(validation.normalized);
     }
-    const resolvedBrand =
-      (tenantBrand && typeof tenantBrand === 'object' ? tenantBrand : null) ||
-      tenantPlatform.resolveTenantBrandByPhone(validation.normalized);
+    const resolvedBrand = explicitTenantBrand;
     const adminCustomCandidate =
       settings.custom_pairing_code_enabled === 'true' && settings.custom_pairing_code
         ? sanitizePairingCode(settings.custom_pairing_code)
@@ -638,8 +645,6 @@ const handlePairingRequest = async (req: Request, res: Response) => {
               manual.workerUrl,
               Math.max(0, parseInt(manual.nodeId, 10) - 2)
             );
-            const resolvedPhoneBrand =
-              tenantBrand || tenantPlatform.resolveTenantBrandByPhone(validation.normalized);
             const forwarded = await clusterBalancer.forwardPairingRequestToWorker({
               workerUrl: manual.workerUrl,
               nodeName: manual.nodeName,
@@ -647,7 +652,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
               customCode: requestedCode,
               mode: companionMode,
               primaryOrigin: primaryPublicUrl,
-              tenantBrand: resolvedPhoneBrand,
+              ...(resolvedBrand ? { tenantBrand: resolvedBrand } : {}),
             });
             return res.json({
               success: true,
@@ -716,8 +721,6 @@ const handlePairingRequest = async (req: Request, res: Response) => {
               decision.workerUrl,
               Math.max(0, parseInt(decision.nodeId, 10) - 2)
             );
-            const resolvedAutoBrand =
-              tenantBrand || tenantPlatform.resolveTenantBrandByPhone(validation.normalized);
             const forwarded = await clusterBalancer.forwardPairingRequestToWorker({
               workerUrl: decision.workerUrl,
               nodeName: decision.nodeName,
@@ -725,7 +728,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
               customCode: requestedCode,
               mode: companionMode,
               primaryOrigin: primaryPublicUrl,
-              tenantBrand: resolvedAutoBrand,
+              ...(resolvedBrand ? { tenantBrand: resolvedBrand } : {}),
             });
             return res.json({
               success: true,

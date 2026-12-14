@@ -292,10 +292,10 @@ test('evaluateSecondaryStuckConnecting & computeReconnectDelayMs handle stale se
 });
 
 test('pickHighestWaVersion never regresses to stale 405 versions and parses sw.js revisions', () => {
-  // Stale GitHub Baileys version (1043857760) must lose to live WA Web version (1056616254)
+  // Stale GitHub Baileys version (1043857760) must lose to live WA Web version (1058888057)
   assert.deepEqual(
-    pickHighestWaVersion([[2, 3000, 1043857760], [2, 3000, 1056616254]]),
-    [2, 3000, 1056616254]
+    pickHighestWaVersion([[2, 3000, 1043857760], [2, 3000, 1058888057]]),
+    [2, 3000, 1058888057]
   );
 
   // Newer future live revision beats built-in fallback

@@ -1324,18 +1324,54 @@ test('Public tenant QR pairing endpoint, status?qr=1 polling, and wizard presetK
   }
 });
 
-test('resolvePairingHandshakeMode preserves Android & SMBAndroid Companion identity for 8-digit pairing codes (for native .vv View-Once delivery)', async () => {
+test('resolvePairingHandshakeMode uses canonical Chrome Web handshake for 8-digit pairing codes to prevent WhatsApp Couldnt link device', async () => {
   const { resolvePairingHandshakeMode, resolvePairingCompanionMode, getBrowserForCompanionMode } = await import('./whatsapp.ts');
-  assert.equal(resolvePairingHandshakeMode('android'), 'android');
-  assert.equal(resolvePairingHandshakeMode('smb_android'), 'smb_android');
-  assert.equal(resolvePairingHandshakeMode('business'), 'smb_android');
-  assert.equal(resolvePairingHandshakeMode(undefined), 'android');
+  assert.equal(resolvePairingHandshakeMode('android'), 'chrome');
+  assert.equal(resolvePairingHandshakeMode('smb_android'), 'chrome');
+  assert.equal(resolvePairingHandshakeMode('business'), 'chrome');
+  assert.equal(resolvePairingHandshakeMode(undefined), 'chrome');
   assert.equal(resolvePairingHandshakeMode('chrome'), 'chrome');
 
   assert.equal(resolvePairingCompanionMode('android'), 'android');
   assert.equal(resolvePairingCompanionMode('smb_android'), 'smb_android');
+  assert.equal(getBrowserForCompanionMode('chrome')[0], 'Ubuntu');
+  assert.equal(getBrowserForCompanionMode('chrome')[1], 'Chrome');
   assert.equal(getBrowserForCompanionMode('android')[1], 'Android');
   assert.equal(getBrowserForCompanionMode('smb_android')[1], 'SMBAndroid');
+});
+
+test('unbindPhoneFromTenants detaches another creator custom pairing code (e.g. WAQAR5AL) when pairing on the main site', () => {
+  const suffix = `${Date.now().toString().slice(-5)}u`;
+  const victimPhone = `92341${suffix}11`;
+  const otherVisitorPhone = `92341${suffix}22`;
+  const waqar = tenantPlatform.registerUser({
+    username: `waqar_${suffix}`,
+    email: `waqar_${suffix}@example.com`,
+    password: 'PasswordWaqar123!',
+  });
+
+  tenantPlatform.upsertBotConfiguration(waqar.user.id, {
+    bot_name: 'WAQAR MD',
+    owner_name: 'Waqar',
+    custom_slug: `waqar-bot-${suffix}`,
+    whatsapp_number: victimPhone,
+    custom_pairing_code: 'WAQAR5AL',
+    wizard_completed: true,
+  });
+  tenantPlatform.recordPhonePairedForTenant(waqar.user.id, victimPhone, 'Server 1');
+  tenantPlatform.recordPhonePairedForTenant(waqar.user.id, otherVisitorPhone, 'Server 1');
+
+  assert.equal(tenantPlatform.resolveTenantBrandByPhone(victimPhone)?.customPairingCode, 'WAQAR5AL');
+
+  // Unbinding victimPhone when pairing on the main portal cleanly removes Waqar's binding
+  const detached = tenantPlatform.unbindPhoneFromTenants(victimPhone);
+  assert.equal(detached, true);
+  assert.equal(tenantPlatform.resolveTenantBrandByPhone(victimPhone), null);
+  assert.equal(tenantPlatform.isPhonePairedForTenant(waqar.user.id, victimPhone), false);
+
+  // Other phones legitimately paired under Waqar remain untouched
+  assert.equal(tenantPlatform.resolveTenantBrandByPhone(otherVisitorPhone)?.customPairingCode, 'WAQAR5AL');
+  assert.equal(tenantPlatform.isPhonePairedForTenant(waqar.user.id, otherVisitorPhone), true);
 });
 
 test('restorePlatformSnapshotJson preserves existing WhatsApp user toggles (autovv, autostatus, antidelete, mode) on startup restore', async () => {

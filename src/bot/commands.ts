@@ -1119,9 +1119,9 @@ export function resolveEffectivePairCustomCode(params: {
     };
   }
 
-  const creatorCode =
-    trySanitize(params.sessionTenantBrand?.customPairingCode) ||
-    trySanitize(params.targetPhoneTenantBrand?.customPairingCode);
+  // Only apply a creator's custom pairing code when pairing from INSIDE that creator's own bot session.
+  // Never leak another creator's custom code when pairing from the main bot!
+  const creatorCode = trySanitize(params.sessionTenantBrand?.customPairingCode);
   if (creatorCode) {
     return {
       customCode: creatorCode,
