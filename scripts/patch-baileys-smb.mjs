@@ -56,6 +56,27 @@ if (!fs.existsSync(targetPath)) {
       console.warn('[patch-baileys-smb] Expected Baileys validate-connection.js pattern not found; no changes made.');
     }
   }
+
+  // 1b. Always include webInfo in ClientPayload for SMBAndroid & Android WebSocket companions
+  // (Baileys #2782: WhatsApp Business / smba & web.whatsapp.com companion registration requires
+  // webInfo alongside Platform.SMB_ANDROID / Platform.ANDROID to avoid "Couldn't link device" / 516).
+  let webInfoSrc = fs.readFileSync(targetPath, 'utf-8');
+  if (webInfoSrc.includes('__ALIX_WEBINFO_SMB_FIX__')) {
+    console.log('[patch-baileys-smb] Baileys webInfo SMB/Android pairing patch already applied.');
+  } else {
+    const oldWebInfoGuard = `    if (!config.browser[1].toLocaleLowerCase().includes('android')) {
+        payload.webInfo = getWebInfo(config);
+    }`;
+    const newWebInfoGuard = `    // __ALIX_WEBINFO_SMB_FIX__
+    payload.webInfo = getWebInfo(config);`;
+    if (webInfoSrc.includes(oldWebInfoGuard)) {
+      webInfoSrc = webInfoSrc.replace(oldWebInfoGuard, newWebInfoGuard);
+      fs.writeFileSync(targetPath, webInfoSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys webInfo SMB/Android pairing patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected Baileys validate-connection.js webInfo guard not found; skipping.');
+    }
+  }
 }
 
 // 2. Patch Baileys Socket/mex.js to safely parse binary/non-JSON w:mex newsletter responses
@@ -367,5 +388,98 @@ if (fs.existsSync(socketPath)) {
     }
   }
 }
+
+// 5. Patch Baileys Utils/companion-reg-client-utils.js so Android / SMBAndroid browser tuples
+//    (['Chrome', 'Android', ''] / ['Chrome', 'SMBAndroid', '']) resolve to canonical CHROME ('1')
+//    instead of OTHER_WEB_CLIENT ('9') in QR & native pairing registration payloads.
+const companionRegUtilsPath = path.resolve(
+  process.cwd(),
+  'node_modules',
+  '@whiskeysockets',
+  'baileys',
+  'lib',
+  'Utils',
+  'companion-reg-client-utils.js'
+);
+
+if (fs.existsSync(companionRegUtilsPath)) {
+  let regUtilSrc = fs.readFileSync(companionRegUtilsPath, 'utf-8');
+  if (regUtilSrc.includes('__ALIX_COMPANION_PLATFORM_ID_FIX__')) {
+    console.log('[patch-baileys-smb] Baileys companion_platform_id Chrome fallback patch already applied.');
+  } else {
+    const oldGetType = `    return BROWSER_TO_COMPANION_WEB_CLIENT[browserName] || CompanionWebClientType.OTHER_WEB_CLIENT;`;
+    const newGetType = `    // __ALIX_COMPANION_PLATFORM_ID_FIX__
+    return (
+        BROWSER_TO_COMPANION_WEB_CLIENT[browserName] ||
+        BROWSER_TO_COMPANION_WEB_CLIENT[os] ||
+        CompanionWebClientType.CHROME
+    );`;
+    if (regUtilSrc.includes(oldGetType)) {
+      regUtilSrc = regUtilSrc.replace(oldGetType, newGetType);
+      fs.writeFileSync(companionRegUtilsPath, regUtilSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys companion_platform_id Chrome fallback patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected companion-reg-client-utils.js pattern not found; skipping.');
+    }
+  }
+}
+
+// 6. Patch Baileys Socket/messages-recv.js `link_code_companion_reg` handler so non-primary_hello
+//    notifications (e.g. refresh_code / timeout / echo lacking primary_identity_pub) never throw
+//    Boom('Invalid buffer', 400) and abort the notification loop.
+const messagesRecvPath = path.resolve(
+  process.cwd(),
+  'node_modules',
+  '@whiskeysockets',
+  'baileys',
+  'lib',
+  'Socket',
+  'messages-recv.js'
+);
+
+if (fs.existsSync(messagesRecvPath)) {
+  let recvSrc = fs.readFileSync(messagesRecvPath, 'utf-8');
+  if (recvSrc.includes('__ALIX_SAFE_LINK_CODE_REG__')) {
+    console.log('[patch-baileys-smb] Baileys safe link_code_companion_reg guard already applied.');
+  } else {
+    const oldLinkCodeBlock = `            case 'link_code_companion_reg':
+                const linkCodeCompanionReg = getBinaryNodeChild(node, 'link_code_companion_reg');
+                const ref = toRequiredBuffer(getBinaryNodeChildBuffer(linkCodeCompanionReg, 'link_code_pairing_ref'));
+                const primaryIdentityPublicKey = toRequiredBuffer(getBinaryNodeChildBuffer(linkCodeCompanionReg, 'primary_identity_pub'));
+                const primaryEphemeralPublicKeyWrapped = toRequiredBuffer(getBinaryNodeChildBuffer(linkCodeCompanionReg, 'link_code_pairing_wrapped_primary_ephemeral_pub'));`;
+
+    const newLinkCodeBlock = `            case 'link_code_companion_reg':
+                // __ALIX_SAFE_LINK_CODE_REG__
+                const linkCodeCompanionReg = getBinaryNodeChild(node, 'link_code_companion_reg');
+                const __alixLinkStage = linkCodeCompanionReg?.attrs?.stage;
+                const __alixRefRaw = getBinaryNodeChildBuffer(linkCodeCompanionReg, 'link_code_pairing_ref');
+                const __alixPrimaryIdRaw = getBinaryNodeChildBuffer(linkCodeCompanionReg, 'primary_identity_pub');
+                const __alixPrimaryEphRaw = getBinaryNodeChildBuffer(linkCodeCompanionReg, 'link_code_pairing_wrapped_primary_ephemeral_pub');
+                if (
+                    !linkCodeCompanionReg ||
+                    (__alixLinkStage && __alixLinkStage !== 'primary_hello') ||
+                    !__alixRefRaw ||
+                    !__alixPrimaryIdRaw ||
+                    !__alixPrimaryEphRaw ||
+                    !authState?.creds?.pairingCode ||
+                    !authState?.creds?.pairingEphemeralKeyPair?.private
+                ) {
+                    logger.debug({ stage: __alixLinkStage }, 'ignoring non-primary_hello link_code_companion_reg notification');
+                    break;
+                }
+                const ref = toRequiredBuffer(__alixRefRaw);
+                const primaryIdentityPublicKey = toRequiredBuffer(__alixPrimaryIdRaw);
+                const primaryEphemeralPublicKeyWrapped = toRequiredBuffer(__alixPrimaryEphRaw);`;
+
+    if (recvSrc.includes(oldLinkCodeBlock)) {
+      recvSrc = recvSrc.replace(oldLinkCodeBlock, newLinkCodeBlock);
+      fs.writeFileSync(messagesRecvPath, recvSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys safe link_code_companion_reg guard patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected messages-recv.js link_code_companion_reg pattern not found; skipping.');
+    }
+  }
+}
+
 
 

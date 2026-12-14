@@ -2366,7 +2366,126 @@ test('Cross-tenant move (Creator A -> Creator B) survives stale snapshot merges 
   }
 });
 
+test('Baileys pairing patches emit webInfo for SMB_ANDROID/ANDROID, canonical CHROME platform ID, and safe link_code_companion_reg guard', async () => {
+  const { proto } = await import('@whiskeysockets/baileys');
+  const validateConnPath = path.resolve(
+    process.cwd(),
+    'node_modules',
+    '@whiskeysockets',
+    'baileys',
+    'lib',
+    'Utils',
+    'validate-connection.js'
+  );
+  const regUtilsPath = path.resolve(
+    process.cwd(),
+    'node_modules',
+    '@whiskeysockets',
+    'baileys',
+    'lib',
+    'Utils',
+    'companion-reg-client-utils.js'
+  );
+  const recvPath = path.resolve(
+    process.cwd(),
+    'node_modules',
+    '@whiskeysockets',
+    'baileys',
+    'lib',
+    'Socket',
+    'messages-recv.js'
+  );
 
+  const { generateRegistrationNode, generateLoginNode } = await import(validateConnPath);
+  const { getCompanionPlatformId } = await import(regUtilsPath);
 
+  const fakeCreds = {
+    registrationId: 12345,
+    signedIdentityKey: { public: Buffer.alloc(32, 1), private: Buffer.alloc(32, 2) },
+    signedPreKey: {
+      keyId: 1,
+      keyPair: { public: Buffer.alloc(32, 3), private: Buffer.alloc(32, 4) },
+      signature: Buffer.alloc(64, 5),
+    },
+  };
 
+  const smbConfig = {
+    version: [2, 3000, 1058919562],
+    browser: ['Chrome', 'SMBAndroid', ''],
+    countryCode: 'US',
+    syncFullHistory: false,
+  };
+  const androidConfig = {
+    version: [2, 3000, 1058919562],
+    browser: ['Chrome', 'Android', ''],
+    countryCode: 'US',
+    syncFullHistory: false,
+  };
 
+  const smbReg = generateRegistrationNode(fakeCreds, smbConfig);
+  assert.equal(smbReg.userAgent?.platform, proto.ClientPayload.UserAgent.Platform.SMB_ANDROID);
+  assert.equal(
+    smbReg.webInfo?.webSubPlatform,
+    proto.ClientPayload.WebInfo.WebSubPlatform.WEB_BROWSER,
+    'SMB_ANDROID registration MUST include webInfo.webSubPlatform=WEB_BROWSER for WhatsApp Business linking'
+  );
+  const smbDeviceProps = proto.DeviceProps.decode(smbReg.devicePairingData.deviceProps);
+  assert.equal(smbDeviceProps.platformType, proto.DeviceProps.PlatformType.ANDROID_PHONE);
+
+  const smbLogin = generateLoginNode('923710988026:1@s.whatsapp.net', smbConfig);
+  assert.equal(smbLogin.userAgent?.platform, proto.ClientPayload.UserAgent.Platform.SMB_ANDROID);
+  assert.equal(smbLogin.webInfo?.webSubPlatform, proto.ClientPayload.WebInfo.WebSubPlatform.WEB_BROWSER);
+
+  const androidReg = generateRegistrationNode(fakeCreds, androidConfig);
+  assert.equal(androidReg.userAgent?.platform, proto.ClientPayload.UserAgent.Platform.ANDROID);
+  assert.equal(androidReg.webInfo?.webSubPlatform, proto.ClientPayload.WebInfo.WebSubPlatform.WEB_BROWSER);
+
+  // Canonical CHROME ('1') platform ID for Android & SMBAndroid QR/native pairing
+  assert.equal(getCompanionPlatformId(['Chrome', 'SMBAndroid', '']), '1');
+  assert.equal(getCompanionPlatformId(['Chrome', 'Android', '']), '1');
+  assert.equal(getCompanionPlatformId(['Ubuntu', 'Chrome', '22.04.4']), '1');
+
+  // Guard against Invalid buffer crash on non-primary_hello link_code_companion_reg notifications
+  const recvSrc = fs.readFileSync(recvPath, 'utf-8');
+  assert.ok(recvSrc.includes('__ALIX_SAFE_LINK_CODE_REG__'));
+});
+
+test('WhatsApp Business pairing helpers accurately detect business profiles, align creds.platform, and preserve sessions across 515/516/isNewLogin closes', async () => {
+  const {
+    isBusinessProfileDetected,
+    reconcileCompanionModeWithCredsPlatform,
+    shouldFinalizePairedSessionOnClose,
+  } = await import('./whatsapp.ts');
+
+  // Business profile detection: zero false positives on personal stubs, true on real WA Business
+  assert.equal(isBusinessProfileDetected(null), false);
+  assert.equal(isBusinessProfileDetected(undefined), false);
+  assert.equal(isBusinessProfileDetected({ wid: '923710988026@s.whatsapp.net', description: '', website: [] }), false);
+  assert.equal(isBusinessProfileDetected({ wid: '923710988026@s.whatsapp.net', category: 'Shopping & retail' }), true);
+  assert.equal(isBusinessProfileDetected({ description: 'Official Store' }), true);
+  assert.equal(isBusinessProfileDetected({ website: ['https://example.com'] }), true);
+  assert.equal(isBusinessProfileDetected({ business_hours: { timezone: 'Asia/Karachi' } }), true);
+
+  // Post-pair platform alignment
+  assert.equal(reconcileCompanionModeWithCredsPlatform('android', 'smba'), 'smb_android');
+  assert.equal(reconcileCompanionModeWithCredsPlatform('android', 'smbi'), 'smb_android');
+  assert.equal(reconcileCompanionModeWithCredsPlatform('smb_android', 'android'), 'android');
+  assert.equal(reconcileCompanionModeWithCredsPlatform('smb_android', 'iphone'), 'android');
+  assert.equal(reconcileCompanionModeWithCredsPlatform('chrome', 'smba'), 'chrome');
+  assert.equal(reconcileCompanionModeWithCredsPlatform('android', undefined), 'android');
+
+  // Finalization on close after pairing
+  assert.equal(shouldFinalizePairedSessionOnClose({ statusCode: 515 }), true);
+  assert.equal(shouldFinalizePairedSessionOnClose({ statusCode: 516, isNewLoginReceived: true }), true);
+  assert.equal(
+    shouldFinalizePairedSessionOnClose({
+      statusCode: 516,
+      creds: { account: { details: Buffer.from('x') }, me: { id: '923710988026:1@s.whatsapp.net' } },
+    }),
+    true
+  );
+  assert.equal(shouldFinalizePairedSessionOnClose({ statusCode: 428, isNewLoginReceived: true }), true);
+  assert.equal(shouldFinalizePairedSessionOnClose({ statusCode: 516, isNewLoginReceived: false }), false);
+  assert.equal(shouldFinalizePairedSessionOnClose({ statusCode: 408, isNewLoginReceived: false }), false);
+  assert.equal(shouldFinalizePairedSessionOnClose({ statusCode: 401, isNewLoginReceived: true }), false);
+});

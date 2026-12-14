@@ -705,7 +705,7 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
         browser: getBrowserForCompanionMode('android'),
       });
       assert.equal(regAndroid.userAgent?.platform, baileys.proto.ClientPayload.UserAgent.Platform.ANDROID);
-      assert.equal(regAndroid.webInfo, null);
+      assert.equal(regAndroid.webInfo?.webSubPlatform, baileys.proto.ClientPayload.WebInfo.WebSubPlatform.WEB_BROWSER);
       const devAndroid = baileys.proto.DeviceProps.decode(regAndroid.devicePairingData!.deviceProps!);
       assert.equal(devAndroid.platformType, baileys.proto.DeviceProps.PlatformType.ANDROID_PHONE);
       assert.equal(devAndroid.os, 'Chrome');
@@ -715,7 +715,7 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
         browser: getBrowserForCompanionMode('smb_android'),
       });
       assert.equal(regBusiness.userAgent?.platform, baileys.proto.ClientPayload.UserAgent.Platform.SMB_ANDROID);
-      assert.equal(regBusiness.webInfo, null);
+      assert.equal(regBusiness.webInfo?.webSubPlatform, baileys.proto.ClientPayload.WebInfo.WebSubPlatform.WEB_BROWSER);
       const devBusiness = baileys.proto.DeviceProps.decode(regBusiness.devicePairingData!.deviceProps!);
       assert.equal(devBusiness.platformType, baileys.proto.DeviceProps.PlatformType.ANDROID_PHONE);
       assert.equal(devBusiness.os, 'Chrome');

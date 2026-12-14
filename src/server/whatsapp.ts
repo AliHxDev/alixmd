@@ -547,6 +547,79 @@ export function getBrowserForCompanionMode(mode: CompanionMode): [string, string
 }
 
 /**
+ * Returns true ONLY when a WhatsApp `w:biz` business profile contains concrete
+ * Business metadata (category, description, address, email, website, or hours),
+ * preventing false positives on personal WhatsApp accounts.
+ */
+export function isBusinessProfileDetected(profile: any): boolean {
+  if (!profile || typeof profile !== 'object') return false;
+  if (typeof profile.category === 'string' && profile.category.trim().length > 0) return true;
+  if (typeof profile.description === 'string' && profile.description.trim().length > 0) return true;
+  if (typeof profile.address === 'string' && profile.address.trim().length > 0) return true;
+  if (typeof profile.email === 'string' && profile.email.trim().length > 0) return true;
+  if (Array.isArray(profile.website) && profile.website.some((w: unknown) => String(w || '').trim().length > 0)) {
+    return true;
+  }
+  if (typeof profile.business_hours?.timezone === 'string' && profile.business_hours.timezone.trim().length > 0) {
+    return true;
+  }
+  if (Array.isArray(profile.business_hours?.business_config) && profile.business_hours.business_config.length > 0) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Aligns stored companion mode with the primary phone's actual platform reported
+ * by WhatsApp inside `pair-success` (`creds.platform`: `smba`/`smbi` for
+ * WhatsApp Business vs `android`/`iphone` for Personal WhatsApp).
+ * Prevents post-pair `401 cco` / `516` disconnects when a Business user pairs
+ * via Regular mode or vice versa.
+ */
+export function reconcileCompanionModeWithCredsPlatform(
+  currentMode: CompanionMode,
+  credsPlatform?: unknown
+): CompanionMode {
+  const platform = String(credsPlatform || '').trim().toLowerCase();
+  if (!platform) return currentMode;
+  if (platform === 'smba' || platform === 'smbi') {
+    return currentMode === 'android' ? 'smb_android' : currentMode;
+  }
+  if (platform === 'android' || platform === 'iphone') {
+    return currentMode === 'smb_android' ? 'android' : currentMode;
+  }
+  return currentMode;
+}
+
+/**
+ * Determines whether a pairing socket closing after handshake should be finalized
+ * (reconnect using the newly issued `creds.json`) instead of being wiped as abandoned.
+ * Handles WhatsApp's standard `515` restartRequired, WhatsApp Business `516` post-pair
+ * stream close, and `isNewLogin` / populated `creds.account` closes.
+ */
+export function shouldFinalizePairedSessionOnClose(params: {
+  statusCode?: number;
+  pairAccepted?: boolean;
+  isNewLoginReceived?: boolean;
+  creds?: any;
+}): boolean {
+  const { statusCode, pairAccepted, isNewLoginReceived, creds } = params;
+  if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+    return true;
+  }
+  if (statusCode === 516) {
+    return Boolean(isNewLoginReceived || pairAccepted || (creds?.account && creds?.me?.id));
+  }
+  if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
+    return false;
+  }
+  if (isNewLoginReceived || pairAccepted) {
+    return true;
+  }
+  return Boolean(creds?.account && creds?.me?.id);
+}
+
+/**
  * Only fire Baileys initial login queries (`fetchProps`, `fetchBlocklist`,
  * `fetchPrivacySettings`) and critical app-state sync on a brand-newly paired
  * session (`accountSyncCounter === 0`, not a startup restore). This ensures the
@@ -1229,6 +1302,7 @@ class WhatsAppService {
     }
   >();
   private pairingCodeGeneratedAt = 0;
+  private businessAccountCache = new Map<string, { isBusiness: boolean; checkedAt: number }>();
   private secondarySessions = new Map<string, { sock: WASocket; dir: string }>();
   private secondaryReconnectTimers = new Map<string, NodeJS.Timeout>();
   private secondaryReconnectAttempts = new Map<string, number>();
@@ -3128,10 +3202,32 @@ class WhatsAppService {
       return;
     }
 
-    if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+    if (
+      statusCode === DisconnectReason.restartRequired ||
+      statusCode === 515 ||
+      (statusCode === 516 && this.hasRegisteredSession())
+    ) {
+      try {
+        const credsPath = path.join(this.sessionDir, 'creds.json');
+        if (fs.existsSync(credsPath)) {
+          const parsedCreds = JSON.parse(fs.readFileSync(credsPath, 'utf-8'));
+          const currentMode = readCompanionMode(this.sessionDir);
+          let nextMode = reconcileCompanionModeWithCredsPlatform(currentMode, parsedCreds?.platform);
+          if (statusCode === 516 && !this.welcomeMessageSent && isAndroidCompanionMode(nextMode)) {
+            nextMode = 'chrome';
+            this.addLog(
+              'Primary login hit stream 516 on Android/SMB companion — switching primary to Chrome Web companion for stable link completion.',
+              'warn'
+            );
+          }
+          if (nextMode !== currentMode) {
+            writeCompanionMode(this.sessionDir, nextMode);
+          }
+        }
+      } catch {}
       this.schedulePrimaryReconnect(
         150,
-        'Pairing accepted by WhatsApp! Flushing credentials & finalizing connection...',
+        `Pairing accepted by WhatsApp (${statusCode})! Flushing credentials & finalizing connection...`,
         flushCreds
       );
     } else if (this.isShuttingDown || this.isApplyingVaultRestore) {
@@ -7654,6 +7750,16 @@ class WhatsAppService {
       sock.ev.on('connection.update', async (update: Partial<ConnectionState>) => {
         // Ignore stale events from any superseded socket instance so old closes never kill a fresh socket
         if (this.sock !== sock) return;
+        if ((update as any).isNewLogin) {
+          const alignedPrimaryMode = reconcileCompanionModeWithCredsPlatform(
+            readCompanionMode(this.sessionDir),
+            (state.creds as any)?.platform
+          );
+          if (alignedPrimaryMode !== readCompanionMode(this.sessionDir)) {
+            writeCompanionMode(this.sessionDir, alignedPrimaryMode);
+          }
+          pendingCredsSave = pendingCredsSave.then(() => saveCreds()).catch(() => {});
+        }
         const { connection, lastDisconnect } = update;
 
         if (connection === 'open') {
@@ -14356,7 +14462,18 @@ class WhatsAppService {
         if (secCredsSyncTimer.unref) secCredsSyncTimer.unref();
       };
 
-      const secCompanionMode = readCompanionMode(activeDir);
+      const storedSecMode = readCompanionMode(activeDir);
+      const secCompanionMode = reconcileCompanionModeWithCredsPlatform(
+        storedSecMode,
+        (state.creds as any)?.platform
+      );
+      if (secCompanionMode !== storedSecMode) {
+        writeCompanionMode(activeDir, secCompanionMode);
+        this.addLog(
+          `Aligned companion identity for +${activePhone} to ${describeCompanionMode(secCompanionMode)} (matched WhatsApp platform: ${(state.creds as any)?.platform}).`,
+          'info'
+        );
+      }
       const isFreshSecLoginSync = shouldFireInitQueriesForCreds(state.creds, Boolean(options.isRestore));
       let secSockRef: WASocket | null = null;
       const liveSock: WASocket = makeWASocket({
@@ -14603,13 +14720,24 @@ class WhatsAppService {
 
           if (immediateDecision.shouldAutoClear) {
             this.purgeSecondarySession(targetPhone, activeDir, immediateDecision.reason);
-          } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+          } else if (
+            statusCode === DisconnectReason.restartRequired ||
+            statusCode === 515 ||
+            statusCode === 516
+          ) {
+            if (statusCode === 516 && !postConnectDone && isAndroidCompanionMode(secCompanionMode)) {
+              writeCompanionMode(activeDir, 'chrome');
+              this.addLog(
+                `WhatsApp returned stream 516 during initial login for +${targetPhone} — retrying immediately with Chrome Web companion so linking completes cleanly.`,
+                'warn'
+              );
+            }
             const timer = setTimeout(() => {
               this.secondaryReconnectTimers.delete(targetPhone);
               this.finalizeSecondarySessionAfterPairing(activeDir, targetPhone, sourceLabel, {
                 isRestore: options.isRestore,
               }).catch(() => {});
-            }, 500);
+            }, 400);
             if (timer.unref) timer.unref();
             this.secondaryReconnectTimers.set(targetPhone, timer);
           } else {
@@ -14771,8 +14899,20 @@ class WhatsAppService {
 
     // Auto-cleanup abandoned QR socket after 120 seconds if never paired
     let qrPaired = false;
+    let qrNewLoginReceived = false;
+    let qrFinalizeTriggered = false;
+    const alignQrCompanionModeFromCreds = () => {
+      const aligned = reconcileCompanionModeWithCredsPlatform(
+        companionMode,
+        (state.creds as any)?.platform
+      );
+      if (aligned !== companionMode) {
+        writeCompanionMode(tempDir, aligned);
+      }
+      return aligned;
+    };
     this.ephemeralQrTimer = setTimeout(() => {
-      if (!qrPaired) {
+      if (!qrPaired && !qrNewLoginReceived) {
         this.cleanupEphemeralQrSession();
       }
     }, 120000);
@@ -14791,6 +14931,16 @@ class WhatsAppService {
       }, 15000);
 
       const onUpdate = async (u: Partial<ConnectionState> & { qr?: string }) => {
+        if ((u as any).isNewLogin) {
+          qrNewLoginReceived = true;
+          qrPaired = true;
+          if (this.ephemeralQrTimer) {
+            clearTimeout(this.ephemeralQrTimer);
+            this.ephemeralQrTimer = null;
+          }
+          alignQrCompanionModeFromCreds();
+          pendingQrCredsSave = pendingQrCredsSave.then(() => saveCreds()).catch(() => {});
+        }
         if (u.qr && !isDone) {
           isDone = true;
           clearTimeout(timeout);
@@ -14806,6 +14956,7 @@ class WhatsAppService {
           this.ephemeralQrSock = null;
           this.ephemeralQrDir = null;
           try {
+            const alignedMode = alignQrCompanionModeFromCreds();
             await pendingQrCredsSave;
             await saveCreds();
             const linkedJid = tempSock.user?.id || '';
@@ -14831,7 +14982,7 @@ class WhatsAppService {
                 }
                 this.cleanSessionFolder();
                 mirrorQrToPrimary();
-                writeCompanionMode(this.sessionDir, companionMode);
+                writeCompanionMode(this.sessionDir, alignedMode);
                 qrPromotedToPrimary = true;
                 this.sock = tempSock;
                 this.setConnectionState('open');
@@ -14854,7 +15005,7 @@ class WhatsAppService {
                   pairedAt: Date.now(),
                 };
                 this.addLog(
-                  `✅ Upgraded primary session (+${linkedPhone}) to ${describeCompanionMode(companionMode)} via QR!`,
+                  `✅ Upgraded primary session (+${linkedPhone}) to ${describeCompanionMode(alignedMode)} via QR!`,
                   'success'
                 );
                 this.warmUpSocketForInstantMenu(tempSock, linkedPhone);
@@ -14898,7 +15049,14 @@ class WhatsAppService {
           } catch {}
         } else if (u.connection === 'close') {
           const statusCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
-          if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+          const shouldFinalizeQr = shouldFinalizePairedSessionOnClose({
+            statusCode,
+            pairAccepted: qrPaired,
+            isNewLoginReceived: qrNewLoginReceived,
+            creds: state.creds,
+          });
+          if (shouldFinalizeQr && !qrFinalizeTriggered && !this.isShuttingDown) {
+            qrFinalizeTriggered = true;
             qrPaired = true;
             if (this.ephemeralQrTimer) {
               clearTimeout(this.ephemeralQrTimer);
@@ -14907,14 +15065,18 @@ class WhatsAppService {
             const linkedPhone = tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : 'qr_user';
             this.ephemeralQrSock = null;
             this.ephemeralQrDir = null;
-            this.addLog('QR accepted by WhatsApp (515)! Flushing credentials & finalizing connection...', 'info');
+            alignQrCompanionModeFromCreds();
+            if (statusCode === 516 && isAndroidCompanionMode(readCompanionMode(tempDir))) {
+              writeCompanionMode(tempDir, 'chrome');
+            }
+            this.addLog(`QR accepted by WhatsApp (${statusCode || 'newLogin'})! Flushing credentials & finalizing connection...`, 'info');
             setTimeout(async () => {
               try {
                 await pendingQrCredsSave;
                 await saveCreds();
               } catch {}
               this.finalizeSecondarySessionAfterPairing(tempDir, linkedPhone, 'QR').catch(() => {});
-            }, 350);
+            }, 250);
           } else if (qrPaired && !this.isShuttingDown) {
             const linkedPhone = tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
             const qrClearDecision = evaluateDisconnectAutoClear({
@@ -15066,8 +15228,20 @@ class WhatsAppService {
     });
 
     let pairAccepted = false;
+    let isNewLoginReceived = false;
+    let finalizeTriggered = false;
+    const alignPairCompanionModeFromCreds = () => {
+      const aligned = reconcileCompanionModeWithCredsPlatform(
+        handshakeMode,
+        (state.creds as any)?.platform
+      );
+      if (aligned !== handshakeMode) {
+        writeCompanionMode(tempDir, aligned);
+      }
+      return aligned;
+    };
     const sessionTimer = setTimeout(() => {
-      if (!pairAccepted) {
+      if (!pairAccepted && !isNewLoginReceived) {
         this.cleanupEphemeralPairForPhone(cleanPhone, true);
       }
     }, 180000);
@@ -15220,9 +15394,17 @@ class WhatsAppService {
       timer: sessionTimer,
     });
 
-    // CRITICAL FIX: Listen for BOTH `515 restartRequired` (which WhatsApp ALWAYS sends right after
-    // the user enters the 8-digit pairing code on their phone!) AND `connection === 'open'`.
+    // CRITICAL FIX: Listen for `isNewLogin`, `515 restartRequired`, `516` Business post-pair close,
+    // AND `connection === 'open'` so freshly paired credentials are NEVER wiped on non-515 closes!
     tempSock.ev.on('connection.update', async (u: Partial<ConnectionState>) => {
+      if ((u as any).isNewLogin) {
+        isNewLoginReceived = true;
+        pairAccepted = true;
+        clearTimeout(sessionTimer);
+        alignPairCompanionModeFromCreds();
+        pendingPairCredsSave = pendingPairCredsSave.then(() => saveCreds()).catch(() => {});
+        this.addLog(`Pairing handshake verified (isNewLogin) for +${cleanPhone}; awaiting final stream handoff...`, 'info');
+      }
       if (u.connection === 'open') {
         pairAccepted = true;
         clearTimeout(sessionTimer);
@@ -15230,6 +15412,7 @@ class WhatsAppService {
           this.activePairSessions.delete(cleanPhone);
         }
         try {
+          const alignedMode = alignPairCompanionModeFromCreds();
           await pendingPairCredsSave;
           await saveCreds();
           const linkedJid = tempSock.user?.id || `${cleanPhone}@s.whatsapp.net`;
@@ -15253,7 +15436,7 @@ class WhatsAppService {
             }
             this.cleanSessionFolder();
             mirrorPairToPrimary();
-            writeCompanionMode(this.sessionDir, handshakeMode);
+            writeCompanionMode(this.sessionDir, alignedMode);
             pairPromotedToPrimary = true;
             this.sock = tempSock;
             this.setConnectionState('open');
@@ -15282,7 +15465,7 @@ class WhatsAppService {
               pairedAt: Date.now(),
             };
             this.addLog(
-              `✅ Upgraded primary session (+${linkedPhone}) to ${describeCompanionMode(companionMode)} via Pairing Code!`,
+              `✅ Upgraded primary session (+${linkedPhone}) to ${describeCompanionMode(alignedMode)} via Pairing Code!`,
               'success'
             );
             this.warmUpSocketForInstantMenu(tempSock, linkedPhone);
@@ -15327,14 +15510,28 @@ class WhatsAppService {
         }
       } else if (u.connection === 'close') {
         const statusCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
-        if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+        const shouldFinalize = shouldFinalizePairedSessionOnClose({
+          statusCode,
+          pairAccepted,
+          isNewLoginReceived,
+          creds: state.creds,
+        });
+        if (shouldFinalize && !finalizeTriggered && !this.isShuttingDown) {
+          finalizeTriggered = true;
           pairAccepted = true;
           clearTimeout(sessionTimer);
           if (this.activePairSessions.get(cleanPhone)?.sock === tempSock) {
             this.activePairSessions.delete(cleanPhone);
           }
+          alignPairCompanionModeFromCreds();
+          if (statusCode === 516 && isAndroidCompanionMode(readCompanionMode(tempDir))) {
+            writeCompanionMode(tempDir, 'chrome');
+          }
           // Preserve tempDir and reconnect quickly with newly registered creds.json!
-          this.addLog(`Pairing code accepted by WhatsApp (515) for +${cleanPhone}! Flushing credentials & finalizing connection...`, 'info');
+          this.addLog(
+            `Pairing code accepted by WhatsApp (${statusCode || 'newLogin'}) for +${cleanPhone}! Flushing credentials & finalizing connection...`,
+            'info'
+          );
           setTimeout(async () => {
             try {
               await pendingPairCredsSave;
@@ -16073,6 +16270,71 @@ class WhatsAppService {
     } catch {}
   }
 
+  /**
+   * Probes whether a target WhatsApp number is registered on WhatsApp Business (`w:biz`)
+   * using any live connected socket (with 10-minute cache and 1.5s timeout).
+   * Prevents "Couldn't link device" when a WhatsApp Business user requests a pairing code
+   * under the default Regular WhatsApp (`android`) mode.
+   */
+  private async detectBusinessAccountCompanionMode(
+    cleanPhone: string,
+    initialMode: CompanionMode
+  ): Promise<CompanionMode> {
+    if (initialMode !== 'android' || !cleanPhone || !/^\d{7,16}$/.test(cleanPhone)) {
+      return initialMode;
+    }
+
+    const now = Date.now();
+    const cached = this.businessAccountCache.get(cleanPhone);
+    if (cached && now - cached.checkedAt < 10 * 60 * 1000) {
+      return cached.isBusiness ? 'smb_android' : initialMode;
+    }
+
+    let probeSock: WASocket | null = null;
+    if (this.sock && this.connectionState === 'open' && (this.sock as any)?.ws?.isOpen) {
+      probeSock = this.sock;
+    } else {
+      for (const entry of this.secondarySessions.values()) {
+        if ((entry.sock as any)?.ws?.isOpen && typeof (entry.sock as any)?.getBusinessProfile === 'function') {
+          probeSock = entry.sock;
+          break;
+        }
+      }
+    }
+
+    if (!probeSock || typeof (probeSock as any).getBusinessProfile !== 'function') {
+      return initialMode;
+    }
+
+    try {
+      const jid = `${cleanPhone}@s.whatsapp.net`;
+      const profile = await Promise.race([
+        (probeSock as any).getBusinessProfile(jid),
+        new Promise<null>((resolve) => {
+          const t = setTimeout(() => resolve(null), 1500);
+          if (typeof t.unref === 'function') t.unref();
+        }),
+      ]);
+      const isBusiness = isBusinessProfileDetected(profile);
+      this.businessAccountCache.set(cleanPhone, { isBusiness, checkedAt: now });
+      if (this.businessAccountCache.size > 500) {
+        const oldestKey = this.businessAccountCache.keys().next().value;
+        if (oldestKey) this.businessAccountCache.delete(oldestKey);
+      }
+      if (isBusiness) {
+        this.addLog(
+          `Auto-detected WhatsApp Business account for +${cleanPhone}; upgrading pairing handshake to SMB_ANDROID.`,
+          'info'
+        );
+        return 'smb_android';
+      }
+    } catch {
+      // Non-fatal: keep requested mode if w:biz lookup fails or is throttled
+    }
+
+    return initialMode;
+  }
+
   public async requestPairingCode(
     phone: string,
     requestedCustomCode?: string,
@@ -16080,7 +16342,11 @@ class WhatsAppService {
     pairingBinding?: TenantQrBindingMeta | null
   ): Promise<string> {
     const cleanPhone = normalizePhoneNumber(phone);
-    const companionMode: CompanionMode = resolvePairingCompanionMode(requestedMode);
+    const initialMode: CompanionMode = resolvePairingCompanionMode(requestedMode);
+    const companionMode: CompanionMode = await this.detectBusinessAccountCompanionMode(
+      cleanPhone,
+      initialMode
+    );
     const handshakeMode: CompanionMode = resolvePairingHandshakeMode(companionMode);
 
     // Determine custom pairing code ONLY when explicitly passed by the caller
