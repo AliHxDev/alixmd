@@ -1324,12 +1324,18 @@ test('Public tenant QR pairing endpoint, status?qr=1 polling, and wizard presetK
   }
 });
 
-test('resolvePairingHandshakeMode uses canonical Chrome Web handshake for 8-digit pairing codes to prevent WhatsApp Couldnt link device', async () => {
-  const { resolvePairingHandshakeMode, resolvePairingCompanionMode, getBrowserForCompanionMode } = await import('./whatsapp.ts');
-  assert.equal(resolvePairingHandshakeMode('android'), 'chrome');
-  assert.equal(resolvePairingHandshakeMode('smb_android'), 'chrome');
-  assert.equal(resolvePairingHandshakeMode('business'), 'chrome');
-  assert.equal(resolvePairingHandshakeMode(undefined), 'chrome');
+test('resolvePairingHandshakeMode preserves Android/SMBAndroid companion identity for native .vv and shouldFireInitQueriesForCreds runs only on fresh logins', async () => {
+  const {
+    resolvePairingHandshakeMode,
+    resolvePairingCompanionMode,
+    getBrowserForCompanionMode,
+    shouldFireInitQueriesForCreds,
+    shouldSyncBotHistoryMessage,
+  } = await import('./whatsapp.ts');
+  assert.equal(resolvePairingHandshakeMode('android'), 'android');
+  assert.equal(resolvePairingHandshakeMode('smb_android'), 'smb_android');
+  assert.equal(resolvePairingHandshakeMode('business'), 'smb_android');
+  assert.equal(resolvePairingHandshakeMode(undefined), 'android');
   assert.equal(resolvePairingHandshakeMode('chrome'), 'chrome');
 
   assert.equal(resolvePairingCompanionMode('android'), 'android');
@@ -1338,6 +1344,17 @@ test('resolvePairingHandshakeMode uses canonical Chrome Web handshake for 8-digi
   assert.equal(getBrowserForCompanionMode('chrome')[1], 'Chrome');
   assert.equal(getBrowserForCompanionMode('android')[1], 'Android');
   assert.equal(getBrowserForCompanionMode('smb_android')[1], 'SMBAndroid');
+
+  // Freshly paired session (accountSyncCounter === 0, not a restore) MUST fire init queries to exit "Logging in..."
+  assert.equal(shouldFireInitQueriesForCreds({}, false), true);
+  assert.equal(shouldFireInitQueriesForCreds({ accountSyncCounter: 0 }, false), true);
+  // Already-synced sessions & startup restores MUST skip init queries to avoid boot 429 storms
+  assert.equal(shouldFireInitQueriesForCreds({ accountSyncCounter: 1 }, false), false);
+  assert.equal(shouldFireInitQueriesForCreds({ accountSyncCounter: 0 }, true), false);
+
+  // INITIAL_BOOTSTRAP allowed for clean login & LID mappings, while heavy RECENT/FULL stay disabled
+  assert.equal(shouldSyncBotHistoryMessage({ syncType: 0 }), true);
+  assert.equal(shouldSyncBotHistoryMessage({ syncType: 3 }), false);
 });
 
 test('unbindPhoneFromTenants detaches another creator custom pairing code (e.g. WAQAR5AL) when pairing on the main site', () => {

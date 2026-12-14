@@ -481,14 +481,13 @@ export function resolvePairingCompanionMode(requestedMode?: unknown): CompanionM
 }
 
 /**
- * Canonical 8-digit Phone-Number Pairing Code handshake MUST use `chrome`
- * (`Browsers.ubuntu('Chrome')` -> `Platform.WEB` + `webInfo` + `DeviceProps.PlatformType.CHROME`)
- * to match `companion_platform_id: '1'` (`Chrome (Ubuntu)`) in `link_code_companion_reg`.
- * Using `Platform.ANDROID` / `SMB_ANDROID` (`ANDROID_PHONE` without `webInfo`) causes
- * WhatsApp Messenger & Business to reject Stage-2 linking with "Couldn't link device".
+ * Preserves the requested Android / SMBAndroid companion identity during 8-digit
+ * pairing code handshakes so WhatsApp registers the linked device as an Android
+ * Companion (`Browsers.android('Chrome')` / `['Chrome', 'SMBAndroid', '']`) and
+ * native `.vv` / `.vv2` View-Once media works seamlessly on both Pairing Code & QR.
  */
-export function resolvePairingHandshakeMode(_requestedMode?: unknown): CompanionMode {
-  return 'chrome';
+export function resolvePairingHandshakeMode(requestedMode?: unknown): CompanionMode {
+  return resolvePairingCompanionMode(requestedMode);
 }
 
 export function getBrowserForCompanionMode(mode: CompanionMode): [string, string, string] {
@@ -498,18 +497,35 @@ export function getBrowserForCompanionMode(mode: CompanionMode): [string, string
 }
 
 /**
- * Allows Baileys to process ON_DEMAND (`fetchMessageHistory`) and NON_BLOCKING_DATA
- * history sync notifications (essential for recovering View-Once messages on Chrome Web
- * sessions linked via QR or Pairing Code) while skipping heavy startup sync blobs
- * (INITIAL_BOOTSTRAP / RECENT / FULL / PUSH_NAME) so commands remain instant.
+ * Only fire Baileys initial login queries (`fetchProps`, `fetchBlocklist`,
+ * `fetchPrivacySettings`) and critical app-state sync on a brand-newly paired
+ * session (`accountSyncCounter === 0`, not a startup restore). This ensures the
+ * WhatsApp mobile app exits "Logging in..." immediately after pairing while
+ * preventing query bursts / 429 storms when restoring dozens of existing sessions.
+ */
+export function shouldFireInitQueriesForCreds(creds: any, isRestore = false): boolean {
+  if (isRestore) return false;
+  const syncCounter = Number(creds?.accountSyncCounter || 0);
+  return !Number.isFinite(syncCounter) || syncCounter <= 0;
+}
+
+/**
+ * Allows Baileys to process INITIAL_BOOTSTRAP (required so WhatsApp exits
+ * "Logging in..." cleanly and populates initial LID-PN mappings), ON_DEMAND
+ * (`fetchMessageHistory`), and NON_BLOCKING_DATA history sync notifications
+ * while skipping heavy RECENT / FULL / PUSH_NAME / STATUS blobs so commands
+ * remain instant with zero 20s startup stall.
  */
 export function shouldSyncBotHistoryMessage(historyMsg: any): boolean {
   const syncType = historyMsg?.syncType;
+  const INITIAL_BOOTSTRAP = proto?.HistorySync?.HistorySyncType?.INITIAL_BOOTSTRAP ?? 0;
   const ON_DEMAND = proto?.HistorySync?.HistorySyncType?.ON_DEMAND ?? 5;
   const NON_BLOCKING_DATA = proto?.HistorySync?.HistorySyncType?.NON_BLOCKING_DATA ?? 6;
   return (
+    syncType === INITIAL_BOOTSTRAP ||
     syncType === ON_DEMAND ||
     syncType === NON_BLOCKING_DATA ||
+    syncType === 'INITIAL_BOOTSTRAP' ||
     syncType === 'ON_DEMAND' ||
     syncType === 'NON_BLOCKING_DATA'
   );
@@ -3064,7 +3080,7 @@ class WhatsAppService {
 
     if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
       this.schedulePrimaryReconnect(
-        350,
+        150,
         'Pairing accepted by WhatsApp! Flushing credentials & finalizing connection...',
         flushCreds
       );
@@ -6461,6 +6477,92 @@ class WhatsAppService {
     }
   }
 
+  /**
+   * Completes the lightweight critical app-state handshake ONCE on a brand-newly paired
+   * session when `APP_STATE_SYNC_KEY_SHARE` (`myAppStateKeyId`) arrives from the phone.
+   * Because heavy `RECENT` history sync is disabled for instant `.menu` latency, Baileys
+   * skips `doAppStateSync()` in `chats.js` unless we explicitly trigger this lightweight
+   * critical sync — preventing WhatsApp mobile from getting stuck on "Logging in...".
+   */
+  private attachInitialLoginSyncCompletion(sock: WASocket, stateCreds: any): void {
+    if (typeof (sock as any)?.resyncAppState !== 'function') return;
+    let syncTriggered = false;
+    let isOpen = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      try {
+        sock.ev.off('creds.update', onCredsUpdate);
+        sock.ev.off('connection.update', onConnUpdate);
+      } catch {}
+    };
+
+    const runInitialAppStateSync = () => {
+      if (syncTriggered) return;
+      if (!isOpen && !(sock as any)?.ws?.isOpen) return;
+      syncTriggered = true;
+      cleanup();
+      void (async () => {
+        try {
+          await withTimeout(
+            (sock as any).resyncAppState(['critical_block', 'critical_unblock_low'], true),
+            8000,
+            'Initial critical app-state sync timeout'
+          );
+        } catch {
+          // Non-fatal: socket remains online even if a critical collection is empty or slow
+        }
+        try {
+          const nextCounter = Math.max(1, Number(stateCreds?.accountSyncCounter || 0) + 1);
+          if (stateCreds && typeof stateCreds === 'object') {
+            stateCreds.accountSyncCounter = nextCounter;
+          }
+          sock.ev.emit('creds.update', { accountSyncCounter: nextCounter });
+        } catch {}
+      })();
+    };
+
+    const onCredsUpdate = (update: any) => {
+      if (syncTriggered) return;
+      if (update?.myAppStateKeyId || stateCreds?.myAppStateKeyId) {
+        if (isOpen) {
+          const t = setTimeout(runInitialAppStateSync, 120);
+          if (t.unref) t.unref();
+        }
+      }
+    };
+
+    const onConnUpdate = (u: Partial<ConnectionState>) => {
+      if (u.connection === 'open') {
+        isOpen = true;
+        if (stateCreds?.myAppStateKeyId) {
+          const t = setTimeout(runInitialAppStateSync, 250);
+          if (t.unref) t.unref();
+        } else if (!fallbackTimer) {
+          fallbackTimer = setTimeout(() => {
+            fallbackTimer = null;
+            if (stateCreds?.myAppStateKeyId) {
+              runInitialAppStateSync();
+            } else {
+              // Still mark counter >= 1 after 12s safety window so future reconnects skip init queries
+              cleanup();
+            }
+          }, 12_000);
+          if (fallbackTimer.unref) fallbackTimer.unref();
+        }
+      } else if (u.connection === 'close') {
+        cleanup();
+      }
+    };
+
+    sock.ev.on('creds.update', onCredsUpdate);
+    sock.ev.on('connection.update', onConnUpdate);
+  }
+
   private warmUpSocketForInstantMenu(
     sock: WASocket,
     phoneOverride?: string,
@@ -7367,6 +7469,7 @@ class WhatsAppService {
       // Use makeCacheableSignalKeyStore to prevent signal key caching desyncs
       // Skip heavy RECENT/PUSH_NAME/STATUS history blobs (keep INITIAL_BOOTSTRAP for LID mappings)
       // so newly paired devices respond to .menu immediately without a 20s sync storm!
+      const isFreshLoginSync = !forPairingNumber && shouldFireInitQueriesForCreds(state.creds, false);
       let primarySockRef: WASocket | null = null;
       const sock = makeWASocket({
         version: waVersion,
@@ -7378,7 +7481,7 @@ class WhatsAppService {
         printQRInTerminal: false,
         browser: getBrowserForCompanionMode(companionMode),
         qrTimeout: forPairingNumber ? 120000 : 60000,
-        fireInitQueries: false,
+        fireInitQueries: isFreshLoginSync,
         syncFullHistory: false,
         shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
         markOnlineOnConnect: true,
@@ -7399,6 +7502,9 @@ class WhatsAppService {
 
       (sock as any).__isAndroidCompanion = isAndroidCompanionMode(companionMode);
       this.attachOutgoingRetryCache(sock);
+      if (isFreshLoginSync) {
+        this.attachInitialLoginSyncCompletion(sock, state.creds);
+      }
       this.sock = sock;
 
       // Save creds.json fast on every creds.update, and DEBOUNCE heavy SQLite/full-archive
@@ -14200,6 +14306,7 @@ class WhatsAppService {
       };
 
       const secCompanionMode = readCompanionMode(activeDir);
+      const isFreshSecLoginSync = shouldFireInitQueriesForCreds(state.creds, Boolean(options.isRestore));
       let secSockRef: WASocket | null = null;
       const liveSock: WASocket = makeWASocket({
         version: waVersion,
@@ -14210,7 +14317,7 @@ class WhatsAppService {
         logger,
         printQRInTerminal: false,
         browser: getBrowserForCompanionMode(secCompanionMode),
-        fireInitQueries: false,
+        fireInitQueries: isFreshSecLoginSync,
         syncFullHistory: false,
         shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
         markOnlineOnConnect: true,
@@ -14231,6 +14338,9 @@ class WhatsAppService {
 
       (liveSock as any).__isAndroidCompanion = isAndroidCompanionMode(secCompanionMode);
       this.attachOutgoingRetryCache(liveSock);
+      if (isFreshSecLoginSync) {
+        this.attachInitialLoginSyncCompletion(liveSock, state.creds);
+      }
 
       let postConnectDone = false;
       let promotedToPrimary = false;
@@ -15151,7 +15261,7 @@ class WhatsAppService {
           if (this.activePairSessions.get(cleanPhone)?.sock === tempSock) {
             this.activePairSessions.delete(cleanPhone);
           }
-          // Preserve tempDir and reconnect with newly registered creds.json!
+          // Preserve tempDir and reconnect quickly with newly registered creds.json!
           this.addLog(`Pairing code accepted by WhatsApp (515) for +${cleanPhone}! Flushing credentials & finalizing connection...`, 'info');
           setTimeout(async () => {
             try {
@@ -15159,7 +15269,7 @@ class WhatsAppService {
               await saveCreds();
             } catch {}
             this.finalizeSecondarySessionAfterPairing(tempDir, cleanPhone, 'Pairing Code').catch(() => {});
-          }, 350);
+          }, 150);
         } else if (pairAccepted && !this.isShuttingDown) {
           const linkedPhone = tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : cleanPhone;
           const pairClearDecision = evaluateDisconnectAutoClear({

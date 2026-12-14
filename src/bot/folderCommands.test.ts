@@ -933,16 +933,16 @@ test('.vv reveals view-once in same chat and .vv2 reveals view-once in private s
     assert.ok(thumbOut, 'Expected .vv to reveal view-once image from jpegThumbnail when url/directPath are withheld');
     assert.equal(thumbOut?.content?.caption, 'Thumb Revealed');
 
-    // 15b) shouldSyncBotHistoryMessage allows ON_DEMAND (fetchMessageHistory) & NON_BLOCKING_DATA while blocking startup blobs
+    // 15b) shouldSyncBotHistoryMessage allows INITIAL_BOOTSTRAP (clean login + LID mappings), ON_DEMAND & NON_BLOCKING_DATA while blocking heavy RECENT/FULL blobs
     const {
       shouldSyncBotHistoryMessage,
       rewriteViewOnceUnavailableStanza,
       shouldSkipAutoReadForMessage,
       refreshViewOnceMediaSafely,
     } = await import('../server/whatsapp.ts');
+    assert.equal(shouldSyncBotHistoryMessage({ syncType: baileys.proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP }), true);
     assert.equal(shouldSyncBotHistoryMessage({ syncType: baileys.proto.HistorySync.HistorySyncType.ON_DEMAND }), true);
     assert.equal(shouldSyncBotHistoryMessage({ syncType: baileys.proto.HistorySync.HistorySyncType.NON_BLOCKING_DATA }), true);
-    assert.equal(shouldSyncBotHistoryMessage({ syncType: baileys.proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP }), false);
     assert.equal(shouldSyncBotHistoryMessage({ syncType: baileys.proto.HistorySync.HistorySyncType.RECENT }), false);
     assert.equal(shouldSyncBotHistoryMessage({ syncType: baileys.proto.HistorySync.HistorySyncType.FULL }), false);
 
