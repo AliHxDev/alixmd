@@ -283,9 +283,107 @@ async function fetchVerifiedVideoStream(
 
   for (const useReferer of refererModes) {
     try {
+      // For YouTube, use stream inspection first so 1-hour (100MB-500MB) videos are verified in <300ms
+      // via Content-Length + first chunk magic bytes instead of downloading 36MB only to throw maxContentLength!
+      if (platform === 'youtube') {
+        const res = await axios.get(url, {
+          responseType: 'stream',
+          timeout: 18000,
+          httpAgent: ipv4HttpAgent,
+          httpsAgent: isYtDownloaderHost ? ipv4FreshAgent : ipv4HttpsAgent,
+          maxContentLength: Infinity,
+          maxBodyLength: Infinity,
+          maxRedirects: 5,
+          headers: {
+            'User-Agent': SOCIAL_DL_USER_AGENT,
+            Accept: 'video/mp4,video/*,*/*;q=0.8',
+            ...(useReferer ? { Referer: referer } : {}),
+          },
+          validateStatus: (status) => status >= 200 && status < 300,
+        });
+
+        const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
+        if (contentType.includes('text/html') || contentType.includes('application/json')) {
+          try { res.data?.destroy?.(); } catch {}
+          return null;
+        }
+
+        const headerLen = Number(res.headers?.['content-length'] || 0);
+
+        if (res.data && typeof res.data.pipe === 'function') {
+          const streamResult = await new Promise<{ buffer?: Buffer; streamUrl?: string; sizeBytes: number } | null>((resolve) => {
+            const chunks: Buffer[] = [];
+            let totalBytes = 0;
+            let settled = false;
+            const done = (val: { buffer?: Buffer; streamUrl?: string; sizeBytes: number } | null) => {
+              if (settled) return;
+              settled = true;
+              resolve(val);
+            };
+
+            const isHeaderValid = (head: Buffer): boolean => {
+              if (head.length < 12) return false;
+              const txt = head.slice(0, 64).toString('utf8').trimStart().toLowerCase();
+              if (txt.startsWith('<!doctype') || txt.startsWith('<html') || txt.startsWith('{')) return false;
+              if (head.slice(4, 8).toString('ascii') === 'ftyp') return true;
+              if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) return true;
+              return contentType.includes('video/');
+            };
+
+            res.data.on('data', (chunk: Buffer | Uint8Array) => {
+              if (settled) return;
+              const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              totalBytes += b.length;
+              chunks.push(b);
+
+              // Check leading bytes as soon as we have >= 64 bytes
+              if (totalBytes >= 64) {
+                const head = Buffer.concat(chunks, Math.min(totalBytes, 256));
+                if (!isHeaderValid(head)) {
+                  try { res.data.destroy(); } catch {}
+                  done(null);
+                  return;
+                }
+                // Large / 1-hour YouTube video (>36 MB): verified real video header -> stream directly without buffering RAM!
+                if (headerLen > MAX_SOCIAL_VIDEO_BYTES || totalBytes > MAX_SOCIAL_VIDEO_BYTES) {
+                  try { res.data.destroy(); } catch {}
+                  done({
+                    streamUrl: url,
+                    sizeBytes: headerLen > MAX_SOCIAL_VIDEO_BYTES ? headerLen : totalBytes,
+                  });
+                  return;
+                }
+              }
+            });
+
+            res.data.on('end', () => {
+              if (settled) return;
+              const buf = Buffer.concat(chunks);
+              if (!isValidVideoBuffer(buf, contentType, MAX_SOCIAL_VIDEO_BYTES)) {
+                done(null);
+                return;
+              }
+              done({ buffer: buf, sizeBytes: buf.length });
+            });
+
+            res.data.on('error', () => done(null));
+          });
+
+          if (streamResult) return streamResult;
+          return null;
+        }
+
+        // Mocked Buffer response fallback
+        const buf = Buffer.from(res.data);
+        if (!isValidVideoBuffer(buf, contentType, MAX_SOCIAL_VIDEO_BYTES)) {
+          return null;
+        }
+        return { buffer: buf, sizeBytes: buf.length };
+      }
+
       const res = await axios.get(url, {
         responseType: 'arraybuffer',
-        timeout: 20000,
+        timeout: 18000,
         httpAgent: ipv4HttpAgent,
         httpsAgent: isYtDownloaderHost ? ipv4FreshAgent : ipv4HttpsAgent,
         maxContentLength: MAX_SOCIAL_VIDEO_BYTES,
@@ -894,36 +992,35 @@ export async function resolveAndDownloadSocialMedia(
 
   if (link.platform === 'youtube') {
     const watchUrl = normalizeYouTubeWatchUrl(targetUrl);
-    // 1. Ultra-fast direct ytdownloader.tech (~380ms resolve + fast IPv4 download)
-    const directMedia = await resolveYouTubeViaDirect(targetUrl, watchUrl).catch(() => null);
-    if (directMedia) {
-      const downloaded = await tryDownloadResolvedMedia(directMedia, 'youtube');
-      if (downloaded) return downloaded;
-    }
-
-    // 2. Fallback YouTube providers raced concurrently via Promise.any
-    const ytFallbackPromises = [
+    // Race ALL YouTube providers concurrently so slow/long-video conversions NEVER block fast responders!
+    const ytAllPromises: Array<Promise<SocialResolvedMedia | null>> = [
+      resolveYouTubeViaDirect(targetUrl, watchUrl),
+      resolveYouTubeViaDavidCyril(targetUrl, watchUrl),
       resolveYouTubeViaAswin(targetUrl, watchUrl),
       resolveYouTubeViaTioo(targetUrl, watchUrl),
-      resolveYouTubeViaDavidCyril(targetUrl, watchUrl),
     ];
+    const triedProviders = new Set<string>();
     try {
-      const firstFallback = await Promise.any(
-        ytFallbackPromises.map((p) =>
+      const firstWinner = await Promise.any(
+        ytAllPromises.map((p) =>
           p.then((m) => {
             if (!m) throw new Error('empty');
             return m;
           })
         )
       );
-      if (firstFallback) {
-        const downloaded = await tryDownloadResolvedMedia(firstFallback, 'youtube');
+      if (firstWinner) {
+        triedProviders.add(firstWinner.provider);
+        const downloaded = await tryDownloadResolvedMedia(firstWinner, 'youtube');
         if (downloaded) return downloaded;
       }
     } catch {}
-    const settledYt = await Promise.allSettled(ytFallbackPromises);
+
+    const settledYt = await Promise.allSettled(ytAllPromises);
     for (const res of settledYt) {
       if (res.status !== 'fulfilled' || !res.value) continue;
+      if (triedProviders.has(res.value.provider)) continue;
+      triedProviders.add(res.value.provider);
       const downloaded = await tryDownloadResolvedMedia(res.value, 'youtube');
       if (downloaded) return downloaded;
     }

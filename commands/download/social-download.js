@@ -339,10 +339,10 @@ define({
             return reply('🌸 Please provide a valid TikTok video URL.\nExample: .tiktok https://tiktok.com/... 💕');
         }
 
-        await sock.sendMessage(from, { react: { text: '🌸', key: mek.key } });
+        sock.sendMessage(from, { react: { text: '⏳', key: mek.key } }).catch(() => {});
 
         const apiUrl = `https://api.nexoracle.com/downloader/tiktok-nowm?apikey=free_key@maher_apis&url=${encodeURIComponent(tiktokUrl)}`;
-        const response = await axios.get(apiUrl);
+        const response = await axios.get(apiUrl, { timeout: 10000 });
 
         if (!response.data || (response.data.status !== 200 && response.data.status !== true) || !response.data.result) {
             return reply('🌸 Unable to fetch the video. Please check the URL and try again. 💕');
@@ -353,23 +353,48 @@ define({
         const authorUsername = (typeof resObj.author === 'object' ? resObj.author?.username : resObj.author) || 'tiktok';
         const authorNickname = (typeof resObj.author === 'object' ? resObj.author?.nickname : resObj.author) || authorUsername;
         const metrics = resObj.metrics || {};
-        const url = resObj.url || resObj.video || resObj.nowm || resObj.download_url;
 
-        if (!url) {
+        const candidateUrls = Array.from(new Set([
+            resObj.url,
+            resObj.video,
+            resObj.nowm,
+            resObj.download_url,
+            ...(Array.isArray(resObj.fallbackUrls) ? resObj.fallbackUrls : []),
+        ].filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u))));
+
+        if (!candidateUrls.length) {
             return reply('🌸 Unable to fetch the video stream URL. Please try again. 💕');
         }
 
-        await reply(`🌸 Downloading TikTok video by @${authorUsername}... Please wait 💕`);
+        let videoBuffer = null;
+        for (const streamUrl of candidateUrls) {
+            try {
+                const videoResponse = await axios.get(streamUrl, {
+                    responseType: 'arraybuffer',
+                    timeout: 16000,
+                    maxContentLength: 28 * 1024 * 1024,
+                    maxBodyLength: 28 * 1024 * 1024,
+                    headers: {
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+                        Accept: '*/*',
+                    },
+                });
+                const ct = String(videoResponse.headers?.['content-type'] || '').toLowerCase();
+                const buf = Buffer.from(videoResponse.data);
+                if (buf.length > 4096 && !ct.includes('text/html') && !ct.includes('application/json')) {
+                    videoBuffer = buf;
+                    break;
+                }
+            } catch {}
+        }
 
-        const videoResponse = await axios.get(url, { responseType: 'arraybuffer' });
-        if (!videoResponse.data) {
+        if (!videoBuffer) {
             return reply('🌸 Failed to download the video. Please try again later. 💕');
         }
 
-        const videoBuffer = Buffer.from(videoResponse.data, 'binary');
-
         await sock.sendMessage(from, {
             video: videoBuffer,
+            mimetype: 'video/mp4',
             caption: `🌸 *TikTok Video*\n\n🔖 *Title*: ${title || "No title"}\n👤 *Author*: @${authorUsername} (${authorNickname})\n❤️ *Likes*: ${metrics.digg_count ?? 0}\n💬 *Comments*: ${metrics.comment_count ?? 0}\n🔁 *Shares*: ${metrics.share_count ?? 0}\n📥 *Downloads*: ${metrics.download_count ?? 0}\n\n👑 Powered by Bot`,
             contextInfo: {
                 mentionedJid: [m.sender],
@@ -383,12 +408,12 @@ define({
             }
         }, { quoted: fakevCard });
 
-        await sock.sendMessage(from, { react: { text: '💖', key: mek.key } });
+        sock.sendMessage(from, { react: { text: '💖', key: mek.key } }).catch(() => {});
 
     } catch (error) {
         console.error('🌸 TikTok Error:', error);
         reply('🌸 Unable to download the video. Please try again later. 💕');
-        await sock.sendMessage(from, { react: { text: '❌', key: mek.key } });
+        sock.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {});
     }
 });
 

@@ -8513,33 +8513,66 @@ class WhatsAppService {
       }
 
       // Send playable video with Follow/View Channel buttons attached directly on the video post itself!
+      // For long/large YouTube videos (>90 MB), deliver as MP4 document so WhatsApp accepts up to 2 GB cleanly!
+      const INLINE_VIDEO_CAP_BYTES = 90 * 1024 * 1024;
       const videoSource: any = result.video.buffer
         ? result.video.buffer
         : { url: result.video.streamUrl };
+      const safeFileName = (result.media.title || `${result.platform}_video`)
+        .replace(/[^\w\s-]/g, '')
+        .trim()
+        .substring(0, 50) || 'video';
+      const sendLargeAsDocument = result.video.sizeBytes > INLINE_VIDEO_CAP_BYTES;
 
-      let sent: any =
-        channelButtons.length > 0
-          ? await this.sendInteractiveMessage(sock, remoteJid, {
-              bodyText: interactiveCaption,
-              footer: footerText,
-              videoBuffer: videoSource,
-              videoMimetype: 'video/mp4',
-              requireMedia: true,
-              buttons: channelButtons,
-              quoted: msg,
-            })
-          : null;
-
-      if (!sent?.key?.id) {
-        const basePayload: any = {
-          video: videoSource,
+      let sent: any = null;
+      if (sendLargeAsDocument) {
+        const docPayload: any = {
+          document: videoSource,
           mimetype: 'video/mp4',
+          fileName: `${safeFileName}.mp4`,
           caption: fullCaption,
         };
         try {
-          sent = await sock.sendMessage(remoteJid, basePayload, { quoted: msg });
+          sent = await sock.sendMessage(remoteJid, docPayload, { quoted: msg });
         } catch {
-          sent = await sock.sendMessage(remoteJid, basePayload);
+          sent = await sock.sendMessage(remoteJid, docPayload);
+        }
+      } else {
+        sent =
+          channelButtons.length > 0
+            ? await this.sendInteractiveMessage(sock, remoteJid, {
+                bodyText: interactiveCaption,
+                footer: footerText,
+                videoBuffer: videoSource,
+                videoMimetype: 'video/mp4',
+                requireMedia: true,
+                buttons: channelButtons,
+                quoted: msg,
+              })
+            : null;
+
+        if (!sent?.key?.id) {
+          const basePayload: any = {
+            video: videoSource,
+            mimetype: 'video/mp4',
+            caption: fullCaption,
+          };
+          try {
+            sent = await sock.sendMessage(remoteJid, basePayload, { quoted: msg });
+          } catch {
+            // If WhatsApp rejects a large stream as inline video, automatically retry as MP4 document
+            if (!result.video.buffer && result.video.streamUrl) {
+              const docPayload: any = {
+                document: videoSource,
+                mimetype: 'video/mp4',
+                fileName: `${safeFileName}.mp4`,
+                caption: fullCaption,
+              };
+              sent = await sock.sendMessage(remoteJid, docPayload, { quoted: msg }).catch(() => sock.sendMessage(remoteJid, docPayload));
+            } else {
+              sent = await sock.sendMessage(remoteJid, basePayload);
+            }
+          }
         }
       }
 

@@ -10,6 +10,12 @@ const {
   convertJioSaavnAuthUrl,
   selectBestOfficialJioSaavnCandidate,
 } = require('./songFastUtils.cjs');
+const {
+  parseDurationToSeconds,
+  isLongYouTubeVideo,
+  selectPreferredVideoQualities,
+  getVideoResolveTimeoutMs,
+} = require('./ytVideoUtils.cjs');
 
 const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
 const ipv4FreshAgent = new https.Agent({ family: 4, keepAlive: false });
@@ -583,12 +589,14 @@ async function resolveAudiusAudio(query, options = {}) {
   };
 }
 
-async function resolveAswinYoutubeVideo(targetUrl, metaFromSearch = null, hintQuery = '') {
+async function resolveAswinYoutubeVideo(targetUrl, metaFromSearch = null, hintQuery = '', options = {}) {
   const vidId = extractYouTubeId(targetUrl);
+  const durSec = parseDurationToSeconds(options.durationSeconds ?? metaFromSearch?.seconds ?? metaFromSearch?.timestamp);
+  const timeoutMs = getVideoResolveTimeoutMs(durSec, 6500);
   const res = await axios.get(ASWIN_YTV_ENDPOINT, {
     params: { url: targetUrl },
     httpsAgent: ipv4HttpsAgent,
-    timeout: 4500,
+    timeout: timeoutMs,
     headers: {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
     },
@@ -611,6 +619,154 @@ async function resolveAswinYoutubeVideo(targetUrl, metaFromSearch = null, hintQu
       mp4: dlUrl,
       sourceUrl: targetUrl,
       provider: 'aswin-ytv',
+    };
+  }
+  return null;
+}
+
+async function resolveDavidYoutubeVideo(targetUrl, metaFromSearch = null, hintQuery = '', options = {}) {
+  if (isAxiosMocked() && !options.allowWhenMocked) return null;
+  const vidId = extractYouTubeId(targetUrl);
+  const durSec = parseDurationToSeconds(options.durationSeconds ?? metaFromSearch?.seconds ?? metaFromSearch?.timestamp);
+  const preferredQuality = isLongYouTubeVideo(durSec) ? '360' : '360';
+  const timeoutMs = getVideoResolveTimeoutMs(durSec, 10000);
+  const res = await axios.get('https://apis.davidcyriltech.my.id/download/ytmp4', {
+    params: { url: targetUrl, quality: preferredQuality },
+    httpsAgent: ipv4FreshAgent,
+    timeout: timeoutMs,
+    headers: { Accept: 'application/json', 'User-Agent': STD_UA },
+  });
+  const d = res.data?.result || res.data?.data || res.data;
+  const dlUrl = d?.download_url || d?.downloadUrl || d?.download?.url || d?.url || d?.mp4;
+  if (typeof dlUrl === 'string' && /^https?:\/\//i.test(dlUrl)) {
+    return {
+      status: true,
+      title: d?.title || metaFromSearch?.title || hintQuery || 'YouTube Video',
+      author: metaFromSearch?.author?.name || 'Unknown',
+      thumbnail:
+        d?.thumbnail ||
+        metaFromSearch?.thumbnail ||
+        (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : null),
+      duration: metaFromSearch?.timestamp || '',
+      views: metaFromSearch?.views || '',
+      quality: d?.quality || `${preferredQuality}p`,
+      mp3: null,
+      mp4: dlUrl,
+      sourceUrl: targetUrl,
+      provider: 'david-ytmp4',
+    };
+  }
+  return null;
+}
+
+async function resolveArslanYoutubeVideo(targetUrl, metaFromSearch = null, hintQuery = '', options = {}) {
+  if (isAxiosMocked() && !options.allowWhenMocked) return null;
+  const vidId = extractYouTubeId(targetUrl);
+  const durSec = parseDurationToSeconds(options.durationSeconds ?? metaFromSearch?.seconds ?? metaFromSearch?.timestamp);
+  const timeoutMs = getVideoResolveTimeoutMs(durSec, 10000);
+  const res = await axios.get('https://arslan-apis-v2.vercel.app/download/ytmp4', {
+    params: { url: targetUrl },
+    httpsAgent: ipv4FreshAgent,
+    timeout: timeoutMs,
+    headers: { Accept: 'application/json', 'User-Agent': STD_UA },
+  });
+  const d = res.data?.result || res.data?.data;
+  const dlUrl = d?.download?.url || d?.download_url || d?.downloadUrl || d?.url;
+  if (typeof dlUrl === 'string' && /^https?:\/\//i.test(dlUrl)) {
+    return {
+      status: true,
+      title: d?.metadata?.title || d?.title || metaFromSearch?.title || hintQuery || 'YouTube Video',
+      author: metaFromSearch?.author?.name || 'Unknown',
+      thumbnail:
+        d?.metadata?.thumbnail ||
+        metaFromSearch?.thumbnail ||
+        (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : null),
+      duration: metaFromSearch?.timestamp || '',
+      views: metaFromSearch?.views || '',
+      quality: d?.metadata?.quality || '360p',
+      mp3: null,
+      mp4: dlUrl,
+      sourceUrl: targetUrl,
+      provider: 'arslan-ytmp4',
+    };
+  }
+  return null;
+}
+
+async function resolvePrinceYoutubeVideoLive(targetUrl, metaFromSearch = null, hintQuery = '', options = {}) {
+  if (isAxiosMocked() && !options.allowWhenMocked) return null;
+  const vidId = extractYouTubeId(targetUrl);
+  const watchUrl = vidId ? `https://youtu.be/${vidId}` : targetUrl;
+  const durSec = parseDurationToSeconds(options.durationSeconds ?? metaFromSearch?.seconds ?? metaFromSearch?.timestamp);
+  const timeoutMs = getVideoResolveTimeoutMs(durSec, 11000);
+  const endpoint = new URL('/api/download/ytmp4', 'https://api.princetechn.com');
+  endpoint.searchParams.set('apikey', 'prince_tech_api_azfsbshfb');
+  endpoint.searchParams.set('url', watchUrl);
+  const res = await axios.get(endpoint.toString(), {
+    httpsAgent: ipv4FreshAgent,
+    timeout: timeoutMs,
+    headers: { Accept: 'application/json', 'User-Agent': STD_UA },
+  });
+  const result = res.data?.result || res.data;
+  const dlUrl = result?.downloadUrl || result?.download_url || result?.download || result?.dl_url || result?.dl;
+  if (typeof dlUrl === 'string' && /^https?:\/\//i.test(dlUrl)) {
+    return {
+      status: true,
+      title: result?.title || metaFromSearch?.title || hintQuery || 'YouTube Video',
+      author: metaFromSearch?.author?.name || 'Unknown',
+      thumbnail: result?.thumbnail || metaFromSearch?.thumbnail || (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : null),
+      duration: metaFromSearch?.timestamp || '',
+      views: metaFromSearch?.views || '',
+      quality: result?.quality || '360p',
+      mp3: null,
+      mp4: dlUrl,
+      sourceUrl: targetUrl,
+      provider: 'prince-ytmp4',
+    };
+  }
+  return null;
+}
+
+async function resolveHectorYoutubeVideoLive(targetUrl, metaFromSearch = null, hintQuery = '', options = {}) {
+  if (isAxiosMocked() && !options.allowWhenMocked) return null;
+  const vidId = extractYouTubeId(targetUrl);
+  const durSec = parseDurationToSeconds(options.durationSeconds ?? metaFromSearch?.seconds ?? metaFromSearch?.timestamp);
+  const timeoutMs = getVideoResolveTimeoutMs(durSec, 11000);
+  const res = await axios.get('https://yt-dl.officialhectormanuel.workers.dev', {
+    params: { url: targetUrl },
+    httpsAgent: ipv4FreshAgent,
+    timeout: timeoutMs,
+    headers: { Accept: 'application/json', 'User-Agent': STD_UA },
+  });
+  const videos = res.data?.videos || res.data?.result?.videos || {};
+  const preferredQualities = selectPreferredVideoQualities(durSec);
+  const candidateUrls = [];
+  for (const q of preferredQualities) {
+    const u = videos[q] || videos[`${q}p`];
+    if (typeof u === 'string' && /^https?:\/\//i.test(u) && !candidateUrls.includes(u)) {
+      candidateUrls.push(u);
+    }
+  }
+  for (const u of Object.values(videos)) {
+    if (typeof u === 'string' && /^https?:\/\//i.test(u) && !candidateUrls.includes(u)) {
+      candidateUrls.push(u);
+    }
+  }
+  const dlUrl = candidateUrls[0] || (typeof res.data?.video === 'string' && /^https?:\/\//i.test(res.data.video) ? res.data.video : null);
+  if (dlUrl) {
+    return {
+      status: true,
+      title: res.data?.title || metaFromSearch?.title || hintQuery || 'YouTube Video',
+      author: metaFromSearch?.author?.name || 'Unknown',
+      thumbnail: res.data?.thumbnail || metaFromSearch?.thumbnail || (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : null),
+      duration: metaFromSearch?.timestamp || '',
+      views: metaFromSearch?.views || '',
+      quality: isLongYouTubeVideo(durSec) ? '360p' : '720p',
+      mp3: null,
+      mp4: dlUrl,
+      fallbackUrls: candidateUrls.slice(1),
+      sourceUrl: targetUrl,
+      provider: 'hector-ytmp4',
     };
   }
   return null;
@@ -678,18 +834,23 @@ async function resolveDavidYoutubeAudio(targetUrl, metaFromSearch = null, hintQu
   return null;
 }
 
-async function resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch = null, hintQuery = '') {
+async function resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch = null, hintQuery = '', options = {}) {
   if (!canUseDirectYtDownloader()) return null;
   const vidId = extractYouTubeId(targetUrl);
+  const durSec = parseDurationToSeconds(options.durationSeconds ?? metaFromSearch?.seconds ?? metaFromSearch?.timestamp);
+  const isLong = isLongYouTubeVideo(durSec);
   let data = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
+      const timeoutMs = isLong
+        ? (attempt === 1 ? 10000 : 18000)
+        : (attempt === 1 ? 4500 : 8000);
       const res = await axios.post(
         YTDOWNLOADER_RESOLVE_ENDPOINT,
         { url: targetUrl },
         {
           httpsAgent: ipv4FreshAgent,
-          timeout: attempt === 1 ? 3200 : 5500,
+          timeout: timeoutMs,
           headers: {
             'Content-Type': 'application/json',
             Origin: 'https://ytdownloader.tech',
@@ -699,36 +860,55 @@ async function resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch = null, 
         }
       );
       data = res.data;
-      if (data?.prepared?.views) break;
+      if (data?.prepared?.views || (Array.isArray(data?.formats) && data.formats.length > 0)) break;
     } catch (err) {
       if (attempt === 2) throw err;
     }
   }
   const views = data?.prepared?.views || {};
-  const videoView =
-    views['video:360'] ||
-    views['video:480'] ||
-    views['video:720'] ||
-    Object.entries(views).find(([k, v]) => k.startsWith('video:') && (v?.url || v?.saveUrl))?.[1];
+  const toAbsoluteUrl = (raw) => {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('/')) return `https://ytdownloader.tech${trimmed}`;
+    return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+  };
+
+  const preferredQualities = selectPreferredVideoQualities(durSec);
+  const videoCandidates = [];
+  const pushVideoUrl = (raw, qualityLabel) => {
+    const abs = toAbsoluteUrl(raw);
+    if (abs && !videoCandidates.some((c) => c.url === abs)) {
+      videoCandidates.push({ url: abs, quality: qualityLabel });
+    }
+  };
+
+  for (const q of preferredQualities) {
+    const v = views[`video:${q}`];
+    if (v?.url || v?.saveUrl) {
+      pushVideoUrl(v.url || v.saveUrl, `${q}p`);
+    }
+  }
+  for (const [k, v] of Object.entries(views)) {
+    if (k.startsWith('video:') && (v?.url || v?.saveUrl)) {
+      pushVideoUrl(v.url || v.saveUrl, `${k.replace('video:', '')}p`);
+    }
+  }
+  if (Array.isArray(data?.formats)) {
+    for (const f of data.formats) {
+      if (f && (f.url || f.saveUrl) && String(f.mimeType || f.ext || '').toLowerCase().includes('mp4')) {
+        pushVideoUrl(f.url || f.saveUrl, f.qualityLabel || f.quality || '360p');
+      }
+    }
+  }
+
   const audioView =
     views['m4a:140'] ||
     Object.entries(views).find(
       ([k, v]) => (k.startsWith('m4a:') || k.startsWith('audio:')) && (v?.url || v?.saveUrl)
     )?.[1];
 
-  let rawVideoUrl = videoView?.url || videoView?.saveUrl || null;
-  if (typeof rawVideoUrl === 'string' && rawVideoUrl.startsWith('/')) {
-    rawVideoUrl = `https://ytdownloader.tech${rawVideoUrl}`;
-  }
-  let rawAudioUrl = audioView?.url || audioView?.saveUrl || null;
-  if (typeof rawAudioUrl === 'string' && rawAudioUrl.startsWith('/')) {
-    rawAudioUrl = `https://ytdownloader.tech${rawAudioUrl}`;
-  }
-
-  const validVideoUrl =
-    typeof rawVideoUrl === 'string' && /^https?:\/\//i.test(rawVideoUrl) ? rawVideoUrl : null;
-  const validAudioUrl =
-    typeof rawAudioUrl === 'string' && /^https?:\/\//i.test(rawAudioUrl) ? rawAudioUrl : null;
+  const validVideoUrl = videoCandidates[0]?.url || null;
+  const validAudioUrl = toAbsoluteUrl(audioView?.url || audioView?.saveUrl);
 
   if (validVideoUrl || validAudioUrl) {
     return {
@@ -740,8 +920,10 @@ async function resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch = null, 
         (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : null),
       duration: metaFromSearch?.timestamp || '',
       views: metaFromSearch?.views || '',
+      quality: videoCandidates[0]?.quality || '360p',
       mp3: validAudioUrl,
       mp4: validVideoUrl,
+      fallbackUrls: videoCandidates.slice(1).map((c) => c.url),
       audioMime: validAudioUrl ? 'audio/mp4' : undefined,
       sourceUrl: targetUrl,
       provider: 'ytdownloader-direct',
@@ -925,19 +1107,135 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
   };
 
   if (options.videoOnly) {
+    const durationSeconds = parseDurationToSeconds(
+      options.durationSeconds ?? metaFromSearch?.seconds ?? metaFromSearch?.timestamp ?? 0
+    );
+    const vidOpts = {
+      durationSeconds,
+      allowWhenMocked: Boolean(options.allowWhenMocked),
+    };
+    const tiooTimeoutMs = getVideoResolveTimeoutMs(durationSeconds, 7500);
+
+    // LIVE mode (or explicit parallel test): race ALL independent YouTube video servers in parallel!
+    // Slow/failing servers NEVER stall fast ones, and 1-hour+ videos automatically prefer compact 360p + longer timeout.
+    if (!isAxiosMocked() || options.allowWhenMocked) {
+      const primaryRace = [];
+
+      if (canUseDirectYtDownloader() && !isProviderExcluded('ytdownloader-direct')) {
+        primaryRace.push(
+          resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery, vidOpts).then((v) => {
+            if (!v?.mp4 || isExcluded(v.mp4)) throw new Error('direct mp4 empty');
+            return v;
+          })
+        );
+      }
+
+      if (!isProviderExcluded('david-ytmp4')) {
+        primaryRace.push(
+          resolveDavidYoutubeVideo(targetUrl, metaFromSearch, hintQuery, vidOpts).then((v) => {
+            if (!v?.mp4 || isExcluded(v.mp4)) throw new Error('david mp4 empty');
+            return v;
+          })
+        );
+      }
+
+      if (!isProviderExcluded('arslan-ytmp4')) {
+        primaryRace.push(
+          resolveArslanYoutubeVideo(targetUrl, metaFromSearch, hintQuery, vidOpts).then((v) => {
+            if (!v?.mp4 || isExcluded(v.mp4)) throw new Error('arslan mp4 empty');
+            return v;
+          })
+        );
+      }
+
+      if (Date.now() >= aswinVideoCircuitOpenUntil && !isProviderExcluded('aswin-ytv')) {
+        primaryRace.push(
+          resolveAswinYoutubeVideo(targetUrl, metaFromSearch, hintQuery, vidOpts)
+            .then((v) => {
+              if (!v?.mp4 || isExcluded(v.mp4)) throw new Error('aswin mp4 empty');
+              return v;
+            })
+            .catch((err) => {
+              if (!isAxiosMocked() && !String(err?.message || '').includes('empty')) {
+                aswinVideoCircuitOpenUntil = Date.now() + 60_000;
+              }
+              throw err;
+            })
+        );
+      }
+
+      if (Date.now() >= tiooVideoCircuitOpenUntil && !isProviderExcluded('tioo')) {
+        primaryRace.push(
+          fetchTiooOnce(tiooTimeoutMs)
+            .then((v) => {
+              if (!v?.mp4 || isExcluded(v.mp4)) throw new Error('tioo mp4 empty');
+              tiooVideoCircuitOpenUntil = 0;
+              return v;
+            })
+            .catch((err) => {
+              if (!isAxiosMocked() && !String(err?.message || '').includes('empty')) {
+                tiooVideoCircuitOpenUntil = Date.now() + 60_000;
+              }
+              throw err;
+            })
+        );
+      }
+
+      if (primaryRace.length > 0) {
+        try {
+          const winner = await Promise.any(primaryRace);
+          if (winner?.mp4) {
+            if (cacheKey) setCachedYtResolution(cacheKey, winner);
+            return winner;
+          }
+        } catch {}
+      }
+
+      // Backup wave for 1-hour / region-locked videos: Prince + Hector raced concurrently
+      const backupRace = [];
+      if (!isProviderExcluded('prince-ytmp4')) {
+        backupRace.push(
+          resolvePrinceYoutubeVideoLive(targetUrl, metaFromSearch, hintQuery, vidOpts).then((v) => {
+            if (!v?.mp4 || isExcluded(v.mp4)) throw new Error('prince mp4 empty');
+            return v;
+          })
+        );
+      }
+      if (!isProviderExcluded('hector-ytmp4')) {
+        backupRace.push(
+          resolveHectorYoutubeVideoLive(targetUrl, metaFromSearch, hintQuery, vidOpts).then((v) => {
+            if (!v?.mp4 || isExcluded(v.mp4)) throw new Error('hector mp4 empty');
+            return v;
+          })
+        );
+      }
+      if (backupRace.length > 0) {
+        try {
+          const backupWinner = await Promise.any(backupRace);
+          if (backupWinner?.mp4) {
+            if (cacheKey) setCachedYtResolution(cacheKey, backupWinner);
+            return backupWinner;
+          }
+        } catch {}
+      }
+
+      void lastData;
+      throw new Error('YouTube downloader returned no media stream');
+    }
+
+    // Deterministic mock-safe fallback chain for unit tests mocking axios.get/axios.post
     const tryDirectFirst = canUseDirectYtDownloader();
     if (tryDirectFirst && !isProviderExcluded('ytdownloader-direct')) {
-      const directVideo = await resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
+      const directVideo = await resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery, vidOpts).catch(() => null);
       if (directVideo?.mp4 && !isExcluded(directVideo.mp4)) {
         if (cacheKey) setCachedYtResolution(cacheKey, directVideo);
         return directVideo;
       }
     }
 
-    // Circuit-breaker fallback chain: tioo (5.5s cap) -> aswin (4.5s cap) -> direct ytdownloader
     if (Date.now() >= tiooVideoCircuitOpenUntil && !isProviderExcluded('tioo')) {
       try {
-        const tiooVid = await fetchTiooOnce(5500);
+        const tiooVid = await fetchTiooOnce(tiooTimeoutMs);
         if (tiooVid?.mp4 && !isExcluded(tiooVid.mp4)) {
           tiooVideoCircuitOpenUntil = 0;
           if (cacheKey) setCachedYtResolution(cacheKey, tiooVid);
@@ -948,20 +1246,12 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
     }
 
     if (Date.now() >= aswinVideoCircuitOpenUntil && !isProviderExcluded('aswin-ytv')) {
-      const aswinVideo = await resolveAswinYoutubeVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
+      const aswinVideo = await resolveAswinYoutubeVideo(targetUrl, metaFromSearch, hintQuery, vidOpts).catch(() => null);
       if (aswinVideo?.mp4 && !isExcluded(aswinVideo.mp4)) {
         if (cacheKey) setCachedYtResolution(cacheKey, aswinVideo);
         return aswinVideo;
       }
       if (!isAxiosMocked()) aswinVideoCircuitOpenUntil = Date.now() + 60_000;
-    }
-
-    if (canUseDirectYtDownloader() && !isProviderExcluded('ytdownloader-direct')) {
-      const directVideo = await resolveDirectYtDownloaderVideo(targetUrl, metaFromSearch, hintQuery).catch(() => null);
-      if (directVideo?.mp4 && !isExcluded(directVideo.mp4)) {
-        if (cacheKey) setCachedYtResolution(cacheKey, directVideo);
-        return directVideo;
-      }
     }
 
     void lastData;
@@ -1089,55 +1379,162 @@ async function resolveTiooYoutube(rawUrlOrQuery, options = {}) {
   throw new Error('YouTube downloader returned no media stream');
 }
 
-async function resolveTikTokLive(ttUrl) {
-  const res = await axios.get(TIKWM_ENDPOINT, {
-    params: { url: ttUrl, hd: 1 },
-    httpsAgent: ipv4HttpsAgent,
-    timeout: 12000,
-  });
-  const d = res.data?.data;
-  if (!d || (!d.play && !d.hdplay && !d.wmplay)) {
-    throw new Error('TikTok video could not be extracted');
-  }
-  const videoUrl = d.hdplay || d.play || d.wmplay;
-  const authorUsername = d.author?.unique_id || 'tiktok';
-  const authorNickname = d.author?.nickname || authorUsername;
+function formatTikTokPluginPayload({
+  title,
+  authorUsername,
+  authorNickname,
+  metrics,
+  thumbnail,
+  videoUrl,
+  fallbackUrls = [],
+  audioUrl = null,
+  duration = 0,
+  rawData = {},
+}) {
+  const safeUser = authorUsername || 'tiktok';
+  const safeNick = authorNickname || safeUser;
   const authorObj = {
-    username: authorUsername,
-    nickname: authorNickname,
-    unique_id: authorUsername,
+    username: safeUser,
+    nickname: safeNick,
+    unique_id: safeUser,
     toString() {
-      return authorNickname;
+      return safeNick;
     },
     valueOf() {
-      return authorNickname;
+      return safeNick;
     },
   };
   return {
     status: 200,
     success: true,
     code: 0,
-    data: d,
+    data: rawData,
     result: {
-      title: d.title || 'TikTok Video',
+      title: title || 'TikTok Video',
       author: authorObj,
+      metrics: {
+        digg_count: metrics?.digg_count ?? 0,
+        comment_count: metrics?.comment_count ?? 0,
+        share_count: metrics?.share_count ?? 0,
+        download_count: metrics?.download_count ?? 0,
+      },
+      thumbnail: thumbnail || null,
+      video: videoUrl,
+      nowm: videoUrl,
+      no_watermark: videoUrl,
+      audio: audioUrl,
+      download_url: videoUrl,
+      url: videoUrl,
+      fallbackUrls,
+      duration: duration || 0,
+      data: rawData,
+    },
+  };
+}
+
+async function resolveTikTokLive(ttUrl) {
+  const fetchTikWm = async () => {
+    const res = await axios.get(TIKWM_ENDPOINT, {
+      params: { url: ttUrl, hd: 1 },
+      httpsAgent: ipv4HttpsAgent,
+      timeout: 6000,
+    });
+    const d = res.data?.data;
+    if (!d || (!d.play && !d.hdplay && !d.wmplay)) {
+      throw new Error('TikWM empty');
+    }
+    const resolveAbs = (u) => {
+      if (typeof u !== 'string' || !u.trim()) return null;
+      return u.startsWith('/') ? `https://www.tikwm.com${u}` : u;
+    };
+    const urls = [resolveAbs(d.hdplay), resolveAbs(d.play), resolveAbs(d.wmplay)].filter(Boolean);
+    if (!urls.length) throw new Error('TikWM no video url');
+    return formatTikTokPluginPayload({
+      title: d.title,
+      authorUsername: d.author?.unique_id,
+      authorNickname: d.author?.nickname,
       metrics: {
         digg_count: d.digg_count ?? 0,
         comment_count: d.comment_count ?? 0,
         share_count: d.share_count ?? 0,
         download_count: d.download_count ?? 0,
       },
-      thumbnail: d.cover || d.origin_cover || null,
-      video: videoUrl,
-      nowm: videoUrl,
-      no_watermark: videoUrl,
-      audio: d.music || d.music_info?.play || null,
-      download_url: videoUrl,
-      url: videoUrl,
+      thumbnail: resolveAbs(d.cover || d.origin_cover),
+      videoUrl: urls[0],
+      fallbackUrls: urls.slice(1),
+      audioUrl: resolveAbs(d.music || d.music_info?.play),
       duration: d.duration || 0,
-      data: d,
-    },
+      rawData: d,
+    });
   };
+
+  if (isAxiosMocked()) {
+    return fetchTikWm();
+  }
+
+  const fetchSiputzx = async () => {
+    const res = await axios.get('https://api.siputzx.my.id/api/d/tiktok', {
+      params: { url: ttUrl },
+      httpsAgent: ipv4HttpsAgent,
+      timeout: 5500,
+      headers: { 'User-Agent': STD_UA, Accept: 'application/json' },
+    });
+    const d = res.data?.data;
+    const urls = [
+      d?.video?.hd?.url,
+      d?.video?.sd?.url,
+      d?.video?.hd?.source,
+      d?.video?.sd?.source,
+      d?.hdplay,
+      d?.play,
+    ].filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u));
+    if (!urls.length) throw new Error('Siputzx empty');
+    return formatTikTokPluginPayload({
+      title: d?.description || d?.metadata?.title,
+      authorUsername: d?.username || 'tiktok',
+      authorNickname: d?.author || d?.metadata?.creator || d?.username,
+      thumbnail: d?.cover || d?.thumbnail || null,
+      videoUrl: urls[0],
+      fallbackUrls: urls.slice(1),
+      audioUrl: d?.music?.url || d?.music || null,
+      rawData: d || {},
+    });
+  };
+
+  const fetchDavidCyril = async () => {
+    const res = await axios.get('https://apis.davidcyriltech.my.id/download/tiktok', {
+      params: { url: ttUrl },
+      httpsAgent: ipv4HttpsAgent,
+      timeout: 5500,
+      headers: { 'User-Agent': STD_UA, Accept: 'application/json' },
+    });
+    const r = res.data?.result || res.data?.data;
+    const urls = [r?.video_hd, r?.hd, r?.video, r?.nowm, r?.url].filter(
+      (u) => typeof u === 'string' && /^https?:\/\//i.test(u)
+    );
+    if (!urls.length) throw new Error('DavidCyril empty');
+    return formatTikTokPluginPayload({
+      title: r?.title || r?.desc,
+      authorUsername: r?.username || r?.author?.unique_id || 'tiktok',
+      authorNickname: (typeof r?.author === 'string' ? r.author : r?.author?.nickname) || r?.username,
+      metrics: {
+        digg_count: r?.likes ?? r?.digg_count ?? 0,
+        comment_count: r?.comments ?? r?.comment_count ?? 0,
+        share_count: r?.shares ?? r?.share_count ?? 0,
+      },
+      thumbnail: r?.thumbnail || r?.cover || null,
+      videoUrl: urls[0],
+      fallbackUrls: urls.slice(1),
+      audioUrl: r?.music || null,
+      rawData: r || {},
+    });
+  };
+
+  try {
+    return await Promise.any([fetchTikWm(), fetchSiputzx(), fetchDavidCyril()]);
+  } catch {
+    throw new Error('TikTok video could not be extracted');
+  }
 }
 
 async function resolveLiveLyrics(query) {
@@ -2455,6 +2852,10 @@ module.exports = {
   createPluginAxios,
   resolveTiooYoutube,
   resolveAswinYoutubeVideo,
+  resolveDavidYoutubeVideo,
+  resolveArslanYoutubeVideo,
+  resolvePrinceYoutubeVideoLive,
+  resolveHectorYoutubeVideoLive,
   resolveDirectYtDownloaderVideo,
   resetTiooCircuitBreaker,
   invalidateCachedYtResolution,

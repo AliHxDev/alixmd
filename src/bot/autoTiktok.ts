@@ -809,7 +809,7 @@ async function resolveViaDavidCyril(url: string): Promise<TikTokResolvedMedia | 
       params: { url },
       httpAgent: ipv4HttpAgent,
       httpsAgent: ipv4HttpsAgent,
-      timeout: 8000,
+      timeout: 5500,
       headers: { 'User-Agent': TIKTOK_USER_AGENT, Accept: 'application/json' },
     });
     return parseDavidCyrilTikTokResponse(data, url);
@@ -881,7 +881,7 @@ async function resolveViaSiputzx(url: string): Promise<TikTokResolvedMedia | nul
       params: { url },
       httpAgent: ipv4HttpAgent,
       httpsAgent: ipv4HttpsAgent,
-      timeout: 7500,
+      timeout: 5500,
       headers: { 'User-Agent': TIKTOK_USER_AGENT, Accept: 'application/json' },
     });
     return parseSiputzxResponse(data, url);
@@ -891,7 +891,7 @@ async function resolveViaSiputzx(url: string): Promise<TikTokResolvedMedia | nul
 }
 
 /**
- * Provider 3: TikWM Official (POST hd=1 with host fallback & 1.2s retry if 1-req/sec rate-limit hits)
+ * Provider 3: TikWM Official (POST hd=1 with mirror host fallback & fast retry on 1-req/sec limit)
  */
 async function resolveViaTikWM(url: string): Promise<TikTokResolvedMedia | null> {
   const hosts = ['https://www.tikwm.com', 'https://api.tikwm.com'];
@@ -902,7 +902,7 @@ async function resolveViaTikWM(url: string): Promise<TikTokResolvedMedia | null>
       const { data } = await axios.post(`${host}/api/`, body.toString(), {
         httpAgent: ipv4HttpAgent,
         httpsAgent: ipv4HttpsAgent,
-        timeout: 9000,
+        timeout: attempt === 0 ? 5500 : 6500,
         headers: {
           'User-Agent': TIKTOK_USER_AGENT,
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -912,9 +912,9 @@ async function resolveViaTikWM(url: string): Promise<TikTokResolvedMedia | null>
       if (data?.code === 0 && data?.data) {
         return parseTikWMData(data.data, url, 'tikwm', host);
       }
-      // Free API 1 req/sec rate limit — pause briefly once and retry on mirror host
+      // Free API 1 req/sec rate limit — brief retry on mirror host
       if (attempt === 0 && String(data?.msg || '').toLowerCase().includes('limit')) {
-        await new Promise((r) => setTimeout(r, 1200));
+        await new Promise((r) => setTimeout(r, 450));
         continue;
       }
       return null;
@@ -935,7 +935,7 @@ async function resolveViaSSSTik(url: string): Promise<TikTokResolvedMedia | null
     const { data } = await axios.post('https://ssstik.io/abc?url=dl', body.toString(), {
       httpAgent: ipv4HttpAgent,
       httpsAgent: ipv4HttpsAgent,
-      timeout: 10000,
+      timeout: 6500,
       headers: {
         'User-Agent': TIKTOK_USER_AGENT,
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
@@ -1003,7 +1003,10 @@ async function resolveViaRuhendScraper(url: string): Promise<TikTokResolvedMedia
     const mod = require('ruhend-scraper');
     const ttdl = mod?.ttdl;
     if (typeof ttdl !== 'function') return null;
-    const res = await ttdl(url);
+    const res = await Promise.race([
+      ttdl(url),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 6500)),
+    ]);
     return parseRuhendResponse(res, url);
   } catch {
     return null;
@@ -1027,7 +1030,7 @@ async function fetchMediaBuffer(
     responseType: 'arraybuffer',
     httpAgent: ipv4HttpAgent,
     httpsAgent: ipv4HttpsAgent,
-    timeout: 22000,
+    timeout: 14000,
     maxContentLength: maxBytes,
     maxBodyLength: maxBytes,
     headers,
@@ -1120,84 +1123,214 @@ export async function downloadTikTokImageBuffer(imageUrl: string): Promise<Buffe
   return null;
 }
 
+const tikTokMediaCache = new Map<string, { at: number; media: TikTokResolvedMedia }>();
+const TIKTOK_CACHE_TTL_MS = 2 * 60 * 1000;
+
+function getCachedTikTokMedia(url: string): TikTokResolvedMedia | null {
+  const entry = tikTokMediaCache.get(url);
+  if (!entry) return null;
+  if (Date.now() - entry.at > TIKTOK_CACHE_TTL_MS) {
+    tikTokMediaCache.delete(url);
+    return null;
+  }
+  return entry.media;
+}
+
+function setCachedTikTokMedia(url: string, media: TikTokResolvedMedia): void {
+  if (!url || !media) return;
+  if (tikTokMediaCache.size >= 60) {
+    const oldest = tikTokMediaCache.keys().next().value;
+    if (oldest) tikTokMediaCache.delete(oldest);
+  }
+  tikTokMediaCache.set(url, { at: Date.now(), media });
+}
+
+export interface TikTokProviderEntry {
+  name: string;
+  fn: (u: string) => Promise<TikTokResolvedMedia | null>;
+}
+
+function hasPlayableMedia(m: TikTokResolvedMedia | null | undefined): m is TikTokResolvedMedia {
+  return Boolean(m && (m.hdUrl || m.sdUrl || (m.images && m.images.length > 0)));
+}
+
 /**
- * Legacy helper returning first resolved metadata (kept exported for compatibility).
+ * Pure parallel TikTok provider racer:
+ * Launches all providers concurrently and immediately downloads from whichever resolves FIRST.
+ * If that winner's CDN download fails, falls back to the remaining already-settled providers
+ * in the same batch with ZERO extra API wait! Slideshow images are downloaded in parallel.
+ */
+export async function raceTikTokProvidersAndDownload(
+  providers: TikTokProviderEntry[],
+  url: string,
+  helpers?: {
+    downloadVideo?: (media: TikTokResolvedMedia) => Promise<DownloadedTikTokVideo>;
+    downloadImage?: (imgUrl: string) => Promise<Buffer | null>;
+  }
+): Promise<AutoTikTokDownloadResult> {
+  const downloadVideo = helpers?.downloadVideo || downloadTikTokVideoWithFallback;
+  const downloadImage = helpers?.downloadImage || downloadTikTokImageBuffer;
+  const errors: string[] = [];
+
+  const attemptDownload = async (media: TikTokResolvedMedia): Promise<AutoTikTokDownloadResult> => {
+    if (media.images && media.images.length > 0 && !media.hdUrl && !media.sdUrl) {
+      const fetched = await Promise.all(
+        media.images.slice(0, MAX_SLIDESHOW_IMAGES).map((imgUrl) => downloadImage(imgUrl))
+      );
+      const downloadedImages = fetched.filter((b): b is Buffer => Boolean(b));
+      if (downloadedImages.length > 0) {
+        return { kind: 'slideshow', media, images: downloadedImages };
+      }
+      throw new Error('slideshow images failed');
+    }
+    const video = await downloadVideo(media);
+    return { kind: 'video', media, video };
+  };
+
+  // Start every provider in parallel — slow/dead providers NEVER block fast ones!
+  const tasks = providers.map((provider) =>
+    Promise.resolve()
+      .then(() => provider.fn(url))
+      .then((media) => {
+        if (!hasPlayableMedia(media)) {
+          throw new Error(`${provider.name}: no media`);
+        }
+        return { name: provider.name, media };
+      })
+      .catch((err: any) => {
+        const msg = `${provider.name}: ${String(err?.message || err).slice(0, 80)}`;
+        errors.push(msg);
+        throw new Error(msg);
+      })
+  );
+
+  // Race every resolved provider end-to-end: as soon as ANY provider resolves AND its media downloads cleanly, return immediately!
+  const endToEndTasks = tasks.map((taskPromise) =>
+    taskPromise.then(async ({ name, media }) => {
+      try {
+        return await attemptDownload(media);
+      } catch (err: any) {
+        const msg = `${name}: ${String(err?.message || err).slice(0, 80)}`;
+        errors.push(msg);
+        throw new Error(msg);
+      }
+    })
+  );
+
+  try {
+    return await Promise.any(endToEndTasks);
+  } catch {
+    throw new Error(errors.length > 0 ? errors.join(' | ') : 'no providers resolved');
+  }
+}
+
+/**
+ * Fast parallel metadata resolver (kept exported for compatibility).
  */
 export async function resolveTikTokMedia(rawUrl: string): Promise<TikTokResolvedMedia> {
-  const expandedUrl = await expandTikTokShortUrl(rawUrl);
-  const providers: Array<() => Promise<TikTokResolvedMedia | null>> = [
-    () => resolveViaSiputzx(expandedUrl),
-    () => resolveViaDavidCyril(expandedUrl),
-    () => resolveViaTikWM(expandedUrl),
-    () => resolveViaRuhendScraper(expandedUrl),
-    () => resolveViaSSSTik(expandedUrl),
+  const cached = getCachedTikTokMedia(rawUrl);
+  if (cached) return cached;
+
+  const fastProviders: TikTokProviderEntry[] = [
+    { name: 'tikwm', fn: resolveViaTikWM },
+    { name: 'siputzx', fn: resolveViaSiputzx },
+    { name: 'davidcyril', fn: resolveViaDavidCyril },
+    { name: 'ssstik', fn: resolveViaSSSTik },
   ];
 
-  for (const runProvider of providers) {
-    try {
-      const result = await runProvider();
-      if (result && (result.hdUrl || result.sdUrl || (result.images && result.images.length > 0))) {
-        return result;
-      }
-    } catch {
-      // Continue to next provider
-    }
-  }
+  try {
+    const winner = await Promise.any(
+      fastProviders.map((p) =>
+        p.fn(rawUrl).then((m) => {
+          if (!hasPlayableMedia(m)) throw new Error(`${p.name}: empty`);
+          return m;
+        })
+      )
+    );
+    setCachedTikTokMedia(rawUrl, winner);
+    return winner;
+  } catch {}
+
+  const expandedUrl = await expandTikTokShortUrl(rawUrl);
+  const backupProviders: TikTokProviderEntry[] =
+    expandedUrl !== rawUrl
+      ? [...fastProviders, { name: 'ruhend-scraper', fn: resolveViaRuhendScraper }]
+      : [{ name: 'ruhend-scraper', fn: resolveViaRuhendScraper }];
+
+  try {
+    const backup = await Promise.any(
+      backupProviders.map((p) =>
+        p.fn(expandedUrl).then((m) => {
+          if (!hasPlayableMedia(m)) throw new Error(`${p.name}: empty`);
+          return m;
+        })
+      )
+    );
+    setCachedTikTokMedia(rawUrl, backup);
+    return backup;
+  } catch {}
 
   throw new Error('All TikTok HD download providers failed to resolve this link.');
 }
 
 /**
- * Unified VIP Resolve + Verified Download pipeline:
- * Expands short links and tries each live provider end-to-end (resolve metadata + actually download
- * and verify the MP4/photo bytes). If Provider 1's CDN stream returns 403, 515 bytes, or exceeds
- * WhatsApp limits, it seamlessly continues to Provider 2, 3, 4, 5 until verified media is obtained!
+ * Unified VIP Fast Parallel Resolve + Verified Download pipeline:
+ * 1. Immediately races top 4 fast providers (TikWM, Siputzx, DavidCyril, SSSTik) in parallel on rawUrl
+ *    with ZERO blocking pre-wait on short-URL expansion — first valid MP4/slideshow wins in ~1–2s!
+ * 2. Only if all 4 fast providers fail, expands short URLs and tries backup scrapers in parallel.
  */
 export async function resolveAndDownloadTikTok(rawUrl: string): Promise<AutoTikTokDownloadResult> {
-  const expandedUrl = await expandTikTokShortUrl(rawUrl);
-
-  const providers: Array<{ name: string; fn: (u: string) => Promise<TikTokResolvedMedia | null> }> = [
-    { name: 'siputzx', fn: resolveViaSiputzx },
-    { name: 'davidcyril', fn: resolveViaDavidCyril },
-    { name: 'tikwm', fn: resolveViaTikWM },
-    { name: 'ruhend-scraper', fn: resolveViaRuhendScraper },
-    { name: 'ssstik', fn: resolveViaSSSTik },
-  ];
-
-  const errors: string[] = [];
-
-  for (const provider of providers) {
+  // Fast cache hit for repeated links in groups
+  const cached = getCachedTikTokMedia(rawUrl);
+  if (cached) {
     try {
-      let media = await provider.fn(expandedUrl);
-      if (!media && expandedUrl !== rawUrl) {
-        media = await provider.fn(rawUrl);
+      if (cached.images && cached.images.length > 0 && !cached.hdUrl && !cached.sdUrl) {
+        const fetched = await Promise.all(
+          cached.images.slice(0, MAX_SLIDESHOW_IMAGES).map((u) => downloadTikTokImageBuffer(u))
+        );
+        const imgs = fetched.filter((b): b is Buffer => Boolean(b));
+        if (imgs.length > 0) return { kind: 'slideshow', media: cached, images: imgs };
+      } else {
+        const video = await downloadTikTokVideoWithFallback(cached);
+        return { kind: 'video', media: cached, video };
       }
-      if (!media) {
-        errors.push(`${provider.name}: no media`);
-        continue;
-      }
-
-      // Photo slideshow post
-      if (media.images && media.images.length > 0 && !media.hdUrl && !media.sdUrl) {
-        const downloadedImages: Buffer[] = [];
-        for (const imgUrl of media.images) {
-          const buf = await downloadTikTokImageBuffer(imgUrl);
-          if (buf) downloadedImages.push(buf);
-        }
-        if (downloadedImages.length > 0) {
-          return { kind: 'slideshow', media, images: downloadedImages };
-        }
-        errors.push(`${provider.name}: slideshow images failed`);
-        continue;
-      }
-
-      // Video post — verify actual downloadable MP4 bytes before accepting this provider!
-      const video = await downloadTikTokVideoWithFallback(media);
-      return { kind: 'video', media, video };
-    } catch (err: any) {
-      errors.push(`${provider.name}: ${String(err?.message || err).slice(0, 90)}`);
+    } catch {
+      tikTokMediaCache.delete(rawUrl);
     }
   }
 
-  throw new Error(`All 5 TikTok HD providers failed (${errors.join(' | ')})`);
+  const fastProviders: TikTokProviderEntry[] = [
+    { name: 'tikwm', fn: resolveViaTikWM },
+    { name: 'siputzx', fn: resolveViaSiputzx },
+    { name: 'davidcyril', fn: resolveViaDavidCyril },
+    { name: 'ssstik', fn: resolveViaSSSTik },
+  ];
+
+  const allErrors: string[] = [];
+
+  try {
+    const fastResult = await raceTikTokProvidersAndDownload(fastProviders, rawUrl);
+    setCachedTikTokMedia(rawUrl, fastResult.media);
+    return fastResult;
+  } catch (err: any) {
+    allErrors.push(String(err?.message || err));
+  }
+
+  // Backup stage: expand short URL (vt/vm) + try ruhend-scraper (and fast providers on canonical URL if changed)
+  const expandedUrl = await expandTikTokShortUrl(rawUrl);
+  const backupProviders: TikTokProviderEntry[] =
+    expandedUrl !== rawUrl
+      ? [...fastProviders, { name: 'ruhend-scraper', fn: resolveViaRuhendScraper }]
+      : [{ name: 'ruhend-scraper', fn: resolveViaRuhendScraper }];
+
+  try {
+    const backupResult = await raceTikTokProvidersAndDownload(backupProviders, expandedUrl);
+    setCachedTikTokMedia(rawUrl, backupResult.media);
+    return backupResult;
+  } catch (err: any) {
+    allErrors.push(String(err?.message || err));
+  }
+
+  throw new Error(`All 5 TikTok HD providers failed (${allErrors.join(' | ')})`);
 }
+

@@ -14,6 +14,12 @@ const {
   extractYouTubeId,
   normalizeYouTubeUrl,
 } = require('../../utils/ytFallbackAxios');
+const {
+  INLINE_VIDEO_LIMIT_BYTES,
+  MAX_VIDEO_DOCUMENT_BYTES,
+  parseDurationToSeconds,
+  streamVideoToTempFile,
+} = require('../../utils/ytVideoUtils');
 
 const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
 const ipv4FreshAgent = new https.Agent({ family: 4, keepAlive: false });
@@ -47,50 +53,58 @@ function looksLikeMp4Buffer(buf, contentType) {
   return ct.includes('video/');
 }
 
-// Helper: Search YouTube via fast local yt-search (~1.1s), falling back to tioo /yts only if empty
+// Helper: Race yt-search and tioo /yts concurrently for instant search
 async function searchYoutube(query) {
-  try {
-    const search = await Promise.race([
-      yts(query).catch(() => null),
-      new Promise((resolve) => setTimeout(() => resolve(null), 4500)),
-    ]);
-    const top = search?.videos?.[0];
-    if (top?.url) {
+  const ytsTask = Promise.race([
+    yts(query).then((search) => {
+      const top = search?.videos?.[0];
+      if (!top?.url) throw new Error('empty yts');
       return {
         title: top.title || query,
         videoUrl: normalizeYouTubeUrl(top.url),
         author: top.author?.name || 'Unknown',
+        durationSeconds: parseDurationToSeconds(top.seconds ?? top.timestamp),
       };
-    }
-  } catch {}
+    }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('yts timeout')), 4500)),
+  ]);
 
-  const apiUrl = `https://backend1.tioo.eu.org/yts?q=${encodeURIComponent(query)}`;
-  const response = await axios.get(apiUrl, {
+  const tiooTask = axios.get(`https://backend1.tioo.eu.org/yts?q=${encodeURIComponent(query)}`, {
     httpsAgent: ipv4HttpsAgent,
-    timeout: 6000,
+    timeout: 5500,
     headers: { 'User-Agent': STD_UA },
+  }).then((response) => {
+    const data = response.data;
+    if (!data?.status || !data?.videos || data.videos.length === 0) {
+      throw new Error('empty tioo yts');
+    }
+    const topVideo = data.videos[0];
+    return {
+      title: topVideo.title,
+      videoUrl: normalizeYouTubeUrl(topVideo.url),
+      author: topVideo.author?.name || 'Unknown',
+      durationSeconds: parseDurationToSeconds(topVideo.seconds ?? topVideo.timestamp),
+    };
   });
-  const data = response.data;
 
-  if (!data?.status || !data?.videos || data.videos.length === 0) {
+  try {
+    return await Promise.any([ytsTask, tiooTask]);
+  } catch {
     throw new Error('No videos found for your query.');
   }
-
-  const topVideo = data.videos[0];
-  return {
-    title: topVideo.title,
-    videoUrl: normalizeYouTubeUrl(topVideo.url),
-    author: topVideo.author?.name || 'Unknown'
-  };
 }
 
-// Helper: Resolve direct MP4 stream via fast direct IPv4 provider (~310ms) with resilient fallback
-async function downloadYoutube(url, hintTitle = '') {
+// Helper: Resolve direct MP4 stream via parallel multi-provider racing with long-video support
+async function downloadYoutube(url, hintTitle = '', options = {}) {
   const cleanUrl = extractCleanYoutubeUrl(url);
   const yt = await resolveTiooYoutube(cleanUrl, {
     videoOnly: true,
     preferDirectFirst: true,
     queryHint: hintTitle,
+    durationSeconds: options.durationSeconds || 0,
+    bypassCache: Boolean(options.bypassCache),
+    excludeUrls: options.excludeUrls,
+    excludeProviders: options.excludeProviders,
   });
 
   if (!yt?.mp4) {
@@ -99,6 +113,9 @@ async function downloadYoutube(url, hintTitle = '') {
 
   return {
     mp4: yt.mp4,
+    fallbackUrls: Array.isArray(yt.fallbackUrls) ? yt.fallbackUrls : [],
+    provider: yt.provider || 'direct',
+    quality: yt.quality || '360p',
     title: yt.title || hintTitle || 'YouTube Video',
     author: yt.author || 'Unknown',
     thumbnail: yt.thumbnail || null,
@@ -106,15 +123,20 @@ async function downloadYoutube(url, hintTitle = '') {
   };
 }
 
-async function fetchVideoBufferSafe(videoUrl) {
+/**
+ * Memory-safe verified video downloader:
+ * Streams directly to a temp file on disk in live mode (<2 MB RAM even for 1-hour 350MB+ videos!)
+ * and falls back cleanly to in-memory Buffer validation when axios is mocked in tests.
+ */
+async function fetchVideoMediaSafe(videoUrl) {
   let lastErr;
   const isYtDownloaderHost = /ytdownloader\.tech/i.test(String(videoUrl || ''));
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
       const res = await axios.get(videoUrl, {
-        responseType: 'arraybuffer',
+        responseType: 'stream',
         httpsAgent: isYtDownloaderHost || attempt > 1 ? ipv4FreshAgent : ipv4HttpsAgent,
-        timeout: attempt === 1 ? 180000 : 300000,
+        timeout: attempt === 1 ? 45000 : 60000,
         maxContentLength: Infinity,
         maxBodyLength: Infinity,
         headers: {
@@ -123,16 +145,33 @@ async function fetchVideoBufferSafe(videoUrl) {
         },
         validateStatus: (s) => s >= 200 && s < 400,
       });
-      const buf = Buffer.from(res.data);
       const ct = res.headers?.['content-type'] || '';
+      const contentLength = Number(res.headers?.['content-length'] || 0);
+      if (contentLength > MAX_VIDEO_DOCUMENT_BYTES) {
+        try { res.data?.destroy?.(); } catch {}
+        throw new Error('Video file exceeds WhatsApp 1.9 GB upload limit.');
+      }
+
+      if (res.data && typeof res.data.pipe === 'function') {
+        return await streamVideoToTempFile(res.data, ct, {
+          maxBytes: MAX_VIDEO_DOCUMENT_BYTES,
+        });
+      }
+
+      const buf = Buffer.isBuffer(res.data) ? res.data : Buffer.from(res.data);
       if (!looksLikeMp4Buffer(buf, ct)) {
         throw new Error('Upstream returned invalid or empty video stream');
       }
-      return buf;
+      return {
+        buffer: buf,
+        filePath: null,
+        sizeBytes: buf.length,
+        cleanup: () => {},
+      };
     } catch (err) {
       lastErr = err;
       const status = err?.response?.status;
-      if (status === 404 || status === 403 || status === 410 || /Unexpected URL|invalid or HTML|invalid or empty/i.test(String(err?.message || ''))) break;
+      if (status === 404 || status === 403 || status === 410 || /Unexpected URL|invalid or HTML|invalid or empty|WhatsApp 1\.9 GB/i.test(String(err?.message || ''))) break;
     }
   }
   throw lastErr || new Error('Failed to download video buffer');
@@ -154,10 +193,11 @@ module.exports = {
     }
 
     try {
-      await react('⏳');
+      react('⏳').catch(() => {});
 
       let videoInfo;
       let targetWatchUrl = '';
+      let durationSeconds = 0;
 
       if (isYoutubeUrl(input)) {
         targetWatchUrl = extractCleanYoutubeUrl(input);
@@ -165,7 +205,8 @@ module.exports = {
       } else {
         const searchInfo = await searchYoutube(input);
         targetWatchUrl = searchInfo.videoUrl;
-        videoInfo = await downloadYoutube(targetWatchUrl, searchInfo.title);
+        durationSeconds = searchInfo.durationSeconds || 0;
+        videoInfo = await downloadYoutube(targetWatchUrl, searchInfo.title, { durationSeconds });
         if (videoInfo.author === 'Unknown' && searchInfo.author !== 'Unknown') {
           videoInfo.author = searchInfo.author;
         }
@@ -174,55 +215,86 @@ module.exports = {
       const botName = config.botName || 'MR ALI MD';
       const cleanTitle = String(videoInfo.title || 'YouTube Video').replace(/\s+/g, ' ').trim();
 
-      const caption = [
-        `╭━━━〔 ▶️ *YOUTUBE VIDEO HD* 〕━━━┈⊷`,
-        `┃ 🎬 *Title:* ${cleanTitle}`,
-        `┃ 🎞️ *Quality:* HD MP4 ✨`,
-        `┃ ✅ *Status:* Downloaded`,
-        `┃ 🤖 *Bot:* ${botName}`,
-        `╰━━━━━━━━━━━━━━━━━━┈⊷`,
-        ``,
-        `> ⚡ *Powered by ${botName}*`,
-      ].join('\n');
+      const triedUrls = new Set();
+      const failedProviders = new Set();
+      let downloadedMedia = null;
 
-      // Download into verified Buffer via IPv4 keepAlive socket so Baileys doesn't hang on IPv6 fetch()
-      let videoMedia = null;
-      try {
-        videoMedia = await fetchVideoBufferSafe(videoInfo.mp4);
-      } catch (bufErr) {
-        if (!/Unexpected URL/i.test(String(bufErr?.message || '')) && extractYouTubeId(targetWatchUrl)) {
-          // Retry resolution bypassing cache if primary CDN failed
-          const alt = await resolveTiooYoutube(targetWatchUrl, {
-            videoOnly: true,
-            bypassCache: true,
-            queryHint: cleanTitle,
-          }).catch(() => null);
-          if (alt?.mp4 && alt.mp4 !== videoInfo.mp4) {
-            try {
-              videoMedia = await fetchVideoBufferSafe(alt.mp4);
-            } catch {}
+      const tryInfoUrls = async (info) => {
+        const urls = [info.mp4, ...(Array.isArray(info.fallbackUrls) ? info.fallbackUrls : [])].filter(
+          (u) => typeof u === 'string' && /^https?:\/\//i.test(u)
+        );
+        for (const u of urls) {
+          if (triedUrls.has(u)) continue;
+          triedUrls.add(u);
+          try {
+            return await fetchVideoMediaSafe(u);
+          } catch (err) {
+            if (/Unexpected URL|WhatsApp 1\.9 GB/i.test(String(err?.message || ''))) throw err;
           }
+        }
+        if (info.provider) failedProviders.add(info.provider);
+        return null;
+      };
+
+      try {
+        downloadedMedia = await tryInfoUrls(videoInfo);
+      } catch (firstErr) {
+        if (/WhatsApp 1\.9 GB/i.test(String(firstErr?.message || ''))) throw firstErr;
+      }
+
+      if (!downloadedMedia && extractYouTubeId(targetWatchUrl)) {
+        for (let retry = 0; retry < 2 && !downloadedMedia; retry++) {
+          const alt = await downloadYoutube(targetWatchUrl, cleanTitle, {
+            bypassCache: true,
+            durationSeconds,
+            excludeUrls: triedUrls,
+            excludeProviders: failedProviders,
+          }).catch(() => null);
+          if (!alt?.mp4) break;
+          downloadedMedia = await tryInfoUrls(alt).catch(() => null);
         }
       }
 
-      const safeFileName = cleanTitle.replace(/[^\w\s-]/g, '').trim().slice(0, 50) || 'youtube_video';
-      const sendAsDoc = Buffer.isBuffer(videoMedia) && videoMedia.length > 90 * 1024 * 1024;
-      const payload = sendAsDoc
-        ? {
-            document: videoMedia,
-            mimetype: 'video/mp4',
-            fileName: `${safeFileName}.mp4`,
-            caption,
-          }
-        : {
-            video: videoMedia || { url: videoInfo.mp4 },
-            mimetype: 'video/mp4',
-            caption,
-          };
       try {
-        await sock.sendMessage(from, payload, { quoted: msg });
-      } catch {
-        await sock.sendMessage(from, payload);
+        const totalBytes = downloadedMedia?.sizeBytes || 0;
+        const sizeMb = totalBytes > 0 ? (totalBytes / (1024 * 1024)).toFixed(1) : null;
+        const sendAsDoc = totalBytes > INLINE_VIDEO_LIMIT_BYTES;
+        const caption = [
+          `╭━━━〔 ▶️ *YOUTUBE VIDEO HD* 〕━━━┈⊷`,
+          `┃ 🎬 *Title:* ${cleanTitle}`,
+          `┃ 🎞️ *Quality:* ${videoInfo.quality || 'HD MP4'} ✨`,
+          ...(sizeMb ? [`┃ 📦 *Size:* ${sizeMb} MB`] : []),
+          `┃ ✅ *Status:* ${sendAsDoc ? 'Sent as Document (Large File)' : 'Downloaded'}`,
+          `┃ 🤖 *Bot:* ${botName}`,
+          `╰━━━━━━━━━━━━━━━━━━┈⊷`,
+          ``,
+          `> ⚡ *Powered by ${botName}*`,
+        ].join('\n');
+
+        const safeFileName = cleanTitle.replace(/[^\w\s-]/g, '').trim().slice(0, 50) || 'youtube_video';
+        const mediaSource = downloadedMedia?.filePath
+          ? { url: downloadedMedia.filePath }
+          : (downloadedMedia?.buffer || { url: videoInfo.mp4 });
+
+        const payload = sendAsDoc
+          ? {
+              document: mediaSource,
+              mimetype: 'video/mp4',
+              fileName: `${safeFileName}.mp4`,
+              caption,
+            }
+          : {
+              video: mediaSource,
+              mimetype: 'video/mp4',
+              caption,
+            };
+        try {
+          await sock.sendMessage(from, payload, { quoted: msg });
+        } catch {
+          await sock.sendMessage(from, payload);
+        }
+      } finally {
+        downloadedMedia?.cleanup?.();
       }
 
       await react('✅');
