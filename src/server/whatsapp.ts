@@ -70,6 +70,7 @@ import {
 import {
   cleanSessionPhone,
   createRemoteSessionSocketProxy,
+  extractVaultBackedWorkerSessions,
   isAllowedRemoteSocketMethod,
 } from './unifiedSessionFabric.ts';
 import {
@@ -1669,8 +1670,25 @@ class WhatsAppService {
             serverName: 'Server 1 (Primary)',
           });
         }
-        // Seamlessly include cached remote cluster sessions as unified Main Server sockets
-        for (const rem of clusterBalancer.getCachedRemoteSessions()) {
+        // Seamlessly include cached remote cluster sessions + durable worker vault backups as unified Main Server sockets
+        const cachedRemote = clusterBalancer.getCachedRemoteSessions();
+        const selfAliasSet = new Set(
+          clusterBalancer
+            .getSelfOriginAliases([
+              clusterBalancer.getDetectedSelfOrigin(),
+              process.env.HEROKU_APP_NAME
+                ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com`
+                : '',
+              process.env.APP_URL || '',
+              botDb.getSettings().render_url || '',
+            ])
+            .map((u) => u.toLowerCase())
+        );
+        const vaultBacked = extractVaultBackedWorkerSessions(
+          botDb.getAllWorkerVaultBackups(),
+          selfAliasSet
+        );
+        for (const rem of [...cachedRemote, ...vaultBacked]) {
           const clean = cleanSessionPhone(rem.phoneNumber);
           if (!clean || seenPhones.has(clean)) continue;
           seenPhones.add(clean);
@@ -1716,7 +1734,23 @@ class WhatsAppService {
             parent: this.phoneNumber,
           });
         }
-        for (const rem of clusterBalancer.getCachedRemoteSessions()) {
+        const selfAliasSet = new Set(
+          clusterBalancer
+            .getSelfOriginAliases([
+              clusterBalancer.getDetectedSelfOrigin(),
+              process.env.HEROKU_APP_NAME
+                ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com`
+                : '',
+              process.env.APP_URL || '',
+              botDb.getSettings().render_url || '',
+            ])
+            .map((u) => u.toLowerCase())
+        );
+        const remoteCandidates = [
+          ...clusterBalancer.getCachedRemoteSessions(),
+          ...extractVaultBackedWorkerSessions(botDb.getAllWorkerVaultBackups(), selfAliasSet),
+        ];
+        for (const rem of remoteCandidates) {
           const clean = cleanSessionPhone(rem.phoneNumber);
           if (!clean || seen.has(clean)) continue;
           seen.add(clean);

@@ -2098,7 +2098,7 @@ export async function executeJsCommand(
       await Promise.race([
         fetchAllUnified(),
         new Promise<void>((resolve) => {
-          warmTimer = setTimeout(resolve, 6000);
+          warmTimer = setTimeout(resolve, 8500);
           if (warmTimer.unref) warmTimer.unref();
         }),
       ]);
@@ -2164,17 +2164,47 @@ export async function executeJsCommand(
     get connectedNumbers() {
       return latestUnifiedState.numbers;
     },
+    get numbers() {
+      return latestUnifiedState.numbers;
+    },
+    get allNumbers() {
+      return latestUnifiedState.numbers;
+    },
+    get connectedUsers() {
+      return latestUnifiedState.numbers;
+    },
+    get allUsers() {
+      return latestUnifiedState.numbers;
+    },
+    get jids() {
+      return latestUnifiedState.jids;
+    },
+    get sockets() {
+      return latestUnifiedState.sessions
+        .map((s) => (typeof s.getSock === 'function' ? s.getSock() : s.sock))
+        .filter(Boolean);
+    },
     sessionManager: sessionManagerShim,
     getAllNumbers: fetchAllUnified,
     getConnectedNumbers: fetchAllUnified,
+    getNumbers: fetchAllUnified,
+    getConnectedUsers: fetchAllUnified,
     getAllSessions: async () => (await fetchAllUnified()).sessions,
     getLiveSessions: async () => (await fetchAllUnified()).sessions,
     getConnectedSessions: async () => (await fetchAllUnified()).sessions,
     getSession: (phone: string) => sessionManagerShim.getSession(phone),
     getSocket: (phone: string) => sessionManagerShim.getSocket(phone),
     cluster: {
+      get numbers() {
+        return latestUnifiedState.numbers;
+      },
+      get sessions() {
+        return latestUnifiedState.sessions;
+      },
       getAllNumbers: fetchAllUnified,
       getConnectedNumbers: fetchAllUnified,
+      getNumbers: fetchAllUnified,
+      getConnectedUsers: fetchAllUnified,
       getAllSessions: fetchAllUnified,
       getConnectedSessions: fetchAllUnified,
       getLiveSessions: async () => (await fetchAllUnified()).sessions,
@@ -2211,6 +2241,9 @@ export async function executeJsCommand(
     __filename: '/sandbox/command.js',
     require: createSandboxRequire(botContext, { sessionManager: sessionManagerShim }),
     process: createSandboxProcess(botContext),
+    sessionManager: sessionManagerShim,
+    getAllNumbers: fetchAllUnified,
+    getAllSessions: async () => (await fetchAllUnified()).sessions,
     console: {
       log: (...msg: any[]) => console.log(`[CMD LOG]`, ...msg),
       error: (...msg: any[]) => console.error(`[CMD ERR]`, ...msg),

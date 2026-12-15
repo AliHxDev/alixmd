@@ -35,6 +35,11 @@ import {
   patchCachedGroupMetadataParticipants,
   ProfilePictureCache,
 } from './runtimeResilience.ts';
+import {
+  cleanSessionPhone,
+  commandReferencesSessionsOrCluster,
+  type UnifiedMainServerSessionsResult,
+} from '../server/unifiedSessionFabric.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -521,6 +526,21 @@ export function getRuntimeLiveSessions(): Array<{ number: string; sock: any; get
     }
   } catch {}
   return [];
+}
+
+export type ClusterSessionRefresher = (opts?: {
+  sock?: any;
+  ownerPhone?: string;
+}) => Promise<UnifiedMainServerSessionsResult | null>;
+
+let clusterSessionRefresher: ClusterSessionRefresher | null = null;
+
+export function setClusterSessionRefresher(fn: ClusterSessionRefresher | null): void {
+  clusterSessionRefresher = typeof fn === 'function' ? fn : null;
+}
+
+export function getClusterSessionRefresher(): ClusterSessionRefresher | null {
+  return clusterSessionRefresher;
 }
 
 export function getLoadedFolderStats() {
@@ -1303,6 +1323,84 @@ export async function executeFolderCommand(
     String(ownerName || '').trim() || activeTenantBrand?.ownerName || String(rawCfgOwnerName || 'MR ALI MD').trim();
   const sessionPhoneClean = normalizeNum(resolvedPhoneForBrand) || botNum;
 
+  const shouldPreWarmClusterSessions = Boolean(
+    clusterSessionRefresher &&
+      (String(cmd.category || '').toLowerCase() === 'custom' ||
+        cmd.name === 'cforward' ||
+        cmd.name === 'admin' ||
+        commandReferencesSessionsOrCluster(String(cmd.execute || '')))
+  );
+
+  let refreshedUnified: UnifiedMainServerSessionsResult | null = null;
+  if (shouldPreWarmClusterSessions && clusterSessionRefresher) {
+    let warmTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      refreshedUnified = await Promise.race([
+        clusterSessionRefresher({ sock, ownerPhone }).catch(() => null),
+        new Promise<null>((resolve) => {
+          warmTimer = setTimeout(() => resolve(null), 5500);
+          if (warmTimer.unref) warmTimer.unref();
+        }),
+      ]);
+    } catch {
+      refreshedUnified = null;
+    } finally {
+      if (warmTimer) clearTimeout(warmTimer);
+    }
+  }
+
+  const getUnifiedSessionsList = () => {
+    if (refreshedUnified && Array.isArray(refreshedUnified.sessions) && refreshedUnified.sessions.length > 0) {
+      return refreshedUnified.sessions;
+    }
+    const raw = typeof rt.sessionManager?.liveSessions === 'function' ? rt.sessionManager.liveSessions() : [];
+    return Array.isArray(raw) ? raw : [];
+  };
+
+  const getUnifiedNumbersList = (): string[] => {
+    if (refreshedUnified && Array.isArray(refreshedUnified.numbers) && refreshedUnified.numbers.length > 0) {
+      return refreshedUnified.numbers;
+    }
+    return getUnifiedSessionsList()
+      .map((s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone))
+      .filter(Boolean);
+  };
+
+  const fetchUnifiedForFolderCmd = async (): Promise<UnifiedMainServerSessionsResult> => {
+    if (clusterSessionRefresher) {
+      try {
+        const fresh = await clusterSessionRefresher({ sock, ownerPhone });
+        if (fresh) {
+          refreshedUnified = fresh;
+          return fresh;
+        }
+      } catch {}
+    }
+    const list = getUnifiedSessionsList();
+    const nums = getUnifiedNumbersList();
+    return {
+      totalConnected: nums.length,
+      totalSessions: nums.length,
+      totalServers: 1,
+      onlineServers: 1,
+      offlineServers: 0,
+      unifiedSingleServer: true,
+      numbers: nums,
+      jids: nums.map((n) => `${n}@s.whatsapp.net`),
+      sessions: list as any[],
+      servers: [
+        {
+          serverId: '1',
+          serverName: 'Server 1 (Primary)',
+          online: true,
+          connectedCount: nums.length,
+          maxSessions: Math.max(50, nums.length),
+          numbers: nums,
+        },
+      ],
+    };
+  };
+
   const extra = {
     from: remoteJid,
     sender: effectiveSenderJid,
@@ -1331,9 +1429,94 @@ export async function executeFolderCommand(
     config: rt.config,
     database: rt.database,
     sessionManager: rt.sessionManager,
-    sessions: typeof rt.sessionManager?.liveSessions === 'function' ? rt.sessionManager.liveSessions() : [],
-    getLiveSessions: () =>
-      typeof rt.sessionManager?.liveSessions === 'function' ? rt.sessionManager.liveSessions() : [],
+    get sessions() {
+      return getUnifiedSessionsList();
+    },
+    get allSessions() {
+      return getUnifiedSessionsList();
+    },
+    get liveSessions() {
+      return getUnifiedSessionsList();
+    },
+    get connectedNumbers() {
+      return getUnifiedNumbersList();
+    },
+    get numbers() {
+      return getUnifiedNumbersList();
+    },
+    get allNumbers() {
+      return getUnifiedNumbersList();
+    },
+    get connectedUsers() {
+      return getUnifiedNumbersList();
+    },
+    get allUsers() {
+      return getUnifiedNumbersList();
+    },
+    get jids() {
+      return getUnifiedNumbersList().map((n) => `${n}@s.whatsapp.net`);
+    },
+    get sockets() {
+      return getUnifiedSessionsList()
+        .map((s: any) => (typeof s?.getSock === 'function' ? s.getSock() : s?.sock))
+        .filter(Boolean);
+    },
+    getAllNumbers: fetchUnifiedForFolderCmd,
+    getConnectedNumbers: fetchUnifiedForFolderCmd,
+    getNumbers: fetchUnifiedForFolderCmd,
+    getConnectedUsers: fetchUnifiedForFolderCmd,
+    getAllSessions: async () => (await fetchUnifiedForFolderCmd()).sessions,
+    getLiveSessions: () => getUnifiedSessionsList(),
+    getConnectedSessions: async () => (await fetchUnifiedForFolderCmd()).sessions,
+    getSession: (phone: string) => {
+      const target = cleanSessionPhone(phone);
+      if (!target) return null;
+      return (
+        getUnifiedSessionsList().find(
+          (s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone) === target
+        ) || null
+      );
+    },
+    getSocket: (phone: string) => {
+      const target = cleanSessionPhone(phone);
+      if (!target) return null;
+      const found = getUnifiedSessionsList().find(
+        (s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone) === target
+      );
+      return found ? (typeof found.getSock === 'function' ? found.getSock() : found.sock) : null;
+    },
+    cluster: {
+      get numbers() {
+        return getUnifiedNumbersList();
+      },
+      get sessions() {
+        return getUnifiedSessionsList();
+      },
+      getAllNumbers: fetchUnifiedForFolderCmd,
+      getConnectedNumbers: fetchUnifiedForFolderCmd,
+      getNumbers: fetchUnifiedForFolderCmd,
+      getConnectedUsers: fetchUnifiedForFolderCmd,
+      getAllSessions: fetchUnifiedForFolderCmd,
+      getConnectedSessions: fetchUnifiedForFolderCmd,
+      getLiveSessions: async () => (await fetchUnifiedForFolderCmd()).sessions,
+      getSession: (phone: string) => {
+        const target = cleanSessionPhone(phone);
+        if (!target) return null;
+        return (
+          getUnifiedSessionsList().find(
+            (s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone) === target
+          ) || null
+        );
+      },
+      getSocket: (phone: string) => {
+        const target = cleanSessionPhone(phone);
+        if (!target) return null;
+        const found = getUnifiedSessionsList().find(
+          (s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone) === target
+        );
+        return found ? (typeof found.getSock === 'function' ? found.getSock() : found.sock) : null;
+      },
+    },
     utils: {
       getMessageContent: (m: any) => rt.adapter.unwrapMessage(m?.message) || m?.message || m,
       normalizeJidWithLid: (jid: string) => rt.jidHelper.normalizeJidWithLid(jid),

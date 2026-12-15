@@ -755,6 +755,18 @@ class ClusterLoadBalancerService {
     return out;
   }
 
+  public getCachedRemoteSessionsForWorker(
+    workerUrl: string,
+    maxAgeMs = 15 * 60_000
+  ): Array<{ phoneNumber: string; displayName?: string | null; workerUrl: string }> {
+    const clean = normalizeWorkerBaseUrl(workerUrl);
+    if (!clean) return [];
+    const entry = this.remoteSessionsByWorker.get(clean.toLowerCase());
+    if (!entry) return [];
+    if (Date.now() - entry.updatedAt > maxAgeMs) return [];
+    return entry.sessions.slice();
+  }
+
   public getRemoteSessionsCacheAgeMs(): number {
     if (!this.lastRemoteSessionsFetchAt) return Number.POSITIVE_INFINITY;
     return Math.max(0, Date.now() - this.lastRemoteSessionsFetchAt);
@@ -1218,7 +1230,7 @@ class ClusterLoadBalancerService {
   public async fetchWorkerSessions(
     workerUrl: string,
     index: number,
-    options?: { includeCluster?: boolean }
+    options?: { includeCluster?: boolean; timeoutMs?: number }
   ): Promise<WorkerSessionsFetchResult> {
     const cleanUrl = normalizeWorkerBaseUrl(workerUrl);
     const serverId = String(index + 2);
@@ -1237,10 +1249,11 @@ class ClusterLoadBalancerService {
 
     const requestPath = '/api/cluster/sessions';
     const querySuffix = options?.includeCluster ? '?includeCluster=1' : '';
+    const timeoutMs = Math.max(1500, Math.min(12_000, Number(options?.timeoutMs || 5000)));
     try {
       const authHeaders = createClusterAuthHeaders('GET', requestPath);
       const resp = await axios.get(`${cleanUrl}${requestPath}${querySuffix}`, {
-        timeout: 4500,
+        timeout: timeoutMs,
         headers: {
           Accept: 'application/json',
           'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
@@ -1281,11 +1294,65 @@ class ClusterLoadBalancerService {
   }
 
   /**
+   * Queries every peer server URL DIRECTLY in parallel via 1-hop `GET /api/cluster/sessions`
+   * (no sequential `/api/health` pre-probe and no `isProbing` lock), so 1 slow or offline
+   * worker can NEVER block or discard fast online workers.
+   */
+  public async fetchDirectClusterSessions(
+    peerUrls: string[],
+    options?: { includeClusterOnPrimaryUrl?: string; perWorkerTimeoutMs?: number }
+  ): Promise<WorkerSessionsFetchResult[]> {
+    if (!Array.isArray(peerUrls) || peerUrls.length === 0) return [];
+    const primaryNorm = options?.includeClusterOnPrimaryUrl
+      ? normalizeWorkerBaseUrl(options.includeClusterOnPrimaryUrl).toLowerCase()
+      : '';
+    const perWorkerTimeoutMs = Math.max(
+      1500,
+      Math.min(10_000, Number(options?.perWorkerTimeoutMs || 5000))
+    );
+
+    const uniqueUrls: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of peerUrls) {
+      const clean = normalizeWorkerBaseUrl(raw || '');
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      uniqueUrls.push(clean);
+    }
+    if (uniqueUrls.length === 0) return [];
+
+    const settled = await Promise.allSettled(
+      uniqueUrls.map((url, idx) => {
+        const isPrimaryTarget = Boolean(primaryNorm && url.toLowerCase() === primaryNorm);
+        return this.fetchWorkerSessions(url, idx, {
+          includeCluster: isPrimaryTarget,
+          timeoutMs: perWorkerTimeoutMs,
+        });
+      })
+    );
+
+    return settled.map((entry, idx) => {
+      if (entry.status === 'fulfilled') return entry.value;
+      return {
+        serverId: String(idx + 2),
+        serverName: `Server ${idx + 2}`,
+        workerUrl: uniqueUrls[idx],
+        online: false,
+        sessions: [],
+        activeCount: 0,
+        error: entry.reason?.message || 'Worker fetch failed',
+      };
+    });
+  }
+
+  /**
    * Queries all configured online worker servers in parallel to collect every paired WhatsApp number.
    */
   public async fetchAllClusterSessions(
     workers: ClusterWorkerNodeStatus[],
-    options?: { includeClusterOnPrimaryUrl?: string }
+    options?: { includeClusterOnPrimaryUrl?: string; perWorkerTimeoutMs?: number }
   ): Promise<WorkerSessionsFetchResult[]> {
     if (!Array.isArray(workers) || workers.length === 0) return [];
     const primaryNorm = options?.includeClusterOnPrimaryUrl
@@ -1306,7 +1373,10 @@ class ClusterLoadBalancerService {
       const isPrimaryTarget = Boolean(
         primaryNorm && normalizeWorkerBaseUrl(w.url).toLowerCase() === primaryNorm
       );
-      return this.fetchWorkerSessions(w.url, idx, { includeCluster: isPrimaryTarget });
+      return this.fetchWorkerSessions(w.url, idx, {
+        includeCluster: isPrimaryTarget,
+        timeoutMs: options?.perWorkerTimeoutMs,
+      });
     });
     return await Promise.all(tasks);
   }

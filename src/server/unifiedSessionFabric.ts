@@ -497,6 +497,197 @@ export function createUnifiedSessionManagerShim(params: {
   };
 }
 
+export interface VaultBackedWorkerSession {
+  phoneNumber: string;
+  displayName?: string | null;
+  workerUrl: string;
+}
+
+/**
+ * Extracts paired WhatsApp phone numbers from Primary's durable `worker_vault_backups`
+ * map (`botDb.getAllWorkerVaultBackups()`), excluding any URLs that point to this node itself.
+ */
+export function extractVaultBackedWorkerSessions(
+  workerVaultBackups: Record<
+    string,
+    {
+      workerUrl?: string;
+      updatedAt?: number;
+      sessions?: Record<string, any>;
+    }
+  > | null | undefined,
+  selfAliasSet?: ReadonlySet<string>
+): VaultBackedWorkerSession[] {
+  if (!workerVaultBackups || typeof workerVaultBackups !== 'object') return [];
+  const out: VaultBackedWorkerSession[] = [];
+  const seenPhones = new Set<string>();
+
+  for (const [rawKey, backup] of Object.entries(workerVaultBackups)) {
+    const cleanUrl = String(backup?.workerUrl || rawKey || '')
+      .trim()
+      .replace(/\/+$/, '');
+    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) continue;
+    if (selfAliasSet && selfAliasSet.has(cleanUrl.toLowerCase())) continue;
+
+    const sessionsMap = backup?.sessions;
+    if (!sessionsMap || typeof sessionsMap !== 'object') continue;
+
+    for (const [sessionKey, entry] of Object.entries(sessionsMap)) {
+      let phone = cleanSessionPhone(
+        (entry as any)?.phoneNumber ||
+          (entry as any)?.phone ||
+          (entry as any)?.number ||
+          sessionKey
+      );
+      if ((!phone || phone.length < 7) && (entry as any)?.files?.['creds.json']) {
+        try {
+          const rawCreds = (entry as any).files['creds.json'];
+          const parsedCreds =
+            typeof rawCreds === 'string' ? JSON.parse(rawCreds) : rawCreds;
+          const meId = parsedCreds?.me?.id;
+          if (meId) {
+            phone = cleanSessionPhone(meId);
+          }
+        } catch {}
+      }
+      if (!phone || phone.length < 7 || phone.length > 15) continue;
+      if (seenPhones.has(phone)) continue;
+      seenPhones.add(phone);
+
+      out.push({
+        phoneNumber: phone,
+        displayName: (entry as any)?.displayName || null,
+        workerUrl: cleanUrl,
+      });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Merges live parallel `/api/cluster/sessions` responses with warm memory cache and
+ * durable worker-vault backups so a temporarily slow, sleeping, 401, or un-redeployed
+ * worker NEVER causes its paired sessions to disappear from custom commands, while
+ * online workers remain 100% authoritative for their own live sessions.
+ */
+export function mergeLiveWithFallbackWorkerSessions(params: {
+  peerUrls: string[];
+  liveResults: WorkerSessionsFetchResult[];
+  cachedRemoteSessions?: VaultBackedWorkerSession[];
+  vaultBackedSessions?: VaultBackedWorkerSession[];
+  selfAliasSet?: ReadonlySet<string>;
+}): WorkerSessionsFetchResult[] {
+  const normUrl = (raw?: string | null): string =>
+    String(raw || '').trim().replace(/\/+$/, '');
+
+  const isSelf = (url: string): boolean =>
+    Boolean(params.selfAliasSet && params.selfAliasSet.has(url.toLowerCase()));
+
+  const liveByKey = new Map<string, WorkerSessionsFetchResult>();
+  const onlineWorkerKeys = new Set<string>();
+  const finalResults: WorkerSessionsFetchResult[] = [];
+
+  for (const res of Array.isArray(params.liveResults) ? params.liveResults : []) {
+    if (!res) continue;
+    const clean = normUrl(res.workerUrl);
+    const key = clean.toLowerCase();
+    if (!clean || isSelf(clean)) continue;
+    liveByKey.set(key, res);
+    if (res.online) {
+      onlineWorkerKeys.add(key);
+      finalResults.push(res);
+    }
+  }
+
+  // Group fallback sessions (warm memory cache first, then durable vault backup) by worker URL
+  const fallbackByKey = new Map<
+    string,
+    { workerUrl: string; sessions: Map<string, VaultBackedWorkerSession> }
+  >();
+  const addFallback = (item: VaultBackedWorkerSession | null | undefined) => {
+    if (!item) return;
+    const clean = normUrl(item.workerUrl);
+    if (!clean || isSelf(clean)) return;
+    const key = clean.toLowerCase();
+    if (onlineWorkerKeys.has(key)) return; // Live response for this worker is authoritative!
+    const phone = cleanSessionPhone(item.phoneNumber);
+    if (!phone || phone.length < 7 || phone.length > 15) return;
+    let bucket = fallbackByKey.get(key);
+    if (!bucket) {
+      bucket = { workerUrl: clean, sessions: new Map() };
+      fallbackByKey.set(key, bucket);
+    }
+    if (!bucket.sessions.has(phone)) {
+      bucket.sessions.set(phone, {
+        phoneNumber: phone,
+        displayName: item.displayName || null,
+        workerUrl: clean,
+      });
+    }
+  };
+
+  for (const c of Array.isArray(params.cachedRemoteSessions) ? params.cachedRemoteSessions : []) {
+    addFallback(c);
+  }
+  for (const v of Array.isArray(params.vaultBackedSessions) ? params.vaultBackedSessions : []) {
+    addFallback(v);
+  }
+
+  const emittedFallbackKeys = new Set<string>();
+  let nextServerId = finalResults.length + 2;
+
+  // 1. Fill in any configured peerUrl whose live fetch failed/timed out/401/404
+  for (const rawPeer of Array.isArray(params.peerUrls) ? params.peerUrls : []) {
+    const clean = normUrl(rawPeer);
+    if (!clean || isSelf(clean)) continue;
+    const key = clean.toLowerCase();
+    if (onlineWorkerKeys.has(key) || emittedFallbackKeys.has(key)) continue;
+    const fb = fallbackByKey.get(key);
+    if (fb && fb.sessions.size > 0) {
+      emittedFallbackKeys.add(key);
+      const list = Array.from(fb.sessions.values()).map((s) => ({
+        phoneNumber: s.phoneNumber,
+        displayName: s.displayName || null,
+        connectionStatus: 'open',
+        workerUrl: fb.workerUrl,
+      })) as any[];
+      const prev = liveByKey.get(key);
+      finalResults.push({
+        serverId: prev?.serverId || String(nextServerId++),
+        serverName: prev?.serverName || `Server ${nextServerId - 1}`,
+        workerUrl: fb.workerUrl,
+        online: true,
+        sessions: list,
+        activeCount: list.length,
+      });
+    }
+  }
+
+  // 2. Include any remaining cached or vault-backed worker URLs not already covered
+  for (const [key, fb] of fallbackByKey.entries()) {
+    if (onlineWorkerKeys.has(key) || emittedFallbackKeys.has(key)) continue;
+    if (fb.sessions.size === 0) continue;
+    emittedFallbackKeys.add(key);
+    const list = Array.from(fb.sessions.values()).map((s) => ({
+      phoneNumber: s.phoneNumber,
+      displayName: s.displayName || null,
+      connectionStatus: 'open',
+      workerUrl: fb.workerUrl,
+    })) as any[];
+    finalResults.push({
+      serverId: String(nextServerId++),
+      serverName: `Server ${nextServerId - 1}`,
+      workerUrl: fb.workerUrl,
+      online: true,
+      sessions: list,
+      activeCount: list.length,
+    });
+  }
+
+  return finalResults;
+}
+
 /**
  * Detects whether a custom command's JS source code interacts with session/cluster APIs
  * so the command runner can pre-warm unified Main Server sessions before calling `execute()`
@@ -504,7 +695,10 @@ export function createUnifiedSessionManagerShim(params: {
  */
 export function commandReferencesSessionsOrCluster(code: string): boolean {
   if (!code || typeof code !== 'string') return false;
-  return /\b(cluster|sessions|allSessions|liveSessions|connectedNumbers|sessionManager|getAllNumbers|getConnectedNumbers|getAllSessions|getLiveSessions|getConnectedSessions|getSession|getSocket)\b/i.test(
-    code
+  return (
+    /\b(cluster|sessions|allSessions|liveSessions|connectedNumbers|allNumbers|connectedUsers|allUsers|sessionManager|getAllNumbers|getConnectedNumbers|getNumbers|getConnectedUsers|getAllSessions|getLiveSessions|getConnectedSessions|getSession|getSocket|broadcast)\b/i.test(
+      code
+    ) ||
+    /\b(?:extra|ctx|context)\s*\.\s*(?:numbers|jids|sockets|sessions|connected|users)\b/i.test(code)
   );
 }

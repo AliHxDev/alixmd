@@ -17,9 +17,15 @@ import {
   parseAutoJoinLink,
 } from '../utils/phone.ts';
 import { botDb } from './db.ts';
-import { reloadRuntimeDatabaseFromBridge } from '../bot/folderCommandExecutor.ts';
+import {
+  reloadRuntimeDatabaseFromBridge,
+  setClusterSessionRefresher,
+} from '../bot/folderCommandExecutor.ts';
 import { validateCommandCode } from './commandRunner.ts';
-import { getMenuMessage } from '../bot/commands.ts';
+import {
+  collectUnifiedMainServerSessions,
+  getMenuMessage,
+} from '../bot/commands.ts';
 import { mergeBoostResults, normalizeNewsletterJidStrict } from '../bot/channelAutoReact.ts';
 import { formatUptime } from '../utils/format.ts';
 import { generateMasterPrompt } from './masterPrompt.ts';
@@ -54,7 +60,9 @@ import { supabaseVault, isSupabaseVaultConfigured } from './supabaseVault.ts';
 import {
   cleanSessionPhone,
   deserializeSocketRpcValue,
+  extractVaultBackedWorkerSessions,
   isAllowedRemoteSocketMethod,
+  mergeLiveWithFallbackWorkerSessions,
   serializeSocketRpcValue,
 } from './unifiedSessionFabric.ts';
 
@@ -130,6 +138,13 @@ clusterBalancer.setSyncSnapshotProvider(() =>
   botDb.getClusterSyncSnapshot(resolvePrimaryPublicUrl() || undefined)
 );
 clusterBalancer.setClusterSyncApplier(applyIncomingClusterSnapshot);
+setClusterSessionRefresher((opts) =>
+  collectUnifiedMainServerSessions({
+    sock: opts?.sock,
+    ownerPhone: opts?.ownerPhone,
+    perWorkerTimeoutMs: 4500,
+  })
+);
 
 const lastWorkerVaultBackupAt = new Map<string, number>();
 const lastWorkerVaultRestoreAt = new Map<string, number>();
@@ -221,10 +236,14 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
   }
 
   // Keep unified cluster session directory warm for synchronous command APIs (sessionManager.liveSessions())
-  const activeOnlineWorkers = workers.filter((w) => w.online && w.url && Number(w.activeSessions || 0) > 0);
-  if (activeOnlineWorkers.length > 0 && clusterBalancer.getRemoteSessionsCacheAgeMs() >= 45_000) {
+  const onlineWorkerUrls = workers
+    .filter((w) => w.online && w.url)
+    .map((w) => w.url);
+  if (onlineWorkerUrls.length > 0 && clusterBalancer.getRemoteSessionsCacheAgeMs() >= 20_000) {
     try {
-      await clusterBalancer.fetchAllClusterSessions(activeOnlineWorkers);
+      await clusterBalancer.fetchDirectClusterSessions(onlineWorkerUrls, {
+        perWorkerTimeoutMs: 4500,
+      });
     } catch {}
   }
 
@@ -1709,16 +1728,48 @@ apiRouter.get('/cluster/sessions', requireClusterAuth, async (req: Request, res:
     let totalActive = localActiveCount;
     let totalMax = whatsappService.getMaxLocalSessionCapacity();
 
-    if (rawWorkers && settings.is_cluster_worker !== 'true') {
+    if (settings.is_cluster_worker !== 'true') {
       try {
-        const workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, selfOrigin, false, 30_000);
-        const onlineWorkers = workers.filter((w) => w.online);
-        for (const w of onlineWorkers) {
-          totalMax += Math.max(1, Math.floor(Number(w.maxSessions || 50)));
+        const selfAliasSet = new Set(
+          clusterBalancer.getSelfOriginAliases([selfOrigin]).map((u) => u.toLowerCase())
+        );
+        const peerUrls: string[] = [];
+        const seenPeers = new Set<string>();
+        const addPeer = (raw?: string | null) => {
+          const clean = normalizeWorkerBaseUrl(raw || '');
+          if (!clean) return;
+          const key = clean.toLowerCase();
+          if (selfAliasSet.has(key) || seenPeers.has(key)) return;
+          seenPeers.add(key);
+          peerUrls.push(clean);
+        };
+        for (const u of parseClusterWorkerUrls(rawWorkers || '')) addPeer(u);
+        for (const [wk, wv] of Object.entries(botDb.getAllWorkerVaultBackups())) {
+          addPeer(wk);
+          addPeer(wv?.workerUrl);
         }
-        const remoteResults = await clusterBalancer.fetchAllClusterSessions(onlineWorkers);
-        for (const r of remoteResults) {
+        for (const u of clusterBalancer.getKnownPeerUrls()) addPeer(u);
+
+        const liveResults =
+          peerUrls.length > 0
+            ? await clusterBalancer.fetchDirectClusterSessions(peerUrls, {
+                perWorkerTimeoutMs: 4500,
+              })
+            : [];
+        const mergedRemoteResults = mergeLiveWithFallbackWorkerSessions({
+          peerUrls,
+          liveResults,
+          cachedRemoteSessions: clusterBalancer.getCachedRemoteSessions(15 * 60_000),
+          vaultBackedSessions: extractVaultBackedWorkerSessions(
+            botDb.getAllWorkerVaultBackups(),
+            selfAliasSet
+          ),
+          selfAliasSet,
+        });
+
+        for (const r of mergedRemoteResults) {
           if (!r.online || !Array.isArray(r.sessions)) continue;
+          totalMax += 50;
           for (const s of r.sessions) {
             const st = String((s as any)?.connectionStatus || (s as any)?.status || '').toLowerCase();
             if (st && st !== 'open' && st !== 'connected') continue;

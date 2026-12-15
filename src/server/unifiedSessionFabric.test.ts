@@ -8,13 +8,18 @@ import {
   createRemoteSessionSocketProxy,
   createUnifiedSessionManagerShim,
   deserializeSocketRpcValue,
+  extractVaultBackedWorkerSessions,
   isAllowedRemoteSocketMethod,
   isUnifiedRemoteSocketProxy,
+  mergeLiveWithFallbackWorkerSessions,
   serializeSocketRpcValue,
 } from './unifiedSessionFabric.ts';
 import { executeJsCommand, validateCommandCode } from './commandRunner.ts';
 import { clusterBalancer, type ClusterWorkerNodeStatus } from './clusterBalancer.ts';
 import { verifyClusterRequestSignature } from './auth.ts';
+import { botDb } from './db.ts';
+import { handleCommand } from '../bot/commands.ts';
+import { setRuntimeSessionBridge } from '../bot/folderCommandExecutor.ts';
 
 test('serializeSocketRpcValue / deserializeSocketRpcValue round-trips Buffers, Uint8Arrays, nested objects, and guards cycles', () => {
   const sampleBuf = Buffer.from('hello-whatsapp-image-bytes', 'utf8');
@@ -427,4 +432,398 @@ test('createUnifiedSessionManagerShim exposes liveSessions, list, count, getSess
   assert.deepEqual(shim.getNumbers(), ['923001111111', '923002222222']);
   assert.equal(shim.getSocket('+92 300 2222222'), sockB);
   assert.equal(shim.list().every((r) => r.isLocal && r.serverId === '1'), true);
+});
+
+test('extractVaultBackedWorkerSessions and mergeLiveWithFallbackWorkerSessions let live online workers win while filling slow/401/offline workers from cache & vault', () => {
+  const selfAliasSet = new Set(['https://primary.alimd.test']);
+  const backups = {
+    'https://primary.alimd.test/': {
+      workerUrl: 'https://primary.alimd.test/',
+      updatedAt: Date.now(),
+      sessions: {
+        '923000000001': { phoneNumber: '923000000001' }, // Self -> excluded
+      },
+    },
+    'https://worker2.alimd.test/': {
+      workerUrl: 'https://worker2.alimd.test/',
+      updatedAt: Date.now(),
+      sessions: {
+        '923002220001': { phoneNumber: '923002220001', displayName: 'Stale W2' },
+        '923002220099': { phoneNumber: '923002220099', displayName: 'Old W2' },
+      },
+    },
+    'https://worker3.alimd.test': {
+      workerUrl: 'https://worker3.alimd.test',
+      updatedAt: Date.now(),
+      sessions: {
+        legacyKey: { files: { 'creds.json': JSON.stringify({ me: { id: '923003330001:4@s.whatsapp.net' } }) } },
+      },
+    },
+  };
+
+  const vaultSessions = extractVaultBackedWorkerSessions(backups, selfAliasSet);
+  assert.deepEqual(
+    vaultSessions.map((s) => `${s.phoneNumber}@${s.workerUrl}`),
+    [
+      '923002220001@https://worker2.alimd.test',
+      '923002220099@https://worker2.alimd.test',
+      '923003330001@https://worker3.alimd.test',
+    ]
+  );
+
+  // Worker 2 succeeded live (with 1 live number, replacing stale vault's 2 numbers),
+  // Worker 3 timed out / returned 401 -> falls back cleanly to vault!
+  // Worker 4 is only in warm memory cache -> also included!
+  const merged = mergeLiveWithFallbackWorkerSessions({
+    peerUrls: ['https://worker2.alimd.test', 'https://worker3.alimd.test', 'https://worker4.alimd.test'],
+    liveResults: [
+      {
+        serverId: '2',
+        serverName: 'Server 2',
+        workerUrl: 'https://worker2.alimd.test',
+        online: true,
+        activeCount: 1,
+        sessions: [{ phoneNumber: '923002220002', connectionStatus: 'open' } as any],
+      },
+      {
+        serverId: '3',
+        serverName: 'Server 3',
+        workerUrl: 'https://worker3.alimd.test',
+        online: false,
+        activeCount: 0,
+        sessions: [],
+        statusCode: 401,
+        error: 'Auth mismatch',
+      },
+    ],
+    cachedRemoteSessions: [
+      { phoneNumber: '923004440001', displayName: 'Cached W4', workerUrl: 'https://worker4.alimd.test' },
+    ],
+    vaultBackedSessions: vaultSessions,
+    selfAliasSet,
+  });
+
+  const allPhones = merged.flatMap((r) => r.sessions.map((s: any) => s.phoneNumber)).sort();
+  assert.deepEqual(allPhones, ['923002220002', '923003330001', '923004440001']);
+});
+
+test('fetchDirectClusterSessions succeeds for fast online workers even when another worker hangs or returns 401', async () => {
+  const prevSecret = process.env.CLUSTER_SHARED_SECRET;
+  const testSecret = 'direct-parallel-fetch-secret-2026';
+  process.env.CLUSTER_SHARED_SECRET = testSecret;
+  clusterBalancer.clearRemoteSessionsCache();
+
+  const makeWorkerServer = (
+    handler: (req: http.IncomingMessage, res: http.ServerResponse) => void
+  ): Promise<{ server: http.Server; url: string }> =>
+    new Promise((resolve) => {
+      const srv = http.createServer(handler);
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        const url = typeof addr === 'object' && addr ? `http://127.0.0.1:${addr.port}` : '';
+        resolve({ server: srv, url });
+      });
+    });
+
+  // Worker A: fast online worker with 2 connected numbers
+  const workerA = await makeWorkerServer((req, res) => {
+    const okSig = verifyClusterRequestSignature({
+      timestampHeader: req.headers['x-cluster-timestamp'],
+      signatureHeader: req.headers['x-cluster-signature'],
+      method: req.method || 'GET',
+      requestPath: req.url || '/',
+      secrets: [testSecret],
+    });
+    if (!okSig) {
+      res.writeHead(401).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        success: true,
+        data: {
+          activeCount: 2,
+          sessions: [
+            { phoneNumber: '923111111111', connectionStatus: 'open', displayName: 'W-A1' },
+            { phoneNumber: '923111111112', connectionStatus: 'open', displayName: 'W-A2' },
+          ],
+        },
+      })
+    );
+  });
+
+  // Worker B: 401 Auth mismatch worker
+  const workerB = await makeWorkerServer((_req, res) => {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: false, error: 'Unauthorized' }));
+  });
+
+  // Worker C: hanging/sleeping worker (> perWorkerTimeoutMs)
+  const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+  const workerC = await makeWorkerServer((_req, res) => {
+    const t = setTimeout(() => {
+      if (!res.writableEnded) {
+        res.writeHead(200).end('{}');
+      }
+    }, 6000);
+    if (t.unref) t.unref();
+    pendingTimers.add(t);
+  });
+
+  // Worker D: fast online worker with 1 connected number
+  const workerD = await makeWorkerServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        success: true,
+        data: {
+          activeCount: 1,
+          sessions: [{ phoneNumber: '923444444444', connectionStatus: 'open', displayName: 'W-D1' }],
+        },
+      })
+    );
+  });
+
+  try {
+    const started = Date.now();
+    const results = await clusterBalancer.fetchDirectClusterSessions(
+      [workerA.url, workerB.url, workerC.url, workerD.url],
+      { perWorkerTimeoutMs: 1500 }
+    );
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 3500, `Expected 1-hop parallel fetch to settle quickly, took ${elapsed}ms`);
+    assert.equal(results.length, 4);
+    assert.equal(results[0].online, true);
+    assert.deepEqual(
+      results[0].sessions.map((s: any) => s.phoneNumber),
+      ['923111111111', '923111111112']
+    );
+    assert.equal(results[1].online, false);
+    assert.equal(results[2].online, false);
+    assert.equal(results[3].online, true);
+    assert.deepEqual(
+      results[3].sessions.map((s: any) => s.phoneNumber),
+      ['923444444444']
+    );
+
+    // Merged with vault backup for slow/401 workers -> ALL 4 workers' numbers detected!
+    const merged = mergeLiveWithFallbackWorkerSessions({
+      peerUrls: [workerA.url, workerB.url, workerC.url, workerD.url],
+      liveResults: results,
+      vaultBackedSessions: [
+        { phoneNumber: '923222222222', workerUrl: workerB.url },
+        { phoneNumber: '923333333333', workerUrl: workerC.url },
+      ],
+    });
+    const allNums = merged.flatMap((r) => r.sessions.map((s: any) => s.phoneNumber)).sort();
+    assert.deepEqual(allNums, [
+      '923111111111',
+      '923111111112',
+      '923222222222',
+      '923333333333',
+      '923444444444',
+    ]);
+  } finally {
+    for (const t of pendingTimers) clearTimeout(t);
+    clusterBalancer.clearRemoteSessionsCache();
+    if (prevSecret === undefined) delete process.env.CLUSTER_SHARED_SECRET;
+    else process.env.CLUSTER_SHARED_SECRET = prevSecret;
+    await Promise.all([
+      new Promise<void>((r) => workerA.server.close(() => r())),
+      new Promise<void>((r) => workerB.server.close(() => r())),
+      new Promise<void>((r) => workerC.server.close(() => r())),
+      new Promise<void>((r) => workerD.server.close(() => r())),
+    ]);
+  }
+});
+
+test('commandReferencesSessionsOrCluster and executeJsCommand support extra.numbers, extra.connectedUsers, extra.jids, and sessionManager global', async () => {
+  const code = `
+    module.exports = {
+      name: 'listnums',
+      async execute(sock, msg, args, extra) {
+        const gSessions = await getAllSessions();
+        await extra.reply(
+          'NUMS=' + extra.numbers.join(',') +
+          '|USERS=' + extra.connectedUsers.length +
+          '|JIDS=' + extra.jids.length +
+          '|SOCKETS=' + extra.sockets.length +
+          '|GLOBAL=' + gSessions.length +
+          '|SM=' + sessionManager.getNumbers().join(',')
+        );
+      }
+    };
+  `;
+  assert.equal(commandReferencesSessionsOrCluster(code), true);
+  assert.equal(commandReferencesSessionsOrCluster('async execute(sock, m, a, extra) { return extra.numbers; }'), true);
+
+  const replies: string[] = [];
+  const s1: any = {
+    user: { id: '923001000001@s.whatsapp.net' },
+    sendMessage: async (_jid: string, payload: any) => {
+      if (payload?.text) replies.push(payload.text);
+    },
+  };
+  const s2: any = { user: { id: '923002000002@s.whatsapp.net' }, sendMessage: async () => ({}) };
+
+  await executeJsCommand(
+    code,
+    s1,
+    {
+      id: 'm1',
+      raw: { key: { remoteJid: '923001000001@s.whatsapp.net', id: 'm1' } },
+      remoteJid: '923001000001@s.whatsapp.net',
+      senderJid: '923001000001@s.whatsapp.net',
+      senderName: 'Owner',
+      text: '.listnums',
+      isGroup: false,
+    },
+    [],
+    {
+      prefix: '.',
+      botName: 'MR ALI MD',
+      ownerName: 'Owner',
+      uptimeSec: 10,
+      formattedUptime: '10s',
+      fetchClusterConnectedNumbers: async () => ({
+        numbers: ['923001000001', '923002000002'],
+        sessions: [
+          { phoneNumber: '923001000001', sock: s1 },
+          { phoneNumber: '923002000002', sock: s2 },
+        ],
+      }),
+    }
+  );
+
+  assert.equal(
+    replies.includes('NUMS=923001000001,923002000002|USERS=2|JIDS=2|SOCKETS=2|GLOBAL=2|SM=923001000001,923002000002'),
+    true
+  );
+});
+
+test('end-to-end handleCommand custom command detects Main + live Worker + Vault-backed Worker sessions together', async () => {
+  const prevSecret = process.env.CLUSTER_SHARED_SECRET;
+  const origWorkersSetting = botDb.getSettings().cluster_worker_urls;
+  const testSecret = 'e2e-handlecmd-unified-secret-2026';
+  process.env.CLUSTER_SHARED_SECRET = testSecret;
+  clusterBalancer.clearRemoteSessionsCache();
+
+  const liveWorker = http.createServer((req, res) => {
+    if (req.url?.startsWith('/api/cluster/sessions')) {
+      const okSig = verifyClusterRequestSignature({
+        timestampHeader: req.headers['x-cluster-timestamp'],
+        signatureHeader: req.headers['x-cluster-signature'],
+        method: req.method || 'GET',
+        requestPath: req.url || '/',
+        secrets: [testSecret],
+      });
+      if (!okSig) {
+        res.writeHead(401).end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          data: {
+            activeCount: 1,
+            sessions: [
+              { phoneNumber: '923555555555', connectionStatus: 'open', displayName: 'Live Worker 2' },
+            ],
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((resolve) => liveWorker.listen(0, '127.0.0.1', resolve));
+  const addr = liveWorker.address();
+  const liveWorkerUrl = typeof addr === 'object' && addr ? `http://127.0.0.1:${addr.port}` : '';
+  const vaultOnlyWorkerUrl = 'https://sleeping-worker-test.alimd.invalid';
+
+  const cmdName = `testunifiede2e_${Date.now()}`;
+  let createdCmdId: number | null = null;
+
+  try {
+    botDb.updateSetting('cluster_worker_urls', `${liveWorkerUrl}\n${vaultOnlyWorkerUrl}`);
+    botDb.upsertWorkerVaultBackup(vaultOnlyWorkerUrl, {
+      '923666666666': { phoneNumber: '923666666666', displayName: 'Vault Worker 3' },
+    });
+
+    const localSock1: any = {
+      user: { id: '923001111111:1@s.whatsapp.net', name: 'Main 1' },
+      sendMessage: async () => ({ key: { id: 'ok' } }),
+    };
+    const localSock2: any = {
+      user: { id: '923002222222:1@s.whatsapp.net', name: 'Main 2' },
+      sendMessage: async () => ({ key: { id: 'ok' } }),
+    };
+
+    setRuntimeSessionBridge({
+      getLocalLiveSessions: () => [
+        { number: '923001111111', sock: localSock1, getSock: () => localSock1 },
+        { number: '923002222222', sock: localSock2, getSock: () => localSock2 },
+      ],
+      getLiveSessions: () => [
+        { number: '923001111111', sock: localSock1, getSock: () => localSock1 },
+        { number: '923002222222', sock: localSock2, getSock: () => localSock2 },
+      ],
+      listSessions: () => [],
+      createSession: async () => ({ code: '' }),
+      removeSession: async () => false,
+    });
+
+    const pluginSrc = `
+        const sm = require('../../lib/sessionManager');
+        module.exports = {
+          name: '${cmdName}',
+          async execute(sock, msg, args, extra) {
+            return 'COUNT=' + extra.sessions.length + '|SM=' + sm.getNumbers().length + '|NUMS=' + extra.numbers.slice().sort().join(',');
+          }
+        };
+      `;
+    const created = botDb.createCommand({
+      name: cmdName,
+      category: 'owner',
+      description: 'Test unified multi-server session detection',
+      response: pluginSrc,
+      source_code: pluginSrc,
+      is_js: true,
+      enabled: true,
+    });
+    createdCmdId = created.id;
+
+    const reply = await handleCommand(`.${cmdName}`, {
+      sock: localSock1,
+      remoteJid: '923001111111@s.whatsapp.net',
+      senderJid: '923001111111@s.whatsapp.net',
+      senderName: 'Owner',
+      ownerPhone: '923001111111',
+    });
+
+    assert.equal(
+      reply,
+      'COUNT=4|SM=4|NUMS=923001111111,923002222222,923555555555,923666666666'
+    );
+  } finally {
+    if (createdCmdId !== null) {
+      try {
+        botDb.deleteCommand(createdCmdId);
+      } catch {}
+    }
+    try {
+      (botDb as any).db.prepare('DELETE FROM worker_vault_backups WHERE worker_url = ?').run(vaultOnlyWorkerUrl);
+    } catch {}
+    if (origWorkersSetting !== undefined) {
+      botDb.updateSetting('cluster_worker_urls', origWorkersSetting);
+    }
+    setRuntimeSessionBridge(null as any);
+    clusterBalancer.clearRemoteSessionsCache();
+    if (prevSecret === undefined) delete process.env.CLUSTER_SHARED_SECRET;
+    else process.env.CLUSTER_SHARED_SECRET = prevSecret;
+    await new Promise<void>((r) => liveWorker.close(() => r()));
+  }
 });
