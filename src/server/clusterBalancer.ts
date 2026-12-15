@@ -2043,6 +2043,66 @@ class ClusterLoadBalancerService {
     }
   }
 
+  public async forwardSenderBroadcastToWorker(params: {
+    workerUrl: string;
+    senderPhone: string;
+    recipients: string[];
+    message: string;
+  }): Promise<{
+    ok: boolean;
+    data?: {
+      senderPhone: string;
+      total: number;
+      sent: number;
+      failed: number;
+      results: Array<{ phone: string; jid: string; ok: boolean; messageId?: string; error?: string }>;
+      errors: string[];
+    };
+    notConnected?: boolean;
+    error?: string;
+  }> {
+    const cleanUrl = normalizeWorkerBaseUrl(params.workerUrl);
+    if (!cleanUrl) {
+      return { ok: false, error: 'Invalid worker URL' };
+    }
+    const reqPath = '/api/cluster/sender-broadcast';
+    try {
+      const authHeaders = createClusterAuthHeaders('POST', reqPath);
+      const timeoutMs = Math.min(115_000, Math.max(25_000, params.recipients.length * 1000 + 15_000));
+      const resp = await axios.post(
+        `${cleanUrl}${reqPath}`,
+        {
+          senderPhone: params.senderPhone,
+          recipients: params.recipients,
+          message: params.message,
+        },
+        {
+          timeout: timeoutMs,
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+            ...authHeaders,
+          },
+        }
+      );
+      const data = resp.data?.data;
+      return {
+        ok: Boolean(resp.data?.success && data),
+        data,
+      };
+    } catch (err: any) {
+      const status = err?.response?.status;
+      const code = err?.response?.data?.code;
+      const errMsg = err?.response?.data?.error || err?.message || 'Worker sender broadcast failed';
+      return {
+        ok: false,
+        notConnected: status === 404 || code === 'SENDER_NOT_CONNECTED_LOCALLY',
+        error: errMsg,
+      };
+    }
+  }
+
   public async broadcastPrivateMessageToWorkers(params: {
     rawWorkerUrls: string;
     selfOrigin?: string | null;

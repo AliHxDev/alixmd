@@ -171,6 +171,12 @@ import {
   type SessionFeaturePrefs,
 } from '../bot/sessionFeatures.ts';
 import {
+  validateSenderBroadcastRequest,
+  buildSenderBroadcastSummary,
+  type BroadcastRecipientDelivery,
+  type SenderBroadcastSummary,
+} from '../utils/senderBroadcast.ts';
+import {
   extractTikTokUrl,
   shouldAutoDownloadTikTok,
   applyAutoTikTokCommandAction,
@@ -17096,6 +17102,89 @@ class WhatsAppService {
       recipients,
       errors: errors.slice(0, 5),
     };
+  }
+
+  /**
+   * Sends a broadcast message FROM a specific connected session phone number
+   * TO a selected list of recipient phone numbers using only that sender's live socket.
+   */
+  public async sendBroadcastFromSession(
+    senderPhone: string,
+    recipients: string[],
+    text: string
+  ): Promise<SenderBroadcastSummary> {
+    const validated = validateSenderBroadcastRequest({
+      senderPhone,
+      recipients,
+      message: text,
+    });
+    if (!validated.valid) {
+      const err: any = new Error(validated.error);
+      err.code = 'INVALID_BROADCAST_PAYLOAD';
+      throw err;
+    }
+
+    const liveSessions = this.getLiveSelfSessionMap();
+    const senderSession = liveSessions.get(validated.senderPhone);
+    if (!senderSession) {
+      const notConnectedErr: any = new Error(
+        `Sender number +${validated.senderPhone} is not currently connected on this server.`
+      );
+      notConnectedErr.code = 'SENDER_NOT_CONNECTED_LOCALLY';
+      throw notConnectedErr;
+    }
+
+    const results: BroadcastRecipientDelivery[] = [];
+    this.addLog(
+      `Sending broadcast from +${validated.senderPhone} to ${validated.recipients.length} selected recipient(s)...`,
+      'info'
+    );
+
+    for (let i = 0; i < validated.recipients.length; i++) {
+      const targetPhone = validated.recipients[i];
+      const targetJid = `${targetPhone}@s.whatsapp.net`;
+      try {
+        const sentResult = await withTimeout(
+          senderSession.sock.sendMessage(targetJid, { text: validated.message }),
+          15_000,
+          `Broadcast send timed out for +${targetPhone}`
+        );
+        const msgId = sentResult?.key?.id || `sender_bc_${Date.now()}_${i}`;
+        if (sentResult?.key?.id) {
+          this.botSentMessageIds.add(sentResult.key.id);
+        }
+        this.lastActivityAt = Date.now();
+        results.push({
+          phone: targetPhone,
+          jid: targetJid,
+          ok: true,
+          messageId: msgId,
+        });
+      } catch (err: any) {
+        results.push({
+          phone: targetPhone,
+          jid: targetJid,
+          ok: false,
+          error: err?.message || 'WhatsApp send failed',
+        });
+      }
+
+      if (i < validated.recipients.length - 1) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+
+    const summary = buildSenderBroadcastSummary({
+      senderPhone: validated.senderPhone,
+      results,
+    });
+
+    this.addLog(
+      `Sender broadcast from +${validated.senderPhone} finished: ${summary.sent}/${summary.total} sent (${summary.failed} failed)`,
+      summary.failed > 0 && summary.sent === 0 ? 'error' : 'success'
+    );
+
+    return summary;
   }
 
   /**

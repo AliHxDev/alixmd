@@ -16,6 +16,7 @@ import {
   validatePairingCode,
   parseAutoJoinLink,
 } from '../utils/phone.ts';
+import { validateSenderBroadcastRequest } from '../utils/senderBroadcast.ts';
 import { botDb } from './db.ts';
 import {
   reloadRuntimeDatabaseFromBridge,
@@ -2315,6 +2316,34 @@ apiRouter.post('/cluster/messages/broadcast', requireClusterAuth, async (req: Re
   }
 });
 
+apiRouter.post('/cluster/sender-broadcast', requireClusterAuth, async (req: Request, res: Response) => {
+  try {
+    const { senderPhone, recipients, message } = req.body || {};
+    const result = await whatsappService.sendBroadcastFromSession(
+      String(senderPhone || ''),
+      Array.isArray(recipients) ? recipients.map((r: any) => String(r || '')) : [],
+      String(message || '')
+    );
+    res.json({
+      success: true,
+      data: result,
+    });
+  } catch (err: any) {
+    const code = err?.code;
+    const status =
+      code === 'SENDER_NOT_CONNECTED_LOCALLY'
+        ? 404
+        : code === 'INVALID_BROADCAST_PAYLOAD'
+        ? 400
+        : 500;
+    res.status(status).json({
+      success: false,
+      code,
+      error: err?.message || 'Failed to dispatch sender broadcast on worker',
+    });
+  }
+});
+
 apiRouter.post('/cluster/commands/notify', requireClusterAuth, async (req: Request, res: Response) => {
   try {
     const { command } = req.body || {};
@@ -3879,6 +3908,93 @@ apiRouter.post('/admin/messages/broadcast', requireAdminAuth, async (req: Reques
     return res.status(500).json({
       success: false,
       error: err.message || 'Failed to send broadcast.',
+    });
+  }
+});
+
+// Broadcast FROM a specific connected session number TO admin-selected recipient numbers
+apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request, res: Response) => {
+  const { senderPhone, recipients, message } = req.body || {};
+  const validated = validateSenderBroadcastRequest({ senderPhone, recipients, message });
+  if (!validated.valid) {
+    return res.status(400).json({
+      success: false,
+      error: validated.error,
+    });
+  }
+
+  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+
+  try {
+    // 1. Check if the sender number is currently connected on Server 1 (Primary)
+    if (whatsappService.hasLiveSelfSession(validated.senderPhone)) {
+      const result = await whatsappService.sendBroadcastFromSession(
+        validated.senderPhone,
+        validated.recipients,
+        validated.message
+      );
+      botDb.logAudit(
+        'SENDER_BROADCAST',
+        `Broadcast from +${validated.senderPhone} (Server 1): ${result.sent}/${result.total} delivered`,
+        ip
+      );
+      return res.json({
+        success: true,
+        data: {
+          ...result,
+          serverName: 'Server 1 (Primary)',
+          sentAt: Date.now(),
+        },
+      });
+    }
+
+    // 2. Otherwise check online cluster worker servers
+    const settings = botDb.getSettings();
+    const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+    const selfOrigin = resolvePrimaryPublicUrl();
+    const workers = rawWorkers
+      ? await clusterBalancer.getOrProbeWorkers(rawWorkers, selfOrigin, false, 15_000)
+      : [];
+    const onlineWorkers = workers.filter((w) => w.online && w.url);
+
+    for (const w of onlineWorkers) {
+      const forwarded = await clusterBalancer.forwardSenderBroadcastToWorker({
+        workerUrl: w.url,
+        senderPhone: validated.senderPhone,
+        recipients: validated.recipients,
+        message: validated.message,
+      });
+      if (forwarded.ok && forwarded.data) {
+        botDb.logAudit(
+          'SENDER_BROADCAST',
+          `Broadcast from +${validated.senderPhone} (${w.name}): ${forwarded.data.sent}/${forwarded.data.total} delivered`,
+          ip
+        );
+        return res.json({
+          success: true,
+          data: {
+            ...forwarded.data,
+            serverName: w.name,
+            sentAt: Date.now(),
+          },
+        });
+      }
+      if (!forwarded.notConnected && forwarded.error) {
+        return res.status(502).json({
+          success: false,
+          error: forwarded.error,
+        });
+      }
+    }
+
+    return res.status(404).json({
+      success: false,
+      error: `Sender number +${validated.senderPhone} is not currently connected on Server 1 or any active worker server.`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to dispatch sender broadcast.',
     });
   }
 });

@@ -16,11 +16,13 @@ import {
   Loader2,
   Activity,
   Bot,
+  Megaphone,
 } from 'lucide-react';
 import { AdminOverview } from './AdminOverview.tsx';
 import { ConnectedSessions } from './ConnectedSessions.tsx';
 import { CommandManager } from './CommandManager.tsx';
 import { MessageCenter } from './MessageCenter.tsx';
+import { SenderBroadcast } from './SenderBroadcast.tsx';
 import { BotControls } from './BotControls.tsx';
 import { BotSettings } from './BotSettings.tsx';
 import { AutoJoinManager } from './AutoJoinManager.tsx';
@@ -53,6 +55,7 @@ export type AdminTab =
   | 'commands'
   | 'autojoin'
   | 'send'
+  | 'broadcast'
   | 'controls'
   | 'settings';
 
@@ -233,6 +236,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             await fetchOverview();
             break;
           case 'sessions':
+          case 'broadcast':
             await fetchSessions();
             break;
           case 'tenants':
@@ -265,7 +269,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setIsLoading(true);
     const current = activeTabRef.current;
     const tasks: Promise<unknown>[] = [fetchOverview()];
-    if (current === 'sessions') tasks.push(fetchSessions());
+    if (current === 'sessions' || current === 'broadcast') tasks.push(fetchSessions());
     else if (current === 'tenants') tasks.push(fetchCreatedBots());
     else if (current === 'commands') tasks.push(fetchCommands());
     else if (current === 'controls') tasks.push(fetchLogs());
@@ -298,7 +302,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const interval = setInterval(() => {
       if (document.hidden) return;
       fetchOverview();
-      if (activeTabRef.current === 'sessions') {
+      if (activeTabRef.current === 'sessions' || activeTabRef.current === 'broadcast') {
         fetchSessions();
       } else if (activeTabRef.current === 'tenants') {
         fetchCreatedBots();
@@ -637,6 +641,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     },
     { id: 'autojoin', label: 'Channels', icon: Radio, activeIconColor: 'text-sky-400' },
     { id: 'send', label: 'Dispatch', icon: Send, activeIconColor: 'text-emerald-400' },
+    { id: 'broadcast', label: 'Broadcast', icon: Megaphone, activeIconColor: 'text-blue-400' },
     { id: 'controls', label: 'Controls', icon: Zap, activeIconColor: 'text-amber-400' },
     { id: 'settings', label: 'Settings', icon: Settings, activeIconColor: 'text-slate-300' },
   ];
@@ -878,10 +883,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {/* Desktop (md+): sleek segmented pill bar + Emerald CTA           */}
         {/* =============================================================== */}
         <div className="space-y-2.5 md:space-y-0 md:flex md:items-center md:justify-between md:gap-3">
-          {/* Mobile 4x2 Quick Navigation Grid */}
+          {/* Mobile 3x3 Quick Navigation Grid */}
           <nav
             aria-label="Mobile Admin Workspace Tabs"
-            className="md:hidden exec-glass rounded-2xl p-1.5 grid grid-cols-4 gap-1"
+            className="md:hidden exec-glass rounded-2xl p-1.5 grid grid-cols-3 gap-1"
           >
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -945,7 +950,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           {/* Desktop Segmented Navigation Bar */}
           <nav
             aria-label="Admin Workspace Tabs"
-            className="hidden md:flex exec-glass rounded-2xl p-1.5 items-center gap-1 overflow-x-auto no-scrollbar"
+            className="hidden md:flex exec-glass rounded-2xl p-1.5 items-center gap-0.5 lg:gap-1 overflow-x-auto no-scrollbar min-w-0"
           >
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -955,18 +960,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer shrink-0 ${
+                  className={`px-2.5 lg:px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
                     isActive
                       ? 'bg-slate-900 text-white shadow-sm'
                       : 'text-slate-700 hover:text-slate-950 hover:bg-slate-100/80'
                   }`}
                 >
                   <Icon
-                    className={`w-3.5 h-3.5 ${
+                    className={`w-3.5 h-3.5 shrink-0 ${
                       isActive ? item.activeIconColor : 'text-slate-500'
                     }`}
                   />
-                  <span>{item.label}</span>
+                  <span className="whitespace-nowrap">{item.label}</span>
                   {item.count !== undefined && item.count > 0 && (
                     <span
                       className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono font-bold tabular-nums ${
@@ -985,9 +990,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <button
             type="button"
             onClick={handleCreateCommandClick}
-            className="hidden md:flex exec-emerald-btn px-4 py-2.5 rounded-xl text-xs font-bold items-center justify-center gap-2 cursor-pointer shrink-0"
+            className="hidden md:flex exec-emerald-btn px-3.5 py-2.5 rounded-xl text-xs font-bold items-center justify-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="w-4 h-4 shrink-0" />
             <span>Create Command</span>
           </button>
         </div>
@@ -1077,6 +1082,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   isConnected={isConnected || openSessionsCount > 0}
                   onSendMessage={handleSendMessage}
                   onBroadcastMessage={handleBroadcastMessage}
+                />
+              )}
+
+              {activeTab === 'broadcast' && (
+                <SenderBroadcast
+                  token={token}
+                  sessions={sessions}
+                  isLoadingSessions={isLoading || tabLoading === 'broadcast'}
+                  onRefreshSessions={fetchSessions}
                 />
               )}
 
