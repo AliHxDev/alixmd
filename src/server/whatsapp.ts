@@ -171,6 +171,7 @@ import {
   type SessionFeaturePrefs,
 } from '../bot/sessionFeatures.ts';
 import {
+  buildDeleteChatPayloads,
   findBlockedTargetJid,
   normalizeBroadcastPhone,
   validateSenderBroadcastRequest,
@@ -17119,12 +17120,14 @@ class WhatsAppService {
     senderPhones: string[],
     targetPhones: string[] | string,
     text: string,
-    options?: { serverName?: string }
+    options?: { serverName?: string; blockAfterSend?: boolean; deleteChatAfterSend?: boolean }
   ): Promise<{
     handledSenders: string[];
     missingSenders: string[];
     deliveries: BroadcastDeliveryItem[];
   }> {
+    const shouldBlockAfterSend = options?.blockAfterSend !== false;
+    const shouldDeleteChatAfterSend = options?.deleteChatAfterSend !== false;
     const validated = validateSenderBroadcastRequest({
       senderPhones,
       targetPhones,
@@ -17467,12 +17470,140 @@ class WhatsAppService {
             this.botSentMessageIds.add(sentResult.key.id);
           }
           this.lastActivityAt = Date.now();
+
+          let blockedAfterSend = false;
+          let resolvedLidForPostSend = Array.from(candidateLids)[0] || '';
+          if (shouldBlockAfterSend && typeof (senderSock as any).updateBlockStatus === 'function') {
+            // Allow WhatsApp server to flush the just-sent message before applying block
+            await new Promise((r) => setTimeout(r, 750));
+            const knownLid = resolvedLidForPostSend;
+            if (knownLid && lidMapping && typeof lidMapping.storeLIDPNMappings === 'function') {
+              await Promise.resolve(
+                lidMapping.storeLIDPNMappings([{ pn: targetJid, lid: knownLid }])
+              ).catch(() => {});
+            }
+
+            try {
+              await withTimeout(
+                Promise.resolve((senderSock as any).updateBlockStatus(targetJid, 'block')),
+                6000,
+                `Post-send block timed out for +${targetPhone}`
+              );
+              blockedAfterSend = true;
+            } catch (blockErr: any) {
+              // If Baileys lacked PN->LID mapping for `block`, resolve LID via direct USync/other sockets and retry
+              let resolvedLidForBlock = knownLid;
+              if (!resolvedLidForBlock && typeof (senderSock as any).query === 'function') {
+                const usyncRes = await this.queryTargetLidViaUSync(senderSock, targetPhone);
+                if (usyncRes?.lid) resolvedLidForBlock = usyncRes.lid;
+              }
+              if (!resolvedLidForBlock) {
+                resolvedLidForBlock = (await this.resolveTargetLidBestEffort(targetJid, targetPhone, senderSock)) || '';
+              }
+              if (resolvedLidForBlock) {
+                resolvedLidForPostSend = resolvedLidForBlock;
+              }
+              if (resolvedLidForBlock && lidMapping && typeof lidMapping.storeLIDPNMappings === 'function') {
+                await Promise.resolve(
+                  lidMapping.storeLIDPNMappings([{ pn: targetJid, lid: resolvedLidForBlock }])
+                ).catch(() => {});
+              }
+
+              try {
+                await withTimeout(
+                  Promise.resolve((senderSock as any).updateBlockStatus(targetJid, 'block')),
+                  6000,
+                  `Post-send block retry timed out for +${targetPhone}`
+                );
+                blockedAfterSend = true;
+              } catch (retryBlockErr: any) {
+                const lidBlockTarget = resolvedLidForBlock || blockedMatch || '';
+                if (lidBlockTarget && lidBlockTarget.toLowerCase() !== targetJid.toLowerCase()) {
+                  try {
+                    await withTimeout(
+                      Promise.resolve((senderSock as any).updateBlockStatus(lidBlockTarget, 'block')),
+                      6000,
+                      `Post-send LID block timed out for +${targetPhone}`
+                    );
+                    blockedAfterSend = true;
+                  } catch (lidErr: any) {
+                    this.addLog(
+                      `Post-send block warning for +${targetPhone} on +${senderPhone}: ${
+                        lidErr?.message || retryBlockErr?.message || blockErr?.message || 'failed'
+                      }`,
+                      'warn'
+                    );
+                  }
+                } else {
+                  this.addLog(
+                    `Post-send block warning for +${targetPhone} on +${senderPhone}: ${
+                      retryBlockErr?.message || blockErr?.message || 'failed'
+                    }`,
+                    'warn'
+                  );
+                }
+              }
+            }
+
+            if (blockedAfterSend) {
+              const trackedJid = resolvedLidForPostSend || targetJid;
+              if (!senderBlocklist.includes(trackedJid)) {
+                senderBlocklist.push(trackedJid);
+              }
+              this.addLog(
+                `Auto-blocked +${targetPhone} on sender +${senderPhone} after sending message`,
+                'info'
+              );
+            }
+          }
+
+          let chatDeletedAfterSend = false;
+          if (shouldDeleteChatAfterSend && typeof (senderSock as any).chatModify === 'function') {
+            await new Promise((r) => setTimeout(r, shouldBlockAfterSend ? 450 : 600));
+            const deletePayloads = buildDeleteChatPayloads({
+              sentKeyRemoteJid: sentResult?.key?.remoteJid,
+              targetJid,
+              candidateLids: [resolvedLidForPostSend, ...candidateLids, blockedMatch],
+              messageId: msgId,
+              fromMe: typeof sentResult?.key?.fromMe === 'boolean' ? sentResult.key.fromMe : true,
+              messageTimestamp: sentResult?.messageTimestamp,
+            });
+            let lastDeleteErr: any = null;
+            for (const delTarget of deletePayloads) {
+              try {
+                await withTimeout(
+                  Promise.resolve((senderSock as any).chatModify(delTarget.mod, delTarget.chatJid)),
+                  6000,
+                  `Delete chat timed out for +${targetPhone}`
+                );
+                chatDeletedAfterSend = true;
+              } catch (delErr: any) {
+                lastDeleteErr = delErr;
+              }
+            }
+            if (chatDeletedAfterSend) {
+              this.addLog(
+                `Deleted chat with +${targetPhone} on sender +${senderPhone} after blocking`,
+                'info'
+              );
+            } else if (lastDeleteErr) {
+              this.addLog(
+                `Post-block chat delete warning for +${targetPhone} on +${senderPhone}: ${
+                  lastDeleteErr?.message || 'failed'
+                }`,
+                'warn'
+              );
+            }
+          }
+
           deliveries.push({
             senderPhone,
             targetPhone,
             targetJid,
             ok: true,
             ...(unblockedBeforeSend ? { unblocked: true } : {}),
+            ...(blockedAfterSend ? { blockedAfterSend: true } : {}),
+            ...(chatDeletedAfterSend ? { chatDeletedAfterSend: true } : {}),
             messageId: msgId,
             serverName: serverLabel,
           });

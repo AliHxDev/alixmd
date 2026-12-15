@@ -2323,12 +2323,17 @@ apiRouter.post('/cluster/messages/broadcast', requireClusterAuth, async (req: Re
 
 apiRouter.post('/cluster/sender-broadcast', requireClusterAuth, async (req: Request, res: Response) => {
   try {
-    const { senderPhones, targetPhones, message, serverName } = req.body || {};
+    const { senderPhones, targetPhones, message, serverName, blockAfterSend, deleteChatAfterSend } =
+      req.body || {};
     const result = await whatsappService.sendBroadcastFromSelectedSessions(
       Array.isArray(senderPhones) ? senderPhones.map((s: any) => String(s || '')) : [],
       targetPhones,
       String(message || ''),
-      { serverName: typeof serverName === 'string' && serverName.trim() ? serverName.trim() : undefined }
+      {
+        serverName: typeof serverName === 'string' && serverName.trim() ? serverName.trim() : undefined,
+        blockAfterSend: blockAfterSend !== false,
+        deleteChatAfterSend: deleteChatAfterSend !== false,
+      }
     );
     res.json({
       success: true,
@@ -3915,7 +3920,16 @@ apiRouter.post('/admin/messages/broadcast', requireAdminAuth, async (req: Reques
 
 // Send message FROM selected connected user session(s) TO typed target phone number(s)
 apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request, res: Response) => {
-  const { senderPhones, targetPhones, message, senderWorkerHints } = req.body || {};
+  const {
+    senderPhones,
+    targetPhones,
+    message,
+    senderWorkerHints,
+    blockAfterSend,
+    deleteChatAfterSend,
+  } = req.body || {};
+  const shouldBlockAfterSend = blockAfterSend !== false;
+  const shouldDeleteChatAfterSend = deleteChatAfterSend !== false;
   const validated = validateSenderBroadcastRequest({ senderPhones, targetPhones, message });
   if (!validated.valid) {
     return res.status(400).json({
@@ -3932,7 +3946,11 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
       validated.senderPhones,
       validated.targetPhones,
       validated.message,
-      { serverName: 'Server 1 (Primary)' }
+      {
+        serverName: 'Server 1 (Primary)',
+        blockAfterSend: shouldBlockAfterSend,
+        deleteChatAfterSend: shouldDeleteChatAfterSend,
+      }
     );
 
     const allDeliveries: BroadcastDeliveryItem[] = [...localRes.deliveries];
@@ -4005,6 +4023,8 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
           senderPhones: remainingSenders,
           targetPhones: validated.targetPhones,
           message: validated.message,
+          blockAfterSend: shouldBlockAfterSend,
+          deleteChatAfterSend: shouldDeleteChatAfterSend,
           resolveTargetLid: (tj, tp) => whatsappService.resolveTargetLidBestEffort(tj, tp),
         });
         if (forwarded.handledSenders.length > 0) {

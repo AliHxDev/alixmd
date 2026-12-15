@@ -47,6 +47,8 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
   const [selectedSenders, setSelectedSenders] = useState<string[]>([]);
   const [targetInput, setTargetInput] = useState('');
   const [messageText, setMessageText] = useState('');
+  const [blockAfterSend, setBlockAfterSend] = useState(true);
+  const [deleteChatAfterSend, setDeleteChatAfterSend] = useState(true);
   const [isSending, setIsSending] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [deliveryResult, setDeliveryResult] = useState<BroadcastApiResponse | null>(null);
@@ -180,6 +182,8 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
           senderPhones: validated.senderPhones,
           targetPhones: validated.targetPhones,
           message: validated.message,
+          blockAfterSend,
+          deleteChatAfterSend,
           ...(Object.keys(senderWorkerHints).length > 0 ? { senderWorkerHints } : {}),
         }),
       });
@@ -483,7 +487,7 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
             2. Target Number &amp; Message
           </h3>
           <p className="text-[11px] font-medium text-slate-600 mt-0.5">
-            Type any WhatsApp phone number below (target number does NOT need to be connected to the bot). If a selected sender blocked the target, it will automatically unblock first before sending.
+            Type any WhatsApp phone number below (target number does NOT need to be connected to the bot). If a selected sender blocked the target, it will unblock first before sending, and can automatically block the target and delete the chat after delivery.
           </p>
         </div>
 
@@ -514,6 +518,12 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
                   {deliveryResult.unblockedCount > 0
                     ? ` • ${deliveryResult.unblockedCount} unblocked first`
                     : ''}
+                  {deliveryResult.blockedCount > 0
+                    ? ` • ${deliveryResult.blockedCount} blocked after send`
+                    : ''}
+                  {deliveryResult.chatDeletedCount > 0
+                    ? ` • ${deliveryResult.chatDeletedCount} chat(s) deleted`
+                    : ''}
                   {deliveryResult.failed > 0 ? ` • ${deliveryResult.failed} failed` : ''}
                 </p>
               </div>
@@ -521,28 +531,36 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
 
             {deliveryResult.results && deliveryResult.results.length > 0 && (
               <ul className="max-h-40 overflow-y-auto border-t border-emerald-200/80 pt-2 space-y-1 text-[11px] font-mono">
-                {deliveryResult.results.map((item, idx) => (
-                  <li
-                    key={`${item.senderPhone}-${item.targetPhone}-${idx}`}
-                    className="flex flex-wrap items-center justify-between gap-2"
-                  >
-                    <span className="tabular-nums">
-                      +{item.senderPhone} → +{item.targetPhone}
-                      {item.serverName ? ` (${item.serverName})` : ''}
-                    </span>
-                    <span
-                      className={`font-bold ${
-                        item.ok ? 'text-emerald-700' : 'text-rose-700'
-                      }`}
+                {deliveryResult.results.map((item, idx) => {
+                  const statusParts: string[] = [];
+                  if (item.unblocked) statusParts.push('Unblocked');
+                  statusParts.push('Delivered');
+                  if (item.blockedAfterSend) statusParts.push('Blocked');
+                  if (item.chatDeletedAfterSend) statusParts.push('Chat Deleted');
+                  const okLabel =
+                    statusParts.length <= 1
+                      ? statusParts[0]
+                      : `${statusParts.slice(0, -1).join(', ')} & ${statusParts[statusParts.length - 1]}`;
+
+                  return (
+                    <li
+                      key={`${item.senderPhone}-${item.targetPhone}-${idx}`}
+                      className="flex flex-wrap items-center justify-between gap-2"
                     >
-                      {item.ok
-                        ? item.unblocked
-                          ? 'Unblocked & Delivered'
-                          : 'Delivered'
-                        : `Failed: ${item.error || 'Error'}`}
-                    </span>
-                  </li>
-                ))}
+                      <span className="tabular-nums">
+                        +{item.senderPhone} → +{item.targetPhone}
+                        {item.serverName ? ` (${item.serverName})` : ''}
+                      </span>
+                      <span
+                        className={`font-bold ${
+                          item.ok ? 'text-emerald-700' : 'text-rose-700'
+                        }`}
+                      >
+                        {item.ok ? okLabel : `Failed: ${item.error || 'Error'}`}
+                      </span>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>
@@ -619,7 +637,7 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
           </div>
 
           {/* Dispatch Summary Row */}
-          <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2 text-slate-700">
               <span className="font-semibold">From:</span>
               <span className="font-mono font-bold text-blue-700 tabular-nums">
@@ -632,6 +650,38 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
               <span className="font-mono font-bold text-slate-950 tabular-nums">
                 {targetSummaryText}
               </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              <label
+                htmlFor="sb-block-after-send"
+                className="inline-flex items-center gap-2 text-[11px] font-bold text-slate-700 cursor-pointer select-none"
+              >
+                <input
+                  id="sb-block-after-send"
+                  type="checkbox"
+                  checked={blockAfterSend}
+                  onChange={(e) => setBlockAfterSend(e.target.checked)}
+                  disabled={isSending}
+                  className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                />
+                <span>Auto-block target after sending</span>
+              </label>
+
+              <label
+                htmlFor="sb-delete-chat-after-send"
+                className="inline-flex items-center gap-2 text-[11px] font-bold text-slate-700 cursor-pointer select-none"
+              >
+                <input
+                  id="sb-delete-chat-after-send"
+                  type="checkbox"
+                  checked={deleteChatAfterSend}
+                  onChange={(e) => setDeleteChatAfterSend(e.target.checked)}
+                  disabled={isSending}
+                  className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                />
+                <span>Delete chat after blocking</span>
+              </label>
             </div>
           </div>
 

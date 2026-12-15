@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildDeleteChatPayloads,
   buildSenderBroadcastSummary,
   collectAuthorizedCandidateWorkerUrls,
   findBlockedTargetJid,
+  normalizeBaileysTimestampSec,
   normalizeBroadcastPhone,
   parseTargetPhoneInput,
   validateSenderBroadcastRequest,
@@ -78,7 +80,7 @@ test('validateSenderBroadcastRequest accepts selected connected senders and type
   }
 });
 
-test('buildSenderBroadcastSummary aggregates deliveries and unblockedCount across senders and targets', () => {
+test('buildSenderBroadcastSummary aggregates deliveries, unblockedCount, blockedCount, and chatDeletedCount across senders and targets', () => {
   const summary = buildSenderBroadcastSummary({
     senderPhones: ['923001112233', '447911123456'],
     targetPhones: ['923402748529'],
@@ -89,6 +91,8 @@ test('buildSenderBroadcastSummary aggregates deliveries and unblockedCount acros
         targetJid: '923402748529@s.whatsapp.net',
         ok: true,
         unblocked: true,
+        blockedAfterSend: true,
+        chatDeletedAfterSend: true,
         messageId: 'm1',
         serverName: 'Server 1 (Primary)',
       },
@@ -109,6 +113,8 @@ test('buildSenderBroadcastSummary aggregates deliveries and unblockedCount acros
   assert.equal(summary.sent, 1);
   assert.equal(summary.failed, 1);
   assert.equal(summary.unblockedCount, 1);
+  assert.equal(summary.blockedCount, 1);
+  assert.equal(summary.chatDeletedCount, 1);
   assert.deepEqual(summary.errors, ['+447911123456 → +923402748529: Timed out']);
 });
 
@@ -156,4 +162,57 @@ test('findBlockedTargetJid matches phone JID, trunk/device suffix, or linked LID
   // Raw LID number should never accidentally match an unrelated PN
   assert.equal(findBlockedTargetJid(['923001112233@lid'], '923001112233', ['923001112233@s.whatsapp.net']), null);
   assert.equal(findBlockedTargetJid(list, '923001112233'), null);
+});
+
+test('normalizeBaileysTimestampSec converts ms, Long objects, and missing timestamps into Unix seconds', () => {
+  assert.equal(normalizeBaileysTimestampSec(1765810000, 1765810000_000), 1765810000);
+  assert.equal(normalizeBaileysTimestampSec(1765810005_000, 1000), 1765810005);
+  assert.equal(normalizeBaileysTimestampSec({ toNumber: () => 1765810010 }, 1000), 1765810010);
+  assert.equal(normalizeBaileysTimestampSec({ low: 1765810020 }, 1000), 1765810020);
+  assert.equal(normalizeBaileysTimestampSec(undefined, 1765810030_500), 1765810030);
+});
+
+test('buildDeleteChatPayloads deduplicates device suffixes and orders PN and LID chat targets for chatModify', () => {
+  const payloads = buildDeleteChatPayloads({
+    sentKeyRemoteJid: '923402748529:0@s.whatsapp.net',
+    targetJid: '923402748529@s.whatsapp.net',
+    candidateLids: ['18492837192837:0@lid', '18492837192837@lid'],
+    messageId: 'BAE5999',
+    messageTimestamp: 1765810000,
+  });
+
+  assert.deepEqual(payloads, [
+    {
+      chatJid: '923402748529@s.whatsapp.net',
+      mod: {
+        delete: true,
+        lastMessages: [
+          {
+            key: {
+              remoteJid: '923402748529@s.whatsapp.net',
+              fromMe: true,
+              id: 'BAE5999',
+            },
+            messageTimestamp: 1765810000,
+          },
+        ],
+      },
+    },
+    {
+      chatJid: '18492837192837@lid',
+      mod: {
+        delete: true,
+        lastMessages: [
+          {
+            key: {
+              remoteJid: '18492837192837@lid',
+              fromMe: true,
+              id: 'BAE5999',
+            },
+            messageTimestamp: 1765810000,
+          },
+        ],
+      },
+    },
+  ]);
 });

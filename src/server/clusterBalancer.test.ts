@@ -1286,10 +1286,11 @@ test('sendBroadcastFromSelectedSessions dispatches from @lid secondary session t
   }
 });
 
-test('sendBroadcastFromSelectedSessions unblocks target on sender before sending when target is on sender blocklist', async () => {
+test('sendBroadcastFromSelectedSessions unblocks, sends, blocks target, then deletes chat by default', async () => {
   const { whatsappService } = await import('./whatsapp.ts');
   const secMap: Map<string, any> = (whatsappService as any).secondarySessions;
   const events: string[] = [];
+  const chatMods: any[] = [];
   const fakePhone = '923005556677';
 
   secMap.set(fakePhone, {
@@ -1311,9 +1312,13 @@ test('sendBroadcastFromSelectedSessions unblocks target on sender before sending
       updateBlockStatus: async (jid: string, action: string) => {
         events.push(`updateBlockStatus:${jid}:${action}`);
       },
+      chatModify: async (mod: any, jid: string) => {
+        events.push(`chatModify:${jid}:delete=${Boolean(mod?.delete)}`);
+        chatMods.push({ mod, jid });
+      },
       sendMessage: async (jid: string, payload: any) => {
         events.push(`sendMessage:${jid}:${payload.text}`);
-        return { key: { id: 'sent-after-unblock-1' } };
+        return { key: { id: 'sent-after-unblock-1', remoteJid: jid, fromMe: true }, messageTimestamp: 1765810000 };
       },
     },
   });
@@ -1327,17 +1332,24 @@ test('sendBroadcastFromSelectedSessions unblocks target on sender before sending
     assert.equal(res.deliveries.length, 1);
     assert.equal(res.deliveries[0].ok, true);
     assert.equal(res.deliveries[0].unblocked, true);
+    assert.equal(res.deliveries[0].blockedAfterSend, true);
+    assert.equal(res.deliveries[0].chatDeletedAfterSend, true);
     assert.deepEqual(events, [
       'fetchBlocklist',
       'updateBlockStatus:923402748529@s.whatsapp.net:unblock',
       'sendMessage:923402748529@s.whatsapp.net:Unblocked first!',
+      'updateBlockStatus:923402748529@s.whatsapp.net:block',
+      'chatModify:923402748529@s.whatsapp.net:delete=true',
     ]);
+    assert.equal(chatMods.length, 1);
+    assert.equal(chatMods[0].mod.lastMessages[0].key.id, 'sent-after-unblock-1');
+    assert.equal(chatMods[0].mod.lastMessages[0].messageTimestamp, 1765810000);
   } finally {
     secMap.delete(fakePhone);
   }
 });
 
-test('forwardSenderBroadcastToWorker RPC fallback checks blocklist and unblocks target before sending', async () => {
+test('forwardSenderBroadcastToWorker RPC fallback unblocks, sends, blocks target, then deletes chat', async () => {
   const events: string[] = [];
   const workerServer = http.createServer((req, res) => {
     const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
@@ -1370,7 +1382,13 @@ test('forwardSenderBroadcastToWorker RPC fallback checks blocklist and unblocks 
           return;
         }
         if (parsed.method === 'updateBlockStatus') {
-          events.push(`unblock:${parsed.args[0]}:${parsed.args[1]}`);
+          events.push(`blockStatus:${parsed.args[0]}:${parsed.args[1]}`);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, data: null }));
+          return;
+        }
+        if (parsed.method === 'chatModify') {
+          events.push(`chatDelete:${parsed.args[1]}:${Boolean(parsed.args[0]?.delete)}`);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ success: true, data: null }));
           return;
@@ -1378,7 +1396,15 @@ test('forwardSenderBroadcastToWorker RPC fallback checks blocklist and unblocks 
         if (parsed.method === 'sendMessage') {
           events.push(`send:${parsed.args[0]}`);
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: true, data: { key: { id: 'rpc-unblock-msg' } } }));
+          res.end(
+            JSON.stringify({
+              success: true,
+              data: {
+                key: { id: 'rpc-unblock-msg', remoteJid: '923402748529@s.whatsapp.net', fromMe: true },
+                messageTimestamp: 1765810123,
+              },
+            })
+          );
           return;
         }
       }
@@ -1404,15 +1430,19 @@ test('forwardSenderBroadcastToWorker RPC fallback checks blocklist and unblocks 
     assert.equal(out.deliveries.length, 1);
     assert.equal(out.deliveries[0].ok, true);
     assert.equal(out.deliveries[0].unblocked, true);
-    assert.ok(events.indexOf('updateBlockStatus') < events.indexOf('sendMessage'));
-    assert.ok(events.includes('unblock:923402748529@s.whatsapp.net:unblock'));
-    assert.ok(events.includes('send:923402748529@s.whatsapp.net'));
+    assert.equal(out.deliveries[0].blockedAfterSend, true);
+    assert.equal(out.deliveries[0].chatDeletedAfterSend, true);
+    const unblockIdx = events.indexOf('blockStatus:923402748529@s.whatsapp.net:unblock');
+    const sendIdx = events.indexOf('send:923402748529@s.whatsapp.net');
+    const blockIdx = events.indexOf('blockStatus:923402748529@s.whatsapp.net:block');
+    const delIdx = events.indexOf('chatDelete:923402748529@s.whatsapp.net:true');
+    assert.ok(unblockIdx >= 0 && sendIdx > unblockIdx && blockIdx > sendIdx && delIdx > blockIdx);
   } finally {
     await new Promise<void>((r) => workerServer.close(() => r()));
   }
 });
 
-test('sendBroadcastFromSelectedSessions resolves @lid in Baileys v7 blocklist via lidMapping.getLIDForPN, unblocks, then sends', async () => {
+test('sendBroadcastFromSelectedSessions resolves @lid in Baileys v7 blocklist via lidMapping.getLIDForPN, unblocks, sends, blocks, then deletes PN & LID chats', async () => {
   const { whatsappService } = await import('./whatsapp.ts');
   const secMap = (whatsappService as any).secondarySessions as Map<string, any>;
   const fakePhone = '923008881122';
@@ -1435,14 +1465,20 @@ test('sendBroadcastFromSelectedSessions resolves @lid in Baileys v7 blocklist vi
           return pn.startsWith('923402748529@') ? '18492837192837:0@lid' : null;
         },
         getPNsForLIDs: async () => null,
+        storeLIDPNMappings: async (pairs: any[]) => {
+          events.push(`storeLIDPNMappings:${pairs.map((p) => `${p.pn}->${p.lid}`).join(',')}`);
+        },
       },
     },
     updateBlockStatus: async (jid: string, action: string) => {
       events.push(`updateBlockStatus:${jid}:${action}`);
     },
+    chatModify: async (mod: any, jid: string) => {
+      events.push(`chatModify:${jid}:delete=${Boolean(mod?.delete)}`);
+    },
     sendMessage: async (jid: string, payload: any) => {
       events.push(`sendMessage:${jid}:${payload.text}`);
-      return { key: { id: 'msg-lid-unblock-1' } };
+      return { key: { id: 'msg-lid-unblock-1', remoteJid: jid, fromMe: true }, messageTimestamp: 1765810200 };
     },
   };
 
@@ -1458,11 +1494,16 @@ test('sendBroadcastFromSelectedSessions resolves @lid in Baileys v7 blocklist vi
     assert.equal(out.deliveries.length, 1);
     assert.equal(out.deliveries[0].ok, true);
     assert.equal(out.deliveries[0].unblocked, true);
-    assert.ok(events.includes('updateBlockStatus:18492837192837@lid:unblock'));
-    assert.ok(
-      events.indexOf('updateBlockStatus:18492837192837@lid:unblock') <
-        events.indexOf('sendMessage:923402748529@s.whatsapp.net:Unblocked via LID lookup!')
-    );
+    assert.equal(out.deliveries[0].blockedAfterSend, true);
+    assert.equal(out.deliveries[0].chatDeletedAfterSend, true);
+    const unblockIdx = events.indexOf('updateBlockStatus:18492837192837@lid:unblock');
+    const sendIdx = events.indexOf('sendMessage:923402748529@s.whatsapp.net:Unblocked via LID lookup!');
+    const blockIdx = events.indexOf('updateBlockStatus:923402748529@s.whatsapp.net:block');
+    const delPnIdx = events.indexOf('chatModify:923402748529@s.whatsapp.net:delete=true');
+    const delLidIdx = events.indexOf('chatModify:18492837192837@lid:delete=true');
+    assert.ok(unblockIdx >= 0 && sendIdx > unblockIdx && blockIdx > sendIdx);
+    assert.ok(delPnIdx > blockIdx && delLidIdx > blockIdx);
+    assert.ok(events.includes('storeLIDPNMappings:923402748529@s.whatsapp.net->18492837192837:0@lid'));
   } finally {
     secMap.delete(fakePhone);
   }
@@ -1490,9 +1531,12 @@ test('sendBroadcastFromSelectedSessions falls back to reverse getPNsForLIDs and 
     updateBlockStatus: async (jid: string, action: string) => {
       events.push(`rev:${jid}:${action}`);
     },
+    chatModify: async (mod: any, jid: string) => {
+      events.push(`rev-del:${jid}:${Boolean(mod?.delete)}`);
+    },
     sendMessage: async (jid: string) => {
       events.push(`rev-send:${jid}`);
-      return { key: { id: 'msg-rev-1' } };
+      return { key: { id: 'msg-rev-1', remoteJid: jid, fromMe: true } };
     },
   };
 
@@ -1500,7 +1544,15 @@ test('sendBroadcastFromSelectedSessions falls back to reverse getPNsForLIDs and 
   try {
     const out = await whatsappService.sendBroadcastFromSelectedSessions([fakePhone], ['+923402748529'], 'Hi A');
     assert.equal(out.deliveries[0].unblocked, true);
-    assert.deepEqual(events, ['rev:998877665544@lid:unblock', 'rev-send:923402748529@s.whatsapp.net']);
+    assert.equal(out.deliveries[0].blockedAfterSend, true);
+    assert.equal(out.deliveries[0].chatDeletedAfterSend, true);
+    assert.deepEqual(events, [
+      'rev:998877665544@lid:unblock',
+      'rev-send:923402748529@s.whatsapp.net',
+      'rev:923402748529@s.whatsapp.net:block',
+      'rev-del:923402748529@s.whatsapp.net:true',
+      'rev-del:998877665544@lid:true',
+    ]);
   } finally {
     secMap.delete(fakePhone);
   }
@@ -1547,11 +1599,14 @@ test('sendBroadcastFromSelectedSessions falls back to reverse getPNsForLIDs and 
       };
     },
     updateBlockStatus: async (jid: string, action: string) => {
-      eventsB.push(`usync-unblock:${jid}:${action}`);
+      eventsB.push(`usync-block:${jid}:${action}`);
+    },
+    chatModify: async (mod: any, jid: string) => {
+      eventsB.push(`usync-del:${jid}:${Boolean(mod?.delete)}`);
     },
     sendMessage: async (jid: string) => {
       eventsB.push(`usync-send:${jid}`);
-      return { key: { id: 'msg-usync-1' } };
+      return { key: { id: 'msg-usync-1', remoteJid: jid, fromMe: true } };
     },
   };
 
@@ -1559,17 +1614,22 @@ test('sendBroadcastFromSelectedSessions falls back to reverse getPNsForLIDs and 
   try {
     const outB = await whatsappService.sendBroadcastFromSelectedSessions([fakePhone2], ['+923402748529'], 'Hi B');
     assert.equal(outB.deliveries[0].unblocked, true);
+    assert.equal(outB.deliveries[0].blockedAfterSend, true);
+    assert.equal(outB.deliveries[0].chatDeletedAfterSend, true);
     assert.deepEqual(eventsB, [
       'query:usync',
-      'usync-unblock:554433221100@lid:unblock',
+      'usync-block:554433221100@lid:unblock',
       'usync-send:923402748529@s.whatsapp.net',
+      'usync-block:923402748529@s.whatsapp.net:block',
+      'usync-del:923402748529@s.whatsapp.net:true',
+      'usync-del:554433221100@lid:true',
     ]);
   } finally {
     secMap.delete(fakePhone2);
   }
 });
 
-test('forwardSenderBroadcastToWorker RPC fallback unblocks when worker blocklist only contains @lid entries', async () => {
+test('forwardSenderBroadcastToWorker RPC fallback unblocks when worker blocklist only contains @lid entries then blocks and deletes chat', async () => {
   let blocklist = ['18492837192837@lid'];
   const events: string[] = [];
   const workerServer = http.createServer((req, res) => {
@@ -1603,8 +1663,18 @@ test('forwardSenderBroadcastToWorker RPC fallback unblocks when worker blocklist
           return;
         }
         if (parsed.method === 'updateBlockStatus') {
-          events.push(`unblock:${parsed.args[0]}:${parsed.args[1]}`);
-          blocklist = []; // Unblocked on worker
+          events.push(`blockStatus:${parsed.args[0]}:${parsed.args[1]}`);
+          if (parsed.args[1] === 'unblock') {
+            blocklist = [];
+          } else if (parsed.args[1] === 'block') {
+            blocklist = ['18492837192837@lid'];
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, data: null }));
+          return;
+        }
+        if (parsed.method === 'chatModify') {
+          events.push(`chatDelete:${parsed.args[1]}:${Boolean(parsed.args[0]?.delete)}`);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ success: true, data: null }));
           return;
@@ -1612,7 +1682,12 @@ test('forwardSenderBroadcastToWorker RPC fallback unblocks when worker blocklist
         if (parsed.method === 'sendMessage') {
           events.push(`send:${parsed.args[0]}`);
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: true, data: { key: { id: 'rpc-lid-unblock-msg' } } }));
+          res.end(
+            JSON.stringify({
+              success: true,
+              data: { key: { id: 'rpc-lid-unblock-msg', remoteJid: '923402748529@s.whatsapp.net', fromMe: true } },
+            })
+          );
           return;
         }
       }
@@ -1638,8 +1713,169 @@ test('forwardSenderBroadcastToWorker RPC fallback unblocks when worker blocklist
     assert.equal(out.deliveries.length, 1);
     assert.equal(out.deliveries[0].ok, true);
     assert.equal(out.deliveries[0].unblocked, true);
-    assert.ok(events.includes('unblock:923402748529@s.whatsapp.net:unblock'));
-    assert.ok(events.indexOf('unblock:923402748529@s.whatsapp.net:unblock') < events.indexOf('send:923402748529@s.whatsapp.net'));
+    assert.equal(out.deliveries[0].blockedAfterSend, true);
+    assert.equal(out.deliveries[0].chatDeletedAfterSend, true);
+    const unblockIdx = events.indexOf('blockStatus:923402748529@s.whatsapp.net:unblock');
+    const sendIdx = events.indexOf('send:923402748529@s.whatsapp.net');
+    const blockIdx = events.indexOf('blockStatus:923402748529@s.whatsapp.net:block');
+    const delIdx = events.indexOf('chatDelete:923402748529@s.whatsapp.net:true');
+    assert.ok(unblockIdx >= 0 && sendIdx > unblockIdx && blockIdx > sendIdx && delIdx > blockIdx);
+  } finally {
+    await new Promise<void>((r) => workerServer.close(() => r()));
+  }
+});
+
+test('sendBroadcastFromSelectedSessions respects blockAfterSend/deleteChatAfterSend false options and skips both on send failure', async () => {
+  const { whatsappService } = await import('./whatsapp.ts');
+  const secMap: Map<string, any> = (whatsappService as any).secondarySessions;
+  const fakePhone = '923009990011';
+  const events: string[] = [];
+  let failSend = false;
+
+  secMap.set(fakePhone, {
+    dir: '/tmp/fake-sec-no-block',
+    sock: {
+      ws: { readyState: 1, isOpen: true },
+      user: { id: `${fakePhone}@s.whatsapp.net`, name: 'Sender Skip Block' },
+      authState: {
+        creds: {
+          me: { id: `${fakePhone}@s.whatsapp.net`, name: 'Sender Skip Block' },
+          registered: true,
+        },
+      },
+      fetchBlocklist: async () => ['923402748529@s.whatsapp.net'],
+      onWhatsApp: async () => [{ exists: true, jid: '923402748529@s.whatsapp.net' }],
+      updateBlockStatus: async (jid: string, action: string) => {
+        events.push(`updateBlockStatus:${jid}:${action}`);
+      },
+      chatModify: async (mod: any, jid: string) => {
+        events.push(`chatModify:${jid}:delete=${Boolean(mod?.delete)}`);
+      },
+      sendMessage: async (jid: string) => {
+        events.push(`sendMessage:${jid}`);
+        if (failSend) {
+          throw new Error('Recipient unreachable');
+        }
+        return { key: { id: 'sent-skip-block', remoteJid: jid, fromMe: true } };
+      },
+    },
+  });
+
+  try {
+    // 1) blockAfterSend: true (default), deleteChatAfterSend: false -> blocks target, does NOT delete chat
+    const resNoDelete = await whatsappService.sendBroadcastFromSelectedSessions(
+      [fakePhone],
+      ['923402748529'],
+      'Block only no delete',
+      { deleteChatAfterSend: false }
+    );
+    assert.equal(resNoDelete.deliveries[0].ok, true);
+    assert.equal(resNoDelete.deliveries[0].unblocked, true);
+    assert.equal(resNoDelete.deliveries[0].blockedAfterSend, true);
+    assert.equal(Boolean(resNoDelete.deliveries[0].chatDeletedAfterSend), false);
+    assert.deepEqual(events, [
+      'updateBlockStatus:923402748529@s.whatsapp.net:unblock',
+      'sendMessage:923402748529@s.whatsapp.net',
+      'updateBlockStatus:923402748529@s.whatsapp.net:block',
+    ]);
+
+    // 2) blockAfterSend: false, deleteChatAfterSend: false -> skips both post-send block and delete
+    events.length = 0;
+    const resNoBlockOrDelete = await whatsappService.sendBroadcastFromSelectedSessions(
+      [fakePhone],
+      ['923402748529'],
+      'Stay unblocked',
+      { blockAfterSend: false, deleteChatAfterSend: false }
+    );
+    assert.equal(resNoBlockOrDelete.deliveries[0].ok, true);
+    assert.equal(resNoBlockOrDelete.deliveries[0].unblocked, true);
+    assert.equal(Boolean(resNoBlockOrDelete.deliveries[0].blockedAfterSend), false);
+    assert.equal(Boolean(resNoBlockOrDelete.deliveries[0].chatDeletedAfterSend), false);
+    assert.deepEqual(events, [
+      'updateBlockStatus:923402748529@s.whatsapp.net:unblock',
+      'sendMessage:923402748529@s.whatsapp.net',
+    ]);
+
+    // 3) Both enabled by default, but sendMessage fails -> must NOT block target or delete chat
+    events.length = 0;
+    failSend = true;
+    const resFailSend = await whatsappService.sendBroadcastFromSelectedSessions(
+      [fakePhone],
+      ['923402748529'],
+      'Fail send'
+    );
+    assert.equal(resFailSend.deliveries[0].ok, false);
+    assert.equal(resFailSend.deliveries[0].unblocked, true);
+    assert.equal(Boolean(resFailSend.deliveries[0].blockedAfterSend), false);
+    assert.equal(Boolean(resFailSend.deliveries[0].chatDeletedAfterSend), false);
+    assert.deepEqual(events, [
+      'updateBlockStatus:923402748529@s.whatsapp.net:unblock',
+      'sendMessage:923402748529@s.whatsapp.net',
+    ]);
+  } finally {
+    secMap.delete(fakePhone);
+  }
+});
+
+test('forwardSenderBroadcastToWorker forwards blockAfterSend and deleteChatAfterSend flags to worker /api/cluster/sender-broadcast endpoint', async () => {
+  const receivedPayloads: any[] = [];
+  const workerServer = http.createServer((req, res) => {
+    const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+    let body = '';
+    req.on('data', (c) => {
+      body += c;
+    });
+    req.on('end', () => {
+      if (req.method === 'POST' && urlObj.pathname === '/api/cluster/sender-broadcast') {
+        const parsed = body ? JSON.parse(body) : {};
+        receivedPayloads.push(parsed);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            data: {
+              handledSenders: parsed.senderPhones,
+              deliveries: [
+                {
+                  senderPhone: parsed.senderPhones[0],
+                  targetPhone: parsed.targetPhones[0],
+                  targetJid: `${parsed.targetPhones[0]}@s.whatsapp.net`,
+                  ok: true,
+                  blockedAfterSend: parsed.blockAfterSend !== false,
+                  chatDeletedAfterSend: parsed.deleteChatAfterSend !== false,
+                  serverName: 'Server 2',
+                },
+              ],
+            },
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => workerServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = workerServer.address() as { port: number };
+  const workerUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const out = await clusterBalancer.forwardSenderBroadcastToWorker({
+      workerUrl,
+      workerName: 'Server 2',
+      senderPhones: ['923001112233'],
+      targetPhones: ['923402748529'],
+      message: 'Forward block & delete flags',
+      blockAfterSend: true,
+      deleteChatAfterSend: true,
+    });
+    assert.equal(out.ok, true);
+    assert.equal(receivedPayloads.length, 1);
+    assert.equal(receivedPayloads[0].blockAfterSend, true);
+    assert.equal(receivedPayloads[0].deleteChatAfterSend, true);
+    assert.equal(out.deliveries[0].blockedAfterSend, true);
+    assert.equal(out.deliveries[0].chatDeletedAfterSend, true);
   } finally {
     await new Promise<void>((r) => workerServer.close(() => r()));
   }

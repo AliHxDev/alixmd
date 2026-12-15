@@ -8,7 +8,7 @@ import {
   isAllowedRemoteSocketMethod,
   serializeSocketRpcValue,
 } from './unifiedSessionFabric.ts';
-import { findBlockedTargetJid } from '../utils/senderBroadcast.ts';
+import { buildDeleteChatPayloads, findBlockedTargetJid } from '../utils/senderBroadcast.ts';
 
 export type RamDetectionSource =
   | 'override'
@@ -2050,6 +2050,8 @@ class ClusterLoadBalancerService {
     senderPhones: string[];
     targetPhones: string[];
     message: string;
+    blockAfterSend?: boolean;
+    deleteChatAfterSend?: boolean;
     resolveTargetLid?: (targetJid: string, targetPhone: string) => Promise<string | null>;
   }): Promise<{
     ok: boolean;
@@ -2060,12 +2062,16 @@ class ClusterLoadBalancerService {
       targetJid: string;
       ok: boolean;
       unblocked?: boolean;
+      blockedAfterSend?: boolean;
+      chatDeletedAfterSend?: boolean;
       messageId?: string;
       serverName?: string;
       error?: string;
     }>;
     error?: string;
   }> {
+    const shouldBlockAfterSend = params.blockAfterSend !== false;
+    const shouldDeleteChatAfterSend = params.deleteChatAfterSend !== false;
     const cleanUrl = normalizeWorkerBaseUrl(params.workerUrl);
     if (!cleanUrl) {
       return { ok: false, handledSenders: [], deliveries: [], error: 'Invalid worker URL' };
@@ -2079,6 +2085,8 @@ class ClusterLoadBalancerService {
       targetJid: string;
       ok: boolean;
       unblocked?: boolean;
+      blockedAfterSend?: boolean;
+      chatDeletedAfterSend?: boolean;
       messageId?: string;
       serverName?: string;
       error?: string;
@@ -2097,6 +2105,8 @@ class ClusterLoadBalancerService {
           targetPhones: params.targetPhones,
           message: params.message,
           serverName: serverLabel,
+          blockAfterSend: shouldBlockAfterSend,
+          deleteChatAfterSend: shouldDeleteChatAfterSend,
         },
         {
           timeout: timeoutMs,
@@ -2268,6 +2278,69 @@ class ClusterLoadBalancerService {
             }
           }
 
+          const attemptRpcBlockAfterSend = async (): Promise<boolean> => {
+            if (!shouldBlockAfterSend) return false;
+            await new Promise((r) => setTimeout(r, 750));
+            try {
+              await this.invokeRemoteSocketMethod({
+                workerUrl: cleanUrl,
+                phoneNumber: senderPhone,
+                method: 'updateBlockStatus',
+                args: [targetJid, 'block'],
+                timeoutMs: 6000,
+                relayed: true,
+              });
+              return true;
+            } catch {
+              const lidFallback = targetLid || blockedMatch || '';
+              if (lidFallback && lidFallback.toLowerCase() !== targetJid.toLowerCase()) {
+                try {
+                  await this.invokeRemoteSocketMethod({
+                    workerUrl: cleanUrl,
+                    phoneNumber: senderPhone,
+                    method: 'updateBlockStatus',
+                    args: [lidFallback, 'block'],
+                    timeoutMs: 6000,
+                    relayed: true,
+                  });
+                  return true;
+                } catch {}
+              }
+            }
+            return false;
+          };
+
+          const attemptRpcDeleteChatAfterSend = async (sentResult: any): Promise<boolean> => {
+            if (!shouldDeleteChatAfterSend) return false;
+            await new Promise((r) => setTimeout(r, shouldBlockAfterSend ? 450 : 600));
+            const fallbackMsgId = sentResult?.key?.id || `rpc_bc_${Date.now()}_${tIdx}`;
+            const deletePayloads = buildDeleteChatPayloads({
+              sentKeyRemoteJid: sentResult?.key?.remoteJid,
+              targetJid,
+              candidateLids: [targetLid, blockedMatch],
+              messageId: fallbackMsgId,
+              fromMe: typeof sentResult?.key?.fromMe === 'boolean' ? sentResult.key.fromMe : true,
+              messageTimestamp: sentResult?.messageTimestamp,
+            });
+            let deletedAny = false;
+            for (const delTarget of deletePayloads) {
+              try {
+                await this.invokeRemoteSocketMethod({
+                  workerUrl: cleanUrl,
+                  phoneNumber: senderPhone,
+                  method: 'chatModify',
+                  args: [delTarget.mod, delTarget.chatJid],
+                  timeoutMs: 6000,
+                  relayed: true,
+                });
+                deletedAny = true;
+              } catch {
+                // Best-effort per chat index
+              }
+            }
+            return deletedAny;
+          };
+
           try {
             const sentResult = await this.invokeRemoteSocketMethod({
               workerUrl: cleanUrl,
@@ -2277,6 +2350,8 @@ class ClusterLoadBalancerService {
               timeoutMs: 18_000,
               relayed: true,
             });
+            const blockedAfterSend = await attemptRpcBlockAfterSend();
+            const chatDeletedAfterSend = await attemptRpcDeleteChatAfterSend(sentResult);
             senderHandled = true;
             deliveries.push({
               senderPhone,
@@ -2284,6 +2359,8 @@ class ClusterLoadBalancerService {
               targetJid,
               ok: true,
               ...(unblockedBeforeSend ? { unblocked: true } : {}),
+              ...(blockedAfterSend ? { blockedAfterSend: true } : {}),
+              ...(chatDeletedAfterSend ? { chatDeletedAfterSend: true } : {}),
               messageId: sentResult?.key?.id || `rpc_bc_${Date.now()}_${tIdx}`,
               serverName: serverLabel,
             });
@@ -2306,7 +2383,7 @@ class ClusterLoadBalancerService {
                   relayed: true,
                 });
                 unblockedBeforeSend = true;
-                await new Promise((r) => setTimeout(r, 350));
+                await new Promise((r) => setTimeout(r, 650));
                 const retryResult = await this.invokeRemoteSocketMethod({
                   workerUrl: cleanUrl,
                   phoneNumber: senderPhone,
@@ -2315,6 +2392,7 @@ class ClusterLoadBalancerService {
                   timeoutMs: 18_000,
                   relayed: true,
                 });
+                const blockedAfterSend = await attemptRpcBlockAfterSend();
                 senderHandled = true;
                 deliveries.push({
                   senderPhone,
@@ -2322,6 +2400,7 @@ class ClusterLoadBalancerService {
                   targetJid,
                   ok: true,
                   unblocked: true,
+                  ...(blockedAfterSend ? { blockedAfterSend: true } : {}),
                   messageId: retryResult?.key?.id || `rpc_bc_${Date.now()}_${tIdx}`,
                   serverName: serverLabel,
                 });

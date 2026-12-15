@@ -22,6 +22,8 @@ export interface BroadcastDeliveryItem {
   targetJid: string;
   ok: boolean;
   unblocked?: boolean;
+  blockedAfterSend?: boolean;
+  chatDeletedAfterSend?: boolean;
   messageId?: string;
   serverName?: string;
   error?: string;
@@ -34,6 +36,8 @@ export interface SenderBroadcastSummary {
   sent: number;
   failed: number;
   unblockedCount: number;
+  blockedCount: number;
+  chatDeletedCount: number;
   results: BroadcastDeliveryItem[];
   errors: string[];
 }
@@ -185,11 +189,19 @@ export function buildSenderBroadcastSummary(params: {
   let sent = 0;
   let failed = 0;
   let unblockedCount = 0;
+  let blockedCount = 0;
+  let chatDeletedCount = 0;
   const errors: string[] = [];
 
   for (const item of params.deliveries) {
     if (item.unblocked) {
       unblockedCount += 1;
+    }
+    if (item.blockedAfterSend) {
+      blockedCount += 1;
+    }
+    if (item.chatDeletedAfterSend) {
+      chatDeletedCount += 1;
     }
     if (item.ok) {
       sent += 1;
@@ -208,9 +220,98 @@ export function buildSenderBroadcastSummary(params: {
     sent,
     failed,
     unblockedCount,
+    blockedCount,
+    chatDeletedCount,
     results: params.deliveries,
     errors,
   };
+}
+
+export function normalizeBaileysTimestampSec(rawTimestamp: unknown, fallbackNowMs = Date.now()): number {
+  let val = 0;
+  if (typeof rawTimestamp === 'number') {
+    val = rawTimestamp;
+  } else if (typeof rawTimestamp === 'string') {
+    val = Number(rawTimestamp);
+  } else if (rawTimestamp && typeof rawTimestamp === 'object') {
+    const obj = rawTimestamp as { toNumber?: () => number; low?: unknown };
+    if (typeof obj.toNumber === 'function') {
+      val = Number(obj.toNumber());
+    } else if (typeof obj.low === 'number') {
+      val = obj.low;
+    }
+  }
+  if (!Number.isFinite(val) || val <= 0) {
+    return Math.max(1, Math.floor(fallbackNowMs / 1000));
+  }
+  return val > 1e12 ? Math.floor(val / 1000) : Math.floor(val);
+}
+
+export function buildDeleteChatPayloads(params: {
+  sentKeyRemoteJid?: string | null;
+  targetJid: string;
+  candidateLids?: Array<string | null | undefined>;
+  messageId: string;
+  fromMe?: boolean;
+  messageTimestamp?: unknown;
+  fallbackNowMs?: number;
+}): Array<{
+  chatJid: string;
+  mod: {
+    delete: true;
+    lastMessages: Array<{
+      key: { remoteJid: string; fromMe: boolean; id: string };
+      messageTimestamp: number;
+    }>;
+  };
+}> {
+  const timestampSec = normalizeBaileysTimestampSec(params.messageTimestamp, params.fallbackNowMs);
+  const msgId = String(params.messageId || '').trim() || `del_${timestampSec}`;
+  const fromMe = typeof params.fromMe === 'boolean' ? params.fromMe : true;
+
+  const stripDevice = (rawJid: string): string => {
+    const trimmed = rawJid.trim();
+    const atIdx = trimmed.indexOf('@');
+    if (atIdx === -1) return trimmed;
+    const user = trimmed.slice(0, atIdx).split(':')[0];
+    const domain = trimmed.slice(atIdx + 1);
+    return user && domain ? `${user}@${domain}` : trimmed;
+  };
+
+  const orderedJids: string[] = [];
+  const seen = new Set<string>();
+  const pushJid = (raw?: string | null) => {
+    const clean = stripDevice(String(raw || ''));
+    if (!clean || !clean.includes('@')) return;
+    const lower = clean.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      orderedJids.push(clean);
+    }
+  };
+
+  pushJid(params.sentKeyRemoteJid);
+  pushJid(params.targetJid);
+  for (const lid of params.candidateLids || []) {
+    pushJid(lid);
+  }
+
+  return orderedJids.map((chatJid) => ({
+    chatJid,
+    mod: {
+      delete: true,
+      lastMessages: [
+        {
+          key: {
+            remoteJid: chatJid,
+            fromMe,
+            id: msgId,
+          },
+          messageTimestamp: timestampSec,
+        },
+      ],
+    },
+  }));
 }
 
 function parseJidIdentity(raw: string): {
