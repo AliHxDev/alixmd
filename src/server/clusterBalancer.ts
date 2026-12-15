@@ -2045,36 +2045,40 @@ class ClusterLoadBalancerService {
 
   public async forwardSenderBroadcastToWorker(params: {
     workerUrl: string;
-    senderPhone: string;
-    recipients: string[];
+    workerName?: string;
+    senderPhones: string[];
+    targetPhones: string[];
     message: string;
   }): Promise<{
     ok: boolean;
-    data?: {
+    handledSenders: string[];
+    deliveries: Array<{
       senderPhone: string;
-      total: number;
-      sent: number;
-      failed: number;
-      results: Array<{ phone: string; jid: string; ok: boolean; messageId?: string; error?: string }>;
-      errors: string[];
-    };
-    notConnected?: boolean;
+      targetPhone: string;
+      targetJid: string;
+      ok: boolean;
+      messageId?: string;
+      serverName?: string;
+      error?: string;
+    }>;
     error?: string;
   }> {
     const cleanUrl = normalizeWorkerBaseUrl(params.workerUrl);
     if (!cleanUrl) {
-      return { ok: false, error: 'Invalid worker URL' };
+      return { ok: false, handledSenders: [], deliveries: [], error: 'Invalid worker URL' };
     }
     const reqPath = '/api/cluster/sender-broadcast';
     try {
       const authHeaders = createClusterAuthHeaders('POST', reqPath);
-      const timeoutMs = Math.min(115_000, Math.max(25_000, params.recipients.length * 1000 + 15_000));
+      const totalAttempts = params.senderPhones.length * params.targetPhones.length;
+      const timeoutMs = Math.min(115_000, Math.max(25_000, totalAttempts * 1000 + 15_000));
       const resp = await axios.post(
         `${cleanUrl}${reqPath}`,
         {
-          senderPhone: params.senderPhone,
-          recipients: params.recipients,
+          senderPhones: params.senderPhones,
+          targetPhones: params.targetPhones,
           message: params.message,
+          serverName: params.workerName,
         },
         {
           timeout: timeoutMs,
@@ -2086,18 +2090,18 @@ class ClusterLoadBalancerService {
           },
         }
       );
-      const data = resp.data?.data;
+      const data = resp.data?.data || {};
       return {
-        ok: Boolean(resp.data?.success && data),
-        data,
+        ok: Boolean(resp.data?.success),
+        handledSenders: Array.isArray(data.handledSenders) ? data.handledSenders : [],
+        deliveries: Array.isArray(data.deliveries) ? data.deliveries : [],
       };
     } catch (err: any) {
-      const status = err?.response?.status;
-      const code = err?.response?.data?.code;
       const errMsg = err?.response?.data?.error || err?.message || 'Worker sender broadcast failed';
       return {
         ok: false,
-        notConnected: status === 404 || code === 'SENDER_NOT_CONNECTED_LOCALLY',
+        handledSenders: [],
+        deliveries: [],
         error: errMsg,
       };
     }
