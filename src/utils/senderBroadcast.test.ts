@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildSenderBroadcastSummary,
   collectAuthorizedCandidateWorkerUrls,
+  findBlockedTargetJid,
   normalizeBroadcastPhone,
   parseTargetPhoneInput,
   validateSenderBroadcastRequest,
@@ -77,7 +78,7 @@ test('validateSenderBroadcastRequest accepts selected connected senders and type
   }
 });
 
-test('buildSenderBroadcastSummary aggregates deliveries across senders and targets', () => {
+test('buildSenderBroadcastSummary aggregates deliveries and unblockedCount across senders and targets', () => {
   const summary = buildSenderBroadcastSummary({
     senderPhones: ['923001112233', '447911123456'],
     targetPhones: ['923402748529'],
@@ -87,6 +88,7 @@ test('buildSenderBroadcastSummary aggregates deliveries across senders and targe
         targetPhone: '923402748529',
         targetJid: '923402748529@s.whatsapp.net',
         ok: true,
+        unblocked: true,
         messageId: 'm1',
         serverName: 'Server 1 (Primary)',
       },
@@ -106,6 +108,7 @@ test('buildSenderBroadcastSummary aggregates deliveries across senders and targe
   assert.equal(summary.totalAttempted, 2);
   assert.equal(summary.sent, 1);
   assert.equal(summary.failed, 1);
+  assert.equal(summary.unblockedCount, 1);
   assert.deepEqual(summary.errors, ['+447911123456 → +923402748529: Timed out']);
 });
 
@@ -128,4 +131,16 @@ test('collectAuthorizedCandidateWorkerUrls prioritizes authorized hints and bloc
     'https://worker-b.herokuapp.com',
     'https://worker-a.herokuapp.com',
   ]);
+});
+
+test('findBlockedTargetJid matches phone JID, trunk/device suffix, or linked LID in sender blocklist', () => {
+  const list = ['923402748529@s.whatsapp.net', '112233445566@lid', '447911123456:1@s.whatsapp.net'];
+
+  assert.equal(findBlockedTargetJid(list, '923402748529'), '923402748529@s.whatsapp.net');
+  assert.equal(findBlockedTargetJid(list, '447911123456'), '447911123456:1@s.whatsapp.net');
+  assert.equal(
+    findBlockedTargetJid(list, '923999999999', ['923999999999@s.whatsapp.net', '112233445566@lid']),
+    '112233445566@lid'
+  );
+  assert.equal(findBlockedTargetJid(list, '923001112233'), null);
 });

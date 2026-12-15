@@ -483,7 +483,7 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
             2. Target Number &amp; Message
           </h3>
           <p className="text-[11px] font-medium text-slate-600 mt-0.5">
-            Type any WhatsApp phone number below (target number does NOT need to be connected to the bot), then write and send your message.
+            Type any WhatsApp phone number below (target number does NOT need to be connected to the bot). If a selected sender blocked the target, it will automatically unblock first before sending.
           </p>
         </div>
 
@@ -511,6 +511,9 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
                 </p>
                 <p className="text-[11px] text-emerald-800 font-medium">
                   Delivered to {deliveryResult.totalTargets} target number(s)
+                  {deliveryResult.unblockedCount > 0
+                    ? ` • ${deliveryResult.unblockedCount} unblocked first`
+                    : ''}
                   {deliveryResult.failed > 0 ? ` • ${deliveryResult.failed} failed` : ''}
                 </p>
               </div>
@@ -532,7 +535,11 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
                         item.ok ? 'text-emerald-700' : 'text-rose-700'
                       }`}
                     >
-                      {item.ok ? 'Delivered' : `Failed: ${item.error || 'Error'}`}
+                      {item.ok
+                        ? item.unblocked
+                          ? 'Unblocked & Delivered'
+                          : 'Delivered'
+                        : `Failed: ${item.error || 'Error'}`}
                     </span>
                   </li>
                 ))}

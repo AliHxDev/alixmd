@@ -8,6 +8,7 @@ import {
   isAllowedRemoteSocketMethod,
   serializeSocketRpcValue,
 } from './unifiedSessionFabric.ts';
+import { findBlockedTargetJid } from '../utils/senderBroadcast.ts';
 
 export type RamDetectionSource =
   | 'override'
@@ -2057,6 +2058,7 @@ class ClusterLoadBalancerService {
       targetPhone: string;
       targetJid: string;
       ok: boolean;
+      unblocked?: boolean;
       messageId?: string;
       serverName?: string;
       error?: string;
@@ -2075,6 +2077,7 @@ class ClusterLoadBalancerService {
       targetPhone: string;
       targetJid: string;
       ok: boolean;
+      unblocked?: boolean;
       messageId?: string;
       serverName?: string;
       error?: string;
@@ -2130,9 +2133,41 @@ class ClusterLoadBalancerService {
     if (shouldTrySocketRpcFallback && remainingSenders.length > 0) {
       for (const senderPhone of remainingSenders) {
         let senderHandled = false;
+        let senderMissingOnWorker = false;
+        let senderBlocklist: string[] = [];
+
+        try {
+          const rawBlocklist = await this.invokeRemoteSocketMethod({
+            workerUrl: cleanUrl,
+            phoneNumber: senderPhone,
+            method: 'fetchBlocklist',
+            args: [],
+            timeoutMs: 4500,
+            relayed: true,
+          });
+          if (Array.isArray(rawBlocklist)) {
+            senderBlocklist = rawBlocklist.map((j: any) => String(j || '').trim()).filter(Boolean);
+          }
+        } catch (blErr: any) {
+          const blStatus = blErr?.response?.status;
+          const blCode = blErr?.response?.data?.code;
+          const blMsg = String(blErr?.response?.data?.error || '');
+          if (
+            blCode === 'SESSION_NOT_LOCAL' ||
+            (blStatus === 404 && /not.*(?:locally\s+)?connected|not.*local|session/i.test(blMsg))
+          ) {
+            senderMissingOnWorker = true;
+          }
+        }
+
+        if (senderMissingOnWorker) {
+          continue;
+        }
+
         for (let tIdx = 0; tIdx < params.targetPhones.length; tIdx++) {
           const targetPhone = params.targetPhones[tIdx];
           let targetJid = `${targetPhone}@s.whatsapp.net`;
+          let targetLid = '';
 
           // Best-effort onWhatsApp JID lookup via socket-call only on first target if supported
           if (tIdx === 0) {
@@ -2149,6 +2184,9 @@ class ClusterLoadBalancerService {
               if (hit?.exists && typeof hit.jid === 'string' && hit.jid.endsWith('@s.whatsapp.net')) {
                 targetJid = hit.jid;
               }
+              if (typeof hit?.lid === 'string' && hit.lid.includes('@')) {
+                targetLid = hit.lid;
+              }
             } catch (checkErr: any) {
               const checkStatus = checkErr?.response?.status;
               const checkCode = checkErr?.response?.data?.code;
@@ -2156,6 +2194,29 @@ class ClusterLoadBalancerService {
                 // Sender is genuinely not connected on this worker node
                 break;
               }
+            }
+          }
+
+          let unblockedBeforeSend = false;
+          const blockedMatch = findBlockedTargetJid(senderBlocklist, targetPhone, [
+            targetJid,
+            targetLid,
+            `${targetPhone}@s.whatsapp.net`,
+          ]);
+          if (blockedMatch) {
+            try {
+              await this.invokeRemoteSocketMethod({
+                workerUrl: cleanUrl,
+                phoneNumber: senderPhone,
+                method: 'updateBlockStatus',
+                args: [blockedMatch, 'unblock'],
+                timeoutMs: 6000,
+                relayed: true,
+              });
+              unblockedBeforeSend = true;
+              await new Promise((r) => setTimeout(r, 350));
+            } catch {
+              // Best effort unblock
             }
           }
 
@@ -2174,6 +2235,7 @@ class ClusterLoadBalancerService {
               targetPhone,
               targetJid,
               ok: true,
+              ...(unblockedBeforeSend ? { unblocked: true } : {}),
               messageId: sentResult?.key?.id || `rpc_bc_${Date.now()}_${tIdx}`,
               serverName: serverLabel,
             });
@@ -2185,12 +2247,58 @@ class ClusterLoadBalancerService {
               // Session is not connected on this worker; try remaining workers instead
               break;
             }
+            if (!unblockedBeforeSend && /block|not-allowed|forbidden|403|405/i.test(rpcMsg)) {
+              try {
+                await this.invokeRemoteSocketMethod({
+                  workerUrl: cleanUrl,
+                  phoneNumber: senderPhone,
+                  method: 'updateBlockStatus',
+                  args: [targetJid, 'unblock'],
+                  timeoutMs: 6000,
+                  relayed: true,
+                });
+                unblockedBeforeSend = true;
+                await new Promise((r) => setTimeout(r, 350));
+                const retryResult = await this.invokeRemoteSocketMethod({
+                  workerUrl: cleanUrl,
+                  phoneNumber: senderPhone,
+                  method: 'sendMessage',
+                  args: [targetJid, { text: params.message }],
+                  timeoutMs: 18_000,
+                  relayed: true,
+                });
+                senderHandled = true;
+                deliveries.push({
+                  senderPhone,
+                  targetPhone,
+                  targetJid,
+                  ok: true,
+                  unblocked: true,
+                  messageId: retryResult?.key?.id || `rpc_bc_${Date.now()}_${tIdx}`,
+                  serverName: serverLabel,
+                });
+                continue;
+              } catch (retryErr: any) {
+                senderHandled = true;
+                deliveries.push({
+                  senderPhone,
+                  targetPhone,
+                  targetJid,
+                  ok: false,
+                  ...(unblockedBeforeSend ? { unblocked: true } : {}),
+                  serverName: serverLabel,
+                  error: retryErr?.response?.data?.error || retryErr?.message || rpcMsg,
+                });
+                continue;
+              }
+            }
             senderHandled = true;
             deliveries.push({
               senderPhone,
               targetPhone,
               targetJid,
               ok: false,
+              ...(unblockedBeforeSend ? { unblocked: true } : {}),
               serverName: serverLabel,
               error: rpcMsg,
             });

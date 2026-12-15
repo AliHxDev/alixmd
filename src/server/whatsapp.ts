@@ -171,6 +171,7 @@ import {
   type SessionFeaturePrefs,
 } from '../bot/sessionFeatures.ts';
 import {
+  findBlockedTargetJid,
   normalizeBroadcastPhone,
   validateSenderBroadcastRequest,
   buildSenderBroadcastSummary,
@@ -17194,9 +17195,28 @@ class WhatsAppService {
       }
 
       handledSenders.push(senderPhone);
+
+      // Fetch sender's WhatsApp blocklist once so any blocked target can be unblocked automatically before sending
+      let senderBlocklist: string[] = [];
+      if (typeof (senderSock as any).fetchBlocklist === 'function') {
+        try {
+          const rawList = await withTimeout<any>(
+            Promise.resolve((senderSock as any).fetchBlocklist()),
+            4500,
+            'fetchBlocklist'
+          );
+          if (Array.isArray(rawList)) {
+            senderBlocklist = rawList.map((j) => String(j || '').trim()).filter(Boolean);
+          }
+        } catch {
+          // Non-fatal; fallback retry still handles unblock if send fails due to block
+        }
+      }
+
       for (let tIdx = 0; tIdx < validated.targetPhones.length; tIdx++) {
         const targetPhone = validated.targetPhones[tIdx];
         let targetJid = `${targetPhone}@s.whatsapp.net`;
+        let targetLid = '';
 
         // Best-effort JID resolution for external numbers (e.g. country formatting variants like 54/549);
         // NEVER requires the target number to be connected to the bot and never blocks on lookup failure.
@@ -17215,17 +17235,77 @@ class WhatsAppService {
             ) {
               targetJid = firstHit.jid;
             }
+            if (typeof firstHit?.lid === 'string' && firstHit.lid.includes('@')) {
+              targetLid = firstHit.lid;
+            }
           } catch {
             // Fall back cleanly to standard @s.whatsapp.net JID
           }
         }
 
+        let unblockedBeforeSend = false;
+        const blockedMatch = findBlockedTargetJid(senderBlocklist, targetPhone, [
+          targetJid,
+          targetLid,
+          `${targetPhone}@s.whatsapp.net`,
+        ]);
+
+        if (blockedMatch && typeof (senderSock as any).updateBlockStatus === 'function') {
+          try {
+            await withTimeout(
+              Promise.resolve((senderSock as any).updateBlockStatus(blockedMatch, 'unblock')),
+              5000,
+              `Unblock timed out for +${targetPhone}`
+            );
+            if (blockedMatch.toLowerCase() !== targetJid.toLowerCase()) {
+              await Promise.resolve((senderSock as any).updateBlockStatus(targetJid, 'unblock')).catch(() => {});
+            }
+            unblockedBeforeSend = true;
+            this.addLog(
+              `Auto-unblocked +${targetPhone} on sender +${senderPhone} before sending message`,
+              'info'
+            );
+            await new Promise((r) => setTimeout(r, 350));
+          } catch (unblockErr: any) {
+            this.addLog(
+              `Auto-unblock attempt for +${targetPhone} on +${senderPhone} warning: ${unblockErr?.message || 'failed'}`,
+              'warn'
+            );
+          }
+        }
+
         try {
-          const sentResult = await withTimeout(
-            senderSock.sendMessage(targetJid, { text: validated.message }),
-            15_000,
-            `Send timed out from +${senderPhone} to +${targetPhone}`
-          );
+          let sentResult: any;
+          try {
+            sentResult = await withTimeout(
+              senderSock.sendMessage(targetJid, { text: validated.message }),
+              15_000,
+              `Send timed out from +${senderPhone} to +${targetPhone}`
+            );
+          } catch (firstErr: any) {
+            const errMsg = String(firstErr?.message || '');
+            if (
+              !unblockedBeforeSend &&
+              typeof (senderSock as any).updateBlockStatus === 'function' &&
+              /block|not-allowed|forbidden|403|405/i.test(errMsg)
+            ) {
+              await withTimeout(
+                Promise.resolve((senderSock as any).updateBlockStatus(targetJid, 'unblock')),
+                5000,
+                `Unblock retry timed out for +${targetPhone}`
+              ).catch(() => {});
+              unblockedBeforeSend = true;
+              await new Promise((r) => setTimeout(r, 350));
+              sentResult = await withTimeout(
+                senderSock.sendMessage(targetJid, { text: validated.message }),
+                15_000,
+                `Send timed out from +${senderPhone} to +${targetPhone}`
+              );
+            } else {
+              throw firstErr;
+            }
+          }
+
           const msgId = sentResult?.key?.id || `sender_bc_${Date.now()}_${tIdx}`;
           if (sentResult?.key?.id) {
             this.botSentMessageIds.add(sentResult.key.id);
@@ -17236,6 +17316,7 @@ class WhatsAppService {
             targetPhone,
             targetJid,
             ok: true,
+            ...(unblockedBeforeSend ? { unblocked: true } : {}),
             messageId: msgId,
             serverName: serverLabel,
           });
@@ -17245,6 +17326,7 @@ class WhatsAppService {
             targetPhone,
             targetJid,
             ok: false,
+            ...(unblockedBeforeSend ? { unblocked: true } : {}),
             serverName: serverLabel,
             error: err?.message || 'WhatsApp send failed',
           });

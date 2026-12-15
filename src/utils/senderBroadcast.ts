@@ -21,6 +21,7 @@ export interface BroadcastDeliveryItem {
   targetPhone: string;
   targetJid: string;
   ok: boolean;
+  unblocked?: boolean;
   messageId?: string;
   serverName?: string;
   error?: string;
@@ -32,6 +33,7 @@ export interface SenderBroadcastSummary {
   totalAttempted: number;
   sent: number;
   failed: number;
+  unblockedCount: number;
   results: BroadcastDeliveryItem[];
   errors: string[];
 }
@@ -182,9 +184,13 @@ export function buildSenderBroadcastSummary(params: {
 }): SenderBroadcastSummary {
   let sent = 0;
   let failed = 0;
+  let unblockedCount = 0;
   const errors: string[] = [];
 
   for (const item of params.deliveries) {
+    if (item.unblocked) {
+      unblockedCount += 1;
+    }
     if (item.ok) {
       sent += 1;
     } else {
@@ -201,9 +207,58 @@ export function buildSenderBroadcastSummary(params: {
     totalAttempted: params.deliveries.length,
     sent,
     failed,
+    unblockedCount,
     results: params.deliveries,
     errors,
   };
+}
+
+/**
+ * Checks whether a target phone number or candidate JID/LID exists in a sender's
+ * WhatsApp blocklist, returning the exact blocked JID string so it can be unblocked first.
+ */
+export function findBlockedTargetJid(
+  blocklist: unknown,
+  targetPhone: string,
+  candidateJids: Array<string | null | undefined> = []
+): string | null {
+  if (!Array.isArray(blocklist) || blocklist.length === 0) return null;
+
+  const cleanTargetDigits = normalizeBroadcastPhone(targetPhone);
+  const rawTargetDigits = String(targetPhone || '').replace(/\D/g, '');
+  const candidateLowerSet = new Set<string>();
+  const candidateDigitSet = new Set<string>();
+
+  if (cleanTargetDigits) candidateDigitSet.add(cleanTargetDigits);
+  if (rawTargetDigits) candidateDigitSet.add(rawTargetDigits);
+
+  for (const c of candidateJids) {
+    const str = String(c || '').trim();
+    if (!str) continue;
+    candidateLowerSet.add(str.toLowerCase());
+    const userPart = str.split(':')[0].split('@')[0].replace(/\D/g, '');
+    if (userPart) {
+      candidateDigitSet.add(userPart);
+      const norm = normalizeBroadcastPhone(userPart);
+      if (norm) candidateDigitSet.add(norm);
+    }
+  }
+
+  for (const entry of blocklist) {
+    const raw = String(entry || '').trim();
+    if (!raw) continue;
+    if (candidateLowerSet.has(raw.toLowerCase())) {
+      return raw;
+    }
+    const entryDigits = raw.split(':')[0].split('@')[0].replace(/\D/g, '');
+    if (!entryDigits) continue;
+    const entryNorm = normalizeBroadcastPhone(entryDigits);
+    if (candidateDigitSet.has(entryDigits) || (entryNorm && candidateDigitSet.has(entryNorm))) {
+      return raw;
+    }
+  }
+
+  return null;
 }
 
 /**
