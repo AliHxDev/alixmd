@@ -171,6 +171,7 @@ import {
   type SessionFeaturePrefs,
 } from '../bot/sessionFeatures.ts';
 import {
+  normalizeBroadcastPhone,
   validateSenderBroadcastRequest,
   buildSenderBroadcastSummary,
   type BroadcastDeliveryItem,
@@ -5989,7 +5990,13 @@ class WhatsAppService {
     const list: Array<{ sock: WASocket; phone: string }> = [];
     const seenPhones = new Set<string>();
     if (this.sock && this.connectionState === 'open') {
-      const p = (this.phoneNumber || 'primary').replace(/\D/g, '') || 'primary';
+      const rawPrimary =
+        cleanSessionPhone(this.phoneNumber) ||
+        cleanSessionPhone(this.userJid) ||
+        cleanSessionPhone((this.sock as any)?.user?.id) ||
+        cleanSessionPhone((this.sock as any)?.authState?.creds?.me?.id) ||
+        'primary';
+      const p = rawPrimary.replace(/\D/g, '') || 'primary';
       seenPhones.add(p);
       list.push({ sock: this.sock, phone: p });
     }
@@ -17128,15 +17135,60 @@ class WhatsAppService {
       throw err;
     }
 
-    const liveSessions = this.getLiveSelfSessionMap();
+    const liveSenderSockets = new Map<string, WASocket>();
+    const registerSenderSocket = (rawPhone: unknown, candidateSock: WASocket | null | undefined) => {
+      if (!candidateSock || typeof candidateSock.sendMessage !== 'function') return;
+      const rawStr = String(rawPhone || '').trim();
+      if (!rawStr) return;
+      const variants = [cleanSessionPhone(rawStr), normalizeBroadcastPhone(rawStr)];
+      for (const v of variants) {
+        if (v && /^\d{7,16}$/.test(v) && !liveSenderSockets.has(v)) {
+          liveSenderSockets.set(v, candidateSock);
+        }
+      }
+    };
+
+    // 1. Authenticated self-map entries
+    for (const [phone, entry] of this.getLiveSelfSessionMap().entries()) {
+      registerSenderSocket(phone, entry.sock);
+    }
+
+    // 2. All open local sockets (covers primary phone fallbacks & secondary sessions using @lid creds)
+    for (const item of this.getAllLiveConnectedSockets()) {
+      registerSenderSocket(item.phone, item.sock);
+      registerSenderSocket((item.sock as any)?.user?.id, item.sock);
+      registerSenderSocket((item.sock as any)?.authState?.creds?.me?.id, item.sock);
+    }
+
+    // 3. Explicit primary/secondary fallback check for sockets whose ws is open/connecting
+    if (this.sock && this.connectionState === 'open') {
+      registerSenderSocket(this.phoneNumber, this.sock);
+      registerSenderSocket(this.userJid, this.sock);
+      registerSenderSocket((this.sock as any)?.user?.id, this.sock);
+      registerSenderSocket((this.sock as any)?.authState?.creds?.me?.id, this.sock);
+    }
+    for (const [secPhone, info] of this.secondarySessions.entries()) {
+      if (!info?.sock) continue;
+      const ws = (info.sock as any)?.ws;
+      const wsState = ws?.readyState;
+      const wsClosed = wsState === 2 || wsState === 3 || ws?.isOpen === false;
+      if (wsClosed) continue;
+      registerSenderSocket(secPhone, info.sock);
+      registerSenderSocket((info.sock as any)?.user?.id, info.sock);
+      registerSenderSocket((info.sock as any)?.authState?.creds?.me?.id, info.sock);
+    }
+
     const handledSenders: string[] = [];
     const missingSenders: string[] = [];
     const deliveries: BroadcastDeliveryItem[] = [];
     const serverLabel = options?.serverName || 'Server 1 (Primary)';
 
     for (const senderPhone of validated.senderPhones) {
-      const senderSession = liveSessions.get(senderPhone);
-      if (!senderSession) {
+      const senderSock =
+        liveSenderSockets.get(senderPhone) ||
+        liveSenderSockets.get(normalizeBroadcastPhone(senderPhone)) ||
+        (this.getLiveSocketForPhone(senderPhone) as WASocket | null);
+      if (!senderSock || typeof senderSock.sendMessage !== 'function') {
         missingSenders.push(senderPhone);
         continue;
       }
@@ -17144,10 +17196,33 @@ class WhatsAppService {
       handledSenders.push(senderPhone);
       for (let tIdx = 0; tIdx < validated.targetPhones.length; tIdx++) {
         const targetPhone = validated.targetPhones[tIdx];
-        const targetJid = `${targetPhone}@s.whatsapp.net`;
+        let targetJid = `${targetPhone}@s.whatsapp.net`;
+
+        // Best-effort JID resolution for external numbers (e.g. country formatting variants like 54/549);
+        // NEVER requires the target number to be connected to the bot and never blocks on lookup failure.
+        if (typeof (senderSock as any).onWhatsApp === 'function') {
+          try {
+            const checkRes = await withTimeout<any>(
+              Promise.resolve((senderSock as any).onWhatsApp(targetPhone)),
+              3500,
+              'onWhatsApp check'
+            );
+            const firstHit = Array.isArray(checkRes) ? checkRes[0] : null;
+            if (
+              firstHit?.exists &&
+              typeof firstHit.jid === 'string' &&
+              firstHit.jid.endsWith('@s.whatsapp.net')
+            ) {
+              targetJid = firstHit.jid;
+            }
+          } catch {
+            // Fall back cleanly to standard @s.whatsapp.net JID
+          }
+        }
+
         try {
           const sentResult = await withTimeout(
-            senderSession.sock.sendMessage(targetJid, { text: validated.message }),
+            senderSock.sendMessage(targetJid, { text: validated.message }),
             15_000,
             `Send timed out from +${senderPhone} to +${targetPhone}`
           );

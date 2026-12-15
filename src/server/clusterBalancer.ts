@@ -2067,7 +2067,21 @@ class ClusterLoadBalancerService {
     if (!cleanUrl) {
       return { ok: false, handledSenders: [], deliveries: [], error: 'Invalid worker URL' };
     }
+    const serverLabel = params.workerName || cleanUrl.replace(/^https?:\/\//i, '');
     const reqPath = '/api/cluster/sender-broadcast';
+    let handledSenders: string[] = [];
+    const deliveries: Array<{
+      senderPhone: string;
+      targetPhone: string;
+      targetJid: string;
+      ok: boolean;
+      messageId?: string;
+      serverName?: string;
+      error?: string;
+    }> = [];
+    let primaryErrMsg = '';
+    let shouldTrySocketRpcFallback = false;
+
     try {
       const authHeaders = createClusterAuthHeaders('POST', reqPath);
       const totalAttempts = params.senderPhones.length * params.targetPhones.length;
@@ -2078,7 +2092,7 @@ class ClusterLoadBalancerService {
           senderPhones: params.senderPhones,
           targetPhones: params.targetPhones,
           message: params.message,
-          serverName: params.workerName,
+          serverName: serverLabel,
         },
         {
           timeout: timeoutMs,
@@ -2091,20 +2105,115 @@ class ClusterLoadBalancerService {
         }
       );
       const data = resp.data?.data || {};
-      return {
-        ok: Boolean(resp.data?.success),
-        handledSenders: Array.isArray(data.handledSenders) ? data.handledSenders : [],
-        deliveries: Array.isArray(data.deliveries) ? data.deliveries : [],
-      };
+      if (Array.isArray(data.handledSenders)) {
+        handledSenders = data.handledSenders.map((s: any) => String(s || '')).filter(Boolean);
+      }
+      if (Array.isArray(data.deliveries)) {
+        deliveries.push(...data.deliveries);
+      }
+      if (handledSenders.length < params.senderPhones.length) {
+        shouldTrySocketRpcFallback = true;
+      }
     } catch (err: any) {
-      const errMsg = err?.response?.data?.error || err?.message || 'Worker sender broadcast failed';
-      return {
-        ok: false,
-        handledSenders: [],
-        deliveries: [],
-        error: errMsg,
-      };
+      const status = err?.response?.status;
+      primaryErrMsg = err?.response?.data?.error || err?.message || 'Worker sender broadcast failed';
+      // Fall back to /api/cluster/socket-call if worker endpoint returned 404 (older build)
+      // or didn't reject with 401/403 cluster auth failure.
+      if (status !== 401 && status !== 403 && status !== 503) {
+        shouldTrySocketRpcFallback = true;
+      }
     }
+
+    const handledSet = new Set<string>(handledSenders);
+    const remainingSenders = params.senderPhones.filter((p) => !handledSet.has(p));
+
+    if (shouldTrySocketRpcFallback && remainingSenders.length > 0) {
+      for (const senderPhone of remainingSenders) {
+        let senderHandled = false;
+        for (let tIdx = 0; tIdx < params.targetPhones.length; tIdx++) {
+          const targetPhone = params.targetPhones[tIdx];
+          let targetJid = `${targetPhone}@s.whatsapp.net`;
+
+          // Best-effort onWhatsApp JID lookup via socket-call only on first target if supported
+          if (tIdx === 0) {
+            try {
+              const checkRes = await this.invokeRemoteSocketMethod({
+                workerUrl: cleanUrl,
+                phoneNumber: senderPhone,
+                method: 'onWhatsApp',
+                args: [targetPhone],
+                timeoutMs: 4500,
+                relayed: true,
+              });
+              const hit = Array.isArray(checkRes) ? checkRes[0] : null;
+              if (hit?.exists && typeof hit.jid === 'string' && hit.jid.endsWith('@s.whatsapp.net')) {
+                targetJid = hit.jid;
+              }
+            } catch (checkErr: any) {
+              const checkStatus = checkErr?.response?.status;
+              const checkCode = checkErr?.response?.data?.code;
+              if (checkStatus === 404 || checkCode === 'SESSION_NOT_LOCAL') {
+                // Sender is genuinely not connected on this worker node
+                break;
+              }
+            }
+          }
+
+          try {
+            const sentResult = await this.invokeRemoteSocketMethod({
+              workerUrl: cleanUrl,
+              phoneNumber: senderPhone,
+              method: 'sendMessage',
+              args: [targetJid, { text: params.message }],
+              timeoutMs: 18_000,
+              relayed: true,
+            });
+            senderHandled = true;
+            deliveries.push({
+              senderPhone,
+              targetPhone,
+              targetJid,
+              ok: true,
+              messageId: sentResult?.key?.id || `rpc_bc_${Date.now()}_${tIdx}`,
+              serverName: serverLabel,
+            });
+          } catch (rpcErr: any) {
+            const rpcStatus = rpcErr?.response?.status;
+            const rpcCode = rpcErr?.response?.data?.code;
+            const rpcMsg = rpcErr?.response?.data?.error || rpcErr?.message || 'Worker socket send failed';
+            if (rpcStatus === 404 || rpcCode === 'SESSION_NOT_LOCAL') {
+              // Session is not connected on this worker; try remaining workers instead
+              break;
+            }
+            senderHandled = true;
+            deliveries.push({
+              senderPhone,
+              targetPhone,
+              targetJid,
+              ok: false,
+              serverName: serverLabel,
+              error: rpcMsg,
+            });
+          }
+
+          if (tIdx < params.targetPhones.length - 1) {
+            await new Promise((r) => setTimeout(r, 250));
+          }
+        }
+
+        if (senderHandled) {
+          handledSet.add(senderPhone);
+        }
+      }
+    }
+
+    const finalHandled = Array.from(handledSet);
+    return {
+      ok: finalHandled.length > 0 || !primaryErrMsg,
+      handledSenders: finalHandled,
+      deliveries,
+      ...(finalHandled.length === 0 && primaryErrMsg ? { error: primaryErrMsg } : {}),
+    };
   }
 
   public async broadcastPrivateMessageToWorkers(params: {

@@ -18,6 +18,7 @@ import {
 } from '../utils/phone.ts';
 import {
   buildSenderBroadcastSummary,
+  collectAuthorizedCandidateWorkerUrls,
   validateSenderBroadcastRequest,
   type BroadcastDeliveryItem,
 } from '../utils/senderBroadcast.ts';
@@ -3914,7 +3915,7 @@ apiRouter.post('/admin/messages/broadcast', requireAdminAuth, async (req: Reques
 
 // Send message FROM selected connected user session(s) TO typed target phone number(s)
 apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request, res: Response) => {
-  const { senderPhones, targetPhones, message } = req.body || {};
+  const { senderPhones, targetPhones, message, senderWorkerHints } = req.body || {};
   const validated = validateSenderBroadcastRequest({ senderPhones, targetPhones, message });
   if (!validated.valid) {
     return res.status(400).json({
@@ -3937,40 +3938,94 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
     const allDeliveries: BroadcastDeliveryItem[] = [...localRes.deliveries];
     const handledSenderSet = new Set<string>(localRes.handledSenders);
     let remainingSenders = validated.senderPhones.filter((p) => !handledSenderSet.has(p));
+    const workerErrors: string[] = [];
 
-    // 2. Forward remaining selected senders to online cluster worker servers
+    // 2. Forward remaining selected senders to ALL authorized cluster worker servers
     if (remainingSenders.length > 0) {
       const settings = botDb.getSettings();
       const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
       const selfOrigin = resolvePrimaryPublicUrl();
-      const workers = rawWorkers
-        ? await clusterBalancer.getOrProbeWorkers(rawWorkers, selfOrigin, false, 15_000)
-        : [];
-      const onlineWorkers = workers.filter((w) => w.online && w.url);
+      const reqOrigin = resolveRequestOrigin(req);
+      const selfAliases = clusterBalancer.getSelfOriginAliases([
+        selfOrigin,
+        reqOrigin,
+        settings.render_url,
+      ]);
 
-      for (const w of onlineWorkers) {
+      const configuredWorkers = parseClusterWorkerUrls(rawWorkers || '', selfOrigin);
+      const workerNameByUrl = new Map<string, string>();
+      configuredWorkers.forEach((u, idx) => {
+        const clean = normalizeWorkerBaseUrl(u);
+        if (clean) {
+          workerNameByUrl.set(clean.toLowerCase(), `Server ${idx + 2} (${clean.replace(/^https?:\/\//i, '')})`);
+        }
+      });
+
+      const authorizedPool: string[] = [...configuredWorkers, ...clusterBalancer.getKnownPeerUrls()];
+      try {
+        for (const [wk, wv] of Object.entries(botDb.getAllWorkerVaultBackups())) {
+          if (wk) authorizedPool.push(wk);
+          if (wv?.workerUrl) authorizedPool.push(wv.workerUrl);
+        }
+      } catch {}
+
+      const preferredUrls: Array<string | null | undefined> = [];
+      for (const sp of remainingSenders) {
+        preferredUrls.push(clusterBalancer.findCachedWorkerUrlForPhone(sp));
+        if (
+          senderWorkerHints &&
+          typeof senderWorkerHints === 'object' &&
+          !Array.isArray(senderWorkerHints) &&
+          typeof senderWorkerHints[sp] === 'string'
+        ) {
+          preferredUrls.push(senderWorkerHints[sp]);
+        }
+      }
+
+      // Warm probe cache gently so any offline/newly added workers also update status
+      if (rawWorkers) {
+        await clusterBalancer.getOrProbeWorkers(rawWorkers, selfOrigin, false, 15_000).catch(() => []);
+      }
+
+      const candidateWorkers = collectAuthorizedCandidateWorkerUrls({
+        authorizedWorkerUrls: authorizedPool,
+        preferredUrls,
+        selfAliases,
+      });
+
+      for (const workerUrl of candidateWorkers) {
         if (remainingSenders.length === 0) break;
+        const workerName =
+          workerNameByUrl.get(workerUrl.toLowerCase()) ||
+          `Worker (${workerUrl.replace(/^https?:\/\//i, '')})`;
+
         const forwarded = await clusterBalancer.forwardSenderBroadcastToWorker({
-          workerUrl: w.url,
-          workerName: w.name,
+          workerUrl,
+          workerName,
           senderPhones: remainingSenders,
           targetPhones: validated.targetPhones,
           message: validated.message,
         });
-        if (forwarded.ok) {
+        if (forwarded.handledSenders.length > 0) {
           for (const hs of forwarded.handledSenders) {
             handledSenderSet.add(hs);
           }
           allDeliveries.push(...forwarded.deliveries);
           remainingSenders = remainingSenders.filter((p) => !handledSenderSet.has(p));
+        } else if (forwarded.error) {
+          workerErrors.push(`${workerName}: ${forwarded.error}`);
         }
       }
     }
 
     if (handledSenderSet.size === 0) {
+      const detail =
+        workerErrors.length > 0
+          ? ` (${workerErrors.slice(0, 2).join('; ')})`
+          : '';
       return res.status(404).json({
         success: false,
-        error: 'None of the selected sender number(s) are currently connected on Server 1 or any active worker server.',
+        error: `None of the selected sender number(s) are currently connected on Server 1 or any active worker server.${detail} Try refreshing Connected Users or reconnecting offline sessions.`,
       });
     }
 

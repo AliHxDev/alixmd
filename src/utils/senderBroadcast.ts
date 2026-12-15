@@ -96,10 +96,17 @@ export function validateSenderBroadcastRequest(input: {
     const token = typeof raw === 'string' || typeof raw === 'number' ? String(raw).trim() : '';
     if (!token) continue;
     const check = validatePhoneNumber(token);
-    if (!check.valid || !check.normalized) continue;
-    if (!seenSenders.has(check.normalized)) {
-      seenSenders.add(check.normalized);
-      senderPhones.push(check.normalized);
+    let clean = check.valid && check.normalized ? check.normalized : '';
+    if (!clean) {
+      const fallback = normalizeBroadcastPhone(token);
+      if (/^[1-9]\d{6,15}$/.test(fallback)) {
+        clean = fallback;
+      }
+    }
+    if (!clean) continue;
+    if (!seenSenders.has(clean)) {
+      seenSenders.add(clean);
+      senderPhones.push(clean);
     }
   }
 
@@ -197,4 +204,61 @@ export function buildSenderBroadcastSummary(params: {
     results: params.deliveries,
     errors,
   };
+}
+
+/**
+ * Collects unique, authorized worker URLs excluding self-origin aliases,
+ * prioritizing workers that are known/hinted to host the requested senders.
+ * Prevents SSRF by only allowing preferred URLs that exist in `authorizedWorkerUrls`.
+ */
+export function collectAuthorizedCandidateWorkerUrls(params: {
+  authorizedWorkerUrls: string[];
+  preferredUrls?: Array<string | null | undefined>;
+  selfAliases?: Array<string | null | undefined>;
+}): string[] {
+  const norm = (raw?: string | null): string => {
+    const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+    if (!trimmed || !/^https?:\/\//i.test(trimmed)) return '';
+    return trimmed;
+  };
+
+  const selfSet = new Set<string>();
+  for (const s of params.selfAliases || []) {
+    const clean = norm(s).toLowerCase();
+    if (clean) selfSet.add(clean);
+  }
+
+  const authorizedByKey = new Map<string, string>();
+  for (const raw of params.authorizedWorkerUrls || []) {
+    const clean = norm(raw);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (selfSet.has(key)) continue;
+    if (!authorizedByKey.has(key)) {
+      authorizedByKey.set(key, clean);
+    }
+  }
+
+  const ordered: string[] = [];
+  const addedKeys = new Set<string>();
+
+  for (const pref of params.preferredUrls || []) {
+    const clean = norm(pref);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    const matched = authorizedByKey.get(key);
+    if (matched && !addedKeys.has(key)) {
+      addedKeys.add(key);
+      ordered.push(matched);
+    }
+  }
+
+  for (const [key, clean] of authorizedByKey.entries()) {
+    if (!addedKeys.has(key)) {
+      addedKeys.add(key);
+      ordered.push(clean);
+    }
+  }
+
+  return ordered;
 }

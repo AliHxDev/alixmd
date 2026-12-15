@@ -1170,4 +1170,120 @@ test('ensureWorkerSyncedBestEffort ignores stale workerCache inSync flags older 
   }
 });
 
+test('forwardSenderBroadcastToWorker falls back to /api/cluster/socket-call when worker returns 404 for /api/cluster/sender-broadcast', async () => {
+  const socketCalls: any[] = [];
+  const workerServer = http.createServer((req, res) => {
+    const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+    let body = '';
+    req.on('data', (c) => {
+      body += c;
+    });
+    req.on('end', () => {
+      const parsed = body ? JSON.parse(body) : {};
+      if (req.method === 'POST' && urlObj.pathname === '/api/cluster/sender-broadcast') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Not found' }));
+        return;
+      }
+      if (req.method === 'POST' && urlObj.pathname === '/api/cluster/socket-call') {
+        socketCalls.push(parsed);
+        if (parsed.phoneNumber !== '923001112233') {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, code: 'SESSION_NOT_LOCAL', error: 'Not local' }));
+          return;
+        }
+        if (parsed.method === 'onWhatsApp') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              success: true,
+              data: [{ exists: true, jid: '923402748529@s.whatsapp.net' }],
+            })
+          );
+          return;
+        }
+        if (parsed.method === 'sendMessage') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              success: true,
+              data: { key: { id: 'msg-rpc-123' } },
+            })
+          );
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => workerServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = workerServer.address() as { port: number };
+  const workerUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const out = await clusterBalancer.forwardSenderBroadcastToWorker({
+      workerUrl,
+      workerName: 'Server 2',
+      senderPhones: ['923001112233', '923114445566'],
+      targetPhones: ['923402748529'],
+      message: 'Hello via RPC fallback!',
+    });
+
+    assert.equal(out.ok, true);
+    assert.deepEqual(out.handledSenders, ['923001112233']);
+    assert.equal(out.deliveries.length, 1);
+    assert.equal(out.deliveries[0].ok, true);
+    assert.equal(out.deliveries[0].targetJid, '923402748529@s.whatsapp.net');
+    assert.equal(out.deliveries[0].messageId, 'msg-rpc-123');
+    assert.ok(socketCalls.some((c) => c.method === 'sendMessage' && c.args[0] === '923402748529@s.whatsapp.net'));
+  } finally {
+    await new Promise<void>((r) => workerServer.close(() => r()));
+  }
+});
+
+test('sendBroadcastFromSelectedSessions dispatches from @lid secondary session to external non-connected target', async () => {
+  const { whatsappService } = await import('./whatsapp.ts');
+  const secMap: Map<string, any> = (whatsappService as any).secondarySessions;
+  const sentCalls: Array<{ jid: string; payload: any }> = [];
+  const fakePhone = '923007778899';
+
+  secMap.set(fakePhone, {
+    dir: '/tmp/fake-sec',
+    sock: {
+      ws: { readyState: 1, isOpen: true },
+      user: { id: '123456789012345@lid', name: 'Test LID User' },
+      authState: {
+        creds: {
+          me: { id: '123456789012345@lid', name: 'Test LID User' },
+          registered: true,
+        },
+      },
+      onWhatsApp: async () => [],
+      sendMessage: async (jid: string, payload: any) => {
+        sentCalls.push({ jid, payload });
+        return { key: { id: 'sent-lid-001' } };
+      },
+    },
+  });
+
+  try {
+    const res = await whatsappService.sendBroadcastFromSelectedSessions(
+      [fakePhone],
+      ['923402748529'],
+      'Direct message to unconnected target'
+    );
+    assert.deepEqual(res.handledSenders, [fakePhone]);
+    assert.deepEqual(res.missingSenders, []);
+    assert.equal(res.deliveries.length, 1);
+    assert.equal(res.deliveries[0].ok, true);
+    assert.equal(sentCalls.length, 1);
+    assert.equal(sentCalls[0].jid, '923402748529@s.whatsapp.net');
+    assert.equal(sentCalls[0].payload.text, 'Direct message to unconnected target');
+  } finally {
+    secMap.delete(fakePhone);
+  }
+});
+
 

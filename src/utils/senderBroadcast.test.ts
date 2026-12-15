@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildSenderBroadcastSummary,
+  collectAuthorizedCandidateWorkerUrls,
   normalizeBroadcastPhone,
   parseTargetPhoneInput,
   validateSenderBroadcastRequest,
@@ -106,4 +107,25 @@ test('buildSenderBroadcastSummary aggregates deliveries across senders and targe
   assert.equal(summary.sent, 1);
   assert.equal(summary.failed, 1);
   assert.deepEqual(summary.errors, ['+447911123456 → +923402748529: Timed out']);
+});
+
+test('collectAuthorizedCandidateWorkerUrls prioritizes authorized hints and blocks untrusted URLs', () => {
+  const list = collectAuthorizedCandidateWorkerUrls({
+    authorizedWorkerUrls: [
+      'https://worker-a.herokuapp.com/',
+      'https://primary.herokuapp.com',
+      'https://worker-b.herokuapp.com',
+    ],
+    preferredUrls: [
+      'https://evil.attacker.com',
+      'https://worker-b.herokuapp.com/',
+      'https://primary.herokuapp.com',
+    ],
+    selfAliases: ['https://primary.herokuapp.com/'],
+  });
+
+  assert.deepEqual(list, [
+    'https://worker-b.herokuapp.com',
+    'https://worker-a.herokuapp.com',
+  ]);
 });

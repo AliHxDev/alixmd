@@ -159,6 +159,14 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
       return;
     }
 
+    const senderWorkerHints: Record<string, string> = {};
+    for (const sp of validated.senderPhones) {
+      const matchedUser = uniqueUsers.find((u) => u.phoneNumber === sp);
+      if (matchedUser?.workerUrl) {
+        senderWorkerHints[sp] = matchedUser.workerUrl;
+      }
+    }
+
     setIsSending(true);
     try {
       const res = await apiFetch('/api/admin/sender-broadcast', {
@@ -172,6 +180,7 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
           senderPhones: validated.senderPhones,
           targetPhones: validated.targetPhones,
           message: validated.message,
+          ...(Object.keys(senderWorkerHints).length > 0 ? { senderWorkerHints } : {}),
         }),
       });
 
@@ -474,7 +483,7 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
             2. Target Number &amp; Message
           </h3>
           <p className="text-[11px] font-medium text-slate-600 mt-0.5">
-            Enter any WhatsApp phone number to send to, then write your message below.
+            Type any WhatsApp phone number below (target number does NOT need to be connected to the bot), then write and send your message.
           </p>
         </div>
 
@@ -561,7 +570,7 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
 
             {targetInput.trim().length === 0 ? (
               <p className="text-[11px] font-medium text-slate-500">
-                Enter any WhatsApp number (include country code without leading 0). Separate multiple numbers with commas if needed.
+                Any valid WhatsApp number works (pairing/connecting the target number to the bot is NOT required). Separate multiple numbers with commas.
               </p>
             ) : parsedTargets.invalidTargets.length > 0 ? (
               <p className="text-[11px] font-semibold text-amber-700">
