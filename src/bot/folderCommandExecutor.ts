@@ -481,6 +481,7 @@ function getRuntime(): RuntimeBundle {
 }
 
 export function setRuntimeSessionBridge(bridge: {
+  getLocalLiveSessions?: () => Array<{ number: string; dbDir?: string; sock: any; getSock: () => any; parent?: string | null }>;
   getLiveSessions: () => Array<{ number: string; dbDir?: string; sock: any; getSock: () => any; parent?: string | null }>;
   listSessions: () => Array<{ number: string; status: string; parent?: string | null }>;
   createSession: (phone: string, opts?: any) => Promise<{ code: string }>;
@@ -490,6 +491,23 @@ export function setRuntimeSessionBridge(bridge: {
     const rt = getRuntime();
     rt.sessionManager.setLiveBridge(bridge);
   } catch {}
+}
+
+export function getLocalRuntimeLiveSessions(): Array<{ number: string; sock: any; getSock?: () => any }> {
+  try {
+    const rt = getRuntime();
+    if (typeof rt?.sessionManager?.localLiveSessions === 'function') {
+      return rt.sessionManager.localLiveSessions() || [];
+    }
+    if (typeof rt?.sessionManager?.liveSessions === 'function') {
+      const sym = Symbol.for('alix.unifiedRemoteSocketProxy');
+      return (rt.sessionManager.liveSessions() || []).filter((s: any) => {
+        const sk = typeof s?.getSock === 'function' ? s.getSock() : s?.sock;
+        return !(sk && sk[sym] === true);
+      });
+    }
+  } catch {}
+  return [];
 }
 
 export function getRuntimeLiveSessions(): Array<{ number: string; sock: any; getSock?: () => any }> {
@@ -1312,6 +1330,10 @@ export async function executeFolderCommand(
     formattedUptime,
     config: rt.config,
     database: rt.database,
+    sessionManager: rt.sessionManager,
+    sessions: typeof rt.sessionManager?.liveSessions === 'function' ? rt.sessionManager.liveSessions() : [],
+    getLiveSessions: () =>
+      typeof rt.sessionManager?.liveSessions === 'function' ? rt.sessionManager.liveSessions() : [],
     utils: {
       getMessageContent: (m: any) => rt.adapter.unwrapMessage(m?.message) || m?.message || m,
       normalizeJidWithLid: (jid: string) => rt.jidHelper.normalizeJidWithLid(jid),

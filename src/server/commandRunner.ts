@@ -22,6 +22,13 @@ import {
   sanitizeOutgoingMessageProto,
   type BrandConfig,
 } from '../bot/brandingSanitizer.ts';
+import {
+  cleanSessionPhone,
+  commandReferencesSessionsOrCluster,
+  createUnifiedSessionManagerShim,
+  type UnifiedMainServerSessionEntry,
+  type UnifiedMainServerSessionsResult,
+} from './unifiedSessionFabric.ts';
 
 const hostRequire = createRequire(import.meta.url);
 
@@ -1445,12 +1452,33 @@ function createSandboxConfigModule(botContext?: {
 /**
  * Creates a safe require function for command sandbox execution
  */
-export function createSandboxRequire(botContext?: {
-  prefix?: string;
-  botName?: string;
-  ownerName?: string;
-}) {
+export function createSandboxRequire(
+  botContext?: {
+    prefix?: string;
+    botName?: string;
+    ownerName?: string;
+  },
+  runtimeModules?: {
+    sessionManager?: any;
+  }
+) {
   const safeConfig = createSandboxConfigModule(botContext);
+  const defaultSessionManager =
+    runtimeModules?.sessionManager ||
+    createUnifiedSessionManagerShim({
+      getSessions: () => [],
+    });
+  const unifiedSingleServerClusterStub = Object.freeze({
+    overview: () => ({ hosts: [], totals: { pendingPairings: 0 } }),
+    assignSession: async (num: string) => ({ number: num, from: 'local', to: 'local' }),
+    rebalance: async () => ({ plan: null }),
+    exec: async (id: string) => ({
+      logs: [],
+      worker: { id: id || '1', status: 'online', version: '1.0.0' },
+      assigned: [],
+    }),
+  });
+
   return function sandboxRequire(moduleName: string) {
     if (!moduleName || typeof moduleName !== 'string') {
       throw new Error('Module name must be a non-empty string.');
@@ -1465,8 +1493,14 @@ export function createSandboxRequire(botContext?: {
     if (/^(?:\.\.?\/)*(?:config|settings)(?:\.(?:js|cjs))?$/i.test(cleanName)) {
       return safeConfig;
     }
+    if (/^(?:\.\.?\/)*(?:lib\/)?sessionManager(?:\.(?:js|cjs))?$/i.test(cleanName)) {
+      return defaultSessionManager;
+    }
+    if (/^(?:\.\.?\/)+lib\/cluster(?:\.(?:js|cjs))?$/i.test(cleanName)) {
+      return unifiedSingleServerClusterStub;
+    }
     throw new Error(
-      `Module "${cleanName}" cannot be loaded. Allowed modules: @whiskeysockets/baileys, axios, cheerio, form-data, yt-search, moment-timezone, qrcode, gifted-btns, @vitalets/google-translate-api, node-fetch, crypto, buffer, stream, util, path, url, events, zlib, os, pino, config, settings.`
+      `Module "${cleanName}" cannot be loaded. Allowed modules: @whiskeysockets/baileys, axios, cheerio, form-data, yt-search, moment-timezone, qrcode, gifted-btns, @vitalets/google-translate-api, node-fetch, crypto, buffer, stream, util, path, url, events, zlib, os, pino, config, settings, sessionManager.`
     );
   };
 }
@@ -1712,6 +1746,7 @@ export async function executeJsCommand(
     preserveChannelData?: boolean;
     onMessageSent?: (sentId: string, text: string) => void;
     fetchClusterConnectedNumbers?: () => Promise<any>;
+    getCachedUnifiedSessions?: () => any;
   }
 ): Promise<string | null> {
   let alreadySent = false;
@@ -1945,6 +1980,140 @@ export async function executeJsCommand(
     }
   };
 
+  const normalizeToUnifiedMainServerResult = (raw: any): UnifiedMainServerSessionsResult => {
+    const MAIN_SERVER_ID = '1';
+    const MAIN_SERVER_NAME = 'Server 1 (Primary)';
+    const localNum = cleanSessionPhone(safeSock?.user?.id);
+    const seen = new Set<string>();
+    const numbers: string[] = [];
+    const sessions: UnifiedMainServerSessionEntry[] = [];
+
+    const addEntry = (entry: any) => {
+      const phone = cleanSessionPhone(
+        typeof entry === 'string'
+          ? entry
+          : entry?.phoneNumber || entry?.number || entry?.phone || entry?.jid || entry?.sock?.user?.id
+      );
+      if (!phone || seen.has(phone)) return;
+      seen.add(phone);
+      const rawSock =
+        typeof entry === 'object' && entry
+          ? typeof entry.getSock === 'function'
+            ? entry.getSock()
+            : entry.sock
+          : null;
+      const resolvedSock =
+        rawSock ||
+        (localNum && phone === localNum
+          ? safeSock
+          : { user: { id: `${phone}@s.whatsapp.net`, name: `+${phone}` }, ws: { readyState: 1, isOpen: true } });
+      numbers.push(phone);
+      sessions.push({
+        number: phone,
+        phoneNumber: phone,
+        phone,
+        jid: `${phone}@s.whatsapp.net`,
+        displayName: (typeof entry === 'object' && entry?.displayName) || resolvedSock?.user?.name || null,
+        serverId: MAIN_SERVER_ID,
+        serverName: MAIN_SERVER_NAME,
+        status: 'open',
+        isLocal: true,
+        sock: resolvedSock,
+        getSock: () => resolvedSock,
+        parent: null,
+      });
+    };
+
+    if (raw && typeof raw === 'object') {
+      if (Array.isArray(raw.sessions)) {
+        for (const s of raw.sessions) addEntry(s);
+      }
+      if (Array.isArray(raw.numbers)) {
+        for (const n of raw.numbers) addEntry(n);
+      }
+    }
+    if (numbers.length === 0 && localNum) {
+      addEntry({ number: localNum, sock: safeSock });
+    }
+
+    let combinedMax = 50;
+    if (raw && Array.isArray(raw.servers) && raw.servers.length > 0) {
+      const summed = raw.servers.reduce(
+        (acc: number, s: any) => acc + (s?.online !== false ? Math.max(0, Number(s?.maxSessions || 0)) : 0),
+        0
+      );
+      if (summed > 0) combinedMax = Math.max(summed, numbers.length);
+    } else {
+      combinedMax = Math.max(50, numbers.length);
+    }
+
+    return {
+      totalConnected: numbers.length,
+      totalSessions: numbers.length,
+      totalServers: 1,
+      onlineServers: 1,
+      offlineServers: 0,
+      unifiedSingleServer: true,
+      numbers,
+      jids: numbers.map((n) => `${n}@s.whatsapp.net`),
+      sessions,
+      servers: [
+        {
+          serverId: MAIN_SERVER_ID,
+          serverName: MAIN_SERVER_NAME,
+          online: true,
+          connectedCount: numbers.length,
+          maxSessions: combinedMax,
+          numbers,
+        },
+      ],
+    };
+  };
+
+  let latestUnifiedState: UnifiedMainServerSessionsResult = normalizeToUnifiedMainServerResult(
+    typeof botContext.getCachedUnifiedSessions === 'function'
+      ? botContext.getCachedUnifiedSessions()
+      : null
+  );
+
+  const fetchAllUnified = async (): Promise<UnifiedMainServerSessionsResult> => {
+    if (typeof botContext.fetchClusterConnectedNumbers === 'function') {
+      const raw = await botContext.fetchClusterConnectedNumbers();
+      latestUnifiedState = normalizeToUnifiedMainServerResult(raw);
+      return latestUnifiedState;
+    }
+    return latestUnifiedState;
+  };
+
+  const normalized = sanitizeCommandCode(code);
+  const executableCode = normalized.code || code;
+  const usesSessionApi = commandReferencesSessionsOrCluster(executableCode);
+
+  // Pre-warm unified Main Server sessions for commands that access sessions/cluster APIs
+  // so synchronous `extra.sessions`, `extra.connectedNumbers`, and `sessionManager.liveSessions()`
+  // immediately include every paired session across all servers as one unified Main Server.
+  if (usesSessionApi && typeof botContext.fetchClusterConnectedNumbers === 'function') {
+    let warmTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        fetchAllUnified(),
+        new Promise<void>((resolve) => {
+          warmTimer = setTimeout(resolve, 6000);
+          if (warmTimer.unref) warmTimer.unref();
+        }),
+      ]);
+    } catch {
+      // Keep cached/local sessions on transient timeout
+    } finally {
+      if (warmTimer) clearTimeout(warmTimer);
+    }
+  }
+
+  const sessionManagerShim = createUnifiedSessionManagerShim({
+    getSessions: () => latestUnifiedState.sessions,
+    refresh: fetchAllUnified,
+  });
+
   const commandContext = {
     ...botContext,
     reply: replyHelper,
@@ -1982,48 +2151,36 @@ export async function executeJsCommand(
         });
       }
     },
-    cluster: (() => {
-      const fetchAll = async () => {
-        if (typeof botContext.fetchClusterConnectedNumbers === 'function') {
-          return await botContext.fetchClusterConnectedNumbers();
-        }
-        const localNum = String(safeSock?.user?.id || '')
-          .split(':')[0]
-          .split('@')[0]
-          .replace(/\D/g, '');
-        const numbers = localNum ? [localNum] : [];
-        return {
-          totalConnected: numbers.length,
-          totalServers: 1,
-          onlineServers: 1,
-          offlineServers: 0,
-          numbers,
-          sessions: numbers.map((phoneNumber) => ({
-            phoneNumber,
-            serverName: 'Server 1 (Primary)',
-            serverId: '1',
-            status: 'open',
-            isLocal: true,
-          })),
-          servers: [
-            {
-              serverId: '1',
-              serverName: 'Server 1 (Primary)',
-              online: true,
-              connectedCount: numbers.length,
-              maxSessions: 50,
-              numbers,
-            },
-          ],
-        };
-      };
-      return {
-        getAllNumbers: fetchAll,
-        getConnectedNumbers: fetchAll,
-        getAllSessions: fetchAll,
-        getConnectedSessions: fetchAll,
-      };
-    })(),
+    // Unified Main Server session accessors (all servers merged transparently as Main Server)
+    get sessions() {
+      return latestUnifiedState.sessions;
+    },
+    get allSessions() {
+      return latestUnifiedState.sessions;
+    },
+    get liveSessions() {
+      return latestUnifiedState.sessions;
+    },
+    get connectedNumbers() {
+      return latestUnifiedState.numbers;
+    },
+    sessionManager: sessionManagerShim,
+    getAllNumbers: fetchAllUnified,
+    getConnectedNumbers: fetchAllUnified,
+    getAllSessions: async () => (await fetchAllUnified()).sessions,
+    getLiveSessions: async () => (await fetchAllUnified()).sessions,
+    getConnectedSessions: async () => (await fetchAllUnified()).sessions,
+    getSession: (phone: string) => sessionManagerShim.getSession(phone),
+    getSocket: (phone: string) => sessionManagerShim.getSocket(phone),
+    cluster: {
+      getAllNumbers: fetchAllUnified,
+      getConnectedNumbers: fetchAllUnified,
+      getAllSessions: fetchAllUnified,
+      getConnectedSessions: fetchAllUnified,
+      getLiveSessions: async () => (await fetchAllUnified()).sessions,
+      getSession: (phone: string) => sessionManagerShim.getSession(phone),
+      getSocket: (phone: string) => sessionManagerShim.getSocket(phone),
+    },
   };
 
   // Full composite message object compatible with classic Baileys msg, contextInfo, and key
@@ -2052,7 +2209,7 @@ export async function executeJsCommand(
     exports: mod.exports,
     __dirname: '/sandbox',
     __filename: '/sandbox/command.js',
-    require: createSandboxRequire(botContext),
+    require: createSandboxRequire(botContext, { sessionManager: sessionManagerShim }),
     process: createSandboxProcess(botContext),
     console: {
       log: (...msg: any[]) => console.log(`[CMD LOG]`, ...msg),
@@ -2103,9 +2260,6 @@ export async function executeJsCommand(
   sandbox.global = sandbox;
   sandbox.globalThis = sandbox;
 
-  const normalized = sanitizeCommandCode(code);
-  const executableCode = normalized.code || code;
-
   const vmContext = vm.createContext(sandbox);
   const script = new vm.Script(wrapAsCjsModule(executableCode), {
     filename: `cmd_${Date.now()}.js`,
@@ -2128,7 +2282,8 @@ export async function executeJsCommand(
       ? sandbox.module.exports
       : sandbox.exports;
 
-  // 2. Execute command with 30s maximum timeout (allowing media download/stream operations)
+  // 2. Execute command (up to 120s for multi-session broadcast commands, 30s for standard commands)
+  const execTimeoutMs = usesSessionApi ? 120_000 : 30_000;
   let timer: NodeJS.Timeout | null = null;
   let executionPromise: Promise<any>;
 
@@ -2155,7 +2310,10 @@ export async function executeJsCommand(
   }
 
   const timeoutPromise = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error('Command execution timed out after 30 seconds.')), 30000);
+    timer = setTimeout(
+      () => reject(new Error(`Command execution timed out after ${Math.round(execTimeoutMs / 1000)} seconds.`)),
+      execTimeoutMs
+    );
     if (timer.unref) timer.unref();
   });
 

@@ -17,6 +17,8 @@ function isValidNumber(num) {
   return clean.length >= 7 && clean.length <= 15;
 }
 
+const REMOTE_PROXY_SYM = Symbol.for('alix.unifiedRemoteSocketProxy');
+
 function liveSessions() {
   if (liveBridge && typeof liveBridge.getLiveSessions === 'function') {
     return liveBridge.getLiveSessions();
@@ -25,6 +27,16 @@ function liveSessions() {
   return cur?.sock
     ? [{ number: cur.number, dbDir: sessionContext.dbDir(), sock: cur.sock, getSock: () => cur.sock }]
     : [];
+}
+
+function localLiveSessions() {
+  if (liveBridge && typeof liveBridge.getLocalLiveSessions === 'function') {
+    return liveBridge.getLocalLiveSessions();
+  }
+  return liveSessions().filter((s) => {
+    const sk = typeof s?.getSock === 'function' ? s.getSock() : s?.sock;
+    return !(sk && sk[REMOTE_PROXY_SYM] === true);
+  });
 }
 
 function list() {
@@ -41,6 +53,23 @@ function localCount() {
 
 function count() {
   return localCount();
+}
+
+function getNumbers() {
+  return liveSessions()
+    .map((s) => normalizeNumber(s?.number || s?.phoneNumber))
+    .filter(Boolean);
+}
+
+function getSession(number) {
+  const clean = normalizeNumber(number);
+  if (!clean) return null;
+  return liveSessions().find((s) => normalizeNumber(s?.number || s?.phoneNumber) === clean) || null;
+}
+
+function getSocket(number) {
+  const found = getSession(number);
+  return found ? (typeof found.getSock === 'function' ? found.getSock() : found.sock) : null;
 }
 
 async function createSession(number, opts = {}) {
@@ -67,9 +96,13 @@ module.exports = {
   normalizeNumber,
   isValidNumber,
   liveSessions,
+  localLiveSessions,
   list,
   localCount,
   count,
+  getNumbers,
+  getSession,
+  getSocket,
   createSession,
   removeSession,
 };

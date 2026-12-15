@@ -68,6 +68,11 @@ import {
   getCachedProfilePictureUrl,
 } from '../bot/folderCommandExecutor.ts';
 import {
+  cleanSessionPhone,
+  createRemoteSessionSocketProxy,
+  isAllowedRemoteSocketMethod,
+} from './unifiedSessionFabric.ts';
+import {
   buildTenantBrandConfig,
   sanitizeBrandText,
   sanitizeOutgoingPayload,
@@ -1609,28 +1614,81 @@ class WhatsAppService {
       } catch {}
     }
 
-    // Expose live primary & secondary sockets to folder runtime commands (.pair, .sessions, .server, .cforward)
+    // Expose live primary & secondary sockets (+ unified remote worker proxies) to commands
+    const getLocalLiveSessions = (): Array<{ number: string; dbDir?: string; sock: any; getSock: () => any; parent?: string | null }> => {
+      const sessions: Array<{ number: string; dbDir?: string; sock: any; getSock: () => any; parent?: string | null }> = [];
+      if (this.sock && this.connectionState === 'open' && this.phoneNumber) {
+        sessions.push({
+          number: this.phoneNumber,
+          sock: this.sock,
+          getSock: () => this.sock,
+          parent: null,
+        });
+      }
+      for (const [phone, info] of this.secondarySessions.entries()) {
+        if (!info?.sock) continue;
+        const ws = (info.sock as any)?.ws;
+        const wsState = ws?.readyState;
+        const wsClosed = wsState === 2 || wsState === 3 || ws?.isOpen === false;
+        if (wsClosed) continue;
+        sessions.push({
+          number: phone,
+          sock: info.sock,
+          getSock: () => info.sock,
+          parent: this.phoneNumber,
+        });
+      }
+      return sessions;
+    };
+
     setRuntimeSessionBridge({
+      getLocalLiveSessions,
       getLiveSessions: () => {
-        const sessions: Array<{ number: string; dbDir?: string; sock: any; getSock: () => any; parent?: string | null }> = [];
-        if (this.sock && this.connectionState === 'open' && this.phoneNumber) {
+        const sessions: Array<{
+          number: string;
+          phoneNumber?: string;
+          jid?: string;
+          isLocal?: boolean;
+          serverId?: string;
+          serverName?: string;
+          dbDir?: string;
+          sock: any;
+          getSock: () => any;
+          parent?: string | null;
+        }> = [];
+        const seenPhones = new Set<string>();
+        for (const loc of getLocalLiveSessions()) {
+          const clean = cleanSessionPhone(loc.number);
+          if (clean) seenPhones.add(clean);
           sessions.push({
-            number: this.phoneNumber,
-            sock: this.sock,
-            getSock: () => this.sock,
-            parent: null,
+            ...loc,
+            phoneNumber: clean || loc.number,
+            jid: clean ? `${clean}@s.whatsapp.net` : '',
+            isLocal: true,
+            serverId: '1',
+            serverName: 'Server 1 (Primary)',
           });
         }
-        for (const [phone, info] of this.secondarySessions.entries()) {
-          if (!info?.sock) continue;
-          const ws = (info.sock as any)?.ws;
-          const wsState = ws?.readyState;
-          const wsClosed = wsState === 2 || wsState === 3 || ws?.isOpen === false;
-          if (wsClosed) continue;
+        // Seamlessly include cached remote cluster sessions as unified Main Server sockets
+        for (const rem of clusterBalancer.getCachedRemoteSessions()) {
+          const clean = cleanSessionPhone(rem.phoneNumber);
+          if (!clean || seenPhones.has(clean)) continue;
+          seenPhones.add(clean);
+          const proxySock = createRemoteSessionSocketProxy({
+            phoneNumber: clean,
+            displayName: rem.displayName,
+            workerUrl: rem.workerUrl,
+            invokeRemoteMethod: (rpcParams) => clusterBalancer.invokeRemoteSocketMethod(rpcParams),
+          });
           sessions.push({
-            number: phone,
-            sock: info.sock,
-            getSock: () => info.sock,
+            number: clean,
+            phoneNumber: clean,
+            jid: `${clean}@s.whatsapp.net`,
+            isLocal: true,
+            serverId: '1',
+            serverName: 'Server 1 (Primary)',
+            sock: proxySock,
+            getSock: () => proxySock,
             parent: this.phoneNumber,
           });
         }
@@ -1638,7 +1696,10 @@ class WhatsAppService {
       },
       listSessions: () => {
         const rows: Array<{ number: string; status: string; parent?: string | null }> = [];
+        const seen = new Set<string>();
         if (this.phoneNumber) {
+          const clean = cleanSessionPhone(this.phoneNumber);
+          if (clean) seen.add(clean);
           rows.push({
             number: this.phoneNumber,
             status: this.connectionState === 'open' ? 'open' : this.connectionState,
@@ -1646,8 +1707,21 @@ class WhatsAppService {
           });
         }
         for (const [phone] of this.secondarySessions.entries()) {
+          const clean = cleanSessionPhone(phone);
+          if (clean && seen.has(clean)) continue;
+          if (clean) seen.add(clean);
           rows.push({
             number: phone,
+            status: 'open',
+            parent: this.phoneNumber,
+          });
+        }
+        for (const rem of clusterBalancer.getCachedRemoteSessions()) {
+          const clean = cleanSessionPhone(rem.phoneNumber);
+          if (!clean || seen.has(clean)) continue;
+          seen.add(clean);
+          rows.push({
+            number: clean,
             status: 'open',
             parent: this.phoneNumber,
           });
@@ -5950,6 +6024,67 @@ class WhatsAppService {
       return true;
     }
     return this.secondarySessions.has(clean);
+  }
+
+  /**
+   * Returns the live local Baileys socket for a phone number hosted on THIS server,
+   * or `null` if not currently connected locally.
+   */
+  public getLiveSocketForPhone(phone: string): any | null {
+    const clean = cleanSessionPhone(phone);
+    if (!clean) return null;
+    for (const item of this.getAllLiveConnectedSockets()) {
+      const p = cleanSessionPhone(item.phone || item.sock?.user?.id);
+      if (p === clean && item.sock) {
+        return item.sock;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Executes a whitelisted Baileys socket method on a live local session socket
+   * (used by `/api/cluster/socket-call` so commands across any server transparently
+   * operate on every paired session as if hosted on the Main Server).
+   */
+  public async invokeLocalSocketMethod(
+    phoneNumber: string,
+    method: string,
+    args: any[],
+    timeoutMs = 25_000
+  ): Promise<any> {
+    const cleanMethod = String(method || '').trim();
+    if (!isAllowedRemoteSocketMethod(cleanMethod)) {
+      const err: any = new Error(`Socket method "${cleanMethod}" is not permitted.`);
+      err.code = 'METHOD_NOT_ALLOWED';
+      throw err;
+    }
+    const sock = this.getLiveSocketForPhone(phoneNumber);
+    if (!sock) {
+      const err: any = new Error(`Session +${cleanSessionPhone(phoneNumber)} is not connected locally.`);
+      err.code = 'SESSION_NOT_LOCAL';
+      throw err;
+    }
+    const fn = sock[cleanMethod];
+    if (typeof fn !== 'function') {
+      const err: any = new Error(`Socket does not support method "${cleanMethod}".`);
+      err.code = 'METHOD_UNSUPPORTED';
+      throw err;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        Promise.resolve(fn.apply(sock, Array.isArray(args) ? args : [])),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`Socket method "${cleanMethod}" timed out after ${timeoutMs}ms`));
+          }, timeoutMs);
+          if (timer.unref) timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   public getAllLocalSessionDetails(): Array<{

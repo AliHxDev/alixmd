@@ -143,6 +143,13 @@ extra = {
   reply: async (text) => {},  // Sends reply auto-quoting incoming message
   react: async (emoji) => {}, // Sends reaction emoji (e.g. ⏳, ✅, ❌)
 
+  // Unified Main-Server Sessions (ALL paired sessions across the bot work as if paired on the Main Server):
+  sessions,       // Array of ALL live sessions: [{ number, phoneNumber, jid, status, isLocal: true, sock, getSock }]
+  connectedNumbers, // Array of ALL connected phone numbers across the bot (e.g. ['92300...', ...])
+  sessionManager, // Unified sessionManager ({ liveSessions(), list(), count(), getSession(num), getSocket(num) })
+  getAllSessions: async () => [], // Refreshes and returns all live sessions (each with live sock/getSock)
+  getAllNumbers: async () => ({ totalConnected, numbers, jids, sessions }),
+
   // Plugin independence:
   config,         // Active config object
   database,       // JSON database helpers
@@ -151,6 +158,10 @@ extra = {
   }
 }
 \`\`\`
+
+**Unified Single-Server Sessions (No Multi-Server Code Needed):**
+- Every paired WhatsApp session is transparently exposed as if paired directly on the Main Server.
+- Do **NOT** write separate worker/server detection logic — just iterate \`extra.connectedNumbers\` (to message users from the triggering \`sock\`) or \`extra.sessions\` / \`require('../../lib/sessionManager').liveSessions()\` (to invoke \`s.sock.sendMessage(...)\`, \`s.sock.newsletterReactMessage(...)\`, etc. across all paired sessions).
 
 **Direct Messaging & Media via Baileys:**
 - **Send Text**: \`await sock.sendMessage(extra.from, { text: "*Hello!*" }, { quoted: msg });\`

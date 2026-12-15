@@ -54,9 +54,12 @@ import {
 import {
   buildClusterUsersReport,
   buildClusterUsersReportFromPrimaryStatus,
-  buildClusterConnectedNumbersResult,
   formatClusterUsersMessage,
 } from './clusterUsersSummary.ts';
+import {
+  buildUnifiedMainServerSessionsResult,
+  createRemoteSessionSocketProxy,
+} from '../server/unifiedSessionFabric.ts';
 
 export { formatUptime, FEI_COMMANDS_CATALOG, FEI_MENU_SECTIONS, normalizeSectionKey };
 
@@ -2114,7 +2117,7 @@ export function handleCommand(
 
       try {
         void reactCmd('⏳');
-        const { getRuntimeLiveSessions } = await import('./folderCommandExecutor.ts');
+        const { getLocalRuntimeLiveSessions } = await import('./folderCommandExecutor.ts');
 
         const curSettings = botDb.getSettings();
         const primaryServerUrl = curSettings.primary_server_url || process.env.PRIMARY_SERVER_URL || '';
@@ -2171,10 +2174,10 @@ export function handleCommand(
           }
         } catch {}
 
-        // Count unique live connected WhatsApp sessions on THIS server
+        // Count unique live connected WhatsApp sessions on THIS server (strictly local to avoid double-counting)
         const localPhones = new Set<string>();
         try {
-          for (const s of getRuntimeLiveSessions()) {
+          for (const s of getLocalRuntimeLiveSessions()) {
             const realSock = typeof s?.getSock === 'function' ? s.getSock() : s?.sock;
             if (!realSock) continue;
             const cleanNum = String(s.number || realSock?.user?.id || '')
@@ -2295,7 +2298,7 @@ export function handleCommand(
         const req = createRequire(import.meta.url);
         const channelTools = req(nodePath.resolve(process.cwd(), 'src', 'bot-runtime', 'utils', 'channelTools.cjs'));
 
-        const { triggerSettingsVaultSync, getRuntimeLiveSessions } = await import('./folderCommandExecutor.ts');
+        const { triggerSettingsVaultSync, getLocalRuntimeLiveSessions } = await import('./folderCommandExecutor.ts');
 
         const getClusterContext = () => {
           const curSettings = botDb.getSettings();
@@ -2370,7 +2373,7 @@ export function handleCommand(
           const out: LiveBoostSession[] = [];
           if (useAll) {
             try {
-              const bridgeSessions = getRuntimeLiveSessions();
+              const bridgeSessions = getLocalRuntimeLiveSessions();
               for (const s of bridgeSessions) {
                 const realSock = typeof s?.getSock === 'function' ? s.getSock() : s?.sock;
                 if (realSock) {
@@ -3212,8 +3215,56 @@ export function handleCommand(
             ),
             preserveChannelData: shouldPreserveChannelData(cmd),
             onMessageSent: options.onMessageSent,
+            getCachedUnifiedSessions: () => {
+              const localSessions: Array<{ number: string; sock: any; getSock: () => any }> = [];
+              const fallbackNum = String(options.ownerPhone || options.sock?.user?.id || '')
+                .split(':')[0]
+                .split('@')[0]
+                .replace(/\D/g, '');
+              if (fallbackNum && options.sock) {
+                localSessions.push({
+                  number: fallbackNum,
+                  sock: options.sock,
+                  getSock: () => options.sock,
+                });
+              }
+              const cachedRemote = clusterBalancer.getCachedRemoteSessions();
+              const syntheticRemoteResults =
+                cachedRemote.length > 0
+                  ? [
+                      {
+                        serverId: '1',
+                        serverName: 'Server 1 (Primary)',
+                        workerUrl: cachedRemote[0].workerUrl,
+                        online: true,
+                        activeCount: cachedRemote.length,
+                        sessions: cachedRemote.map((r) => ({
+                          phoneNumber: r.phoneNumber,
+                          displayName: r.displayName,
+                          connectionStatus: 'open',
+                          workerUrl: r.workerUrl,
+                        })) as any[],
+                      },
+                    ]
+                  : [];
+              const hw = clusterBalancer.getHardwareProfile();
+              const curSettings = botDb.getSettings();
+              return buildUnifiedMainServerSessionsResult({
+                localSessions,
+                localMaxSessions: resolveEffectiveLocalMaxSessions(curSettings.cluster_max_local_sessions, hw),
+                remoteWorkers: [],
+                remoteSessionResults: syntheticRemoteResults,
+                createRemoteSocket: ({ phoneNumber, displayName, workerUrl }) =>
+                  createRemoteSessionSocketProxy({
+                    phoneNumber,
+                    displayName,
+                    workerUrl,
+                    invokeRemoteMethod: (rpcParams) => clusterBalancer.invokeRemoteSocketMethod(rpcParams),
+                  }),
+              });
+            },
             fetchClusterConnectedNumbers: async () => {
-              const { getRuntimeLiveSessions } = await import('./folderCommandExecutor.ts');
+              const { getLocalRuntimeLiveSessions } = await import('./folderCommandExecutor.ts');
               const curSettings = botDb.getSettings();
               const primaryServerUrl = curSettings.primary_server_url || process.env.PRIMARY_SERVER_URL || '';
               const primaryNorm = normalizeWorkerBaseUrl(primaryServerUrl);
@@ -3264,24 +3315,36 @@ export function handleCommand(
                 for (const u of clusterBalancer.getKnownPeerUrls()) addPeer(u);
               } catch {}
 
-              const localNumbers: string[] = [];
+              const localSessions: Array<{ number: string; sock: any; getSock: () => any }> = [];
               try {
-                for (const s of getRuntimeLiveSessions()) {
+                for (const s of getLocalRuntimeLiveSessions()) {
                   const realSock = typeof s?.getSock === 'function' ? s.getSock() : s?.sock;
                   if (!realSock) continue;
                   const cleanNum = String(s.number || realSock?.user?.id || '')
                     .split(':')[0]
                     .split('@')[0]
                     .replace(/\D/g, '');
-                  if (cleanNum) localNumbers.push(cleanNum);
+                  if (cleanNum) {
+                    localSessions.push({
+                      number: cleanNum,
+                      sock: realSock,
+                      getSock: () => realSock,
+                    });
+                  }
                 }
               } catch {}
-              if (localNumbers.length === 0 && options.sock) {
+              if (localSessions.length === 0 && options.sock) {
                 const fallbackNum = String(options.ownerPhone || options.sock?.user?.id || '')
                   .split(':')[0]
                   .split('@')[0]
                   .replace(/\D/g, '');
-                if (fallbackNum) localNumbers.push(fallbackNum);
+                if (fallbackNum) {
+                  localSessions.push({
+                    number: fallbackNum,
+                    sock: options.sock,
+                    getSock: () => options.sock,
+                  });
+                }
               }
 
               let remoteWorkers: Awaited<ReturnType<typeof clusterBalancer.getOrProbeWorkers>> = [];
@@ -3301,7 +3364,11 @@ export function handleCommand(
                 if (remoteWorkers.length > 0) {
                   let st: ReturnType<typeof setTimeout> | null = null;
                   remoteSessionResults = await Promise.race([
-                    clusterBalancer.fetchAllClusterSessions(remoteWorkers).catch(() => []),
+                    clusterBalancer
+                      .fetchAllClusterSessions(remoteWorkers, {
+                        includeClusterOnPrimaryUrl: primaryNorm || undefined,
+                      })
+                      .catch(() => []),
                     new Promise<typeof remoteSessionResults>((resolve) => {
                       st = setTimeout(() => resolve([]), 6000);
                       if (st.unref) st.unref();
@@ -3313,12 +3380,18 @@ export function handleCommand(
               }
 
               const hw = clusterBalancer.getHardwareProfile();
-              return buildClusterConnectedNumbersResult({
-                localNumbers,
+              return buildUnifiedMainServerSessionsResult({
+                localSessions,
                 localMaxSessions: resolveEffectiveLocalMaxSessions(curSettings.cluster_max_local_sessions, hw),
-                localIsPrimary: !sessionCloudSync.isWorkerNode(),
                 remoteWorkers,
                 remoteSessionResults,
+                createRemoteSocket: ({ phoneNumber, displayName, workerUrl }) =>
+                  createRemoteSessionSocketProxy({
+                    phoneNumber,
+                    displayName,
+                    workerUrl,
+                    invokeRemoteMethod: (rpcParams) => clusterBalancer.invokeRemoteSocketMethod(rpcParams),
+                  }),
               });
             },
           }

@@ -2,6 +2,12 @@ import fs from 'fs';
 import os from 'os';
 import axios from 'axios';
 import { createClusterAuthHeaders } from './auth.ts';
+import {
+  cleanSessionPhone,
+  deserializeSocketRpcValue,
+  isAllowedRemoteSocketMethod,
+  serializeSocketRpcValue,
+} from './unifiedSessionFabric.ts';
 
 export type RamDetectionSource =
   | 'override'
@@ -681,6 +687,14 @@ class ClusterLoadBalancerService {
     { syncedHash: string | null; lastSyncedAt: number | null; error?: string | null }
   >();
   private stickyPhoneToWorker = new Map<string, string>();
+  private remoteSessionsByWorker = new Map<
+    string,
+    {
+      updatedAt: number;
+      sessions: Array<{ phoneNumber: string; displayName?: string | null; workerUrl: string }>;
+    }
+  >();
+  private lastRemoteSessionsFetchAt = 0;
   private lastProbeAt = 0;
   private isProbing = false;
   private detectedSelfOrigin = '';
@@ -690,6 +704,77 @@ class ClusterLoadBalancerService {
     | ((payload: any) => { restoredCommands?: number; syncHash?: string })
     | null = null;
   private onWorkersProbedCallback: ((workers: ClusterWorkerNodeStatus[]) => void | Promise<void>) | null = null;
+
+  public recordRemoteWorkerSessions(
+    workerUrl: string,
+    sessions: Array<{ phoneNumber?: string; phone?: string; number?: string; connectionStatus?: string; status?: string; displayName?: string | null; workerUrl?: string }>
+  ): void {
+    const cleanUrl = normalizeWorkerBaseUrl(workerUrl);
+    if (!cleanUrl) return;
+    const now = Date.now();
+    const openRows: Array<{ phoneNumber: string; displayName?: string | null; workerUrl: string }> = [];
+    const seen = new Set<string>();
+    for (const s of Array.isArray(sessions) ? sessions : []) {
+      const st = String(s?.connectionStatus || s?.status || '').toLowerCase();
+      if (st && st !== 'open' && st !== 'connected') continue;
+      const phone = cleanSessionPhone(s?.phoneNumber || s?.phone || s?.number);
+      if (!phone || seen.has(phone)) continue;
+      seen.add(phone);
+      const ownerUrl = normalizeWorkerBaseUrl(s?.workerUrl || '') || cleanUrl;
+      openRows.push({
+        phoneNumber: phone,
+        displayName: s?.displayName || null,
+        workerUrl: ownerUrl,
+      });
+      this.stickyPhoneToWorker.set(phone, ownerUrl);
+    }
+    this.remoteSessionsByWorker.set(cleanUrl.toLowerCase(), {
+      updatedAt: now,
+      sessions: openRows,
+    });
+    this.lastRemoteSessionsFetchAt = now;
+  }
+
+  public getCachedRemoteSessions(
+    maxAgeMs = 5 * 60_000
+  ): Array<{ phoneNumber: string; displayName?: string | null; workerUrl: string }> {
+    const now = Date.now();
+    const out: Array<{ phoneNumber: string; displayName?: string | null; workerUrl: string }> = [];
+    const seen = new Set<string>();
+    for (const [key, entry] of this.remoteSessionsByWorker.entries()) {
+      if (now - entry.updatedAt > maxAgeMs) {
+        this.remoteSessionsByWorker.delete(key);
+        continue;
+      }
+      for (const s of entry.sessions) {
+        if (!s.phoneNumber || seen.has(s.phoneNumber)) continue;
+        seen.add(s.phoneNumber);
+        out.push(s);
+      }
+    }
+    return out;
+  }
+
+  public getRemoteSessionsCacheAgeMs(): number {
+    if (!this.lastRemoteSessionsFetchAt) return Number.POSITIVE_INFINITY;
+    return Math.max(0, Date.now() - this.lastRemoteSessionsFetchAt);
+  }
+
+  public findCachedWorkerUrlForPhone(phoneNumber: string): string | null {
+    const clean = cleanSessionPhone(phoneNumber);
+    if (!clean) return null;
+    for (const s of this.getCachedRemoteSessions()) {
+      if (s.phoneNumber === clean && s.workerUrl) {
+        return s.workerUrl;
+      }
+    }
+    return this.stickyPhoneToWorker.get(clean) || null;
+  }
+
+  public clearRemoteSessionsCache(): void {
+    this.remoteSessionsByWorker.clear();
+    this.lastRemoteSessionsFetchAt = 0;
+  }
 
   public recordKnownPeerUrls(urls: Array<string | null | undefined>): void {
     if (!Array.isArray(urls)) return;
@@ -1132,7 +1217,8 @@ class ClusterLoadBalancerService {
    */
   public async fetchWorkerSessions(
     workerUrl: string,
-    index: number
+    index: number,
+    options?: { includeCluster?: boolean }
   ): Promise<WorkerSessionsFetchResult> {
     const cleanUrl = normalizeWorkerBaseUrl(workerUrl);
     const serverId = String(index + 2);
@@ -1150,9 +1236,10 @@ class ClusterLoadBalancerService {
     }
 
     const requestPath = '/api/cluster/sessions';
+    const querySuffix = options?.includeCluster ? '?includeCluster=1' : '';
     try {
       const authHeaders = createClusterAuthHeaders('GET', requestPath);
-      const resp = await axios.get(`${cleanUrl}${requestPath}`, {
+      const resp = await axios.get(`${cleanUrl}${requestPath}${querySuffix}`, {
         timeout: 4500,
         headers: {
           Accept: 'application/json',
@@ -1162,6 +1249,7 @@ class ClusterLoadBalancerService {
       });
       const data = resp.data?.data || resp.data || {};
       const list = Array.isArray(data.sessions) ? data.sessions : [];
+      this.recordRemoteWorkerSessions(cleanUrl, list);
       return {
         serverId,
         serverName,
@@ -1196,9 +1284,13 @@ class ClusterLoadBalancerService {
    * Queries all configured online worker servers in parallel to collect every paired WhatsApp number.
    */
   public async fetchAllClusterSessions(
-    workers: ClusterWorkerNodeStatus[]
+    workers: ClusterWorkerNodeStatus[],
+    options?: { includeClusterOnPrimaryUrl?: string }
   ): Promise<WorkerSessionsFetchResult[]> {
     if (!Array.isArray(workers) || workers.length === 0) return [];
+    const primaryNorm = options?.includeClusterOnPrimaryUrl
+      ? normalizeWorkerBaseUrl(options.includeClusterOnPrimaryUrl).toLowerCase()
+      : '';
     const tasks = workers.map((w, idx) => {
       if (!w.online) {
         return Promise.resolve<WorkerSessionsFetchResult>({
@@ -1211,9 +1303,68 @@ class ClusterLoadBalancerService {
           error: w.error || 'Server offline',
         });
       }
-      return this.fetchWorkerSessions(w.url, idx);
+      const isPrimaryTarget = Boolean(
+        primaryNorm && normalizeWorkerBaseUrl(w.url).toLowerCase() === primaryNorm
+      );
+      return this.fetchWorkerSessions(w.url, idx, { includeCluster: isPrimaryTarget });
     });
     return await Promise.all(tasks);
+  }
+
+  /**
+   * Transparently invokes a whitelisted Baileys socket method on a session hosted by a remote worker
+   * via HMAC-authenticated `POST /api/cluster/socket-call`, serializing/deserializing Buffers safely.
+   */
+  public async invokeRemoteSocketMethod(params: {
+    workerUrl: string;
+    phoneNumber: string;
+    method: string;
+    args: any[];
+    timeoutMs?: number;
+    relayed?: boolean;
+  }): Promise<any> {
+    const cleanUrl = normalizeWorkerBaseUrl(params.workerUrl);
+    if (!cleanUrl) {
+      throw new Error('Invalid remote session host URL.');
+    }
+    const cleanPhone = cleanSessionPhone(params.phoneNumber);
+    if (!cleanPhone) {
+      throw new Error('Valid session phone number is required.');
+    }
+    const method = String(params.method || '').trim();
+    if (!isAllowedRemoteSocketMethod(method)) {
+      throw new Error(`Socket method "${method}" is not permitted for cross-server execution.`);
+    }
+
+    const reqPath = '/api/cluster/socket-call';
+    const serializedArgs = (Array.isArray(params.args) ? params.args : []).map((a) =>
+      serializeSocketRpcValue(a)
+    );
+    const authHeaders = createClusterAuthHeaders('POST', reqPath);
+    const resp = await axios.post(
+      `${cleanUrl}${reqPath}`,
+      {
+        phoneNumber: cleanPhone,
+        method,
+        args: serializedArgs,
+        ...(params.relayed ? { relayed: true } : {}),
+      },
+      {
+        timeout: Math.max(5000, params.timeoutMs ?? 25_000),
+        maxBodyLength: 32 * 1024 * 1024,
+        maxContentLength: 32 * 1024 * 1024,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+          ...authHeaders,
+        },
+      }
+    );
+    if (resp.data?.success === false) {
+      throw new Error(resp.data?.error || `Remote socket ${method} failed`);
+    }
+    return deserializeSocketRpcValue(resp.data?.data);
   }
 
   /**

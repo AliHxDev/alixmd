@@ -51,6 +51,12 @@ import { createTenantRouter, flushTenantSnapshotToDbNow, tenantPlatform } from '
 import { sessionCloudSync } from './sessionCloudSync.ts';
 import { testGitHubRepoVaultConnection } from './githubRepoVault.ts';
 import { supabaseVault, isSupabaseVaultConfigured } from './supabaseVault.ts';
+import {
+  cleanSessionPhone,
+  deserializeSocketRpcValue,
+  isAllowedRemoteSocketMethod,
+  serializeSocketRpcValue,
+} from './unifiedSessionFabric.ts';
 
 export const apiRouter = Router();
 
@@ -212,6 +218,14 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
     }
     // Let GC reclaim each worker's temporary JSON buffer before moving to the next worker
     await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+
+  // Keep unified cluster session directory warm for synchronous command APIs (sessionManager.liveSessions())
+  const activeOnlineWorkers = workers.filter((w) => w.online && w.url && Number(w.activeSessions || 0) > 0);
+  if (activeOnlineWorkers.length > 0 && clusterBalancer.getRemoteSessionsCacheAgeMs() >= 45_000) {
+    try {
+      await clusterBalancer.fetchAllClusterSessions(activeOnlineWorkers);
+    } catch {}
   }
 
   if (anyBackupUpdated) {
@@ -1662,22 +1676,155 @@ apiRouter.post('/admin/backup/import', requireAdminAuth, async (req: Request, re
 // CLUSTER WORKER INTER-SERVER ENDPOINTS (HMAC-Authenticated)
 // ==========================================
 
-apiRouter.get('/cluster/sessions', requireClusterAuth, (_req: Request, res: Response) => {
+apiRouter.get('/cluster/sessions', requireClusterAuth, async (req: Request, res: Response) => {
   try {
-    const sessions = whatsappService.getAllLocalSessionDetails();
-    const activeCount = whatsappService.getActiveSessionCount();
+    const localSessions = whatsappService.getAllLocalSessionDetails();
+    const localActiveCount = whatsappService.getActiveSessionCount();
+    const includeCluster = String(req.query.includeCluster || '').trim() === '1';
+
+    if (!includeCluster) {
+      return res.json({
+        success: true,
+        data: {
+          sessions: localSessions,
+          activeCount: localActiveCount,
+          registeredCount: Math.max(localActiveCount, localSessions.length),
+          maxSessions: whatsappService.getMaxLocalSessionCapacity(),
+          syncHash: botDb.getClusterConfigSyncHash(),
+        },
+      });
+    }
+
+    // Unified cluster session directory (used when a Worker node requests all sessions from Primary)
+    const settings = botDb.getSettings();
+    const selfOrigin = resolvePrimaryPublicUrl();
+    const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
+    const mergedSessions: Array<Record<string, any>> = localSessions.map((s) => ({
+      ...s,
+      workerUrl: selfOrigin || undefined,
+    }));
+    const seenPhones = new Set<string>(
+      localSessions.map((s) => cleanSessionPhone(s.phoneNumber)).filter(Boolean)
+    );
+    let totalActive = localActiveCount;
+    let totalMax = whatsappService.getMaxLocalSessionCapacity();
+
+    if (rawWorkers && settings.is_cluster_worker !== 'true') {
+      try {
+        const workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, selfOrigin, false, 30_000);
+        const onlineWorkers = workers.filter((w) => w.online);
+        for (const w of onlineWorkers) {
+          totalMax += Math.max(1, Math.floor(Number(w.maxSessions || 50)));
+        }
+        const remoteResults = await clusterBalancer.fetchAllClusterSessions(onlineWorkers);
+        for (const r of remoteResults) {
+          if (!r.online || !Array.isArray(r.sessions)) continue;
+          for (const s of r.sessions) {
+            const st = String((s as any)?.connectionStatus || (s as any)?.status || '').toLowerCase();
+            if (st && st !== 'open' && st !== 'connected') continue;
+            const phone = cleanSessionPhone((s as any)?.phoneNumber || (s as any)?.phone || (s as any)?.number);
+            if (!phone || seenPhones.has(phone)) continue;
+            seenPhones.add(phone);
+            totalActive += 1;
+            mergedSessions.push({
+              ...s,
+              phoneNumber: phone,
+              connectionStatus: 'open',
+              workerUrl: (s as any)?.workerUrl || r.workerUrl,
+            });
+          }
+        }
+      } catch {}
+    }
+
     res.json({
       success: true,
       data: {
-        sessions,
-        activeCount,
-        registeredCount: Math.max(activeCount, sessions.length),
-        maxSessions: whatsappService.getMaxLocalSessionCapacity(),
+        sessions: mergedSessions,
+        activeCount: totalActive,
+        registeredCount: Math.max(totalActive, mergedSessions.length),
+        maxSessions: totalMax,
         syncHash: botDb.getClusterConfigSyncHash(),
       },
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to list worker sessions' });
+  }
+});
+
+/**
+ * Transparent cross-server Baileys socket RPC endpoint (HMAC-authenticated).
+ * Allows any command to invoke whitelisted Baileys socket methods on any paired session
+ * across the cluster as if every session were paired directly on the Main Server.
+ */
+apiRouter.post('/cluster/socket-call', requireClusterAuth, async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const phone = cleanSessionPhone(body.phoneNumber);
+    const method = String(body.method || '').trim();
+    const rawArgs = Array.isArray(body.args) ? body.args : [];
+    const relayed = Boolean(body.relayed);
+
+    if (!phone || phone.length < 7 || phone.length > 15) {
+      return res.status(400).json({ success: false, error: 'Valid phoneNumber (7-15 digits) is required.' });
+    }
+    if (!isAllowedRemoteSocketMethod(method)) {
+      return res.status(400).json({
+        success: false,
+        code: 'METHOD_NOT_ALLOWED',
+        error: `Socket method "${method}" is not permitted.`,
+      });
+    }
+    if (rawArgs.length > 6) {
+      return res.status(400).json({ success: false, error: 'Too many RPC arguments (max 6).' });
+    }
+
+    const decodedArgs = rawArgs.map((arg: any) => deserializeSocketRpcValue(arg));
+
+    // 1. Execute locally if this server currently holds the live Baileys socket
+    if (whatsappService.getLiveSocketForPhone(phone)) {
+      const result = await whatsappService.invokeLocalSocketMethod(phone, method, decodedArgs);
+      return res.json({
+        success: true,
+        data: serializeSocketRpcValue(result),
+      });
+    }
+
+    // 2. Single-hop relay if this node knows which worker owns the session
+    if (!relayed) {
+      const targetWorkerUrl = clusterBalancer.findCachedWorkerUrlForPhone(phone);
+      const selfOrigin = normalizeWorkerBaseUrl(resolvePrimaryPublicUrl());
+      if (
+        targetWorkerUrl &&
+        (!selfOrigin || normalizeWorkerBaseUrl(targetWorkerUrl).toLowerCase() !== selfOrigin.toLowerCase())
+      ) {
+        const relayedResult = await clusterBalancer.invokeRemoteSocketMethod({
+          workerUrl: targetWorkerUrl,
+          phoneNumber: phone,
+          method,
+          args: decodedArgs,
+          relayed: true,
+        });
+        return res.json({
+          success: true,
+          data: serializeSocketRpcValue(relayedResult),
+        });
+      }
+    }
+
+    return res.status(404).json({
+      success: false,
+      code: 'SESSION_NOT_LOCAL',
+      error: `Session +${phone} is not currently connected on this server.`,
+    });
+  } catch (err: any) {
+    const code = err?.code;
+    const status = code === 'METHOD_NOT_ALLOWED' ? 400 : code === 'SESSION_NOT_LOCAL' ? 404 : 500;
+    res.status(status).json({
+      success: false,
+      code,
+      error: err?.message || 'Remote socket RPC execution failed',
+    });
   }
 });
 
