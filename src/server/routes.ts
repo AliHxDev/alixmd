@@ -4005,6 +4005,7 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
           senderPhones: remainingSenders,
           targetPhones: validated.targetPhones,
           message: validated.message,
+          resolveTargetLid: (tj, tp) => whatsappService.resolveTargetLidBestEffort(tj, tp),
         });
         if (forwarded.handledSenders.length > 0) {
           for (const hs of forwarded.handledSenders) {

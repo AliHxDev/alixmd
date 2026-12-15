@@ -213,6 +213,28 @@ export function buildSenderBroadcastSummary(params: {
   };
 }
 
+function parseJidIdentity(raw: string): {
+  bareJid: string;
+  user: string;
+  domain: string;
+  isLid: boolean;
+  isPn: boolean;
+} {
+  const lower = String(raw || '').trim().toLowerCase();
+  const atIdx = lower.indexOf('@');
+  if (atIdx === -1) {
+    const user = lower.split(':')[0];
+    return { bareJid: user, user, domain: '', isLid: false, isPn: true };
+  }
+  const userWithDevice = lower.slice(0, atIdx);
+  const domain = lower.slice(atIdx + 1);
+  const user = userWithDevice.split(':')[0];
+  const bareJid = `${user}@${domain}`;
+  const isLid = domain === 'lid' || domain === 'hosted.lid';
+  const isPn = domain === 's.whatsapp.net' || domain === 'c.us' || domain === 'hosted';
+  return { bareJid, user, domain, isLid, isPn };
+}
+
 /**
  * Checks whether a target phone number or candidate JID/LID exists in a sender's
  * WhatsApp blocklist, returning the exact blocked JID string so it can be unblocked first.
@@ -220,41 +242,70 @@ export function buildSenderBroadcastSummary(params: {
 export function findBlockedTargetJid(
   blocklist: unknown,
   targetPhone: string,
-  candidateJids: Array<string | null | undefined> = []
+  candidateJids: Array<string | null | undefined> = [],
+  blocklistAliases?: Record<string, Array<string | null | undefined>>
 ): string | null {
   if (!Array.isArray(blocklist) || blocklist.length === 0) return null;
 
+  const candidateBareJids = new Set<string>();
+  const candidateLidUsers = new Set<string>();
+  const candidatePhoneDigits = new Set<string>();
+
   const cleanTargetDigits = normalizeBroadcastPhone(targetPhone);
   const rawTargetDigits = String(targetPhone || '').replace(/\D/g, '');
-  const candidateLowerSet = new Set<string>();
-  const candidateDigitSet = new Set<string>();
-
-  if (cleanTargetDigits) candidateDigitSet.add(cleanTargetDigits);
-  if (rawTargetDigits) candidateDigitSet.add(rawTargetDigits);
+  if (cleanTargetDigits) candidatePhoneDigits.add(cleanTargetDigits);
+  if (rawTargetDigits) candidatePhoneDigits.add(rawTargetDigits);
 
   for (const c of candidateJids) {
     const str = String(c || '').trim();
     if (!str) continue;
-    candidateLowerSet.add(str.toLowerCase());
-    const userPart = str.split(':')[0].split('@')[0].replace(/\D/g, '');
-    if (userPart) {
-      candidateDigitSet.add(userPart);
-      const norm = normalizeBroadcastPhone(userPart);
-      if (norm) candidateDigitSet.add(norm);
+    const id = parseJidIdentity(str);
+    if (id.bareJid) candidateBareJids.add(id.bareJid);
+    if (id.isLid && id.user) {
+      candidateLidUsers.add(id.user);
+    } else if (id.isPn && id.user) {
+      const userDigits = id.user.replace(/\D/g, '');
+      if (userDigits) {
+        candidatePhoneDigits.add(userDigits);
+        const norm = normalizeBroadcastPhone(userDigits);
+        if (norm) candidatePhoneDigits.add(norm);
+      }
     }
   }
+
+  const matchesCandidate = (rawStr: string): boolean => {
+    const id = parseJidIdentity(rawStr);
+    if (!id.user) return false;
+    if (id.bareJid && candidateBareJids.has(id.bareJid)) {
+      return true;
+    }
+    if (id.isLid) {
+      return candidateLidUsers.has(id.user);
+    }
+    if (id.isPn) {
+      const userDigits = id.user.replace(/\D/g, '');
+      if (!userDigits) return false;
+      if (candidatePhoneDigits.has(userDigits)) return true;
+      const norm = normalizeBroadcastPhone(userDigits);
+      if (norm && candidatePhoneDigits.has(norm)) return true;
+    }
+    return false;
+  };
 
   for (const entry of blocklist) {
     const raw = String(entry || '').trim();
     if (!raw) continue;
-    if (candidateLowerSet.has(raw.toLowerCase())) {
+    if (matchesCandidate(raw)) {
       return raw;
     }
-    const entryDigits = raw.split(':')[0].split('@')[0].replace(/\D/g, '');
-    if (!entryDigits) continue;
-    const entryNorm = normalizeBroadcastPhone(entryDigits);
-    if (candidateDigitSet.has(entryDigits) || (entryNorm && candidateDigitSet.has(entryNorm))) {
-      return raw;
+    const aliases = blocklistAliases?.[raw];
+    if (Array.isArray(aliases)) {
+      for (const alias of aliases) {
+        const aliasStr = String(alias || '').trim();
+        if (aliasStr && matchesCandidate(aliasStr)) {
+          return raw;
+        }
+      }
     }
   }
 

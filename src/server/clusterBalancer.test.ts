@@ -1412,4 +1412,237 @@ test('forwardSenderBroadcastToWorker RPC fallback checks blocklist and unblocks 
   }
 });
 
+test('sendBroadcastFromSelectedSessions resolves @lid in Baileys v7 blocklist via lidMapping.getLIDForPN, unblocks, then sends', async () => {
+  const { whatsappService } = await import('./whatsapp.ts');
+  const secMap = (whatsappService as any).secondarySessions as Map<string, any>;
+  const fakePhone = '923008881122';
+  const events: string[] = [];
+
+  const mockSock: any = {
+    user: { id: `${fakePhone}:1@s.whatsapp.net` },
+    authState: { creds: { me: { id: `${fakePhone}:1@s.whatsapp.net` } } },
+    ws: { readyState: 1, isOpen: true },
+    fetchBlocklist: async () => {
+      events.push('fetchBlocklist');
+      return ['18492837192837@lid'];
+    },
+    // Real Baileys v7 onWhatsApp omits .lid
+    onWhatsApp: async (num: string) => [{ exists: true, jid: `${num}@s.whatsapp.net` }],
+    signalRepository: {
+      lidMapping: {
+        getLIDForPN: async (pn: string) => {
+          events.push(`getLIDForPN:${pn}`);
+          return pn.startsWith('923402748529@') ? '18492837192837:0@lid' : null;
+        },
+        getPNsForLIDs: async () => null,
+      },
+    },
+    updateBlockStatus: async (jid: string, action: string) => {
+      events.push(`updateBlockStatus:${jid}:${action}`);
+    },
+    sendMessage: async (jid: string, payload: any) => {
+      events.push(`sendMessage:${jid}:${payload.text}`);
+      return { key: { id: 'msg-lid-unblock-1' } };
+    },
+  };
+
+  secMap.set(fakePhone, { sock: mockSock, connected: true });
+  try {
+    const out = await whatsappService.sendBroadcastFromSelectedSessions(
+      [fakePhone],
+      ['+923402748529'],
+      'Unblocked via LID lookup!'
+    );
+
+    assert.deepEqual(out.handledSenders, [fakePhone]);
+    assert.equal(out.deliveries.length, 1);
+    assert.equal(out.deliveries[0].ok, true);
+    assert.equal(out.deliveries[0].unblocked, true);
+    assert.ok(events.includes('updateBlockStatus:18492837192837@lid:unblock'));
+    assert.ok(
+      events.indexOf('updateBlockStatus:18492837192837@lid:unblock') <
+        events.indexOf('sendMessage:923402748529@s.whatsapp.net:Unblocked via LID lookup!')
+    );
+  } finally {
+    secMap.delete(fakePhone);
+  }
+});
+
+test('sendBroadcastFromSelectedSessions falls back to reverse getPNsForLIDs and raw USync <lid> when getLIDForPN returns null', async () => {
+  const { whatsappService } = await import('./whatsapp.ts');
+  const secMap = (whatsappService as any).secondarySessions as Map<string, any>;
+  const fakePhone = '923008883344';
+  const events: string[] = [];
+
+  // Case A: getPNsForLIDs resolves reverse mapping
+  const sockReverse: any = {
+    user: { id: `${fakePhone}:1@s.whatsapp.net` },
+    authState: { creds: { me: { id: `${fakePhone}:1@s.whatsapp.net` } } },
+    ws: { readyState: 1, isOpen: true },
+    fetchBlocklist: async () => ['998877665544@lid'],
+    onWhatsApp: async (num: string) => [{ exists: true, jid: `${num}@s.whatsapp.net` }],
+    signalRepository: {
+      lidMapping: {
+        getLIDForPN: async () => null,
+        getPNsForLIDs: async () => [{ lid: '998877665544@lid', pn: '923402748529:0@s.whatsapp.net' }],
+      },
+    },
+    updateBlockStatus: async (jid: string, action: string) => {
+      events.push(`rev:${jid}:${action}`);
+    },
+    sendMessage: async (jid: string) => {
+      events.push(`rev-send:${jid}`);
+      return { key: { id: 'msg-rev-1' } };
+    },
+  };
+
+  secMap.set(fakePhone, { sock: sockReverse, connected: true });
+  try {
+    const out = await whatsappService.sendBroadcastFromSelectedSessions([fakePhone], ['+923402748529'], 'Hi A');
+    assert.equal(out.deliveries[0].unblocked, true);
+    assert.deepEqual(events, ['rev:998877665544@lid:unblock', 'rev-send:923402748529@s.whatsapp.net']);
+  } finally {
+    secMap.delete(fakePhone);
+  }
+
+  // Case B: getLIDForPN & getPNsForLIDs return null, raw USync <contact>+<lid> resolves LID
+  const fakePhone2 = '923008885566';
+  const eventsB: string[] = [];
+  const sockUsync: any = {
+    user: { id: `${fakePhone2}:1@s.whatsapp.net` },
+    authState: { creds: { me: { id: `${fakePhone2}:1@s.whatsapp.net` } } },
+    ws: { readyState: 1, isOpen: true },
+    fetchBlocklist: async () => ['554433221100@lid'],
+    onWhatsApp: async (num: string) => [{ exists: true, jid: `${num}@s.whatsapp.net` }],
+    signalRepository: {
+      lidMapping: {
+        getLIDForPN: async () => null,
+        getPNsForLIDs: async () => null,
+      },
+    },
+    query: async (stanza: any) => {
+      eventsB.push(`query:${stanza?.attrs?.xmlns}`);
+      return {
+        tag: 'iq',
+        attrs: { type: 'result' },
+        content: [
+          {
+            tag: 'usync',
+            attrs: {},
+            content: [
+              {
+                tag: 'list',
+                attrs: {},
+                content: [
+                  {
+                    tag: 'user',
+                    attrs: { jid: '923402748529@s.whatsapp.net' },
+                    content: [{ tag: 'lid', attrs: { val: '554433221100@lid' } }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+    },
+    updateBlockStatus: async (jid: string, action: string) => {
+      eventsB.push(`usync-unblock:${jid}:${action}`);
+    },
+    sendMessage: async (jid: string) => {
+      eventsB.push(`usync-send:${jid}`);
+      return { key: { id: 'msg-usync-1' } };
+    },
+  };
+
+  secMap.set(fakePhone2, { sock: sockUsync, connected: true });
+  try {
+    const outB = await whatsappService.sendBroadcastFromSelectedSessions([fakePhone2], ['+923402748529'], 'Hi B');
+    assert.equal(outB.deliveries[0].unblocked, true);
+    assert.deepEqual(eventsB, [
+      'query:usync',
+      'usync-unblock:554433221100@lid:unblock',
+      'usync-send:923402748529@s.whatsapp.net',
+    ]);
+  } finally {
+    secMap.delete(fakePhone2);
+  }
+});
+
+test('forwardSenderBroadcastToWorker RPC fallback unblocks when worker blocklist only contains @lid entries', async () => {
+  let blocklist = ['18492837192837@lid'];
+  const events: string[] = [];
+  const workerServer = http.createServer((req, res) => {
+    const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+    let body = '';
+    req.on('data', (c) => {
+      body += c;
+    });
+    req.on('end', () => {
+      const parsed = body ? JSON.parse(body) : {};
+      if (req.method === 'POST' && urlObj.pathname === '/api/cluster/sender-broadcast') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false }));
+        return;
+      }
+      if (req.method === 'POST' && urlObj.pathname === '/api/cluster/socket-call') {
+        events.push(parsed.method);
+        if (parsed.method === 'fetchBlocklist') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, data: blocklist }));
+          return;
+        }
+        if (parsed.method === 'onWhatsApp') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              success: true,
+              data: [{ exists: true, jid: '923402748529@s.whatsapp.net' }],
+            })
+          );
+          return;
+        }
+        if (parsed.method === 'updateBlockStatus') {
+          events.push(`unblock:${parsed.args[0]}:${parsed.args[1]}`);
+          blocklist = []; // Unblocked on worker
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, data: null }));
+          return;
+        }
+        if (parsed.method === 'sendMessage') {
+          events.push(`send:${parsed.args[0]}`);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, data: { key: { id: 'rpc-lid-unblock-msg' } } }));
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => workerServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = workerServer.address() as { port: number };
+  const workerUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const out = await clusterBalancer.forwardSenderBroadcastToWorker({
+      workerUrl,
+      workerName: 'Server 2',
+      senderPhones: ['923001112233'],
+      targetPhones: ['923402748529'],
+      message: 'Hello after RPC LID unblock',
+    });
+
+    assert.equal(out.ok, true);
+    assert.equal(out.deliveries.length, 1);
+    assert.equal(out.deliveries[0].ok, true);
+    assert.equal(out.deliveries[0].unblocked, true);
+    assert.ok(events.includes('unblock:923402748529@s.whatsapp.net:unblock'));
+    assert.ok(events.indexOf('unblock:923402748529@s.whatsapp.net:unblock') < events.indexOf('send:923402748529@s.whatsapp.net'));
+  } finally {
+    await new Promise<void>((r) => workerServer.close(() => r()));
+  }
+});
+
 

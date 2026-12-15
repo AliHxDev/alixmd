@@ -2050,6 +2050,7 @@ class ClusterLoadBalancerService {
     senderPhones: string[];
     targetPhones: string[];
     message: string;
+    resolveTargetLid?: (targetJid: string, targetPhone: string) => Promise<string | null>;
   }): Promise<{
     ok: boolean;
     handledSenders: string[];
@@ -2135,6 +2136,7 @@ class ClusterLoadBalancerService {
         let senderHandled = false;
         let senderMissingOnWorker = false;
         let senderBlocklist: string[] = [];
+        let blocklistFetchFailed = false;
 
         try {
           const rawBlocklist = await this.invokeRemoteSocketMethod({
@@ -2142,7 +2144,7 @@ class ClusterLoadBalancerService {
             phoneNumber: senderPhone,
             method: 'fetchBlocklist',
             args: [],
-            timeoutMs: 4500,
+            timeoutMs: 5000,
             relayed: true,
           });
           if (Array.isArray(rawBlocklist)) {
@@ -2157,6 +2159,8 @@ class ClusterLoadBalancerService {
             (blStatus === 404 && /not.*(?:locally\s+)?connected|not.*local|session/i.test(blMsg))
           ) {
             senderMissingOnWorker = true;
+          } else {
+            blocklistFetchFailed = true;
           }
         }
 
@@ -2169,40 +2173,53 @@ class ClusterLoadBalancerService {
           let targetJid = `${targetPhone}@s.whatsapp.net`;
           let targetLid = '';
 
-          // Best-effort onWhatsApp JID lookup via socket-call only on first target if supported
-          if (tIdx === 0) {
+          try {
+            const checkRes = await this.invokeRemoteSocketMethod({
+              workerUrl: cleanUrl,
+              phoneNumber: senderPhone,
+              method: 'onWhatsApp',
+              args: [targetPhone],
+              timeoutMs: 4500,
+              relayed: true,
+            });
+            const hit = Array.isArray(checkRes) ? checkRes[0] : null;
+            if (hit?.exists && typeof hit.jid === 'string' && hit.jid.endsWith('@s.whatsapp.net')) {
+              targetJid = hit.jid;
+            }
+            if (typeof hit?.lid === 'string' && hit.lid.includes('@')) {
+              targetLid = hit.lid;
+            }
+          } catch (checkErr: any) {
+            const checkStatus = checkErr?.response?.status;
+            const checkCode = checkErr?.response?.data?.code;
+            if (checkStatus === 404 || checkCode === 'SESSION_NOT_LOCAL') {
+              // Sender is genuinely not connected on this worker node
+              break;
+            }
+          }
+
+          if (!targetLid && (senderBlocklist.length > 0 || blocklistFetchFailed) && typeof params.resolveTargetLid === 'function') {
             try {
-              const checkRes = await this.invokeRemoteSocketMethod({
-                workerUrl: cleanUrl,
-                phoneNumber: senderPhone,
-                method: 'onWhatsApp',
-                args: [targetPhone],
-                timeoutMs: 4500,
-                relayed: true,
-              });
-              const hit = Array.isArray(checkRes) ? checkRes[0] : null;
-              if (hit?.exists && typeof hit.jid === 'string' && hit.jid.endsWith('@s.whatsapp.net')) {
-                targetJid = hit.jid;
+              const resolvedLid = await params.resolveTargetLid(targetJid, targetPhone);
+              if (resolvedLid && resolvedLid.includes('@')) {
+                targetLid = resolvedLid.trim();
               }
-              if (typeof hit?.lid === 'string' && hit.lid.includes('@')) {
-                targetLid = hit.lid;
-              }
-            } catch (checkErr: any) {
-              const checkStatus = checkErr?.response?.status;
-              const checkCode = checkErr?.response?.data?.code;
-              if (checkStatus === 404 || checkCode === 'SESSION_NOT_LOCAL') {
-                // Sender is genuinely not connected on this worker node
-                break;
-              }
+            } catch {}
+          }
+
+          const candidateJids: string[] = [targetJid, `${targetPhone}@s.whatsapp.net`];
+          if (targetLid) {
+            candidateJids.push(targetLid);
+            const bareUser = targetLid.split(':')[0].split('@')[0];
+            if (bareUser) {
+              candidateJids.push(`${bareUser}@lid`, `${bareUser}@hosted.lid`);
             }
           }
 
           let unblockedBeforeSend = false;
-          const blockedMatch = findBlockedTargetJid(senderBlocklist, targetPhone, [
-            targetJid,
-            targetLid,
-            `${targetPhone}@s.whatsapp.net`,
-          ]);
+          const blockedMatch = findBlockedTargetJid(senderBlocklist, targetPhone, candidateJids);
+          const hasUnresolvedLidBlocklist = senderBlocklist.some((j) => /@(?:hosted\.)?lid$/i.test(j));
+
           if (blockedMatch) {
             try {
               await this.invokeRemoteSocketMethod({
@@ -2214,9 +2231,40 @@ class ClusterLoadBalancerService {
                 relayed: true,
               });
               unblockedBeforeSend = true;
-              await new Promise((r) => setTimeout(r, 350));
+              senderBlocklist = senderBlocklist.filter((j) => j !== blockedMatch);
+              await new Promise((r) => setTimeout(r, 650));
             } catch {
               // Best effort unblock
+            }
+          } else if (blocklistFetchFailed || (hasUnresolvedLidBlocklist && !targetLid)) {
+            // Worker blocklist contains @lid entries that old RPC cannot resolve locally;
+            // ask worker's updateBlockStatus(targetJid, 'unblock') to resolve PN->LID & unblock if blocked
+            try {
+              await this.invokeRemoteSocketMethod({
+                workerUrl: cleanUrl,
+                phoneNumber: senderPhone,
+                method: 'updateBlockStatus',
+                args: [targetLid || targetJid, 'unblock'],
+                timeoutMs: 6000,
+                relayed: true,
+              });
+              await new Promise((r) => setTimeout(r, 500));
+              if (!blocklistFetchFailed) {
+                const afterList = await this.invokeRemoteSocketMethod({
+                  workerUrl: cleanUrl,
+                  phoneNumber: senderPhone,
+                  method: 'fetchBlocklist',
+                  args: [],
+                  timeoutMs: 4000,
+                  relayed: true,
+                }).catch(() => null);
+                if (Array.isArray(afterList) && afterList.length < senderBlocklist.length) {
+                  unblockedBeforeSend = true;
+                  senderBlocklist = afterList.map((j: any) => String(j || '').trim()).filter(Boolean);
+                }
+              }
+            } catch {
+              // Best-effort unblock on older RPC workers
             }
           }
 

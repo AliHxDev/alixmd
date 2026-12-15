@@ -142,5 +142,18 @@ test('findBlockedTargetJid matches phone JID, trunk/device suffix, or linked LID
     findBlockedTargetJid(list, '923999999999', ['923999999999@s.whatsapp.net', '112233445566@lid']),
     '112233445566@lid'
   );
+  // Baileys v7: lidMapping returns :0@lid or @hosted.lid while fetchBlocklist returns bare @lid
+  assert.equal(
+    findBlockedTargetJid(list, '923999999999', ['923999999999@s.whatsapp.net', '112233445566:0@lid']),
+    '112233445566@lid'
+  );
+  assert.equal(
+    findBlockedTargetJid(list, '923999999999', ['923999999999@s.whatsapp.net'], {
+      '112233445566@lid': ['923999999999:0@s.whatsapp.net'],
+    }),
+    '112233445566@lid'
+  );
+  // Raw LID number should never accidentally match an unrelated PN
+  assert.equal(findBlockedTargetJid(['923001112233@lid'], '923001112233', ['923001112233@s.whatsapp.net']), null);
   assert.equal(findBlockedTargetJid(list, '923001112233'), null);
 });
