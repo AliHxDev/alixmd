@@ -72,6 +72,46 @@ test('selectEssentialAuthFiles preserves creds, Signal keys, LID mappings, tenan
   assert.equal(filtered['pre-key-75.json'], undefined);
 });
 
+test('selectEssentialAuthFiles unconditionally preserves owner phone/LID Signal keys and keeps newest chat ratchets in worker compact mode', () => {
+  const rawFiles: Record<string, string> = {
+    'creds.json': JSON.stringify({
+      registered: true,
+      me: {
+        id: '923136648529:4@s.whatsapp.net',
+        lid: '299888777666555:4@lid',
+      },
+    }),
+  };
+  const fileMtimes: Record<string, number> = {};
+  for (let i = 0; i < 80; i++) {
+    const id = String(100000000000 + i);
+    const sKey = `session-${id}.0.json`;
+    const lKey = `lid-mapping-${id}.json`;
+    rawFiles[sKey] = `{"chain":${i}}`;
+    rawFiles[lKey] = `"${id}"`;
+    fileMtimes[sKey] = 1000 + i;
+    fileMtimes[lKey] = 1000 + i;
+  }
+  rawFiles['session-923136648529.0.json'] = '{"ownerChain":99}';
+  rawFiles['session-299888777666555_0.json'] = '{"ownerLidChain":99}';
+  rawFiles['lid-mapping-299888777666555_reverse.json'] = '"923136648529"';
+  rawFiles['session-923402748529.0.json'] = '{"recentChat":1}';
+  fileMtimes['session-923402748529.0.json'] = 999_999_999;
+
+  const compact = selectEssentialAuthFiles(rawFiles, 20, {
+    compactForWorkerVault: true,
+    maxSessions: 5,
+    maxLidMappings: 5,
+    fileMtimes,
+  });
+
+  assert.equal(compact['session-923136648529.0.json'], '{"ownerChain":99}');
+  assert.equal(compact['session-299888777666555_0.json'], '{"ownerLidChain":99}');
+  assert.equal(compact['lid-mapping-299888777666555_reverse.json'], '"923136648529"');
+  assert.equal(compact['session-923402748529.0.json'], '{"recentChat":1}');
+  assert.equal(compact['session-100000000000.0.json'], undefined);
+});
+
 test('encryptVaultPayload and decryptVaultPayload round-trip primary + multiple secondary sessions securely', () => {
   const vault: MultiSessionVault = {
     version: 1,

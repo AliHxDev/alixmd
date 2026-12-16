@@ -18,6 +18,9 @@ import {
   evaluateMemoryPressureLevel,
   BoundedTtlCache,
   selectEssentialAuthFileNames,
+  extractCredsOwnerTokens,
+  createMonitoredSignalKeyStore,
+  shouldAllowFreshAppendCommand,
   isRateOverlimitError,
   isProfilePicUnavailableError,
   retryOnRateOverlimit,
@@ -818,6 +821,150 @@ test('Baileys anti-poison refreshMediaConn and per-socket IQ 429 gate patches ar
   assert.ok(msgSendSrc.includes('mediaConn = undefined;'), 'messages-send.js must reset mediaConn on rejection');
   assert.ok(socketSrc.includes('__ALIX_SAFE_QUERY_429__'), 'socket.js must include per-socket IQ 429 gate patch');
   assert.ok(socketSrc.includes('__alixIsRateLimited'), 'socket.js must expose rate-limit status helper');
+});
+
+test('extractCredsOwnerTokens and selectEssentialAuthFileNames always prioritize owner phone/LID & newest Signal ratchets', () => {
+  const credsJson = JSON.stringify({
+    registered: true,
+    me: {
+      id: '923136648529:14@s.whatsapp.net',
+      lid: '218345678901234:14@lid',
+    },
+  });
+  const tokens = extractCredsOwnerTokens(credsJson);
+  assert.ok(tokens.includes('923136648529'));
+  assert.ok(tokens.includes('218345678901234'));
+
+  const names: string[] = ['creds.json'];
+  const fileMtimes: Record<string, number> = {};
+  for (let i = 0; i < 100; i++) {
+    const num = String(100000000000 + i);
+    const sName = `session-${num}.0.json`;
+    const lName = `lid-mapping-${num}.json`;
+    names.push(sName, lName);
+    fileMtimes[sName] = 1000 + i;
+    fileMtimes[lName] = 1000 + i;
+  }
+  const ownerSession = 'session-923136648529.0.json';
+  const ownerLidSession = 'session-218345678901234_0.json';
+  const ownerLidMap = 'lid-mapping-218345678901234_reverse.json';
+  const freshestChat = 'session-999888777666.0.json';
+  names.push(ownerSession, ownerLidSession, ownerLidMap, freshestChat);
+  fileMtimes[ownerSession] = 500;
+  fileMtimes[ownerLidSession] = 500;
+  fileMtimes[ownerLidMap] = 500;
+  fileMtimes[freshestChat] = 9_999_999;
+
+  const selected = selectEssentialAuthFileNames(
+    names,
+    10,
+    { maxSessions: 5, maxLidMappings: 3 },
+    { priorityTokens: tokens, fileMtimes }
+  );
+
+  assert.ok(selected.includes(ownerSession), 'owner phone Signal session must never be evicted');
+  assert.ok(selected.includes(ownerLidSession), 'owner LID Signal session must never be evicted');
+  assert.ok(selected.includes(ownerLidMap), 'owner LID mapping must never be evicted');
+  assert.ok(selected.includes(freshestChat), 'most recently modified chat session must be prioritized');
+  assert.ok(!selected.includes('session-100000000000.0.json'), 'oldest alphabetical session should be trimmed first');
+});
+
+test('createMonitoredSignalKeyStore mirrors files and triggers persistence on Signal ratchet mutations', async () => {
+  const backing = new Map<string, any>();
+  const mirrorCalls: string[][] = [];
+  const mutatedCalls: string[][] = [];
+
+  const baseStore = {
+    async get(type: string, ids: string[]) {
+      const out: Record<string, any> = {};
+      for (const id of ids) {
+        if (backing.has(`${type}:${id}`)) out[id] = backing.get(`${type}:${id}`);
+      }
+      return out;
+    },
+    async set(data: Record<string, Record<string, any>>) {
+      for (const [type, map] of Object.entries(data)) {
+        for (const [id, val] of Object.entries(map)) {
+          backing.set(`${type}:${id}`, val);
+        }
+      }
+    },
+    async clear() {
+      backing.clear();
+    },
+  };
+
+  const monitored = createMonitoredSignalKeyStore(baseStore, {
+    mirrorFiles: (types) => mirrorCalls.push(types),
+    onKeysMutated: (types) => mutatedCalls.push(types),
+  });
+
+  await monitored.set({ session: { '923136648529.0': { ratchet: 2 } } });
+  assert.equal(mirrorCalls.length, 1);
+  assert.equal(mutatedCalls.length, 1);
+  assert.deepEqual(mutatedCalls[0], ['session']);
+
+  await monitored.set({ session: {} });
+  assert.equal(mirrorCalls.length, 1);
+  assert.equal(mutatedCalls.length, 1);
+
+  await monitored.set({ tctoken: { '923001': { tok: 'abc' } } });
+  assert.equal(mirrorCalls.length, 2);
+  assert.equal(mutatedCalls.length, 1);
+
+  const fetched = await monitored.get('session', ['923136648529.0']);
+  assert.deepEqual(fetched['923136648529.0'], { ratchet: 2 });
+  await monitored.clear?.();
+  assert.equal(backing.size, 0);
+});
+
+test('shouldAllowFreshAppendCommand allows fresh reconnect/retry commands and rejects old history messages', () => {
+  const nowSec = 1_750_000_000;
+
+  assert.equal(
+    shouldAllowFreshAppendCommand({
+      rawText: '.menu',
+      messageTimestamp: nowSec - 15,
+      nowSec,
+    }),
+    true
+  );
+
+  assert.equal(
+    shouldAllowFreshAppendCommand({
+      rawText: '!ping',
+      messageTimestamp: { toNumber: () => nowSec - 45 },
+      nowSec,
+    }),
+    true
+  );
+
+  assert.equal(
+    shouldAllowFreshAppendCommand({
+      rawText: '.menu',
+      messageTimestamp: nowSec - 300,
+      nowSec,
+    }),
+    false
+  );
+
+  assert.equal(
+    shouldAllowFreshAppendCommand({
+      rawText: 'hello salam',
+      messageTimestamp: nowSec - 5,
+      nowSec,
+    }),
+    false
+  );
+
+  assert.equal(
+    shouldAllowFreshAppendCommand({
+      rawText: '.menu',
+      messageTimestamp: 0,
+      nowSec,
+    }),
+    false
+  );
 });
 
 

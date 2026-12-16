@@ -2224,4 +2224,66 @@ test('forwardSenderBroadcastToWorker skips redundant RPC fallback when modern wo
   }
 });
 
+test('getOrProbeWorkers coalesces concurrent probes instead of returning Unverified stubs and fast-reprobes recovering offline workers', async () => {
+  let healthHits = 0;
+  let serverReady = true;
+
+  const workerServer = http.createServer((req, res) => {
+    const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+    if (urlObj.pathname === '/api/health') {
+      healthHits += 1;
+      if (!serverReady) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'booting' }));
+        return;
+      }
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            bot: 'ALI-MD BOT',
+            detectedRamMb: 512,
+            activeSessions: 2,
+            registeredSessions: 2,
+            maxSessions: 20,
+            memory: { rssMb: 120 },
+          })
+        );
+      }, 60);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => workerServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = workerServer.address() as { port: number };
+  const workerUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const [r1, r2] = await Promise.all([
+      clusterBalancer.getOrProbeWorkers(workerUrl, null, true, 15_000),
+      clusterBalancer.getOrProbeWorkers(workerUrl, null, true, 15_000),
+    ]);
+    assert.equal(r1[0].online, true);
+    assert.equal(r2[0].online, true);
+    assert.equal(r2[0].activeSessions, 2);
+    assert.equal(healthHits, 1, 'concurrent callers must coalesce onto a single in-flight probe');
+
+    serverReady = false;
+    const offlineRes = await clusterBalancer.getOrProbeWorkers(workerUrl, null, true, 20_000);
+    assert.equal(offlineRes[0].online, false);
+
+    offlineRes[0].lastCheckedAt = Date.now() - 4_000;
+    serverReady = true;
+
+    const recoveredRes = await clusterBalancer.getOrProbeWorkers(workerUrl, null, false, 20_000);
+    assert.equal(recoveredRes[0].online, true);
+    assert.equal(recoveredRes[0].activeSessions, 2);
+  } finally {
+    await new Promise<void>((r) => workerServer.close(() => r()));
+  }
+});
+
 

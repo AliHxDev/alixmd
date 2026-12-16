@@ -630,15 +630,88 @@ const DEFAULT_AUTH_LIMITS: Required<EssentialAuthLimits> = {
   maxAppStateSync: 40,
 };
 
+export interface AuthFilePriorityOptions {
+  /** Owner phone / LID digit tokens whose Signal session & LID-mapping files must NEVER be dropped */
+  priorityTokens?: string[];
+  /** Optional map of filename -> mtimeMs so the most recently active Signal ratchets are always kept first */
+  fileMtimes?: Record<string, number>;
+}
+
+/**
+ * Extracts normalized owner digit tokens (phone & LID) from a Baileys `creds.json` payload or object
+ * so backup/vault filters always prioritize the session owner's own Signal ratchets & LID mappings.
+ */
+export function extractCredsOwnerTokens(
+  credsJsonOrObj: unknown,
+  extraPhones?: Array<string | null | undefined>
+): string[] {
+  const tokens = new Set<string>();
+  const addRaw = (raw: unknown) => {
+    if (typeof raw !== 'string' || !raw.trim()) return;
+    const base = raw.split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (base.length >= 6) {
+      tokens.add(base);
+    }
+  };
+
+  if (Array.isArray(extraPhones)) {
+    for (const p of extraPhones) addRaw(p);
+  }
+
+  let parsed: any = credsJsonOrObj;
+  if (typeof credsJsonOrObj === 'string') {
+    try {
+      parsed = JSON.parse(credsJsonOrObj);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (parsed && typeof parsed === 'object') {
+    addRaw(parsed.me?.id);
+    addRaw(parsed.me?.lid);
+    addRaw(parsed.me?.phoneNumber);
+  }
+  return Array.from(tokens);
+}
+
+function matchesPriorityToken(fileName: string, tokens: string[]): boolean {
+  if (tokens.length === 0) return false;
+  for (const token of tokens) {
+    if (token && fileName.includes(token)) return true;
+  }
+  return false;
+}
+
+function sortAuthBucketByPriorityAndRecency(
+  names: string[],
+  tokens: string[],
+  fileMtimes?: Record<string, number>
+): string[] {
+  if (names.length <= 1 || (tokens.length === 0 && !fileMtimes)) {
+    return names;
+  }
+  return [...names].sort((a, b) => {
+    const aPri = matchesPriorityToken(a, tokens) ? 1 : 0;
+    const bPri = matchesPriorityToken(b, tokens) ? 1 : 0;
+    if (aPri !== bPri) return bPri - aPri;
+    const aMtime = fileMtimes?.[a] ?? 0;
+    const bMtime = fileMtimes?.[b] ?? 0;
+    if (aMtime !== bMtime) return bMtime - aMtime;
+    return 0;
+  });
+}
+
 /**
  * Filters a Baileys auth directory filename list BEFORE reading files from disk so
  * hundreds/thousands of stale Signal ratchet files (`pre-key-*`, `session-*`, `sender-key-*`, etc.)
- * are never loaded into RAM on 512MB dynos.
+ * are never loaded into RAM on 512MB dynos — while ALWAYS keeping the session owner's own
+ * Signal session / LID mappings and the most recently active chat ratchets first!
  */
 export function selectEssentialAuthFileNames(
   fileNames: string[],
   maxPreKeys = DEFAULT_AUTH_LIMITS.maxPreKeys,
-  limits?: EssentialAuthLimits
+  limits?: EssentialAuthLimits,
+  priorityOptions?: AuthFilePriorityOptions
 ): string[] {
   const effectiveMaxPreKeys = Math.max(0, limits?.maxPreKeys ?? maxPreKeys);
   const maxSessions = Math.max(0, limits?.maxSessions ?? DEFAULT_AUTH_LIMITS.maxSessions);
@@ -647,6 +720,9 @@ export function selectEssentialAuthFileNames(
   const maxDeviceLists = Math.max(0, limits?.maxDeviceLists ?? DEFAULT_AUTH_LIMITS.maxDeviceLists);
   const maxTcTokens = Math.max(0, limits?.maxTcTokens ?? DEFAULT_AUTH_LIMITS.maxTcTokens);
   const maxAppStateSync = Math.max(0, limits?.maxAppStateSync ?? DEFAULT_AUTH_LIMITS.maxAppStateSync);
+
+  const tokens = (priorityOptions?.priorityTokens || []).filter((t) => typeof t === 'string' && t.length >= 6);
+  const fileMtimes = priorityOptions?.fileMtimes;
 
   const kept: string[] = [];
   const preKeys: Array<{ name: string; num: number }> = [];
@@ -684,14 +760,134 @@ export function selectEssentialAuthFileNames(
   }
 
   preKeys.sort((a, b) => b.num - a.num);
-  for (const name of appState.slice(0, maxAppStateSync)) kept.push(name);
+  for (const name of sortAuthBucketByPriorityAndRecency(appState, tokens, fileMtimes).slice(0, maxAppStateSync)) {
+    kept.push(name);
+  }
   for (const pk of preKeys.slice(0, effectiveMaxPreKeys)) kept.push(pk.name);
-  for (const name of sessions.slice(0, maxSessions)) kept.push(name);
-  for (const name of senderKeys.slice(0, maxSenderKeys)) kept.push(name);
-  for (const name of lidMappings.slice(0, maxLidMappings)) kept.push(name);
-  for (const name of deviceLists.slice(0, maxDeviceLists)) kept.push(name);
-  for (const name of tcTokens.slice(0, maxTcTokens)) kept.push(name);
+  for (const name of sortAuthBucketByPriorityAndRecency(sessions, tokens, fileMtimes).slice(0, maxSessions)) {
+    kept.push(name);
+  }
+  for (const name of sortAuthBucketByPriorityAndRecency(senderKeys, tokens, fileMtimes).slice(0, maxSenderKeys)) {
+    kept.push(name);
+  }
+  for (const name of sortAuthBucketByPriorityAndRecency(lidMappings, tokens, fileMtimes).slice(0, maxLidMappings)) {
+    kept.push(name);
+  }
+  for (const name of sortAuthBucketByPriorityAndRecency(deviceLists, tokens, fileMtimes).slice(0, maxDeviceLists)) {
+    kept.push(name);
+  }
+  for (const name of sortAuthBucketByPriorityAndRecency(tcTokens, tokens, fileMtimes).slice(0, maxTcTokens)) {
+    kept.push(name);
+  }
   return kept;
+}
+
+const CRITICAL_SIGNAL_KEY_TYPES = new Set([
+  'session',
+  'pre-key',
+  'lid-mapping',
+  'sender-key',
+  'app-state-sync-key',
+  'app-state-sync-version',
+  'device-list',
+]);
+
+export interface MinimalSignalKeyStore {
+  get: (type: any, ids: string[]) => Promise<Record<string, any>> | Record<string, any>;
+  set: (data: Record<string, Record<string, any>>) => Promise<void> | void;
+  clear?: () => Promise<void> | void;
+}
+
+/**
+ * Wraps Baileys' underlying `state.keys` store so every `keys.set(...)` write (Signal session
+ * ratchet rotation, PreKey generation, LID<->PN mapping, SenderKey, or AppState key):
+ *  1) Mirrors newly written files whenever `authStateDir !== durableDir` (eliminating the
+ *     post-pairing tempDir vs durableDir split-brain that caused dead commands after deploy!), and
+ *  2) Notifies the persistence scheduler so rotated Signal ratchets reach SQLite + Supabase/Cloud
+ *     Vault even when `creds.update` does NOT fire!
+ */
+export function createMonitoredSignalKeyStore<T extends MinimalSignalKeyStore>(
+  baseStore: T,
+  hooks: {
+    mirrorFiles?: (mutatedTypes: string[]) => void;
+    onKeysMutated?: (mutatedTypes: string[]) => void;
+  }
+): T {
+  const wrapped: MinimalSignalKeyStore = {
+    get(type, ids) {
+      return baseStore.get(type, ids);
+    },
+    async set(data) {
+      await baseStore.set(data);
+      if (!data || typeof data !== 'object') return;
+      const mutatedTypes: string[] = [];
+      for (const [keyType, entries] of Object.entries(data)) {
+        if (entries && typeof entries === 'object' && Object.keys(entries).length > 0) {
+          mutatedTypes.push(keyType);
+        }
+      }
+      if (mutatedTypes.length === 0) return;
+      try {
+        hooks.mirrorFiles?.(mutatedTypes);
+      } catch {}
+      if (mutatedTypes.some((t) => CRITICAL_SIGNAL_KEY_TYPES.has(t))) {
+        try {
+          hooks.onKeysMutated?.(mutatedTypes);
+        } catch {}
+      }
+    },
+  };
+  if (typeof baseStore.clear === 'function') {
+    wrapped.clear = () => baseStore.clear!();
+  }
+  return wrapped as T;
+}
+
+/**
+ * Determines whether a fresh `messages.upsert` item emitted with `type !== 'notify'` (for example
+ * `type === 'append'` after a dyno restart offline-drain or Signal retry/PDO decryption recovery)
+ * should still be routed through command execution instead of being silently dropped.
+ * Historical messages older than `maxAgeSec` (default 120s) are strictly rejected so boot sync
+ * never replays old commands.
+ */
+export function shouldAllowFreshAppendCommand(params: {
+  rawText: string;
+  messageTimestamp?: unknown;
+  nowSec: number;
+  maxAgeSec?: number;
+  configuredPrefix?: string;
+}): boolean {
+  const trimmed = String(params.rawText || '').trim();
+  if (!trimmed || trimmed.length > 1000) return false;
+
+  const maxAge = Math.max(15, params.maxAgeSec ?? 120);
+  const rawTs = params.messageTimestamp;
+  let tsNum = 0;
+  if (typeof rawTs === 'number') {
+    tsNum = rawTs;
+  } else if (rawTs && typeof (rawTs as any).toNumber === 'function') {
+    tsNum = Number((rawTs as any).toNumber()) || 0;
+  } else if (typeof rawTs === 'string' && rawTs.trim()) {
+    tsNum = Number(rawTs) || 0;
+  }
+  if (tsNum > 1_000_000_000_000) {
+    tsNum = Math.floor(tsNum / 1000);
+  }
+  // Require a valid fresh timestamp (or missing timestamp treated as fresh only if live, not historical 0)
+  if (tsNum > 0) {
+    const age = params.nowSec - tsNum;
+    if (age > maxAge || age < -300) {
+      return false;
+    }
+  } else {
+    return false;
+  }
+
+  const prefix = String(params.configuredPrefix || '').trim();
+  if (prefix && trimmed.toLowerCase().startsWith(prefix.toLowerCase()) && trimmed.length > prefix.length) {
+    return true;
+  }
+  return /^[.!#/$?~*+\-,;][a-zA-Z0-9]/.test(trimmed);
 }
 
 /**

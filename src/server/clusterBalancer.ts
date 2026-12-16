@@ -701,7 +701,8 @@ class ClusterLoadBalancerService {
   >();
   private lastRemoteSessionsFetchAt = 0;
   private lastProbeAt = 0;
-  private isProbing = false;
+  private inFlightProbePromise: Promise<ClusterWorkerNodeStatus[]> | null = null;
+  private inFlightProbeKey = '';
   private detectedSelfOrigin = '';
   private knownPeerUrls = new Set<string>();
   private syncSnapshotProvider: (() => any) | null = null;
@@ -1044,6 +1045,8 @@ class ClusterLoadBalancerService {
 
   /**
    * Probes all configured worker URLs in parallel (or returns cached results if probed within `maxCacheAgeMs`).
+   * Coalesces concurrent callers onto the same in-flight probe promise (never returning stale "Unverified" stubs)
+   * and fast-reprobes workers currently marked `online: false` after 3.5s so restarting dynos appear immediately.
    */
   public async getOrProbeWorkers(
     rawWorkerUrls: string,
@@ -1054,23 +1057,77 @@ class ClusterLoadBalancerService {
     const urls = parseClusterWorkerUrls(rawWorkerUrls, selfOrigin);
     if (urls.length === 0) return [];
 
+    const probeKey = urls.map((u) => u.toLowerCase()).join('|');
     const now = Date.now();
-    const needsProbe =
+    const OFFLINE_REPROBE_TTL_MS = 3_500;
+
+    const offlineStaleUrls: Array<{ url: string; idx: number }> = [];
+    let hasMissingUrl = false;
+    for (let idx = 0; idx < urls.length; idx++) {
+      const cached = this.workerCache.get(urls[idx].toLowerCase());
+      if (!cached) {
+        hasMissingUrl = true;
+      } else if (!cached.online && now - (cached.lastCheckedAt || 0) >= OFFLINE_REPROBE_TTL_MS) {
+        offlineStaleUrls.push({ url: urls[idx], idx });
+      }
+    }
+
+    const needsFullProbe =
       forceProbe ||
       now - this.lastProbeAt > maxCacheAgeMs ||
-      urls.some((u) => !this.workerCache.has(u.toLowerCase()));
+      hasMissingUrl;
+    const needsPartialOfflineProbe = !needsFullProbe && offlineStaleUrls.length > 0;
 
-    if (needsProbe && !this.isProbing) {
-      this.isProbing = true;
-      try {
-        const results = await Promise.all(urls.map((u, idx) => this.probeSingleWorker(u, idx)));
-        this.lastProbeAt = Date.now();
-        if (this.onWorkersProbedCallback) {
-          void Promise.resolve(this.onWorkersProbedCallback(results)).catch(() => {});
+    if (needsFullProbe || needsPartialOfflineProbe) {
+      if (this.inFlightProbePromise && this.inFlightProbeKey === probeKey) {
+        return await this.inFlightProbePromise;
+      }
+      const runProbe = (async (): Promise<ClusterWorkerNodeStatus[]> => {
+        if (needsFullProbe) {
+          const results = await Promise.all(urls.map((u, idx) => this.probeSingleWorker(u, idx)));
+          this.lastProbeAt = Date.now();
+          if (this.onWorkersProbedCallback) {
+            void Promise.resolve(this.onWorkersProbedCallback(results)).catch(() => {});
+          }
+          return results;
         }
-        return results;
+        await Promise.all(
+          offlineStaleUrls.map(({ url, idx }) => this.probeSingleWorker(url, idx))
+        );
+        const merged = urls.map((u, idx) => {
+          const cached = this.workerCache.get(u.toLowerCase());
+          if (cached) return cached;
+          return {
+            id: `worker-${idx + 2}`,
+            name: `Node ${idx + 2} (Unverified)`,
+            url: u,
+            isLocal: false,
+            online: false,
+            latencyMs: null,
+            activeSessions: 0,
+            maxSessions: 0,
+            memoryUsageMb: null,
+            detectedRamMb: null,
+            provider: 'Offline',
+            loadRatio: 1,
+            lastCheckedAt: 0,
+          };
+        });
+        if (this.onWorkersProbedCallback) {
+          void Promise.resolve(this.onWorkersProbedCallback(merged)).catch(() => {});
+        }
+        return merged;
+      })();
+
+      this.inFlightProbeKey = probeKey;
+      this.inFlightProbePromise = runProbe;
+      try {
+        return await runProbe;
       } finally {
-        this.isProbing = false;
+        if (this.inFlightProbePromise === runProbe) {
+          this.inFlightProbePromise = null;
+          this.inFlightProbeKey = '';
+        }
       }
     }
 

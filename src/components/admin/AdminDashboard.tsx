@@ -278,15 +278,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setIsLoading(false);
   }, [fetchOverview, fetchSessions, fetchCreatedBots, fetchCommands, fetchLogs, fetchSettings]);
 
-  // Initial fast boot: fetch ONLY overview + settings in parallel, then silently warm commands cache in background
+  // Initial fast boot: fetch overview, settings & sessions in parallel so Sessions/Broadcast sync immediately after deploy
   useEffect(() => {
     let cancelled = false;
     let prefetchTimer: number | null = null;
     setIsLoading(true);
-    Promise.all([fetchOverview(), fetchSettings()]).finally(() => {
+    Promise.all([fetchOverview(), fetchSettings(), fetchSessions()]).finally(() => {
       if (!cancelled) {
         loadedTabsRef.current.add('overview');
         loadedTabsRef.current.add('settings');
+        loadedTabsRef.current.add('sessions');
         setIsLoading(false);
         prefetchTimer = window.setTimeout(() => {
           if (!cancelled && !loadedTabsRef.current.has('commands')) {
@@ -298,20 +299,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
     });
 
-    // Smart visibility-aware polling (every 15s, pauses when tab is hidden)
-    const interval = setInterval(() => {
-      if (document.hidden) return;
-      fetchOverview();
-      if (activeTabRef.current === 'sessions' || activeTabRef.current === 'broadcast') {
-        fetchSessions();
-      } else if (activeTabRef.current === 'tenants') {
-        fetchCreatedBots();
-      }
-    }, 15000);
-
     const onVisibilityChange = () => {
       if (!document.hidden) {
         fetchOverview();
+        if (activeTabRef.current === 'sessions' || activeTabRef.current === 'broadcast') {
+          fetchSessions();
+        }
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -319,17 +312,53 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return () => {
       cancelled = true;
       if (prefetchTimer !== null) window.clearTimeout(prefetchTimer);
-      clearInterval(interval);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [fetchOverview, fetchSettings, fetchSessions, fetchCreatedBots, fetchCommands]);
+  }, [fetchOverview, fetchSettings, fetchSessions, fetchCommands]);
 
-  // Lazy-load tab data on first visit (cached on subsequent switches for instant navigation)
+  // Adaptive visibility-aware polling: poll every 4s while any session is connecting or a cluster server is booting
+  // right after deploy, then settle to 15s once everything is online and synced.
+  const isClusterSettling =
+    sessions.some((s) => s.connectionStatus === 'connecting') ||
+    Boolean(
+      sessionsClusterSummary &&
+        sessionsClusterSummary.totalServers > 1 &&
+        sessionsClusterSummary.onlineServers < sessionsClusterSummary.totalServers
+    ) ||
+    Boolean(
+      overviewData &&
+        overviewData.clusterTotalServers &&
+        overviewData.clusterOnlineServers !== undefined &&
+        overviewData.clusterOnlineServers < overviewData.clusterTotalServers
+    ) ||
+    Boolean(overviewData && overviewData.systemUptime < 60 && sessions.length === 0);
+
+  useEffect(() => {
+    const pollMs = isClusterSettling ? 4000 : 15000;
+    const interval = setInterval(() => {
+      if (document.hidden) return;
+      fetchOverview();
+      if (
+        isClusterSettling ||
+        activeTabRef.current === 'sessions' ||
+        activeTabRef.current === 'broadcast'
+      ) {
+        fetchSessions();
+      } else if (activeTabRef.current === 'tenants') {
+        fetchCreatedBots();
+      }
+    }, pollMs);
+    return () => clearInterval(interval);
+  }, [isClusterSettling, fetchOverview, fetchSessions, fetchCreatedBots]);
+
+  // Lazy-load tab data on first visit; always silently refresh live sessions when entering Sessions or Broadcast
   useEffect(() => {
     if (!loadedTabsRef.current.has(activeTab)) {
       loadTabData(activeTab, true);
+    } else if (activeTab === 'sessions' || activeTab === 'broadcast') {
+      void fetchSessions();
     }
-  }, [activeTab, loadTabData]);
+  }, [activeTab, loadTabData, fetchSessions]);
 
   // Handlers
   const handleRestartWorker = async (reason?: string) => {

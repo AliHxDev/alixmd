@@ -24,6 +24,7 @@ import {
   mergeTenantPlatformSnapshotJson,
   countTenantUsersInSnapshot,
 } from './tenantSnapshotMerge.ts';
+import { extractCredsOwnerTokens } from '../bot/runtimeResilience.ts';
 
 export interface VaultSessionEntry {
   phone: string;
@@ -572,13 +573,17 @@ export interface SelectEssentialAuthOptions {
   maxTcTokens?: number;
   maxAppStateSync?: number;
   maxTotalBytes?: number;
+  /** Optional owner phone/LID digit tokens (auto-augmented from creds.json when present) */
+  priorityTokens?: string[];
+  /** Optional map of filename -> mtimeMs so active Signal ratchets are always kept first */
+  fileMtimes?: Record<string, number>;
 }
 
 /**
  * Filters a Baileys auth directory map down to essential cryptographic keys so
  * multi-user & multi-worker vaults stay compact, fast to upload, and well within 512MB RAM limits.
- * Always preserves creds.json, companion_mode.json, and app-state-sync-* unconditionally while
- * capping regeneratable Signal ratchet files (`pre-key-*`, `session-*`, `sender-key-*`, etc.).
+ * Always preserves creds.json, companion_mode.json, app-state-sync-*, and the session owner's
+ * own Signal sessions & LID mappings first, then keeps the most recently modified Signal ratchets.
  */
 export function selectEssentialAuthFiles(
   files: Record<string, string>,
@@ -594,6 +599,23 @@ export function selectEssentialAuthFiles(
   const maxTcTokens = Math.max(0, options?.maxTcTokens ?? (compact ? 10 : 30));
   const maxAppStateSync = Math.max(0, options?.maxAppStateSync ?? (compact ? 16 : 40));
   const maxTotalBytes = Math.max(32 * 1024, options?.maxTotalBytes ?? (compact ? 160 * 1024 : 512 * 1024));
+
+  const ownerTokens = extractCredsOwnerTokens(files?.['creds.json'], options?.priorityTokens);
+  const fileMtimes = options?.fileMtimes;
+  const matchesOwner = (name: string): boolean =>
+    ownerTokens.some((tok) => tok && name.includes(tok));
+  const sortBucket = <T extends { name: string }>(items: T[]): T[] => {
+    if (items.length <= 1 || (ownerTokens.length === 0 && !fileMtimes)) return items;
+    return [...items].sort((a, b) => {
+      const aOwn = matchesOwner(a.name) ? 1 : 0;
+      const bOwn = matchesOwner(b.name) ? 1 : 0;
+      if (aOwn !== bOwn) return bOwn - aOwn;
+      const aM = fileMtimes?.[a.name] ?? 0;
+      const bM = fileMtimes?.[b.name] ?? 0;
+      if (aM !== bM) return bM - aM;
+      return 0;
+    });
+  };
 
   const result: Record<string, string> = {};
   const preKeys: Array<{ name: string; num: number; content: string }> = [];
@@ -640,7 +662,7 @@ export function selectEssentialAuthFiles(
   }
 
   // App-state-sync keys are tiny and important for chat sync; keep them right after creds.json
-  for (const item of appState.slice(0, maxAppStateSync)) {
+  for (const item of sortBucket(appState).slice(0, maxAppStateSync)) {
     result[item.name] = item.content;
     totalBytes += item.name.length + item.content.length;
   }
@@ -657,14 +679,31 @@ export function selectEssentialAuthFiles(
     }
   };
 
+  // Always reserve the owner's own Signal session & LID-mapping files FIRST before any general cap
+  // so restoring a session after Heroku deploy NEVER drops the owner's own self-chat ratchet or LID!
+  const sortedSessions = sortBucket(sessions);
+  const sortedLidMappings = sortBucket(lidMappings);
+  if (ownerTokens.length > 0) {
+    for (const item of sortedSessions) {
+      if (!matchesOwner(item.name) || result[item.name]) continue;
+      result[item.name] = item.content;
+      totalBytes += item.name.length + item.content.length;
+    }
+    for (const item of sortedLidMappings) {
+      if (!matchesOwner(item.name) || result[item.name]) continue;
+      result[item.name] = item.content;
+      totalBytes += item.name.length + item.content.length;
+    }
+  }
+
   // Keep highest-numbered (most recent) pre-keys first
   preKeys.sort((a, b) => b.num - a.num);
   addWithinBudget(preKeys, effectiveMaxPreKeys);
-  addWithinBudget(sessions, maxSessions);
-  addWithinBudget(senderKeys, maxSenderKeys);
-  addWithinBudget(lidMappings, maxLidMappings);
-  addWithinBudget(deviceLists, maxDeviceLists);
-  addWithinBudget(tcTokens, maxTcTokens);
+  addWithinBudget(sortedSessions.filter((i) => !result[i.name]), maxSessions);
+  addWithinBudget(sortBucket(senderKeys), maxSenderKeys);
+  addWithinBudget(sortedLidMappings.filter((i) => !result[i.name]), maxLidMappings);
+  addWithinBudget(sortBucket(deviceLists), maxDeviceLists);
+  addWithinBudget(sortBucket(tcTokens), maxTcTokens);
 
   return result;
 }

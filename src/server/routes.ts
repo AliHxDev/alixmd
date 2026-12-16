@@ -2752,6 +2752,7 @@ apiRouter.post('/admin/logout', requireAdminAuth, (req: Request, res: Response) 
 
 // Dashboard Overview metrics (cluster-aware across Server 1 + all configured Heroku workers)
 apiRouter.get('/admin/overview', requireAdminAuth, async (_req: Request, res: Response) => {
+  await whatsappService.waitForSessionsBootstrap(3500);
   const botStatus = whatsappService.getStatus();
   const commands = botDb.getCommands();
   let enabledCommandsCount = 0;
@@ -2769,7 +2770,7 @@ apiRouter.get('/admin/overview', requireAdminAuth, async (_req: Request, res: Re
   let workers: Awaited<ReturnType<typeof clusterBalancer.getOrProbeWorkers>> = [];
   if (rawWorkers) {
     try {
-      workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, false, 15_000);
+      workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, false, 6_000);
     } catch {
       workers = [];
     }
@@ -2813,6 +2814,7 @@ apiRouter.get('/admin/overview', requireAdminAuth, async (_req: Request, res: Re
 // Connected Sessions listing and details across Primary Server + all configured worker servers
 apiRouter.get('/admin/sessions', requireAdminAuth, async (req: Request, res: Response) => {
   try {
+    await whatsappService.waitForSessionsBootstrap(3500);
     const localSessions = whatsappService.getAllLocalSessionDetails();
     const sessionString = whatsappService.getSessionString();
     const latestBackup = botDb.getLatestSessionBackup();
@@ -2821,7 +2823,7 @@ apiRouter.get('/admin/sessions', requireAdminAuth, async (req: Request, res: Res
     const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
     const forceProbe = req.query.force === '1';
     const workers = rawWorkers
-      ? await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, forceProbe, 12_000)
+      ? await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, forceProbe, 6_000)
       : [];
     const remoteResults = workers.length > 0
       ? await clusterBalancer.fetchAllClusterSessions(workers)
