@@ -9,7 +9,21 @@ function setLiveBridge(bridge) {
 }
 
 function normalizeNumber(raw) {
-  return String(raw || '').replace(/\D/g, '');
+  return String(raw || '').split(':')[0].split('@')[0].replace(/\D/g, '');
+}
+
+function numbersMatch(a, b) {
+  const ca = normalizeNumber(a);
+  const cb = normalizeNumber(b);
+  if (!ca || !cb) return false;
+  if (ca === cb) return true;
+  const az = ca.replace(/^0+/, '');
+  const bz = cb.replace(/^0+/, '');
+  if (az && az === bz) return true;
+  if (az.length >= 10 && bz.length >= 10) {
+    return az.slice(-10) === bz.slice(-10);
+  }
+  return false;
 }
 
 function isValidNumber(num) {
@@ -64,7 +78,12 @@ function getNumbers() {
 function getSession(number) {
   const clean = normalizeNumber(number);
   if (!clean) return null;
-  return liveSessions().find((s) => normalizeNumber(s?.number || s?.phoneNumber) === clean) || null;
+  const all = liveSessions();
+  return (
+    all.find((s) => normalizeNumber(s?.number || s?.phoneNumber || s?.jid) === clean) ||
+    all.find((s) => numbersMatch(s?.number || s?.phoneNumber || s?.jid || s?.sock?.user?.id, clean)) ||
+    null
+  );
 }
 
 function getSocket(number) {

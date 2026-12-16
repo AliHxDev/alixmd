@@ -58,6 +58,25 @@ export function cleanSessionPhone(raw?: string | null): string {
 }
 
 /**
+ * Matches a user-supplied phone input (`03001234567`, `+92 300 1234567`,
+ * `923001234567@s.whatsapp.net`, `923001234567:4@s.whatsapp.net`) against
+ * a connected session's stored phone number.
+ */
+export function phoneNumbersMatch(candidate: string, query: string): boolean {
+  const a = cleanSessionPhone(candidate);
+  const b = cleanSessionPhone(query);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const aNoZero = a.replace(/^0+/, '');
+  const bNoZero = b.replace(/^0+/, '');
+  if (aNoZero && aNoZero === bNoZero) return true;
+  if (aNoZero.length >= 10 && bNoZero.length >= 10) {
+    return aNoZero.slice(-10) === bNoZero.slice(-10);
+  }
+  return false;
+}
+
+/**
  * Recursively serializes Baileys socket RPC arguments/return values into safe JSON,
  * encoding Buffer / Uint8Array values as `{ __alixRpcBuf: '<base64>' }` with cycle
  * and total-byte guards.
@@ -217,7 +236,23 @@ export function createRemoteSessionSocketProxy(params: {
           id: jid,
           name: displayName,
         },
+        registered: true,
       },
+    },
+    ev: {
+      on: () => {},
+      once: () => {},
+      off: () => {},
+      emit: () => false,
+    },
+    waitForSocketOpen: async () => {},
+    presenceSubscribe: async () => {},
+    decodeJid: (rawJid: string) => {
+      const s = String(rawJid || '');
+      if (!s) return s;
+      const [userPart, serverPart] = s.split('@');
+      const cleanUser = userPart.split(':')[0];
+      return serverPart ? `${cleanUser}@${serverPart}` : s;
     },
   };
 
@@ -244,14 +279,20 @@ export function createRemoteSessionSocketProxy(params: {
 }
 
 export interface UnifiedMainServerSessionEntry {
+  id: string;
   number: string;
   phoneNumber: string;
   phone: string;
   jid: string;
+  userJid: string;
   displayName?: string | null;
   serverName: string;
   serverId: string;
   status: string;
+  connectionStatus: string;
+  connected: boolean;
+  online: boolean;
+  active: boolean;
   isLocal: boolean;
   sock: any;
   getSock: () => any;
@@ -319,14 +360,20 @@ export function buildUnifiedMainServerSessionsResult(params: {
     seenPhones.add(phone);
     allNumbers.push(phone);
     unifiedSessions.push({
+      id: phone,
       number: phone,
       phoneNumber: phone,
       phone,
       jid: `${phone}@s.whatsapp.net`,
+      userJid: `${phone}@s.whatsapp.net`,
       displayName: item?.displayName || realSock?.user?.name || null,
       serverId: MAIN_SERVER_ID,
       serverName: MAIN_SERVER_NAME,
       status: 'open',
+      connectionStatus: 'open',
+      connected: true,
+      online: true,
+      active: true,
       isLocal: true,
       sock: realSock,
       getSock: () => realSock,
@@ -377,14 +424,20 @@ export function buildUnifiedMainServerSessionsResult(params: {
 
       allNumbers.push(phone);
       unifiedSessions.push({
+        id: phone,
         number: phone,
         phoneNumber: phone,
         phone,
         jid: `${phone}@s.whatsapp.net`,
+        userJid: `${phone}@s.whatsapp.net`,
         displayName,
         serverId: MAIN_SERVER_ID,
         serverName: MAIN_SERVER_NAME,
         status: 'open',
+        connectionStatus: 'open',
+        connected: true,
+        online: true,
+        active: true,
         isLocal: true,
         sock: proxySock,
         getSock: () => proxySock,
@@ -433,10 +486,16 @@ export function createUnifiedSessionManagerShim(params: {
   const liveSessions = () => params.getSessions();
   const list = () =>
     params.getSessions().map((s) => ({
+      id: s.id || s.number,
       number: s.number,
       phoneNumber: s.phoneNumber,
+      phone: s.phone || s.number,
       jid: s.jid,
+      userJid: s.userJid || s.jid,
       status: s.status || 'open',
+      connectionStatus: s.connectionStatus || 'open',
+      connected: true,
+      online: true,
       isLocal: true,
       serverId: '1',
       serverName: 'Server 1 (Primary)',
@@ -448,7 +507,12 @@ export function createUnifiedSessionManagerShim(params: {
   const getSession = (rawPhone: string) => {
     const target = normalizeNumber(rawPhone);
     if (!target) return null;
-    return params.getSessions().find((s) => s.number === target) || null;
+    const all = params.getSessions();
+    return (
+      all.find((s) => cleanSessionPhone(s.number) === target) ||
+      all.find((s) => phoneNumbersMatch(s.number || s.phoneNumber || s.jid, target)) ||
+      null
+    );
   };
   const getSocket = (rawPhone: string) => {
     const found = getSession(rawPhone);
@@ -696,9 +760,11 @@ export function mergeLiveWithFallbackWorkerSessions(params: {
 export function commandReferencesSessionsOrCluster(code: string): boolean {
   if (!code || typeof code !== 'string') return false;
   return (
-    /\b(cluster|sessions|allSessions|liveSessions|connectedNumbers|allNumbers|connectedUsers|allUsers|sessionManager|getAllNumbers|getConnectedNumbers|getNumbers|getConnectedUsers|getAllSessions|getLiveSessions|getConnectedSessions|getSession|getSocket|broadcast)\b/i.test(
+    /\b(cluster|sessions|session|allSessions|liveSessions|connectedNumbers|allNumbers|connectedUsers|allUsers|sessionManager|getAllNumbers|getConnectedNumbers|getNumbers|getConnectedUsers|getAllSessions|getLiveSessions|getConnectedSessions|getSession|getSocket|getSock|findSession|sockets|devices|accounts|broadcast)\b/i.test(
       code
     ) ||
-    /\b(?:extra|ctx|context)\s*\.\s*(?:numbers|jids|sockets|sessions|connected|users)\b/i.test(code)
+    /\b(?:extra|ctx|context)\s*(?:\.\s*(?:numbers|jids|sockets|sessions|session|connected|users|list)|\[)/i.test(
+      code
+    )
   );
 }

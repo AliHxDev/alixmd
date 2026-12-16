@@ -380,3 +380,55 @@ test('concurrent githubRepoPutFile calls to the same repo are strictly serialize
   }
 });
 
+test('githubRepoPutFile flags HTTP 403 Repository is above its size quota without misleading token permission hint', async () => {
+  clearGitHubRepoVaultCaches();
+  const { isGitHubRepoQuotaError } = await import('./githubRepoVault.ts');
+
+  assert.equal(
+    isGitHubRepoQuotaError(403, '{"message":"Repository is above its size quota."}'),
+    true
+  );
+  assert.equal(
+    isGitHubRepoQuotaError(403, '{"message":"Resource not accessible by integration"}'),
+    false
+  );
+
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      const method = String(init?.method || 'GET').toUpperCase();
+      if (url === 'https://api.github.com/repos/owner1/full-repo' && method === 'GET') {
+        return new Response(JSON.stringify({ private: true, default_branch: 'main' }), { status: 200 });
+      }
+      if (url.includes('/contents/') && method === 'GET') {
+        return new Response(JSON.stringify({ sha: 'existing_sha', content: '' }), { status: 200 });
+      }
+      if (url.includes('/contents/') && method === 'PUT') {
+        return new Response(
+          JSON.stringify({
+            message: 'Repository is above its size quota.',
+            documentation_url: 'https://docs.github.com/rest',
+          }),
+          { status: 403 }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as any;
+
+    const res = await githubRepoPutFile('alix-vault/vault-primary.enc.json', '{"v":1}', 'sync', {
+      env: {
+        GITHUB_TOKEN: 'ghp_quota_test_123',
+        GITHUB_BACKUP_REPO: 'owner1/full-repo',
+      },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.quotaExceeded, true);
+    assert.equal(String(res.error || '').includes('size quota'), true);
+    assert.equal(String(res.error || '').includes('Check GITHUB_TOKEN permissions'), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+

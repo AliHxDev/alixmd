@@ -781,7 +781,19 @@ class ClusterLoadBalancerService {
         return s.workerUrl;
       }
     }
-    return this.stickyPhoneToWorker.get(clean) || null;
+    if (this.stickyPhoneToWorker.has(clean)) {
+      return this.stickyPhoneToWorker.get(clean) || null;
+    }
+    const cleanNoZero = clean.replace(/^0+/, '');
+    if (cleanNoZero.length >= 10) {
+      const tail10 = cleanNoZero.slice(-10);
+      for (const s of this.getCachedRemoteSessions()) {
+        if (s.phoneNumber && s.phoneNumber.slice(-10) === tail10 && s.workerUrl) {
+          return s.workerUrl;
+        }
+      }
+    }
+    return null;
   }
 
   public clearRemoteSessionsCache(): void {
@@ -1250,7 +1262,11 @@ class ClusterLoadBalancerService {
 
     const requestPath = '/api/cluster/sessions';
     const querySuffix = options?.includeCluster ? '?includeCluster=1' : '';
-    const timeoutMs = Math.max(1500, Math.min(12_000, Number(options?.timeoutMs || 5000)));
+    const baseTimeout = Number(options?.timeoutMs || 5000);
+    const timeoutMs = Math.max(
+      1500,
+      Math.min(12_000, options?.includeCluster ? Math.max(baseTimeout, 8000) : baseTimeout)
+    );
     try {
       const authHeaders = createClusterAuthHeaders('GET', requestPath);
       const resp = await axios.get(`${cleanUrl}${requestPath}${querySuffix}`, {
@@ -1263,7 +1279,20 @@ class ClusterLoadBalancerService {
       });
       const data = resp.data?.data || resp.data || {};
       const list = Array.isArray(data.sessions) ? data.sessions : [];
-      this.recordRemoteWorkerSessions(cleanUrl, list);
+      if (options?.includeCluster) {
+        const byWorker = new Map<string, any[]>();
+        for (const row of list) {
+          const wUrl = normalizeWorkerBaseUrl(row?.workerUrl || cleanUrl) || cleanUrl;
+          const bucket = byWorker.get(wUrl) || [];
+          bucket.push(row);
+          byWorker.set(wUrl, bucket);
+        }
+        for (const [wUrl, bucket] of byWorker.entries()) {
+          this.recordRemoteWorkerSessions(wUrl, bucket);
+        }
+      } else {
+        this.recordRemoteWorkerSessions(cleanUrl, list);
+      }
       return {
         serverId,
         serverName,

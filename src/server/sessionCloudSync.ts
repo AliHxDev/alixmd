@@ -125,6 +125,7 @@ export interface CloudVaultStatus {
   lastGithubMirrorPushAt?: number | null;
   lastGithubCommitSha?: string | null;
   lastGithubMirrorError?: string | null;
+  githubQuotaExceeded?: boolean;
 }
 
 export const DEFAULT_FALLBACK_RENDER_URL = 'https://aligillani-mdbot-50e58574e195.herokuapp.com';
@@ -1765,10 +1766,15 @@ export class SessionCloudSyncService {
   private lastGithubMirrorPushAt: number | null = null;
   private lastGithubCommitSha: string | null = null;
   private lastGithubMirrorError: string | null = null;
+  private githubQuotaExceededUntil = 0;
   private lastKnownGoodRichness = 0;
   private lastKnownGoodPushedAt: number | null = null;
   private lastGithubVaultContentHash: string | null = null;
   private lastGithubSettingsContentHash: string | null = null;
+
+  public isGithubQuotaPaused(): boolean {
+    return this.githubQuotaExceededUntil > Date.now();
+  }
 
   private gzipObjectToOffHeapBuffer(obj: unknown): Buffer | null {
     try {
@@ -2330,6 +2336,18 @@ export class SessionCloudSyncService {
     ) {
       return { ok: true, commitSha: this.lastGithubCommitSha };
     }
+    if (this.isGithubQuotaPaused()) {
+      if (options?.writeLocalMirror && hasMeaningfulVaultData(vaultToPush)) {
+        this.writeLocalEncryptedVaultMirror(vaultToPush);
+      }
+      return {
+        ok: false,
+        commitSha: null,
+        error:
+          this.lastGithubMirrorError ||
+          `GitHub Repo "${cfg.fullName}" exceeded its repository size quota (403).`,
+      };
+    }
     const paths = buildGitHubVaultFilePaths(cfg.basePath, scope);
     const repoSecret = resolveVaultEncryptionSecret(process.env, 'github-repo');
     const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, 'github-repo');
@@ -2367,6 +2385,9 @@ export class SessionCloudSyncService {
 
     if (!putRes.ok) {
       this.lastGithubMirrorError = putRes.error || 'GitHub Repo vault write failed';
+      if (putRes.quotaExceeded) {
+        this.githubQuotaExceededUntil = Date.now() + 6 * 60 * 60 * 1000;
+      }
       return { ok: false, commitSha: null, error: this.lastGithubMirrorError };
     }
 
@@ -2374,6 +2395,7 @@ export class SessionCloudSyncService {
     this.lastGithubMirrorPushAt = now;
     this.lastGithubCommitSha = putRes.commitSha || this.lastGithubCommitSha;
     this.lastGithubMirrorError = null;
+    this.githubQuotaExceededUntil = 0;
     this.lastGithubVaultContentHash = fingerprint;
 
     // Monotonic Last-Known-Good snapshot: write on first seed, richness growth, or every 6 hours
@@ -2501,6 +2523,15 @@ export class SessionCloudSyncService {
     ) {
       return { ok: true, commitSha: this.lastGithubCommitSha };
     }
+    if (this.isGithubQuotaPaused()) {
+      return {
+        ok: false,
+        commitSha: null,
+        error:
+          this.lastGithubMirrorError ||
+          `GitHub Repo "${cfg.fullName}" exceeded its repository size quota (403).`,
+      };
+    }
     const paths = buildGitHubVaultFilePaths(cfg.basePath, scope);
     const repoSecret = resolveVaultEncryptionSecret(process.env, 'github-repo');
     const candidateSecrets = getCandidateVaultDecryptionSecrets(process.env, 'github-repo');
@@ -2532,12 +2563,16 @@ export class SessionCloudSyncService {
 
     if (!putRes.ok) {
       this.lastGithubMirrorError = putRes.error || 'GitHub Repo settings write failed';
+      if (putRes.quotaExceeded) {
+        this.githubQuotaExceededUntil = Date.now() + 6 * 60 * 60 * 1000;
+      }
       return { ok: false, commitSha: null, error: this.lastGithubMirrorError };
     }
 
     this.lastGithubMirrorPushAt = Date.now();
     this.lastGithubCommitSha = putRes.commitSha || this.lastGithubCommitSha;
     this.lastGithubMirrorError = null;
+    this.githubQuotaExceededUntil = 0;
     this.lastGithubSettingsContentHash = fingerprint;
     return { ok: true, commitSha: putRes.commitSha || null };
   }
@@ -2598,6 +2633,7 @@ export class SessionCloudSyncService {
       lastGithubMirrorPushAt: this.lastGithubMirrorPushAt,
       lastGithubCommitSha: this.lastGithubCommitSha,
       lastGithubMirrorError: this.lastGithubMirrorError,
+      githubQuotaExceeded: this.isGithubQuotaPaused(),
     };
   }
 

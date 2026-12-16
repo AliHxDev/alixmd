@@ -735,14 +735,20 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
                   <>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-extrabold">
-                        {cv.configured && sbConfigured
+                        {sb?.incrementalStoreActive
+                          ? cv.configured && !cv.githubQuotaExceeded
+                            ? 'Hybrid Protection Active (Supabase + GitHub Repo):'
+                            : 'Supabase Full Protection Active:'
+                          : cv.configured && sbConfigured
                           ? 'Hybrid Protection Active (Supabase + GitHub Repo):'
                           : cv.configured
                           ? `Redeploy Protection Active (${providerLabel}):`
                           : 'Supabase Accounts & Servers Active:'}
                       </span>
                       <span>
-                        {cv.configured && sbConfigured
+                        {sb?.incrementalStoreActive
+                          ? `Bot Creator accounts (${sb?.accountCount ?? 0}), Heroku servers (${sb?.serverCount ?? workers.length}), WhatsApp sessions (${Math.max(sb?.incrementalSessionCount ?? 0, cluster.backedUpWorkerSessions ?? 0)} synced), settings & custom commands persist directly in Supabase across restarts.`
+                          : cv.configured && sbConfigured
                           ? `Bot Creator accounts (${sb?.accountCount ?? 0}) & added Heroku servers (${sb?.serverCount ?? workers.length}) sync to Supabase; WhatsApp sessions (${cluster.backedUpWorkerSessions ?? 0} worker session(s)), autovv/antilink/antisticker/autostatus settings & custom commands persist in ${providerLabel}.`
                           : cv.configured
                           ? `Server 1 + worker server sessions (${cluster.backedUpWorkerSessions ?? 0} worker session(s) backed up), settings & custom commands auto-restore cleanly. Add SUPABASE_DB_URL (or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) for dedicated Supabase storage of Bot Creator accounts & servers.`
@@ -772,9 +778,14 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
                         </span>
                       )}
                     </div>
-                    {cv.lastError && (
+                    {cv.lastError && !(sb?.incrementalStoreActive && cv.githubQuotaExceeded) && (
                       <p className="text-[11px] font-semibold text-amber-800">
                         GitHub Repo notice: {cv.lastError}
+                      </p>
+                    )}
+                    {sb?.incrementalStoreActive && cv.githubQuotaExceeded && (
+                      <p className="text-[11px] font-medium text-emerald-800/90">
+                        GitHub mirror paused (repo size quota reached) — Supabase is automatically protecting all WhatsApp sessions, settings &amp; servers.
                       </p>
                     )}
                     {sb?.lastError && (

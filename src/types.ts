@@ -98,6 +98,10 @@ export interface SupabaseVaultStatusInfo {
   lastServersPullAt: number | null;
   accountCount: number;
   serverCount: number;
+  incrementalStoreActive?: boolean;
+  incrementalFallbackMode?: boolean;
+  incrementalSessionCount?: number;
+  lastIncrementalSyncAt?: number | null;
   lastError: string | null;
   needsSqlSetup: boolean;
 }
@@ -115,6 +119,7 @@ export interface CloudVaultStatusInfo {
   lastGithubMirrorPushAt?: number | null;
   lastGithubCommitSha?: string | null;
   lastGithubMirrorError?: string | null;
+  githubQuotaExceeded?: boolean;
   supabase?: SupabaseVaultStatusInfo | null;
 }
 

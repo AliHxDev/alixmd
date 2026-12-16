@@ -460,6 +460,13 @@ export async function githubRepoGetFile(
  * Automatically resolves SHA, creates the private repo if missing (when allowed), and retries
  * cleanly on HTTP 409/422 concurrent push conflicts (with optional merge callback!).
  */
+export function isGitHubRepoQuotaError(status: number, errText: string): boolean {
+  if (status !== 403 && status !== 422 && status !== 413) return false;
+  return /size quota|above its .*quota|exceeds? .*quota|repository .*too large|disk quota/i.test(
+    String(errText || '')
+  );
+}
+
 export async function githubRepoPutFile(
   relPath: string,
   content: string,
@@ -470,7 +477,13 @@ export async function githubRepoPutFile(
     maxRetries?: number;
     onConflictMerge?: (remoteContent: string) => Promise<string> | string;
   }
-): Promise<{ ok: boolean; sha: string | null; commitSha: string | null; error?: string }> {
+): Promise<{
+  ok: boolean;
+  sha: string | null;
+  commitSha: string | null;
+  error?: string;
+  quotaExceeded?: boolean;
+}> {
   const env = options?.env || process.env;
   const timeoutMs = options?.timeoutMs ?? 15_000;
   const maxRetries = Math.max(1, Math.min(4, options?.maxRetries ?? 3));
@@ -560,6 +573,16 @@ export async function githubRepoPutFile(
           }
           await new Promise((r) => setTimeout(r, 250 * attempt));
           continue;
+        }
+
+        if (isGitHubRepoQuotaError(res.status, errText)) {
+          return {
+            ok: false,
+            sha: null,
+            commitSha: null,
+            quotaExceeded: true,
+            error: `GitHub Repo "${cfg.fullName}" exceeded its repository size quota (403). Use Supabase for automatic session persistence or point GITHUB_BACKUP_REPO to a fresh private backup repo.`,
+          };
         }
 
         const hint =

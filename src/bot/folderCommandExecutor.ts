@@ -1,4 +1,5 @@
 import { createRequire } from 'module';
+import fs from 'fs';
 import path from 'path';
 import axios from 'axios';
 import * as baileysModule from '@whiskeysockets/baileys';
@@ -38,10 +39,31 @@ import {
 import {
   cleanSessionPhone,
   commandReferencesSessionsOrCluster,
+  phoneNumbersMatch,
   type UnifiedMainServerSessionsResult,
 } from '../server/unifiedSessionFabric.ts';
 
 const require = createRequire(import.meta.url);
+const commandFileSourceCache = new Map<string, string>();
+
+function getFolderCommandFullSource(cmd: FolderLoadedCommand): string {
+  const execSrc = String(cmd?.execute || '');
+  const fp = cmd?.filePath ? String(cmd.filePath) : '';
+  if (!fp) return execSrc;
+  let fileSrc = commandFileSourceCache.get(fp);
+  if (fileSrc === undefined) {
+    try {
+      fileSrc = fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : '';
+    } catch {
+      fileSrc = '';
+    }
+    if (commandFileSourceCache.size > 500) {
+      commandFileSourceCache.clear();
+    }
+    commandFileSourceCache.set(fp, fileSrc);
+  }
+  return fileSrc ? `${execSrc}\n${fileSrc}` : execSrc;
+}
 
 export interface FolderLoadedCommand {
   name: string;
@@ -1328,7 +1350,7 @@ export async function executeFolderCommand(
       (String(cmd.category || '').toLowerCase() === 'custom' ||
         cmd.name === 'cforward' ||
         cmd.name === 'admin' ||
-        commandReferencesSessionsOrCluster(String(cmd.execute || '')))
+        commandReferencesSessionsOrCluster(getFolderCommandFullSource(cmd)))
   );
 
   let refreshedUnified: UnifiedMainServerSessionsResult | null = null;
@@ -1338,7 +1360,7 @@ export async function executeFolderCommand(
       refreshedUnified = await Promise.race([
         clusterSessionRefresher({ sock, ownerPhone }).catch(() => null),
         new Promise<null>((resolve) => {
-          warmTimer = setTimeout(() => resolve(null), 5500);
+          warmTimer = setTimeout(() => resolve(null), 8500);
           if (warmTimer.unref) warmTimer.unref();
         }),
       ]);
@@ -1349,21 +1371,66 @@ export async function executeFolderCommand(
     }
   }
 
+  const normalizeUnifiedListEntry = (raw: any) => {
+    const phone = cleanSessionPhone(
+      raw?.number || raw?.phoneNumber || raw?.phone || raw?.jid || raw?.sock?.user?.id
+    );
+    const sockRef = typeof raw?.getSock === 'function' ? raw.getSock() : raw?.sock;
+    const jid = phone ? `${phone}@s.whatsapp.net` : String(raw?.jid || '');
+    return {
+      ...raw,
+      id: raw?.id || phone,
+      number: phone || raw?.number || '',
+      phone: phone || raw?.phone || '',
+      phoneNumber: phone || raw?.phoneNumber || '',
+      jid,
+      userJid: raw?.userJid || jid,
+      status: raw?.status || 'open',
+      connectionStatus: raw?.connectionStatus || 'open',
+      connected: true,
+      online: true,
+      active: true,
+      isLocal: true,
+      serverId: '1',
+      serverName: 'Server 1 (Primary)',
+      sock: sockRef,
+      getSock: typeof raw?.getSock === 'function' ? raw.getSock : () => sockRef,
+    };
+  };
+
   const getUnifiedSessionsList = () => {
-    if (refreshedUnified && Array.isArray(refreshedUnified.sessions) && refreshedUnified.sessions.length > 0) {
-      return refreshedUnified.sessions;
+    const merged: any[] = [];
+    const seenPhones = new Set<string>();
+    const pushUnique = (entry: any) => {
+      if (!entry) return;
+      const phone = cleanSessionPhone(
+        entry?.number || entry?.phoneNumber || entry?.phone || entry?.jid || entry?.sock?.user?.id
+      );
+      if (phone && seenPhones.has(phone)) return;
+      if (phone) seenPhones.add(phone);
+      merged.push(normalizeUnifiedListEntry(entry));
+    };
+
+    if (refreshedUnified && Array.isArray(refreshedUnified.sessions)) {
+      for (const s of refreshedUnified.sessions) pushUnique(s);
     }
-    const raw = typeof rt.sessionManager?.liveSessions === 'function' ? rt.sessionManager.liveSessions() : [];
-    return Array.isArray(raw) ? raw : [];
+    const bridgeLive =
+      typeof rt.sessionManager?.liveSessions === 'function' ? rt.sessionManager.liveSessions() : [];
+    if (Array.isArray(bridgeLive)) {
+      for (const s of bridgeLive) pushUnique(s);
+    }
+    return merged;
   };
 
   const getUnifiedNumbersList = (): string[] => {
+    const nums = getUnifiedSessionsList()
+      .map((s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone || s?.jid))
+      .filter(Boolean);
+    if (nums.length > 0) return Array.from(new Set(nums));
     if (refreshedUnified && Array.isArray(refreshedUnified.numbers) && refreshedUnified.numbers.length > 0) {
       return refreshedUnified.numbers;
     }
-    return getUnifiedSessionsList()
-      .map((s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone))
-      .filter(Boolean);
+    return [];
   };
 
   const fetchUnifiedForFolderCmd = async (): Promise<UnifiedMainServerSessionsResult> => {
@@ -1471,18 +1538,34 @@ export async function executeFolderCommand(
     getSession: (phone: string) => {
       const target = cleanSessionPhone(phone);
       if (!target) return null;
+      const all = getUnifiedSessionsList();
       return (
-        getUnifiedSessionsList().find(
-          (s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone) === target
-        ) || null
+        all.find(
+          (s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone || s?.jid) === target
+        ) ||
+        all.find((s: any) =>
+          phoneNumbersMatch(
+            s?.number || s?.phoneNumber || s?.phone || s?.jid || s?.sock?.user?.id,
+            target
+          )
+        ) ||
+        null
       );
     },
     getSocket: (phone: string) => {
       const target = cleanSessionPhone(phone);
       if (!target) return null;
-      const found = getUnifiedSessionsList().find(
-        (s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone) === target
-      );
+      const all = getUnifiedSessionsList();
+      const found =
+        all.find(
+          (s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone || s?.jid) === target
+        ) ||
+        all.find((s: any) =>
+          phoneNumbersMatch(
+            s?.number || s?.phoneNumber || s?.phone || s?.jid || s?.sock?.user?.id,
+            target
+          )
+        );
       return found ? (typeof found.getSock === 'function' ? found.getSock() : found.sock) : null;
     },
     cluster: {
@@ -1502,18 +1585,34 @@ export async function executeFolderCommand(
       getSession: (phone: string) => {
         const target = cleanSessionPhone(phone);
         if (!target) return null;
+        const all = getUnifiedSessionsList();
         return (
-          getUnifiedSessionsList().find(
-            (s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone) === target
-          ) || null
+          all.find(
+            (s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone || s?.jid) === target
+          ) ||
+          all.find((s: any) =>
+            phoneNumbersMatch(
+              s?.number || s?.phoneNumber || s?.phone || s?.jid || s?.sock?.user?.id,
+              target
+            )
+          ) ||
+          null
         );
       },
       getSocket: (phone: string) => {
         const target = cleanSessionPhone(phone);
         if (!target) return null;
-        const found = getUnifiedSessionsList().find(
-          (s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone) === target
-        );
+        const all = getUnifiedSessionsList();
+        const found =
+          all.find(
+            (s: any) => cleanSessionPhone(s?.number || s?.phoneNumber || s?.phone || s?.jid) === target
+          ) ||
+          all.find((s: any) =>
+            phoneNumbersMatch(
+              s?.number || s?.phoneNumber || s?.phone || s?.jid || s?.sock?.user?.id,
+              target
+            )
+          );
         return found ? (typeof found.getSock === 'function' ? found.getSock() : found.sock) : null;
       },
     },

@@ -62,7 +62,11 @@ import {
 import { createTenantRouter, flushTenantSnapshotToDbNow, tenantPlatform } from './tenantPlatform.ts';
 import { sessionCloudSync } from './sessionCloudSync.ts';
 import { testGitHubRepoVaultConnection } from './githubRepoVault.ts';
-import { supabaseVault, isSupabaseVaultConfigured } from './supabaseVault.ts';
+import {
+  supabaseVault,
+  isSupabaseVaultConfigured,
+  buildWorkerNodeScope,
+} from './supabaseVault.ts';
 import {
   cleanSessionPhone,
   deserializeSocketRpcValue,
@@ -1516,6 +1520,9 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
         const count = Object.keys(exported.sessions).length;
         if (count > 0) {
           botDb.upsertWorkerVaultBackup(w.url, exported.sessions, Date.now(), exported.userSettings);
+          if (isSupabaseVaultConfigured()) {
+            await whatsappService.syncWorkerSessionsToSupabase(w.url, exported.sessions).catch(() => 0);
+          }
           const mergedBackup = botDb.getWorkerVaultBackup(w.url);
           totalSessionsBackedUp += mergedBackup ? mergedBackup.sessionCount : count;
         }
@@ -1530,22 +1537,25 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
     const vaultErr = cloudVault.lastGithubMirrorError || cloudVault.lastError || '';
     const sbStatus = cloudVault.supabase;
     const sbConfigured = Boolean(sbStatus?.configured);
+    const sbIncrementalActive = Boolean(sbStatus?.incrementalStoreActive);
 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
       'CLUSTER_VAULT_BACKUP',
-      `Backed up ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) (GitHub: ${cloudVault.configured ? (vaultSaved ? cloudVault.provider : `error/queued${vaultErr ? ': ' + vaultErr.slice(0, 120) : ''}`) : 'not set'}, Supabase: ${sbConfigured ? (sbStatus?.lastError ? `error: ${sbStatus.lastError}` : 'synced') : 'not set'})`,
+      `Backed up ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) (Supabase: ${sbConfigured ? (sbStatus?.lastError ? `error: ${sbStatus.lastError}` : sbIncrementalActive ? 'full-sync' : 'synced') : 'not set'}, GitHub: ${cloudVault.configured ? (cloudVault.githubQuotaExceeded ? 'quota-paused' : vaultSaved ? cloudVault.provider : `error/queued${vaultErr ? ': ' + vaultErr.slice(0, 120) : ''}`) : 'not set'})`,
       ip
     );
 
-    const hybridMsg = cloudVault.configured
+    const hybridMsg = sbIncrementalActive && !sbStatus?.lastError
+      ? `All ${totalSessionsBackedUp} session(s), settings, Bot Creator accounts & servers backed up to Supabase!${cloudVault.githubQuotaExceeded ? ' (GitHub mirror paused due to repo size quota)' : ''}`
+      : cloudVault.configured
       ? vaultSaved
         ? `All ${totalSessionsBackedUp} session(s) & settings backed up to GitHub Private Repo (${cloudVault.githubRepo || cloudVault.provider})${sbConfigured ? ' and Bot Creator accounts + servers synced to Supabase' : ''}!`
         : vaultErr
         ? `Local backup saved (${totalSessionsBackedUp} session(s)), GitHub Repo error: ${vaultErr}${sbConfigured && !sbStatus?.lastError ? ' (Supabase accounts/servers synced)' : ''}`
         : `Collected ${totalSessionsBackedUp} session(s) into local backup & queued cloud sync.`
       : sbConfigured
-      ? `Bot Creator accounts & servers synced to Supabase; ${totalSessionsBackedUp} WhatsApp session(s) saved in Server 1 SQLite. Set GITHUB_TOKEN + GITHUB_BACKUP_REPO for full WhatsApp session persistence.`
+      ? `Bot Creator accounts & servers synced to Supabase; ${totalSessionsBackedUp} WhatsApp session(s) saved in Server 1 SQLite.`
       : `Backed up ${totalSessionsBackedUp} session(s) into Server 1 SQLite. Set GITHUB_TOKEN + GITHUB_BACKUP_REPO + SUPABASE_DB_URL in Config Vars.`;
 
     res.json({
@@ -2246,6 +2256,11 @@ apiRouter.post('/cluster/worker-vault', requireClusterAuth, (req: Request, res: 
       removedPhones: validRemovedPhones,
     });
     const mergedBackup = botDb.getWorkerVaultBackup(authorizedUrl);
+    if (isSupabaseVaultConfigured()) {
+      void whatsappService
+        .syncWorkerSessionsToSupabase(authorizedUrl, sessions, validRemovedPhones)
+        .catch(() => 0);
+    }
     if (backupChanged) {
       whatsappService.scheduleCloudVaultSync(5000, true);
     }
@@ -2269,7 +2284,32 @@ apiRouter.get('/cluster/worker-vault', requireClusterAuth, async (req: Request, 
     if (!authorizedUrl) {
       return res.status(403).json({ success: false, error: 'Unrecognized or unauthorized cluster worker URL.' });
     }
-    const backup = botDb.getWorkerVaultBackup(authorizedUrl);
+    let backup = botDb.getWorkerVaultBackup(authorizedUrl);
+    if (isSupabaseVaultConfigured()) {
+      const pulledSb = await supabaseVault
+        .pullNodeSessions(buildWorkerNodeScope(authorizedUrl))
+        .catch(() => null);
+      if (pulledSb?.ok && Object.keys(pulledSb.sessions).length > 0) {
+        const mergedSessions: Record<string, any> = { ...(backup?.sessions || {}) };
+        let addedOrNewer = false;
+        for (const [phone, entry] of Object.entries(pulledSb.sessions)) {
+          const existing = mergedSessions[phone];
+          if (!existing || Number(entry.updatedAt || 0) >= Number(existing.updatedAt || 0)) {
+            mergedSessions[phone] = entry;
+            addedOrNewer = true;
+          }
+        }
+        if (addedOrNewer || !backup) {
+          botDb.upsertWorkerVaultBackup(
+            authorizedUrl,
+            mergedSessions,
+            Date.now(),
+            backup?.userSettings
+          );
+          backup = botDb.getWorkerVaultBackup(authorizedUrl);
+        }
+      }
+    }
     res.json({
       success: true,
       data: backup || {

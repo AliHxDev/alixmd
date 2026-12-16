@@ -34,7 +34,11 @@ import type {
 
 export const DEFAULT_SUPABASE_SCOPE = 'primary';
 
-export type SupabaseBotStateKey = 'bot_settings' | 'commands_snapshot' | 'auto_joins';
+export type SupabaseBotStateKey =
+  | 'bot_settings'
+  | 'commands_snapshot'
+  | 'auto_joins'
+  | 'migration_state';
 
 export interface SupabaseBotSettingsState {
   botSettings: Record<string, string>;
@@ -54,6 +58,14 @@ export interface SupabaseCommandsState {
 
 export interface SupabaseAutoJoinsState {
   autoJoins: VaultAutoJoinEntry[];
+  updatedAt: number;
+}
+
+export interface SupabaseMigrationState {
+  githubVaultMigratedV1: boolean;
+  migratedAt: number;
+  sessionCount?: number;
+  workerCount?: number;
   updatedAt: number;
 }
 
@@ -157,6 +169,7 @@ export interface SupabaseVaultStatus {
   accountCount: number;
   serverCount: number;
   incrementalStoreActive: boolean;
+  incrementalFallbackMode?: boolean;
   incrementalSessionCount: number;
   lastIncrementalSyncAt: number | null;
   lastError: string | null;
@@ -207,6 +220,28 @@ export function sanitizeNodeScope(raw: string | undefined | null): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 80);
   return clean || DEFAULT_SUPABASE_SCOPE;
+}
+
+export function buildWorkerNodeScope(workerUrlOrName: string): string {
+  const cleaned = sanitizeNodeScope(workerUrlOrName);
+  if (!cleaned || cleaned === DEFAULT_SUPABASE_SCOPE) return 'worker-default';
+  return (cleaned.startsWith('worker-') ? cleaned : `worker-${cleaned}`).slice(0, 80);
+}
+
+export function buildFallbackSessionScopePrefix(scope: string, nodeScope: string): string {
+  return `wa_session::${scope}::${nodeScope}::`;
+}
+
+export function buildFallbackSessionScopeKey(scope: string, nodeScope: string, phone: string): string {
+  return `${buildFallbackSessionScopePrefix(scope, nodeScope)}${phone}`;
+}
+
+export function buildFallbackStateScopePrefix(scope: string): string {
+  return `bot_state::${scope}::`;
+}
+
+export function buildFallbackStateScopeKey(scope: string, stateKey: SupabaseBotStateKey): string {
+  return `${buildFallbackStateScopePrefix(scope)}${stateKey}`;
 }
 
 function getRowEncryptionCandidateSecrets(env: NodeJS.ProcessEnv = process.env): string[] {
@@ -507,7 +542,11 @@ export class SupabaseHybridVault {
   private lastKnownServerCount = 0;
   private lastAccountsSnapshotHash: string | null = null;
   private incrementalStoreReady = false;
+  private incrementalFallbackActive = false;
+  private useFallbackForSessions = false;
+  private useFallbackForState = false;
   private incrementalSessionCount = 0;
+  private knownSessionKeysByNode = new Map<string, Set<string>>();
   private lastIncrementalSyncAt: number | null = null;
   private lastSessionHashes = new Map<string, string>();
   private lastStateHashes = new Map<string, string>();
@@ -515,6 +554,41 @@ export class SupabaseHybridVault {
   private needsSqlSetup = false;
   private lastAccountsPullFailed = false;
   private lastClusterPullFailed = false;
+
+  private recomputeIncrementalSessionCount(): void {
+    let total = 0;
+    for (const set of this.knownSessionKeysByNode.values()) {
+      total += set.size;
+    }
+    this.incrementalSessionCount = total;
+  }
+
+  private trackNodeSessionPhone(nodeScope: string, phone: string, present: boolean): void {
+    const cleanPhone = String(phone || '').replace(/\D/g, '');
+    if (!cleanPhone) return;
+    let set = this.knownSessionKeysByNode.get(nodeScope);
+    if (!set) {
+      if (!present) return;
+      set = new Set<string>();
+      this.knownSessionKeysByNode.set(nodeScope, set);
+    }
+    if (present) {
+      set.add(cleanPhone);
+    } else {
+      set.delete(cleanPhone);
+    }
+    this.recomputeIncrementalSessionCount();
+  }
+
+  private replaceNodeSessionPhones(nodeScope: string, phones: Iterable<string>): void {
+    const next = new Set<string>();
+    for (const p of phones) {
+      const clean = String(p || '').replace(/\D/g, '');
+      if (clean) next.add(clean);
+    }
+    this.knownSessionKeysByNode.set(nodeScope, next);
+    this.recomputeIncrementalSessionCount();
+  }
 
   private enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
     const next = this.writeQueue.catch(() => undefined).then(() => task());
@@ -1209,6 +1283,9 @@ export class SupabaseHybridVault {
       this.pullBotAccounts(env),
       this.pullClusterServers(env),
     ]);
+    if (accountsRes.ok) {
+      await this.pullAllBotStateRows(env).catch(() => null);
+    }
     const latencyMs = Date.now() - startedAt;
     const connected = Boolean(accountsRes.ok && serversRes.ok);
 
@@ -1275,6 +1352,7 @@ export class SupabaseHybridVault {
           [cfg.scope, nodeScope, cleanPhone, payloadObj.role, payloadObj.userJid, payloadEnc, now]
         );
         this.lastSessionHashes.set(cacheKey, contentHash);
+        this.trackNodeSessionPhone(nodeScope, cleanPhone, true);
         this.incrementalStoreReady = true;
         this.lastIncrementalSyncAt = now;
         this.lastError = null;
@@ -1287,32 +1365,68 @@ export class SupabaseHybridVault {
 
     if (cfg.restUrl && cfg.serviceRoleKey) {
       try {
-        const res = await this.restRequest(cfg, 'alix_wa_sessions?on_conflict=scope,node_scope,phone', {
-          method: 'POST',
-          headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-          body: JSON.stringify([
-            {
-              scope: cfg.scope,
-              node_scope: nodeScope,
-              phone: cleanPhone,
-              role: payloadObj.role,
-              user_jid: payloadObj.userJid,
-              payload_enc: payloadEnc,
-              updated_at: now,
-            },
-          ]),
-        });
-        if (res.ok) {
-          this.lastSessionHashes.set(cacheKey, contentHash);
-          this.incrementalStoreReady = true;
-          this.lastIncrementalSyncAt = now;
-          this.lastError = null;
-          return true;
+        if (!this.useFallbackForSessions) {
+          const res = await this.restRequest(cfg, 'alix_wa_sessions?on_conflict=scope,node_scope,phone', {
+            method: 'POST',
+            headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+            body: JSON.stringify([
+              {
+                scope: cfg.scope,
+                node_scope: nodeScope,
+                phone: cleanPhone,
+                role: payloadObj.role,
+                user_jid: payloadObj.userJid,
+                payload_enc: payloadEnc,
+                updated_at: now,
+              },
+            ]),
+          });
+          if (res.ok) {
+            this.lastSessionHashes.set(cacheKey, contentHash);
+            this.trackNodeSessionPhone(nodeScope, cleanPhone, true);
+            this.incrementalStoreReady = true;
+            this.lastIncrementalSyncAt = now;
+            this.lastError = null;
+            return true;
+          }
+          if (res.missingTable) {
+            this.useFallbackForSessions = true;
+          } else {
+            lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
+          }
         }
-        if (res.missingTable) {
-          this.incrementalStoreReady = false;
+
+        if (this.useFallbackForSessions) {
+          const fbScope = buildFallbackSessionScopeKey(cfg.scope, nodeScope, cleanPhone);
+          const fbRes = await this.restRequest(cfg, 'alix_bot_accounts_vault?on_conflict=scope', {
+            method: 'POST',
+            headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+            body: JSON.stringify([
+              {
+                scope: fbScope,
+                snapshot_json: payloadEnc,
+                user_count: payloadObj.role === 'primary' ? 1 : 0,
+                updated_at: now,
+                writer_node: `${nodeScope}:${cleanPhone}`.slice(0, 120),
+              },
+            ]),
+          });
+          if (fbRes.ok) {
+            this.lastSessionHashes.set(cacheKey, contentHash);
+            this.trackNodeSessionPhone(nodeScope, cleanPhone, true);
+            this.incrementalStoreReady = true;
+            this.incrementalFallbackActive = true;
+            this.needsSqlSetup = false;
+            this.lastIncrementalSyncAt = now;
+            this.lastError = null;
+            return true;
+          }
+          if (fbRes.missingTable) {
+            this.incrementalStoreReady = false;
+            this.needsSqlSetup = true;
+          }
+          lastErr = new Error(fbRes.errorText || `Supabase REST HTTP ${fbRes.status}`);
         }
-        lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
       } catch (err) {
         lastErr = err;
       }
@@ -1349,6 +1463,7 @@ export class SupabaseHybridVault {
           'DELETE FROM alix_wa_sessions WHERE scope = $1 AND node_scope = $2 AND phone = $3',
           [cfg.scope, nodeScope, cleanPhone]
         );
+        this.trackNodeSessionPhone(nodeScope, cleanPhone, false);
         this.incrementalStoreReady = true;
         this.lastIncrementalSyncAt = Date.now();
         return true;
@@ -1360,20 +1475,47 @@ export class SupabaseHybridVault {
 
     if (cfg.restUrl && cfg.serviceRoleKey) {
       try {
-        const res = await this.restRequest(
-          cfg,
-          `alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&node_scope=eq.${encodeURIComponent(nodeScope)}&phone=eq.${encodeURIComponent(cleanPhone)}`,
-          { method: 'DELETE', headers: { Prefer: 'return=minimal' } }
-        );
-        if (res.ok) {
-          this.incrementalStoreReady = true;
-          this.lastIncrementalSyncAt = Date.now();
-          return true;
+        if (!this.useFallbackForSessions) {
+          const res = await this.restRequest(
+            cfg,
+            `alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&node_scope=eq.${encodeURIComponent(nodeScope)}&phone=eq.${encodeURIComponent(cleanPhone)}`,
+            { method: 'DELETE', headers: { Prefer: 'return=minimal' } }
+          );
+          if (res.ok) {
+            this.trackNodeSessionPhone(nodeScope, cleanPhone, false);
+            this.incrementalStoreReady = true;
+            this.lastIncrementalSyncAt = Date.now();
+            this.lastError = null;
+            return true;
+          }
+          if (res.missingTable) {
+            this.useFallbackForSessions = true;
+          } else {
+            lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
+          }
         }
-        if (res.missingTable) {
-          this.incrementalStoreReady = false;
+
+        if (this.useFallbackForSessions) {
+          const fbScope = buildFallbackSessionScopeKey(cfg.scope, nodeScope, cleanPhone);
+          const fbRes = await this.restRequest(
+            cfg,
+            `alix_bot_accounts_vault?scope=eq.${encodeURIComponent(fbScope)}`,
+            { method: 'DELETE', headers: { Prefer: 'return=minimal' } }
+          );
+          if (fbRes.ok) {
+            this.trackNodeSessionPhone(nodeScope, cleanPhone, false);
+            this.incrementalStoreReady = true;
+            this.incrementalFallbackActive = true;
+            this.lastIncrementalSyncAt = Date.now();
+            this.lastError = null;
+            return true;
+          }
+          if (fbRes.missingTable) {
+            this.incrementalStoreReady = false;
+            this.needsSqlSetup = true;
+          }
+          lastErr = new Error(fbRes.errorText || `Supabase REST HTTP ${fbRes.status}`);
         }
-        lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
       } catch (err) {
         lastErr = err;
       }
@@ -1468,8 +1610,8 @@ export class SupabaseHybridVault {
           [cfg.scope, nodeScope]
         );
         const parsed = decodeRows(res.rows);
+        this.replaceNodeSessionPhones(nodeScope, Object.keys(parsed.sessions));
         this.incrementalStoreReady = true;
-        this.incrementalSessionCount = Object.keys(parsed.sessions).length;
         this.lastIncrementalSyncAt = Date.now();
         this.lastError = null;
         return { ok: true, tableReady: true, ...parsed };
@@ -1481,32 +1623,74 @@ export class SupabaseHybridVault {
 
     if (cfg.restUrl && cfg.serviceRoleKey) {
       try {
-        const res = await this.restRequest<
-          Array<{
-            phone?: string;
-            role?: string;
-            user_jid?: string;
-            payload_enc?: string;
-            updated_at?: number;
-          }>
-        >(
-          cfg,
-          `alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&node_scope=eq.${encodeURIComponent(nodeScope)}&select=phone,role,user_jid,payload_enc,updated_at`,
-          { method: 'GET' }
-        );
-        if (res.ok) {
-          const parsed = decodeRows(Array.isArray(res.data) ? res.data : []);
-          this.incrementalStoreReady = true;
-          this.incrementalSessionCount = Object.keys(parsed.sessions).length;
-          this.lastIncrementalSyncAt = Date.now();
-          this.lastError = null;
-          return { ok: true, tableReady: true, ...parsed };
+        if (!this.useFallbackForSessions) {
+          const res = await this.restRequest<
+            Array<{
+              phone?: string;
+              role?: string;
+              user_jid?: string;
+              payload_enc?: string;
+              updated_at?: number;
+            }>
+          >(
+            cfg,
+            `alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&node_scope=eq.${encodeURIComponent(nodeScope)}&select=phone,role,user_jid,payload_enc,updated_at`,
+            { method: 'GET' }
+          );
+          if (res.ok) {
+            const parsed = decodeRows(Array.isArray(res.data) ? res.data : []);
+            this.replaceNodeSessionPhones(nodeScope, Object.keys(parsed.sessions));
+            this.incrementalStoreReady = true;
+            this.lastIncrementalSyncAt = Date.now();
+            this.lastError = null;
+            return { ok: true, tableReady: true, ...parsed };
+          }
+          if (res.missingTable) {
+            this.useFallbackForSessions = true;
+          } else {
+            lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
+          }
         }
-        if (res.missingTable) {
-          this.incrementalStoreReady = false;
-          return { ok: true, tableReady: false, sessions: {}, primaryPhone: null };
+
+        if (this.useFallbackForSessions) {
+          const prefix = buildFallbackSessionScopePrefix(cfg.scope, nodeScope);
+          const fbRes = await this.restRequest<
+            Array<{
+              scope?: string;
+              snapshot_json?: string;
+              user_count?: number;
+              updated_at?: number;
+            }>
+          >(
+            cfg,
+            `alix_bot_accounts_vault?scope=like.${encodeURIComponent(`${prefix}*`)}&select=scope,snapshot_json,user_count,updated_at`,
+            { method: 'GET' }
+          );
+          if (fbRes.ok) {
+            const mapped = (Array.isArray(fbRes.data) ? fbRes.data : [])
+              .filter((r) => typeof r.scope === 'string' && r.scope.startsWith(prefix))
+              .map((r) => ({
+                phone: String(r.scope || '').slice(prefix.length).replace(/\D/g, ''),
+                role: Number(r.user_count) === 1 ? 'primary' : 'secondary',
+                payload_enc: r.snapshot_json,
+                updated_at: r.updated_at,
+              }));
+            const parsed = decodeRows(mapped);
+            this.replaceNodeSessionPhones(nodeScope, Object.keys(parsed.sessions));
+            this.incrementalStoreReady = true;
+            this.incrementalFallbackActive = true;
+            this.needsSqlSetup = false;
+            this.lastIncrementalSyncAt = Date.now();
+            this.lastError = null;
+            return { ok: true, tableReady: true, ...parsed };
+          }
+          if (fbRes.missingTable) {
+            this.incrementalStoreReady = false;
+            this.needsSqlSetup = true;
+            return { ok: true, tableReady: false, sessions: {}, primaryPhone: null };
+          }
+          lastErr = new Error(fbRes.errorText || `Supabase REST HTTP ${fbRes.status}`);
         }
-        lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
       } catch (err) {
         lastErr = err;
       }
@@ -1566,28 +1750,63 @@ export class SupabaseHybridVault {
 
     if (cfg.restUrl && cfg.serviceRoleKey) {
       try {
-        const res = await this.restRequest(cfg, 'alix_bot_state?on_conflict=scope,state_key', {
-          method: 'POST',
-          headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-          body: JSON.stringify([
-            {
-              scope: cfg.scope,
-              state_key: stateKey,
-              payload_enc: payloadEnc,
-              updated_at: now,
-            },
-          ]),
-        });
-        if (res.ok) {
-          this.lastStateHashes.set(cacheKey, hash);
-          this.incrementalStoreReady = true;
-          this.lastIncrementalSyncAt = now;
-          return true;
+        if (!this.useFallbackForState) {
+          const res = await this.restRequest(cfg, 'alix_bot_state?on_conflict=scope,state_key', {
+            method: 'POST',
+            headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+            body: JSON.stringify([
+              {
+                scope: cfg.scope,
+                state_key: stateKey,
+                payload_enc: payloadEnc,
+                updated_at: now,
+              },
+            ]),
+          });
+          if (res.ok) {
+            this.lastStateHashes.set(cacheKey, hash);
+            this.incrementalStoreReady = true;
+            this.lastIncrementalSyncAt = now;
+            this.lastError = null;
+            return true;
+          }
+          if (res.missingTable) {
+            this.useFallbackForState = true;
+          } else {
+            lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
+          }
         }
-        if (res.missingTable) {
-          this.incrementalStoreReady = false;
+
+        if (this.useFallbackForState) {
+          const fbScope = buildFallbackStateScopeKey(cfg.scope, stateKey);
+          const fbRes = await this.restRequest(cfg, 'alix_bot_accounts_vault?on_conflict=scope', {
+            method: 'POST',
+            headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+            body: JSON.stringify([
+              {
+                scope: fbScope,
+                snapshot_json: payloadEnc,
+                user_count: 0,
+                updated_at: now,
+                writer_node: stateKey,
+              },
+            ]),
+          });
+          if (fbRes.ok) {
+            this.lastStateHashes.set(cacheKey, hash);
+            this.incrementalStoreReady = true;
+            this.incrementalFallbackActive = true;
+            this.needsSqlSetup = false;
+            this.lastIncrementalSyncAt = now;
+            this.lastError = null;
+            return true;
+          }
+          if (fbRes.missingTable) {
+            this.incrementalStoreReady = false;
+            this.needsSqlSetup = true;
+          }
+          lastErr = new Error(fbRes.errorText || `Supabase REST HTTP ${fbRes.status}`);
         }
-        lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
       } catch (err) {
         lastErr = err;
       }
@@ -1600,7 +1819,7 @@ export class SupabaseHybridVault {
   }
 
   /**
-   * Pulls all lightweight bot state rows (`bot_settings`, `commands_snapshot`, `auto_joins`) in one small query.
+   * Pulls all lightweight bot state rows (`bot_settings`, `commands_snapshot`, `auto_joins`, `migration_state`) in one small query.
    */
   public async pullAllBotStateRows(env: NodeJS.ProcessEnv = process.env): Promise<{
     ok: boolean;
@@ -1608,10 +1827,18 @@ export class SupabaseHybridVault {
     botSettings: SupabaseBotSettingsState | null;
     commands: SupabaseCommandsState | null;
     autoJoins: SupabaseAutoJoinsState | null;
+    migrationState: SupabaseMigrationState | null;
   }> {
     const cfg = getSupabaseVaultConfig(env);
     if (!cfg.configured) {
-      return { ok: true, tableReady: false, botSettings: null, commands: null, autoJoins: null };
+      return {
+        ok: true,
+        tableReady: false,
+        botSettings: null,
+        commands: null,
+        autoJoins: null,
+        migrationState: null,
+      };
     }
 
     const decodeStateRows = (
@@ -1620,6 +1847,7 @@ export class SupabaseHybridVault {
       let botSettings: SupabaseBotSettingsState | null = null;
       let commands: SupabaseCommandsState | null = null;
       let autoJoins: SupabaseAutoJoinsState | null = null;
+      let migrationState: SupabaseMigrationState | null = null;
 
       for (const row of rows) {
         const key = String(row.state_key || '') as SupabaseBotStateKey;
@@ -1636,9 +1864,11 @@ export class SupabaseHybridVault {
           commands = decoded as SupabaseCommandsState;
         } else if (key === 'auto_joins' && Array.isArray(decoded.autoJoins)) {
           autoJoins = decoded as SupabaseAutoJoinsState;
+        } else if (key === 'migration_state' && typeof decoded.githubVaultMigratedV1 === 'boolean') {
+          migrationState = decoded as SupabaseMigrationState;
         }
       }
-      return { botSettings, commands, autoJoins };
+      return { botSettings, commands, autoJoins, migrationState };
     };
 
     let lastErr: unknown = null;
@@ -1655,6 +1885,7 @@ export class SupabaseHybridVault {
         const decoded = decodeStateRows(res.rows);
         this.incrementalStoreReady = true;
         this.lastIncrementalSyncAt = Date.now();
+        this.lastError = null;
         return { ok: true, tableReady: true, ...decoded };
       } catch (err) {
         lastErr = err;
@@ -1664,24 +1895,67 @@ export class SupabaseHybridVault {
 
     if (cfg.restUrl && cfg.serviceRoleKey) {
       try {
-        const res = await this.restRequest<
-          Array<{ state_key?: string; payload_enc?: string; updated_at?: number }>
-        >(
-          cfg,
-          `alix_bot_state?scope=eq.${encodeURIComponent(cfg.scope)}&select=state_key,payload_enc,updated_at`,
-          { method: 'GET' }
-        );
-        if (res.ok) {
-          const decoded = decodeStateRows(Array.isArray(res.data) ? res.data : []);
-          this.incrementalStoreReady = true;
-          this.lastIncrementalSyncAt = Date.now();
-          return { ok: true, tableReady: true, ...decoded };
+        if (!this.useFallbackForState) {
+          const res = await this.restRequest<
+            Array<{ state_key?: string; payload_enc?: string; updated_at?: number }>
+          >(
+            cfg,
+            `alix_bot_state?scope=eq.${encodeURIComponent(cfg.scope)}&select=state_key,payload_enc,updated_at`,
+            { method: 'GET' }
+          );
+          if (res.ok) {
+            const decoded = decodeStateRows(Array.isArray(res.data) ? res.data : []);
+            this.incrementalStoreReady = true;
+            this.lastIncrementalSyncAt = Date.now();
+            this.lastError = null;
+            return { ok: true, tableReady: true, ...decoded };
+          }
+          if (res.missingTable) {
+            this.useFallbackForState = true;
+          } else {
+            lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
+          }
         }
-        if (res.missingTable) {
-          this.incrementalStoreReady = false;
-          return { ok: true, tableReady: false, botSettings: null, commands: null, autoJoins: null };
+
+        if (this.useFallbackForState) {
+          const statePrefix = buildFallbackStateScopePrefix(cfg.scope);
+          const fbRes = await this.restRequest<
+            Array<{ scope?: string; snapshot_json?: string; updated_at?: number; writer_node?: string }>
+          >(
+            cfg,
+            `alix_bot_accounts_vault?scope=like.${encodeURIComponent(`${statePrefix}*`)}&select=scope,snapshot_json,updated_at,writer_node`,
+            { method: 'GET' }
+          );
+          if (fbRes.ok) {
+            const mapped = (Array.isArray(fbRes.data) ? fbRes.data : [])
+              .filter((r) => typeof r.scope === 'string' && r.scope.startsWith(statePrefix))
+              .map((r) => ({
+                state_key: String(r.scope || '').slice(statePrefix.length) || r.writer_node || '',
+                payload_enc: r.snapshot_json,
+                updated_at: r.updated_at,
+              }));
+            const decoded = decodeStateRows(mapped);
+            this.incrementalStoreReady = true;
+            this.incrementalFallbackActive = true;
+            this.needsSqlSetup = false;
+            this.lastIncrementalSyncAt = Date.now();
+            this.lastError = null;
+            return { ok: true, tableReady: true, ...decoded };
+          }
+          if (fbRes.missingTable) {
+            this.incrementalStoreReady = false;
+            this.needsSqlSetup = true;
+            return {
+              ok: true,
+              tableReady: false,
+              botSettings: null,
+              commands: null,
+              autoJoins: null,
+              migrationState: null,
+            };
+          }
+          lastErr = new Error(fbRes.errorText || `Supabase REST HTTP ${fbRes.status}`);
         }
-        lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
       } catch (err) {
         lastErr = err;
       }
@@ -1690,7 +1964,14 @@ export class SupabaseHybridVault {
     if (lastErr) {
       this.lastError = sanitizeSupabaseError(lastErr);
     }
-    return { ok: false, tableReady: false, botSettings: null, commands: null, autoJoins: null };
+    return {
+      ok: false,
+      tableReady: false,
+      botSettings: null,
+      commands: null,
+      autoJoins: null,
+      migrationState: null,
+    };
   }
 
   public isIncrementalStoreActive(): boolean {
@@ -1715,6 +1996,7 @@ export class SupabaseHybridVault {
       accountCount: this.lastKnownAccountCount,
       serverCount: this.lastKnownServerCount,
       incrementalStoreActive: this.incrementalStoreReady,
+      incrementalFallbackMode: this.incrementalFallbackActive,
       incrementalSessionCount: this.incrementalSessionCount,
       lastIncrementalSyncAt: this.lastIncrementalSyncAt,
       lastError: this.lastError,

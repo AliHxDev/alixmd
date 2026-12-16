@@ -2009,14 +2009,20 @@ export async function executeJsCommand(
           : { user: { id: `${phone}@s.whatsapp.net`, name: `+${phone}` }, ws: { readyState: 1, isOpen: true } });
       numbers.push(phone);
       sessions.push({
+        id: phone,
         number: phone,
         phoneNumber: phone,
         phone,
         jid: `${phone}@s.whatsapp.net`,
+        userJid: `${phone}@s.whatsapp.net`,
         displayName: (typeof entry === 'object' && entry?.displayName) || resolvedSock?.user?.name || null,
         serverId: MAIN_SERVER_ID,
         serverName: MAIN_SERVER_NAME,
         status: 'open',
+        connectionStatus: 'open',
+        connected: true,
+        online: true,
+        active: true,
         isLocal: true,
         sock: resolvedSock,
         getSock: () => resolvedSock,

@@ -396,5 +396,169 @@ test('Lightweight Supabase Row Store: AES-256-GCM+gzip roundtrip, per-row sessio
   assert.equal(pulledState.botSettings?.botSettings?.prefix, '!');
 });
 
+test('Zero-SQL PGRST205 fallback transparently stores WhatsApp sessions, worker sessions & bot state in alix_bot_accounts_vault without touching Bot Creator accounts', async () => {
+  const { buildWorkerNodeScope } = await import('./supabaseVault');
+
+  const worker8Scope = buildWorkerNodeScope('https://aligillani-node8-7a6e458be34c.herokuapp.com/');
+  assert.equal(worker8Scope, 'worker-aligillani-node8-7a6e458be34c.herokuapp.com');
+
+  const envRest = {
+    SESSION_CLOUD_SECRET: 'fallback-test-secret',
+    SUPABASE_URL: 'https://testproj.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-test-key',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const existingAccountsSnap = JSON.stringify({
+    v: 1,
+    users: [{ id: 'u1', username: 'owner1', email: 'owner@example.com', created_at: 1000, updated_at: 2000 }],
+    configs: [],
+    pages: [],
+    connections: [],
+    sessions: [],
+  });
+
+  // Only alix_bot_accounts_vault exists; alix_wa_sessions & alix_bot_state return PGRST205 404!
+  const accountsVaultTable = new Map<string, any>([
+    [
+      'primary',
+      {
+        scope: 'primary',
+        snapshot_json: existingAccountsSnap,
+        user_count: 1,
+        updated_at: 2000,
+        writer_node: 'primary',
+      },
+    ],
+  ]);
+
+  const svc = new SupabaseHybridVault();
+  (svc as any).restRequest = async (_cfg: any, relPath: string, init?: RequestInit) => {
+    const method = (init?.method || 'GET').toUpperCase();
+    if (relPath.startsWith('alix_wa_sessions') || relPath.startsWith('alix_bot_state')) {
+      return {
+        ok: false,
+        status: 404,
+        data: null,
+        missingTable: true,
+        errorText:
+          '{"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table \'public.alix_bot_state\' in the schema cache"}',
+      };
+    }
+    if (relPath.startsWith('alix_bot_accounts_vault')) {
+      if (method === 'POST') {
+        const rows = JSON.parse(String(init?.body || '[]'));
+        for (const r of rows) {
+          accountsVaultTable.set(r.scope, r);
+        }
+        return { ok: true, status: 201, data: [], missingTable: false, errorText: '' };
+      }
+      if (method === 'GET') {
+        const eqMatch = relPath.match(/scope=eq\.([^&]+)/);
+        if (eqMatch) {
+          const targetScope = decodeURIComponent(eqMatch[1]);
+          const row = accountsVaultTable.get(targetScope);
+          return { ok: true, status: 200, data: row ? [row] : [], missingTable: false, errorText: '' };
+        }
+        const likeMatch = relPath.match(/scope=like\.([^&]+)/);
+        if (likeMatch) {
+          const pattern = decodeURIComponent(likeMatch[1]);
+          const prefix = pattern.endsWith('*') ? pattern.slice(0, -1) : pattern;
+          const rows = Array.from(accountsVaultTable.values()).filter((r) =>
+            String(r.scope || '').startsWith(prefix)
+          );
+          return { ok: true, status: 200, data: rows, missingTable: false, errorText: '' };
+        }
+      }
+      if (method === 'DELETE') {
+        const eqMatch = relPath.match(/scope=eq\.([^&]+)/);
+        if (eqMatch) {
+          accountsVaultTable.delete(decodeURIComponent(eqMatch[1]));
+        }
+        return { ok: true, status: 204, data: null, missingTable: false, errorText: '' };
+      }
+    }
+    return { ok: false, status: 404, data: null, missingTable: true, errorText: 'not found' };
+  };
+
+  // 1. Upsert primary session + worker 8 session via PGRST205 fallback
+  const okPrimary = await svc.upsertSessionRow(
+    'primary',
+    {
+      phone: '923474354673',
+      role: 'primary',
+      userJid: '923474354673@s.whatsapp.net',
+      updatedAt: 5000,
+      files: { 'creds.json': '{"registered":true,"me":{"id":"923474354673@s.whatsapp.net"}}' },
+    },
+    envRest
+  );
+  const okWorker = await svc.upsertSessionRow(
+    worker8Scope,
+    {
+      phone: '923136648529',
+      role: 'secondary',
+      userJid: '923136648529@s.whatsapp.net',
+      updatedAt: 6000,
+      files: { 'creds.json': '{"registered":true,"me":{"id":"923136648529@s.whatsapp.net"}}' },
+    },
+    envRest
+  );
+  assert.equal(okPrimary, true);
+  assert.equal(okWorker, true);
+
+  // 2. Upsert bot_settings & migration_state via PGRST205 fallback
+  const okSettings = await svc.upsertBotStateRow(
+    'bot_settings',
+    { botSettings: { prefix: '.', bot_name: 'ALI-MD' }, updatedAt: 7000 },
+    envRest
+  );
+  const okMigration = await svc.upsertBotStateRow(
+    'migration_state',
+    { githubVaultMigratedV1: true, migratedAt: 7001, sessionCount: 2, workerCount: 1, updatedAt: 7001 },
+    envRest
+  );
+  assert.equal(okSettings, true);
+  assert.equal(okMigration, true);
+
+  // 3. Status must be clean: active, fallback enabled, zero PGRST205 error!
+  const status = svc.getStatus(envRest);
+  assert.equal(status.incrementalStoreActive, true);
+  assert.equal(status.incrementalFallbackMode, true);
+  assert.equal(status.incrementalSessionCount, 2);
+  assert.equal(status.lastError, null);
+  assert.equal(status.needsSqlSetup, false);
+
+  // 4. Pull isolated per-node sessions & verify restart recovery
+  const primaryPulled = await svc.pullNodeSessions('primary', envRest);
+  assert.equal(primaryPulled.ok, true);
+  assert.equal(primaryPulled.tableReady, true);
+  assert.deepEqual(Object.keys(primaryPulled.sessions), ['923474354673']);
+  assert.equal(primaryPulled.primaryPhone, '923474354673');
+
+  const workerPulled = await svc.pullNodeSessions(worker8Scope, envRest);
+  assert.equal(workerPulled.ok, true);
+  assert.deepEqual(Object.keys(workerPulled.sessions), ['923136648529']);
+
+  // 5. Pull bot state including migration_state
+  const statePulled = await svc.pullAllBotStateRows(envRest);
+  assert.equal(statePulled.ok, true);
+  assert.equal(statePulled.tableReady, true);
+  assert.equal(statePulled.botSettings?.botSettings?.bot_name, 'ALI-MD');
+  assert.equal(statePulled.migrationState?.githubVaultMigratedV1, true);
+
+  // 6. Verify Bot Creator accounts row (scope='primary') is 100% intact & isolated
+  const accountsPulled = await svc.pullBotAccounts(envRest);
+  assert.equal(accountsPulled.ok, true);
+  assert.equal(accountsPulled.userCount, 1);
+  assert.equal(accountsPulled.snapshotJson, existingAccountsSnap);
+
+  // 7. Delete worker session row cleanly
+  const delWorker = await svc.deleteSessionRow(worker8Scope, '923136648529', envRest);
+  assert.equal(delWorker, true);
+  const workerAfterDel = await svc.pullNodeSessions(worker8Scope, envRest);
+  assert.equal(Object.keys(workerAfterDel.sessions).length, 0);
+});
+
+
 
 
