@@ -88,6 +88,8 @@ export interface MultiSessionVault {
   autoJoins?: VaultAutoJoinEntry[];
   customCommands?: VaultCommandEntry[];
   deletedBuiltInCommands?: string[];
+  deletedCustomCommands?: Array<{ name: string; deletedAt?: number }>;
+  deletedCategories?: Array<{ name: string; deletedAt?: number }>;
   customCategories?: VaultCategoryEntry[];
 }
 
@@ -1052,6 +1054,8 @@ export function hasMeaningfulVaultData(vault: MultiSessionVault | null | undefin
   if (Array.isArray(vault.customCommands) && vault.customCommands.length > 0) return true;
   if (Array.isArray(vault.customCategories) && vault.customCategories.length > 0) return true;
   if (Array.isArray(vault.deletedBuiltInCommands) && vault.deletedBuiltInCommands.length > 0) return true;
+  if (Array.isArray(vault.deletedCustomCommands) && vault.deletedCustomCommands.length > 0) return true;
+  if (Array.isArray(vault.deletedCategories) && vault.deletedCategories.length > 0) return true;
   if (Array.isArray(vault.autoJoins) && vault.autoJoins.length > 0) return true;
   return false;
 }
@@ -1556,49 +1560,115 @@ export function mergeRemoteVaultProtection(
       ? remoteVault.autoJoins
       : localVault.autoJoins ?? remoteVault.autoJoins;
 
-  // 6. Union customCommands, customCategories, and deletedBuiltInCommands safely
+  // 6. Union customCommands, customCategories, and deletion tombstones safely
+  const deletedCustomMap = new Map<string, number>();
+  for (const item of remoteVault.deletedCustomCommands || []) {
+    const clean = String(item?.name || '').toLowerCase().trim().replace(/^\./, '');
+    if (!clean) continue;
+    const ts = Number(item?.deletedAt || 0);
+    if (ts >= (deletedCustomMap.get(clean) || 0)) deletedCustomMap.set(clean, ts);
+  }
+  for (const item of localVault.deletedCustomCommands || []) {
+    const clean = String(item?.name || '').toLowerCase().trim().replace(/^\./, '');
+    if (!clean) continue;
+    const ts = Number(item?.deletedAt || 0);
+    if (ts >= (deletedCustomMap.get(clean) || 0)) deletedCustomMap.set(clean, ts);
+  }
+
+  const deletedCatMap = new Map<string, number>();
+  for (const item of remoteVault.deletedCategories || []) {
+    const clean = String(item?.name || '').trim().toLowerCase();
+    if (!clean) continue;
+    const ts = Number(item?.deletedAt || 0);
+    if (ts >= (deletedCatMap.get(clean) || 0)) deletedCatMap.set(clean, ts);
+  }
+  for (const item of localVault.deletedCategories || []) {
+    const clean = String(item?.name || '').trim().toLowerCase();
+    if (!clean) continue;
+    const ts = Number(item?.deletedAt || 0);
+    if (ts >= (deletedCatMap.get(clean) || 0)) deletedCatMap.set(clean, ts);
+  }
+
   let mergedCustomCommands = localVault.customCommands;
-  if (Array.isArray(remoteVault.customCommands) && remoteVault.customCommands.length > 0) {
-    if (!Array.isArray(localVault.customCommands) || localVault.customCommands.length === 0) {
-      mergedCustomCommands = remoteVault.customCommands;
-    } else {
-      const cmdMap = new Map<string, VaultCommandEntry>();
-      for (const c of remoteVault.customCommands) {
-        if (c?.name) cmdMap.set(c.name.toLowerCase(), c);
-      }
-      for (const c of localVault.customCommands) {
-        if (!c?.name) continue;
-        const key = c.name.toLowerCase();
-        const prev = cmdMap.get(key);
-        if (!prev || (c.updated_at || 0) >= (prev.updated_at || 0)) {
-          cmdMap.set(key, c);
-        }
-      }
-      mergedCustomCommands = Array.from(cmdMap.values());
+  if (
+    (Array.isArray(remoteVault.customCommands) && remoteVault.customCommands.length > 0) ||
+    deletedCustomMap.size > 0
+  ) {
+    const cmdMap = new Map<string, VaultCommandEntry>();
+    for (const c of remoteVault.customCommands || []) {
+      if (c?.name) cmdMap.set(c.name.toLowerCase(), c);
     }
+    for (const c of localVault.customCommands || []) {
+      if (!c?.name) continue;
+      const key = c.name.toLowerCase();
+      const prev = cmdMap.get(key);
+      if (!prev || (c.updated_at || 0) >= (prev.updated_at || 0)) {
+        cmdMap.set(key, c);
+      }
+    }
+    for (const [key, c] of Array.from(cmdMap.entries())) {
+      const delTs = deletedCustomMap.get(key) || 0;
+      const cmdTs = Math.max(Number(c.updated_at || 0), Number(c.created_at || 0));
+      if (delTs > 0 && delTs >= cmdTs) {
+        cmdMap.delete(key);
+      } else if (delTs > 0 && cmdTs > delTs) {
+        deletedCustomMap.delete(key);
+      }
+    }
+    mergedCustomCommands = Array.from(cmdMap.values());
   }
 
   let mergedCustomCategories = localVault.customCategories;
-  if (Array.isArray(remoteVault.customCategories) && remoteVault.customCategories.length > 0) {
-    if (!Array.isArray(localVault.customCategories) || localVault.customCategories.length === 0) {
-      mergedCustomCategories = remoteVault.customCategories;
-    } else {
-      const catMap = new Map<string, VaultCategoryEntry>();
-      for (const c of remoteVault.customCategories) {
-        if (c?.name) catMap.set(c.name.toLowerCase(), c);
-      }
-      for (const c of localVault.customCategories) {
-        if (c?.name) catMap.set(c.name.toLowerCase(), c);
-      }
-      mergedCustomCategories = Array.from(catMap.values());
+  if (
+    (Array.isArray(remoteVault.customCategories) && remoteVault.customCategories.length > 0) ||
+    deletedCatMap.size > 0
+  ) {
+    const catMap = new Map<string, VaultCategoryEntry>();
+    for (const c of remoteVault.customCategories || []) {
+      if (c?.name) catMap.set(c.name.toLowerCase(), c);
     }
+    for (const c of localVault.customCategories || []) {
+      if (!c?.name) continue;
+      const key = c.name.toLowerCase();
+      const prev = catMap.get(key);
+      if (!prev || Number(c.created_at || 0) >= Number(prev.created_at || 0)) {
+        catMap.set(key, c);
+      }
+    }
+    for (const [key, c] of Array.from(catMap.entries())) {
+      const delTs = deletedCatMap.get(key) || 0;
+      const createdAt = Number(c.created_at || 0);
+      if (delTs > 0 && delTs >= createdAt) {
+        catMap.delete(key);
+      } else if (delTs > 0 && createdAt > delTs) {
+        deletedCatMap.delete(key);
+      }
+    }
+    mergedCustomCategories = Array.from(catMap.values());
   }
+
+  const mergedDeletedCustomCommands = Array.from(deletedCustomMap.entries()).map(([name, deletedAt]) => ({
+    name,
+    deletedAt,
+  }));
+  const mergedDeletedCategories = Array.from(deletedCatMap.entries()).map(([name, deletedAt]) => ({
+    name,
+    deletedAt,
+  }));
+
+  const activeLocalNewerNames = new Set(
+    (localVault.customCommands || [])
+      .filter((c) => c?.name && Number(c.updated_at || 0) > Number(remoteVault.updatedAt || 0))
+      .map((c) => c.name.toLowerCase())
+  );
 
   const mergedDeletedBuiltIns =
     Array.isArray(localVault.deletedBuiltInCommands) || Array.isArray(remoteVault.deletedBuiltInCommands)
       ? Array.from(
           new Set([
-            ...(remoteVault.deletedBuiltInCommands || []),
+            ...(remoteVault.deletedBuiltInCommands || []).filter(
+              (n) => !activeLocalNewerNames.has(String(n || '').toLowerCase())
+            ),
             ...(localVault.deletedBuiltInCommands || []),
           ])
         )
@@ -1621,6 +1691,8 @@ export function mergeRemoteVaultProtection(
     customCommands: mergedCustomCommands,
     customCategories: mergedCustomCategories,
     deletedBuiltInCommands: mergedDeletedBuiltIns,
+    deletedCustomCommands: mergedDeletedCustomCommands,
+    deletedCategories: mergedDeletedCategories,
   };
 }
 

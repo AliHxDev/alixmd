@@ -1295,5 +1295,87 @@ test('getClusterSyncResponseJson and compactedTenantSnapshotCache reuse cached s
   }
 });
 
+test('Command and category deletion tombstones survive stale remote restores across redeploys', () => {
+  const dbPath = path.join(os.tmpdir(), `ali-md-tombstone-test-${Date.now()}.sqlite`);
+  const db = new BotDatabase(dbPath);
+  try {
+    db.createCategory('CustomVaultCat', 'Temp category');
+    const created = db.createCommand({
+      name: 'myplugin',
+      description: 'Test JS command',
+      category: 'CustomVaultCat',
+      response: 'ok',
+      source_code: 'module.exports = { name: "myplugin", execute: async () => {} };',
+      is_js: true,
+    });
+    const staleSnap = db.getCommandPersistenceSnapshot();
+    assert.ok(staleSnap.customCommands.some((c) => c.name === 'myplugin'));
+    assert.ok(staleSnap.customCategories.some((c) => c.name === 'CustomVaultCat'));
+
+    // Delete the custom command and category locally after a brief tick so tombstone timestamp > created timestamp
+    const pastTs = Math.max(created.updated_at, created.created_at);
+    assert.equal(db.deleteCommand(created.id), true);
+    db.deleteCategory('CustomVaultCat');
+    assert.ok(!db.getCategories().some((c) => c.name === 'CustomVaultCat'));
+
+    const postDeleteSnap = db.getCommandPersistenceSnapshot();
+    assert.ok(
+      postDeleteSnap.deletedCustomCommands.some(
+        (d) => d.name === 'myplugin' && (d.deletedAt || 0) >= pastTs
+      ),
+      'Deleted custom command must record tombstone'
+    );
+    assert.ok(
+      postDeleteSnap.deletedCategories.some((d) => d.name === 'customvaultcat'),
+      'Deleted custom category must record tombstone'
+    );
+
+    // Restoring stale pre-delete snapshot must NOT resurrect deleted custom command or category
+    db.restoreCommandPersistenceSnapshot({
+      ...staleSnap,
+      customCommands: staleSnap.customCommands.map((c) =>
+        c.name === 'myplugin' ? { ...c, updated_at: pastTs - 10, created_at: pastTs - 10 } : c
+      ),
+      customCategories: staleSnap.customCategories.map((cat) =>
+        cat.name === 'CustomVaultCat' ? { ...cat, created_at: pastTs - 10 } : cat
+      ),
+    });
+    assert.equal(db.getCommandByName('myplugin'), null, 'Stale restore must not resurrect deleted JS command');
+    assert.ok(
+      !db.getCategories().some((c) => c.name === 'CustomVaultCat'),
+      'Stale restore must not resurrect deleted category'
+    );
+
+    // Re-creating with a strictly newer timestamp must clear tombstone and persist
+    const newerTs = Date.now() + 5000;
+    db.restoreCommandPersistenceSnapshot({
+      customCategories: [{ name: 'CustomVaultCat', description: 'Reborn', created_at: newerTs }],
+      customCommands: [
+        {
+          name: 'myplugin',
+          description: 'Reborn JS command',
+          category: 'CustomVaultCat',
+          response: 'reborn',
+          aliases: '',
+          enabled: 1,
+          source_code: 'module.exports = { name: "myplugin", execute: async () => {} };',
+          file_name: 'myplugin.js',
+          is_js: 1,
+          created_at: newerTs,
+          updated_at: newerTs,
+        },
+      ],
+    });
+    assert.ok(db.getCommandByName('myplugin'), 'Newer re-creation must clear tombstone and restore command');
+    assert.ok(db.getCategories().some((c) => c.name === 'CustomVaultCat'), 'Newer category must restore');
+  } finally {
+    db.close();
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(`${dbPath}${suffix}`)) fs.unlinkSync(`${dbPath}${suffix}`);
+    }
+  }
+});
+
+
 
 

@@ -2160,5 +2160,87 @@ test('github-repo ignores nested volatile timestamps (session/worker updatedAt, 
   }
 });
 
+test('mergeRemoteVaultProtection preserves deletedCustomCommands and deletedCategories without resurrecting from remoteVault', () => {
+  const remoteVault: MultiSessionVault = {
+    version: 1,
+    updatedAt: 1000,
+    primaryPhone: '923001112233',
+    sessions: {
+      '923001112233': {
+        phone: '923001112233',
+        role: 'primary',
+        updatedAt: 1000,
+        files: { 'creds.json': '{"registered":true}' },
+      },
+    },
+    customCommands: [
+      {
+        name: 'deletedplugin',
+        description: 'Should stay deleted',
+        category: 'OldCat',
+        response: 'hi',
+        aliases: '',
+        enabled: 1,
+        source_code: null,
+        file_name: null,
+        is_js: 0,
+        created_at: 800,
+        updated_at: 900,
+      },
+      {
+        name: 'keptplugin',
+        description: 'Should stay',
+        category: 'General',
+        response: 'kept',
+        aliases: '',
+        enabled: 1,
+        source_code: null,
+        file_name: null,
+        is_js: 0,
+        created_at: 800,
+        updated_at: 900,
+      },
+    ],
+    customCategories: [{ name: 'OldCat', description: 'Old', created_at: 800 }],
+    deletedBuiltInCommands: ['rebornbuiltin'],
+  };
+
+  const localVault: MultiSessionVault = {
+    version: 1,
+    updatedAt: 2500,
+    primaryPhone: '923001112233',
+    sessions: remoteVault.sessions,
+    customCommands: [
+      {
+        name: 'rebornbuiltin',
+        description: 'Re-added built-in',
+        category: 'General',
+        response: 'reborn',
+        aliases: '',
+        enabled: 1,
+        source_code: null,
+        file_name: null,
+        is_js: 0,
+        created_at: 2000,
+        updated_at: 2100,
+      },
+    ],
+    customCategories: [],
+    deletedBuiltInCommands: [],
+    deletedCustomCommands: [{ name: 'deletedplugin', deletedAt: 2000 }],
+    deletedCategories: [{ name: 'OldCat', deletedAt: 2000 }],
+  };
+
+  const merged = mergeRemoteVaultProtection(localVault, remoteVault);
+  assert.ok(!merged.customCommands?.some((c) => c.name === 'deletedplugin'), 'Deleted custom command must not resurrect');
+  assert.ok(merged.customCommands?.some((c) => c.name === 'keptplugin'), 'Non-deleted remote command preserved');
+  assert.ok(merged.customCommands?.some((c) => c.name === 'rebornbuiltin'), 'Reborn built-in preserved');
+  assert.ok(!merged.deletedBuiltInCommands?.includes('rebornbuiltin'), 'Reborn built-in cleared from deletedBuiltIns');
+  assert.ok(!merged.customCategories?.some((c) => c.name === 'OldCat'), 'Deleted category must not resurrect');
+  assert.equal(merged.deletedCustomCommands?.[0]?.name, 'deletedplugin');
+  assert.equal(merged.deletedCategories?.[0]?.name, 'oldcat');
+});
+
+
 
 

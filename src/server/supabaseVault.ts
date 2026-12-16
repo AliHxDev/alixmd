@@ -52,6 +52,8 @@ export interface SupabaseBotSettingsState {
 export interface SupabaseCommandsState {
   customCommands: VaultCommandEntry[];
   deletedBuiltInCommands: string[];
+  deletedCustomCommands?: Array<{ name: string; deletedAt?: number }>;
+  deletedCategories?: Array<{ name: string; deletedAt?: number }>;
   customCategories: VaultCategoryEntry[];
   updatedAt: number;
 }
@@ -247,9 +249,11 @@ export function buildFallbackStateScopeKey(scope: string, stateKey: SupabaseBotS
 function getRowEncryptionCandidateSecrets(env: NodeJS.ProcessEnv = process.env): string[] {
   const rawList = [
     stripQuotes(env.SESSION_CLOUD_SECRET),
+    stripQuotes(env.SESSION_ENCRYPTION_KEY),
     stripQuotes(env.ADMIN_PASSWORD),
     stripQuotes(env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_KEY || env.SUPABASE_SECRET_KEY),
     stripQuotes(env.GITHUB_TOKEN),
+    stripQuotes(env.GH_TOKEN),
     stripQuotes(env.SUPABASE_DB_URL || env.DATABASE_URL),
     'alix-md-supabase-row-v1-fallback',
   ].filter(Boolean);
@@ -554,6 +558,8 @@ export class SupabaseHybridVault {
   private needsSqlSetup = false;
   private lastAccountsPullFailed = false;
   private lastClusterPullFailed = false;
+  private lastSessionsPullFailed = false;
+  private lastStatePullFailed = false;
 
   private recomputeIncrementalSessionCount(): void {
     let total = 0;
@@ -1557,6 +1563,7 @@ export class SupabaseHybridVault {
     ) => {
       const sessions: Record<string, VaultSessionEntry> = {};
       let primaryPhone: string | null = null;
+      let decryptFailures = 0;
       for (const row of rows) {
         const cleanPhone = String(row.phone || '').replace(/\D/g, '');
         if (!cleanPhone || !row.payload_enc) continue;
@@ -1567,7 +1574,10 @@ export class SupabaseHybridVault {
           files?: Record<string, string>;
           updatedAt?: number;
         }>(row.payload_enc, env);
-        if (!decoded?.files || typeof decoded.files !== 'object' || !decoded.files['creds.json']) continue;
+        if (!decoded?.files || typeof decoded.files !== 'object' || !decoded.files['creds.json']) {
+          decryptFailures++;
+          continue;
+        }
         const role: 'primary' | 'secondary' =
           row.role === 'primary' || decoded.role === 'primary' ? 'primary' : 'secondary';
         const userJid = String(row.user_jid || decoded.userJid || `${cleanPhone}@s.whatsapp.net`);
@@ -1590,7 +1600,45 @@ export class SupabaseHybridVault {
           .digest('hex');
         this.lastSessionHashes.set(cacheKey, hash);
       }
-      return { sessions, primaryPhone };
+      return { sessions, primaryPhone, decryptFailures };
+    };
+
+    const finalizeDecodedSessions = (
+      parsed: {
+        sessions: Record<string, VaultSessionEntry>;
+        primaryPhone: string | null;
+        decryptFailures: number;
+      },
+      usedFallback = false
+    ) => {
+      const decodedKeys = Object.keys(parsed.sessions);
+      if (parsed.decryptFailures > 0 && decodedKeys.length === 0) {
+        this.lastSessionsPullFailed = true;
+        this.lastError = 'Failed to decrypt WhatsApp session row(s) from Supabase Vault.';
+        return { ok: false, tableReady: true, sessions: {}, primaryPhone: null };
+      }
+      if (parsed.decryptFailures > 0) {
+        this.lastSessionsPullFailed = true;
+        for (const p of decodedKeys) {
+          this.trackNodeSessionPhone(nodeScope, p, true);
+        }
+      } else {
+        this.lastSessionsPullFailed = false;
+        this.replaceNodeSessionPhones(nodeScope, decodedKeys);
+        this.lastError = null;
+      }
+      this.incrementalStoreReady = true;
+      if (usedFallback) {
+        this.incrementalFallbackActive = true;
+        this.needsSqlSetup = false;
+      }
+      this.lastIncrementalSyncAt = Date.now();
+      return {
+        ok: true,
+        tableReady: true,
+        sessions: parsed.sessions,
+        primaryPhone: parsed.primaryPhone,
+      };
     };
 
     let lastErr: unknown = null;
@@ -1610,11 +1658,7 @@ export class SupabaseHybridVault {
           [cfg.scope, nodeScope]
         );
         const parsed = decodeRows(res.rows);
-        this.replaceNodeSessionPhones(nodeScope, Object.keys(parsed.sessions));
-        this.incrementalStoreReady = true;
-        this.lastIncrementalSyncAt = Date.now();
-        this.lastError = null;
-        return { ok: true, tableReady: true, ...parsed };
+        return finalizeDecodedSessions(parsed, false);
       } catch (err) {
         lastErr = err;
         this.lastError = sanitizeSupabaseError(err);
@@ -1639,11 +1683,7 @@ export class SupabaseHybridVault {
           );
           if (res.ok) {
             const parsed = decodeRows(Array.isArray(res.data) ? res.data : []);
-            this.replaceNodeSessionPhones(nodeScope, Object.keys(parsed.sessions));
-            this.incrementalStoreReady = true;
-            this.lastIncrementalSyncAt = Date.now();
-            this.lastError = null;
-            return { ok: true, tableReady: true, ...parsed };
+            return finalizeDecodedSessions(parsed, false);
           }
           if (res.missingTable) {
             this.useFallbackForSessions = true;
@@ -1676,17 +1716,12 @@ export class SupabaseHybridVault {
                 updated_at: r.updated_at,
               }));
             const parsed = decodeRows(mapped);
-            this.replaceNodeSessionPhones(nodeScope, Object.keys(parsed.sessions));
-            this.incrementalStoreReady = true;
-            this.incrementalFallbackActive = true;
-            this.needsSqlSetup = false;
-            this.lastIncrementalSyncAt = Date.now();
-            this.lastError = null;
-            return { ok: true, tableReady: true, ...parsed };
+            return finalizeDecodedSessions(parsed, true);
           }
           if (fbRes.missingTable) {
             this.incrementalStoreReady = false;
             this.needsSqlSetup = true;
+            this.lastSessionsPullFailed = false;
             return { ok: true, tableReady: false, sessions: {}, primaryPhone: null };
           }
           lastErr = new Error(fbRes.errorText || `Supabase REST HTTP ${fbRes.status}`);
@@ -1699,6 +1734,7 @@ export class SupabaseHybridVault {
     if (lastErr) {
       this.lastError = sanitizeSupabaseError(lastErr);
     }
+    this.lastSessionsPullFailed = true;
     return { ok: false, tableReady: false, sessions: {}, primaryPhone: null };
   }
 
@@ -1848,12 +1884,16 @@ export class SupabaseHybridVault {
       let commands: SupabaseCommandsState | null = null;
       let autoJoins: SupabaseAutoJoinsState | null = null;
       let migrationState: SupabaseMigrationState | null = null;
+      let decryptFailures = 0;
 
       for (const row of rows) {
         const key = String(row.state_key || '') as SupabaseBotStateKey;
         if (!row.payload_enc) continue;
         const decoded = decryptSupabaseRowPayload<any>(row.payload_enc, env);
-        if (!decoded || typeof decoded !== 'object') continue;
+        if (!decoded || typeof decoded !== 'object') {
+          decryptFailures++;
+          continue;
+        }
         const { updatedAt: _ignore, ...stableForHash } = decoded;
         const hash = crypto.createHash('sha256').update(JSON.stringify(stableForHash), 'utf8').digest('hex');
         this.lastStateHashes.set(`${cfg.scope}:${key}`, hash);
@@ -1868,7 +1908,54 @@ export class SupabaseHybridVault {
           migrationState = decoded as SupabaseMigrationState;
         }
       }
-      return { botSettings, commands, autoJoins, migrationState };
+      return { botSettings, commands, autoJoins, migrationState, decryptFailures };
+    };
+
+    const finalizeDecodedState = (
+      decoded: {
+        botSettings: SupabaseBotSettingsState | null;
+        commands: SupabaseCommandsState | null;
+        autoJoins: SupabaseAutoJoinsState | null;
+        migrationState: SupabaseMigrationState | null;
+        decryptFailures: number;
+      },
+      usedFallback = false
+    ) => {
+      const hasAnyDecoded = Boolean(
+        decoded.botSettings || decoded.commands || decoded.autoJoins || decoded.migrationState
+      );
+      if (decoded.decryptFailures > 0 && !hasAnyDecoded) {
+        this.lastStatePullFailed = true;
+        this.lastError = 'Failed to decrypt bot state row(s) from Supabase Vault.';
+        return {
+          ok: false,
+          tableReady: true,
+          botSettings: null,
+          commands: null,
+          autoJoins: null,
+          migrationState: null,
+        };
+      }
+      if (decoded.decryptFailures > 0) {
+        this.lastStatePullFailed = true;
+      } else {
+        this.lastStatePullFailed = false;
+        this.lastError = null;
+      }
+      this.incrementalStoreReady = true;
+      if (usedFallback) {
+        this.incrementalFallbackActive = true;
+        this.needsSqlSetup = false;
+      }
+      this.lastIncrementalSyncAt = Date.now();
+      return {
+        ok: true,
+        tableReady: true,
+        botSettings: decoded.botSettings,
+        commands: decoded.commands,
+        autoJoins: decoded.autoJoins,
+        migrationState: decoded.migrationState,
+      };
     };
 
     let lastErr: unknown = null;
@@ -1883,10 +1970,7 @@ export class SupabaseHybridVault {
           updated_at: string | number;
         }>('SELECT state_key, payload_enc, updated_at FROM alix_bot_state WHERE scope = $1', [cfg.scope]);
         const decoded = decodeStateRows(res.rows);
-        this.incrementalStoreReady = true;
-        this.lastIncrementalSyncAt = Date.now();
-        this.lastError = null;
-        return { ok: true, tableReady: true, ...decoded };
+        return finalizeDecodedState(decoded, false);
       } catch (err) {
         lastErr = err;
         this.lastError = sanitizeSupabaseError(err);
@@ -1905,10 +1989,7 @@ export class SupabaseHybridVault {
           );
           if (res.ok) {
             const decoded = decodeStateRows(Array.isArray(res.data) ? res.data : []);
-            this.incrementalStoreReady = true;
-            this.lastIncrementalSyncAt = Date.now();
-            this.lastError = null;
-            return { ok: true, tableReady: true, ...decoded };
+            return finalizeDecodedState(decoded, false);
           }
           if (res.missingTable) {
             this.useFallbackForState = true;
@@ -1935,16 +2016,12 @@ export class SupabaseHybridVault {
                 updated_at: r.updated_at,
               }));
             const decoded = decodeStateRows(mapped);
-            this.incrementalStoreReady = true;
-            this.incrementalFallbackActive = true;
-            this.needsSqlSetup = false;
-            this.lastIncrementalSyncAt = Date.now();
-            this.lastError = null;
-            return { ok: true, tableReady: true, ...decoded };
+            return finalizeDecodedState(decoded, true);
           }
           if (fbRes.missingTable) {
             this.incrementalStoreReady = false;
             this.needsSqlSetup = true;
+            this.lastStatePullFailed = false;
             return {
               ok: true,
               tableReady: false,
@@ -1964,6 +2041,7 @@ export class SupabaseHybridVault {
     if (lastErr) {
       this.lastError = sanitizeSupabaseError(lastErr);
     }
+    this.lastStatePullFailed = true;
     return {
       ok: false,
       tableReady: false,
@@ -1979,7 +2057,12 @@ export class SupabaseHybridVault {
   }
 
   public didLastPullFail(): boolean {
-    return this.lastAccountsPullFailed || this.lastClusterPullFailed;
+    return (
+      this.lastAccountsPullFailed ||
+      this.lastClusterPullFailed ||
+      this.lastSessionsPullFailed ||
+      this.lastStatePullFailed
+    );
   }
 
   public getStatus(env: NodeJS.ProcessEnv = process.env): SupabaseVaultStatus {

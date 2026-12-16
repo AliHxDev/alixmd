@@ -30,6 +30,8 @@ export const NODE_LOCAL_SETTING_KEYS = new Set<string>([
   'is_cluster_worker',
   'last_cluster_sync_at',
   'deleted_builtin_commands_v1',
+  'deleted_custom_commands_v1',
+  'deleted_categories_v1',
   'purged_all_except_menu_pair_v2',
   'unified_10_categories_v1',
   'reset_foreign_channel_jid_v3',
@@ -1100,8 +1102,13 @@ export class BotDatabase {
   public ensureCategory(name: string, description: string = ''): void {
     const clean = name.trim();
     if (!clean) return;
-    this.db.prepare('INSERT OR IGNORE INTO categories (name, description, created_at) VALUES (?, ?, ?)')
+    this.unmarkCategoryDeleted(clean);
+    const res = this.db
+      .prepare('INSERT OR IGNORE INTO categories (name, description, created_at) VALUES (?, ?, ?)')
       .run(clean, description || `${clean} commands`, Date.now());
+    if ((res.changes ?? 0) > 0) {
+      this.clusterConfigSyncHashCache = null;
+    }
   }
 
   public createCategory(name: string, description: string = ''): CategoryRecord {
@@ -1116,6 +1123,9 @@ export class BotDatabase {
     const now = Date.now();
     this.db.prepare('INSERT INTO categories (name, description, created_at) VALUES (?, ?, ?)')
       .run(clean, description.trim() || `${clean} commands`, now);
+    this.unmarkCategoryDeleted(clean);
+    this.invalidateCommandCache();
+    this.checkpointWal('PASSIVE');
     return { name: clean, description, created_at: now, command_count: 0 };
   }
 
@@ -1135,8 +1145,13 @@ export class BotDatabase {
     // Update categories table
     this.db.prepare('UPDATE categories SET name = ? WHERE name = ?').run(cleanNew, cleanOld);
     // Move existing commands to the renamed category
-    this.db.prepare('UPDATE dynamic_commands SET category = ? WHERE category = ?').run(cleanNew, cleanOld);
+    this.db.prepare('UPDATE dynamic_commands SET category = ?, updated_at = ? WHERE category = ?').run(cleanNew, Date.now(), cleanOld);
+    if (cleanOld.toLowerCase() !== cleanNew.toLowerCase()) {
+      this.markCategoryDeleted(cleanOld);
+    }
+    this.unmarkCategoryDeleted(cleanNew);
     this.invalidateCommandCache();
+    this.checkpointWal('PASSIVE');
   }
 
   public deleteCategory(name: string): void {
@@ -1146,8 +1161,12 @@ export class BotDatabase {
     if (check && check.cnt > 0) {
       throw new Error(`Cannot delete category "${clean}" because it contains ${check.cnt} command(s). Move or delete the commands first.`);
     }
-    this.db.prepare('DELETE FROM categories WHERE name = ?').run(clean);
+    const res = this.db.prepare('DELETE FROM categories WHERE name = ?').run(clean);
+    if ((res.changes ?? 0) > 0) {
+      this.markCategoryDeleted(clean);
+    }
     this.invalidateCommandCache();
+    this.checkpointWal('PASSIVE');
   }
 
   // --- Dynamic Commands ---
@@ -1272,6 +1291,7 @@ export class BotDatabase {
     );
 
     this.unmarkCommandDeleted(cleanName);
+    this.unmarkCustomCommandDeleted(cleanName);
     this.invalidateCommandCache();
     this.checkpointWal('PASSIVE');
     return this.getCommandByName(cleanName)!;
@@ -1351,6 +1371,16 @@ export class BotDatabase {
     );
 
     this.unmarkCommandDeleted(name);
+    this.unmarkCustomCommandDeleted(name);
+    if (existing.name && existing.name.toLowerCase() !== name) {
+      const oldClean = existing.name.toLowerCase().trim().replace(/^\./, '');
+      const oldIsBuiltIn = FEI_COMMANDS_CATALOG.some((c) => c.name.toLowerCase() === oldClean);
+      if (oldIsBuiltIn) {
+        this.markCommandDeleted(oldClean);
+      } else {
+        this.markCustomCommandDeleted(oldClean, now);
+      }
+    }
     this.invalidateCommandCache();
     this.checkpointWal('PASSIVE');
     return this.getCommandById(id)!;
@@ -1443,6 +1473,116 @@ export class BotDatabase {
     }
   }
 
+  private getDeletedCustomCommandsMap(): Map<string, number> {
+    const map = new Map<string, number>();
+    try {
+      const row = this.db
+        .prepare("SELECT value FROM bot_settings WHERE key = 'deleted_custom_commands_v1'")
+        .get() as { value?: string } | undefined;
+      if (row?.value) {
+        const parsed = JSON.parse(row.value);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            const clean = String(item?.name || '').toLowerCase().trim().replace(/^\./, '');
+            const ts = Number(item?.deletedAt || 0);
+            if (clean && !this.protectedCoreChannelCommands.has(clean)) {
+              const prev = map.get(clean) || 0;
+              if (ts >= prev) map.set(clean, ts);
+            }
+          }
+        }
+      }
+    } catch {}
+    return map;
+  }
+
+  private saveDeletedCustomCommandsMap(map: Map<string, number>): void {
+    const arr = Array.from(map.entries())
+      .map(([name, deletedAt]) => ({ name, deletedAt }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .slice(-500);
+    this.db
+      .prepare("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('deleted_custom_commands_v1', ?)")
+      .run(JSON.stringify(arr));
+    this.settingsCache = null;
+    this.clusterConfigSyncHashCache = null;
+  }
+
+  private markCustomCommandDeleted(name: string, deletedAt = Date.now()): void {
+    const clean = String(name || '').toLowerCase().trim().replace(/^\./, '');
+    if (!clean || this.protectedCoreChannelCommands.has(clean)) return;
+    const map = this.getDeletedCustomCommandsMap();
+    const prev = map.get(clean) || 0;
+    if (deletedAt >= prev) {
+      map.set(clean, deletedAt);
+      this.saveDeletedCustomCommandsMap(map);
+    }
+  }
+
+  private unmarkCustomCommandDeleted(name: string): void {
+    const clean = String(name || '').toLowerCase().trim().replace(/^\./, '');
+    if (!clean) return;
+    const map = this.getDeletedCustomCommandsMap();
+    if (map.delete(clean)) {
+      this.saveDeletedCustomCommandsMap(map);
+    }
+  }
+
+  private getDeletedCategoriesMap(): Map<string, number> {
+    const map = new Map<string, number>();
+    try {
+      const row = this.db
+        .prepare("SELECT value FROM bot_settings WHERE key = 'deleted_categories_v1'")
+        .get() as { value?: string } | undefined;
+      if (row?.value) {
+        const parsed = JSON.parse(row.value);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            const clean = String(item?.name || '').trim().toLowerCase();
+            const ts = Number(item?.deletedAt || 0);
+            if (clean) {
+              const prev = map.get(clean) || 0;
+              if (ts >= prev) map.set(clean, ts);
+            }
+          }
+        }
+      }
+    } catch {}
+    return map;
+  }
+
+  private saveDeletedCategoriesMap(map: Map<string, number>): void {
+    const arr = Array.from(map.entries())
+      .map(([name, deletedAt]) => ({ name, deletedAt }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .slice(-200);
+    this.db
+      .prepare("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('deleted_categories_v1', ?)")
+      .run(JSON.stringify(arr));
+    this.settingsCache = null;
+    this.clusterConfigSyncHashCache = null;
+  }
+
+  private markCategoryDeleted(name: string, deletedAt = Date.now()): void {
+    const clean = String(name || '').trim().toLowerCase();
+    if (!clean) return;
+    const map = this.getDeletedCategoriesMap();
+    const prev = map.get(clean) || 0;
+    if (deletedAt >= prev) {
+      map.set(clean, deletedAt);
+      this.saveDeletedCategoriesMap(map);
+    }
+  }
+
+  private unmarkCategoryDeleted(name: string): void {
+    const clean = String(name || '').trim().toLowerCase();
+    if (!clean) return;
+    const map = this.getDeletedCategoriesMap();
+    if (map.delete(clean)) {
+      this.saveDeletedCategoriesMap(map);
+    }
+  }
+
   public deleteCommand(id: number): boolean {
     const existing = this.getCommandById(id);
     const stmt = this.db.prepare('DELETE FROM dynamic_commands WHERE id = ?');
@@ -1451,12 +1591,16 @@ export class BotDatabase {
     if (deleted && existing?.name) {
       // If this command is part of the built-in catalog, record its deletion permanently
       // so seedDefaultCommands() and folderCommandExecutor never auto-restore or execute it.
+      // Also record deleted custom/JS commands with a timestamp so stale Vault snapshots never resurrect them.
       const cleanName = existing.name.toLowerCase().trim().replace(/^\./, '');
       const isCatalogBuiltIn = FEI_COMMANDS_CATALOG.some(
         (c) => c.name.toLowerCase() === cleanName
       );
       if (isCatalogBuiltIn || existing.is_js === 0) {
         this.markCommandDeleted(cleanName);
+      }
+      if (!isCatalogBuiltIn) {
+        this.markCustomCommandDeleted(cleanName, Date.now());
       }
     }
     this.invalidateCommandCache();
@@ -1475,7 +1619,7 @@ export class BotDatabase {
   /**
    * Exports all user-created / modified dynamic commands (JS plugins, custom template commands,
    * disabled built-in commands, and customized built-in commands), custom categories, and deleted
-   * built-in command names so they can be mirrored to the encrypted Cloud Vault and survive
+   * command/category tombstones so they can be mirrored to the encrypted Cloud Vault and survive
    * ephemeral container restarts/redeploys permanently.
    */
   public getCommandPersistenceSnapshot(): {
@@ -1493,6 +1637,8 @@ export class BotDatabase {
       updated_at: number;
     }>;
     deletedBuiltInCommands: string[];
+    deletedCustomCommands: Array<{ name: string; deletedAt: number }>;
+    deletedCategories: Array<{ name: string; deletedAt: number }>;
     customCategories: Array<{ name: string; description: string; created_at: number }>;
   } {
     const catalogByLower = new Map(
@@ -1539,17 +1685,26 @@ export class BotDatabase {
       created_at: cat.created_at || Date.now(),
     }));
 
+    const deletedCustomCommands = Array.from(this.getDeletedCustomCommandsMap().entries())
+      .map(([name, deletedAt]) => ({ name, deletedAt }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const deletedCategories = Array.from(this.getDeletedCategoriesMap().entries())
+      .map(([name, deletedAt]) => ({ name, deletedAt }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
     return {
       customCommands,
       deletedBuiltInCommands: this.getDeletedCommandNames(),
+      deletedCustomCommands,
+      deletedCategories,
       customCategories,
     };
   }
 
   /**
-   * Restores user-created/modified commands, custom categories, and deleted built-in commands
-   * from a Cloud Vault snapshot so commands added or deleted in the Admin Panel never vanish
-   * or come back after a container restart or redeploy.
+   * Restores user-created/modified commands, custom categories, and deleted command/category
+   * tombstones from a Cloud Vault snapshot so commands added, edited, or deleted in the Admin Panel
+   * never vanish or resurrect after a container restart or redeploy.
    */
   public restoreCommandPersistenceSnapshot(
     snapshot: {
@@ -1567,6 +1722,8 @@ export class BotDatabase {
         updated_at?: number;
       }>;
       deletedBuiltInCommands?: string[];
+      deletedCustomCommands?: Array<{ name: string; deletedAt?: number }>;
+      deletedCategories?: Array<{ name: string; deletedAt?: number }>;
       customCategories?: Array<{ name: string; description?: string; created_at?: number }>;
     },
     options: { replaceCustomCommands?: boolean; replaceDeletedBuiltIns?: boolean } = {}
@@ -1578,20 +1735,81 @@ export class BotDatabase {
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      // 1. Restore custom categories
+      // 0. Merge category deletion tombstones first
+      const deletedCategoriesMap = replaceDeleted
+        ? new Map<string, number>()
+        : this.getDeletedCategoriesMap();
+      if (Array.isArray(snapshot.deletedCategories)) {
+        for (const item of snapshot.deletedCategories) {
+          const clean = String(item?.name || '').trim().toLowerCase();
+          const ts = Number(item?.deletedAt || 0);
+          if (!clean) continue;
+          const prev = deletedCategoriesMap.get(clean) || 0;
+          if (ts >= prev) deletedCategoriesMap.set(clean, ts);
+        }
+        const delEmptyCatStmt = this.db.prepare(
+          `DELETE FROM categories
+           WHERE LOWER(name) = ?
+             AND NOT EXISTS (SELECT 1 FROM dynamic_commands WHERE LOWER(category) = ?)`
+        );
+        for (const cleanCat of deletedCategoriesMap.keys()) {
+          delEmptyCatStmt.run(cleanCat, cleanCat);
+        }
+      }
+
+      // 1. Restore custom categories (ignoring ones deleted more recently than created_at)
       if (Array.isArray(snapshot.customCategories)) {
         const insCat = this.db.prepare(
           'INSERT OR IGNORE INTO categories (name, description, created_at) VALUES (?, ?, ?)'
         );
         for (const cat of snapshot.customCategories) {
           const clean = String(cat?.name || '').trim();
-          if (clean) {
-            insCat.run(clean, String(cat.description || `${clean} commands`), cat.created_at || now);
+          if (!clean) continue;
+          const lower = clean.toLowerCase();
+          const deletedAt = deletedCategoriesMap.get(lower) || 0;
+          const createdAt = Number(cat.created_at || 0);
+          if (deletedAt > 0 && deletedAt >= createdAt) continue;
+          if (deletedAt > 0 && createdAt > deletedAt) {
+            deletedCategoriesMap.delete(lower);
           }
+          insCat.run(clean, String(cat.description || `${clean} commands`), createdAt || now);
+        }
+      }
+      this.saveDeletedCategoriesMap(deletedCategoriesMap);
+
+      // 2. Apply deleted custom command tombstones BEFORE restoring customCommands
+      const deletedCustomMap = replaceDeleted
+        ? new Map<string, number>()
+        : this.getDeletedCustomCommandsMap();
+      if (Array.isArray(snapshot.deletedCustomCommands)) {
+        for (const item of snapshot.deletedCustomCommands) {
+          const clean = String(item?.name || '').toLowerCase().trim().replace(/^\./, '');
+          const ts = Number(item?.deletedAt || 0);
+          if (!clean || this.protectedCoreChannelCommands.has(clean)) continue;
+          const prev = deletedCustomMap.get(clean) || 0;
+          if (ts >= prev) deletedCustomMap.set(clean, ts);
+        }
+      }
+      const catalogSet = new Set(FEI_COMMANDS_CATALOG.map((c) => c.name.toLowerCase()));
+      const delCustomStmt = this.db.prepare('DELETE FROM dynamic_commands WHERE LOWER(name) = ?');
+      const existingRowsForTombstone = this.db
+        .prepare('SELECT LOWER(name) as lname, updated_at, created_at FROM dynamic_commands')
+        .all() as unknown as Array<{ lname: string; updated_at: number; created_at: number }>;
+      const existingTsByName = new Map<string, number>();
+      for (const r of existingRowsForTombstone) {
+        existingTsByName.set(r.lname, Math.max(Number(r.updated_at || 0), Number(r.created_at || 0)));
+      }
+      for (const [delName, delTs] of Array.from(deletedCustomMap.entries())) {
+        if (catalogSet.has(delName)) continue;
+        const localTs = existingTsByName.get(delName) || 0;
+        if (localTs > 0 && localTs > delTs) {
+          deletedCustomMap.delete(delName);
+        } else if (delTs > 0) {
+          delCustomStmt.run(delName);
         }
       }
 
-      // 2. Apply deleted built-in commands (authoritative replace during cluster sync, merge on boot restore)
+      // 3. Apply deleted built-in commands (authoritative replace when replaceDeleted=true, safe merge otherwise)
       if (Array.isArray(snapshot.deletedBuiltInCommands)) {
         const mergedDeleted = replaceDeleted
           ? new Set<string>()
@@ -1600,6 +1818,16 @@ export class BotDatabase {
           const clean = String(rawName || '').toLowerCase().trim().replace(/^\./, '');
           if (clean) mergedDeleted.add(clean);
         }
+        // If incoming snapshot explicitly includes an active/modified built-in command in customCommands,
+        // honor its existence instead of letting stale deletion tombstones erase it.
+        if (Array.isArray(snapshot.customCommands)) {
+          for (const c of snapshot.customCommands) {
+            const cName = String(c?.name || '').toLowerCase().trim().replace(/^\./, '');
+            if (cName && mergedDeleted.has(cName) && replaceCustom) {
+              mergedDeleted.delete(cName);
+            }
+          }
+        }
         const delStmt = this.db.prepare('DELETE FROM dynamic_commands WHERE LOWER(name) = ?');
         for (const delName of mergedDeleted) {
           delStmt.run(delName);
@@ -1607,7 +1835,7 @@ export class BotDatabase {
         this.saveDeletedCommandNamesSet(mergedDeleted);
       }
 
-      // 3. Upsert custom / modified commands
+      // 4. Upsert custom / modified commands
       if (Array.isArray(snapshot.customCommands)) {
         const deletedSet = this.getDeletedCommandNamesSet();
         const incomingNames = new Set(
@@ -1713,6 +1941,15 @@ export class BotDatabase {
           const cleanName = String(cmd?.name || '').toLowerCase().trim().replace(/^\./, '');
           if (!cleanName || deletedSet.has(cleanName)) continue;
 
+          const incomingUpdated = Math.max(Number(cmd.updated_at || 0), Number(cmd.created_at || 0));
+          const customDeletedAt = deletedCustomMap.get(cleanName) || 0;
+          if (!replaceCustom && customDeletedAt > 0 && customDeletedAt >= incomingUpdated) {
+            continue;
+          }
+          if (customDeletedAt > 0 && (replaceCustom || incomingUpdated > customDeletedAt)) {
+            deletedCustomMap.delete(cleanName);
+          }
+
           const cat = String(cmd.category || 'General').trim() || 'General';
           insCat.run(cat, `${cat} commands`, now);
 
@@ -1738,8 +1975,8 @@ export class BotDatabase {
           } else {
             const isExistingStub =
               existing.is_js === 0 && /^╭━━〔 .*? 〕━━┈⊷/.test(String(existing.response || '').trim());
-            const incomingUpdated = Number(cmd.updated_at || 0);
-            if (replaceCustom || isExistingStub || incomingUpdated >= Number(existing.updated_at || 0)) {
+            const existingTs = Number(existing.updated_at || 0);
+            if (replaceCustom || isExistingStub || existingTs === 0 || incomingUpdated > existingTs) {
               updateStmt.run(
                 String(cmd.description || ''),
                 cat,
@@ -1757,6 +1994,7 @@ export class BotDatabase {
         }
       }
 
+      this.saveDeletedCustomCommandsMap(deletedCustomMap);
       this.db.exec('COMMIT');
     } catch (err) {
       try {
@@ -1798,6 +2036,8 @@ export class BotDatabase {
           is_js: c.is_js,
         })),
       deletedBuiltInCommands: [...cmdSnap.deletedBuiltInCommands].sort(),
+      deletedCustomCommands: [...cmdSnap.deletedCustomCommands].sort((a, b) => a.name.localeCompare(b.name)),
+      deletedCategories: [...cmdSnap.deletedCategories].sort((a, b) => a.name.localeCompare(b.name)),
       customCategories: [...cmdSnap.customCategories]
         .sort((a, b) => a.name.localeCompare(b.name))
         .map((cat) => ({ name: cat.name, description: cat.description })),
@@ -3669,6 +3909,8 @@ export class BotDatabase {
       updated_at: number;
     }>;
     deletedBuiltInCommands: string[];
+    deletedCustomCommands?: Array<{ name: string; deletedAt: number }>;
+    deletedCategories?: Array<{ name: string; deletedAt: number }>;
     customCategories: Array<{ name: string; description: string }>;
     workerVaults: Record<
       string,
@@ -3690,6 +3932,8 @@ export class BotDatabase {
       autoJoins: this.getAutoJoinPersistenceSnapshot(),
       customCommands: cmdSnap.customCommands,
       deletedBuiltInCommands: cmdSnap.deletedBuiltInCommands,
+      deletedCustomCommands: cmdSnap.deletedCustomCommands,
+      deletedCategories: cmdSnap.deletedCategories,
       customCategories: cmdSnap.customCategories,
       workerVaults: this.getAllWorkerVaultBackups(),
       ...(sessions && Object.keys(sessions).length > 0 ? { sessions } : {}),
@@ -3723,6 +3967,8 @@ export class BotDatabase {
       updated_at?: number;
     }>;
     deletedBuiltInCommands?: string[];
+    deletedCustomCommands?: Array<{ name: string; deletedAt?: number }>;
+    deletedCategories?: Array<{ name: string; deletedAt?: number }>;
     customCategories?: Array<{ name: string; description?: string }>;
     workerVaults?: Record<string, any>;
   }): {
@@ -3748,11 +3994,15 @@ export class BotDatabase {
     if (
       Array.isArray(backup?.customCommands) ||
       Array.isArray(backup?.deletedBuiltInCommands) ||
+      Array.isArray(backup?.deletedCustomCommands) ||
+      Array.isArray(backup?.deletedCategories) ||
       Array.isArray(backup?.customCategories)
     ) {
       this.restoreCommandPersistenceSnapshot({
         customCommands: backup.customCommands,
         deletedBuiltInCommands: backup.deletedBuiltInCommands,
+        deletedCustomCommands: backup.deletedCustomCommands,
+        deletedCategories: backup.deletedCategories,
         customCategories: backup.customCategories,
       });
       restoredCommands = Array.isArray(backup.customCommands) ? backup.customCommands.length : 0;

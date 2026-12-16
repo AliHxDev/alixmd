@@ -559,6 +559,96 @@ test('Zero-SQL PGRST205 fallback transparently stores WhatsApp sessions, worker 
   assert.equal(Object.keys(workerAfterDel.sessions).length, 0);
 });
 
+test('SupabaseHybridVault marks pull failed on decryption errors and supports SESSION_ENCRYPTION_KEY across redeploys', async () => {
+  const { encryptSupabaseRowPayload, decryptSupabaseRowPayload } = await import('./supabaseVault');
+
+  const envWithSessionEncKey = {
+    SESSION_ENCRYPTION_KEY: 'github-vault-shared-key',
+    SUPABASE_URL: 'https://testproj.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-test-key',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const wrongEnv = {
+    SESSION_ENCRYPTION_KEY: 'wrong-key-after-edit',
+    ADMIN_PASSWORD: 'different-password',
+    SUPABASE_URL: 'https://testproj.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'wrong-service-key',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const encSession = encryptSupabaseRowPayload(
+    {
+      phone: '923001112233',
+      role: 'primary',
+      files: { 'creds.json': '{"registered":true}' },
+      updatedAt: 5000,
+    },
+    envWithSessionEncKey
+  );
+  assert.ok(decryptSupabaseRowPayload(encSession, envWithSessionEncKey));
+
+  const encState = encryptSupabaseRowPayload(
+    {
+      customCommands: [],
+      deletedBuiltInCommands: [],
+      deletedCustomCommands: [{ name: 'oldcmd', deletedAt: 4000 }],
+      customCategories: [],
+      updatedAt: 5000,
+    },
+    envWithSessionEncKey
+  );
+
+  const svc = new SupabaseHybridVault();
+  (svc as any).restRequest = async (_cfg: any, relPath: string) => {
+    if (relPath.startsWith('alix_wa_sessions')) {
+      return {
+        ok: true,
+        status: 200,
+        data: [
+          {
+            phone: '923001112233',
+            role: 'primary',
+            user_jid: '923001112233@s.whatsapp.net',
+            payload_enc: encSession,
+            updated_at: 5000,
+          },
+        ],
+        missingTable: false,
+        errorText: '',
+      };
+    }
+    if (relPath.startsWith('alix_bot_state')) {
+      return {
+        ok: true,
+        status: 200,
+        data: [{ state_key: 'commands_snapshot', payload_enc: encState, updated_at: 5000 }],
+        missingTable: false,
+        errorText: '',
+      };
+    }
+    return { ok: false, status: 404, data: null, missingTable: true, errorText: 'not found' };
+  };
+
+  // Mismatched secret must NOT silently return ok=true with 0 sessions/state
+  const failedSessPull = await svc.pullNodeSessions('primary', wrongEnv);
+  assert.equal(failedSessPull.ok, false);
+  assert.equal(svc.didLastPullFail(), true);
+
+  const failedStatePull = await svc.pullAllBotStateRows(wrongEnv);
+  assert.equal(failedStatePull.ok, false);
+  assert.equal(svc.didLastPullFail(), true);
+
+  // Matching SESSION_ENCRYPTION_KEY clears pull failure flags and decodes tombstones
+  const okSessPull = await svc.pullNodeSessions('primary', envWithSessionEncKey);
+  assert.equal(okSessPull.ok, true);
+  assert.ok(okSessPull.sessions['923001112233']);
+
+  const okStatePull = await svc.pullAllBotStateRows(envWithSessionEncKey);
+  assert.equal(okStatePull.ok, true);
+  assert.deepEqual(okStatePull.commands?.deletedCustomCommands, [{ name: 'oldcmd', deletedAt: 4000 }]);
+  assert.equal(svc.didLastPullFail(), false);
+});
+
+
 
 
 
