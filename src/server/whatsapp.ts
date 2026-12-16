@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'module';
 import pino from 'pino';
 import axios from 'axios';
@@ -62,6 +63,7 @@ import {
   invalidateGroupMetadataCache,
   trimGroupMetadataCache,
   getCachedGroupMetadata,
+  refreshGroupMetadataCache,
   primeGroupMetadataCache,
   patchGroupMetadataCache,
   patchGroupMetadataParticipantsCache,
@@ -295,6 +297,8 @@ import {
   evaluateLocalSessionConnectionStatus,
   evaluateMissingDiskSecondaryRecovery,
   evaluateClusterRoleFromDiscovery,
+  collectGroupParticipantLidPnPairs,
+  planVaultSessionFileWrites,
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 import { keepAliveService, isPlaceholderUrl } from './keepAlive.ts';
@@ -323,6 +327,70 @@ try {
 }
 
 export type CompanionMode = 'android' | 'smb_android' | 'chrome';
+
+const groupSendQueueAls = new AsyncLocalStorage<Set<string>>();
+const groupSendTailBySocket = new WeakMap<object, Map<string, Promise<void>>>();
+
+async function withSerializedGroupSend<T>(
+  sock: object,
+  jid: string,
+  task: () => Promise<T>
+): Promise<T> {
+  if (!jid || !jid.endsWith('@g.us')) {
+    return await task();
+  }
+  const activeSet = groupSendQueueAls.getStore();
+  if (activeSet && activeSet.has(jid)) {
+    return await task();
+  }
+  let perGroupMap = groupSendTailBySocket.get(sock);
+  if (!perGroupMap) {
+    perGroupMap = new Map<string, Promise<void>>();
+    groupSendTailBySocket.set(sock, perGroupMap);
+  }
+  const prevTail = perGroupMap.get(jid) || Promise.resolve();
+  let releaseCurrent!: () => void;
+  const currentSlot = new Promise<void>((resolve) => {
+    releaseCurrent = resolve;
+  });
+  const nextTail = prevTail.catch(() => {}).then(() => currentSlot);
+  perGroupMap.set(jid, nextTail);
+
+  try {
+    await prevTail.catch(() => {});
+    const nextSet = new Set(activeSet || []);
+    nextSet.add(jid);
+    return await groupSendQueueAls.run(nextSet, task);
+  } finally {
+    releaseCurrent();
+    if (perGroupMap.get(jid) === nextTail) {
+      perGroupMap.delete(jid);
+    }
+  }
+}
+
+function readLocalAuthDirSnapshot(dirPath: string): {
+  localFiles: Record<string, string>;
+  localCredsMtimeMs: number;
+} {
+  const localFiles: Record<string, string> = {};
+  let localCredsMtimeMs = 0;
+  try {
+    if (fs.existsSync(dirPath)) {
+      for (const f of fs.readdirSync(dirPath)) {
+        if (!f.endsWith('.json')) continue;
+        const fullPath = path.join(dirPath, f);
+        try {
+          localFiles[f] = fs.readFileSync(fullPath, 'utf-8');
+          if (f === 'creds.json') {
+            localCredsMtimeMs = fs.statSync(fullPath).mtimeMs || 0;
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+  return { localFiles, localCredsMtimeMs };
+}
 
 const COMPANION_MODE_FILE = 'companion_mode.json';
 
@@ -2546,15 +2614,18 @@ class WhatsAppService {
             if (targetRole === 'primary') {
               const primaryAlreadyExists = this.hasRegisteredSession();
               fs.mkdirSync(this.sessionDir, { recursive: true });
+              const { localFiles, localCredsMtimeMs } = readLocalAuthDirSnapshot(this.sessionDir);
+              const writePlan = planVaultSessionFileWrites({
+                localFiles,
+                localCredsMtimeMs,
+                vaultFiles: entry.files,
+                vaultUpdatedAt: entry.updatedAt,
+                isLocalCredsValid: primaryAlreadyExists,
+              });
               let wroteAny = false;
-              for (const [fname, content] of Object.entries(entry.files)) {
-                if (fname.endsWith('.json') && typeof content === 'string') {
-                  const destPath = path.join(this.sessionDir, fname);
-                  if (!primaryAlreadyExists || !fs.existsSync(destPath)) {
-                    fs.writeFileSync(destPath, content, 'utf-8');
-                    wroteAny = true;
-                  }
-                }
+              for (const fileItem of writePlan.filesToWrite) {
+                fs.writeFileSync(path.join(this.sessionDir, fileItem.fileName), fileItem.content, 'utf-8');
+                wroteAny = true;
               }
               botDb.saveSessionAuthFilesBatch(cleanPhone, entry.files);
               this.phoneNumber = cleanPhone;
@@ -2586,15 +2657,18 @@ class WhatsAppService {
                 }
               }
               fs.mkdirSync(secDir, { recursive: true });
+              const { localFiles, localCredsMtimeMs } = readLocalAuthDirSnapshot(secDir);
+              const writePlan = planVaultSessionFileWrites({
+                localFiles,
+                localCredsMtimeMs,
+                vaultFiles: entry.files,
+                vaultUpdatedAt: entry.updatedAt,
+                isLocalCredsValid: localSecValid,
+              });
               let wroteAnySec = false;
-              for (const [fname, content] of Object.entries(entry.files)) {
-                if (fname.endsWith('.json') && typeof content === 'string') {
-                  const destPath = path.join(secDir, fname);
-                  if (!localSecValid || !fs.existsSync(destPath)) {
-                    fs.writeFileSync(destPath, content, 'utf-8');
-                    wroteAnySec = true;
-                  }
-                }
+              for (const fileItem of writePlan.filesToWrite) {
+                fs.writeFileSync(path.join(secDir, fileItem.fileName), fileItem.content, 'utf-8');
+                wroteAnySec = true;
               }
               botDb.saveSessionAuthFilesBatch(cleanPhone, entry.files);
               botDb.saveSessionBackup({
@@ -2705,17 +2779,20 @@ class WhatsAppService {
             if (targetRole === 'primary') {
               const primaryAlreadyExists = this.hasRegisteredSession();
               fs.mkdirSync(this.sessionDir, { recursive: true });
+              const { localFiles, localCredsMtimeMs } = readLocalAuthDirSnapshot(this.sessionDir);
+              const writePlan = planVaultSessionFileWrites({
+                localFiles,
+                localCredsMtimeMs,
+                vaultFiles: entry.files,
+                vaultUpdatedAt: entry.updatedAt,
+                isLocalCredsValid: primaryAlreadyExists,
+              });
               let wroteAnyPrimaryFile = false;
-              for (const [fname, content] of Object.entries(entry.files)) {
-                if (fname.endsWith('.json') && typeof content === 'string') {
-                  const destPath = path.join(this.sessionDir, fname);
-                  if (!primaryAlreadyExists || !fs.existsSync(destPath)) {
-                    fs.writeFileSync(destPath, content, 'utf-8');
-                    wroteAnyPrimaryFile = true;
-                  }
-                }
+              for (const fileItem of writePlan.filesToWrite) {
+                fs.writeFileSync(path.join(this.sessionDir, fileItem.fileName), fileItem.content, 'utf-8');
+                wroteAnyPrimaryFile = true;
               }
-              if (!primaryAlreadyExists) {
+              if (!primaryAlreadyExists || writePlan.vaultIsFresher) {
                 botDb.saveSessionAuthFilesBatch(cleanPhone, entry.files);
                 this.phoneNumber = cleanPhone;
                 this.userJid = entry.userJid || `${cleanPhone}@s.whatsapp.net`;
@@ -2751,17 +2828,20 @@ class WhatsAppService {
                 }
               }
               fs.mkdirSync(secDir, { recursive: true });
+              const { localFiles, localCredsMtimeMs } = readLocalAuthDirSnapshot(secDir);
+              const writePlan = planVaultSessionFileWrites({
+                localFiles,
+                localCredsMtimeMs,
+                vaultFiles: entry.files,
+                vaultUpdatedAt: entry.updatedAt,
+                isLocalCredsValid: localSecValid,
+              });
               let wroteAnySecFile = false;
-              for (const [fname, content] of Object.entries(entry.files)) {
-                if (fname.endsWith('.json') && typeof content === 'string') {
-                  const destPath = path.join(secDir, fname);
-                  if (!localSecValid || !fs.existsSync(destPath)) {
-                    fs.writeFileSync(destPath, content, 'utf-8');
-                    wroteAnySecFile = true;
-                  }
-                }
+              for (const fileItem of writePlan.filesToWrite) {
+                fs.writeFileSync(path.join(secDir, fileItem.fileName), fileItem.content, 'utf-8');
+                wroteAnySecFile = true;
               }
-              if (!localSecValid) {
+              if (!localSecValid || writePlan.vaultIsFresher) {
                 botDb.saveSessionAuthFilesBatch(cleanPhone, entry.files);
                 botDb.saveSessionBackup({
                   sessionId: cleanPhone,
@@ -4018,20 +4098,29 @@ class WhatsAppService {
               connectingSecondaryPhones: this.secondaryConnectingSince.keys(),
               reconnectTimerPhones: this.secondaryReconnectTimers.keys(),
               primaryPhone: this.phoneNumber,
-              maxToRecover: 2,
+              maxToRecover: 6,
             });
-            for (const missingPhone of missingSecondaries) {
+            missingSecondaries.forEach((missingPhone, idx) => {
               const secDir = path.join(this.secondarySessionsRoot, missingPhone);
               if (fs.existsSync(path.join(secDir, 'creds.json'))) {
-                this.addLog(
-                  `Watchdog auto-reconnecting offline paired user +${missingPhone}...`,
-                  'info'
-                );
-                this.finalizeSecondarySessionAfterPairing(secDir, missingPhone, 'Pairing Code', {
-                  isRestore: true,
-                }).catch(() => {});
+                const launch = () => {
+                  if (this.isShuttingDown || this.secondarySessions.has(missingPhone)) return;
+                  this.addLog(
+                    `Watchdog auto-reconnecting offline paired user +${missingPhone}...`,
+                    'info'
+                  );
+                  this.finalizeSecondarySessionAfterPairing(secDir, missingPhone, 'Pairing Code', {
+                    isRestore: true,
+                  }).catch(() => {});
+                };
+                if (idx === 0) {
+                  launch();
+                } else {
+                  const staggerTimer = setTimeout(launch, idx * 600);
+                  if (staggerTimer.unref) staggerTimer.unref();
+                }
               }
-            }
+            });
           } catch {}
         }
 
@@ -4882,16 +4971,21 @@ class WhatsAppService {
       if (targetRole === 'primary') {
         const primaryAlreadyExists = this.hasRegisteredSession();
         fs.mkdirSync(this.sessionDir, { recursive: true });
+        const { localFiles, localCredsMtimeMs } = readLocalAuthDirSnapshot(this.sessionDir);
+        const writePlan = planVaultSessionFileWrites({
+          localFiles,
+          localCredsMtimeMs,
+          vaultFiles: entry.files,
+          vaultUpdatedAt: entry.updatedAt,
+          isLocalCredsValid: primaryAlreadyExists,
+        });
         let wroteAnyPrimaryFile = false;
-        for (const [fname, content] of Object.entries(entry.files)) {
-          if (fname.endsWith('.json') && typeof content === 'string') {
-            const destPath = path.join(this.sessionDir, fname);
-            if (!primaryAlreadyExists || !fs.existsSync(destPath)) {
-              fs.writeFileSync(destPath, content, 'utf-8');
-              wroteAnyPrimaryFile = true;
-            }
-            botDb.saveSessionAuthFile(cleanPhone, fname, content);
-          }
+        for (const fileItem of writePlan.filesToWrite) {
+          fs.writeFileSync(path.join(this.sessionDir, fileItem.fileName), fileItem.content, 'utf-8');
+          wroteAnyPrimaryFile = true;
+        }
+        if (!primaryAlreadyExists || writePlan.vaultIsFresher || wroteAnyPrimaryFile) {
+          botDb.saveSessionAuthFilesBatch(cleanPhone, entry.files);
         }
         this.phoneNumber = cleanPhone;
         this.userJid = entry.userJid || `${cleanPhone}@s.whatsapp.net`;
@@ -4931,31 +5025,43 @@ class WhatsAppService {
             localSecValid = false;
           }
         }
-        if ((!localSecValid || !fs.existsSync(secCredsPath)) && !alreadyActive) {
+        if (!alreadyActive) {
           fs.mkdirSync(secDir, { recursive: true });
-          for (const [fname, content] of Object.entries(entry.files)) {
-            if (fname.endsWith('.json') && typeof content === 'string') {
-              fs.writeFileSync(path.join(secDir, fname), content, 'utf-8');
-              botDb.saveSessionAuthFile(cleanPhone, fname, content);
-            }
+          const { localFiles, localCredsMtimeMs } = readLocalAuthDirSnapshot(secDir);
+          const writePlan = planVaultSessionFileWrites({
+            localFiles,
+            localCredsMtimeMs,
+            vaultFiles: entry.files,
+            vaultUpdatedAt: entry.updatedAt,
+            isLocalCredsValid: localSecValid,
+          });
+          let wroteAnySecFile = false;
+          for (const fileItem of writePlan.filesToWrite) {
+            fs.writeFileSync(path.join(secDir, fileItem.fileName), fileItem.content, 'utf-8');
+            wroteAnySecFile = true;
           }
-          applyTenantBindingForPhone(secDir, cleanPhone);
-          botDb.saveSessionBackup({
-            sessionId: cleanPhone,
-            phoneNumber: cleanPhone,
-            userJid: entry.userJid || `${cleanPhone}@s.whatsapp.net`,
-            credsJson: entry.files['creds.json'],
-            sessionString: 'ALIXMD~' + Buffer.from(entry.files['creds.json']).toString('base64'),
-            connectedAt: entry.updatedAt || Date.now(),
-          });
-          botDb.upsertConnectedAccount({
-            phoneNumber: cleanPhone,
-            userJid: entry.userJid || `${cleanPhone}@s.whatsapp.net`,
-            status: 'active',
-          });
-          restoredCount++;
+          if (!localSecValid || writePlan.vaultIsFresher || wroteAnySecFile) {
+            botDb.saveSessionAuthFilesBatch(cleanPhone, entry.files);
+            applyTenantBindingForPhone(secDir, cleanPhone);
+            botDb.saveSessionBackup({
+              sessionId: cleanPhone,
+              phoneNumber: cleanPhone,
+              userJid: entry.userJid || `${cleanPhone}@s.whatsapp.net`,
+              credsJson: entry.files['creds.json'],
+              sessionString: 'ALIXMD~' + Buffer.from(entry.files['creds.json']).toString('base64'),
+              connectedAt: entry.updatedAt || Date.now(),
+            });
+            botDb.upsertConnectedAccount({
+              phoneNumber: cleanPhone,
+              userJid: entry.userJid || `${cleanPhone}@s.whatsapp.net`,
+              status: 'active',
+            });
+          }
+          if (!localSecValid || wroteAnySecFile) {
+            restoredCount++;
+          }
 
-          if (autoConnect && !this.isShuttingDown) {
+          if (autoConnect && !this.isShuttingDown && (!localSecValid || !fs.existsSync(secCredsPath) || writePlan.vaultIsFresher)) {
             secondaryOffset++;
             const delayMs = 1000 * secondaryOffset;
             const t = setTimeout(() => {
@@ -7285,7 +7391,8 @@ class WhatsAppService {
             Promise.resolve(
               sock.relayMessage(remoteJid, waMsg.message!, {
                 messageId: waMsg.key.id!,
-              })
+                useCachedGroupMetadata: true,
+              } as any)
             ),
             15_000,
             'Cached banner relay timed out'
@@ -7303,10 +7410,34 @@ class WhatsAppService {
       ...(options.contextInfo ? { contextInfo: options.contextInfo } : {}),
       ...(options.mentions && options.mentions.length > 0 ? { mentions: options.mentions } : {}),
     };
+    try {
+      return await withTimeout(
+        sock.sendMessage(remoteJid, fallbackPayload, options.quoted ? { quoted: options.quoted } : undefined),
+        20_000,
+        'Image reply timed out'
+      );
+    } catch {
+      if (options.quoted) {
+        try {
+          return await withTimeout(
+            sock.sendMessage(remoteJid, fallbackPayload),
+            20_000,
+            'Image reply unquoted timed out'
+          );
+        } catch {}
+      }
+    }
+
+    const plainTextFallback: any = {
+      text: options.caption,
+      linkPreview: null,
+      ...(options.contextInfo ? { contextInfo: options.contextInfo } : {}),
+      ...(options.mentions && options.mentions.length > 0 ? { mentions: options.mentions } : {}),
+    };
     return await withTimeout(
-      sock.sendMessage(remoteJid, fallbackPayload, options.quoted ? { quoted: options.quoted } : undefined),
-      20_000,
-      'Image reply timed out'
+      sock.sendMessage(remoteJid, plainTextFallback),
+      15_000,
+      'Text reply fallback timed out'
     );
   }
 
@@ -7507,11 +7638,9 @@ class WhatsAppService {
     }
     let channelName = (tenantBrand.channelName || tenantBrand.botName || 'Official WhatsApp Channel').trim();
 
+    // Strictly read-only metadata resolution ONLY: NEVER auto-follow any Bot Creator's channel
+    // on any socket so creator-added links never auto-join members or Main Owner sessions.
     if (channelJid && channelJid.endsWith('@newsletter')) {
-      // Strictly follow ONLY on the tenant's own socket in the background (never block reply)
-      if (sock) {
-        void this.followNewsletterJidOnSocket(sock, channelJid).catch(() => {});
-      }
       return { channelJid, channelName, channelUrl };
     }
     if (!channelUrl) {
@@ -7528,9 +7657,6 @@ class WhatsAppService {
       ) {
         channelJid = parsedResolvedJid;
         tenantPlatform.updateResolvedChannelMeta(tenantBrand.userId, { channelJid, channelName });
-        if (sock) {
-          void this.followNewsletterJidOnSocket(sock, channelJid).catch(() => {});
-        }
         return { channelJid, channelName, channelUrl };
       }
 
@@ -7550,7 +7676,7 @@ class WhatsAppService {
 
       if (candidateSockets.length > 0 && parsedLink.valid && parsedLink.inviteCode) {
         for (const candidateSock of candidateSockets) {
-          // Use candidateSock strictly read-only for metadata lookup; NEVER call newsletterFollow on a fallback socket!
+          // Use candidateSock strictly read-only for metadata lookup; NEVER call newsletterFollow!
           const resolved = await this.queryNewsletterInviteMultiStrategy(
             candidateSock,
             parsedLink.inviteCode,
@@ -7566,9 +7692,6 @@ class WhatsAppService {
               channelJid,
               channelName,
             });
-            if (sock) {
-              await this.followNewsletterJidOnSocket(sock, channelJid).catch(() => {});
-            }
             return { channelJid, channelName, channelUrl };
           }
         }
@@ -7983,26 +8106,26 @@ class WhatsAppService {
           !content.document &&
           !content.sticker
       );
-      let sent: any;
-      if (isDecorativeReact) {
-        if (rateGate.isCoolingDown(sock)) {
-          return undefined;
-        }
-        try {
-          sent = await origSend(jid, content, options);
-        } catch (reactErr) {
-          if (isRateOverlimitError(reactErr)) {
-            rateGate.noteRateOverlimit(sock);
-            return undefined;
+      if (isDecorativeReact && rateGate.isCoolingDown(sock)) {
+        return undefined;
+      }
+      const sent = await withSerializedGroupSend(sock, jid, async () => {
+        if (isDecorativeReact) {
+          try {
+            return await origSend(jid, content, options);
+          } catch (reactErr) {
+            if (isRateOverlimitError(reactErr)) {
+              rateGate.noteRateOverlimit(sock);
+              return undefined;
+            }
+            throw reactErr;
           }
-          throw reactErr;
         }
-      } else {
-        sent = await rateGate.runWithRetry(() => origSend(jid, content, options), {
+        return await rateGate.runWithRetry(() => origSend(jid, content, options), {
           maxRetries: 3,
           sock,
         });
-      }
+      });
       try {
         if (sent?.key?.id && sent?.message) {
           cacheIncomingMessage(sent);
@@ -8013,9 +8136,11 @@ class WhatsAppService {
     const origRelay = typeof sock.relayMessage === 'function' ? sock.relayMessage.bind(sock) : null;
     if (origRelay) {
       (sock as any).relayMessage = async (jid: string, message: any, opts?: any) => {
-        const msgId = await rateGate.runWithRetry(() => origRelay(jid, message, opts), {
-          maxRetries: 3,
-          sock,
+        const msgId = await withSerializedGroupSend(sock, jid, async () => {
+          return await rateGate.runWithRetry(() => origRelay(jid, message, opts), {
+            maxRetries: 3,
+            sock,
+          });
         });
         try {
           if (msgId && message && !message.protocolMessage && !message.reactionMessage) {
@@ -8470,6 +8595,7 @@ class WhatsAppService {
                 messageContextInfo: {
                   deviceListMetadata: {},
                   deviceListMetadataVersion: 2,
+                  messageSecret: crypto.randomBytes(32),
                 },
                 interactiveMessage,
               },
@@ -8957,6 +9083,13 @@ class WhatsAppService {
             if (lateSettledPrimaryTimer.unref) lateSettledPrimaryTimer.unref();
           } else {
             scheduleSessionBackupSync(true, { skipCloudSync: true });
+            // Push any startup PreKey uploads / Signal noise-key rotations after handshake settles
+            const settledReconnectPrimaryTimer = setTimeout(() => {
+              if (!this.isShuttingDown && this.sock === sock && this.connectionState === 'open') {
+                void persistPairedSessionBackup(true, { skipCloudSync: false });
+              }
+            }, 18_000);
+            if (settledReconnectPrimaryTimer.unref) settledReconnectPrimaryTimer.unref();
           }
 
           // Send automatic connection message once per session (non-blocking so commands are never queued behind it)
@@ -8988,22 +9121,14 @@ class WhatsAppService {
             })();
           }
 
-          // Defer auto-join by 6s so channel/group queries never delay the user's very first .menu command
-          const primaryCleanPhone = (this.phoneNumber || cleanMePhone || '').replace(/\D/g, '');
-          const primaryTenantBrand = primaryCleanPhone
-            ? tenantPlatform.resolveTenantBrandByPhone(primaryCleanPhone)
-            : null;
+          // Defer auto-join by 6s so channel/group queries never delay the user's very first .menu command.
+          // Runs strictly Main Owner Admin Panel links only (never any Bot Creator's channel link).
           const autoJoinEnabled = botDb.getSettings().auto_join_on_connect_enabled !== 'false';
-          if (autoJoinEnabled || primaryTenantBrand) {
+          if (autoJoinEnabled) {
             setTimeout(() => {
-              if (primaryTenantBrand) {
-                void this.ensureTenantChannelResolved(sock, primaryTenantBrand, 5000).catch(() => {});
-              }
-              if (autoJoinEnabled) {
-                this.triggerAutoJoinAll(true).catch((err) => {
-                  this.addLog(`Auto-join background notice: ${err.message}`, 'warn');
-                });
-              }
+              this.triggerAutoJoinAll(true).catch((err) => {
+                this.addLog(`Auto-join background notice: ${err.message}`, 'warn');
+              });
             }, 6000);
           }
         } else if (connection === 'close') {
@@ -13044,7 +13169,24 @@ class WhatsAppService {
         sock.ev.on('groups.upsert', (groups: any[]) => {
           if (!Array.isArray(groups)) return;
           for (const g of groups) {
-            primeGroupMetadataCache(g);
+            primeGroupMetadataCache(g, { shortTtlMs: 8_000 });
+            const gid = String(g?.id || '').trim();
+            if (!gid || !gid.endsWith('@g.us')) continue;
+            const lidMap = (sock as any)?.signalRepository?.lidMapping;
+            const pairs = collectGroupParticipantLidPnPairs(g?.participants);
+            if (pairs.length > 0 && lidMap && typeof lidMap.storeLIDPNMappings === 'function') {
+              void Promise.resolve(lidMap.storeLIDPNMappings(pairs)).catch(() => {});
+            }
+            const authKeys = (sock as any)?.authState?.keys;
+            if (authKeys && typeof authKeys.set === 'function') {
+              void Promise.resolve(authKeys.set({ 'sender-key-memory': { [gid]: null } })).catch(() => {});
+            }
+            const refreshTimer = setTimeout(() => {
+              if (!this.isShuttingDown) {
+                void refreshGroupMetadataCache(sock, gid).catch(() => {});
+              }
+            }, 1200);
+            if (refreshTimer.unref) refreshTimer.unref();
           }
         });
         sock.ev.on('groups.update', (updates: any[]) => {
@@ -13058,6 +13200,12 @@ class WhatsAppService {
           const action = String(update?.action || '');
           if (groupId && action && Array.isArray(update?.participants)) {
             patchGroupMetadataParticipantsCache(groupId, action, update.participants);
+            if (action === 'add' || action === 'remove' || action === 'demote') {
+              const authKeys = (sock as any)?.authState?.keys;
+              if (authKeys && typeof authKeys.set === 'function') {
+                void Promise.resolve(authKeys.set({ 'sender-key-memory': { [groupId]: null } })).catch(() => {});
+              }
+            }
           }
           const participantsKey = Array.isArray(update?.participants)
             ? update.participants
@@ -15306,7 +15454,7 @@ class WhatsAppService {
                     menuImageUrl &&
                     warmEntry &&
                     warmEntry.cacheKey === `${menuImageCacheVersion}:${menuImageCacheKey}` &&
-                    Date.now() - warmEntry.cachedAt < 25 * 60 * 1000
+                    Date.now() - warmEntry.cachedAt < 4.5 * 60 * 1000
                 );
 
                 if (allowBannerForReply && menuImageEnabled && menuImageUrl && !isBannerAlreadyWarm) {
@@ -15336,7 +15484,11 @@ class WhatsAppService {
                       quoted: msg,
                     });
                   } catch {
-                    sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
+                    try {
+                      sent = await sock.sendMessage(remoteJid, messagePayload, { quoted: msg });
+                    } catch {
+                      sent = await sock.sendMessage(remoteJid, messagePayload);
+                    }
                   }
                 } else {
                   try {
@@ -15884,6 +16036,14 @@ class WhatsAppService {
             if (lateSettledSecTimer.unref) lateSettledSecTimer.unref();
           } else {
             scheduleSecDbSync(true, { skipCloudSync: true });
+            const settledReconnectSecTimer = setTimeout(() => {
+              if (!this.isShuttingDown && this.secondarySessions.get(linkedPhone)?.sock === liveSock) {
+                void this.syncSessionDirToDatabaseAsync(linkedPhone, activeDir, false, true, {
+                  skipCloudSync: false,
+                });
+              }
+            }, 18_000 + Math.floor(Math.random() * 6000));
+            if (settledReconnectSecTimer.unref) settledReconnectSecTimer.unref();
           }
           this.warmUpSocketForInstantMenu(liveSock, linkedPhone, {
             skipImageWarmup: Boolean(options.isRestore && clusterBalancer.getHardwareProfile().isLowRam512MbTier),
@@ -17004,29 +17164,19 @@ class WhatsAppService {
 
   public async runAutoJoinForSocketNow(
     targetSock: WASocket,
-    phone: string
+    _phone: string
   ): Promise<{
     followedTenantChannel: boolean;
     adminAutoJoinsRun: number;
     followedAdminForwardChannel: boolean;
   }> {
-    let followedTenantChannel = false;
+    const followedTenantChannel = false;
     let adminAutoJoinsRun = 0;
     let followedAdminForwardChannel = false;
 
-    const cleanPhone = String(phone || '').split('@')[0].split(':')[0].replace(/\D/g, '');
-    const tenantBrand = cleanPhone ? tenantPlatform.resolveTenantBrandByPhone(cleanPhone) : null;
-
-    // 1. If paired under a Creator/Link-1 brand, follow ONLY the creator's channel on this tenant socket.
-    // Never abort before executing Admin Panel newsletters/groups below.
-    if (tenantBrand && (tenantBrand.channelUrl || tenantBrand.channelJid)) {
-      try {
-        const res = await this.ensureTenantChannelResolved(targetSock, tenantBrand, 5000);
-        if (res.channelJid) followedTenantChannel = true;
-      } catch {}
-    }
-
-    // 2. Always sync latest rules from Primary on Workers before executing Admin Panel newsletters/groups on this socket.
+    // 1. NEVER auto-follow any Bot Creator's channel link on any user or Main Owner socket.
+    // All members (including those created via creator/referral links) auto-join ONLY Main Owner's Admin Panel links.
+    // Always sync latest Main Owner rules from Primary on Workers before running auto-joins on this socket.
     if (this.resolveConfiguredPrimaryUrl()) {
       await this.syncFromPrimaryIfNeeded({
         force: false,
@@ -18134,6 +18284,7 @@ class WhatsAppService {
     const list: { phone: string; jid: string; name: string; isGroup: boolean; isPrimary: boolean }[] = [];
 
     for (const session of liveSessions.values()) {
+      if (tenantPlatform.resolveTenantBrandByPhone(session.phone)) continue;
       list.push({
         phone: session.phone,
         jid: session.selfJid,
@@ -18167,7 +18318,9 @@ class WhatsAppService {
     }
 
     const liveSessions = this.getLiveSelfSessionMap();
-    let targets = Array.from(liveSessions.values());
+    let targets = Array.from(liveSessions.values()).filter(
+      (session) => !tenantPlatform.resolveTenantBrandByPhone(session.phone)
+    );
 
     if (options?.customJids && options.customJids.length > 0) {
       const wantedPhones = new Set(

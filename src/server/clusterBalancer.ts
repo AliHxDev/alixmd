@@ -687,6 +687,33 @@ export function mergeClusterSessions(params: {
   return { sessions: merged, activeCount, workerErrors };
 }
 
+export function partitionMainOwnerClusterSessions<T extends ClusterSessionItem>(
+  sessions: T[],
+  isTenantPhone: (phone: string) => boolean
+): {
+  mainSessions: T[];
+  mainActiveCount: number;
+  tenantSessionsExcluded: number;
+} {
+  const mainSessions: T[] = [];
+  let mainActiveCount = 0;
+  let tenantSessionsExcluded = 0;
+
+  for (const session of sessions) {
+    const cleanPhone = String(session.phoneNumber || '').replace(/\D/g, '');
+    if (cleanPhone && isTenantPhone(cleanPhone)) {
+      tenantSessionsExcluded++;
+      continue;
+    }
+    mainSessions.push(session);
+    if (session.connectionStatus === 'open') {
+      mainActiveCount++;
+    }
+  }
+
+  return { mainSessions, mainActiveCount, tenantSessionsExcluded };
+}
+
 class ClusterLoadBalancerService {
   private workerCache = new Map<string, ClusterWorkerNodeStatus>();
   private workerSyncStatus = new Map<

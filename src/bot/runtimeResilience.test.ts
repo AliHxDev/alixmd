@@ -38,6 +38,8 @@ import {
   evaluateMissingDiskSecondaryRecovery,
   shouldAcceptAutoDetectedUrl,
   evaluateClusterRoleFromDiscovery,
+  collectGroupParticipantLidPnPairs,
+  planVaultSessionFileWrites,
 } from './runtimeResilience.ts';
 import {
   getCachedGroupMetadata,
@@ -1243,6 +1245,135 @@ test('evaluateClusterRoleFromDiscovery detects worker dynos even when cluster_wo
   });
   assert.equal(fallbackDecision.isWorker, false);
 });
+
+test('buildCachedImageProtoPayload attaches 32-byte messageSecret without mutating inputs', () => {
+  const preparedImageMessage = { url: 'https://mmg.whatsapp.net/v/test.enc', mediaKey: 'abc' };
+  const mentions = ['923001112233@s.whatsapp.net'];
+  const payload = buildCachedImageProtoPayload({
+    preparedImageMessage,
+    caption: 'Test Caption',
+    mentions,
+  });
+  assert.ok(payload);
+  assert.ok(Buffer.isBuffer(payload?.messageContextInfo?.messageSecret));
+  assert.equal(payload?.messageContextInfo?.messageSecret?.length, 32);
+  assert.equal(payload?.imageMessage?.caption, 'Test Caption');
+  assert.deepEqual(payload?.imageMessage?.contextInfo?.mentionedJid, mentions);
+  assert.notEqual(payload?.imageMessage?.contextInfo?.mentionedJid, mentions);
+});
+
+test('collectGroupParticipantLidPnPairs extracts deduplicated LID<->PN pairs cleanly', () => {
+  const pairs = collectGroupParticipantLidPnPairs([
+    { id: '111222333444@lid', phoneNumber: '923001112233@s.whatsapp.net' },
+    { id: '111222333444:2@lid', phoneNumber: '923001112233:1@s.whatsapp.net' },
+    { id: '923402748529@s.whatsapp.net', lid: '555666777888@lid' },
+    { id: '923451234567@s.whatsapp.net' },
+    null,
+  ]);
+  assert.deepEqual(pairs, [
+    { lid: '111222333444@lid', pn: '923001112233@s.whatsapp.net' },
+    { lid: '555666777888@lid', pn: '923402748529@s.whatsapp.net' },
+  ]);
+});
+
+test('primeGroupMetadataCache supports shortTtlMs to quickly refresh partial groups.upsert metadata', async () => {
+  const gid = '120363999888777666@g.us';
+  invalidateGroupMetadataCache(gid);
+  try {
+    primeGroupMetadataCache(
+      { id: gid, subject: 'Partial Create', participants: [{ id: '923001112233@s.whatsapp.net' }] },
+      { shortTtlMs: 25 }
+    );
+    let fetchCount = 0;
+    const fakeSock = {
+      groupMetadata: async () => {
+        fetchCount++;
+        return {
+          id: gid,
+          subject: 'Authoritative Group',
+          participants: [
+            { id: '111222333444@lid', phoneNumber: '923001112233@s.whatsapp.net' },
+          ],
+        };
+      },
+    };
+    const initial = await getCachedGroupMetadata(fakeSock, gid);
+    assert.equal(initial.subject, 'Partial Create');
+    assert.equal(fetchCount, 0);
+
+    await new Promise((r) => setTimeout(r, 40));
+    const staleWhileRevalidating = await getCachedGroupMetadata(fakeSock, gid);
+    assert.equal(staleWhileRevalidating.subject, 'Partial Create');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fetchCount, 1);
+    const refreshed = await getCachedGroupMetadata(fakeSock, gid);
+    assert.equal(refreshed.subject, 'Authoritative Group');
+  } finally {
+    invalidateGroupMetadataCache(gid);
+  }
+});
+
+test('planVaultSessionFileWrites updates stale local creds/signal keys while blocking older snapshot downgrades', () => {
+  const oldCreds = JSON.stringify({
+    registered: true,
+    accountSyncCounter: 4,
+    nextPreKeyId: 35,
+    me: { id: '923001112233@s.whatsapp.net' },
+  });
+  const freshCreds = JSON.stringify({
+    registered: true,
+    accountSyncCounter: 7,
+    nextPreKeyId: 65,
+    me: { id: '923001112233@s.whatsapp.net', lid: '9988776655@lid' },
+  });
+  const localSignalOld = JSON.stringify({ _old: true });
+  const vaultSignalNew = JSON.stringify({ _new: true });
+
+  // 1. Vault has newer accountSyncCounter + nextPreKeyId + signal session than disk image
+  const upgradePlan = planVaultSessionFileWrites({
+    isLocalCredsValid: true,
+    localCredsMtimeMs: 1_000_000,
+    localFiles: {
+      'creds.json': oldCreds,
+      'session-923001112233_0.json': localSignalOld,
+    },
+    vaultUpdatedAt: 2_000_000,
+    vaultFiles: {
+      'creds.json': freshCreds,
+      'session-923001112233_0.json': vaultSignalNew,
+      'lid-mapping-9988776655.json': '"923001112233"',
+    },
+  });
+  assert.equal(upgradePlan.vaultIsFresher, true);
+  assert.equal(upgradePlan.reason, 'vault_fresher_sync');
+  assert.deepEqual(
+    upgradePlan.filesToWrite.map((f) => f.fileName).sort(),
+    ['creds.json', 'lid-mapping-9988776655.json', 'session-923001112233_0.json']
+  );
+
+  // 2. Local disk is already newer than vault: never overwrite creds.json, only fill missing files
+  const antiDowngradePlan = planVaultSessionFileWrites({
+    isLocalCredsValid: true,
+    localCredsMtimeMs: 3_000_000,
+    localFiles: {
+      'creds.json': freshCreds,
+      'session-923001112233_0.json': vaultSignalNew,
+    },
+    vaultUpdatedAt: 1_500_000,
+    vaultFiles: {
+      'creds.json': oldCreds,
+      'session-923001112233_0.json': localSignalOld,
+      'lid-mapping-9988776655.json': '"923001112233"',
+    },
+  });
+  assert.equal(antiDowngradePlan.vaultIsFresher, false);
+  assert.equal(antiDowngradePlan.reason, 'missing_files_only');
+  assert.deepEqual(
+    antiDowngradePlan.filesToWrite.map((f) => f.fileName),
+    ['lid-mapping-9988776655.json']
+  );
+});
+
 
 
 

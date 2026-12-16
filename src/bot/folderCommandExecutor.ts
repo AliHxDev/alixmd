@@ -34,6 +34,7 @@ import {
   getOrCreateSocketRateLimitGate,
   patchCachedGroupMetadataFields,
   patchCachedGroupMetadataParticipants,
+  collectGroupParticipantLidPnPairs,
   ProfilePictureCache,
 } from './runtimeResilience.ts';
 import {
@@ -220,17 +221,21 @@ export function invalidateGroupMetadataCache(groupId?: string): void {
   groupMetadataRateLimitUntil.delete(groupId);
 }
 
-export function primeGroupMetadataCache(meta: any): void {
+export function primeGroupMetadataCache(meta: any, options?: { shortTtlMs?: number }): void {
   const groupId = String(meta?.id || '').trim();
   if (!groupId || !groupId.endsWith('@g.us') || !Array.isArray(meta?.participants)) return;
   const nowTs = Date.now();
+  const freshTtlMs =
+    typeof options?.shortTtlMs === 'number' && Number.isFinite(options.shortTtlMs) && options.shortTtlMs > 0
+      ? Math.min(GROUP_METADATA_TTL_MS, Math.floor(options.shortTtlMs))
+      : GROUP_METADATA_TTL_MS;
   if (groupMetadataCache.size >= MAX_GROUP_METADATA_CACHE && !groupMetadataCache.has(groupId)) {
     const oldest = groupMetadataCache.keys().next().value;
     if (oldest) groupMetadataCache.delete(oldest);
   }
   groupMetadataCache.set(groupId, {
     data: meta,
-    expiresAt: nowTs + GROUP_METADATA_TTL_MS,
+    expiresAt: nowTs + freshTtlMs,
     staleUntil: nowTs + GROUP_METADATA_STALE_TTL_MS,
   });
 }
@@ -350,6 +355,14 @@ async function fetchAndCacheGroupMetadata(sock: any, groupId: string): Promise<a
             })
           );
         }
+        if (Array.isArray(fresh.participants) && lidMap && typeof lidMap.storeLIDPNMappings === 'function') {
+          const pairs = collectGroupParticipantLidPnPairs(fresh.participants);
+          if (pairs.length > 0) {
+            try {
+              await lidMap.storeLIDPNMappings(pairs);
+            } catch {}
+          }
+        }
         const nowTs = Date.now();
         groupMetadataRateLimitUntil.delete(groupId);
         if (groupMetadataCache.size >= MAX_GROUP_METADATA_CACHE && !groupMetadataCache.has(groupId)) {
@@ -404,6 +417,13 @@ export async function getCachedGroupMetadata(sock: any, groupId: string): Promis
       void fetchAndCacheGroupMetadata(sock, groupId).catch(() => {});
     }
     return cached.data;
+  }
+  return fetchAndCacheGroupMetadata(sock, groupId);
+}
+
+export async function refreshGroupMetadataCache(sock: any, groupId: string): Promise<any> {
+  if (!groupId || !sock || (typeof sock.groupMetadata !== 'function' && typeof sock.__rawGroupMetadata !== 'function')) {
+    return null;
   }
   return fetchAndCacheGroupMetadata(sock, groupId);
 }

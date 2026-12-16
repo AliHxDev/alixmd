@@ -8,6 +8,7 @@ import {
   detectServerHardwareProfile,
   formatRamLabel,
   mergeClusterSessions,
+  partitionMainOwnerClusterSessions,
   parseClusterWorkerUrls,
   resolveEffectiveClusterWorkerUrls,
   resolveEffectiveLocalMaxSessions,
@@ -391,6 +392,87 @@ test('mergeClusterSessions combines Server 1 and remote workers cleanly without 
   assert.equal(merged.workerErrors.length, 1);
   assert.equal(merged.workerErrors[0].serverId, '3');
   assert.match(merged.workerErrors[0].error, /Auth mismatch/);
+});
+
+test('partitionMainOwnerClusterSessions excludes Bot Creator tenant sessions from main-owner views and counts', () => {
+  const merged = mergeClusterSessions({
+    localSessions: [
+      {
+        id: 'session-primary',
+        phoneNumber: '923402748529',
+        connectionStatus: 'open',
+        botWorkerStatus: 'operational',
+        connectedAt: 1000,
+        lastActivityAt: 2000,
+        processedMessagesCount: 10,
+        executedCommandsCount: 2,
+        sessionHealth: 'Optimal',
+        userJid: '923402748529@s.whatsapp.net',
+        isPrimary: true,
+      },
+      {
+        id: 'account-923007778899',
+        phoneNumber: '923007778899',
+        connectionStatus: 'open',
+        botWorkerStatus: 'operational',
+        connectedAt: 1500,
+        lastActivityAt: 2500,
+        processedMessagesCount: 4,
+        executedCommandsCount: 1,
+        sessionHealth: 'Optimal',
+        userJid: '923007778899@s.whatsapp.net',
+        isPrimary: false,
+      },
+    ],
+    remoteResults: [
+      {
+        serverId: '2',
+        serverName: 'Server 2',
+        workerUrl: 'https://alimd-node2.herokuapp.com',
+        online: true,
+        activeCount: 2,
+        sessions: [
+          {
+            id: 'account-923001112233',
+            phoneNumber: '923001112233',
+            connectionStatus: 'open',
+            botWorkerStatus: 'operational',
+            connectedAt: 3000,
+            lastActivityAt: 4000,
+            processedMessagesCount: 2,
+            executedCommandsCount: 1,
+            sessionHealth: 'Optimal',
+            userJid: '923001112233@s.whatsapp.net',
+            isPrimary: false,
+          },
+          {
+            id: 'account-923009998877',
+            phoneNumber: '923009998877',
+            connectionStatus: 'connecting',
+            botWorkerStatus: 'initializing',
+            connectedAt: 3500,
+            lastActivityAt: 4500,
+            processedMessagesCount: 0,
+            executedCommandsCount: 0,
+            sessionHealth: 'Degraded',
+            userJid: '923009998877@s.whatsapp.net',
+            isPrimary: false,
+          },
+        ],
+      },
+    ],
+  });
+
+  const tenantSet = new Set(['923007778899', '923009998877']);
+  const partitioned = partitionMainOwnerClusterSessions(merged.sessions, (p) => tenantSet.has(p));
+
+  assert.equal(partitioned.tenantSessionsExcluded, 2);
+  assert.equal(partitioned.mainSessions.length, 2);
+  assert.equal(partitioned.mainActiveCount, 2);
+  assert.deepEqual(
+    partitioned.mainSessions.map((s) => s.phoneNumber),
+    ['923402748529', '923001112233']
+  );
 });
 
 test('createClusterAuthHeaders and verifyClusterRequestSignature enforce HMAC-SHA256, path/method binding, and replay window', () => {

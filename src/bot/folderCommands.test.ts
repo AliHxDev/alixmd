@@ -2715,6 +2715,7 @@ test('.owner on a bot creator tenant session sends creator vCard, wa.me link, an
     channel_url: channelUrl,
     wizard_completed: true,
   });
+  tenantPlatform.recordPhonePairedForTenant(creator.user.id, creatorPhone, 'Server 1');
 
   const { sock } = createMockSock(creatorPhone);
   const sentMessages: any[] = [];

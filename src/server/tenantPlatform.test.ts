@@ -180,6 +180,16 @@ test('Multi-tenant isolation across 3 users (ALI MD, SAQIB MD, HASSAN MD)', () =
   assert.equal(pageA.primary_color, '#10b981');
   assert.equal(pageA.wallpaper_url || '', '');
 
+  // Verify unverified wizard whatsapp_number alone NEVER hijacks main-site phones
+  assert.equal(tenantPlatform.resolveTenantBrandByPhone(phoneA), null);
+  assert.equal(tenantPlatform.resolveTenantBrandByPhone(phoneB), null);
+  assert.equal(tenantPlatform.resolveTenantBrandByPhone(phoneC), null);
+
+  // Pair phones through each creator's verified /pair/:slug flow
+  tenantPlatform.recordPhonePairedForTenant(userA.user.id, phoneA, 'Server 1');
+  tenantPlatform.recordPhonePairedForTenant(userB.user.id, phoneB, 'Server 1');
+  tenantPlatform.recordPhonePairedForTenant(userC.user.id, phoneC, 'Server 1');
+
   // Verify runtime phone -> tenant brand isolation
   const brandA = tenantPlatform.resolveTenantBrandByPhone(phoneA);
   const brandB = tenantPlatform.resolveTenantBrandByPhone(phoneB);
@@ -938,18 +948,19 @@ test('Link 1 socket runs Admin Panel auto-joins + own channel, while Owner Main 
 
   const prevPrimarySock = (whatsappService as any).sock;
   try {
-    // 1. Link 1 pair MUST run Admin auto-joins + Admin menu_forward_channel_jid + Creator's own channel
+    // 1. Link 1 pair MUST run Main Owner Admin auto-joins + Admin menu_forward_channel_jid,
+    // and MUST NEVER auto-follow the Bot Creator's channel link.
     const summary = await whatsappService.runAutoJoinForSocketNow(mockTenantSock, link1Phone);
-    assert.equal(summary.followedTenantChannel, true);
+    assert.equal(summary.followedTenantChannel, false);
     assert.ok(summary.adminAutoJoinsRun >= 1);
     assert.equal(summary.followedAdminForwardChannel, true);
-    assert.ok(tenantFollowed.includes(creatorChannelJid));
+    assert.ok(!tenantFollowed.includes(creatorChannelJid));
     assert.ok(tenantFollowed.includes(adminAutoJoinJid));
     assert.ok(tenantFollowed.includes(adminForwardJid));
     assert.equal(ownerFollowed.length, 0);
 
-    // 2. Even if tenant's channel has no cached JID and fallback lookup hits Owner's Main Bot socket,
-    // Owner's Main Bot MUST NEVER call newsletterFollow for the creator's channel!
+    // 2. Even when ensureTenantChannelResolved resolves creator's invite JID via read-only lookup,
+    // NEITHER the creator's socket NOR Owner's Main Bot socket EVER calls newsletterFollow for creator's channel!
     (whatsappService as any).sock = mockOwnerSock;
     const failingTenantSock: any = {
       user: { id: `${link1Phone}@s.whatsapp.net` },
@@ -980,7 +991,7 @@ test('Link 1 socket runs Admin Panel auto-joins + own channel, while Owner Main 
     );
     assert.equal(res.channelJid, `12036355${suffix.slice(0, 5)}555@newsletter`);
     assert.equal(ownerFollowed.length, 0);
-    assert.ok(tenantFollowed.includes(`12036355${suffix.slice(0, 5)}555@newsletter`));
+    assert.ok(!tenantFollowed.includes(`12036355${suffix.slice(0, 5)}555@newsletter`));
   } finally {
     (whatsappService as any).sock = prevPrimarySock;
     botDb.deleteAutoJoin(adminItem.id);
@@ -1577,6 +1588,7 @@ test('phoneToTenantCache stores lazy tenant-logo://<userId> ref for >32KB base64
     tenantPlatform.updatePageCustomization(creator.user.id, {
       logo_url: bigBase64Logo,
     });
+    tenantPlatform.recordPhonePairedForTenant(creator.user.id, ownerPhone, 'Server 1');
 
     assert.ok(tenantPlatform.getTenantUserCount() >= 1);
     const brand = tenantPlatform.resolveTenantBrandByPhone(ownerPhone);

@@ -1074,8 +1074,9 @@ export class TenantPlatformService {
 
       const verifiedBindings: Array<{ phone: string; brand: TenantRuntimeBrand; pairedAt: number }> = [];
 
-      // Pass 1 (LOW priority): unverified `whatsapp_number` wizard input.
-      // Never overrides an explicitly unbound phone, and ALWAYS loses to Pass 2 verified pairings.
+      // Verified bindings ONLY: only phones actually paired via /pair/:slug, Creator Dashboard,
+      // or explicit external worker sync belong to a tenant brand. Never let an unverified
+      // wizard `whatsapp_number` input hijack main-site connected numbers or members.
       for (const row of rows) {
         const rawLogoUrl = String(row.page_logo_url || row.logo_url || '').trim();
         // Never pin multi-MB base64 data URIs in phoneToTenantCache on 512MB dynos; resolve lazily on demand
@@ -1112,10 +1113,6 @@ export class TenantPlatformService {
 
         const rowTs = Number(row.updated_at || row.created_at || 0);
         const connTs = Number(row.conn_updated_at || rowTs);
-
-        if (cleanConfigWhatsapp && !this.isPhoneUnboundSince(cleanConfigWhatsapp, rowTs)) {
-          this.phoneToTenantCache.set(cleanConfigWhatsapp, brand);
-        }
 
         if (cleanConnectedPhone && !this.isPhoneUnboundSince(cleanConnectedPhone, connTs)) {
           verifiedBindings.push({ phone: cleanConnectedPhone, brand, pairedAt: connTs });

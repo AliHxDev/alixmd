@@ -2,6 +2,7 @@
  * Pure, deterministic helpers for runtime stability, low-latency command dispatch,
  * and storm suppression on constrained (512 MB) containers.
  */
+import { randomBytes } from 'node:crypto';
 
 export async function withTimeout<T>(
   promise: Promise<T>,
@@ -112,19 +113,27 @@ export function buildCachedImageProtoPayload(options: {
   caption: string;
   contextInfo?: Record<string, any>;
   mentions?: string[];
+  messageSecret?: Buffer;
 }): Record<string, any> | null {
   if (!options.preparedImageMessage || typeof options.preparedImageMessage !== 'object') {
     return null;
   }
+  const baseImage = { ...options.preparedImageMessage };
   let mergedContextInfo = options.contextInfo ? { ...options.contextInfo } : undefined;
   if (Array.isArray(options.mentions) && options.mentions.length > 0) {
     mergedContextInfo = mergedContextInfo || {};
-    mergedContextInfo.mentionedJid = options.mentions;
+    mergedContextInfo.mentionedJid = [...options.mentions];
   }
 
   return {
+    messageContextInfo: {
+      messageSecret:
+        options.messageSecret && Buffer.isBuffer(options.messageSecret) && options.messageSecret.length === 32
+          ? options.messageSecret
+          : randomBytes(32),
+    },
     imageMessage: {
-      ...options.preparedImageMessage,
+      ...baseImage,
       caption: options.caption,
       ...(mergedContextInfo ? { contextInfo: mergedContextInfo } : {}),
     },
@@ -1873,6 +1882,171 @@ export function evaluateClusterRoleFromDiscovery(
     matchedWorkerUrl,
   };
 }
+
+/**
+ * Extracts validated `{ lid, pn }` pairs from WhatsApp group participants
+ * so Baileys `signalRepository.lidMapping` can map LID <-> PN cleanly on new groups.
+ */
+export function collectGroupParticipantLidPnPairs(
+  participants: any[] | null | undefined
+): Array<{ lid: string; pn: string }> {
+  if (!Array.isArray(participants) || participants.length === 0) {
+    return [];
+  }
+  const deduped = new Map<string, { lid: string; pn: string }>();
+
+  const toDigits = (val: unknown): string =>
+    String(val || '')
+      .split(':')[0]
+      .split('@')[0]
+      .replace(/\D/g, '');
+
+  for (const p of participants) {
+    if (!p || typeof p !== 'object') continue;
+    const candidates = [p.id, p.jid, p.participant, p.lid, p.phoneNumber].filter(
+      (v): v is string => typeof v === 'string' && v.trim().length > 0
+    );
+
+    let lidJid = '';
+    let pnJid = '';
+
+    for (const raw of candidates) {
+      const trimmed = raw.trim();
+      const digits = toDigits(trimmed);
+      if (!digits) continue;
+      if (trimmed.endsWith('@lid')) {
+        lidJid = `${digits}@lid`;
+      } else if (trimmed.endsWith('@s.whatsapp.net') || trimmed.endsWith('@c.us')) {
+        pnJid = `${digits}@s.whatsapp.net`;
+      }
+    }
+
+    if (typeof p.lid === 'string' && p.lid.trim() && !lidJid) {
+      const d = toDigits(p.lid);
+      if (d) lidJid = `${d}@lid`;
+    }
+    if (typeof p.phoneNumber === 'string' && p.phoneNumber.trim() && !pnJid) {
+      const d = toDigits(p.phoneNumber);
+      if (d) pnJid = `${d}@s.whatsapp.net`;
+    }
+
+    if (lidJid && pnJid) {
+      deduped.set(lidJid, { lid: lidJid, pn: pnJid });
+    }
+  }
+
+  return Array.from(deduped.values());
+}
+
+export interface VaultFileWritePlanInput {
+  localFiles: Record<string, string | null | undefined>;
+  localCredsMtimeMs?: number | null;
+  vaultFiles: Record<string, string | null | undefined>;
+  vaultUpdatedAt?: number | null;
+  isLocalCredsValid: boolean;
+}
+
+export interface VaultFileWritePlanDecision {
+  filesToWrite: Array<{ fileName: string; content: string }>;
+  vaultIsFresher: boolean;
+  reason: 'local_invalid_full_restore' | 'vault_fresher_sync' | 'missing_files_only';
+}
+
+function parseCredsMetricsSafely(rawJson: string | null | undefined): {
+  valid: boolean;
+  registered: boolean;
+  accountSyncCounter: number;
+  nextPreKeyId: number;
+  hasLid: boolean;
+} {
+  if (!rawJson || typeof rawJson !== 'string') {
+    return { valid: false, registered: false, accountSyncCounter: 0, nextPreKeyId: 0, hasLid: false };
+  }
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!parsed || typeof parsed !== 'object') {
+      return { valid: false, registered: false, accountSyncCounter: 0, nextPreKeyId: 0, hasLid: false };
+    }
+    const syncCounter = Number(parsed.accountSyncCounter || 0);
+    const nextPreKey = Number(parsed.nextPreKeyId || 0);
+    const hasLid = Boolean(parsed?.me?.lid && String(parsed.me.lid).trim());
+    return {
+      valid: true,
+      registered: Boolean(parsed.registered),
+      accountSyncCounter: Number.isFinite(syncCounter) ? syncCounter : 0,
+      nextPreKeyId: Number.isFinite(nextPreKey) ? nextPreKey : 0,
+      hasLid,
+    };
+  } catch {
+    return { valid: false, registered: false, accountSyncCounter: 0, nextPreKeyId: 0, hasLid: false };
+  }
+}
+
+/**
+ * Computes which `.json` auth/Signal files from a Cloud Vault / Supabase restore
+ * should be written to disk without regressing newer local `creds.json` or Signal keys,
+ * while guaranteeing fresh prekeys, LIDs, and updated Signal sessions replace stale disk state after redeploy.
+ */
+export function planVaultSessionFileWrites(
+  input: VaultFileWritePlanInput
+): VaultFileWritePlanDecision {
+  const vaultEntries = Object.entries(input.vaultFiles || {}).filter(
+    ([fname, content]) => fname.endsWith('.json') && typeof content === 'string' && content.length > 0
+  ) as Array<[string, string]>;
+
+  if (!input.isLocalCredsValid) {
+    return {
+      filesToWrite: vaultEntries.map(([fileName, content]) => ({ fileName, content })),
+      vaultIsFresher: true,
+      reason: 'local_invalid_full_restore',
+    };
+  }
+
+  const localMetrics = parseCredsMetricsSafely(input.localFiles?.['creds.json']);
+  const vaultMetrics = parseCredsMetricsSafely(input.vaultFiles?.['creds.json']);
+  const localMtime = Number(input.localCredsMtimeMs || 0);
+  const vaultUpdatedAt = Number(input.vaultUpdatedAt || 0);
+
+  let vaultIsFresher = false;
+  if (vaultMetrics.valid) {
+    const counterStrictlyBehind =
+      vaultMetrics.accountSyncCounter < localMetrics.accountSyncCounter ||
+      vaultMetrics.nextPreKeyId < localMetrics.nextPreKeyId;
+
+    if (vaultMetrics.accountSyncCounter > localMetrics.accountSyncCounter) {
+      vaultIsFresher = true;
+    } else if (
+      vaultMetrics.accountSyncCounter === localMetrics.accountSyncCounter &&
+      vaultMetrics.nextPreKeyId > localMetrics.nextPreKeyId
+    ) {
+      vaultIsFresher = true;
+    } else if (vaultMetrics.hasLid && !localMetrics.hasLid && !counterStrictlyBehind) {
+      vaultIsFresher = true;
+    } else if (!counterStrictlyBehind && vaultUpdatedAt > 0 && localMtime > 0 && vaultUpdatedAt > localMtime + 2000) {
+      vaultIsFresher = true;
+    }
+  }
+
+  const filesToWrite: Array<{ fileName: string; content: string }> = [];
+  for (const [fileName, content] of vaultEntries) {
+    const localContent = input.localFiles?.[fileName];
+    const missingLocally = typeof localContent !== 'string' || localContent.length === 0;
+    if (missingLocally) {
+      filesToWrite.push({ fileName, content });
+      continue;
+    }
+    if (vaultIsFresher && localContent !== content) {
+      filesToWrite.push({ fileName, content });
+    }
+  }
+
+  return {
+    filesToWrite,
+    vaultIsFresher,
+    reason: vaultIsFresher ? 'vault_fresher_sync' : 'missing_files_only',
+  };
+}
+
 
 
 

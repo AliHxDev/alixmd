@@ -53,6 +53,7 @@ import {
   clusterBalancer,
   formatRamLabel,
   mergeClusterSessions,
+  partitionMainOwnerClusterSessions,
   normalizeWorkerBaseUrl,
   parseClusterWorkerUrls,
   resolveEffectiveClusterWorkerUrls,
@@ -2833,7 +2834,11 @@ apiRouter.get('/admin/overview', requireAdminAuth, async (_req: Request, res: Re
   const recentLogs = botDb.getAuditLogs(10);
   const memory = process.memoryUsage();
   const localDetails = whatsappService.getAllLocalSessionDetails();
-  const localActiveCount = whatsappService.getActiveSessionCount();
+  const localMainDetails = localDetails.filter((s) => {
+    const cleanPhone = String(s.phoneNumber || '').replace(/\D/g, '');
+    return !cleanPhone || !tenantPlatform.resolveTenantBrandByPhone(cleanPhone);
+  });
+  const localMainActiveCount = localMainDetails.filter((s) => s.connectionStatus === 'open').length;
 
   const settings = botDb.getSettings();
   const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
@@ -2846,13 +2851,27 @@ apiRouter.get('/admin/overview', requireAdminAuth, async (_req: Request, res: Re
     }
   }
   const onlineWorkers = workers.filter((w) => w.online);
-  const remoteRegistered = onlineWorkers.reduce(
-    (sum, w) => sum + Math.max(w.activeSessions || 0, w.registeredSessions ?? 0),
-    0
-  );
-  const remoteActive = onlineWorkers.reduce((sum, w) => sum + (w.activeSessions || 0), 0);
-  const totalConnectedAccounts = localDetails.length + remoteRegistered;
-  const onlineSessionsCount = localActiveCount + remoteActive;
+  let totalConnectedAccounts = localMainDetails.length;
+  let onlineSessionsCount = localMainActiveCount;
+  if (workers.length > 0) {
+    const remoteResults = await clusterBalancer.fetchAllClusterSessions(workers).catch(() => []);
+    if (remoteResults.length > 0) {
+      const merged = mergeClusterSessions({ localSessions: localMainDetails, remoteResults });
+      const partitioned = partitionMainOwnerClusterSessions(merged.sessions, (phone) =>
+        Boolean(tenantPlatform.resolveTenantBrandByPhone(phone))
+      );
+      totalConnectedAccounts = partitioned.mainSessions.length;
+      onlineSessionsCount = partitioned.mainActiveCount;
+    } else {
+      const remoteRegistered = onlineWorkers.reduce(
+        (sum, w) => sum + Math.max(w.activeSessions || 0, w.registeredSessions ?? 0),
+        0
+      );
+      const remoteActive = onlineWorkers.reduce((sum, w) => sum + (w.activeSessions || 0), 0);
+      totalConnectedAccounts = localMainDetails.length + remoteRegistered;
+      onlineSessionsCount = localMainActiveCount + remoteActive;
+    }
+  }
 
   const tenantSummary = tenantPlatform.getAdminTenantCountsSummary();
 
@@ -2882,6 +2901,7 @@ apiRouter.get('/admin/overview', requireAdminAuth, async (_req: Request, res: Re
 });
 
 // Connected Sessions listing and details across Primary Server + all configured worker servers
+// Excludes Bot Creator tenant sessions (managed separately under Created Bots).
 apiRouter.get('/admin/sessions', requireAdminAuth, async (req: Request, res: Response) => {
   try {
     await whatsappService.waitForSessionsBootstrap(3500);
@@ -2902,40 +2922,26 @@ apiRouter.get('/admin/sessions', requireAdminAuth, async (req: Request, res: Res
     const merged = mergeClusterSessions({ localSessions, remoteResults });
     const onlineWorkers = remoteResults.filter((r) => r.online).length;
 
-    const tenantUsernameCache = new Map<string, string>();
-    const enrichedSessions = merged.sessions.map((s) => {
+    const { mainSessions, mainActiveCount } = partitionMainOwnerClusterSessions(merged.sessions, (phone) =>
+      Boolean(tenantPlatform.resolveTenantBrandByPhone(phone))
+    );
+    const mainSessionsNormalized = mainSessions.map((s) => ({ ...s, isTenantSession: false }));
+    const localMainActiveCount = localSessions.filter((s) => {
       const cleanPhone = String(s.phoneNumber || '').replace(/\D/g, '');
-      const brand = cleanPhone ? tenantPlatform.resolveTenantBrandByPhone(cleanPhone) : null;
-      if (!brand) {
-        return { ...s, isTenantSession: false };
-      }
-      let username = tenantUsernameCache.get(brand.userId);
-      if (username === undefined) {
-        username = tenantPlatform.getUserById(brand.userId)?.username || '';
-        tenantUsernameCache.set(brand.userId, username);
-      }
-      return {
-        ...s,
-        isTenantSession: true,
-        tenantUserId: brand.userId,
-        tenantUsername: username,
-        tenantBotName: brand.botName,
-        tenantOwnerName: brand.ownerName,
-        tenantSlug: brand.slug,
-      };
-    });
+      return s.connectionStatus === 'open' && (!cleanPhone || !tenantPlatform.resolveTenantBrandByPhone(cleanPhone));
+    }).length;
 
     res.json({
       success: true,
       data: {
-        sessions: enrichedSessions,
-        activeCount: merged.activeCount,
-        localActiveCount: whatsappService.getActiveSessionCount(),
+        sessions: mainSessionsNormalized,
+        activeCount: mainActiveCount,
+        localActiveCount: localMainActiveCount,
         clusterSummary: {
           totalServers: 1 + workers.length,
           onlineServers: 1 + onlineWorkers,
-          totalSessions: enrichedSessions.length,
-          onlineSessions: merged.activeCount,
+          totalSessions: mainSessionsNormalized.length,
+          onlineSessions: mainActiveCount,
           workerErrors: merged.workerErrors,
           cloudVault: whatsappService.getCloudVaultStatus(),
         },
@@ -3908,6 +3914,7 @@ apiRouter.get('/admin/messages/recipients', requireAdminAuth, async (_req: Reque
     for (const r of localRecipients) {
       const clean = String(r.phone || r.jid.split('@')[0]).replace(/\D/g, '');
       if (!clean || seenPhones.has(clean)) continue;
+      if (tenantPlatform.resolveTenantBrandByPhone(clean)) continue;
       seenPhones.add(clean);
       combined.push({
         phone: clean,
@@ -3931,6 +3938,7 @@ apiRouter.get('/admin/messages/recipients', requireAdminAuth, async (_req: Reque
           if (s.connectionStatus !== 'open') continue;
           const clean = String(s.phoneNumber || '').replace(/\D/g, '');
           if (!clean || !/^\d{7,16}$/.test(clean) || seenPhones.has(clean)) continue;
+          if (tenantPlatform.resolveTenantBrandByPhone(clean)) continue;
           seenPhones.add(clean);
           combined.push({
             phone: clean,
