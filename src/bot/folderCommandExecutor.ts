@@ -1414,6 +1414,9 @@ export async function executeFolderCommand(
       serverId: '1',
       serverName: 'Server 1 (Primary)',
       sock: sockRef,
+      conn: sockRef,
+      client: sockRef,
+      socket: sockRef,
       getSock: typeof raw?.getSock === 'function' ? raw.getSock : () => sockRef,
     };
   };
@@ -1489,7 +1492,20 @@ export async function executeFolderCommand(
   };
 
   const extra = {
+    sock: proxiedSock,
+    conn: proxiedSock,
+    client: proxiedSock,
+    bot: proxiedSock,
+    socket: proxiedSock,
+    msg,
+    m: msg,
+    args,
+    q: args.join(' ').trim(),
+    text: args.join(' ').trim(),
+    sendMessage: (...sendArgs: any[]) => proxiedSock?.sendMessage?.(...sendArgs),
     from: remoteJid,
+    chat: remoteJid,
+    remoteJid,
     sender: effectiveSenderJid,
     senderJid: effectiveSenderJid,
     pushName: senderName || 'User',
@@ -1643,6 +1659,28 @@ export async function executeFolderCommand(
     quoted,
     rawText,
   };
+
+  if (msg && typeof msg === 'object' && proxiedSock) {
+    for (const [k, v] of [
+      ['sock', proxiedSock],
+      ['conn', proxiedSock],
+      ['client', proxiedSock],
+      ['bot', proxiedSock],
+      ['reply', reply],
+      ['react', react],
+    ] as const) {
+      if (!(k in msg)) {
+        try {
+          Object.defineProperty(msg, k, {
+            value: v,
+            enumerable: false,
+            configurable: true,
+            writable: true,
+          });
+        } catch {}
+      }
+    }
+  }
 
   const sessionNumber = normalizeNum(ownerPhone || botNum) || 'primary';
 

@@ -350,5 +350,183 @@ test('validateCommandCode and executeJsCommand support CommonJS top-level return
   assert.match(badRetRes.error || '', /Illegal return statement/);
 });
 
+test('executeJsCommand prevents "Cannot read properties of undefined (reading sendMessage)" across all plugin signatures and socket accessors', async () => {
+  const sentLog: Array<{ jid: string; text: string }> = [];
+  const makeMockSock = () => ({
+    user: { id: '923001234567:1@s.whatsapp.net', name: 'MR ALI MD' },
+    sendMessage: async (jid: string, content: any) => {
+      sentLog.push({ jid, text: content?.text || content?.caption || '' });
+      return { key: { id: `sent_${sentLog.length}` } };
+    },
+  });
+
+  const baseMsg = {
+    id: 'gc-in-1',
+    raw: { key: { remoteJid: '120363000111222@g.us', id: 'gc-in-1', fromMe: false }, message: { conversation: '.gc hello' } },
+    remoteJid: '120363000111222@g.us',
+    senderJid: '923009998887@s.whatsapp.net',
+    senderName: 'Tester',
+    text: '.gc hello',
+    isGroup: true,
+  };
+
+  const baseCtx = {
+    prefix: '.',
+    botName: 'MR ALI MD',
+    ownerName: 'Ali',
+    uptimeSec: 100,
+    formattedUptime: '1m 40s',
+  };
+
+  // 1. extra.sock / extra.conn / extra.client / msg.sock / this.sock
+  const ctxSockPlugin = `
+    module.exports = {
+      name: 'gc',
+      async execute(sock, msg, args, extra) {
+        await extra.sock.sendMessage(extra.from, { text: 'via-extra-sock:' + args.join(' ') });
+        await extra.conn.sendMessage(extra.from, { text: 'via-extra-conn' });
+        await msg.sock.sendMessage(msg.remoteJid, { text: 'via-msg-sock' });
+        await this.sock.sendMessage(extra.from, { text: 'via-this-sock' });
+      }
+    };
+  `;
+  await executeJsCommand(ctxSockPlugin, makeMockSock(), baseMsg, ['hello'], baseCtx);
+  assert.deepEqual(
+    sentLog.slice(-4).map((x) => x.text),
+    ['via-extra-sock:hello', 'via-extra-conn', 'via-msg-sock', 'via-this-sock']
+  );
+
+  // 2. 3-arg execute(sock, msg, extra) where 3rd param would previously be args array
+  const threeArgExtraPlugin = `
+    module.exports = {
+      name: 'gc3',
+      async execute(sock, msg, extra) {
+        await extra.sock.sendMessage(extra.from, { text: '3arg-extra-sock:' + extra.q });
+      }
+    };
+  `;
+  await executeJsCommand(threeArgExtraPlugin, makeMockSock(), baseMsg, ['world'], baseCtx);
+  assert.equal(sentLog[sentLog.length - 1].text, '3arg-extra-sock:world');
+
+  // 3. 5-arg legacy execute(sock, from, msg, args, extra)
+  const fiveArgLegacyPlugin = `
+    module.exports = {
+      name: 'gc5',
+      async execute(sock, from, msg, args, extra) {
+        await sock.sendMessage(from, { text: '5arg-from:' + args.join(',') });
+        await extra.sock.sendMessage(from, { text: '5arg-extra-sock' });
+      }
+    };
+  `;
+  await executeJsCommand(fiveArgLegacyPlugin, makeMockSock(), baseMsg, ['a', 'b'], baseCtx);
+  assert.deepEqual(
+    sentLog.slice(-2),
+    [
+      { jid: '120363000111222@g.us', text: '5arg-from:a,b' },
+      { jid: '120363000111222@g.us', text: '5arg-extra-sock' },
+    ]
+  );
+
+  // 4. Suhail/Xlicon signature: execute(m, { conn, text, usedPrefix, command })
+  const destructuredConnPlugin = `
+    module.exports = {
+      name: 'gcconn',
+      async execute(m, { conn, text, usedPrefix, command }) {
+        await conn.sendMessage(m.chat, { text: 'md-conn:' + usedPrefix + command + ':' + text }, { quoted: m });
+      }
+    };
+  `;
+  await executeJsCommand(destructuredConnPlugin, makeMockSock(), baseMsg, ['hello'], baseCtx);
+  assert.equal(sentLog[sentLog.length - 1].text, 'md-conn:.gc:hello');
+
+  // 5. Direct function exports: both `(sock, msg, args, extra)` and `(m, { conn })`
+  const directFn4Arg = `
+    module.exports = async function gc(sock, msg, args, extra) {
+      await extra.sock.sendMessage(msg.remoteJid, { text: 'fn4:' + args.join(' ') });
+    };
+  `;
+  await executeJsCommand(directFn4Arg, makeMockSock(), baseMsg, ['ping'], baseCtx);
+  assert.equal(sentLog[sentLog.length - 1].text, 'fn4:ping');
+
+  const directFnMd = `
+    module.exports = async (m, { conn, text }) => {
+      await conn.sendMessage(m.chat, { text: 'fnmd:' + text });
+    };
+  `;
+  await executeJsCommand(directFnMd, makeMockSock(), baseMsg, ['yo'], baseCtx);
+  assert.equal(sentLog[sentLog.length - 1].text, 'fnmd:yo');
+
+  // 6. Iterating sessionManager.list() and extra.sessions using s.sock / s.conn
+  const listIterPlugin = `
+    const sm = require('../../lib/sessionManager');
+    module.exports = {
+      name: 'gclist',
+      async execute(sock, msg, args, extra) {
+        for (const s of sm.list()) {
+          await s.sock.sendMessage(extra.from, { text: 'sm-list:' + s.number });
+        }
+        for (const s of extra.sessions) {
+          await s.conn.sendMessage(extra.from, { text: 'extra-conn:' + s.number });
+        }
+      }
+    };
+  `;
+  await executeJsCommand(listIterPlugin, makeMockSock(), baseMsg, [], baseCtx);
+  assert.deepEqual(
+    sentLog.slice(-2).map((x) => x.text),
+    ['sm-list:923001234567', 'extra-conn:923001234567']
+  );
+});
+
+test('end-to-end handleCommand executes custom .gc plugin using extra.sock, sessionManager.list(), and (m, { conn }) without undefined sendMessage errors', async () => {
+  const { handleCommand } = await import('../bot/commands.ts');
+  const sent: Array<{ jid: string; text: string }> = [];
+  const mockSock = {
+    user: { id: '923001234567:1@s.whatsapp.net', name: 'MR ALI MD' },
+    sendMessage: async (jid: string, content: any) => {
+      sent.push({ jid, text: content?.text || '' });
+      return { key: { id: `e2e_${sent.length}` } };
+    },
+  };
+
+  const gcPluginSource = `
+    module.exports = {
+      name: 'gc',
+      category: 'group',
+      async execute(sock, msg, extra) {
+        await extra.sock.sendMessage(extra.from, { text: 'GC_OK:' + extra.q });
+      }
+    };
+  `;
+
+  const res = await handleCommand('.gc test message', {
+    sock: mockSock,
+    remoteJid: '120363000111222@g.us',
+    senderJid: '923009998887@s.whatsapp.net',
+    senderName: 'Owner',
+    ownerPhone: '923001234567',
+    rawMessage: { key: { remoteJid: '120363000111222@g.us', id: 'in_gc_1' }, message: { conversation: '.gc test message' } },
+    customCommands: [
+      {
+        id: 9991,
+        name: 'gc',
+        description: 'Custom gc test command',
+        category: 'group',
+        response: gcPluginSource,
+        aliases: '',
+        enabled: 1,
+        source_code: gcPluginSource,
+        is_js: 1,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+      },
+    ],
+  });
+
+  assert.equal(res, null);
+  assert.deepEqual(sent, [{ jid: '120363000111222@g.us', text: 'GC_OK:test message' }]);
+});
+
+
 
 

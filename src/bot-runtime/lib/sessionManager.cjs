@@ -54,10 +54,30 @@ function localLiveSessions() {
 }
 
 function list() {
-  if (liveBridge && typeof liveBridge.listSessions === 'function') {
-    return liveBridge.listSessions();
-  }
-  return liveSessions().map((s) => ({ number: s.number, status: 'open', parent: s.parent || null }));
+  const live = liveSessions();
+  const findSockFor = (num) => {
+    const clean = normalizeNumber(num);
+    const match =
+      live.find((s) => normalizeNumber(s?.number || s?.phoneNumber || s?.jid) === clean) ||
+      live.find((s) => numbersMatch(s?.number || s?.phoneNumber || s?.jid || s?.sock?.user?.id, clean));
+    return match ? (typeof match.getSock === 'function' ? match.getSock() : match.sock) : null;
+  };
+  const rows =
+    liveBridge && typeof liveBridge.listSessions === 'function'
+      ? liveBridge.listSessions()
+      : live.map((s) => ({ number: s.number, status: 'open', parent: s.parent || null }));
+  return (Array.isArray(rows) ? rows : []).map((row) => {
+    const existingSock = typeof row?.getSock === 'function' ? row.getSock() : row?.sock;
+    const resolvedSock = existingSock || findSockFor(row?.number || row?.phoneNumber || row?.phone);
+    if (!resolvedSock) return row;
+    return {
+      ...row,
+      sock: resolvedSock,
+      conn: resolvedSock,
+      client: resolvedSock,
+      getSock: typeof row?.getSock === 'function' ? row.getSock : () => resolvedSock,
+    };
+  });
 }
 
 function localCount() {

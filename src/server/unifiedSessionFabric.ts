@@ -295,6 +295,9 @@ export interface UnifiedMainServerSessionEntry {
   active: boolean;
   isLocal: boolean;
   sock: any;
+  conn?: any;
+  client?: any;
+  socket?: any;
   getSock: () => any;
   parent?: string | null;
 }
@@ -376,6 +379,9 @@ export function buildUnifiedMainServerSessionsResult(params: {
       active: true,
       isLocal: true,
       sock: realSock,
+      conn: realSock,
+      client: realSock,
+      socket: realSock,
       getSock: () => realSock,
       parent: item?.parent ?? null,
     });
@@ -420,6 +426,12 @@ export function buildUnifiedMainServerSessionsResult(params: {
           : {
               user: { id: `${phone}@s.whatsapp.net`, name: displayName || `+${phone}` },
               ws: { readyState: 1, isOpen: true },
+              sendMessage: async () => {
+                throw new Error(`Session +${phone} socket is currently offline or unavailable.`);
+              },
+              relayMessage: async () => {
+                throw new Error(`Session +${phone} socket is currently offline or unavailable.`);
+              },
             };
 
       allNumbers.push(phone);
@@ -440,6 +452,9 @@ export function buildUnifiedMainServerSessionsResult(params: {
         active: true,
         isLocal: true,
         sock: proxySock,
+        conn: proxySock,
+        client: proxySock,
+        socket: proxySock,
         getSock: () => proxySock,
         parent: null,
       });
@@ -485,22 +500,29 @@ export function createUnifiedSessionManagerShim(params: {
   };
   const liveSessions = () => params.getSessions();
   const list = () =>
-    params.getSessions().map((s) => ({
-      id: s.id || s.number,
-      number: s.number,
-      phoneNumber: s.phoneNumber,
-      phone: s.phone || s.number,
-      jid: s.jid,
-      userJid: s.userJid || s.jid,
-      status: s.status || 'open',
-      connectionStatus: s.connectionStatus || 'open',
-      connected: true,
-      online: true,
-      isLocal: true,
-      serverId: '1',
-      serverName: 'Server 1 (Primary)',
-      parent: s.parent ?? null,
-    }));
+    params.getSessions().map((s) => {
+      const sockRef = typeof s.getSock === 'function' ? s.getSock() : s.sock;
+      return {
+        id: s.id || s.number,
+        number: s.number,
+        phoneNumber: s.phoneNumber,
+        phone: s.phone || s.number,
+        jid: s.jid,
+        userJid: s.userJid || s.jid,
+        status: s.status || 'open',
+        connectionStatus: s.connectionStatus || 'open',
+        connected: true,
+        online: true,
+        isLocal: true,
+        serverId: '1',
+        serverName: 'Server 1 (Primary)',
+        sock: sockRef,
+        conn: sockRef,
+        client: sockRef,
+        getSock: typeof s.getSock === 'function' ? s.getSock : () => sockRef,
+        parent: s.parent ?? null,
+      };
+    });
   const count = () => params.getSessions().length;
   const localCount = () => Math.max(params.getSessions().length, 1);
   const getNumbers = () => params.getSessions().map((s) => s.number);

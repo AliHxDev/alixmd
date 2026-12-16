@@ -1639,10 +1639,11 @@ export function validateCommandCode(rawCode: string): ValidationResult {
  * Safely compiles and extracts the exported module object from code.
  */
 function testCompileSandbox(code: string): any {
-  const mod = { exports: {} as any };
+  const initialExports: any = {};
+  const mod = { exports: initialExports };
   const sandbox: any = {
     module: mod,
-    exports: mod.exports,
+    exports: initialExports,
     __dirname: '/sandbox',
     __filename: '/sandbox/command.js',
     require: createSandboxRequire(),
@@ -1713,9 +1714,298 @@ function testCompileSandbox(code: string): any {
       sandbox.__dirname
     );
   }
-  return sandbox.module.exports !== mod.exports || Object.keys(sandbox.module.exports || {}).length > 0
+  return sandbox.module.exports !== initialExports || Object.keys(sandbox.module.exports || {}).length > 0
     ? sandbox.module.exports
     : sandbox.exports;
+}
+
+const SOCKET_PARAM_NAMES = new Set([
+  'sock',
+  'socket',
+  'conn',
+  'client',
+  'bot',
+  'wa',
+  'wasock',
+  'session',
+]);
+
+const MSG_PARAM_NAMES = new Set(['m', 'msg', 'mek', 'message']);
+
+const FROM_PARAM_NAMES = new Set([
+  'from',
+  'chatid',
+  'remotejid',
+  'jid',
+  'to',
+  'fromjid',
+  'groupid',
+  'room',
+]);
+
+const CONTEXT_PARAM_NAMES = new Set([
+  'extra',
+  'ctx',
+  'context',
+  'opts',
+  'options',
+  'helpers',
+  'meta',
+  'env',
+]);
+
+interface ParsedParamDescriptor {
+  raw: string;
+  name: string;
+  isDestructuredObject: boolean;
+  isDestructuredArray: boolean;
+  isRest: boolean;
+}
+
+/**
+ * Parses top-level parameter declarations from a JS function/arrow/method source
+ * so executeJsCommand can match classic `(sock, msg, args, extra)`, legacy
+ * `(sock, from, msg, args, extra)`, 3-arg `(sock, msg, extra)`, and `(m, { conn })`
+ * plugin signatures without shifting `extra`/`conn` to undefined.
+ */
+export function parseFunctionParamDescriptors(fn: unknown): ParsedParamDescriptor[] {
+  if (typeof fn !== 'function') return [];
+  let src = '';
+  try {
+    src = Function.prototype.toString.call(fn).trim();
+  } catch {
+    return [];
+  }
+  if (!src) return [];
+
+  // Strip leading `async`
+  src = src.replace(/^async\s+/, '');
+
+  let paramList = '';
+  if (src.startsWith('(')) {
+    // `(a, b) => ...` or `(...)`
+    let depth = 0;
+    let quote = '';
+    let i = 0;
+    for (; i < src.length; i++) {
+      const ch = src[i];
+      if (quote) {
+        if (ch === '\\') {
+          i++;
+          continue;
+        }
+        if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        continue;
+      }
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0) {
+          paramList = src.slice(1, i);
+          break;
+        }
+      }
+    }
+  } else if (/^[A-Za-z_$][\w$]*\s*=>/.test(src)) {
+    const m = /^([A-Za-z_$][\w$]*)\s*=>/.exec(src);
+    if (m) paramList = m[1];
+  } else {
+    // `function foo(a, b)` or `execute(a, b)` or `function(a, b)`
+    const parenIdx = src.indexOf('(');
+    if (parenIdx >= 0) {
+      let depth = 0;
+      let quote = '';
+      for (let i = parenIdx; i < src.length; i++) {
+        const ch = src[i];
+        if (quote) {
+          if (ch === '\\') {
+            i++;
+            continue;
+          }
+          if (ch === quote) quote = '';
+          continue;
+        }
+        if (ch === "'" || ch === '"' || ch === '`') {
+          quote = ch;
+          continue;
+        }
+        if (ch === '(') depth++;
+        else if (ch === ')') {
+          depth--;
+          if (depth === 0) {
+            paramList = src.slice(parenIdx + 1, i);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (!paramList.trim()) return [];
+
+  // Split top-level parameters on commas outside (), [], {}, quotes
+  const rawParams: string[] = [];
+  let depthParen = 0;
+  let depthBrace = 0;
+  let depthBracket = 0;
+  let quote = '';
+  let start = 0;
+  for (let i = 0; i < paramList.length; i++) {
+    const ch = paramList[i];
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depthParen++;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '{') depthBrace++;
+    else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+    else if (ch === '[') depthBracket++;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === ',' && depthParen === 0 && depthBrace === 0 && depthBracket === 0) {
+      rawParams.push(paramList.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = paramList.slice(start).trim();
+  if (tail) rawParams.push(tail);
+
+  return rawParams
+    .filter(Boolean)
+    .map((raw) => {
+      // Strip default initializer (`= ...`) at top level
+      let lhs = raw;
+      let dp = 0;
+      let db = 0;
+      let dk = 0;
+      let q = '';
+      for (let i = 0; i < raw.length; i++) {
+        const ch = raw[i];
+        if (q) {
+          if (ch === '\\') {
+            i++;
+            continue;
+          }
+          if (ch === q) q = '';
+          continue;
+        }
+        if (ch === "'" || ch === '"' || ch === '`') {
+          q = ch;
+          continue;
+        }
+        if (ch === '(') dp++;
+        else if (ch === ')') dp = Math.max(0, dp - 1);
+        else if (ch === '{') db++;
+        else if (ch === '}') db = Math.max(0, db - 1);
+        else if (ch === '[') dk++;
+        else if (ch === ']') dk = Math.max(0, dk - 1);
+        else if (ch === '=' && raw[i + 1] !== '>' && dp === 0 && db === 0 && dk === 0) {
+          lhs = raw.slice(0, i).trim();
+          break;
+        }
+      }
+      const isRest = lhs.startsWith('...');
+      const clean = isRest ? lhs.slice(3).trim() : lhs;
+      return {
+        raw: clean,
+        name: clean.toLowerCase(),
+        isDestructuredObject: clean.startsWith('{'),
+        isDestructuredArray: clean.startsWith('['),
+        isRest,
+      };
+    });
+}
+
+function buildEnrichedArgsArray(rawArgs: string[], props: Record<string, any>): string[] {
+  const arr = Array.isArray(rawArgs) ? [...rawArgs] : [];
+  const descriptors: PropertyDescriptorMap = {};
+  for (const [key, val] of Object.entries(props)) {
+    if (key in Array.prototype) continue;
+    descriptors[key] = {
+      value: val,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    };
+  }
+  Object.defineProperties(arr, descriptors);
+  return arr;
+}
+
+function extractCommandNameFromText(text: string, prefix: string): string {
+  const raw = String(text || '').trim();
+  const stripped = prefix && raw.startsWith(prefix) ? raw.slice(prefix.length).trim() : raw.replace(/^[.!#/]+/, '').trim();
+  return (stripped.split(/\s+/)[0] || '').toLowerCase();
+}
+
+export function resolveJsCommandInvocationArgs(
+  fn: any,
+  ctx: {
+    safeSock: any;
+    remoteJid: string;
+    msgPayload: any;
+    enrichedArgs: string[];
+    commandContext: any;
+    baileysMdCtx: any;
+  }
+): any[] {
+  const params = parseFunctionParamDescriptors(fn);
+  const p0 = params[0];
+  const p1 = params[1];
+  const p2 = params[2];
+  const p3 = params[3];
+
+  // 1. `(m, { conn, ... })` or `(m, conn, ...)` or `(msg, sock, ...)`
+  if (
+    p0 &&
+    MSG_PARAM_NAMES.has(p0.name) &&
+    p1 &&
+    (p1.isDestructuredObject || SOCKET_PARAM_NAMES.has(p1.name))
+  ) {
+    return [ctx.msgPayload, ctx.baileysMdCtx, ctx.enrichedArgs, ctx.commandContext, ctx.commandContext];
+  }
+
+  // 2. `({ sock, conn, msg, m, ... })` single destructured object param
+  if (p0 && p0.isDestructuredObject) {
+    return [ctx.baileysMdCtx, ctx.msgPayload, ctx.enrichedArgs, ctx.commandContext, ctx.commandContext];
+  }
+
+  // 3. `(sock, from, msg, args, extra)` or `(sock, from, msg, extra)` (2nd param is JID string)
+  if (p1 && FROM_PARAM_NAMES.has(p1.name) && (!p0 || SOCKET_PARAM_NAMES.has(p0.name) || p0.isRest)) {
+    if (
+      p3 &&
+      !p3.isRest &&
+      (p3.isDestructuredObject || CONTEXT_PARAM_NAMES.has(p3.name)) &&
+      (!params[4])
+    ) {
+      return [ctx.safeSock, ctx.remoteJid, ctx.msgPayload, ctx.commandContext, ctx.enrichedArgs];
+    }
+    return [ctx.safeSock, ctx.remoteJid, ctx.msgPayload, ctx.enrichedArgs, ctx.commandContext];
+  }
+
+  // 4. `(sock, msg, extra)` or `(sock, m, { conn, sock, ... })` (3rd param is context/extra object)
+  if (
+    p2 &&
+    !p2.isRest &&
+    (p2.isDestructuredObject || CONTEXT_PARAM_NAMES.has(p2.name))
+  ) {
+    return [ctx.safeSock, ctx.msgPayload, ctx.commandContext, ctx.enrichedArgs, ctx.commandContext];
+  }
+
+  // 5. Default standard `(sock, msg, args, extra)` (5th arg also populated with commandContext for safety)
+  return [ctx.safeSock, ctx.msgPayload, ctx.enrichedArgs, ctx.commandContext, ctx.commandContext];
 }
 
 /**
@@ -1752,22 +2042,19 @@ export async function executeJsCommand(
   let alreadySent = false;
   let sentText: string | null = null;
 
-  // Custom reply helper passed to the command
-  const replyHelper = async (content: string | { text: string }) => {
-    const textToSend = typeof content === 'string' ? content : content?.text || '';
-    sentText = textToSend;
-    alreadySent = true;
-    try {
-      const sent = await sock.sendMessage(message.remoteJid, { text: textToSend }, { quoted: message.raw });
-      if (sent?.key?.id && botContext.onMessageSent) {
-        botContext.onMessageSent(sent.key.id, textToSend);
-      }
-      return sent || { success: true, text: textToSend };
-    } catch (err: any) {
-      console.warn('[CommandRunner] Failed to send reply:', err.message);
-      return { success: false, text: textToSend, error: err.message };
-    }
-  };
+  const baseSock =
+    sock && typeof sock === 'object'
+      ? sock
+      : {
+          user: {
+            id: '',
+            name: botContext.botName,
+          },
+          sendMessage: async (_jid: string, content: any) => ({
+            key: { id: `fallback_${Date.now()}` },
+            message: content,
+          }),
+        };
 
   // Safe fetch proxy with timeout
   const safeFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1796,8 +2083,8 @@ export async function executeJsCommand(
   };
 
   // Safe wrapper for sock to avoid leaking private credentials while supporting all Baileys features
-  const safeSock = new Proxy(sock, {
-    get(target, prop: string | symbol, receiver) {
+  const safeSock: any = new Proxy(baseSock, {
+    get(target, prop: string | symbol) {
       if (prop === 'sendMessage') {
         return async (jid: string, content: any, options: any = {}) => {
           alreadySent = true;
@@ -1808,13 +2095,18 @@ export async function executeJsCommand(
             sentText = sanitizedContent.caption;
           }
 
-          const actualOptions = { ...options };
+          const actualOptions = { ...(options || {}) };
           // If quoted is our msgPayload wrapper, resolve its raw message if available
           if (actualOptions.quoted && (actualOptions.quoted as any).raw) {
             actualOptions.quoted = (actualOptions.quoted as any).raw;
           }
 
-          const sent = await target.sendMessage(jid, sanitizedContent, actualOptions);
+          const targetSend =
+            typeof target.sendMessage === 'function'
+              ? target.sendMessage.bind(target)
+              : async () => ({ key: { id: `fallback_${Date.now()}` }, message: sanitizedContent });
+          const targetJid = jid || message.remoteJid;
+          const sent = await targetSend(targetJid, sanitizedContent, actualOptions);
           if (sent?.key?.id && botContext.onMessageSent) {
             const preview =
               sanitizedContent?.text ||
@@ -1841,8 +2133,58 @@ export async function executeJsCommand(
           if (botContext.onMessageSent) {
             botContext.onMessageSent(sentId, sentText || '[Interactive Buttons]');
           }
-          return await target.relayMessage(jid, sanitizedProto, relayOpts);
+          if (typeof target.relayMessage === 'function') {
+            return await target.relayMessage(jid || message.remoteJid, sanitizedProto, relayOpts);
+          }
+          return { key: { id: sentId } };
         };
+      }
+      if (prop === 'reply' && typeof target.reply !== 'function') {
+        return async (jidOrText: any, textOrOpts?: any, quoted?: any, opts?: any) => {
+          const looksLikeJid =
+            typeof jidOrText === 'string' && (jidOrText.includes('@') || jidOrText.includes('.'));
+          if (looksLikeJid && textOrOpts !== undefined) {
+            const payload =
+              typeof textOrOpts === 'string'
+                ? { text: textOrOpts }
+                : textOrOpts && typeof textOrOpts === 'object'
+                  ? textOrOpts
+                  : { text: String(textOrOpts ?? '') };
+            return await safeSock.sendMessage(jidOrText, payload, {
+              quoted: quoted?.raw || quoted || message.raw,
+              ...(opts || {}),
+            });
+          }
+          const payload =
+            typeof jidOrText === 'string'
+              ? { text: jidOrText }
+              : jidOrText && typeof jidOrText === 'object'
+                ? jidOrText
+                : { text: String(jidOrText ?? '') };
+          const extraOpts = typeof textOrOpts === 'object' && textOrOpts ? textOrOpts : {};
+          return await safeSock.sendMessage(message.remoteJid, payload, {
+            quoted: message.raw,
+            ...extraOpts,
+          });
+        };
+      }
+      if (prop === 'sendText' && typeof target.sendText !== 'function') {
+        return async (jid: string, text: any, quoted?: any, opts?: any) =>
+          await safeSock.sendMessage(
+            jid || message.remoteJid,
+            { text: String(text ?? '') },
+            { quoted: quoted?.raw || quoted || message.raw, ...(opts || {}) }
+          );
+      }
+      if (prop === 'sendButtons' && typeof target.sendButtons !== 'function') {
+        return sendButtonsHelper;
+      }
+      if (prop === 'sendInteractive' && typeof target.sendInteractive !== 'function') {
+        return sendButtonsHelper;
+      }
+      if (prop === 'sock' || prop === 'conn' || prop === 'client' || prop === 'socket') {
+        const inner = Reflect.get(target, prop, target);
+        return inner !== undefined ? inner : safeSock;
       }
       if (prop === 'user') {
         return target.user || {
@@ -1857,6 +2199,34 @@ export async function executeJsCommand(
       return val;
     },
   });
+
+  // Custom reply helper passed to the command
+  const replyHelper = async (content: string | { text?: string; caption?: string }, replyOpts?: any) => {
+    const payload =
+      typeof content === 'string'
+        ? { text: content }
+        : content && typeof content === 'object'
+          ? content
+          : { text: String(content ?? '') };
+    const textToSend =
+      typeof payload.text === 'string'
+        ? payload.text
+        : typeof payload.caption === 'string'
+          ? payload.caption
+          : '';
+    sentText = textToSend;
+    alreadySent = true;
+    try {
+      const sent = await safeSock.sendMessage(message.remoteJid, payload, {
+        quoted: message.raw,
+        ...(replyOpts && typeof replyOpts === 'object' ? replyOpts : {}),
+      });
+      return sent || { success: true, text: textToSend };
+    } catch (err: any) {
+      console.warn('[CommandRunner] Failed to send reply:', err.message);
+      return { success: false, text: textToSend, error: err.message };
+    }
+  };
 
   // Built-in interactive buttons + copy box helper (`context.sendButtons({ text, title, footer, buttons })`)
   const sendButtonsHelper = async (opts: {
@@ -2006,7 +2376,16 @@ export async function executeJsCommand(
         rawSock ||
         (localNum && phone === localNum
           ? safeSock
-          : { user: { id: `${phone}@s.whatsapp.net`, name: `+${phone}` }, ws: { readyState: 1, isOpen: true } });
+          : {
+              user: { id: `${phone}@s.whatsapp.net`, name: `+${phone}` },
+              ws: { readyState: 1, isOpen: true },
+              sendMessage: async () => {
+                throw new Error(`Session +${phone} socket is currently offline or unavailable.`);
+              },
+              relayMessage: async () => {
+                throw new Error(`Session +${phone} socket is currently offline or unavailable.`);
+              },
+            });
       numbers.push(phone);
       sessions.push({
         id: phone,
@@ -2025,9 +2404,12 @@ export async function executeJsCommand(
         active: true,
         isLocal: true,
         sock: resolvedSock,
+        conn: resolvedSock,
+        client: resolvedSock,
+        socket: resolvedSock,
         getSock: () => resolvedSock,
         parent: null,
-      });
+      } as any);
     };
 
     if (raw && typeof raw === 'object') {
@@ -2120,26 +2502,137 @@ export async function executeJsCommand(
     refresh: fetchAllUnified,
   });
 
-  const commandContext = {
+  const safeArgs = Array.isArray(args) ? args : [];
+  const qText = safeArgs.join(' ').trim();
+  const cmdNameFromText = extractCommandNameFromText(message.text, botContext.prefix);
+  const senderNumClean = cleanSessionPhone(message.senderJid);
+  const botNumClean = cleanSessionPhone(safeSock?.user?.id);
+  const reactHelper = async (emoji: string) => {
+    if (message.raw?.key) {
+      return safeSock.sendMessage(message.remoteJid, {
+        react: { text: emoji, key: message.raw.key },
+      });
+    }
+  };
+  const sendMessageHelper = async (jid: string, content: any, opts?: any) =>
+    safeSock.sendMessage(jid || message.remoteJid, content, opts);
+  const sendTextHelper = async (text: string, jid?: string, opts?: any) =>
+    safeSock.sendMessage(jid || message.remoteJid, { text: String(text ?? '') }, opts || { quoted: message.raw });
+
+  const rawMsg = message.raw || {};
+  const ctxInfo =
+    rawMsg?.message?.extendedTextMessage?.contextInfo ||
+    rawMsg?.message?.imageMessage?.contextInfo ||
+    rawMsg?.message?.videoMessage?.contextInfo ||
+    rawMsg?.message?.documentMessage?.contextInfo ||
+    null;
+  const quotedWrapper = ctxInfo?.quotedMessage
+    ? {
+        key: {
+          remoteJid: ctxInfo.remoteJid || message.remoteJid,
+          id: ctxInfo.stanzaId,
+          participant: ctxInfo.participant,
+          fromMe: false,
+        },
+        id: ctxInfo.stanzaId,
+        sender: ctxInfo.participant || '',
+        participant: ctxInfo.participant || '',
+        chat: ctxInfo.remoteJid || message.remoteJid,
+        message: ctxInfo.quotedMessage,
+        text:
+          ctxInfo.quotedMessage?.conversation ||
+          ctxInfo.quotedMessage?.extendedTextMessage?.text ||
+          ctxInfo.quotedMessage?.imageMessage?.caption ||
+          ctxInfo.quotedMessage?.videoMessage?.caption ||
+          '',
+      }
+    : null;
+
+  // Full composite message object compatible with classic Baileys msg, contextInfo, and key
+  const msgPayload: any = {
+    ...rawMsg,
+    key: rawMsg.key || {
+      remoteJid: message.remoteJid,
+      id: message.id,
+      fromMe: false,
+    },
+    message: rawMsg.message || {},
+    id: message.id || rawMsg.key?.id,
+    remoteJid: message.remoteJid || rawMsg.key?.remoteJid,
+    senderJid: message.senderJid || rawMsg.key?.participant || rawMsg.key?.remoteJid,
+    senderName: message.senderName,
+    pushName: message.pushName || rawMsg.pushName || message.senderName,
+    text: message.text,
+    isGroup: message.isGroup,
+    raw: rawMsg,
+  };
+
+  const activeSessionObj =
+    (botNumClean && sessionManagerShim.getSession(botNumClean)) ||
+    latestUnifiedState.sessions[0] || {
+      id: botNumClean || 'primary',
+      number: botNumClean || '',
+      phoneNumber: botNumClean || '',
+      phone: botNumClean || '',
+      jid: safeSock?.user?.id || '',
+      userJid: safeSock?.user?.id || '',
+      status: 'open',
+      connectionStatus: 'open',
+      connected: true,
+      online: true,
+      active: true,
+      isLocal: true,
+      sock: safeSock,
+      conn: safeSock,
+      client: safeSock,
+      socket: safeSock,
+      getSock: () => safeSock,
+    };
+
+  const commandContext: any = {
     ...botContext,
+    sock: safeSock,
+    conn: safeSock,
+    client: safeSock,
+    bot: safeSock,
+    socket: safeSock,
+    wa: safeSock,
+    msg: msgPayload,
+    m: msgPayload,
+    rawMessage: message.raw,
+    quoted: quotedWrapper,
+    args: safeArgs,
+    q: qText,
+    text: qText,
+    body: message.text,
+    command: cmdNameFromText,
+    commandName: cmdNameFromText,
+    usedPrefix: botContext.prefix,
     reply: replyHelper,
+    sendMessage: sendMessageHelper,
+    sendText: sendTextHelper,
     sendButtons: sendButtonsHelper,
     sendInteractive: sendButtonsHelper,
+    react: reactHelper,
     sender: message.senderName,
+    senderNumber: senderNumClean,
+    pushname: message.pushName || rawMsg.pushName || message.senderName,
     senderJid: message.senderJid,
     remoteJid: message.remoteJid,
     from: message.remoteJid,
+    chat: message.remoteJid,
+    botNumber: safeSock?.user?.id || '',
     isGroup: message.isGroup,
     isOwner: Boolean(
       message.senderJid &&
       botContext.ownerName &&
       message.senderJid.replace(/[^0-9]/g, '') === botContext.ownerName.replace(/[^0-9]/g, '')
     ),
-    rawMessage: message.raw,
     isAdmin: false,
     isBotAdmin: true,
     isMod: false,
     groupMetadata: null,
+    session: activeSessionObj,
     config: {
       botName: botContext.botName,
       prefix: botContext.prefix,
@@ -2149,13 +2642,6 @@ export async function executeJsCommand(
     utils: {
       getMessageContent: (m: any) => m?.conversation || m?.extendedTextMessage?.text || '',
       normalizeJid: (jid: string) => jid?.split('@')[0] || '',
-    },
-    react: async (emoji: string) => {
-      if (message.raw?.key) {
-        return safeSock.sendMessage(message.remoteJid, {
-          react: { text: emoji, key: message.raw.key },
-        });
-      }
     },
     // Unified Main Server session accessors (all servers merged transparently as Main Server)
     get sessions() {
@@ -2219,34 +2705,132 @@ export async function executeJsCommand(
     },
   };
 
-  // Full composite message object compatible with classic Baileys msg, contextInfo, and key
-  const rawMsg = message.raw || {};
-  const msgPayload = {
-    ...rawMsg,
-    key: rawMsg.key || {
-      remoteJid: message.remoteJid,
-      id: message.id,
-      fromMe: false,
-    },
-    message: rawMsg.message || {},
-    id: message.id || rawMsg.key?.id,
-    remoteJid: message.remoteJid || rawMsg.key?.remoteJid,
-    senderJid: message.senderJid || rawMsg.key?.participant || rawMsg.key?.remoteJid,
-    senderName: message.senderName,
-    pushName: message.pushName || rawMsg.pushName || message.senderName,
-    text: message.text,
+  const enrichedArgs = buildEnrichedArgsArray(safeArgs, {
+    sock: safeSock,
+    conn: safeSock,
+    client: safeSock,
+    bot: safeSock,
+    socket: safeSock,
+    wa: safeSock,
+    msg: msgPayload,
+    m: msgPayload,
+    quoted: quotedWrapper,
+    args: safeArgs,
+    q: qText,
+    text: qText,
+    body: message.text,
+    command: cmdNameFromText,
+    commandName: cmdNameFromText,
+    usedPrefix: botContext.prefix,
+    prefix: botContext.prefix,
+    reply: replyHelper,
+    react: reactHelper,
+    sendMessage: sendMessageHelper,
+    sendText: sendTextHelper,
+    sendButtons: sendButtonsHelper,
+    sendInteractive: sendButtonsHelper,
+    from: message.remoteJid,
+    chat: message.remoteJid,
+    remoteJid: message.remoteJid,
+    sender: message.senderName,
+    senderJid: message.senderJid,
+    senderNumber: senderNumClean,
+    pushname: commandContext.pushname,
+    botName: botContext.botName,
+    ownerName: botContext.ownerName,
+    botNumber: commandContext.botNumber,
     isGroup: message.isGroup,
-    raw: rawMsg,
+    isOwner: commandContext.isOwner,
+    isAdmin: commandContext.isAdmin,
+    isBotAdmin: commandContext.isBotAdmin,
+    isMod: commandContext.isMod,
+    groupMetadata: null,
+    session: activeSessionObj,
+    sessions: latestUnifiedState.sessions,
+    allSessions: latestUnifiedState.sessions,
+    liveSessions: latestUnifiedState.sessions,
+    connectedNumbers: latestUnifiedState.numbers,
+    numbers: latestUnifiedState.numbers,
+    allNumbers: latestUnifiedState.numbers,
+    connectedUsers: latestUnifiedState.numbers,
+    allUsers: latestUnifiedState.numbers,
+    jids: latestUnifiedState.jids,
+    sockets: commandContext.sockets,
+    sessionManager: sessionManagerShim,
+    getAllNumbers: fetchAllUnified,
+    getConnectedNumbers: fetchAllUnified,
+    getNumbers: fetchAllUnified,
+    getConnectedUsers: fetchAllUnified,
+    getAllSessions: commandContext.getAllSessions,
+    getLiveSessions: commandContext.getLiveSessions,
+    getConnectedSessions: commandContext.getConnectedSessions,
+    getSession: commandContext.getSession,
+    getSocket: commandContext.getSocket,
+    cluster: commandContext.cluster,
+    config: commandContext.config,
+    utils: commandContext.utils,
+  });
+  commandContext.args = enrichedArgs;
+
+  // Attach non-enumerable compatibility helpers onto msgPayload (`m` / `msg`)
+  Object.defineProperties(msgPayload, {
+    sock: { value: safeSock, enumerable: false, configurable: true, writable: true },
+    conn: { value: safeSock, enumerable: false, configurable: true, writable: true },
+    client: { value: safeSock, enumerable: false, configurable: true, writable: true },
+    bot: { value: safeSock, enumerable: false, configurable: true, writable: true },
+    socket: { value: safeSock, enumerable: false, configurable: true, writable: true },
+    wa: { value: safeSock, enumerable: false, configurable: true, writable: true },
+    reply: { value: replyHelper, enumerable: false, configurable: true, writable: true },
+    react: { value: reactHelper, enumerable: false, configurable: true, writable: true },
+    sendMessage: { value: sendMessageHelper, enumerable: false, configurable: true, writable: true },
+    chat: { value: message.remoteJid, enumerable: false, configurable: true, writable: true },
+    from: { value: message.remoteJid, enumerable: false, configurable: true, writable: true },
+    sender: { value: message.senderJid, enumerable: false, configurable: true, writable: true },
+    senderNumber: { value: senderNumClean, enumerable: false, configurable: true, writable: true },
+    pushname: { value: commandContext.pushname, enumerable: false, configurable: true, writable: true },
+    q: { value: qText, enumerable: false, configurable: true, writable: true },
+    body: { value: message.text, enumerable: false, configurable: true, writable: true },
+    quoted: { value: quotedWrapper, enumerable: false, configurable: true, writable: true },
+    args: { value: enrichedArgs, enumerable: false, configurable: true, writable: true },
+    extra: { value: commandContext, enumerable: false, configurable: true, writable: true },
+    context: { value: commandContext, enumerable: false, configurable: true, writable: true },
+    isOwner: { value: commandContext.isOwner, enumerable: false, configurable: true, writable: true },
+  });
+
+  const baileysMdCtx: any = {
+    ...commandContext,
+    conn: safeSock,
+    sock: safeSock,
+    client: safeSock,
+    bot: safeSock,
+    socket: safeSock,
+    wa: safeSock,
+    m: msgPayload,
+    msg: msgPayload,
+    args: enrichedArgs,
+    text: qText,
+    q: qText,
+    usedPrefix: botContext.prefix,
+    prefix: botContext.prefix,
+    command: cmdNameFromText,
+    participants: [],
+    groupMetadata: null,
   };
 
-  const mod = { exports: {} as any };
+  const initialExports: any = {};
+  const mod = { exports: initialExports };
   const sandbox: any = {
     module: mod,
-    exports: mod.exports,
+    exports: initialExports,
     __dirname: '/sandbox',
     __filename: '/sandbox/command.js',
     require: createSandboxRequire(botContext, { sessionManager: sessionManagerShim }),
     process: createSandboxProcess(botContext),
+    sock: safeSock,
+    conn: safeSock,
+    client: safeSock,
+    bot: safeSock,
+    socket: safeSock,
     sessionManager: sessionManagerShim,
     getAllNumbers: fetchAllUnified,
     getAllSessions: async () => (await fetchAllUnified()).sessions,
@@ -2316,10 +2900,26 @@ export async function executeJsCommand(
       sandbox.__dirname
     );
   }
-  const exportedMod =
-    sandbox.module.exports !== mod.exports || Object.keys(sandbox.module.exports || {}).length > 0
+  let exportedMod =
+    sandbox.module.exports !== initialExports || Object.keys(sandbox.module.exports || {}).length > 0
       ? sandbox.module.exports
       : sandbox.exports;
+
+  if (
+    exportedMod &&
+    typeof exportedMod === 'object' &&
+    exportedMod.default &&
+    typeof exportedMod.execute !== 'function' &&
+    typeof exportedMod.run !== 'function' &&
+    typeof exportedMod.handler !== 'function' &&
+    typeof exportedMod.function !== 'function' &&
+    typeof exportedMod.exec !== 'function' &&
+    typeof exportedMod.callback !== 'function' &&
+    typeof exportedMod.start !== 'function' &&
+    typeof exportedMod.action !== 'function'
+  ) {
+    exportedMod = exportedMod.default;
+  }
 
   // 2. Execute command (up to 120s for multi-session broadcast commands, 30s for standard commands)
   const execTimeoutMs = usesSessionApi ? 120_000 : 30_000;
@@ -2335,13 +2935,53 @@ export async function executeJsCommand(
           ? exportedMod.run
           : exportedMod && typeof exportedMod.handler === 'function'
             ? exportedMod.handler
-            : null;
+            : exportedMod && typeof exportedMod.function === 'function'
+              ? exportedMod.function
+              : exportedMod && typeof exportedMod.exec === 'function'
+                ? exportedMod.exec
+                : exportedMod && typeof exportedMod.callback === 'function'
+                  ? exportedMod.callback
+                  : exportedMod && typeof exportedMod.start === 'function'
+                    ? exportedMod.start
+                    : exportedMod && typeof exportedMod.action === 'function'
+                      ? exportedMod.action
+                      : null;
+
+  const invokeCtx = {
+    safeSock,
+    remoteJid: message.remoteJid,
+    msgPayload,
+    enrichedArgs,
+    commandContext,
+    baileysMdCtx,
+  };
 
   if (typeof exportedMod === 'function') {
-    // Support classic `(sock, from, msg, args, ctx)` function plugin exports
-    executionPromise = Promise.resolve(exportedMod(safeSock, message.remoteJid, msgPayload, args, commandContext));
+    const callArgs = resolveJsCommandInvocationArgs(exportedMod, invokeCtx);
+    executionPromise = Promise.resolve(exportedMod(...callArgs));
   } else if (handlerFn) {
-    executionPromise = Promise.resolve(handlerFn.call(exportedMod, safeSock, msgPayload, args, commandContext));
+    for (const [k, v] of [
+      ['sock', safeSock],
+      ['conn', safeSock],
+      ['client', safeSock],
+      ['bot', safeSock],
+      ['socket', safeSock],
+      ['reply', replyHelper],
+      ['sendMessage', sendMessageHelper],
+    ] as const) {
+      if (!(k in exportedMod)) {
+        try {
+          Object.defineProperty(exportedMod, k, {
+            value: v,
+            enumerable: false,
+            configurable: true,
+            writable: true,
+          });
+        } catch {}
+      }
+    }
+    const callArgs = resolveJsCommandInvocationArgs(handlerFn, invokeCtx);
+    executionPromise = Promise.resolve(handlerFn.apply(exportedMod, callArgs));
   } else if (exportedMod && typeof exportedMod.response === 'string') {
     return exportedMod.response;
   } else {

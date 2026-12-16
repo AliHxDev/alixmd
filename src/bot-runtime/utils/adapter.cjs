@@ -169,6 +169,11 @@ function buildAdapterContext(sock, msg, args, extra) {
     message: msg?.message,
     reply,
     react,
+    sock,
+    conn: sock,
+    client: sock,
+    bot: sock,
+    sendMessage: typeof sock?.sendMessage === 'function' ? sock.sendMessage.bind(sock) : undefined,
     botName: extra.botName || config.botName,
     sessionPhone: extra.sessionPhone || sock?.__sessionPhoneOverride || '',
     botNumber: extra.botNumber || sock?.user?.id || '',
@@ -180,6 +185,20 @@ function buildAdapterContext(sock, msg, args, extra) {
     if (!msg.quoted && quoted) msg.quoted = quoted;
     if (typeof msg.reply !== 'function') msg.reply = reply;
     if (!msg.sender) msg.sender = sender;
+    if (sock) {
+      for (const k of ['sock', 'conn', 'client']) {
+        if (!(k in msg)) {
+          try {
+            Object.defineProperty(msg, k, {
+              value: sock,
+              enumerable: false,
+              configurable: true,
+              writable: true,
+            });
+          } catch {}
+        }
+      }
+    }
   }
 
   return mObj;
