@@ -1369,5 +1369,392 @@ export function isSocketInRateLimitCooldown(sock: any): boolean {
   return false;
 }
 
+export interface GitHubBootPullDecisionInput {
+  githubConfigured: boolean;
+  supabaseConfigured: boolean;
+  supabaseIncrementalActive: boolean;
+  supabaseMigrationDone: boolean;
+  supabaseSessionPullOk: boolean;
+  supabaseSessionCount: number;
+  supabaseHasState: boolean;
+  hasLocalPrimary: boolean;
+  hasLocalSecondary?: boolean;
+  forcePull?: boolean;
+}
+
+export interface GitHubBootPullDecision {
+  pullSettingsVault: boolean;
+  pullMainVault: boolean;
+  reason: string;
+}
+
+/**
+ * Decides whether startup bootstrap may safely skip pulling the GitHub Vault.
+ * Crucial invariant: even after Supabase migration is marked complete, if a node
+ * restored 0 sessions from Supabase AND has no local primary/secondary sessions,
+ * GitHub Vault fallback MUST remain active so no paired session is left behind.
+ */
+export function shouldPullGitHubVaultOnBoot(
+  input: GitHubBootPullDecisionInput
+): GitHubBootPullDecision {
+  if (!input.githubConfigured) {
+    return {
+      pullSettingsVault: false,
+      pullMainVault: false,
+      reason: 'github_not_configured',
+    };
+  }
+  if (input.forcePull) {
+    return {
+      pullSettingsVault: true,
+      pullMainVault: true,
+      reason: 'forced',
+    };
+  }
+  if (
+    !input.supabaseConfigured ||
+    !input.supabaseIncrementalActive ||
+    !input.supabaseMigrationDone
+  ) {
+    return {
+      pullSettingsVault: true,
+      pullMainVault: true,
+      reason: 'supabase_not_ready',
+    };
+  }
+  if (!input.supabaseSessionPullOk) {
+    return {
+      pullSettingsVault: true,
+      pullMainVault: true,
+      reason: 'supabase_session_pull_failed',
+    };
+  }
+  if (
+    input.supabaseSessionCount <= 0 &&
+    !input.hasLocalPrimary &&
+    !input.hasLocalSecondary
+  ) {
+    return {
+      pullSettingsVault: !input.supabaseHasState,
+      pullMainVault: true,
+      reason: 'no_sessions_restored_yet',
+    };
+  }
+  return {
+    pullSettingsVault: false,
+    pullMainVault: false,
+    reason: 'supabase_populated',
+  };
+}
+
+export interface NodeScopeDiscoveryInput {
+  earlyNodeScope: string;
+  isWorkerNode: boolean;
+  foreignVault: boolean;
+  selfUrl?: string | null;
+  selfAppName?: string | null;
+  sessionCloudNamespace?: string | null;
+  isSelfUrlPlaceholder: boolean;
+  knownWorkerUrls?: string[] | null;
+  earlyPulledSessionCount: number;
+  buildWorkerScope: (workerUrlOrName: string) => string;
+}
+
+export interface NodeScopeDiscoveryPlan {
+  isWorker: boolean;
+  primaryScope: string;
+  candidateScopes: string[];
+  discardEarlyPrimaryRows: boolean;
+  shouldPullResolvedScope: boolean;
+  matchedKnownWorkerUrl: string | null;
+}
+
+function normalizeHttpKey(rawUrl: string | null | undefined): string {
+  const s = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  try {
+    const parsed = new URL(s.startsWith('http') ? s : `https://${s}`);
+    return `${parsed.protocol}//${parsed.hostname.toLowerCase()}`;
+  } catch {
+    return s.toLowerCase();
+  }
+}
+
+/**
+ * Recomputes a node's Supabase `node_scope` AFTER foreignVault, ownerUrl, and
+ * cluster worker lists are resolved on cold boot. Prevents workers without env
+ * vars from mistakenly importing Primary's `'primary'` rows or missing their own
+ * saved worker rows due to placeholder/fallback initial URLs.
+ */
+export function resolveNodeScopeAfterDiscovery(
+  input: NodeScopeDiscoveryInput
+): NodeScopeDiscoveryPlan {
+  const isWorker = Boolean(input.isWorkerNode || input.foreignVault);
+  if (!isWorker) {
+    return {
+      isWorker: false,
+      primaryScope: 'primary',
+      candidateScopes: ['primary'],
+      discardEarlyPrimaryRows: false,
+      shouldPullResolvedScope: input.earlyNodeScope !== 'primary',
+      matchedKnownWorkerUrl: null,
+    };
+  }
+
+  const selfKey = !input.isSelfUrlPlaceholder ? normalizeHttpKey(input.selfUrl) : '';
+  const appNameLower = String(input.selfAppName || '')
+    .trim()
+    .toLowerCase();
+  const knownList = Array.isArray(input.knownWorkerUrls) ? input.knownWorkerUrls : [];
+
+  let matchedKnownWorkerUrl: string | null = null;
+  for (const rawWorkerUrl of knownList) {
+    const cleanWorker = String(rawWorkerUrl || '').trim().replace(/\/+$/, '');
+    if (!cleanWorker) continue;
+    const workerKey = normalizeHttpKey(cleanWorker);
+    if (selfKey && workerKey === selfKey) {
+      matchedKnownWorkerUrl = cleanWorker;
+      break;
+    }
+    if (appNameLower && appNameLower.length >= 3) {
+      try {
+        const host = new URL(
+          cleanWorker.startsWith('http') ? cleanWorker : `https://${cleanWorker}`
+        ).hostname.toLowerCase();
+        if (
+          host === appNameLower ||
+          host.startsWith(`${appNameLower}.`) ||
+          host.startsWith(`${appNameLower}-`)
+        ) {
+          matchedKnownWorkerUrl = cleanWorker;
+        }
+      } catch {}
+    }
+  }
+
+  const rawCandidates: string[] = [];
+  const pushRaw = (val: string | null | undefined) => {
+    const trimmed = String(val || '').trim().replace(/\/+$/, '');
+    if (trimmed) rawCandidates.push(trimmed);
+  };
+
+  if (!input.isSelfUrlPlaceholder) {
+    pushRaw(input.selfUrl);
+  }
+  if (matchedKnownWorkerUrl) {
+    pushRaw(matchedKnownWorkerUrl);
+  }
+  pushRaw(input.sessionCloudNamespace);
+  pushRaw(input.selfAppName);
+  pushRaw(input.selfUrl);
+
+  const candidateScopes: string[] = [];
+  for (const raw of rawCandidates) {
+    const scope = input.buildWorkerScope(raw);
+    if (scope && !candidateScopes.includes(scope)) {
+      candidateScopes.push(scope);
+    }
+  }
+  if (candidateScopes.length === 0) {
+    candidateScopes.push('worker-default');
+  }
+
+  const primaryScope = candidateScopes[0];
+  const discardEarlyPrimaryRows =
+    input.earlyNodeScope === 'primary' && input.earlyPulledSessionCount > 0;
+  const shouldPullResolvedScope =
+    discardEarlyPrimaryRows ||
+    primaryScope !== input.earlyNodeScope ||
+    input.earlyPulledSessionCount === 0;
+
+  return {
+    isWorker: true,
+    primaryScope,
+    candidateScopes,
+    discardEarlyPrimaryRows,
+    shouldPullResolvedScope,
+    matchedKnownWorkerUrl,
+  };
+}
+
+export interface PrimaryRestoreCandidate {
+  session_id: string;
+  phone_number?: string | null;
+  user_jid?: string | null;
+  creds_json?: string | null;
+  is_active?: number;
+  updated_at?: number;
+}
+
+export interface SelectPrimaryBackupOptions {
+  existingSecondaryPhones?: Iterable<string>;
+  explicitPrimaryPhone?: string | null;
+  isCredsValid: (credsJson: string) => boolean;
+}
+
+/**
+ * Selects the backup entry eligible to populate `data/session/` (Primary).
+ * Prevents secondary paired numbers in `data/sessions/<phone>` from being
+ * accidentally promoted or mixed into Primary during SQLite recovery.
+ */
+export function selectPrimaryRestoreBackup<T extends PrimaryRestoreCandidate>(
+  backups: T[],
+  options: SelectPrimaryBackupOptions
+): T | null {
+  const cleanDigits = (v: string | null | undefined) =>
+    String(v || '').split(':')[0].split('@')[0].replace(/\D/g, '');
+
+  const explicitPhone = cleanDigits(options.explicitPrimaryPhone);
+  const secondarySet = new Set<string>();
+  if (options.existingSecondaryPhones) {
+    for (const p of options.existingSecondaryPhones) {
+      const clean = cleanDigits(p);
+      if (clean && clean !== explicitPhone) {
+        secondarySet.add(clean);
+      }
+    }
+  }
+
+  const valid = (Array.isArray(backups) ? backups : [])
+    .filter((b) => {
+      if (!b || b.is_active === 0 || !b.creds_json) return false;
+      try {
+        return options.isCredsValid(b.creds_json);
+      } catch {
+        return false;
+      }
+    })
+    .filter((b) => {
+      const phone = cleanDigits(b.phone_number || b.session_id);
+      return !phone || !secondarySet.has(phone);
+    })
+    .sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+
+  if (valid.length === 0) return null;
+
+  if (explicitPhone) {
+    const byExplicitPhone = valid.find(
+      (b) => cleanDigits(b.phone_number || b.session_id) === explicitPhone
+    );
+    if (byExplicitPhone) return byExplicitPhone;
+  }
+
+  const byPrimaryId = valid.find((b) => String(b.session_id || '').toLowerCase() === 'primary');
+  if (byPrimaryId) return byPrimaryId;
+
+  if (secondarySet.size > 0) {
+    return null;
+  }
+
+  return valid[0];
+}
+
+export interface RestartExecutionPlanInput {
+  hasRegisteredPrimary: boolean;
+  secondaryPhonesOnDisk: string[];
+  openSecondaryPhones: Iterable<string>;
+}
+
+export interface RestartExecutionPlan {
+  shouldInitPrimary: boolean;
+  secondaryPhonesToReconnect: string[];
+}
+
+export function evaluateRestartExecutionPlan(
+  input: RestartExecutionPlanInput
+): RestartExecutionPlan {
+  const cleanDigits = (v: string) => String(v || '').replace(/\D/g, '');
+  const openSet = new Set<string>();
+  for (const p of input.openSecondaryPhones) {
+    const clean = cleanDigits(p);
+    if (clean) openSet.add(clean);
+  }
+  const seen = new Set<string>();
+  const secondaryPhonesToReconnect: string[] = [];
+  for (const raw of input.secondaryPhonesOnDisk) {
+    const clean = cleanDigits(raw);
+    if (!clean || seen.has(clean) || openSet.has(clean)) continue;
+    seen.add(clean);
+    secondaryPhonesToReconnect.push(clean);
+  }
+  return {
+    shouldInitPrimary: Boolean(input.hasRegisteredPrimary),
+    secondaryPhonesToReconnect,
+  };
+}
+
+export interface LocalSessionStatusInput {
+  isOpenSocket: boolean;
+  isConnectingOrReconnecting: boolean;
+}
+
+export interface LocalSessionConnectionStatus {
+  connectionStatus: 'open' | 'connecting' | 'close';
+  botWorkerStatus: 'operational' | 'standby';
+  sessionHealth: 'Optimal' | 'Reconnecting' | 'Offline';
+}
+
+export function evaluateLocalSessionConnectionStatus(
+  input: LocalSessionStatusInput
+): LocalSessionConnectionStatus {
+  if (input.isOpenSocket) {
+    return {
+      connectionStatus: 'open',
+      botWorkerStatus: 'operational',
+      sessionHealth: 'Optimal',
+    };
+  }
+  if (input.isConnectingOrReconnecting) {
+    return {
+      connectionStatus: 'connecting',
+      botWorkerStatus: 'standby',
+      sessionHealth: 'Reconnecting',
+    };
+  }
+  return {
+    connectionStatus: 'close',
+    botWorkerStatus: 'standby',
+    sessionHealth: 'Offline',
+  };
+}
+
+export interface MissingDiskSecondaryInput {
+  diskSecondaryPhones: string[];
+  liveSecondaryPhones: Iterable<string>;
+  connectingSecondaryPhones: Iterable<string>;
+  reconnectTimerPhones: Iterable<string>;
+  primaryPhone?: string | null;
+  maxToRecover?: number;
+}
+
+export function evaluateMissingDiskSecondaryRecovery(
+  input: MissingDiskSecondaryInput
+): string[] {
+  const cleanDigits = (v: string | null | undefined) => String(v || '').replace(/\D/g, '');
+  const primary = cleanDigits(input.primaryPhone);
+  const busy = new Set<string>();
+  for (const list of [
+    input.liveSecondaryPhones,
+    input.connectingSecondaryPhones,
+    input.reconnectTimerPhones,
+  ]) {
+    for (const p of list) {
+      const clean = cleanDigits(p);
+      if (clean) busy.add(clean);
+    }
+  }
+  const max = Math.max(1, Math.floor(input.maxToRecover ?? 3));
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of input.diskSecondaryPhones) {
+    const clean = cleanDigits(raw);
+    if (!clean || clean === primary || seen.has(clean) || busy.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
 
 

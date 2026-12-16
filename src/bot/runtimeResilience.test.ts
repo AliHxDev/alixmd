@@ -30,6 +30,12 @@ import {
   SocketRateLimitGate,
   getOrCreateSocketRateLimitGate,
   isSocketInRateLimitCooldown,
+  shouldPullGitHubVaultOnBoot,
+  resolveNodeScopeAfterDiscovery,
+  selectPrimaryRestoreBackup,
+  evaluateRestartExecutionPlan,
+  evaluateLocalSessionConnectionStatus,
+  evaluateMissingDiskSecondaryRecovery,
 } from './runtimeResilience.ts';
 import {
   getCachedGroupMetadata,
@@ -965,6 +971,165 @@ test('shouldAllowFreshAppendCommand allows fresh reconnect/retry commands and re
     }),
     false
   );
+});
+
+test('shouldPullGitHubVaultOnBoot never skips GitHub vault when 0 sessions exist locally or in Supabase', () => {
+  // Even if migrationDone & hasState are true, empty sessions for this node MUST still pull GitHub Vault
+  const emptySessionsRes = shouldPullGitHubVaultOnBoot({
+    githubConfigured: true,
+    supabaseConfigured: true,
+    supabaseIncrementalActive: true,
+    supabaseMigrationDone: true,
+    supabaseSessionPullOk: true,
+    supabaseSessionCount: 0,
+    supabaseHasState: true,
+    hasLocalPrimary: false,
+    hasLocalSecondary: false,
+  });
+  assert.equal(emptySessionsRes.pullMainVault, true);
+  assert.equal(emptySessionsRes.pullSettingsVault, false);
+  assert.equal(emptySessionsRes.reason, 'no_sessions_restored_yet');
+
+  // Populated Supabase skips GitHub vault cleanly
+  const populatedRes = shouldPullGitHubVaultOnBoot({
+    githubConfigured: true,
+    supabaseConfigured: true,
+    supabaseIncrementalActive: true,
+    supabaseMigrationDone: true,
+    supabaseSessionPullOk: true,
+    supabaseSessionCount: 2,
+    supabaseHasState: true,
+    hasLocalPrimary: false,
+  });
+  assert.equal(populatedRes.pullMainVault, false);
+  assert.equal(populatedRes.pullSettingsVault, false);
+
+  // Pull failure always triggers fallback
+  const pullFailedRes = shouldPullGitHubVaultOnBoot({
+    githubConfigured: true,
+    supabaseConfigured: true,
+    supabaseIncrementalActive: true,
+    supabaseMigrationDone: true,
+    supabaseSessionPullOk: false,
+    supabaseSessionCount: 1,
+    supabaseHasState: true,
+    hasLocalPrimary: true,
+  });
+  assert.equal(pullFailedRes.pullMainVault, true);
+  assert.equal(pullFailedRes.pullSettingsVault, true);
+});
+
+test('resolveNodeScopeAfterDiscovery detects split-brain worker boot and matches knownWorkerUrls by app name', () => {
+  const buildWorkerScope = (raw: string) =>
+    `worker-${raw.replace(/^https?:\/\//, '').replace(/[^a-z0-9]+/gi, '-').toLowerCase()}`;
+
+  // Worker booted without env vars -> earlyNodeScope was 'primary' -> foreignVault discovers it's node8
+  const plan = resolveNodeScopeAfterDiscovery({
+    earlyNodeScope: 'primary',
+    isWorkerNode: false,
+    foreignVault: true,
+    selfUrl: 'https://aligillani-mdbot-50e58574e195.herokuapp.com',
+    selfAppName: 'aligillani-node8',
+    sessionCloudNamespace: null,
+    isSelfUrlPlaceholder: true,
+    knownWorkerUrls: [
+      'https://aligillani-node2-111111.herokuapp.com',
+      'https://aligillani-node8-7a6e458be34c.herokuapp.com',
+    ],
+    earlyPulledSessionCount: 3,
+    buildWorkerScope,
+  });
+
+  assert.equal(plan.isWorker, true);
+  assert.equal(plan.discardEarlyPrimaryRows, true);
+  assert.equal(plan.shouldPullResolvedScope, true);
+  assert.equal(plan.matchedKnownWorkerUrl, 'https://aligillani-node8-7a6e458be34c.herokuapp.com');
+  assert.ok(plan.candidateScopes[0].includes('aligillani-node8-7a6e458be34c-herokuapp-com'));
+
+  // True primary node keeps primary scope without discarding rows
+  const primaryPlan = resolveNodeScopeAfterDiscovery({
+    earlyNodeScope: 'primary',
+    isWorkerNode: false,
+    foreignVault: false,
+    selfUrl: 'https://aligillani-mdbot-50e58574e195.herokuapp.com',
+    selfAppName: 'aligillani-mdbot',
+    isSelfUrlPlaceholder: false,
+    knownWorkerUrls: [],
+    earlyPulledSessionCount: 1,
+    buildWorkerScope,
+  });
+  assert.equal(primaryPlan.isWorker, false);
+  assert.equal(primaryPlan.discardEarlyPrimaryRows, false);
+  assert.equal(primaryPlan.primaryScope, 'primary');
+});
+
+test('selectPrimaryRestoreBackup never promotes secondary numbers into Primary session_dir', () => {
+  const isCredsValid = (json: string) => json.includes('registered');
+  const backups = [
+    {
+      session_id: '923136648529',
+      phone_number: '923136648529',
+      creds_json: '{"registered":true}',
+      is_active: 1,
+      updated_at: 2000,
+    },
+    {
+      session_id: '923474354673',
+      phone_number: '923474354673',
+      creds_json: '{"registered":true}',
+      is_active: 1,
+      updated_at: 1000,
+    },
+  ];
+
+  // If 923136648529 exists in data/sessions/ and no explicit primary was set, do NOT steal 923136648529
+  const chosenWhenSecondaryPresent = selectPrimaryRestoreBackup(backups, {
+    existingSecondaryPhones: ['923136648529', '923474354673'],
+    explicitPrimaryPhone: null,
+    isCredsValid,
+  });
+  assert.equal(chosenWhenSecondaryPresent, null);
+
+  // If explicitPrimaryPhone matches 923474354673, allow restoring it cleanly
+  const chosenExplicit = selectPrimaryRestoreBackup(backups, {
+    existingSecondaryPhones: ['923136648529'],
+    explicitPrimaryPhone: '923474354673',
+    isCredsValid,
+  });
+  assert.equal(chosenExplicit?.phone_number, '923474354673');
+});
+
+test('evaluateRestartExecutionPlan, status reporting, and missing secondary recovery behave deterministically', () => {
+  const plan = evaluateRestartExecutionPlan({
+    hasRegisteredPrimary: false,
+    secondaryPhonesOnDisk: ['923136648529', '923402748529', '923136648529'],
+    openSecondaryPhones: ['923402748529'],
+  });
+  assert.equal(plan.shouldInitPrimary, false);
+  assert.deepEqual(plan.secondaryPhonesToReconnect, ['923136648529']);
+
+  assert.equal(
+    evaluateLocalSessionConnectionStatus({ isOpenSocket: false, isConnectingOrReconnecting: false }).connectionStatus,
+    'close'
+  );
+  assert.equal(
+    evaluateLocalSessionConnectionStatus({ isOpenSocket: false, isConnectingOrReconnecting: true }).connectionStatus,
+    'connecting'
+  );
+  assert.equal(
+    evaluateLocalSessionConnectionStatus({ isOpenSocket: true, isConnectingOrReconnecting: false }).connectionStatus,
+    'open'
+  );
+
+  const toRecover = evaluateMissingDiskSecondaryRecovery({
+    diskSecondaryPhones: ['923001111111', '923136648529', '923402748529', '923333333333'],
+    liveSecondaryPhones: ['923402748529'],
+    connectingSecondaryPhones: [],
+    reconnectTimerPhones: [],
+    primaryPhone: '923001111111',
+    maxToRecover: 2,
+  });
+  assert.deepEqual(toRecover, ['923136648529', '923333333333']);
 });
 
 
