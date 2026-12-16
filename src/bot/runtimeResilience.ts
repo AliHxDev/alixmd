@@ -1756,5 +1756,124 @@ export function evaluateMissingDiskSecondaryRecovery(
   return out;
 }
 
+export interface AutoDetectUrlDecisionInput {
+  currentUrl?: string | null;
+  incomingUrl?: string | null;
+  isFallbackDefaultUrl: boolean;
+  isCurrentPlaceholder: boolean;
+  isIncomingPlaceholder: boolean;
+  isIncomingKnownPeer?: boolean;
+  force?: boolean;
+}
+
+function normalizeHttpUrlForCompare(raw: string | null | undefined): string {
+  const s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  try {
+    const u = new URL(s.startsWith('http') ? s : `https://${s}`);
+    return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}`;
+  } catch {
+    return s.toLowerCase();
+  }
+}
+
+/**
+ * Determines whether KeepAliveService should adopt an incoming request host/URL.
+ * Ensures unconfirmed DEFAULT_FALLBACK_RENDER_URL NEVER locks a Worker dyno into
+ * Primary's hostname when real `.herokuapp.com` or known worker peer traffic arrives.
+ */
+export function shouldAcceptAutoDetectedUrl(input: AutoDetectUrlDecisionInput): boolean {
+  if (!input.force && input.isIncomingPlaceholder) {
+    return false;
+  }
+  const incomingKey = normalizeHttpUrlForCompare(input.incomingUrl);
+  if (!incomingKey) return false;
+
+  const currentKey = normalizeHttpUrlForCompare(input.currentUrl);
+  if (incomingKey === currentKey) {
+    return false;
+  }
+
+  if (input.force || input.isCurrentPlaceholder) {
+    return true;
+  }
+
+  const incomingIsHeroku = incomingKey.includes('.herokuapp.com');
+  const currentIsHeroku = currentKey.includes('.herokuapp.com');
+
+  if (!currentIsHeroku && incomingIsHeroku) {
+    return true;
+  }
+
+  if (input.isFallbackDefaultUrl && (incomingIsHeroku || Boolean(input.isIncomingKnownPeer))) {
+    return true;
+  }
+
+  return false;
+}
+
+export interface ClusterRoleDiscoveryInput {
+  selfUrl?: string | null;
+  primaryCandidateUrl?: string | null;
+  knownWorkerUrls?: Array<string | null | undefined> | null;
+  ownerUrl?: string | null;
+  isSelfFallbackDefault?: boolean;
+}
+
+export interface ClusterRoleDiscoveryDecision {
+  isWorker: boolean;
+  selfUrl: string;
+  primaryUrl: string;
+  matchedWorkerUrl: string | null;
+}
+
+/**
+ * Authoritatively resolves whether the current server is a Cluster Worker based on its
+ * true HTTP/env host vs Primary/owner URL and configured worker list—immune to cloned
+ * `cluster_worker_urls` settings that previously trapped cold-booted workers as Primaries.
+ */
+export function evaluateClusterRoleFromDiscovery(
+  input: ClusterRoleDiscoveryInput
+): ClusterRoleDiscoveryDecision {
+  const selfKey = normalizeHttpUrlForCompare(input.selfUrl);
+  const primaryKey = normalizeHttpUrlForCompare(input.primaryCandidateUrl);
+  const ownerKey = normalizeHttpUrlForCompare(input.ownerUrl);
+  const resolvedPrimary = primaryKey || ownerKey || '';
+
+  let matchedWorkerUrl: string | null = null;
+  if (selfKey && Array.isArray(input.knownWorkerUrls)) {
+    for (const raw of input.knownWorkerUrls) {
+      const candidateKey = normalizeHttpUrlForCompare(raw);
+      if (candidateKey && candidateKey === selfKey) {
+        matchedWorkerUrl = String(raw || '').trim().replace(/\/+$/, '');
+        break;
+      }
+    }
+  }
+
+  const explicitlyListedWorker = Boolean(
+    matchedWorkerUrl && (!resolvedPrimary || selfKey !== resolvedPrimary)
+  );
+  const distinctPrimaryHost = Boolean(
+    !input.isSelfFallbackDefault &&
+      selfKey &&
+      resolvedPrimary &&
+      selfKey !== resolvedPrimary &&
+      (selfKey.includes('.herokuapp.com') ||
+        selfKey.includes('.onrender.com') ||
+        Boolean(matchedWorkerUrl))
+  );
+
+  return {
+    isWorker: explicitlyListedWorker || distinctPrimaryHost,
+    selfUrl: selfKey ? String(input.selfUrl || '').trim().replace(/\/+$/, '') : '',
+    primaryUrl: resolvedPrimary
+      ? String(input.primaryCandidateUrl || input.ownerUrl || '').trim().replace(/\/+$/, '')
+      : '',
+    matchedWorkerUrl,
+  };
+}
+
+
 
 

@@ -141,7 +141,7 @@ app.use((req, res, next) => {
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   res.header(
     'Access-Control-Allow-Headers',
-    'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Cluster-Forwarded, X-Cluster-Timestamp, X-Cluster-Signature'
+    'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Cluster-Forwarded, X-Cluster-Timestamp, X-Cluster-Signature, X-Cluster-Target-Url, X-Cluster-Primary-Url'
   );
   if (req.method === 'OPTIONS') {
     return res.sendStatus(200);
@@ -149,12 +149,27 @@ app.use((req, res, next) => {
   next();
 });
 
-// Auto-detect public Heroku domain (e.g. *.herokuapp.com) from incoming requests for 24/7 self-ping
+// Auto-detect public Heroku domain (e.g. *.herokuapp.com) and cluster worker identity hints from incoming requests
 app.use((req, _res, next) => {
-  const host = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
-  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https') as string;
-  if (host && host.includes('.herokuapp.com') && keepAliveServiceRef && !isPlaceholderUrlFn(host)) {
-    keepAliveServiceRef.updateAutoDetectedUrl(`${proto}://${host}`);
+  const targetHeader = String(req.headers['x-cluster-target-url'] || '').split(',')[0].trim();
+  const primaryHeader = String(req.headers['x-cluster-primary-url'] || '').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim() || 'https';
+  const candidateUrl =
+    targetHeader && !isPlaceholderUrlFn(targetHeader)
+      ? targetHeader
+      : host && host.includes('.herokuapp.com') && !isPlaceholderUrlFn(host)
+      ? `${proto}://${host}`
+      : '';
+  if (candidateUrl && keepAliveServiceRef) {
+    clusterBalancerRef?.recordDetectedSelfOrigin(candidateUrl);
+    keepAliveServiceRef.updateAutoDetectedUrl(candidateUrl);
+  }
+  if (primaryHeader && !isPlaceholderUrlFn(primaryHeader)) {
+    clusterBalancerRef?.recordKnownPeerUrls([primaryHeader]);
+    if (whatsappServiceRef && typeof whatsappServiceRef.onClusterIdentityHint === 'function') {
+      void whatsappServiceRef.onClusterIdentityHint(candidateUrl || undefined, primaryHeader);
+    }
   }
   next();
 });

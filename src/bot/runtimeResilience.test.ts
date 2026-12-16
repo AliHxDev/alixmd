@@ -36,6 +36,8 @@ import {
   evaluateRestartExecutionPlan,
   evaluateLocalSessionConnectionStatus,
   evaluateMissingDiskSecondaryRecovery,
+  shouldAcceptAutoDetectedUrl,
+  evaluateClusterRoleFromDiscovery,
 } from './runtimeResilience.ts';
 import {
   getCachedGroupMetadata,
@@ -1131,6 +1133,117 @@ test('evaluateRestartExecutionPlan, status reporting, and missing secondary reco
   });
   assert.deepEqual(toRecover, ['923136648529', '923333333333']);
 });
+
+test('shouldAcceptAutoDetectedUrl allows real worker Heroku/peer URLs to override unconfirmed fallback default', () => {
+  const defaultPrimary = 'https://aligillani-mdbot-50e58574e195.herokuapp.com';
+  const worker8 = 'https://aligillani-node8-7a6e458be34c.herokuapp.com';
+
+  // Unconfirmed fallback default on a fresh worker dyno MUST be replaced by incoming *.herokuapp.com traffic
+  assert.equal(
+    shouldAcceptAutoDetectedUrl({
+      currentUrl: defaultPrimary,
+      incomingUrl: worker8,
+      isFallbackDefaultUrl: true,
+      isCurrentPlaceholder: false,
+      isIncomingPlaceholder: false,
+    }),
+    true
+  );
+
+  // Also accepts known custom peer domain when current is unconfirmed fallback default
+  assert.equal(
+    shouldAcceptAutoDetectedUrl({
+      currentUrl: defaultPrimary,
+      incomingUrl: 'https://worker8.customdomain.example',
+      isFallbackDefaultUrl: true,
+      isCurrentPlaceholder: false,
+      isIncomingPlaceholder: false,
+      isIncomingKnownPeer: true,
+    }),
+    true
+  );
+
+  // Never replaces confirmed Primary URL with random non-peer domain or placeholder traffic
+  assert.equal(
+    shouldAcceptAutoDetectedUrl({
+      currentUrl: defaultPrimary,
+      incomingUrl: worker8,
+      isFallbackDefaultUrl: false,
+      isCurrentPlaceholder: false,
+      isIncomingPlaceholder: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldAcceptAutoDetectedUrl({
+      currentUrl: defaultPrimary,
+      incomingUrl: 'https://ais-dev-abc.run.app',
+      isFallbackDefaultUrl: true,
+      isCurrentPlaceholder: false,
+      isIncomingPlaceholder: true,
+    }),
+    false
+  );
+  assert.equal(
+    shouldAcceptAutoDetectedUrl({
+      currentUrl: defaultPrimary,
+      incomingUrl: 'https://alixbot.site',
+      isFallbackDefaultUrl: true,
+      isCurrentPlaceholder: false,
+      isIncomingPlaceholder: false,
+      isIncomingKnownPeer: false,
+    }),
+    false
+  );
+});
+
+test('evaluateClusterRoleFromDiscovery detects worker dynos even when cluster_worker_urls was cloned', () => {
+  const primary = 'https://aligillani-mdbot-50e58574e195.herokuapp.com';
+  const worker8 = 'https://aligillani-node8-7a6e458be34c.herokuapp.com';
+  const worker2 = 'https://aligillani-node2-111111111111.herokuapp.com';
+
+  // Worker 8 with cloned knownWorkerUrls is still detected as a worker
+  const workerDecision = evaluateClusterRoleFromDiscovery({
+    selfUrl: worker8,
+    primaryCandidateUrl: primary,
+    knownWorkerUrls: [worker2, worker8],
+    ownerUrl: primary,
+    isSelfFallbackDefault: false,
+  });
+  assert.equal(workerDecision.isWorker, true);
+  assert.equal(workerDecision.selfUrl, worker8);
+  assert.equal(workerDecision.primaryUrl, primary);
+  assert.equal(workerDecision.matchedWorkerUrl, worker8);
+
+  // Distinct herokuapp worker host even before knownWorkerUrls finishes syncing
+  const unmappedWorkerDecision = evaluateClusterRoleFromDiscovery({
+    selfUrl: worker8,
+    primaryCandidateUrl: primary,
+    knownWorkerUrls: [],
+    isSelfFallbackDefault: false,
+  });
+  assert.equal(unmappedWorkerDecision.isWorker, true);
+
+  // True Primary node stays primary (isWorker = false)
+  const primaryDecision = evaluateClusterRoleFromDiscovery({
+    selfUrl: primary,
+    primaryCandidateUrl: primary,
+    knownWorkerUrls: [worker2, worker8],
+    ownerUrl: primary,
+    isSelfFallbackDefault: false,
+  });
+  assert.equal(primaryDecision.isWorker, false);
+
+  // Unconfirmed fallback default on cold boot never falsely classifies itself as distinct host
+  const fallbackDecision = evaluateClusterRoleFromDiscovery({
+    selfUrl: primary,
+    primaryCandidateUrl: primary,
+    knownWorkerUrls: [worker2, worker8],
+    isSelfFallbackDefault: true,
+  });
+  assert.equal(fallbackDecision.isWorker, false);
+});
+
 
 
 

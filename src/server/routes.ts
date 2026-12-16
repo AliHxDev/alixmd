@@ -60,13 +60,17 @@ import {
   selectClusterNodeForPairing,
 } from './clusterBalancer.ts';
 import { createTenantRouter, flushTenantSnapshotToDbNow, tenantPlatform } from './tenantPlatform.ts';
-import { sessionCloudSync } from './sessionCloudSync.ts';
+import { sessionCloudSync, DEFAULT_FALLBACK_RENDER_URL } from './sessionCloudSync.ts';
 import { testGitHubRepoVaultConnection } from './githubRepoVault.ts';
 import {
   supabaseVault,
   isSupabaseVaultConfigured,
   buildWorkerNodeScope,
 } from './supabaseVault.ts';
+import {
+  evaluateClusterRoleFromDiscovery,
+  withTimeout,
+} from '../bot/runtimeResilience.ts';
 import {
   cleanSessionPhone,
   deserializeSocketRpcValue,
@@ -80,8 +84,11 @@ export const apiRouter = Router();
 
 apiRouter.use((req, _res, next) => {
   try {
+    const targetHeader = String(req.headers['x-cluster-target-url'] || '').split(',')[0].trim();
     const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-    if (rawHost && !rawHost.includes('localhost') && !rawHost.includes('127.0.0.1')) {
+    if (targetHeader && !targetHeader.includes('localhost') && !targetHeader.includes('127.0.0.1')) {
+      clusterBalancer.recordDetectedSelfOrigin(targetHeader);
+    } else if (rawHost && !rawHost.includes('localhost') && !rawHost.includes('127.0.0.1')) {
       const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim() || 'https';
       clusterBalancer.recordDetectedSelfOrigin(`${proto}://${rawHost}`);
     }
@@ -91,11 +98,24 @@ apiRouter.use((req, _res, next) => {
 
 const resolvePrimaryPublicUrl = (): string => {
   const settings = botDb.getSettings();
+  const renderTs = botDb.getSettingTimestamps().render_url || 0;
+  const detectedSelf = clusterBalancer.getDetectedSelfOrigin();
+  const isFallbackRenderSetting =
+    Boolean(settings.render_url) &&
+    normalizeWorkerBaseUrl(settings.render_url) === normalizeWorkerBaseUrl(DEFAULT_FALLBACK_RENDER_URL) &&
+    renderTs <= 1 &&
+    !process.env.HEROKU_APP_NAME?.trim() &&
+    !process.env.APP_URL?.trim();
+  const keepAliveUrl = keepAliveService.isUsingFallbackDefaultUrl() ? '' : keepAliveService.getStatus().renderUrl;
   const candidate = (
-    settings.render_url ||
-    keepAliveService.getStatus().renderUrl ||
+    (isFallbackRenderSetting && detectedSelf ? detectedSelf : '') ||
+    keepAliveUrl ||
+    (!isFallbackRenderSetting ? settings.render_url : '') ||
+    detectedSelf ||
     (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '') ||
     process.env.APP_URL ||
+    settings.render_url ||
+    keepAliveService.getStatus().renderUrl ||
     ''
   ).trim();
   return normalizeWorkerBaseUrl(candidate) || '';
@@ -103,6 +123,10 @@ const resolvePrimaryPublicUrl = (): string => {
 
 const resolveRequestOrigin = (req: Request): string => {
   try {
+    const targetHeader = normalizeWorkerBaseUrl(String(req.headers['x-cluster-target-url'] || '').split(',')[0].trim());
+    if (targetHeader && !targetHeader.includes('localhost') && !targetHeader.includes('127.0.0.1')) {
+      return targetHeader;
+    }
     const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
     if (!rawHost || rawHost.includes('localhost') || rawHost.includes('127.0.0.1')) return '';
     const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim() || 'https';
@@ -173,7 +197,17 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
     if (!w.online || !w.url) continue;
     const wKey = w.url.trim().replace(/\/+$/, '').toLowerCase();
     const reportedCount = Math.max(w.activeSessions || 0, w.registeredSessions ?? 0);
-    const existingBackup = botDb.getWorkerVaultBackup(wKey);
+    let existingBackup = botDb.getWorkerVaultBackup(wKey);
+
+    if (reportedCount === 0 && (!existingBackup || existingBackup.sessionCount === 0) && isSupabaseVaultConfigured()) {
+      try {
+        const pulledWorkerSb = await supabaseVault.pullNodeSessions(buildWorkerNodeScope(w.url));
+        if (pulledWorkerSb?.ok && Object.keys(pulledWorkerSb.sessions).length > 0) {
+          botDb.upsertWorkerVaultBackup(w.url, pulledWorkerSb.sessions, Date.now());
+          existingBackup = botDb.getWorkerVaultBackup(wKey);
+        }
+      } catch {}
+    }
 
     if (reportedCount === 0 && existingBackup && existingBackup.sessionCount > 0) {
       const lastRestore = lastWorkerVaultRestoreAt.get(wKey) || 0;
@@ -199,12 +233,19 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
         try {
           const exported = await clusterBalancer.fetchWorkerVaultExport(w.url);
           if (exported.ok && Object.keys(exported.sessions).length > 0) {
+            const localPrimaryPhone = String(whatsappService.getStatus().phoneNumber || '').replace(/\D/g, '');
+            const filteredExported: Record<string, any> = {};
+            for (const [expPhone, expEntry] of Object.entries(exported.sessions)) {
+              const cleanExp = String(expPhone || '').replace(/\D/g, '');
+              if (localPrimaryPhone && cleanExp === localPrimaryPhone) continue;
+              filteredExported[cleanExp || expPhone] = expEntry;
+            }
             // Detect sessions backed up on Primary that are missing from this worker (e.g. worker
             // restarted & got 1 new pairing before Primary finished restoring its previous sessions).
             const missingSessions: Record<string, any> = {};
             if (existingBackup?.sessions) {
               const livePhones = new Set(
-                Object.keys(exported.sessions).map((p) => String(p || '').replace(/\D/g, '')).filter(Boolean)
+                Object.keys(filteredExported).map((p) => String(p || '').replace(/\D/g, '')).filter(Boolean)
               );
               for (const [savedPhone, savedEntry] of Object.entries(existingBackup.sessions)) {
                 const cleanSaved = String(savedPhone || '').replace(/\D/g, '');
@@ -214,12 +255,15 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
               }
             }
             // Non-destructive merge preserves all backed-up sessions while adding new ones
-            const backupChanged = botDb.upsertWorkerVaultBackup(
-              wKey,
-              exported.sessions,
-              Date.now(),
-              exported.userSettings
-            );
+            const backupChanged =
+              Object.keys(filteredExported).length > 0
+                ? botDb.upsertWorkerVaultBackup(
+                    wKey,
+                    filteredExported,
+                    Date.now(),
+                    exported.userSettings
+                  )
+                : false;
             if (backupChanged || Object.keys(missingSessions).length > 0) {
               anyBackupUpdated = true;
             }
@@ -669,27 +713,25 @@ const handlePairingRequest = async (req: Request, res: Response) => {
     const primaryPublicUrl = resolvePrimaryPublicUrl();
     if (isForwarded && typeof req.body?.primaryOrigin === 'string' && req.body.primaryOrigin.trim()) {
       const incomingPrimary = normalizeWorkerBaseUrl(req.body.primaryOrigin);
-      const localHasConfiguredWorkers = Boolean(String(settings.cluster_worker_urls || '').trim());
-      const renderTs = botDb.getSettingTimestamps().render_url || 0;
-      const isFallbackRender =
-        primaryPublicUrl.toLowerCase() === 'https://aligillani-mdbot-50e58574e195.herokuapp.com' &&
-        renderTs <= 1 &&
-        !process.env.HEROKU_APP_NAME?.trim() &&
-        !process.env.APP_URL?.trim();
-      const effectiveSelf = reqOrigin || clusterBalancer.getDetectedSelfOrigin() || (isFallbackRender ? '' : primaryPublicUrl);
+      const effectiveSelf = reqOrigin || clusterBalancer.getDetectedSelfOrigin() || primaryPublicUrl;
+      const roleCheck = evaluateClusterRoleFromDiscovery({
+        selfUrl: effectiveSelf,
+        primaryCandidateUrl: incomingPrimary,
+        knownWorkerUrls: [
+          ...parseClusterWorkerUrls(settings.cluster_worker_urls),
+          ...clusterBalancer.getKnownPeerUrls(),
+          ...(reqOrigin ? [reqOrigin] : []),
+        ],
+        isSelfFallbackDefault: keepAliveService.isUsingFallbackDefaultUrl(),
+      });
       if (
         incomingPrimary &&
-        !localHasConfiguredWorkers &&
+        (roleCheck.isWorker ||
+          !String(settings.cluster_worker_urls || '').trim() ||
+          keepAliveService.isUsingFallbackDefaultUrl()) &&
         (!effectiveSelf || incomingPrimary.toLowerCase() !== effectiveSelf.toLowerCase())
       ) {
-        if (
-          !settings.primary_server_url ||
-          normalizeWorkerBaseUrl(settings.primary_server_url) !== incomingPrimary ||
-          settings.is_cluster_worker !== 'true'
-        ) {
-          botDb.updateSetting('primary_server_url', incomingPrimary);
-          botDb.updateSetting('is_cluster_worker', 'true');
-        }
+        await whatsappService.onClusterIdentityHint(effectiveSelf || undefined, incomingPrimary);
         await Promise.race([
           clusterBalancer
             .ensureSyncedFromPrimary({
@@ -959,27 +1001,25 @@ apiRouter.post('/pair/qr', async (req: Request, res: Response) => {
     if (isForwarded && typeof req.body?.primaryOrigin === 'string' && req.body.primaryOrigin.trim()) {
       const incomingPrimary = normalizeWorkerBaseUrl(req.body.primaryOrigin);
       const curPairSettings = botDb.getSettings();
-      const localHasConfiguredWorkers = Boolean(String(curPairSettings.cluster_worker_urls || '').trim());
-      const renderTs = botDb.getSettingTimestamps().render_url || 0;
-      const isFallbackRender =
-        primaryPublicUrl.toLowerCase() === 'https://aligillani-mdbot-50e58574e195.herokuapp.com' &&
-        renderTs <= 1 &&
-        !process.env.HEROKU_APP_NAME?.trim() &&
-        !process.env.APP_URL?.trim();
-      const effectiveSelf = reqOrigin || clusterBalancer.getDetectedSelfOrigin() || (isFallbackRender ? '' : primaryPublicUrl);
+      const effectiveSelf = reqOrigin || clusterBalancer.getDetectedSelfOrigin() || primaryPublicUrl;
+      const roleCheck = evaluateClusterRoleFromDiscovery({
+        selfUrl: effectiveSelf,
+        primaryCandidateUrl: incomingPrimary,
+        knownWorkerUrls: [
+          ...parseClusterWorkerUrls(curPairSettings.cluster_worker_urls),
+          ...clusterBalancer.getKnownPeerUrls(),
+          ...(reqOrigin ? [reqOrigin] : []),
+        ],
+        isSelfFallbackDefault: keepAliveService.isUsingFallbackDefaultUrl(),
+      });
       if (
         incomingPrimary &&
-        !localHasConfiguredWorkers &&
+        (roleCheck.isWorker ||
+          !String(curPairSettings.cluster_worker_urls || '').trim() ||
+          keepAliveService.isUsingFallbackDefaultUrl()) &&
         (!effectiveSelf || incomingPrimary.toLowerCase() !== effectiveSelf.toLowerCase())
       ) {
-        if (
-          !curPairSettings.primary_server_url ||
-          normalizeWorkerBaseUrl(curPairSettings.primary_server_url) !== incomingPrimary ||
-          curPairSettings.is_cluster_worker !== 'true'
-        ) {
-          botDb.updateSetting('primary_server_url', incomingPrimary);
-          botDb.updateSetting('is_cluster_worker', 'true');
-        }
+        await whatsappService.onClusterIdentityHint(effectiveSelf || undefined, incomingPrimary);
         await Promise.race([
           clusterBalancer
             .ensureSyncedFromPrimary({
@@ -1931,21 +1971,27 @@ apiRouter.post('/cluster/sync', requireClusterAuth, (req: Request, res: Response
       keepAliveService.updateAutoDetectedUrl(reqOrigin);
     }
     // Guard: never allow an incoming cluster sync push to overwrite a Primary node's own settings/servers,
-    // while ensuring unconfigured Heroku Worker dynos (whose fallback render_url defaults to Primary) never false-skip!
+    // while ensuring Heroku Worker dynos (even if cold boot cloned cluster_worker_urls before host discovery)
+    // ALWAYS recognize themselves as Workers and reconcile their sessions!
     const curSettings = botDb.getSettings();
-    const renderTs = botDb.getSettingTimestamps().render_url || 0;
-    const rawSelfUrl = resolvePrimaryPublicUrl();
-    const isFallbackDefaultSelf =
-      rawSelfUrl.toLowerCase() === 'https://aligillani-mdbot-50e58574e195.herokuapp.com' &&
-      renderTs <= 1 &&
-      !process.env.HEROKU_APP_NAME?.trim() &&
-      !process.env.APP_URL?.trim();
+    const isFallbackDefaultSelf = keepAliveService.isUsingFallbackDefaultUrl();
     const detectedSelf = reqOrigin || clusterBalancer.getDetectedSelfOrigin();
+    const rawSelfUrl = resolvePrimaryPublicUrl();
     const effectiveSelfUrl = detectedSelf || (isFallbackDefaultSelf ? '' : rawSelfUrl);
     const hasConfiguredWorkers = Boolean(String(curSettings.cluster_worker_urls || '').trim());
     const incomingPrimary = normalizeWorkerBaseUrl(String(payload.primaryUrl || '')) || '';
+    const roleCheck = evaluateClusterRoleFromDiscovery({
+      selfUrl: effectiveSelfUrl,
+      primaryCandidateUrl: incomingPrimary,
+      knownWorkerUrls: [
+        ...(Array.isArray(payload.clusterPeers) ? payload.clusterPeers : []),
+        ...parseClusterWorkerUrls(curSettings.cluster_worker_urls),
+      ],
+      isSelfFallbackDefault: isFallbackDefaultSelf && !detectedSelf,
+    });
 
     const isConfirmedPrimaryNode =
+      !roleCheck.isWorker &&
       curSettings.is_cluster_worker !== 'true' &&
       !process.env.PRIMARY_SERVER_URL?.trim() &&
       !curSettings.primary_server_url?.trim() &&
@@ -1971,10 +2017,19 @@ apiRouter.post('/cluster/sync', requireClusterAuth, (req: Request, res: Response
       });
     }
 
+    const allowWorkerIdentitySave = Boolean(
+      incomingPrimary &&
+        (!effectiveSelfUrl ||
+          effectiveSelfUrl.toLowerCase() !== incomingPrimary.toLowerCase() ||
+          roleCheck.isWorker)
+    );
     const result = applyIncomingClusterSnapshot(payload, {
       selfOrigin: detectedSelf || null,
-      allowPrimaryUrlSave: Boolean(!hasConfiguredWorkers && incomingPrimary && (!detectedSelf || detectedSelf.toLowerCase() !== incomingPrimary.toLowerCase())),
+      allowPrimaryUrlSave: allowWorkerIdentitySave,
     });
+    if (allowWorkerIdentitySave) {
+      void whatsappService.onClusterIdentityHint(effectiveSelfUrl || undefined, incomingPrimary);
+    }
     res.json({
       success: true,
       message: 'Worker commands and settings synchronized successfully.',
@@ -2210,11 +2265,20 @@ apiRouter.post('/cluster/vault-restore', requireClusterAuth, async (req: Request
     if (!sessions || typeof sessions !== 'object' || Array.isArray(sessions)) {
       return res.status(400).json({ success: false, error: 'Invalid sessions payload.' });
     }
+    const reqOrigin = resolveRequestOrigin(req);
+    if (reqOrigin) {
+      keepAliveService.updateAutoDetectedUrl(reqOrigin);
+    }
     if (typeof primaryOrigin === 'string' && primaryOrigin.trim()) {
+      const cleanIncomingPrimary = normalizeWorkerBaseUrl(primaryOrigin.trim());
+      const effectiveSelf = reqOrigin || clusterBalancer.getDetectedSelfOrigin();
       const localHasConfiguredWorkers = Boolean(String(botDb.getSettings().cluster_worker_urls || '').trim());
-      if (!localHasConfiguredWorkers) {
-        botDb.updateSetting('primary_server_url', primaryOrigin.trim());
-        botDb.updateSetting('is_cluster_worker', 'true');
+      const distinctFromPrimary = Boolean(
+        cleanIncomingPrimary &&
+          (!effectiveSelf || effectiveSelf.toLowerCase() !== cleanIncomingPrimary.toLowerCase())
+      );
+      if (distinctFromPrimary && (!localHasConfiguredWorkers || Boolean(effectiveSelf))) {
+        await whatsappService.onClusterIdentityHint(effectiveSelf || undefined, cleanIncomingPrimary);
       }
     }
     if (userSettings && typeof userSettings === 'object' && !Array.isArray(userSettings)) {
@@ -2232,7 +2296,7 @@ apiRouter.post('/cluster/vault-restore', requireClusterAuth, async (req: Request
   }
 });
 
-apiRouter.post('/cluster/worker-vault', requireClusterAuth, (req: Request, res: Response) => {
+apiRouter.post('/cluster/worker-vault', requireClusterAuth, async (req: Request, res: Response) => {
   try {
     const { workerUrl, sessions, updatedAt, userSettings, removedPhones } = req.body || {};
     const authorizedUrl = resolveAuthorizedClusterWorkerUrl(
@@ -2256,10 +2320,15 @@ apiRouter.post('/cluster/worker-vault', requireClusterAuth, (req: Request, res: 
       removedPhones: validRemovedPhones,
     });
     const mergedBackup = botDb.getWorkerVaultBackup(authorizedUrl);
+    let supabaseSynced = 0;
     if (isSupabaseVaultConfigured()) {
-      void whatsappService
-        .syncWorkerSessionsToSupabase(authorizedUrl, sessions, validRemovedPhones)
-        .catch(() => 0);
+      supabaseSynced = await withTimeout(
+        whatsappService
+          .syncWorkerSessionsToSupabase(authorizedUrl, sessions, validRemovedPhones)
+          .catch(() => 0),
+        4000,
+        'Worker Supabase sync timeout'
+      ).catch(() => 0);
     }
     if (backupChanged) {
       whatsappService.scheduleCloudVaultSync(5000, true);
@@ -2269,6 +2338,7 @@ apiRouter.post('/cluster/worker-vault', requireClusterAuth, (req: Request, res: 
       data: {
         workerUrl: authorizedUrl,
         sessionCount: mergedBackup ? mergedBackup.sessionCount : Object.keys(sessions).length,
+        supabaseSynced,
       },
     });
   } catch (err: any) {

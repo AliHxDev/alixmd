@@ -936,14 +936,24 @@ class ClusterLoadBalancerService {
    * Probes a single remote worker URL's `/health` or `/api/health` endpoint to discover its
    * live session count, detected RAM, and capacity.
    */
-  public async probeSingleWorker(url: string, index: number): Promise<ClusterWorkerNodeStatus> {
+  public async probeSingleWorker(
+    url: string,
+    index: number,
+    primaryOrigin?: string | null
+  ): Promise<ClusterWorkerNodeStatus> {
     const cleanUrl = normalizeWorkerBaseUrl(url);
+    const cleanPrimary = primaryOrigin ? normalizeWorkerBaseUrl(primaryOrigin) : '';
     const id = `worker-${index + 2}`;
     const start = Date.now();
     try {
       const resp = await axios.get(`${cleanUrl}/api/health`, {
         timeout: 3500,
-        headers: { Accept: 'application/json', 'User-Agent': 'ALI-MD-Cluster-Balancer/1.0' },
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+          'X-Cluster-Target-Url': cleanUrl,
+          ...(cleanPrimary ? { 'X-Cluster-Primary-Url': cleanPrimary } : {}),
+        },
       });
       const latencyMs = Math.max(1, Date.now() - start);
       const data = resp.data;
@@ -1084,7 +1094,7 @@ class ClusterLoadBalancerService {
       }
       const runProbe = (async (): Promise<ClusterWorkerNodeStatus[]> => {
         if (needsFullProbe) {
-          const results = await Promise.all(urls.map((u, idx) => this.probeSingleWorker(u, idx)));
+          const results = await Promise.all(urls.map((u, idx) => this.probeSingleWorker(u, idx, selfOrigin)));
           this.lastProbeAt = Date.now();
           if (this.onWorkersProbedCallback) {
             void Promise.resolve(this.onWorkersProbedCallback(results)).catch(() => {});
@@ -1092,7 +1102,7 @@ class ClusterLoadBalancerService {
           return results;
         }
         await Promise.all(
-          offlineStaleUrls.map(({ url, idx }) => this.probeSingleWorker(url, idx))
+          offlineStaleUrls.map(({ url, idx }) => this.probeSingleWorker(url, idx, selfOrigin))
         );
         const merged = urls.map((u, idx) => {
           const cached = this.workerCache.get(u.toLowerCase());
@@ -1192,6 +1202,8 @@ class ClusterLoadBalancerService {
           'Content-Type': 'application/json',
           Accept: 'application/json',
           'X-Cluster-Forwarded': '1',
+          'X-Cluster-Target-Url': normalizeWorkerBaseUrl(params.workerUrl),
+          ...(cleanPrimary ? { 'X-Cluster-Primary-Url': cleanPrimary } : {}),
         },
       }
     );
@@ -1255,6 +1267,8 @@ class ClusterLoadBalancerService {
           'Content-Type': 'application/json',
           Accept: 'application/json',
           'X-Cluster-Forwarded': '1',
+          'X-Cluster-Target-Url': normalizeWorkerBaseUrl(params.workerUrl),
+          ...(cleanPrimary ? { 'X-Cluster-Primary-Url': cleanPrimary } : {}),
         },
       }
     );
@@ -1335,6 +1349,7 @@ class ClusterLoadBalancerService {
         headers: {
           Accept: 'application/json',
           'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+          'X-Cluster-Target-Url': cleanUrl,
           ...authHeaders,
         },
       });
@@ -1557,12 +1572,17 @@ class ClusterLoadBalancerService {
     try {
       const authHeaders = createClusterAuthHeaders('POST', requestPath);
       const bodyToSend = typeof preSerializedJson === 'string' ? preSerializedJson : payload;
+      const primaryFromPayload = payload?.primaryUrl
+        ? normalizeWorkerBaseUrl(String(payload.primaryUrl))
+        : '';
       const resp = await axios.post(`${cleanUrl}${requestPath}`, bodyToSend, {
         timeout: 7000,
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
           'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+          'X-Cluster-Target-Url': cleanUrl,
+          ...(primaryFromPayload ? { 'X-Cluster-Primary-Url': primaryFromPayload } : {}),
           ...authHeaders,
         },
         ...(typeof preSerializedJson === 'string' ? { transformRequest: [(d: unknown) => d] } : {}),
@@ -1985,6 +2005,8 @@ class ClusterLoadBalancerService {
             'Content-Type': 'application/json',
             Accept: 'application/json',
             'User-Agent': 'ALI-MD-Cluster-Balancer/1.0',
+            'X-Cluster-Target-Url': cleanUrl,
+            ...(primaryOrigin ? { 'X-Cluster-Primary-Url': normalizeWorkerBaseUrl(primaryOrigin) } : {}),
             ...authHeaders,
           },
         }

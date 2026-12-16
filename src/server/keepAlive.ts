@@ -3,6 +3,9 @@ import path from 'path';
 import axios from 'axios';
 import { botDb } from './db.ts';
 import { clusterBalancer, resolveEffectiveClusterWorkerUrls } from './clusterBalancer.ts';
+import { shouldAcceptAutoDetectedUrl } from '../bot/runtimeResilience.ts';
+
+const KEEP_ALIVE_DEFAULT_FALLBACK_URL = 'https://aligillani-mdbot-50e58574e195.herokuapp.com';
 
 export interface PingRecord {
   timestamp: number;
@@ -53,6 +56,7 @@ export function isPlaceholderUrl(rawUrl: string | null | undefined): boolean {
 
 export class KeepAliveService {
   private renderUrl: string;
+  private isFallbackDefaultUrl: boolean = false;
   private enabled: boolean;
   private intervalMinutes: number;
   private timer: NodeJS.Timeout | null = null;
@@ -65,21 +69,28 @@ export class KeepAliveService {
   private totalPings: number = 0;
   private successfulPings: number = 0;
   private recentPings: PingRecord[] = [];
+  private urlDetectedListeners: Array<(newUrl: string) => void> = [];
 
   constructor() {
     const settings = botDb.getSettings();
-    const envUrl =
-      (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : null) ||
-      process.env.APP_URL ||
-      'https://aligillani-mdbot-50e58574e195.herokuapp.com';
+    const renderTs = botDb.getSettingTimestamps().render_url || 0;
+    const explicitEnvUrl =
+      (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '') ||
+      (process.env.APP_URL || '').trim();
 
     const savedUrl = (settings.render_url || '').trim();
     if (savedUrl && !isPlaceholderUrl(savedUrl)) {
-      this.renderUrl = savedUrl;
-    } else if (envUrl && !isPlaceholderUrl(envUrl)) {
-      this.renderUrl = envUrl.trim();
+      this.renderUrl = savedUrl.replace(/\/+$/, '');
+      this.isFallbackDefaultUrl =
+        this.renderUrl.toLowerCase() === KEEP_ALIVE_DEFAULT_FALLBACK_URL &&
+        renderTs <= 1 &&
+        (!explicitEnvUrl || isPlaceholderUrl(explicitEnvUrl));
+    } else if (explicitEnvUrl && !isPlaceholderUrl(explicitEnvUrl)) {
+      this.renderUrl = explicitEnvUrl.replace(/\/+$/, '');
+      this.isFallbackDefaultUrl = false;
     } else {
-      this.renderUrl = 'https://aligillani-mdbot-50e58574e195.herokuapp.com';
+      this.renderUrl = KEEP_ALIVE_DEFAULT_FALLBACK_URL;
+      this.isFallbackDefaultUrl = true;
     }
 
     this.enabled = settings.keep_alive_enabled !== 'false';
@@ -88,20 +99,46 @@ export class KeepAliveService {
     this.intervalMinutes = isNaN(parsedInterval) ? 10 : Math.max(2, Math.min(parsedInterval, 25));
   }
 
+  public isUsingFallbackDefaultUrl(): boolean {
+    return this.isFallbackDefaultUrl;
+  }
+
+  public onPublicUrlDetected(listener: (newUrl: string) => void): void {
+    this.urlDetectedListeners.push(listener);
+  }
+
   /**
    * Reloads Heroku URL, keep-alive toggle, and ping interval from SQLite (e.g. after Cloud Vault restore)
    */
   public reloadFromDb(): void {
     const settings = botDb.getSettings();
-    const envUrl =
-      (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : null) ||
-      process.env.APP_URL ||
-      'https://aligillani-mdbot-50e58574e195.herokuapp.com';
+    const renderTs = botDb.getSettingTimestamps().render_url || 0;
+    const explicitEnvUrl =
+      (process.env.HEROKU_APP_NAME ? `https://${process.env.HEROKU_APP_NAME}.herokuapp.com` : '') ||
+      (process.env.APP_URL || '').trim();
     const savedUrl = (settings.render_url || '').trim();
-    if (savedUrl && !isPlaceholderUrl(savedUrl)) {
-      this.renderUrl = savedUrl;
-    } else if (envUrl && !isPlaceholderUrl(envUrl)) {
-      this.renderUrl = envUrl.trim();
+    const detectedSelf = clusterBalancer.getDetectedSelfOrigin();
+    if (
+      savedUrl &&
+      !isPlaceholderUrl(savedUrl) &&
+      !(
+        savedUrl.replace(/\/+$/, '').toLowerCase() === KEEP_ALIVE_DEFAULT_FALLBACK_URL &&
+        renderTs <= 1 &&
+        detectedSelf &&
+        detectedSelf.toLowerCase() !== KEEP_ALIVE_DEFAULT_FALLBACK_URL
+      )
+    ) {
+      this.renderUrl = savedUrl.replace(/\/+$/, '');
+      this.isFallbackDefaultUrl =
+        this.renderUrl.toLowerCase() === KEEP_ALIVE_DEFAULT_FALLBACK_URL &&
+        renderTs <= 1 &&
+        (!explicitEnvUrl || isPlaceholderUrl(explicitEnvUrl));
+    } else if (detectedSelf && !isPlaceholderUrl(detectedSelf)) {
+      this.renderUrl = detectedSelf.replace(/\/+$/, '');
+      this.isFallbackDefaultUrl = false;
+    } else if (explicitEnvUrl && !isPlaceholderUrl(explicitEnvUrl)) {
+      this.renderUrl = explicitEnvUrl.replace(/\/+$/, '');
+      this.isFallbackDefaultUrl = false;
     }
     this.enabled = settings.keep_alive_enabled !== 'false';
     const parsedInterval = parseInt(settings.keep_alive_interval_minutes || '10', 10);
@@ -116,29 +153,54 @@ export class KeepAliveService {
   /**
    * Dynamically auto-detects public Heroku hostname from incoming requests
    */
-  public updateAutoDetectedUrl(rawUrl: string, force: boolean = false): void {
+  public updateAutoDetectedUrl(rawUrl: string, force: boolean = false): boolean {
     const validation = KeepAliveService.cleanUrl(rawUrl);
-    if (!validation.valid) return;
+    if (!validation.valid) return false;
 
-    if (!force && isPlaceholderUrl(validation.url)) return;
+    const incomingLower = validation.url.replace(/\/+$/, '').toLowerCase();
+    const knownPeers = clusterBalancer.getKnownPeerUrls();
+    const configuredWorkers = resolveEffectiveClusterWorkerUrls(botDb.getSettings().cluster_worker_urls)
+      .split(/[\n,]+/)
+      .map((u) => u.trim().replace(/\/+$/, '').toLowerCase())
+      .filter(Boolean);
+    const isKnownPeer =
+      knownPeers.some((u) => u.replace(/\/+$/, '').toLowerCase() === incomingLower) ||
+      configuredWorkers.includes(incomingLower);
 
-    const isPlaceholder = isPlaceholderUrl(this.renderUrl);
+    const accepted = shouldAcceptAutoDetectedUrl({
+      currentUrl: this.renderUrl,
+      incomingUrl: validation.url,
+      isFallbackDefaultUrl: this.isFallbackDefaultUrl,
+      isCurrentPlaceholder: isPlaceholderUrl(this.renderUrl),
+      isIncomingPlaceholder: isPlaceholderUrl(validation.url),
+      isIncomingKnownPeer: isKnownPeer,
+      force,
+    });
 
-    if (
-      force ||
-      isPlaceholder ||
-      (!this.renderUrl.includes('.herokuapp.com') && validation.url.includes('.herokuapp.com'))
-    ) {
-      console.log(`[Keep-Alive 24/7] Auto-detected Heroku App URL: ${validation.url}`);
-      this.renderUrl = validation.url;
-      if (!isPlaceholderUrl(validation.url)) {
-        botDb.updateSetting('render_url', validation.url, force ? undefined : { timestamp: 1 });
-        try {
-          this.syncVercelRewrites(validation.url);
-        } catch {}
+    if (!accepted) {
+      if (this.isFallbackDefaultUrl && incomingLower === KEEP_ALIVE_DEFAULT_FALLBACK_URL) {
+        this.isFallbackDefaultUrl = false;
       }
-      this.start();
+      return false;
     }
+
+    console.log(`[Keep-Alive 24/7] Auto-detected Heroku App URL: ${validation.url}`);
+    this.renderUrl = validation.url;
+    this.isFallbackDefaultUrl = false;
+    if (!isPlaceholderUrl(validation.url)) {
+      clusterBalancer.recordDetectedSelfOrigin(validation.url);
+      botDb.updateSetting('render_url', validation.url, force ? undefined : { timestamp: 1 });
+      try {
+        this.syncVercelRewrites(validation.url);
+      } catch {}
+    }
+    this.start();
+    for (const listener of this.urlDetectedListeners) {
+      try {
+        listener(validation.url);
+      } catch {}
+    }
+    return true;
   }
 
   /**
@@ -457,6 +519,7 @@ export class KeepAliveService {
         throw new Error(validation.error || 'Invalid Render URL format');
       }
       this.renderUrl = validation.url;
+      this.isFallbackDefaultUrl = false;
       botDb.updateSetting('render_url', this.renderUrl);
 
       // Automatically sync rewrites in vercel.json and vercel-pairing-site/vercel.json

@@ -18,4 +18,5 @@ data/session/
 data/sessions/
 data/temp_pair_sessions/
 data/.tmp_*
+data/*-snapshot-*.enc.json
 .playwright-cli/
