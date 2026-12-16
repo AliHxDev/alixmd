@@ -5,6 +5,7 @@ export interface ValidatedSenderBroadcast {
   senderPhones: string[];
   targetPhones: string[];
   message: string;
+  repeatCount: number;
 }
 
 export interface InvalidSenderBroadcast {
@@ -21,7 +22,10 @@ export interface BroadcastDeliveryItem {
   targetPhone: string;
   targetJid: string;
   ok: boolean;
+  repeatCount?: number;
+  sentCount?: number;
   unblocked?: boolean;
+  reportedBeforeBlock?: boolean;
   blockedAfterSend?: boolean;
   chatDeletedAfterSend?: boolean;
   messageId?: string;
@@ -33,9 +37,12 @@ export interface SenderBroadcastSummary {
   totalSenders: number;
   totalTargets: number;
   totalAttempted: number;
+  repeatCount: number;
+  totalMessagesSent: number;
   sent: number;
   failed: number;
   unblockedCount: number;
+  reportedCount: number;
   blockedCount: number;
   chatDeletedCount: number;
   results: BroadcastDeliveryItem[];
@@ -45,6 +52,56 @@ export interface SenderBroadcastSummary {
 export const MAX_SENDER_BROADCAST_MESSAGE_LENGTH = 4096;
 export const MAX_SENDER_BROADCAST_SENDERS = 500;
 export const MAX_SENDER_BROADCAST_TARGETS = 100;
+export const DEFAULT_SENDER_BROADCAST_REPEAT_COUNT = 1;
+export const MAX_SENDER_BROADCAST_REPEAT_COUNT = 50;
+
+export function parseSenderBroadcastRepeatCount(
+  raw: unknown
+): { valid: true; value: number } | { valid: false; error: string } {
+  if (raw === undefined || raw === null) {
+    return { valid: true, value: DEFAULT_SENDER_BROADCAST_REPEAT_COUNT };
+  }
+
+  let parsed = NaN;
+  if (typeof raw === 'number') {
+    if (!Number.isInteger(raw)) {
+      return {
+        valid: false,
+        error: `Send repeat limit must be a whole number between 1 and ${MAX_SENDER_BROADCAST_REPEAT_COUNT}.`,
+      };
+    }
+    parsed = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return {
+        valid: false,
+        error: `Enter a send repeat limit between 1 and ${MAX_SENDER_BROADCAST_REPEAT_COUNT}.`,
+      };
+    }
+    if (!/^\d+$/.test(trimmed)) {
+      return {
+        valid: false,
+        error: `Send repeat limit must be a whole number between 1 and ${MAX_SENDER_BROADCAST_REPEAT_COUNT}.`,
+      };
+    }
+    parsed = Number(trimmed);
+  } else {
+    return {
+      valid: false,
+      error: `Send repeat limit must be a whole number between 1 and ${MAX_SENDER_BROADCAST_REPEAT_COUNT}.`,
+    };
+  }
+
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_SENDER_BROADCAST_REPEAT_COUNT) {
+    return {
+      valid: false,
+      error: `Send repeat limit must be between 1 and ${MAX_SENDER_BROADCAST_REPEAT_COUNT}.`,
+    };
+  }
+
+  return { valid: true, value: parsed };
+}
 
 export function normalizeBroadcastPhone(raw: unknown): string {
   if (typeof raw !== 'string' && typeof raw !== 'number') return '';
@@ -87,6 +144,7 @@ export function validateSenderBroadcastRequest(input: {
   senderPhones: unknown;
   targetPhones: unknown;
   message: unknown;
+  repeatCount?: unknown;
 }): SenderBroadcastValidationResult {
   const rawSenders = Array.isArray(input.senderPhones) ? input.senderPhones : [];
   if (rawSenders.length === 0) {
@@ -173,11 +231,20 @@ export function validateSenderBroadcastRequest(input: {
     };
   }
 
+  const repeatCheck = parseSenderBroadcastRepeatCount(input.repeatCount);
+  if (!repeatCheck.valid) {
+    return {
+      valid: false,
+      error: repeatCheck.error,
+    };
+  }
+
   return {
     valid: true,
     senderPhones,
     targetPhones: parsedTargets.validTargets,
     message: trimmedMessage,
+    repeatCount: repeatCheck.value,
   };
 }
 
@@ -185,10 +252,20 @@ export function buildSenderBroadcastSummary(params: {
   senderPhones: string[];
   targetPhones: string[];
   deliveries: BroadcastDeliveryItem[];
+  repeatCount?: number;
 }): SenderBroadcastSummary {
+  const repeatCount =
+    typeof params.repeatCount === 'number' &&
+    Number.isInteger(params.repeatCount) &&
+    params.repeatCount >= 1
+      ? Math.min(MAX_SENDER_BROADCAST_REPEAT_COUNT, params.repeatCount)
+      : DEFAULT_SENDER_BROADCAST_REPEAT_COUNT;
+
   let sent = 0;
   let failed = 0;
+  let totalMessagesSent = 0;
   let unblockedCount = 0;
+  let reportedCount = 0;
   let blockedCount = 0;
   let chatDeletedCount = 0;
   const errors: string[] = [];
@@ -197,11 +274,23 @@ export function buildSenderBroadcastSummary(params: {
     if (item.unblocked) {
       unblockedCount += 1;
     }
+    if (item.reportedBeforeBlock) {
+      reportedCount += 1;
+    }
     if (item.blockedAfterSend) {
       blockedCount += 1;
     }
     if (item.chatDeletedAfterSend) {
       chatDeletedCount += 1;
+    }
+    if (typeof item.sentCount === 'number' && Number.isFinite(item.sentCount) && item.sentCount >= 0) {
+      totalMessagesSent += Math.floor(item.sentCount);
+    } else if (item.ok) {
+      const itemRepeat =
+        typeof item.repeatCount === 'number' && Number.isInteger(item.repeatCount) && item.repeatCount >= 1
+          ? item.repeatCount
+          : repeatCount;
+      totalMessagesSent += itemRepeat;
     }
     if (item.ok) {
       sent += 1;
@@ -217,9 +306,12 @@ export function buildSenderBroadcastSummary(params: {
     totalSenders: params.senderPhones.length,
     totalTargets: params.targetPhones.length,
     totalAttempted: params.deliveries.length,
+    repeatCount,
+    totalMessagesSent,
     sent,
     failed,
     unblockedCount,
+    reportedCount,
     blockedCount,
     chatDeletedCount,
     results: params.deliveries,
@@ -312,6 +404,170 @@ export function buildDeleteChatPayloads(params: {
       ],
     },
   }));
+}
+
+export interface SpamReportIqNode {
+  tag: string;
+  attrs: Record<string, string>;
+  content?: SpamReportIqNode[];
+}
+
+/**
+ * Builds ordered WhatsApp `w:spam` IQ stanzas to report a target number once
+ * before blocking. Callers should try them sequentially and stop immediately
+ * after the first non-error response so the target is reported exactly 1 time.
+ */
+export function buildSpamReportIqPayloads(params: {
+  targetJid: string;
+  candidateLids?: Array<string | null | undefined>;
+  messageId: string;
+  messageTimestamp?: unknown;
+  fallbackNowMs?: number;
+  generateId?: (index: number) => string;
+}): Array<{ format: 'item_type_spam' | 'spam_wrapper' | 'lid_item_type_spam'; jid: string; iq: SpamReportIqNode }> {
+  const timestampSec = normalizeBaileysTimestampSec(params.messageTimestamp, params.fallbackNowMs);
+  const msgId = String(params.messageId || '').trim();
+  if (!msgId) return [];
+
+  const stripDevice = (rawJid: string): string => {
+    const trimmed = rawJid.trim();
+    const atIdx = trimmed.indexOf('@');
+    if (atIdx === -1) return trimmed;
+    const user = trimmed.slice(0, atIdx).split(':')[0];
+    const domain = trimmed.slice(atIdx + 1);
+    return user && domain ? `${user}@${domain}` : trimmed;
+  };
+
+  const cleanTargetJid = stripDevice(String(params.targetJid || ''));
+  if (!cleanTargetJid || !cleanTargetJid.includes('@')) return [];
+
+  const makeId = (index: number): string => {
+    try {
+      const custom = params.generateId?.(index);
+      if (custom && typeof custom === 'string' && custom.trim()) {
+        return custom.trim();
+      }
+    } catch {}
+    return `spam-${params.fallbackNowMs ?? Date.now()}-${index}`;
+  };
+
+  const payloads: Array<{
+    format: 'item_type_spam' | 'spam_wrapper' | 'lid_item_type_spam';
+    jid: string;
+    iq: SpamReportIqNode;
+  }> = [
+    {
+      format: 'item_type_spam',
+      jid: cleanTargetJid,
+      iq: {
+        tag: 'iq',
+        attrs: {
+          id: makeId(0),
+          to: 's.whatsapp.net',
+          type: 'set',
+          xmlns: 'w:spam',
+        },
+        content: [
+          {
+            tag: 'spam_list',
+            attrs: {},
+            content: [
+              {
+                tag: 'item',
+                attrs: { jid: cleanTargetJid, type: 'spam' },
+                content: [
+                  {
+                    tag: 'message',
+                    attrs: { id: msgId, t: String(timestampSec) },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      format: 'spam_wrapper',
+      jid: cleanTargetJid,
+      iq: {
+        tag: 'iq',
+        attrs: {
+          id: makeId(1),
+          to: 's.whatsapp.net',
+          type: 'set',
+          xmlns: 'w:spam',
+        },
+        content: [
+          {
+            tag: 'spam_list',
+            attrs: {},
+            content: [
+              {
+                tag: 'item',
+                attrs: { jid: cleanTargetJid },
+                content: [
+                  {
+                    tag: 'spam',
+                    attrs: {},
+                    content: [
+                      {
+                        tag: 'message',
+                        attrs: { id: msgId, t: String(timestampSec) },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    },
+  ];
+
+  const seenJids = new Set<string>([cleanTargetJid.toLowerCase()]);
+  for (const rawLid of params.candidateLids || []) {
+    const cleanLid = stripDevice(String(rawLid || ''));
+    if (!cleanLid || !cleanLid.includes('@')) continue;
+    const key = cleanLid.toLowerCase();
+    if (seenJids.has(key)) continue;
+    seenJids.add(key);
+    payloads.push({
+      format: 'lid_item_type_spam',
+      jid: cleanLid,
+      iq: {
+        tag: 'iq',
+        attrs: {
+          id: makeId(payloads.length),
+          to: 's.whatsapp.net',
+          type: 'set',
+          xmlns: 'w:spam',
+        },
+        content: [
+          {
+            tag: 'spam_list',
+            attrs: {},
+            content: [
+              {
+                tag: 'item',
+                attrs: { jid: cleanLid, type: 'spam' },
+                content: [
+                  {
+                    tag: 'message',
+                    attrs: { id: msgId, t: String(timestampSec) },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    break; // Keep LID fallback to 1 best candidate
+  }
+
+  return payloads;
 }
 
 function parseJidIdentity(raw: string): {

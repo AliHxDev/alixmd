@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import {
   buildDeleteChatPayloads,
   buildSenderBroadcastSummary,
+  buildSpamReportIqPayloads,
   collectAuthorizedCandidateWorkerUrls,
   findBlockedTargetJid,
+  MAX_SENDER_BROADCAST_REPEAT_COUNT,
   normalizeBaileysTimestampSec,
   normalizeBroadcastPhone,
+  parseSenderBroadcastRepeatCount,
   parseTargetPhoneInput,
   validateSenderBroadcastRequest,
 } from './senderBroadcast.ts';
@@ -215,4 +218,118 @@ test('buildDeleteChatPayloads deduplicates device suffixes and orders PN and LID
       },
     },
   ]);
+});
+
+test('parseSenderBroadcastRepeatCount and validateSenderBroadcastRequest validate repeat limits cleanly', () => {
+  assert.deepEqual(parseSenderBroadcastRepeatCount(undefined), { valid: true, value: 1 });
+  assert.deepEqual(parseSenderBroadcastRepeatCount(3), { valid: true, value: 3 });
+  assert.deepEqual(parseSenderBroadcastRepeatCount(' 5 '), { valid: true, value: 5 });
+  assert.deepEqual(parseSenderBroadcastRepeatCount(MAX_SENDER_BROADCAST_REPEAT_COUNT), {
+    valid: true,
+    value: MAX_SENDER_BROADCAST_REPEAT_COUNT,
+  });
+
+  for (const invalid of ['', '  ', '0', '-2', '1.5', 'abc', 0, -1, 2.5, MAX_SENDER_BROADCAST_REPEAT_COUNT + 1]) {
+    assert.equal(parseSenderBroadcastRepeatCount(invalid).valid, false);
+  }
+
+  const validReq = validateSenderBroadcastRequest({
+    senderPhones: ['923001112233'],
+    targetPhones: '+923402748529',
+    message: 'Repeat test',
+    repeatCount: '3',
+  });
+  assert.equal(validReq.valid, true);
+  if (validReq.valid) {
+    assert.equal(validReq.repeatCount, 3);
+  }
+
+  const defaultReq = validateSenderBroadcastRequest({
+    senderPhones: ['923001112233'],
+    targetPhones: '+923402748529',
+    message: 'Default once',
+  });
+  assert.equal(defaultReq.valid, true);
+  if (defaultReq.valid) {
+    assert.equal(defaultReq.repeatCount, 1);
+  }
+
+  const badReq = validateSenderBroadcastRequest({
+    senderPhones: ['923001112233'],
+    targetPhones: '+923402748529',
+    message: 'Too many',
+    repeatCount: MAX_SENDER_BROADCAST_REPEAT_COUNT + 1,
+  });
+  assert.equal(badReq.valid, false);
+});
+
+test('buildSenderBroadcastSummary aggregates repeatCount and totalMessagesSent across deliveries', () => {
+  const summary = buildSenderBroadcastSummary({
+    senderPhones: ['923001112233', '447911123456'],
+    targetPhones: ['923402748529'],
+    repeatCount: 3,
+    deliveries: [
+      {
+        senderPhone: '923001112233',
+        targetPhone: '923402748529',
+        targetJid: '923402748529@s.whatsapp.net',
+        ok: true,
+        repeatCount: 3,
+        sentCount: 3,
+        reportedBeforeBlock: true,
+        blockedAfterSend: true,
+        chatDeletedAfterSend: true,
+      },
+      {
+        senderPhone: '447911123456',
+        targetPhone: '923402748529',
+        targetJid: '923402748529@s.whatsapp.net',
+        ok: true,
+        repeatCount: 3,
+        sentCount: 2,
+        error: 'Timed out on 3rd send',
+      },
+    ],
+  });
+
+  assert.equal(summary.repeatCount, 3);
+  assert.equal(summary.sent, 2);
+  assert.equal(summary.failed, 0);
+  assert.equal(summary.reportedCount, 1);
+  assert.equal(summary.totalMessagesSent, 5);
+});
+
+test('buildSpamReportIqPayloads builds ordered PN and LID w:spam IQ stanzas and strips device suffixes', () => {
+  const payloads = buildSpamReportIqPayloads({
+    targetJid: '923402748529:0@s.whatsapp.net',
+    candidateLids: ['18492837192837:2@lid'],
+    messageId: 'MSG_LAST_3',
+    messageTimestamp: 1765820003,
+    generateId: (idx) => `tag-${idx}`,
+  });
+
+  assert.equal(payloads.length, 3);
+  assert.equal(payloads[0].format, 'item_type_spam');
+  assert.equal(payloads[0].iq.attrs.xmlns, 'w:spam');
+  assert.equal(payloads[0].iq.attrs.id, 'tag-0');
+  assert.equal(payloads[0].iq.content?.[0].content?.[0].attrs.jid, '923402748529@s.whatsapp.net');
+  assert.equal(payloads[0].iq.content?.[0].content?.[0].attrs.type, 'spam');
+  assert.equal(payloads[0].iq.content?.[0].content?.[0].content?.[0].attrs.id, 'MSG_LAST_3');
+  assert.equal(payloads[0].iq.content?.[0].content?.[0].content?.[0].attrs.t, '1765820003');
+
+  assert.equal(payloads[1].format, 'spam_wrapper');
+  assert.equal(payloads[1].iq.content?.[0].content?.[0].content?.[0].tag, 'spam');
+  assert.equal(payloads[1].iq.content?.[0].content?.[0].content?.[0].content?.[0].attrs.id, 'MSG_LAST_3');
+
+  assert.equal(payloads[2].format, 'lid_item_type_spam');
+  assert.equal(payloads[2].jid, '18492837192837@lid');
+  assert.equal(payloads[2].iq.content?.[0].content?.[0].attrs.jid, '18492837192837@lid');
+
+  assert.deepEqual(
+    buildSpamReportIqPayloads({
+      targetJid: '923402748529@s.whatsapp.net',
+      messageId: '   ',
+    }),
+    []
+  );
 });

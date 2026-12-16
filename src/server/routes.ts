@@ -2363,16 +2363,26 @@ apiRouter.post('/cluster/messages/broadcast', requireClusterAuth, async (req: Re
 
 apiRouter.post('/cluster/sender-broadcast', requireClusterAuth, async (req: Request, res: Response) => {
   try {
-    const { senderPhones, targetPhones, message, serverName, blockAfterSend, deleteChatAfterSend } =
-      req.body || {};
+    const {
+      senderPhones,
+      targetPhones,
+      message,
+      repeatCount,
+      serverName,
+      reportAfterSend,
+      blockAfterSend,
+      deleteChatAfterSend,
+    } = req.body || {};
     const result = await whatsappService.sendBroadcastFromSelectedSessions(
       Array.isArray(senderPhones) ? senderPhones.map((s: any) => String(s || '')) : [],
       targetPhones,
       String(message || ''),
       {
         serverName: typeof serverName === 'string' && serverName.trim() ? serverName.trim() : undefined,
+        reportAfterSend: reportAfterSend !== false,
         blockAfterSend: blockAfterSend !== false,
         deleteChatAfterSend: deleteChatAfterSend !== false,
+        repeatCount,
       }
     );
     res.json({
@@ -3964,13 +3974,21 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
     senderPhones,
     targetPhones,
     message,
+    repeatCount,
     senderWorkerHints,
+    reportAfterSend,
     blockAfterSend,
     deleteChatAfterSend,
   } = req.body || {};
+  const shouldReportAfterSend = reportAfterSend !== false;
   const shouldBlockAfterSend = blockAfterSend !== false;
   const shouldDeleteChatAfterSend = deleteChatAfterSend !== false;
-  const validated = validateSenderBroadcastRequest({ senderPhones, targetPhones, message });
+  const validated = validateSenderBroadcastRequest({
+    senderPhones,
+    targetPhones,
+    message,
+    repeatCount,
+  });
   if (!validated.valid) {
     return res.status(400).json({
       success: false,
@@ -3988,8 +4006,10 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
       validated.message,
       {
         serverName: 'Server 1 (Primary)',
+        reportAfterSend: shouldReportAfterSend,
         blockAfterSend: shouldBlockAfterSend,
         deleteChatAfterSend: shouldDeleteChatAfterSend,
+        repeatCount: validated.repeatCount,
       }
     );
 
@@ -4028,15 +4048,21 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
       } catch {}
 
       const preferredUrls: Array<string | null | undefined> = [];
+      const senderHintMap = new Map<string, string>();
       for (const sp of remainingSenders) {
-        preferredUrls.push(clusterBalancer.findCachedWorkerUrlForPhone(sp));
-        if (
+        const cachedHint = clusterBalancer.findCachedWorkerUrlForPhone(sp);
+        const reqHint =
           senderWorkerHints &&
           typeof senderWorkerHints === 'object' &&
           !Array.isArray(senderWorkerHints) &&
           typeof senderWorkerHints[sp] === 'string'
-        ) {
-          preferredUrls.push(senderWorkerHints[sp]);
+            ? senderWorkerHints[sp]
+            : null;
+        if (cachedHint) preferredUrls.push(cachedHint);
+        if (reqHint) preferredUrls.push(reqHint);
+        const chosenHint = normalizeWorkerBaseUrl(cachedHint || reqHint || '');
+        if (chosenHint) {
+          senderHintMap.set(sp, chosenHint.toLowerCase());
         }
       }
 
@@ -4051,8 +4077,70 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
         selfAliases,
       });
 
+      const authorizedByLower = new Map<string, string>();
+      for (const cw of candidateWorkers) {
+        authorizedByLower.set(cw.toLowerCase(), cw);
+      }
+
+      // Phase 2A: Dispatch hinted workers in parallel so multi-server broadcasts complete rapidly
+      const hintedBatches = new Map<string, string[]>();
+      for (const sp of remainingSenders) {
+        const hintKey = senderHintMap.get(sp);
+        const authorizedWorkerUrl = hintKey ? authorizedByLower.get(hintKey) : undefined;
+        if (authorizedWorkerUrl) {
+          const batch = hintedBatches.get(authorizedWorkerUrl) || [];
+          batch.push(sp);
+          hintedBatches.set(authorizedWorkerUrl, batch);
+        }
+      }
+
+      const attemptedWorkersForAll = new Set<string>();
+      if (hintedBatches.size > 0) {
+        const batchResults = await Promise.all(
+          Array.from(hintedBatches.entries()).map(async ([workerUrl, batchSenders]) => {
+            const workerName =
+              workerNameByUrl.get(workerUrl.toLowerCase()) ||
+              `Worker (${workerUrl.replace(/^https?:\/\//i, '')})`;
+            const forwarded = await clusterBalancer.forwardSenderBroadcastToWorker({
+              workerUrl,
+              workerName,
+              senderPhones: batchSenders,
+              targetPhones: validated.targetPhones,
+              message: validated.message,
+              repeatCount: validated.repeatCount,
+              reportAfterSend: shouldReportAfterSend,
+              blockAfterSend: shouldBlockAfterSend,
+              deleteChatAfterSend: shouldDeleteChatAfterSend,
+              resolveTargetLid: (tj, tp) => whatsappService.resolveTargetLidBestEffort(tj, tp),
+            });
+            return { workerUrl, workerName, batchSenders, forwarded };
+          })
+        );
+
+        for (const { workerUrl, workerName, batchSenders, forwarded } of batchResults) {
+          if (batchSenders.length === remainingSenders.length) {
+            attemptedWorkersForAll.add(workerUrl.toLowerCase());
+          }
+          if (forwarded.handledSenders.length > 0) {
+            for (const hs of forwarded.handledSenders) {
+              handledSenderSet.add(hs);
+            }
+            allDeliveries.push(...forwarded.deliveries);
+          } else if (forwarded.error) {
+            workerErrors.push(`${workerName}: ${forwarded.error}`);
+          }
+        }
+        remainingSenders = remainingSenders.filter((p) => !handledSenderSet.has(p));
+      }
+
+      // Phase 2B: Probe remaining candidate workers for any senders not found on their hinted server
       for (const workerUrl of candidateWorkers) {
         if (remainingSenders.length === 0) break;
+        if (attemptedWorkersForAll.has(workerUrl.toLowerCase())) continue;
+        const alreadyAsked = new Set(hintedBatches.get(workerUrl) || []);
+        const sendersToAsk = remainingSenders.filter((sp) => !alreadyAsked.has(sp));
+        if (sendersToAsk.length === 0) continue;
+
         const workerName =
           workerNameByUrl.get(workerUrl.toLowerCase()) ||
           `Worker (${workerUrl.replace(/^https?:\/\//i, '')})`;
@@ -4060,9 +4148,11 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
         const forwarded = await clusterBalancer.forwardSenderBroadcastToWorker({
           workerUrl,
           workerName,
-          senderPhones: remainingSenders,
+          senderPhones: sendersToAsk,
           targetPhones: validated.targetPhones,
           message: validated.message,
+          repeatCount: validated.repeatCount,
+          reportAfterSend: shouldReportAfterSend,
           blockAfterSend: shouldBlockAfterSend,
           deleteChatAfterSend: shouldDeleteChatAfterSend,
           resolveTargetLid: (tj, tp) => whatsappService.resolveTargetLidBestEffort(tj, tp),
@@ -4098,6 +4188,8 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
           targetPhone,
           targetJid: `${targetPhone}@s.whatsapp.net`,
           ok: false,
+          repeatCount: validated.repeatCount,
+          sentCount: 0,
           error: 'Sender session is currently offline or not connected.',
         });
       }
@@ -4107,11 +4199,12 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
       senderPhones: validated.senderPhones,
       targetPhones: validated.targetPhones,
       deliveries: allDeliveries,
+      repeatCount: validated.repeatCount,
     });
 
     botDb.logAudit(
       'SENDER_BROADCAST',
-      `Sent message from ${handledSenderSet.size} connected user(s) to ${validated.targetPhones.join(', ')}: ${summary.sent}/${summary.totalAttempted} delivered`,
+      `Sent message from ${handledSenderSet.size} connected user(s) to ${validated.targetPhones.join(', ')}${validated.repeatCount > 1 ? ` (${validated.repeatCount}x each)` : ''}: ${summary.totalMessagesSent} msg(s) delivered across ${summary.sent}/${summary.totalAttempted} pair(s)${summary.reportedCount > 0 ? `, ${summary.reportedCount} reported` : ''}`,
       ip
     );
 

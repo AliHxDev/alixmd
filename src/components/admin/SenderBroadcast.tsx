@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Megaphone,
   Search,
@@ -13,16 +13,22 @@ import {
   Square,
   Users,
   ArrowRight,
+  Repeat,
 } from 'lucide-react';
 import type { ConnectedSession } from './ConnectedSessions.tsx';
 import { apiFetch } from '../../config/backendUrl.ts';
 import {
   normalizeBroadcastPhone,
   parseTargetPhoneInput,
+  parseSenderBroadcastRepeatCount,
   validateSenderBroadcastRequest,
+  DEFAULT_SENDER_BROADCAST_REPEAT_COUNT,
   MAX_SENDER_BROADCAST_MESSAGE_LENGTH,
+  MAX_SENDER_BROADCAST_REPEAT_COUNT,
   type SenderBroadcastSummary,
 } from '../../utils/senderBroadcast.ts';
+
+const REPEAT_PRESETS = [1, 2, 3, 5, 10] as const;
 
 interface SenderBroadcastProps {
   token: string;
@@ -47,6 +53,10 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
   const [selectedSenders, setSelectedSenders] = useState<string[]>([]);
   const [targetInput, setTargetInput] = useState('');
   const [messageText, setMessageText] = useState('');
+  const [repeatCountInput, setRepeatCountInput] = useState<string>(
+    String(DEFAULT_SENDER_BROADCAST_REPEAT_COUNT)
+  );
+  const [reportAfterSend, setReportAfterSend] = useState(true);
   const [blockAfterSend, setBlockAfterSend] = useState(true);
   const [deleteChatAfterSend, setDeleteChatAfterSend] = useState(true);
   const [isSending, setIsSending] = useState(false);
@@ -116,13 +126,33 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
   );
 
   const parsedTargets = useMemo(() => parseTargetPhoneInput(targetInput), [targetInput]);
+  const parsedRepeat = useMemo(
+    () => parseSenderBroadcastRepeatCount(repeatCountInput),
+    [repeatCountInput]
+  );
+  const effectiveRepeatCount = parsedRepeat.valid ? parsedRepeat.value : 1;
+  const totalPlannedMessages =
+    selectedSenders.length * parsedTargets.validTargets.length * effectiveRepeatCount;
+
+  // Automatically prune senders that went offline after a session refresh so disabled checkboxes never stay stuck
+  useEffect(() => {
+    if (isSending || uniqueUsers.length === 0) return;
+    const onlineSet = new Set(onlineUsers.map((u) => u.phoneNumber));
+    setSelectedSenders((prev) => {
+      const next = prev.filter((p) => onlineSet.has(p));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [uniqueUsers, onlineUsers, isSending]);
 
   const toggleSender = (cleanPhone: string, isOnline: boolean) => {
-    if (!isOnline) return;
     setFormError(null);
-    setSelectedSenders((prev) =>
-      prev.includes(cleanPhone) ? prev.filter((p) => p !== cleanPhone) : [...prev, cleanPhone]
-    );
+    setSelectedSenders((prev) => {
+      if (prev.includes(cleanPhone)) {
+        return prev.filter((p) => p !== cleanPhone);
+      }
+      if (!isOnline) return prev;
+      return [...prev, cleanPhone];
+    });
   };
 
   const handleSelectVisibleOnline = () => {
@@ -154,6 +184,7 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
       senderPhones: selectedSenders,
       targetPhones: targetInput,
       message: messageText,
+      repeatCount: repeatCountInput,
     });
 
     if (!validated.valid) {
@@ -182,6 +213,8 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
           senderPhones: validated.senderPhones,
           targetPhones: validated.targetPhones,
           message: validated.message,
+          repeatCount: validated.repeatCount,
+          reportAfterSend,
           blockAfterSend,
           deleteChatAfterSend,
           ...(Object.keys(senderWorkerHints).length > 0 ? { senderWorkerHints } : {}),
@@ -429,14 +462,14 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
                       id={checkboxId}
                       type="checkbox"
                       checked={isSelected}
-                      disabled={!isOnline}
+                      disabled={!isOnline && !isSelected}
                       onChange={() => toggleSender(user.phoneNumber, isOnline)}
                       className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer disabled:cursor-not-allowed shrink-0"
                     />
                     <label
                       htmlFor={checkboxId}
                       className={`min-w-0 flex-1 select-none ${
-                        isOnline ? 'cursor-pointer' : 'cursor-not-allowed'
+                        isOnline || isSelected ? 'cursor-pointer' : 'cursor-not-allowed'
                       }`}
                     >
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
@@ -487,17 +520,35 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
             2. Target Number &amp; Message
           </h3>
           <p className="text-[11px] font-medium text-slate-600 mt-0.5">
-            Type any WhatsApp phone number below (target number does NOT need to be connected to the bot). If a selected sender blocked the target, it will unblock first before sending, and can automatically block the target and delete the chat after delivery.
+            Type any WhatsApp phone number below (target number does NOT need to be connected to the bot). If blocked, the sender unblocks first, sends your message(s), reports the number once before blocking, blocks the target, and deletes the chat.
           </p>
         </div>
 
         {formError && (
           <div
             role="alert"
-            className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs flex items-start gap-2.5 text-rose-900"
+            className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs space-y-2 text-rose-900"
           >
-            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-            <span className="font-semibold leading-relaxed">{formError}</span>
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span className="font-semibold leading-relaxed">{formError}</span>
+            </div>
+            {deliveryResult && deliveryResult.sent === 0 && deliveryResult.results?.length > 1 && (
+              <ul className="max-h-36 overflow-y-auto border-t border-rose-200/80 pt-2 space-y-1 text-[11px] font-mono">
+                {deliveryResult.results.map((item, idx) => (
+                  <li
+                    key={`err-${item.senderPhone}-${item.targetPhone}-${idx}`}
+                    className="flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <span className="tabular-nums">
+                      +{item.senderPhone} → +{item.targetPhone}
+                      {item.serverName ? ` (${item.serverName})` : ''}
+                    </span>
+                    <span className="font-bold text-rose-700">{item.error || 'Failed'}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
 
@@ -510,13 +561,17 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
               <div>
                 <p className="font-extrabold">
-                  Sent {deliveryResult.sent} of {deliveryResult.totalAttempted} message(s) from{' '}
-                  {deliveryResult.totalSenders} selected user(s)
+                  {(deliveryResult.repeatCount ?? 1) > 1
+                    ? `Sent ${deliveryResult.totalMessagesSent ?? deliveryResult.sent} message(s) (${deliveryResult.repeatCount}× each) from ${deliveryResult.totalSenders} selected user(s)`
+                    : `Sent ${deliveryResult.sent} of ${deliveryResult.totalAttempted} message(s) from ${deliveryResult.totalSenders} selected user(s)`}
                 </p>
                 <p className="text-[11px] text-emerald-800 font-medium">
                   Delivered to {deliveryResult.totalTargets} target number(s)
                   {deliveryResult.unblockedCount > 0
                     ? ` • ${deliveryResult.unblockedCount} unblocked first`
+                    : ''}
+                  {deliveryResult.reportedCount > 0
+                    ? ` • ${deliveryResult.reportedCount} reported`
                     : ''}
                   {deliveryResult.blockedCount > 0
                     ? ` • ${deliveryResult.blockedCount} blocked after send`
@@ -532,9 +587,14 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
             {deliveryResult.results && deliveryResult.results.length > 0 && (
               <ul className="max-h-40 overflow-y-auto border-t border-emerald-200/80 pt-2 space-y-1 text-[11px] font-mono">
                 {deliveryResult.results.map((item, idx) => {
+                  const itemRepeat = item.repeatCount ?? deliveryResult.repeatCount ?? 1;
+                  const itemSent = item.sentCount ?? (item.ok ? itemRepeat : 0);
                   const statusParts: string[] = [];
                   if (item.unblocked) statusParts.push('Unblocked');
-                  statusParts.push('Delivered');
+                  statusParts.push(
+                    itemRepeat > 1 ? `${itemSent}/${itemRepeat} Delivered` : 'Delivered'
+                  );
+                  if (item.reportedBeforeBlock) statusParts.push('Reported');
                   if (item.blockedAfterSend) statusParts.push('Blocked');
                   if (item.chatDeletedAfterSend) statusParts.push('Chat Deleted');
                   const okLabel =
@@ -556,7 +616,11 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
                           item.ok ? 'text-emerald-700' : 'text-rose-700'
                         }`}
                       >
-                        {item.ok ? okLabel : `Failed: ${item.error || 'Error'}`}
+                        {item.ok
+                          ? item.error
+                            ? `${okLabel} (${item.error})`
+                            : okLabel
+                          : `Failed: ${item.error || 'Error'}`}
                       </span>
                     </li>
                   );
@@ -566,7 +630,7 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} noValidate className="space-y-4">
           {/* Target Phone Number Input */}
           <div className="space-y-1.5">
             <label
@@ -636,6 +700,88 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
             />
           </div>
 
+          {/* Message Repeat Limit */}
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor="sender-broadcast-repeat-count"
+                className="block text-xs font-bold text-slate-800"
+              >
+                Send Repeat Limit (Messages per Target)
+              </label>
+              <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                1 – {MAX_SENDER_BROADCAST_REPEAT_COUNT}× per sender
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative w-28 shrink-0">
+                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
+                  <Repeat className="w-3.5 h-3.5" />
+                </div>
+                <input
+                  id="sender-broadcast-repeat-count"
+                  type="number"
+                  min={1}
+                  max={MAX_SENDER_BROADCAST_REPEAT_COUNT}
+                  step={1}
+                  inputMode="numeric"
+                  value={repeatCountInput}
+                  onChange={(e) => {
+                    setFormError(null);
+                    setRepeatCountInput(e.target.value);
+                  }}
+                  disabled={isSending}
+                  className="exec-input w-full pl-8 pr-3 py-2 rounded-xl text-xs font-mono font-bold tabular-nums"
+                />
+              </div>
+
+              <div
+                className="flex flex-wrap items-center gap-1.5"
+                role="group"
+                aria-label="Quick repeat presets"
+              >
+                {REPEAT_PRESETS.map((preset) => {
+                  const isActive = parsedRepeat.valid && parsedRepeat.value === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      aria-label={`Send ${preset} ${preset === 1 ? 'time' : 'times'}`}
+                      aria-pressed={isActive}
+                      disabled={isSending}
+                      onClick={() => {
+                        setFormError(null);
+                        setRepeatCountInput(String(preset));
+                      }}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-mono font-bold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap ${
+                        isActive
+                          ? 'bg-slate-900 text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200/80'
+                      }`}
+                    >
+                      {preset}×
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {!parsedRepeat.valid ? (
+              <p className="text-[11px] font-semibold text-amber-700">{parsedRepeat.error}</p>
+            ) : effectiveRepeatCount > 1 ? (
+              <p className="text-[11px] font-semibold text-blue-700">
+                {reportAfterSend || blockAfterSend || deleteChatAfterSend
+                  ? `The same message will be sent ${effectiveRepeatCount} times per sender before report/block/delete cleanup runs.`
+                  : `The same message will be sent ${effectiveRepeatCount} times per sender to each target.`}
+              </p>
+            ) : (
+              <p className="text-[11px] font-medium text-slate-500">
+                Set how many times to send the same message (e.g. 2× or 3×).
+              </p>
+            )}
+          </div>
+
           {/* Dispatch Summary Row */}
           <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2 text-slate-700">
@@ -650,9 +796,34 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
               <span className="font-mono font-bold text-slate-950 tabular-nums">
                 {targetSummaryText}
               </span>
+              {parsedRepeat.valid && effectiveRepeatCount > 1 && (
+                <span className="font-mono font-bold text-blue-700 tabular-nums">
+                  • {effectiveRepeatCount}× each
+                  {totalPlannedMessages > 0 ? ` (${totalPlannedMessages} total)` : ''}
+                </span>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              <label
+                htmlFor="sb-report-before-block"
+                className="inline-flex items-center gap-2 text-[11px] font-bold text-slate-700 cursor-pointer select-none"
+              >
+                <input
+                  id="sb-report-before-block"
+                  type="checkbox"
+                  checked={reportAfterSend}
+                  onChange={(e) => setReportAfterSend(e.target.checked)}
+                  disabled={isSending}
+                  className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                />
+                <span>
+                  {blockAfterSend
+                    ? 'Report number (1×) before blocking'
+                    : 'Report number (1×) after sending'}
+                </span>
+              </label>
+
               <label
                 htmlFor="sb-block-after-send"
                 className="inline-flex items-center gap-2 text-[11px] font-bold text-slate-700 cursor-pointer select-none"
@@ -680,7 +851,9 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
                   disabled={isSending}
                   className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
                 />
-                <span>Delete chat after blocking</span>
+                <span>
+                  {blockAfterSend ? 'Delete chat after blocking' : 'Delete chat after sending'}
+                </span>
               </label>
             </div>
           </div>
@@ -694,13 +867,18 @@ export const SenderBroadcast: React.FC<SenderBroadcastProps> = ({
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
                 <span>
-                  Sending from {selectedSenders.length} user(s)...
+                  Sending {effectiveRepeatCount > 1 ? `${effectiveRepeatCount}× ` : ''}from{' '}
+                  {selectedSenders.length} user(s)...
                 </span>
               </>
             ) : (
               <>
                 <Send className="w-4 h-4" />
-                <span>Send Message</span>
+                <span>
+                  {parsedRepeat.valid && effectiveRepeatCount > 1
+                    ? `Send Message (${effectiveRepeatCount}× each)`
+                    : 'Send Message'}
+                </span>
               </>
             )}
           </button>

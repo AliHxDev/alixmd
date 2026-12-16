@@ -8,7 +8,11 @@ import {
   isAllowedRemoteSocketMethod,
   serializeSocketRpcValue,
 } from './unifiedSessionFabric.ts';
-import { buildDeleteChatPayloads, findBlockedTargetJid } from '../utils/senderBroadcast.ts';
+import {
+  buildDeleteChatPayloads,
+  findBlockedTargetJid,
+  MAX_SENDER_BROADCAST_REPEAT_COUNT,
+} from '../utils/senderBroadcast.ts';
 
 export type RamDetectionSource =
   | 'override'
@@ -2079,6 +2083,8 @@ class ClusterLoadBalancerService {
     senderPhones: string[];
     targetPhones: string[];
     message: string;
+    repeatCount?: number;
+    reportAfterSend?: boolean;
     blockAfterSend?: boolean;
     deleteChatAfterSend?: boolean;
     resolveTargetLid?: (targetJid: string, targetPhone: string) => Promise<string | null>;
@@ -2090,7 +2096,10 @@ class ClusterLoadBalancerService {
       targetPhone: string;
       targetJid: string;
       ok: boolean;
+      repeatCount?: number;
+      sentCount?: number;
       unblocked?: boolean;
+      reportedBeforeBlock?: boolean;
       blockedAfterSend?: boolean;
       chatDeletedAfterSend?: boolean;
       messageId?: string;
@@ -2099,8 +2108,15 @@ class ClusterLoadBalancerService {
     }>;
     error?: string;
   }> {
+    const shouldReportAfterSend = params.reportAfterSend !== false;
     const shouldBlockAfterSend = params.blockAfterSend !== false;
     const shouldDeleteChatAfterSend = params.deleteChatAfterSend !== false;
+    const repeatCount =
+      typeof params.repeatCount === 'number' &&
+      Number.isInteger(params.repeatCount) &&
+      params.repeatCount >= 1
+        ? Math.min(MAX_SENDER_BROADCAST_REPEAT_COUNT, params.repeatCount)
+        : 1;
     const cleanUrl = normalizeWorkerBaseUrl(params.workerUrl);
     if (!cleanUrl) {
       return { ok: false, handledSenders: [], deliveries: [], error: 'Invalid worker URL' };
@@ -2113,7 +2129,10 @@ class ClusterLoadBalancerService {
       targetPhone: string;
       targetJid: string;
       ok: boolean;
+      repeatCount?: number;
+      sentCount?: number;
       unblocked?: boolean;
+      reportedBeforeBlock?: boolean;
       blockedAfterSend?: boolean;
       chatDeletedAfterSend?: boolean;
       messageId?: string;
@@ -2125,15 +2144,21 @@ class ClusterLoadBalancerService {
 
     try {
       const authHeaders = createClusterAuthHeaders('POST', reqPath);
-      const totalAttempts = params.senderPhones.length * params.targetPhones.length;
-      const timeoutMs = Math.min(115_000, Math.max(25_000, totalAttempts * 1000 + 15_000));
+      const totalPairs = params.senderPhones.length * params.targetPhones.length;
+      const totalMessages = totalPairs * repeatCount;
+      const timeoutMs = Math.min(
+        180_000,
+        Math.max(25_000, totalPairs * 2200 + totalMessages * 900 + 15_000)
+      );
       const resp = await axios.post(
         `${cleanUrl}${reqPath}`,
         {
           senderPhones: params.senderPhones,
           targetPhones: params.targetPhones,
           message: params.message,
+          repeatCount,
           serverName: serverLabel,
+          reportAfterSend: shouldReportAfterSend,
           blockAfterSend: shouldBlockAfterSend,
           deleteChatAfterSend: shouldDeleteChatAfterSend,
         },
@@ -2154,7 +2179,9 @@ class ClusterLoadBalancerService {
       if (Array.isArray(data.deliveries)) {
         deliveries.push(...data.deliveries);
       }
-      if (handledSenders.length < params.senderPhones.length) {
+      // Only fall back to /api/cluster/socket-call on HTTP 200 if the worker is an older build
+      // that did not return a structured missingSenders array.
+      if (handledSenders.length < params.senderPhones.length && !Array.isArray(data.missingSenders)) {
         shouldTrySocketRpcFallback = true;
       }
     } catch (err: any) {
@@ -2371,27 +2398,86 @@ class ClusterLoadBalancerService {
           };
 
           try {
-            const sentResult = await this.invokeRemoteSocketMethod({
-              workerUrl: cleanUrl,
-              phoneNumber: senderPhone,
-              method: 'sendMessage',
-              args: [targetJid, { text: params.message }],
-              timeoutMs: 18_000,
-              relayed: true,
-            });
+            let lastSentResult: any = null;
+            let sentCount = 0;
+            let partialError: string | undefined;
+
+            for (let rIdx = 0; rIdx < repeatCount; rIdx++) {
+              try {
+                const attemptResult = await this.invokeRemoteSocketMethod({
+                  workerUrl: cleanUrl,
+                  phoneNumber: senderPhone,
+                  method: 'sendMessage',
+                  args: [targetJid, { text: params.message }],
+                  timeoutMs: 18_000,
+                  relayed: true,
+                });
+                lastSentResult = attemptResult;
+                sentCount += 1;
+              } catch (rpcAttemptErr: any) {
+                const rpcStatus = rpcAttemptErr?.response?.status;
+                const rpcCode = rpcAttemptErr?.response?.data?.code;
+                const rpcMsg =
+                  rpcAttemptErr?.response?.data?.error ||
+                  rpcAttemptErr?.message ||
+                  'Worker socket send failed';
+                if (rIdx === 0 && (rpcStatus === 404 || rpcCode === 'SESSION_NOT_LOCAL')) {
+                  throw rpcAttemptErr;
+                }
+                if (
+                  rIdx === 0 &&
+                  !unblockedBeforeSend &&
+                  /block|not-allowed|forbidden|403|405/i.test(rpcMsg)
+                ) {
+                  await this.invokeRemoteSocketMethod({
+                    workerUrl: cleanUrl,
+                    phoneNumber: senderPhone,
+                    method: 'updateBlockStatus',
+                    args: [targetJid, 'unblock'],
+                    timeoutMs: 6000,
+                    relayed: true,
+                  });
+                  unblockedBeforeSend = true;
+                  await new Promise((r) => setTimeout(r, 650));
+                  const retryResult = await this.invokeRemoteSocketMethod({
+                    workerUrl: cleanUrl,
+                    phoneNumber: senderPhone,
+                    method: 'sendMessage',
+                    args: [targetJid, { text: params.message }],
+                    timeoutMs: 18_000,
+                    relayed: true,
+                  });
+                  lastSentResult = retryResult;
+                  sentCount += 1;
+                } else if (sentCount > 0) {
+                  partialError = rpcMsg;
+                  break;
+                } else {
+                  throw rpcAttemptErr;
+                }
+              }
+
+              if (rIdx < repeatCount - 1) {
+                await new Promise((r) => setTimeout(r, 250));
+              }
+            }
+
             const blockedAfterSend = await attemptRpcBlockAfterSend();
-            const chatDeletedAfterSend = await attemptRpcDeleteChatAfterSend(sentResult);
+            const chatDeletedAfterSend = await attemptRpcDeleteChatAfterSend(lastSentResult);
             senderHandled = true;
             deliveries.push({
               senderPhone,
               targetPhone,
               targetJid,
               ok: true,
+              repeatCount,
+              sentCount,
               ...(unblockedBeforeSend ? { unblocked: true } : {}),
               ...(blockedAfterSend ? { blockedAfterSend: true } : {}),
               ...(chatDeletedAfterSend ? { chatDeletedAfterSend: true } : {}),
-              messageId: sentResult?.key?.id || `rpc_bc_${Date.now()}_${tIdx}`,
+              messageId: lastSentResult?.key?.id || `rpc_bc_${Date.now()}_${tIdx}`,
               serverName: serverLabel,
+              ...(partialError ? { error: partialError } : {}),
             });
           } catch (rpcErr: any) {
             const rpcStatus = rpcErr?.response?.status;
@@ -2401,59 +2487,14 @@ class ClusterLoadBalancerService {
               // Session is not connected on this worker; try remaining workers instead
               break;
             }
-            if (!unblockedBeforeSend && /block|not-allowed|forbidden|403|405/i.test(rpcMsg)) {
-              try {
-                await this.invokeRemoteSocketMethod({
-                  workerUrl: cleanUrl,
-                  phoneNumber: senderPhone,
-                  method: 'updateBlockStatus',
-                  args: [targetJid, 'unblock'],
-                  timeoutMs: 6000,
-                  relayed: true,
-                });
-                unblockedBeforeSend = true;
-                await new Promise((r) => setTimeout(r, 650));
-                const retryResult = await this.invokeRemoteSocketMethod({
-                  workerUrl: cleanUrl,
-                  phoneNumber: senderPhone,
-                  method: 'sendMessage',
-                  args: [targetJid, { text: params.message }],
-                  timeoutMs: 18_000,
-                  relayed: true,
-                });
-                const blockedAfterSend = await attemptRpcBlockAfterSend();
-                senderHandled = true;
-                deliveries.push({
-                  senderPhone,
-                  targetPhone,
-                  targetJid,
-                  ok: true,
-                  unblocked: true,
-                  ...(blockedAfterSend ? { blockedAfterSend: true } : {}),
-                  messageId: retryResult?.key?.id || `rpc_bc_${Date.now()}_${tIdx}`,
-                  serverName: serverLabel,
-                });
-                continue;
-              } catch (retryErr: any) {
-                senderHandled = true;
-                deliveries.push({
-                  senderPhone,
-                  targetPhone,
-                  targetJid,
-                  ok: false,
-                  ...(unblockedBeforeSend ? { unblocked: true } : {}),
-                  serverName: serverLabel,
-                  error: retryErr?.response?.data?.error || retryErr?.message || rpcMsg,
-                });
-                continue;
-              }
-            }
             senderHandled = true;
             deliveries.push({
               senderPhone,
               targetPhone,
               targetJid,
               ok: false,
+              repeatCount,
+              sentCount: 0,
               ...(unblockedBeforeSend ? { unblocked: true } : {}),
               serverName: serverLabel,
               error: rpcMsg,
