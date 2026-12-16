@@ -732,7 +732,9 @@ const handlePairingRequest = async (req: Request, res: Response) => {
           keepAliveService.isUsingFallbackDefaultUrl()) &&
         (!effectiveSelf || incomingPrimary.toLowerCase() !== effectiveSelf.toLowerCase())
       ) {
-        await whatsappService.onClusterIdentityHint(effectiveSelf || undefined, incomingPrimary);
+        await whatsappService.onClusterIdentityHint(effectiveSelf || undefined, incomingPrimary, {
+          explicitClusterForwarding: true,
+        });
         await Promise.race([
           clusterBalancer
             .ensureSyncedFromPrimary({
@@ -1020,7 +1022,9 @@ apiRouter.post('/pair/qr', async (req: Request, res: Response) => {
           keepAliveService.isUsingFallbackDefaultUrl()) &&
         (!effectiveSelf || incomingPrimary.toLowerCase() !== effectiveSelf.toLowerCase())
       ) {
-        await whatsappService.onClusterIdentityHint(effectiveSelf || undefined, incomingPrimary);
+        await whatsappService.onClusterIdentityHint(effectiveSelf || undefined, incomingPrimary, {
+          explicitClusterForwarding: true,
+        });
         await Promise.race([
           clusterBalancer
             .ensureSyncedFromPrimary({
@@ -2029,7 +2033,9 @@ apiRouter.post('/cluster/sync', requireClusterAuth, (req: Request, res: Response
       allowPrimaryUrlSave: allowWorkerIdentitySave,
     });
     if (allowWorkerIdentitySave) {
-      void whatsappService.onClusterIdentityHint(effectiveSelfUrl || undefined, incomingPrimary);
+      void whatsappService.onClusterIdentityHint(effectiveSelfUrl || undefined, incomingPrimary, {
+        explicitClusterForwarding: true,
+      });
     }
     res.json({
       success: true,

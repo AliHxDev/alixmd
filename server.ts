@@ -168,7 +168,9 @@ app.use((req, _res, next) => {
   if (primaryHeader && !isPlaceholderUrlFn(primaryHeader)) {
     clusterBalancerRef?.recordKnownPeerUrls([primaryHeader]);
     if (whatsappServiceRef && typeof whatsappServiceRef.onClusterIdentityHint === 'function') {
-      void whatsappServiceRef.onClusterIdentityHint(candidateUrl || undefined, primaryHeader);
+      void whatsappServiceRef.onClusterIdentityHint(candidateUrl || undefined, primaryHeader, {
+        explicitClusterForwarding: true,
+      });
     }
   }
   next();

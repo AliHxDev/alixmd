@@ -40,6 +40,8 @@ import {
   evaluateClusterRoleFromDiscovery,
   collectGroupParticipantLidPnPairs,
   planVaultSessionFileWrites,
+  evaluateBootRestore401Recovery,
+  evaluateClusterIdentityHintSafety,
 } from './runtimeResilience.ts';
 import {
   getCachedGroupMetadata,
@@ -1373,6 +1375,147 @@ test('planVaultSessionFileWrites updates stale local creds/signal keys while blo
     ['lid-mapping-9988776655.json']
   );
 });
+
+test('evaluateBootRestore401Recovery defers purge & pulls Cloud Vault on boot/deploy 401 while honoring real post-connect logouts', () => {
+  // 1. Transient 401 before first open on boot-restored session -> defer purge, pull Cloud Vault, retry after 4.5s
+  const firstBoot401 = evaluateBootRestore401Recovery({
+    statusCode: 401,
+    isRestoredSession: true,
+    hasReachedOpenSinceBoot: false,
+    msSinceBootOrRestore: 3_000,
+    consecutiveBoot401Attempts: 0,
+  });
+  assert.equal(firstBoot401.shouldDeferPurge, true);
+  assert.equal(firstBoot401.shouldPullVaultBeforeRetry, true);
+  assert.equal(firstBoot401.retryDelayMs, 4500);
+  assert.equal(firstBoot401.reason, 'boot_grace_retry');
+
+  // 2. Brief deploy-overlap 401 right after socket flashed open (<25s since boot) -> still defer & retry once more
+  const overlapBoot401 = evaluateBootRestore401Recovery({
+    statusCode: 401,
+    isRestoredSession: true,
+    hasReachedOpenSinceBoot: true,
+    msSinceBootOrRestore: 12_000,
+    consecutiveBoot401Attempts: 1,
+  });
+  assert.equal(overlapBoot401.shouldDeferPurge, true);
+  assert.equal(overlapBoot401.retryDelayMs, 7500);
+
+  // 3. Exhausted retries -> confirmed persistent 401 so genuinely unlinked sessions clean up
+  const confirmed401 = evaluateBootRestore401Recovery({
+    statusCode: 401,
+    isRestoredSession: true,
+    hasReachedOpenSinceBoot: false,
+    msSinceBootOrRestore: 18_000,
+    consecutiveBoot401Attempts: 2,
+  });
+  assert.equal(confirmed401.shouldDeferPurge, false);
+  assert.equal(confirmed401.reason, 'confirmed_persistent_401');
+
+  // 4. Already-established live session (>25s after open) logged out from user's phone -> purge immediately
+  const liveLogout = evaluateBootRestore401Recovery({
+    statusCode: 401,
+    isRestoredSession: true,
+    hasReachedOpenSinceBoot: true,
+    msSinceBootOrRestore: 120_000,
+    consecutiveBoot401Attempts: 0,
+  });
+  assert.equal(liveLogout.shouldDeferPurge, false);
+  assert.equal(liveLogout.reason, 'confirmed_persistent_401');
+
+  const freshPairLogout = evaluateBootRestore401Recovery({
+    statusCode: 401,
+    isRestoredSession: false,
+    hasReachedOpenSinceBoot: true,
+    msSinceBootOrRestore: 45_000,
+    consecutiveBoot401Attempts: 0,
+  });
+  assert.equal(freshPairLogout.shouldDeferPurge, false);
+  assert.equal(freshPairLogout.reason, 'already_established_session');
+});
+
+test('evaluateClusterIdentityHintSafety blocks false worker flips and session wipes on Heroku traffic/domain changes', () => {
+  const fallbackPrimary = 'https://aligillani-mdbot-50e58574e195.herokuapp.com';
+  const customUserApp = 'https://my-deployed-bot-9911.herokuapp.com';
+
+  // 1. User opens their own Heroku app URL while stored ownerUrl still held fallback default -> MUST NOT flip to worker!
+  const fallbackOwnerRes = evaluateClusterIdentityHintSafety({
+    envExplicitWorker: false,
+    roleIsWorker: true,
+    selfUrl: customUserApp,
+    primaryUrl: fallbackPrimary,
+    matchedWorkerUrl: null,
+    defaultFallbackUrl: fallbackPrimary,
+    hasLocalClusterWorkersConfigured: false,
+    explicitIncomingPrimaryFromClusterPeer: false,
+    ownerProbeReachable: null,
+  });
+  assert.equal(fallbackOwnerRes.allowWorkerTransition, false);
+  assert.equal(fallbackOwnerRes.shouldProbeOwnerHealth, false);
+  assert.equal(fallbackOwnerRes.shouldAdoptSelfAsPrimaryUrl, true);
+  assert.equal(fallbackOwnerRes.reason, 'primary_was_fallback_default');
+
+  // 2. Primary node with cluster_worker_urls configured receiving normal HTTP traffic -> MUST NOT flip to worker!
+  const primaryWithWorkersRes = evaluateClusterIdentityHintSafety({
+    envExplicitWorker: false,
+    roleIsWorker: true,
+    selfUrl: customUserApp,
+    primaryUrl: 'https://old-primary-domain.herokuapp.com',
+    matchedWorkerUrl: null,
+    defaultFallbackUrl: fallbackPrimary,
+    hasLocalClusterWorkersConfigured: true,
+    explicitIncomingPrimaryFromClusterPeer: false,
+    ownerProbeReachable: null,
+  });
+  assert.equal(primaryWithWorkersRes.allowWorkerTransition, false);
+  assert.equal(primaryWithWorkersRes.shouldAdoptSelfAsPrimaryUrl, true);
+  assert.equal(primaryWithWorkersRes.reason, 'local_cluster_workers_configured');
+
+  // 3. Unlisted dyno with previous non-fallback primaryUrl -> must probe first, and adopt self if old primary is offline
+  const mustProbeRes = evaluateClusterIdentityHintSafety({
+    envExplicitWorker: false,
+    roleIsWorker: true,
+    selfUrl: customUserApp,
+    primaryUrl: 'https://replaced-primary.herokuapp.com',
+    matchedWorkerUrl: null,
+    defaultFallbackUrl: fallbackPrimary,
+    hasLocalClusterWorkersConfigured: false,
+    explicitIncomingPrimaryFromClusterPeer: false,
+    ownerProbeReachable: null,
+  });
+  assert.equal(mustProbeRes.allowWorkerTransition, false);
+  assert.equal(mustProbeRes.shouldProbeOwnerHealth, true);
+
+  const offlineOwnerRes = evaluateClusterIdentityHintSafety({
+    envExplicitWorker: false,
+    roleIsWorker: true,
+    selfUrl: customUserApp,
+    primaryUrl: 'https://replaced-primary.herokuapp.com',
+    matchedWorkerUrl: null,
+    defaultFallbackUrl: fallbackPrimary,
+    hasLocalClusterWorkersConfigured: false,
+    explicitIncomingPrimaryFromClusterPeer: false,
+    ownerProbeReachable: false,
+  });
+  assert.equal(offlineOwnerRes.allowWorkerTransition, false);
+  assert.equal(offlineOwnerRes.shouldAdoptSelfAsPrimaryUrl, true);
+
+  // 4. Genuine worker listed in knownWorkerUrls or with live remote primary verified -> allowed
+  const listedWorkerRes = evaluateClusterIdentityHintSafety({
+    envExplicitWorker: false,
+    roleIsWorker: true,
+    selfUrl: 'https://aligillani-node8.herokuapp.com',
+    primaryUrl: 'https://real-primary.herokuapp.com',
+    matchedWorkerUrl: 'https://aligillani-node8.herokuapp.com',
+    defaultFallbackUrl: fallbackPrimary,
+    hasLocalClusterWorkersConfigured: false,
+    explicitIncomingPrimaryFromClusterPeer: true,
+    ownerProbeReachable: null,
+  });
+  assert.equal(listedWorkerRes.allowWorkerTransition, true);
+  assert.equal(listedWorkerRes.reason, 'listed_in_known_workers');
+});
+
 
 
 

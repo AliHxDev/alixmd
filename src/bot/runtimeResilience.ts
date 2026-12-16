@@ -326,6 +326,79 @@ export function evaluateDisconnectAutoClear(params: {
   return { shouldAutoClear: false, reason: 'keep_reconnecting' };
 }
 
+export interface BootRestore401Input {
+  statusCode?: number;
+  isRestoredSession: boolean;
+  hasReachedOpenSinceBoot: boolean;
+  msSinceBootOrRestore: number;
+  consecutiveBoot401Attempts: number;
+  maxBoot401Retries?: number;
+  graceWindowMs?: number;
+  deployOverlapGraceMs?: number;
+}
+
+export interface BootRestore401Decision {
+  shouldDeferPurge: boolean;
+  shouldPullVaultBeforeRetry: boolean;
+  retryDelayMs: number;
+  reason: 'not_401' | 'already_established_session' | 'boot_grace_retry' | 'confirmed_persistent_401';
+}
+
+/**
+ * Prevents restored WhatsApp sessions from being permanently wiped on a single transient
+ * HTTP 401 during Heroku rolling redeploys / Preboot dyno overlap or lagged Cloud Vault syncs.
+ * Allows a bounded Cloud Vault re-pull + delayed retry before confirming 401 logout, while still
+ * purging genuine live phone-side logouts immediately.
+ */
+export function evaluateBootRestore401Recovery(
+  input: BootRestore401Input
+): BootRestore401Decision {
+  if (input.statusCode !== 401) {
+    return {
+      shouldDeferPurge: false,
+      shouldPullVaultBeforeRetry: false,
+      retryDelayMs: 0,
+      reason: 'not_401',
+    };
+  }
+
+  const maxRetries = Math.max(1, Math.min(5, Math.floor(input.maxBoot401Retries ?? 2)));
+  const graceWindowMs = Math.max(10_000, Math.floor(input.graceWindowMs ?? 120_000));
+  const deployOverlapGraceMs = Math.max(5_000, Math.floor(input.deployOverlapGraceMs ?? 25_000));
+  const elapsedMs = Math.max(0, Number(input.msSinceBootOrRestore || 0));
+  const attempts = Math.max(0, Math.floor(input.consecutiveBoot401Attempts || 0));
+
+  const withinInitialHandshakeGrace =
+    input.isRestoredSession && !input.hasReachedOpenSinceBoot && elapsedMs <= graceWindowMs;
+  const withinDeployOverlapWindow =
+    input.isRestoredSession && elapsedMs <= deployOverlapGraceMs;
+
+  if (!withinInitialHandshakeGrace && !withinDeployOverlapWindow) {
+    return {
+      shouldDeferPurge: false,
+      shouldPullVaultBeforeRetry: false,
+      retryDelayMs: 0,
+      reason: input.isRestoredSession ? 'confirmed_persistent_401' : 'already_established_session',
+    };
+  }
+
+  if (attempts < maxRetries) {
+    return {
+      shouldDeferPurge: true,
+      shouldPullVaultBeforeRetry: true,
+      retryDelayMs: attempts === 0 ? 4500 : 7500,
+      reason: 'boot_grace_retry',
+    };
+  }
+
+  return {
+    shouldDeferPurge: false,
+    shouldPullVaultBeforeRetry: false,
+    retryDelayMs: 0,
+    reason: 'confirmed_persistent_401',
+  };
+}
+
 export type WaVersionTuple = [number, number, number];
 
 export const DEFAULT_FALLBACK_WA_VERSION: WaVersionTuple = [2, 3000, 1058888057];
@@ -1880,6 +1953,118 @@ export function evaluateClusterRoleFromDiscovery(
       ? String(input.primaryCandidateUrl || input.ownerUrl || '').trim().replace(/\/+$/, '')
       : '',
     matchedWorkerUrl,
+  };
+}
+
+export interface ClusterIdentityHintSafetyInput {
+  envExplicitWorker: boolean;
+  roleIsWorker: boolean;
+  selfUrl?: string | null;
+  primaryUrl?: string | null;
+  matchedWorkerUrl?: string | null;
+  defaultFallbackUrl: string;
+  hasLocalClusterWorkersConfigured: boolean;
+  explicitIncomingPrimaryFromClusterPeer: boolean;
+  ownerProbeReachable?: boolean | null;
+}
+
+export interface ClusterIdentityHintSafetyDecision {
+  allowWorkerTransition: boolean;
+  shouldProbeOwnerHealth: boolean;
+  shouldAdoptSelfAsPrimaryUrl: boolean;
+  reason:
+    | 'not_worker'
+    | 'explicit_worker_env'
+    | 'listed_in_known_workers'
+    | 'primary_was_fallback_default'
+    | 'local_cluster_workers_configured'
+    | 'owner_unreachable_adopt_self'
+    | 'live_remote_primary_verified'
+    | 'probe_required_before_transition';
+}
+
+/**
+ * Guards `onClusterIdentityHint` against falsely flipping a standalone or Primary Heroku app
+ * into Cluster Worker mode (and deleting boot-restored Primary-scope sessions) when HTTP traffic
+ * reveals a new Heroku/custom domain or when stored `ownerUrl` held the default fallback URL.
+ */
+export function evaluateClusterIdentityHintSafety(
+  input: ClusterIdentityHintSafetyInput
+): ClusterIdentityHintSafetyDecision {
+  if (!input.roleIsWorker) {
+    return {
+      allowWorkerTransition: false,
+      shouldProbeOwnerHealth: false,
+      shouldAdoptSelfAsPrimaryUrl: false,
+      reason: 'not_worker',
+    };
+  }
+
+  if (input.envExplicitWorker) {
+    return {
+      allowWorkerTransition: true,
+      shouldProbeOwnerHealth: false,
+      shouldAdoptSelfAsPrimaryUrl: false,
+      reason: 'explicit_worker_env',
+    };
+  }
+
+  if (input.matchedWorkerUrl) {
+    return {
+      allowWorkerTransition: true,
+      shouldProbeOwnerHealth: false,
+      shouldAdoptSelfAsPrimaryUrl: false,
+      reason: 'listed_in_known_workers',
+    };
+  }
+
+  const primaryKey = normalizeHttpUrlForCompare(input.primaryUrl);
+  const fallbackKey = normalizeHttpUrlForCompare(input.defaultFallbackUrl);
+
+  if (
+    (!primaryKey || (fallbackKey && primaryKey === fallbackKey)) &&
+    !input.explicitIncomingPrimaryFromClusterPeer
+  ) {
+    return {
+      allowWorkerTransition: false,
+      shouldProbeOwnerHealth: false,
+      shouldAdoptSelfAsPrimaryUrl: true,
+      reason: 'primary_was_fallback_default',
+    };
+  }
+
+  if (input.hasLocalClusterWorkersConfigured && !input.explicitIncomingPrimaryFromClusterPeer) {
+    return {
+      allowWorkerTransition: false,
+      shouldProbeOwnerHealth: false,
+      shouldAdoptSelfAsPrimaryUrl: true,
+      reason: 'local_cluster_workers_configured',
+    };
+  }
+
+  if (input.ownerProbeReachable === false) {
+    return {
+      allowWorkerTransition: false,
+      shouldProbeOwnerHealth: true,
+      shouldAdoptSelfAsPrimaryUrl: true,
+      reason: 'owner_unreachable_adopt_self',
+    };
+  }
+
+  if (input.ownerProbeReachable === true) {
+    return {
+      allowWorkerTransition: true,
+      shouldProbeOwnerHealth: true,
+      shouldAdoptSelfAsPrimaryUrl: false,
+      reason: 'live_remote_primary_verified',
+    };
+  }
+
+  return {
+    allowWorkerTransition: false,
+    shouldProbeOwnerHealth: true,
+    shouldAdoptSelfAsPrimaryUrl: false,
+    reason: 'probe_required_before_transition',
   };
 }
 

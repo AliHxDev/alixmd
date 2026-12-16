@@ -299,6 +299,8 @@ import {
   evaluateClusterRoleFromDiscovery,
   collectGroupParticipantLidPnPairs,
   planVaultSessionFileWrites,
+  evaluateBootRestore401Recovery,
+  evaluateClusterIdentityHintSafety,
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 import { keepAliveService, isPlaceholderUrl } from './keepAlive.ts';
@@ -1430,6 +1432,13 @@ class WhatsAppService {
   });
   private isApplyingVaultRestore = false;
   private bootImportedPrimaryScopePhones = new Set<string>();
+  private bootRestoredPhones = new Set<string>();
+  private bootRestoredAtByPhone = new Map<string, number>();
+  private establishedOpenSinceBootPhones = new Set<string>();
+  private boot401AttemptsByPhone = new Map<string, number>();
+  private sessionRefreshInFlight = new Set<string>();
+  private activeCredsFlushers = new Map<string, () => Promise<void>>();
+  private githubSyncedSessionFingerprints = new Map<string, string>();
   private isReconcilingWorkerIdentity = false;
   private workerIdentityReconciledKey = '';
   private lastSupabaseSessionWriteFailed = false;
@@ -1949,6 +1958,188 @@ class WhatsAppService {
     return cleanPrimary;
   }
 
+  private markSessionRestoredForBootGrace(phone?: string | null): void {
+    const clean = String(phone || '').replace(/\D/g, '') || 'primary';
+    const now = Date.now();
+    this.bootRestoredPhones.add(clean);
+    if (!this.bootRestoredAtByPhone.has(clean)) {
+      this.bootRestoredAtByPhone.set(clean, now);
+    }
+    this.establishedOpenSinceBootPhones.delete(clean);
+    this.boot401AttemptsByPhone.delete(clean);
+  }
+
+  private markSessionOpenedSinceBoot(phone?: string | null): void {
+    const clean = String(phone || '').replace(/\D/g, '') || 'primary';
+    this.establishedOpenSinceBootPhones.add(clean);
+    this.boot401AttemptsByPhone.delete(clean);
+    if (clean !== 'primary') {
+      this.establishedOpenSinceBootPhones.add('primary');
+      this.boot401AttemptsByPhone.delete('primary');
+    }
+  }
+
+  private clearSessionBootRecoveryTracking(phone?: string | null): void {
+    const clean = String(phone || '').replace(/\D/g, '') || 'primary';
+    this.bootRestoredPhones.delete(clean);
+    this.bootRestoredAtByPhone.delete(clean);
+    this.establishedOpenSinceBootPhones.delete(clean);
+    this.boot401AttemptsByPhone.delete(clean);
+    if (clean === 'primary') {
+      this.bootRestoredPhones.delete('primary');
+      this.bootRestoredAtByPhone.delete('primary');
+      this.establishedOpenSinceBootPhones.delete('primary');
+      this.boot401AttemptsByPhone.delete('primary');
+    }
+  }
+
+  private doesGitHubVaultHaveFreshSession(phone: string, credsJson?: string): boolean {
+    const clean = String(phone || '').replace(/\D/g, '');
+    if (!clean) return true;
+    const pulled = sessionCloudSync.getLastPulledVault();
+    const known = sessionCloudSync.getLastKnownSessions();
+    const existing = pulled?.sessions?.[clean] || known?.[clean];
+    if (!existing?.files?.['creds.json']) return false;
+    if (credsJson && existing.files['creds.json'] !== credsJson) {
+      try {
+        const cur = JSON.parse(credsJson);
+        const saved = JSON.parse(existing.files['creds.json']);
+        if (
+          Number(cur?.accountSyncCounter || 0) > Number(saved?.accountSyncCounter || 0) ||
+          Boolean(cur?.me?.lid && !saved?.me?.lid)
+        ) {
+          return false;
+        }
+      } catch {}
+    }
+    const prevFp = this.githubSyncedSessionFingerprints.get(clean);
+    if (!prevFp && !pulled?.sessions?.[clean]) return false;
+    return true;
+  }
+
+  private hasUnpushedSessionChangesForGithub(): boolean {
+    if (!sessionCloudSync.isConfigured()) return false;
+    const pulled = sessionCloudSync.getLastPulledVault();
+    if (this.hasRegisteredSession() && this.phoneNumber) {
+      const clean = this.phoneNumber.replace(/\D/g, '');
+      if (clean && !pulled?.sessions?.[clean]) return true;
+    }
+    for (const secPhone of this.secondarySessions.keys()) {
+      const clean = secPhone.replace(/\D/g, '');
+      if (clean && !pulled?.sessions?.[clean]) return true;
+    }
+    try {
+      if (fs.existsSync(this.secondarySessionsRoot)) {
+        for (const entry of fs.readdirSync(this.secondarySessionsRoot, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          const clean = entry.name.replace(/\D/g, '');
+          if (
+            clean &&
+            fs.existsSync(path.join(this.secondarySessionsRoot, entry.name, 'creds.json')) &&
+            !pulled?.sessions?.[clean]
+          ) {
+            return true;
+          }
+        }
+      }
+    } catch {}
+    return false;
+  }
+
+  private async tryRefreshSessionCredsFromCloudBeforeRetry(
+    rawPhone: string,
+    targetDir: string,
+    isPrimary: boolean
+  ): Promise<boolean> {
+    const cleanPhone = String(rawPhone || '').replace(/\D/g, '');
+    const inflightKey = `${isPrimary ? 'p' : 's'}:${cleanPhone || 'primary'}`;
+    if (this.sessionRefreshInFlight.has(inflightKey)) return false;
+    this.sessionRefreshInFlight.add(inflightKey);
+    try {
+      const candidateEntries: VaultSessionEntry[] = [];
+      if (isSupabaseVaultConfigured()) {
+        const sbRes = await supabaseVault
+          .pullNodeSessions(this.getSupabaseNodeScope())
+          .catch(() => null);
+        if (sbRes?.ok && sbRes.sessions) {
+          if (cleanPhone && sbRes.sessions[cleanPhone]) {
+            candidateEntries.push(sbRes.sessions[cleanPhone]);
+          } else if (isPrimary) {
+            const pKey = sbRes.primaryPhone && sbRes.sessions[sbRes.primaryPhone] ? sbRes.primaryPhone : '';
+            if (pKey) {
+              candidateEntries.push(sbRes.sessions[pKey]);
+            } else {
+              const firstPrimary = Object.values(sbRes.sessions).find((s) => s?.role === 'primary');
+              if (firstPrimary) candidateEntries.push(firstPrimary);
+            }
+          }
+        }
+      }
+      if (sessionCloudSync.isConfigured()) {
+        const ghVault = await sessionCloudSync.pullVault().catch(() => null);
+        if (ghVault) {
+          const vaultPool =
+            sessionCloudSync.isWorkerNode() && ghVault.workerVaults
+              ? Object.values(ghVault.workerVaults).find(
+                  (w) =>
+                    normalizeClusterUrlKey(w?.workerUrl) ===
+                    normalizeClusterUrlKey(
+                      clusterBalancer.getDetectedSelfOrigin() || keepAliveService.getStatus().renderUrl
+                    )
+                )?.sessions || {}
+              : ghVault.sessions || {};
+          if (cleanPhone && vaultPool[cleanPhone]) {
+            candidateEntries.push(vaultPool[cleanPhone]);
+          } else if (isPrimary && ghVault.primaryPhone && vaultPool[ghVault.primaryPhone]) {
+            candidateEntries.push(vaultPool[ghVault.primaryPhone]);
+          }
+        }
+      }
+
+      let refreshedAny = false;
+      for (const entry of candidateEntries) {
+        if (!entry?.files?.['creds.json']) continue;
+        try {
+          if (!this.isCredsPaired(JSON.parse(entry.files['creds.json']))) continue;
+        } catch {
+          continue;
+        }
+        fs.mkdirSync(targetDir, { recursive: true });
+        const { localFiles, localCredsMtimeMs } = readLocalAuthDirSnapshot(targetDir);
+        const writePlan = planVaultSessionFileWrites({
+          localFiles,
+          localCredsMtimeMs,
+          vaultFiles: entry.files,
+          vaultUpdatedAt: entry.updatedAt,
+          isLocalCredsValid: fs.existsSync(path.join(targetDir, 'creds.json')),
+        });
+        if (writePlan.vaultIsFresher && writePlan.filesToWrite.length > 0) {
+          for (const fileItem of writePlan.filesToWrite) {
+            fs.writeFileSync(path.join(targetDir, fileItem.fileName), fileItem.content, 'utf-8');
+          }
+          const resolvedPhone = cleanPhone || String(entry.phone || '').replace(/\D/g, '');
+          if (resolvedPhone) {
+            botDb.saveSessionAuthFilesBatch(resolvedPhone, entry.files);
+            botDb.saveSessionBackup({
+              sessionId: resolvedPhone,
+              phoneNumber: resolvedPhone,
+              userJid: entry.userJid || `${resolvedPhone}@s.whatsapp.net`,
+              credsJson: entry.files['creds.json'],
+              sessionString: 'ALIXMD~' + Buffer.from(entry.files['creds.json']).toString('base64'),
+              connectedAt: entry.updatedAt || Date.now(),
+            });
+          }
+          refreshedAny = true;
+        }
+      }
+      return refreshedAny;
+    } catch {
+      return false;
+    } finally {
+      this.sessionRefreshInFlight.delete(inflightKey);
+    }
+  }
+
   private async detachMistakenPrimaryScopeSessionLocally(cleanPhone: string): Promise<void> {
     const clean = String(cleanPhone || '').replace(/\D/g, '');
     if (!clean) return;
@@ -2011,7 +2202,8 @@ class WhatsAppService {
 
   public async onClusterIdentityHint(
     selfUrlCandidate?: string | null,
-    primaryUrlCandidate?: string | null
+    primaryUrlCandidate?: string | null,
+    options?: { explicitClusterForwarding?: boolean }
   ): Promise<void> {
     if (this.isShuttingDown) return;
     if (
@@ -2041,6 +2233,17 @@ class WhatsAppService {
       ...(Array.isArray(lastSettingsVault?.knownWorkerUrls) ? lastSettingsVault.knownWorkerUrls : []),
     ];
 
+    const envExplicitWorker =
+      Boolean(process.env.PRIMARY_SERVER_URL?.trim()) ||
+      process.env.IS_CLUSTER_WORKER === 'true' ||
+      process.env.IS_CLUSTER_WORKER === '1' ||
+      Boolean(process.env.SESSION_CLOUD_NAMESPACE?.trim());
+    const hasLocalClusterWorkersConfigured =
+      parseClusterWorkerUrls(settings.cluster_worker_urls || '').length > 0;
+    const explicitIncomingPrimaryFromClusterPeer = Boolean(
+      options?.explicitClusterForwarding && primaryUrlCandidate && primaryUrlCandidate.trim()
+    );
+
     const role = evaluateClusterRoleFromDiscovery({
       selfUrl: candidateSelf,
       primaryCandidateUrl:
@@ -2056,6 +2259,50 @@ class WhatsAppService {
     });
 
     if (!role.isWorker) {
+      return;
+    }
+
+    let safety = evaluateClusterIdentityHintSafety({
+      envExplicitWorker,
+      roleIsWorker: role.isWorker,
+      selfUrl: role.selfUrl || candidateSelf,
+      primaryUrl: role.primaryUrl,
+      matchedWorkerUrl: role.matchedWorkerUrl,
+      defaultFallbackUrl: DEFAULT_FALLBACK_RENDER_URL,
+      hasLocalClusterWorkersConfigured,
+      explicitIncomingPrimaryFromClusterPeer,
+      ownerProbeReachable: null,
+    });
+
+    if (safety.shouldProbeOwnerHealth && role.primaryUrl) {
+      const ownerReachable = await probeVaultOwnerHealth(
+        role.primaryUrl,
+        3500,
+        PROCESS_BOOT_INSTANCE_ID
+      );
+      safety = evaluateClusterIdentityHintSafety({
+        envExplicitWorker,
+        roleIsWorker: role.isWorker,
+        selfUrl: role.selfUrl || candidateSelf,
+        primaryUrl: role.primaryUrl,
+        matchedWorkerUrl: role.matchedWorkerUrl,
+        defaultFallbackUrl: DEFAULT_FALLBACK_RENDER_URL,
+        hasLocalClusterWorkersConfigured,
+        explicitIncomingPrimaryFromClusterPeer,
+        ownerProbeReachable: ownerReachable,
+      });
+    }
+
+    if (!safety.allowWorkerTransition) {
+      if (safety.shouldAdoptSelfAsPrimaryUrl && candidateSelf && !isPlaceholderUrl(candidateSelf)) {
+        botDb.updateSetting('render_url', candidateSelf, { timestamp: Date.now() });
+        keepAliveService.updateAutoDetectedUrl(candidateSelf);
+        if (!envExplicitWorker && settings.is_cluster_worker === 'true') {
+          sessionCloudSync.setWorkerNodeFlag(false);
+          botDb.updateSetting('is_cluster_worker', 'false');
+          botDb.updateSetting('primary_server_url', '');
+        }
+      }
       return;
     }
 
@@ -2191,6 +2438,9 @@ class WhatsAppService {
     try {
       // 1. Try local disk + SQLite restore for primary session first
       let hasLocalPrimary = this.restoreSessionIfNeeded();
+      if (hasLocalPrimary) {
+        this.markSessionRestoredForBootGrace(this.phoneNumber || 'primary');
+      }
 
       const envExplicitWorker =
         Boolean(process.env.PRIMARY_SERVER_URL?.trim()) ||
@@ -2204,9 +2454,16 @@ class WhatsAppService {
       const dbPrimaryPointsToSelf =
         Boolean(dbPrimaryUrl && earlySelfUrl) &&
         normalizeClusterUrlKey(dbPrimaryUrl) === normalizeClusterUrlKey(earlySelfUrl);
+      const dbPrimaryIsFallbackDefault =
+        normalizeClusterUrlKey(dbPrimaryUrl) === normalizeClusterUrlKey(DEFAULT_FALLBACK_RENDER_URL);
       const isExplicitWorker =
         envExplicitWorker ||
-        (dbWorkerFlag && Boolean(dbPrimaryUrl) && !dbPrimaryPointsToSelf && !isPlaceholderUrl(earlySelfUrl));
+        (dbWorkerFlag &&
+          Boolean(dbPrimaryUrl) &&
+          !dbPrimaryPointsToSelf &&
+          !dbPrimaryIsFallbackDefault &&
+          !keepAliveService.isUsingFallbackDefaultUrl() &&
+          !isPlaceholderUrl(earlySelfUrl));
       if (isExplicitWorker) {
         sessionCloudSync.setWorkerNodeFlag(true);
       }
@@ -2329,16 +2586,37 @@ class WhatsAppService {
           normalizeClusterUrlKey(selfUrl) === normalizeClusterUrlKey(DEFAULT_FALLBACK_RENDER_URL)) ||
           renderUrlTimestamp <= 1);
       const ownerVaultMeta = vault || settingsMeta;
-      const ownerUrlForNode = ownerVaultMeta?.ownerUrl || null;
+      const rawOwnerUrlForNode = ownerVaultMeta?.ownerUrl || null;
       const earlyKnownWorkers = [
         ...(sbServersStartupRes?.state?.workerUrls || []),
         ...(settingsMeta?.knownWorkerUrls || []),
         ...vaultKnownWorkerUrls,
         ...vaultWorkerVaultUrls,
       ];
+      const selfListedInKnownWorkers = Boolean(
+        normalizeClusterUrlKey(selfUrl) &&
+          earlyKnownWorkers.some((w) => normalizeClusterUrlKey(w) === normalizeClusterUrlKey(selfUrl))
+      );
+      // Never treat baked-in DEFAULT_FALLBACK_RENDER_URL stored in Vault ownerUrl as a separate Primary node
+      // unless explicitly configured via PRIMARY_SERVER_URL or this node itself is listed as a Worker.
+      const ownerUrlIsStaleFallbackDefault =
+        Boolean(rawOwnerUrlForNode) &&
+        normalizeClusterUrlKey(rawOwnerUrlForNode) === normalizeClusterUrlKey(DEFAULT_FALLBACK_RENDER_URL) &&
+        !envExplicitWorker &&
+        !process.env.PRIMARY_SERVER_URL?.trim() &&
+        !selfListedInKnownWorkers;
+      const ownerUrlForNode = ownerUrlIsStaleFallbackDefault ? null : rawOwnerUrlForNode;
+      const effectiveDbPrimaryUrl =
+        dbPrimaryUrl &&
+        normalizeClusterUrlKey(dbPrimaryUrl) === normalizeClusterUrlKey(DEFAULT_FALLBACK_RENDER_URL) &&
+        !envExplicitWorker &&
+        !process.env.PRIMARY_SERVER_URL?.trim()
+          ? ''
+          : dbPrimaryUrl;
+
       const earlyRoleDiscovery = evaluateClusterRoleFromDiscovery({
         selfUrl,
-        primaryCandidateUrl: ownerUrlForNode || dbPrimaryUrl || process.env.PRIMARY_SERVER_URL || null,
+        primaryCandidateUrl: ownerUrlForNode || effectiveDbPrimaryUrl || process.env.PRIMARY_SERVER_URL || null,
         knownWorkerUrls: earlyKnownWorkers,
         ownerUrl: ownerUrlForNode,
         isSelfFallbackDefault: isSelfUrlFallback,
@@ -2348,16 +2626,27 @@ class WhatsAppService {
         sessionCloudSync.setWorkerNodeFlag(true);
       }
 
-      if (sessionCloudSync.isConfigured() && (vault || settingsMeta)) {
-        foreignVault =
-          foreignVault ||
-          isVaultOwnedByAnotherNode(ownerVaultMeta, {
-            selfUrl,
-            selfAppName,
-            isWorkerNode: sessionCloudSync.isWorkerNode(),
-            isSelfUrlFallback,
-          });
+      if (
+        (sessionCloudSync.isConfigured() && (vault || settingsMeta)) ||
+        (foreignVault && (ownerUrlForNode || effectiveDbPrimaryUrl))
+      ) {
+        if (sessionCloudSync.isConfigured() && (vault || settingsMeta)) {
+          foreignVault =
+            foreignVault ||
+            isVaultOwnedByAnotherNode(
+              ownerUrlIsStaleFallbackDefault && ownerVaultMeta
+                ? { ...ownerVaultMeta, ownerUrl: null }
+                : ownerVaultMeta,
+              {
+                selfUrl,
+                selfAppName,
+                isWorkerNode: sessionCloudSync.isWorkerNode(),
+                isSelfUrlFallback,
+              }
+            );
+        }
 
+        const effectiveOwnerUrl = ownerUrlForNode || effectiveDbPrimaryUrl || null;
         if (foreignVault && !envExplicitWorker) {
           let hasLocalSecondaryDir = false;
           try {
@@ -2369,8 +2658,8 @@ class WhatsAppService {
             foreignVault,
             envExplicitWorker,
             selfUrl,
-            ownerUrl: ownerVaultMeta?.ownerUrl || null,
-            knownWorkerUrls: ownerVaultMeta?.knownWorkerUrls || null,
+            ownerUrl: effectiveOwnerUrl,
+            knownWorkerUrls: ownerVaultMeta?.knownWorkerUrls || earlyKnownWorkers,
             workerVaults: vault?.workerVaults || null,
             hasLocalPrimary,
             hasLocalSecondary: hasLocalSecondaryDir,
@@ -2378,7 +2667,7 @@ class WhatsAppService {
           });
           if (quickSelfCheck.reason === 'owner_node_online') {
             const ownerReachable = await probeVaultOwnerHealth(
-              ownerVaultMeta?.ownerUrl,
+              effectiveOwnerUrl,
               3500,
               PROCESS_BOOT_INSTANCE_ID
             );
@@ -2386,8 +2675,8 @@ class WhatsAppService {
               foreignVault,
               envExplicitWorker,
               selfUrl,
-              ownerUrl: ownerVaultMeta?.ownerUrl || null,
-              knownWorkerUrls: ownerVaultMeta?.knownWorkerUrls || null,
+              ownerUrl: effectiveOwnerUrl,
+              knownWorkerUrls: ownerVaultMeta?.knownWorkerUrls || earlyKnownWorkers,
               workerVaults: vault?.workerVaults || null,
               hasLocalPrimary,
               hasLocalSecondary: hasLocalSecondaryDir,
@@ -2406,7 +2695,7 @@ class WhatsAppService {
           }
         }
 
-        if (!foreignVault && dbWorkerFlag && !envExplicitWorker && isPlaceholderUrl(selfUrl)) {
+        if (!foreignVault && dbWorkerFlag && !envExplicitWorker && (isPlaceholderUrl(selfUrl) || ownerUrlIsStaleFallbackDefault || !effectiveDbPrimaryUrl)) {
           sessionCloudSync.setWorkerNodeFlag(false);
           botDb.updateSetting('is_cluster_worker', 'false');
           botDb.updateSetting('primary_server_url', '');
@@ -2429,7 +2718,7 @@ class WhatsAppService {
           }
         }
 
-        if (!foreignVault && isSelfUrlFallback && ownerVaultMeta?.ownerUrl?.trim()) {
+        if (!foreignVault && isSelfUrlFallback && ownerVaultMeta?.ownerUrl?.trim() && !ownerUrlIsStaleFallbackDefault) {
           const adoptedUrl = ownerVaultMeta.ownerUrl.trim().replace(/\/+$/, '');
           if (adoptedUrl) {
             botDb.updateSetting('render_url', adoptedUrl, { timestamp: 1 });
@@ -2441,10 +2730,10 @@ class WhatsAppService {
 
         if (foreignVault) {
           sessionCloudSync.setWorkerNodeFlag(true);
-          if (ownerVaultMeta?.ownerUrl && typeof ownerVaultMeta.ownerUrl === 'string' && ownerVaultMeta.ownerUrl.trim()) {
-            const ownerNorm = normalizeClusterUrlKey(ownerVaultMeta.ownerUrl);
+          if (effectiveOwnerUrl && typeof effectiveOwnerUrl === 'string' && effectiveOwnerUrl.trim()) {
+            const ownerNorm = normalizeClusterUrlKey(effectiveOwnerUrl);
             if (ownerNorm) {
-              botDb.updateSetting('primary_server_url', ownerVaultMeta.ownerUrl.trim().replace(/\/+$/, ''));
+              botDb.updateSetting('primary_server_url', effectiveOwnerUrl.trim().replace(/\/+$/, ''));
               botDb.updateSetting('is_cluster_worker', 'true');
             }
           }
@@ -2611,6 +2900,7 @@ class WhatsAppService {
             if (earlyNodeScope === 'primary' && !scopePlan.discardEarlyPrimaryRows && !foreignVault) {
               this.bootImportedPrimaryScopePhones.add(cleanPhone);
             }
+            this.markSessionRestoredForBootGrace(cleanPhone);
             if (targetRole === 'primary') {
               const primaryAlreadyExists = this.hasRegisteredSession();
               fs.mkdirSync(this.sessionDir, { recursive: true });
@@ -2776,6 +3066,7 @@ class WhatsAppService {
             if (!foreignVault) {
               this.bootImportedPrimaryScopePhones.add(cleanPhone);
             }
+            this.markSessionRestoredForBootGrace(cleanPhone);
             if (targetRole === 'primary') {
               const primaryAlreadyExists = this.hasRegisteredSession();
               fs.mkdirSync(this.sessionDir, { recursive: true });
@@ -3168,8 +3459,13 @@ class WhatsAppService {
 
       if (this.isShuttingDown) return;
 
+      // Disk/SQLite/Vault session file writes are complete — lift isApplyingVaultRestore BEFORE
+      // launching live Baileys sockets so transient early disconnects never drop their reconnect handler!
+      this.isApplyingVaultRestore = false;
+
       // 3. Auto-connect Primary Session
       if (this.hasRegisteredSession()) {
+        this.markSessionRestoredForBootGrace(this.phoneNumber || 'primary');
         this.welcomeMessageSent = true; // Do not spam welcome message on routine update/redeploy!
         this.addLog('Existing authenticated primary session found. Reconnecting silently...', 'info');
         this.initWhatsApp().catch((err) => {
@@ -3321,6 +3617,7 @@ class WhatsAppService {
         let idx = 0;
         for (const [secPhone, secDir] of secondaryMap.entries()) {
           if (idx >= maxSecondaryToRestore) break;
+          this.markSessionRestoredForBootGrace(secPhone);
           const delayMs = idx === 0 ? 150 : staggerMs * idx;
           idx++;
           const scheduleRestore = (waitMs: number, deferCount = 0) => {
@@ -3698,6 +3995,8 @@ class WhatsAppService {
    */
   private purgePrimarySession(reason: string): void {
     const clearedPhone = this.phoneNumber;
+    this.clearSessionBootRecoveryTracking(clearedPhone || 'primary');
+    this.activeCredsFlushers.delete('primary');
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
@@ -3760,6 +4059,8 @@ class WhatsAppService {
   ): void {
     const cleanPhone = String(rawPhone || '').replace(/\D/g, '');
     if (!cleanPhone) return;
+    this.clearSessionBootRecoveryTracking(cleanPhone);
+    this.activeCredsFlushers.delete(cleanPhone);
 
     const existing = this.secondarySessions.get(cleanPhone);
     if (existing?.sock) {
@@ -3827,6 +4128,49 @@ class WhatsAppService {
       // HTTP 405 means WhatsApp rotated its minimum required WA Web revision — flush cached version immediately
       this.cachedWaVersion = null;
       this.addLog('WhatsApp rejected protocol revision (405). Refreshing live WA Web version for next reconnect...', 'warn');
+    }
+
+    if (statusCode === 401 && !this.isShuttingDown && !this.isResetting) {
+      const primaryKey = (this.phoneNumber || '').replace(/\D/g, '') || 'primary';
+      const isRestored =
+        this.bootRestoredPhones.has(primaryKey) ||
+        this.bootRestoredPhones.has('primary') ||
+        this.welcomeMessageSent;
+      const restoredAt =
+        this.bootRestoredAtByPhone.get(primaryKey) ??
+        this.bootRestoredAtByPhone.get('primary') ??
+        this.processStartTime;
+      const boot401Attempts =
+        this.boot401AttemptsByPhone.get(primaryKey) ??
+        this.boot401AttemptsByPhone.get('primary') ??
+        0;
+      const recovery = evaluateBootRestore401Recovery({
+        statusCode,
+        isRestoredSession: isRestored,
+        hasReachedOpenSinceBoot:
+          this.establishedOpenSinceBootPhones.has(primaryKey) ||
+          this.establishedOpenSinceBootPhones.has('primary'),
+        msSinceBootOrRestore: Date.now() - restoredAt,
+        consecutiveBoot401Attempts: boot401Attempts,
+      });
+      if (recovery.shouldDeferPurge) {
+        this.boot401AttemptsByPhone.set(primaryKey, boot401Attempts + 1);
+        this.cachedWaVersion = null;
+        this.schedulePrimaryReconnect(
+          recovery.retryDelayMs,
+          `🛡️ Primary session (${primaryKey !== 'primary' ? `+${primaryKey}` : 'restored'}) hit 401 during deploy/boot recovery — re-checking Cloud Vault & retrying in ${(recovery.retryDelayMs / 1000).toFixed(1)}s (attempt ${boot401Attempts + 1}/2)...`,
+          async () => {
+            if (recovery.shouldPullVaultBeforeRetry) {
+              await this.tryRefreshSessionCredsFromCloudBeforeRetry(
+                this.phoneNumber || '',
+                this.sessionDir,
+                true
+              );
+            }
+          }
+        );
+        return;
+      }
     }
 
     const immediateDecision = evaluateDisconnectAutoClear({
@@ -4668,9 +5012,14 @@ class WhatsAppService {
         }
       }
       if (!options?.skipCloudSync) {
-        const triggerGithubFallback = !supabaseSyncedOk;
+        const missingFromGithubVault =
+          force &&
+          sessionCloudSync.isConfigured() &&
+          !sessionCloudSync.isGithubQuotaPaused() &&
+          !this.doesGitHubVaultHaveFreshSession(cleanPhone, essential['creds.json']);
+        const triggerGithubFallback = !supabaseSyncedOk || missingFromGithubVault;
         this.scheduleCloudVaultSync(
-          triggerGithubFallback ? 800 : force ? PAIRING_CLOUD_SYNC_DELAY_MS : 60_000,
+          !supabaseSyncedOk ? 800 : force ? PAIRING_CLOUD_SYNC_DELAY_MS : 60_000,
           force || triggerGithubFallback,
           triggerGithubFallback
         );
@@ -4967,6 +5316,7 @@ class WhatsAppService {
 
     for (const item of restorePlan) {
       const { phone: cleanPhone, targetRole, entry } = item;
+      this.markSessionRestoredForBootGrace(cleanPhone);
 
       if (targetRole === 'primary') {
         const primaryAlreadyExists = this.hasRegisteredSession();
@@ -6224,6 +6574,13 @@ class WhatsAppService {
           const ok = await sessionCloudSync.pushVault(protectedVault, { writeLocalMirror: true });
           if (!ok) {
             sessionCloudSync.writeLocalEncryptedVaultMirror(protectedVault);
+          } else if (protectedVault?.sessions) {
+            for (const [sPhone, sEntry] of Object.entries(protectedVault.sessions)) {
+              const clean = String(sPhone || '').replace(/\D/g, '');
+              if (clean && sEntry?.files?.['creds.json']) {
+                this.githubSyncedSessionFingerprints.set(clean, String(sEntry.files['creds.json'].length));
+              }
+            }
           }
           protectedVault = null;
           const postStatus = sessionCloudSync.getStatus();
@@ -6368,6 +6725,16 @@ class WhatsAppService {
     }
     this.secondaryReconnectTimers.clear();
 
+    // Flush all pending Baileys saveCreds() disk writes BEFORE reading session files for SQLite/Cloud sync
+    if (this.activeCredsFlushers.size > 0) {
+      try {
+        await Promise.race([
+          Promise.allSettled(Array.from(this.activeCredsFlushers.values()).map((fn) => fn())),
+          new Promise((resolve) => setTimeout(resolve, 900)),
+        ]);
+      } catch {}
+    }
+
     // Flush latest multi-tenant accounts/bots + primary & secondary sessions to SQLite,
     // then immediately close all WhatsApp sockets BEFORE awaiting Cloud Vault HTTP pushes
     // so the new container takes over with zero 440 deploy-overlap conflict!
@@ -6423,10 +6790,10 @@ class WhatsAppService {
     // Push encrypted Settings Vault + Full Cloud Vault + Worker Backup Vault + Supabase Hybrid Vault
     // SEQUENTIALLY so shutdown never spikes 3x peak V8 heap on 512MB Heroku dynos.
     const localTenantCountForShutdown = tenantPlatform.getTenantUserCount();
+    const hasLocalSessionsForShutdown =
+      hadLocalPrimary || hadSecondaryCount > 0 || hasLocalSecondaryOnDisk;
     const hasLocalPersistentDataForShutdown =
-      hadLocalPrimary ||
-      hadSecondaryCount > 0 ||
-      hasLocalSecondaryOnDisk ||
+      hasLocalSessionsForShutdown ||
       botDb.hasWorkerVaultBackups() ||
       botDb.getCommandPersistenceSnapshot().customCommands.length > 0 ||
       Boolean(botDb.getSettings().cluster_worker_urls?.trim()) ||
@@ -6439,14 +6806,16 @@ class WhatsAppService {
       // Always push worker sessions to Primary during shutdown so newly paired worker numbers survive dyno restarts!
       await this.pushWorkerVaultToPrimaryNow(4500).catch(() => false);
       // Always flush latest local primary + secondary creds.json & Signal keys to Supabase BEFORE exit!
-      if (
-        isSupabaseVaultConfigured() &&
-        (hadLocalPrimary || hadSecondaryCount > 0 || hasLocalSecondaryOnDisk)
-      ) {
-        await this.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
+      let sbSessionsSynced = 0;
+      if (isSupabaseVaultConfigured() && hasLocalSessionsForShutdown) {
+        sbSessionsSynced = await this.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
       }
+      const needsGithubFallbackOrSync =
+        !lightweightSbActive ||
+        (hasLocalSessionsForShutdown &&
+          (sbSessionsSynced === 0 || this.hasUnpushedSessionChangesForGithub()));
       if (
-        !lightweightSbActive &&
+        needsGithubFallbackOrSync &&
         !sessionCloudSync.isGithubQuotaPaused() &&
         sessionCloudSync.isConfigured() &&
         this.cloudVaultBootstrapSettled &&
@@ -8831,6 +9200,10 @@ class WhatsAppService {
     this.initStartedAt = Date.now();
 
     try {
+      if (forPairingNumber) {
+        this.clearSessionBootRecoveryTracking(forPairingNumber);
+        this.clearSessionBootRecoveryTracking('primary');
+      }
       if (!fs.existsSync(this.sessionDir)) {
         fs.mkdirSync(this.sessionDir, { recursive: true });
       }
@@ -9008,6 +9381,10 @@ class WhatsAppService {
       sock.ev.on('creds.update', () => {
         pendingCredsSave = pendingCredsSave.then(() => syncCredentialsBackup()).catch(() => {});
       });
+      this.activeCredsFlushers.set('primary', async () => {
+        await pendingCredsSave;
+        await saveCreds();
+      });
 
       sock.ev.on('connection.update', async (update: Partial<ConnectionState>) => {
         // Ignore stale events from any superseded socket instance so old closes never kill a fresh socket
@@ -9038,6 +9415,7 @@ class WhatsAppService {
           const cleanMePhone = meId ? meId.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
           this.userJid = cleanMePhone ? cleanMePhone + '@s.whatsapp.net' : null;
           this.phoneNumber = cleanMePhone || this.phoneNumber;
+          this.markSessionOpenedSinceBoot(this.phoneNumber || cleanMePhone || 'primary');
 
           if (this.phoneNumber) {
             applyTenantBindingForPhone(this.sessionDir, this.phoneNumber);
@@ -15853,6 +16231,9 @@ class WhatsAppService {
 
       let postConnectDone = false;
       let promotedToPrimary = false;
+      if (options.isRestore && activePhone) {
+        this.markSessionRestoredForBootGrace(activePhone);
+      }
 
       liveSock.ev.on('creds.update', () => {
         pendingSecCredsSave = pendingSecCredsSave
@@ -15875,6 +16256,17 @@ class WhatsAppService {
           .catch(() => {});
       });
 
+      const flusherKey = activePhone || cleanFallback || authStateDir;
+      this.activeCredsFlushers.set(flusherKey, async () => {
+        await pendingSecCredsSave;
+        await saveCreds();
+        if (promotedToPrimary) {
+          mirrorAuthDirToPrimary(authStateDir);
+        } else if (path.resolve(authStateDir) !== path.resolve(activeDir)) {
+          this.mirrorAuthDirFiles(authStateDir, activeDir);
+        }
+      });
+
       this.attachMessageHandler(liveSock, activePhone);
 
       liveSock.ev.on('connection.update', async (u: Partial<ConnectionState>) => {
@@ -15882,6 +16274,7 @@ class WhatsAppService {
           postConnectDone = true;
           const linkedJid = liveSock.user?.id || `${activePhone}@s.whatsapp.net`;
           const linkedPhone = linkedJid.split(':')[0].split('@')[0].replace(/\D/g, '') || activePhone;
+          this.markSessionOpenedSinceBoot(linkedPhone || activePhone);
           this.secondaryConnectingSince.delete(activePhone);
           this.secondaryConnectingSince.delete(linkedPhone);
           activePhone = linkedPhone;
@@ -16083,6 +16476,54 @@ class WhatsAppService {
 
           const targetPhone = activePhone || cleanFallback;
           this.secondaryConnectingSince.delete(targetPhone);
+
+          if (statusCode === 401 && !this.isShuttingDown && !this.isResetting) {
+            const cleanTarget = String(targetPhone || '').replace(/\D/g, '') || targetPhone;
+            const isRestoredSec = Boolean(
+              options.isRestore || this.bootRestoredPhones.has(cleanTarget)
+            );
+            const restoredAt = this.bootRestoredAtByPhone.get(cleanTarget) ?? this.processStartTime;
+            const boot401Attempts = this.boot401AttemptsByPhone.get(cleanTarget) ?? 0;
+            const recovery = evaluateBootRestore401Recovery({
+              statusCode,
+              isRestoredSession: isRestoredSec,
+              hasReachedOpenSinceBoot: this.establishedOpenSinceBootPhones.has(cleanTarget),
+              msSinceBootOrRestore: Date.now() - restoredAt,
+              consecutiveBoot401Attempts: boot401Attempts,
+            });
+            if (recovery.shouldDeferPurge) {
+              this.boot401AttemptsByPhone.set(cleanTarget, boot401Attempts + 1);
+              this.cachedWaVersion = null;
+              const current = this.secondarySessions.get(targetPhone);
+              if (current && current.sock === liveSock) {
+                this.secondarySessions.delete(targetPhone);
+              }
+              if (this.secondaryReconnectTimers.has(targetPhone)) {
+                clearTimeout(this.secondaryReconnectTimers.get(targetPhone)!);
+              }
+              this.addLog(
+                `🛡️ Secondary user (+${cleanTarget}) hit 401 during deploy/boot recovery — re-checking Cloud Vault & retrying in ${(recovery.retryDelayMs / 1000).toFixed(1)}s (attempt ${boot401Attempts + 1}/2)...`,
+                'warn'
+              );
+              const timer = setTimeout(async () => {
+                this.secondaryReconnectTimers.delete(targetPhone);
+                if (this.isShuttingDown) return;
+                if (recovery.shouldPullVaultBeforeRetry) {
+                  await this.tryRefreshSessionCredsFromCloudBeforeRetry(
+                    cleanTarget,
+                    activeDir,
+                    false
+                  );
+                }
+                this.finalizeSecondarySessionAfterPairing(activeDir, targetPhone, sourceLabel, {
+                  isRestore: true,
+                }).catch(() => {});
+              }, recovery.retryDelayMs);
+              if (timer.unref) timer.unref();
+              this.secondaryReconnectTimers.set(targetPhone, timer);
+              return;
+            }
+          }
 
           const immediateDecision = evaluateDisconnectAutoClear({
             statusCode,
