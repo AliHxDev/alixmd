@@ -11,6 +11,8 @@ import {
   normalizeBroadcastPhone,
   parseSenderBroadcastRepeatCount,
   parseTargetPhoneInput,
+  runWithConcurrency,
+  SENDER_BROADCAST_FAST_TIMINGS,
   validateSenderBroadcastRequest,
 } from './senderBroadcast.ts';
 
@@ -332,4 +334,23 @@ test('buildSpamReportIqPayloads builds ordered PN and LID w:spam IQ stanzas and 
     }),
     []
   );
+});
+
+test('runWithConcurrency bounds parallel work and preserves item output order', async () => {
+  let active = 0;
+  let maxActive = 0;
+  const inputs = [10, 20, 30, 40, 50, 60];
+  const out = await runWithConcurrency(inputs, 3, async (val, idx) => {
+    active += 1;
+    if (active > maxActive) maxActive = active;
+    await new Promise((r) => setTimeout(r, (inputs.length - idx) * 4));
+    active -= 1;
+    return val * 2;
+  });
+
+  assert.deepEqual(out, [20, 40, 60, 80, 100, 120]);
+  assert.equal(maxActive, 3);
+  assert.deepEqual(await runWithConcurrency([], 4, async (v) => v), []);
+  assert.ok(SENDER_BROADCAST_FAST_TIMINGS.repeatDelayMs <= 50);
+  assert.ok(SENDER_BROADCAST_FAST_TIMINGS.reportTotalBudgetMs <= 3000);
 });

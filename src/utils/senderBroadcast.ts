@@ -55,6 +55,48 @@ export const MAX_SENDER_BROADCAST_TARGETS = 100;
 export const DEFAULT_SENDER_BROADCAST_REPEAT_COUNT = 1;
 export const MAX_SENDER_BROADCAST_REPEAT_COUNT = 50;
 
+export const SENDER_BROADCAST_FAST_TIMINGS = {
+  senderConcurrency: 10,
+  targetConcurrency: 4,
+  blocklistTimeoutMs: 2500,
+  lidMapTimeoutMs: 1500,
+  onWhatsAppTimeoutMs: 2000,
+  usyncTimeoutMs: 2000,
+  unblockTimeoutMs: 3500,
+  unblockSettleMs: 100,
+  sendMessageTimeoutMs: 12_000,
+  repeatDelayMs: 25,
+  reportSettleMs: 0,
+  reportPerFormatTimeoutMs: 1200,
+  reportTotalBudgetMs: 2200,
+  blockTimeoutMs: 3500,
+  blockSettleMs: 50,
+  deleteTimeoutMs: 3500,
+  deleteSettleMs: 50,
+} as const;
+
+export async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const cap = Math.max(1, Math.min(items.length, Math.floor(concurrency) || 1));
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+
+  const runners = Array.from({ length: cap }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) break;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+
+  await Promise.all(runners);
+  return results;
+}
+
 export function parseSenderBroadcastRepeatCount(
   raw: unknown
 ): { valid: true; value: number } | { valid: false; error: string } {

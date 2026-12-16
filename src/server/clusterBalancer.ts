@@ -12,6 +12,8 @@ import {
   buildDeleteChatPayloads,
   findBlockedTargetJid,
   MAX_SENDER_BROADCAST_REPEAT_COUNT,
+  runWithConcurrency,
+  SENDER_BROADCAST_FAST_TIMINGS,
 } from '../utils/senderBroadcast.ts';
 
 export type RamDetectionSource =
@@ -2277,316 +2279,357 @@ class ClusterLoadBalancerService {
     const remainingSenders = params.senderPhones.filter((p) => !handledSet.has(p));
 
     if (shouldTrySocketRpcFallback && remainingSenders.length > 0) {
-      for (const senderPhone of remainingSenders) {
-        let senderHandled = false;
-        let senderMissingOnWorker = false;
-        let senderBlocklist: string[] = [];
-        let blocklistFetchFailed = false;
+      const sharedOnWaCache = new Map<string, Promise<{ targetJid: string; targetLid: string } | null>>();
+      const rpcSenderConcurrency = Math.min(6, SENDER_BROADCAST_FAST_TIMINGS.senderConcurrency);
 
-        try {
-          const rawBlocklist = await this.invokeRemoteSocketMethod({
-            workerUrl: cleanUrl,
-            phoneNumber: senderPhone,
-            method: 'fetchBlocklist',
-            args: [],
-            timeoutMs: 5000,
-            relayed: true,
-          });
-          if (Array.isArray(rawBlocklist)) {
-            senderBlocklist = rawBlocklist.map((j: any) => String(j || '').trim()).filter(Boolean);
-          }
-        } catch (blErr: any) {
-          const blStatus = blErr?.response?.status;
-          const blCode = blErr?.response?.data?.code;
-          const blMsg = String(blErr?.response?.data?.error || '');
-          if (
-            blCode === 'SESSION_NOT_LOCAL' ||
-            (blStatus === 404 && /not.*(?:locally\s+)?connected|not.*local|session/i.test(blMsg))
-          ) {
-            senderMissingOnWorker = true;
-          } else {
-            blocklistFetchFailed = true;
-          }
-        }
-
-        if (senderMissingOnWorker) {
-          continue;
-        }
-
-        for (let tIdx = 0; tIdx < params.targetPhones.length; tIdx++) {
-          const targetPhone = params.targetPhones[tIdx];
-          let targetJid = `${targetPhone}@s.whatsapp.net`;
-          let targetLid = '';
+      const senderResults = await runWithConcurrency(
+        remainingSenders,
+        rpcSenderConcurrency,
+        async (senderPhone) => {
+          let senderHandled = false;
+          let senderMissingOnWorker = false;
+          let senderBlocklist: string[] = [];
+          let blocklistFetchFailed = false;
 
           try {
-            const checkRes = await this.invokeRemoteSocketMethod({
+            const rawBlocklist = await this.invokeRemoteSocketMethod({
               workerUrl: cleanUrl,
               phoneNumber: senderPhone,
-              method: 'onWhatsApp',
-              args: [targetPhone],
-              timeoutMs: 4500,
+              method: 'fetchBlocklist',
+              args: [],
+              timeoutMs: SENDER_BROADCAST_FAST_TIMINGS.blocklistTimeoutMs,
               relayed: true,
             });
-            const hit = Array.isArray(checkRes) ? checkRes[0] : null;
-            if (hit?.exists && typeof hit.jid === 'string' && hit.jid.endsWith('@s.whatsapp.net')) {
-              targetJid = hit.jid;
+            if (Array.isArray(rawBlocklist)) {
+              senderBlocklist = rawBlocklist.map((j: any) => String(j || '').trim()).filter(Boolean);
             }
-            if (typeof hit?.lid === 'string' && hit.lid.includes('@')) {
-              targetLid = hit.lid;
-            }
-          } catch (checkErr: any) {
-            const checkStatus = checkErr?.response?.status;
-            const checkCode = checkErr?.response?.data?.code;
-            if (checkStatus === 404 || checkCode === 'SESSION_NOT_LOCAL') {
-              // Sender is genuinely not connected on this worker node
-              break;
-            }
-          }
-
-          if (!targetLid && (senderBlocklist.length > 0 || blocklistFetchFailed) && typeof params.resolveTargetLid === 'function') {
-            try {
-              const resolvedLid = await params.resolveTargetLid(targetJid, targetPhone);
-              if (resolvedLid && resolvedLid.includes('@')) {
-                targetLid = resolvedLid.trim();
-              }
-            } catch {}
-          }
-
-          const candidateJids: string[] = [targetJid, `${targetPhone}@s.whatsapp.net`];
-          if (targetLid) {
-            candidateJids.push(targetLid);
-            const bareUser = targetLid.split(':')[0].split('@')[0];
-            if (bareUser) {
-              candidateJids.push(`${bareUser}@lid`, `${bareUser}@hosted.lid`);
+          } catch (blErr: any) {
+            const blStatus = blErr?.response?.status;
+            const blCode = blErr?.response?.data?.code;
+            const blMsg = String(blErr?.response?.data?.error || '');
+            if (
+              blCode === 'SESSION_NOT_LOCAL' ||
+              (blStatus === 404 && /not.*(?:locally\s+)?connected|not.*local|session/i.test(blMsg))
+            ) {
+              senderMissingOnWorker = true;
+            } else {
+              blocklistFetchFailed = true;
             }
           }
 
-          let unblockedBeforeSend = false;
-          const blockedMatch = findBlockedTargetJid(senderBlocklist, targetPhone, candidateJids);
-          const hasUnresolvedLidBlocklist = senderBlocklist.some((j) => /@(?:hosted\.)?lid$/i.test(j));
+          if (senderMissingOnWorker) {
+            return { senderPhone, handled: false, deliveries: [] as typeof deliveries };
+          }
 
-          if (blockedMatch) {
-            try {
-              await this.invokeRemoteSocketMethod({
-                workerUrl: cleanUrl,
-                phoneNumber: senderPhone,
-                method: 'updateBlockStatus',
-                args: [blockedMatch, 'unblock'],
-                timeoutMs: 6000,
-                relayed: true,
-              });
-              unblockedBeforeSend = true;
-              senderBlocklist = senderBlocklist.filter((j) => j !== blockedMatch);
-              await new Promise((r) => setTimeout(r, 650));
-            } catch {
-              // Best effort unblock
-            }
-          } else if (blocklistFetchFailed || (hasUnresolvedLidBlocklist && !targetLid)) {
-            // Worker blocklist contains @lid entries that old RPC cannot resolve locally;
-            // ask worker's updateBlockStatus(targetJid, 'unblock') to resolve PN->LID & unblock if blocked
-            try {
-              await this.invokeRemoteSocketMethod({
-                workerUrl: cleanUrl,
-                phoneNumber: senderPhone,
-                method: 'updateBlockStatus',
-                args: [targetLid || targetJid, 'unblock'],
-                timeoutMs: 6000,
-                relayed: true,
-              });
-              await new Promise((r) => setTimeout(r, 500));
-              if (!blocklistFetchFailed) {
-                const afterList = await this.invokeRemoteSocketMethod({
-                  workerUrl: cleanUrl,
-                  phoneNumber: senderPhone,
-                  method: 'fetchBlocklist',
-                  args: [],
-                  timeoutMs: 4000,
-                  relayed: true,
-                }).catch(() => null);
-                if (Array.isArray(afterList) && afterList.length < senderBlocklist.length) {
-                  unblockedBeforeSend = true;
-                  senderBlocklist = afterList.map((j: any) => String(j || '').trim()).filter(Boolean);
+          let sessionMissingAbort = false;
+          const unblockedJids = new Set<string>();
+
+          const targetResults = await runWithConcurrency(
+            params.targetPhones,
+            SENDER_BROADCAST_FAST_TIMINGS.targetConcurrency,
+            async (targetPhone, tIdx) => {
+              if (sessionMissingAbort) return null;
+
+              let targetJid = `${targetPhone}@s.whatsapp.net`;
+              let targetLid = '';
+
+              const cachedLookup = sharedOnWaCache.get(targetPhone);
+              if (cachedLookup) {
+                const hit = await cachedLookup.catch(() => null);
+                if (hit) {
+                  targetJid = hit.targetJid;
+                  targetLid = hit.targetLid;
+                }
+              } else {
+                const lookupPromise = (async () => {
+                  try {
+                    const checkRes = await this.invokeRemoteSocketMethod({
+                      workerUrl: cleanUrl,
+                      phoneNumber: senderPhone,
+                      method: 'onWhatsApp',
+                      args: [targetPhone],
+                      timeoutMs: SENDER_BROADCAST_FAST_TIMINGS.onWhatsAppTimeoutMs,
+                      relayed: true,
+                    });
+                    const hit = Array.isArray(checkRes) ? checkRes[0] : null;
+                    const resolvedJid =
+                      hit?.exists && typeof hit.jid === 'string' && hit.jid.endsWith('@s.whatsapp.net')
+                        ? hit.jid
+                        : targetJid;
+                    const resolvedLid = typeof hit?.lid === 'string' && hit.lid.includes('@') ? hit.lid : '';
+                    return { targetJid: resolvedJid, targetLid: resolvedLid };
+                  } catch (checkErr: any) {
+                    const checkStatus = checkErr?.response?.status;
+                    const checkCode = checkErr?.response?.data?.code;
+                    if (checkStatus === 404 || checkCode === 'SESSION_NOT_LOCAL') {
+                      sharedOnWaCache.delete(targetPhone);
+                      sessionMissingAbort = true;
+                      return null;
+                    }
+                    sharedOnWaCache.delete(targetPhone);
+                    return null;
+                  }
+                })();
+                sharedOnWaCache.set(targetPhone, lookupPromise);
+                const hit = await lookupPromise;
+                if (sessionMissingAbort) return null;
+                if (hit) {
+                  targetJid = hit.targetJid;
+                  targetLid = hit.targetLid;
                 }
               }
-            } catch {
-              // Best-effort unblock on older RPC workers
-            }
-          }
 
-          const attemptRpcBlockAfterSend = async (): Promise<boolean> => {
-            if (!shouldBlockAfterSend) return false;
-            await new Promise((r) => setTimeout(r, 750));
-            try {
-              await this.invokeRemoteSocketMethod({
-                workerUrl: cleanUrl,
-                phoneNumber: senderPhone,
-                method: 'updateBlockStatus',
-                args: [targetJid, 'block'],
-                timeoutMs: 6000,
-                relayed: true,
-              });
-              return true;
-            } catch {
-              const lidFallback = targetLid || blockedMatch || '';
-              if (lidFallback && lidFallback.toLowerCase() !== targetJid.toLowerCase()) {
+              const activeBlocklist = senderBlocklist.filter((j) => !unblockedJids.has(j));
+              if (!targetLid && (activeBlocklist.length > 0 || blocklistFetchFailed) && typeof params.resolveTargetLid === 'function') {
+                try {
+                  const resolvedLid = await params.resolveTargetLid(targetJid, targetPhone);
+                  if (resolvedLid && resolvedLid.includes('@')) {
+                    targetLid = resolvedLid.trim();
+                  }
+                } catch {}
+              }
+
+              const candidateJids: string[] = [targetJid, `${targetPhone}@s.whatsapp.net`];
+              if (targetLid) {
+                candidateJids.push(targetLid);
+                const bareUser = targetLid.split(':')[0].split('@')[0];
+                if (bareUser) {
+                  candidateJids.push(`${bareUser}@lid`, `${bareUser}@hosted.lid`);
+                }
+              }
+
+              let unblockedBeforeSend = false;
+              const blockedMatch = findBlockedTargetJid(activeBlocklist, targetPhone, candidateJids);
+              const hasUnresolvedLidBlocklist = activeBlocklist.some((j) => /@(?:hosted\.)?lid$/i.test(j));
+
+              if (blockedMatch) {
                 try {
                   await this.invokeRemoteSocketMethod({
                     workerUrl: cleanUrl,
                     phoneNumber: senderPhone,
                     method: 'updateBlockStatus',
-                    args: [lidFallback, 'block'],
-                    timeoutMs: 6000,
+                    args: [blockedMatch, 'unblock'],
+                    timeoutMs: SENDER_BROADCAST_FAST_TIMINGS.unblockTimeoutMs,
                     relayed: true,
                   });
-                  return true;
-                } catch {}
-              }
-            }
-            return false;
-          };
-
-          const attemptRpcDeleteChatAfterSend = async (sentResult: any): Promise<boolean> => {
-            if (!shouldDeleteChatAfterSend) return false;
-            await new Promise((r) => setTimeout(r, shouldBlockAfterSend ? 450 : 600));
-            const fallbackMsgId = sentResult?.key?.id || `rpc_bc_${Date.now()}_${tIdx}`;
-            const deletePayloads = buildDeleteChatPayloads({
-              sentKeyRemoteJid: sentResult?.key?.remoteJid,
-              targetJid,
-              candidateLids: [targetLid, blockedMatch],
-              messageId: fallbackMsgId,
-              fromMe: typeof sentResult?.key?.fromMe === 'boolean' ? sentResult.key.fromMe : true,
-              messageTimestamp: sentResult?.messageTimestamp,
-            });
-            let deletedAny = false;
-            for (const delTarget of deletePayloads) {
-              try {
-                await this.invokeRemoteSocketMethod({
-                  workerUrl: cleanUrl,
-                  phoneNumber: senderPhone,
-                  method: 'chatModify',
-                  args: [delTarget.mod, delTarget.chatJid],
-                  timeoutMs: 6000,
-                  relayed: true,
-                });
-                deletedAny = true;
-              } catch {
-                // Best-effort per chat index
-              }
-            }
-            return deletedAny;
-          };
-
-          try {
-            let lastSentResult: any = null;
-            let sentCount = 0;
-            let partialError: string | undefined;
-
-            for (let rIdx = 0; rIdx < repeatCount; rIdx++) {
-              try {
-                const attemptResult = await this.invokeRemoteSocketMethod({
-                  workerUrl: cleanUrl,
-                  phoneNumber: senderPhone,
-                  method: 'sendMessage',
-                  args: [targetJid, { text: params.message }],
-                  timeoutMs: 18_000,
-                  relayed: true,
-                });
-                lastSentResult = attemptResult;
-                sentCount += 1;
-              } catch (rpcAttemptErr: any) {
-                const rpcStatus = rpcAttemptErr?.response?.status;
-                const rpcCode = rpcAttemptErr?.response?.data?.code;
-                const rpcMsg =
-                  rpcAttemptErr?.response?.data?.error ||
-                  rpcAttemptErr?.message ||
-                  'Worker socket send failed';
-                if (rIdx === 0 && (rpcStatus === 404 || rpcCode === 'SESSION_NOT_LOCAL')) {
-                  throw rpcAttemptErr;
+                  unblockedBeforeSend = true;
+                  unblockedJids.add(blockedMatch);
+                  await new Promise((r) => setTimeout(r, SENDER_BROADCAST_FAST_TIMINGS.unblockSettleMs));
+                } catch {
+                  // Best effort unblock
                 }
-                if (
-                  rIdx === 0 &&
-                  !unblockedBeforeSend &&
-                  /block|not-allowed|forbidden|403|405/i.test(rpcMsg)
-                ) {
+              } else if (blocklistFetchFailed || (hasUnresolvedLidBlocklist && !targetLid)) {
+                try {
                   await this.invokeRemoteSocketMethod({
                     workerUrl: cleanUrl,
                     phoneNumber: senderPhone,
                     method: 'updateBlockStatus',
-                    args: [targetJid, 'unblock'],
-                    timeoutMs: 6000,
+                    args: [targetLid || targetJid, 'unblock'],
+                    timeoutMs: SENDER_BROADCAST_FAST_TIMINGS.unblockTimeoutMs,
                     relayed: true,
                   });
-                  unblockedBeforeSend = true;
-                  await new Promise((r) => setTimeout(r, 650));
-                  const retryResult = await this.invokeRemoteSocketMethod({
-                    workerUrl: cleanUrl,
-                    phoneNumber: senderPhone,
-                    method: 'sendMessage',
-                    args: [targetJid, { text: params.message }],
-                    timeoutMs: 18_000,
-                    relayed: true,
-                  });
-                  lastSentResult = retryResult;
-                  sentCount += 1;
-                } else if (sentCount > 0) {
-                  partialError = rpcMsg;
-                  break;
-                } else {
-                  throw rpcAttemptErr;
+                  await new Promise((r) => setTimeout(r, SENDER_BROADCAST_FAST_TIMINGS.unblockSettleMs));
+                  if (!blocklistFetchFailed) {
+                    const afterList = await this.invokeRemoteSocketMethod({
+                      workerUrl: cleanUrl,
+                      phoneNumber: senderPhone,
+                      method: 'fetchBlocklist',
+                      args: [],
+                      timeoutMs: SENDER_BROADCAST_FAST_TIMINGS.blocklistTimeoutMs,
+                      relayed: true,
+                    }).catch(() => null);
+                    if (Array.isArray(afterList) && afterList.length < activeBlocklist.length) {
+                      unblockedBeforeSend = true;
+                      senderBlocklist = afterList.map((j: any) => String(j || '').trim()).filter(Boolean);
+                    }
+                  }
+                } catch {
+                  // Best-effort unblock on older RPC workers
                 }
               }
 
-              if (rIdx < repeatCount - 1) {
-                await new Promise((r) => setTimeout(r, 250));
+              const attemptRpcBlockAfterSend = async (): Promise<boolean> => {
+                if (!shouldBlockAfterSend) return false;
+                if (SENDER_BROADCAST_FAST_TIMINGS.blockSettleMs > 0) {
+                  await new Promise((r) => setTimeout(r, SENDER_BROADCAST_FAST_TIMINGS.blockSettleMs));
+                }
+                try {
+                  await this.invokeRemoteSocketMethod({
+                    workerUrl: cleanUrl,
+                    phoneNumber: senderPhone,
+                    method: 'updateBlockStatus',
+                    args: [targetJid, 'block'],
+                    timeoutMs: SENDER_BROADCAST_FAST_TIMINGS.blockTimeoutMs,
+                    relayed: true,
+                  });
+                  return true;
+                } catch {
+                  const lidFallback = targetLid || blockedMatch || '';
+                  if (lidFallback && lidFallback.toLowerCase() !== targetJid.toLowerCase()) {
+                    try {
+                      await this.invokeRemoteSocketMethod({
+                        workerUrl: cleanUrl,
+                        phoneNumber: senderPhone,
+                        method: 'updateBlockStatus',
+                        args: [lidFallback, 'block'],
+                        timeoutMs: SENDER_BROADCAST_FAST_TIMINGS.blockTimeoutMs,
+                        relayed: true,
+                      });
+                      return true;
+                    } catch {}
+                  }
+                }
+                return false;
+              };
+
+              const attemptRpcDeleteChatAfterSend = async (sentResult: any): Promise<boolean> => {
+                if (!shouldDeleteChatAfterSend) return false;
+                if (SENDER_BROADCAST_FAST_TIMINGS.deleteSettleMs > 0) {
+                  await new Promise((r) => setTimeout(r, SENDER_BROADCAST_FAST_TIMINGS.deleteSettleMs));
+                }
+                const fallbackMsgId = sentResult?.key?.id || `rpc_bc_${Date.now()}_${tIdx}`;
+                const deletePayloads = buildDeleteChatPayloads({
+                  sentKeyRemoteJid: sentResult?.key?.remoteJid,
+                  targetJid,
+                  candidateLids: [targetLid, blockedMatch],
+                  messageId: fallbackMsgId,
+                  fromMe: typeof sentResult?.key?.fromMe === 'boolean' ? sentResult.key.fromMe : true,
+                  messageTimestamp: sentResult?.messageTimestamp,
+                });
+                const deleteResults = await Promise.allSettled(
+                  deletePayloads.map((delTarget) =>
+                    this.invokeRemoteSocketMethod({
+                      workerUrl: cleanUrl,
+                      phoneNumber: senderPhone,
+                      method: 'chatModify',
+                      args: [delTarget.mod, delTarget.chatJid],
+                      timeoutMs: SENDER_BROADCAST_FAST_TIMINGS.deleteTimeoutMs,
+                      relayed: true,
+                    })
+                  )
+                );
+                return deleteResults.some((r) => r.status === 'fulfilled');
+              };
+
+              try {
+                let lastSentResult: any = null;
+                let sentCount = 0;
+                let partialError: string | undefined;
+
+                for (let rIdx = 0; rIdx < repeatCount; rIdx++) {
+                  try {
+                    const attemptResult = await this.invokeRemoteSocketMethod({
+                      workerUrl: cleanUrl,
+                      phoneNumber: senderPhone,
+                      method: 'sendMessage',
+                      args: [targetJid, { text: params.message }],
+                      timeoutMs: SENDER_BROADCAST_FAST_TIMINGS.sendMessageTimeoutMs,
+                      relayed: true,
+                    });
+                    lastSentResult = attemptResult;
+                    sentCount += 1;
+                  } catch (rpcAttemptErr: any) {
+                    const rpcStatus = rpcAttemptErr?.response?.status;
+                    const rpcCode = rpcAttemptErr?.response?.data?.code;
+                    const rpcMsg =
+                      rpcAttemptErr?.response?.data?.error ||
+                      rpcAttemptErr?.message ||
+                      'Worker socket send failed';
+                    if (rIdx === 0 && (rpcStatus === 404 || rpcCode === 'SESSION_NOT_LOCAL')) {
+                      throw rpcAttemptErr;
+                    }
+                    if (
+                      rIdx === 0 &&
+                      !unblockedBeforeSend &&
+                      /block|not-allowed|forbidden|403|405/i.test(rpcMsg)
+                    ) {
+                      await this.invokeRemoteSocketMethod({
+                        workerUrl: cleanUrl,
+                        phoneNumber: senderPhone,
+                        method: 'updateBlockStatus',
+                        args: [targetJid, 'unblock'],
+                        timeoutMs: SENDER_BROADCAST_FAST_TIMINGS.unblockTimeoutMs,
+                        relayed: true,
+                      });
+                      unblockedBeforeSend = true;
+                      await new Promise((r) => setTimeout(r, SENDER_BROADCAST_FAST_TIMINGS.unblockSettleMs));
+                      const retryResult = await this.invokeRemoteSocketMethod({
+                        workerUrl: cleanUrl,
+                        phoneNumber: senderPhone,
+                        method: 'sendMessage',
+                        args: [targetJid, { text: params.message }],
+                        timeoutMs: SENDER_BROADCAST_FAST_TIMINGS.sendMessageTimeoutMs,
+                        relayed: true,
+                      });
+                      lastSentResult = retryResult;
+                      sentCount += 1;
+                    } else if (sentCount > 0) {
+                      partialError = rpcMsg;
+                      break;
+                    } else {
+                      throw rpcAttemptErr;
+                    }
+                  }
+
+                  if (rIdx < repeatCount - 1 && SENDER_BROADCAST_FAST_TIMINGS.repeatDelayMs > 0) {
+                    await new Promise((r) => setTimeout(r, SENDER_BROADCAST_FAST_TIMINGS.repeatDelayMs));
+                  }
+                }
+
+                const blockedAfterSend = await attemptRpcBlockAfterSend();
+                const chatDeletedAfterSend = await attemptRpcDeleteChatAfterSend(lastSentResult);
+                senderHandled = true;
+                return {
+                  senderPhone,
+                  targetPhone,
+                  targetJid,
+                  ok: true,
+                  repeatCount,
+                  sentCount,
+                  ...(unblockedBeforeSend ? { unblocked: true } : {}),
+                  ...(blockedAfterSend ? { blockedAfterSend: true } : {}),
+                  ...(chatDeletedAfterSend ? { chatDeletedAfterSend: true } : {}),
+                  messageId: lastSentResult?.key?.id || `rpc_bc_${Date.now()}_${tIdx}`,
+                  serverName: serverLabel,
+                  ...(partialError ? { error: partialError } : {}),
+                };
+              } catch (rpcErr: any) {
+                const rpcStatus = rpcErr?.response?.status;
+                const rpcCode = rpcErr?.response?.data?.code;
+                const rpcMsg = rpcErr?.response?.data?.error || rpcErr?.message || 'Worker socket send failed';
+                if (rpcStatus === 404 || rpcCode === 'SESSION_NOT_LOCAL') {
+                  sessionMissingAbort = true;
+                  return null;
+                }
+                senderHandled = true;
+                return {
+                  senderPhone,
+                  targetPhone,
+                  targetJid,
+                  ok: false,
+                  repeatCount,
+                  sentCount: 0,
+                  ...(unblockedBeforeSend ? { unblocked: true } : {}),
+                  serverName: serverLabel,
+                  error: rpcMsg,
+                };
               }
             }
+          );
 
-            const blockedAfterSend = await attemptRpcBlockAfterSend();
-            const chatDeletedAfterSend = await attemptRpcDeleteChatAfterSend(lastSentResult);
-            senderHandled = true;
-            deliveries.push({
-              senderPhone,
-              targetPhone,
-              targetJid,
-              ok: true,
-              repeatCount,
-              sentCount,
-              ...(unblockedBeforeSend ? { unblocked: true } : {}),
-              ...(blockedAfterSend ? { blockedAfterSend: true } : {}),
-              ...(chatDeletedAfterSend ? { chatDeletedAfterSend: true } : {}),
-              messageId: lastSentResult?.key?.id || `rpc_bc_${Date.now()}_${tIdx}`,
-              serverName: serverLabel,
-              ...(partialError ? { error: partialError } : {}),
-            });
-          } catch (rpcErr: any) {
-            const rpcStatus = rpcErr?.response?.status;
-            const rpcCode = rpcErr?.response?.data?.code;
-            const rpcMsg = rpcErr?.response?.data?.error || rpcErr?.message || 'Worker socket send failed';
-            if (rpcStatus === 404 || rpcCode === 'SESSION_NOT_LOCAL') {
-              // Session is not connected on this worker; try remaining workers instead
-              break;
-            }
-            senderHandled = true;
-            deliveries.push({
-              senderPhone,
-              targetPhone,
-              targetJid,
-              ok: false,
-              repeatCount,
-              sentCount: 0,
-              ...(unblockedBeforeSend ? { unblocked: true } : {}),
-              serverName: serverLabel,
-              error: rpcMsg,
-            });
-          }
-
-          if (tIdx < params.targetPhones.length - 1) {
-            await new Promise((r) => setTimeout(r, 250));
-          }
+          const senderDeliveries = targetResults.filter(
+            (d): d is NonNullable<typeof d> => d !== null
+          );
+          return { senderPhone, handled: senderHandled, deliveries: senderDeliveries };
         }
+      );
 
-        if (senderHandled) {
-          handledSet.add(senderPhone);
+      for (const res of senderResults) {
+        if (res.handled) {
+          handledSet.add(res.senderPhone);
+        }
+        if (res.deliveries.length > 0) {
+          deliveries.push(...res.deliveries);
         }
       }
     }

@@ -176,6 +176,8 @@ import {
   buildSpamReportIqPayloads,
   findBlockedTargetJid,
   normalizeBroadcastPhone,
+  runWithConcurrency,
+  SENDER_BROADCAST_FAST_TIMINGS,
   validateSenderBroadcastRequest,
   buildSenderBroadcastSummary,
   type BroadcastDeliveryItem,
@@ -18231,42 +18233,7 @@ class WhatsAppService {
     };
   }
 
-  /**
-   * Sends message(s) FROM selected live connected session phone number(s) on this server
-   * TO typed target WhatsApp number(s) using each selected user's own live WhatsApp socket.
-   */
-  public async sendBroadcastFromSelectedSessions(
-    senderPhones: string[],
-    targetPhones: string[] | string,
-    text: string,
-    options?: {
-      serverName?: string;
-      reportAfterSend?: boolean;
-      blockAfterSend?: boolean;
-      deleteChatAfterSend?: boolean;
-      repeatCount?: number;
-    }
-  ): Promise<{
-    handledSenders: string[];
-    missingSenders: string[];
-    deliveries: BroadcastDeliveryItem[];
-  }> {
-    const shouldReportAfterSend = options?.reportAfterSend !== false;
-    const shouldBlockAfterSend = options?.blockAfterSend !== false;
-    const shouldDeleteChatAfterSend = options?.deleteChatAfterSend !== false;
-    const validated = validateSenderBroadcastRequest({
-      senderPhones,
-      targetPhones,
-      message: text,
-      repeatCount: options?.repeatCount,
-    });
-    if (!validated.valid) {
-      const err: any = new Error(validated.error);
-      err.code = 'INVALID_BROADCAST_PAYLOAD';
-      throw err;
-    }
-    const repeatCount = validated.repeatCount;
-
+  private collectLiveSenderSocketMap(): Map<string, WASocket> {
     const liveSenderSockets = new Map<string, WASocket>();
     const registerSenderSocket = (rawPhone: unknown, candidateSock: WASocket | null | undefined) => {
       if (!candidateSock || typeof candidateSock.sendMessage !== 'function') return;
@@ -18310,571 +18277,714 @@ class WhatsAppService {
       registerSenderSocket((info.sock as any)?.authState?.creds?.me?.id, info.sock);
     }
 
-    const handledSenders: string[] = [];
-    const missingSenders: string[] = [];
-    const deliveries: BroadcastDeliveryItem[] = [];
+    return liveSenderSockets;
+  }
+
+  public findLocalSenderPhones(senderPhones: string[]): string[] {
+    if (!Array.isArray(senderPhones) || senderPhones.length === 0) return [];
+    const liveSenderSockets = this.collectLiveSenderSocketMap();
+    const matched: string[] = [];
+    for (const raw of senderPhones) {
+      const clean = cleanSessionPhone(raw) || normalizeBroadcastPhone(raw);
+      if (!clean) continue;
+      if (
+        liveSenderSockets.has(clean) ||
+        liveSenderSockets.has(normalizeBroadcastPhone(clean)) ||
+        this.getLiveSocketForPhone(clean)
+      ) {
+        matched.push(clean);
+      }
+    }
+    return matched;
+  }
+
+  /**
+   * Sends message(s) FROM selected live connected session phone number(s) on this server
+   * TO typed target WhatsApp number(s) using each selected user's own live WhatsApp socket.
+   */
+  public async sendBroadcastFromSelectedSessions(
+    senderPhones: string[],
+    targetPhones: string[] | string,
+    text: string,
+    options?: {
+      serverName?: string;
+      reportAfterSend?: boolean;
+      blockAfterSend?: boolean;
+      deleteChatAfterSend?: boolean;
+      repeatCount?: number;
+    }
+  ): Promise<{
+    handledSenders: string[];
+    missingSenders: string[];
+    deliveries: BroadcastDeliveryItem[];
+  }> {
+    const shouldReportAfterSend = options?.reportAfterSend !== false;
+    const shouldBlockAfterSend = options?.blockAfterSend !== false;
+    const shouldDeleteChatAfterSend = options?.deleteChatAfterSend !== false;
+    const validated = validateSenderBroadcastRequest({
+      senderPhones,
+      targetPhones,
+      message: text,
+      repeatCount: options?.repeatCount,
+    });
+    if (!validated.valid) {
+      const err: any = new Error(validated.error);
+      err.code = 'INVALID_BROADCAST_PAYLOAD';
+      throw err;
+    }
+    const repeatCount = validated.repeatCount;
+
+    const liveSenderSockets = this.collectLiveSenderSocketMap();
     const serverLabel = options?.serverName || 'Server 1 (Primary)';
 
-    for (const senderPhone of validated.senderPhones) {
-      const senderSock =
-        liveSenderSockets.get(senderPhone) ||
-        liveSenderSockets.get(normalizeBroadcastPhone(senderPhone)) ||
-        (this.getLiveSocketForPhone(senderPhone) as WASocket | null);
-      if (!senderSock || typeof senderSock.sendMessage !== 'function') {
-        missingSenders.push(senderPhone);
-        continue;
+    // Deduplicated shared onWhatsApp target resolution across concurrent senders in this broadcast
+    const sharedOnWaCache = new Map<string, Promise<{ jid?: string; lid?: string }>>();
+    const resolveTargetOnWhatsAppShared = (
+      sock: WASocket,
+      targetPhone: string
+    ): Promise<{ jid?: string; lid?: string }> => {
+      const existing = sharedOnWaCache.get(targetPhone);
+      if (existing) return existing;
+      if (typeof (sock as any).onWhatsApp !== 'function') {
+        return Promise.resolve({});
       }
-
-      handledSenders.push(senderPhone);
-
-      // Fetch sender's WhatsApp blocklist once so any blocked target can be unblocked automatically before sending
-      let senderBlocklist: string[] = [];
-      let blocklistFetchFailed = false;
-      if (typeof (senderSock as any).fetchBlocklist === 'function') {
-        try {
-          const rawList = await withTimeout<any>(
-            Promise.resolve((senderSock as any).fetchBlocklist()),
-            5000,
-            'fetchBlocklist'
-          );
-          if (Array.isArray(rawList)) {
-            senderBlocklist = rawList.map((j) => String(j || '').trim()).filter(Boolean);
+      const p = withTimeout<any>(
+        Promise.resolve((sock as any).onWhatsApp(targetPhone)),
+        SENDER_BROADCAST_FAST_TIMINGS.onWhatsAppTimeoutMs,
+        'onWhatsApp check'
+      )
+        .then((checkRes) => {
+          const firstHit = Array.isArray(checkRes) ? checkRes[0] : null;
+          const out: { jid?: string; lid?: string } = {};
+          if (
+            firstHit?.exists &&
+            typeof firstHit.jid === 'string' &&
+            firstHit.jid.endsWith('@s.whatsapp.net')
+          ) {
+            out.jid = firstHit.jid;
           }
-        } catch {
-          blocklistFetchFailed = true;
-          // Non-fatal; fallback unblock check & retry still handle unblock
-        }
-      }
+          if (typeof firstHit?.lid === 'string' && firstHit.lid.includes('@')) {
+            out.lid = firstHit.lid;
+          }
+          return out;
+        })
+        .catch(() => ({}));
+      sharedOnWaCache.set(targetPhone, p);
+      return p;
+    };
 
-      // Build reverse LID -> PN aliases for any @lid entries in senderBlocklist
-      const blocklistAliases: Record<string, string[]> = {};
-      const lidMapping = (senderSock as any)?.signalRepository?.lidMapping;
-      const lidEntriesInBlocklist = senderBlocklist.filter((j) => /@(?:hosted\.)?lid$/i.test(j));
-      if (lidMapping && lidEntriesInBlocklist.length > 0) {
-        try {
-          if (typeof lidMapping.getPNsForLIDs === 'function') {
-            const pairs = await withTimeout<any>(
-              Promise.resolve(lidMapping.getPNsForLIDs(lidEntriesInBlocklist)),
-              3500,
-              'getPNsForLIDs'
-            );
-            if (Array.isArray(pairs)) {
-              for (const pair of pairs) {
-                if (pair?.lid && pair?.pn) {
-                  const key = String(pair.lid).trim();
-                  if (!blocklistAliases[key]) blocklistAliases[key] = [];
-                  blocklistAliases[key].push(String(pair.pn).trim());
-                }
+    const senderResults = await runWithConcurrency(
+      validated.senderPhones,
+      SENDER_BROADCAST_FAST_TIMINGS.senderConcurrency,
+      async (senderPhone) => {
+        const senderSock =
+          liveSenderSockets.get(senderPhone) ||
+          liveSenderSockets.get(normalizeBroadcastPhone(senderPhone)) ||
+          (this.getLiveSocketForPhone(senderPhone) as WASocket | null);
+        if (!senderSock || typeof senderSock.sendMessage !== 'function') {
+          return {
+            handled: false as const,
+            senderPhone,
+            deliveries: [] as BroadcastDeliveryItem[],
+          };
+        }
+
+        const lidMapping = (senderSock as any)?.signalRepository?.lidMapping;
+
+        // Fetch sender blocklist AND pre-warm onWhatsApp target resolutions concurrently
+        const fetchBlocklistTask = (async () => {
+          let senderBlocklist: string[] = [];
+          let blocklistFetchFailed = false;
+          if (typeof (senderSock as any).fetchBlocklist === 'function') {
+            try {
+              const rawList = await withTimeout<any>(
+                Promise.resolve((senderSock as any).fetchBlocklist()),
+                SENDER_BROADCAST_FAST_TIMINGS.blocklistTimeoutMs,
+                'fetchBlocklist'
+              );
+              if (Array.isArray(rawList)) {
+                senderBlocklist = rawList.map((j) => String(j || '').trim()).filter(Boolean);
               }
-            }
-          } else if (typeof lidMapping.getPNForLID === 'function') {
-            for (const lidEntry of lidEntriesInBlocklist.slice(0, 60)) {
-              const pn = await withTimeout<any>(
-                Promise.resolve(lidMapping.getPNForLID(lidEntry)),
-                1500,
-                'getPNForLID'
-              ).catch(() => null);
-              if (pn && typeof pn === 'string') {
-                blocklistAliases[lidEntry] = [pn.trim()];
-              }
+            } catch {
+              blocklistFetchFailed = true;
             }
           }
-        } catch {
-          // Best-effort reverse alias map
-        }
-      }
 
-      for (let tIdx = 0; tIdx < validated.targetPhones.length; tIdx++) {
-        const targetPhone = validated.targetPhones[tIdx];
-        let targetJid = `${targetPhone}@s.whatsapp.net`;
-        let targetLid = '';
-
-        // Best-effort JID resolution for external numbers (e.g. country formatting variants like 54/549);
-        // NEVER requires the target number to be connected to the bot and never blocks on lookup failure.
-        if (typeof (senderSock as any).onWhatsApp === 'function') {
-          try {
-            const checkRes = await withTimeout<any>(
-              Promise.resolve((senderSock as any).onWhatsApp(targetPhone)),
-              4000,
-              'onWhatsApp check'
-            );
-            const firstHit = Array.isArray(checkRes) ? checkRes[0] : null;
-            if (
-              firstHit?.exists &&
-              typeof firstHit.jid === 'string' &&
-              firstHit.jid.endsWith('@s.whatsapp.net')
-            ) {
-              targetJid = firstHit.jid;
-            }
-            if (typeof firstHit?.lid === 'string' && firstHit.lid.includes('@')) {
-              targetLid = firstHit.lid;
-            }
-          } catch {
-            // Fall back cleanly to standard @s.whatsapp.net JID
-          }
-        }
-
-        // Resolve target @lid via Baileys v7 lidMapping (USync PN->LID), direct USync <contact>+<lid>,
-        // or another live socket — critical because WhatsApp's fetchBlocklist() returns @lid JIDs!
-        const candidateLids = new Set<string>();
-        if (targetLid) candidateLids.add(targetLid);
-
-        if (senderBlocklist.length > 0 || blocklistFetchFailed) {
-          const pnCandidates = Array.from(new Set([targetJid, `${targetPhone}@s.whatsapp.net`]));
-          if (lidMapping && typeof lidMapping.getLIDForPN === 'function') {
-            for (const pnCand of pnCandidates) {
-              if (candidateLids.size > 0) break;
-              try {
-                const mappedLid = await withTimeout<any>(
-                  Promise.resolve(lidMapping.getLIDForPN(pnCand)),
-                  4500,
-                  'getLIDForPN'
+          const blocklistAliases: Record<string, string[]> = {};
+          const lidEntriesInBlocklist = senderBlocklist.filter((j) => /@(?:hosted\.)?lid$/i.test(j));
+          if (lidMapping && lidEntriesInBlocklist.length > 0) {
+            try {
+              if (typeof lidMapping.getPNsForLIDs === 'function') {
+                const pairs = await withTimeout<any>(
+                  Promise.resolve(lidMapping.getPNsForLIDs(lidEntriesInBlocklist)),
+                  SENDER_BROADCAST_FAST_TIMINGS.lidMapTimeoutMs,
+                  'getPNsForLIDs'
                 );
-                if (typeof mappedLid === 'string' && mappedLid.includes('@')) {
-                  candidateLids.add(mappedLid.trim());
+                if (Array.isArray(pairs)) {
+                  for (const pair of pairs) {
+                    if (pair?.lid && pair?.pn) {
+                      const key = String(pair.lid).trim();
+                      if (!blocklistAliases[key]) blocklistAliases[key] = [];
+                      blocklistAliases[key].push(String(pair.pn).trim());
+                    }
+                  }
                 }
-              } catch {
-                // Continue to direct USync / fallback sockets
+              } else if (typeof lidMapping.getPNForLID === 'function') {
+                await Promise.allSettled(
+                  lidEntriesInBlocklist.slice(0, 20).map(async (lidEntry) => {
+                    const pn = await withTimeout<any>(
+                      Promise.resolve(lidMapping.getPNForLID(lidEntry)),
+                      800,
+                      'getPNForLID'
+                    ).catch(() => null);
+                    if (pn && typeof pn === 'string') {
+                      blocklistAliases[lidEntry] = [pn.trim()];
+                    }
+                  })
+                );
               }
+            } catch {
+              // Best-effort reverse alias map
             }
           }
+          return { senderBlocklist, blocklistFetchFailed, blocklistAliases, lidEntriesInBlocklist };
+        })();
 
-          if (candidateLids.size === 0 && typeof (senderSock as any).query === 'function') {
-            const usyncResolved = await this.queryTargetLidViaUSync(senderSock, targetPhone);
-            if (usyncResolved?.lid) {
-              candidateLids.add(usyncResolved.lid);
-              if (usyncResolved.jid && usyncResolved.jid.endsWith('@s.whatsapp.net')) {
-                targetJid = usyncResolved.jid;
-              }
-              if (lidMapping && typeof lidMapping.storeLIDPNMappings === 'function') {
-                await Promise.resolve(
-                  lidMapping.storeLIDPNMappings([{ pn: targetJid, lid: usyncResolved.lid }])
-                ).catch(() => {});
-              }
-            }
-          }
-
-          if (candidateLids.size === 0) {
-            const fallbackLid = await this.resolveTargetLidBestEffort(targetJid, targetPhone, senderSock);
-            if (fallbackLid) {
-              candidateLids.add(fallbackLid);
-            }
-          }
-        }
-
-        const expandedCandidateJids: string[] = [targetJid, `${targetPhone}@s.whatsapp.net`];
-        for (const rawLid of candidateLids) {
-          expandedCandidateJids.push(rawLid);
-          const bareUser = rawLid.split(':')[0].split('@')[0];
-          if (bareUser) {
-            expandedCandidateJids.push(`${bareUser}@lid`, `${bareUser}@hosted.lid`);
-          }
-        }
-
-        let unblockedBeforeSend = false;
-        const blockedMatch = findBlockedTargetJid(
-          senderBlocklist,
-          targetPhone,
-          expandedCandidateJids,
-          blocklistAliases
+        const onWaBatchTask = Promise.all(
+          validated.targetPhones.map((tp) => resolveTargetOnWhatsAppShared(senderSock, tp))
         );
 
-        if (blockedMatch && typeof (senderSock as any).updateBlockStatus === 'function') {
-          try {
-            await withTimeout(
-              Promise.resolve((senderSock as any).updateBlockStatus(blockedMatch, 'unblock')),
-              6000,
-              `Unblock timed out for +${targetPhone}`
-            );
-            unblockedBeforeSend = true;
-            senderBlocklist = senderBlocklist.filter((entry) => entry !== blockedMatch);
-            this.addLog(
-              `Auto-unblocked +${targetPhone} (${blockedMatch}) on sender +${senderPhone} before sending message`,
-              'info'
-            );
-            await new Promise((r) => setTimeout(r, 650));
-          } catch (unblockErr: any) {
-            // Fallback try with PN JID if exact match failed
-            if (blockedMatch.toLowerCase() !== targetJid.toLowerCase()) {
-              try {
-                await withTimeout(
-                  Promise.resolve((senderSock as any).updateBlockStatus(targetJid, 'unblock')),
-                  6000,
-                  `Unblock fallback timed out for +${targetPhone}`
-                );
-                unblockedBeforeSend = true;
-                senderBlocklist = senderBlocklist.filter((entry) => entry !== blockedMatch);
-                this.addLog(
-                  `Auto-unblocked +${targetPhone} via JID on sender +${senderPhone} before sending message`,
-                  'info'
-                );
-                await new Promise((r) => setTimeout(r, 650));
-              } catch (fallbackUnblockErr: any) {
-                this.addLog(
-                  `Auto-unblock attempt for +${targetPhone} on +${senderPhone} warning: ${
-                    fallbackUnblockErr?.message || unblockErr?.message || 'failed'
-                  }`,
-                  'warn'
-                );
-              }
-            } else {
-              this.addLog(
-                `Auto-unblock attempt for +${targetPhone} on +${senderPhone} warning: ${
-                  unblockErr?.message || 'failed'
-                }`,
-                'warn'
-              );
-            }
-          }
-        } else if (
-          !blockedMatch &&
-          typeof (senderSock as any).updateBlockStatus === 'function' &&
-          (blocklistFetchFailed || (lidEntriesInBlocklist.length > 0 && candidateLids.size === 0))
-        ) {
-          // If blocklist had unresolved @lid entries or fetchBlocklist timed out, issue best-effort unblock
-          const unblockTarget = Array.from(candidateLids)[0] || targetJid;
-          try {
-            await withTimeout(
-              Promise.resolve((senderSock as any).updateBlockStatus(unblockTarget, 'unblock')),
-              5000,
-              `Unblock verify timed out for +${targetPhone}`
-            );
-            await new Promise((r) => setTimeout(r, 500));
-            if (typeof (senderSock as any).fetchBlocklist === 'function' && !blocklistFetchFailed) {
-              const afterList = await withTimeout<any>(
-                Promise.resolve((senderSock as any).fetchBlocklist()),
-                3500,
-                'fetchBlocklist verify'
-              ).catch(() => null);
-              if (Array.isArray(afterList) && afterList.length < senderBlocklist.length) {
-                unblockedBeforeSend = true;
-                senderBlocklist = afterList.map((j: any) => String(j || '').trim()).filter(Boolean);
-                this.addLog(
-                  `Auto-unblocked +${targetPhone} on sender +${senderPhone} before sending message`,
-                  'info'
-                );
-              }
-            }
-          } catch {
-            // Target may not have been blocked or LID couldn't be resolved
-          }
-        }
+        const [blockState, preResolvedOnWa] = await Promise.all([fetchBlocklistTask, onWaBatchTask]);
+        const {
+          senderBlocklist,
+          blocklistFetchFailed,
+          blocklistAliases,
+          lidEntriesInBlocklist,
+        } = blockState;
 
-        try {
-          let sentResult: any;
-          let sentCount = 0;
-          let partialError: string | undefined;
+        const targetDeliveries = await runWithConcurrency(
+          validated.targetPhones,
+          SENDER_BROADCAST_FAST_TIMINGS.targetConcurrency,
+          async (targetPhone, tIdx): Promise<BroadcastDeliveryItem> => {
+            const preHit = preResolvedOnWa[tIdx] || {};
+            let targetJid = preHit.jid || `${targetPhone}@s.whatsapp.net`;
+            const targetLid = preHit.lid || '';
 
-          for (let rIdx = 0; rIdx < repeatCount; rIdx++) {
-            try {
-              const attemptResult = await withTimeout(
-                senderSock.sendMessage(targetJid, { text: validated.message }),
-                15_000,
-                `Send timed out from +${senderPhone} to +${targetPhone}`
-              );
-              sentResult = attemptResult;
-              sentCount += 1;
-              if (attemptResult?.key?.id) {
-                this.botSentMessageIds.add(attemptResult.key.id);
-              }
-              this.lastActivityAt = Date.now();
-            } catch (sendErr: any) {
-              const errMsg = String(sendErr?.message || '');
-              if (
-                rIdx === 0 &&
-                !unblockedBeforeSend &&
-                typeof (senderSock as any).updateBlockStatus === 'function' &&
-                /block|not-allowed|forbidden|403|405/i.test(errMsg)
-              ) {
-                const retryUnblockTarget = Array.from(candidateLids)[0] || targetJid;
-                await withTimeout(
-                  Promise.resolve((senderSock as any).updateBlockStatus(retryUnblockTarget, 'unblock')),
-                  5000,
-                  `Unblock retry timed out for +${targetPhone}`
-                ).catch(() => {});
-                unblockedBeforeSend = true;
-                await new Promise((r) => setTimeout(r, 650));
-                const retryResult = await withTimeout(
-                  senderSock.sendMessage(targetJid, { text: validated.message }),
-                  15_000,
-                  `Send timed out from +${senderPhone} to +${targetPhone}`
-                );
-                sentResult = retryResult;
-                sentCount += 1;
-                if (retryResult?.key?.id) {
-                  this.botSentMessageIds.add(retryResult.key.id);
-                }
-                this.lastActivityAt = Date.now();
-              } else if (sentCount > 0) {
-                partialError = errMsg || 'WhatsApp send interrupted';
-                break;
-              } else {
-                throw sendErr;
-              }
-            }
+            const candidateLids = new Set<string>();
+            if (targetLid) candidateLids.add(targetLid);
 
-            if (rIdx < repeatCount - 1) {
-              await new Promise((r) => setTimeout(r, 250));
-            }
-          }
-
-          const msgId = sentResult?.key?.id || `sender_bc_${Date.now()}_${tIdx}`;
-
-          let reportedBeforeBlock = false;
-          let resolvedLidForPostSend = Array.from(candidateLids)[0] || '';
-
-          // Report target number 1 time (best-effort across WhatsApp w:spam formats) BEFORE blocking
-          if (
-            shouldReportAfterSend &&
-            sentResult?.key?.id &&
-            typeof (senderSock as any).query === 'function'
-          ) {
-            await new Promise((r) => setTimeout(r, 350));
-            const generateTag = (idx: number): string => {
-              try {
-                if (typeof (senderSock as any).generateMessageTag === 'function') {
-                  const tag = (senderSock as any).generateMessageTag();
-                  if (typeof tag === 'string' && tag.trim()) return tag.trim();
-                }
-              } catch {}
-              return `spam-${Date.now()}-${idx}`;
-            };
-
-            const tryReportPayloads = async (
-              payloads: ReturnType<typeof buildSpamReportIqPayloads>
-            ): Promise<boolean> => {
-              for (const item of payloads) {
-                try {
-                  const resp = await withTimeout<any>(
-                    Promise.resolve((senderSock as any).query(item.iq)),
-                    5000,
-                    `Spam report (${item.format}) timed out for +${targetPhone}`
-                  );
-                  if (resp?.attrs?.type === 'error') {
-                    continue;
-                  }
-                  return true;
-                } catch {
-                  // Try next spam IQ format
-                }
-              }
-              return false;
-            };
-
-            const initialPayloads = buildSpamReportIqPayloads({
-              targetJid,
-              candidateLids: [resolvedLidForPostSend, ...candidateLids, blockedMatch],
-              messageId: sentResult.key.id,
-              messageTimestamp: sentResult?.messageTimestamp,
-              generateId: generateTag,
-            });
-
-            reportedBeforeBlock = await tryReportPayloads(initialPayloads);
-
-            // If PN formats were rejected and we hadn't resolved @lid yet, resolve LID on-demand and try 1 LID report
-            if (!reportedBeforeBlock && !resolvedLidForPostSend) {
-              let onDemandLid = '';
+            if (senderBlocklist.length > 0 || blocklistFetchFailed) {
+              const pnCandidates = Array.from(new Set([targetJid, `${targetPhone}@s.whatsapp.net`]));
               if (lidMapping && typeof lidMapping.getLIDForPN === 'function') {
-                onDemandLid =
-                  (await withTimeout<any>(
-                    Promise.resolve(lidMapping.getLIDForPN(targetJid)),
-                    3000,
-                    'report getLIDForPN'
-                  ).catch(() => '')) || '';
+                for (const pnCand of pnCandidates) {
+                  if (candidateLids.size > 0) break;
+                  try {
+                    const mappedLid = await withTimeout<any>(
+                      Promise.resolve(lidMapping.getLIDForPN(pnCand)),
+                      SENDER_BROADCAST_FAST_TIMINGS.lidMapTimeoutMs,
+                      'getLIDForPN'
+                    );
+                    if (typeof mappedLid === 'string' && mappedLid.includes('@')) {
+                      candidateLids.add(mappedLid.trim());
+                    }
+                  } catch {
+                    // Continue to direct USync / fallback sockets
+                  }
+                }
               }
-              if (!onDemandLid) {
-                const usyncRes = await this.queryTargetLidViaUSync(senderSock, targetPhone);
-                if (usyncRes?.lid) onDemandLid = usyncRes.lid;
+
+              if (candidateLids.size === 0 && typeof (senderSock as any).query === 'function') {
+                const usyncResolved = await this.queryTargetLidViaUSync(
+                  senderSock,
+                  targetPhone,
+                  SENDER_BROADCAST_FAST_TIMINGS.usyncTimeoutMs
+                );
+                if (usyncResolved?.lid) {
+                  candidateLids.add(usyncResolved.lid);
+                  if (usyncResolved.jid && usyncResolved.jid.endsWith('@s.whatsapp.net')) {
+                    targetJid = usyncResolved.jid;
+                  }
+                  if (lidMapping && typeof lidMapping.storeLIDPNMappings === 'function') {
+                    await Promise.resolve(
+                      lidMapping.storeLIDPNMappings([{ pn: targetJid, lid: usyncResolved.lid }])
+                    ).catch(() => {});
+                  }
+                }
               }
-              if (!onDemandLid) {
-                onDemandLid =
-                  (await this.resolveTargetLidBestEffort(targetJid, targetPhone, senderSock)) || '';
-              }
-              if (onDemandLid && onDemandLid.includes('@')) {
-                resolvedLidForPostSend = onDemandLid.trim();
-                candidateLids.add(resolvedLidForPostSend);
-                const lidOnlyPayloads = buildSpamReportIqPayloads({
+
+              if (candidateLids.size === 0) {
+                const fallbackLid = await this.resolveTargetLidBestEffort(
                   targetJid,
-                  candidateLids: [resolvedLidForPostSend],
-                  messageId: sentResult.key.id,
-                  messageTimestamp: sentResult?.messageTimestamp,
-                  generateId: generateTag,
-                }).filter((p) => p.format === 'lid_item_type_spam');
-                if (lidOnlyPayloads.length > 0) {
-                  reportedBeforeBlock = await tryReportPayloads(lidOnlyPayloads);
+                  targetPhone,
+                  senderSock
+                );
+                if (fallbackLid) {
+                  candidateLids.add(fallbackLid);
                 }
               }
             }
 
-            if (reportedBeforeBlock) {
-              this.addLog(
-                `Reported +${targetPhone} (1x) on sender +${senderPhone} before blocking`,
-                'info'
-              );
-            } else {
-              this.addLog(
-                `Spam report warning for +${targetPhone} on +${senderPhone}: WhatsApp rejected or ignored report IQ (continuing to block/delete)`,
-                'warn'
-              );
-            }
-          }
-
-          let blockedAfterSend = false;
-          if (shouldBlockAfterSend && typeof (senderSock as any).updateBlockStatus === 'function') {
-            // Allow WhatsApp server to flush the just-sent message / report before applying block
-            await new Promise((r) => setTimeout(r, reportedBeforeBlock ? 450 : 750));
-            const knownLid = resolvedLidForPostSend;
-            if (knownLid && lidMapping && typeof lidMapping.storeLIDPNMappings === 'function') {
-              await Promise.resolve(
-                lidMapping.storeLIDPNMappings([{ pn: targetJid, lid: knownLid }])
-              ).catch(() => {});
+            const expandedCandidateJids: string[] = [targetJid, `${targetPhone}@s.whatsapp.net`];
+            for (const rawLid of candidateLids) {
+              expandedCandidateJids.push(rawLid);
+              const bareUser = rawLid.split(':')[0].split('@')[0];
+              if (bareUser) {
+                expandedCandidateJids.push(`${bareUser}@lid`, `${bareUser}@hosted.lid`);
+              }
             }
 
-            try {
-              await withTimeout(
-                Promise.resolve((senderSock as any).updateBlockStatus(targetJid, 'block')),
-                6000,
-                `Post-send block timed out for +${targetPhone}`
-              );
-              blockedAfterSend = true;
-            } catch (blockErr: any) {
-              // If Baileys lacked PN->LID mapping for `block`, resolve LID via direct USync/other sockets and retry
-              let resolvedLidForBlock = knownLid;
-              if (!resolvedLidForBlock && typeof (senderSock as any).query === 'function') {
-                const usyncRes = await this.queryTargetLidViaUSync(senderSock, targetPhone);
-                if (usyncRes?.lid) resolvedLidForBlock = usyncRes.lid;
-              }
-              if (!resolvedLidForBlock) {
-                resolvedLidForBlock = (await this.resolveTargetLidBestEffort(targetJid, targetPhone, senderSock)) || '';
-              }
-              if (resolvedLidForBlock) {
-                resolvedLidForPostSend = resolvedLidForBlock;
-              }
-              if (resolvedLidForBlock && lidMapping && typeof lidMapping.storeLIDPNMappings === 'function') {
-                await Promise.resolve(
-                  lidMapping.storeLIDPNMappings([{ pn: targetJid, lid: resolvedLidForBlock }])
-                ).catch(() => {});
-              }
+            let unblockedBeforeSend = false;
+            const blockedMatch = findBlockedTargetJid(
+              senderBlocklist,
+              targetPhone,
+              expandedCandidateJids,
+              blocklistAliases
+            );
 
+            if (blockedMatch && typeof (senderSock as any).updateBlockStatus === 'function') {
               try {
                 await withTimeout(
-                  Promise.resolve((senderSock as any).updateBlockStatus(targetJid, 'block')),
-                  6000,
-                  `Post-send block retry timed out for +${targetPhone}`
+                  Promise.resolve((senderSock as any).updateBlockStatus(blockedMatch, 'unblock')),
+                  SENDER_BROADCAST_FAST_TIMINGS.unblockTimeoutMs,
+                  `Unblock timed out for +${targetPhone}`
                 );
-                blockedAfterSend = true;
-              } catch (retryBlockErr: any) {
-                const lidBlockTarget = resolvedLidForBlock || blockedMatch || '';
-                if (lidBlockTarget && lidBlockTarget.toLowerCase() !== targetJid.toLowerCase()) {
+                unblockedBeforeSend = true;
+                this.addLog(
+                  `Auto-unblocked +${targetPhone} (${blockedMatch}) on sender +${senderPhone} before sending message`,
+                  'info'
+                );
+                await new Promise((r) => setTimeout(r, SENDER_BROADCAST_FAST_TIMINGS.unblockSettleMs));
+              } catch (unblockErr: any) {
+                if (blockedMatch.toLowerCase() !== targetJid.toLowerCase()) {
                   try {
                     await withTimeout(
-                      Promise.resolve((senderSock as any).updateBlockStatus(lidBlockTarget, 'block')),
-                      6000,
-                      `Post-send LID block timed out for +${targetPhone}`
+                      Promise.resolve((senderSock as any).updateBlockStatus(targetJid, 'unblock')),
+                      SENDER_BROADCAST_FAST_TIMINGS.unblockTimeoutMs,
+                      `Unblock fallback timed out for +${targetPhone}`
                     );
-                    blockedAfterSend = true;
-                  } catch (lidErr: any) {
+                    unblockedBeforeSend = true;
                     this.addLog(
-                      `Post-send block warning for +${targetPhone} on +${senderPhone}: ${
-                        lidErr?.message || retryBlockErr?.message || blockErr?.message || 'failed'
+                      `Auto-unblocked +${targetPhone} via JID on sender +${senderPhone} before sending message`,
+                      'info'
+                    );
+                    await new Promise((r) =>
+                      setTimeout(r, SENDER_BROADCAST_FAST_TIMINGS.unblockSettleMs)
+                    );
+                  } catch (fallbackUnblockErr: any) {
+                    this.addLog(
+                      `Auto-unblock attempt for +${targetPhone} on +${senderPhone} warning: ${
+                        fallbackUnblockErr?.message || unblockErr?.message || 'failed'
                       }`,
                       'warn'
                     );
                   }
                 } else {
                   this.addLog(
-                    `Post-send block warning for +${targetPhone} on +${senderPhone}: ${
-                      retryBlockErr?.message || blockErr?.message || 'failed'
+                    `Auto-unblock attempt for +${targetPhone} on +${senderPhone} warning: ${
+                      unblockErr?.message || 'failed'
                     }`,
                     'warn'
                   );
                 }
               }
-            }
-
-            if (blockedAfterSend) {
-              const trackedJid = resolvedLidForPostSend || targetJid;
-              if (!senderBlocklist.includes(trackedJid)) {
-                senderBlocklist.push(trackedJid);
-              }
-              this.addLog(
-                `Auto-blocked +${targetPhone} on sender +${senderPhone} after sending message`,
-                'info'
-              );
-            }
-          }
-
-          let chatDeletedAfterSend = false;
-          if (shouldDeleteChatAfterSend && typeof (senderSock as any).chatModify === 'function') {
-            await new Promise((r) => setTimeout(r, shouldBlockAfterSend ? 450 : 600));
-            const deletePayloads = buildDeleteChatPayloads({
-              sentKeyRemoteJid: sentResult?.key?.remoteJid,
-              targetJid,
-              candidateLids: [resolvedLidForPostSend, ...candidateLids, blockedMatch],
-              messageId: msgId,
-              fromMe: typeof sentResult?.key?.fromMe === 'boolean' ? sentResult.key.fromMe : true,
-              messageTimestamp: sentResult?.messageTimestamp,
-            });
-            let lastDeleteErr: any = null;
-            for (const delTarget of deletePayloads) {
+            } else if (
+              !blockedMatch &&
+              typeof (senderSock as any).updateBlockStatus === 'function' &&
+              (blocklistFetchFailed || (lidEntriesInBlocklist.length > 0 && candidateLids.size === 0))
+            ) {
+              const unblockTarget = Array.from(candidateLids)[0] || targetJid;
               try {
                 await withTimeout(
-                  Promise.resolve((senderSock as any).chatModify(delTarget.mod, delTarget.chatJid)),
-                  6000,
-                  `Delete chat timed out for +${targetPhone}`
+                  Promise.resolve((senderSock as any).updateBlockStatus(unblockTarget, 'unblock')),
+                  SENDER_BROADCAST_FAST_TIMINGS.unblockTimeoutMs,
+                  `Unblock verify timed out for +${targetPhone}`
                 );
-                chatDeletedAfterSend = true;
-              } catch (delErr: any) {
-                lastDeleteErr = delErr;
+                await new Promise((r) => setTimeout(r, SENDER_BROADCAST_FAST_TIMINGS.unblockSettleMs));
+                if (typeof (senderSock as any).fetchBlocklist === 'function' && !blocklistFetchFailed) {
+                  const afterList = await withTimeout<any>(
+                    Promise.resolve((senderSock as any).fetchBlocklist()),
+                    SENDER_BROADCAST_FAST_TIMINGS.blocklistTimeoutMs,
+                    'fetchBlocklist verify'
+                  ).catch(() => null);
+                  if (Array.isArray(afterList) && afterList.length < senderBlocklist.length) {
+                    unblockedBeforeSend = true;
+                    this.addLog(
+                      `Auto-unblocked +${targetPhone} on sender +${senderPhone} before sending message`,
+                      'info'
+                    );
+                  }
+                }
+              } catch {
+                // Target may not have been blocked or LID couldn't be resolved
               }
             }
-            if (chatDeletedAfterSend) {
-              this.addLog(
-                `Deleted chat with +${targetPhone} on sender +${senderPhone} after blocking`,
-                'info'
-              );
-            } else if (lastDeleteErr) {
-              this.addLog(
-                `Post-block chat delete warning for +${targetPhone} on +${senderPhone}: ${
-                  lastDeleteErr?.message || 'failed'
-                }`,
-                'warn'
-              );
+
+            try {
+              let sentResult: any;
+              let sentCount = 0;
+              let partialError: string | undefined;
+
+              for (let rIdx = 0; rIdx < repeatCount; rIdx++) {
+                try {
+                  const attemptResult = await withTimeout(
+                    senderSock.sendMessage(targetJid, { text: validated.message }),
+                    SENDER_BROADCAST_FAST_TIMINGS.sendMessageTimeoutMs,
+                    `Send timed out from +${senderPhone} to +${targetPhone}`
+                  );
+                  sentResult = attemptResult;
+                  sentCount += 1;
+                  if (attemptResult?.key?.id) {
+                    this.botSentMessageIds.add(attemptResult.key.id);
+                  }
+                  this.lastActivityAt = Date.now();
+                } catch (sendErr: any) {
+                  const errMsg = String(sendErr?.message || '');
+                  if (
+                    rIdx === 0 &&
+                    !unblockedBeforeSend &&
+                    typeof (senderSock as any).updateBlockStatus === 'function' &&
+                    /block|not-allowed|forbidden|403|405/i.test(errMsg)
+                  ) {
+                    const retryUnblockTarget = Array.from(candidateLids)[0] || targetJid;
+                    await withTimeout(
+                      Promise.resolve(
+                        (senderSock as any).updateBlockStatus(retryUnblockTarget, 'unblock')
+                      ),
+                      SENDER_BROADCAST_FAST_TIMINGS.unblockTimeoutMs,
+                      `Unblock retry timed out for +${targetPhone}`
+                    ).catch(() => {});
+                    unblockedBeforeSend = true;
+                    await new Promise((r) =>
+                      setTimeout(r, SENDER_BROADCAST_FAST_TIMINGS.unblockSettleMs)
+                    );
+                    const retryResult = await withTimeout(
+                      senderSock.sendMessage(targetJid, { text: validated.message }),
+                      SENDER_BROADCAST_FAST_TIMINGS.sendMessageTimeoutMs,
+                      `Send timed out from +${senderPhone} to +${targetPhone}`
+                    );
+                    sentResult = retryResult;
+                    sentCount += 1;
+                    if (retryResult?.key?.id) {
+                      this.botSentMessageIds.add(retryResult.key.id);
+                    }
+                    this.lastActivityAt = Date.now();
+                  } else if (sentCount > 0) {
+                    partialError = errMsg || 'WhatsApp send interrupted';
+                    break;
+                  } else {
+                    throw sendErr;
+                  }
+                }
+
+                if (rIdx < repeatCount - 1 && SENDER_BROADCAST_FAST_TIMINGS.repeatDelayMs > 0) {
+                  await new Promise((r) => setTimeout(r, SENDER_BROADCAST_FAST_TIMINGS.repeatDelayMs));
+                }
+              }
+
+              const msgId = sentResult?.key?.id || `sender_bc_${Date.now()}_${tIdx}`;
+
+              let reportedBeforeBlock = false;
+              let resolvedLidForPostSend = Array.from(candidateLids)[0] || '';
+
+              // Report target number 1 time (best-effort across WhatsApp w:spam formats) BEFORE blocking
+              if (
+                shouldReportAfterSend &&
+                sentResult?.key?.id &&
+                typeof (senderSock as any).query === 'function'
+              ) {
+                if (SENDER_BROADCAST_FAST_TIMINGS.reportSettleMs > 0) {
+                  await new Promise((r) =>
+                    setTimeout(r, SENDER_BROADCAST_FAST_TIMINGS.reportSettleMs)
+                  );
+                }
+                const reportDeadline =
+                  Date.now() + SENDER_BROADCAST_FAST_TIMINGS.reportTotalBudgetMs;
+                const generateTag = (idx: number): string => {
+                  try {
+                    if (typeof (senderSock as any).generateMessageTag === 'function') {
+                      const tag = (senderSock as any).generateMessageTag();
+                      if (typeof tag === 'string' && tag.trim()) return tag.trim();
+                    }
+                  } catch {}
+                  return `spam-${Date.now()}-${idx}`;
+                };
+
+                const tryReportPayloads = async (
+                  payloads: ReturnType<typeof buildSpamReportIqPayloads>
+                ): Promise<boolean> => {
+                  for (const item of payloads) {
+                    const remainingBudget = reportDeadline - Date.now();
+                    if (remainingBudget <= 120) break;
+                    try {
+                      const resp = await withTimeout<any>(
+                        Promise.resolve((senderSock as any).query(item.iq)),
+                        Math.min(
+                          SENDER_BROADCAST_FAST_TIMINGS.reportPerFormatTimeoutMs,
+                          remainingBudget
+                        ),
+                        `Spam report (${item.format}) timed out for +${targetPhone}`
+                      );
+                      if (resp?.attrs?.type === 'error') {
+                        continue;
+                      }
+                      return true;
+                    } catch {
+                      // Try next spam IQ format within remaining time budget
+                    }
+                  }
+                  return false;
+                };
+
+                const initialPayloads = buildSpamReportIqPayloads({
+                  targetJid,
+                  candidateLids: [resolvedLidForPostSend, ...candidateLids, blockedMatch],
+                  messageId: sentResult.key.id,
+                  messageTimestamp: sentResult?.messageTimestamp,
+                  generateId: generateTag,
+                });
+
+                reportedBeforeBlock = await tryReportPayloads(initialPayloads);
+
+                if (
+                  !reportedBeforeBlock &&
+                  !resolvedLidForPostSend &&
+                  Date.now() < reportDeadline - 250
+                ) {
+                  let onDemandLid = '';
+                  if (lidMapping && typeof lidMapping.getLIDForPN === 'function') {
+                    onDemandLid =
+                      (await withTimeout<any>(
+                        Promise.resolve(lidMapping.getLIDForPN(targetJid)),
+                        900,
+                        'report getLIDForPN'
+                      ).catch(() => '')) || '';
+                  }
+                  if (!onDemandLid && Date.now() < reportDeadline - 250) {
+                    const usyncRes = await this.queryTargetLidViaUSync(senderSock, targetPhone, 1000);
+                    if (usyncRes?.lid) onDemandLid = usyncRes.lid;
+                  }
+                  if (!onDemandLid && Date.now() < reportDeadline - 250) {
+                    onDemandLid =
+                      (await this.resolveTargetLidBestEffort(targetJid, targetPhone, senderSock)) ||
+                      '';
+                  }
+                  if (onDemandLid && onDemandLid.includes('@')) {
+                    resolvedLidForPostSend = onDemandLid.trim();
+                    candidateLids.add(resolvedLidForPostSend);
+                    const lidOnlyPayloads = buildSpamReportIqPayloads({
+                      targetJid,
+                      candidateLids: [resolvedLidForPostSend],
+                      messageId: sentResult.key.id,
+                      messageTimestamp: sentResult?.messageTimestamp,
+                      generateId: generateTag,
+                    }).filter((p) => p.format === 'lid_item_type_spam');
+                    if (lidOnlyPayloads.length > 0 && Date.now() < reportDeadline - 120) {
+                      reportedBeforeBlock = await tryReportPayloads(lidOnlyPayloads);
+                    }
+                  }
+                }
+
+                if (reportedBeforeBlock) {
+                  this.addLog(
+                    `Reported +${targetPhone} (1x) on sender +${senderPhone} before blocking`,
+                    'info'
+                  );
+                } else {
+                  this.addLog(
+                    `Spam report warning for +${targetPhone} on +${senderPhone}: WhatsApp rejected or ignored report IQ (continuing to block/delete)`,
+                    'warn'
+                  );
+                }
+              }
+
+              let blockedAfterSend = false;
+              if (shouldBlockAfterSend && typeof (senderSock as any).updateBlockStatus === 'function') {
+                if (SENDER_BROADCAST_FAST_TIMINGS.blockSettleMs > 0) {
+                  await new Promise((r) => setTimeout(r, SENDER_BROADCAST_FAST_TIMINGS.blockSettleMs));
+                }
+                const knownLid = resolvedLidForPostSend;
+                if (knownLid && lidMapping && typeof lidMapping.storeLIDPNMappings === 'function') {
+                  await Promise.resolve(
+                    lidMapping.storeLIDPNMappings([{ pn: targetJid, lid: knownLid }])
+                  ).catch(() => {});
+                }
+
+                try {
+                  await withTimeout(
+                    Promise.resolve((senderSock as any).updateBlockStatus(targetJid, 'block')),
+                    SENDER_BROADCAST_FAST_TIMINGS.blockTimeoutMs,
+                    `Post-send block timed out for +${targetPhone}`
+                  );
+                  blockedAfterSend = true;
+                } catch (blockErr: any) {
+                  let resolvedLidForBlock = knownLid;
+                  if (!resolvedLidForBlock && typeof (senderSock as any).query === 'function') {
+                    const usyncRes = await this.queryTargetLidViaUSync(
+                      senderSock,
+                      targetPhone,
+                      SENDER_BROADCAST_FAST_TIMINGS.usyncTimeoutMs
+                    );
+                    if (usyncRes?.lid) resolvedLidForBlock = usyncRes.lid;
+                  }
+                  if (!resolvedLidForBlock) {
+                    resolvedLidForBlock =
+                      (await this.resolveTargetLidBestEffort(targetJid, targetPhone, senderSock)) ||
+                      '';
+                  }
+                  if (resolvedLidForBlock) {
+                    resolvedLidForPostSend = resolvedLidForBlock;
+                  }
+                  if (
+                    resolvedLidForBlock &&
+                    lidMapping &&
+                    typeof lidMapping.storeLIDPNMappings === 'function'
+                  ) {
+                    await Promise.resolve(
+                      lidMapping.storeLIDPNMappings([{ pn: targetJid, lid: resolvedLidForBlock }])
+                    ).catch(() => {});
+                  }
+
+                  try {
+                    await withTimeout(
+                      Promise.resolve((senderSock as any).updateBlockStatus(targetJid, 'block')),
+                      SENDER_BROADCAST_FAST_TIMINGS.blockTimeoutMs,
+                      `Post-send block retry timed out for +${targetPhone}`
+                    );
+                    blockedAfterSend = true;
+                  } catch (retryBlockErr: any) {
+                    const lidBlockTarget = resolvedLidForBlock || blockedMatch || '';
+                    if (lidBlockTarget && lidBlockTarget.toLowerCase() !== targetJid.toLowerCase()) {
+                      try {
+                        await withTimeout(
+                          Promise.resolve(
+                            (senderSock as any).updateBlockStatus(lidBlockTarget, 'block')
+                          ),
+                          SENDER_BROADCAST_FAST_TIMINGS.blockTimeoutMs,
+                          `Post-send LID block timed out for +${targetPhone}`
+                        );
+                        blockedAfterSend = true;
+                      } catch (lidErr: any) {
+                        this.addLog(
+                          `Post-send block warning for +${targetPhone} on +${senderPhone}: ${
+                            lidErr?.message || retryBlockErr?.message || blockErr?.message || 'failed'
+                          }`,
+                          'warn'
+                        );
+                      }
+                    } else {
+                      this.addLog(
+                        `Post-send block warning for +${targetPhone} on +${senderPhone}: ${
+                          retryBlockErr?.message || blockErr?.message || 'failed'
+                        }`,
+                        'warn'
+                      );
+                    }
+                  }
+                }
+
+                if (blockedAfterSend) {
+                  this.addLog(
+                    `Auto-blocked +${targetPhone} on sender +${senderPhone} after sending message`,
+                    'info'
+                  );
+                }
+              }
+
+              let chatDeletedAfterSend = false;
+              if (shouldDeleteChatAfterSend && typeof (senderSock as any).chatModify === 'function') {
+                if (SENDER_BROADCAST_FAST_TIMINGS.deleteSettleMs > 0) {
+                  await new Promise((r) => setTimeout(r, SENDER_BROADCAST_FAST_TIMINGS.deleteSettleMs));
+                }
+                const deletePayloads = buildDeleteChatPayloads({
+                  sentKeyRemoteJid: sentResult?.key?.remoteJid,
+                  targetJid,
+                  candidateLids: [resolvedLidForPostSend, ...candidateLids, blockedMatch],
+                  messageId: msgId,
+                  fromMe: typeof sentResult?.key?.fromMe === 'boolean' ? sentResult.key.fromMe : true,
+                  messageTimestamp: sentResult?.messageTimestamp,
+                });
+                let lastDeleteErr: any = null;
+                const delResults = await Promise.allSettled(
+                  deletePayloads.map((delTarget) =>
+                    withTimeout(
+                      Promise.resolve(
+                        (senderSock as any).chatModify(delTarget.mod, delTarget.chatJid)
+                      ),
+                      SENDER_BROADCAST_FAST_TIMINGS.deleteTimeoutMs,
+                      `Delete chat timed out for +${targetPhone}`
+                    )
+                  )
+                );
+                for (const dr of delResults) {
+                  if (dr.status === 'fulfilled') {
+                    chatDeletedAfterSend = true;
+                  } else {
+                    lastDeleteErr = dr.reason;
+                  }
+                }
+                if (chatDeletedAfterSend) {
+                  this.addLog(
+                    `Deleted chat with +${targetPhone} on sender +${senderPhone} after blocking`,
+                    'info'
+                  );
+                } else if (lastDeleteErr) {
+                  this.addLog(
+                    `Post-block chat delete warning for +${targetPhone} on +${senderPhone}: ${
+                      lastDeleteErr?.message || 'failed'
+                    }`,
+                    'warn'
+                  );
+                }
+              }
+
+              return {
+                senderPhone,
+                targetPhone,
+                targetJid,
+                ok: true,
+                repeatCount,
+                sentCount,
+                ...(unblockedBeforeSend ? { unblocked: true } : {}),
+                ...(reportedBeforeBlock ? { reportedBeforeBlock: true } : {}),
+                ...(blockedAfterSend ? { blockedAfterSend: true } : {}),
+                ...(chatDeletedAfterSend ? { chatDeletedAfterSend: true } : {}),
+                messageId: msgId,
+                serverName: serverLabel,
+                ...(partialError ? { error: partialError } : {}),
+              };
+            } catch (err: any) {
+              return {
+                senderPhone,
+                targetPhone,
+                targetJid,
+                ok: false,
+                repeatCount,
+                sentCount: 0,
+                ...(unblockedBeforeSend ? { unblocked: true } : {}),
+                serverName: serverLabel,
+                error: err?.message || 'WhatsApp send failed',
+              };
             }
           }
+        );
 
-          deliveries.push({
-            senderPhone,
-            targetPhone,
-            targetJid,
-            ok: true,
-            repeatCount,
-            sentCount,
-            ...(unblockedBeforeSend ? { unblocked: true } : {}),
-            ...(reportedBeforeBlock ? { reportedBeforeBlock: true } : {}),
-            ...(blockedAfterSend ? { blockedAfterSend: true } : {}),
-            ...(chatDeletedAfterSend ? { chatDeletedAfterSend: true } : {}),
-            messageId: msgId,
-            serverName: serverLabel,
-            ...(partialError ? { error: partialError } : {}),
-          });
-        } catch (err: any) {
-          deliveries.push({
-            senderPhone,
-            targetPhone,
-            targetJid,
-            ok: false,
-            repeatCount,
-            sentCount: 0,
-            ...(unblockedBeforeSend ? { unblocked: true } : {}),
-            serverName: serverLabel,
-            error: err?.message || 'WhatsApp send failed',
-          });
-        }
+        return {
+          handled: true as const,
+          senderPhone,
+          deliveries: targetDeliveries,
+        };
+      }
+    );
 
-        if (tIdx < validated.targetPhones.length - 1 || handledSenders.length < validated.senderPhones.length) {
-          await new Promise((r) => setTimeout(r, 250));
-        }
+    const handledSenders: string[] = [];
+    const missingSenders: string[] = [];
+    const deliveries: BroadcastDeliveryItem[] = [];
+    for (const sr of senderResults) {
+      if (sr.handled) {
+        handledSenders.push(sr.senderPhone);
+        deliveries.push(...sr.deliveries);
+      } else {
+        missingSenders.push(sr.senderPhone);
       }
     }
 
@@ -18904,7 +19014,8 @@ class WhatsAppService {
    */
   private async queryTargetLidViaUSync(
     sock: WASocket,
-    targetPhone: string
+    targetPhone: string,
+    timeoutMs: number = SENDER_BROADCAST_FAST_TIMINGS.usyncTimeoutMs
   ): Promise<{ jid?: string; lid?: string } | null> {
     if (!sock || typeof (sock as any).query !== 'function') return null;
     const digits = String(targetPhone || '').replace(/\D/g, '');
@@ -18962,7 +19073,7 @@ class WhatsAppService {
             ],
           })
         ),
-        4500,
+        timeoutMs,
         'USync LID query'
       );
 
@@ -18989,7 +19100,7 @@ class WhatsAppService {
   }
 
   /**
-   * Resolves a target phone number's @lid using any open local WhatsApp socket on this server.
+   * Resolves a target phone number's @lid concurrently using open local WhatsApp sockets on this server.
    */
   public async resolveTargetLidBestEffort(
     targetJid: string,
@@ -19002,23 +19113,35 @@ class WhatsAppService {
         sockets.push(item.sock);
       }
     }
-    for (const sock of sockets.slice(0, 4)) {
-      const lm = (sock as any)?.signalRepository?.lidMapping;
-      if (lm && typeof lm.getLIDForPN === 'function') {
-        try {
-          const lid = await withTimeout<any>(
-            Promise.resolve(lm.getLIDForPN(targetJid)),
-            3000,
-            'fallback getLIDForPN'
-          );
-          if (typeof lid === 'string' && lid.includes('@')) {
-            return lid.trim();
-          }
-        } catch {}
-      }
-      const usync = await this.queryTargetLidViaUSync(sock, targetPhone);
-      if (usync?.lid) {
-        return usync.lid;
+    const candidates = sockets.slice(0, 3);
+    if (candidates.length === 0) return null;
+
+    const results = await Promise.allSettled(
+      candidates.map(async (sock) => {
+        const lm = (sock as any)?.signalRepository?.lidMapping;
+        if (lm && typeof lm.getLIDForPN === 'function') {
+          try {
+            const lid = await withTimeout<any>(
+              Promise.resolve(lm.getLIDForPN(targetJid)),
+              1000,
+              'fallback getLIDForPN'
+            );
+            if (typeof lid === 'string' && lid.includes('@')) {
+              return lid.trim();
+            }
+          } catch {}
+        }
+        const usync = await this.queryTargetLidViaUSync(sock, targetPhone, 1500);
+        if (usync?.lid) {
+          return usync.lid;
+        }
+        return null;
+      })
+    );
+
+    for (const r of results) {
+      if (r.status === 'fulfilled' && r.value) {
+        return r.value;
       }
     }
     return null;

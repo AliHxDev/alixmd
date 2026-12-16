@@ -4071,27 +4071,34 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
   const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
 
   try {
-    // 1. Dispatch locally for any selected connected users hosted on Server 1 (Primary)
-    const localRes = await whatsappService.sendBroadcastFromSelectedSessions(
-      validated.senderPhones,
-      validated.targetPhones,
-      validated.message,
-      {
-        serverName: 'Server 1 (Primary)',
-        reportAfterSend: shouldReportAfterSend,
-        blockAfterSend: shouldBlockAfterSend,
-        deleteChatAfterSend: shouldDeleteChatAfterSend,
-        repeatCount: validated.repeatCount,
-      }
-    );
+    // 1. Partition locally connected Server 1 senders synchronously so primary and worker servers dispatch concurrently
+    const localMatchedSet = new Set<string>(whatsappService.findLocalSenderPhones(validated.senderPhones));
+    const localSenders = validated.senderPhones.filter((p) => localMatchedSet.has(p));
+    const initialRemoteSenders = validated.senderPhones.filter((p) => !localMatchedSet.has(p));
 
-    const allDeliveries: BroadcastDeliveryItem[] = [...localRes.deliveries];
-    const handledSenderSet = new Set<string>(localRes.handledSenders);
-    let remainingSenders = validated.senderPhones.filter((p) => !handledSenderSet.has(p));
-    const workerErrors: string[] = [];
+    const localPromise =
+      localSenders.length > 0
+        ? whatsappService.sendBroadcastFromSelectedSessions(
+            localSenders,
+            validated.targetPhones,
+            validated.message,
+            {
+              serverName: 'Server 1 (Primary)',
+              reportAfterSend: shouldReportAfterSend,
+              blockAfterSend: shouldBlockAfterSend,
+              deleteChatAfterSend: shouldDeleteChatAfterSend,
+              repeatCount: validated.repeatCount,
+            }
+          )
+        : Promise.resolve({ handledSenders: [] as string[], missingSenders: [] as string[], deliveries: [] as BroadcastDeliveryItem[] });
 
-    // 2. Forward remaining selected senders to ALL authorized cluster worker servers
-    if (remainingSenders.length > 0) {
+    // Prepare worker routing metadata synchronously (never block sending on cluster health probing)
+    let workerNameByUrl = new Map<string, string>();
+    let candidateWorkers: string[] = [];
+    const hintedBatches = new Map<string, string[]>();
+    const attemptedWorkersForAll = new Set<string>();
+
+    if (initialRemoteSenders.length > 0 || localSenders.length < validated.senderPhones.length) {
       const settings = botDb.getSettings();
       const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
       const selfOrigin = resolvePrimaryPublicUrl();
@@ -4103,7 +4110,7 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
       ]);
 
       const configuredWorkers = parseClusterWorkerUrls(rawWorkers || '', selfOrigin);
-      const workerNameByUrl = new Map<string, string>();
+      workerNameByUrl = new Map<string, string>();
       configuredWorkers.forEach((u, idx) => {
         const clean = normalizeWorkerBaseUrl(u);
         if (clean) {
@@ -4121,7 +4128,7 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
 
       const preferredUrls: Array<string | null | undefined> = [];
       const senderHintMap = new Map<string, string>();
-      for (const sp of remainingSenders) {
+      for (const sp of initialRemoteSenders) {
         const cachedHint = clusterBalancer.findCachedWorkerUrlForPhone(sp);
         const reqHint =
           senderWorkerHints &&
@@ -4138,12 +4145,12 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
         }
       }
 
-      // Warm probe cache gently so any offline/newly added workers also update status
+      // Refresh worker probe cache in the background without delaying dispatch
       if (rawWorkers) {
-        await clusterBalancer.getOrProbeWorkers(rawWorkers, selfOrigin, false, 15_000).catch(() => []);
+        void clusterBalancer.getOrProbeWorkers(rawWorkers, selfOrigin, false, 15_000).catch(() => []);
       }
 
-      const candidateWorkers = collectAuthorizedCandidateWorkerUrls({
+      candidateWorkers = collectAuthorizedCandidateWorkerUrls({
         authorizedWorkerUrls: authorizedPool,
         preferredUrls,
         selfAliases,
@@ -4154,9 +4161,7 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
         authorizedByLower.set(cw.toLowerCase(), cw);
       }
 
-      // Phase 2A: Dispatch hinted workers in parallel so multi-server broadcasts complete rapidly
-      const hintedBatches = new Map<string, string[]>();
-      for (const sp of remainingSenders) {
+      for (const sp of initialRemoteSenders) {
         const hintKey = senderHintMap.get(sp);
         const authorizedWorkerUrl = hintKey ? authorizedByLower.get(hintKey) : undefined;
         if (authorizedWorkerUrl) {
@@ -4165,18 +4170,76 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
           hintedBatches.set(authorizedWorkerUrl, batch);
         }
       }
+    }
 
-      const attemptedWorkersForAll = new Set<string>();
-      if (hintedBatches.size > 0) {
-        const batchResults = await Promise.all(
-          Array.from(hintedBatches.entries()).map(async ([workerUrl, batchSenders]) => {
+    // Phase 2A: Dispatch hinted workers in parallel at the exact same time as Server 1 local sends
+    const hintedPromise =
+      hintedBatches.size > 0
+        ? Promise.all(
+            Array.from(hintedBatches.entries()).map(async ([workerUrl, batchSenders]) => {
+              const workerName =
+                workerNameByUrl.get(workerUrl.toLowerCase()) ||
+                `Worker (${workerUrl.replace(/^https?:\/\//i, '')})`;
+              const forwarded = await clusterBalancer.forwardSenderBroadcastToWorker({
+                workerUrl,
+                workerName,
+                senderPhones: batchSenders,
+                targetPhones: validated.targetPhones,
+                message: validated.message,
+                repeatCount: validated.repeatCount,
+                reportAfterSend: shouldReportAfterSend,
+                blockAfterSend: shouldBlockAfterSend,
+                deleteChatAfterSend: shouldDeleteChatAfterSend,
+                resolveTargetLid: (tj, tp) => whatsappService.resolveTargetLidBestEffort(tj, tp),
+              });
+              return { workerUrl, workerName, batchSenders, forwarded };
+            })
+          )
+        : Promise.resolve([]);
+
+    const [localRes, hintedResults] = await Promise.all([localPromise, hintedPromise]);
+
+    const allDeliveries: BroadcastDeliveryItem[] = [...localRes.deliveries];
+    const handledSenderSet = new Set<string>(localRes.handledSenders);
+    const workerErrors: string[] = [];
+
+    for (const { workerUrl, workerName, batchSenders, forwarded } of hintedResults) {
+      if (initialRemoteSenders.length > 0 && batchSenders.length === initialRemoteSenders.length) {
+        attemptedWorkersForAll.add(workerUrl.toLowerCase());
+      }
+      if (forwarded.handledSenders.length > 0) {
+        for (const hs of forwarded.handledSenders) {
+          handledSenderSet.add(hs);
+        }
+        allDeliveries.push(...forwarded.deliveries);
+      } else if (forwarded.error) {
+        workerErrors.push(`${workerName}: ${forwarded.error}`);
+      }
+    }
+
+    let remainingSenders = validated.senderPhones.filter((p) => !handledSenderSet.has(p));
+
+    // Phase 2B: Probe remaining candidate workers IN PARALLEL for any senders not handled yet
+    if (remainingSenders.length > 0 && candidateWorkers.length > 0) {
+      const fallbackJobs = candidateWorkers
+        .filter((workerUrl) => !attemptedWorkersForAll.has(workerUrl.toLowerCase()))
+        .map((workerUrl) => {
+          const alreadyAsked = new Set(hintedBatches.get(workerUrl) || []);
+          const sendersToAsk = remainingSenders.filter((sp) => !alreadyAsked.has(sp));
+          return { workerUrl, sendersToAsk };
+        })
+        .filter((job) => job.sendersToAsk.length > 0);
+
+      if (fallbackJobs.length > 0) {
+        const fallbackResults = await Promise.all(
+          fallbackJobs.map(async ({ workerUrl, sendersToAsk }) => {
             const workerName =
               workerNameByUrl.get(workerUrl.toLowerCase()) ||
               `Worker (${workerUrl.replace(/^https?:\/\//i, '')})`;
             const forwarded = await clusterBalancer.forwardSenderBroadcastToWorker({
               workerUrl,
               workerName,
-              senderPhones: batchSenders,
+              senderPhones: sendersToAsk,
               targetPhones: validated.targetPhones,
               message: validated.message,
               repeatCount: validated.repeatCount,
@@ -4185,59 +4248,28 @@ apiRouter.post('/admin/sender-broadcast', requireAdminAuth, async (req: Request,
               deleteChatAfterSend: shouldDeleteChatAfterSend,
               resolveTargetLid: (tj, tp) => whatsappService.resolveTargetLidBestEffort(tj, tp),
             });
-            return { workerUrl, workerName, batchSenders, forwarded };
+            return { workerName, forwarded };
           })
         );
 
-        for (const { workerUrl, workerName, batchSenders, forwarded } of batchResults) {
-          if (batchSenders.length === remainingSenders.length) {
-            attemptedWorkersForAll.add(workerUrl.toLowerCase());
-          }
+        for (const { workerName, forwarded } of fallbackResults) {
           if (forwarded.handledSenders.length > 0) {
-            for (const hs of forwarded.handledSenders) {
+            const newlyHandled = new Set(
+              forwarded.handledSenders.filter((hs) => !handledSenderSet.has(hs))
+            );
+            for (const hs of newlyHandled) {
               handledSenderSet.add(hs);
             }
-            allDeliveries.push(...forwarded.deliveries);
+            for (const del of forwarded.deliveries) {
+              if (newlyHandled.has(del.senderPhone)) {
+                allDeliveries.push(del);
+              }
+            }
           } else if (forwarded.error) {
             workerErrors.push(`${workerName}: ${forwarded.error}`);
           }
         }
-        remainingSenders = remainingSenders.filter((p) => !handledSenderSet.has(p));
-      }
-
-      // Phase 2B: Probe remaining candidate workers for any senders not found on their hinted server
-      for (const workerUrl of candidateWorkers) {
-        if (remainingSenders.length === 0) break;
-        if (attemptedWorkersForAll.has(workerUrl.toLowerCase())) continue;
-        const alreadyAsked = new Set(hintedBatches.get(workerUrl) || []);
-        const sendersToAsk = remainingSenders.filter((sp) => !alreadyAsked.has(sp));
-        if (sendersToAsk.length === 0) continue;
-
-        const workerName =
-          workerNameByUrl.get(workerUrl.toLowerCase()) ||
-          `Worker (${workerUrl.replace(/^https?:\/\//i, '')})`;
-
-        const forwarded = await clusterBalancer.forwardSenderBroadcastToWorker({
-          workerUrl,
-          workerName,
-          senderPhones: sendersToAsk,
-          targetPhones: validated.targetPhones,
-          message: validated.message,
-          repeatCount: validated.repeatCount,
-          reportAfterSend: shouldReportAfterSend,
-          blockAfterSend: shouldBlockAfterSend,
-          deleteChatAfterSend: shouldDeleteChatAfterSend,
-          resolveTargetLid: (tj, tp) => whatsappService.resolveTargetLidBestEffort(tj, tp),
-        });
-        if (forwarded.handledSenders.length > 0) {
-          for (const hs of forwarded.handledSenders) {
-            handledSenderSet.add(hs);
-          }
-          allDeliveries.push(...forwarded.deliveries);
-          remainingSenders = remainingSenders.filter((p) => !handledSenderSet.has(p));
-        } else if (forwarded.error) {
-          workerErrors.push(`${workerName}: ${forwarded.error}`);
-        }
+        remainingSenders = validated.senderPhones.filter((p) => !handledSenderSet.has(p));
       }
     }
 

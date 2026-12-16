@@ -2286,4 +2286,108 @@ test('getOrProbeWorkers coalesces concurrent probes instead of returning Unverif
   }
 });
 
+test('sendBroadcastFromSelectedSessions dispatches multiple senders in parallel and caps hanging w:spam reports', async () => {
+  const { whatsappService } = await import('./whatsapp.ts');
+  const secMap = (whatsappService as any).secondarySessions as Map<string, any>;
+  const senderPhones = ['923007770001', '923007770002', '923007770003', '923007770004'];
+  const eventsBySender = new Map<string, string[]>();
+
+  for (const phone of senderPhones) {
+    const events: string[] = [];
+    eventsBySender.set(phone, events);
+    const mockSock: any = {
+      ws: { readyState: 1, isOpen: true },
+      user: { id: `${phone}:1@s.whatsapp.net` },
+      generateMessageTag: () => `FAST_${phone}`,
+      fetchBlocklist: async () => [],
+      onWhatsApp: async () => [{ exists: true, jid: '923402748529@s.whatsapp.net' }],
+      sendMessage: async (_jid: string) => {
+        await new Promise((r) => setTimeout(r, 90));
+        events.push('send');
+        return {
+          key: { remoteJid: '923402748529@s.whatsapp.net', fromMe: true, id: `MSG_${phone}` },
+          messageTimestamp: 1765830001,
+        };
+      },
+      query: async (iq: any) => {
+        if (iq?.attrs?.xmlns === 'w:spam') {
+          events.push('spam');
+          return { tag: 'iq', attrs: { type: 'result' } };
+        }
+        return { tag: 'iq', attrs: { type: 'result' } };
+      },
+      updateBlockStatus: async (_jid: string, action: string) => {
+        events.push(`block:${action}`);
+      },
+      chatModify: async () => {
+        events.push('delete');
+      },
+    };
+    secMap.set(phone, { sock: mockSock, connectionState: 'open' });
+  }
+
+  try {
+    const startMs = Date.now();
+    const out = await whatsappService.sendBroadcastFromSelectedSessions(
+      senderPhones,
+      ['923402748529'],
+      'Fast parallel check',
+      {
+        repeatCount: 2,
+        reportAfterSend: true,
+        blockAfterSend: true,
+        deleteChatAfterSend: true,
+      }
+    );
+    const elapsedMs = Date.now() - startMs;
+    assert.equal(out.handledSenders.length, 4);
+    assert.equal(out.deliveries.length, 4);
+    assert.ok(out.deliveries.every((d) => d.ok && d.sentCount === 2 && d.reportedBeforeBlock && d.blockedAfterSend && d.chatDeletedAfterSend));
+    // 4 senders x 2 repeats x 90ms would be >720ms serially; concurrent execution must finish well under 550ms
+    assert.ok(elapsedMs < 550, `Expected parallel broadcast < 550ms, took ${elapsedMs}ms`);
+    for (const phone of senderPhones) {
+      assert.deepEqual(eventsBySender.get(phone), ['send', 'send', 'spam', 'block:block', 'delete']);
+    }
+
+    // Also ensure hanging w:spam queries do not stall block + delete
+    const slowPhone = senderPhones[0];
+    const slowSock = secMap.get(slowPhone)!.sock;
+    const pendingMockTimers: ReturnType<typeof setTimeout>[] = [];
+    slowSock.query = () =>
+      new Promise((resolve) => {
+        pendingMockTimers.push(
+          setTimeout(() => resolve({ tag: 'iq', attrs: { type: 'result' } }), 10_000)
+        );
+      });
+    try {
+      const slowStartMs = Date.now();
+      const slowOut = await whatsappService.sendBroadcastFromSelectedSessions(
+        [slowPhone],
+        ['923402748529'],
+        'Hang guard test',
+        {
+          repeatCount: 1,
+          reportAfterSend: true,
+          blockAfterSend: true,
+          deleteChatAfterSend: true,
+        }
+      );
+      const slowElapsedMs = Date.now() - slowStartMs;
+      assert.equal(slowOut.deliveries[0].ok, true);
+      assert.equal(slowOut.deliveries[0].blockedAfterSend, true);
+      assert.equal(slowOut.deliveries[0].chatDeletedAfterSend, true);
+      assert.ok(slowElapsedMs < 3500, `Expected bounded report timeout < 3500ms, took ${slowElapsedMs}ms`);
+    } finally {
+      for (const timer of pendingMockTimers) {
+        clearTimeout(timer);
+      }
+    }
+  } finally {
+    for (const phone of senderPhones) {
+      secMap.delete(phone);
+    }
+  }
+});
+
+
 
