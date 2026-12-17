@@ -1,107 +1,157 @@
-// commands/removebg.js
-const axios = require('axios');
-const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
-const settings = require('../../utils/adapterSettings');
+'use strict';
 
-// ── Remove.bg API key ── (edit settings.js -> removebgApiKey, not here)
-const REMOVEBG_API_KEY = settings.removebgApiKey;
+var axios = require('axios');
+var baileys = require('@whiskeysockets/baileys');
 
-function toSmallCaps(text) {
-    const map = {
-        'a':'ᴀ','b':'ʙ','c':'ᴄ','d':'ᴅ','e':'ᴇ','f':'ғ','g':'ɢ','h':'ʜ','i':'ɪ',
-        'j':'ᴊ','k':'ᴋ','l':'ʟ','m':'ᴍ','n':'ɴ','o':'ᴏ','p':'ᴘ','q':'ǫ','r':'ʀ',
-        's':'s','t':'ᴛ','u':'ᴜ','v':'ᴠ','w':'ᴡ','x':'x','y':'ʏ','z':'ᴢ',
-        'A':'ᴀ','B':'ʙ','C':'ᴄ','D':'ᴅ','E':'ᴇ','F':'ғ','G':'ɢ','H':'ʜ','I':'ɪ',
-        'J':'ᴊ','K':'ᴋ','L':'ʟ','M':'ᴍ','N':'ɴ','O':'ᴏ','P':'ᴘ','Q':'ǫ','R':'ʀ',
-        'S':'s','T':'ᴛ','U':'ᴜ','V':'ᴠ','W':'ᴡ','X':'x','Y':'ʏ','Z':'ᴢ',
-        '0':'𝟬','1':'𝟭','2':'𝟮','3':'𝟯','4':'𝟰','5':'𝟱','6':'𝟲','7':'𝟳','8':'𝟴','9':'𝟵'
-    };
-    return String(text).split('').map(ch => map[ch] || ch).join('');
-}
+var API_URL = 'https://bgninja.com/api/remove';
 
-function box(title, lines) {
-    const top = `╭ׂ┄─̇─̣┄─̇─̣┄─̇─̣┄─̇─̇─̣─̇─̣┈᛭`;
-    const header = `┊   ─̇─̣⚞𝐑𝐀𝐇𝐌𝐀𝐍-𝐌𝐃⚟─̇─̣`;
-    const divider = `┊┄─̇─̣┄─̇─̣┄─̇─̣┄─̇─̇─̣─̇─̣┈᛭`;
-    const body = lines.map(l => `┊• ${l}`).join('\n');
-    const bottom = `╰┄─̇─̣┄─̇─̣┄─̇─̣┄─̇─̇─̣─̇─̣┈᛭`;
-    return [top, header, divider, body, bottom].join('\n');
-}
+module.exports = {
+  name: 'removebg',
+  aliases: ['rmbg', 'nobg', 'bgremove'],
+  category: 'Utility',
+  description: 'Remove background from an image (Free, No API Key)',
+  usage: '.removebg (Reply to an image)',
 
-async function removebgCommand(sock, from, msg, args) {
+  async execute(sock, msg, args, ctx) {
+    var p = '.';
+    if (ctx && ctx.prefix) p = ctx.prefix;
+
+    // 1. Reply Check
+    var msgData = msg.message;
+    var quotedMsg = null;
+
+    if (msgData) {
+      if (msgData.extendedTextMessage && msgData.extendedTextMessage.contextInfo) {
+        quotedMsg = msgData.extendedTextMessage.contextInfo.quotedMessage;
+      } else if (msgData.contextInfo) {
+        quotedMsg = msgData.contextInfo.quotedMessage;
+      }
+    }
+
+    if (!quotedMsg) {
+      await ctx.react('❌');
+      return await ctx.reply('❌ *Usage:* Kisi photo ko reply karke `' + p + 'removebg` likhein.');
+    }
+
+    // 2. Image Check
+    var imageMsg = null;
+    if (quotedMsg.imageMessage) {
+      imageMsg = quotedMsg.imageMessage;
+    } else if (quotedMsg.viewOnceMessageV2 && quotedMsg.viewOnceMessageV2.message && quotedMsg.viewOnceMessageV2.message.imageMessage) {
+      imageMsg = quotedMsg.viewOnceMessageV2.message.imageMessage;
+    }
+
+    if (!imageMsg) {
+      await ctx.react('❌');
+      return await ctx.reply('❌ Yeh koi image nahi hai. Kripya kisi photo ko reply karein.');
+    }
+
+    await ctx.react('⏳');
+    var loadingMsg = await ctx.reply('⏳ *Processing...*\nBackground remove ho raha hai, kripya 10-20 seconds intezar karein.');
+
     try {
-        // ── Accept EITHER a reply to an image OR an image sent directly
-        //    with .removebg as the caption — matches how .nano / .oilpaint
-        //    behave elsewhere in this project. ──
-        const quotedMessage = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-        const imageMsg = quotedMessage?.imageMessage || msg.message?.imageMessage;
+      // 3. Image Download
+      var fakeMessage = {
+        key: {
+          remoteJid: ctx.from,
+          id: msgData.extendedTextMessage.contextInfo.stanzaId,
+          participant: msgData.extendedTextMessage.contextInfo.participant || ctx.from
+        },
+        message: quotedMsg
+      };
 
-        if (!imageMsg) {
-            return await sock.sendMessage(from, {
-                text: box('', [
-                    `❌ ${toSmallCaps('Please reply to an image, or send an image with this as the caption.')}`,
-                    `💡 ${toSmallCaps('Usage')}: .removebg (reply to an image)`,
-                    `💡 ${toSmallCaps('Alias')}: .nobg`
-                ])
-            }, { quoted: msg });
-        }
+      var imageBuffer = await baileys.downloadMediaMessage(
+        fakeMessage,
+        'buffer',
+        {},
+        { logger: console, reuploadRequest: sock.updateMediaMessage }
+      );
 
-        await sock.sendMessage(from, { react: { text: '🎨', key: msg.key } }).catch(() => {});
+      if (!imageBuffer || imageBuffer.length === 0) {
+        throw new Error('Image download failed');
+      }
 
-        // ── Download image ──
-        const stream = await downloadContentFromMessage(imageMsg, 'image');
-        const chunks = [];
-        for await (const chunk of stream) {
-            chunks.push(chunk);
-        }
-        const buffer = Buffer.concat(chunks);
+      // 4. BGNinja API Request (Manual Multipart Form-Data)
+      var boundary = '----WebKitFormBoundary' + Date.now().toString(16);
+      
+      var header = '--' + boundary + '\r\n';
+      header += 'Content-Disposition: form-data; name="file"; filename="image.jpg"\r\n';
+      header += 'Content-Type: image/jpeg\r\n\r\n';
+      var footer = '\r\n--' + boundary + '--\r\n';
 
-        const base64 = buffer.toString('base64');
+      var payloadBuffer = Buffer.concat([
+        Buffer.from(header, 'utf8'),
+        imageBuffer,
+        Buffer.from(footer, 'utf8')
+      ]);
 
-        // ── Call remove.bg API ──
-        const response = await axios.post(
-            'https://api.remove.bg/v1.0/removebg',
-            { image_file_b64: base64, size: 'auto' },
-            {
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-Api-Key': REMOVEBG_API_KEY
-                },
-                responseType: 'arraybuffer',
-                timeout: 30000
-            }
-        );
+      console.log('[RemoveBG] Sending request to BGNinja...');
 
-        const resultBuffer = Buffer.from(response.data);
+      var response = await axios.post(API_URL, payloadBuffer, {
+        headers: {
+          'Content-Type': 'multipart/form-data; boundary=' + boundary,
+          'Content-Length': payloadBuffer.length
+        },
+        responseType: 'arraybuffer',
+        timeout: 60000 // 60 sec timeout
+      });
 
-        // ── Send result ──
-        await sock.sendMessage(from, {
-            image: resultBuffer,
-            caption: box('', [
-                `${toSmallCaps('successfully removed')}`,
-                `${toSmallCaps('Powered by ' + require('../../config').botName + '')}`
-            ])
-        }, { quoted: msg });
+      if (!response.data || response.data.length === 0) {
+        throw new Error('API returned empty response');
+      }
 
-        await sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
+      // 5. Send Result
+      var processedBuffer = Buffer.from(response.data);
+
+      await ctx.react('✅');
+      
+      if (loadingMsg && loadingMsg.key) {
+        await sock.sendMessage(ctx.from, { delete: loadingMsg.key }).catch(function(){});
+      }
+
+      var botName = 'Bot';
+      if (ctx && ctx.botName) botName = ctx.botName;
+
+      await sock.sendMessage(ctx.from, {
+        image: processedBuffer,
+        caption: '✅ *Background Removed!*\n\n⚡ Powered by ' + botName
+      }, { quoted: msg });
 
     } catch (err) {
-        console.error('[removebg] Error:', err.message);
-        let errorMsg = err.message;
-        if (err.code === 'ECONNABORTED') errorMsg = 'Request timed out.';
-        else if (err.response?.status === 402) errorMsg = 'API key invalid or quota exceeded.';
-        else if (err.response?.status === 403) errorMsg = 'API key invalid.';
+      await ctx.react('❌');
+      
+      if (loadingMsg && loadingMsg.key) {
+        await sock.sendMessage(ctx.from, { delete: loadingMsg.key }).catch(function(){});
+      }
 
-        await sock.sendMessage(from, {
-            text: box('', [
-                `❌ ${toSmallCaps('Error')}: ${errorMsg}`,
-                `💡 ${toSmallCaps('Please try again with a valid image.')}`,
-                `⚠️ ${toSmallCaps('Requires a valid remove.bg API key.')}`
-            ])
-        }, { quoted: msg }).catch(() => {});
-        await sock.sendMessage(from, { react: { text: '❌', key: msg.key } }).catch(() => {});
+      // Detailed Error Logging
+      console.log('=== REMOVEBG ERROR ===');
+      console.log('Message:', err.message);
+      if (err.response) {
+        console.log('Status:', err.response.status);
+        // BGNinja errors are JSON, but we requested arraybuffer, so convert back to string to read
+        try {
+          var errorBody = Buffer.from(err.response.data).toString('utf8');
+          console.log('Body:', errorBody);
+        } catch (e) {
+          console.log('Body: (could not parse)');
+        }
+      }
+      console.log('======================');
+
+      var errorMsg = 'Background remove nahi ho saka.';
+      
+      if (err.response && err.response.status === 402) {
+        errorMsg = 'Aaj ki free limit (10 images) khatam ho gayi hai. Kal dobara koshish karein.';
+      } else if (err.response && err.response.status === 413) {
+        errorMsg = 'Image bohot bari hai (99MB se zyada). Choti image try karein.';
+      } else if (err.code === 'ECONNABORTED') {
+        errorMsg = 'Server slow hai (Timeout). Kripya dobara koshish karein.';
+      } else if (err.message && err.message.indexOf('Image download') !== -1) {
+        errorMsg = 'Image download nahi ho saki. Kripya nayi photo bhej kar try karein.';
+      }
+
+      return await ctx.reply('❌ *Error:* ' + errorMsg);
     }
-}
-
-
-module.exports = require('../../utils/adapter').legacy(removebgCommand, {"name":"removebg","aliases":[],"category":"utility","access":"public","sig":"args"});
+  }
+};
