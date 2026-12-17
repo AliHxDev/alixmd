@@ -2506,6 +2506,264 @@ export function shouldReuseActivePairingSession(input: ActivePairingReuseInput):
   return true;
 }
 
+export type SignalDecryptionErrorKind =
+  | 'bad_mac'
+  | 'no_session'
+  | 'invalid_prekey'
+  | 'future_counter'
+  | 'missing_key';
+
+/**
+ * Classifies Baileys / libsignal decryption errors (or CIPHERTEXT messageStubParameters)
+ * so corrupted Signal ratchets & missing prekeys can self-heal while normal duplicate-delivery
+ * `Key used already or never filled` stubs are ignored safely.
+ */
+export function classifySignalDecryptionError(errorOrParams: unknown): SignalDecryptionErrorKind | null {
+  if (!errorOrParams) return null;
+  const text = Array.isArray(errorOrParams)
+    ? errorOrParams.map((item) => String(item ?? '')).join(' ')
+    : typeof errorOrParams === 'string'
+      ? errorOrParams
+      : `${(errorOrParams as any)?.message || ''} ${(errorOrParams as any)?.name || ''} ${String(errorOrParams)}`;
+  const normalized = text.toLowerCase();
+  if (!normalized.trim()) return null;
+
+  // Duplicate delivery / already-decrypted message key — never treat as ratchet corruption
+  if (normalized.includes('key used already or never filled')) {
+    return 'missing_key';
+  }
+  if (
+    normalized.includes('bad mac') ||
+    normalized.includes('invalidmessageexception')
+  ) {
+    return 'bad_mac';
+  }
+  if (
+    normalized.includes('invalid prekey id') ||
+    normalized.includes('missing signedprekey')
+  ) {
+    return 'invalid_prekey';
+  }
+  if (normalized.includes('over 2000 messages into the future')) {
+    return 'future_counter';
+  }
+  if (
+    normalized.includes('no matching sessions') ||
+    normalized.includes('no session record') ||
+    normalized.includes('no sessions available') ||
+    normalized.includes('no session found to decrypt')
+  ) {
+    return 'no_session';
+  }
+  return null;
+}
+
+/**
+ * Converts a WhatsApp JID (`@s.whatsapp.net`, `@lid`, `@hosted`, `@hosted.lid`) into the exact
+ * libsignal session store key(s) used by Baileys v7 (`user.device` / `user_1.device` / etc.).
+ */
+export function jidToCandidateSignalAddressKeys(jid: string | null | undefined): string[] {
+  const clean = String(jid || '').trim();
+  if (!clean || !clean.includes('@')) return [];
+  const [leftPart, serverRaw] = clean.split('@');
+  const server = (serverRaw || '').toLowerCase();
+  if (
+    server !== 's.whatsapp.net' &&
+    server !== 'c.us' &&
+    server !== 'lid' &&
+    server !== 'hosted' &&
+    server !== 'hosted.lid'
+  ) {
+    return [];
+  }
+  const [userRaw, devRaw] = (leftPart || '').split(':');
+  const user = (userRaw || '').trim();
+  if (!user) return [];
+  const device = devRaw !== undefined && devRaw !== '' && /^\d+$/.test(devRaw) ? Number(devRaw) : 0;
+
+  let signalUser = user;
+  if (server === 'lid') {
+    signalUser = `${user}_1`;
+  } else if (server === 'hosted') {
+    signalUser = `${user}_128`;
+  } else if (server === 'hosted.lid') {
+    signalUser = `${user}_129`;
+  }
+
+  const keys = new Set<string>();
+  keys.add(`${signalUser}.${device}`);
+  return Array.from(keys);
+}
+
+/**
+ * Extracts all unique peer JIDs (sender PN, sender LID, alt JIDs) from a failed `CIPHERTEXT`
+ * message stub while excluding group/newsletter/broadcast container JIDs so only the broken
+ * peer Signal ratchet is cleared.
+ */
+export function extractDecryptionFailurePeerJids(msg: any): {
+  peerJids: string[];
+  groupJid: string | null;
+} {
+  const remoteJid = String(msg?.key?.remoteJid || '').trim();
+  const isGroup = remoteJid.endsWith('@g.us');
+  const candidates = [
+    msg?.key?.participant,
+    msg?.participant,
+    msg?.key?.participantAlt,
+    !isGroup ? remoteJid : '',
+    !isGroup ? msg?.key?.remoteJidAlt : '',
+  ];
+
+  const peerJids = new Set<string>();
+  for (const raw of candidates) {
+    const jid = String(raw || '').trim();
+    if (!jid || !jid.includes('@')) continue;
+    const lower = jid.toLowerCase();
+    if (
+      lower.endsWith('@g.us') ||
+      lower.endsWith('@newsletter') ||
+      lower.endsWith('@broadcast') ||
+      lower === 'status@broadcast'
+    ) {
+      continue;
+    }
+    peerJids.add(jid);
+  }
+
+  return {
+    peerJids: Array.from(peerJids),
+    groupJid: isGroup ? remoteJid : null,
+  };
+}
+
+export interface SignalRecoveryDecision {
+  shouldPurgePeerSession: boolean;
+  shouldReplenishPreKeys: boolean;
+  shouldResetSenderKey: boolean;
+  reason: string;
+}
+
+/**
+ * Bounded per-session + per-peer coordinator that triggers clean Signal ratchet purging
+ * and PreKey replenishment with strict cooldowns so Bad MAC / missing-session loops recover
+ * in one retry without disk thrashing or infinite retry storms.
+ */
+export class SignalDecryptionRecovery {
+  private readonly peerCooldownUntil = new Map<string, number>();
+  private readonly preKeyCooldownUntil = new Map<string, number>();
+  private readonly failureHistory = new Map<string, { count: number; firstAt: number }>();
+  private readonly maxEntries: number;
+  private readonly peerCooldownMs: number;
+  private readonly preKeyCooldownMs: number;
+
+  constructor(options?: {
+    maxEntries?: number;
+    peerCooldownMs?: number;
+    preKeyCooldownMs?: number;
+  }) {
+    this.maxEntries = Math.max(32, Math.floor(options?.maxEntries ?? 400));
+    this.peerCooldownMs = Math.max(5_000, Math.floor(options?.peerCooldownMs ?? 45_000));
+    this.preKeyCooldownMs = Math.max(10_000, Math.floor(options?.preKeyCooldownMs ?? 60_000));
+  }
+
+  public evaluateFailure(params: {
+    sessionKey: string;
+    peerKey: string;
+    errorKind: SignalDecryptionErrorKind | null;
+    isGroup?: boolean;
+    now?: number;
+  }): SignalRecoveryDecision {
+    const now = typeof params.now === 'number' && Number.isFinite(params.now) ? params.now : Date.now();
+    const kind = params.errorKind;
+    if (!kind || kind === 'missing_key' || !params.peerKey) {
+      return {
+        shouldPurgePeerSession: false,
+        shouldReplenishPreKeys: false,
+        shouldResetSenderKey: false,
+        reason: 'ignored',
+      };
+    }
+
+    const sessionKey = String(params.sessionKey || 'primary').trim() || 'primary';
+    const compositeKey = `${sessionKey}:${params.peerKey}`;
+
+    const prevHist = this.failureHistory.get(compositeKey);
+    const nextHist =
+      prevHist && now - prevHist.firstAt <= 180_000
+        ? { count: prevHist.count + 1, firstAt: prevHist.firstAt }
+        : { count: 1, firstAt: now };
+    this.failureHistory.set(compositeKey, nextHist);
+
+    let shouldReplenishPreKeys = false;
+    if (kind === 'invalid_prekey') {
+      const preKeyUntil = this.preKeyCooldownUntil.get(sessionKey) ?? 0;
+      if (now >= preKeyUntil) {
+        shouldReplenishPreKeys = true;
+        this.preKeyCooldownUntil.set(sessionKey, now + this.preKeyCooldownMs);
+      }
+    }
+
+    const cooldownUntil = this.peerCooldownUntil.get(compositeKey) ?? 0;
+    const inCooldown = now < cooldownUntil;
+    let shouldPurgePeerSession = false;
+    if (!inCooldown) {
+      // Purge broken Signal ratchet on explicit MAC mismatch, future counter desync, missing prekey,
+      // or no-session errors so the very next retry receipt cleanly re-establishes a fresh pkmsg session.
+      shouldPurgePeerSession = true;
+      this.peerCooldownUntil.set(compositeKey, now + this.peerCooldownMs);
+    }
+
+    const shouldResetSenderKey = Boolean(params.isGroup && shouldPurgePeerSession && (kind === 'bad_mac' || kind === 'no_session' || kind === 'future_counter'));
+
+    if (this.peerCooldownUntil.size > this.maxEntries || this.failureHistory.size > this.maxEntries) {
+      this.prune(now);
+    }
+
+    return {
+      shouldPurgePeerSession,
+      shouldReplenishPreKeys,
+      shouldResetSenderKey,
+      reason: shouldPurgePeerSession
+        ? `purge_${kind}_attempt_${nextHist.count}`
+        : `cooldown_${kind}_attempt_${nextHist.count}`,
+    };
+  }
+
+  public prune(now = Date.now()): void {
+    for (const [k, until] of this.peerCooldownUntil.entries()) {
+      if (now >= until) this.peerCooldownUntil.delete(k);
+    }
+    for (const [k, until] of this.preKeyCooldownUntil.entries()) {
+      if (now >= until) this.preKeyCooldownUntil.delete(k);
+    }
+    for (const [k, hist] of this.failureHistory.entries()) {
+      if (now - hist.firstAt > 180_000) this.failureHistory.delete(k);
+    }
+    while (this.peerCooldownUntil.size > this.maxEntries) {
+      const first = this.peerCooldownUntil.keys().next().value;
+      if (first === undefined) break;
+      this.peerCooldownUntil.delete(first);
+    }
+    while (this.failureHistory.size > this.maxEntries) {
+      const first = this.failureHistory.keys().next().value;
+      if (first === undefined) break;
+      this.failureHistory.delete(first);
+    }
+  }
+
+  public clearSession(sessionKey: string): void {
+    const prefix = `${String(sessionKey || 'primary').trim() || 'primary'}:`;
+    for (const k of this.peerCooldownUntil.keys()) {
+      if (k.startsWith(prefix)) this.peerCooldownUntil.delete(k);
+    }
+    for (const k of this.failureHistory.keys()) {
+      if (k.startsWith(prefix)) this.failureHistory.delete(k);
+    }
+    this.preKeyCooldownUntil.delete(sessionKey);
+  }
+}
+
+
 
 
 

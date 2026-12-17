@@ -481,5 +481,212 @@ if (fs.existsSync(messagesRecvPath)) {
   }
 }
 
+// 7. Patch Baileys Utils/decode-wa-message.js so Bad MAC / "No matching sessions found for message" /
+//    "Invalid PreKey ID" are properly classified as sessionRecordErrors for decryption retry recovery.
+const decodeWaMessagePath = path.resolve(
+  process.cwd(),
+  'node_modules',
+  '@whiskeysockets',
+  'baileys',
+  'lib',
+  'Utils',
+  'decode-wa-message.js'
+);
+
+if (fs.existsSync(decodeWaMessagePath)) {
+  let decodeSrc = fs.readFileSync(decodeWaMessagePath, 'utf-8');
+  if (decodeSrc.includes('__ALIX_SESSION_RETRY_ERRORS__')) {
+    console.log('[patch-baileys-smb] Baileys decode-wa-message sessionRecordErrors patch already applied.');
+  } else {
+    const oldSessionErrCfg = `export const DECRYPTION_RETRY_CONFIG = {
+    maxRetries: 3,
+    baseDelayMs: 100,
+    sessionRecordErrors: ['No session record', 'SessionError: No session record']
+};`;
+    const newSessionErrCfg = `// __ALIX_SESSION_RETRY_ERRORS__
+export const DECRYPTION_RETRY_CONFIG = {
+    maxRetries: 3,
+    baseDelayMs: 100,
+    sessionRecordErrors: [
+        'No session record',
+        'SessionError: No session record',
+        'No matching sessions found for message',
+        'Bad MAC',
+        'Invalid PreKey ID',
+        'Over 2000 messages into the future'
+    ]
+};`;
+    if (decodeSrc.includes(oldSessionErrCfg)) {
+      decodeSrc = decodeSrc.replace(oldSessionErrCfg, newSessionErrCfg);
+      fs.writeFileSync(decodeWaMessagePath, decodeSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys decode-wa-message Bad MAC / session error classification patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected decode-wa-message.js DECRYPTION_RETRY_CONFIG pattern not found; skipping.');
+    }
+  }
+}
+
+// 8. Patch Baileys Socket/messages-recv.js so Bad MAC / "No matching sessions" retries delete
+//    the actual sender's broken PN & LID Signal session (not the @g.us group JID!) and immediately
+//    include fresh <keys> + MAC error code so WhatsApp renegotiates a clean ratchet in 1 retry.
+if (fs.existsSync(messagesRecvPath)) {
+  let recvSrc2 = fs.readFileSync(messagesRecvPath, 'utf-8');
+  if (recvSrc2.includes('__ALIX_BAD_MAC_SESSION_RECREATION__')) {
+    console.log('[patch-baileys-smb] Baileys Bad MAC session recreation patch already applied.');
+  } else {
+    const oldSendRetryHeader = `    const sendRetryRequest = async (node, forceIncludeKeys = false) => {`;
+    const newSendRetryHeader = `    const sendRetryRequest = async (node, forceIncludeKeys = false, errorCodeOverride = undefined) => {`;
+
+    const oldRecreateBlock = `        // Check if we should recreate the session
+        let shouldRecreateSession = false;
+        let recreateReason = '';
+        if (enableAutoSessionRecreation && messageRetryManager && retryCount > 1) {
+            try {
+                // Check if we have a session with this JID
+                const sessionId = signalRepository.jidToSignalProtocolAddress(fromJid);
+                const hasSession = await signalRepository.validateSession(fromJid);
+                const result = messageRetryManager.shouldRecreateSession(fromJid, hasSession.exists);
+                shouldRecreateSession = result.recreate;
+                recreateReason = result.reason;
+                if (shouldRecreateSession) {
+                    logger.debug({ fromJid, retryCount, reason: recreateReason }, 'recreating session for retry');
+                    // Delete existing session to force recreation
+                    await authState.keys.set({ session: { [sessionId]: null } });
+                    forceIncludeKeys = true;
+                }
+            }
+            catch (error) {
+                logger.warn({ error, fromJid }, 'failed to check session recreation');
+            }
+        }`;
+
+    const newRecreateBlock = `        // __ALIX_BAD_MAC_SESSION_RECREATION__
+        // Check if we should recreate the session (target actual sender peer JID, plus both PN & LID sessions!)
+        const __alixPeerJid = node.attrs.participant || fromJid;
+        const __alixIsGroupTarget = typeof fromJid === 'string' && fromJid.endsWith('@g.us') && !node.attrs.participant;
+        let shouldRecreateSession = false;
+        let recreateReason = '';
+        if (enableAutoSessionRecreation && messageRetryManager && !__alixIsGroupTarget && (retryCount > 1 || errorCodeOverride !== undefined)) {
+            try {
+                const __alixTargetJids = new Set([__alixPeerJid]);
+                const { senderAlt: __alixAltJid } = extractAddressingContext(node);
+                if (__alixAltJid && !__alixAltJid.endsWith('@g.us')) {
+                    __alixTargetJids.add(__alixAltJid);
+                }
+                if (isPnUser(__alixPeerJid)) {
+                    const __alixMappedLid = await getLIDForPN(__alixPeerJid).catch(() => null);
+                    if (__alixMappedLid) __alixTargetJids.add(__alixMappedLid);
+                } else if (isLidUser(__alixPeerJid) && typeof signalRepository?.lidMapping?.getPNForLID === 'function') {
+                    const __alixMappedPn = await signalRepository.lidMapping.getPNForLID(__alixPeerJid).catch(() => null);
+                    if (__alixMappedPn) __alixTargetJids.add(__alixMappedPn);
+                }
+                const __alixSessionUpdates = {};
+                let __alixHasAnySession = false;
+                for (const __candJid of __alixTargetJids) {
+                    try {
+                        const __sid = signalRepository.jidToSignalProtocolAddress(__candJid);
+                        if (__sid) __alixSessionUpdates[__sid] = null;
+                        const __v = await signalRepository.validateSession(__candJid);
+                        if (__v?.exists) __alixHasAnySession = true;
+                    } catch {}
+                }
+                const result = messageRetryManager.shouldRecreateSession(__alixPeerJid, __alixHasAnySession, errorCodeOverride);
+                shouldRecreateSession = result.recreate;
+                recreateReason = result.reason;
+                if (shouldRecreateSession && Object.keys(__alixSessionUpdates).length > 0) {
+                    logger.debug({ peerJid: __alixPeerJid, retryCount, reason: recreateReason }, 'recreating session for retry');
+                    await authState.keys.set({ session: __alixSessionUpdates });
+                    forceIncludeKeys = true;
+                }
+            }
+            catch (error) {
+                logger.warn({ error, peerJid: __alixPeerJid }, 'failed to check session recreation');
+            }
+        }`;
+
+    const oldRetryAttrError = `                            // ADD ERROR FIELD
+                            error: '0'`;
+    const newRetryAttrError = `                            // ADD ERROR FIELD
+                            error: String(errorCodeOverride ?? 0)`;
+
+    const oldSendRetryCall = `                                const encNode = getBinaryNodeChild(node, 'enc');
+                                await sendRetryRequest(node, !encNode);`;
+    const newSendRetryCall = `                                const encNode = getBinaryNodeChild(node, 'enc');
+                                const __alixStubReason = String(msg?.messageStubParameters?.[0] || '');
+                                const __alixRetryErrCode = /bad mac|invalidmessageexception/i.test(__alixStubReason)
+                                    ? 7
+                                    : /invalid prekey id|missing signedprekey/i.test(__alixStubReason)
+                                        ? 3
+                                        : /no matching sessions|no session record|no sessions available|over 2000 messages/i.test(__alixStubReason)
+                                            ? 7
+                                            : undefined;
+                                await sendRetryRequest(node, !encNode || __alixRetryErrCode !== undefined, __alixRetryErrCode);`;
+
+    if (
+      recvSrc2.includes(oldSendRetryHeader) &&
+      recvSrc2.includes(oldRecreateBlock) &&
+      recvSrc2.includes(oldRetryAttrError) &&
+      recvSrc2.includes(oldSendRetryCall)
+    ) {
+      recvSrc2 = recvSrc2
+        .replace(oldSendRetryHeader, newSendRetryHeader)
+        .replace(oldRecreateBlock, newRecreateBlock)
+        .replace(oldRetryAttrError, newRetryAttrError)
+        .replace(oldSendRetryCall, newSendRetryCall);
+      fs.writeFileSync(messagesRecvPath, recvSrc2, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys Bad MAC peer-session & LID-aware retry recreation patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected messages-recv.js sendRetryRequest pattern not found; skipping.');
+    }
+  }
+}
+
+// 9. Patch libsignal/src/session_cipher.js so expected caught-and-rethrown Signal ratchet mismatches
+//    (handled cleanly by Baileys retry + SignalDecryptionRecovery) emit throttled warnings instead of
+//    flooding stderr with raw "Failed to decrypt..." + "Session error:Error: Bad MAC" stack traces.
+const sessionCipherPath = path.resolve(
+  process.cwd(),
+  'node_modules',
+  'libsignal',
+  'src',
+  'session_cipher.js'
+);
+
+if (fs.existsSync(sessionCipherPath)) {
+  let cipherSrc = fs.readFileSync(sessionCipherPath, 'utf-8');
+  if (cipherSrc.includes('__ALIX_SAFE_LIBSIGNAL_LOG__')) {
+    console.log('[patch-baileys-smb] libsignal SessionCipher throttled-warning patch already applied.');
+  } else {
+    const oldCipherLogBlock = `        console.error("Failed to decrypt message with any known session...");
+        for (const e of errs) {
+            console.error("Session error:" + e, e.stack);
+        }
+        throw new errors.SessionError("No matching sessions found for message");`;
+    const newCipherLogBlock = `        // __ALIX_SAFE_LIBSIGNAL_LOG__
+        const __alixAddr = String(this.addr ? this.addr.toString() : 'unknown');
+        const __alixSummary = errs.map((e) => (e && e.message) ? e.message : String(e)).filter(Boolean).join('; ') || 'Bad MAC';
+        const __alixWarnMap = SessionCipher.__alixWarnCooldowns || (SessionCipher.__alixWarnCooldowns = new Map());
+        const __alixNow = Date.now();
+        const __alixLastWarn = __alixWarnMap.get(__alixAddr) || 0;
+        if (__alixNow - __alixLastWarn >= 30000) {
+            __alixWarnMap.set(__alixAddr, __alixNow);
+            if (__alixWarnMap.size > 500) {
+                const __oldest = __alixWarnMap.keys().next().value;
+                if (__oldest !== undefined) __alixWarnMap.delete(__oldest);
+            }
+            console.warn(\`[libsignal] Decrypt session mismatch for \${__alixAddr} (\${__alixSummary}) — requesting Signal retry\`);
+        }
+        throw new errors.SessionError("No matching sessions found for message");`;
+    if (cipherSrc.includes(oldCipherLogBlock)) {
+      cipherSrc = cipherSrc.replace(oldCipherLogBlock, newCipherLogBlock);
+      fs.writeFileSync(sessionCipherPath, cipherSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied libsignal SessionCipher throttled-warning patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected libsignal session_cipher.js log block not found; skipping.');
+    }
+  }
+}
+
+
 
 

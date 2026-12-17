@@ -47,6 +47,10 @@ import {
   evaluateInitialAppStateSyncAction,
   resolveInitialAppStateSyncCollections,
   shouldReuseActivePairingSession,
+  classifySignalDecryptionError,
+  jidToCandidateSignalAddressKeys,
+  extractDecryptionFailurePeerJids,
+  SignalDecryptionRecovery,
 } from './runtimeResilience.ts';
 import {
   getCachedGroupMetadata,
@@ -1784,6 +1788,113 @@ test('shouldReuseActivePairingSession prevents reuse after primary_hello, failur
     false
   );
 });
+
+test('classifySignalDecryptionError distinguishes Bad MAC/session failures from duplicate key deliveries', () => {
+  assert.equal(classifySignalDecryptionError(['No matching sessions found for message']), 'no_session');
+  assert.equal(classifySignalDecryptionError('Session error:Error: Bad MAC'), 'bad_mac');
+  assert.equal(classifySignalDecryptionError(new Error('Bad MAC length')), 'bad_mac');
+  assert.equal(classifySignalDecryptionError('InvalidMessageException'), 'bad_mac');
+  assert.equal(classifySignalDecryptionError(['No session record']), 'no_session');
+  assert.equal(classifySignalDecryptionError('Invalid PreKey ID'), 'invalid_prekey');
+  assert.equal(classifySignalDecryptionError('Over 2000 messages into the future!'), 'future_counter');
+  assert.equal(classifySignalDecryptionError(['Key used already or never filled']), 'missing_key');
+  assert.equal(classifySignalDecryptionError(['Message absent from node']), null);
+});
+
+test('jidToCandidateSignalAddressKeys and extractDecryptionFailurePeerJids target sender PN/LID ratchets, never groups', () => {
+  assert.deepEqual(jidToCandidateSignalAddressKeys('923001234567@s.whatsapp.net'), ['923001234567.0']);
+  assert.deepEqual(jidToCandidateSignalAddressKeys('923001234567:14@s.whatsapp.net'), ['923001234567.14']);
+  assert.deepEqual(jidToCandidateSignalAddressKeys('218345678901234:2@lid'), ['218345678901234_1.2']);
+  assert.deepEqual(jidToCandidateSignalAddressKeys('998877:99@hosted.lid'), ['998877_129.99']);
+  assert.deepEqual(jidToCandidateSignalAddressKeys('120363000000001@g.us'), []);
+
+  const groupFailure = extractDecryptionFailurePeerJids({
+    key: {
+      remoteJid: '120363000000001@g.us',
+      participant: '218345678901234@lid',
+      participantAlt: '923001234567@s.whatsapp.net',
+    },
+  });
+  assert.equal(groupFailure.groupJid, '120363000000001@g.us');
+  assert.deepEqual(groupFailure.peerJids, ['218345678901234@lid', '923001234567@s.whatsapp.net']);
+
+  const dmFailure = extractDecryptionFailurePeerJids({
+    key: {
+      remoteJid: '923001234567@s.whatsapp.net',
+      remoteJidAlt: '218345678901234@lid',
+    },
+  });
+  assert.equal(dmFailure.groupJid, null);
+  assert.deepEqual(dmFailure.peerJids, ['923001234567@s.whatsapp.net', '218345678901234@lid']);
+});
+
+test('SignalDecryptionRecovery enforces per-peer cooldowns, prekey replenishment throttling, and session isolation', () => {
+  const recovery = new SignalDecryptionRecovery({ peerCooldownMs: 45_000, preKeyCooldownMs: 60_000 });
+  const t0 = 1_750_000_000_000;
+
+  // Duplicate delivery stub must be ignored
+  const dup = recovery.evaluateFailure({
+    sessionKey: '923001112222',
+    peerKey: '923009998888@s.whatsapp.net',
+    errorKind: 'missing_key',
+    now: t0,
+  });
+  assert.equal(dup.shouldPurgePeerSession, false);
+  assert.equal(dup.shouldReplenishPreKeys, false);
+
+  // First Bad MAC in a group triggers purge + sender-key reset, then cools down
+  const first = recovery.evaluateFailure({
+    sessionKey: '923001112222',
+    peerKey: '923009998888@s.whatsapp.net',
+    errorKind: 'bad_mac',
+    isGroup: true,
+    now: t0,
+  });
+  assert.equal(first.shouldPurgePeerSession, true);
+  assert.equal(first.shouldResetSenderKey, true);
+  assert.equal(first.shouldReplenishPreKeys, false);
+
+  const burst = recovery.evaluateFailure({
+    sessionKey: '923001112222',
+    peerKey: '923009998888@s.whatsapp.net',
+    errorKind: 'bad_mac',
+    isGroup: true,
+    now: t0 + 10_000,
+  });
+  assert.equal(burst.shouldPurgePeerSession, false);
+
+  // Different peer on same session is independent
+  const otherPeer = recovery.evaluateFailure({
+    sessionKey: '923001112222',
+    peerKey: '923112223333@s.whatsapp.net',
+    errorKind: 'invalid_prekey',
+    isGroup: false,
+    now: t0 + 10_000,
+  });
+  assert.equal(otherPeer.shouldPurgePeerSession, true);
+  assert.equal(otherPeer.shouldReplenishPreKeys, true);
+  assert.equal(otherPeer.shouldResetSenderKey, false);
+
+  // After cooldown expires, peer can heal again
+  const afterCooldown = recovery.evaluateFailure({
+    sessionKey: '923001112222',
+    peerKey: '923009998888@s.whatsapp.net',
+    errorKind: 'no_session',
+    now: t0 + 50_000,
+  });
+  assert.equal(afterCooldown.shouldPurgePeerSession, true);
+});
+
+test('Baileys Bad MAC session recreation & libsignal throttled warning patches are applied', () => {
+  const decodePath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Utils', 'decode-wa-message.js');
+  const recvPath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'messages-recv.js');
+  const cipherPath = path.resolve(process.cwd(), 'node_modules', 'libsignal', 'src', 'session_cipher.js');
+
+  assert.ok(fs.readFileSync(decodePath, 'utf-8').includes('__ALIX_SESSION_RETRY_ERRORS__'));
+  assert.ok(fs.readFileSync(recvPath, 'utf-8').includes('__ALIX_BAD_MAC_SESSION_RECREATION__'));
+  assert.ok(fs.readFileSync(cipherPath, 'utf-8').includes('__ALIX_SAFE_LIBSIGNAL_LOG__'));
+});
+
 
 
 

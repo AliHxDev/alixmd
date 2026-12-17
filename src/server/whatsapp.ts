@@ -308,6 +308,10 @@ import {
   evaluateInitialAppStateSyncAction,
   resolveInitialAppStateSyncCollections,
   shouldReuseActivePairingSession,
+  classifySignalDecryptionError,
+  extractDecryptionFailurePeerJids,
+  jidToCandidateSignalAddressKeys,
+  SignalDecryptionRecovery,
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 import { keepAliveService, isPlaceholderUrl } from './keepAlive.ts';
@@ -1523,33 +1527,134 @@ class WhatsAppService {
   private mediaDownloadLimiter = new AsyncConcurrencyLimiter(1);
   private primaryWatchdogProbeFailures = 0;
   private secondaryWatchdogProbeFailures = new Map<string, number>();
-  // Shared zero-timer bounded caches for Baileys sockets (prevents per-socket NodeCache intervals & heap leaks)
-  private baileysMsgRetryCache = new BoundedTtlCache<number>({ maxEntries: 300, ttlMs: 5 * 60 * 1000 });
+  private signalDecryptionRecovery = new SignalDecryptionRecovery();
+  // Zero-timer bounded caches for Baileys sockets (per-socket retry/placeholder caches avoid
+  // multi-session group message ID collisions while keeping heap strictly bounded).
   private baileysUserDevicesCache = new BoundedTtlCache<any>({ maxEntries: 1500, ttlMs: 25 * 60 * 1000 });
-  private baileysPlaceholderResendCache = new BoundedTtlCache<any>({ maxEntries: 150, ttlMs: 10 * 60 * 1000 });
   private baileysCallOfferCache = new BoundedTtlCache<any>({ maxEntries: 100, ttlMs: 5 * 60 * 1000 });
   private trackedSignalKeyCaches = new Set<BoundedTtlCache<any>>();
+  private trackedMsgRetryCaches = new Set<BoundedTtlCache<number>>();
+  private trackedPlaceholderResendCaches = new Set<BoundedTtlCache<any>>();
   private lastElevatedGcAt = 0;
   private lastCriticalRamLogAt = 0;
   private resolvedChannelInviteCache = new Map<string, { jid: string; name?: string; expiresAt: number }>();
   private pendingChannelInviteLookups = new Map<string, Promise<{ jid: string; name?: string } | null>>();
   private startupAutoJoinRetryTimer: NodeJS.Timeout | null = null;
 
-  private createBoundedSignalKeyCache(): BoundedTtlCache<any> {
+  private createTrackedBoundedCache<V>(
+    registry: Set<BoundedTtlCache<V>>,
+    maxEntries: number,
+    ttlMs: number
+  ): BoundedTtlCache<V> {
     const isLowRam = clusterBalancer.getHardwareProfile().isLowRam512MbTier;
-    const cache = new BoundedTtlCache<any>({
-      maxEntries: isLowRam ? 140 : 600,
-      ttlMs: isLowRam ? 2 * 60 * 1000 : 5 * 60 * 1000,
-    });
-    this.trackedSignalKeyCaches.add(cache);
+    const cache = new BoundedTtlCache<V>({ maxEntries, ttlMs });
+    registry.add(cache);
     const maxTrackedCaches = isLowRam ? 20 : 60;
-    while (this.trackedSignalKeyCaches.size > maxTrackedCaches) {
-      const oldest = this.trackedSignalKeyCaches.values().next().value;
+    while (registry.size > maxTrackedCaches) {
+      const oldest = registry.values().next().value;
       if (!oldest) break;
       oldest.flushAll();
-      this.trackedSignalKeyCaches.delete(oldest);
+      registry.delete(oldest);
     }
     return cache;
+  }
+
+  private createBoundedSignalKeyCache(): BoundedTtlCache<any> {
+    const isLowRam = clusterBalancer.getHardwareProfile().isLowRam512MbTier;
+    return this.createTrackedBoundedCache(
+      this.trackedSignalKeyCaches,
+      isLowRam ? 320 : 900,
+      isLowRam ? 5 * 60 * 1000 : 10 * 60 * 1000
+    );
+  }
+
+  private createBoundedMsgRetryCache(): BoundedTtlCache<number> {
+    const isLowRam = clusterBalancer.getHardwareProfile().isLowRam512MbTier;
+    return this.createTrackedBoundedCache(
+      this.trackedMsgRetryCaches,
+      isLowRam ? 120 : 300,
+      5 * 60 * 1000
+    );
+  }
+
+  private createBoundedPlaceholderResendCache(): BoundedTtlCache<any> {
+    const isLowRam = clusterBalancer.getHardwareProfile().isLowRam512MbTier;
+    return this.createTrackedBoundedCache(
+      this.trackedPlaceholderResendCaches,
+      isLowRam ? 80 : 180,
+      10 * 60 * 1000
+    );
+  }
+
+  private async handleSignalDecryptionStubFailure(
+    sock: WASocket,
+    msg: any,
+    sessionKey: string
+  ): Promise<void> {
+    try {
+      const stubParams = Array.isArray(msg?.messageStubParameters) ? msg.messageStubParameters : [];
+      const errorKind = classifySignalDecryptionError(stubParams);
+      if (!errorKind || errorKind === 'missing_key') return;
+
+      const { peerJids, groupJid } = extractDecryptionFailurePeerJids(msg);
+      const primaryPeerKey = peerJids[0] || groupJid || '';
+      if (!primaryPeerKey) return;
+
+      const decision = this.signalDecryptionRecovery.evaluateFailure({
+        sessionKey,
+        peerKey: primaryPeerKey,
+        errorKind,
+        isGroup: Boolean(groupJid),
+      });
+
+      if (decision.shouldPurgePeerSession && peerJids.length > 0) {
+        const allPeerJids = new Set<string>(peerJids);
+        const lidMapping = (sock as any)?.signalRepository?.lidMapping;
+        if (lidMapping) {
+          for (const jid of peerJids) {
+            try {
+              if (jid.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
+                const lid = await lidMapping.getLIDForPN(jid);
+                if (lid) allPeerJids.add(String(lid));
+              } else if (jid.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
+                const pn = await lidMapping.getPNForLID(jid);
+                if (pn) allPeerJids.add(String(pn));
+              }
+            } catch {}
+          }
+        }
+
+        const sessionUpdates: Record<string, null> = {};
+        for (const candidateJid of allPeerJids) {
+          for (const addrKey of jidToCandidateSignalAddressKeys(candidateJid)) {
+            sessionUpdates[addrKey] = null;
+          }
+        }
+
+        const authKeys = (sock as any)?.authState?.keys;
+        if (Object.keys(sessionUpdates).length > 0 && authKeys?.set) {
+          await authKeys.set({ session: sessionUpdates }).catch(() => {});
+        }
+        if (typeof (sock as any)?.signalRepository?.deleteSession === 'function') {
+          await (sock as any).signalRepository.deleteSession(Array.from(allPeerJids)).catch(() => {});
+        }
+        if (decision.shouldResetSenderKey && groupJid && authKeys?.set) {
+          await authKeys.set({ 'sender-key-memory': { [groupJid]: null } }).catch(() => {});
+        }
+        this.addLog(
+          `🔐 Auto-repaired Signal session ratchet for ${primaryPeerKey} on +${sessionKey} (${decision.reason}).`,
+          'info'
+        );
+      }
+
+      if (
+        decision.shouldReplenishPreKeys &&
+        (sock as any)?.ws?.isOpen &&
+        typeof (sock as any)?.uploadPreKeysToServerIfRequired === 'function'
+      ) {
+        await (sock as any).uploadPreKeysToServerIfRequired().catch(() => {});
+      }
+    } catch {}
   }
 
   private enqueueHeavyCloudSync<T>(task: () => Promise<T>): Promise<T> {
@@ -1624,12 +1729,17 @@ class WhatsAppService {
       this.trimMapToMax(this.channelAutoReactDedup, 300);
       this.trimMapToMax(this.channelAutoReactLastSeenPostId, 100);
       this.trimSetToMax(this.channelAutoReactSubscribedJids, 100);
-      this.baileysMsgRetryCache.prune();
+      this.signalDecryptionRecovery.prune();
       this.baileysUserDevicesCache.prune();
-      this.baileysPlaceholderResendCache.prune();
       this.baileysCallOfferCache.prune();
       for (const sigCache of this.trackedSignalKeyCaches) {
         sigCache.prune();
+      }
+      for (const retryCache of this.trackedMsgRetryCaches) {
+        retryCache.prune();
+      }
+      for (const placeholderCache of this.trackedPlaceholderResendCaches) {
+        placeholderCache.prune();
       }
 
       // Clean up abandoned pairing sockets older than 5 minutes
@@ -1663,13 +1773,23 @@ class WhatsAppService {
           // Soft-trim instead of full wipe: keeping hottest groups & user device lists prevents
           // instant groupMetadata + USync IQ storms that trigger WhatsApp 429 rate-overlimit.
           trimGroupMetadataCache(80);
-          this.baileysMsgRetryCache.trimToMax(80);
           this.baileysUserDevicesCache.trimToMax(450);
-          this.baileysPlaceholderResendCache.flushAll();
           this.baileysCallOfferCache.flushAll();
           for (const sigCache of this.trackedSignalKeyCaches) {
-            sigCache.trimToMax(80);
+            sigCache.trimToMax(120);
           }
+          for (const retryCache of this.trackedMsgRetryCaches) {
+            retryCache.trimToMax(60);
+          }
+          for (const placeholderCache of this.trackedPlaceholderResendCaches) {
+            placeholderCache.flushAll();
+          }
+          try {
+            (this.sock as any)?.messageRetryManager?.clear?.();
+            for (const sec of this.secondarySessions.values()) {
+              (sec.sock as any)?.messageRetryManager?.clear?.();
+            }
+          } catch {}
           if (now - this.lastCriticalRamLogAt >= 60_000) {
             this.lastCriticalRamLogAt = now;
             const rssMb = (mem.rss / 1048576).toFixed(1);
@@ -9590,13 +9710,14 @@ class WhatsAppService {
         shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
         markOnlineOnConnect: true,
         generateHighQualityLinkPreview: false,
-        enableRecentMessageCache: false,
+        enableRecentMessageCache: true,
+        enableAutoSessionRecreation: true,
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
         keepAliveIntervalMs: 15000,
-        msgRetryCounterCache: this.baileysMsgRetryCache,
+        msgRetryCounterCache: this.createBoundedMsgRetryCache(),
         userDevicesCache: this.baileysUserDevicesCache,
-        placeholderResendCache: this.baileysPlaceholderResendCache,
+        placeholderResendCache: this.createBoundedPlaceholderResendCache(),
         callOfferCache: this.baileysCallOfferCache,
         cachedGroupMetadata: async (jid: string) =>
           (await getCachedGroupMetadata(primarySockRef, jid).catch(() => undefined)) || undefined,
@@ -14636,6 +14757,19 @@ class WhatsAppService {
                 }
               }
             } else if (
+              !m?.message &&
+              (m?.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT || m?.messageStubType === 2) &&
+              classifySignalDecryptionError(m?.messageStubParameters)
+            ) {
+              const decSessionPhone =
+                String(
+                  liveOverride ||
+                    (sock?.user?.id || '').split(':')[0].split('@')[0] ||
+                    this.phoneNumber ||
+                    'primary'
+                ).replace(/\D/g, '') || 'primary';
+              void this.handleSignalDecryptionStubFailure(sock, m, decSessionPhone);
+            } else if (
               m?.key?.id &&
               (m?.key?.isViewOnce ||
                 isKnownViewOnceId(m.key.id) ||
@@ -16621,13 +16755,14 @@ class WhatsAppService {
         shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
         markOnlineOnConnect: true,
         generateHighQualityLinkPreview: false,
-        enableRecentMessageCache: false,
+        enableRecentMessageCache: true,
+        enableAutoSessionRecreation: true,
         connectTimeoutMs: 45000,
         defaultQueryTimeoutMs: 45000,
         keepAliveIntervalMs: 15000,
-        msgRetryCounterCache: this.baileysMsgRetryCache,
+        msgRetryCounterCache: this.createBoundedMsgRetryCache(),
         userDevicesCache: this.baileysUserDevicesCache,
-        placeholderResendCache: this.baileysPlaceholderResendCache,
+        placeholderResendCache: this.createBoundedPlaceholderResendCache(),
         callOfferCache: this.baileysCallOfferCache,
         cachedGroupMetadata: async (jid: string) =>
           (await getCachedGroupMetadata(secSockRef, jid).catch(() => undefined)) || undefined,
@@ -17250,13 +17385,14 @@ class WhatsAppService {
       shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
-      enableRecentMessageCache: false,
+      enableRecentMessageCache: true,
+      enableAutoSessionRecreation: true,
       connectTimeoutMs: 30000,
       defaultQueryTimeoutMs: 30000,
       keepAliveIntervalMs: 15000,
-      msgRetryCounterCache: this.baileysMsgRetryCache,
+      msgRetryCounterCache: this.createBoundedMsgRetryCache(),
       userDevicesCache: this.baileysUserDevicesCache,
-      placeholderResendCache: this.baileysPlaceholderResendCache,
+      placeholderResendCache: this.createBoundedPlaceholderResendCache(),
       callOfferCache: this.baileysCallOfferCache,
       getMessage: async (key: any) => getBaileysMessageForRetry(key),
     });
@@ -17671,13 +17807,14 @@ class WhatsAppService {
       shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
-      enableRecentMessageCache: false,
+      enableRecentMessageCache: true,
+      enableAutoSessionRecreation: true,
       connectTimeoutMs: 45000,
       defaultQueryTimeoutMs: 45000,
       keepAliveIntervalMs: 15000,
-      msgRetryCounterCache: this.baileysMsgRetryCache,
+      msgRetryCounterCache: this.createBoundedMsgRetryCache(),
       userDevicesCache: this.baileysUserDevicesCache,
-      placeholderResendCache: this.baileysPlaceholderResendCache,
+      placeholderResendCache: this.createBoundedPlaceholderResendCache(),
       callOfferCache: this.baileysCallOfferCache,
       getMessage: async (key: any) => getBaileysMessageForRetry(key),
     });
