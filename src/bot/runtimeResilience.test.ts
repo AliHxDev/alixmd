@@ -45,6 +45,8 @@ import {
   evaluatePreOpenLoginRecovery,
   shouldRetryPairingAsFreshLogin,
   evaluateInitialAppStateSyncAction,
+  resolveInitialAppStateSyncCollections,
+  shouldReuseActivePairingSession,
 } from './runtimeResilience.ts';
 import {
   getCachedGroupMetadata,
@@ -1642,6 +1644,95 @@ test('shouldRetryPairingAsFreshLogin & evaluateInitialAppStateSyncAction keep in
   assert.equal(
     evaluateInitialAppStateSyncAction({ isOpen: true, hasMyAppStateKeyId: true, alreadySucceeded: true, attemptsUsed: 0 }),
     'done'
+  );
+});
+
+test('resolveInitialAppStateSyncCollections syncs all 5 Baileys patch collections with critical fallback', () => {
+  const { primary, fallback } = resolveInitialAppStateSyncCollections();
+  assert.deepEqual(primary, [
+    'critical_block',
+    'critical_unblock_low',
+    'regular_high',
+    'regular_low',
+    'regular',
+  ]);
+  assert.deepEqual(fallback, ['critical_block', 'critical_unblock_low']);
+});
+
+test('shouldReuseActivePairingSession prevents reuse after primary_hello, failure/acceptance, or 2.5s debounce', () => {
+  const baseNow = 1_750_000_000_000;
+  // Fresh double-click within 2.5s before phone touched handshake -> coalesce cleanly
+  assert.equal(
+    shouldReuseActivePairingSession({
+      createdAt: baseNow - 800,
+      now: baseNow,
+      wsOpen: true,
+      existingCustomCode: 'AL1XMD24',
+      requestedCustomCode: 'AL1XMD24',
+      existingHandshakeMode: 'chrome',
+      requestedHandshakeMode: 'chrome',
+      primaryHelloSeen: false,
+      pairAccepted: false,
+    }),
+    true
+  );
+
+  // Once phone sent primary_hello (even 500ms after code generated!) -> NEVER reuse old keypair
+  assert.equal(
+    shouldReuseActivePairingSession({
+      createdAt: baseNow - 500,
+      now: baseNow,
+      wsOpen: true,
+      existingCustomCode: 'AL1XMD24',
+      requestedCustomCode: 'AL1XMD24',
+      existingHandshakeMode: 'chrome',
+      requestedHandshakeMode: 'chrome',
+      primaryHelloSeen: true,
+      pairAccepted: false,
+    }),
+    false
+  );
+
+  // Once >2.5s elapsed (e.g. user retrying after "Couldn't link device") -> allocate fresh socket/keypair
+  assert.equal(
+    shouldReuseActivePairingSession({
+      createdAt: baseNow - 3000,
+      now: baseNow,
+      wsOpen: true,
+      existingCustomCode: 'AL1XMD24',
+      requestedCustomCode: 'AL1XMD24',
+      existingHandshakeMode: 'chrome',
+      requestedHandshakeMode: 'chrome',
+      primaryHelloSeen: false,
+      pairAccepted: false,
+    }),
+    false
+  );
+
+  // Closed websocket / changed custom code / changed handshake mode -> allocate fresh
+  assert.equal(
+    shouldReuseActivePairingSession({
+      createdAt: baseNow - 500,
+      now: baseNow,
+      wsOpen: false,
+      existingCustomCode: 'AL1XMD24',
+      requestedCustomCode: 'AL1XMD24',
+      existingHandshakeMode: 'chrome',
+      requestedHandshakeMode: 'chrome',
+    }),
+    false
+  );
+  assert.equal(
+    shouldReuseActivePairingSession({
+      createdAt: baseNow - 500,
+      now: baseNow,
+      wsOpen: true,
+      existingCustomCode: 'AL1XMD24',
+      requestedCustomCode: 'MRALIVIP',
+      existingHandshakeMode: 'chrome',
+      requestedHandshakeMode: 'chrome',
+    }),
+    false
   );
 });
 

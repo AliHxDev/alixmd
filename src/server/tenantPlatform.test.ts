@@ -1337,7 +1337,7 @@ test('Public tenant QR pairing endpoint, status?qr=1 polling, and wizard presetK
   }
 });
 
-test('resolvePairingHandshakeMode preserves Android/SMBAndroid companion identity for native .vv and shouldFireInitQueriesForCreds runs only on fresh logins', async () => {
+test('resolvePairingHandshakeMode standardizes 8-digit pairing codes on canonical Chrome Web to prevent linking rejection/stalls while preserving companion mode helpers', async () => {
   const {
     resolvePairingHandshakeMode,
     resolvePairingCompanionMode,
@@ -1345,10 +1345,10 @@ test('resolvePairingHandshakeMode preserves Android/SMBAndroid companion identit
     shouldFireInitQueriesForCreds,
     shouldSyncBotHistoryMessage,
   } = await import('./whatsapp.ts');
-  assert.equal(resolvePairingHandshakeMode('android'), 'android');
-  assert.equal(resolvePairingHandshakeMode('smb_android'), 'smb_android');
-  assert.equal(resolvePairingHandshakeMode('business'), 'smb_android');
-  assert.equal(resolvePairingHandshakeMode(undefined), 'android');
+  assert.equal(resolvePairingHandshakeMode('android'), 'chrome');
+  assert.equal(resolvePairingHandshakeMode('smb_android'), 'chrome');
+  assert.equal(resolvePairingHandshakeMode('business'), 'chrome');
+  assert.equal(resolvePairingHandshakeMode(undefined), 'chrome');
   assert.equal(resolvePairingHandshakeMode('chrome'), 'chrome');
 
   assert.equal(resolvePairingCompanionMode('android'), 'android');

@@ -220,6 +220,8 @@ import {
   parseMexPayloadSafely,
   extractRichNewsletterMeta,
   isBenignNewsletterFollowError,
+  isGenericChannelLabel,
+  resolveChannelInviteMultiStrategyWithSocket,
 } from '../utils/newsletterPayload.ts';
 import {
   BoundedImageBufferCache,
@@ -304,6 +306,8 @@ import {
   evaluatePreOpenLoginRecovery,
   shouldRetryPairingAsFreshLogin,
   evaluateInitialAppStateSyncAction,
+  resolveInitialAppStateSyncCollections,
+  shouldReuseActivePairingSession,
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 import { keepAliveService, isPlaceholderUrl } from './keepAlive.ts';
@@ -633,13 +637,21 @@ export function resolvePairingCompanionMode(requestedMode?: unknown): CompanionM
 }
 
 /**
- * Preserves the requested Android / SMBAndroid companion identity during 8-digit
- * pairing code handshakes so WhatsApp registers the linked device as an Android
- * Companion (`Browsers.android('Chrome')` / `['Chrome', 'SMBAndroid', '']`) and
- * native `.vv` / `.vv2` View-Once media works seamlessly on both Pairing Code & QR.
+ * Resolves the Baileys companion identity used for an 8-digit Pairing Code handshake.
+ *
+ * WhatsApp's 8-digit `link_code_companion_reg` protocol sends
+ * `companion_platform_id: '1'` / `companion_platform_display: 'Chrome (Ubuntu)'`.
+ * Registering `Platform.ANDROID` / `Platform.SMB_ANDROID` + `ANDROID_PHONE` inside
+ * `devicePairingData` contradicts that Web companion claim and causes modern WhatsApp
+ * mobile builds (personal & Business) to reject linking with "Couldn't link device"
+ * or stall indefinitely on "Logging in...".
+ *
+ * Canonical `'chrome'` (`Browsers.ubuntu('Chrome')` -> `Platform.WEB` + `CHROME`)
+ * matches WhatsApp's Web linking spec cleanly while View-Once `.vv`/`.vv2` remains
+ * powered by PDO stanza rewriting + placeholder recovery + media caching.
  */
-export function resolvePairingHandshakeMode(requestedMode?: unknown): CompanionMode {
-  return resolvePairingCompanionMode(requestedMode);
+export function resolvePairingHandshakeMode(_requestedMode?: unknown): CompanionMode {
+  return 'chrome';
 }
 
 export function getBrowserForCompanionMode(mode: CompanionMode): [string, string, string] {
@@ -1399,11 +1411,15 @@ class WhatsAppService {
       code: string;
       customCode?: string;
       companionMode: CompanionMode;
+      handshakeMode: CompanionMode;
       createdAt: number;
       timer: NodeJS.Timeout;
+      primaryHelloSeen?: boolean;
+      pairAccepted?: boolean;
     }
   >();
   private pairingCodeGeneratedAt = 0;
+  private primaryPairHelloSeen = false;
   private businessAccountCache = new Map<string, { isBusiness: boolean; checkedAt: number }>();
   private secondarySessions = new Map<string, { sock: WASocket; dir: string; liveAuthDir?: string }>();
   private secondaryReconnectTimers = new Map<string, NodeJS.Timeout>();
@@ -1522,6 +1538,9 @@ class WhatsAppService {
   private trackedSignalKeyCaches = new Set<BoundedTtlCache<any>>();
   private lastElevatedGcAt = 0;
   private lastCriticalRamLogAt = 0;
+  private resolvedChannelInviteCache = new Map<string, { jid: string; name?: string; expiresAt: number }>();
+  private pendingChannelInviteLookups = new Map<string, Promise<{ jid: string; name?: string } | null>>();
+  private startupAutoJoinRetryTimer: NodeJS.Timeout | null = null;
 
   private createBoundedSignalKeyCache(): BoundedTtlCache<any> {
     const isLowRam = clusterBalancer.getHardwareProfile().isLowRam512MbTier;
@@ -8517,11 +8536,12 @@ class WhatsAppService {
   }
 
   /**
-   * Completes the lightweight critical app-state handshake ONCE on a brand-newly paired
-   * session when `APP_STATE_SYNC_KEY_SHARE` (`myAppStateKeyId`) arrives from the phone.
+   * Completes the initial app-state handshake ONCE on a brand-newly paired session
+   * once `APP_STATE_SYNC_KEY_SHARE` (`myAppStateKeyId`) arrives from the phone.
    * Because heavy `RECENT` history sync is disabled for instant `.menu` latency, Baileys
-   * skips `doAppStateSync()` in `chats.js` unless we explicitly trigger this lightweight
-   * critical sync — preventing WhatsApp mobile from getting stuck on "Logging in...".
+   * skips `doAppStateSync()` in `chats.js` unless we explicitly trigger this sync across
+   * `ALL_WA_PATCH_NAMES` (with critical-only fallback) — ensuring WhatsApp mobile exits
+   * "Logging in..." cleanly within seconds instead of stalling.
    */
   private attachInitialLoginSyncCompletion(sock: WASocket, stateCreds: any): void {
     if (typeof (sock as any)?.resyncAppState !== 'function') return;
@@ -8578,17 +8598,28 @@ class WhatsAppService {
 
       inFlight = true;
       attemptsUsed++;
+      const { primary, fallback } = resolveInitialAppStateSyncCollections();
       void (async () => {
         let syncOk = false;
         try {
           await withTimeout(
-            (sock as any).resyncAppState(['critical_block', 'critical_unblock_low'], true),
-            15_000,
-            'Initial critical app-state sync timeout'
+            (sock as any).resyncAppState(primary, true),
+            12_000,
+            'Initial full app-state sync timeout'
           );
           syncOk = true;
         } catch {
-          syncOk = false;
+          // If a regular_* collection timed out or had no snapshot, complete critical collections so login finishes cleanly
+          try {
+            await withTimeout(
+              (sock as any).resyncAppState(fallback, true),
+              8_000,
+              'Initial critical app-state fallback timeout'
+            );
+            syncOk = true;
+          } catch {
+            syncOk = false;
+          }
         } finally {
           inFlight = false;
         }
@@ -8600,7 +8631,7 @@ class WhatsAppService {
           return;
         }
 
-        // Retry once cleanly after 2.5s if socket is still open (handles slow Business/iOS app-state bursts)
+        // Retry once cleanly after 2s if socket is still open (handles slow Business/iOS app-state bursts)
         const nextAction = evaluateInitialAppStateSyncAction({
           isOpen: isOpen || Boolean((sock as any)?.ws?.isOpen),
           hasMyAppStateKeyId: Boolean(stateCreds?.myAppStateKeyId),
@@ -8613,7 +8644,7 @@ class WhatsAppService {
           retryTimer = setTimeout(() => {
             retryTimer = null;
             runInitialAppStateSync();
-          }, 2500);
+          }, 2000);
           if (retryTimer.unref) retryTimer.unref();
         } else if (nextAction === 'done') {
           cleanup();
@@ -8626,7 +8657,7 @@ class WhatsAppService {
       if (alreadySucceeded) return;
       if (update?.myAppStateKeyId || stateCreds?.myAppStateKeyId) {
         if (isOpen || (sock as any)?.ws?.isOpen) {
-          const t = setTimeout(runInitialAppStateSync, 120);
+          const t = setTimeout(runInitialAppStateSync, 80);
           if (t.unref) t.unref();
         }
       }
@@ -8635,7 +8666,7 @@ class WhatsAppService {
     const onHistoryStatus = () => {
       if (alreadySucceeded) return;
       if (stateCreds?.myAppStateKeyId && (isOpen || (sock as any)?.ws?.isOpen)) {
-        const t = setTimeout(runInitialAppStateSync, 150);
+        const t = setTimeout(runInitialAppStateSync, 100);
         if (t.unref) t.unref();
       }
     };
@@ -8647,10 +8678,10 @@ class WhatsAppService {
           (sock.ev as any).flush?.();
         } catch {}
         if (stateCreds?.myAppStateKeyId) {
-          const t = setTimeout(runInitialAppStateSync, 200);
+          const t = setTimeout(runInitialAppStateSync, 120);
           if (t.unref) t.unref();
         } else if (!safetyWindowTimer) {
-          // Keep listening up to 90s for slow phones/Business accounts delivering APP_STATE_SYNC_KEY_SHARE
+          // Wait up to 35s for slow phones/Business accounts delivering APP_STATE_SYNC_KEY_SHARE
           safetyWindowTimer = setTimeout(() => {
             safetyWindowTimer = null;
             if (stateCreds?.myAppStateKeyId) {
@@ -8659,9 +8690,13 @@ class WhatsAppService {
               cleanup();
               finalizeCounter();
             }
-          }, 90_000);
+          }, 35_000);
           if (safetyWindowTimer.unref) safetyWindowTimer.unref();
         }
+      } else if (u.receivedPendingNotifications && stateCreds?.myAppStateKeyId && !alreadySucceeded) {
+        isOpen = true;
+        const t = setTimeout(runInitialAppStateSync, 80);
+        if (t.unref) t.unref();
       } else if (u.connection === 'close') {
         cleanup();
       }
@@ -8729,10 +8764,10 @@ class WhatsAppService {
       try {
         if (branding.tenantBrand) {
           if (branding.tenantBrand.channelUrl && !branding.effectiveChannelJid) {
-            await this.ensureTenantChannelResolved(sock, branding.tenantBrand, 5000);
+            await this.ensureTenantChannelResolved(sock, branding.tenantBrand, 8500);
           }
         } else {
-          await this.ensureForwardChannelResolved(sock, 5000);
+          await this.ensureForwardChannelResolved(sock, 8500);
         }
       } catch {}
       if (options?.skipImageWarmup) return;
@@ -8748,25 +8783,25 @@ class WhatsAppService {
           await this.getOrPrepareImageMessage(sock, buf, this.getMenuImageCacheKey(menuUrl));
         }
       } catch {}
-    }, 1500);
+    }, 3500);
     if (warmTimer.unref) warmTimer.unref();
 
-    // 3. Secondary retry at 6.5s in case MEX was not yet ready at 1.5s post-connect
+    // 3. Secondary retry at 9.5s in case MEX or 429 cooldown was still settling at 3.5s post-connect
     const retryChannelTimer = setTimeout(async () => {
       try {
         const branding = this.resolveSessionBranding(phoneOverride, sock);
         if (branding.tenantBrand) {
           if (branding.tenantBrand.channelUrl && !branding.effectiveChannelJid) {
-            await this.ensureTenantChannelResolved(sock, branding.tenantBrand, 5000);
+            await this.ensureTenantChannelResolved(sock, branding.tenantBrand, 8500);
           }
         } else {
           const curJid = normalizeNewsletterJid(botDb.getSettings().menu_forward_channel_jid);
           if (!curJid || curJid === '120363403978278535@newsletter') {
-            await this.ensureForwardChannelResolved(sock, 5000);
+            await this.ensureForwardChannelResolved(sock, 8500);
           }
         }
       } catch {}
-    }, 6500);
+    }, 9500);
     if (retryChannelTimer.unref) retryChannelTimer.unref();
   }
 
@@ -8904,149 +8939,60 @@ class WhatsAppService {
 
   /**
    * Multi-strategy WhatsApp Channel invite -> `@newsletter` JID resolver:
-   * 1. Baileys built-in `newsletterMetadata('invite', code)`
-   * 2. Direct `w:mex` `xwa2_newsletter_metadata` IQ with current WA Web query IDs
-   * 3. Direct `w:mex` `xwa2_newsletter_subscribed` IQ (matches owned/followed channels by invite or name!)
-   * 4. Classic XML `<iq xmlns="newsletter"><query type="invite" key="..." /></iq>` fallback
+   * Deduplicates concurrent lookups per invite code, caches recent hits, and delegates to the parallel
+   * Baileys + w:mex (standard + `view_role: 'GUEST'`) + web-preview-enriched subscribed fallback + XML IQ solver.
    */
   private async queryNewsletterInviteMultiStrategy(
     activeSock: WASocket,
     inviteCode: string,
     expectedName?: string,
-    timeoutMs: number = 4500
+    timeoutMs: number = 6500
   ): Promise<{ jid: string; name?: string } | null> {
     const cleanCode = String(inviteCode || '').trim();
-    const sockAny = activeSock as any;
+    if (!cleanCode || !activeSock) return null;
 
-    // Strategy 1: Baileys built-in newsletterMetadata('invite', code)
-    if (cleanCode && typeof sockAny?.newsletterMetadata === 'function') {
-      try {
-        const meta: any = await withTimeout(
-          sockAny.newsletterMetadata('invite', cleanCode),
-          Math.min(timeoutMs, 3500),
-          'newsletterMetadata timeout'
-        );
-        const extracted = extractNewsletterFromMexPayload(meta, cleanCode, expectedName);
-        if (extracted?.jid) return extracted;
-      } catch {}
+    const cacheKey = cleanCode.toLowerCase();
+    const cached = this.resolvedChannelInviteCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now() && cached.jid.endsWith('@newsletter')) {
+      return { jid: cached.jid, name: cached.name };
     }
 
-    // Strategy 1b: Baileys newsletterFetchMessages('invite', cleanCode, 1) — XML IQ that returns both
-    // the channel @newsletter JID in the response AND its latest server_id in one shot!
-    if (cleanCode && typeof sockAny?.newsletterFetchMessages === 'function') {
-      try {
-        const xmlRes: any = await withTimeout(
-          sockAny.newsletterFetchMessages('invite', cleanCode, 1),
-          Math.min(timeoutMs, 3500),
-          'newsletterFetchMessages invite timeout'
-        );
-        const extracted = extractNewsletterFromMexPayload(xmlRes, cleanCode, expectedName);
-        if (extracted?.jid) {
-          const sid = extractLatestNewsletterServerMsgId(xmlRes);
-          if (sid && sid > 0) {
-            botDb.updateSetting('menu_forward_channel_server_msg_id', String(sid));
-          }
-          return extracted;
-        }
-      } catch {}
+    const inFlight = this.pendingChannelInviteLookups.get(cacheKey);
+    if (inFlight) {
+      return await inFlight;
     }
 
-    const runMexQuery = async (queryId: string, variables: Record<string, any>): Promise<any> => {
-      if (typeof sockAny?.query !== 'function') return null;
-      const msgTag =
-        typeof sockAny.generateMessageTag === 'function'
-          ? sockAny.generateMessageTag()
-          : `mex_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const iq = await withTimeout(
-        sockAny.query({
-          tag: 'iq',
-          attrs: {
-            id: msgTag,
-            type: 'get',
-            to: 's.whatsapp.net',
-            xmlns: 'w:mex',
-          },
-          content: [
-            {
-              tag: 'query',
-              attrs: { query_id: queryId },
-              content: Buffer.from(JSON.stringify({ variables }), 'utf-8'),
-            },
-          ],
-        }),
-        Math.min(timeoutMs, 3500),
-        'MEX newsletter query timeout'
-      );
-      const children = Array.isArray((iq as any)?.content) ? (iq as any).content : [];
-      const resultNode = children.find((c: any) => c?.tag === 'result');
-      if (resultNode?.content) {
-        const safeParsed = parseMexPayloadSafely(resultNode.content);
-        if (safeParsed.data) {
-          return safeParsed.data;
-        }
-        return {
-          id: safeParsed.extractedJid,
-          jid: safeParsed.extractedJid,
-          __rawText: safeParsed.rawText,
-          __binaryResult: safeParsed.isBinaryFallback,
-          iq,
-        };
-      }
-      return iq;
-    };
+    const settings = botDb.getSettings();
+    const expectedNames = [
+      expectedName,
+      settings.menu_forward_channel_name,
+      settings.bot_name,
+    ];
 
-    // Strategy 2: Direct MEX xwa2_newsletter_metadata with rotated WA Web query IDs
-    if (cleanCode) {
-      for (const qid of ['6620195908089573', '6563316087068696', '29204558215804877']) {
-        try {
-          const parsed = await runMexQuery(qid, {
-            input: { key: cleanCode, type: 'INVITE' },
-            fetch_creation_time: true,
-            fetch_full_image: false,
-            fetch_viewer_metadata: true,
+    const lookupPromise = resolveChannelInviteMultiStrategyWithSocket(activeSock, cleanCode, {
+      expectedNames,
+      timeoutMs: Math.max(timeoutMs, 6500),
+    })
+      .then((res) => {
+        if (res?.jid && res.jid.endsWith('@newsletter')) {
+          this.resolvedChannelInviteCache.set(cacheKey, {
+            jid: res.jid,
+            name: res.name,
+            expiresAt: Date.now() + 5 * 60 * 1000,
           });
-          const extracted = extractNewsletterFromMexPayload(parsed, cleanCode, expectedName);
-          if (extracted?.jid) return extracted;
-        } catch {}
-      }
-    }
+          return res;
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (this.pendingChannelInviteLookups.get(cacheKey) === lookupPromise) {
+          this.pendingChannelInviteLookups.delete(cacheKey);
+        }
+      });
 
-    // Strategy 3: Direct MEX xwa2_newsletter_subscribed (lists owned & followed channels on this account!)
-    for (const qid of ['6388546374527196', '25216068121319194', '10051610751535867']) {
-      try {
-        const parsed = await runMexQuery(qid, {});
-        const extracted = extractNewsletterFromMexPayload(parsed, cleanCode, expectedName);
-        if (extracted?.jid) return extracted;
-      } catch {}
-    }
-
-    // Strategy 4: Classic XML newsletter IQ fallback
-    if (cleanCode && typeof sockAny?.query === 'function') {
-      try {
-        const msgTag =
-          typeof sockAny.generateMessageTag === 'function'
-            ? sockAny.generateMessageTag()
-            : `nl_${Date.now()}`;
-        const iq = await withTimeout(
-          sockAny.query({
-            tag: 'iq',
-            attrs: {
-              id: msgTag,
-              type: 'get',
-              to: 's.whatsapp.net',
-              xmlns: 'newsletter',
-            },
-            content: [{ tag: 'query', attrs: { type: 'invite', key: cleanCode } }],
-          }),
-          Math.min(timeoutMs, 3000),
-          'XML newsletter IQ timeout'
-        );
-        const extracted = extractNewsletterFromMexPayload(iq, cleanCode, expectedName);
-        if (extracted?.jid) return extracted;
-      } catch {}
-    }
-
-    return null;
+    this.pendingChannelInviteLookups.set(cacheKey, lookupPromise);
+    return await lookupPromise;
   }
 
   /**
@@ -9169,21 +9115,29 @@ class WhatsAppService {
             botDb.updateSetting('menu_forward_channel_jid', channelJid);
             if (
               resolved.name &&
-              (!settings.menu_forward_channel_name ||
-                settings.menu_forward_channel_name === 'Official WhatsApp Channel')
+              isGenericChannelLabel(settings.menu_forward_channel_name)
             ) {
               channelName = resolved.name;
               botDb.updateSetting('menu_forward_channel_name', resolved.name);
             }
-            try {
-              const matchingJoins = botDb
-                .getAutoJoins()
-                .filter((j) => j.type === 'channel' && j.invite_code === parsedLink.inviteCode);
-              for (const row of matchingJoins) {
-                botDb.updateAutoJoinJid(row.id, channelJid, resolved.name || row.title || undefined);
-              }
-            } catch {}
-            void (candidateSock as any).newsletterFollow?.(channelJid).catch(() => {});
+            const followPromise = this.followNewsletterJidOnSocket(candidateSock, channelJid).catch(() => ({
+              followed: false,
+            }));
+            void followPromise.then((followRes) => {
+              try {
+                const matchingJoins = botDb
+                  .getAutoJoins()
+                  .filter((j) => j.type === 'channel' && j.invite_code === parsedLink.inviteCode);
+                for (const row of matchingJoins) {
+                  const updatedTitle =
+                    resolved.name && isGenericChannelLabel(row.title) ? resolved.name : row.title || undefined;
+                  botDb.updateAutoJoinJid(row.id, channelJid, updatedTitle);
+                  if (followRes?.followed && row.last_status === 'failed') {
+                    botDb.updateAutoJoinStatus(row.id, 'success', null, channelJid);
+                  }
+                }
+              } catch {}
+            });
             void refreshLatestServerMsgId(candidateSock, channelJid);
             this.addLog(`📢 Resolved official channel JID: ${channelJid} (${channelName})`, 'success');
             return { channelJid, channelName, channelUrl, serverMessageId };
@@ -9605,7 +9559,7 @@ class WhatsAppService {
       this.connectingStartedAt = forPairingNumber ? null : Date.now();
       this.setConnectionState(forPairingNumber ? 'pairing' : 'connecting');
       const companionMode: CompanionMode = forPairingNumber
-        ? resolvePairingCompanionMode(requestedMode)
+        ? resolvePairingHandshakeMode(requestedMode)
         : readCompanionMode(this.sessionDir);
       if (forPairingNumber) {
         writeCompanionMode(this.sessionDir, companionMode);
@@ -9958,11 +9912,12 @@ class WhatsAppService {
           // Runs strictly Main Owner Admin Panel links only (never any Bot Creator's channel link).
           const autoJoinEnabled = botDb.getSettings().auto_join_on_connect_enabled !== 'false';
           if (autoJoinEnabled) {
-            setTimeout(() => {
-              this.triggerAutoJoinAll(true).catch((err) => {
+            const initAutoJoinTimer = setTimeout(() => {
+              this.triggerAutoJoinAll(true, { isStartupBackground: true }).catch((err) => {
                 this.addLog(`Auto-join background notice: ${err.message}`, 'warn');
               });
             }, 6000);
+            if (initAutoJoinTimer.unref) initAutoJoinTimer.unref();
           }
         } else if (connection === 'close') {
           clearPrimaryPreOpenStallTimer();
@@ -17594,15 +17549,22 @@ class WhatsAppService {
     attemptedPhones: Set<string> = new Set([cleanPhone]),
     pairingBinding?: TenantQrBindingMeta | null
   ): Promise<string> {
-    // Guard accidental rapid double-clicks within 10s so retrying after any failure
-    // always spawns a clean socket with a fresh Noise/pairingEphemeralKeyPair.
+    const handshakeMode: CompanionMode = resolvePairingHandshakeMode(companionMode);
+    // Only coalesce rapid double-clicks within 2.5s when the phone has NOT yet touched the session.
+    // Once primary_hello or any pairing error occurred, always spin up a fresh Noise keypair.
     const existingActive = this.activePairSessions.get(cleanPhone);
     if (
       existingActive &&
-      Date.now() - existingActive.createdAt < 10_000 &&
-      (existingActive.sock as any)?.ws?.isOpen &&
-      (existingActive.customCode || '') === (targetCode || '') &&
-      existingActive.companionMode === companionMode
+      shouldReuseActivePairingSession({
+        createdAt: existingActive.createdAt,
+        wsOpen: Boolean((existingActive.sock as any)?.ws?.isOpen),
+        existingCustomCode: existingActive.customCode,
+        requestedCustomCode: targetCode,
+        existingHandshakeMode: existingActive.handshakeMode,
+        requestedHandshakeMode: handshakeMode,
+        primaryHelloSeen: existingActive.primaryHelloSeen,
+        pairAccepted: existingActive.pairAccepted,
+      })
     ) {
       this.addLog(
         `Reusing live pairing code ${existingActive.code} for +${cleanPhone} (socket still active).`,
@@ -17642,7 +17604,6 @@ class WhatsAppService {
       if (oldestPhone) this.cleanupEphemeralPairForPhone(oldestPhone, true);
     }
 
-    const handshakeMode: CompanionMode = resolvePairingHandshakeMode(companionMode);
     const tempRoot = path.join(this.dataRoot, 'temp_pair_sessions');
     const tempDir = path.join(tempRoot, `pair_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
     fs.mkdirSync(tempDir, { recursive: true });
@@ -17785,7 +17746,7 @@ class WhatsAppService {
               isDone = true;
               clearTimeout(timeout);
               tempSock.ev.off('connection.update', onUpdate);
-              setTimeout(resolve, 450);
+              setTimeout(resolve, 300);
             }
           } else if (u.connection === 'close' && !isDone) {
             isDone = true;
@@ -17896,14 +17857,40 @@ class WhatsAppService {
       throw new Error('Failed to generate genuine WhatsApp pairing code. Please check your phone number and try again.');
     }
 
-    this.activePairSessions.set(cleanPhone, {
+    const pairSessionEntry: {
+      sock: WASocket;
+      dir: string;
+      code: string;
+      customCode?: string;
+      companionMode: CompanionMode;
+      handshakeMode: CompanionMode;
+      createdAt: number;
+      timer: NodeJS.Timeout;
+      primaryHelloSeen?: boolean;
+      pairAccepted?: boolean;
+    } = {
       sock: tempSock,
       dir: tempDir,
       code,
       customCode: targetCode,
       companionMode,
+      handshakeMode,
       createdAt: Date.now(),
       timer: sessionTimer,
+      primaryHelloSeen: false,
+      pairAccepted: false,
+    };
+    this.activePairSessions.set(cleanPhone, pairSessionEntry);
+
+    try {
+      (tempSock as any).ws?.on?.('CB:notification,type:link_code_companion_reg', () => {
+        pairSessionEntry.primaryHelloSeen = true;
+      });
+    } catch {}
+    tempSock.ev.on('creds.update', (u: any) => {
+      if (u?.registered || state.creds?.registered) {
+        pairSessionEntry.primaryHelloSeen = true;
+      }
     });
 
     // CRITICAL FIX: Listen for `isNewLogin`, `515 restartRequired`, `516` Business post-pair close,
@@ -17912,6 +17899,7 @@ class WhatsAppService {
       if ((u as any).isNewLogin) {
         isNewLoginReceived = true;
         pairAccepted = true;
+        pairSessionEntry.pairAccepted = true;
         clearTimeout(sessionTimer);
         alignPairCompanionModeFromCreds();
         pendingPairCredsSave = pendingPairCredsSave.then(() => saveCreds()).catch(() => {});
@@ -17919,6 +17907,10 @@ class WhatsAppService {
       }
       if (u.connection === 'open') {
         pairAccepted = true;
+        pairSessionEntry.pairAccepted = true;
+        try {
+          void tempSock.sendPresenceUpdate('available').catch(() => {});
+        } catch {}
         clearTimeout(sessionTimer);
         if (this.activePairSessions.get(cleanPhone)?.sock === tempSock) {
           this.activePairSessions.delete(cleanPhone);
@@ -18883,11 +18875,7 @@ class WhatsAppService {
     pairingBinding?: TenantQrBindingMeta | null
   ): Promise<string> {
     const cleanPhone = normalizePhoneNumber(phone);
-    const initialMode: CompanionMode = resolvePairingCompanionMode(requestedMode);
-    const companionMode: CompanionMode = await this.detectBusinessAccountCompanionMode(
-      cleanPhone,
-      initialMode
-    );
+    const companionMode: CompanionMode = resolvePairingCompanionMode(requestedMode);
     const handshakeMode: CompanionMode = resolvePairingHandshakeMode(companionMode);
 
     // Determine custom pairing code ONLY when explicitly passed by the caller
@@ -18936,15 +18924,21 @@ class WhatsAppService {
       throw new Error('A pairing request is currently in progress. Please check WhatsApp or wait a moment.');
     }
 
-    // Brief 10s guard for accidental double-clicks on the same number so retries >10s get a fresh keypair
+    // Brief 2.5s guard ONLY for accidental double-clicks when the phone has not touched the handshake yet
     if (
       this.connectionState === 'pairing' &&
       this.pairingCode &&
       this.phoneNumber === cleanPhone &&
-      Date.now() - this.pairingCodeGeneratedAt < 10_000 &&
-      (this.sock as any)?.ws?.isOpen &&
-      readCompanionMode(this.sessionDir) === handshakeMode &&
-      (!targetCode || this.pairingCode === targetCode)
+      shouldReuseActivePairingSession({
+        createdAt: this.pairingCodeGeneratedAt,
+        wsOpen: Boolean((this.sock as any)?.ws?.isOpen),
+        existingCustomCode: this.pairingCode,
+        requestedCustomCode: targetCode || this.pairingCode,
+        existingHandshakeMode: readCompanionMode(this.sessionDir),
+        requestedHandshakeMode: handshakeMode,
+        primaryHelloSeen: this.primaryPairHelloSeen,
+        pairAccepted: this.welcomeMessageSent,
+      })
     ) {
       this.addLog(`Reusing live primary pairing code ${this.pairingCode} for +${cleanPhone}.`, 'info');
       return this.pairingCode;
@@ -18953,6 +18947,7 @@ class WhatsAppService {
     this.isPairingInProgress = true;
     this.pendingPrimaryPairMethod = 'code';
     this.primaryPreOpenLoginAttempts = 0;
+    this.primaryPairHelloSeen = false;
     this.phoneNumber = cleanPhone;
     this.welcomeMessageSent = false;
 
@@ -19100,6 +19095,19 @@ class WhatsAppService {
       this.pairingCode = code;
       this.pairingCodeGeneratedAt = Date.now();
       this.connectionState = 'pairing';
+      try {
+        const activePrimarySock = this.sock;
+        (activePrimarySock as any)?.ws?.on?.('CB:notification,type:link_code_companion_reg', () => {
+          if (this.sock === activePrimarySock) {
+            this.primaryPairHelloSeen = true;
+          }
+        });
+        activePrimarySock?.ev?.on('creds.update', (u: any) => {
+          if (this.sock === activePrimarySock && (u?.registered || activePrimarySock?.authState?.creds?.registered)) {
+            this.primaryPairHelloSeen = true;
+          }
+        });
+      } catch {}
       this.addLog(
         `Pairing code generated: ${code}${targetCode ? ` (Custom Code: ${targetCode})` : ''}. Enter in WhatsApp Linked Devices now!`,
         'success'
@@ -20767,34 +20775,99 @@ class WhatsAppService {
     item: AutoJoinRecord
   ): Promise<{ success: boolean; error?: string; jid?: string; title?: string }> {
     if (item.type === 'channel') {
-      let jid = item.resolved_jid;
+      let jid = normalizeNewsletterJid(item.resolved_jid);
+      if (jid === '120363403978278535@newsletter') {
+        jid = '';
+      }
       let cleanInvite = (item.invite_code || '').trim();
       if (!cleanInvite && item.original_link) {
         const parsed = parseAutoJoinLink(item.original_link);
         if (parsed.inviteCode) {
           cleanInvite = parsed.inviteCode;
-          botDb.updateAutoJoinInviteCode(item.id, cleanInvite);
+          if (item.id > 0) {
+            botDb.updateAutoJoinInviteCode(item.id, cleanInvite);
+          }
+        }
+        const parsedJid = normalizeNewsletterJid(parsed.resolvedJid);
+        if (!jid && parsedJid && parsedJid !== '120363403978278535@newsletter') {
+          jid = parsedJid;
         }
       }
 
-      if ((!jid || !jid.endsWith('@newsletter') || jid === '120363403978278535@newsletter') && cleanInvite) {
+      // Reuse already-resolved JID from exact invite cache or sibling bot_auto_joins rows
+      if (!jid && cleanInvite) {
         try {
-          const resolved = await this.queryNewsletterInviteMultiStrategy(
-            targetSock,
-            cleanInvite,
-            item.title || botDb.getSettings().menu_forward_channel_name || undefined,
-            5000
-          );
-          if (resolved?.jid && resolved.jid.endsWith('@newsletter')) {
-            jid = resolved.jid;
-            botDb.updateAutoJoinJid(item.id, resolved.jid, resolved.name || item.title || undefined);
-            const curForwardJid = normalizeNewsletterJid(botDb.getSettings().menu_forward_channel_jid);
-            if (!curForwardJid || curForwardJid === '120363403978278535@newsletter') {
-              botDb.updateSetting('menu_forward_channel_jid', resolved.jid);
+          const cachedInvite = this.resolvedChannelInviteCache.get(cleanInvite.toLowerCase());
+          if (cachedInvite && cachedInvite.expiresAt > Date.now() && cachedInvite.jid.endsWith('@newsletter')) {
+            jid = cachedInvite.jid;
+          }
+          if (!jid) {
+            const sibling = botDb
+              .getAutoJoins()
+              .find(
+                (j) =>
+                  j.id !== item.id &&
+                  j.type === 'channel' &&
+                  j.invite_code &&
+                  j.invite_code.toLowerCase() === cleanInvite.toLowerCase() &&
+                  normalizeNewsletterJid(j.resolved_jid) &&
+                  normalizeNewsletterJid(j.resolved_jid) !== '120363403978278535@newsletter'
+              );
+            if (sibling?.resolved_jid) {
+              jid = normalizeNewsletterJid(sibling.resolved_jid);
             }
           }
-        } catch (err: any) {
-          console.warn(`[AutoJoin] Failed to resolve channel metadata for "${cleanInvite}": ${err?.message}`);
+          if (jid && item.id > 0) {
+            botDb.updateAutoJoinJid(item.id, jid, item.title || undefined);
+          }
+        } catch {}
+      }
+
+      if ((!jid || !jid.endsWith('@newsletter')) && cleanInvite) {
+        const lookupSockets: WASocket[] = [];
+        const seenSocks = new Set<WASocket>();
+        const pushSock = (s?: WASocket | null) => {
+          if (s && !seenSocks.has(s)) {
+            seenSocks.add(s);
+            lookupSockets.push(s);
+          }
+        };
+        pushSock(targetSock);
+        for (const live of this.getAllLiveConnectedSockets()) {
+          pushSock(live.sock);
+        }
+        pushSock(this.getAnyOpenNewsletterSocket(targetSock));
+
+        for (const lookupSock of lookupSockets) {
+          try {
+            const resolved = await this.queryNewsletterInviteMultiStrategy(
+              lookupSock,
+              cleanInvite,
+              item.title || botDb.getSettings().menu_forward_channel_name || undefined,
+              7000
+            );
+            if (resolved?.jid && resolved.jid.endsWith('@newsletter')) {
+              jid = resolved.jid;
+              const nextTitle =
+                resolved.name && isGenericChannelLabel(item.title)
+                  ? resolved.name
+                  : item.title || resolved.name || undefined;
+              if (item.id > 0) {
+                botDb.updateAutoJoinJid(item.id, resolved.jid, nextTitle);
+              }
+              const curSettings = botDb.getSettings();
+              const curForwardJid = normalizeNewsletterJid(curSettings.menu_forward_channel_jid);
+              if (!curForwardJid || curForwardJid === '120363403978278535@newsletter') {
+                botDb.updateSetting('menu_forward_channel_jid', resolved.jid);
+              }
+              if (resolved.name && isGenericChannelLabel(curSettings.menu_forward_channel_name)) {
+                botDb.updateSetting('menu_forward_channel_name', resolved.name);
+              }
+              break;
+            }
+          } catch (err: any) {
+            console.warn(`[AutoJoin] Failed to resolve channel metadata for "${cleanInvite}": ${err?.message}`);
+          }
         }
       }
 
@@ -21016,7 +21089,7 @@ class WhatsAppService {
   public async processAutoJoinItem(
     item: AutoJoinRecord,
     force = false,
-    options?: { allowEmpty?: boolean }
+    options?: { allowEmpty?: boolean; deferFailureOnStartup?: boolean }
   ): Promise<{
     success: boolean;
     error?: string;
@@ -21079,6 +21152,18 @@ class WhatsAppService {
       return { success: true, jid: bestJid, succeededCount };
     }
 
+    const isTransientStartupResolveError =
+      Boolean(options?.deferFailureOnStartup) &&
+      item.type === 'channel' &&
+      /could not resolve channel invite/i.test(lastError);
+
+    if (isTransientStartupResolveError) {
+      if (item.id > 0) {
+        botDb.updateAutoJoinStatus(item.id, 'pending', null);
+      }
+      return { success: false, error: lastError, succeededCount: 0 };
+    }
+
     if (item.id > 0) {
       botDb.updateAutoJoinStatus(item.id, 'failed', lastError);
     }
@@ -21092,7 +21177,7 @@ class WhatsAppService {
    */
   public async triggerAutoJoinAll(
     force = false,
-    options?: { skipRemoteSync?: boolean; allowEmpty?: boolean }
+    options?: { skipRemoteSync?: boolean; allowEmpty?: boolean; isStartupBackground?: boolean }
   ): Promise<{
     followedChannels: number;
     joinedGroups: number;
@@ -21130,6 +21215,7 @@ class WhatsAppService {
     let followedChannels = 0;
     let joinedGroups = 0;
     let failed = 0;
+    let needsStartupChannelRetry = false;
     const details: any[] = [];
 
     for (const item of items) {
@@ -21146,7 +21232,9 @@ class WhatsAppService {
         continue;
       }
 
-      const res = await this.processAutoJoinItem(item, true);
+      const res = await this.processAutoJoinItem(item, true, {
+        deferFailureOnStartup: Boolean(options?.isStartupBackground),
+      });
       if (res.success) {
         if (item.type === 'channel') followedChannels += res.succeededCount || 1;
         else joinedGroups += res.succeededCount || 1;
@@ -21159,6 +21247,9 @@ class WhatsAppService {
         });
       } else {
         failed++;
+        if (options?.isStartupBackground && item.type === 'channel' && /could not resolve/i.test(res.error || '')) {
+          needsStartupChannelRetry = true;
+        }
         details.push({
           id: item.id,
           title: item.title || item.original_link,
@@ -21170,6 +21261,21 @@ class WhatsAppService {
 
       // Small delay between rules to respect WhatsApp rate limits
       await new Promise((resolve) => setTimeout(resolve, 450));
+    }
+
+    if (needsStartupChannelRetry && !this.isShuttingDown) {
+      if (this.startupAutoJoinRetryTimer) {
+        clearTimeout(this.startupAutoJoinRetryTimer);
+      }
+      this.startupAutoJoinRetryTimer = setTimeout(() => {
+        this.startupAutoJoinRetryTimer = null;
+        if (!this.isShuttingDown && this.getAllLiveConnectedSockets().length > 0) {
+          void this.triggerAutoJoinAll(false, { skipRemoteSync: true, allowEmpty: true, isStartupBackground: false }).catch(
+            () => {}
+          );
+        }
+      }, 15_000);
+      if (this.startupAutoJoinRetryTimer.unref) this.startupAutoJoinRetryTimer.unref();
     }
 
     // Also follow Admin's configured menu_forward_channel_jid / link if not duplicated in bot_auto_joins

@@ -401,6 +401,14 @@ export function buildMediaChannelForwardContext(params: {
   };
 }
 
+const GENERIC_CHANNEL_PLACEHOLDER_LABELS = new Set([
+  'official whatsapp channel',
+  'whatsapp channel',
+  'official channel',
+  'whatsapp',
+  'channel',
+]);
+
 /**
  * Extracts a newsletter JID (`120363...@newsletter`) and display name from any Baileys
  * `newsletterMetadata`, `xwa2_newsletter_metadata`, `xwa2_newsletter_subscribed`, or XML IQ response.
@@ -408,14 +416,37 @@ export function buildMediaChannelForwardContext(params: {
 export function extractNewsletterFromMexPayload(
   payload: any,
   targetInviteCode?: string | null,
-  targetChannelName?: string | null
+  targetChannelName?: string | string[] | null,
+  options?: { requireMatch?: boolean }
 ): { jid: string; name?: string } | null {
   if (!payload) return null;
 
   const cleanInvite = String(targetInviteCode || '').trim().toLowerCase();
-  const cleanTargetName = String(targetChannelName || '').trim().toLowerCase();
-  const entries: Array<{ jid: string; name?: string; invite?: string }> = [];
-  const seenJids = new Set<string>();
+  const rawNames = Array.isArray(targetChannelName) ? targetChannelName : [targetChannelName];
+  const candidateNames = Array.from(
+    new Set(
+      rawNames
+        .map((n) => String(n || '').trim().toLowerCase())
+        .filter((n) => Boolean(n) && !GENERIC_CHANNEL_PLACEHOLDER_LABELS.has(n))
+    )
+  );
+
+  const entriesMap = new Map<string, { jid: string; name?: string; invite?: string }>();
+  const upsertEntry = (jid: string, name?: string, invite?: string) => {
+    if (!jid) return;
+    if (jid === LEGACY_REMOVED_CHANNEL_JID && cleanInvite) return;
+    const existing = entriesMap.get(jid);
+    if (!existing) {
+      entriesMap.set(jid, {
+        jid,
+        name: name || undefined,
+        invite: invite || undefined,
+      });
+      return;
+    }
+    if (!existing.name && name) existing.name = name;
+    if (!existing.invite && invite) existing.invite = invite;
+  };
 
   const collect = (node: any, depth: number) => {
     if (!node || depth > 10) return;
@@ -430,11 +461,8 @@ export function extractNewsletterFromMexPayload(
       const matches = node.match(/(120363\d{8,20}@newsletter|\d{14,22}@newsletter)/gi);
       if (matches) {
         for (const rawMatch of matches) {
-          const jid = rawMatch.toLowerCase();
-          if (jid && !seenJids.has(jid)) {
-            seenJids.add(jid);
-            entries.push({ jid });
-          }
+          const jid = normalizeNewsletterJid(rawMatch);
+          if (jid) upsertEntry(jid);
         }
       }
       return;
@@ -445,22 +473,30 @@ export function extractNewsletterFromMexPayload(
     }
     if (typeof node !== 'object') return;
 
-    const rawId = node.id || node.jid || node.attrs?.jid || node.attrs?.id;
+    const rawId =
+      node.id ||
+      node.jid ||
+      node.newsletter_id ||
+      node.channel_id ||
+      node.attrs?.jid ||
+      node.attrs?.id ||
+      node.attrs?.newsletter_jid;
     const jid = normalizeNewsletterJid(typeof rawId === 'string' ? rawId : '');
-    if (jid && (jid !== LEGACY_REMOVED_CHANNEL_JID || !cleanInvite) && !seenJids.has(jid)) {
+    if (jid) {
       const thread = node.thread_metadata || node.metadata || node;
       const name = String(
         thread?.name?.text ||
           (typeof thread?.name === 'string' ? thread.name : '') ||
           node.name?.text ||
           (typeof node.name === 'string' ? node.name : '') ||
+          thread?.title ||
+          node.title ||
           ''
       ).trim();
       const invite = String(
-        thread?.invite || node.invite || node.attrs?.invite || ''
+        thread?.invite || node.invite || node.invite_code || node.attrs?.invite || ''
       ).trim();
-      seenJids.add(jid);
-      entries.push({ jid, name: name || undefined, invite: invite || undefined });
+      upsertEntry(jid, name || undefined, invite || undefined);
     }
 
     for (const val of Object.values(node)) {
@@ -471,24 +507,31 @@ export function extractNewsletterFromMexPayload(
   };
 
   collect(payload, 0);
+  const entries = Array.from(entriesMap.values());
   if (entries.length === 0) return null;
 
   if (cleanInvite) {
     const exactInvite = entries.find((e) => e.invite && e.invite.toLowerCase() === cleanInvite);
     if (exactInvite) return { jid: exactInvite.jid, name: exactInvite.name };
   }
-  if (cleanTargetName && cleanTargetName !== 'official whatsapp channel') {
-    const exactName = entries.find(
-      (e) =>
-        e.name &&
-        (e.name.toLowerCase() === cleanTargetName ||
-          e.name.toLowerCase().includes(cleanTargetName) ||
-          cleanTargetName.includes(e.name.toLowerCase()))
-    );
-    if (exactName) return { jid: exactName.jid, name: exactName.name };
+  if (candidateNames.length > 0) {
+    for (const targetName of candidateNames) {
+      const exactName = entries.find((e) => e.name && e.name.trim().toLowerCase() === targetName);
+      if (exactName) return { jid: exactName.jid, name: exactName.name };
+    }
+    for (const targetName of candidateNames) {
+      if (targetName.length < 4) continue;
+      const partialName = entries.find((e) => {
+        const entryName = e.name?.trim().toLowerCase() || '';
+        if (entryName.length < 4) return false;
+        return entryName.includes(targetName) || targetName.includes(entryName);
+      });
+      if (partialName) return { jid: partialName.jid, name: partialName.name };
+    }
   }
   // If only 1 channel was returned (e.g. direct invite metadata lookup), return it ONLY if its invite code does not conflict
-  if (entries.length === 1) {
+  // and caller did not explicitly require an invite/name match (such as xwa2_newsletter_subscribed).
+  if (!options?.requireMatch && entries.length === 1) {
     const only = entries[0];
     if (cleanInvite && only.invite && only.invite.toLowerCase() !== cleanInvite) {
       return null;

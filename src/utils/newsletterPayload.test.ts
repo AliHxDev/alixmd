@@ -7,6 +7,9 @@ import {
   parseMexPayloadSafely,
   extractRichNewsletterMeta,
   isBenignNewsletterFollowError,
+  extractNewsletterWebPreviewTitle,
+  extractNewsletterJidFromWebHtml,
+  resolveChannelInviteMultiStrategyWithSocket,
 } from './newsletterPayload';
 import { extractNewsletterFromMexPayload } from '../bot/autoTiktok';
 
@@ -747,6 +750,132 @@ test('.getcid and .chinfo attach a native WhatsApp Copy Newsletter JID (cta_copy
     imgSrv.close();
   }
 });
+
+test('extractNewsletterWebPreviewTitle and extractNewsletterJidFromWebHtml ignore generic titles and extract clean channel info', () => {
+  assert.equal(
+    extractNewsletterWebPreviewTitle(
+      '<html><head><meta property="og:title" content="Ali Gillani" /></head></html>'
+    ),
+    'Ali Gillani'
+  );
+  assert.equal(
+    extractNewsletterWebPreviewTitle(
+      '<html><head><meta content="Ali Gillani &amp; Updates - WhatsApp channel" property="og:title" /></head></html>'
+    ),
+    'Ali Gillani & Updates'
+  );
+  assert.equal(
+    extractNewsletterWebPreviewTitle('<html><head><title>WhatsApp</title></head></html>'),
+    undefined
+  );
+  assert.equal(
+    extractNewsletterJidFromWebHtml('{"channel":"120363419999888777@newsletter"}'),
+    '120363419999888777@newsletter'
+  );
+});
+
+test('resolveChannelInviteMultiStrategyWithSocket races guest MEX query, avoids invalid newsletterFetchMessages(invite), and matches subscribed fallback via web title', async () => {
+  const { resolveChannelInviteMultiStrategyWithSocket } = await import('./newsletterPayload');
+
+  // Case 1: Baileys newsletterMetadata throws & invalid newsletterFetchMessages('invite',...) must NEVER be called;
+  // MEX view_role='GUEST' succeeds in parallel
+  let fetchMessagesCalled = false;
+  let guestQueryCalled = false;
+  const mockSock1: any = {
+    async newsletterMetadata() {
+      throw new Error('400 bad-request');
+    },
+    async newsletterFetchMessages() {
+      fetchMessagesCalled = true;
+      throw new Error('should never be called with jid=invite');
+    },
+    async query(iq: any) {
+      const qNode = iq?.content?.[0];
+      if (iq?.attrs?.xmlns === 'w:mex' && qNode?.attrs?.query_id === '6563316087068696') {
+        const body = JSON.parse(Buffer.from(qNode.content).toString('utf8'));
+        if (body?.variables?.input?.view_role === 'GUEST') {
+          guestQueryCalled = true;
+          return {
+            tag: 'iq',
+            attrs: { type: 'result' },
+            content: [
+              {
+                tag: 'result',
+                content: Buffer.from(
+                  JSON.stringify({
+                    data: {
+                      xwa2_newsletter: {
+                        id: '120363419999888777@newsletter',
+                        thread_metadata: {
+                          invite: '0029Vb78kB48kyyJDcRGII1m',
+                          name: { text: 'Ali Gillani' },
+                        },
+                      },
+                    },
+                  }),
+                  'utf8'
+                ),
+              },
+            ],
+          };
+        }
+      }
+      return { tag: 'iq', attrs: { type: 'error' }, content: [] };
+    },
+  };
+
+  const res1 = await resolveChannelInviteMultiStrategyWithSocket(mockSock1, '0029Vb78kB48kyyJDcRGII1m', {
+    expectedNames: ['Official WhatsApp Channel'],
+    timeoutMs: 2500,
+    webHintFetcher: async () => null,
+  });
+  assert.equal(fetchMessagesCalled, false, 'Must never call newsletterFetchMessages with jid="invite"');
+  assert.equal(guestQueryCalled, true, 'Must query MEX with view_role="GUEST"');
+  assert.deepEqual(res1, { jid: '120363419999888777@newsletter', name: 'Ali Gillani' });
+
+  // Case 2: Phase 1 queries fail, Phase 2 xwa2_newsletter_subscribed returns multiple channels without invite fields,
+  // and web preview title ("Ali Gillani") disambiguates the exact channel despite generic DB label ("Official WhatsApp Channel")
+  const mockSock2: any = {
+    async newsletterMetadata() {
+      return null;
+    },
+    async query(iq: any) {
+      const qid = iq?.content?.[0]?.attrs?.query_id;
+      if (iq?.attrs?.xmlns === 'w:mex' && qid === '6388546374527196') {
+        return {
+          tag: 'iq',
+          attrs: { type: 'result' },
+          content: [
+            {
+              tag: 'result',
+              content: Buffer.from(
+                JSON.stringify({
+                  data: {
+                    xwa2_newsletter_subscribed: [
+                      { id: '120363409033956049@newsletter', thread_metadata: { name: { text: 'A' } } },
+                      { id: '120363111111111111@newsletter', thread_metadata: { name: { text: 'Tech Digest' } } },
+                      { id: '120363419999888777@newsletter', thread_metadata: { name: { text: 'Ali Gillani' } } },
+                    ],
+                  },
+                }),
+                'utf8'
+              ),
+            },
+          ],
+        };
+      }
+      return { tag: 'iq', attrs: { type: 'result' }, content: [] };
+    },
+  };
+
+  const res2 = await resolveChannelInviteMultiStrategyWithSocket(mockSock2, '0029Vb78kB48kyyJDcRGII1m', {
+    expectedNames: ['Official WhatsApp Channel'],
+    timeoutMs: 2500,
+    webHintFetcher: async () => ({ name: 'Ali Gillani' }),
+  });
+  assert.deepEqual(res2, { jid: '120363419999888777@newsletter', name: 'Ali Gillani' });
+});
+
 
 
 

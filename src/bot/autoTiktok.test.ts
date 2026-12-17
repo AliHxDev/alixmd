@@ -499,6 +499,51 @@ test('buildMediaChannelForwardContext, extractNewsletterFromMexPayload, and extr
   assert.equal(extractLatestNewsletterServerMsgId(fetchedNode), 248);
   assert.equal(extractLatestNewsletterServerMsgId({ messages: [{ serverMessageId: 412 }] }), 412);
   assert.equal(extractLatestNewsletterServerMsgId(null), undefined);
+
+  // 5) extractNewsletterFromMexPayload merges raw JID string + nested rich node and ignores generic labels in candidate names
+  const nestedWithWrapperText = {
+    __rawText: 'envelope: 120363419999888777@newsletter',
+    nodes: [
+      {
+        newsletter_id: '120363419999888777@newsletter',
+        thread_metadata: {
+          name: { text: 'Ali Gillani' },
+        },
+      },
+      {
+        channel_id: '120363111111111111@newsletter',
+        thread_metadata: {
+          name: { text: 'Official WhatsApp Channel' },
+        },
+      },
+    ],
+  };
+  assert.deepEqual(
+    extractNewsletterFromMexPayload(nestedWithWrapperText, '0029Vb78kB48kyyJDcRGII1m', [
+      'Official WhatsApp Channel',
+      'Ali Gillani',
+    ]),
+    { jid: '120363419999888777@newsletter', name: 'Ali Gillani' }
+  );
+
+  // 6) Short unrelated channel names like "A" must NEVER false-match "Ali Gillani" via substring,
+  // and requireMatch:true must never return an unmatched single entry from subscribed channel lists.
+  assert.equal(
+    extractNewsletterFromMexPayload(
+      {
+        data: {
+          xwa2_newsletter_subscribed: [
+            { id: '120363409033956049@newsletter', thread_metadata: { name: { text: 'A' } } },
+          ],
+        },
+      },
+      '0029Vb78kB48kyyJDcRGII1m',
+      ['Ali Gillani'],
+      { requireMatch: true }
+    ),
+    null
+  );
 });
+
 
 

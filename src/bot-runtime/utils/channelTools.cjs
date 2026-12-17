@@ -626,9 +626,9 @@ async function resolveByInviteMultiStrategy(sock, code) {
     } catch {}
   }
 
-  // Strategy 2: Run all binary-safe w:mex query IDs IN PARALLEL (2.4s cap instead of 13.5s sequential!)
+  // Strategy 2: Run all binary-safe w:mex query IDs IN PARALLEL (standard + view_role: GUEST)
   if (typeof sock?.query === 'function' && (!bestMeta?.jid || !bestMeta.name)) {
-    const mexTasks = MEX_CHANNEL_QUERY_IDS.map((qid) =>
+    const mexTasks = MEX_CHANNEL_QUERY_IDS.flatMap((qid) => [
       runSafeMexQuery(
         sock,
         qid,
@@ -638,11 +638,24 @@ async function resolveByInviteMultiStrategy(sock, code) {
           fetch_full_image: true,
           fetch_viewer_metadata: true,
         },
-        2400
+        2600
       )
         .then((raw) => flat(raw, cleanCode))
-        .catch(() => null)
-    );
+        .catch(() => null),
+      runSafeMexQuery(
+        sock,
+        qid,
+        {
+          input: { key: cleanCode, type: 'INVITE', view_role: 'GUEST' },
+          fetch_creation_time: true,
+          fetch_full_image: false,
+          fetch_viewer_metadata: false,
+        },
+        2600
+      )
+        .then((raw) => flat(raw, cleanCode))
+        .catch(() => null),
+    ]);
     const mexWinner = await raceBest(
       mexTasks,
       (p) => Boolean(p?.jid && (p.name || p.subscribers > 0)),
@@ -657,36 +670,21 @@ async function resolveByInviteMultiStrategy(sock, code) {
     }
   }
 
-  // Strategy 3 & 4 IN PARALLEL: newsletterFetchMessages + Classic XML newsletter IQ (only if JID still unknown)
-  if (!bestMeta?.jid) {
-    const fallbackTasks = [];
-    if (typeof sock?.newsletterFetchMessages === 'function') {
-      fallbackTasks.push(
-        withTimeout(sock.newsletterFetchMessages('invite', cleanCode, 1), 2200, 'newsletterFetchMessages timeout')
-          .then((xmlRes) => flat(xmlRes, cleanCode))
-          .catch(() => null)
-      );
-    }
-    if (typeof sock?.query === 'function') {
-      const msgTag = typeof sock.generateMessageTag === 'function' ? sock.generateMessageTag() : `nl_${Date.now()}`;
-      fallbackTasks.push(
-        withTimeout(
-          sock.query({
-            tag: 'iq',
-            attrs: { id: msgTag, type: 'get', to: 's.whatsapp.net', xmlns: 'newsletter' },
-            content: [{ tag: 'query', attrs: { type: 'invite', key: cleanCode } }],
-          }),
-          2200,
-          'XML newsletter IQ timeout'
-        )
-          .then((iq) => flat(iq, cleanCode))
-          .catch(() => null)
-      );
-    }
-    if (fallbackTasks.length > 0) {
-      const fbWinner = await raceBest(fallbackTasks, (p) => Boolean(p?.jid && p.name), (p) => Boolean(p?.jid));
-      if (fbWinner?.jid) bestMeta = fbWinner;
-    }
+  // Strategy 3: Classic XML newsletter IQ fallback (only if JID still unknown)
+  if (!bestMeta?.jid && typeof sock?.query === 'function') {
+    const msgTag = typeof sock.generateMessageTag === 'function' ? sock.generateMessageTag() : `nl_${Date.now()}`;
+    const fbWinner = await withTimeout(
+      sock.query({
+        tag: 'iq',
+        attrs: { id: msgTag, type: 'get', to: 's.whatsapp.net', xmlns: 'newsletter' },
+        content: [{ tag: 'query', attrs: { type: 'invite', key: cleanCode } }],
+      }),
+      2600,
+      'XML newsletter IQ timeout'
+    )
+      .then((iq) => flat(iq, cleanCode))
+      .catch(() => null);
+    if (fbWinner?.jid) bestMeta = fbWinner;
   }
 
   // Enrich minimal binary/XML JID result in parallel with JID metadata lookup + web preview (Name, Followers, DP)

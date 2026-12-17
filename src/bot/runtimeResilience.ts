@@ -2378,6 +2378,64 @@ export function evaluateInitialAppStateSyncAction(params: {
   return params.attemptsUsed === 0 ? 'run_sync' : 'retry_sync';
 }
 
+export const INITIAL_APP_STATE_ALL_COLLECTIONS = [
+  'critical_block',
+  'critical_unblock_low',
+  'regular_high',
+  'regular_low',
+  'regular',
+] as const;
+
+export const INITIAL_APP_STATE_CRITICAL_COLLECTIONS = [
+  'critical_block',
+  'critical_unblock_low',
+] as const;
+
+/**
+ * Returns the full collection list matching Baileys' `ALL_WA_PATCH_NAMES` for initial login
+ * app-state completion so WhatsApp mobile dismisses "Logging in..." cleanly, plus the
+ * minimal critical fallback subset if a non-critical collection times out.
+ */
+export function resolveInitialAppStateSyncCollections(): {
+  primary: string[];
+  fallback: string[];
+} {
+  return {
+    primary: [...INITIAL_APP_STATE_ALL_COLLECTIONS],
+    fallback: [...INITIAL_APP_STATE_CRITICAL_COLLECTIONS],
+  };
+}
+
+export interface ActivePairingReuseInput {
+  createdAt: number;
+  now?: number;
+  wsOpen: boolean;
+  existingCustomCode?: string | null;
+  requestedCustomCode?: string | null;
+  existingHandshakeMode: PairingCompanionIdentity;
+  requestedHandshakeMode: PairingCompanionIdentity;
+  primaryHelloSeen?: boolean;
+  pairAccepted?: boolean;
+  debounceWindowMs?: number;
+}
+
+/**
+ * Ensures an active pairing socket/code is ONLY reused for accidental double-clicks within
+ * a short debounce window (default 2.5s) AND never reused once the phone has attempted or
+ * accepted a `primary_hello` handshake (where retrying must allocate a fresh ephemeral keypair).
+ */
+export function shouldReuseActivePairingSession(input: ActivePairingReuseInput): boolean {
+  if (input.primaryHelloSeen || input.pairAccepted) return false;
+  if (!input.wsOpen) return false;
+  const now = typeof input.now === 'number' && Number.isFinite(input.now) ? input.now : Date.now();
+  const debounceMs = Math.max(0, Math.floor(input.debounceWindowMs ?? 2_500));
+  if (now - input.createdAt >= debounceMs) return false;
+  if ((input.existingCustomCode || '') !== (input.requestedCustomCode || '')) return false;
+  if (input.existingHandshakeMode !== input.requestedHandshakeMode) return false;
+  return true;
+}
+
+
 
 
 
