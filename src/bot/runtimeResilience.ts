@@ -2242,6 +2242,7 @@ export interface PreOpenLoginRecoveryInput {
   stalledConnecting?: boolean;
   accountSyncCounter?: number;
   maxPreOpenAttempts?: number;
+  credsPlatform?: string;
 }
 
 export interface PreOpenLoginRecoveryDecision {
@@ -2253,17 +2254,37 @@ export interface PreOpenLoginRecoveryDecision {
   reason:
     | 'already_opened_delegate'
     | 'restart_required_515'
+    | 'restart_required_516_handoff'
+    | 'aligned_android_smb_retry'
+    | 'preopen_retry_preserve_android'
     | 'fallback_chrome_on_stall_or_error'
     | 'confirmed_preopen_401_purge'
     | 'chrome_preopen_retry'
     | 'preopen_budget_exhausted_delegate';
 }
 
+function alignAndroidModeForPlatform(
+  mode: PairingCompanionIdentity,
+  credsPlatform?: string
+): PairingCompanionIdentity {
+  const p = String(credsPlatform || '').trim().toLowerCase();
+  if (!p) return mode;
+  if ((p === 'smba' || p === 'smbi') && mode === 'android') {
+    return 'smb_android';
+  }
+  if ((p === 'android' || p === 'iphone') && mode === 'smb_android') {
+    return 'android';
+  }
+  return mode;
+}
+
 /**
- * Decides how to recover when a freshly paired WhatsApp session stalls in "Logging in..."
- * (never reaching `connection === 'open'`) or fails pre-open (401/408/428/440/500/516/timeout).
- * Automatically falls back from Android/SMBAndroid companion identity to standard Chrome Web
- * inside the phone's pairing window while preserving `fireInitQueries` and app-state sync.
+ * Decides how to recover when a freshly paired WhatsApp session encounters a
+ * stream close (515/516/401/408/428/440/500) or handshake stall before reaching `open`.
+ * Preserves Android / SMBAndroid companion identity across normal 515/516 handoffs,
+ * aligns Personal vs Business platform mismatches first, allows one clean Android/SMB retry,
+ * and only falls back to Chrome Web after repeated pre-open failures so `.vv` works natively
+ * without ever leaving phones stuck on "Logging in...".
  */
 export function evaluatePreOpenLoginRecovery(
   input: PreOpenLoginRecoveryInput
@@ -2285,11 +2306,12 @@ export function evaluatePreOpenLoginRecovery(
 
   const attempts = Math.max(0, Math.floor(input.preOpenAttempts || 0));
   const maxAttempts = Math.max(2, Math.floor(input.maxPreOpenAttempts ?? 4));
+  const alignedAndroidMode = alignAndroidModeForPlatform(input.companionMode, input.credsPlatform);
 
   if (input.statusCode === 515 && !input.stalledConnecting) {
     return {
       action: 'retry',
-      nextCompanionMode: input.companionMode,
+      nextCompanionMode: alignedAndroidMode,
       switchedToChrome: false,
       retryDelayMs: 250,
       preserveFreshLoginSync,
@@ -2298,6 +2320,45 @@ export function evaluatePreOpenLoginRecovery(
   }
 
   if (input.companionMode !== 'chrome') {
+    // WhatsApp Business (`smba`/`smbi`) and many Android builds normally emit 516 right after
+    // pair-success as their stream-handoff signal: reconnect once keeping Android/SMBAndroid!
+    if (input.statusCode === 516 && !input.stalledConnecting && attempts === 0) {
+      return {
+        action: 'retry',
+        nextCompanionMode: alignedAndroidMode,
+        switchedToChrome: false,
+        retryDelayMs: 250,
+        preserveFreshLoginSync,
+        reason: 'restart_required_516_handoff',
+      };
+    }
+
+    // If creds.platform revealed Personal vs Business mismatch, align Android <-> SMBAndroid first
+    if (alignedAndroidMode !== input.companionMode) {
+      return {
+        action: 'retry',
+        nextCompanionMode: alignedAndroidMode,
+        switchedToChrome: false,
+        retryDelayMs: 300,
+        preserveFreshLoginSync,
+        reason: 'aligned_android_smb_retry',
+      };
+    }
+
+    // Give Android/SMB Companion one clean retry on attempt 0 before falling back to Chrome Web
+    if (attempts === 0) {
+      return {
+        action: 'retry',
+        nextCompanionMode: alignedAndroidMode,
+        switchedToChrome: false,
+        retryDelayMs: input.stalledConnecting || input.statusCode === 401 ? 450 : 950,
+        preserveFreshLoginSync,
+        reason: 'preopen_retry_preserve_android',
+      };
+    }
+
+    // Repeated pre-open stall / 516 / 401 after retrying Android/SMB -> fall back to Chrome Web
+    // so edge-case incompatible phones still complete login cleanly without sticking.
     const fastFallback =
       Boolean(input.stalledConnecting) ||
       input.statusCode === 516 ||
@@ -2391,18 +2452,28 @@ export const INITIAL_APP_STATE_CRITICAL_COLLECTIONS = [
   'critical_unblock_low',
 ] as const;
 
+export const INITIAL_APP_STATE_REGULAR_COLLECTIONS = [
+  'regular_high',
+  'regular_low',
+  'regular',
+] as const;
+
 /**
- * Returns the full collection list matching Baileys' `ALL_WA_PATCH_NAMES` for initial login
- * app-state completion so WhatsApp mobile dismisses "Logging in..." cleanly, plus the
- * minimal critical fallback subset if a non-critical collection times out.
+ * Returns the full collection list matching Baileys' `ALL_WA_PATCH_NAMES` plus critical-first
+ * ordering (`criticalFirst` then `secondaryRegular`) so WhatsApp mobile dismisses
+ * "Logging in..." within ~1s instead of waiting behind slow regular_* snapshots.
  */
 export function resolveInitialAppStateSyncCollections(): {
   primary: string[];
   fallback: string[];
+  criticalFirst: string[];
+  secondaryRegular: string[];
 } {
   return {
     primary: [...INITIAL_APP_STATE_ALL_COLLECTIONS],
     fallback: [...INITIAL_APP_STATE_CRITICAL_COLLECTIONS],
+    criticalFirst: [...INITIAL_APP_STATE_CRITICAL_COLLECTIONS],
+    secondaryRegular: [...INITIAL_APP_STATE_REGULAR_COLLECTIONS],
   };
 }
 

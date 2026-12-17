@@ -1337,26 +1337,31 @@ test('Public tenant QR pairing endpoint, status?qr=1 polling, and wizard presetK
   }
 });
 
-test('resolvePairingHandshakeMode standardizes 8-digit pairing codes on canonical Chrome Web to prevent linking rejection/stalls while preserving companion mode helpers', async () => {
+test('resolvePairingHandshakeMode uses Android / SMBAndroid Companion for pairing codes so .vv works natively while keeping login sync active', async () => {
   const {
     resolvePairingHandshakeMode,
     resolvePairingCompanionMode,
     getBrowserForCompanionMode,
+    reconcileCompanionModeWithCredsPlatform,
     shouldFireInitQueriesForCreds,
     shouldSyncBotHistoryMessage,
   } = await import('./whatsapp.ts');
-  assert.equal(resolvePairingHandshakeMode('android'), 'chrome');
-  assert.equal(resolvePairingHandshakeMode('smb_android'), 'chrome');
-  assert.equal(resolvePairingHandshakeMode('business'), 'chrome');
-  assert.equal(resolvePairingHandshakeMode(undefined), 'chrome');
+  assert.equal(resolvePairingHandshakeMode('android'), 'android');
+  assert.equal(resolvePairingHandshakeMode('smb_android'), 'smb_android');
+  assert.equal(resolvePairingHandshakeMode('business'), 'smb_android');
+  assert.equal(resolvePairingHandshakeMode(undefined), 'android');
   assert.equal(resolvePairingHandshakeMode('chrome'), 'chrome');
 
   assert.equal(resolvePairingCompanionMode('android'), 'android');
   assert.equal(resolvePairingCompanionMode('smb_android'), 'smb_android');
   assert.equal(getBrowserForCompanionMode('chrome')[0], 'Ubuntu');
   assert.equal(getBrowserForCompanionMode('chrome')[1], 'Chrome');
+  assert.equal(getBrowserForCompanionMode('android')[0], 'Chrome');
   assert.equal(getBrowserForCompanionMode('android')[1], 'Android');
+  assert.equal(getBrowserForCompanionMode('smb_android')[0], 'Chrome');
   assert.equal(getBrowserForCompanionMode('smb_android')[1], 'SMBAndroid');
+  assert.equal(reconcileCompanionModeWithCredsPlatform('android', 'smba'), 'smb_android');
+  assert.equal(reconcileCompanionModeWithCredsPlatform('smb_android', 'android'), 'android');
 
   // Freshly paired session (accountSyncCounter === 0, not a restore) MUST fire init queries to exit "Logging in..."
   assert.equal(shouldFireInitQueriesForCreds({}, false), true);

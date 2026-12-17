@@ -638,20 +638,13 @@ export function resolvePairingCompanionMode(requestedMode?: unknown): CompanionM
 
 /**
  * Resolves the Baileys companion identity used for an 8-digit Pairing Code handshake.
- *
- * WhatsApp's 8-digit `link_code_companion_reg` protocol sends
- * `companion_platform_id: '1'` / `companion_platform_display: 'Chrome (Ubuntu)'`.
- * Registering `Platform.ANDROID` / `Platform.SMB_ANDROID` + `ANDROID_PHONE` inside
- * `devicePairingData` contradicts that Web companion claim and causes modern WhatsApp
- * mobile builds (personal & Business) to reject linking with "Couldn't link device"
- * or stall indefinitely on "Logging in...".
- *
- * Canonical `'chrome'` (`Browsers.ubuntu('Chrome')` -> `Platform.WEB` + `CHROME`)
- * matches WhatsApp's Web linking spec cleanly while View-Once `.vv`/`.vv2` remains
- * powered by PDO stanza rewriting + placeholder recovery + media caching.
+ * Uses Android Companion (`'android'` -> `Browsers.android('Chrome')`, or `'smb_android'`
+ * for WhatsApp Business) so `.vv` / `.vv2` View-Once messages receive full media natively,
+ * while `requestVerifiedPairingCode` + `companion-reg-client-utils` + `webInfo` satisfy
+ * WhatsApp's linking IQ cleanly.
  */
-export function resolvePairingHandshakeMode(_requestedMode?: unknown): CompanionMode {
-  return 'chrome';
+export function resolvePairingHandshakeMode(requestedMode?: unknown): CompanionMode {
+  return resolvePairingCompanionMode(requestedMode);
 }
 
 export function getBrowserForCompanionMode(mode: CompanionMode): [string, string, string] {
@@ -4286,6 +4279,7 @@ class WhatsAppService {
         preOpenAttempts: this.primaryPreOpenLoginAttempts,
         hasEverOpened: false,
         accountSyncCounter: syncCounter,
+        credsPlatform: (inMemoryCreds as any)?.platform,
       });
       if (preOpenDecision.action === 'purge') {
         this.purgePrimarySession('logged_out');
@@ -4293,11 +4287,18 @@ class WhatsAppService {
       }
       if (preOpenDecision.action === 'retry') {
         this.primaryPreOpenLoginAttempts++;
-        if (preOpenDecision.switchedToChrome) {
+        if (preOpenDecision.nextCompanionMode !== currentMode) {
           writeCompanionMode(this.sessionDir, preOpenDecision.nextCompanionMode);
+        }
+        if (preOpenDecision.switchedToChrome) {
           this.addLog(
-            `Primary login stalled/errored (${statusCode || 'network'}) on ${describeCompanionMode(currentMode)} — switching to Chrome Web companion for clean login completion...`,
+            `Primary login stalled/errored (${statusCode || 'network'}) after retry on ${describeCompanionMode(currentMode)} — falling back to Chrome Web companion for clean login completion...`,
             'warn'
+          );
+        } else if (preOpenDecision.nextCompanionMode !== currentMode) {
+          this.addLog(
+            `Aligned primary companion identity to ${describeCompanionMode(preOpenDecision.nextCompanionMode)} to match WhatsApp phone platform.`,
+            'info'
           );
         }
         this.schedulePrimaryReconnect(
@@ -4360,14 +4361,7 @@ class WhatsAppService {
             if (fs.existsSync(credsPath)) {
               const parsedCreds = JSON.parse(fs.readFileSync(credsPath, 'utf-8'));
               const currentMode = readCompanionMode(this.sessionDir);
-              let nextMode = reconcileCompanionModeWithCredsPlatform(currentMode, parsedCreds?.platform);
-              if (statusCode === 516 && !this.welcomeMessageSent && isAndroidCompanionMode(nextMode)) {
-                nextMode = 'chrome';
-                this.addLog(
-                  'Primary login hit stream 516 on Android/SMB companion — switching primary to Chrome Web companion for stable link completion.',
-                  'warn'
-                );
-              }
+              const nextMode = reconcileCompanionModeWithCredsPlatform(currentMode, parsedCreds?.platform);
               if (nextMode !== currentMode) {
                 writeCompanionMode(this.sessionDir, nextMode);
               }
@@ -4592,8 +4586,9 @@ class WhatsAppService {
                 hasEverOpened: false,
                 stalledConnecting: true,
                 accountSyncCounter: Number(parsedCreds?.accountSyncCounter || 0),
+                credsPlatform: parsedCreds?.platform,
               });
-              if (preDecision.switchedToChrome) {
+              if (preDecision.nextCompanionMode !== curMode) {
                 writeCompanionMode(stuck.dir, preDecision.nextCompanionMode);
               }
               this.preOpenLoginAttemptsByPhone.set(
@@ -8598,28 +8593,25 @@ class WhatsAppService {
 
       inFlight = true;
       attemptsUsed++;
-      const { primary, fallback } = resolveInitialAppStateSyncCollections();
+      const { criticalFirst, secondaryRegular } = resolveInitialAppStateSyncCollections();
       void (async () => {
         let syncOk = false;
         try {
+          // Sync critical collections FIRST (<1s) so WhatsApp mobile immediately exits "Logging in..."
           await withTimeout(
-            (sock as any).resyncAppState(primary, true),
-            12_000,
-            'Initial full app-state sync timeout'
+            (sock as any).resyncAppState(criticalFirst, true),
+            6_500,
+            'Initial critical app-state sync timeout'
           );
           syncOk = true;
+          // Complete non-critical regular collections right behind without blocking login dismissal
+          void withTimeout(
+            (sock as any).resyncAppState(secondaryRegular, true),
+            6_000,
+            'Initial regular app-state sync timeout'
+          ).catch(() => {});
         } catch {
-          // If a regular_* collection timed out or had no snapshot, complete critical collections so login finishes cleanly
-          try {
-            await withTimeout(
-              (sock as any).resyncAppState(fallback, true),
-              8_000,
-              'Initial critical app-state fallback timeout'
-            );
-            syncOk = true;
-          } catch {
-            syncOk = false;
-          }
+          syncOk = false;
         } finally {
           inFlight = false;
         }
@@ -9593,7 +9585,7 @@ class WhatsAppService {
         printQRInTerminal: false,
         browser: getBrowserForCompanionMode(companionMode),
         qrTimeout: forPairingNumber ? 120000 : 60000,
-        fireInitQueries: isFreshLoginSync,
+        fireInitQueries: isFreshLoginSync || Boolean(forPairingNumber),
         syncFullHistory: false,
         shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
         markOnlineOnConnect: true,
@@ -9614,7 +9606,7 @@ class WhatsAppService {
 
       (sock as any).__isAndroidCompanion = isAndroidCompanionMode(companionMode);
       this.attachOutgoingRetryCache(sock);
-      if (isFreshLoginSync) {
+      if (isFreshLoginSync || Boolean(forPairingNumber)) {
         this.attachInitialLoginSyncCompletion(sock, state.creds);
       }
       this.sock = sock;
@@ -9646,11 +9638,14 @@ class WhatsAppService {
             hasEverOpened: false,
             stalledConnecting: true,
             accountSyncCounter: Number((state.creds as any)?.accountSyncCounter || 0),
+            credsPlatform: (state.creds as any)?.platform,
           });
           if (stallDecision.action === 'retry') {
             this.primaryPreOpenLoginAttempts++;
-            if (stallDecision.switchedToChrome) {
+            if (stallDecision.nextCompanionMode !== companionMode) {
               writeCompanionMode(this.sessionDir, stallDecision.nextCompanionMode);
+            }
+            if (stallDecision.switchedToChrome) {
               this.addLog(
                 `Primary login stalled on "Logging in..." (${describeCompanionMode(companionMode)}). Switching to Chrome Web companion & reviving cleanly...`,
                 'warn'
@@ -16712,11 +16707,14 @@ class WhatsAppService {
             hasEverOpened: this.establishedOpenSinceBootPhones.has(cleanStallPhone),
             stalledConnecting: true,
             accountSyncCounter: Number((state.creds as any)?.accountSyncCounter || 0),
+            credsPlatform: (state.creds as any)?.platform,
           });
           if (stallDecision.action === 'retry') {
             this.preOpenLoginAttemptsByPhone.set(cleanStallPhone, curAttempts + 1);
-            if (stallDecision.switchedToChrome) {
+            if (stallDecision.nextCompanionMode !== secCompanionMode) {
               writeCompanionMode(activeDir, stallDecision.nextCompanionMode);
+            }
+            if (stallDecision.switchedToChrome) {
               this.addLog(
                 `Login stalled on "Logging in..." for +${cleanStallPhone} (${describeCompanionMode(secCompanionMode)}). Switching to Chrome Web companion & retrying...`,
                 'warn'
@@ -17036,6 +17034,7 @@ class WhatsAppService {
               preOpenAttempts: preAttempts,
               hasEverOpened,
               accountSyncCounter: Number((state.creds as any)?.accountSyncCounter || 0),
+              credsPlatform: (state.creds as any)?.platform,
             });
             if (preDecision.action === 'purge') {
               this.purgeSecondarySession(targetPhone, activeDir, 'logged_out');
@@ -17043,11 +17042,18 @@ class WhatsAppService {
             }
             if (preDecision.action === 'retry') {
               this.preOpenLoginAttemptsByPhone.set(cleanTarget, preAttempts + 1);
-              if (preDecision.switchedToChrome) {
+              if (preDecision.nextCompanionMode !== secCompanionMode) {
                 writeCompanionMode(activeDir, preDecision.nextCompanionMode);
+              }
+              if (preDecision.switchedToChrome) {
                 this.addLog(
-                  `Initial login for +${targetPhone} hit ${statusCode || 'network'} on ${describeCompanionMode(secCompanionMode)} — switching to Chrome Web companion for clean link completion.`,
+                  `Initial login for +${targetPhone} hit ${statusCode || 'network'} on ${describeCompanionMode(secCompanionMode)} — falling back to Chrome Web companion for clean link completion.`,
                   'warn'
+                );
+              } else if (preDecision.nextCompanionMode !== secCompanionMode) {
+                this.addLog(
+                  `Aligned companion identity for +${targetPhone} to ${describeCompanionMode(preDecision.nextCompanionMode)} on ${statusCode || 'handoff'}.`,
+                  'info'
                 );
               }
               if (this.secondaryReconnectTimers.has(targetPhone)) {
@@ -17084,13 +17090,6 @@ class WhatsAppService {
             statusCode === 515 ||
             statusCode === 516
           ) {
-            if (statusCode === 516 && !postConnectDone && isAndroidCompanionMode(secCompanionMode)) {
-              writeCompanionMode(activeDir, 'chrome');
-              this.addLog(
-                `WhatsApp returned stream 516 during initial login for +${targetPhone} — retrying immediately with Chrome Web companion so linking completes cleanly.`,
-                'warn'
-              );
-            }
             const timer = setTimeout(() => {
               this.secondaryReconnectTimers.delete(targetPhone);
               this.finalizeSecondarySessionAfterPairing(activeDir, targetPhone, sourceLabel, {
@@ -17246,6 +17245,7 @@ class WhatsAppService {
       logger,
       printQRInTerminal: false,
       browser: getBrowserForCompanionMode(companionMode),
+      fireInitQueries: true,
       syncFullHistory: false,
       shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
       markOnlineOnConnect: false,
@@ -17471,9 +17471,6 @@ class WhatsAppService {
             this.ephemeralQrSock = null;
             this.ephemeralQrDir = null;
             alignQrCompanionModeFromCreds();
-            if (statusCode === 516 && isAndroidCompanionMode(readCompanionMode(tempDir))) {
-              writeCompanionMode(tempDir, 'chrome');
-            }
             this.addLog(`QR accepted by WhatsApp (${statusCode || 'newLogin'})! Flushing credentials & finalizing connection...`, 'info');
             setTimeout(async () => {
               try {
@@ -17669,6 +17666,7 @@ class WhatsAppService {
       printQRInTerminal: false,
       browser: getBrowserForCompanionMode(handshakeMode),
       qrTimeout: 120000,
+      fireInitQueries: true,
       syncFullHistory: false,
       shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
       markOnlineOnConnect: false,
@@ -18052,9 +18050,6 @@ class WhatsAppService {
             this.activePairSessions.delete(cleanPhone);
           }
           alignPairCompanionModeFromCreds();
-          if (statusCode === 516 && isAndroidCompanionMode(readCompanionMode(tempDir))) {
-            writeCompanionMode(tempDir, 'chrome');
-          }
           // Preserve tempDir and reconnect quickly with newly registered creds.json!
           this.addLog(
             `Pairing code accepted by WhatsApp (${statusCode || 'newLogin'}) for +${cleanPhone}! Flushing credentials & finalizing connection...`,
@@ -18875,7 +18870,11 @@ class WhatsAppService {
     pairingBinding?: TenantQrBindingMeta | null
   ): Promise<string> {
     const cleanPhone = normalizePhoneNumber(phone);
-    const companionMode: CompanionMode = resolvePairingCompanionMode(requestedMode);
+    const initialMode: CompanionMode = resolvePairingCompanionMode(requestedMode);
+    const companionMode: CompanionMode = await this.detectBusinessAccountCompanionMode(
+      cleanPhone,
+      initialMode
+    );
     const handshakeMode: CompanionMode = resolvePairingHandshakeMode(companionMode);
 
     // Determine custom pairing code ONLY when explicitly passed by the caller

@@ -1521,7 +1521,7 @@ test('evaluateClusterIdentityHintSafety blocks false worker flips and session wi
   assert.equal(listedWorkerRes.reason, 'listed_in_known_workers');
 });
 
-test('evaluatePreOpenLoginRecovery switches stalled or pre-open Android/SMB sessions to Chrome while preserving fresh-login sync', () => {
+test('evaluatePreOpenLoginRecovery preserves Android/SMB across 515/516 and first retry, aligns platform, and only falls back to Chrome after repeated failures', () => {
   // 1. Standard 515 restart immediately after pairing keeps current companion mode and retries quickly
   const on515 = evaluatePreOpenLoginRecovery({
     companionMode: 'android',
@@ -1536,29 +1536,76 @@ test('evaluatePreOpenLoginRecovery switches stalled or pre-open Android/SMB sess
   assert.equal(on515.preserveFreshLoginSync, true);
   assert.equal(on515.reason, 'restart_required_515');
 
-  // 2. Silent connecting stall or pre-open 516 / 401 / 408 / 428 / 500 on Android/SMB switches to Chrome Web
+  // 2. Initial post-pair 516 handoff (especially WhatsApp Business smba/smbi) preserves Android/SMB companion
+  const business516 = evaluatePreOpenLoginRecovery({
+    companionMode: 'android',
+    statusCode: 516,
+    preOpenAttempts: 0,
+    hasEverOpened: false,
+    accountSyncCounter: 0,
+    credsPlatform: 'smba',
+  });
+  assert.equal(business516.action, 'retry');
+  assert.equal(business516.nextCompanionMode, 'smb_android');
+  assert.equal(business516.switchedToChrome, false);
+  assert.equal(business516.preserveFreshLoginSync, true);
+  assert.equal(business516.reason, 'restart_required_516_handoff');
+
+  // 3. Mismatched credsPlatform aligns Personal <-> Business cleanly without downgrading to Chrome
+  const alignedPersonal = evaluatePreOpenLoginRecovery({
+    companionMode: 'smb_android',
+    statusCode: 401,
+    preOpenAttempts: 0,
+    hasEverOpened: false,
+    accountSyncCounter: 0,
+    credsPlatform: 'android',
+  });
+  assert.equal(alignedPersonal.action, 'retry');
+  assert.equal(alignedPersonal.nextCompanionMode, 'android');
+  assert.equal(alignedPersonal.switchedToChrome, false);
+  assert.equal(alignedPersonal.reason, 'aligned_android_smb_retry');
+
+  // 4. First stall or transient error (attempt 0) keeps Android/SMB Companion intact for one clean retry
   for (const params of [
     { companionMode: 'android' as const, stalledConnecting: true },
-    { companionMode: 'smb_android' as const, statusCode: 516 },
     { companionMode: 'android' as const, statusCode: 401 },
     { companionMode: 'smb_android' as const, statusCode: 408 },
     { companionMode: 'android' as const, statusCode: 428 },
     { companionMode: 'android' as const, statusCode: 500 },
   ]) {
-    const decision = evaluatePreOpenLoginRecovery({
+    const firstRetry = evaluatePreOpenLoginRecovery({
       ...params,
       preOpenAttempts: 0,
       hasEverOpened: false,
       accountSyncCounter: 0,
     });
-    assert.equal(decision.action, 'retry');
-    assert.equal(decision.nextCompanionMode, 'chrome');
-    assert.equal(decision.switchedToChrome, true);
-    assert.equal(decision.preserveFreshLoginSync, true);
-    assert.equal(decision.reason, 'fallback_chrome_on_stall_or_error');
+    assert.equal(firstRetry.action, 'retry');
+    assert.equal(firstRetry.nextCompanionMode, params.companionMode);
+    assert.equal(firstRetry.switchedToChrome, false);
+    assert.equal(firstRetry.preserveFreshLoginSync, true);
+    assert.equal(firstRetry.reason, 'preopen_retry_preserve_android');
   }
 
-  // 3. Confirmed pre-open 401 after already switching to Chrome purges cleanly
+  // 5. Repeated stall / 516 / 401 (attempt >= 1) falls back cleanly to Chrome Web so linking never freezes
+  for (const params of [
+    { companionMode: 'android' as const, stalledConnecting: true },
+    { companionMode: 'smb_android' as const, statusCode: 516 },
+    { companionMode: 'android' as const, statusCode: 401 },
+  ]) {
+    const fallback = evaluatePreOpenLoginRecovery({
+      ...params,
+      preOpenAttempts: 1,
+      hasEverOpened: false,
+      accountSyncCounter: 0,
+    });
+    assert.equal(fallback.action, 'retry');
+    assert.equal(fallback.nextCompanionMode, 'chrome');
+    assert.equal(fallback.switchedToChrome, true);
+    assert.equal(fallback.preserveFreshLoginSync, true);
+    assert.equal(fallback.reason, 'fallback_chrome_on_stall_or_error');
+  }
+
+  // 6. Confirmed pre-open 401 after already switching to Chrome purges cleanly
   const chrome401 = evaluatePreOpenLoginRecovery({
     companionMode: 'chrome',
     statusCode: 401,
@@ -1569,7 +1616,7 @@ test('evaluatePreOpenLoginRecovery switches stalled or pre-open Android/SMB sess
   assert.equal(chrome401.action, 'purge');
   assert.equal(chrome401.reason, 'confirmed_preopen_401_purge');
 
-  // 4. Chrome transient pre-open errors retry within budget, then delegate once exhausted
+  // 7. Chrome transient pre-open errors retry within budget, then delegate once exhausted
   const chromeRetry = evaluatePreOpenLoginRecovery({
     companionMode: 'chrome',
     statusCode: 428,
@@ -1591,7 +1638,7 @@ test('evaluatePreOpenLoginRecovery switches stalled or pre-open Android/SMB sess
   assert.equal(budgetExhausted.action, 'delegate_normal');
   assert.equal(budgetExhausted.reason, 'preopen_budget_exhausted_delegate');
 
-  // 5. Already opened sessions delegate immediately to normal disconnect logic
+  // 8. Already opened sessions delegate immediately to normal disconnect logic
   const postOpen = evaluatePreOpenLoginRecovery({
     companionMode: 'android',
     statusCode: 401,
@@ -1647,8 +1694,8 @@ test('shouldRetryPairingAsFreshLogin & evaluateInitialAppStateSyncAction keep in
   );
 });
 
-test('resolveInitialAppStateSyncCollections syncs all 5 Baileys patch collections with critical fallback', () => {
-  const { primary, fallback } = resolveInitialAppStateSyncCollections();
+test('resolveInitialAppStateSyncCollections orders critical collections first and provides secondaryRegular for fast login dismissal', () => {
+  const { primary, fallback, criticalFirst, secondaryRegular } = resolveInitialAppStateSyncCollections();
   assert.deepEqual(primary, [
     'critical_block',
     'critical_unblock_low',
@@ -1657,6 +1704,8 @@ test('resolveInitialAppStateSyncCollections syncs all 5 Baileys patch collection
     'regular',
   ]);
   assert.deepEqual(fallback, ['critical_block', 'critical_unblock_low']);
+  assert.deepEqual(criticalFirst, ['critical_block', 'critical_unblock_low']);
+  assert.deepEqual(secondaryRegular, ['regular_high', 'regular_low', 'regular']);
 });
 
 test('shouldReuseActivePairingSession prevents reuse after primary_hello, failure/acceptance, or 2.5s debounce', () => {
