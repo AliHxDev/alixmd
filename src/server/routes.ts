@@ -62,7 +62,21 @@ import {
 } from './clusterBalancer.ts';
 import { createTenantRouter, flushTenantSnapshotToDbNow, tenantPlatform } from './tenantPlatform.ts';
 import { sessionCloudSync, DEFAULT_FALLBACK_RENDER_URL } from './sessionCloudSync.ts';
-import { testGitHubRepoVaultConnection } from './githubRepoVault.ts';
+import {
+  parseGitHubRepoSpec,
+  sanitizeGitHubBranch,
+  testGitHubRepoVaultConnection,
+} from './githubRepoVault.ts';
+import {
+  deleteCommandFromGitHubAndDisk,
+  isCustomSaveableCommand,
+  maskGitHubToken,
+  probeGitHubCommandsRepo,
+  resolveGitHubCommandsConfig,
+  syncAllCustomCommandsToGitHub,
+  syncCommandToGitHubAndDisk,
+  type GitHubCommandSyncResult,
+} from './githubCommandsSync.ts';
 import {
   supabaseVault,
   isSupabaseVaultConfigured,
@@ -3317,6 +3331,192 @@ apiRouter.get('/admin/menu-preview', requireAdminAuth, (req: Request, res: Respo
   });
 });
 
+function sanitizePublicBotSettings(rawSettings: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = { ...rawSettings };
+  const rawToken = String(out.github_commands_token || '').trim();
+  if (rawToken) {
+    out.github_commands_token_configured = 'true';
+    out.github_commands_token = maskGitHubToken(rawToken);
+  }
+  return out;
+}
+
+function buildGitHubCommandsSyncStatusSnapshot() {
+  const settings = botDb.getSettings();
+  const cfg = resolveGitHubCommandsConfig(settings, process.env);
+  const saveableCount = botDb.getCommands().filter((c) => isCustomSaveableCommand(c)).length;
+  return {
+    configured: cfg.configured,
+    enabled: cfg.enabled,
+    repo: cfg.fullName || null,
+    branch: cfg.branch,
+    source: cfg.source,
+    tokenSource: cfg.tokenSource,
+    hasToken: Boolean(cfg.token),
+    maskedToken: cfg.token ? maskGitHubToken(cfg.token) : '',
+    sameAsVaultRepo: cfg.sameAsVaultRepo,
+    saveableCount,
+    customRepoSetting: settings.github_commands_repo || '',
+    customBranchSetting: settings.github_commands_branch || '',
+  };
+}
+
+function appendGitHubSyncNote(baseMsg: string, syncRes?: GitHubCommandSyncResult | null): string {
+  if (!syncRes) return baseMsg;
+  if (syncRes.synced && syncRes.repo) {
+    return `${baseMsg} Saved directly to GitHub (${syncRes.repo}:${syncRes.relPath}).`;
+  }
+  if (syncRes.error) {
+    return `${baseMsg} (GitHub commands/ sync warning: ${syncRes.error})`;
+  }
+  return baseMsg;
+}
+
+// GitHub `commands/` folder auto-save status & config
+apiRouter.get('/admin/commands/github-sync/status', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    await whatsappService.waitForCloudVaultBootstrap(3000);
+    const snapshot = buildGitHubCommandsSyncStatusSnapshot();
+    const shouldProbe = String(req.query.probe || '') === '1';
+    const probe = shouldProbe
+      ? await probeGitHubCommandsRepo(botDb.getSettings(), process.env)
+      : null;
+    res.json({
+      success: true,
+      data: {
+        ...snapshot,
+        probe,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to read GitHub commands sync status',
+    });
+  }
+});
+
+apiRouter.post('/admin/commands/github-sync/config', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const { repo, branch, token, clearToken, enabled } = req.body || {};
+
+    if (typeof repo === 'string') {
+      const trimmedRepo = repo.trim();
+      if (trimmedRepo) {
+        const parsed = parseGitHubRepoSpec(trimmedRepo);
+        if (!parsed) {
+          return res.status(400).json({
+            success: false,
+            error: 'Invalid GitHub repo. Use "owner/repo" or full GitHub URL (e.g. username/alixbot).',
+          });
+        }
+        botDb.updateSetting('github_commands_repo', parsed.owner ? `${parsed.owner}/${parsed.repo}` : parsed.repo);
+      } else {
+        botDb.updateSetting('github_commands_repo', '');
+      }
+    }
+
+    if (typeof branch === 'string') {
+      const trimmedBranch = branch.trim();
+      botDb.updateSetting(
+        'github_commands_branch',
+        trimmedBranch ? sanitizeGitHubBranch(trimmedBranch) : ''
+      );
+    }
+
+    if (typeof enabled === 'boolean') {
+      botDb.updateSetting('github_commands_enabled', enabled ? 'true' : 'false');
+    }
+
+    if (clearToken === true) {
+      botDb.updateSetting('github_commands_token', '');
+    } else if (typeof token === 'string') {
+      const trimmedToken = token.trim().replace(/^Bearer\s+/i, '');
+      if (trimmedToken && !trimmedToken.includes('•')) {
+        botDb.updateSetting('github_commands_token', trimmedToken);
+      }
+    }
+
+    await whatsappService.syncAdminStateToCloudVault(4000);
+    scheduleClusterPushSync();
+
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    const snapshot = buildGitHubCommandsSyncStatusSnapshot();
+    botDb.logAudit(
+      'GITHUB_COMMANDS_CONFIG',
+      `Updated GitHub commands/ sync config (repo=${snapshot.repo || 'none'}, branch=${snapshot.branch}, enabled=${snapshot.enabled})`,
+      ip
+    );
+
+    const probe = snapshot.configured
+      ? await probeGitHubCommandsRepo(botDb.getSettings(), process.env)
+      : null;
+
+    res.json({
+      success: true,
+      message: snapshot.configured
+        ? `GitHub commands/ folder sync configured for ${snapshot.repo} (${snapshot.branch}).`
+        : 'GitHub commands/ folder sync settings saved (add a token or repo to start pushing).',
+      data: {
+        ...snapshot,
+        probe,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to save GitHub commands sync configuration',
+    });
+  }
+});
+
+apiRouter.post('/admin/commands/github-sync/push-all', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    await whatsappService.waitForCloudVaultBootstrap(3000);
+    const settings = botDb.getSettings();
+    const cfg = resolveGitHubCommandsConfig(settings, process.env);
+    if (!cfg.configured) {
+      return res.status(400).json({
+        success: false,
+        error: 'Configure your GitHub repository & token first (via Admin settings or GITHUB_COMMANDS_REPO / GITHUB_TOKEN).',
+      });
+    }
+
+    const bulkResult = await syncAllCustomCommandsToGitHub(botDb.getCommands(), {
+      settings,
+      env: process.env,
+    });
+
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit(
+      'GITHUB_COMMANDS_PUSH_ALL',
+      `Pushed custom commands to GitHub ${cfg.fullName} commands/ (synced=${bulkResult.syncedCount}, unchanged=${bulkResult.skippedCount}, failed=${bulkResult.failedCount})`,
+      ip
+    );
+
+    const message =
+      bulkResult.total === 0
+        ? 'No custom commands found to push to GitHub commands/.'
+        : bulkResult.failedCount === 0
+        ? `Synced ${bulkResult.syncedCount} command(s) to GitHub ${bulkResult.repo} (${bulkResult.branch}) commands/ folder (${bulkResult.skippedCount} already up to date).`
+        : `Pushed ${bulkResult.syncedCount} command(s) (${bulkResult.failedCount} failed). Check error details below.`;
+
+    res.json({
+      success: bulkResult.failedCount === 0 || bulkResult.syncedCount > 0,
+      message,
+      data: {
+        ...bulkResult,
+        status: buildGitHubCommandsSyncStatusSnapshot(),
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to sync custom commands to GitHub',
+    });
+  }
+});
+
 // Create dynamic command (supports both template and JS)
 apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Response) => {
   const { name, description, category, response, aliases, enabled, source_code, file_name, is_js, notifyUsers } = req.body || {};
@@ -3357,6 +3557,34 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
     scheduleClusterPushSync();
     await whatsappService.syncAdminStateToCloudVault(4000);
 
+    const githubSync = await syncCommandToGitHubAndDisk(cmd, {
+      action: 'create',
+      settings: botDb.getSettings(),
+      env: process.env,
+    }).catch((err: any) => ({
+      configured: false,
+      enabled: true,
+      synced: false,
+      action: 'create' as const,
+      relPath: `commands/general/${cmd.name}.js`,
+      localSaved: false,
+      repo: null,
+      branch: 'main',
+      commitSha: null,
+      htmlUrl: null,
+      error: err?.message || 'GitHub commands sync error',
+    }));
+
+    if (githubSync.synced) {
+      botDb.logAudit(
+        'GITHUB_COMMAND_COMMIT',
+        `Saved .${cmd.name} directly to GitHub ${githubSync.repo}/${githubSync.relPath} (commit=${githubSync.commitSha || 'ok'})`,
+        ip
+      );
+    } else if (githubSync.error) {
+      botDb.logAudit('GITHUB_COMMAND_ERROR', `Failed to save .${cmd.name} to GitHub: ${githubSync.error}`, ip);
+    }
+
     // If user selected the option to notify connected numbers, send WhatsApp announcement into each user's private Self-DM
     let notificationResult: any = null;
     if (notifyUsers === true) {
@@ -3379,13 +3607,17 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
       }
     }
 
+    const baseMsg =
+      notificationResult && notificationResult.sent > 0
+        ? `Command .${cmd.name} created and announcement sent to ${notificationResult.sent} connected users' private inbox!`
+        : `Command .${cmd.name} created successfully.`;
+
     res.json({
       success: true,
       data: cmd,
       notification: notificationResult,
-      message: notificationResult && notificationResult.sent > 0
-        ? `Command .${cmd.name} created and announcement sent to ${notificationResult.sent} connected users' private inbox!`
-        : `Command .${cmd.name} created successfully.`,
+      githubSync,
+      message: appendGitHubSyncNote(baseMsg, githubSync),
     });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -3436,6 +3668,7 @@ apiRouter.put('/admin/commands/:id', requireAdminAuth, async (req: Request, res:
     return res.status(400).json({ success: false, error: 'Invalid command ID' });
   }
 
+  const previousCmd = botDb.getCommandById(id);
   const { source_code } = req.body || {};
   if (source_code) {
     const val = validateCommandCode(source_code);
@@ -3454,7 +3687,40 @@ apiRouter.put('/admin/commands/:id', requireAdminAuth, async (req: Request, res:
     botDb.logAudit('UPDATE_COMMAND', `Updated command .${updated.name}`, ip);
     scheduleClusterPushSync();
     await whatsappService.syncAdminStateToCloudVault(4000);
-    res.json({ success: true, data: updated });
+
+    const githubSync = await syncCommandToGitHubAndDisk(updated, {
+      action: 'update',
+      previousCmd,
+      settings: botDb.getSettings(),
+      env: process.env,
+    }).catch((err: any) => ({
+      configured: false,
+      enabled: true,
+      synced: false,
+      action: 'update' as const,
+      relPath: `commands/general/${updated.name}.js`,
+      localSaved: false,
+      repo: null,
+      branch: 'main',
+      commitSha: null,
+      htmlUrl: null,
+      error: err?.message || 'GitHub commands sync error',
+    }));
+
+    if (githubSync.synced) {
+      botDb.logAudit(
+        'GITHUB_COMMAND_COMMIT',
+        `Updated .${updated.name} in GitHub ${githubSync.repo}/${githubSync.relPath} (commit=${githubSync.commitSha || 'ok'})`,
+        ip
+      );
+    }
+
+    res.json({
+      success: true,
+      data: updated,
+      githubSync,
+      message: appendGitHubSyncNote(`Command .${updated.name} updated.`, githubSync),
+    });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
   }
@@ -3477,7 +3743,34 @@ apiRouter.delete('/admin/commands/:id', requireAdminAuth, async (req: Request, r
   botDb.logAudit('DELETE_COMMAND', `Deleted command #${id} (${cmd ? cmd.name : ''})`, ip);
   scheduleClusterPushSync();
   await whatsappService.syncAdminStateToCloudVault(4000);
-  res.json({ success: true, message: 'Command deleted successfully.' });
+
+  let githubSync: GitHubCommandSyncResult | null = null;
+  if (cmd && isCustomSaveableCommand(cmd)) {
+    githubSync = await deleteCommandFromGitHubAndDisk(cmd, {
+      settings: botDb.getSettings(),
+      env: process.env,
+    }).catch((err: any) => ({
+      configured: false,
+      enabled: true,
+      synced: false,
+      action: 'delete' as const,
+      relPath: `commands/general/${cmd.name}.js`,
+      localSaved: false,
+      repo: null,
+      branch: 'main',
+      commitSha: null,
+      htmlUrl: null,
+      error: err?.message || 'GitHub commands delete error',
+    }));
+  }
+
+  res.json({
+    success: true,
+    githubSync,
+    message: githubSync?.synced && githubSync.repo
+      ? `Command deleted and removed from GitHub (${githubSync.repo}:${githubSync.relPath}).`
+      : 'Command deleted successfully.',
+  });
 });
 
 // Toggle command status (enable/disable)
@@ -3598,6 +3891,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
     }
 
     // Overwrite existing command
+    const previousSnapshot = { ...existing };
     const updated = botDb.updateCommand(existing.id, {
       name,
       description,
@@ -3616,6 +3910,33 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
     scheduleClusterPushSync();
     await whatsappService.syncAdminStateToCloudVault(4000);
 
+    const githubSync = await syncCommandToGitHubAndDisk(updated, {
+      action: 'update',
+      previousCmd: previousSnapshot,
+      settings: botDb.getSettings(),
+      env: process.env,
+    }).catch((err: any) => ({
+      configured: false,
+      enabled: true,
+      synced: false,
+      action: 'update' as const,
+      relPath: `commands/general/${updated.name}.js`,
+      localSaved: false,
+      repo: null,
+      branch: 'main',
+      commitSha: null,
+      htmlUrl: null,
+      error: err?.message || 'GitHub commands sync error',
+    }));
+
+    if (githubSync.synced) {
+      botDb.logAudit(
+        'GITHUB_COMMAND_COMMIT',
+        `Saved overwritten .${updated.name} directly to GitHub ${githubSync.repo}/${githubSync.relPath} (commit=${githubSync.commitSha || 'ok'})`,
+        ip
+      );
+    }
+
     let notificationResult: any = null;
     if (notifyUsers === true) {
       try {
@@ -3630,13 +3951,17 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
       }
     }
 
+    const overwriteMsg =
+      notificationResult && notificationResult.sent > 0
+        ? `Command .${name} updated and announcement sent to ${notificationResult.sent} connected users' private inbox!`
+        : `Command .${name} successfully updated and re-registered!`;
+
     return res.json({
       success: true,
-      message: notificationResult && notificationResult.sent > 0
-        ? `Command .${name} updated and announcement sent to ${notificationResult.sent} connected users' private inbox!`
-        : `Command .${name} successfully updated and re-registered!`,
+      message: appendGitHubSyncNote(overwriteMsg, githubSync),
       data: updated,
       notification: notificationResult,
+      githubSync,
     });
   }
 
@@ -3661,6 +3986,34 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
     scheduleClusterPushSync();
     await whatsappService.syncAdminStateToCloudVault(4000);
 
+    const githubSync = await syncCommandToGitHubAndDisk(cmd, {
+      action: 'create',
+      settings: botDb.getSettings(),
+      env: process.env,
+    }).catch((err: any) => ({
+      configured: false,
+      enabled: true,
+      synced: false,
+      action: 'create' as const,
+      relPath: `commands/general/${cmd.name}.js`,
+      localSaved: false,
+      repo: null,
+      branch: 'main',
+      commitSha: null,
+      htmlUrl: null,
+      error: err?.message || 'GitHub commands sync error',
+    }));
+
+    if (githubSync.synced) {
+      botDb.logAudit(
+        'GITHUB_COMMAND_COMMIT',
+        `Saved .${cmd.name} directly to GitHub ${githubSync.repo}/${githubSync.relPath} (commit=${githubSync.commitSha || 'ok'})`,
+        ip
+      );
+    } else if (githubSync.error) {
+      botDb.logAudit('GITHUB_COMMAND_ERROR', `Failed to save .${cmd.name} to GitHub: ${githubSync.error}`, ip);
+    }
+
     let notificationResult: any = null;
     if (notifyUsers === true) {
       try {
@@ -3675,13 +4028,17 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
       }
     }
 
+    const createMsg =
+      notificationResult && notificationResult.sent > 0
+        ? `Command .${name} added to menu and announcement sent to ${notificationResult.sent} connected users' private inbox!`
+        : `Command .${name} successfully validated, registered, and added to the menu!`;
+
     res.json({
       success: true,
-      message: notificationResult && notificationResult.sent > 0
-        ? `Command .${name} added to menu and announcement sent to ${notificationResult.sent} connected users' private inbox!`
-        : `Command .${name} successfully validated, registered, and added to the menu!`,
+      message: appendGitHubSyncNote(createMsg, githubSync),
       data: cmd,
       notification: notificationResult,
+      githubSync,
     });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -4362,7 +4719,7 @@ apiRouter.get('/admin/logs', requireAdminAuth, (_req: Request, res: Response) =>
 // Retrieve bot settings
 apiRouter.get('/admin/settings', requireAdminAuth, async (_req: Request, res: Response) => {
   await whatsappService.waitForCloudVaultBootstrap(4000);
-  const settings = botDb.getSettings();
+  const settings = sanitizePublicBotSettings(botDb.getSettings());
   res.json({ success: true, data: settings });
 });
 
@@ -4461,6 +4818,13 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
           continue;
         }
         let valToSave = String(v);
+        if (k === 'github_commands_token' || k === 'github_commands_token_configured') {
+          if (k === 'github_commands_token' && valToSave && !valToSave.includes('•')) {
+            botDb.updateSetting('github_commands_token', valToSave.trim().replace(/^Bearer\s+/i, ''));
+            count++;
+          }
+          continue;
+        }
         if (k === 'custom_pairing_code') {
           valToSave = sanitizePairingCode(valToSave);
         }
@@ -4495,7 +4859,7 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
     return res.json({
       success: true,
       message: `${count} settings updated successfully.`,
-      data: botDb.getSettings(),
+      data: sanitizePublicBotSettings(botDb.getSettings()),
     });
   }
 
@@ -4504,6 +4868,20 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
   }
 
   let finalValue = String(value);
+  if (key === 'github_commands_token_configured') {
+    return res.status(400).json({ success: false, error: 'Read-only setting key.' });
+  }
+  if (key === 'github_commands_token') {
+    finalValue = finalValue.trim().replace(/^Bearer\s+/i, '');
+    if (finalValue.includes('•')) {
+      return res.json({ success: true, message: 'Setting preserved.' });
+    }
+    botDb.updateSetting(key, finalValue);
+    await whatsappService.syncAdminStateToCloudVault(4000);
+    scheduleClusterPushSync();
+    botDb.logAudit('UPDATE_SETTING', 'Updated setting github_commands_token (redacted)', ip);
+    return res.json({ success: true, message: 'Setting updated successfully.' });
+  }
   if (key === 'custom_pairing_code') {
     finalValue = sanitizePairingCode(finalValue);
   }

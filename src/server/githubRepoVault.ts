@@ -367,24 +367,16 @@ export function buildGitHubVaultFilePaths(basePath: string, scope = 'primary'): 
   };
 }
 
-/**
- * Reads a file from the configured GitHub backup repository.
- * Automatically falls back to the Git Blobs API when a file exceeds GitHub's 1MB inline Contents limit.
- */
-export async function githubRepoGetFile(
+export async function githubRepoGetFileWithConfig(
   relPath: string,
-  env: NodeJS.ProcessEnv = process.env,
+  rawCfg: GitHubRepoVaultConfig,
   timeoutMs = 12_000
 ): Promise<GitHubRepoFileResult> {
-  const rawCfg = getGitHubRepoConfig(env);
-  if (!rawCfg) {
-    throw new Error('GitHub Repository Backup is not configured');
-  }
   const cfg = await resolveOwnerForConfig(rawCfg, timeoutMs);
   const encodedPath = encodeRepoPath(relPath);
   const repoKey = `${cfg.owner}/${cfg.repo}`.toLowerCase();
   const cachedBranch = cachedDefaultBranchByRepo.get(repoKey);
-  // Only append ?ref= when user explicitly configured GITHUB_BACKUP_BRANCH or we already know default_branch.
+  // Only append ?ref= when explicitly configured or already resolved from default_branch.
   // Omitting ?ref= lets GitHub automatically read the repository's actual default branch (main OR master)!
   const refQuery = cfg.explicitBranch
     ? `?ref=${encodeURIComponent(cfg.branch)}`
@@ -402,7 +394,6 @@ export async function githubRepoGetFile(
   });
 
   if (res.status === 404) {
-    // Verify whether the repository itself exists or if just the file doesn't exist yet
     return { exists: false, content: null, sha: null };
   }
 
@@ -456,6 +447,22 @@ export async function githubRepoGetFile(
 }
 
 /**
+ * Reads a file from the configured GitHub backup repository.
+ * Automatically falls back to the Git Blobs API when a file exceeds GitHub's 1MB inline Contents limit.
+ */
+export async function githubRepoGetFile(
+  relPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+  timeoutMs = 12_000
+): Promise<GitHubRepoFileResult> {
+  const rawCfg = getGitHubRepoConfig(env);
+  if (!rawCfg) {
+    throw new Error('GitHub Repository Backup is not configured');
+  }
+  return await githubRepoGetFileWithConfig(relPath, rawCfg, timeoutMs);
+}
+
+/**
  * Atomically writes or updates a file in the GitHub backup repository via Git commit.
  * Automatically resolves SHA, creates the private repo if missing (when allowed), and retries
  * cleanly on HTTP 409/422 concurrent push conflicts (with optional merge callback!).
@@ -467,12 +474,12 @@ export function isGitHubRepoQuotaError(status: number, errText: string): boolean
   );
 }
 
-export async function githubRepoPutFile(
+export async function githubRepoPutFileWithConfig(
   relPath: string,
   content: string,
   commitMessage: string,
+  rawCfg: GitHubRepoVaultConfig,
   options?: {
-    env?: NodeJS.ProcessEnv;
     timeoutMs?: number;
     maxRetries?: number;
     onConflictMerge?: (remoteContent: string) => Promise<string> | string;
@@ -481,17 +488,13 @@ export async function githubRepoPutFile(
   ok: boolean;
   sha: string | null;
   commitSha: string | null;
+  branch?: string;
+  repo?: string;
   error?: string;
   quotaExceeded?: boolean;
 }> {
-  const env = options?.env || process.env;
   const timeoutMs = options?.timeoutMs ?? 15_000;
   const maxRetries = Math.max(1, Math.min(4, options?.maxRetries ?? 3));
-
-  const rawCfg = getGitHubRepoConfig(env);
-  if (!rawCfg) {
-    return { ok: false, sha: null, commitSha: null, error: 'GitHub Repository Backup is not configured' };
-  }
 
   try {
     const cfg = await resolveOwnerForConfig(rawCfg, timeoutMs);
@@ -508,16 +511,21 @@ export async function githubRepoPutFile(
         cfg.repo
       )}/contents/${encodedPath}`;
 
+      const branchCfg: GitHubRepoVaultConfig = {
+        ...cfg,
+        branch: effectiveBranch,
+        explicitBranch: true,
+      };
       const shaCacheKey = `${repoKey}:${effectiveBranch}:${relPath}`;
       let currentContent = content;
       const cachedSha = cachedFileShaByKey.get(shaCacheKey) || null;
       let existing: GitHubRepoFileResult = cachedSha
         ? { exists: true, content: null, sha: cachedSha }
-        : await githubRepoGetFile(
-            relPath,
-            { ...env, GITHUB_BACKUP_BRANCH: effectiveBranch },
-            timeoutMs
-          ).catch(() => ({ exists: false, content: null, sha: null }));
+        : await githubRepoGetFileWithConfig(relPath, branchCfg, timeoutMs).catch(() => ({
+            exists: false,
+            content: null,
+            sha: null,
+          }));
 
       for (let attempt = 1; attempt <= maxRetries; attempt++) {
         let bodyPayload: Record<string, string> | null = {
@@ -552,6 +560,8 @@ export async function githubRepoPutFile(
             ok: true,
             sha: nextSha,
             commitSha: resJson?.commit?.sha || null,
+            branch: effectiveBranch,
+            repo: cfg.fullName,
           };
         }
 
@@ -560,11 +570,11 @@ export async function githubRepoPutFile(
         // Invalidate cached SHA, re-fetch latest remote file + SHA, optionally merge non-destructively, and retry!
         if ((res.status === 409 || res.status === 422) && attempt < maxRetries) {
           cachedFileShaByKey.delete(shaCacheKey);
-          const refreshed = await githubRepoGetFile(
-            relPath,
-            { ...env, GITHUB_BACKUP_BRANCH: effectiveBranch },
-            timeoutMs
-          ).catch(() => ({ exists: false, content: null, sha: null }));
+          const refreshed = await githubRepoGetFileWithConfig(relPath, branchCfg, timeoutMs).catch(() => ({
+            exists: false,
+            content: null,
+            sha: null,
+          }));
           existing = refreshed;
           if (refreshed.content && options?.onConflictMerge) {
             try {
@@ -612,6 +622,168 @@ export async function githubRepoPutFile(
       error: err?.message || 'GitHub Repository backup push failed',
     };
   }
+}
+
+export async function githubRepoDeleteFileWithConfig(
+  relPath: string,
+  commitMessage: string,
+  rawCfg: GitHubRepoVaultConfig,
+  options?: {
+    timeoutMs?: number;
+    maxRetries?: number;
+  }
+): Promise<{
+  ok: boolean;
+  deleted: boolean;
+  commitSha: string | null;
+  branch?: string;
+  repo?: string;
+  error?: string;
+}> {
+  const timeoutMs = options?.timeoutMs ?? 15_000;
+  const maxRetries = Math.max(1, Math.min(4, options?.maxRetries ?? 3));
+
+  try {
+    const cfg = await resolveOwnerForConfig(rawCfg, timeoutMs);
+    const repoKey = `${cfg.owner}/${cfg.repo}`.toLowerCase();
+
+    return await enqueueRepoWrite(repoKey, async () => {
+      const repoInfo = await ensurePrivateRepoExistsIfAllowed(cfg, timeoutMs);
+      const effectiveBranch = cfg.explicitBranch
+        ? cfg.branch
+        : repoInfo.branch || cfg.branch;
+
+      const encodedPath = encodeRepoPath(relPath);
+      const delUrl = `${GITHUB_API_BASE}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(
+        cfg.repo
+      )}/contents/${encodedPath}`;
+
+      const branchCfg: GitHubRepoVaultConfig = {
+        ...cfg,
+        branch: effectiveBranch,
+        explicitBranch: true,
+      };
+      const shaCacheKey = `${repoKey}:${effectiveBranch}:${relPath}`;
+
+      for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        const cachedSha = attempt === 1 ? cachedFileShaByKey.get(shaCacheKey) || null : null;
+        const remote = cachedSha
+          ? { exists: true, content: null, sha: cachedSha }
+          : await githubRepoGetFileWithConfig(relPath, branchCfg, timeoutMs);
+
+        if (!remote.exists || !remote.sha) {
+          cachedFileShaByKey.delete(shaCacheKey);
+          return {
+            ok: true,
+            deleted: false,
+            commitSha: null,
+            branch: effectiveBranch,
+            repo: cfg.fullName,
+          };
+        }
+
+        const res = await fetch(delUrl, {
+          method: 'DELETE',
+          headers: buildGitHubHeaders(cfg.token, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            message: commitMessage,
+            sha: remote.sha,
+            branch: effectiveBranch,
+          }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+
+        if (res.ok) {
+          cachedFileShaByKey.delete(shaCacheKey);
+          const resJson = (await res.json().catch(() => null)) as {
+            commit?: { sha?: string };
+          } | null;
+          return {
+            ok: true,
+            deleted: true,
+            commitSha: resJson?.commit?.sha || null,
+            branch: effectiveBranch,
+            repo: cfg.fullName,
+          };
+        }
+
+        if (res.status === 404) {
+          cachedFileShaByKey.delete(shaCacheKey);
+          return {
+            ok: true,
+            deleted: false,
+            commitSha: null,
+            branch: effectiveBranch,
+            repo: cfg.fullName,
+          };
+        }
+
+        const errText = await res.text().catch(() => '');
+        if ((res.status === 409 || res.status === 422) && attempt < maxRetries) {
+          cachedFileShaByKey.delete(shaCacheKey);
+          await new Promise((r) => setTimeout(r, 250 * attempt));
+          continue;
+        }
+
+        return {
+          ok: false,
+          deleted: false,
+          commitSha: null,
+          error: `GitHub Repo DELETE ${relPath} failed (${res.status}): ${errText.slice(0, 120)}`,
+        };
+      }
+
+      return {
+        ok: false,
+        deleted: false,
+        commitSha: null,
+        error: 'GitHub Repo DELETE exhausted retries after conflict',
+      };
+    });
+  } catch (err: any) {
+    return {
+      ok: false,
+      deleted: false,
+      commitSha: null,
+      error: err?.message || 'GitHub Repository delete failed',
+    };
+  }
+}
+
+export async function githubRepoPutFile(
+  relPath: string,
+  content: string,
+  commitMessage: string,
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+    maxRetries?: number;
+    onConflictMerge?: (remoteContent: string) => Promise<string> | string;
+  }
+): Promise<{
+  ok: boolean;
+  sha: string | null;
+  commitSha: string | null;
+  error?: string;
+  quotaExceeded?: boolean;
+}> {
+  const env = options?.env || process.env;
+  const rawCfg = getGitHubRepoConfig(env);
+  if (!rawCfg) {
+    return { ok: false, sha: null, commitSha: null, error: 'GitHub Repository Backup is not configured' };
+  }
+  const result = await githubRepoPutFileWithConfig(relPath, content, commitMessage, rawCfg, {
+    timeoutMs: options?.timeoutMs,
+    maxRetries: options?.maxRetries,
+    onConflictMerge: options?.onConflictMerge,
+  });
+  return {
+    ok: result.ok,
+    sha: result.sha,
+    commitSha: result.commitSha,
+    error: result.error,
+    quotaExceeded: result.quotaExceeded,
+  };
 }
 
 /**

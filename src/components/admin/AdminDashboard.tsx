@@ -449,11 +449,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!res.ok || !json.success) {
       throw new Error(json.error || 'Failed to create command');
     }
-    const msg =
+    const baseMsg =
       json.notification && json.notification.sent > 0
         ? `Command .${json.data.name} created & announcement sent to ${json.notification.sent} connected numbers!`
         : `Command .${json.data.name} created successfully!`;
-    addToast('success', msg);
+    const ghSync = json.githubSync;
+    addToast(
+      'success',
+      ghSync?.synced && ghSync?.repo
+        ? `${baseMsg} Saved to GitHub (${ghSync.repo}:${ghSync.relPath}).`
+        : baseMsg
+    );
+    if (ghSync?.error) {
+      addToast('error', `GitHub commands/ sync warning: ${ghSync.error}`);
+    }
     await Promise.all([fetchCommands(), fetchOverview()]);
   };
 
@@ -466,7 +475,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!res.ok || !json.success) {
       throw new Error(json.error || 'Failed to update command');
     }
-    addToast('success', `Command .${json.data.name} updated.`);
+    const ghSync = json.githubSync;
+    addToast(
+      'success',
+      ghSync?.synced && ghSync?.repo
+        ? `Command .${json.data.name} updated & saved to GitHub (${ghSync.relPath}).`
+        : `Command .${json.data.name} updated.`
+    );
+    if (ghSync?.error) {
+      addToast('error', `GitHub commands/ sync warning: ${ghSync.error}`);
+    }
     await Promise.all([fetchCommands(), fetchOverview()]);
   };
 
@@ -478,7 +496,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!res.ok || !json.success) {
       throw new Error(json.error || 'Failed to delete command');
     }
-    addToast('info', 'Command deleted successfully.');
+    const ghSync = json.githubSync;
+    addToast(
+      'info',
+      ghSync?.synced && ghSync?.repo
+        ? `Command deleted & removed from GitHub (${ghSync.relPath}).`
+        : 'Command deleted successfully.'
+    );
     await Promise.all([fetchCommands(), fetchOverview()]);
   };
 
