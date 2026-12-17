@@ -1967,12 +1967,12 @@ export function resolveJsCommandInvocationArgs(
   const p2 = params[2];
   const p3 = params[3];
 
-  // 1. `(m, { conn, ... })` or `(m, conn, ...)` or `(msg, sock, ...)`
+  // 1. `(m, { conn, ... })`, `(m, conn, ...)`, `(msg, sock, ...)`, or `(m, extra)`
   if (
     p0 &&
     MSG_PARAM_NAMES.has(p0.name) &&
     p1 &&
-    (p1.isDestructuredObject || SOCKET_PARAM_NAMES.has(p1.name))
+    (p1.isDestructuredObject || SOCKET_PARAM_NAMES.has(p1.name) || CONTEXT_PARAM_NAMES.has(p1.name))
   ) {
     return [ctx.msgPayload, ctx.baileysMdCtx, ctx.enrichedArgs, ctx.commandContext, ctx.commandContext];
   }
@@ -2182,7 +2182,7 @@ export async function executeJsCommand(
       if (prop === 'sendInteractive' && typeof target.sendInteractive !== 'function') {
         return sendButtonsHelper;
       }
-      if (prop === 'sock' || prop === 'conn' || prop === 'client' || prop === 'socket') {
+      if (prop === 'sock' || prop === 'conn' || prop === 'client' || prop === 'socket' || prop === 'bot' || prop === 'wa') {
         const inner = Reflect.get(target, prop, target);
         return inner !== undefined ? inner : safeSock;
       }
@@ -2783,6 +2783,8 @@ export async function executeJsCommand(
     reply: { value: replyHelper, enumerable: false, configurable: true, writable: true },
     react: { value: reactHelper, enumerable: false, configurable: true, writable: true },
     sendMessage: { value: sendMessageHelper, enumerable: false, configurable: true, writable: true },
+    sendButtons: { value: sendButtonsHelper, enumerable: false, configurable: true, writable: true },
+    sendInteractive: { value: sendButtonsHelper, enumerable: false, configurable: true, writable: true },
     chat: { value: message.remoteJid, enumerable: false, configurable: true, writable: true },
     from: { value: message.remoteJid, enumerable: false, configurable: true, writable: true },
     sender: { value: message.senderJid, enumerable: false, configurable: true, writable: true },
@@ -2797,7 +2799,7 @@ export async function executeJsCommand(
     isOwner: { value: commandContext.isOwner, enumerable: false, configurable: true, writable: true },
   });
 
-  const baileysMdCtx: any = {
+  const baileysMdCtxBase: any = {
     ...commandContext,
     conn: safeSock,
     sock: safeSock,
@@ -2816,6 +2818,21 @@ export async function executeJsCommand(
     participants: [],
     groupMetadata: null,
   };
+  const baileysMdCtx: any = new Proxy(baileysMdCtxBase, {
+    get(target, prop: string | symbol, receiver) {
+      if (Reflect.has(target, prop)) {
+        const val = Reflect.get(target, prop, receiver);
+        if (val !== undefined && val !== null) {
+          return val;
+        }
+      }
+      const sockVal = Reflect.get(safeSock, prop, safeSock);
+      if (sockVal !== undefined) {
+        return sockVal;
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
 
   const initialExports: any = {};
   const mod = { exports: initialExports };
@@ -2831,6 +2848,7 @@ export async function executeJsCommand(
     client: safeSock,
     bot: safeSock,
     socket: safeSock,
+    wa: safeSock,
     sessionManager: sessionManagerShim,
     getAllNumbers: fetchAllUnified,
     getAllSessions: async () => (await fetchAllUnified()).sessions,
@@ -2957,8 +2975,25 @@ export async function executeJsCommand(
   };
 
   if (typeof exportedMod === 'function') {
+    const directThisCtx: any = {
+      ...commandContext,
+      sock: safeSock,
+      conn: safeSock,
+      client: safeSock,
+      bot: safeSock,
+      socket: safeSock,
+      wa: safeSock,
+      msg: msgPayload,
+      m: msgPayload,
+      reply: replyHelper,
+      react: reactHelper,
+      sendMessage: sendMessageHelper,
+      sendText: sendTextHelper,
+      sendButtons: sendButtonsHelper,
+      sendInteractive: sendButtonsHelper,
+    };
     const callArgs = resolveJsCommandInvocationArgs(exportedMod, invokeCtx);
-    executionPromise = Promise.resolve(exportedMod(...callArgs));
+    executionPromise = Promise.resolve(exportedMod.apply(directThisCtx, callArgs));
   } else if (handlerFn) {
     for (const [k, v] of [
       ['sock', safeSock],
@@ -2966,8 +3001,11 @@ export async function executeJsCommand(
       ['client', safeSock],
       ['bot', safeSock],
       ['socket', safeSock],
+      ['wa', safeSock],
       ['reply', replyHelper],
       ['sendMessage', sendMessageHelper],
+      ['sendButtons', sendButtonsHelper],
+      ['sendInteractive', sendButtonsHelper],
     ] as const) {
       if (!(k in exportedMod)) {
         try {

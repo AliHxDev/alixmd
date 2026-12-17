@@ -2232,6 +2232,153 @@ export function planVaultSessionFileWrites(
   };
 }
 
+export type PairingCompanionIdentity = 'android' | 'smb_android' | 'chrome';
+
+export interface PreOpenLoginRecoveryInput {
+  companionMode: PairingCompanionIdentity;
+  statusCode?: number;
+  preOpenAttempts: number;
+  hasEverOpened: boolean;
+  stalledConnecting?: boolean;
+  accountSyncCounter?: number;
+  maxPreOpenAttempts?: number;
+}
+
+export interface PreOpenLoginRecoveryDecision {
+  action: 'retry' | 'purge' | 'delegate_normal';
+  nextCompanionMode: PairingCompanionIdentity;
+  switchedToChrome: boolean;
+  retryDelayMs: number;
+  preserveFreshLoginSync: boolean;
+  reason:
+    | 'already_opened_delegate'
+    | 'restart_required_515'
+    | 'fallback_chrome_on_stall_or_error'
+    | 'confirmed_preopen_401_purge'
+    | 'chrome_preopen_retry'
+    | 'preopen_budget_exhausted_delegate';
+}
+
+/**
+ * Decides how to recover when a freshly paired WhatsApp session stalls in "Logging in..."
+ * (never reaching `connection === 'open'`) or fails pre-open (401/408/428/440/500/516/timeout).
+ * Automatically falls back from Android/SMBAndroid companion identity to standard Chrome Web
+ * inside the phone's pairing window while preserving `fireInitQueries` and app-state sync.
+ */
+export function evaluatePreOpenLoginRecovery(
+  input: PreOpenLoginRecoveryInput
+): PreOpenLoginRecoveryDecision {
+  const syncCounter = Number(input.accountSyncCounter || 0);
+  const preserveFreshLoginSync =
+    !input.hasEverOpened && (!Number.isFinite(syncCounter) || syncCounter <= 0);
+
+  if (input.hasEverOpened) {
+    return {
+      action: 'delegate_normal',
+      nextCompanionMode: input.companionMode,
+      switchedToChrome: false,
+      retryDelayMs: 0,
+      preserveFreshLoginSync: false,
+      reason: 'already_opened_delegate',
+    };
+  }
+
+  const attempts = Math.max(0, Math.floor(input.preOpenAttempts || 0));
+  const maxAttempts = Math.max(2, Math.floor(input.maxPreOpenAttempts ?? 4));
+
+  if (input.statusCode === 515 && !input.stalledConnecting) {
+    return {
+      action: 'retry',
+      nextCompanionMode: input.companionMode,
+      switchedToChrome: false,
+      retryDelayMs: 250,
+      preserveFreshLoginSync,
+      reason: 'restart_required_515',
+    };
+  }
+
+  if (input.companionMode !== 'chrome') {
+    const fastFallback =
+      Boolean(input.stalledConnecting) ||
+      input.statusCode === 516 ||
+      input.statusCode === 401;
+    return {
+      action: 'retry',
+      nextCompanionMode: 'chrome',
+      switchedToChrome: true,
+      retryDelayMs: fastFallback ? 350 : 1200,
+      preserveFreshLoginSync,
+      reason: 'fallback_chrome_on_stall_or_error',
+    };
+  }
+
+  if (input.statusCode === 401) {
+    return {
+      action: 'purge',
+      nextCompanionMode: 'chrome',
+      switchedToChrome: false,
+      retryDelayMs: 0,
+      preserveFreshLoginSync: false,
+      reason: 'confirmed_preopen_401_purge',
+    };
+  }
+
+  if (attempts < maxAttempts) {
+    return {
+      action: 'retry',
+      nextCompanionMode: 'chrome',
+      switchedToChrome: false,
+      retryDelayMs:
+        input.stalledConnecting || input.statusCode === 516
+          ? 500
+          : Math.min(4500, 1400 * (attempts + 1)),
+      preserveFreshLoginSync,
+      reason: 'chrome_preopen_retry',
+    };
+  }
+
+  return {
+    action: 'delegate_normal',
+    nextCompanionMode: 'chrome',
+    switchedToChrome: false,
+    retryDelayMs: 0,
+    preserveFreshLoginSync,
+    reason: 'preopen_budget_exhausted_delegate',
+  };
+}
+
+/**
+ * Ensures pre-open reconnects or watchdog revives of a freshly paired session continue
+ * running `fireInitQueries` and critical app-state sync until the session opens cleanly
+ * and increments `accountSyncCounter`.
+ */
+export function shouldRetryPairingAsFreshLogin(params: {
+  hasReachedOpenSinceBoot: boolean;
+  postConnectDone?: boolean;
+  creds?: { accountSyncCounter?: unknown } | null;
+}): boolean {
+  if (params.hasReachedOpenSinceBoot || params.postConnectDone) {
+    return false;
+  }
+  const counter = Number(params.creds?.accountSyncCounter || 0);
+  return !Number.isFinite(counter) || counter <= 0;
+}
+
+export function evaluateInitialAppStateSyncAction(params: {
+  isOpen: boolean;
+  hasMyAppStateKeyId: boolean;
+  alreadySucceeded: boolean;
+  attemptsUsed: number;
+  maxAttempts?: number;
+}): 'wait' | 'run_sync' | 'retry_sync' | 'done' {
+  if (params.alreadySucceeded) return 'done';
+  if (!params.isOpen || !params.hasMyAppStateKeyId) return 'wait';
+  const maxAttempts = Math.max(1, Math.floor(params.maxAttempts ?? 2));
+  if (params.attemptsUsed >= maxAttempts) return 'done';
+  return params.attemptsUsed === 0 ? 'run_sync' : 'retry_sync';
+}
+
+
 
 
 

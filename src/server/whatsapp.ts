@@ -301,6 +301,9 @@ import {
   planVaultSessionFileWrites,
   evaluateBootRestore401Recovery,
   evaluateClusterIdentityHintSafety,
+  evaluatePreOpenLoginRecovery,
+  shouldRetryPairingAsFreshLogin,
+  evaluateInitialAppStateSyncAction,
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 import { keepAliveService, isPlaceholderUrl } from './keepAlive.ts';
@@ -1436,6 +1439,8 @@ class WhatsAppService {
   private bootRestoredAtByPhone = new Map<string, number>();
   private establishedOpenSinceBootPhones = new Set<string>();
   private boot401AttemptsByPhone = new Map<string, number>();
+  private preOpenLoginAttemptsByPhone = new Map<string, number>();
+  private primaryPreOpenLoginAttempts = 0;
   private sessionRefreshInFlight = new Set<string>();
   private activeCredsFlushers = new Map<string, () => Promise<void>>();
   private githubSyncedSessionFingerprints = new Map<string, string>();
@@ -1974,9 +1979,12 @@ class WhatsAppService {
     const clean = String(phone || '').replace(/\D/g, '') || 'primary';
     this.establishedOpenSinceBootPhones.add(clean);
     this.boot401AttemptsByPhone.delete(clean);
+    this.preOpenLoginAttemptsByPhone.delete(clean);
     if (clean !== 'primary') {
       this.establishedOpenSinceBootPhones.add('primary');
       this.boot401AttemptsByPhone.delete('primary');
+    } else {
+      this.primaryPreOpenLoginAttempts = 0;
     }
   }
 
@@ -1986,11 +1994,13 @@ class WhatsAppService {
     this.bootRestoredAtByPhone.delete(clean);
     this.establishedOpenSinceBootPhones.delete(clean);
     this.boot401AttemptsByPhone.delete(clean);
+    this.preOpenLoginAttemptsByPhone.delete(clean);
     if (clean === 'primary') {
       this.bootRestoredPhones.delete('primary');
       this.bootRestoredAtByPhone.delete('primary');
       this.establishedOpenSinceBootPhones.delete('primary');
       this.boot401AttemptsByPhone.delete('primary');
+      this.primaryPreOpenLoginAttempts = 0;
     }
   }
 
@@ -4061,6 +4071,7 @@ class WhatsAppService {
       this.reconnectTimeout = null;
     }
     this.reconnectAttempts = 0;
+    this.primaryPreOpenLoginAttempts = 0;
     this.primaryWatchdogProbeFailures = 0;
     this.setConnectionState('idle');
     this.pairingCode = null;
@@ -4176,7 +4187,11 @@ class WhatsAppService {
     this.scheduleWorkerVaultPushToPrimary(1500);
   }
 
-  private handlePrimaryDisconnect(statusCode: number | undefined, flushCreds?: () => Promise<void>): void {
+  private handlePrimaryDisconnect(
+    statusCode: number | undefined,
+    flushCreds?: () => Promise<void>,
+    inMemoryCreds?: any
+  ): void {
     this.setConnectionState('close');
     this.connectedAt = null;
     this.primaryWatchdogProbeFailures = 0;
@@ -4188,6 +4203,9 @@ class WhatsAppService {
       this.cachedWaVersion = null;
       this.addLog('WhatsApp rejected protocol revision (405). Refreshing live WA Web version for next reconnect...', 'warn');
     }
+
+    const hasInMemoryPairedCreds = Boolean(inMemoryCreds && this.isCredsPaired(inMemoryCreds));
+    const hasPairedSession = hasInMemoryPairedCreds || this.hasRegisteredSession();
 
     if (statusCode === 401 && !this.isShuttingDown && !this.isResetting) {
       const primaryKey = (this.phoneNumber || '').replace(/\D/g, '') || 'primary';
@@ -4232,6 +4250,67 @@ class WhatsAppService {
       }
     }
 
+    // Fresh primary pairing pre-open recovery: never abandon on async creds flush lag or
+    // Android/SMBAndroid post-pair stream errors/stalls before initial open completes.
+    if (
+      !this.welcomeMessageSent &&
+      !this.isShuttingDown &&
+      !this.isResetting &&
+      !this.isApplyingVaultRestore &&
+      hasPairedSession
+    ) {
+      const currentMode = readCompanionMode(this.sessionDir);
+      const syncCounter = Number(inMemoryCreds?.accountSyncCounter || 0);
+      const preOpenDecision = evaluatePreOpenLoginRecovery({
+        companionMode: currentMode,
+        statusCode,
+        preOpenAttempts: this.primaryPreOpenLoginAttempts,
+        hasEverOpened: false,
+        accountSyncCounter: syncCounter,
+      });
+      if (preOpenDecision.action === 'purge') {
+        this.purgePrimarySession('logged_out');
+        return;
+      }
+      if (preOpenDecision.action === 'retry') {
+        this.primaryPreOpenLoginAttempts++;
+        if (preOpenDecision.switchedToChrome) {
+          writeCompanionMode(this.sessionDir, preOpenDecision.nextCompanionMode);
+          this.addLog(
+            `Primary login stalled/errored (${statusCode || 'network'}) on ${describeCompanionMode(currentMode)} — switching to Chrome Web companion for clean login completion...`,
+            'warn'
+          );
+        }
+        this.schedulePrimaryReconnect(
+          preOpenDecision.retryDelayMs,
+          statusCode === DisconnectReason.restartRequired || statusCode === 515 || statusCode === 516
+            ? `Pairing accepted by WhatsApp (${statusCode})! Flushing credentials & finalizing connection...`
+            : `Completing primary WhatsApp login handshake (attempt #${this.primaryPreOpenLoginAttempts}, code: ${statusCode || 'network'})...`,
+          async () => {
+            if (flushCreds) {
+              try {
+                await flushCreds();
+              } catch {}
+            }
+            if (!preOpenDecision.switchedToChrome) {
+              try {
+                const credsPath = path.join(this.sessionDir, 'creds.json');
+                if (fs.existsSync(credsPath)) {
+                  const parsedCreds = JSON.parse(fs.readFileSync(credsPath, 'utf-8'));
+                  const cur = readCompanionMode(this.sessionDir);
+                  const aligned = reconcileCompanionModeWithCredsPlatform(cur, parsedCreds?.platform);
+                  if (aligned !== cur) {
+                    writeCompanionMode(this.sessionDir, aligned);
+                  }
+                }
+              } catch {}
+            }
+          }
+        );
+        return;
+      }
+    }
+
     const immediateDecision = evaluateDisconnectAutoClear({
       statusCode,
       consecutiveFailures: this.reconnectAttempts,
@@ -4246,34 +4325,40 @@ class WhatsAppService {
     if (
       statusCode === DisconnectReason.restartRequired ||
       statusCode === 515 ||
-      (statusCode === 516 && this.hasRegisteredSession())
+      (statusCode === 516 && hasPairedSession)
     ) {
-      try {
-        const credsPath = path.join(this.sessionDir, 'creds.json');
-        if (fs.existsSync(credsPath)) {
-          const parsedCreds = JSON.parse(fs.readFileSync(credsPath, 'utf-8'));
-          const currentMode = readCompanionMode(this.sessionDir);
-          let nextMode = reconcileCompanionModeWithCredsPlatform(currentMode, parsedCreds?.platform);
-          if (statusCode === 516 && !this.welcomeMessageSent && isAndroidCompanionMode(nextMode)) {
-            nextMode = 'chrome';
-            this.addLog(
-              'Primary login hit stream 516 on Android/SMB companion — switching primary to Chrome Web companion for stable link completion.',
-              'warn'
-            );
-          }
-          if (nextMode !== currentMode) {
-            writeCompanionMode(this.sessionDir, nextMode);
-          }
-        }
-      } catch {}
       this.schedulePrimaryReconnect(
         150,
         `Pairing accepted by WhatsApp (${statusCode})! Flushing credentials & finalizing connection...`,
-        flushCreds
+        async () => {
+          if (flushCreds) {
+            try {
+              await flushCreds();
+            } catch {}
+          }
+          try {
+            const credsPath = path.join(this.sessionDir, 'creds.json');
+            if (fs.existsSync(credsPath)) {
+              const parsedCreds = JSON.parse(fs.readFileSync(credsPath, 'utf-8'));
+              const currentMode = readCompanionMode(this.sessionDir);
+              let nextMode = reconcileCompanionModeWithCredsPlatform(currentMode, parsedCreds?.platform);
+              if (statusCode === 516 && !this.welcomeMessageSent && isAndroidCompanionMode(nextMode)) {
+                nextMode = 'chrome';
+                this.addLog(
+                  'Primary login hit stream 516 on Android/SMB companion — switching primary to Chrome Web companion for stable link completion.',
+                  'warn'
+                );
+              }
+              if (nextMode !== currentMode) {
+                writeCompanionMode(this.sessionDir, nextMode);
+              }
+            }
+          } catch {}
+        }
       );
     } else if (this.isShuttingDown || this.isApplyingVaultRestore) {
       return;
-    } else if (!this.isResetting && this.hasRegisteredSession()) {
+    } else if (!this.isResetting && hasPairedSession) {
       this.reconnectAttempts++;
       const retryDecision = evaluateDisconnectAutoClear({
         statusCode,
@@ -4296,7 +4381,8 @@ class WhatsAppService {
         backoffDelay,
         isDeployConflict
           ? `Deploy overlap (440) detected — waiting ${(backoffDelay / 1000).toFixed(1)}s for clean handoff before reconnecting...`
-          : `Auto-reconnecting to WhatsApp in ${(backoffDelay / 1000).toFixed(1)}s (recovery attempt #${this.reconnectAttempts})...`
+          : `Auto-reconnecting to WhatsApp in ${(backoffDelay / 1000).toFixed(1)}s (recovery attempt #${this.reconnectAttempts})...`,
+        flushCreds
       );
     } else {
       this.setConnectionState('idle');
@@ -4454,7 +4540,7 @@ class WhatsAppService {
           }
         }
 
-        // 4. Rescue any secondary user session stuck in connecting > 75s without emitting open/close
+        // 4. Rescue any secondary user session stuck in connecting > 45s without emitting open/close
         const stuckSecondaries = evaluateSecondaryStuckConnecting(
           Array.from(this.secondaryConnectingSince.entries()).map(([phone, meta]) => ({
             phone,
@@ -4465,15 +4551,44 @@ class WhatsAppService {
           new Set(this.secondarySessions.keys()),
           new Set(this.secondaryReconnectTimers.keys()),
           now,
-          75_000
+          45_000
         );
         for (const stuck of stuckSecondaries) {
           this.secondaryConnectingSince.delete(stuck.phone);
-          if (fs.existsSync(path.join(stuck.dir, 'creds.json'))) {
-            this.addLog(`Watchdog detected secondary user +${stuck.phone} stuck in connecting. Reviving...`, 'warn');
+          const credsPath = path.join(stuck.dir, 'creds.json');
+          if (fs.existsSync(credsPath)) {
+            let parsedCreds: any = null;
+            try {
+              parsedCreds = JSON.parse(fs.readFileSync(credsPath, 'utf-8'));
+            } catch {}
+            const isFreshPending = shouldRetryPairingAsFreshLogin({
+              hasReachedOpenSinceBoot: this.establishedOpenSinceBootPhones.has(stuck.phone),
+              creds: parsedCreds,
+            });
+            if (isFreshPending) {
+              const curMode = readCompanionMode(stuck.dir);
+              const preDecision = evaluatePreOpenLoginRecovery({
+                companionMode: curMode,
+                preOpenAttempts: this.preOpenLoginAttemptsByPhone.get(stuck.phone) || 0,
+                hasEverOpened: false,
+                stalledConnecting: true,
+                accountSyncCounter: Number(parsedCreds?.accountSyncCounter || 0),
+              });
+              if (preDecision.switchedToChrome) {
+                writeCompanionMode(stuck.dir, preDecision.nextCompanionMode);
+              }
+              this.preOpenLoginAttemptsByPhone.set(
+                stuck.phone,
+                (this.preOpenLoginAttemptsByPhone.get(stuck.phone) || 0) + 1
+              );
+            }
+            this.addLog(
+              `Watchdog detected secondary user +${stuck.phone} stuck in connecting${isFreshPending ? ' during login (switching to resilient handshake)' : ''}. Reviving...`,
+              'warn'
+            );
             const normalizedSource: 'QR' | 'Pairing Code' = stuck.sourceLabel === 'QR' ? 'QR' : 'Pairing Code';
             this.finalizeSecondarySessionAfterPairing(stuck.dir, stuck.phone, normalizedSource, {
-              isRestore: true,
+              isRestore: !isFreshPending,
             }).catch(() => {});
           }
         }
@@ -8410,73 +8525,142 @@ class WhatsAppService {
    */
   private attachInitialLoginSyncCompletion(sock: WASocket, stateCreds: any): void {
     if (typeof (sock as any)?.resyncAppState !== 'function') return;
-    let syncTriggered = false;
+    let alreadySucceeded = false;
+    let inFlight = false;
+    let attemptsUsed = 0;
     let isOpen = false;
-    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let safetyWindowTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
     const cleanup = () => {
-      if (fallbackTimer) {
-        clearTimeout(fallbackTimer);
-        fallbackTimer = null;
+      if (safetyWindowTimer) {
+        clearTimeout(safetyWindowTimer);
+        safetyWindowTimer = null;
+      }
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
       }
       try {
         sock.ev.off('creds.update', onCredsUpdate);
         sock.ev.off('connection.update', onConnUpdate);
+        sock.ev.off('messaging-history.status' as any, onHistoryStatus);
+      } catch {}
+    };
+
+    const finalizeCounter = () => {
+      try {
+        const nextCounter = Math.max(1, Number(stateCreds?.accountSyncCounter || 0) + 1);
+        if (stateCreds && typeof stateCreds === 'object') {
+          stateCreds.accountSyncCounter = nextCounter;
+        }
+        sock.ev.emit('creds.update', { accountSyncCounter: nextCounter });
+        (sock.ev as any).flush?.();
       } catch {}
     };
 
     const runInitialAppStateSync = () => {
-      if (syncTriggered) return;
-      if (!isOpen && !(sock as any)?.ws?.isOpen) return;
-      syncTriggered = true;
-      cleanup();
+      if (alreadySucceeded || inFlight) return;
+      const openNow = isOpen || Boolean((sock as any)?.ws?.isOpen);
+      const action = evaluateInitialAppStateSyncAction({
+        isOpen: openNow,
+        hasMyAppStateKeyId: Boolean(stateCreds?.myAppStateKeyId),
+        alreadySucceeded,
+        attemptsUsed,
+        maxAttempts: 2,
+      });
+      if (action === 'done') {
+        cleanup();
+        finalizeCounter();
+        return;
+      }
+      if (action === 'wait') return;
+
+      inFlight = true;
+      attemptsUsed++;
       void (async () => {
+        let syncOk = false;
         try {
           await withTimeout(
             (sock as any).resyncAppState(['critical_block', 'critical_unblock_low'], true),
-            8000,
+            15_000,
             'Initial critical app-state sync timeout'
           );
+          syncOk = true;
         } catch {
-          // Non-fatal: socket remains online even if a critical collection is empty or slow
+          syncOk = false;
+        } finally {
+          inFlight = false;
         }
-        try {
-          const nextCounter = Math.max(1, Number(stateCreds?.accountSyncCounter || 0) + 1);
-          if (stateCreds && typeof stateCreds === 'object') {
-            stateCreds.accountSyncCounter = nextCounter;
-          }
-          sock.ev.emit('creds.update', { accountSyncCounter: nextCounter });
-        } catch {}
+
+        if (syncOk) {
+          alreadySucceeded = true;
+          cleanup();
+          finalizeCounter();
+          return;
+        }
+
+        // Retry once cleanly after 2.5s if socket is still open (handles slow Business/iOS app-state bursts)
+        const nextAction = evaluateInitialAppStateSyncAction({
+          isOpen: isOpen || Boolean((sock as any)?.ws?.isOpen),
+          hasMyAppStateKeyId: Boolean(stateCreds?.myAppStateKeyId),
+          alreadySucceeded: false,
+          attemptsUsed,
+          maxAttempts: 2,
+        });
+        if (nextAction === 'retry_sync' && (sock as any)?.ws?.isOpen) {
+          if (retryTimer) clearTimeout(retryTimer);
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            runInitialAppStateSync();
+          }, 2500);
+          if (retryTimer.unref) retryTimer.unref();
+        } else if (nextAction === 'done') {
+          cleanup();
+          finalizeCounter();
+        }
       })();
     };
 
     const onCredsUpdate = (update: any) => {
-      if (syncTriggered) return;
+      if (alreadySucceeded) return;
       if (update?.myAppStateKeyId || stateCreds?.myAppStateKeyId) {
-        if (isOpen) {
+        if (isOpen || (sock as any)?.ws?.isOpen) {
           const t = setTimeout(runInitialAppStateSync, 120);
           if (t.unref) t.unref();
         }
       }
     };
 
+    const onHistoryStatus = () => {
+      if (alreadySucceeded) return;
+      if (stateCreds?.myAppStateKeyId && (isOpen || (sock as any)?.ws?.isOpen)) {
+        const t = setTimeout(runInitialAppStateSync, 150);
+        if (t.unref) t.unref();
+      }
+    };
+
     const onConnUpdate = (u: Partial<ConnectionState>) => {
       if (u.connection === 'open') {
         isOpen = true;
+        try {
+          (sock.ev as any).flush?.();
+        } catch {}
         if (stateCreds?.myAppStateKeyId) {
-          const t = setTimeout(runInitialAppStateSync, 250);
+          const t = setTimeout(runInitialAppStateSync, 200);
           if (t.unref) t.unref();
-        } else if (!fallbackTimer) {
-          fallbackTimer = setTimeout(() => {
-            fallbackTimer = null;
+        } else if (!safetyWindowTimer) {
+          // Keep listening up to 90s for slow phones/Business accounts delivering APP_STATE_SYNC_KEY_SHARE
+          safetyWindowTimer = setTimeout(() => {
+            safetyWindowTimer = null;
             if (stateCreds?.myAppStateKeyId) {
               runInitialAppStateSync();
             } else {
-              // Still mark counter >= 1 after 12s safety window so future reconnects skip init queries
               cleanup();
+              finalizeCounter();
             }
-          }, 12_000);
-          if (fallbackTimer.unref) fallbackTimer.unref();
+          }, 90_000);
+          if (safetyWindowTimer.unref) safetyWindowTimer.unref();
         }
       } else if (u.connection === 'close') {
         cleanup();
@@ -8485,6 +8669,7 @@ class WhatsAppService {
 
     sock.ev.on('creds.update', onCredsUpdate);
     sock.ev.on('connection.update', onConnUpdate);
+    sock.ev.on('messaging-history.status' as any, onHistoryStatus);
   }
 
   private warmUpSocketForInstantMenu(
@@ -9480,6 +9665,67 @@ class WhatsAppService {
       }
       this.sock = sock;
 
+      // Fast 18s pre-open handshake guard for freshly paired primary sessions:
+      // prevents Android/SMBAndroid login stalls from leaving the user's phone stuck on "Logging in...".
+      let primaryPreOpenStallTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearPrimaryPreOpenStallTimer = () => {
+        if (primaryPreOpenStallTimer) {
+          clearTimeout(primaryPreOpenStallTimer);
+          primaryPreOpenStallTimer = null;
+        }
+      };
+      if (isFreshLoginSync && this.isCredsPaired(state.creds) && !this.welcomeMessageSent) {
+        primaryPreOpenStallTimer = setTimeout(() => {
+          primaryPreOpenStallTimer = null;
+          if (
+            this.isShuttingDown ||
+            this.isResetting ||
+            this.sock !== sock ||
+            this.connectionState === 'open' ||
+            this.welcomeMessageSent
+          ) {
+            return;
+          }
+          const stallDecision = evaluatePreOpenLoginRecovery({
+            companionMode,
+            preOpenAttempts: this.primaryPreOpenLoginAttempts,
+            hasEverOpened: false,
+            stalledConnecting: true,
+            accountSyncCounter: Number((state.creds as any)?.accountSyncCounter || 0),
+          });
+          if (stallDecision.action === 'retry') {
+            this.primaryPreOpenLoginAttempts++;
+            if (stallDecision.switchedToChrome) {
+              writeCompanionMode(this.sessionDir, stallDecision.nextCompanionMode);
+              this.addLog(
+                `Primary login stalled on "Logging in..." (${describeCompanionMode(companionMode)}). Switching to Chrome Web companion & reviving cleanly...`,
+                'warn'
+              );
+            } else {
+              this.addLog(
+                `Primary login handshake stalled >18s — forcing clean socket retry (attempt #${this.primaryPreOpenLoginAttempts})...`,
+                'warn'
+              );
+            }
+            try {
+              sock.ev.removeAllListeners('connection.update');
+              sock.ev.removeAllListeners('creds.update');
+              sock.ev.removeAllListeners('messages.upsert');
+              sock.end(undefined);
+            } catch {}
+            if (this.sock === sock) {
+              this.sock = null;
+            }
+            this.setConnectionState('close');
+            this.schedulePrimaryReconnect(
+              stallDecision.retryDelayMs,
+              'Retrying primary WhatsApp login handshake...'
+            );
+          }
+        }, 18_000);
+        if (primaryPreOpenStallTimer.unref) primaryPreOpenStallTimer.unref();
+      }
+
       // Save creds.json fast on every creds.update, and DEBOUNCE heavy SQLite/full-archive
       // backups so post-connect creds.update bursts never freeze the event loop during first .menu!
       let pendingCredsSave: Promise<void> = Promise.resolve();
@@ -9609,6 +9855,7 @@ class WhatsAppService {
         const { connection, lastDisconnect } = update;
 
         if (connection === 'open') {
+          clearPrimaryPreOpenStallTimer();
           this.setConnectionState('open');
           this.workerStatus = 'operational';
           this.connectedAt = Date.now();
@@ -9616,6 +9863,7 @@ class WhatsAppService {
           this.pairingCode = null; // Clear code upon connect
           this.isPairingInProgress = false;
           this.reconnectAttempts = 0; // Reset backoff counter on successful connection
+          this.primaryPreOpenLoginAttempts = 0;
           this.primaryWatchdogProbeFailures = 0;
 
           const meId = sock.user?.id || '';
@@ -9717,11 +9965,16 @@ class WhatsAppService {
             }, 6000);
           }
         } else if (connection === 'close') {
+          clearPrimaryPreOpenStallTimer();
           const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
-          this.handlePrimaryDisconnect(statusCode, async () => {
-            await pendingCredsSave;
-            await saveCreds();
-          });
+          this.handlePrimaryDisconnect(
+            statusCode,
+            async () => {
+              await pendingCredsSave;
+              await saveCreds();
+            },
+            state.creds
+          );
         } else if (connection === 'connecting') {
           if (this.connectionState !== 'pairing') {
             this.setConnectionState('connecting');
@@ -16476,12 +16729,78 @@ class WhatsAppService {
 
       this.attachMessageHandler(liveSock, activePhone);
 
+      // Fast 18s pre-open login-stall guard on freshly paired secondary sockets:
+      // prevents numbers from getting stuck indefinitely on WhatsApp "Logging in...".
+      let secPreOpenStallTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearSecPreOpenStallTimer = () => {
+        if (secPreOpenStallTimer) {
+          clearTimeout(secPreOpenStallTimer);
+          secPreOpenStallTimer = null;
+        }
+      };
+      if (isFreshSecLoginSync) {
+        const cleanStallPhone = String(activePhone || cleanFallback || '').replace(/\D/g, '') || activePhone;
+        secPreOpenStallTimer = setTimeout(() => {
+          secPreOpenStallTimer = null;
+          if (
+            this.isShuttingDown ||
+            this.isResetting ||
+            postConnectDone ||
+            this.secondarySessions.get(cleanStallPhone)?.sock === liveSock
+          ) {
+            return;
+          }
+          const curAttempts = this.preOpenLoginAttemptsByPhone.get(cleanStallPhone) || 0;
+          const stallDecision = evaluatePreOpenLoginRecovery({
+            companionMode: secCompanionMode,
+            preOpenAttempts: curAttempts,
+            hasEverOpened: this.establishedOpenSinceBootPhones.has(cleanStallPhone),
+            stalledConnecting: true,
+            accountSyncCounter: Number((state.creds as any)?.accountSyncCounter || 0),
+          });
+          if (stallDecision.action === 'retry') {
+            this.preOpenLoginAttemptsByPhone.set(cleanStallPhone, curAttempts + 1);
+            if (stallDecision.switchedToChrome) {
+              writeCompanionMode(activeDir, stallDecision.nextCompanionMode);
+              this.addLog(
+                `Login stalled on "Logging in..." for +${cleanStallPhone} (${describeCompanionMode(secCompanionMode)}). Switching to Chrome Web companion & retrying...`,
+                'warn'
+              );
+            } else {
+              this.addLog(
+                `Login handshake stalled >18s for +${cleanStallPhone}. Retrying cleanly (attempt #${curAttempts + 1})...`,
+                'warn'
+              );
+            }
+            this.secondaryConnectingSince.delete(cleanStallPhone);
+            try {
+              liveSock.ev.removeAllListeners('connection.update');
+              liveSock.ev.removeAllListeners('creds.update');
+              liveSock.ev.removeAllListeners('messages.upsert');
+              liveSock.end(undefined);
+            } catch {}
+            const timer = setTimeout(() => {
+              this.secondaryReconnectTimers.delete(cleanStallPhone);
+              this.finalizeSecondarySessionAfterPairing(activeDir, cleanStallPhone, sourceLabel, {
+                isRestore: !stallDecision.preserveFreshLoginSync,
+              }).catch(() => {});
+            }, stallDecision.retryDelayMs);
+            if (timer.unref) timer.unref();
+            this.secondaryReconnectTimers.set(cleanStallPhone, timer);
+          }
+        }, 18_000);
+        if (secPreOpenStallTimer.unref) secPreOpenStallTimer.unref();
+      }
+
       liveSock.ev.on('connection.update', async (u: Partial<ConnectionState>) => {
         if (u.connection === 'open' && !postConnectDone) {
+          clearSecPreOpenStallTimer();
           postConnectDone = true;
           const linkedJid = liveSock.user?.id || `${activePhone}@s.whatsapp.net`;
           const linkedPhone = linkedJid.split(':')[0].split('@')[0].replace(/\D/g, '') || activePhone;
           this.markSessionOpenedSinceBoot(linkedPhone || activePhone);
+          this.preOpenLoginAttemptsByPhone.delete(activePhone);
+          this.preOpenLoginAttemptsByPhone.delete(linkedPhone);
           this.secondaryConnectingSince.delete(activePhone);
           this.secondaryConnectingSince.delete(linkedPhone);
           activePhone = linkedPhone;
@@ -16670,6 +16989,7 @@ class WhatsAppService {
             void this.scheduleAutoJoinForSocket(liveSock, linkedPhone, 6000);
           }
         } else if (u.connection === 'close') {
+          clearSecPreOpenStallTimer();
           if (secCredsSyncTimer) {
             clearTimeout(secCredsSyncTimer);
             secCredsSyncTimer = null;
@@ -16682,17 +17002,23 @@ class WhatsAppService {
           // cleanly through the primary reconnect state machine — never spawn a competing secondary socket!
           if (promotedToPrimary) {
             if (this.sock !== liveSock) return;
-            this.handlePrimaryDisconnect(statusCode, async () => {
-              await saveCreds();
-            });
+            this.handlePrimaryDisconnect(
+              statusCode,
+              async () => {
+                await pendingSecCredsSave;
+                await saveCreds();
+              },
+              state.creds
+            );
             return;
           }
 
           const targetPhone = activePhone || cleanFallback;
+          const cleanTarget = String(targetPhone || '').replace(/\D/g, '') || targetPhone;
           this.secondaryConnectingSince.delete(targetPhone);
+          this.secondaryConnectingSince.delete(cleanTarget);
 
           if (statusCode === 401 && !this.isShuttingDown && !this.isResetting) {
-            const cleanTarget = String(targetPhone || '').replace(/\D/g, '') || targetPhone;
             const isRestoredSec = Boolean(
               options.isRestore || this.bootRestoredPhones.has(cleanTarget)
             );
@@ -16729,10 +17055,55 @@ class WhatsAppService {
                     false
                   );
                 }
+                const keepFresh = shouldRetryPairingAsFreshLogin({
+                  hasReachedOpenSinceBoot: this.establishedOpenSinceBootPhones.has(cleanTarget),
+                  postConnectDone,
+                  creds: state.creds,
+                });
                 this.finalizeSecondarySessionAfterPairing(activeDir, targetPhone, sourceLabel, {
-                  isRestore: true,
+                  isRestore: !keepFresh,
                 }).catch(() => {});
               }, recovery.retryDelayMs);
+              if (timer.unref) timer.unref();
+              this.secondaryReconnectTimers.set(targetPhone, timer);
+              return;
+            }
+          }
+
+          // Pre-open login failure/mismatch recovery (e.g. post-pair 401/516/408/428/500 on Android/SMBAndroid):
+          // automatically fall back to Chrome Web and keep fireInitQueries + initial app-state sync active!
+          if (!postConnectDone && !this.isResetting && !this.isApplyingVaultRestore) {
+            const hasEverOpened = this.establishedOpenSinceBootPhones.has(cleanTarget);
+            const preAttempts = this.preOpenLoginAttemptsByPhone.get(cleanTarget) || 0;
+            const preDecision = evaluatePreOpenLoginRecovery({
+              companionMode: secCompanionMode,
+              statusCode,
+              preOpenAttempts: preAttempts,
+              hasEverOpened,
+              accountSyncCounter: Number((state.creds as any)?.accountSyncCounter || 0),
+            });
+            if (preDecision.action === 'purge') {
+              this.purgeSecondarySession(targetPhone, activeDir, 'logged_out');
+              return;
+            }
+            if (preDecision.action === 'retry') {
+              this.preOpenLoginAttemptsByPhone.set(cleanTarget, preAttempts + 1);
+              if (preDecision.switchedToChrome) {
+                writeCompanionMode(activeDir, preDecision.nextCompanionMode);
+                this.addLog(
+                  `Initial login for +${targetPhone} hit ${statusCode || 'network'} on ${describeCompanionMode(secCompanionMode)} — switching to Chrome Web companion for clean link completion.`,
+                  'warn'
+                );
+              }
+              if (this.secondaryReconnectTimers.has(targetPhone)) {
+                clearTimeout(this.secondaryReconnectTimers.get(targetPhone)!);
+              }
+              const timer = setTimeout(() => {
+                this.secondaryReconnectTimers.delete(targetPhone);
+                this.finalizeSecondarySessionAfterPairing(activeDir, targetPhone, sourceLabel, {
+                  isRestore: !preDecision.preserveFreshLoginSync,
+                }).catch(() => {});
+              }, preDecision.retryDelayMs);
               if (timer.unref) timer.unref();
               this.secondaryReconnectTimers.set(targetPhone, timer);
               return;
@@ -16743,6 +17114,12 @@ class WhatsAppService {
             statusCode,
             consecutiveFailures: this.secondaryReconnectAttempts.get(targetPhone) || 0,
             isShuttingDown: this.isShuttingDown || this.isApplyingVaultRestore,
+          });
+
+          const preserveFreshRetry = shouldRetryPairingAsFreshLogin({
+            hasReachedOpenSinceBoot: this.establishedOpenSinceBootPhones.has(cleanTarget),
+            postConnectDone,
+            creds: state.creds,
           });
 
           if (immediateDecision.shouldAutoClear) {
@@ -16762,7 +17139,7 @@ class WhatsAppService {
             const timer = setTimeout(() => {
               this.secondaryReconnectTimers.delete(targetPhone);
               this.finalizeSecondarySessionAfterPairing(activeDir, targetPhone, sourceLabel, {
-                isRestore: options.isRestore,
+                isRestore: !preserveFreshRetry && Boolean(options.isRestore),
               }).catch(() => {});
             }, 400);
             if (timer.unref) timer.unref();
@@ -16807,7 +17184,7 @@ class WhatsAppService {
             const timer = setTimeout(() => {
               this.secondaryReconnectTimers.delete(targetPhone);
               this.finalizeSecondarySessionAfterPairing(activeDir, targetPhone, sourceLabel, {
-                isRestore: true,
+                isRestore: !preserveFreshRetry,
               }).catch(() => {});
             }, delayMs);
             if (timer.unref) timer.unref();
@@ -17180,9 +17557,13 @@ class WhatsAppService {
               }
             } else if (linkedPhone) {
               const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
+              const keepFresh = shouldRetryPairingAsFreshLogin({
+                hasReachedOpenSinceBoot: this.establishedOpenSinceBootPhones.has(linkedPhone),
+                creds: state.creds,
+              });
               setTimeout(() => {
                 this.finalizeSecondarySessionAfterPairing(durableDir, linkedPhone, 'QR', {
-                  isRestore: true,
+                  isRestore: !keepFresh,
                 }).catch(() => {});
               }, 3000);
             }
@@ -17230,8 +17611,26 @@ class WhatsAppService {
       return existingActive.code;
     }
 
-    // Clean up any stale/expired pairing socket ONLY for this phone number (never kill other users!)
+    // Clean up any stale/expired pairing socket & pending reconnect timers ONLY for this phone number
     this.cleanupEphemeralPairForPhone(cleanPhone, true);
+    const oldTimerForPhone = this.secondaryReconnectTimers.get(cleanPhone);
+    if (oldTimerForPhone) {
+      clearTimeout(oldTimerForPhone);
+      this.secondaryReconnectTimers.delete(cleanPhone);
+    }
+    this.secondaryReconnectAttempts.delete(cleanPhone);
+    this.secondaryConnectingSince.delete(cleanPhone);
+    this.preOpenLoginAttemptsByPhone.delete(cleanPhone);
+    this.boot401AttemptsByPhone.delete(cleanPhone);
+    if (
+      this.connectionState !== 'open' &&
+      !this.welcomeMessageSent &&
+      (this.phoneNumber || '').replace(/\D/g, '') === cleanPhone &&
+      this.reconnectTimeout
+    ) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
     const nowTs = Date.now();
     for (const [pendingPhone, pendingEntry] of Array.from(this.activePairSessions.entries())) {
       if (nowTs - pendingEntry.createdAt > 175_000 || !(pendingEntry.sock as any)?.ws?.isOpen) {
@@ -17697,9 +18096,13 @@ class WhatsAppService {
             this.purgeSecondarySession(linkedPhone, tempDir, pairClearDecision.reason);
           } else {
             const durableDir = this.promoteSecondaryDir(tempDir, linkedPhone);
+            const keepFresh = shouldRetryPairingAsFreshLogin({
+              hasReachedOpenSinceBoot: this.establishedOpenSinceBootPhones.has(linkedPhone),
+              creds: state.creds,
+            });
             setTimeout(() => {
               this.finalizeSecondarySessionAfterPairing(durableDir, linkedPhone, 'Pairing Code', {
-                isRestore: true,
+                isRestore: !keepFresh,
               }).catch(() => {});
             }, 3000);
           }
@@ -18549,6 +18952,7 @@ class WhatsAppService {
 
     this.isPairingInProgress = true;
     this.pendingPrimaryPairMethod = 'code';
+    this.primaryPreOpenLoginAttempts = 0;
     this.phoneNumber = cleanPhone;
     this.welcomeMessageSent = false;
 
@@ -18737,6 +19141,7 @@ class WhatsAppService {
     }
 
     this.pendingPrimaryPairMethod = 'qr';
+    this.primaryPreOpenLoginAttempts = 0;
     this.addLog(
       `Initiating live QR pairing session (${describeCompanionMode(companionMode)})...`,
       'info'

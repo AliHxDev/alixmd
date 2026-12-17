@@ -42,6 +42,9 @@ import {
   planVaultSessionFileWrites,
   evaluateBootRestore401Recovery,
   evaluateClusterIdentityHintSafety,
+  evaluatePreOpenLoginRecovery,
+  shouldRetryPairingAsFreshLogin,
+  evaluateInitialAppStateSyncAction,
 } from './runtimeResilience.ts';
 import {
   getCachedGroupMetadata,
@@ -1515,6 +1518,133 @@ test('evaluateClusterIdentityHintSafety blocks false worker flips and session wi
   assert.equal(listedWorkerRes.allowWorkerTransition, true);
   assert.equal(listedWorkerRes.reason, 'listed_in_known_workers');
 });
+
+test('evaluatePreOpenLoginRecovery switches stalled or pre-open Android/SMB sessions to Chrome while preserving fresh-login sync', () => {
+  // 1. Standard 515 restart immediately after pairing keeps current companion mode and retries quickly
+  const on515 = evaluatePreOpenLoginRecovery({
+    companionMode: 'android',
+    statusCode: 515,
+    preOpenAttempts: 0,
+    hasEverOpened: false,
+    accountSyncCounter: 0,
+  });
+  assert.equal(on515.action, 'retry');
+  assert.equal(on515.nextCompanionMode, 'android');
+  assert.equal(on515.switchedToChrome, false);
+  assert.equal(on515.preserveFreshLoginSync, true);
+  assert.equal(on515.reason, 'restart_required_515');
+
+  // 2. Silent connecting stall or pre-open 516 / 401 / 408 / 428 / 500 on Android/SMB switches to Chrome Web
+  for (const params of [
+    { companionMode: 'android' as const, stalledConnecting: true },
+    { companionMode: 'smb_android' as const, statusCode: 516 },
+    { companionMode: 'android' as const, statusCode: 401 },
+    { companionMode: 'smb_android' as const, statusCode: 408 },
+    { companionMode: 'android' as const, statusCode: 428 },
+    { companionMode: 'android' as const, statusCode: 500 },
+  ]) {
+    const decision = evaluatePreOpenLoginRecovery({
+      ...params,
+      preOpenAttempts: 0,
+      hasEverOpened: false,
+      accountSyncCounter: 0,
+    });
+    assert.equal(decision.action, 'retry');
+    assert.equal(decision.nextCompanionMode, 'chrome');
+    assert.equal(decision.switchedToChrome, true);
+    assert.equal(decision.preserveFreshLoginSync, true);
+    assert.equal(decision.reason, 'fallback_chrome_on_stall_or_error');
+  }
+
+  // 3. Confirmed pre-open 401 after already switching to Chrome purges cleanly
+  const chrome401 = evaluatePreOpenLoginRecovery({
+    companionMode: 'chrome',
+    statusCode: 401,
+    preOpenAttempts: 1,
+    hasEverOpened: false,
+    accountSyncCounter: 0,
+  });
+  assert.equal(chrome401.action, 'purge');
+  assert.equal(chrome401.reason, 'confirmed_preopen_401_purge');
+
+  // 4. Chrome transient pre-open errors retry within budget, then delegate once exhausted
+  const chromeRetry = evaluatePreOpenLoginRecovery({
+    companionMode: 'chrome',
+    statusCode: 428,
+    preOpenAttempts: 1,
+    hasEverOpened: false,
+    accountSyncCounter: 0,
+  });
+  assert.equal(chromeRetry.action, 'retry');
+  assert.equal(chromeRetry.nextCompanionMode, 'chrome');
+  assert.equal(chromeRetry.preserveFreshLoginSync, true);
+
+  const budgetExhausted = evaluatePreOpenLoginRecovery({
+    companionMode: 'chrome',
+    statusCode: 428,
+    preOpenAttempts: 4,
+    hasEverOpened: false,
+    accountSyncCounter: 0,
+  });
+  assert.equal(budgetExhausted.action, 'delegate_normal');
+  assert.equal(budgetExhausted.reason, 'preopen_budget_exhausted_delegate');
+
+  // 5. Already opened sessions delegate immediately to normal disconnect logic
+  const postOpen = evaluatePreOpenLoginRecovery({
+    companionMode: 'android',
+    statusCode: 401,
+    preOpenAttempts: 0,
+    hasEverOpened: true,
+    accountSyncCounter: 1,
+  });
+  assert.equal(postOpen.action, 'delegate_normal');
+  assert.equal(postOpen.preserveFreshLoginSync, false);
+});
+
+test('shouldRetryPairingAsFreshLogin & evaluateInitialAppStateSyncAction keep init queries & app-state retries active until open + synced', () => {
+  assert.equal(
+    shouldRetryPairingAsFreshLogin({ hasReachedOpenSinceBoot: false, postConnectDone: false, creds: { accountSyncCounter: 0 } }),
+    true
+  );
+  assert.equal(
+    shouldRetryPairingAsFreshLogin({ hasReachedOpenSinceBoot: true, postConnectDone: false, creds: { accountSyncCounter: 0 } }),
+    false
+  );
+  assert.equal(
+    shouldRetryPairingAsFreshLogin({ hasReachedOpenSinceBoot: false, postConnectDone: true, creds: { accountSyncCounter: 0 } }),
+    false
+  );
+  assert.equal(
+    shouldRetryPairingAsFreshLogin({ hasReachedOpenSinceBoot: false, postConnectDone: false, creds: { accountSyncCounter: 2 } }),
+    false
+  );
+
+  assert.equal(
+    evaluateInitialAppStateSyncAction({ isOpen: false, hasMyAppStateKeyId: true, alreadySucceeded: false, attemptsUsed: 0 }),
+    'wait'
+  );
+  assert.equal(
+    evaluateInitialAppStateSyncAction({ isOpen: true, hasMyAppStateKeyId: false, alreadySucceeded: false, attemptsUsed: 0 }),
+    'wait'
+  );
+  assert.equal(
+    evaluateInitialAppStateSyncAction({ isOpen: true, hasMyAppStateKeyId: true, alreadySucceeded: false, attemptsUsed: 0 }),
+    'run_sync'
+  );
+  assert.equal(
+    evaluateInitialAppStateSyncAction({ isOpen: true, hasMyAppStateKeyId: true, alreadySucceeded: false, attemptsUsed: 1 }),
+    'retry_sync'
+  );
+  assert.equal(
+    evaluateInitialAppStateSyncAction({ isOpen: true, hasMyAppStateKeyId: true, alreadySucceeded: false, attemptsUsed: 2 }),
+    'done'
+  );
+  assert.equal(
+    evaluateInitialAppStateSyncAction({ isOpen: true, hasMyAppStateKeyId: true, alreadySucceeded: true, attemptsUsed: 0 }),
+    'done'
+  );
+});
+
 
 
 

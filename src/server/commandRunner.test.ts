@@ -527,6 +527,61 @@ test('end-to-end handleCommand executes custom .gc plugin using extra.sock, sess
   assert.deepEqual(sent, [{ jid: '120363000111222@g.us', text: 'GC_OK:test message' }]);
 });
 
+test('executeJsCommand binds `this` for standalone function exports, resolves `(m, extra)` signatures, and exposes `wa`/`bot` aliases safely', async () => {
+  const sentLog: Array<{ jid: string; text: string }> = [];
+  const mockSock = {
+    user: { id: '923001234567:1@s.whatsapp.net', name: 'MR ALI MD' },
+    groupMetadata: async (jid: string) => ({ id: jid, subject: 'Demo Group', participants: [] }),
+    sendMessage: async (jid: string, content: any) => {
+      sentLog.push({ jid, text: content?.text || '' });
+      return { key: { id: `alias_${sentLog.length}` } };
+    },
+  };
+  const msg = {
+    id: 'in-alias-1',
+    raw: { key: { remoteJid: '120363000111222@g.us', id: 'in-alias-1' }, message: { conversation: '.gc check' } },
+    remoteJid: '120363000111222@g.us',
+    senderJid: '923009998887@s.whatsapp.net',
+    senderName: 'Owner',
+    text: '.gc check',
+    isGroup: true,
+  };
+  const ctx = {
+    prefix: '.',
+    botName: 'MR ALI MD',
+    ownerName: 'Ali',
+    uptimeSec: 100,
+    formattedUptime: '1m 40s',
+  };
+
+  // Standalone function export accessing `this.sock.sendMessage` and `sock.wa.sendMessage`
+  const thisBindingPlugin = `
+    module.exports = async function gc(sock, m, args) {
+      await this.sock.sendMessage(m.chat, { text: 'this-sock:' + args.join(',') });
+      await sock.wa.sendMessage(m.chat, { text: 'sock-wa:' + this.conn.user.name });
+    };
+  `;
+  await executeJsCommand(thisBindingPlugin, mockSock, msg, ['check'], ctx);
+  assert.deepEqual(
+    sentLog.slice(-2).map((x) => x.text),
+    ['this-sock:check', 'sock-wa:MR ALI MD']
+  );
+
+  // `(m, extra)` 2-arg signature accessing `extra.sock.sendMessage` and proxied `extra.groupMetadata`
+  const mExtraPlugin = `
+    module.exports = {
+      name: 'gc',
+      async execute(m, extra) {
+        const meta = await extra.groupMetadata(m.chat);
+        await extra.sock.sendMessage(m.chat, { text: 'm-extra:' + meta.subject + ':' + extra.q });
+      }
+    };
+  `;
+  await executeJsCommand(mExtraPlugin, mockSock, msg, ['check'], ctx);
+  assert.equal(sentLog[sentLog.length - 1].text, 'm-extra:Demo Group:check');
+});
+
+
 
 
 
