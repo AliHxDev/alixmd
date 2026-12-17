@@ -11,7 +11,6 @@ import {
   CheckCircle2,
   Cpu,
   AlertTriangle,
-  GitBranch,
   Database,
 } from 'lucide-react';
 import type { AdminOverviewData } from '../../types.ts';
@@ -110,22 +109,14 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
         </div>
       </div>
 
-      {/* Hybrid Cloud Vault Status Card (GitHub Private Repo + Supabase) */}
+      {/* Supabase Permanent Storage Status Card */}
       {cv && (() => {
-        const providerLabel =
-          cv.provider === 'github-repo'
-            ? 'GitHub Private Repo'
-            : cv.provider === 'custom-url'
-            ? 'Custom Cloud Vault'
-            : 'Local SQLite Only';
         const sbConfigured = Boolean(sb?.configured);
-        const bothConfigured = cv.configured && sbConfigured;
-        const anyConfigured = cv.configured || sbConfigured;
 
         return (
           <div
             className={`rounded-2xl p-4 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
-              !anyConfigured
+              !sbConfigured
                 ? 'bg-amber-50/90 border-amber-200/90 text-amber-950'
                 : 'exec-glass border-emerald-200/80'
             }`}
@@ -133,12 +124,12 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
             <div className="flex items-start sm:items-center gap-3 min-w-0">
               <div
                 className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
-                  !anyConfigured
+                  !sbConfigured
                     ? 'bg-amber-100 border-amber-300 text-amber-700'
                     : 'bg-emerald-50 border-emerald-200 text-emerald-600'
                 }`}
               >
-                {anyConfigured ? (
+                {sbConfigured ? (
                   <ShieldCheck className="w-5 h-5" />
                 ) : (
                   <AlertTriangle className="w-5 h-5" />
@@ -148,56 +139,27 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
               <div className="min-w-0 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-extrabold text-slate-950 text-xs sm:text-sm">
-                    {bothConfigured
-                      ? 'Hybrid Cloud Protection Active (Supabase + GitHub Repo)'
-                      : cv.configured
-                      ? `Cloud Vault Active (${providerLabel})`
-                      : sbConfigured
-                      ? 'Supabase Active (Bot Accounts & Servers)'
-                      : 'Hybrid Cloud Vault Not Configured'}
+                    {sbConfigured
+                      ? 'Supabase Permanent Storage Active'
+                      : 'Supabase Permanent Storage Not Configured'}
                   </span>
-
-                  {cv.provider === 'github-repo' && cv.githubRepo && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-mono font-bold">
-                      <GitBranch className="w-3 h-3 shrink-0" />
-                      <span>
-                        {cv.githubRepo}
-                        {cv.githubBranch ? ` · ${cv.githubBranch}` : ''}
-                      </span>
-                    </span>
-                  )}
 
                   {sbConfigured && (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-[10px] font-mono font-bold">
                       <Database className="w-3 h-3 shrink-0" />
                       <span>
-                        Supabase · {sb?.accountCount ?? data?.totalCreatedBots ?? 0} Accounts ·{' '}
+                        {sb?.incrementalSessionCount ?? 0} Sessions · {sb?.accountCount ?? data?.totalCreatedBots ?? 0} Creators ·{' '}
                         {sb?.serverCount ?? Math.max(0, (data?.clusterTotalServers ?? 1) - 1)} Workers
                       </span>
-                    </span>
-                  )}
-
-                  {cv.lastGithubCommitSha && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-700 text-[10px] font-mono font-bold">
-                      <span>Commit {cv.lastGithubCommitSha.slice(0, 7)}</span>
                     </span>
                   )}
                 </div>
 
                 <p className="text-[11px] text-slate-600 font-medium leading-relaxed">
-                  {bothConfigured
-                    ? 'Bot Creator accounts & added Heroku worker servers persist in Supabase, while WhatsApp sessions, autovv/antilink/antisticker/autostatus settings & custom commands persist in your encrypted GitHub Private Repo.'
-                    : cv.configured
-                    ? `All paired WhatsApp sessions & settings sync to ${providerLabel}. Add SUPABASE_DB_URL (or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) in Heroku Config Vars for dedicated Supabase storage of Bot Creator accounts & worker servers.`
-                    : sbConfigured
-                    ? 'Bot Creator accounts & Heroku worker servers are backed up to Supabase. Add GITHUB_TOKEN + GITHUB_BACKUP_REPO in Heroku Config Vars so WhatsApp sessions & settings also survive redeploys.'
-                    : 'Set GITHUB_TOKEN + GITHUB_BACKUP_REPO and SUPABASE_DB_URL (or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) in Server 1 Heroku Config Vars so all accounts, servers, sessions & settings survive restarts forever.'}
+                  {sbConfigured
+                    ? 'All WhatsApp sessions, Bot Creator bots, settings & cluster servers are stored permanently in Supabase and auto-restore on restarts. GitHub is reserved strictly for custom commands.'
+                    : 'Configure your Supabase URL and API Key in Settings so all WhatsApp sessions, Bot Creator bots & server configurations survive restarts and redeploys permanently.'}
                 </p>
-                {cv.configured && cv.lastError && (
-                  <p className="text-[11px] font-semibold text-amber-800">
-                    GitHub Vault notice: {cv.lastError}
-                  </p>
-                )}
                 {sbConfigured && sb?.lastError && (
                   <p className="text-[11px] font-semibold text-amber-800">
                     Supabase notice: {sb.lastError}
@@ -205,6 +167,17 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                 )}
               </div>
             </div>
+
+            {!sbConfigured && (
+              <button
+                type="button"
+                onClick={() => onNavigateTab('settings')}
+                className="exec-sapphire-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span>Configure Supabase</span>
+              </button>
+            )}
           </div>
         );
       })()}
@@ -289,7 +262,9 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
             </div>
             <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50/90 border border-slate-200/70">
               <span className="text-slate-500 font-semibold">Storage Engine</span>
-              <span className="text-blue-700 font-mono font-bold text-[11px]">SQLite + Vault</span>
+              <span className="text-blue-700 font-mono font-bold text-[11px]">
+                {sb?.configured ? 'SQLite + Supabase' : 'Local SQLite'}
+              </span>
             </div>
             <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50/90 border border-slate-200/70">
               <span className="text-slate-500 font-semibold">Session Health</span>

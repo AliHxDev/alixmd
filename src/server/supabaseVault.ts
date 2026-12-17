@@ -18,6 +18,8 @@
  *   - Parameterized queries & sanitized error messages (never leaks DB passwords or API keys).
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { Pool, type PoolConfig } from 'pg';
@@ -71,8 +73,33 @@ export interface SupabaseMigrationState {
   updatedAt: number;
 }
 
-export const SUPABASE_SETUP_SQL = `-- Run once in Supabase SQL Editor if using SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY without SUPABASE_DB_URL:
-CREATE TABLE IF NOT EXISTS alix_bot_accounts_vault (
+export const SUPABASE_SETUP_SQL = `-- Run once in your Supabase SQL Editor (Dashboard -> SQL Editor -> New Query -> Run):
+CREATE TABLE IF NOT EXISTS public.alix_wa_sessions (
+  scope TEXT NOT NULL DEFAULT 'primary',
+  node_scope TEXT NOT NULL DEFAULT 'primary',
+  phone TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'secondary',
+  user_jid TEXT NOT NULL DEFAULT '',
+  payload_enc TEXT NOT NULL,
+  updated_at BIGINT NOT NULL,
+  PRIMARY KEY (scope, node_scope, phone)
+);
+
+CREATE INDEX IF NOT EXISTS idx_alix_wa_sessions_scope_updated
+  ON public.alix_wa_sessions (scope, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_alix_wa_sessions_scope_node
+  ON public.alix_wa_sessions (scope, node_scope);
+
+CREATE TABLE IF NOT EXISTS public.alix_bot_state (
+  scope TEXT NOT NULL DEFAULT 'primary',
+  state_key TEXT NOT NULL,
+  payload_enc TEXT NOT NULL,
+  updated_at BIGINT NOT NULL,
+  PRIMARY KEY (scope, state_key)
+);
+
+CREATE TABLE IF NOT EXISTS public.alix_bot_accounts_vault (
   scope TEXT PRIMARY KEY,
   snapshot_json TEXT NOT NULL,
   user_count INTEGER NOT NULL DEFAULT 0,
@@ -80,7 +107,7 @@ CREATE TABLE IF NOT EXISTS alix_bot_accounts_vault (
   writer_node TEXT NOT NULL DEFAULT ''
 );
 
-CREATE TABLE IF NOT EXISTS alix_bot_creator_users (
+CREATE TABLE IF NOT EXISTS public.alix_bot_creator_users (
   id TEXT PRIMARY KEY,
   scope TEXT NOT NULL DEFAULT 'primary',
   username TEXT NOT NULL,
@@ -96,32 +123,22 @@ CREATE TABLE IF NOT EXISTS alix_bot_creator_users (
   updated_at BIGINT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS alix_cluster_servers (
+CREATE INDEX IF NOT EXISTS idx_alix_bot_creator_scope
+  ON public.alix_bot_creator_users (scope);
+
+CREATE INDEX IF NOT EXISTS idx_alix_bot_creator_slug
+  ON public.alix_bot_creator_users (custom_slug);
+
+CREATE INDEX IF NOT EXISTS idx_alix_bot_creator_phone
+  ON public.alix_bot_creator_users (whatsapp_number);
+
+CREATE TABLE IF NOT EXISTS public.alix_cluster_servers (
   scope TEXT PRIMARY KEY,
   worker_urls_json TEXT NOT NULL DEFAULT '[]',
   strategy TEXT NOT NULL DEFAULT 'least_loaded',
   primary_url TEXT NOT NULL DEFAULT '',
   explicit_empty BOOLEAN NOT NULL DEFAULT FALSE,
   updated_at BIGINT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS alix_wa_sessions (
-  scope TEXT NOT NULL DEFAULT 'primary',
-  node_scope TEXT NOT NULL DEFAULT 'primary',
-  phone TEXT NOT NULL,
-  role TEXT NOT NULL DEFAULT 'secondary',
-  user_jid TEXT NOT NULL DEFAULT '',
-  payload_enc TEXT NOT NULL,
-  updated_at BIGINT NOT NULL,
-  PRIMARY KEY (scope, node_scope, phone)
-);
-
-CREATE TABLE IF NOT EXISTS alix_bot_state (
-  scope TEXT NOT NULL DEFAULT 'primary',
-  state_key TEXT NOT NULL,
-  payload_enc TEXT NOT NULL,
-  updated_at BIGINT NOT NULL,
-  PRIMARY KEY (scope, state_key)
 );
 `;
 
@@ -316,9 +333,251 @@ export function decryptSupabaseRowPayload<T = any>(
   return null;
 }
 
+export interface RuntimeSupabaseOverride {
+  restUrl: string;
+  serviceRoleKey: string;
+  dbUrl?: string | null;
+  scope?: string | null;
+  updatedAt: number;
+}
+
+export interface MaskedRuntimeSupabaseConfig {
+  configured: boolean;
+  source: 'admin' | 'env' | 'none';
+  mode: SupabaseVaultConfig['mode'];
+  supabaseUrl: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  hasDbUrl: boolean;
+  dbUrlMasked: string;
+  scope: string;
+  hostLabel: string | null;
+  updatedAt: number | null;
+}
+
+const RUNTIME_CONFIG_FILENAME = 'supabase-config.enc.json';
+let cachedRuntimeOverride: RuntimeSupabaseOverride | null | undefined = undefined;
+
+function resolveDataDirForSupabaseConfig(customDataDir?: string): string {
+  if (customDataDir && customDataDir.trim()) return path.resolve(customDataDir.trim());
+  if (process.env.DATA_DIR && process.env.DATA_DIR.trim()) return path.resolve(process.env.DATA_DIR.trim());
+  return path.resolve(process.cwd(), 'data');
+}
+
+function getRuntimeConfigSecret(env: NodeJS.ProcessEnv = process.env): string {
+  return (
+    stripQuotes(env.SESSION_ENCRYPTION_KEY) ||
+    stripQuotes(env.ADMIN_PASSWORD) ||
+    stripQuotes(env.SESSION_CLOUD_SECRET) ||
+    'alix-md-runtime-supabase-config-v1'
+  );
+}
+
+function deriveRuntimeConfigKey(secret: string): Buffer {
+  return crypto.createHash('sha256').update(`alix-sb-cfg:${secret}`, 'utf8').digest();
+}
+
+export function maskSecretValue(raw: string | null | undefined): string {
+  const clean = stripQuotes(raw || '');
+  if (!clean) return '';
+  if (clean.length <= 10) return '••••••••';
+  return `${clean.slice(0, 6)}••••••${clean.slice(-4)}`;
+}
+
+export function maskPostgresUrl(raw: string | null | undefined): string {
+  const clean = stripQuotes(raw || '');
+  if (!clean) return '';
+  try {
+    const u = new URL(clean);
+    const userPart = u.username ? `${u.username}:••••@` : '';
+    const portPart = u.port ? `:${u.port}` : '';
+    return `${u.protocol}//${userPart}${u.hostname}${portPart}${u.pathname || ''}`;
+  } catch {
+    return 'postgresql://[CONFIGURED]';
+  }
+}
+
+export function loadRuntimeSupabaseConfig(customDataDir?: string): RuntimeSupabaseOverride | null {
+  try {
+    const cfgPath = path.join(resolveDataDirForSupabaseConfig(customDataDir), RUNTIME_CONFIG_FILENAME);
+    if (!fs.existsSync(cfgPath)) {
+      cachedRuntimeOverride = null;
+      return null;
+    }
+    const raw = fs.readFileSync(cfgPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || !parsed.iv || !parsed.tag || !parsed.data) {
+      cachedRuntimeOverride = null;
+      return null;
+    }
+    const candidates = Array.from(
+      new Set([
+        getRuntimeConfigSecret(process.env),
+        stripQuotes(process.env.ADMIN_PASSWORD),
+        stripQuotes(process.env.SESSION_ENCRYPTION_KEY),
+        'alix-md-runtime-supabase-config-v1',
+      ].filter(Boolean))
+    );
+    for (const secret of candidates) {
+      try {
+        const key = deriveRuntimeConfigKey(secret);
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(parsed.iv, 'base64'));
+        decipher.setAuthTag(Buffer.from(parsed.tag, 'base64'));
+        const plain = Buffer.concat([
+          decipher.update(Buffer.from(parsed.data, 'base64')),
+          decipher.final(),
+        ]).toString('utf8');
+        const obj = JSON.parse(plain) as RuntimeSupabaseOverride;
+        if (obj && (obj.restUrl || obj.dbUrl)) {
+          cachedRuntimeOverride = obj;
+          return obj;
+        }
+      } catch {
+        // try next key
+      }
+    }
+  } catch {
+    // ignore read failure
+  }
+  cachedRuntimeOverride = null;
+  return null;
+}
+
+export function getActiveRuntimeSupabaseOverride(): RuntimeSupabaseOverride | null {
+  if (cachedRuntimeOverride === undefined) {
+    return loadRuntimeSupabaseConfig();
+  }
+  return cachedRuntimeOverride;
+}
+
+export function validateAndSaveRuntimeSupabaseConfig(
+  input: {
+    supabaseUrl?: string | null;
+    apiKey?: string | null;
+    dbUrl?: string | null;
+    scope?: string | null;
+  },
+  customDataDir?: string
+): { ok: boolean; error?: string; override?: RuntimeSupabaseOverride } {
+  const existing = getActiveRuntimeSupabaseOverride();
+  const rawUrl = stripQuotes(input.supabaseUrl ?? existing?.restUrl ?? '');
+  const cleanUrl = rawUrl.replace(/\/+$/, '');
+  const incomingKey = stripQuotes(input.apiKey ?? '');
+  const cleanKey = incomingKey || stripQuotes(existing?.serviceRoleKey ?? '');
+  const rawDb =
+    input.dbUrl !== undefined ? stripQuotes(input.dbUrl || '') : stripQuotes(existing?.dbUrl || '');
+  const cleanScope = sanitizeScopeName(input.scope ?? existing?.scope ?? process.env.SUPABASE_BACKUP_SCOPE);
+
+  if (!cleanUrl && !rawDb) {
+    return { ok: false, error: 'Please provide your Supabase Project URL and API Key.' };
+  }
+
+  if (cleanUrl) {
+    let parsed: URL;
+    try {
+      parsed = new URL(/^https?:\/\//i.test(cleanUrl) ? cleanUrl : `https://${cleanUrl}`);
+    } catch {
+      return { ok: false, error: 'Invalid Supabase URL format. Example: https://your-project.supabase.co' };
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      parsed.protocol !== 'https:' ||
+      !host.includes('.') ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host.startsWith('169.254.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.')
+    ) {
+      return { ok: false, error: 'Supabase URL must be a valid public HTTPS Supabase project URL.' };
+    }
+    if (!cleanKey) {
+      return { ok: false, error: 'Please provide your Supabase Service Role API Key.' };
+    }
+  }
+
+  if (rawDb && !/^postgres(?:ql)?:\/\//i.test(rawDb)) {
+    return { ok: false, error: 'Database URL must start with postgresql:// or postgres://' };
+  }
+
+  const normalizedRestUrl = cleanUrl
+    ? (/^https?:\/\//i.test(cleanUrl) ? cleanUrl : `https://${cleanUrl}`).replace(/\/+$/, '')
+    : '';
+
+  const payload: RuntimeSupabaseOverride = {
+    restUrl: normalizedRestUrl,
+    serviceRoleKey: cleanKey,
+    dbUrl: rawDb || null,
+    scope: cleanScope,
+    updatedAt: Date.now(),
+  };
+
+  try {
+    const dir = resolveDataDirForSupabaseConfig(customDataDir);
+    fs.mkdirSync(dir, { recursive: true });
+    const cfgPath = path.join(dir, RUNTIME_CONFIG_FILENAME);
+    const key = deriveRuntimeConfigKey(getRuntimeConfigSecret(process.env));
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const encrypted = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        v: 1,
+        iv: iv.toString('base64'),
+        tag: tag.toString('base64'),
+        data: encrypted.toString('base64'),
+      }),
+      { mode: 0o600 }
+    );
+    cachedRuntimeOverride = payload;
+    return { ok: true, override: payload };
+  } catch (err: any) {
+    return { ok: false, error: sanitizeSupabaseError(err) || 'Failed to persist Supabase config.' };
+  }
+}
+
+export function clearRuntimeSupabaseConfig(customDataDir?: string): void {
+  cachedRuntimeOverride = null;
+  try {
+    const cfgPath = path.join(resolveDataDirForSupabaseConfig(customDataDir), RUNTIME_CONFIG_FILENAME);
+    if (fs.existsSync(cfgPath)) {
+      fs.unlinkSync(cfgPath);
+    }
+  } catch {}
+}
+
+export function getMaskedRuntimeSupabaseConfig(env: NodeJS.ProcessEnv = process.env): MaskedRuntimeSupabaseConfig {
+  const override = env === process.env ? getActiveRuntimeSupabaseOverride() : null;
+  const cfg = getSupabaseVaultConfig(env);
+  const source: MaskedRuntimeSupabaseConfig['source'] = override
+    ? 'admin'
+    : cfg.configured
+    ? 'env'
+    : 'none';
+  return {
+    configured: cfg.configured,
+    source,
+    mode: cfg.mode,
+    supabaseUrl: cfg.restUrl || '',
+    hasApiKey: Boolean(cfg.serviceRoleKey),
+    apiKeyMasked: maskSecretValue(cfg.serviceRoleKey),
+    hasDbUrl: Boolean(cfg.dbUrl),
+    dbUrlMasked: maskPostgresUrl(cfg.dbUrl),
+    scope: cfg.scope,
+    hostLabel: cfg.hostLabel,
+    updatedAt: override?.updatedAt ?? null,
+  };
+}
+
 export function getSupabaseVaultConfig(env: NodeJS.ProcessEnv = process.env): SupabaseVaultConfig {
+  // Only apply Admin Panel runtime override when resolving live process.env so unit tests passing custom env objects stay isolated
+  const runtimeOverride = env === process.env ? getActiveRuntimeSupabaseOverride() : null;
+
   const rawDbUrl = stripQuotes(
-    env.SUPABASE_DB_URL ||
+    (runtimeOverride?.dbUrl || undefined) ||
+      env.SUPABASE_DB_URL ||
       env.DATABASE_URL ||
       env.SUPABASE_POSTGRES_URL ||
       env.POSTGRES_URL ||
@@ -326,13 +585,20 @@ export function getSupabaseVaultConfig(env: NodeJS.ProcessEnv = process.env): Su
   );
   const validDbUrl = /^postgres(?:ql)?:\/\//i.test(rawDbUrl) ? rawDbUrl : null;
 
-  const rawRestUrl = stripQuotes(env.SUPABASE_URL || env.NEXT_PUBLIC_SUPABASE_URL).replace(/\/+$/, '');
+  const rawRestUrl = stripQuotes(
+    (runtimeOverride?.restUrl || undefined) || env.SUPABASE_URL || env.NEXT_PUBLIC_SUPABASE_URL
+  ).replace(/\/+$/, '');
   const validRestUrl = /^https?:\/\/[a-zA-Z0-9.-]+/i.test(rawRestUrl) ? rawRestUrl : null;
   const serviceKey =
-    stripQuotes(env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_KEY || env.SUPABASE_SECRET_KEY) || null;
+    stripQuotes(
+      (runtimeOverride?.serviceRoleKey || undefined) ||
+        env.SUPABASE_SERVICE_ROLE_KEY ||
+        env.SUPABASE_KEY ||
+        env.SUPABASE_SECRET_KEY
+    ) || null;
   const hasRest = Boolean(validRestUrl && serviceKey);
 
-  const scope = sanitizeScopeName(env.SUPABASE_BACKUP_SCOPE);
+  const scope = sanitizeScopeName(runtimeOverride?.scope || env.SUPABASE_BACKUP_SCOPE);
 
   let hostLabel: string | null = null;
   if (validDbUrl) {
@@ -1290,7 +1556,10 @@ export class SupabaseHybridVault {
       this.pullClusterServers(env),
     ]);
     if (accountsRes.ok) {
-      await this.pullAllBotStateRows(env).catch(() => null);
+      await Promise.allSettled([
+        this.pullAllBotStateRows(env),
+        this.refreshIncrementalSessionCount(env),
+      ]);
     }
     const latencyMs = Date.now() - startedAt;
     const connected = Boolean(accountsRes.ok && serversRes.ok);
@@ -1302,8 +1571,270 @@ export class SupabaseHybridVault {
       accountCount: accountsRes.ok ? accountsRes.userCount : this.lastKnownAccountCount,
       serverCount: serversRes.ok && serversRes.state ? serversRes.state.workerUrls.length : this.lastKnownServerCount,
       tablesReady: connected && !this.needsSqlSetup,
-      setupSql: this.needsSqlSetup ? SUPABASE_SETUP_SQL : null,
+      setupSql: SUPABASE_SETUP_SQL,
     };
+  }
+
+  /**
+   * Resets cached pools, fallback flags, SHA-256 dedupe hashes, and pull-failure markers
+   * so updating Supabase URL/API Key in Admin Panel reconnects immediately without restart.
+   */
+  public async resetForReconfiguration(): Promise<void> {
+    await this.closePool().catch(() => {});
+    this.schemaReady = false;
+    this.schemaPromise = null;
+    this.useFallbackForSessions = false;
+    this.useFallbackForState = false;
+    this.incrementalFallbackActive = false;
+    this.incrementalStoreReady = false;
+    this.needsSqlSetup = false;
+    this.lastAccountsPullFailed = false;
+    this.lastClusterPullFailed = false;
+    this.lastSessionsPullFailed = false;
+    this.lastStatePullFailed = false;
+    this.lastError = null;
+    this.lastAccountsSnapshotHash = null;
+    this.lastSessionHashes.clear();
+    this.lastStateHashes.clear();
+    this.knownSessionKeysByNode.clear();
+    this.incrementalSessionCount = 0;
+  }
+
+  public async refreshIncrementalSessionCount(env: NodeJS.ProcessEnv = process.env): Promise<number> {
+    const cfg = getSupabaseVaultConfig(env);
+    if (!cfg.configured) return 0;
+
+    if (cfg.dbUrl) {
+      try {
+        const pool = this.getOrCreatePool(cfg.dbUrl);
+        await this.ensurePostgresSchema(pool);
+        const res = await pool.query<{ cnt: string | number }>(
+          'SELECT COUNT(*)::int AS cnt FROM alix_wa_sessions WHERE scope = $1',
+          [cfg.scope]
+        );
+        const cnt = Number(res.rows[0]?.cnt || 0);
+        if (cnt > this.incrementalSessionCount) {
+          this.incrementalSessionCount = cnt;
+        }
+        return Math.max(cnt, this.incrementalSessionCount);
+      } catch {}
+    }
+
+    if (cfg.restUrl && cfg.serviceRoleKey && !this.useFallbackForSessions) {
+      try {
+        const url = `${cfg.restUrl}/rest/v1/alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&select=phone`;
+        const res = await fetch(url, {
+          method: 'HEAD',
+          headers: {
+            apikey: cfg.serviceRoleKey,
+            Authorization: `Bearer ${cfg.serviceRoleKey}`,
+            Prefer: 'count=exact',
+          },
+          signal: AbortSignal.timeout(8000),
+        });
+        const range = res.headers.get('content-range') || '';
+        const slashIdx = range.indexOf('/');
+        if (slashIdx !== -1) {
+          const total = parseInt(range.slice(slashIdx + 1), 10);
+          if (Number.isFinite(total) && total >= 0) {
+            this.incrementalSessionCount = Math.max(total, this.incrementalSessionCount);
+            return this.incrementalSessionCount;
+          }
+        }
+      } catch {}
+    }
+
+    return this.incrementalSessionCount;
+  }
+
+  /**
+   * High-throughput batched session upsert for 1,000+ sessions:
+   * Only serializes & uploads sessions whose content hash changed since last confirmed sync.
+   */
+  public async upsertSessionsBatch(
+    nodeScopeRaw: string,
+    entries: VaultSessionEntry[],
+    env: NodeJS.ProcessEnv = process.env
+  ): Promise<{ synced: number; failed: number }> {
+    const cfg = getSupabaseVaultConfig(env);
+    if (!cfg.configured || !Array.isArray(entries) || entries.length === 0) {
+      return { synced: 0, failed: 0 };
+    }
+
+    const nodeScope = sanitizeNodeScope(nodeScopeRaw);
+    const now = Date.now();
+    const pendingRows: Array<{
+      phone: string;
+      role: 'primary' | 'secondary';
+      userJid: string;
+      payloadEnc: string;
+      cacheKey: string;
+      contentHash: string;
+    }> = [];
+    let skippedUnchanged = 0;
+
+    for (const entry of entries) {
+      const cleanPhone = String(entry?.phone || '').replace(/\D/g, '');
+      if (!cleanPhone || !entry?.files?.['creds.json']) continue;
+      const role: 'primary' | 'secondary' = entry.role === 'primary' ? 'primary' : 'secondary';
+      const userJid = entry.userJid || `${cleanPhone}@s.whatsapp.net`;
+      const cacheKey = `${cfg.scope}:${nodeScope}:${cleanPhone}`;
+      const contentHash = crypto
+        .createHash('sha256')
+        .update(JSON.stringify(entry.files), 'utf8')
+        .update(`:${role}:${userJid}`)
+        .digest('hex');
+      if (this.lastSessionHashes.get(cacheKey) === contentHash) {
+        skippedUnchanged++;
+        continue;
+      }
+      const payloadEnc = encryptSupabaseRowPayload(
+        {
+          phone: cleanPhone,
+          role,
+          userJid,
+          files: entry.files,
+          updatedAt: Number(entry.updatedAt || now),
+        },
+        env
+      );
+      pendingRows.push({ phone: cleanPhone, role, userJid, payloadEnc, cacheKey, contentHash });
+    }
+
+    if (pendingRows.length === 0) {
+      return { synced: skippedUnchanged, failed: 0 };
+    }
+
+    let syncedNew = 0;
+    let failedCount = 0;
+
+    if (cfg.dbUrl) {
+      try {
+        const pool = this.getOrCreatePool(cfg.dbUrl);
+        await this.ensurePostgresSchema(pool);
+        const client = await pool.connect();
+        try {
+          const CHUNK = 40;
+          for (let i = 0; i < pendingRows.length; i += CHUNK) {
+            const slice = pendingRows.slice(i, i + CHUNK);
+            const values: any[] = [];
+            const placeholders: string[] = [];
+            for (let j = 0; j < slice.length; j++) {
+              const r = slice[j];
+              const base = j * 7;
+              placeholders.push(
+                `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7})`
+              );
+              values.push(cfg.scope, nodeScope, r.phone, r.role, r.userJid, r.payloadEnc, now);
+            }
+            await client.query(
+              `INSERT INTO alix_wa_sessions (scope, node_scope, phone, role, user_jid, payload_enc, updated_at)
+               VALUES ${placeholders.join(',')}
+               ON CONFLICT (scope, node_scope, phone) DO UPDATE SET
+                 role = EXCLUDED.role,
+                 user_jid = EXCLUDED.user_jid,
+                 payload_enc = EXCLUDED.payload_enc,
+                 updated_at = EXCLUDED.updated_at`,
+              values
+            );
+            for (const r of slice) {
+              this.lastSessionHashes.set(r.cacheKey, r.contentHash);
+              this.trackNodeSessionPhone(nodeScope, r.phone, true);
+            }
+            syncedNew += slice.length;
+          }
+          this.incrementalStoreReady = true;
+          this.lastIncrementalSyncAt = now;
+          this.lastError = null;
+          return { synced: skippedUnchanged + syncedNew, failed: 0 };
+        } finally {
+          client.release();
+        }
+      } catch (err) {
+        this.lastError = sanitizeSupabaseError(err);
+      }
+    }
+
+    if (cfg.restUrl && cfg.serviceRoleKey) {
+      const CHUNK = 20;
+      for (let i = 0; i < pendingRows.length; i += CHUNK) {
+        const slice = pendingRows.slice(i, i + CHUNK);
+        try {
+          if (!this.useFallbackForSessions) {
+            const res = await this.restRequest(cfg, 'alix_wa_sessions?on_conflict=scope,node_scope,phone', {
+              method: 'POST',
+              headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+              body: JSON.stringify(
+                slice.map((r) => ({
+                  scope: cfg.scope,
+                  node_scope: nodeScope,
+                  phone: r.phone,
+                  role: r.role,
+                  user_jid: r.userJid,
+                  payload_enc: r.payloadEnc,
+                  updated_at: now,
+                }))
+              ),
+            });
+            if (res.ok) {
+              for (const r of slice) {
+                this.lastSessionHashes.set(r.cacheKey, r.contentHash);
+                this.trackNodeSessionPhone(nodeScope, r.phone, true);
+              }
+              syncedNew += slice.length;
+              this.incrementalStoreReady = true;
+              this.lastIncrementalSyncAt = now;
+              this.lastError = null;
+              continue;
+            }
+            if (res.missingTable) {
+              this.useFallbackForSessions = true;
+            } else {
+              this.lastError = sanitizeSupabaseError(res.errorText || `HTTP ${res.status}`);
+              failedCount += slice.length;
+              continue;
+            }
+          }
+
+          if (this.useFallbackForSessions) {
+            const fbRes = await this.restRequest(cfg, 'alix_bot_accounts_vault?on_conflict=scope', {
+              method: 'POST',
+              headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+              body: JSON.stringify(
+                slice.map((r) => ({
+                  scope: buildFallbackSessionScopeKey(cfg.scope, nodeScope, r.phone),
+                  snapshot_json: r.payloadEnc,
+                  user_count: r.role === 'primary' ? 1 : 0,
+                  updated_at: now,
+                  writer_node: `${nodeScope}:${r.phone}`.slice(0, 120),
+                }))
+              ),
+            });
+            if (fbRes.ok) {
+              for (const r of slice) {
+                this.lastSessionHashes.set(r.cacheKey, r.contentHash);
+                this.trackNodeSessionPhone(nodeScope, r.phone, true);
+              }
+              syncedNew += slice.length;
+              this.incrementalStoreReady = true;
+              this.incrementalFallbackActive = true;
+              this.needsSqlSetup = false;
+              this.lastIncrementalSyncAt = now;
+              this.lastError = null;
+            } else {
+              if (fbRes.missingTable) this.needsSqlSetup = true;
+              failedCount += slice.length;
+            }
+          }
+        } catch (err) {
+          this.lastError = sanitizeSupabaseError(err);
+          failedCount += slice.length;
+        }
+      }
+      return { synced: skippedUnchanged + syncedNew, failed: failedCount };
+    }
+
+    return { synced: skippedUnchanged, failed: pendingRows.length };
   }
 
   /**
@@ -1668,63 +2199,113 @@ export class SupabaseHybridVault {
     if (cfg.restUrl && cfg.serviceRoleKey) {
       try {
         if (!this.useFallbackForSessions) {
-          const res = await this.restRequest<
-            Array<{
-              phone?: string;
-              role?: string;
-              user_jid?: string;
-              payload_enc?: string;
-              updated_at?: number;
-            }>
-          >(
-            cfg,
-            `alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&node_scope=eq.${encodeURIComponent(nodeScope)}&select=phone,role,user_jid,payload_enc,updated_at`,
-            { method: 'GET' }
-          );
-          if (res.ok) {
-            const parsed = decodeRows(Array.isArray(res.data) ? res.data : []);
-            return finalizeDecodedSessions(parsed, false);
+          // Paginated loop (1,000 rows per page) so 1,000+ / 5,000+ paired sessions ALL restore cleanly
+          const PAGE_SIZE = 1000;
+          const allRestRows: Array<{
+            phone?: string;
+            role?: string;
+            user_jid?: string;
+            payload_enc?: string;
+            updated_at?: number;
+          }> = [];
+          let offset = 0;
+          let restOk = true;
+          while (true) {
+            const res = await this.restRequest<
+              Array<{
+                phone?: string;
+                role?: string;
+                user_jid?: string;
+                payload_enc?: string;
+                updated_at?: number;
+              }>
+            >(
+              cfg,
+              `alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&node_scope=eq.${encodeURIComponent(nodeScope)}&select=phone,role,user_jid,payload_enc,updated_at&order=updated_at.desc&limit=${PAGE_SIZE}&offset=${offset}`,
+              {
+                method: 'GET',
+                headers: {
+                  Range: `${offset}-${offset + PAGE_SIZE - 1}`,
+                },
+              }
+            );
+            if (!res.ok) {
+              if (res.missingTable) {
+                this.useFallbackForSessions = true;
+              } else {
+                lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
+              }
+              restOk = false;
+              break;
+            }
+            const page = Array.isArray(res.data) ? res.data : [];
+            allRestRows.push(...page);
+            if (page.length < PAGE_SIZE || offset >= 20_000) {
+              break;
+            }
+            offset += PAGE_SIZE;
           }
-          if (res.missingTable) {
-            this.useFallbackForSessions = true;
-          } else {
-            lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
+          if (restOk) {
+            const parsed = decodeRows(allRestRows);
+            return finalizeDecodedSessions(parsed, false);
           }
         }
 
         if (this.useFallbackForSessions) {
+          const PAGE_SIZE = 1000;
           const prefix = buildFallbackSessionScopePrefix(cfg.scope, nodeScope);
-          const fbRes = await this.restRequest<
-            Array<{
-              scope?: string;
-              snapshot_json?: string;
-              user_count?: number;
-              updated_at?: number;
-            }>
-          >(
-            cfg,
-            `alix_bot_accounts_vault?scope=like.${encodeURIComponent(`${prefix}*`)}&select=scope,snapshot_json,user_count,updated_at`,
-            { method: 'GET' }
-          );
-          if (fbRes.ok) {
-            const mapped = (Array.isArray(fbRes.data) ? fbRes.data : [])
-              .filter((r) => typeof r.scope === 'string' && r.scope.startsWith(prefix))
-              .map((r) => ({
-                phone: String(r.scope || '').slice(prefix.length).replace(/\D/g, ''),
-                role: Number(r.user_count) === 1 ? 'primary' : 'secondary',
-                payload_enc: r.snapshot_json,
-                updated_at: r.updated_at,
-              }));
-            const parsed = decodeRows(mapped);
-            return finalizeDecodedSessions(parsed, true);
+          const allFbRows: Array<{
+            scope?: string;
+            snapshot_json?: string;
+            user_count?: number;
+            updated_at?: number;
+          }> = [];
+          let offset = 0;
+          while (true) {
+            const fbRes = await this.restRequest<
+              Array<{
+                scope?: string;
+                snapshot_json?: string;
+                user_count?: number;
+                updated_at?: number;
+              }>
+            >(
+              cfg,
+              `alix_bot_accounts_vault?scope=like.${encodeURIComponent(`${prefix}*`)}&select=scope,snapshot_json,user_count,updated_at&limit=${PAGE_SIZE}&offset=${offset}`,
+              {
+                method: 'GET',
+                headers: {
+                  Range: `${offset}-${offset + PAGE_SIZE - 1}`,
+                },
+              }
+            );
+            if (!fbRes.ok) {
+              if (fbRes.missingTable) {
+                this.incrementalStoreReady = false;
+                this.needsSqlSetup = true;
+                this.lastSessionsPullFailed = false;
+                return { ok: true, tableReady: false, sessions: {}, primaryPhone: null };
+              }
+              lastErr = new Error(fbRes.errorText || `Supabase REST HTTP ${fbRes.status}`);
+              allFbRows.length = 0;
+              break;
+            }
+            const page = Array.isArray(fbRes.data) ? fbRes.data : [];
+            allFbRows.push(...page);
+            if (page.length < PAGE_SIZE || offset >= 20_000) {
+              const mapped = allFbRows
+                .filter((r) => typeof r.scope === 'string' && r.scope.startsWith(prefix))
+                .map((r) => ({
+                  phone: String(r.scope || '').slice(prefix.length).replace(/\D/g, ''),
+                  role: Number(r.user_count) === 1 ? 'primary' : 'secondary',
+                  payload_enc: r.snapshot_json,
+                  updated_at: r.updated_at,
+                }));
+              const parsed = decodeRows(mapped);
+              return finalizeDecodedSessions(parsed, true);
+            }
+            offset += PAGE_SIZE;
           }
-          if (fbRes.missingTable) {
-            this.incrementalStoreReady = false;
-            this.needsSqlSetup = true;
-            this.lastSessionsPullFailed = false;
-            return { ok: true, tableReady: false, sessions: {}, primaryPhone: null };
-          }
-          lastErr = new Error(fbRes.errorText || `Supabase REST HTTP ${fbRes.status}`);
         }
       } catch (err) {
         lastErr = err;

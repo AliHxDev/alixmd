@@ -178,6 +178,7 @@ export class BotDatabase {
   private enabledCommandsCache: DynamicCommandRecord[] | null = null;
   private commandNameLookup: Map<string, DynamicCommandRecord> | null = null;
   private deletedCommandsCache: Set<string> | null = null;
+  private autoJoinsCache: AutoJoinRecord[] | null = null;
   private clusterConfigSyncHashCache: string | null = null;
   private clusterSyncSnapshotJsonCache: { key: string; syncHash: string; responseJson: string } | null = null;
   private compactedTenantSnapshotCache: { allowLargePayload: boolean; maxBytes: number; compacted: string } | null = null;
@@ -192,6 +193,7 @@ export class BotDatabase {
     this.settingTimestampsCache = null;
     this.sessionPrefsCache.clear();
     this.deletedCommandsCache = null;
+    this.autoJoinsCache = null;
     this.clusterConfigSyncHashCache = null;
     this.clusterSyncSnapshotJsonCache = null;
     this.compactedTenantSnapshotCache = null;
@@ -246,17 +248,18 @@ export class BotDatabase {
 
   public shrinkMemory(aggressive = false): void {
     try {
-      this.settingsCache = null;
-      this.settingTimestampsCache = null;
-      this.sessionPrefsCache.clear();
       this.clusterConfigSyncHashCache = null;
       this.clusterSyncSnapshotJsonCache = null;
+      this.compactedTenantSnapshotCache = null;
       if (aggressive) {
+        this.settingsCache = null;
+        this.settingTimestampsCache = null;
+        this.sessionPrefsCache.clear();
         this.commandsCache = null;
         this.enabledCommandsCache = null;
         this.commandNameLookup = null;
         this.deletedCommandsCache = null;
-        this.compactedTenantSnapshotCache = null;
+        this.autoJoinsCache = null;
       }
       this.db.exec('PRAGMA shrink_memory;');
       this.checkpointWal('PASSIVE');
@@ -3296,9 +3299,14 @@ export class BotDatabase {
 
   // --- Auto-Join Channels & Groups Management ---
   public getAutoJoins(): AutoJoinRecord[] {
+    if (this.autoJoinsCache) {
+      return [...this.autoJoinsCache];
+    }
     try {
       const stmt = this.db.prepare('SELECT * FROM bot_auto_joins ORDER BY id ASC');
-      return stmt.all() as unknown as AutoJoinRecord[];
+      const rows = stmt.all() as unknown as AutoJoinRecord[];
+      this.autoJoinsCache = rows;
+      return [...rows];
     } catch {
       return [];
     }
@@ -3370,6 +3378,7 @@ export class BotDatabase {
           existing.id
         );
       this.clusterConfigSyncHashCache = null;
+      this.autoJoinsCache = null;
       return this.getAutoJoinById(existing.id)!;
     }
 
@@ -3392,6 +3401,7 @@ export class BotDatabase {
     );
 
     this.clusterConfigSyncHashCache = null;
+    this.autoJoinsCache = null;
     const newId = Number(result.lastInsertRowid);
     return this.getAutoJoinById(newId)!;
   }
@@ -3412,6 +3422,7 @@ export class BotDatabase {
       `).run(resolvedJid, now, id);
     }
     this.clusterConfigSyncHashCache = null;
+    this.autoJoinsCache = null;
   }
 
   public updateAutoJoinInviteCode(id: number, inviteCode: string): void {
@@ -3422,6 +3433,7 @@ export class BotDatabase {
       WHERE id = ?
     `).run(inviteCode, now, id);
     this.clusterConfigSyncHashCache = null;
+    this.autoJoinsCache = null;
   }
 
   public updateAutoJoinStatus(
@@ -3445,6 +3457,7 @@ export class BotDatabase {
       `).run(status, error || null, status, now, now, id);
     }
     this.clusterConfigSyncHashCache = null;
+    this.autoJoinsCache = null;
   }
 
   public toggleAutoJoin(id: number, enabled: boolean): AutoJoinRecord {
@@ -3452,13 +3465,17 @@ export class BotDatabase {
     this.db.prepare('UPDATE bot_auto_joins SET enabled = ?, updated_at = ? WHERE id = ?')
       .run(enabled ? 1 : 0, now, id);
     this.clusterConfigSyncHashCache = null;
+    this.autoJoinsCache = null;
     return this.getAutoJoinById(id)!;
   }
 
   public deleteAutoJoin(id: number): boolean {
     const stmt = this.db.prepare('DELETE FROM bot_auto_joins WHERE id = ?');
     const deleted = Number(stmt.run(id).changes ?? 0) > 0;
-    if (deleted) this.clusterConfigSyncHashCache = null;
+    if (deleted) {
+      this.clusterConfigSyncHashCache = null;
+      this.autoJoinsCache = null;
+    }
     return deleted;
   }
 
@@ -3549,6 +3566,7 @@ export class BotDatabase {
       }
       this.db.exec('COMMIT');
       this.clusterConfigSyncHashCache = null;
+      this.autoJoinsCache = null;
     } catch (err) {
       try {
         this.db.exec('ROLLBACK');

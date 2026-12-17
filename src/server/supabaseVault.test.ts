@@ -648,7 +648,196 @@ test('SupabaseHybridVault marks pull failed on decryption errors and supports SE
   assert.equal(svc.didLastPullFail(), false);
 });
 
+test('Runtime Admin Supabase config validation, encrypted persistence, masking, and cleanup', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const {
+    validateAndSaveRuntimeSupabaseConfig,
+    loadRuntimeSupabaseConfig,
+    clearRuntimeSupabaseConfig,
+    maskSecretValue,
+    maskPostgresUrl,
+  } = await import('./supabaseVault');
 
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alix-sb-cfg-test-'));
+  try {
+    clearRuntimeSupabaseConfig(tmpDir);
 
+    // Reject missing credentials
+    const emptyRes = validateAndSaveRuntimeSupabaseConfig({}, tmpDir);
+    assert.equal(emptyRes.ok, false);
 
+    // Reject localhost / non-HTTPS URLs
+    const localRes = validateAndSaveRuntimeSupabaseConfig(
+      { supabaseUrl: 'https://localhost:54321', apiKey: 'sb_secret_1234567890' },
+      tmpDir
+    );
+    assert.equal(localRes.ok, false);
 
+    const httpRes = validateAndSaveRuntimeSupabaseConfig(
+      { supabaseUrl: 'http://myproj.supabase.co', apiKey: 'sb_secret_1234567890' },
+      tmpDir
+    );
+    assert.equal(httpRes.ok, false);
+
+    // Reject URL without API key
+    const missingKeyRes = validateAndSaveRuntimeSupabaseConfig(
+      { supabaseUrl: 'https://myproj.supabase.co', apiKey: '' },
+      tmpDir
+    );
+    assert.equal(missingKeyRes.ok, false);
+
+    // Reject malformed Postgres URL
+    const badDbRes = validateAndSaveRuntimeSupabaseConfig(
+      {
+        supabaseUrl: 'https://myproj.supabase.co',
+        apiKey: 'sb_secret_abcdefghijklmnop',
+        dbUrl: 'mysql://user:pass@host/db',
+      },
+      tmpDir
+    );
+    assert.equal(badDbRes.ok, false);
+
+    // Accept valid HTTPS Supabase URL + Service Role key + optional Postgres URL
+    const validRes = validateAndSaveRuntimeSupabaseConfig(
+      {
+        supabaseUrl: 'https://myproj.supabase.co/',
+        apiKey: 'sb_secret_abcdefghijklmnop1234',
+        dbUrl: 'postgresql://postgres:MyDbSecret@db.myproj.supabase.co:5432/postgres',
+        scope: 'Prod Cluster',
+      },
+      tmpDir
+    );
+    assert.equal(validRes.ok, true);
+    assert.equal(validRes.override?.restUrl, 'https://myproj.supabase.co');
+    assert.equal(validRes.override?.scope, 'prod-cluster');
+
+    // Verify encrypted file does not expose secrets in plaintext & loads back cleanly
+    const cfgFile = path.join(tmpDir, 'supabase-config.enc.json');
+    const rawDisk = fs.readFileSync(cfgFile, 'utf8');
+    assert.equal(rawDisk.includes('sb_secret_abcdefghijklmnop1234'), false);
+    assert.equal(rawDisk.includes('MyDbSecret'), false);
+
+    const loaded = loadRuntimeSupabaseConfig(tmpDir);
+    assert.ok(loaded);
+    assert.equal(loaded?.restUrl, 'https://myproj.supabase.co');
+    assert.equal(loaded?.serviceRoleKey, 'sb_secret_abcdefghijklmnop1234');
+    assert.equal(loaded?.scope, 'prod-cluster');
+
+    // Verify secret masking helpers
+    const maskedKey = maskSecretValue('sb_secret_abcdefghijklmnop1234');
+    assert.equal(maskedKey.includes('abcdefghijklmnop'), false);
+    assert.equal(maskedKey.startsWith('sb_sec'), true);
+    assert.equal(maskedKey.endsWith('1234'), true);
+
+    const maskedDb = maskPostgresUrl('postgresql://postgres:MyDbSecret@db.myproj.supabase.co:5432/postgres');
+    assert.equal(maskedDb.includes('MyDbSecret'), false);
+    assert.equal(maskedDb.includes('db.myproj.supabase.co:5432'), true);
+
+    clearRuntimeSupabaseConfig(tmpDir);
+    assert.equal(loadRuntimeSupabaseConfig(tmpDir), null);
+  } finally {
+    clearRuntimeSupabaseConfig(tmpDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SupabaseHybridVault.upsertSessionsBatch deduplicates unchanged hashes and pullNodeSessions paginates >1,000 sessions', async () => {
+  const { encryptSupabaseRowPayload } = await import('./supabaseVault');
+
+  const envRest = {
+    SESSION_CLOUD_SECRET: 'batch-and-pagination-secret',
+    SUPABASE_URL: 'https://scaletest.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-scale-key',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const svc = new SupabaseHybridVault();
+  const remoteRows = new Map<string, any>();
+  let postBatches = 0;
+  const requestedRanges: string[] = [];
+
+  (svc as any).restRequest = async (_cfg: any, relPath: string, init?: RequestInit) => {
+    const method = (init?.method || 'GET').toUpperCase();
+    if (relPath.startsWith('alix_wa_sessions')) {
+      if (method === 'POST') {
+        postBatches++;
+        const rows = JSON.parse(String(init?.body || '[]'));
+        for (const r of rows) {
+          remoteRows.set(r.phone, r);
+        }
+        return { ok: true, status: 201, data: [], missingTable: false, errorText: '' };
+      }
+      if (method === 'GET') {
+        const headers = (init?.headers || {}) as Record<string, string>;
+        if (headers.Range) requestedRanges.push(headers.Range);
+        const offsetMatch = relPath.match(/offset=(\d+)/);
+        const limitMatch = relPath.match(/limit=(\d+)/);
+        const offset = Number(offsetMatch?.[1] || 0);
+        const limit = Number(limitMatch?.[1] || 1000);
+        const all = Array.from(remoteRows.values());
+        return {
+          ok: true,
+          status: 200,
+          data: all.slice(offset, offset + limit),
+          missingTable: false,
+          errorText: '',
+        };
+      }
+    }
+    return { ok: false, status: 404, data: null, missingTable: true, errorText: 'not found' };
+  };
+
+  // Batch upsert 25 sessions (chunks of 20 -> 2 POST calls)
+  const batchEntries = Array.from({ length: 25 }, (_, i) => {
+    const phone = `92300000${String(1000 + i)}`;
+    return {
+      phone,
+      role: (i === 0 ? 'primary' : 'secondary') as 'primary' | 'secondary',
+      userJid: `${phone}@s.whatsapp.net`,
+      updatedAt: 1000 + i,
+      files: { 'creds.json': `{"id":"${phone}"}` },
+    };
+  });
+
+  const firstBatch = await svc.upsertSessionsBatch('primary', batchEntries, envRest);
+  assert.equal(firstBatch.synced, 25);
+  assert.equal(firstBatch.failed, 0);
+  assert.equal(postBatches, 2);
+
+  // Re-submitting identical batch must skip all network writes cleanly
+  const secondBatch = await svc.upsertSessionsBatch('primary', batchEntries, envRest);
+  assert.equal(secondBatch.synced, 25);
+  assert.equal(secondBatch.failed, 0);
+  assert.equal(postBatches, 2, 'Unchanged batch entries must be deduplicated via SHA-256 hash');
+
+  // Seed 1,250 encrypted sessions in mock table to verify >1,000 pagination loop
+  remoteRows.clear();
+  for (let i = 0; i < 1250; i++) {
+    const phone = `9231${String(1000000 + i)}`;
+    const role = i === 0 ? 'primary' : 'secondary';
+    const enc = encryptSupabaseRowPayload(
+      {
+        phone,
+        role,
+        userJid: `${phone}@s.whatsapp.net`,
+        files: { 'creds.json': `{"registered":true,"n":${i}}` },
+        updatedAt: 5000 + i,
+      },
+      envRest
+    );
+    remoteRows.set(phone, {
+      phone,
+      role,
+      user_jid: `${phone}@s.whatsapp.net`,
+      payload_enc: enc,
+      updated_at: 5000 + i,
+    });
+  }
+
+  const pulledAll = await svc.pullNodeSessions('primary', envRest);
+  assert.equal(pulledAll.ok, true);
+  assert.equal(Object.keys(pulledAll.sessions).length, 1250);
+  assert.equal(pulledAll.primaryPhone, '92311000000');
+  assert.deepEqual(requestedRanges, ['0-999', '1000-1999']);
+});

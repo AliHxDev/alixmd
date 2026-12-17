@@ -106,6 +106,27 @@ export interface SupabaseVaultStatusInfo {
   needsSqlSetup: boolean;
 }
 
+export interface RuntimeSupabaseConfigInfo {
+  configured: boolean;
+  source: 'admin' | 'env' | 'none';
+  mode: 'postgres+rest' | 'postgres' | 'rest' | 'none';
+  supabaseUrl: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  hasDbUrl: boolean;
+  dbUrlMasked: string;
+  scope: string;
+  hostLabel: string | null;
+  updatedAt: number | null;
+}
+
+export interface SupabaseHealthProbeResult extends SupabaseVaultStatusInfo {
+  connected: boolean;
+  latencyMs: number | null;
+  tablesReady: boolean;
+  setupSql: string | null;
+}
+
 export interface CloudVaultStatusInfo {
   configured: boolean;
   provider: string;

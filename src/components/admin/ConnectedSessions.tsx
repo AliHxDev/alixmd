@@ -208,23 +208,16 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
         </button>
       </div>
 
-      {/* Hybrid Cloud Vault (GitHub Private Repo + Supabase) Banner */}
+      {/* Supabase Permanent Session Storage Banner */}
       {(() => {
         const cv = clusterSummary?.cloudVault;
         const sb = cv?.supabase;
-        const isConfigured = cv?.configured === true;
         const sbConfigured = Boolean(sb?.configured);
-        const providerLabel =
-          cv?.provider === 'github-repo'
-            ? 'GitHub Private Repo'
-            : cv?.provider === 'custom-url'
-            ? 'Custom Cloud Vault'
-            : 'Not Configured';
 
         return (
           <div
             className={`rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 text-xs border ${
-              cv && !isConfigured && !sbConfigured
+              cv && !sbConfigured
                 ? 'bg-amber-50/90 border-amber-200/90'
                 : 'exec-glass border-slate-200/80'
             }`}
@@ -232,12 +225,12 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
             <div className="flex items-start sm:items-center gap-3.5 min-w-0">
               <div
                 className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
-                  cv && !isConfigured
+                  cv && !sbConfigured
                     ? 'bg-amber-100/90 border-amber-300 text-amber-700'
                     : 'bg-emerald-50 border-emerald-200/80 text-emerald-600'
                 }`}
               >
-                {cv && !isConfigured ? (
+                {cv && !sbConfigured ? (
                   <AlertTriangle className="w-5 h-5" />
                 ) : (
                   <ShieldCheck className="w-5 h-5" />
@@ -246,23 +239,13 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-extrabold text-slate-950">
-                    {isConfigured && sbConfigured
-                      ? `Hybrid Vault Active (${providerLabel} + Supabase)`
-                      : isConfigured
-                      ? `Cloud Session Vault Active (${providerLabel})`
-                      : sbConfigured
-                      ? 'Supabase Accounts Active · GitHub Repo Vault Not Set'
-                      : 'Local SQLite Only — Hybrid Cloud Vault Not Set'}
+                    {sbConfigured
+                      ? 'Supabase Permanent Session Storage Active'
+                      : 'Local SQLite Only — Connect Supabase in Settings'}
                   </span>
-                  {cv?.provider === 'github-repo' && cv?.githubRepo && (
-                    <span className="text-[10px] font-mono font-bold text-emerald-800 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-full">
-                      {cv.githubRepo}
-                      {cv.githubBranch ? ` · ${cv.githubBranch}` : ''}
-                    </span>
-                  )}
                   {sbConfigured && (
                     <span className="text-[10px] font-mono font-bold text-blue-800 bg-blue-50 border border-blue-200/80 px-2 py-0.5 rounded-full">
-                      Supabase: {sb?.accountCount ?? 0} Accounts · {sb?.serverCount ?? 0} Workers
+                      Supabase: {sb?.incrementalSessionCount ?? sessions.length} Sessions · {sb?.accountCount ?? 0} Creators · {sb?.serverCount ?? 0} Workers
                     </span>
                   )}
                   {cv?.lastPushAt && (
@@ -272,19 +255,16 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                   )}
                 </div>
                 <span className="text-slate-600 font-medium text-[11px] leading-relaxed block mt-0.5">
-                  {cv && !isConfigured ? (
+                  {cv && !sbConfigured ? (
                     <>
-                      Heroku wipes local disks on every redeploy. Add{' '}
-                      <code className="font-mono font-bold text-slate-900">GITHUB_TOKEN</code> +{' '}
-                      <code className="font-mono font-bold text-slate-900">GITHUB_BACKUP_REPO</code> for WhatsApp sessions &amp; settings alongside{' '}
-                      <code className="font-mono font-bold text-slate-900">SUPABASE_DB_URL</code> for Bot Creator accounts &amp; servers.
+                      Configure your Supabase URL and Service Role Key in{' '}
+                      <span className="font-bold text-slate-900">Settings -&gt; Supabase Permanent Session Storage</span>{' '}
+                      so all paired WhatsApp sessions &amp; Bot Creator bots survive restarts and redeploys permanently without re-scanning.
                     </>
                   ) : (
                     <>
-                      WhatsApp keypairs &amp; settings back up to{' '}
-                      <span className="font-bold text-slate-800">{providerLabel}</span>
-                      {sbConfigured ? ' while Bot Creator accounts & worker servers sync to Supabase' : ''}{' '}
-                      and auto-restore cleanly on every restart.
+                      All paired WhatsApp sessions, Bot Creator bots &amp; settings persist permanently in{' '}
+                      <span className="font-bold text-slate-800">Supabase</span> and auto-reconnect cleanly after every restart or update.
                     </>
                   )}
                 </span>
@@ -304,7 +284,7 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                   ) : (
                     <CloudUpload className="w-3.5 h-3.5 text-blue-600" />
                   )}
-                  <span>{isBackingUp ? 'Backing Up...' : 'Backup All Servers'}</span>
+                  <span>{isBackingUp ? 'Syncing...' : 'Sync All to Supabase'}</span>
                 </button>
               </div>
             )}

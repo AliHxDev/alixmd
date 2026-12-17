@@ -32,6 +32,24 @@ import {
 
 const hostRequire = createRequire(import.meta.url);
 
+const COMPILED_CMD_SCRIPT_CACHE = new Map<string, vm.Script>();
+const MAX_COMPILED_CMD_SCRIPTS = 500;
+
+function getOrCompileWrappedCjsScript(rawCode: string, filename: string): vm.Script {
+  const hash = crypto.createHash('sha256').update(rawCode, 'utf8').digest('hex');
+  const existing = COMPILED_CMD_SCRIPT_CACHE.get(hash);
+  if (existing) {
+    return existing;
+  }
+  const compiled = new vm.Script(wrapAsCjsModule(rawCode), { filename });
+  if (COMPILED_CMD_SCRIPT_CACHE.size >= MAX_COMPILED_CMD_SCRIPTS) {
+    const oldestKey = COMPILED_CMD_SCRIPT_CACHE.keys().next().value;
+    if (oldestKey) COMPILED_CMD_SCRIPT_CACHE.delete(oldestKey);
+  }
+  COMPILED_CMD_SCRIPT_CACHE.set(hash, compiled);
+  return compiled;
+}
+
 export interface CommandMetadata {
   name: string;
   alias: string[];
@@ -1698,9 +1716,7 @@ function testCompileSandbox(code: string): any {
   sandbox.globalThis = sandbox;
 
   const context = vm.createContext(sandbox);
-  const script = new vm.Script(wrapAsCjsModule(code), {
-    filename: 'command-sandbox.js',
-  });
+  const script = getOrCompileWrappedCjsScript(code, 'command-sandbox.js');
 
   // Run inside standard Node.js CommonJS module wrapper with 3000ms timeout
   const moduleFn = script.runInContext(context, { timeout: 3000 });
@@ -2902,9 +2918,7 @@ export async function executeJsCommand(
   sandbox.globalThis = sandbox;
 
   const vmContext = vm.createContext(sandbox);
-  const script = new vm.Script(wrapAsCjsModule(executableCode), {
-    filename: `cmd_${Date.now()}.js`,
-  });
+  const script = getOrCompileWrappedCjsScript(executableCode, 'custom-command.js');
 
   // 1. Evaluate module exports inside Node.js-compatible CommonJS wrapper
   const moduleFn = script.runInContext(vmContext, { timeout: 3000 });

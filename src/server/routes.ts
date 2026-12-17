@@ -65,7 +65,6 @@ import { sessionCloudSync, DEFAULT_FALLBACK_RENDER_URL } from './sessionCloudSyn
 import {
   parseGitHubRepoSpec,
   sanitizeGitHubBranch,
-  testGitHubRepoVaultConnection,
 } from './githubRepoVault.ts';
 import {
   deleteCommandFromGitHubAndDisk,
@@ -78,9 +77,13 @@ import {
   type GitHubCommandSyncResult,
 } from './githubCommandsSync.ts';
 import {
+  SUPABASE_SETUP_SQL,
+  clearRuntimeSupabaseConfig,
+  getMaskedRuntimeSupabaseConfig,
   supabaseVault,
   isSupabaseVaultConfigured,
   buildWorkerNodeScope,
+  validateAndSaveRuntimeSupabaseConfig,
 } from './supabaseVault.ts';
 import {
   evaluateClusterRoleFromDiscovery,
@@ -1593,33 +1596,25 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
     const vaultSaved = await whatsappService.syncAdminStateToCloudVault(15000);
     const cloudVault = whatsappService.getCloudVaultStatus();
     const cluster = await buildAdminClusterSnapshot(false);
-    const vaultErr = cloudVault.lastGithubMirrorError || cloudVault.lastError || '';
     const sbStatus = cloudVault.supabase;
     const sbConfigured = Boolean(sbStatus?.configured);
-    const sbIncrementalActive = Boolean(sbStatus?.incrementalStoreActive);
 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
-      'CLUSTER_VAULT_BACKUP',
-      `Backed up ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) (Supabase: ${sbConfigured ? (sbStatus?.lastError ? `error: ${sbStatus.lastError}` : sbIncrementalActive ? 'full-sync' : 'synced') : 'not set'}, GitHub: ${cloudVault.configured ? (cloudVault.githubQuotaExceeded ? 'quota-paused' : vaultSaved ? cloudVault.provider : `error/queued${vaultErr ? ': ' + vaultErr.slice(0, 120) : ''}`) : 'not set'})`,
+      'SUPABASE_VAULT_BACKUP',
+      `Backed up ${totalSessionsBackedUp} session(s) across Server 1 & ${backedUpWorkers} worker(s) (Supabase: ${sbConfigured ? (sbStatus?.lastError ? `error: ${sbStatus.lastError}` : 'synced') : 'not configured'})`,
       ip
     );
 
-    const hybridMsg = sbIncrementalActive && !sbStatus?.lastError
-      ? `All ${totalSessionsBackedUp} session(s), settings, Bot Creator accounts & servers backed up to Supabase!${cloudVault.githubQuotaExceeded ? ' (GitHub mirror paused due to repo size quota)' : ''}`
-      : cloudVault.configured
-      ? vaultSaved
-        ? `All ${totalSessionsBackedUp} session(s) & settings backed up to GitHub Private Repo (${cloudVault.githubRepo || cloudVault.provider})${sbConfigured ? ' and Bot Creator accounts + servers synced to Supabase' : ''}!`
-        : vaultErr
-        ? `Local backup saved (${totalSessionsBackedUp} session(s)), GitHub Repo error: ${vaultErr}${sbConfigured && !sbStatus?.lastError ? ' (Supabase accounts/servers synced)' : ''}`
-        : `Collected ${totalSessionsBackedUp} session(s) into local backup & queued cloud sync.`
-      : sbConfigured
-      ? `Bot Creator accounts & servers synced to Supabase; ${totalSessionsBackedUp} WhatsApp session(s) saved in Server 1 SQLite.`
-      : `Backed up ${totalSessionsBackedUp} session(s) into Server 1 SQLite. Set GITHUB_TOKEN + GITHUB_BACKUP_REPO + SUPABASE_DB_URL in Config Vars.`;
+    const backupMsg = sbConfigured
+      ? sbStatus?.lastError
+        ? `Local SQLite backup saved (${totalSessionsBackedUp} session(s)); Supabase warning: ${sbStatus.lastError}`
+        : `All ${totalSessionsBackedUp} session(s), settings, Bot Creator accounts & servers backed up permanently to Supabase!`
+      : `Saved ${totalSessionsBackedUp} session(s) to local SQLite. Connect Supabase in Settings -> Supabase Storage for permanent cloud persistence.`;
 
     res.json({
       success: true,
-      message: hybridMsg,
+      message: backupMsg,
       data: {
         backedUpWorkers,
         totalSessionsBackedUp,
@@ -1633,23 +1628,123 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
   }
 });
 
-// GitHub Private Repo Vault live diagnostic probe for Admin Console
-apiRouter.get('/admin/cluster/github-repo-status', requireAdminAuth, async (_req: Request, res: Response) => {
+// Admin Panel Supabase Permanent Storage configuration & health endpoints
+apiRouter.get('/admin/supabase/config', requireAdminAuth, async (_req: Request, res: Response) => {
   try {
-    const health = await testGitHubRepoVaultConnection(process.env);
+    const config = getMaskedRuntimeSupabaseConfig(process.env);
+    const health = await supabaseVault.testConnection(process.env);
     res.json({
       success: true,
       data: {
+        config,
+        health,
+        setupSql: SUPABASE_SETUP_SQL,
+        totalActiveSessions: whatsappService.getActiveSessionCount(),
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to read Supabase configuration' });
+  }
+});
+
+apiRouter.post('/admin/supabase/config', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const saved = validateAndSaveRuntimeSupabaseConfig({
+      supabaseUrl: typeof body.supabaseUrl === 'string' ? body.supabaseUrl : undefined,
+      apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+      dbUrl: typeof body.dbUrl === 'string' ? body.dbUrl : undefined,
+      scope: typeof body.scope === 'string' ? body.scope : undefined,
+    });
+    if (!saved.ok) {
+      return res.status(400).json({ success: false, error: saved.error || 'Invalid Supabase configuration.' });
+    }
+
+    await supabaseVault.resetForReconfiguration();
+    const health = await supabaseVault.testConnection(process.env);
+
+    let syncedSessions = 0;
+    let syncedState = false;
+    let syncedCreators = false;
+    if (health.connected && health.tablesReady) {
+      syncedSessions = await whatsappService.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
+      syncedState = await whatsappService.flushSupabaseBotStateNow().catch(() => false);
+      syncedCreators = await whatsappService
+        .flushSupabaseSyncNow({ syncAccounts: true, syncServers: true })
+        .catch(() => false);
+      const workerBackups = botDb.getAllWorkerVaultBackups();
+      for (const [wk, wv] of Object.entries(workerBackups)) {
+        const wUrl = wv?.workerUrl || wk;
+        if (wUrl && wv?.sessions && Object.keys(wv.sessions).length > 0) {
+          syncedSessions += await whatsappService
+            .syncWorkerSessionsToSupabase(wUrl, wv.sessions)
+            .catch(() => 0);
+        }
+      }
+      await supabaseVault.refreshIncrementalSessionCount(process.env).catch(() => {});
+    }
+
+    const updatedHealth = await supabaseVault.testConnection(process.env);
+    const config = getMaskedRuntimeSupabaseConfig(process.env);
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit(
+      'SUPABASE_CONFIG_SAVED',
+      `Updated Admin Supabase config (host=${config.hostLabel || 'custom'}, connected=${updatedHealth.connected}, tablesReady=${updatedHealth.tablesReady}, syncedSessions=${syncedSessions})`,
+      ip
+    );
+
+    res.json({
+      success: true,
+      message: updatedHealth.connected
+        ? updatedHealth.tablesReady
+          ? `Connected to Supabase and synced ${syncedSessions} session(s) permanently!`
+          : 'Connected to Supabase! Please run the provided SQL script in Supabase SQL Editor to finish table setup.'
+        : updatedHealth.lastError || 'Saved Supabase credentials, but connection check reported an error.',
+      data: {
+        config,
+        health: updatedHealth,
+        syncedSessions,
+        syncedState,
+        syncedCreators,
+        cloudVault: whatsappService.getCloudVaultStatus(),
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to save Supabase configuration' });
+  }
+});
+
+apiRouter.delete('/admin/supabase/config', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    clearRuntimeSupabaseConfig();
+    await supabaseVault.resetForReconfiguration();
+    const health = await supabaseVault.testConnection(process.env);
+    const config = getMaskedRuntimeSupabaseConfig(process.env);
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit('SUPABASE_CONFIG_CLEARED', 'Removed custom Admin Panel Supabase configuration', ip);
+    res.json({
+      success: true,
+      message: config.configured
+        ? 'Removed Admin Panel override; reverted to environment variables.'
+        : 'Disconnected custom Supabase configuration.',
+      data: {
+        config,
         health,
         cloudVault: whatsappService.getCloudVaultStatus(),
       },
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to check GitHub Repo Vault status' });
+    res.status(500).json({ success: false, error: err?.message || 'Failed to clear Supabase configuration' });
   }
 });
 
-// Supabase Hybrid Vault live diagnostic probe for Admin Console
+apiRouter.get('/admin/supabase/schema.sql', requireAdminAuth, (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/sql; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="supabase_schema.sql"');
+  res.send(SUPABASE_SETUP_SQL);
+});
+
+// Supabase Permanent Storage live diagnostic probe for Admin Console
 apiRouter.get('/admin/cluster/supabase-status', requireAdminAuth, async (_req: Request, res: Response) => {
   try {
     const health = await supabaseVault.testConnection(process.env);
@@ -1661,53 +1756,57 @@ apiRouter.get('/admin/cluster/supabase-status', requireAdminAuth, async (_req: R
       },
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to check Supabase Vault status' });
+    res.status(500).json({ success: false, error: err?.message || 'Failed to check Supabase status' });
   }
 });
 
-// Force immediate push of Bot Creator accounts & added Heroku worker servers to Supabase
+// Force immediate push of sessions, Bot Creator accounts, bot state & servers to Supabase
 apiRouter.post('/admin/cluster/supabase-sync', requireAdminAuth, async (req: Request, res: Response) => {
   try {
     await whatsappService.waitForCloudVaultBootstrap(3000);
     if (!isSupabaseVaultConfigured()) {
       return res.status(400).json({
         success: false,
-        error: 'Supabase is not configured. Set SUPABASE_DB_URL (or DATABASE_URL) or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY in Heroku Config Vars.',
+        error: 'Supabase is not configured. Save your Supabase URL and API Key in Settings -> Supabase Storage.',
       });
     }
+    const syncedSessions = await whatsappService.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
+    await whatsappService.flushSupabaseBotStateNow().catch(() => false);
     const synced = await whatsappService.flushSupabaseSyncNow({ syncAccounts: true, syncServers: true });
+    await supabaseVault.refreshIncrementalSessionCount(process.env).catch(() => {});
     const health = await supabaseVault.testConnection(process.env);
     const cluster = await buildAdminClusterSnapshot(false);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
       'SUPABASE_HYBRID_SYNC',
-      `Supabase sync (${health.mode}): accounts=${health.accountCount}, servers=${health.serverCount}, ok=${synced}`,
+      `Supabase sync (${health.mode}): sessions=${health.incrementalSessionCount}, accounts=${health.accountCount}, servers=${health.serverCount}, ok=${synced}`,
       ip
     );
     res.json({
       success: true,
       message: synced
-        ? `Supabase synced (${health.accountCount} Bot Creator account(s), ${health.serverCount} Heroku server(s)).`
-        : health.lastError || 'Supabase sync finished with warnings.',
+        ? `Supabase synced (${health.incrementalSessionCount} session(s), ${health.accountCount} Bot Creator account(s), ${health.serverCount} server(s)).`
+        : health.lastError || `Synced ${syncedSessions} session(s) with warnings.`,
       data: {
         synced,
+        syncedSessions,
         health,
         cloudVault: whatsappService.getCloudVaultStatus(),
         cluster,
       },
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to sync Supabase Hybrid Vault' });
+    res.status(500).json({ success: false, error: err?.message || 'Failed to sync Supabase storage' });
   }
 });
 
-// Live on-demand Cloud Vault Restore (recovers settings, worker servers, commands, tenants & sessions)
+// Live on-demand Restore from Supabase Permanent Storage
 apiRouter.post('/admin/cluster/restore-vault', requireAdminAuth, async (req: Request, res: Response) => {
   try {
     const result = await whatsappService.forceRestoreFromCloudVault();
     const cluster = await buildAdminClusterSnapshot(false);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
-    botDb.logAudit('CLOUD_VAULT_RESTORE', result.message, ip);
+    botDb.logAudit('SUPABASE_VAULT_RESTORE', result.message, ip);
     res.json({
       success: true,
       restored: result.restored,
@@ -1718,7 +1817,7 @@ apiRouter.post('/admin/cluster/restore-vault', requireAdminAuth, async (req: Req
       },
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to restore from Cloud Vault' });
+    res.status(500).json({ success: false, error: err?.message || 'Failed to restore from Supabase' });
   }
 });
 
@@ -2351,8 +2450,8 @@ apiRouter.post('/cluster/worker-vault', requireClusterAuth, async (req: Request,
         'Worker Supabase sync timeout'
       ).catch(() => 0);
     }
-    if (backupChanged) {
-      whatsappService.scheduleCloudVaultSync(5000, true);
+    if (backupChanged && isSupabaseVaultConfigured()) {
+      whatsappService.scheduleSupabaseBotStateSync(3000);
     }
     res.json({
       success: true,

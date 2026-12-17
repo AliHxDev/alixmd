@@ -20,7 +20,6 @@
   "dependencies": {
     "@bochilteam/scraper": "^5.0.1",
     "@bochilteam/scraper-facebook": "^5.0.0",
-    "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/pg": "^8.23.1",
     "@types/qrcode": "^1.5.6",
