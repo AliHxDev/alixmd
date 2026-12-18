@@ -2763,10 +2763,145 @@ export class SignalDecryptionRecovery {
   }
 }
 
+export const PREOPEN_LOGIN_STALL_MS = 9_000;
+export const POSTOPEN_ANDROID_LOGIN_STALL_MS = 10_000;
+export const POSTOPEN_CHROME_LOGIN_SAFETY_MS = 22_000;
 
+export interface PostOpenLoginProgressInput {
+  companionMode: PairingCompanionIdentity;
+  isFreshLogin: boolean;
+  isOpen: boolean;
+  hasMyAppStateKeyId: boolean;
+  criticalSyncSucceeded: boolean;
+  blockedCriticalCollectionsCount: number;
+  failedCriticalCollectionsCount: number;
+  elapsedSinceOpenMs: number;
+  alreadyCompleted: boolean;
+}
 
+export interface PostOpenLoginProgressDecision {
+  action: 'complete' | 'wait' | 'retry_critical_sync' | 'fallback_chrome_reconnect' | 'finalize_timeout';
+  nextCompanionMode: PairingCompanionIdentity;
+  shouldIncrementSyncCounter: boolean;
+  reason: string;
+}
 
+/**
+ * Coordinates post-open initial login completion so freshly linked phones
+ * never remain stuck on WhatsApp's "Logging in..." screen even if `connection === 'open'`
+ * already fired: verifies critical app-state sync has zero blocked/failed collections,
+ * retries when keys arrive, and automatically falls back from Android/SMBAndroid to
+ * Chrome Web at ~10s post-open before WhatsApp mobile aborts with "Couldn't link device".
+ */
+export function evaluatePostOpenLoginProgress(
+  input: PostOpenLoginProgressInput
+): PostOpenLoginProgressDecision {
+  if (input.alreadyCompleted) {
+    return {
+      action: 'complete',
+      nextCompanionMode: input.companionMode,
+      shouldIncrementSyncCounter: false,
+      reason: 'already_completed',
+    };
+  }
 
+  if (!input.isFreshLogin) {
+    return {
+      action: 'complete',
+      nextCompanionMode: input.companionMode,
+      shouldIncrementSyncCounter: false,
+      reason: 'not_fresh_login',
+    };
+  }
 
+  if (
+    input.criticalSyncSucceeded &&
+    input.blockedCriticalCollectionsCount <= 0 &&
+    input.failedCriticalCollectionsCount <= 0
+  ) {
+    return {
+      action: 'complete',
+      nextCompanionMode: input.companionMode,
+      shouldIncrementSyncCounter: true,
+      reason: 'critical_app_state_synced',
+    };
+  }
 
+  const fallbackThresholdMs =
+    input.companionMode !== 'chrome'
+      ? POSTOPEN_ANDROID_LOGIN_STALL_MS
+      : POSTOPEN_CHROME_LOGIN_SAFETY_MS;
 
+  if (input.isOpen && input.elapsedSinceOpenMs >= fallbackThresholdMs) {
+    if (input.companionMode !== 'chrome') {
+      return {
+        action: 'fallback_chrome_reconnect',
+        nextCompanionMode: 'chrome',
+        shouldIncrementSyncCounter: false,
+        reason: input.hasMyAppStateKeyId
+          ? 'postopen_android_sync_blocked_fallback_chrome'
+          : 'postopen_android_missing_key_fallback_chrome',
+      };
+    }
+
+    return {
+      action: 'finalize_timeout',
+      nextCompanionMode: 'chrome',
+      shouldIncrementSyncCounter: true,
+      reason: 'postopen_chrome_safety_timeout',
+    };
+  }
+
+  if (
+    input.isOpen &&
+    input.hasMyAppStateKeyId &&
+    (!input.criticalSyncSucceeded || input.blockedCriticalCollectionsCount > 0)
+  ) {
+    return {
+      action: 'retry_critical_sync',
+      nextCompanionMode: input.companionMode,
+      shouldIncrementSyncCounter: false,
+      reason: 'awaiting_clean_critical_sync',
+    };
+  }
+
+  return {
+    action: 'wait',
+    nextCompanionMode: input.companionMode,
+    shouldIncrementSyncCounter: false,
+    reason: 'waiting_for_key_share',
+  };
+}
+
+/**
+ * Returns the maximum time (ms) post-connect welcome/channel queries should pause on
+ * fresh logins so WhatsApp mobile finishes APP_STATE_SYNC_KEY_SHARE + critical sync
+ * without extra USync/Media/MEX traffic crowding the initial handshake.
+ */
+export function resolveBoundedWelcomeWaitMs(params: {
+  isFreshLogin: boolean;
+  isRestore?: boolean;
+}): number {
+  if (!params.isFreshLogin || params.isRestore) return 0;
+  return 5_500;
+}
+
+/**
+ * Identifies when a user is retrying Primary pairing for the exact same unlinked
+ * phone number so any stuck/zombie primary reconnect socket is torn down cleanly
+ * instead of spawning a second competing ephemeral socket (`440 conflict`).
+ */
+export function shouldTearDownUnlinkedPrimaryForRetry(params: {
+  connectionState: string;
+  welcomeMessageSent: boolean;
+  activePrimaryPhone?: string | null;
+  requestedPhone: string;
+  otherPrimaryPairingActive: boolean;
+}): boolean {
+  if (params.connectionState === 'open' || params.welcomeMessageSent || params.otherPrimaryPairingActive) {
+    return false;
+  }
+  const activeDigits = String(params.activePrimaryPhone || '').replace(/\D/g, '');
+  const reqDigits = String(params.requestedPhone || '').replace(/\D/g, '');
+  return Boolean(activeDigits && reqDigits && activeDigits === reqDigits);
+}

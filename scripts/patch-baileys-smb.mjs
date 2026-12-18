@@ -687,6 +687,90 @@ if (fs.existsSync(sessionCipherPath)) {
   }
 }
 
+// 10. Patch Baileys Socket/chats.js to track & expose app-state blocked/irrecoverable collections
+//     so fresh-login sync guards never falsely assume initial sync succeeded when keys were missing.
+const chatsSocketPath = path.resolve(
+  process.cwd(),
+  'node_modules',
+  '@whiskeysockets',
+  'baileys',
+  'lib',
+  'Socket',
+  'chats.js'
+);
+
+if (fs.existsSync(chatsSocketPath)) {
+  let chatsSrc = fs.readFileSync(chatsSocketPath, 'utf-8');
+  if (chatsSrc.includes('__ALIX_APP_STATE_SYNC_STATUS__')) {
+    console.log('[patch-baileys-smb] Baileys app-state sync status patch already applied.');
+  } else {
+    const oldBlockedDecl = `    const blockedCollections = new Set();`;
+    const newBlockedDecl = `    // __ALIX_APP_STATE_SYNC_STATUS__
+    const blockedCollections = new Set();
+    const irrecoverableCollections = new Set();`;
+
+    const oldCollectionDone = `                        else {
+                            // collection is done with sync
+                            collectionsToHandle.delete(name);
+                        }`;
+    const newCollectionDone = `                        else {
+                            // collection is done with sync
+                            blockedCollections.delete(name);
+                            irrecoverableCollections.delete(name);
+                            collectionsToHandle.delete(name);
+                        }`;
+
+    const oldIrrecoverable = `                        else if (isAppStateSyncIrrecoverable(error, attemptsMap[name])) {
+                            logger.warn(logData, \`failed to sync \${name} from v\${states[name].version}, giving up\`);
+                            collectionsToHandle.delete(name);
+                        }`;
+    const newIrrecoverable = `                        else if (isAppStateSyncIrrecoverable(error, attemptsMap[name])) {
+                            logger.warn(logData, \`failed to sync \${name} from v\${states[name].version}, giving up\`);
+                            irrecoverableCollections.add(name);
+                            collectionsToHandle.delete(name);
+                        }`;
+
+    const oldCloseClear = `        if (connection === 'close') {
+            blockedCollections.clear();`;
+    const newCloseClear = `        if (connection === 'close') {
+            blockedCollections.clear();
+            irrecoverableCollections.clear();`;
+
+    const oldChatsReturnTail = `        star,
+        addOrEditQuickReply,
+        removeQuickReply
+    };`;
+    const newChatsReturnTail = `        star,
+        addOrEditQuickReply,
+        removeQuickReply,
+        getAppStateSyncStatus: () => ({
+            blocked: Array.from(blockedCollections),
+            failed: Array.from(irrecoverableCollections),
+            syncState
+        })
+    };`;
+
+    if (
+      chatsSrc.includes(oldBlockedDecl) &&
+      chatsSrc.includes(oldCollectionDone) &&
+      chatsSrc.includes(oldIrrecoverable) &&
+      chatsSrc.includes(oldCloseClear) &&
+      chatsSrc.includes(oldChatsReturnTail)
+    ) {
+      chatsSrc = chatsSrc
+        .replace(oldBlockedDecl, newBlockedDecl)
+        .replace(oldCollectionDone, newCollectionDone)
+        .replace(oldIrrecoverable, newIrrecoverable)
+        .replace(oldCloseClear, newCloseClear)
+        .replace(oldChatsReturnTail, newChatsReturnTail);
+      fs.writeFileSync(chatsSocketPath, chatsSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys app-state sync status tracking patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected Baileys chats.js pattern not found; skipping.');
+    }
+  }
+}
+
 
 
 
