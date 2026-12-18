@@ -278,27 +278,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setIsLoading(false);
   }, [fetchOverview, fetchSessions, fetchCreatedBots, fetchCommands, fetchLogs, fetchSettings]);
 
-  // Full refresh after Supabase connection/restore so restored commands, sessions & settings appear everywhere immediately
-  const refreshAllAfterCloudSync = useCallback(async () => {
-    setIsLoading(true);
-    try {
-      await Promise.all([
-        fetchOverview(),
-        fetchSettings(),
-        fetchCommands(),
-        fetchSessions(),
-        fetchCreatedBots(),
-      ]);
-      loadedTabsRef.current.add('overview');
-      loadedTabsRef.current.add('settings');
-      loadedTabsRef.current.add('commands');
-      loadedTabsRef.current.add('sessions');
-      loadedTabsRef.current.add('tenants');
-    } finally {
-      setIsLoading(false);
-    }
-  }, [fetchOverview, fetchSettings, fetchCommands, fetchSessions, fetchCreatedBots]);
-
   // Initial fast boot: fetch overview, settings & sessions in parallel so Sessions/Broadcast sync immediately after deploy
   useEffect(() => {
     let cancelled = false;
@@ -474,16 +453,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       json.notification && json.notification.sent > 0
         ? `Command .${json.data.name} created & announcement sent to ${json.notification.sent} connected numbers!`
         : `Command .${json.data.name} created successfully!`;
-    const ghSync = json.githubSync;
-    addToast(
-      'success',
-      ghSync?.synced && ghSync?.repo
-        ? `${baseMsg} Saved to GitHub (${ghSync.repo}:${ghSync.relPath}).`
-        : baseMsg
-    );
-    if (ghSync?.error) {
-      addToast('error', `GitHub commands/ sync warning: ${ghSync.error}`);
-    }
+    addToast('success', baseMsg);
     await Promise.all([fetchCommands(), fetchOverview()]);
   };
 
@@ -496,16 +466,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!res.ok || !json.success) {
       throw new Error(json.error || 'Failed to update command');
     }
-    const ghSync = json.githubSync;
-    addToast(
-      'success',
-      ghSync?.synced && ghSync?.repo
-        ? `Command .${json.data.name} updated & saved to GitHub (${ghSync.relPath}).`
-        : `Command .${json.data.name} updated.`
-    );
-    if (ghSync?.error) {
-      addToast('error', `GitHub commands/ sync warning: ${ghSync.error}`);
-    }
+    addToast('success', `Command .${json.data.name} updated.`);
     await Promise.all([fetchCommands(), fetchOverview()]);
   };
 
@@ -517,13 +478,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!res.ok || !json.success) {
       throw new Error(json.error || 'Failed to delete command');
     }
-    const ghSync = json.githubSync;
-    addToast(
-      'info',
-      ghSync?.synced && ghSync?.repo
-        ? `Command deleted & removed from GitHub (${ghSync.relPath}).`
-        : 'Command deleted successfully.'
-    );
+    addToast('info', 'Command deleted successfully.');
     await Promise.all([fetchCommands(), fetchOverview()]);
   };
 
@@ -1185,7 +1140,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onSaveSetting={handleSaveSetting}
                   onSaveBatchSettings={handleSaveBatchSettings}
                   onRefresh={refreshActiveData}
-                  onCloudSyncRefresh={refreshAllAfterCloudSync}
                 />
               )}
             </>

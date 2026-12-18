@@ -10,17 +10,14 @@ import {
   deleteCommandFromGitHubAndDisk,
   isCustomSaveableCommand,
   maskGitHubToken,
-  parseGitHubCommandModuleToSnapshotEntry,
-  pullCustomCommandsFromGitHub,
   resolveGitHubCommandsConfig,
   sanitizeCommandFileName,
   sanitizeCommandFolderCategory,
-  selectGitHubCommandPullCandidates,
   syncAllCustomCommandsToGitHub,
   syncCommandToGitHubAndDisk,
   verifyGeneratedCommandModuleSyntax,
 } from './githubCommandsSync.ts';
-import { clearGitHubRepoVaultCaches, computeGitBlobSha1 } from './githubRepoVault.ts';
+import { clearGitHubRepoVaultCaches } from './githubRepoVault.ts';
 
 test('sanitizeCommandFolderCategory and sanitizeCommandFileName build safe commands/<category>/<file>.js paths without traversal', () => {
   assert.equal(sanitizeCommandFolderCategory('AI'), 'ai');
@@ -327,146 +324,3 @@ test('syncCommandToGitHubAndDisk writes locally and reports skippedReason when G
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });
-
-test('selectGitHubCommandPullCandidates & parseGitHubCommandModuleToSnapshotEntry skip unchanged built-ins, respect tombstones, and extract new commands', () => {
-  const builtinSha = 'a'.repeat(40);
-  const newRemoteSha = 'b'.repeat(40);
-  const diskOnlySha = 'c'.repeat(40);
-
-  const candidates = selectGitHubCommandPullCandidates({
-    treeFiles: [
-      { path: 'commands/general/ping.js', sha: builtinSha, size: 120 },
-      { path: 'commands/ai/newai.js', sha: newRemoteSha, size: 300 },
-      { path: 'commands/utility/diskcustom.js', sha: diskOnlySha, size: 220 },
-      { path: 'commands/utility/_helper.js', sha: 'd'.repeat(40), size: 90 },
-    ],
-    builtInPathsLower: new Set(['commands/general/ping.js']),
-    getLocalBlobSha: (rel) => {
-      if (rel === 'commands/general/ping.js') return builtinSha;
-      if (rel === 'commands/utility/diskcustom.js') return diskOnlySha;
-      return null;
-    },
-    existingCommands: [],
-  });
-
-  assert.equal(candidates.length, 2);
-  assert.deepEqual(
-    candidates.map((c) => [c.relPath, c.source]),
-    [
-      ['commands/ai/newai.js', 'remote'],
-      ['commands/utility/diskcustom.js', 'disk'],
-    ]
-  );
-
-  // Respects deleted tombstones
-  const tombstoneRes = parseGitHubCommandModuleToSnapshotEntry({
-    relPath: 'commands/ai/deletedcmd.js',
-    rawCode: 'module.exports = { name: "deletedcmd", category: "ai", async execute() {} };',
-    source: 'remote',
-    deletedCustomNames: new Set(['deletedcmd']),
-  });
-  assert.equal(tombstoneRes.ok, false);
-  if (!tombstoneRes.ok) assert.equal(tombstoneRes.skipped, true);
-
-  // Valid custom module normalizes category & metadata cleanly
-  const okRes = parseGitHubCommandModuleToSnapshotEntry({
-    relPath: 'commands/ai/newai.js',
-    rawCode:
-      'module.exports = { name: "newai", aliases: ["na"], category: "ai", description: "New AI tool", async execute() {} };',
-    source: 'remote',
-    now: 123456,
-  });
-  assert.equal(okRes.ok, true);
-  if (okRes.ok) {
-    assert.equal(okRes.entry.name, 'newai');
-    assert.equal(okRes.entry.category, 'AI');
-    assert.equal(okRes.entry.aliases, 'na');
-    assert.equal(okRes.entry.is_js, 1);
-    assert.equal(okRes.entry.created_at, 123456);
-  }
-});
-
-test('pullCustomCommandsFromGitHub restores missing custom commands across restart while skipping untouched built-ins and tombstones', async () => {
-  clearGitHubRepoVaultCaches();
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gh-cmd-pull-'));
-  const originalFetch = globalThis.fetch;
-
-  const builtInContent = 'module.exports = { name: "ping", category: "general", async execute() {} };\n';
-  fs.mkdirSync(path.join(tempRoot, 'commands', 'general'), { recursive: true });
-  fs.writeFileSync(path.join(tempRoot, 'commands', 'general', 'ping.js'), builtInContent, 'utf8');
-  fs.mkdirSync(path.join(tempRoot, 'src', 'bot-runtime'), { recursive: true });
-  fs.writeFileSync(
-    path.join(tempRoot, 'src', 'bot-runtime', 'commandIndex.json'),
-    JSON.stringify({ files: ['commands/general/ping.js'] }),
-    'utf8'
-  );
-
-  const builtInSha = computeGitBlobSha1(builtInContent);
-  const restoredCode =
-    'module.exports = { name: "customhello", aliases: ["ch"], category: "utility", description: "Custom Hello", async execute(sock, msg, args, extra) { return extra.reply("hi"); } };\n';
-  const deletedCode =
-    'module.exports = { name: "removedcmd", category: "general", async execute() {} };\n';
-
-  const blobs = new Map<string, string>([
-    ['sha_restored', restoredCode],
-    ['sha_deleted', deletedCode],
-  ]);
-
-  globalThis.fetch = (async (input: any) => {
-    const url = String(input);
-    if (/\/repos\/owner2\/coderepo$/.test(url)) {
-      return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200 });
-    }
-    if (/\/repos\/owner2\/coderepo\/git\/trees\/main\?recursive=1$/.test(url)) {
-      return new Response(
-        JSON.stringify({
-          truncated: false,
-          tree: [
-            { path: 'commands/general/ping.js', type: 'blob', sha: builtInSha, size: builtInContent.length },
-            { path: 'commands/utility/customhello.js', type: 'blob', sha: 'sha_restored', size: restoredCode.length },
-            { path: 'commands/general/removedcmd.js', type: 'blob', sha: 'sha_deleted', size: deletedCode.length },
-          ],
-        }),
-        { status: 200 }
-      );
-    }
-    const blobMatch = url.match(/\/git\/blobs\/([^/?]+)/);
-    if (blobMatch) {
-      const content = blobs.get(blobMatch[1]);
-      if (!content) return new Response('Not Found', { status: 404 });
-      return new Response(
-        JSON.stringify({
-          encoding: 'base64',
-          content: Buffer.from(content, 'utf8').toString('base64'),
-        }),
-        { status: 200 }
-      );
-    }
-    return new Response('Not Found', { status: 404 });
-  }) as any;
-
-  try {
-    const pullRes = await pullCustomCommandsFromGitHub({
-      env: { GITHUB_COMMANDS_REPO: 'owner2/coderepo', GITHUB_TOKEN: 'ghp_pull_test_123' },
-      rootDir: tempRoot,
-      existingCommands: [],
-      deletedCustomNames: ['removedcmd'],
-      deletedBuiltInNames: [],
-      writeLocalDisk: true,
-    });
-
-    assert.equal(pullRes.synced, true);
-    assert.equal(pullRes.inspectedCount, 3);
-    assert.equal(pullRes.pulledCommands.length, 1);
-    assert.equal(pullRes.pulledCommands[0].name, 'customhello');
-    assert.equal(pullRes.pulledCommands[0].category, 'Utility');
-    assert.equal(pullRes.writtenDiskCount, 1);
-    assert.ok(fs.existsSync(path.join(tempRoot, 'commands', 'utility', 'customhello.js')));
-    assert.equal(fs.existsSync(path.join(tempRoot, 'commands', 'general', 'removedcmd.js')), false);
-  } finally {
-    globalThis.fetch = originalFetch;
-    fs.rmSync(tempRoot, { recursive: true, force: true });
-    clearGitHubRepoVaultCaches();
-  }
-});
-

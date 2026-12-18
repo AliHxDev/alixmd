@@ -687,90 +687,91 @@ if (fs.existsSync(sessionCipherPath)) {
   }
 }
 
-// 10. Patch Baileys Socket/chats.js to track & expose app-state blocked/irrecoverable collections
-//     so fresh-login sync guards never falsely assume initial sync succeeded when keys were missing.
-const chatsSocketPath = path.resolve(
+// 10. Patch Baileys Utils/event-buffer.js so live incoming commands/messages (messages.upsert type === 'notify')
+//     emit IMMEDIATELY instead of getting trapped inside Baileys' 30s AwaitingInitialSync buffer after pairing!
+const eventBufferPath = path.resolve(
   process.cwd(),
   'node_modules',
   '@whiskeysockets',
   'baileys',
   'lib',
-  'Socket',
-  'chats.js'
+  'Utils',
+  'event-buffer.js'
 );
 
-if (fs.existsSync(chatsSocketPath)) {
-  let chatsSrc = fs.readFileSync(chatsSocketPath, 'utf-8');
-  if (chatsSrc.includes('__ALIX_APP_STATE_SYNC_STATUS__')) {
-    console.log('[patch-baileys-smb] Baileys app-state sync status patch already applied.');
+if (fs.existsSync(eventBufferPath)) {
+  let evBufSrc = fs.readFileSync(eventBufferPath, 'utf-8');
+  if (evBufSrc.includes('__ALIX_LIVE_NOTIFY_UNBUFFER__')) {
+    console.log('[patch-baileys-smb] Baileys event-buffer live notify bypass patch already applied.');
   } else {
-    const oldBlockedDecl = `    const blockedCollections = new Set();`;
-    const newBlockedDecl = `    // __ALIX_APP_STATE_SYNC_STATUS__
-    const blockedCollections = new Set();
-    const irrecoverableCollections = new Set();`;
+    const oldEmitBlock = `        emit(event, evData) {
+            // Check if this is a messages.upsert with a different type than what's buffered
+            // If so, flush the buffered messages first to avoid type overshadowing
+            if (event === 'messages.upsert') {
+                const { type } = evData;
+                const existingUpserts = Object.values(data.messageUpserts);
+                if (existingUpserts.length > 0) {
+                    const bufferedType = existingUpserts[0].type;
+                    if (bufferedType !== type) {
+                        logger.debug({ bufferedType, newType: type }, 'messages.upsert type mismatch, emitting buffered messages');
+                        // Emit the buffered messages with their correct type
+                        ev.emit('event', {
+                            'messages.upsert': {
+                                messages: existingUpserts.map(m => m.message),
+                                type: bufferedType
+                            }
+                        });
+                        // Clear the message upserts from the buffer
+                        data.messageUpserts = {};
+                    }
+                }
+            }
+            if (isBuffering && BUFFERABLE_EVENT_SET.has(event)) {
+                append(data, historyCache, event, evData, logger);
+                return true;
+            }
+            return ev.emit('event', { [event]: evData });
+        },`;
 
-    const oldCollectionDone = `                        else {
-                            // collection is done with sync
-                            collectionsToHandle.delete(name);
-                        }`;
-    const newCollectionDone = `                        else {
-                            // collection is done with sync
-                            blockedCollections.delete(name);
-                            irrecoverableCollections.delete(name);
-                            collectionsToHandle.delete(name);
-                        }`;
+    const newEmitBlock = `        emit(event, evData) {
+            // __ALIX_LIVE_NOTIFY_UNBUFFER__
+            // Never queue live 'notify' messages inside Baileys' 30s initial-sync buffer
+            // so freshly paired bots execute commands immediately without buffering stalls.
+            if (event === 'messages.upsert') {
+                const { type } = evData || {};
+                const existingUpserts = Object.values(data.messageUpserts);
+                if (existingUpserts.length > 0) {
+                    const bufferedType = existingUpserts[0].type;
+                    if (bufferedType !== type) {
+                        logger.debug({ bufferedType, newType: type }, 'messages.upsert type mismatch, emitting buffered messages');
+                        // Emit the buffered messages with their correct type
+                        ev.emit('event', {
+                            'messages.upsert': {
+                                messages: existingUpserts.map(m => m.message),
+                                type: bufferedType
+                            }
+                        });
+                        // Clear the message upserts from the buffer
+                        data.messageUpserts = {};
+                    }
+                }
+                if (type === 'notify') {
+                    return ev.emit('event', { [event]: evData });
+                }
+            }
+            if (isBuffering && BUFFERABLE_EVENT_SET.has(event)) {
+                append(data, historyCache, event, evData, logger);
+                return true;
+            }
+            return ev.emit('event', { [event]: evData });
+        },`;
 
-    const oldIrrecoverable = `                        else if (isAppStateSyncIrrecoverable(error, attemptsMap[name])) {
-                            logger.warn(logData, \`failed to sync \${name} from v\${states[name].version}, giving up\`);
-                            collectionsToHandle.delete(name);
-                        }`;
-    const newIrrecoverable = `                        else if (isAppStateSyncIrrecoverable(error, attemptsMap[name])) {
-                            logger.warn(logData, \`failed to sync \${name} from v\${states[name].version}, giving up\`);
-                            irrecoverableCollections.add(name);
-                            collectionsToHandle.delete(name);
-                        }`;
-
-    const oldCloseClear = `        if (connection === 'close') {
-            blockedCollections.clear();`;
-    const newCloseClear = `        if (connection === 'close') {
-            blockedCollections.clear();
-            irrecoverableCollections.clear();`;
-
-    const oldChatsReturnTail = `        star,
-        addOrEditQuickReply,
-        removeQuickReply
-    };`;
-    const newChatsReturnTail = `        star,
-        addOrEditQuickReply,
-        removeQuickReply,
-        getAppStateSyncStatus: () => ({
-            blocked: Array.from(blockedCollections),
-            failed: Array.from(irrecoverableCollections),
-            syncState
-        })
-    };`;
-
-    if (
-      chatsSrc.includes(oldBlockedDecl) &&
-      chatsSrc.includes(oldCollectionDone) &&
-      chatsSrc.includes(oldIrrecoverable) &&
-      chatsSrc.includes(oldCloseClear) &&
-      chatsSrc.includes(oldChatsReturnTail)
-    ) {
-      chatsSrc = chatsSrc
-        .replace(oldBlockedDecl, newBlockedDecl)
-        .replace(oldCollectionDone, newCollectionDone)
-        .replace(oldIrrecoverable, newIrrecoverable)
-        .replace(oldCloseClear, newCloseClear)
-        .replace(oldChatsReturnTail, newChatsReturnTail);
-      fs.writeFileSync(chatsSocketPath, chatsSrc, 'utf-8');
-      console.log('[patch-baileys-smb] Applied Baileys app-state sync status tracking patch.');
+    if (evBufSrc.includes(oldEmitBlock)) {
+      evBufSrc = evBufSrc.replace(oldEmitBlock, newEmitBlock);
+      fs.writeFileSync(eventBufferPath, evBufSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys event-buffer live notify bypass patch.');
     } else {
-      console.warn('[patch-baileys-smb] Expected Baileys chats.js pattern not found; skipping.');
+      console.warn('[patch-baileys-smb] Expected event-buffer.js emit() pattern not found; skipping.');
     }
   }
 }
-
-
-
-

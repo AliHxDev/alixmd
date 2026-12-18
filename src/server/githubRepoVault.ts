@@ -17,8 +17,6 @@
  *     and a monotonic `last-known-good-<scope>.enc.json` safety mirror.
  */
 
-import crypto from 'crypto';
-
 const GITHUB_API_BASE = 'https://api.github.com';
 const GITHUB_USER_AGENT = 'alixbot-github-repo-vault/1.0';
 export const DEFAULT_GITHUB_BACKUP_PATH = 'alix-vault';
@@ -462,130 +460,6 @@ export async function githubRepoGetFile(
     throw new Error('GitHub Repository Backup is not configured');
   }
   return await githubRepoGetFileWithConfig(relPath, rawCfg, timeoutMs);
-}
-
-export function computeGitBlobSha1(content: string | Buffer): string {
-  const buf = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
-  const header = Buffer.from(`blob ${buf.length}\0`, 'utf8');
-  return crypto.createHash('sha1').update(header).update(buf).digest('hex');
-}
-
-export interface GitHubTreeEntry {
-  path: string;
-  sha: string;
-  size: number;
-}
-
-export async function githubRepoListTreeWithConfig(
-  rawCfg: GitHubRepoVaultConfig,
-  pathPrefix = '',
-  timeoutMs = 12_000
-): Promise<{
-  exists: boolean;
-  repo: string;
-  branch: string;
-  truncated: boolean;
-  files: GitHubTreeEntry[];
-}> {
-  const cfg = await resolveOwnerForConfig(rawCfg, timeoutMs);
-  const repoKey = `${cfg.owner}/${cfg.repo}`.toLowerCase();
-
-  let targetBranch = cfg.explicitBranch
-    ? cfg.branch
-    : cachedDefaultBranchByRepo.get(repoKey) || '';
-
-  if (!targetBranch) {
-    const repoMetaRes = await fetch(
-      `${GITHUB_API_BASE}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}`,
-      {
-        method: 'GET',
-        headers: buildGitHubHeaders(cfg.token),
-        signal: AbortSignal.timeout(timeoutMs),
-      }
-    );
-    if (repoMetaRes.status === 404) {
-      return { exists: false, repo: cfg.fullName, branch: cfg.branch, truncated: false, files: [] };
-    }
-    if (repoMetaRes.ok) {
-      const repoJson = (await repoMetaRes.json().catch(() => null)) as { default_branch?: string } | null;
-      if (repoJson?.default_branch) {
-        targetBranch = repoJson.default_branch;
-        cachedDefaultBranchByRepo.set(repoKey, targetBranch);
-      }
-    }
-  }
-  if (!targetBranch) targetBranch = cfg.branch || DEFAULT_GITHUB_BACKUP_BRANCH;
-
-  const treeUrl = `${GITHUB_API_BASE}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(
-    cfg.repo
-  )}/git/trees/${encodeURIComponent(targetBranch)}?recursive=1`;
-
-  const treeRes = await fetch(treeUrl, {
-    method: 'GET',
-    headers: buildGitHubHeaders(cfg.token),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-
-  if (treeRes.status === 404) {
-    return { exists: false, repo: cfg.fullName, branch: targetBranch, truncated: false, files: [] };
-  }
-  if (!treeRes.ok) {
-    const errText = await treeRes.text().catch(() => '');
-    if (treeRes.status === 409 && /empty/i.test(errText)) {
-      return { exists: false, repo: cfg.fullName, branch: targetBranch, truncated: false, files: [] };
-    }
-    throw new Error(`GitHub Tree GET ${targetBranch} failed (${treeRes.status}): ${errText.slice(0, 140)}`);
-  }
-
-  const data = (await treeRes.json()) as {
-    truncated?: boolean;
-    tree?: Array<{ path?: string; type?: string; sha?: string; size?: number }>;
-  };
-
-  const cleanPrefix = String(pathPrefix || '').replace(/^\/+/, '');
-  const files: GitHubTreeEntry[] = [];
-  for (const entry of data?.tree || []) {
-    if (entry.type !== 'blob' || typeof entry.path !== 'string' || !entry.sha) continue;
-    if (cleanPrefix && !entry.path.startsWith(cleanPrefix)) continue;
-    files.push({
-      path: entry.path,
-      sha: entry.sha,
-      size: Number(entry.size || 0),
-    });
-  }
-
-  return {
-    exists: true,
-    repo: cfg.fullName,
-    branch: targetBranch,
-    truncated: Boolean(data?.truncated),
-    files,
-  };
-}
-
-export async function githubRepoGetBlobTextWithConfig(
-  blobSha: string,
-  rawCfg: GitHubRepoVaultConfig,
-  timeoutMs = 12_000
-): Promise<string | null> {
-  const cfg = await resolveOwnerForConfig(rawCfg, timeoutMs);
-  const blobUrl = `${GITHUB_API_BASE}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(
-    cfg.repo
-  )}/git/blobs/${encodeURIComponent(blobSha)}`;
-  const blobRes = await fetch(blobUrl, {
-    method: 'GET',
-    headers: buildGitHubHeaders(cfg.token),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!blobRes.ok) {
-    const errText = await blobRes.text().catch(() => '');
-    throw new Error(`GitHub Blob GET ${blobSha} failed (${blobRes.status}): ${errText.slice(0, 140)}`);
-  }
-  const blobData = (await blobRes.json()) as { content?: string; encoding?: string };
-  if (typeof blobData?.content !== 'string') return null;
-  return blobData.encoding === 'base64'
-    ? Buffer.from(blobData.content.replace(/\n/g, ''), 'base64').toString('utf8')
-    : blobData.content;
 }
 
 /**

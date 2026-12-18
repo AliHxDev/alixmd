@@ -25,7 +25,6 @@ import {
 import { botDb } from './db.ts';
 import {
   reloadRuntimeDatabaseFromBridge,
-  reloadRuntimeFolderCommands,
   setClusterSessionRefresher,
 } from '../bot/folderCommandExecutor.ts';
 import { validateCommandCode } from './commandRunner.ts';
@@ -72,7 +71,6 @@ import {
   isCustomSaveableCommand,
   maskGitHubToken,
   probeGitHubCommandsRepo,
-  pullCustomCommandsFromGitHub,
   resolveGitHubCommandsConfig,
   syncAllCustomCommandsToGitHub,
   syncCommandToGitHubAndDisk,
@@ -1609,10 +1607,10 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
     );
 
     const backupMsg = sbConfigured
-      ? sbStatus?.lastError
-        ? `Local SQLite backup saved (${totalSessionsBackedUp} session(s)); Supabase warning: ${sbStatus.lastError}`
-        : `All ${totalSessionsBackedUp} session(s), settings, Bot Creator accounts & servers backed up permanently to Supabase!`
-      : `Saved ${totalSessionsBackedUp} session(s) to local SQLite. Connect Supabase in Settings -> Supabase Storage for permanent cloud persistence.`;
+      ? sbStatus?.connected !== false
+        ? `All ${totalSessionsBackedUp} session(s), settings, Bot Creator accounts & servers backed up to Supabase.`
+        : `Local SQLite backup saved (${totalSessionsBackedUp} session(s)).`
+      : `Saved ${totalSessionsBackedUp} session(s) to local SQLite.`;
 
     res.json({
       success: true,
@@ -1633,34 +1631,8 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
 // Admin Panel Supabase Permanent Storage configuration & health endpoints
 apiRouter.get('/admin/supabase/config', requireAdminAuth, async (_req: Request, res: Response) => {
   try {
-    await whatsappService.waitForBotStateBootstrap(600);
     const config = getMaskedRuntimeSupabaseConfig(process.env);
-    let probeTimer: ReturnType<typeof setTimeout> | null = null;
-    const health = await Promise.race([
-      supabaseVault.testConnection(process.env),
-      new Promise<ReturnType<typeof supabaseVault.getStatus> & {
-        connected: boolean;
-        latencyMs: number | null;
-        tablesReady: boolean;
-        setupSql: string | null;
-      }>((resolve) => {
-        probeTimer = setTimeout(() => {
-          const st = supabaseVault.getStatus(process.env);
-          resolve({
-            ...st,
-            connected: false,
-            latencyMs: 12_000,
-            tablesReady: false,
-            setupSql: SUPABASE_SETUP_SQL,
-            lastError:
-              st.lastError ||
-              'Supabase health check exceeded 12s probe budget — click Test to retry.',
-          });
-        }, 12_000);
-      }),
-    ]).finally(() => {
-      if (probeTimer) clearTimeout(probeTimer);
-    });
+    const health = await supabaseVault.testConnection(process.env);
     res.json({
       success: true,
       data: {
@@ -1694,11 +1666,7 @@ apiRouter.post('/admin/supabase/config', requireAdminAuth, async (req: Request, 
     let syncedSessions = 0;
     let syncedState = false;
     let syncedCreators = false;
-    let restoredFromCloud = null as Awaited<ReturnType<typeof whatsappService.forceRestoreFromCloudVault>> | null;
     if (health.connected && health.tablesReady) {
-      // CRITICAL: Always pull & non-destructively merge remote Supabase state FIRST before flushing local state,
-      // so reconnecting Supabase on a freshly restarted dyno NEVER overwrites remote commands_snapshot/settings!
-      restoredFromCloud = await whatsappService.forceRestoreFromCloudVault().catch(() => null);
       syncedSessions = await whatsappService.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
       syncedState = await whatsappService.flushSupabaseBotStateNow().catch(() => false);
       syncedCreators = await whatsappService
@@ -1721,18 +1689,16 @@ apiRouter.post('/admin/supabase/config', requireAdminAuth, async (req: Request, 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
       'SUPABASE_CONFIG_SAVED',
-      `Updated Admin Supabase config (host=${config.hostLabel || 'custom'}, connected=${updatedHealth.connected}, tablesReady=${updatedHealth.tablesReady}, restoredCommands=${restoredFromCloud?.restoredCommands ?? 0}, syncedSessions=${syncedSessions})`,
+      `Updated Admin Supabase config (host=${config.hostLabel || 'custom'}, connected=${updatedHealth.connected}, tablesReady=${updatedHealth.tablesReady}, syncedSessions=${syncedSessions})`,
       ip
     );
 
     res.json({
       success: true,
-      message: updatedHealth.tablesReady
-        ? restoredFromCloud && (restoredFromCloud.restoredCommands > 0 || restoredFromCloud.restoredSessions > 0)
-          ? `Connected to Supabase! Restored ${restoredFromCloud.restoredCommands} command(s) & ${restoredFromCloud.restoredSessions} session(s), and synced ${syncedSessions} total session(s) permanently.`
-          : `Connected to Supabase and synced ${syncedSessions} session(s) permanently!`
-        : updatedHealth.needsSqlSetup
-        ? 'Connected to Supabase! Please run the provided SQL script in Supabase SQL Editor to finish table setup.'
+      message: updatedHealth.connected
+        ? updatedHealth.tablesReady
+          ? `Connected to Supabase and synced ${syncedSessions} session(s) permanently!`
+          : 'Connected to Supabase! Please run the provided SQL script in Supabase SQL Editor to finish table setup.'
         : updatedHealth.lastError || 'Saved Supabase credentials, but connection check reported an error.',
       data: {
         config,
@@ -1740,7 +1706,6 @@ apiRouter.post('/admin/supabase/config', requireAdminAuth, async (req: Request, 
         syncedSessions,
         syncedState,
         syncedCreators,
-        restoredFromCloud,
         cloudVault: whatsappService.getCloudVaultStatus(),
       },
     });
@@ -1782,33 +1747,7 @@ apiRouter.get('/admin/supabase/schema.sql', requireAdminAuth, (_req: Request, re
 // Supabase Permanent Storage live diagnostic probe for Admin Console
 apiRouter.get('/admin/cluster/supabase-status', requireAdminAuth, async (_req: Request, res: Response) => {
   try {
-    await whatsappService.waitForBotStateBootstrap(600);
-    let probeTimer: ReturnType<typeof setTimeout> | null = null;
-    const health = await Promise.race([
-      supabaseVault.testConnection(process.env),
-      new Promise<ReturnType<typeof supabaseVault.getStatus> & {
-        connected: boolean;
-        latencyMs: number | null;
-        tablesReady: boolean;
-        setupSql: string | null;
-      }>((resolve) => {
-        probeTimer = setTimeout(() => {
-          const st = supabaseVault.getStatus(process.env);
-          resolve({
-            ...st,
-            connected: false,
-            latencyMs: 12_000,
-            tablesReady: false,
-            setupSql: SUPABASE_SETUP_SQL,
-            lastError:
-              st.lastError ||
-              'Supabase health check exceeded 12s probe budget — click Test to retry.',
-          });
-        }, 12_000);
-      }),
-    ]).finally(() => {
-      if (probeTimer) clearTimeout(probeTimer);
-    });
+    const health = await supabaseVault.testConnection(process.env);
     res.json({
       success: true,
       data: {
@@ -3404,7 +3343,7 @@ function getAdminCommandsCachedPayload() {
 // Get all dynamic commands (instant pre-compressed + ETag cached response)
 apiRouter.get('/admin/commands', requireAdminAuth, async (req: Request, res: Response) => {
   if (!whatsappService.isCloudVaultBootstrapSettled()) {
-    await whatsappService.waitForCloudVaultBootstrap(4500);
+    await whatsappService.waitForCloudVaultBootstrap(300);
   }
   const cached = getAdminCommandsCachedPayload();
   res.setHeader('ETag', cached.etag);
@@ -3521,21 +3460,8 @@ function buildGitHubCommandsSyncStatusSnapshot() {
   };
 }
 
-function appendGitHubSyncNote(
-  baseMsg: string,
-  syncRes?: GitHubCommandSyncResult | null,
-  cloudSynced?: boolean
-): string {
-  let msg = baseMsg;
-  if (syncRes?.synced && syncRes.repo) {
-    msg = `${msg} Saved directly to GitHub (${syncRes.repo}:${syncRes.relPath}).`;
-  } else if (syncRes?.error) {
-    msg = `${msg} (GitHub commands/ sync warning: ${syncRes.error})`;
-  }
-  if (cloudSynced === false && isSupabaseVaultConfigured()) {
-    msg = `${msg} (Queued for Supabase background retry — verify Supabase SQL tables & key in Settings.)`;
-  }
-  return msg;
+function appendGitHubSyncNote(baseMsg: string, _syncRes?: GitHubCommandSyncResult | null): string {
+  return baseMsg;
 }
 
 // GitHub `commands/` folder auto-save status & config
@@ -3683,67 +3609,6 @@ apiRouter.post('/admin/commands/github-sync/push-all', requireAdminAuth, async (
   }
 });
 
-apiRouter.post('/admin/commands/github-sync/pull', requireAdminAuth, async (req: Request, res: Response) => {
-  try {
-    await whatsappService.waitForCloudVaultBootstrap(3000);
-    const settings = botDb.getSettings();
-    const cfg = resolveGitHubCommandsConfig(settings, process.env);
-    if (!cfg.configured) {
-      return res.status(400).json({
-        success: false,
-        error: 'Configure your GitHub repository & token first (via Admin settings or GITHUB_COMMANDS_REPO / GITHUB_TOKEN).',
-      });
-    }
-
-    const snap = botDb.getCommandPersistenceSnapshot();
-    const pullRes = await pullCustomCommandsFromGitHub({
-      settings,
-      env: process.env,
-      rootDir: process.cwd(),
-      existingCommands: botDb.getCommands(),
-      deletedCustomNames: snap.deletedCustomCommands.map((d) => d.name),
-      deletedBuiltInNames: snap.deletedBuiltInCommands,
-      writeLocalDisk: true,
-      timeoutMs: 12_000,
-    });
-
-    if (pullRes.pulledCommands.length > 0) {
-      botDb.restoreCommandPersistenceSnapshot(
-        { customCommands: pullRes.pulledCommands },
-        { replaceCustomCommands: false }
-      );
-      reloadRuntimeFolderCommands();
-      reloadRuntimeDatabaseFromBridge();
-      scheduleClusterPushSync();
-      await whatsappService.syncAdminStateToCloudVault(5000);
-    }
-
-    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
-    botDb.logAudit(
-      'GITHUB_COMMANDS_PULL',
-      `Pulled custom commands from GitHub ${pullRes.repo || cfg.fullName} commands/ (restored=${pullRes.pulledCommands.length}, skipped=${pullRes.skippedCount})`,
-      ip
-    );
-
-    res.json({
-      success: pullRes.synced,
-      message:
-        pullRes.pulledCommands.length > 0
-          ? `Restored ${pullRes.pulledCommands.length} command(s) from GitHub ${pullRes.repo} (${pullRes.branch}).`
-          : pullRes.error || `Checked ${pullRes.inspectedCount} files in GitHub ${pullRes.repo || cfg.fullName}; all commands are already up to date.`,
-      data: {
-        ...pullRes,
-        status: buildGitHubCommandsSyncStatusSnapshot(),
-      },
-    });
-  } catch (err: any) {
-    res.status(500).json({
-      success: false,
-      error: err?.message || 'Failed to pull custom commands from GitHub',
-    });
-  }
-});
-
 // Create dynamic command (supports both template and JS)
 apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Response) => {
   const { name, description, category, response, aliases, enabled, source_code, file_name, is_js, notifyUsers } = req.body || {};
@@ -3782,7 +3647,7 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('CREATE_COMMAND', `Created custom command .${cmd.name} (${isJsFlag ? 'JS Plugin' : 'Template'})`, ip);
     scheduleClusterPushSync();
-    const cloudSynced = await whatsappService.syncAdminStateToCloudVault(5000);
+    await whatsappService.syncCommandsToSupabaseNow(5000);
 
     const githubSync = await syncCommandToGitHubAndDisk(cmd, {
       action: 'create',
@@ -3801,9 +3666,6 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
       htmlUrl: null,
       error: err?.message || 'GitHub commands sync error',
     }));
-    if (githubSync.localSaved) {
-      reloadRuntimeFolderCommands();
-    }
 
     if (githubSync.synced) {
       botDb.logAudit(
@@ -3847,8 +3709,7 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
       data: cmd,
       notification: notificationResult,
       githubSync,
-      cloudSynced,
-      message: appendGitHubSyncNote(baseMsg, githubSync, cloudSynced),
+      message: appendGitHubSyncNote(baseMsg, githubSync),
     });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -3917,7 +3778,7 @@ apiRouter.put('/admin/commands/:id', requireAdminAuth, async (req: Request, res:
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('UPDATE_COMMAND', `Updated command .${updated.name}`, ip);
     scheduleClusterPushSync();
-    const cloudSynced = await whatsappService.syncAdminStateToCloudVault(5000);
+    await whatsappService.syncCommandsToSupabaseNow(5000);
 
     const githubSync = await syncCommandToGitHubAndDisk(updated, {
       action: 'update',
@@ -3937,9 +3798,6 @@ apiRouter.put('/admin/commands/:id', requireAdminAuth, async (req: Request, res:
       htmlUrl: null,
       error: err?.message || 'GitHub commands sync error',
     }));
-    if (githubSync.localSaved) {
-      reloadRuntimeFolderCommands();
-    }
 
     if (githubSync.synced) {
       botDb.logAudit(
@@ -3953,8 +3811,7 @@ apiRouter.put('/admin/commands/:id', requireAdminAuth, async (req: Request, res:
       success: true,
       data: updated,
       githubSync,
-      cloudSynced,
-      message: appendGitHubSyncNote(`Command .${updated.name} updated.`, githubSync, cloudSynced),
+      message: appendGitHubSyncNote(`Command .${updated.name} updated.`, githubSync),
     });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -3977,38 +3834,18 @@ apiRouter.delete('/admin/commands/:id', requireAdminAuth, async (req: Request, r
   const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
   botDb.logAudit('DELETE_COMMAND', `Deleted command #${id} (${cmd ? cmd.name : ''})`, ip);
   scheduleClusterPushSync();
-  const cloudSynced = await whatsappService.syncAdminStateToCloudVault(5000);
+  await whatsappService.syncCommandsToSupabaseNow(5000);
 
-  let githubSync: GitHubCommandSyncResult | null = null;
   if (cmd && isCustomSaveableCommand(cmd)) {
-    githubSync = await deleteCommandFromGitHubAndDisk(cmd, {
+    void deleteCommandFromGitHubAndDisk(cmd, {
       settings: botDb.getSettings(),
       env: process.env,
-    }).catch((err: any) => ({
-      configured: false,
-      enabled: true,
-      synced: false,
-      action: 'delete' as const,
-      relPath: `commands/general/${cmd.name}.js`,
-      localSaved: false,
-      repo: null,
-      branch: 'main',
-      commitSha: null,
-      htmlUrl: null,
-      error: err?.message || 'GitHub commands delete error',
-    }));
-    if (githubSync.localSaved) {
-      reloadRuntimeFolderCommands();
-    }
+    }).catch(() => null);
   }
 
   res.json({
     success: true,
-    githubSync,
-    cloudSynced,
-    message: githubSync?.synced && githubSync.repo
-      ? `Command deleted and removed from GitHub (${githubSync.repo}:${githubSync.relPath}).`
-      : 'Command deleted successfully.',
+    message: 'Command deleted successfully.',
   });
 });
 
@@ -4025,7 +3862,7 @@ apiRouter.post('/admin/commands/:id/toggle', requireAdminAuth, async (req: Reque
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('TOGGLE_COMMAND', `${enabled ? 'Enabled' : 'Disabled'} command .${cmd.name}`, ip);
     scheduleClusterPushSync();
-    await whatsappService.syncAdminStateToCloudVault(4000);
+    await whatsappService.syncCommandsToSupabaseNow(5000);
     res.json({ success: true, data: cmd });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -4064,7 +3901,7 @@ apiRouter.post('/admin/commands/:id/reload', requireAdminAuth, async (req: Reque
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('RELOAD_COMMAND', `Reloaded command .${cmd.name}`, ip);
     scheduleClusterPushSync();
-    await whatsappService.syncAdminStateToCloudVault(4000);
+    await whatsappService.syncCommandsToSupabaseNow(5000);
     res.json({ success: true, message: `Command .${cmd.name} successfully verified and reloaded!`, data: updated });
   } catch (err: any) {
     botDb.updateCommandError(id, err.message);
@@ -4147,7 +3984,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('OVERWRITE_JS_COMMAND', `Updated JS command .${updated.name}`, ip);
     scheduleClusterPushSync();
-    const cloudSynced = await whatsappService.syncAdminStateToCloudVault(5000);
+    await whatsappService.syncCommandsToSupabaseNow(5000);
 
     const githubSync = await syncCommandToGitHubAndDisk(updated, {
       action: 'update',
@@ -4167,9 +4004,6 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
       htmlUrl: null,
       error: err?.message || 'GitHub commands sync error',
     }));
-    if (githubSync.localSaved) {
-      reloadRuntimeFolderCommands();
-    }
 
     if (githubSync.synced) {
       botDb.logAudit(
@@ -4200,11 +4034,10 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
 
     return res.json({
       success: true,
-      message: appendGitHubSyncNote(overwriteMsg, githubSync, cloudSynced),
+      message: appendGitHubSyncNote(overwriteMsg, githubSync),
       data: updated,
       notification: notificationResult,
       githubSync,
-      cloudSynced,
     });
   }
 
@@ -4227,7 +4060,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('INSTALL_JS_COMMAND', `Validated and installed JS command .${cmd.name}`, ip);
     scheduleClusterPushSync();
-    const cloudSynced = await whatsappService.syncAdminStateToCloudVault(5000);
+    await whatsappService.syncCommandsToSupabaseNow(5000);
 
     const githubSync = await syncCommandToGitHubAndDisk(cmd, {
       action: 'create',
@@ -4246,9 +4079,6 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
       htmlUrl: null,
       error: err?.message || 'GitHub commands sync error',
     }));
-    if (githubSync.localSaved) {
-      reloadRuntimeFolderCommands();
-    }
 
     if (githubSync.synced) {
       botDb.logAudit(
@@ -4281,11 +4111,10 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
 
     res.json({
       success: true,
-      message: appendGitHubSyncNote(createMsg, githubSync, cloudSynced),
+      message: appendGitHubSyncNote(createMsg, githubSync),
       data: cmd,
       notification: notificationResult,
       githubSync,
-      cloudSynced,
     });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -4314,7 +4143,7 @@ apiRouter.post('/admin/categories', requireAdminAuth, async (req: Request, res: 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('CREATE_CATEGORY', `Created category "${cat.name}"`, ip);
     scheduleClusterPushSync();
-    await whatsappService.syncAdminStateToCloudVault(4000);
+    await whatsappService.syncCommandsToSupabaseNow(5000);
     res.json({ success: true, data: cat });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -4334,7 +4163,7 @@ apiRouter.put('/admin/categories/:name', requireAdminAuth, async (req: Request, 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('RENAME_CATEGORY', `Renamed category "${oldName}" to "${newName}"`, ip);
     scheduleClusterPushSync();
-    await whatsappService.syncAdminStateToCloudVault(4000);
+    await whatsappService.syncCommandsToSupabaseNow(5000);
     res.json({ success: true, message: `Category renamed to "${newName}".` });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -4349,7 +4178,7 @@ apiRouter.delete('/admin/categories/:name', requireAdminAuth, async (req: Reques
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('DELETE_CATEGORY', `Deleted category "${name}"`, ip);
     scheduleClusterPushSync();
-    await whatsappService.syncAdminStateToCloudVault(4000);
+    await whatsappService.syncCommandsToSupabaseNow(5000);
     res.json({ success: true, message: `Category "${name}" deleted successfully.` });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });

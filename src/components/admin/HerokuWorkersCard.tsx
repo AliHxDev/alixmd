@@ -653,49 +653,32 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
       {cluster?.cloudVault && (() => {
         const cv = cluster.cloudVault;
         const sb = cv.supabase;
-        const sbConfigured = Boolean(sb?.configured);
+        const sbConnected = Boolean(sb?.configured && sb?.connected !== false);
         return (
           <div className="space-y-2.5">
             <div
               className={`p-3 rounded-xl border text-[11px] flex items-start sm:items-center gap-2.5 ${
-                sbConfigured
+                sbConnected
                   ? 'bg-emerald-50/80 border-emerald-200/80 text-emerald-900'
                   : 'bg-amber-50/90 border-amber-200/90 text-amber-900'
               }`}
             >
-              {sbConfigured ? (
+              {sbConnected ? (
                 <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
               ) : (
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
               )}
               <div className="min-w-0 leading-relaxed space-y-1">
-                {sbConfigured ? (
-                  <>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-extrabold">
-                        Supabase Permanent Storage Active:
-                      </span>
-                      <span>
-                        All WhatsApp sessions ({Math.max(sb?.incrementalSessionCount ?? 0, cluster.backedUpWorkerSessions ?? 0)} synced), Bot Creator accounts ({sb?.accountCount ?? 0}), Heroku servers ({sb?.serverCount ?? workers.length}), settings &amp; custom commands persist permanently in Supabase across restarts &amp; redeploys.
-                      </span>
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-100/80 border border-blue-300/80 text-blue-900 text-[10px] font-mono font-bold">
-                        <Database className="w-3 h-3 shrink-0" />
-                        <span>
-                          Supabase ({sb?.mode})
-                          {sb?.hostLabel ? ` · ${sb.hostLabel}` : ''}
-                        </span>
-                      </span>
-                    </div>
-                    {sb?.lastError && (
-                      <p className="text-[11px] font-semibold text-amber-800">
-                        Supabase notice: {sb.lastError}
-                      </p>
-                    )}
-                  </>
+                {sbConnected ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-extrabold">Supabase Connected</span>
+                    <span>
+                      · {Math.max(sb?.incrementalSessionCount ?? 0, cluster.backedUpWorkerSessions ?? 0)} sessions, {sb?.accountCount ?? 0} Creators, {sb?.serverCount ?? workers.length} workers &amp; custom commands synced.
+                    </span>
+                  </div>
                 ) : (
                   <span>
-                    <span className="font-extrabold">Supabase Not Configured on Server 1:</span>{' '}
-                    Add your Supabase Project URL and Service Role Key in the <span className="font-bold">Supabase Permanent Session Storage</span> card above so all WhatsApp sessions, Bot Creators, settings &amp; worker servers survive restarts forever.
+                    <span className="font-extrabold">Supabase Not Connected</span> — Configure Supabase in Settings to persist sessions, commands &amp; worker servers across restarts.
                   </span>
                 )}
               </div>
@@ -868,7 +851,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
         )}
 
         <p className="text-[11px] text-slate-500 font-medium leading-relaxed">
-          Tip: Deploy the same app to extra Heroku worker dynos with the same <code className="font-mono text-slate-700 font-bold">ADMIN_PASSWORD</code>, and connect Supabase once on <span className="font-bold text-slate-700">Server 1</span> (via Admin Settings above or environment variables). Supabase permanently stores all WhatsApp sessions, Bot Creator bots, settings &amp; servers, while GitHub is reserved strictly for custom commands.
+          Tip: Deploy the same app to extra Heroku worker dynos with the same <code className="font-mono text-slate-700 font-bold">ADMIN_PASSWORD</code>, and connect Supabase once on <span className="font-bold text-slate-700">Server 1</span> (via Admin Settings above or environment variables) to persist sessions, Bot Creator bots, commands, settings &amp; servers permanently.
         </p>
       </div>
 

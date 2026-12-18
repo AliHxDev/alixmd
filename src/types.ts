@@ -89,6 +89,7 @@ export interface SessionBackupInfo {
 
 export interface SupabaseVaultStatusInfo {
   configured: boolean;
+  connected?: boolean;
   mode: 'postgres+rest' | 'postgres' | 'rest' | 'none';
   scope: string;
   hostLabel: string | null;

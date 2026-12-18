@@ -51,12 +51,6 @@ import {
   jidToCandidateSignalAddressKeys,
   extractDecryptionFailurePeerJids,
   SignalDecryptionRecovery,
-  PREOPEN_LOGIN_STALL_MS,
-  POSTOPEN_ANDROID_LOGIN_STALL_MS,
-  POSTOPEN_CHROME_LOGIN_SAFETY_MS,
-  evaluatePostOpenLoginProgress,
-  resolveBoundedWelcomeWaitMs,
-  shouldTearDownUnlinkedPrimaryForRetry,
 } from './runtimeResilience.ts';
 import {
   getCachedGroupMetadata,
@@ -1891,164 +1885,16 @@ test('SignalDecryptionRecovery enforces per-peer cooldowns, prekey replenishment
   assert.equal(afterCooldown.shouldPurgePeerSession, true);
 });
 
-test('Baileys Bad MAC session recreation, app-state status & libsignal throttled warning patches are applied', () => {
+test('Baileys Bad MAC session recreation, live notify unbuffer & libsignal throttled warning patches are applied', () => {
   const decodePath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Utils', 'decode-wa-message.js');
   const recvPath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'messages-recv.js');
-  const chatsPath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'chats.js');
+  const eventBufPath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Utils', 'event-buffer.js');
   const cipherPath = path.resolve(process.cwd(), 'node_modules', 'libsignal', 'src', 'session_cipher.js');
 
   assert.ok(fs.readFileSync(decodePath, 'utf-8').includes('__ALIX_SESSION_RETRY_ERRORS__'));
   assert.ok(fs.readFileSync(recvPath, 'utf-8').includes('__ALIX_BAD_MAC_SESSION_RECREATION__'));
-  assert.ok(fs.readFileSync(chatsPath, 'utf-8').includes('__ALIX_APP_STATE_SYNC_STATUS__'));
+  assert.ok(fs.readFileSync(eventBufPath, 'utf-8').includes('__ALIX_LIVE_NOTIFY_UNBUFFER__'));
   assert.ok(fs.readFileSync(cipherPath, 'utf-8').includes('__ALIX_SAFE_LIBSIGNAL_LOG__'));
-});
-
-test('evaluatePostOpenLoginProgress detects blocked/missing-key post-open stalls and triggers fast Chrome fallback before mobile timeout', () => {
-  // Fast pre-open budget fits twice inside mobile's linking deadline
-  assert.ok(PREOPEN_LOGIN_STALL_MS <= 10_000);
-  assert.ok(POSTOPEN_ANDROID_LOGIN_STALL_MS <= 12_000);
-
-  // 1. Waits cleanly for APP_STATE_SYNC_KEY_SHARE right after open (< 10s)
-  const waiting = evaluatePostOpenLoginProgress({
-    companionMode: 'android',
-    isFreshLogin: true,
-    isOpen: true,
-    hasMyAppStateKeyId: false,
-    criticalSyncSucceeded: false,
-    blockedCriticalCollectionsCount: 0,
-    failedCriticalCollectionsCount: 0,
-    elapsedSinceOpenMs: 2_500,
-    alreadyCompleted: false,
-  });
-  assert.equal(waiting.action, 'wait');
-
-  // 2. Retries when key arrived but critical collection remained blocked/unsynced (< 10s)
-  const retrySync = evaluatePostOpenLoginProgress({
-    companionMode: 'smb_android',
-    isFreshLogin: true,
-    isOpen: true,
-    hasMyAppStateKeyId: true,
-    criticalSyncSucceeded: false,
-    blockedCriticalCollectionsCount: 1,
-    failedCriticalCollectionsCount: 0,
-    elapsedSinceOpenMs: 4_000,
-    alreadyCompleted: false,
-  });
-  assert.equal(retrySync.action, 'retry_critical_sync');
-
-  // 3. Completes immediately ONLY once critical collections synced with zero blocked/failed collections
-  const complete = evaluatePostOpenLoginProgress({
-    companionMode: 'android',
-    isFreshLogin: true,
-    isOpen: true,
-    hasMyAppStateKeyId: true,
-    criticalSyncSucceeded: true,
-    blockedCriticalCollectionsCount: 0,
-    failedCriticalCollectionsCount: 0,
-    elapsedSinceOpenMs: 2_100,
-    alreadyCompleted: false,
-  });
-  assert.equal(complete.action, 'complete');
-  assert.equal(complete.shouldIncrementSyncCounter, true);
-
-  // 4. Stalled >= 10s post-open on Android/SMBAndroid (missing key OR blocked collection) -> switch to Chrome!
-  const missingKeyFallback = evaluatePostOpenLoginProgress({
-    companionMode: 'android',
-    isFreshLogin: true,
-    isOpen: true,
-    hasMyAppStateKeyId: false,
-    criticalSyncSucceeded: false,
-    blockedCriticalCollectionsCount: 0,
-    failedCriticalCollectionsCount: 0,
-    elapsedSinceOpenMs: POSTOPEN_ANDROID_LOGIN_STALL_MS,
-    alreadyCompleted: false,
-  });
-  assert.equal(missingKeyFallback.action, 'fallback_chrome_reconnect');
-  assert.equal(missingKeyFallback.nextCompanionMode, 'chrome');
-  assert.equal(missingKeyFallback.shouldIncrementSyncCounter, false);
-
-  const blockedFallback = evaluatePostOpenLoginProgress({
-    companionMode: 'smb_android',
-    isFreshLogin: true,
-    isOpen: true,
-    hasMyAppStateKeyId: true,
-    criticalSyncSucceeded: false,
-    blockedCriticalCollectionsCount: 1,
-    failedCriticalCollectionsCount: 0,
-    elapsedSinceOpenMs: POSTOPEN_ANDROID_LOGIN_STALL_MS + 500,
-    alreadyCompleted: false,
-  });
-  assert.equal(blockedFallback.action, 'fallback_chrome_reconnect');
-  assert.equal(blockedFallback.nextCompanionMode, 'chrome');
-  assert.equal(blockedFallback.shouldIncrementSyncCounter, false);
-
-  // 5. Chrome stays open up to its safety window, then finalizes cleanly without infinite reconnects
-  const chromeEarlyWait = evaluatePostOpenLoginProgress({
-    companionMode: 'chrome',
-    isFreshLogin: true,
-    isOpen: true,
-    hasMyAppStateKeyId: false,
-    criticalSyncSucceeded: false,
-    blockedCriticalCollectionsCount: 0,
-    failedCriticalCollectionsCount: 0,
-    elapsedSinceOpenMs: POSTOPEN_ANDROID_LOGIN_STALL_MS + 1_000,
-    alreadyCompleted: false,
-  });
-  assert.equal(chromeEarlyWait.action, 'wait');
-
-  const chromeSafetyDone = evaluatePostOpenLoginProgress({
-    companionMode: 'chrome',
-    isFreshLogin: true,
-    isOpen: true,
-    hasMyAppStateKeyId: false,
-    criticalSyncSucceeded: false,
-    blockedCriticalCollectionsCount: 0,
-    failedCriticalCollectionsCount: 0,
-    elapsedSinceOpenMs: POSTOPEN_CHROME_LOGIN_SAFETY_MS,
-    alreadyCompleted: false,
-  });
-  assert.equal(chromeSafetyDone.action, 'finalize_timeout');
-  assert.equal(chromeSafetyDone.shouldIncrementSyncCounter, true);
-});
-
-test('resolveBoundedWelcomeWaitMs and shouldTearDownUnlinkedPrimaryForRetry prevent IQ crowding & duplicate 440 retry sockets', () => {
-  assert.equal(resolveBoundedWelcomeWaitMs({ isFreshLogin: true, isRestore: false }), 5_500);
-  assert.equal(resolveBoundedWelcomeWaitMs({ isFreshLogin: false, isRestore: false }), 0);
-  assert.equal(resolveBoundedWelcomeWaitMs({ isFreshLogin: true, isRestore: true }), 0);
-
-  // Retrying same unlinked primary number after failed/stalled pairing tears down stale primary socket cleanly
-  assert.equal(
-    shouldTearDownUnlinkedPrimaryForRetry({
-      connectionState: 'connecting',
-      welcomeMessageSent: false,
-      activePrimaryPhone: '923001234567',
-      requestedPhone: '923001234567',
-      otherPrimaryPairingActive: false,
-    }),
-    true
-  );
-
-  // Different number or already-open session must NEVER tear down primary!
-  assert.equal(
-    shouldTearDownUnlinkedPrimaryForRetry({
-      connectionState: 'open',
-      welcomeMessageSent: true,
-      activePrimaryPhone: '923001234567',
-      requestedPhone: '923001234567',
-      otherPrimaryPairingActive: false,
-    }),
-    false
-  );
-  assert.equal(
-    shouldTearDownUnlinkedPrimaryForRetry({
-      connectionState: 'pairing',
-      welcomeMessageSent: false,
-      activePrimaryPhone: '923001234567',
-      requestedPhone: '923009999999',
-      otherPrimaryPairingActive: true,
-    }),
-    false
-  );
 });
 
 

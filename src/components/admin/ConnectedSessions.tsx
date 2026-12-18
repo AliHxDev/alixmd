@@ -225,12 +225,12 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
             <div className="flex items-start sm:items-center gap-3.5 min-w-0">
               <div
                 className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
-                  cv && !sbConfigured
+                  cv && !(sbConfigured && sb?.connected !== false)
                     ? 'bg-amber-100/90 border-amber-300 text-amber-700'
                     : 'bg-emerald-50 border-emerald-200/80 text-emerald-600'
                 }`}
               >
-                {cv && !sbConfigured ? (
+                {cv && !(sbConfigured && sb?.connected !== false) ? (
                   <AlertTriangle className="w-5 h-5" />
                 ) : (
                   <ShieldCheck className="w-5 h-5" />
@@ -239,13 +239,13 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-extrabold text-slate-950">
-                    {sbConfigured
-                      ? 'Supabase Permanent Session Storage Active'
-                      : 'Local SQLite Only — Connect Supabase in Settings'}
+                    {sbConfigured && sb?.connected !== false
+                      ? 'Supabase Connected'
+                      : 'Supabase Not Connected'}
                   </span>
-                  {sbConfigured && (
+                  {sbConfigured && sb?.connected !== false && (
                     <span className="text-[10px] font-mono font-bold text-blue-800 bg-blue-50 border border-blue-200/80 px-2 py-0.5 rounded-full">
-                      Supabase: {sb?.incrementalSessionCount ?? sessions.length} Sessions · {sb?.accountCount ?? 0} Creators · {sb?.serverCount ?? 0} Workers
+                      {sb?.incrementalSessionCount ?? sessions.length} Sessions · {sb?.accountCount ?? 0} Creators · {sb?.serverCount ?? 0} Workers
                     </span>
                   )}
                   {cv?.lastPushAt && (
@@ -255,18 +255,9 @@ export const ConnectedSessions: React.FC<ConnectedSessionsProps> = ({
                   )}
                 </div>
                 <span className="text-slate-600 font-medium text-[11px] leading-relaxed block mt-0.5">
-                  {cv && !sbConfigured ? (
-                    <>
-                      Configure your Supabase URL and Service Role Key in{' '}
-                      <span className="font-bold text-slate-900">Settings -&gt; Supabase Permanent Session Storage</span>{' '}
-                      so all paired WhatsApp sessions &amp; Bot Creator bots survive restarts and redeploys permanently without re-scanning.
-                    </>
-                  ) : (
-                    <>
-                      All paired WhatsApp sessions, Bot Creator bots &amp; settings persist permanently in{' '}
-                      <span className="font-bold text-slate-800">Supabase</span> and auto-reconnect cleanly after every restart or update.
-                    </>
-                  )}
+                  {sbConfigured && sb?.connected !== false
+                    ? 'All paired WhatsApp sessions, Bot Creator bots, commands & settings auto-restore on restarts.'
+                    : 'Configure Supabase in Settings so all paired sessions, commands & server data persist across restarts.'}
                 </span>
               </div>
             </div>

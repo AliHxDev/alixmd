@@ -1,6 +1,4 @@
 import 'dotenv/config';
-import dns from 'node:dns';
-import net from 'node:net';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
@@ -10,14 +8,7 @@ import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 import dotenv from 'dotenv';
 
-try {
-  dns.setDefaultResultOrder('ipv4first');
-} catch {}
-try {
-  (net as any).setDefaultAutoSelectFamily?.(false);
-} catch {}
-
-dotenv.config({ override: false });
+dotenv.config({ override: true });
 
 // Process crash resilience MUST be registered before heavy backend modules load
 process.on('uncaughtException', (err: any) => {

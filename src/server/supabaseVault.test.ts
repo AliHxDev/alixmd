@@ -842,408 +842,76 @@ test('SupabaseHybridVault.upsertSessionsBatch deduplicates unchanged hashes and 
   assert.deepEqual(requestedRanges, ['0-999', '1000-1999']);
 });
 
-test('getSupabaseVaultConfig normalizes Heroku aliases, protocol-less URLs, Bearer keys, and isolates Heroku Postgres DATABASE_URL', async () => {
-  const { getSupabaseVaultConfig } = await import('./supabaseVault');
-
-  // 1. Heroku env aliases + protocol-less URL + /rest/v1 suffix + Bearer key + non-Supabase DATABASE_URL
-  const herokuEnv = {
-    NEXT_PUBLIC_SUPABASE_URL: '  https://myherokuref.supabase.co/rest/v1/ ',
-    SUPABASE_SERVICE_KEY: 'Bearer sb_secret_heroku_test_key_1234\u200B',
-    DATABASE_URL: 'postgres://u123:pass@ec2-1-2-3-4.compute-1.amazonaws.com:5432/d123',
-  } as unknown as NodeJS.ProcessEnv;
-
-  const cfg1 = getSupabaseVaultConfig(herokuEnv);
-  assert.equal(cfg1.configured, true);
-  assert.equal(cfg1.mode, 'rest');
-  assert.equal(cfg1.restUrl, 'https://myherokuref.supabase.co');
-  assert.equal(cfg1.serviceRoleKey, 'sb_secret_heroku_test_key_1234');
-  assert.equal(cfg1.dbUrl, null, 'Non-Supabase Heroku DATABASE_URL must be ignored when Supabase REST is configured');
-
-  // 2. Protocol-less host + VITE_SUPABASE_ANON_KEY alias
-  const bareEnv = {
-    SUPABASE_URL: 'bareproj.supabase.co/',
-    SUPABASE_API_KEY: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test',
-  } as unknown as NodeJS.ProcessEnv;
-
-  const cfg2 = getSupabaseVaultConfig(bareEnv);
-  assert.equal(cfg2.configured, true);
-  assert.equal(cfg2.restUrl, 'https://bareproj.supabase.co');
-  assert.equal(cfg2.serviceRoleKey, 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test');
-
-  // 3. Explicit SUPABASE_DB_URL alongside REST keeps hybrid mode
-  const hybridEnv = {
-    SUPABASE_URL: 'https://hybproj.supabase.co',
-    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_hybrid_key',
-    SUPABASE_DB_URL: 'postgresql://postgres:secret@db.hybproj.supabase.co:5432/postgres',
-  } as unknown as NodeJS.ProcessEnv;
-
-  const cfg3 = getSupabaseVaultConfig(hybridEnv);
-  assert.equal(cfg3.configured, true);
-  assert.equal(cfg3.mode, 'postgres+rest');
-  assert.ok(cfg3.dbUrl?.includes('db.hybproj.supabase.co'));
-});
-
-test('SupabaseHybridVault bypasses unreachable Postgres after failure and testConnection accurately reports needsSqlSetup', async () => {
+test('SupabaseHybridVault trips Postgres circuit breaker on timeout, falls back cleanly via REST, and exposes clean connected boolean', async () => {
   const envHybrid = {
-    SUPABASE_URL: 'https://pgfallback.supabase.co',
-    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_pg_fallback_key',
-    SUPABASE_DB_URL: 'postgresql://postgres:secret@db.pgfallback.supabase.co:5432/postgres',
+    SESSION_CLOUD_SECRET: 'circuit-breaker-test-secret',
+    SUPABASE_DB_URL: 'postgresql://postgres:secret@db.circuit.supabase.co:5432/postgres',
+    SUPABASE_URL: 'https://circuit.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-circuit-key',
   } as unknown as NodeJS.ProcessEnv;
 
   const svc = new SupabaseHybridVault();
   let pgAttempts = 0;
-  let restCalls = 0;
+  let restPaths: string[] = [];
 
-  // Simulate ENETUNREACH on Postgres pool while REST tables are missing (PGRST205)
-  (svc as any).getOrCreatePool = () => {
-    pgAttempts++;
-    return {
-      query: async () => {
-        const e: any = new Error('connect ENETUNREACH 2406:da00::1:5432');
-        e.code = 'ENETUNREACH';
-        throw e;
-      },
-      connect: async () => {
-        const e: any = new Error('connect ENETUNREACH 2406:da00::1:5432');
-        e.code = 'ENETUNREACH';
-        throw e;
-      },
-      end: async () => {},
-    };
-  };
-  (svc as any).ensurePostgresSchema = async () => {
-    const e: any = new Error('connect ENETUNREACH 2406:da00::1:5432');
-    e.code = 'ENETUNREACH';
-    throw e;
+  (svc as any).getOrCreatePool = () => ({
+    query: async () => {
+      pgAttempts++;
+      const err: any = new Error('Connection terminated due to connection timeout');
+      err.code = 'ETIMEDOUT';
+      throw err;
+    },
+  });
+  (svc as any).ensurePostgresSchema = async (pool: any) => {
+    await pool.query('SELECT 1');
   };
   (svc as any).restRequest = async (_cfg: any, relPath: string) => {
-    restCalls++;
+    restPaths.push(relPath);
     if (relPath.startsWith('alix_bot_accounts_vault')) {
-      return { ok: true, status: 200, data: [], missingTable: false, errorText: '' };
+      return { ok: true, status: 200, data: [{ user_count: 14 }], missingTable: false, errorText: '' };
     }
     if (relPath.startsWith('alix_cluster_servers')) {
       return {
-        ok: false,
-        status: 404,
-        data: null,
-        missingTable: true,
-        errorText: 'PGRST205 missing table alix_cluster_servers',
+        ok: true,
+        status: 200,
+        data: [{ worker_urls_json: '["https://w1.herokuapp.com","https://w2.herokuapp.com"]' }],
+        missingTable: false,
+        errorText: '',
       };
     }
-    return { ok: false, status: 404, data: null, missingTable: true, errorText: 'missing' };
+    if (relPath.startsWith('alix_bot_state')) {
+      return { ok: true, status: 201, data: [], missingTable: false, errorText: '' };
+    }
+    return { ok: false, status: 404, data: null, missingTable: false, errorText: 'not found' };
   };
 
-  const health1 = await svc.testConnection(envHybrid);
-  assert.equal(health1.needsSqlSetup, true, 'Missing cluster_servers table must set needsSqlSetup=true even when accounts_vault succeeds');
-  assert.equal(health1.tablesReady, false);
-  const attemptsAfterFirstProbe = pgAttempts;
-  assert.ok(attemptsAfterFirstProbe >= 1);
+  // Initial unprobed state shows connected: true once configured and no errors yet
+  assert.equal(svc.getStatus(envHybrid).connected, true);
 
-  // Subsequent probe must bypass unreachable Postgres immediately (no repeat PG dials)
-  const health2 = await svc.testConnection(envHybrid);
-  assert.equal(health2.needsSqlSetup, true);
-  assert.equal(pgAttempts, attemptsAfterFirstProbe, 'Postgres must be bypassed during cooldown after ENETUNREACH');
-  assert.ok(restCalls >= 4);
+  // First call hits PG timeout once, trips 120s PG circuit breaker, and falls back to REST cleanly
+  const probe1 = await svc.testConnection(envHybrid);
+  assert.equal(probe1.connected, true);
+  assert.equal(probe1.accountCount, 14);
+  assert.equal(probe1.serverCount, 2);
+  assert.equal(pgAttempts, 1);
+  assert.equal(
+    restPaths.some((p) => p.includes('snapshot_json')),
+    false,
+    'testConnection must stay lightweight without downloading snapshot_json'
+  );
 
-  // Reconfiguration clears the cooldown
+  // Subsequent write immediately skips PG while circuit breaker is open
+  const saved = await svc.upsertBotStateRow(
+    'commands_snapshot',
+    { customCommands: [], updatedAt: Date.now() },
+    envHybrid
+  );
+  assert.equal(saved, true);
+  assert.equal(pgAttempts, 1, 'Circuit breaker must skip PG queries for 120s after timeout');
+
+  // Reconfiguration clears the circuit breaker so PG is retried
   await svc.resetForReconfiguration();
   await svc.testConnection(envHybrid);
-  assert.ok(pgAttempts > attemptsAfterFirstProbe);
-});
-
-test('normalizeSupabaseRestUrl & getSupabaseVaultConfig handle dashboard URLs, bare refs, db hosts, and extra Heroku env aliases', async () => {
-  const { normalizeSupabaseRestUrl, getSupabaseVaultConfig } = await import('./supabaseVault');
-
-  assert.equal(
-    normalizeSupabaseRestUrl('https://supabase.com/dashboard/project/abcdefghijklmnopqrst/settings/api'),
-    'https://abcdefghijklmnopqrst.supabase.co'
-  );
-  assert.equal(
-    normalizeSupabaseRestUrl('https://db.abcdefghijklmnopqrst.supabase.co:5432'),
-    'https://abcdefghijklmnopqrst.supabase.co'
-  );
-  assert.equal(
-    normalizeSupabaseRestUrl('abcdefghijklmnopqrst'),
-    'https://abcdefghijklmnopqrst.supabase.co'
-  );
-
-  const aliasEnv = {
-    SUPABASE_PROJECT_REF: 'zyxwvutsrqponmlkjihg',
-    SUPABASE_SERVICE_ROLE: 'sb_secret_role_alias_1234',
-    SUPABASE_DB_URI: 'postgresql://postgres:secret@db.zyxwvutsrqponmlkjihg.supabase.co:5432/postgres',
-  } as unknown as NodeJS.ProcessEnv;
-
-  const cfg = getSupabaseVaultConfig(aliasEnv);
-  assert.equal(cfg.configured, true);
-  assert.equal(cfg.mode, 'postgres+rest');
-  assert.equal(cfg.restUrl, 'https://zyxwvutsrqponmlkjihg.supabase.co');
-  assert.equal(cfg.serviceRoleKey, 'sb_secret_role_alias_1234');
-});
-
-test('testConnection clears stale Postgres error when HTTPS REST fallback succeeds across all tables', async () => {
-  const envHybrid = {
-    SUPABASE_URL: 'https://restclearerr.supabase.co',
-    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_rest_clear_err_key',
-    SUPABASE_DB_URL: 'postgresql://postgres:secret@db.restclearerr.supabase.co:5432/postgres',
-  } as unknown as NodeJS.ProcessEnv;
-
-  const svc = new SupabaseHybridVault();
-  (svc as any).getOrCreatePool = () => ({
-    query: async () => {
-      const e: any = new Error('connect ENETUNREACH 2406:da00::1:5432');
-      e.code = 'ENETUNREACH';
-      throw e;
-    },
-    connect: async () => {
-      const e: any = new Error('connect ENETUNREACH 2406:da00::1:5432');
-      e.code = 'ENETUNREACH';
-      throw e;
-    },
-    end: async () => {},
-  });
-  (svc as any).ensurePostgresSchema = async () => {
-    const e: any = new Error('connect ENETUNREACH 2406:da00::1:5432');
-    e.code = 'ENETUNREACH';
-    throw e;
-  };
-  (svc as any).restRequest = async () => ({
-    ok: true,
-    status: 200,
-    data: [],
-    missingTable: false,
-    errorText: '',
-  });
-
-  const origFetch = globalThis.fetch;
-  globalThis.fetch = (async () =>
-    new Response('', {
-      status: 200,
-      headers: { 'content-range': '0-0/3' },
-    })) as any;
-
-  try {
-    const health = await svc.testConnection(envHybrid);
-    assert.equal(health.connected, true);
-    assert.equal(health.tablesReady, true);
-    assert.equal(health.needsSqlSetup, false);
-    assert.equal(health.lastError, null, 'REST fallback success must clear transient pg error');
-    assert.equal(health.incrementalSessionCount, 3);
-  } finally {
-    globalThis.fetch = origFetch;
-  }
-});
-
-test('buildSupabaseRestHeaders omits Authorization Bearer for sb_secret_/sb_publishable_ keys and includes it for legacy JWTs', async () => {
-  const { buildSupabaseRestHeaders, isSupabaseOpaqueApiKey } = await import('./supabaseVault');
-
-  assert.equal(isSupabaseOpaqueApiKey('sb_secret_abc123_eN9U'), true);
-  assert.equal(isSupabaseOpaqueApiKey('sb_publishable_xyz'), true);
-  assert.equal(isSupabaseOpaqueApiKey('eyJhbGciOiJIUzI1NiJ9.payload.sig'), false);
-
-  const secretHeaders = buildSupabaseRestHeaders('sb_secret_abc123_eN9U', { 'Content-Type': 'application/json' });
-  assert.equal(secretHeaders.apikey, 'sb_secret_abc123_eN9U');
-  assert.equal(secretHeaders.Authorization, undefined);
-
-  const jwtHeaders = buildSupabaseRestHeaders('eyJhbGciOiJIUzI1NiJ9.payload.sig');
-  assert.equal(jwtHeaders.apikey, 'eyJhbGciOiJIUzI1NiJ9.payload.sig');
-  assert.equal(jwtHeaders.Authorization, 'Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig');
-});
-
-test('testConnection probes lightweight account metadata without snapshot_json and retries once on transient timeout', async () => {
-  const { sanitizeSupabaseError } = await import('./supabaseVault');
-  const timeoutErr = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
-  assert.match(sanitizeSupabaseError(timeoutErr), /timed out/i);
-
-  const envRest = {
-    SUPABASE_URL: 'https://nauasxbszrwbrdoyveib.supabase.co',
-    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_test_key_eN9U',
-  } as unknown as NodeJS.ProcessEnv;
-
-  const svc = new SupabaseHybridVault();
-  const seenUrls: string[] = [];
-  const seenHeaders: Array<Record<string, string>> = [];
-  let summaryAttempts = 0;
-
-  const origFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: any, init?: any) => {
-    const url = String(input);
-    seenUrls.push(url);
-    seenHeaders.push(Object.fromEntries(Object.entries((init?.headers || {}) as Record<string, string>)));
-
-    if (url.includes('alix_bot_accounts_vault')) {
-      summaryAttempts++;
-      if (summaryAttempts === 1) {
-        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
-      }
-      return new Response(JSON.stringify([{ user_count: 14, updated_at: Date.now() }]), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    }
-    if (url.includes('alix_cluster_servers')) {
-      return new Response(
-        JSON.stringify([{ worker_urls_json: '["https://w1.herokuapp.com"]', strategy: 'least_loaded', updated_at: 100 }]),
-        { status: 200, headers: { 'content-type': 'application/json' } }
-      );
-    }
-    if (url.includes('alix_bot_state')) {
-      return new Response(JSON.stringify([]), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    }
-    if (url.includes('alix_wa_sessions')) {
-      return new Response('', {
-        status: 200,
-        headers: { 'content-range': '0-0/42' },
-      });
-    }
-    return new Response('[]', { status: 200 });
-  }) as any;
-
-  try {
-    const health = await svc.testConnection(envRest);
-    assert.equal(health.connected, true);
-    assert.equal(health.tablesReady, true);
-    assert.equal(health.lastError, null);
-    assert.equal(health.accountCount, 14);
-    assert.equal(health.serverCount, 1);
-    assert.equal(health.incrementalSessionCount, 42);
-    assert.equal(summaryAttempts, 2, 'must retry once on transient TimeoutError');
-    assert.ok(
-      seenUrls.some((u) => u.includes('alix_bot_accounts_vault') && !u.includes('snapshot_json')),
-      'testConnection must NOT download heavy snapshot_json during health check'
-    );
-    assert.ok(
-      seenUrls.some((u) => u.includes('alix_bot_state') && !u.includes('payload_enc')),
-      'testConnection must probe lightweight bot_state columns without downloading heavy payload_enc blobs'
-    );
-    assert.ok(
-      seenHeaders.every((h) => h.apikey === 'sb_secret_test_key_eN9U' && h.Authorization === undefined),
-      'all REST calls with sb_secret_ key must omit Authorization Bearer header'
-    );
-  } finally {
-    globalThis.fetch = origFetch;
-  }
-});
-
-test('pullNodeSessions adaptively falls back from limit=1000 to limit=100 on transient timeout', async () => {
-  const { encryptSupabaseRowPayload } = await import('./supabaseVault');
-
-  const envRest = {
-    SESSION_CLOUD_SECRET: 'adaptive-page-secret',
-    SUPABASE_URL: 'https://adaptivetest.supabase.co',
-    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_adaptive_test_key',
-  } as unknown as NodeJS.ProcessEnv;
-
-  const svc = new SupabaseHybridVault();
-  const seededRows = Array.from({ length: 150 }, (_, i) => {
-    const phone = `9234${String(1000000 + i)}`;
-    const role = i === 0 ? 'primary' : 'secondary';
-    const enc = encryptSupabaseRowPayload(
-      {
-        phone,
-        role,
-        userJid: `${phone}@s.whatsapp.net`,
-        files: { 'creds.json': `{"registered":true,"i":${i}}` },
-        updatedAt: 2000 + i,
-      },
-      envRest
-    );
-    return {
-      phone,
-      role,
-      user_jid: `${phone}@s.whatsapp.net`,
-      payload_enc: enc,
-      updated_at: 2000 + i,
-    };
-  });
-
-  const requestedLimits: number[] = [];
-  (svc as any).restRequest = async (_cfg: any, relPath: string) => {
-    const limit = Number(relPath.match(/limit=(\d+)/)?.[1] || 1000);
-    const offset = Number(relPath.match(/offset=(\d+)/)?.[1] || 0);
-    requestedLimits.push(limit);
-    if (limit === 1000) {
-      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
-    }
-    return {
-      ok: true,
-      status: 200,
-      data: seededRows.slice(offset, offset + limit),
-      missingTable: false,
-      errorText: '',
-    };
-  };
-
-  const pulled = await svc.pullNodeSessions('primary', envRest);
-  assert.equal(pulled.ok, true);
-  assert.equal(Object.keys(pulled.sessions).length, 150);
-  assert.equal(pulled.primaryPhone, '92341000000');
-  assert.deepEqual(requestedLimits, [1000, 100, 100]);
-});
-
-test('SupabaseHybridVault native IPv4 http transport handles gzip JSON and count=planned fallback on HEAD timeout', async () => {
-  const http = await import('node:http');
-  const zlib = await import('node:zlib');
-
-  const server = http.createServer((req, res) => {
-    const url = String(req.url || '');
-    if (url.includes('alix_bot_accounts_vault')) {
-      const payload = zlib.gzipSync(JSON.stringify([{ user_count: 9, updated_at: 12345 }]));
-      res.writeHead(200, {
-        'Content-Type': 'application/json',
-        'Content-Encoding': 'gzip',
-      });
-      res.end(payload);
-      return;
-    }
-    if (url.includes('alix_cluster_servers')) {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify([{ worker_urls_json: '["https://w1.example.com","https://w2.example.com"]', strategy: 'least_loaded', updated_at: 500 }]));
-      return;
-    }
-    if (url.includes('alix_bot_state')) {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify([{ state_key: 'bot_settings', updated_at: 777 }]));
-      return;
-    }
-    if (url.includes('alix_wa_sessions')) {
-      const prefer = String(req.headers.prefer || '');
-      if (req.method === 'HEAD' && prefer.includes('count=exact')) {
-        // Return error status so exact check falls cleanly without stalling test, OR close socket abruptly
-        res.destroy();
-        return;
-      }
-      res.writeHead(200, {
-        'Content-Type': 'application/json',
-        'Content-Range': '0-0/64',
-      });
-      res.end(JSON.stringify([{ phone: '923001112233' }]));
-      return;
-    }
-    res.writeHead(404);
-    res.end('[]');
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const addr = server.address() as any;
-  const localEnv = {
-    SUPABASE_URL: `http://127.0.0.1:${addr.port}`,
-    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_native_socket_test_key',
-  } as unknown as NodeJS.ProcessEnv;
-
-  try {
-    const svc = new SupabaseHybridVault();
-    const health = await svc.testConnection(localEnv);
-    assert.equal(health.connected, true);
-    assert.equal(health.tablesReady, true);
-    assert.equal(health.accountCount, 9);
-    assert.equal(health.serverCount, 2);
-    assert.equal(health.incrementalSessionCount, 64);
-    assert.equal(health.lastError, null);
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
+  assert.equal(pgAttempts, 2);
 });
 

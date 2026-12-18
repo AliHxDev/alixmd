@@ -21,20 +21,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import dns from 'node:dns';
-import net from 'node:net';
-import http from 'node:http';
-import https from 'node:https';
 import zlib from 'node:zlib';
 import { Pool, type PoolConfig } from 'pg';
-
-try {
-  dns.setDefaultResultOrder('ipv4first');
-} catch {}
-try {
-  (net as any).setDefaultAutoSelectFamily?.(false);
-} catch {}
-const NATIVE_FETCH_REF = globalThis.fetch;
 import {
   mergeTenantPlatformSnapshotJson,
   countTenantUsersInSnapshot,
@@ -190,6 +178,7 @@ export interface NormalizedBotCreatorRow {
 
 export interface SupabaseVaultStatus {
   configured: boolean;
+  connected: boolean;
   mode: 'postgres+rest' | 'postgres' | 'rest' | 'none';
   scope: string;
   hostLabel: string | null;
@@ -214,10 +203,8 @@ export interface SupabaseHealthProbeResult extends SupabaseVaultStatus {
   setupSql: string | null;
 }
 
-function stripQuotes(raw: string | undefined | null): string {
-  const s = String(raw || '')
-    .replace(/[\r\n\t\u200B-\u200D\uFEFF]+/g, '')
-    .trim();
+function stripQuotes(raw: string | undefined): string {
+  const s = String(raw || '').trim();
   if (
     s.length >= 2 &&
     ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))
@@ -227,124 +214,13 @@ function stripQuotes(raw: string | undefined | null): string {
   return s;
 }
 
-export function normalizeSupabaseRestUrl(raw: string | undefined | null): string | null {
-  let clean = stripQuotes(raw);
-  if (!clean) return null;
-
-  // Allow bare Supabase project ref IDs (e.g. "abcdefghijklmnopqrst")
-  if (/^[a-z0-9]{15,32}$/i.test(clean)) {
-    return `https://${clean.toLowerCase()}.supabase.co`;
-  }
-
-  // Convert Supabase Dashboard URLs:
-  // e.g. https://supabase.com/dashboard/project/<ref>/settings/api -> https://<ref>.supabase.co
-  // or https://app.supabase.com/project/<ref> -> https://<ref>.supabase.co
-  const dashboardMatch = clean.match(
-    /(?:supabase\.com\/dashboard\/project|app\.supabase\.com\/project)\/([a-z0-9]{12,32})/i
-  );
-  if (dashboardMatch?.[1]) {
-    return `https://${dashboardMatch[1].toLowerCase()}.supabase.co`;
-  }
-
-  if (!/^https?:\/\//i.test(clean)) {
-    const lower = clean.toLowerCase();
-    const isLocal = lower.startsWith('localhost') || lower.startsWith('127.0.0.1');
-    clean = `${isLocal ? 'http' : 'https'}://${clean}`;
-  }
-  try {
-    const parsed = new URL(clean);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-    if (!parsed.hostname || (!parsed.hostname.includes('.') && parsed.hostname !== 'localhost')) {
-      return null;
-    }
-    // Convert accidental direct Postgres host (db.<ref>.supabase.co) into HTTPS REST project URL
-    const dbHostMatch = parsed.hostname.match(/^db\.([a-z0-9]{12,32})\.supabase\.(co|in)$/i);
-    if (dbHostMatch?.[1]) {
-      return `https://${dbHostMatch[1].toLowerCase()}.supabase.${dbHostMatch[2].toLowerCase()}`;
-    }
-    const cleanPath = parsed.pathname
-      .replace(/\/+(rest|auth|storage|graphql)\/v1\/?.*$/i, '')
-      .replace(/\/+$/, '');
-    return `${parsed.origin}${cleanPath}`.replace(/\/+$/, '');
-  } catch {
-    return null;
-  }
-}
-
-export function normalizeSupabaseApiKey(raw: string | undefined | null): string | null {
-  const clean = stripQuotes(raw)
-    .replace(/^Bearer\s+/i, '')
-    .trim();
-  return clean || null;
-}
-
-export function isSupabaseOpaqueApiKey(raw: string | undefined | null): boolean {
-  const clean = normalizeSupabaseApiKey(raw) || '';
-  return /^sb_(?:secret|publishable)_/i.test(clean);
-}
-
-export function buildSupabaseRestHeaders(
-  apiKey: string,
-  extraHeaders?: HeadersInit
-): Record<string, string> {
-  const merged: Record<string, string> = {
-    apikey: apiKey,
-  };
-  // Legacy service_role/anon JWTs expect Authorization: Bearer <jwt>;
-  // modern sb_secret_ / sb_publishable_ keys are NOT JWTs and must use `apikey` only.
-  if (!isSupabaseOpaqueApiKey(apiKey)) {
-    merged.Authorization = `Bearer ${apiKey}`;
-  }
-  if (extraHeaders) {
-    if (extraHeaders instanceof Headers) {
-      extraHeaders.forEach((val, key) => {
-        merged[key] = val;
-      });
-    } else if (Array.isArray(extraHeaders)) {
-      for (const [key, val] of extraHeaders) {
-        merged[key] = val;
-      }
-    } else {
-      Object.assign(merged, extraHeaders);
-    }
-  }
-  return merged;
-}
-
-export function isLikelySupabasePostgresUrl(raw: string | undefined | null): boolean {
-  const clean = stripQuotes(raw);
-  if (!/^postgres(?:ql)?:\/\//i.test(clean)) return false;
-  try {
-    const host = new URL(clean).hostname.toLowerCase();
-    return host.includes('supabase.co') || host.includes('supabase.com') || host.includes('supabase.in');
-  } catch {
-    return /supabase\.(co|com|in)/i.test(clean);
-  }
-}
-
 export function sanitizeSupabaseError(err: unknown): string {
-  let raw = err instanceof Error ? err.message : String(err || 'Unknown Supabase error');
-  const causeMsg =
-    err && typeof err === 'object' && (err as any).cause
-      ? String((err as any).cause?.code || (err as any).cause?.message || '').trim()
-      : '';
-  const errName = err && typeof err === 'object' ? String((err as any).name || '') : '';
-  if (
-    errName === 'TimeoutError' ||
-    /aborted due to timeout|headers timeout|connect timeout|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT/i.test(
-      `${raw} ${causeMsg}`
-    )
-  ) {
-    return 'Supabase request timed out — check your SUPABASE_URL, network/IPv4 connectivity, or verify the Supabase project is active (not paused).';
-  }
-  if (/^fetch failed$/i.test(raw.trim()) && causeMsg) {
-    raw = `fetch failed (${causeMsg})`;
-  }
+  const raw = err instanceof Error ? err.message : String(err || 'Unknown Supabase error');
   return raw
     .replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, 'postgresql://[REDACTED]')
     .replace(/eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+/g, '[REDACTED_JWT]')
     .replace(/sb_secret_[a-zA-Z0-9_-]+/g, '[REDACTED_KEY]')
-    .slice(0, 240);
+    .slice(0, 220);
 }
 
 export function sanitizeScopeName(raw: string | undefined | null): string {
@@ -389,21 +265,13 @@ export function buildFallbackStateScopeKey(scope: string, stateKey: SupabaseBotS
 }
 
 function getRowEncryptionCandidateSecrets(env: NodeJS.ProcessEnv = process.env): string[] {
-  const cfg = getSupabaseVaultConfig(env);
   const rawList = [
     stripQuotes(env.SESSION_CLOUD_SECRET),
     stripQuotes(env.SESSION_ENCRYPTION_KEY),
     stripQuotes(env.ADMIN_PASSWORD),
-    cfg.serviceRoleKey || '',
-    normalizeSupabaseApiKey(
-      env.SUPABASE_SERVICE_ROLE_KEY ||
-        env.SUPABASE_SERVICE_KEY ||
-        env.SUPABASE_KEY ||
-        env.SUPABASE_SECRET_KEY
-    ) || '',
+    stripQuotes(env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_KEY || env.SUPABASE_SECRET_KEY),
     stripQuotes(env.GITHUB_TOKEN),
     stripQuotes(env.GH_TOKEN),
-    cfg.dbUrl || '',
     stripQuotes(env.SUPABASE_DB_URL || env.DATABASE_URL),
     'alix-md-supabase-row-v1-fallback',
   ].filter(Boolean);
@@ -595,8 +463,8 @@ export function validateAndSaveRuntimeSupabaseConfig(
   const existing = getActiveRuntimeSupabaseOverride();
   const rawUrl = stripQuotes(input.supabaseUrl ?? existing?.restUrl ?? '');
   const cleanUrl = rawUrl.replace(/\/+$/, '');
-  const incomingKey = normalizeSupabaseApiKey(input.apiKey ?? '') || '';
-  const cleanKey = incomingKey || normalizeSupabaseApiKey(existing?.serviceRoleKey ?? '') || '';
+  const incomingKey = stripQuotes(input.apiKey ?? '');
+  const cleanKey = incomingKey || stripQuotes(existing?.serviceRoleKey ?? '');
   const rawDb =
     input.dbUrl !== undefined ? stripQuotes(input.dbUrl || '') : stripQuotes(existing?.dbUrl || '');
   const cleanScope = sanitizeScopeName(input.scope ?? existing?.scope ?? process.env.SUPABASE_BACKUP_SCOPE);
@@ -605,13 +473,13 @@ export function validateAndSaveRuntimeSupabaseConfig(
     return { ok: false, error: 'Please provide your Supabase Project URL and API Key.' };
   }
 
-  let normalizedRestUrl = '';
   if (cleanUrl) {
-    const parsedUrl = normalizeSupabaseRestUrl(cleanUrl);
-    if (!parsedUrl) {
+    let parsed: URL;
+    try {
+      parsed = new URL(/^https?:\/\//i.test(cleanUrl) ? cleanUrl : `https://${cleanUrl}`);
+    } catch {
       return { ok: false, error: 'Invalid Supabase URL format. Example: https://your-project.supabase.co' };
     }
-    const parsed = new URL(parsedUrl);
     const host = parsed.hostname.toLowerCase();
     if (
       parsed.protocol !== 'https:' ||
@@ -627,12 +495,15 @@ export function validateAndSaveRuntimeSupabaseConfig(
     if (!cleanKey) {
       return { ok: false, error: 'Please provide your Supabase Service Role API Key.' };
     }
-    normalizedRestUrl = parsedUrl;
   }
 
   if (rawDb && !/^postgres(?:ql)?:\/\//i.test(rawDb)) {
     return { ok: false, error: 'Database URL must start with postgresql:// or postgres://' };
   }
+
+  const normalizedRestUrl = cleanUrl
+    ? (/^https?:\/\//i.test(cleanUrl) ? cleanUrl : `https://${cleanUrl}`).replace(/\/+$/, '')
+    : '';
 
   const payload: RuntimeSupabaseOverride = {
     restUrl: normalizedRestUrl,
@@ -705,86 +576,43 @@ export function getSupabaseVaultConfig(env: NodeJS.ProcessEnv = process.env): Su
   // Only apply Admin Panel runtime override when resolving live process.env so unit tests passing custom env objects stay isolated
   const runtimeOverride = env === process.env ? getActiveRuntimeSupabaseOverride() : null;
 
-  const validRestUrl = normalizeSupabaseRestUrl(
-    (runtimeOverride?.restUrl || undefined) ||
-      env.SUPABASE_URL ||
-      env.NEXT_PUBLIC_SUPABASE_URL ||
-      env.VITE_SUPABASE_URL ||
-      env.SUPABASE_PROJECT_URL ||
-      env.SUPABASE_REST_URL ||
-      env.SUPABASE_API_URL ||
-      env.SUPABASE_SERVER_URL ||
-      env.SUPABASE_BASE_URL ||
-      env.SUPABASE_APP_URL ||
-      env.SUPABASE_ENDPOINT ||
-      env.SUPABASE_HOST ||
-      env.REACT_APP_SUPABASE_URL ||
-      env.PUBLIC_SUPABASE_URL ||
-      env.SUPABASE_PROJECT_ID ||
-      env.SUPABASE_PROJECT_REF ||
-      env.SUPABASE_REF
-  );
-  const serviceKey = normalizeSupabaseApiKey(
-    (runtimeOverride?.serviceRoleKey || undefined) ||
-      env.SUPABASE_SERVICE_ROLE_KEY ||
-      env.SUPABASE_SERVICE_KEY ||
-      env.SUPABASE_SERVICE_ROLE ||
-      env.SUPABASE_SECRET_KEY ||
-      env.SUPABASE_SECRET ||
-      env.SUPABASE_KEY ||
-      env.SUPABASE_API_KEY ||
-      env.SUPABASE_ADMIN_KEY ||
-      env.SUPABASE_ROLE_KEY ||
-      env.SUPABASE_SERVICE_TOKEN ||
-      env.SUPABASE_TOKEN ||
-      env.SUPABASE_API_TOKEN ||
-      env.SUPABASE_PUBLISHABLE_KEY ||
-      env.SUPABASE_ANON_KEY ||
-      env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-      env.VITE_SUPABASE_ANON_KEY ||
-      env.REACT_APP_SUPABASE_ANON_KEY
-  );
-  const hasRest = Boolean(validRestUrl && serviceKey);
-
-  const explicitSupabaseDb = stripQuotes(
+  const rawDbUrl = stripQuotes(
     (runtimeOverride?.dbUrl || undefined) ||
       env.SUPABASE_DB_URL ||
-      env.SUPABASE_DB_URI ||
+      env.DATABASE_URL ||
       env.SUPABASE_POSTGRES_URL ||
-      env.SUPABASE_POSTGRES_URI ||
-      env.SUPABASE_POSTGRESQL_URL ||
-      env.SUPABASE_DATABASE_URL ||
+      env.POSTGRES_URL ||
       env.SUPABASE_CONNECTION_STRING
   );
-  const genericPgDb = stripQuotes(
-    env.DATABASE_URL ||
-      env.POSTGRES_URL ||
-      env.POSTGRESQL_URL ||
-      env.POSTGRESQL_URI ||
-      env.POSTGRES_URI ||
-      env.DATABASE_URI
-  );
-  // If Supabase REST is configured on Heroku and SUPABASE_DB_URL wasn't explicitly set,
-  // don't let an unrelated Heroku Postgres add-on DATABASE_URL hijack Supabase queries.
-  const selectedRawDb =
-    explicitSupabaseDb ||
-    (genericPgDb && (!hasRest || isLikelySupabasePostgresUrl(genericPgDb)) ? genericPgDb : '');
-  const validDbUrl = /^postgres(?:ql)?:\/\//i.test(selectedRawDb) ? selectedRawDb : null;
+  const validDbUrl = /^postgres(?:ql)?:\/\//i.test(rawDbUrl) ? rawDbUrl : null;
+
+  const rawRestUrl = stripQuotes(
+    (runtimeOverride?.restUrl || undefined) || env.SUPABASE_URL || env.NEXT_PUBLIC_SUPABASE_URL
+  ).replace(/\/+$/, '');
+  const validRestUrl = /^https?:\/\/[a-zA-Z0-9.-]+/i.test(rawRestUrl) ? rawRestUrl : null;
+  const serviceKey =
+    stripQuotes(
+      (runtimeOverride?.serviceRoleKey || undefined) ||
+        env.SUPABASE_SERVICE_ROLE_KEY ||
+        env.SUPABASE_KEY ||
+        env.SUPABASE_SECRET_KEY
+    ) || null;
+  const hasRest = Boolean(validRestUrl && serviceKey);
 
   const scope = sanitizeScopeName(runtimeOverride?.scope || env.SUPABASE_BACKUP_SCOPE);
 
   let hostLabel: string | null = null;
-  if (validRestUrl) {
-    try {
-      hostLabel = new URL(validRestUrl).hostname;
-    } catch {
-      hostLabel = 'supabase';
-    }
-  } else if (validDbUrl) {
+  if (validDbUrl) {
     try {
       hostLabel = new URL(validDbUrl).hostname;
     } catch {
       hostLabel = 'postgres';
+    }
+  } else if (validRestUrl) {
+    try {
+      hostLabel = new URL(validRestUrl).hostname;
+    } catch {
+      hostLabel = 'supabase';
     }
   }
 
@@ -999,24 +827,21 @@ export class SupabaseHybridVault {
   private lastClusterPullFailed = false;
   private lastSessionsPullFailed = false;
   private lastStatePullFailed = false;
-  private pgUnreachableUntil = 0;
+  private pgDisabledUntil = 0;
 
-  private isPostgresTemporarilyBypassed(cfg: SupabaseVaultConfig): boolean {
-    return Boolean(cfg.restUrl && cfg.serviceRoleKey && this.pgUnreachableUntil > Date.now());
+  private shouldUsePostgres(cfg: SupabaseVaultConfig): boolean {
+    return Boolean(cfg.dbUrl) && Date.now() >= this.pgDisabledUntil;
   }
 
-  private handlePostgresFailure(cfg: SupabaseVaultConfig, err: unknown): void {
-    this.lastError = sanitizeSupabaseError(err);
-    if (!cfg.restUrl || !cfg.serviceRoleKey) return;
-    const msg = err instanceof Error ? err.message : String(err || '');
-    const code = (err as any)?.code ? String((err as any).code) : '';
+  private notePostgresFailure(err: unknown): void {
+    const msg = String((err as any)?.message || err || '');
+    const code = String((err as any)?.code || '');
     if (
-      /ENETUNREACH|EHOSTUNREACH|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND/i.test(code) ||
-      /ENETUNREACH|EHOSTUNREACH|ECONNREFUSED|ETIMEDOUT|timeout|Connection terminated|self[- ]signed|SASL|password authentication/i.test(msg)
+      /timeout|timed out|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|ENETUNREACH|EAI_AGAIN|ECONNRESET|EHOSTUNREACH|terminated/i.test(
+        `${msg} ${code}`
+      )
     ) {
-      // Bypass unreachable IPv6/direct Postgres for 5 min so HTTPS REST runs immediately in <100ms
-      this.pgUnreachableUntil = Date.now() + 5 * 60_000;
-      this.schemaReady = false;
+      this.pgDisabledUntil = Date.now() + 120_000;
     }
   }
 
@@ -1064,7 +889,7 @@ export class SupabaseHybridVault {
     return next;
   }
 
-  private getOrCreatePool(dbUrl: string, hasRestFallback = false): Pool {
+  private getOrCreatePool(dbUrl: string): Pool {
     if (this.pool && this.poolUrl === dbUrl) {
       return this.pool;
     }
@@ -1084,10 +909,11 @@ export class SupabaseHybridVault {
       ssl: isLocalHost ? false : { rejectUnauthorized: false },
       max: 3,
       idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: hasRestFallback ? 3_000 : 10_000,
+      connectionTimeoutMillis: 2_500,
     };
     const pool = new Pool(config);
     pool.on('error', (err) => {
+      this.notePostgresFailure(err);
       this.lastError = sanitizeSupabaseError(err);
     });
     this.pool = pool;
@@ -1170,180 +996,40 @@ export class SupabaseHybridVault {
     }
   }
 
-  private isTransientFetchError(err: unknown): boolean {
-    const name = err && typeof err === 'object' ? String((err as any).name || '') : '';
-    const msg = err instanceof Error ? err.message : String(err || '');
-    const causeCode =
-      err && typeof err === 'object' && (err as any).cause
-        ? String((err as any).cause?.code || (err as any).cause?.message || '')
-        : '';
-    const combined = `${name} ${msg} ${causeCode}`;
-    return /TimeoutError|AbortError|aborted due to timeout|fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|socket/i.test(
-      combined
-    );
-  }
-
-  private async nativeHttpRequest(
-    urlStr: string,
-    method: string,
-    headers: Record<string, string>,
-    body: string | undefined,
-    timeoutMs: number
-  ): Promise<{ ok: boolean; status: number; headers: Record<string, string>; text: string }> {
-    const parsed = new URL(urlStr);
-    const isHttps = parsed.protocol === 'https:';
-    const mod = isHttps ? https : http;
-
-    return await new Promise((resolve, reject) => {
-      let settled = false;
-      const reqHeaders: Record<string, string> = {
-        ...headers,
-        'Accept-Encoding': 'gzip, deflate',
-        Connection: 'close',
-      };
-      if (body !== undefined && reqHeaders['Content-Length'] === undefined && reqHeaders['content-length'] === undefined) {
-        reqHeaders['Content-Length'] = String(Buffer.byteLength(body, 'utf8'));
-      }
-
-      const req = mod.request(
-        parsed,
-        {
-          method,
-          headers: reqHeaders,
-          family: 4,
-          agent: false,
-        },
-        (res) => {
-          const respHeaders: Record<string, string> = {};
-          for (const [k, v] of Object.entries(res.headers)) {
-            if (v === undefined) continue;
-            respHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
-          }
-          const status = Number(res.statusCode || 0);
-          if (method === 'HEAD') {
-            res.resume();
-            clearTimeout(timer);
-            if (!settled) {
-              settled = true;
-              resolve({ ok: status >= 200 && status < 300, status, headers: respHeaders, text: '' });
-            }
-            return;
-          }
-
-          const chunks: Buffer[] = [];
-          res.on('data', (chunk: Buffer | string) => {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-          });
-          res.on('end', () => {
-            clearTimeout(timer);
-            if (settled) return;
-            settled = true;
-            try {
-              let raw = Buffer.concat(chunks);
-              const encoding = String(respHeaders['content-encoding'] || '').toLowerCase();
-              if (encoding.includes('gzip') && raw.length > 0) {
-                raw = zlib.gunzipSync(raw);
-              } else if (encoding.includes('deflate') && raw.length > 0) {
-                raw = zlib.inflateSync(raw);
-              }
-              resolve({
-                ok: status >= 200 && status < 300,
-                status,
-                headers: respHeaders,
-                text: raw.toString('utf8'),
-              });
-            } catch (decodeErr) {
-              reject(decodeErr);
-            }
-          });
-          res.on('error', (err) => {
-            clearTimeout(timer);
-            if (!settled) {
-              settled = true;
-              reject(err);
-            }
-          });
-        }
-      );
-
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        const timeoutErr = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
-        try {
-          req.destroy(timeoutErr);
-        } catch {}
-        reject(timeoutErr);
-      }, timeoutMs);
-
-      req.on('error', (err) => {
-        clearTimeout(timer);
-        if (!settled) {
-          settled = true;
-          reject(err);
-        }
-      });
-
-      if (body !== undefined) {
-        req.write(body, 'utf8');
-      }
-      req.end();
-    });
-  }
-
   private async restRequest<T = any>(
     cfg: SupabaseVaultConfig,
     relPath: string,
-    init?: RequestInit,
-    options?: { timeoutMs?: number; retries?: number }
+    init?: RequestInit
   ): Promise<{ ok: boolean; status: number; data: T | null; missingTable: boolean; errorText: string }> {
     if (!cfg.restUrl || !cfg.serviceRoleKey) {
       return { ok: false, status: 0, data: null, missingTable: false, errorText: 'REST not configured' };
     }
     const url = `${cfg.restUrl}/rest/v1/${relPath}`;
-    const method = String(init?.method || 'GET').toUpperCase();
-    const timeoutMs = Math.max(2_000, options?.timeoutMs ?? 25_000);
-    const maxRetries = options?.retries ?? (method === 'GET' || method === 'HEAD' ? 1 : 0);
-    const useNativeSocket = globalThis.fetch === NATIVE_FETCH_REF;
-
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    let lastThrown: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const headers = buildSupabaseRestHeaders(cfg.serviceRoleKey, {
-          'Content-Type': 'application/json',
-          ...(init?.headers || {}),
+        const res = await fetch(url, {
+          ...init,
+          headers: {
+            apikey: cfg.serviceRoleKey,
+            Authorization: `Bearer ${cfg.serviceRoleKey}`,
+            'Content-Type': 'application/json',
+            ...(init?.headers || {}),
+          },
+          signal: AbortSignal.timeout(6_000),
         });
-        let ok = false;
-        let status = 0;
-        let text = '';
-
-        if (useNativeSocket) {
-          const bodyStr = typeof init?.body === 'string' ? init.body : undefined;
-          const nativeRes = await this.nativeHttpRequest(url, method, headers, bodyStr, timeoutMs);
-          ok = nativeRes.ok;
-          status = nativeRes.status;
-          text = nativeRes.text;
-        } else {
-          const res = await fetch(url, {
-            ...init,
-            headers,
-            signal: AbortSignal.timeout(timeoutMs),
-          });
-          ok = res.ok;
-          status = res.status;
-          text = await res.text().catch(() => '');
-        }
-
-        if (!ok && status >= 502 && status <= 504 && attempt < maxRetries) {
-          await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)));
-          continue;
-        }
-        if (!ok) {
+        const text = await res.text().catch(() => '');
+        if (!res.ok) {
+          if (attempt === 0 && (res.status >= 500 || res.status === 429)) {
+            await new Promise((r) => setTimeout(r, 200));
+            continue;
+          }
           const missingTable =
-            status === 404 ||
+            res.status === 404 ||
             /relation .* does not exist|PGRST205|Could not find the table/i.test(text);
           return {
             ok: false,
-            status,
+            status: res.status,
             data: null,
             missingTable,
             errorText: text.slice(0, 180),
@@ -1357,16 +1043,16 @@ export class SupabaseHybridVault {
             parsed = null;
           }
         }
-        return { ok: true, status, data: parsed as T, missingTable: false, errorText: '' };
+        return { ok: true, status: res.status, data: parsed as T, missingTable: false, errorText: '' };
       } catch (err) {
-        if (attempt < maxRetries && this.isTransientFetchError(err)) {
-          await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)));
+        lastThrown = err;
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 200));
           continue;
         }
-        throw err;
       }
     }
-    return { ok: false, status: 0, data: null, missingTable: false, errorText: 'Request failed after retries' };
+    throw lastThrown instanceof Error ? lastThrown : new Error(String(lastThrown || 'Supabase REST request failed'));
   }
 
   public async pullBotAccounts(env: NodeJS.ProcessEnv = process.env): Promise<{
@@ -1374,7 +1060,6 @@ export class SupabaseHybridVault {
     snapshotJson: string | null;
     userCount: number;
     updatedAt: number;
-    missingTable?: boolean;
   }> {
     const cfg = getSupabaseVaultConfig(env);
     if (!cfg.configured) {
@@ -1384,9 +1069,9 @@ export class SupabaseHybridVault {
 
     let lastErr: unknown = null;
 
-    if (cfg.dbUrl && !this.isPostgresTemporarilyBypassed(cfg)) {
+    if (this.shouldUsePostgres(cfg)) {
       try {
-        const pool = this.getOrCreatePool(cfg.dbUrl, Boolean(cfg.restUrl && cfg.serviceRoleKey));
+        const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
         const res = await pool.query<{
           snapshot_json: string;
@@ -1396,7 +1081,6 @@ export class SupabaseHybridVault {
           'SELECT snapshot_json, user_count, updated_at FROM alix_bot_accounts_vault WHERE scope = $1 LIMIT 1',
           [cfg.scope]
         );
-        this.pgUnreachableUntil = 0;
         this.lastAccountsPullAt = Date.now();
         this.lastAccountsPullFailed = false;
         this.lastError = null;
@@ -1419,11 +1103,11 @@ export class SupabaseHybridVault {
         };
       } catch (err) {
         lastErr = err;
-        this.handlePostgresFailure(cfg, err);
+        this.notePostgresFailure(err);
+        this.lastError = sanitizeSupabaseError(err);
       }
     }
 
-    let missingTable = false;
     if (cfg.restUrl && cfg.serviceRoleKey) {
       try {
         const res = await this.restRequest<Array<{
@@ -1433,13 +1117,13 @@ export class SupabaseHybridVault {
         }>>(
           cfg,
           `alix_bot_accounts_vault?scope=eq.${encodeURIComponent(cfg.scope)}&select=snapshot_json,user_count,updated_at&limit=1`,
-          { method: 'GET' },
-          { timeoutMs: 45_000, retries: 1 }
+          { method: 'GET' }
         );
         if (res.ok) {
           this.lastAccountsPullAt = Date.now();
           this.lastAccountsPullFailed = false;
           this.lastError = null;
+          this.needsSqlSetup = false;
           const row = Array.isArray(res.data) ? res.data[0] : null;
           if (!row?.snapshot_json) {
             return { ok: true, snapshotJson: null, userCount: 0, updatedAt: 0 };
@@ -1458,7 +1142,6 @@ export class SupabaseHybridVault {
           };
         }
         if (res.missingTable) {
-          missingTable = true;
           this.needsSqlSetup = true;
         }
         lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
@@ -1469,7 +1152,7 @@ export class SupabaseHybridVault {
 
     this.lastAccountsPullFailed = true;
     this.lastError = sanitizeSupabaseError(lastErr);
-    return { ok: false, snapshotJson: null, userCount: 0, updatedAt: 0, missingTable };
+    return { ok: false, snapshotJson: null, userCount: 0, updatedAt: 0 };
   }
 
   public async pushBotAccounts(
@@ -1549,9 +1232,9 @@ export class SupabaseHybridVault {
 
       let lastErr: unknown = null;
 
-      if (cfg.dbUrl && !this.isPostgresTemporarilyBypassed(cfg)) {
+      if (this.shouldUsePostgres(cfg)) {
         try {
-          const pool = this.getOrCreatePool(cfg.dbUrl, Boolean(cfg.restUrl && cfg.serviceRoleKey));
+          const pool = this.getOrCreatePool(cfg.dbUrl!);
           await this.ensurePostgresSchema(pool);
           const client = await pool.connect();
           try {
@@ -1623,7 +1306,6 @@ export class SupabaseHybridVault {
             client.release();
           }
 
-          this.pgUnreachableUntil = 0;
           this.lastAccountsPushAt = now;
           this.lastAccountsSnapshotHash = mergedHash;
           this.lastKnownAccountCount = userCount;
@@ -1632,30 +1314,26 @@ export class SupabaseHybridVault {
           return { ok: true, mergedSnapshotJson: mergedJson, userCount };
         } catch (err) {
           lastErr = err;
-          this.handlePostgresFailure(cfg, err);
+          this.notePostgresFailure(err);
+          this.lastError = sanitizeSupabaseError(err);
         }
       }
 
       if (cfg.restUrl && cfg.serviceRoleKey) {
         try {
-          const vaultRes = await this.restRequest(
-            cfg,
-            'alix_bot_accounts_vault?on_conflict=scope',
-            {
-              method: 'POST',
-              headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-              body: JSON.stringify([
-                {
-                  scope: cfg.scope,
-                  snapshot_json: mergedJson,
-                  user_count: userCount,
-                  updated_at: now,
-                  writer_node: writerNode,
-                },
-              ]),
-            },
-            { timeoutMs: 45_000 }
-          );
+          const vaultRes = await this.restRequest(cfg, 'alix_bot_accounts_vault?on_conflict=scope', {
+            method: 'POST',
+            headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+            body: JSON.stringify([
+              {
+                scope: cfg.scope,
+                snapshot_json: mergedJson,
+                user_count: userCount,
+                updated_at: now,
+                writer_node: writerNode,
+              },
+            ]),
+          });
           if (vaultRes.ok) {
             if (rows.length > 0) {
               await this.restRequest(cfg, 'alix_bot_creator_users?on_conflict=id', {
@@ -1685,13 +1363,9 @@ export class SupabaseHybridVault {
     });
   }
 
-  public async pullClusterServers(
-    env: NodeJS.ProcessEnv = process.env,
-    options?: { timeoutMs?: number; retries?: number }
-  ): Promise<{
+  public async pullClusterServers(env: NodeJS.ProcessEnv = process.env): Promise<{
     ok: boolean;
     state: SupabaseClusterServersState | null;
-    missingTable?: boolean;
   }> {
     const cfg = getSupabaseVaultConfig(env);
     if (!cfg.configured) {
@@ -1701,9 +1375,9 @@ export class SupabaseHybridVault {
 
     let lastErr: unknown = null;
 
-    if (cfg.dbUrl && !this.isPostgresTemporarilyBypassed(cfg)) {
+    if (this.shouldUsePostgres(cfg)) {
       try {
-        const pool = this.getOrCreatePool(cfg.dbUrl, Boolean(cfg.restUrl && cfg.serviceRoleKey));
+        const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
         const res = await pool.query<{
           worker_urls_json: string;
@@ -1715,7 +1389,6 @@ export class SupabaseHybridVault {
           'SELECT worker_urls_json, strategy, primary_url, explicit_empty, updated_at FROM alix_cluster_servers WHERE scope = $1 LIMIT 1',
           [cfg.scope]
         );
-        this.pgUnreachableUntil = 0;
         this.lastServersPullAt = Date.now();
         this.lastClusterPullFailed = false;
         this.lastError = null;
@@ -1742,11 +1415,11 @@ export class SupabaseHybridVault {
         };
       } catch (err) {
         lastErr = err;
-        this.handlePostgresFailure(cfg, err);
+        this.notePostgresFailure(err);
+        this.lastError = sanitizeSupabaseError(err);
       }
     }
 
-    let missingTable = false;
     if (cfg.restUrl && cfg.serviceRoleKey) {
       try {
         const res = await this.restRequest<Array<{
@@ -1758,13 +1431,13 @@ export class SupabaseHybridVault {
         }>>(
           cfg,
           `alix_cluster_servers?scope=eq.${encodeURIComponent(cfg.scope)}&select=worker_urls_json,strategy,primary_url,explicit_empty,updated_at&limit=1`,
-          { method: 'GET' },
-          { timeoutMs: options?.timeoutMs ?? 12_000, retries: options?.retries ?? 1 }
+          { method: 'GET' }
         );
         if (res.ok) {
           this.lastServersPullAt = Date.now();
           this.lastClusterPullFailed = false;
           this.lastError = null;
+          this.needsSqlSetup = false;
           const row = Array.isArray(res.data) ? res.data[0] : null;
           if (!row) {
             return { ok: true, state: null };
@@ -1787,7 +1460,6 @@ export class SupabaseHybridVault {
           };
         }
         if (res.missingTable) {
-          missingTable = true;
           this.needsSqlSetup = true;
         }
         lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
@@ -1798,7 +1470,7 @@ export class SupabaseHybridVault {
 
     this.lastClusterPullFailed = true;
     this.lastError = sanitizeSupabaseError(lastErr);
-    return { ok: false, state: null, missingTable };
+    return { ok: false, state: null };
   }
 
   public async pushClusterServers(
@@ -1832,9 +1504,9 @@ export class SupabaseHybridVault {
       const now = Date.now();
       let lastErr: unknown = null;
 
-      if (cfg.dbUrl && !this.isPostgresTemporarilyBypassed(cfg)) {
+      if (this.shouldUsePostgres(cfg)) {
         try {
-          const pool = this.getOrCreatePool(cfg.dbUrl, Boolean(cfg.restUrl && cfg.serviceRoleKey));
+          const pool = this.getOrCreatePool(cfg.dbUrl!);
           await this.ensurePostgresSchema(pool);
           await pool.query(
             `INSERT INTO alix_cluster_servers (scope, worker_urls_json, strategy, primary_url, explicit_empty, updated_at)
@@ -1854,7 +1526,6 @@ export class SupabaseHybridVault {
               now,
             ]
           );
-          this.pgUnreachableUntil = 0;
           this.lastServersPushAt = now;
           this.lastKnownServerCount = merged.workerUrls.length;
           this.lastError = null;
@@ -1862,7 +1533,8 @@ export class SupabaseHybridVault {
           return { ok: true, mergedState: merged };
         } catch (err) {
           lastErr = err;
-          this.handlePostgresFailure(cfg, err);
+          this.notePostgresFailure(err);
+          this.lastError = sanitizeSupabaseError(err);
         }
       }
 
@@ -1903,178 +1575,6 @@ export class SupabaseHybridVault {
     });
   }
 
-  /**
-   * Lightweight health & count probe for `alix_bot_accounts_vault` that never downloads
-   * multi-megabyte `snapshot_json` payloads during admin status checks.
-   */
-  public async probeBotAccountsSummary(
-    env: NodeJS.ProcessEnv = process.env,
-    options?: { timeoutMs?: number; retries?: number }
-  ): Promise<{
-    ok: boolean;
-    userCount: number;
-    updatedAt: number;
-    missingTable?: boolean;
-  }> {
-    const cfg = getSupabaseVaultConfig(env);
-    if (!cfg.configured) {
-      this.lastAccountsPullFailed = false;
-      return { ok: true, userCount: 0, updatedAt: 0 };
-    }
-
-    let lastErr: unknown = null;
-
-    if (cfg.dbUrl && !this.isPostgresTemporarilyBypassed(cfg)) {
-      try {
-        const pool = this.getOrCreatePool(cfg.dbUrl, Boolean(cfg.restUrl && cfg.serviceRoleKey));
-        await this.ensurePostgresSchema(pool);
-        const res = await pool.query<{
-          user_count: number;
-          updated_at: string | number;
-        }>(
-          'SELECT user_count, updated_at FROM alix_bot_accounts_vault WHERE scope = $1 LIMIT 1',
-          [cfg.scope]
-        );
-        this.pgUnreachableUntil = 0;
-        this.lastAccountsPullFailed = false;
-        this.lastError = null;
-        this.needsSqlSetup = false;
-        const row = res.rows[0];
-        const cnt = Math.max(0, Number(row?.user_count || 0));
-        this.lastKnownAccountCount = cnt;
-        return {
-          ok: true,
-          userCount: cnt,
-          updatedAt: Number(row?.updated_at || 0),
-        };
-      } catch (err) {
-        lastErr = err;
-        this.handlePostgresFailure(cfg, err);
-      }
-    }
-
-    let missingTable = false;
-    if (cfg.restUrl && cfg.serviceRoleKey) {
-      try {
-        const res = await this.restRequest<Array<{
-          user_count?: number;
-          updated_at?: number;
-        }>>(
-          cfg,
-          `alix_bot_accounts_vault?scope=eq.${encodeURIComponent(cfg.scope)}&select=user_count,updated_at&limit=1`,
-          { method: 'GET' },
-          { timeoutMs: options?.timeoutMs ?? 8_000, retries: options?.retries ?? 1 }
-        );
-        if (res.ok) {
-          this.lastAccountsPullFailed = false;
-          this.lastError = null;
-          const row = Array.isArray(res.data) ? res.data[0] : null;
-          const cnt = Math.max(0, Number(row?.user_count || 0));
-          this.lastKnownAccountCount = cnt;
-          return {
-            ok: true,
-            userCount: cnt,
-            updatedAt: Number(row?.updated_at || 0),
-          };
-        }
-        if (res.missingTable) {
-          missingTable = true;
-          this.needsSqlSetup = true;
-        }
-        lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-
-    this.lastAccountsPullFailed = true;
-    this.lastError = sanitizeSupabaseError(lastErr);
-    return { ok: false, userCount: 0, updatedAt: 0, missingTable };
-  }
-
-  /**
-   * Lightweight health probe for `alix_bot_state` (selects only `state_key,updated_at`,
-   * never downloading encrypted `payload_enc` command/setting blobs during admin status checks).
-   */
-  public async probeBotStateSummary(
-    env: NodeJS.ProcessEnv = process.env,
-    options?: { timeoutMs?: number; retries?: number }
-  ): Promise<{ ok: boolean; tableReady: boolean; missingTable?: boolean }> {
-    const cfg = getSupabaseVaultConfig(env);
-    if (!cfg.configured) {
-      return { ok: true, tableReady: false };
-    }
-
-    let lastErr: unknown = null;
-    if (cfg.dbUrl && !this.isPostgresTemporarilyBypassed(cfg)) {
-      try {
-        const pool = this.getOrCreatePool(cfg.dbUrl, Boolean(cfg.restUrl && cfg.serviceRoleKey));
-        await this.ensurePostgresSchema(pool);
-        await pool.query('SELECT state_key FROM alix_bot_state WHERE scope = $1 LIMIT 1', [cfg.scope]);
-        this.pgUnreachableUntil = 0;
-        this.incrementalStoreReady = true;
-        this.needsSqlSetup = false;
-        return { ok: true, tableReady: true };
-      } catch (err) {
-        lastErr = err;
-        this.handlePostgresFailure(cfg, err);
-      }
-    }
-
-    if (cfg.restUrl && cfg.serviceRoleKey) {
-      try {
-        const reqOpts = { timeoutMs: options?.timeoutMs ?? 5_000, retries: options?.retries ?? 1 };
-        if (!this.useFallbackForState) {
-          const res = await this.restRequest<Array<{ state_key?: string; updated_at?: number }>>(
-            cfg,
-            `alix_bot_state?scope=eq.${encodeURIComponent(cfg.scope)}&select=state_key,updated_at&limit=5`,
-            { method: 'GET' },
-            reqOpts
-          );
-          if (res.ok) {
-            this.incrementalStoreReady = true;
-            this.needsSqlSetup = false;
-            return { ok: true, tableReady: true };
-          }
-          if (res.missingTable) {
-            this.useFallbackForState = true;
-          } else {
-            lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
-          }
-        }
-
-        if (this.useFallbackForState) {
-          const statePrefix = buildFallbackStateScopePrefix(cfg.scope);
-          const fbRes = await this.restRequest<Array<{ scope?: string; updated_at?: number }>>(
-            cfg,
-            `alix_bot_accounts_vault?scope=like.${encodeURIComponent(`${statePrefix}*`)}&select=scope,updated_at&limit=5`,
-            { method: 'GET' },
-            reqOpts
-          );
-          if (fbRes.ok) {
-            this.incrementalStoreReady = true;
-            this.incrementalFallbackActive = true;
-            this.needsSqlSetup = false;
-            return { ok: true, tableReady: true };
-          }
-          if (fbRes.missingTable) {
-            this.incrementalStoreReady = false;
-            this.needsSqlSetup = true;
-            return { ok: true, tableReady: false, missingTable: true };
-          }
-          lastErr = new Error(fbRes.errorText || `Supabase REST HTTP ${fbRes.status}`);
-        }
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-
-    if (lastErr) {
-      this.lastError = sanitizeSupabaseError(lastErr);
-    }
-    return { ok: false, tableReady: false };
-  }
-
   public async testConnection(env: NodeJS.ProcessEnv = process.env): Promise<SupabaseHealthProbeResult> {
     const cfg = getSupabaseVaultConfig(env);
     if (!cfg.configured) {
@@ -2085,56 +1585,107 @@ export class SupabaseHybridVault {
         tablesReady: false,
         setupSql: null,
         lastError:
-          'Set SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_DB_URL) in Heroku Config Vars or save them below.',
+          'Set SUPABASE_DB_URL (or DATABASE_URL) and/or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY in Heroku Config Vars.',
       };
     }
 
     const startedAt = Date.now();
-    this.needsSqlSetup = false;
+    let connected = false;
+    let probeErr: unknown = null;
 
-    // Fast bounded health probe (<11s worst-case, <300ms normal): never downloads heavy payload_enc
-    // or snapshot_json columns so /api/admin/supabase/config never hits Heroku's 30s H12 wall.
-    const accountsRes = await this.probeBotAccountsSummary(env, { timeoutMs: 5_000, retries: 1 });
-    const accountsError = !accountsRes.ok ? this.lastError : null;
-    const [serversSettled, stateSettled] = await Promise.allSettled([
-      this.pullClusterServers(env, { timeoutMs: 5_000, retries: 1 }),
-      this.probeBotStateSummary(env, { timeoutMs: 5_000, retries: 1 }),
-      this.refreshIncrementalSessionCount(env, { timeoutMs: 4_000, retries: 0 }),
-    ]);
-
-    const serversRes =
-      serversSettled.status === 'fulfilled'
-        ? serversSettled.value
-        : { ok: false, state: null, missingTable: false };
-
-    let missingTable = Boolean(accountsRes.missingTable || serversRes.missingTable);
-    let stateOk = true;
-    if (stateSettled.status === 'fulfilled') {
-      if (stateSettled.value.missingTable || (!stateSettled.value.tableReady && this.needsSqlSetup)) {
-        missingTable = true;
+    if (this.shouldUsePostgres(cfg)) {
+      try {
+        const pool = this.getOrCreatePool(cfg.dbUrl!);
+        await this.ensurePostgresSchema(pool);
+        const [accRes, srvRes] = await Promise.all([
+          pool.query<{ user_count: number }>(
+            'SELECT user_count FROM alix_bot_accounts_vault WHERE scope = $1 LIMIT 1',
+            [cfg.scope]
+          ),
+          pool.query<{ worker_urls_json: string }>(
+            'SELECT worker_urls_json FROM alix_cluster_servers WHERE scope = $1 LIMIT 1',
+            [cfg.scope]
+          ),
+        ]);
+        if (accRes.rows[0] && Number.isFinite(Number(accRes.rows[0].user_count))) {
+          this.lastKnownAccountCount = Number(accRes.rows[0].user_count);
+        }
+        if (srvRes.rows[0]?.worker_urls_json) {
+          try {
+            const arr = JSON.parse(srvRes.rows[0].worker_urls_json);
+            if (Array.isArray(arr)) this.lastKnownServerCount = normalizeServerUrlsList(arr).length;
+          } catch {}
+        }
+        this.lastAccountsPullFailed = false;
+        this.lastClusterPullFailed = false;
+        this.lastError = null;
+        this.needsSqlSetup = false;
+        connected = true;
+      } catch (err) {
+        probeErr = err;
+        this.notePostgresFailure(err);
+        this.lastError = sanitizeSupabaseError(err);
       }
-      if (!stateSettled.value.ok) {
-        stateOk = false;
-      }
-    } else {
-      stateOk = false;
     }
 
-    this.needsSqlSetup = missingTable;
+    if (!connected && cfg.restUrl && cfg.serviceRoleKey) {
+      try {
+        const [accRes, srvRes] = await Promise.all([
+          this.restRequest<Array<{ user_count?: number }>>(
+            cfg,
+            `alix_bot_accounts_vault?scope=eq.${encodeURIComponent(cfg.scope)}&select=user_count&limit=1`,
+            { method: 'GET' }
+          ),
+          this.restRequest<Array<{ worker_urls_json?: string }>>(
+            cfg,
+            `alix_cluster_servers?scope=eq.${encodeURIComponent(cfg.scope)}&select=worker_urls_json&limit=1`,
+            { method: 'GET' }
+          ),
+        ]);
+        if (accRes.ok) {
+          const row = Array.isArray(accRes.data) ? accRes.data[0] : null;
+          if (row && Number.isFinite(Number(row.user_count))) {
+            this.lastKnownAccountCount = Number(row.user_count);
+          }
+          if (srvRes.ok) {
+            const srvRow = Array.isArray(srvRes.data) ? srvRes.data[0] : null;
+            if (srvRow?.worker_urls_json) {
+              try {
+                const arr = JSON.parse(srvRow.worker_urls_json);
+                if (Array.isArray(arr)) this.lastKnownServerCount = normalizeServerUrlsList(arr).length;
+              } catch {}
+            }
+          }
+          this.lastAccountsPullFailed = false;
+          this.lastClusterPullFailed = !srvRes.ok;
+          this.lastError = null;
+          this.needsSqlSetup = false;
+          connected = true;
+        } else {
+          if (accRes.missingTable) {
+            this.needsSqlSetup = true;
+          }
+          probeErr = new Error(accRes.errorText || `Supabase REST HTTP ${accRes.status}`);
+        }
+      } catch (err) {
+        probeErr = err;
+      }
+    }
+
+    if (!connected) {
+      this.lastAccountsPullFailed = true;
+      this.lastClusterPullFailed = true;
+      this.lastError = sanitizeSupabaseError(probeErr);
+    }
+
     const latencyMs = Date.now() - startedAt;
-    const connected = Boolean(accountsRes.ok && serversRes.ok);
-    if (connected && !missingTable && stateOk) {
-      this.lastError = null;
-    } else if (!connected && !this.lastError && accountsError) {
-      this.lastError = accountsError;
-    }
 
     return {
       ...this.getStatus(env),
       connected,
       latencyMs,
-      accountCount: accountsRes.ok ? accountsRes.userCount : this.lastKnownAccountCount,
-      serverCount: serversRes.ok && serversRes.state ? serversRes.state.workerUrls.length : this.lastKnownServerCount,
+      accountCount: this.lastKnownAccountCount,
+      serverCount: this.lastKnownServerCount,
       tablesReady: connected && !this.needsSqlSetup,
       setupSql: SUPABASE_SETUP_SQL,
     };
@@ -2148,7 +1699,7 @@ export class SupabaseHybridVault {
     await this.closePool().catch(() => {});
     this.schemaReady = false;
     this.schemaPromise = null;
-    this.pgUnreachableUntil = 0;
+    this.pgDisabledUntil = 0;
     this.useFallbackForSessions = false;
     this.useFallbackForState = false;
     this.incrementalFallbackActive = false;
@@ -2166,95 +1717,50 @@ export class SupabaseHybridVault {
     this.incrementalSessionCount = 0;
   }
 
-  public async refreshIncrementalSessionCount(
-    env: NodeJS.ProcessEnv = process.env,
-    options?: { timeoutMs?: number; retries?: number }
-  ): Promise<number> {
+  public async refreshIncrementalSessionCount(env: NodeJS.ProcessEnv = process.env): Promise<number> {
     const cfg = getSupabaseVaultConfig(env);
     if (!cfg.configured) return 0;
 
-    if (cfg.dbUrl && !this.isPostgresTemporarilyBypassed(cfg)) {
+    if (this.shouldUsePostgres(cfg)) {
       try {
-        const pool = this.getOrCreatePool(cfg.dbUrl, Boolean(cfg.restUrl && cfg.serviceRoleKey));
+        const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
         const res = await pool.query<{ cnt: string | number }>(
           'SELECT COUNT(*)::int AS cnt FROM alix_wa_sessions WHERE scope = $1',
           [cfg.scope]
         );
-        this.pgUnreachableUntil = 0;
         const cnt = Number(res.rows[0]?.cnt || 0);
         if (cnt > this.incrementalSessionCount) {
           this.incrementalSessionCount = cnt;
         }
         return Math.max(cnt, this.incrementalSessionCount);
       } catch (err) {
-        this.handlePostgresFailure(cfg, err);
+        this.notePostgresFailure(err);
       }
     }
 
     if (cfg.restUrl && cfg.serviceRoleKey && !this.useFallbackForSessions) {
-      const url = `${cfg.restUrl}/rest/v1/alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&select=phone`;
-      const timeoutMs = Math.max(2_000, options?.timeoutMs ?? 8_000);
-      const maxRetries = options?.retries ?? 1;
-      const useNativeSocket = globalThis.fetch === NATIVE_FETCH_REF;
-
-      const tryCountHeader = async (method: 'HEAD' | 'GET', prefer: 'count=exact' | 'count=planned'): Promise<number | null> => {
-        const headers = buildSupabaseRestHeaders(cfg.serviceRoleKey!, {
-          Prefer: prefer,
-          ...(method === 'GET' ? { Range: '0-0' } : {}),
+      try {
+        const url = `${cfg.restUrl}/rest/v1/alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&select=phone`;
+        const res = await fetch(url, {
+          method: 'HEAD',
+          headers: {
+            apikey: cfg.serviceRoleKey,
+            Authorization: `Bearer ${cfg.serviceRoleKey}`,
+            Prefer: 'count=exact',
+          },
+          signal: AbortSignal.timeout(8000),
         });
-        let ok = false;
-        let range = '';
-        if (useNativeSocket) {
-          const nativeRes = await this.nativeHttpRequest(url, method, headers, undefined, timeoutMs);
-          ok = nativeRes.ok;
-          range = nativeRes.headers['content-range'] || '';
-        } else {
-          const res = await fetch(url, {
-            method,
-            headers,
-            signal: AbortSignal.timeout(timeoutMs),
-          });
-          ok = res.ok;
-          range = res.headers.get('content-range') || '';
-        }
-        if (ok) {
-          this.lastError = null;
-        }
+        const range = res.headers.get('content-range') || '';
         const slashIdx = range.indexOf('/');
         if (slashIdx !== -1) {
           const total = parseInt(range.slice(slashIdx + 1), 10);
           if (Number.isFinite(total) && total >= 0) {
-            return total;
-          }
-        }
-        return null;
-      };
-
-      for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        try {
-          const total = await tryCountHeader('HEAD', 'count=exact');
-          if (total !== null) {
             this.incrementalSessionCount = Math.max(total, this.incrementalSessionCount);
             return this.incrementalSessionCount;
           }
-          break;
-        } catch (err) {
-          if (attempt < maxRetries && this.isTransientFetchError(err)) {
-            await new Promise((resolve) => setTimeout(resolve, 200));
-            continue;
-          }
-          // Fall back cleanly to instant planner estimate if exact count timed out on huge tables
-          try {
-            const plannedTotal = await tryCountHeader('GET', 'count=planned');
-            if (plannedTotal !== null) {
-              this.incrementalSessionCount = Math.max(plannedTotal, this.incrementalSessionCount);
-              return this.incrementalSessionCount;
-            }
-          } catch {}
-          break;
         }
-      }
+      } catch {}
     }
 
     return this.incrementalSessionCount;
@@ -2321,9 +1827,9 @@ export class SupabaseHybridVault {
     let syncedNew = 0;
     let failedCount = 0;
 
-    if (cfg.dbUrl && !this.isPostgresTemporarilyBypassed(cfg)) {
+    if (this.shouldUsePostgres(cfg)) {
       try {
-        const pool = this.getOrCreatePool(cfg.dbUrl, Boolean(cfg.restUrl && cfg.serviceRoleKey));
+        const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
         const client = await pool.connect();
         try {
@@ -2356,7 +1862,6 @@ export class SupabaseHybridVault {
             }
             syncedNew += slice.length;
           }
-          this.pgUnreachableUntil = 0;
           this.incrementalStoreReady = true;
           this.lastIncrementalSyncAt = now;
           this.lastError = null;
@@ -2365,7 +1870,8 @@ export class SupabaseHybridVault {
           client.release();
         }
       } catch (err) {
-        this.handlePostgresFailure(cfg, err);
+        this.notePostgresFailure(err);
+        this.lastError = sanitizeSupabaseError(err);
       }
     }
 
@@ -2488,9 +1994,9 @@ export class SupabaseHybridVault {
     const now = Date.now();
     let lastErr: unknown = null;
 
-    if (cfg.dbUrl && !this.isPostgresTemporarilyBypassed(cfg)) {
+    if (this.shouldUsePostgres(cfg)) {
       try {
-        const pool = this.getOrCreatePool(cfg.dbUrl, Boolean(cfg.restUrl && cfg.serviceRoleKey));
+        const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
         await pool.query(
           `INSERT INTO alix_wa_sessions (scope, node_scope, phone, role, user_jid, payload_enc, updated_at)
@@ -2502,7 +2008,6 @@ export class SupabaseHybridVault {
              updated_at = EXCLUDED.updated_at`,
           [cfg.scope, nodeScope, cleanPhone, payloadObj.role, payloadObj.userJid, payloadEnc, now]
         );
-        this.pgUnreachableUntil = 0;
         this.lastSessionHashes.set(cacheKey, contentHash);
         this.trackNodeSessionPhone(nodeScope, cleanPhone, true);
         this.incrementalStoreReady = true;
@@ -2511,7 +2016,8 @@ export class SupabaseHybridVault {
         return true;
       } catch (err) {
         lastErr = err;
-        this.handlePostgresFailure(cfg, err);
+        this.notePostgresFailure(err);
+        this.lastError = sanitizeSupabaseError(err);
       }
     }
 
@@ -2607,22 +2113,23 @@ export class SupabaseHybridVault {
     this.lastSessionHashes.delete(cacheKey);
     let lastErr: unknown = null;
 
-    if (cfg.dbUrl && !this.isPostgresTemporarilyBypassed(cfg)) {
+    if (this.shouldUsePostgres(cfg)) {
       try {
-        const pool = this.getOrCreatePool(cfg.dbUrl, Boolean(cfg.restUrl && cfg.serviceRoleKey));
+        const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
         await pool.query(
           'DELETE FROM alix_wa_sessions WHERE scope = $1 AND node_scope = $2 AND phone = $3',
           [cfg.scope, nodeScope, cleanPhone]
         );
-        this.pgUnreachableUntil = 0;
         this.trackNodeSessionPhone(nodeScope, cleanPhone, false);
         this.incrementalStoreReady = true;
         this.lastIncrementalSyncAt = Date.now();
+        this.lastError = null;
         return true;
       } catch (err) {
         lastErr = err;
-        this.handlePostgresFailure(cfg, err);
+        this.notePostgresFailure(err);
+        this.lastError = sanitizeSupabaseError(err);
       }
     }
 
@@ -2790,9 +2297,9 @@ export class SupabaseHybridVault {
 
     let lastErr: unknown = null;
 
-    if (cfg.dbUrl && !this.isPostgresTemporarilyBypassed(cfg)) {
+    if (this.shouldUsePostgres(cfg)) {
       try {
-        const pool = this.getOrCreatePool(cfg.dbUrl, Boolean(cfg.restUrl && cfg.serviceRoleKey));
+        const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
         const res = await pool.query<{
           phone: string;
@@ -2804,21 +2311,20 @@ export class SupabaseHybridVault {
           'SELECT phone, role, user_jid, payload_enc, updated_at FROM alix_wa_sessions WHERE scope = $1 AND node_scope = $2 ORDER BY updated_at DESC',
           [cfg.scope, nodeScope]
         );
-        this.pgUnreachableUntil = 0;
         const parsed = decodeRows(res.rows);
         return finalizeDecodedSessions(parsed, false);
       } catch (err) {
         lastErr = err;
-        this.handlePostgresFailure(cfg, err);
+        this.notePostgresFailure(err);
+        this.lastError = sanitizeSupabaseError(err);
       }
     }
 
     if (cfg.restUrl && cfg.serviceRoleKey) {
       try {
         if (!this.useFallbackForSessions) {
-          // Paginated loop (starts at 1,000 rows/page and drops adaptively to 100 rows/page on
-          // timeout so 1,000+ paired sessions ALL restore cleanly on 512MB Heroku dynos)
-          let pageSize = 1000;
+          // Paginated loop (1,000 rows per page) so 1,000+ / 5,000+ paired sessions ALL restore cleanly
+          const PAGE_SIZE = 1000;
           const allRestRows: Array<{
             phone?: string;
             role?: string;
@@ -2829,44 +2335,27 @@ export class SupabaseHybridVault {
           let offset = 0;
           let restOk = true;
           while (true) {
-            let res: {
-              ok: boolean;
-              status: number;
-              data: Array<{
+            const res = await this.restRequest<
+              Array<{
                 phone?: string;
                 role?: string;
                 user_jid?: string;
                 payload_enc?: string;
                 updated_at?: number;
-              }> | null;
-              missingTable: boolean;
-              errorText: string;
-            };
-            try {
-              res = await this.restRequest(
-                cfg,
-                `alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&node_scope=eq.${encodeURIComponent(nodeScope)}&select=phone,role,user_jid,payload_enc,updated_at&order=updated_at.desc&limit=${pageSize}&offset=${offset}`,
-                {
-                  method: 'GET',
-                  headers: {
-                    Range: `${offset}-${offset + pageSize - 1}`,
-                  },
+              }>
+            >(
+              cfg,
+              `alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&node_scope=eq.${encodeURIComponent(nodeScope)}&select=phone,role,user_jid,payload_enc,updated_at&order=updated_at.desc&limit=${PAGE_SIZE}&offset=${offset}`,
+              {
+                method: 'GET',
+                headers: {
+                  Range: `${offset}-${offset + PAGE_SIZE - 1}`,
                 },
-                { timeoutMs: pageSize > 100 ? 30_000 : 25_000, retries: pageSize > 100 ? 0 : 1 }
-              );
-            } catch (pageErr) {
-              if (pageSize > 100 && this.isTransientFetchError(pageErr)) {
-                pageSize = 100;
-                continue;
               }
-              throw pageErr;
-            }
+            );
             if (!res.ok) {
               if (res.missingTable) {
                 this.useFallbackForSessions = true;
-              } else if (pageSize > 100 && (res.status === 0 || res.status >= 500)) {
-                pageSize = 100;
-                continue;
               } else {
                 lastErr = new Error(res.errorText || `Supabase REST HTTP ${res.status}`);
               }
@@ -2875,10 +2364,10 @@ export class SupabaseHybridVault {
             }
             const page = Array.isArray(res.data) ? res.data : [];
             allRestRows.push(...page);
-            if (page.length < pageSize || offset >= 20_000) {
+            if (page.length < PAGE_SIZE || offset >= 20_000) {
               break;
             }
-            offset += pageSize;
+            offset += PAGE_SIZE;
           }
           if (restOk) {
             const parsed = decodeRows(allRestRows);
@@ -2887,7 +2376,7 @@ export class SupabaseHybridVault {
         }
 
         if (this.useFallbackForSessions) {
-          let pageSize = 1000;
+          const PAGE_SIZE = 1000;
           const prefix = buildFallbackSessionScopePrefix(cfg.scope, nodeScope);
           const allFbRows: Array<{
             scope?: string;
@@ -2897,37 +2386,23 @@ export class SupabaseHybridVault {
           }> = [];
           let offset = 0;
           while (true) {
-            let fbRes: {
-              ok: boolean;
-              status: number;
-              data: Array<{
+            const fbRes = await this.restRequest<
+              Array<{
                 scope?: string;
                 snapshot_json?: string;
                 user_count?: number;
                 updated_at?: number;
-              }> | null;
-              missingTable: boolean;
-              errorText: string;
-            };
-            try {
-              fbRes = await this.restRequest(
-                cfg,
-                `alix_bot_accounts_vault?scope=like.${encodeURIComponent(`${prefix}*`)}&select=scope,snapshot_json,user_count,updated_at&limit=${pageSize}&offset=${offset}`,
-                {
-                  method: 'GET',
-                  headers: {
-                    Range: `${offset}-${offset + pageSize - 1}`,
-                  },
+              }>
+            >(
+              cfg,
+              `alix_bot_accounts_vault?scope=like.${encodeURIComponent(`${prefix}*`)}&select=scope,snapshot_json,user_count,updated_at&limit=${PAGE_SIZE}&offset=${offset}`,
+              {
+                method: 'GET',
+                headers: {
+                  Range: `${offset}-${offset + PAGE_SIZE - 1}`,
                 },
-                { timeoutMs: pageSize > 100 ? 30_000 : 25_000, retries: pageSize > 100 ? 0 : 1 }
-              );
-            } catch (pageErr) {
-              if (pageSize > 100 && this.isTransientFetchError(pageErr)) {
-                pageSize = 100;
-                continue;
               }
-              throw pageErr;
-            }
+            );
             if (!fbRes.ok) {
               if (fbRes.missingTable) {
                 this.incrementalStoreReady = false;
@@ -2935,17 +2410,13 @@ export class SupabaseHybridVault {
                 this.lastSessionsPullFailed = false;
                 return { ok: true, tableReady: false, sessions: {}, primaryPhone: null };
               }
-              if (pageSize > 100 && (fbRes.status === 0 || fbRes.status >= 500)) {
-                pageSize = 100;
-                continue;
-              }
               lastErr = new Error(fbRes.errorText || `Supabase REST HTTP ${fbRes.status}`);
               allFbRows.length = 0;
               break;
             }
             const page = Array.isArray(fbRes.data) ? fbRes.data : [];
             allFbRows.push(...page);
-            if (page.length < pageSize || offset >= 20_000) {
+            if (page.length < PAGE_SIZE || offset >= 20_000) {
               const mapped = allFbRows
                 .filter((r) => typeof r.scope === 'string' && r.scope.startsWith(prefix))
                 .map((r) => ({
@@ -2957,7 +2428,7 @@ export class SupabaseHybridVault {
               const parsed = decodeRows(mapped);
               return finalizeDecodedSessions(parsed, true);
             }
-            offset += pageSize;
+            offset += PAGE_SIZE;
           }
         }
       } catch (err) {
@@ -2996,9 +2467,9 @@ export class SupabaseHybridVault {
     const now = Date.now();
     let lastErr: unknown = null;
 
-    if (cfg.dbUrl && !this.isPostgresTemporarilyBypassed(cfg)) {
+    if (this.shouldUsePostgres(cfg)) {
       try {
-        const pool = this.getOrCreatePool(cfg.dbUrl, Boolean(cfg.restUrl && cfg.serviceRoleKey));
+        const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
         await pool.query(
           `INSERT INTO alix_bot_state (scope, state_key, payload_enc, updated_at)
@@ -3008,16 +2479,15 @@ export class SupabaseHybridVault {
              updated_at = EXCLUDED.updated_at`,
           [cfg.scope, stateKey, payloadEnc, now]
         );
-        this.pgUnreachableUntil = 0;
         this.lastStateHashes.set(cacheKey, hash);
         this.incrementalStoreReady = true;
         this.lastIncrementalSyncAt = now;
         this.lastError = null;
-        this.needsSqlSetup = false;
         return true;
       } catch (err) {
         lastErr = err;
-        this.handlePostgresFailure(cfg, err);
+        this.notePostgresFailure(err);
+        this.lastError = sanitizeSupabaseError(err);
       }
     }
 
@@ -3197,21 +2667,21 @@ export class SupabaseHybridVault {
 
     let lastErr: unknown = null;
 
-    if (cfg.dbUrl && !this.isPostgresTemporarilyBypassed(cfg)) {
+    if (this.shouldUsePostgres(cfg)) {
       try {
-        const pool = this.getOrCreatePool(cfg.dbUrl, Boolean(cfg.restUrl && cfg.serviceRoleKey));
+        const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
         const res = await pool.query<{
           state_key: string;
           payload_enc: string;
           updated_at: string | number;
         }>('SELECT state_key, payload_enc, updated_at FROM alix_bot_state WHERE scope = $1', [cfg.scope]);
-        this.pgUnreachableUntil = 0;
         const decoded = decodeStateRows(res.rows);
         return finalizeDecodedState(decoded, false);
       } catch (err) {
         lastErr = err;
-        this.handlePostgresFailure(cfg, err);
+        this.notePostgresFailure(err);
+        this.lastError = sanitizeSupabaseError(err);
       }
     }
 
@@ -3307,6 +2777,7 @@ export class SupabaseHybridVault {
     const cfg = getSupabaseVaultConfig(env);
     return {
       configured: cfg.configured,
+      connected: Boolean(cfg.configured && !this.lastError && !this.didLastPullFail()),
       mode: cfg.mode,
       scope: cfg.scope,
       hostLabel: cfg.hostLabel,

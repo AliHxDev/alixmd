@@ -35,7 +35,6 @@ interface BotSettingsProps {
   onSaveSetting: (key: string, value: string) => Promise<void>;
   onSaveBatchSettings?: (settings: Record<string, string>) => Promise<void>;
   onRefresh: () => void;
-  onCloudSyncRefresh?: () => void;
   token: string;
 }
 
@@ -43,7 +42,6 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
   onSaveSetting,
   onSaveBatchSettings,
   onRefresh,
-  onCloudSyncRefresh,
   token,
 }) => {
   const [settings, setSettings] = useState<Record<string, string>>({
@@ -431,7 +429,7 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
         </div>
       )}
 
-      <SupabaseConfigCard token={token} onConfigured={onCloudSyncRefresh || onRefresh} />
+      <SupabaseConfigCard token={token} onConfigured={onRefresh} />
 
       <form onSubmit={handleSaveAll} noValidate className="space-y-6">
         {/* Section 1: Identity & Triggers */}

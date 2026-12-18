@@ -570,12 +570,13 @@ Confirm karne ke liye neeche *Yes* aur cancel karne ke liye *No* button dabayein
 }
 
 // ─────────────────────────────────────────────────────────────
-// SUBCOMMAND: mykey / camkey
+// SUBCOMMAND: mykey / camkey / settoken key
 // ─────────────────────────────────────────────────────────────
 async function handleMyKey(sock, msg, args, context) {
   const senderNumber = extractSenderNumber(msg, context);
   const prefix = context?.prefix || '.';
   const botName = context?.botName || 'Bot';
+  const websiteUrl = getApiBaseUrl();
 
   await reactSafe(context, '⏳');
 
@@ -604,11 +605,14 @@ async function handleMyKey(sock, msg, args, context) {
 🔑 *Private Access Key:* \`${accessKey}\`
 ${syncStatus}
 🔗 *Links Found:* ${totalLinks}
+🌐 *Website:* ${websiteUrl}
 
 *Website par links claim karne ka tareeqa:*
-1️⃣ Website par sign in karein
-2️⃣ *Link WhatsApp Bot* button kholein
-3️⃣ Upar wala *Number* aur *Private Access Key* daal kar *Verify & Claim* dabayein`;
+1️⃣ Neeche *Open Website* button se website khol kar sign in karein
+2️⃣ *Link WhatsApp Bot* button dabayein
+3️⃣ Upar wala *Number* aur *Private Access Key* copy karke *Verify & Claim* karein
+
+📋 Links dekhne ke liye: *${prefix}cammylinks*`;
 
     return await sendButtonsSafe(context, {
       title: '🔐 YOUR PRIVATE WHATSAPP VAULT KEY',
@@ -617,7 +621,7 @@ ${syncStatus}
       buttons: [
         { type: 'copy', displayText: '📋 Copy Number', copyCode: senderNumber },
         { type: 'copy', displayText: '🔑 Copy Key', copyCode: accessKey },
-        { type: 'reply', displayText: '📋 My Links', id: `${prefix}camtrack mylinks` }
+        { type: 'url', displayText: '🌐 Open Website', url: websiteUrl }
       ]
     });
   } catch (err) {

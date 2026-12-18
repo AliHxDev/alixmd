@@ -55,7 +55,6 @@ import {
   setRuntimeSessionBridge,
   setOnGroupStoreMutatedListener,
   reloadRuntimeDatabaseFromBridge,
-  reloadRuntimeFolderCommands,
   recordGroupActivity,
   runPassiveFolderHooks,
   runGroupParticipantsHooks,
@@ -271,14 +270,6 @@ import {
   buildWorkerNodeScope,
 } from './supabaseVault.ts';
 import {
-  buildCommandJsFileContent,
-  buildGitHubCommandRelPath,
-  isCustomSaveableCommand,
-  pullCustomCommandsFromGitHub,
-  resolveGitHubCommandsConfig,
-  writeLocalCommandFile,
-} from './githubCommandsSync.ts';
-import {
   AbsentRecoveryLimiter,
   withTimeout,
   buildCachedImageProtoPayload,
@@ -321,10 +312,6 @@ import {
   extractDecryptionFailurePeerJids,
   jidToCandidateSignalAddressKeys,
   SignalDecryptionRecovery,
-  PREOPEN_LOGIN_STALL_MS,
-  evaluatePostOpenLoginProgress,
-  resolveBoundedWelcomeWaitMs,
-  shouldTearDownUnlinkedPrimaryForRetry,
 } from '../bot/runtimeResilience.ts';
 import { botDb, type AutoJoinRecord } from './db.ts';
 import { keepAliveService, isPlaceholderUrl } from './keepAlive.ts';
@@ -1455,11 +1442,6 @@ class WhatsAppService {
   private workerVaultPushTimer: NodeJS.Timeout | null = null;
   private cloudVaultBootstrapPromise: Promise<void> = Promise.resolve();
   private cloudVaultBootstrapSettled = false;
-  private botStateBootstrapSettled = false;
-  private botStateBootstrapResolve: (() => void) | null = null;
-  private botStateBootstrapPromise: Promise<void> = new Promise<void>((resolve) => {
-    this.botStateBootstrapResolve = resolve;
-  });
   private sessionsBootstrapSettled = false;
   private sessionsBootstrapResolve: (() => void) | null = null;
   private sessionsBootstrapPromise: Promise<void> = new Promise<void>((resolve) => {
@@ -1488,7 +1470,6 @@ class WhatsAppService {
   private supabaseStateSyncTimer: NodeJS.Timeout | null = null;
   private isFlushingSupabaseState = false;
   private supabaseStateDirtyAfterFlush = false;
-  private activeSupabaseStateFlushPromise: Promise<boolean> | null = null;
   private isFlushingSupabase = false;
   private supabaseDirtyAfterFlush = false;
   private supabaseDirtyAccounts = false;
@@ -2905,13 +2886,10 @@ class WhatsAppService {
       }
 
       // 2-Incremental: Restore commands, auto-joins & this node's sessions from Lightweight Supabase Rows if present
-      let restoredCommandsOnBoot = 0;
-      let restoredAutoJoinsOnBoot = 0;
       if (sbBotStateRes?.ok) {
         if (sbBotStateRes.autoJoins?.autoJoins?.length) {
           try {
             const restoredSbAutoJoins = botDb.restoreAutoJoinPersistenceSnapshot(sbBotStateRes.autoJoins.autoJoins);
-            restoredAutoJoinsOnBoot += restoredSbAutoJoins;
             if (restoredSbAutoJoins > 0) {
               this.addLog(
                 `⚡ Restored ${restoredSbAutoJoins} auto-join rule(s) from Lightweight Supabase Store.`,
@@ -2929,35 +2907,9 @@ class WhatsAppService {
               deletedCategories: sbBotStateRes.commands.deletedCategories,
               customCategories: sbBotStateRes.commands.customCategories,
             });
-            restoredCommandsOnBoot += Array.isArray(sbBotStateRes.commands.customCommands)
-              ? sbBotStateRes.commands.customCommands.length
-              : 0;
           } catch {}
         }
       }
-
-      // Pull any missing/updated custom command plugins committed directly in GitHub commands/ folder
-      if (!sessionCloudSync.isWorkerNode() && !this.isShuttingDown) {
-        try {
-          const pulledFromGh = await this.pullAndMergeGitHubCommandsNow(4500);
-          restoredCommandsOnBoot += pulledFromGh;
-          if (pulledFromGh > 0 && isSupabaseVaultConfigured()) {
-            this.scheduleSupabaseBotStateSync(1200);
-          }
-        } catch {}
-      }
-
-      if (restoredCommandsOnBoot > 0) {
-        this.syncRestoredCommandsToDiskAndRuntime(true);
-        this.addLog(
-          `🧩 Restored ${restoredCommandsOnBoot} custom command(s) into active memory & disk cache.`,
-          'success'
-        );
-      } else if (restoredAutoJoinsOnBoot > 0) {
-        reloadRuntimeDatabaseFromBridge();
-      }
-      // Allow immediate command & bot_settings writes once initial state pull/merge finishes
-      this.markBotStateBootstrapReady();
 
       // Re-resolve Supabase node_scope AFTER foreignVault, ownerUrl & knownWorkerUrls settle on cold boot
       const mergedKnownWorkerUrlsForScope = [
@@ -3377,7 +3329,6 @@ class WhatsAppService {
               deletedCategories: localMirrorVault.deletedCategories,
               customCategories: localMirrorVault.customCategories,
             });
-            this.syncRestoredCommandsToDiskAndRuntime(true);
           }
           if (localMirrorVault?.workerVaults) {
             botDb.restoreWorkerVaultBackupsSnapshot(localMirrorVault.workerVaults);
@@ -3648,7 +3599,6 @@ class WhatsAppService {
     } catch (err: any) {
       this.addLog(`Startup session bootstrap notice: ${err?.message || err}`, 'warn');
     } finally {
-      this.markBotStateBootstrapReady();
       this.markSessionsBootstrapReady();
       this.isApplyingVaultRestore = false;
       this.cloudVaultBootstrapSettled = true;
@@ -4148,9 +4098,7 @@ class WhatsAppService {
         return;
       }
       if (preOpenDecision.action === 'retry') {
-        if (preOpenDecision.reason !== 'restart_required_515') {
-          this.primaryPreOpenLoginAttempts++;
-        }
+        this.primaryPreOpenLoginAttempts++;
         if (preOpenDecision.nextCompanionMode !== currentMode) {
           writeCompanionMode(this.sessionDir, preOpenDecision.nextCompanionMode);
         }
@@ -5714,71 +5662,6 @@ class WhatsAppService {
     }
   }
 
-  private markBotStateBootstrapReady(): void {
-    if (this.botStateBootstrapSettled) return;
-    this.botStateBootstrapSettled = true;
-    if (this.botStateBootstrapResolve) {
-      const resolveFn = this.botStateBootstrapResolve;
-      this.botStateBootstrapResolve = null;
-      resolveFn();
-    }
-  }
-
-  public async waitForBotStateBootstrap(timeoutMs = 5000): Promise<void> {
-    if (
-      (!sessionCloudSync.isConfigured() && !isSupabaseVaultConfigured()) ||
-      this.botStateBootstrapSettled ||
-      this.cloudVaultBootstrapSettled
-    ) {
-      return;
-    }
-    try {
-      await Promise.race([
-        this.botStateBootstrapPromise,
-        this.cloudVaultBootstrapPromise,
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, Math.max(200, timeoutMs));
-          if (t.unref) t.unref();
-        }),
-      ]);
-    } catch {
-      // Non-fatal
-    }
-  }
-
-  private syncRestoredCommandsToDiskAndRuntime(forceReloadFolder = false): number {
-    let written = 0;
-    try {
-      const rootDir = process.cwd();
-      const commandsBase = path.resolve(rootDir, 'commands');
-      const allCmds = botDb.getCommands();
-      for (const cmd of allCmds) {
-        if (cmd.is_js !== 1 || !cmd.source_code || !cmd.source_code.trim()) continue;
-        if (!isCustomSaveableCommand(cmd)) continue;
-        const relPath = buildGitHubCommandRelPath(cmd);
-        const absPath = path.resolve(rootDir, relPath);
-        if (!absPath.startsWith(commandsBase + path.sep)) continue;
-        const expectedCode = buildCommandJsFileContent(cmd);
-        let existingCode: string | null = null;
-        try {
-          if (fs.existsSync(absPath)) {
-            existingCode = fs.readFileSync(absPath, 'utf8');
-          }
-        } catch {}
-        if (existingCode === null || existingCode.trim() !== expectedCode.trim()) {
-          if (writeLocalCommandFile(relPath, expectedCode, rootDir)) {
-            written++;
-          }
-        }
-      }
-      if (written > 0 || forceReloadFolder) {
-        reloadRuntimeFolderCommands();
-      }
-      reloadRuntimeDatabaseFromBridge();
-    } catch {}
-    return written;
-  }
-
   public async waitForCloudVaultBootstrap(timeoutMs = 5000): Promise<void> {
     if ((!sessionCloudSync.isConfigured() && !isSupabaseVaultConfigured()) || this.cloudVaultBootstrapSettled) {
       return;
@@ -5916,48 +5799,14 @@ class WhatsAppService {
     if (this.supabaseStateSyncTimer.unref) this.supabaseStateSyncTimer.unref();
   }
 
-  public async pullAndMergeGitHubCommandsNow(timeoutMs = 5000): Promise<number> {
-    if (this.isShuttingDown || sessionCloudSync.isWorkerNode()) return 0;
-    const settings = botDb.getSettings();
-    const ghCfg = resolveGitHubCommandsConfig(settings, process.env);
-    if (!ghCfg.configured || !ghCfg.enabled) return 0;
-
-    const snap = botDb.getCommandPersistenceSnapshot();
-    const pullRes = await pullCustomCommandsFromGitHub({
-      settings,
-      env: process.env,
-      rootDir: process.cwd(),
-      existingCommands: botDb.getCommands(),
-      deletedCustomNames: snap.deletedCustomCommands.map((d) => d.name),
-      deletedBuiltInNames: snap.deletedBuiltInCommands,
-      writeLocalDisk: true,
-      timeoutMs,
-    }).catch(() => null);
-
-    if (!pullRes?.pulledCommands?.length) {
-      return 0;
-    }
-
-    botDb.restoreCommandPersistenceSnapshot(
-      { customCommands: pullRes.pulledCommands },
-      { replaceCustomCommands: false }
-    );
-    this.syncRestoredCommandsToDiskAndRuntime(true);
-    this.addLog(
-      `🔄 Restored ${pullRes.pulledCommands.length} custom command(s) from GitHub ${pullRes.repo || 'commands/'} (${pullRes.branch}).`,
-      'success'
-    );
-    return pullRes.pulledCommands.length;
-  }
-
   public async flushSupabaseBotStateNow(): Promise<boolean> {
     if (!isSupabaseVaultConfigured() || this.isApplyingVaultRestore || sessionCloudSync.isWorkerNode()) {
       return false;
     }
     if (!this.isShuttingDown) {
-      await this.waitForBotStateBootstrap(5000);
+      await this.waitForCloudVaultBootstrap(5000);
     }
-    if (!this.botStateBootstrapSettled && !this.cloudVaultBootstrapSettled && !this.isResetting) {
+    if (!this.cloudVaultBootstrapSettled && !this.isResetting) {
       this.lastSupabaseStateWriteFailed = true;
       if (!this.isShuttingDown) {
         this.scheduleSupabaseBotStateSync(1200);
@@ -5966,69 +5815,96 @@ class WhatsAppService {
     }
     if (this.isFlushingSupabaseState) {
       this.supabaseStateDirtyAfterFlush = true;
-      if (this.activeSupabaseStateFlushPromise) {
-        try {
-          await this.activeSupabaseStateFlushPromise;
-        } catch {}
-      }
-      if (this.isFlushingSupabaseState || this.isShuttingDown) {
-        return false;
-      }
+      return false;
     }
-
     this.isFlushingSupabaseState = true;
     this.supabaseStateDirtyAfterFlush = false;
+    try {
+      const settingsSnap = this.buildSettingsVaultSnapshot();
+      const leanSettings = { ...settingsSnap.botSettings };
+      delete leanSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
+      const cmdSnap = botDb.getCommandPersistenceSnapshot();
+      const autoJoins = botDb.getAutoJoinPersistenceSnapshot();
 
-    const runStateFlush = async (): Promise<boolean> => {
-      try {
-        const settingsSnap = this.buildSettingsVaultSnapshot();
-        const leanSettings = { ...settingsSnap.botSettings };
-        delete leanSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
-        const cmdSnap = botDb.getCommandPersistenceSnapshot();
-        const autoJoins = botDb.getAutoJoinPersistenceSnapshot();
+      const ok1 = await supabaseVault.upsertBotStateRow('bot_settings', {
+        botSettings: leanSettings,
+        settingTimestamps: settingsSnap.settingTimestamps,
+        ownerUrl: settingsSnap.ownerUrl || null,
+        ownerAppName: settingsSnap.ownerAppName || null,
+        knownWorkerUrls: settingsSnap.knownWorkerUrls || [],
+        updatedAt: Date.now(),
+      });
+      const ok2 = await supabaseVault.upsertBotStateRow('commands_snapshot', {
+        customCommands: cmdSnap.customCommands,
+        deletedBuiltInCommands: cmdSnap.deletedBuiltInCommands,
+        deletedCustomCommands: cmdSnap.deletedCustomCommands,
+        deletedCategories: cmdSnap.deletedCategories,
+        customCategories: cmdSnap.customCategories,
+        updatedAt: Date.now(),
+      });
+      const ok3 = await supabaseVault.upsertBotStateRow('auto_joins', {
+        autoJoins,
+        updatedAt: Date.now(),
+      });
+      const allOk = Boolean(ok1 && ok2 && ok3);
+      this.lastSupabaseStateWriteFailed = !allOk;
+      if (allOk) {
+        this.hasPendingAdminMutation = false;
+      }
+      return allOk;
+    } catch {
+      this.lastSupabaseStateWriteFailed = true;
+      return false;
+    } finally {
+      this.isFlushingSupabaseState = false;
+      if (this.supabaseStateDirtyAfterFlush && !this.isShuttingDown) {
+        this.supabaseStateDirtyAfterFlush = false;
+        this.scheduleSupabaseBotStateSync(1000);
+      }
+    }
+  }
 
-        const ok1 = await supabaseVault.upsertBotStateRow('bot_settings', {
-          botSettings: leanSettings,
-          settingTimestamps: settingsSnap.settingTimestamps,
-          ownerUrl: settingsSnap.ownerUrl || null,
-          ownerAppName: settingsSnap.ownerAppName || null,
-          knownWorkerUrls: settingsSnap.knownWorkerUrls || [],
-          updatedAt: Date.now(),
-        });
-        const ok2 = await supabaseVault.upsertBotStateRow('commands_snapshot', {
+  /**
+   * Immediately persists custom/built-in commands & categories to Supabase (`commands_snapshot`)
+   * without blocking behind session uploads or aborting on bootstrap settlement.
+   */
+  public async syncCommandsToSupabaseNow(timeoutMs = 5000): Promise<boolean> {
+    if (!isSupabaseVaultConfigured() || this.isShuttingDown || sessionCloudSync.isWorkerNode()) {
+      return false;
+    }
+    this.hasPendingAdminMutation = true;
+    const doSync = async (): Promise<boolean> => {
+      if (!this.cloudVaultBootstrapSettled && !this.isShuttingDown) {
+        await this.waitForCloudVaultBootstrap(1200).catch(() => {});
+      }
+      const cmdSnap = botDb.getCommandPersistenceSnapshot();
+      const ok = await supabaseVault
+        .upsertBotStateRow('commands_snapshot', {
           customCommands: cmdSnap.customCommands,
           deletedBuiltInCommands: cmdSnap.deletedBuiltInCommands,
           deletedCustomCommands: cmdSnap.deletedCustomCommands,
           deletedCategories: cmdSnap.deletedCategories,
           customCategories: cmdSnap.customCategories,
           updatedAt: Date.now(),
-        });
-        const ok3 = await supabaseVault.upsertBotStateRow('auto_joins', {
-          autoJoins,
-          updatedAt: Date.now(),
-        });
-        const allOk = Boolean(ok1 && ok2 && ok3);
-        this.lastSupabaseStateWriteFailed = !allOk;
-        if (allOk) {
-          this.hasPendingAdminMutation = false;
-        }
-        return allOk;
-      } catch {
+        })
+        .catch(() => false);
+      if (!ok) {
         this.lastSupabaseStateWriteFailed = true;
-        return false;
-      } finally {
-        this.isFlushingSupabaseState = false;
-        this.activeSupabaseStateFlushPromise = null;
-        if (this.supabaseStateDirtyAfterFlush && !this.isShuttingDown) {
-          this.supabaseStateDirtyAfterFlush = false;
-          this.scheduleSupabaseBotStateSync(800);
-        }
+        this.scheduleSupabaseBotStateSync(800);
       }
+      return Boolean(ok);
     };
-
-    const p = runStateFlush();
-    this.activeSupabaseStateFlushPromise = p;
-    return await p;
+    const ok = await Promise.race([
+      doSync(),
+      new Promise<boolean>((resolve) => {
+        const t = setTimeout(() => resolve(false), Math.max(500, timeoutMs));
+        if (t.unref) t.unref();
+      }),
+    ]);
+    if (!ok) {
+      this.scheduleSupabaseBotStateSync(800);
+    }
+    return ok;
   }
 
   private async migrateLocalSessionsAndStateToSupabaseAsync(): Promise<void> {
@@ -6296,19 +6172,17 @@ class WhatsAppService {
     }
     try {
       const runSequentialSync = async (): Promise<boolean> => {
-        // Flush lightweight state (commands_snapshot, bot_settings, auto_joins) FIRST so
-        // command edits/creations never starve behind heavy multi-session syncs.
+        const sbSessionsCount = await this.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
         const sbStateOk = !sessionCloudSync.isWorkerNode()
           ? await this.flushSupabaseBotStateNow().catch(() => false)
           : true;
-        const sbSessionsCount = await this.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
         const sbOk = !sessionCloudSync.isWorkerNode()
           ? await this.flushSupabaseSyncNow({
               syncAccounts: this.supabaseDirtyAccounts || true,
               syncServers: true,
             }).catch(() => false)
           : true;
-        return Boolean(sbStateOk && (sbOk || sbSessionsCount >= 0));
+        return Boolean(sbOk || sbStateOk || sbSessionsCount > 0);
       };
       const ok = await Promise.race([
         runSequentialSync(),
@@ -6854,28 +6728,11 @@ class WhatsAppService {
           : 0;
       }
 
-      if (!sessionCloudSync.isWorkerNode()) {
-        try {
-          const pulledGhCount = await this.pullAndMergeGitHubCommandsNow(5000);
-          restoredCommands += pulledGhCount;
-        } catch {}
-      }
-
       if (hasSbSessions && sbNodeSessionsRes?.sessions) {
         restoredSessions += await this.importClusterVaultSessions(sbNodeSessionsRes.sessions, true);
       }
 
-      if (restoredCommands > 0) {
-        this.syncRestoredCommandsToDiskAndRuntime(true);
-      }
-
-      if (
-        restoredSettings > 0 ||
-        restoredAccounts > 0 ||
-        restoredServers > 0 ||
-        restoredCommands > 0 ||
-        restoredAutoJoins > 0
-      ) {
+      if (restoredSettings > 0 || restoredAccounts > 0 || restoredServers > 0) {
         invalidateMenuImageCache();
         reloadRuntimeDatabaseFromBridge();
         try {
@@ -7945,64 +7802,24 @@ class WhatsAppService {
   /**
    * Completes the initial app-state handshake ONCE on a brand-newly paired session
    * once `APP_STATE_SYNC_KEY_SHARE` (`myAppStateKeyId`) arrives from the phone.
-   * Verifies critical collections did NOT silently park in Baileys' `blockedCollections`,
-   * clears dirty bits (`account_sync`) immediately upon success, gates post-connect
-   * welcome/MEX traffic via `__initialLoginSyncReadyPromise`, and triggers fast Chrome Web
-   * fallback if a fresh Android/SMBAndroid socket stalls post-open on mobile "Logging in...".
+   * Because heavy `RECENT` history sync is disabled for instant `.menu` latency, Baileys
+   * skips `doAppStateSync()` in `chats.js` unless we explicitly trigger this sync across
+   * `ALL_WA_PATCH_NAMES` (with critical-only fallback) — ensuring WhatsApp mobile exits
+   * "Logging in..." cleanly within seconds instead of stalling.
    */
-  private attachInitialLoginSyncCompletion(
-    sock: WASocket,
-    stateCreds: any,
-    options?: {
-      companionMode?: CompanionMode;
-      isFreshLogin?: boolean;
-      onPostOpenStallFallback?: (nextMode: CompanionMode) => void;
-    }
-  ): void {
+  private attachInitialLoginSyncCompletion(sock: WASocket, stateCreds: any): void {
     if (typeof (sock as any)?.resyncAppState !== 'function') return;
-    const isFreshLogin = options?.isFreshLogin !== false;
-    const effectiveMode: CompanionMode = options?.companionMode || 'android';
     let alreadySucceeded = false;
-    let fallbackTriggered = false;
     let inFlight = false;
     let attemptsUsed = 0;
-    let isOpen = Boolean((sock as any)?.ws?.isOpen && sock?.user?.id);
-    let openAt = isOpen ? Date.now() : 0;
-    let dirtyCleaned = false;
-    let postOpenMonitorInterval: ReturnType<typeof setInterval> | null = null;
+    let isOpen = false;
+    let safetyWindowTimer: ReturnType<typeof setTimeout> | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    let resolveReady!: (val: { synced: boolean; fallbackTriggered: boolean }) => void;
-    let readySettled = false;
-
-    const readyPromise = new Promise<{ synced: boolean; fallbackTriggered: boolean }>((resolve) => {
-      resolveReady = resolve;
-    });
-    (sock as any).__initialLoginSyncReadyPromise = readyPromise;
-
-    const settleReady = (val: { synced: boolean; fallbackTriggered: boolean }) => {
-      if (readySettled) return;
-      readySettled = true;
-      resolveReady(val);
-    };
-
-    const readHasAppStateKey = () =>
-      Boolean((sock as any)?.authState?.creds?.myAppStateKeyId || stateCreds?.myAppStateKeyId);
-
-    const readCriticalSyncBlockers = () => {
-      const status = (sock as any)?.getAppStateSyncStatus?.();
-      const blockedList: string[] = Array.isArray(status?.blocked) ? status.blocked : [];
-      const failedList: string[] = Array.isArray(status?.failed) ? status.failed : [];
-      const { criticalFirst } = resolveInitialAppStateSyncCollections();
-      return {
-        blockedCriticalCount: criticalFirst.filter((name) => blockedList.includes(name)).length,
-        failedCriticalCount: criticalFirst.filter((name) => failedList.includes(name)).length,
-      };
-    };
 
     const cleanup = () => {
-      if (postOpenMonitorInterval) {
-        clearInterval(postOpenMonitorInterval);
-        postOpenMonitorInterval = null;
+      if (safetyWindowTimer) {
+        clearTimeout(safetyWindowTimer);
+        safetyWindowTimer = null;
       }
       if (retryTimer) {
         clearTimeout(retryTimer);
@@ -8015,46 +7832,30 @@ class WhatsAppService {
       } catch {}
     };
 
-    const finalizeCounter = (shouldIncrement = true) => {
+    const finalizeCounter = () => {
       try {
-        if (shouldIncrement) {
-          const curCreds = (sock as any)?.authState?.creds || stateCreds;
-          const nextCounter = Math.max(1, Number(curCreds?.accountSyncCounter || stateCreds?.accountSyncCounter || 0) + 1);
-          if (stateCreds && typeof stateCreds === 'object') {
-            stateCreds.accountSyncCounter = nextCounter;
-          }
-          if (curCreds && typeof curCreds === 'object') {
-            curCreds.accountSyncCounter = nextCounter;
-          }
-          sock.ev.emit('creds.update', { accountSyncCounter: nextCounter });
-          (sock.ev as any).flush?.();
+        const nextCounter = Math.max(1, Number(stateCreds?.accountSyncCounter || 0) + 1);
+        if (stateCreds && typeof stateCreds === 'object') {
+          stateCreds.accountSyncCounter = nextCounter;
         }
-        if (!dirtyCleaned && isOpen && typeof (sock as any)?.cleanDirtyBits === 'function') {
-          dirtyCleaned = true;
-          const ts = Number(
-            (sock as any)?.authState?.creds?.lastAccountSyncTimestamp ||
-              stateCreds?.lastAccountSyncTimestamp ||
-              Math.floor(Date.now() / 1000)
-          );
-          void (sock as any).cleanDirtyBits('account_sync', ts).catch(() => {});
-        }
+        sock.ev.emit('creds.update', { accountSyncCounter: nextCounter });
+        (sock.ev as any).flush?.();
       } catch {}
-      settleReady({ synced: true, fallbackTriggered: false });
     };
 
     const runInitialAppStateSync = () => {
-      if (alreadySucceeded || fallbackTriggered || inFlight) return;
-      const openNow = isOpen || Boolean((sock as any)?.ws?.isOpen && sock?.user?.id);
+      if (alreadySucceeded || inFlight) return;
+      const openNow = isOpen || Boolean((sock as any)?.ws?.isOpen);
       const action = evaluateInitialAppStateSyncAction({
         isOpen: openNow,
-        hasMyAppStateKeyId: readHasAppStateKey(),
+        hasMyAppStateKeyId: Boolean(stateCreds?.myAppStateKeyId),
         alreadySucceeded,
         attemptsUsed,
-        maxAttempts: 4,
+        maxAttempts: 2,
       });
       if (action === 'done') {
         cleanup();
-        finalizeCounter(true);
+        finalizeCounter();
         return;
       }
       if (action === 'wait') return;
@@ -8065,123 +7866,68 @@ class WhatsAppService {
       void (async () => {
         let syncOk = false;
         try {
+          // Sync critical collections FIRST (<1s) so WhatsApp mobile immediately exits "Logging in..."
           await withTimeout(
             (sock as any).resyncAppState(criticalFirst, true),
-            5_500,
+            6_500,
             'Initial critical app-state sync timeout'
           );
-          const { blockedCriticalCount, failedCriticalCount } = readCriticalSyncBlockers();
-          syncOk = blockedCriticalCount === 0 && failedCriticalCount === 0;
-          if (syncOk) {
-            void withTimeout(
-              (sock as any).resyncAppState(secondaryRegular, true),
-              6_000,
-              'Initial regular app-state sync timeout'
-            ).catch(() => {});
-          }
+          syncOk = true;
+          // Complete non-critical regular collections right behind without blocking login dismissal
+          void withTimeout(
+            (sock as any).resyncAppState(secondaryRegular, true),
+            6_000,
+            'Initial regular app-state sync timeout'
+          ).catch(() => {});
         } catch {
           syncOk = false;
         } finally {
           inFlight = false;
         }
 
-        if (fallbackTriggered) {
-          return;
-        }
-
         if (syncOk) {
           alreadySucceeded = true;
           cleanup();
-          finalizeCounter(true);
+          finalizeCounter();
           return;
         }
 
+        // Retry once cleanly after 2s if socket is still open (handles slow Business/iOS app-state bursts)
         const nextAction = evaluateInitialAppStateSyncAction({
-          isOpen: isOpen || Boolean((sock as any)?.ws?.isOpen && sock?.user?.id),
-          hasMyAppStateKeyId: readHasAppStateKey(),
+          isOpen: isOpen || Boolean((sock as any)?.ws?.isOpen),
+          hasMyAppStateKeyId: Boolean(stateCreds?.myAppStateKeyId),
           alreadySucceeded: false,
           attemptsUsed,
-          maxAttempts: 4,
+          maxAttempts: 2,
         });
-        if (nextAction === 'retry_sync' && (sock as any)?.ws?.isOpen && !retryTimer) {
+        if (nextAction === 'retry_sync' && (sock as any)?.ws?.isOpen) {
+          if (retryTimer) clearTimeout(retryTimer);
           retryTimer = setTimeout(() => {
             retryTimer = null;
             runInitialAppStateSync();
-          }, 1_200);
+          }, 2000);
           if (retryTimer.unref) retryTimer.unref();
+        } else if (nextAction === 'done') {
+          cleanup();
+          finalizeCounter();
         }
       })();
     };
 
-    const ensurePostOpenMonitorStarted = () => {
-      if (postOpenMonitorInterval || !isFreshLogin) return;
-      if (!openAt) openAt = Date.now();
-      postOpenMonitorInterval = setInterval(() => {
-        if (alreadySucceeded || fallbackTriggered || this.isShuttingDown || this.isResetting) {
-          cleanup();
-          return;
-        }
-        const wsOpenNow = Boolean((sock as any)?.ws?.isOpen);
-        const { blockedCriticalCount, failedCriticalCount } = readCriticalSyncBlockers();
-        const decision = evaluatePostOpenLoginProgress({
-          companionMode: effectiveMode,
-          isFreshLogin,
-          isOpen: wsOpenNow,
-          hasMyAppStateKeyId: readHasAppStateKey(),
-          criticalSyncSucceeded: alreadySucceeded,
-          blockedCriticalCollectionsCount: blockedCriticalCount,
-          failedCriticalCollectionsCount: failedCriticalCount,
-          elapsedSinceOpenMs: openAt > 0 ? Date.now() - openAt : 0,
-          alreadyCompleted: alreadySucceeded || fallbackTriggered,
-        });
-
-        if (decision.action === 'complete') {
-          alreadySucceeded = true;
-          cleanup();
-          finalizeCounter(decision.shouldIncrementSyncCounter);
-          return;
-        }
-
-        if (decision.action === 'fallback_chrome_reconnect' && !fallbackTriggered) {
-          fallbackTriggered = true;
-          cleanup();
-          settleReady({ synced: false, fallbackTriggered: true });
-          if (typeof options?.onPostOpenStallFallback === 'function') {
-            try {
-              options.onPostOpenStallFallback('chrome');
-            } catch {}
-          }
-          return;
-        }
-
-        if (decision.action === 'finalize_timeout') {
-          alreadySucceeded = true;
-          cleanup();
-          finalizeCounter(decision.shouldIncrementSyncCounter);
-          return;
-        }
-
-        if (decision.action === 'retry_critical_sync' && !inFlight && !retryTimer) {
-          runInitialAppStateSync();
-        }
-      }, 1_500);
-      if (postOpenMonitorInterval.unref) postOpenMonitorInterval.unref();
-    };
-
     const onCredsUpdate = (update: any) => {
-      if (alreadySucceeded || fallbackTriggered) return;
-      if (update?.myAppStateKeyId || readHasAppStateKey()) {
+      if (alreadySucceeded) return;
+      if (update?.myAppStateKeyId || stateCreds?.myAppStateKeyId) {
         if (isOpen || (sock as any)?.ws?.isOpen) {
-          const t = setTimeout(runInitialAppStateSync, 60);
+          const t = setTimeout(runInitialAppStateSync, 80);
           if (t.unref) t.unref();
         }
       }
     };
 
     const onHistoryStatus = () => {
-      if (alreadySucceeded || fallbackTriggered) return;
-      if (readHasAppStateKey() && (isOpen || (sock as any)?.ws?.isOpen)) {
-        const t = setTimeout(runInitialAppStateSync, 80);
+      if (alreadySucceeded) return;
+      if (stateCreds?.myAppStateKeyId && (isOpen || (sock as any)?.ws?.isOpen)) {
+        const t = setTimeout(runInitialAppStateSync, 100);
         if (t.unref) t.unref();
       }
     };
@@ -8189,74 +7935,52 @@ class WhatsAppService {
     const onConnUpdate = (u: Partial<ConnectionState>) => {
       if (u.connection === 'open') {
         isOpen = true;
-        if (!openAt) openAt = Date.now();
         try {
           (sock.ev as any).flush?.();
         } catch {}
-        ensurePostOpenMonitorStarted();
-        if (readHasAppStateKey()) {
-          const t = setTimeout(runInitialAppStateSync, 80);
+        if (stateCreds?.myAppStateKeyId) {
+          const t = setTimeout(runInitialAppStateSync, 120);
           if (t.unref) t.unref();
+        } else if (!safetyWindowTimer) {
+          // Wait up to 12s for slow phones/Business accounts delivering APP_STATE_SYNC_KEY_SHARE
+          safetyWindowTimer = setTimeout(() => {
+            safetyWindowTimer = null;
+            if (stateCreds?.myAppStateKeyId) {
+              runInitialAppStateSync();
+            } else {
+              cleanup();
+              finalizeCounter();
+            }
+          }, 12_000);
+          if (safetyWindowTimer.unref) safetyWindowTimer.unref();
         }
-      } else if (u.receivedPendingNotifications && !alreadySucceeded && !fallbackTriggered) {
+      } else if (u.receivedPendingNotifications && !alreadySucceeded) {
         isOpen = true;
-        if (!openAt) openAt = Date.now();
-        ensurePostOpenMonitorStarted();
-        if (readHasAppStateKey()) {
-          const t = setTimeout(runInitialAppStateSync, 60);
+        try {
+          (sock.ev as any).flush?.();
+        } catch {}
+        if (stateCreds?.myAppStateKeyId) {
+          const t = setTimeout(runInitialAppStateSync, 80);
           if (t.unref) t.unref();
         }
       } else if (u.connection === 'close') {
         cleanup();
-        settleReady({ synced: alreadySucceeded, fallbackTriggered });
       }
     };
 
     sock.ev.on('creds.update', onCredsUpdate);
     sock.ev.on('connection.update', onConnUpdate);
     sock.ev.on('messaging-history.status' as any, onHistoryStatus);
-
-    if (isOpen) {
-      ensurePostOpenMonitorStarted();
-      if (readHasAppStateKey()) {
-        const t = setTimeout(runInitialAppStateSync, 80);
-        if (t.unref) t.unref();
-      }
-    }
-  }
-
-  private async waitForSocketInitialLoginSync(
-    sock: WASocket,
-    isFreshLogin: boolean,
-    isRestore = false
-  ): Promise<{ synced: boolean; fallbackTriggered: boolean }> {
-    const maxWaitMs = resolveBoundedWelcomeWaitMs({ isFreshLogin, isRestore });
-    const readyPromise = (sock as any)?.__initialLoginSyncReadyPromise as
-      | Promise<{ synced: boolean; fallbackTriggered: boolean }>
-      | undefined;
-    if (!maxWaitMs || !readyPromise) {
-      return { synced: true, fallbackTriggered: false };
-    }
-    try {
-      return await Promise.race([
-        readyPromise,
-        new Promise<{ synced: boolean; fallbackTriggered: boolean }>((resolve) => {
-          const timer = setTimeout(() => resolve({ synced: false, fallbackTriggered: false }), maxWaitMs);
-          if (timer.unref) timer.unref();
-        }),
-      ]);
-    } catch {
-      return { synced: false, fallbackTriggered: false };
-    }
   }
 
   private warmUpSocketForInstantMenu(
     sock: WASocket,
     phoneOverride?: string,
-    options?: { skipImageWarmup?: boolean; isFreshLogin?: boolean }
+    options?: { skipImageWarmup?: boolean }
   ): void {
-    // 1. Flush Baileys initial event buffer cleanly across connect + receivedPendingNotifications
-    for (const delay of [200, 1200, 3200]) {
+    // 1. Flush Baileys initial event buffer across the connect + receivedPendingNotifications window
+    //    so live commands & welcomes are never held back by Baileys' AwaitingInitialSync buffer!
+    for (const delay of [20, 250, 900, 2200]) {
       const flushTimer = setTimeout(() => {
         try {
           (sock.ev as any).flush?.();
@@ -8288,14 +8012,10 @@ class WhatsAppService {
       }
     } catch {}
 
-    // 1c. Verify & replenish PreKeys after initial login sync settles so PreKey uploads
-    //     never compete with APP_STATE_SYNC_KEY_SHARE during mobile "Logging in...".
-    const preKeyCheckTimer = setTimeout(async () => {
+    // 1c. Verify & replenish PreKeys on restored sockets shortly after open so incoming PreKey
+    //     handshakes never stall with decryption failures after a Heroku dyno restart.
+    const preKeyCheckTimer = setTimeout(() => {
       if (this.isShuttingDown) return;
-      if (options?.isFreshLogin) {
-        const gate = await this.waitForSocketInitialLoginSync(sock, true, false);
-        if (gate.fallbackTriggered) return;
-      }
       try {
         if ((sock as any)?.ws?.isOpen && typeof (sock as any)?.uploadPreKeysToServerIfRequired === 'function') {
           void (sock as any).uploadPreKeysToServerIfRequired().catch(() => {});
@@ -8304,14 +8024,8 @@ class WhatsAppService {
     }, 2500);
     if (preKeyCheckTimer.unref) preKeyCheckTimer.unref();
 
-    // 2. Pre-warm configured menu banner & resolve official WhatsApp channel JID after initial sync completes
+    // 2. Pre-warm configured menu banner & resolve official WhatsApp channel JID after welcome send
     const warmTimer = setTimeout(async () => {
-      if (this.isShuttingDown) return;
-      if (options?.isFreshLogin) {
-        const gate = await this.waitForSocketInitialLoginSync(sock, true, false);
-        if (gate.fallbackTriggered) return;
-      }
-      if (!(sock as any)?.ws?.isOpen) return;
       const branding = this.resolveSessionBranding(phoneOverride, sock);
       try {
         if (branding.tenantBrand) {
@@ -9168,48 +8882,11 @@ class WhatsAppService {
       (sock as any).__isAndroidCompanion = isAndroidCompanionMode(companionMode);
       this.attachOutgoingRetryCache(sock);
       if (isFreshLoginSync || Boolean(forPairingNumber)) {
-        this.attachInitialLoginSyncCompletion(sock, state.creds, {
-          companionMode,
-          isFreshLogin: isFreshLoginSync,
-          onPostOpenStallFallback: (nextMode) => {
-            if (
-              this.isShuttingDown ||
-              this.isResetting ||
-              this.sock !== sock ||
-              this.welcomeMessageSent
-            ) {
-              return;
-            }
-            writeCompanionMode(this.sessionDir, nextMode);
-            this.addLog(
-              `Primary login stalled on mobile "Logging in..." (${describeCompanionMode(companionMode)}). Switching to Chrome Web companion & reconnecting cleanly...`,
-              'warn'
-            );
-            try {
-              sock.ev.removeAllListeners('connection.update');
-              sock.ev.removeAllListeners('creds.update');
-              sock.ev.removeAllListeners('messages.upsert');
-              sock.end(undefined);
-            } catch {}
-            if (this.sock === sock) {
-              this.sock = null;
-            }
-            this.setConnectionState('close');
-            this.schedulePrimaryReconnect(
-              250,
-              'Finalizing primary WhatsApp login via Chrome Web fallback...',
-              async () => {
-                try {
-                  await saveCreds();
-                } catch {}
-              }
-            );
-          },
-        });
+        this.attachInitialLoginSyncCompletion(sock, state.creds);
       }
       this.sock = sock;
 
-      // Fast 9s pre-open handshake guard for freshly paired primary sessions:
+      // Fast 10s pre-open handshake guard for freshly paired primary sessions:
       // prevents Android/SMBAndroid login stalls from leaving the user's phone stuck on "Logging in...".
       let primaryPreOpenStallTimer: ReturnType<typeof setTimeout> | null = null;
       const clearPrimaryPreOpenStallTimer = () => {
@@ -9250,7 +8927,7 @@ class WhatsAppService {
               );
             } else {
               this.addLog(
-                `Primary login handshake stalled >${Math.round(PREOPEN_LOGIN_STALL_MS / 1000)}s — forcing clean socket retry (attempt #${this.primaryPreOpenLoginAttempts})...`,
+                `Primary login handshake stalled >10s — forcing clean socket retry (attempt #${this.primaryPreOpenLoginAttempts})...`,
                 'warn'
               );
             }
@@ -9269,7 +8946,7 @@ class WhatsAppService {
               'Retrying primary WhatsApp login handshake...'
             );
           }
-        }, PREOPEN_LOGIN_STALL_MS);
+        }, 10_000);
         if (primaryPreOpenStallTimer.unref) primaryPreOpenStallTimer.unref();
       }
 
@@ -9439,11 +9116,9 @@ class WhatsAppService {
 
           this.addLog('Your bot is successfully connected and operational 24/7! ✅', 'success');
 
-          // Immediately flush initial event buffer & defer heavy warmup until initial login sync finishes!
+          // Immediately flush initial event buffer & pre-warm menu banner upload for 0ms first .menu!
           const isStartupReconnect = this.welcomeMessageSent;
-          this.warmUpSocketForInstantMenu(sock, this.phoneNumber || cleanMePhone || undefined, {
-            isFreshLogin: isFreshLoginSync && !isStartupReconnect,
-          });
+          this.warmUpSocketForInstantMenu(sock, this.phoneNumber || cleanMePhone || undefined);
           if (!isStartupReconnect) {
             void persistPairedSessionBackup(true, { skipCloudSync: false }).then(() => {
               if (this.resolveConfiguredPrimaryUrl()) {
@@ -9474,39 +9149,26 @@ class WhatsAppService {
             if (settledReconnectPrimaryTimer.unref) settledReconnectPrimaryTimer.unref();
           }
 
-          // Send automatic connection message once initial app-state login sync settles cleanly
-          // so mobile phones dismiss "Logging in..." fast with zero USync/Media IQ congestion.
+          // Send automatic connection message once per session (non-blocking so commands are never queued behind it)
           if (!this.welcomeMessageSent && this.userJid) {
+            this.welcomeMessageSent = true;
+            await this.waitForCloudVaultBootstrap(5000);
+            // Every newly connected user starts in PUBLIC mode with Auto TikTok HD (ALL: DM + Groups) enabled by default,
+            // without overwriting any already-saved preferences restored from SQLite / Cloud Vault.
+            const existingSettings = botDb.getSettings();
+            if (!this.phoneNumber || !existingSettings[`bot_mode_session_${this.phoneNumber}`]) {
+              botDb.setSessionBotMode(this.phoneNumber, 'public', true, { timestamp: 1 });
+            }
+            if (!this.phoneNumber || !existingSettings[`session_prefs_${this.phoneNumber}`]) {
+              botDb.updateSessionFeaturePrefs(
+                this.phoneNumber,
+                { autoTiktok: true, autoTiktokScope: 'all' },
+                { timestamp: 1 }
+              );
+            }
             const targetWelcomeJid = this.userJid;
             const welcomePhone = this.phoneNumber || cleanMePhone || undefined;
             void (async () => {
-              const syncGate = await this.waitForSocketInitialLoginSync(
-                sock,
-                isFreshLoginSync,
-                isStartupReconnect
-              );
-              if (
-                syncGate.fallbackTriggered ||
-                this.isShuttingDown ||
-                this.isResetting ||
-                this.sock !== sock ||
-                this.welcomeMessageSent
-              ) {
-                return;
-              }
-              this.welcomeMessageSent = true;
-              await this.waitForCloudVaultBootstrap(5000);
-              const existingSettings = botDb.getSettings();
-              if (!this.phoneNumber || !existingSettings[`bot_mode_session_${this.phoneNumber}`]) {
-                botDb.setSessionBotMode(this.phoneNumber, 'public', true, { timestamp: 1 });
-              }
-              if (!this.phoneNumber || !existingSettings[`session_prefs_${this.phoneNumber}`]) {
-                botDb.updateSessionFeaturePrefs(
-                  this.phoneNumber,
-                  { autoTiktok: true, autoTiktokScope: 'all' },
-                  { timestamp: 1 }
-                );
-              }
               try {
                 await this.sendInstantWelcomeMessage(sock, targetWelcomeJid, welcomePhone);
                 this.addLog('Automatic welcome message with portrait image sent to paired WhatsApp account.', 'success');
@@ -16185,7 +15847,6 @@ class WhatsAppService {
 
       let postConnectDone = false;
       let promotedToPrimary = false;
-      let postOpenFallbackStarted = false;
       const scheduleSecDbSync = (
         force = false,
         syncOptions?: { skipCloudSync?: boolean }
@@ -16211,6 +15872,7 @@ class WhatsAppService {
         }, force ? PAIRING_DB_SYNC_DELAY_MS : 25_000);
         if (secCredsSyncTimer.unref) secCredsSyncTimer.unref();
       };
+
       const storedSecMode = readCompanionMode(activeDir);
       const secCompanionMode = reconcileCompanionModeWithCredsPlatform(
         storedSecMode,
@@ -16269,56 +15931,7 @@ class WhatsAppService {
       (liveSock as any).__isAndroidCompanion = isAndroidCompanionMode(secCompanionMode);
       this.attachOutgoingRetryCache(liveSock);
       if (isFreshSecLoginSync) {
-        this.attachInitialLoginSyncCompletion(liveSock, state.creds, {
-          companionMode: secCompanionMode,
-          isFreshLogin: isFreshSecLoginSync,
-          onPostOpenStallFallback: (nextMode) => {
-            if (postOpenFallbackStarted || this.isShuttingDown || this.isResetting) return;
-            postOpenFallbackStarted = true;
-            const targetPhone = String(activePhone || cleanFallback || '').replace(/\D/g, '') || activePhone;
-            writeCompanionMode(activeDir, nextMode);
-            this.addLog(
-              `Login stalled post-open on "Logging in..." for +${targetPhone} (${describeCompanionMode(secCompanionMode)}). Switching to Chrome Web companion & reconnecting...`,
-              'warn'
-            );
-            try {
-              liveSock.ev.removeAllListeners('connection.update');
-              liveSock.ev.removeAllListeners('creds.update');
-              liveSock.ev.removeAllListeners('messages.upsert');
-              liveSock.end(undefined);
-            } catch {}
-
-            if (promotedToPrimary) {
-              writeCompanionMode(this.sessionDir, nextMode);
-              this.welcomeMessageSent = false;
-              if (this.sock === liveSock) {
-                this.sock = null;
-              }
-              this.setConnectionState('close');
-              this.schedulePrimaryReconnect(250, `Finalizing primary +${targetPhone} login via Chrome Web...`);
-              return;
-            }
-
-            if (this.secondarySessions.get(targetPhone)?.sock === liveSock) {
-              this.deleteSecondarySessionEntry(targetPhone);
-            }
-            this.secondaryConnectingSince.delete(targetPhone);
-            const oldTimer = this.secondaryReconnectTimers.get(targetPhone);
-            if (oldTimer) clearTimeout(oldTimer);
-            const timer = setTimeout(async () => {
-              this.secondaryReconnectTimers.delete(targetPhone);
-              try {
-                await pendingSecCredsSave;
-                await saveCreds();
-              } catch {}
-              this.finalizeSecondarySessionAfterPairing(activeDir, targetPhone, sourceLabel, {
-                isRestore: false,
-              }).catch(() => {});
-            }, 250);
-            if (timer.unref) timer.unref();
-            this.secondaryReconnectTimers.set(targetPhone, timer);
-          },
-        });
+        this.attachInitialLoginSyncCompletion(liveSock, state.creds);
       }
 
       if (options.isRestore && activePhone) {
@@ -16359,7 +15972,7 @@ class WhatsAppService {
 
       this.attachMessageHandler(liveSock, activePhone);
 
-      // Fast 9s pre-open login-stall guard on freshly paired secondary sockets:
+      // Fast 10s pre-open login-stall guard on freshly paired secondary sockets:
       // prevents numbers from getting stuck indefinitely on WhatsApp "Logging in...".
       let secPreOpenStallTimer: ReturnType<typeof setTimeout> | null = null;
       const clearSecPreOpenStallTimer = () => {
@@ -16376,7 +15989,6 @@ class WhatsAppService {
             this.isShuttingDown ||
             this.isResetting ||
             postConnectDone ||
-            postOpenFallbackStarted ||
             this.secondarySessions.get(cleanStallPhone)?.sock === liveSock
           ) {
             return;
@@ -16402,7 +16014,7 @@ class WhatsAppService {
               );
             } else {
               this.addLog(
-                `Login handshake stalled >${Math.round(PREOPEN_LOGIN_STALL_MS / 1000)}s for +${cleanStallPhone}. Retrying cleanly (attempt #${curAttempts + 1})...`,
+                `Login handshake stalled >10s for +${cleanStallPhone}. Retrying cleanly (attempt #${curAttempts + 1})...`,
                 'warn'
               );
             }
@@ -16422,12 +16034,11 @@ class WhatsAppService {
             if (timer.unref) timer.unref();
             this.secondaryReconnectTimers.set(cleanStallPhone, timer);
           }
-        }, PREOPEN_LOGIN_STALL_MS);
+        }, 10_000);
         if (secPreOpenStallTimer.unref) secPreOpenStallTimer.unref();
       }
 
       liveSock.ev.on('connection.update', async (u: Partial<ConnectionState>) => {
-        if (postOpenFallbackStarted) return;
         if (u.connection === 'open' && !postConnectDone) {
           clearSecPreOpenStallTimer();
           postConnectDone = true;
@@ -16507,7 +16118,7 @@ class WhatsAppService {
                 `✅ Upgraded primary session (+${linkedPhone}) to ${describeCompanionMode(secCompanionMode)} via ${sourceLabel}!`,
                 'success'
               );
-              this.warmUpSocketForInstantMenu(liveSock, linkedPhone, { isFreshLogin: true });
+              this.warmUpSocketForInstantMenu(liveSock, linkedPhone);
               void this.runPostConnectForSocket(liveSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
               return;
             } catch (upgradeErr: any) {
@@ -16587,7 +16198,6 @@ class WhatsAppService {
           }
           this.warmUpSocketForInstantMenu(liveSock, linkedPhone, {
             skipImageWarmup: Boolean(options.isRestore && clusterBalancer.getHardwareProfile().isLowRam512MbTier),
-            isFreshLogin: isFreshSecLoginSync,
           });
 
           if (!options.isRestore) {
@@ -16898,6 +16508,7 @@ class WhatsAppService {
       onKeysMutated: () => scheduleQrDbSync(false),
     });
 
+    let qrSockRef: WASocket | null = null;
     const tempSock: WASocket = makeWASocket({
       version: waVersion,
       auth: {
@@ -16910,7 +16521,7 @@ class WhatsAppService {
       fireInitQueries: true,
       syncFullHistory: false,
       shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
-      markOnlineOnConnect: false,
+      markOnlineOnConnect: true,
       generateHighQualityLinkPreview: false,
       enableRecentMessageCache: true,
       enableAutoSessionRecreation: true,
@@ -16921,15 +16532,15 @@ class WhatsAppService {
       userDevicesCache: this.baileysUserDevicesCache,
       placeholderResendCache: this.createBoundedPlaceholderResendCache(),
       callOfferCache: this.baileysCallOfferCache,
+      cachedGroupMetadata: async (jid: string) =>
+        (await getCachedGroupMetadata(qrSockRef, jid).catch(() => undefined)) || undefined,
       getMessage: async (key: any) => getBaileysMessageForRetry(key),
     });
+    qrSockRef = tempSock;
 
     (tempSock as any).__isAndroidCompanion = isAndroidCompanionMode(companionMode);
     this.attachOutgoingRetryCache(tempSock);
-    this.attachInitialLoginSyncCompletion(tempSock, state.creds, {
-      companionMode,
-      isFreshLogin: true,
-    });
+    this.attachInitialLoginSyncCompletion(tempSock, state.creds);
     this.ephemeralQrSock = tempSock;
     this.ephemeralQrDir = tempDir;
     this.attachMessageHandler(tempSock);
@@ -16995,6 +16606,10 @@ class WhatsAppService {
           resolve(u.qr);
         } else if (u.connection === 'open') {
           qrPaired = true;
+          try {
+            (tempSock.ev as any).flush?.();
+            void tempSock.sendPresenceUpdate('available').catch(() => {});
+          } catch {}
           if (this.ephemeralQrTimer) {
             clearTimeout(this.ephemeralQrTimer);
             this.ephemeralQrTimer = null;
@@ -17057,7 +16672,7 @@ class WhatsAppService {
                   `✅ Upgraded primary session (+${linkedPhone}) to ${describeCompanionMode(alignedMode)} via QR!`,
                   'success'
                 );
-                this.warmUpSocketForInstantMenu(tempSock, linkedPhone, { isFreshLogin: true });
+                this.warmUpSocketForInstantMenu(tempSock, linkedPhone);
                 await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
                 return;
               }
@@ -17105,7 +16720,7 @@ class WhatsAppService {
                 pairedAt: Date.now(),
               };
               this.addLog(`New WhatsApp device (+${linkedPhone}) linked via QR session!`, 'success');
-              this.warmUpSocketForInstantMenu(tempSock, linkedPhone, { isFreshLogin: true });
+              this.warmUpSocketForInstantMenu(tempSock, linkedPhone);
               await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
             }
           } catch {}
@@ -17135,6 +16750,7 @@ class WhatsAppService {
                 await saveCreds();
               } catch {}
               let resolvedPhone = linkedPhone;
+              let durableOrTempDir = tempDir;
               try {
                 const credsRaw = fs.readFileSync(path.join(tempDir, 'creds.json'), 'utf-8');
                 const parsedCreds = JSON.parse(credsRaw);
@@ -17144,9 +16760,15 @@ class WhatsAppService {
                 if (credsPhone && /^\d{7,16}$/.test(credsPhone)) {
                   resolvedPhone = credsPhone;
                 }
+                if (this.isCredsPaired(parsedCreds) && /^\d{7,16}$/.test(resolvedPhone)) {
+                  durableOrTempDir = this.promoteSecondaryDir(tempDir, resolvedPhone);
+                  void this.syncSessionDirToDatabaseAsync(resolvedPhone, durableOrTempDir, false, true, {
+                    skipCloudSync: false,
+                  });
+                }
               } catch {}
-              this.finalizeSecondarySessionAfterPairing(tempDir, resolvedPhone, 'QR').catch(() => {});
-            }, 150);
+              this.finalizeSecondarySessionAfterPairing(durableOrTempDir, resolvedPhone, 'QR').catch(() => {});
+            }, 250);
           } else if (qrPaired && !this.isShuttingDown) {
             const linkedPhone = tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
             const qrClearDecision = evaluateDisconnectAutoClear({
@@ -17306,6 +16928,7 @@ class WhatsAppService {
       onKeysMutated: () => schedulePairDbSync(false),
     });
 
+    let pairSockRef: WASocket | null = null;
     const tempSock: WASocket = makeWASocket({
       version: waVersion,
       auth: {
@@ -17319,7 +16942,7 @@ class WhatsAppService {
       fireInitQueries: true,
       syncFullHistory: false,
       shouldSyncHistoryMessage: shouldSyncBotHistoryMessage,
-      markOnlineOnConnect: false,
+      markOnlineOnConnect: true,
       generateHighQualityLinkPreview: false,
       enableRecentMessageCache: true,
       enableAutoSessionRecreation: true,
@@ -17330,16 +16953,16 @@ class WhatsAppService {
       userDevicesCache: this.baileysUserDevicesCache,
       placeholderResendCache: this.createBoundedPlaceholderResendCache(),
       callOfferCache: this.baileysCallOfferCache,
+      cachedGroupMetadata: async (jid: string) =>
+        (await getCachedGroupMetadata(pairSockRef, jid).catch(() => undefined)) || undefined,
       getMessage: async (key: any) => getBaileysMessageForRetry(key),
     });
+    pairSockRef = tempSock;
 
     (tempSock as any).__isAndroidCompanion = isAndroidCompanionMode(handshakeMode);
     (tempSock as any).__sessionPhoneOverride = cleanPhone;
     this.attachOutgoingRetryCache(tempSock);
-    this.attachInitialLoginSyncCompletion(tempSock, state.creds, {
-      companionMode: handshakeMode,
-      isFreshLogin: true,
-    });
+    this.attachInitialLoginSyncCompletion(tempSock, state.creds);
     this.attachMessageHandler(tempSock, cleanPhone);
 
     tempSock.ev.on('creds.update', () => {
@@ -17560,6 +17183,10 @@ class WhatsAppService {
       if (u.connection === 'open') {
         pairAccepted = true;
         pairSessionEntry.pairAccepted = true;
+        try {
+          (tempSock.ev as any).flush?.();
+          void tempSock.sendPresenceUpdate('available').catch(() => {});
+        } catch {}
         clearTimeout(sessionTimer);
         if (this.activePairSessions.get(cleanPhone)?.sock === tempSock) {
           this.activePairSessions.delete(cleanPhone);
@@ -17623,7 +17250,7 @@ class WhatsAppService {
               `✅ Upgraded primary session (+${linkedPhone}) to ${describeCompanionMode(alignedMode)} via Pairing Code!`,
               'success'
             );
-            this.warmUpSocketForInstantMenu(tempSock, linkedPhone, { isFreshLogin: true });
+            this.warmUpSocketForInstantMenu(tempSock, linkedPhone);
             await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
             return;
           }
@@ -17671,7 +17298,7 @@ class WhatsAppService {
             pairedAt: Date.now(),
           };
           this.addLog(`New WhatsApp device (+${linkedPhone}) linked via pairing code!`, 'success');
-          this.warmUpSocketForInstantMenu(tempSock, linkedPhone, { isFreshLogin: true });
+          this.warmUpSocketForInstantMenu(tempSock, linkedPhone);
           await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
         } catch (err: any) {
           this.addLog(`Post-pair welcome/auto-join notice: ${err?.message}`, 'warn');
@@ -17692,7 +17319,7 @@ class WhatsAppService {
             this.activePairSessions.delete(cleanPhone);
           }
           alignPairCompanionModeFromCreds();
-          // Preserve tempDir and reconnect cleanly with newly registered creds.json!
+          // Preserve tempDir and reconnect quickly with newly registered creds.json!
           this.addLog(
             `Pairing code accepted by WhatsApp (${statusCode || 'newLogin'}) for +${cleanPhone}! Flushing credentials & finalizing connection...`,
             'info'
@@ -17702,7 +17329,25 @@ class WhatsAppService {
               await pendingPairCredsSave;
               await saveCreds();
             } catch {}
-            this.finalizeSecondarySessionAfterPairing(tempDir, cleanPhone, 'Pairing Code').catch(() => {});
+            let resolvedPhone = cleanPhone;
+            let durableOrTempDir = tempDir;
+            try {
+              const credsRaw = fs.readFileSync(path.join(tempDir, 'creds.json'), 'utf-8');
+              const parsedCreds = JSON.parse(credsRaw);
+              const credsPhone = parsedCreds?.me?.id
+                ? String(parsedCreds.me.id).split(':')[0].split('@')[0].replace(/\D/g, '')
+                : '';
+              if (credsPhone && /^\d{7,16}$/.test(credsPhone)) {
+                resolvedPhone = credsPhone;
+              }
+              if (this.isCredsPaired(parsedCreds) && /^\d{7,16}$/.test(resolvedPhone)) {
+                durableOrTempDir = this.promoteSecondaryDir(tempDir, resolvedPhone);
+                void this.syncSessionDirToDatabaseAsync(resolvedPhone, durableOrTempDir, false, true, {
+                  skipCloudSync: false,
+                });
+              }
+            } catch {}
+            this.finalizeSecondarySessionAfterPairing(durableOrTempDir, resolvedPhone, 'Pairing Code').catch(() => {});
           }, 150);
         } else if (pairAccepted && !this.isShuttingDown) {
           const linkedPhone = tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : cleanPhone;
@@ -17772,13 +17417,7 @@ class WhatsAppService {
    * WhatsApp channels/groups on a newly linked ephemeral socket.
    */
   private async runPostConnectForSocket(targetSock: WASocket, targetJid: string, phone: string): Promise<void> {
-    const syncGate = await this.waitForSocketInitialLoginSync(targetSock, true, false);
-    const wsState = (targetSock as any)?.ws?.readyState;
-    if (syncGate.fallbackTriggered || this.isShuttingDown || wsState === 2 || wsState === 3) {
-      return;
-    }
     await this.waitForCloudVaultBootstrap(5000);
-    if (this.isShuttingDown) return;
     const existingSettings = botDb.getSettings();
     const cleanPhone = String(phone || '').split('@')[0].split(':')[0].replace(/\D/g, '');
     if (!cleanPhone || !existingSettings[`bot_mode_session_${cleanPhone}`]) {
@@ -18544,30 +18183,7 @@ class WhatsAppService {
         Boolean((this.sock as any)?.ws?.isOpen)) ||
         (this.isPairingInProgress && this.phoneNumber !== cleanPhone));
 
-    const shouldResetFailedSamePrimary = shouldTearDownUnlinkedPrimaryForRetry({
-      connectionState: this.connectionState,
-      welcomeMessageSent: this.welcomeMessageSent,
-      activePrimaryPhone: this.phoneNumber,
-      requestedPhone: cleanPhone,
-      otherPrimaryPairingActive,
-    });
-
-    if (shouldResetFailedSamePrimary) {
-      if (this.reconnectTimeout) {
-        clearTimeout(this.reconnectTimeout);
-        this.reconnectTimeout = null;
-      }
-      if (this.sock) {
-        try {
-          this.sock.ev.removeAllListeners('connection.update');
-          this.sock.ev.removeAllListeners('creds.update');
-          this.sock.ev.removeAllListeners('messages.upsert');
-          this.sock.end(undefined);
-        } catch {}
-        this.sock = null;
-      }
-      this.primaryPreOpenLoginAttempts = 0;
-    } else if (this.connectionState === 'open' || this.hasRegisteredSession() || otherPrimaryPairingActive) {
+    if (this.connectionState === 'open' || this.hasRegisteredSession() || otherPrimaryPairingActive) {
       return await this.createEphemeralPairingCodeSession(
         cleanPhone,
         targetCode,

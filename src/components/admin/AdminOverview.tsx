@@ -111,15 +111,12 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
 
       {/* Supabase Permanent Storage Status Card */}
       {cv && (() => {
-        const sbConfigured = Boolean(sb?.configured);
-        const sbNeedsSql = Boolean(sbConfigured && sb?.needsSqlSetup);
-        const sbHasConnErr = Boolean(sbConfigured && !sbNeedsSql && sb?.lastError);
-        const sbHasIssue = !sbConfigured || sbNeedsSql || sbHasConnErr;
+        const sbConnected = Boolean(sb?.configured && sb?.connected !== false);
 
         return (
           <div
             className={`rounded-2xl p-4 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
-              sbHasIssue
+              !sbConnected
                 ? 'bg-amber-50/90 border-amber-200/90 text-amber-950'
                 : 'exec-glass border-emerald-200/80'
             }`}
@@ -127,31 +124,25 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
             <div className="flex items-start sm:items-center gap-3 min-w-0">
               <div
                 className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
-                  sbHasIssue
+                  !sbConnected
                     ? 'bg-amber-100 border-amber-300 text-amber-700'
                     : 'bg-emerald-50 border-emerald-200 text-emerald-600'
                 }`}
               >
-                {sbConfigured && !sbHasIssue ? (
+                {sbConnected ? (
                   <ShieldCheck className="w-5 h-5" />
                 ) : (
                   <AlertTriangle className="w-5 h-5" />
                 )}
               </div>
 
-              <div className="min-w-0 space-y-1.5">
+              <div className="min-w-0 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-extrabold text-slate-950 text-xs sm:text-sm">
-                    {!sbConfigured
-                      ? 'Supabase Permanent Storage Not Configured'
-                      : sbNeedsSql
-                      ? 'Supabase Connected — SQL Table Setup Needed'
-                      : sbHasConnErr
-                      ? 'Supabase Connection Issue — Check Settings'
-                      : 'Supabase Permanent Storage Active'}
+                    {sbConnected ? 'Supabase Connected' : 'Supabase Not Connected'}
                   </span>
 
-                  {sbConfigured && (
+                  {sbConnected && (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-[10px] font-mono font-bold">
                       <Database className="w-3 h-3 shrink-0" />
                       <span>
@@ -163,30 +154,21 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                 </div>
 
                 <p className="text-[11px] text-slate-600 font-medium leading-relaxed">
-                  {!sbConfigured
-                    ? 'Configure your Supabase URL and API Key in Settings so all WhatsApp sessions, Bot Creator bots & server configurations survive restarts and redeploys permanently.'
-                    : sbNeedsSql
-                    ? 'Supabase credentials were detected, but database tables have not been created yet. Open Settings and run the SQL schema once in Supabase SQL Editor.'
-                    : sbHasConnErr
-                    ? 'Supabase environment variables were detected, but the last probe failed. Open Settings to inspect or test your connection.'
-                    : 'All WhatsApp sessions, Bot Creator bots, settings & cluster servers are stored permanently in Supabase and auto-restore on restarts. GitHub is reserved strictly for custom commands.'}
+                  {sbConnected
+                    ? 'Sessions, commands, Bot Creators & cluster servers auto-restore on restarts.'
+                    : 'Configure Supabase in Settings so sessions, commands & server configurations persist across restarts.'}
                 </p>
-                {sbConfigured && sb?.lastError && (
-                  <p className="text-[11px] font-semibold text-amber-800">
-                    Supabase notice: {sb.lastError}
-                  </p>
-                )}
               </div>
             </div>
 
-            {sbHasIssue && (
+            {!sbConnected && (
               <button
                 type="button"
                 onClick={() => onNavigateTab('settings')}
                 className="exec-sapphire-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
               >
                 <Database className="w-3.5 h-3.5" />
-                <span>{!sbConfigured ? 'Configure Supabase' : sbNeedsSql ? 'Open SQL Setup' : 'Check Settings'}</span>
+                <span>Configure Supabase</span>
               </button>
             )}
           </div>
