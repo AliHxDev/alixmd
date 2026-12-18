@@ -270,6 +270,10 @@ import {
   buildWorkerNodeScope,
 } from './supabaseVault.ts';
 import {
+  pullCustomCommandsFromGitHub,
+  resolveGitHubCommandsConfig,
+} from './githubCommandsSync.ts';
+import {
   AbsentRecoveryLimiter,
   withTimeout,
   buildCachedImageProtoPayload,
@@ -1474,6 +1478,7 @@ class WhatsAppService {
   private supabaseStateSyncTimer: NodeJS.Timeout | null = null;
   private isFlushingSupabaseState = false;
   private supabaseStateDirtyAfterFlush = false;
+  private activeSupabaseStateFlushPromise: Promise<boolean> | null = null;
   private isFlushingSupabase = false;
   private supabaseDirtyAfterFlush = false;
   private supabaseDirtyAccounts = false;
@@ -2913,6 +2918,16 @@ class WhatsAppService {
             });
           } catch {}
         }
+      }
+
+      // Pull any missing/updated custom command plugins committed directly in GitHub commands/ folder
+      if (!sessionCloudSync.isWorkerNode() && !this.isShuttingDown) {
+        try {
+          const pulledFromGh = await this.pullAndMergeGitHubCommandsNow(4500);
+          if (pulledFromGh > 0 && isSupabaseVaultConfigured()) {
+            this.scheduleSupabaseBotStateSync(1200);
+          }
+        } catch {}
       }
 
       // Re-resolve Supabase node_scope AFTER foreignVault, ownerUrl & knownWorkerUrls settle on cold boot
@@ -5805,6 +5820,39 @@ class WhatsAppService {
     if (this.supabaseStateSyncTimer.unref) this.supabaseStateSyncTimer.unref();
   }
 
+  public async pullAndMergeGitHubCommandsNow(timeoutMs = 5000): Promise<number> {
+    if (this.isShuttingDown || sessionCloudSync.isWorkerNode()) return 0;
+    const settings = botDb.getSettings();
+    const ghCfg = resolveGitHubCommandsConfig(settings, process.env);
+    if (!ghCfg.configured || !ghCfg.enabled) return 0;
+
+    const snap = botDb.getCommandPersistenceSnapshot();
+    const pullRes = await pullCustomCommandsFromGitHub({
+      settings,
+      env: process.env,
+      rootDir: process.cwd(),
+      existingCommands: botDb.getCommands(),
+      deletedCustomNames: snap.deletedCustomCommands.map((d) => d.name),
+      deletedBuiltInNames: snap.deletedBuiltInCommands,
+      writeLocalDisk: true,
+      timeoutMs,
+    }).catch(() => null);
+
+    if (!pullRes?.pulledCommands?.length) {
+      return 0;
+    }
+
+    botDb.restoreCommandPersistenceSnapshot(
+      { customCommands: pullRes.pulledCommands },
+      { replaceCustomCommands: false }
+    );
+    this.addLog(
+      `🔄 Restored ${pullRes.pulledCommands.length} custom command(s) from GitHub ${pullRes.repo || 'commands/'} (${pullRes.branch}).`,
+      'success'
+    );
+    return pullRes.pulledCommands.length;
+  }
+
   public async flushSupabaseBotStateNow(): Promise<boolean> {
     if (!isSupabaseVaultConfigured() || this.isApplyingVaultRestore || sessionCloudSync.isWorkerNode()) {
       return false;
@@ -5821,53 +5869,69 @@ class WhatsAppService {
     }
     if (this.isFlushingSupabaseState) {
       this.supabaseStateDirtyAfterFlush = true;
-      return false;
+      if (this.activeSupabaseStateFlushPromise) {
+        try {
+          await this.activeSupabaseStateFlushPromise;
+        } catch {}
+      }
+      if (this.isFlushingSupabaseState || this.isShuttingDown) {
+        return false;
+      }
     }
+
     this.isFlushingSupabaseState = true;
     this.supabaseStateDirtyAfterFlush = false;
-    try {
-      const settingsSnap = this.buildSettingsVaultSnapshot();
-      const leanSettings = { ...settingsSnap.botSettings };
-      delete leanSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
-      const cmdSnap = botDb.getCommandPersistenceSnapshot();
-      const autoJoins = botDb.getAutoJoinPersistenceSnapshot();
 
-      const ok1 = await supabaseVault.upsertBotStateRow('bot_settings', {
-        botSettings: leanSettings,
-        settingTimestamps: settingsSnap.settingTimestamps,
-        ownerUrl: settingsSnap.ownerUrl || null,
-        ownerAppName: settingsSnap.ownerAppName || null,
-        knownWorkerUrls: settingsSnap.knownWorkerUrls || [],
-        updatedAt: Date.now(),
-      });
-      const ok2 = await supabaseVault.upsertBotStateRow('commands_snapshot', {
-        customCommands: cmdSnap.customCommands,
-        deletedBuiltInCommands: cmdSnap.deletedBuiltInCommands,
-        deletedCustomCommands: cmdSnap.deletedCustomCommands,
-        deletedCategories: cmdSnap.deletedCategories,
-        customCategories: cmdSnap.customCategories,
-        updatedAt: Date.now(),
-      });
-      const ok3 = await supabaseVault.upsertBotStateRow('auto_joins', {
-        autoJoins,
-        updatedAt: Date.now(),
-      });
-      const allOk = Boolean(ok1 && ok2 && ok3);
-      this.lastSupabaseStateWriteFailed = !allOk;
-      if (allOk) {
-        this.hasPendingAdminMutation = false;
+    const runStateFlush = async (): Promise<boolean> => {
+      try {
+        const settingsSnap = this.buildSettingsVaultSnapshot();
+        const leanSettings = { ...settingsSnap.botSettings };
+        delete leanSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
+        const cmdSnap = botDb.getCommandPersistenceSnapshot();
+        const autoJoins = botDb.getAutoJoinPersistenceSnapshot();
+
+        const ok1 = await supabaseVault.upsertBotStateRow('bot_settings', {
+          botSettings: leanSettings,
+          settingTimestamps: settingsSnap.settingTimestamps,
+          ownerUrl: settingsSnap.ownerUrl || null,
+          ownerAppName: settingsSnap.ownerAppName || null,
+          knownWorkerUrls: settingsSnap.knownWorkerUrls || [],
+          updatedAt: Date.now(),
+        });
+        const ok2 = await supabaseVault.upsertBotStateRow('commands_snapshot', {
+          customCommands: cmdSnap.customCommands,
+          deletedBuiltInCommands: cmdSnap.deletedBuiltInCommands,
+          deletedCustomCommands: cmdSnap.deletedCustomCommands,
+          deletedCategories: cmdSnap.deletedCategories,
+          customCategories: cmdSnap.customCategories,
+          updatedAt: Date.now(),
+        });
+        const ok3 = await supabaseVault.upsertBotStateRow('auto_joins', {
+          autoJoins,
+          updatedAt: Date.now(),
+        });
+        const allOk = Boolean(ok1 && ok2 && ok3);
+        this.lastSupabaseStateWriteFailed = !allOk;
+        if (allOk) {
+          this.hasPendingAdminMutation = false;
+        }
+        return allOk;
+      } catch {
+        this.lastSupabaseStateWriteFailed = true;
+        return false;
+      } finally {
+        this.isFlushingSupabaseState = false;
+        this.activeSupabaseStateFlushPromise = null;
+        if (this.supabaseStateDirtyAfterFlush && !this.isShuttingDown) {
+          this.supabaseStateDirtyAfterFlush = false;
+          this.scheduleSupabaseBotStateSync(800);
+        }
       }
-      return allOk;
-    } catch {
-      this.lastSupabaseStateWriteFailed = true;
-      return false;
-    } finally {
-      this.isFlushingSupabaseState = false;
-      if (this.supabaseStateDirtyAfterFlush && !this.isShuttingDown) {
-        this.supabaseStateDirtyAfterFlush = false;
-        this.scheduleSupabaseBotStateSync(1000);
-      }
-    }
+    };
+
+    const p = runStateFlush();
+    this.activeSupabaseStateFlushPromise = p;
+    return await p;
   }
 
   private async migrateLocalSessionsAndStateToSupabaseAsync(): Promise<void> {
@@ -6135,17 +6199,19 @@ class WhatsAppService {
     }
     try {
       const runSequentialSync = async (): Promise<boolean> => {
-        const sbSessionsCount = await this.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
+        // Flush lightweight state (commands_snapshot, bot_settings, auto_joins) FIRST so
+        // command edits/creations never starve behind heavy multi-session syncs.
         const sbStateOk = !sessionCloudSync.isWorkerNode()
           ? await this.flushSupabaseBotStateNow().catch(() => false)
           : true;
+        const sbSessionsCount = await this.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
         const sbOk = !sessionCloudSync.isWorkerNode()
           ? await this.flushSupabaseSyncNow({
               syncAccounts: this.supabaseDirtyAccounts || true,
               syncServers: true,
             }).catch(() => false)
           : true;
-        return Boolean(sbOk || sbStateOk || sbSessionsCount > 0);
+        return Boolean(sbStateOk && (sbOk || sbSessionsCount >= 0));
       };
       const ok = await Promise.race([
         runSequentialSync(),
@@ -6689,6 +6755,13 @@ class WhatsAppService {
         restoredCommands = Array.isArray(sbBotStateRes.commands.customCommands)
           ? sbBotStateRes.commands.customCommands.length
           : 0;
+      }
+
+      if (!sessionCloudSync.isWorkerNode()) {
+        try {
+          const pulledGhCount = await this.pullAndMergeGitHubCommandsNow(5000);
+          restoredCommands += pulledGhCount;
+        } catch {}
       }
 
       if (hasSbSessions && sbNodeSessionsRes?.sessions) {

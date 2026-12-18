@@ -71,6 +71,7 @@ import {
   isCustomSaveableCommand,
   maskGitHubToken,
   probeGitHubCommandsRepo,
+  pullCustomCommandsFromGitHub,
   resolveGitHubCommandsConfig,
   syncAllCustomCommandsToGitHub,
   syncCommandToGitHubAndDisk,
@@ -1666,7 +1667,11 @@ apiRouter.post('/admin/supabase/config', requireAdminAuth, async (req: Request, 
     let syncedSessions = 0;
     let syncedState = false;
     let syncedCreators = false;
+    let restoredFromCloud = null as Awaited<ReturnType<typeof whatsappService.forceRestoreFromCloudVault>> | null;
     if (health.connected && health.tablesReady) {
+      // CRITICAL: Always pull & non-destructively merge remote Supabase state FIRST before flushing local state,
+      // so reconnecting Supabase on a freshly restarted dyno NEVER overwrites remote commands_snapshot/settings!
+      restoredFromCloud = await whatsappService.forceRestoreFromCloudVault().catch(() => null);
       syncedSessions = await whatsappService.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
       syncedState = await whatsappService.flushSupabaseBotStateNow().catch(() => false);
       syncedCreators = await whatsappService
@@ -1689,16 +1694,18 @@ apiRouter.post('/admin/supabase/config', requireAdminAuth, async (req: Request, 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
       'SUPABASE_CONFIG_SAVED',
-      `Updated Admin Supabase config (host=${config.hostLabel || 'custom'}, connected=${updatedHealth.connected}, tablesReady=${updatedHealth.tablesReady}, syncedSessions=${syncedSessions})`,
+      `Updated Admin Supabase config (host=${config.hostLabel || 'custom'}, connected=${updatedHealth.connected}, tablesReady=${updatedHealth.tablesReady}, restoredCommands=${restoredFromCloud?.restoredCommands ?? 0}, syncedSessions=${syncedSessions})`,
       ip
     );
 
     res.json({
       success: true,
-      message: updatedHealth.connected
-        ? updatedHealth.tablesReady
-          ? `Connected to Supabase and synced ${syncedSessions} session(s) permanently!`
-          : 'Connected to Supabase! Please run the provided SQL script in Supabase SQL Editor to finish table setup.'
+      message: updatedHealth.tablesReady
+        ? restoredFromCloud && (restoredFromCloud.restoredCommands > 0 || restoredFromCloud.restoredSessions > 0)
+          ? `Connected to Supabase! Restored ${restoredFromCloud.restoredCommands} command(s) & ${restoredFromCloud.restoredSessions} session(s), and synced ${syncedSessions} total session(s) permanently.`
+          : `Connected to Supabase and synced ${syncedSessions} session(s) permanently!`
+        : updatedHealth.needsSqlSetup
+        ? 'Connected to Supabase! Please run the provided SQL script in Supabase SQL Editor to finish table setup.'
         : updatedHealth.lastError || 'Saved Supabase credentials, but connection check reported an error.',
       data: {
         config,
@@ -1706,6 +1713,7 @@ apiRouter.post('/admin/supabase/config', requireAdminAuth, async (req: Request, 
         syncedSessions,
         syncedState,
         syncedCreators,
+        restoredFromCloud,
         cloudVault: whatsappService.getCloudVaultStatus(),
       },
     });
@@ -3343,7 +3351,7 @@ function getAdminCommandsCachedPayload() {
 // Get all dynamic commands (instant pre-compressed + ETag cached response)
 apiRouter.get('/admin/commands', requireAdminAuth, async (req: Request, res: Response) => {
   if (!whatsappService.isCloudVaultBootstrapSettled()) {
-    await whatsappService.waitForCloudVaultBootstrap(300);
+    await whatsappService.waitForCloudVaultBootstrap(4500);
   }
   const cached = getAdminCommandsCachedPayload();
   res.setHeader('ETag', cached.etag);
@@ -3612,6 +3620,65 @@ apiRouter.post('/admin/commands/github-sync/push-all', requireAdminAuth, async (
     res.status(500).json({
       success: false,
       error: err?.message || 'Failed to sync custom commands to GitHub',
+    });
+  }
+});
+
+apiRouter.post('/admin/commands/github-sync/pull', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    await whatsappService.waitForCloudVaultBootstrap(3000);
+    const settings = botDb.getSettings();
+    const cfg = resolveGitHubCommandsConfig(settings, process.env);
+    if (!cfg.configured) {
+      return res.status(400).json({
+        success: false,
+        error: 'Configure your GitHub repository & token first (via Admin settings or GITHUB_COMMANDS_REPO / GITHUB_TOKEN).',
+      });
+    }
+
+    const snap = botDb.getCommandPersistenceSnapshot();
+    const pullRes = await pullCustomCommandsFromGitHub({
+      settings,
+      env: process.env,
+      rootDir: process.cwd(),
+      existingCommands: botDb.getCommands(),
+      deletedCustomNames: snap.deletedCustomCommands.map((d) => d.name),
+      deletedBuiltInNames: snap.deletedBuiltInCommands,
+      writeLocalDisk: true,
+      timeoutMs: 12_000,
+    });
+
+    if (pullRes.pulledCommands.length > 0) {
+      botDb.restoreCommandPersistenceSnapshot(
+        { customCommands: pullRes.pulledCommands },
+        { replaceCustomCommands: false }
+      );
+      scheduleClusterPushSync();
+      await whatsappService.syncAdminStateToCloudVault(5000);
+    }
+
+    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    botDb.logAudit(
+      'GITHUB_COMMANDS_PULL',
+      `Pulled custom commands from GitHub ${pullRes.repo || cfg.fullName} commands/ (restored=${pullRes.pulledCommands.length}, skipped=${pullRes.skippedCount})`,
+      ip
+    );
+
+    res.json({
+      success: pullRes.synced,
+      message:
+        pullRes.pulledCommands.length > 0
+          ? `Restored ${pullRes.pulledCommands.length} command(s) from GitHub ${pullRes.repo} (${pullRes.branch}).`
+          : pullRes.error || `Checked ${pullRes.inspectedCount} files in GitHub ${pullRes.repo || cfg.fullName}; all commands are already up to date.`,
+      data: {
+        ...pullRes,
+        status: buildGitHubCommandsSyncStatusSnapshot(),
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to pull custom commands from GitHub',
     });
   }
 });

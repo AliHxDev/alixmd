@@ -304,6 +304,7 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
   const [ghEnabledInput, setGhEnabledInput] = useState(true);
   const [isSavingGhConfig, setIsSavingGhConfig] = useState(false);
   const [isPushingAllGh, setIsPushingAllGh] = useState(false);
+  const [isPullingFromGh, setIsPullingFromGh] = useState(false);
   const [ghSyncFeedback, setGhSyncFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const fetchGhSyncStatus = async (probe = false) => {
@@ -389,6 +390,36 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
       setGhSyncFeedback({ ok: false, text: err?.message || 'Failed to push commands to GitHub' });
     } finally {
       setIsPushingAllGh(false);
+    }
+  };
+
+  const handlePullFromGithub = async () => {
+    setIsPullingFromGh(true);
+    setGhSyncFeedback(null);
+    try {
+      const res = await apiFetch('/api/admin/commands/github-sync/pull', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Pull from GitHub failed');
+      }
+      if (json.data?.status) {
+        setGhSyncStatus(json.data.status);
+      }
+      onRefresh();
+      setGhSyncFeedback({
+        ok: true,
+        text: json.message || 'Pulled commands from GitHub commands/ folder!',
+      });
+    } catch (err: any) {
+      setGhSyncFeedback({ ok: false, text: err?.message || 'Failed to pull commands from GitHub' });
+    } finally {
+      setIsPullingFromGh(false);
     }
   };
 
@@ -938,8 +969,23 @@ export const CommandManager: React.FC<CommandManagerProps> = ({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={handlePullFromGithub}
+              disabled={isPullingFromGh || isPushingAllGh || !ghSyncStatus?.configured}
+              className="exec-util-btn px-3 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+              title="Restore any added or updated commands from GitHub commands/ folder"
+            >
+              {isPullingFromGh ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+              ) : (
+                <RotateCcw className="w-3.5 h-3.5 text-blue-600" />
+              )}
+              <span>{isPullingFromGh ? 'Pulling...' : 'Pull from GitHub'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handlePushAllToGithub}
-              disabled={isPushingAllGh || !ghSyncStatus?.configured}
+              disabled={isPushingAllGh || isPullingFromGh || !ghSyncStatus?.configured}
               className="exec-util-btn px-3 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
               title="Commit any existing custom commands into GitHub commands/ folder"
             >

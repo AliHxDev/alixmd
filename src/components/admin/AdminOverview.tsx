@@ -112,11 +112,13 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
       {/* Supabase Permanent Storage Status Card */}
       {cv && (() => {
         const sbConfigured = Boolean(sb?.configured);
+        const sbNeedsSql = Boolean(sbConfigured && sb?.needsSqlSetup);
+        const sbHasIssue = !sbConfigured || sbNeedsSql;
 
         return (
           <div
             className={`rounded-2xl p-4 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
-              !sbConfigured
+              sbHasIssue
                 ? 'bg-amber-50/90 border-amber-200/90 text-amber-950'
                 : 'exec-glass border-emerald-200/80'
             }`}
@@ -124,12 +126,12 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
             <div className="flex items-start sm:items-center gap-3 min-w-0">
               <div
                 className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
-                  !sbConfigured
+                  sbHasIssue
                     ? 'bg-amber-100 border-amber-300 text-amber-700'
                     : 'bg-emerald-50 border-emerald-200 text-emerald-600'
                 }`}
               >
-                {sbConfigured ? (
+                {sbConfigured && !sbNeedsSql ? (
                   <ShieldCheck className="w-5 h-5" />
                 ) : (
                   <AlertTriangle className="w-5 h-5" />
@@ -139,9 +141,11 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
               <div className="min-w-0 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-extrabold text-slate-950 text-xs sm:text-sm">
-                    {sbConfigured
-                      ? 'Supabase Permanent Storage Active'
-                      : 'Supabase Permanent Storage Not Configured'}
+                    {!sbConfigured
+                      ? 'Supabase Permanent Storage Not Configured'
+                      : sbNeedsSql
+                      ? 'Supabase Connected — SQL Table Setup Needed'
+                      : 'Supabase Permanent Storage Active'}
                   </span>
 
                   {sbConfigured && (
@@ -156,9 +160,11 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                 </div>
 
                 <p className="text-[11px] text-slate-600 font-medium leading-relaxed">
-                  {sbConfigured
-                    ? 'All WhatsApp sessions, Bot Creator bots, settings & cluster servers are stored permanently in Supabase and auto-restore on restarts. GitHub is reserved strictly for custom commands.'
-                    : 'Configure your Supabase URL and API Key in Settings so all WhatsApp sessions, Bot Creator bots & server configurations survive restarts and redeploys permanently.'}
+                  {!sbConfigured
+                    ? 'Configure your Supabase URL and API Key in Settings so all WhatsApp sessions, Bot Creator bots & server configurations survive restarts and redeploys permanently.'
+                    : sbNeedsSql
+                    ? 'Supabase credentials were detected, but database tables have not been created yet. Open Settings and run the SQL schema once in Supabase SQL Editor.'
+                    : 'All WhatsApp sessions, Bot Creator bots, settings & cluster servers are stored permanently in Supabase and auto-restore on restarts. GitHub is reserved strictly for custom commands.'}
                 </p>
                 {sbConfigured && sb?.lastError && (
                   <p className="text-[11px] font-semibold text-amber-800">

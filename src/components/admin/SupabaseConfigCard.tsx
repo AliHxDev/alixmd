@@ -126,7 +126,7 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
       setApiKey('');
       setDbUrl('');
       setFeedback({
-        type: json.data?.health?.connected ? 'success' : 'error',
+        type: json.data?.health?.connected || json.data?.health?.needsSqlSetup ? 'success' : 'error',
         text: json.message || 'Supabase configuration saved.',
       });
       onConfigured?.();
@@ -261,7 +261,7 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
   };
 
   const isReady = Boolean(health?.connected && health?.tablesReady);
-  const needsSql = Boolean(health?.connected && health?.needsSqlSetup);
+  const needsSql = Boolean(health?.needsSqlSetup);
 
   return (
     <section

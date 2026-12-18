@@ -8,7 +8,7 @@ import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 import dotenv from 'dotenv';
 
-dotenv.config({ override: true });
+dotenv.config({ override: false });
 
 // Process crash resilience MUST be registered before heavy backend modules load
 process.on('uncaughtException', (err: any) => {

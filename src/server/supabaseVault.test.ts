@@ -841,3 +841,113 @@ test('SupabaseHybridVault.upsertSessionsBatch deduplicates unchanged hashes and 
   assert.equal(pulledAll.primaryPhone, '92311000000');
   assert.deepEqual(requestedRanges, ['0-999', '1000-1999']);
 });
+
+test('getSupabaseVaultConfig normalizes Heroku aliases, protocol-less URLs, Bearer keys, and isolates Heroku Postgres DATABASE_URL', async () => {
+  const { getSupabaseVaultConfig } = await import('./supabaseVault');
+
+  // 1. Heroku env aliases + protocol-less URL + /rest/v1 suffix + Bearer key + non-Supabase DATABASE_URL
+  const herokuEnv = {
+    NEXT_PUBLIC_SUPABASE_URL: '  https://myherokuref.supabase.co/rest/v1/ ',
+    SUPABASE_SERVICE_KEY: 'Bearer sb_secret_heroku_test_key_1234\u200B',
+    DATABASE_URL: 'postgres://u123:pass@ec2-1-2-3-4.compute-1.amazonaws.com:5432/d123',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const cfg1 = getSupabaseVaultConfig(herokuEnv);
+  assert.equal(cfg1.configured, true);
+  assert.equal(cfg1.mode, 'rest');
+  assert.equal(cfg1.restUrl, 'https://myherokuref.supabase.co');
+  assert.equal(cfg1.serviceRoleKey, 'sb_secret_heroku_test_key_1234');
+  assert.equal(cfg1.dbUrl, null, 'Non-Supabase Heroku DATABASE_URL must be ignored when Supabase REST is configured');
+
+  // 2. Protocol-less host + VITE_SUPABASE_ANON_KEY alias
+  const bareEnv = {
+    SUPABASE_URL: 'bareproj.supabase.co/',
+    SUPABASE_API_KEY: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const cfg2 = getSupabaseVaultConfig(bareEnv);
+  assert.equal(cfg2.configured, true);
+  assert.equal(cfg2.restUrl, 'https://bareproj.supabase.co');
+  assert.equal(cfg2.serviceRoleKey, 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test');
+
+  // 3. Explicit SUPABASE_DB_URL alongside REST keeps hybrid mode
+  const hybridEnv = {
+    SUPABASE_URL: 'https://hybproj.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_hybrid_key',
+    SUPABASE_DB_URL: 'postgresql://postgres:secret@db.hybproj.supabase.co:5432/postgres',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const cfg3 = getSupabaseVaultConfig(hybridEnv);
+  assert.equal(cfg3.configured, true);
+  assert.equal(cfg3.mode, 'postgres+rest');
+  assert.ok(cfg3.dbUrl?.includes('db.hybproj.supabase.co'));
+});
+
+test('SupabaseHybridVault bypasses unreachable Postgres after failure and testConnection accurately reports needsSqlSetup', async () => {
+  const envHybrid = {
+    SUPABASE_URL: 'https://pgfallback.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_pg_fallback_key',
+    SUPABASE_DB_URL: 'postgresql://postgres:secret@db.pgfallback.supabase.co:5432/postgres',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const svc = new SupabaseHybridVault();
+  let pgAttempts = 0;
+  let restCalls = 0;
+
+  // Simulate ENETUNREACH on Postgres pool while REST tables are missing (PGRST205)
+  (svc as any).getOrCreatePool = () => {
+    pgAttempts++;
+    return {
+      query: async () => {
+        const e: any = new Error('connect ENETUNREACH 2406:da00::1:5432');
+        e.code = 'ENETUNREACH';
+        throw e;
+      },
+      connect: async () => {
+        const e: any = new Error('connect ENETUNREACH 2406:da00::1:5432');
+        e.code = 'ENETUNREACH';
+        throw e;
+      },
+      end: async () => {},
+    };
+  };
+  (svc as any).ensurePostgresSchema = async () => {
+    const e: any = new Error('connect ENETUNREACH 2406:da00::1:5432');
+    e.code = 'ENETUNREACH';
+    throw e;
+  };
+  (svc as any).restRequest = async (_cfg: any, relPath: string) => {
+    restCalls++;
+    if (relPath.startsWith('alix_bot_accounts_vault')) {
+      return { ok: true, status: 200, data: [], missingTable: false, errorText: '' };
+    }
+    if (relPath.startsWith('alix_cluster_servers')) {
+      return {
+        ok: false,
+        status: 404,
+        data: null,
+        missingTable: true,
+        errorText: 'PGRST205 missing table alix_cluster_servers',
+      };
+    }
+    return { ok: false, status: 404, data: null, missingTable: true, errorText: 'missing' };
+  };
+
+  const health1 = await svc.testConnection(envHybrid);
+  assert.equal(health1.needsSqlSetup, true, 'Missing cluster_servers table must set needsSqlSetup=true even when accounts_vault succeeds');
+  assert.equal(health1.tablesReady, false);
+  const attemptsAfterFirstProbe = pgAttempts;
+  assert.ok(attemptsAfterFirstProbe >= 1);
+
+  // Subsequent probe must bypass unreachable Postgres immediately (no repeat PG dials)
+  const health2 = await svc.testConnection(envHybrid);
+  assert.equal(health2.needsSqlSetup, true);
+  assert.equal(pgAttempts, attemptsAfterFirstProbe, 'Postgres must be bypassed during cooldown after ENETUNREACH');
+  assert.ok(restCalls >= 4);
+
+  // Reconfiguration clears the cooldown
+  await svc.resetForReconfiguration();
+  await svc.testConnection(envHybrid);
+  assert.ok(pgAttempts > attemptsAfterFirstProbe);
+});
+
