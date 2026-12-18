@@ -1633,9 +1633,34 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
 // Admin Panel Supabase Permanent Storage configuration & health endpoints
 apiRouter.get('/admin/supabase/config', requireAdminAuth, async (_req: Request, res: Response) => {
   try {
-    await whatsappService.waitForBotStateBootstrap(3500);
+    await whatsappService.waitForBotStateBootstrap(600);
     const config = getMaskedRuntimeSupabaseConfig(process.env);
-    const health = await supabaseVault.testConnection(process.env);
+    let probeTimer: ReturnType<typeof setTimeout> | null = null;
+    const health = await Promise.race([
+      supabaseVault.testConnection(process.env),
+      new Promise<ReturnType<typeof supabaseVault.getStatus> & {
+        connected: boolean;
+        latencyMs: number | null;
+        tablesReady: boolean;
+        setupSql: string | null;
+      }>((resolve) => {
+        probeTimer = setTimeout(() => {
+          const st = supabaseVault.getStatus(process.env);
+          resolve({
+            ...st,
+            connected: false,
+            latencyMs: 12_000,
+            tablesReady: false,
+            setupSql: SUPABASE_SETUP_SQL,
+            lastError:
+              st.lastError ||
+              'Supabase health check exceeded 12s probe budget — click Test to retry.',
+          });
+        }, 12_000);
+      }),
+    ]).finally(() => {
+      if (probeTimer) clearTimeout(probeTimer);
+    });
     res.json({
       success: true,
       data: {
@@ -1757,8 +1782,33 @@ apiRouter.get('/admin/supabase/schema.sql', requireAdminAuth, (_req: Request, re
 // Supabase Permanent Storage live diagnostic probe for Admin Console
 apiRouter.get('/admin/cluster/supabase-status', requireAdminAuth, async (_req: Request, res: Response) => {
   try {
-    await whatsappService.waitForBotStateBootstrap(3500);
-    const health = await supabaseVault.testConnection(process.env);
+    await whatsappService.waitForBotStateBootstrap(600);
+    let probeTimer: ReturnType<typeof setTimeout> | null = null;
+    const health = await Promise.race([
+      supabaseVault.testConnection(process.env),
+      new Promise<ReturnType<typeof supabaseVault.getStatus> & {
+        connected: boolean;
+        latencyMs: number | null;
+        tablesReady: boolean;
+        setupSql: string | null;
+      }>((resolve) => {
+        probeTimer = setTimeout(() => {
+          const st = supabaseVault.getStatus(process.env);
+          resolve({
+            ...st,
+            connected: false,
+            latencyMs: 12_000,
+            tablesReady: false,
+            setupSql: SUPABASE_SETUP_SQL,
+            lastError:
+              st.lastError ||
+              'Supabase health check exceeded 12s probe budget — click Test to retry.',
+          });
+        }, 12_000);
+      }),
+    ]).finally(() => {
+      if (probeTimer) clearTimeout(probeTimer);
+    });
     res.json({
       success: true,
       data: {

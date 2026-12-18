@@ -1115,6 +1115,10 @@ test('testConnection probes lightweight account metadata without snapshot_json a
       'testConnection must NOT download heavy snapshot_json during health check'
     );
     assert.ok(
+      seenUrls.some((u) => u.includes('alix_bot_state') && !u.includes('payload_enc')),
+      'testConnection must probe lightweight bot_state columns without downloading heavy payload_enc blobs'
+    );
+    assert.ok(
       seenHeaders.every((h) => h.apikey === 'sb_secret_test_key_eN9U' && h.Authorization === undefined),
       'all REST calls with sb_secret_ key must omit Authorization Bearer header'
     );
@@ -1122,3 +1126,124 @@ test('testConnection probes lightweight account metadata without snapshot_json a
     globalThis.fetch = origFetch;
   }
 });
+
+test('pullNodeSessions adaptively falls back from limit=1000 to limit=100 on transient timeout', async () => {
+  const { encryptSupabaseRowPayload } = await import('./supabaseVault');
+
+  const envRest = {
+    SESSION_CLOUD_SECRET: 'adaptive-page-secret',
+    SUPABASE_URL: 'https://adaptivetest.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_adaptive_test_key',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const svc = new SupabaseHybridVault();
+  const seededRows = Array.from({ length: 150 }, (_, i) => {
+    const phone = `9234${String(1000000 + i)}`;
+    const role = i === 0 ? 'primary' : 'secondary';
+    const enc = encryptSupabaseRowPayload(
+      {
+        phone,
+        role,
+        userJid: `${phone}@s.whatsapp.net`,
+        files: { 'creds.json': `{"registered":true,"i":${i}}` },
+        updatedAt: 2000 + i,
+      },
+      envRest
+    );
+    return {
+      phone,
+      role,
+      user_jid: `${phone}@s.whatsapp.net`,
+      payload_enc: enc,
+      updated_at: 2000 + i,
+    };
+  });
+
+  const requestedLimits: number[] = [];
+  (svc as any).restRequest = async (_cfg: any, relPath: string) => {
+    const limit = Number(relPath.match(/limit=(\d+)/)?.[1] || 1000);
+    const offset = Number(relPath.match(/offset=(\d+)/)?.[1] || 0);
+    requestedLimits.push(limit);
+    if (limit === 1000) {
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    }
+    return {
+      ok: true,
+      status: 200,
+      data: seededRows.slice(offset, offset + limit),
+      missingTable: false,
+      errorText: '',
+    };
+  };
+
+  const pulled = await svc.pullNodeSessions('primary', envRest);
+  assert.equal(pulled.ok, true);
+  assert.equal(Object.keys(pulled.sessions).length, 150);
+  assert.equal(pulled.primaryPhone, '92341000000');
+  assert.deepEqual(requestedLimits, [1000, 100, 100]);
+});
+
+test('SupabaseHybridVault native IPv4 http transport handles gzip JSON and count=planned fallback on HEAD timeout', async () => {
+  const http = await import('node:http');
+  const zlib = await import('node:zlib');
+
+  const server = http.createServer((req, res) => {
+    const url = String(req.url || '');
+    if (url.includes('alix_bot_accounts_vault')) {
+      const payload = zlib.gzipSync(JSON.stringify([{ user_count: 9, updated_at: 12345 }]));
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'gzip',
+      });
+      res.end(payload);
+      return;
+    }
+    if (url.includes('alix_cluster_servers')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ worker_urls_json: '["https://w1.example.com","https://w2.example.com"]', strategy: 'least_loaded', updated_at: 500 }]));
+      return;
+    }
+    if (url.includes('alix_bot_state')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ state_key: 'bot_settings', updated_at: 777 }]));
+      return;
+    }
+    if (url.includes('alix_wa_sessions')) {
+      const prefer = String(req.headers.prefer || '');
+      if (req.method === 'HEAD' && prefer.includes('count=exact')) {
+        // Return error status so exact check falls cleanly without stalling test, OR close socket abruptly
+        res.destroy();
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Range': '0-0/64',
+      });
+      res.end(JSON.stringify([{ phone: '923001112233' }]));
+      return;
+    }
+    res.writeHead(404);
+    res.end('[]');
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as any;
+  const localEnv = {
+    SUPABASE_URL: `http://127.0.0.1:${addr.port}`,
+    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_native_socket_test_key',
+  } as unknown as NodeJS.ProcessEnv;
+
+  try {
+    const svc = new SupabaseHybridVault();
+    const health = await svc.testConnection(localEnv);
+    assert.equal(health.connected, true);
+    assert.equal(health.tablesReady, true);
+    assert.equal(health.accountCount, 9);
+    assert.equal(health.serverCount, 2);
+    assert.equal(health.incrementalSessionCount, 64);
+    assert.equal(health.lastError, null);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+

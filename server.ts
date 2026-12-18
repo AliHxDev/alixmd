@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import dns from 'node:dns';
+import net from 'node:net';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
@@ -11,6 +12,9 @@ import dotenv from 'dotenv';
 
 try {
   dns.setDefaultResultOrder('ipv4first');
+} catch {}
+try {
+  (net as any).setDefaultAutoSelectFamily?.(false);
 } catch {}
 
 dotenv.config({ override: false });

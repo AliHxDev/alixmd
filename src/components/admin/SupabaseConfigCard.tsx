@@ -57,13 +57,16 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
           Authorization: `Bearer ${token}`,
           Accept: 'application/json',
         },
+        signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(16_000)
+          : undefined,
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success || !json.data) {
         if ((res.status >= 500 || res.status === 0) && retryCount < 1) {
           setTimeout(() => {
             void loadConfig(false, retryCount + 1);
-          }, 1200);
+          }, 800);
           return;
         }
         throw new Error(json?.error || `Failed to load Supabase status (HTTP ${res.status})`);
@@ -85,7 +88,7 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
       if (retryCount < 1) {
         setTimeout(() => {
           void loadConfig(false, retryCount + 1);
-        }, 1200);
+        }, 800);
         return;
       }
       setLoadError(err?.message || 'Could not reach server to check Supabase status.');
@@ -164,6 +167,9 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
           Authorization: `Bearer ${token}`,
           Accept: 'application/json',
         },
+        signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(16_000)
+          : undefined,
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
