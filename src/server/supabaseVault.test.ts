@@ -1033,4 +1033,92 @@ test('testConnection clears stale Postgres error when HTTPS REST fallback succee
   }
 });
 
+test('buildSupabaseRestHeaders omits Authorization Bearer for sb_secret_/sb_publishable_ keys and includes it for legacy JWTs', async () => {
+  const { buildSupabaseRestHeaders, isSupabaseOpaqueApiKey } = await import('./supabaseVault');
 
+  assert.equal(isSupabaseOpaqueApiKey('sb_secret_abc123_eN9U'), true);
+  assert.equal(isSupabaseOpaqueApiKey('sb_publishable_xyz'), true);
+  assert.equal(isSupabaseOpaqueApiKey('eyJhbGciOiJIUzI1NiJ9.payload.sig'), false);
+
+  const secretHeaders = buildSupabaseRestHeaders('sb_secret_abc123_eN9U', { 'Content-Type': 'application/json' });
+  assert.equal(secretHeaders.apikey, 'sb_secret_abc123_eN9U');
+  assert.equal(secretHeaders.Authorization, undefined);
+
+  const jwtHeaders = buildSupabaseRestHeaders('eyJhbGciOiJIUzI1NiJ9.payload.sig');
+  assert.equal(jwtHeaders.apikey, 'eyJhbGciOiJIUzI1NiJ9.payload.sig');
+  assert.equal(jwtHeaders.Authorization, 'Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig');
+});
+
+test('testConnection probes lightweight account metadata without snapshot_json and retries once on transient timeout', async () => {
+  const { sanitizeSupabaseError } = await import('./supabaseVault');
+  const timeoutErr = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+  assert.match(sanitizeSupabaseError(timeoutErr), /timed out/i);
+
+  const envRest = {
+    SUPABASE_URL: 'https://nauasxbszrwbrdoyveib.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_test_key_eN9U',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const svc = new SupabaseHybridVault();
+  const seenUrls: string[] = [];
+  const seenHeaders: Array<Record<string, string>> = [];
+  let summaryAttempts = 0;
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const url = String(input);
+    seenUrls.push(url);
+    seenHeaders.push(Object.fromEntries(Object.entries((init?.headers || {}) as Record<string, string>)));
+
+    if (url.includes('alix_bot_accounts_vault')) {
+      summaryAttempts++;
+      if (summaryAttempts === 1) {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      }
+      return new Response(JSON.stringify([{ user_count: 14, updated_at: Date.now() }]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url.includes('alix_cluster_servers')) {
+      return new Response(
+        JSON.stringify([{ worker_urls_json: '["https://w1.herokuapp.com"]', strategy: 'least_loaded', updated_at: 100 }]),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    if (url.includes('alix_bot_state')) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url.includes('alix_wa_sessions')) {
+      return new Response('', {
+        status: 200,
+        headers: { 'content-range': '0-0/42' },
+      });
+    }
+    return new Response('[]', { status: 200 });
+  }) as any;
+
+  try {
+    const health = await svc.testConnection(envRest);
+    assert.equal(health.connected, true);
+    assert.equal(health.tablesReady, true);
+    assert.equal(health.lastError, null);
+    assert.equal(health.accountCount, 14);
+    assert.equal(health.serverCount, 1);
+    assert.equal(health.incrementalSessionCount, 42);
+    assert.equal(summaryAttempts, 2, 'must retry once on transient TimeoutError');
+    assert.ok(
+      seenUrls.some((u) => u.includes('alix_bot_accounts_vault') && !u.includes('snapshot_json')),
+      'testConnection must NOT download heavy snapshot_json during health check'
+    );
+    assert.ok(
+      seenHeaders.every((h) => h.apikey === 'sb_secret_test_key_eN9U' && h.Authorization === undefined),
+      'all REST calls with sb_secret_ key must omit Authorization Bearer header'
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

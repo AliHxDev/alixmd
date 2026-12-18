@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import dns from 'node:dns';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
@@ -7,6 +8,10 @@ import v8 from 'v8';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 import dotenv from 'dotenv';
+
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {}
 
 dotenv.config({ override: false });
 
