@@ -1376,6 +1376,59 @@ test('Command and category deletion tombstones survive stale remote restores acr
   }
 });
 
+test('Custom JS and template commands survive cold-boot restore (replaceCustomCommands=false) even when overlapping deletedBuiltInCommands', () => {
+  const dbPath = path.join(os.tmpdir(), `ali-md-cmd-restart-test-${Date.now()}.sqlite`);
+  const freshDbPath = path.join(os.tmpdir(), `ali-md-cmd-restart-fresh-${Date.now()}.sqlite`);
+  const db1 = new BotDatabase(dbPath);
+  let snapshot: ReturnType<BotDatabase['getCommandPersistenceSnapshot']>;
+  try {
+    db1.createCommand({
+      name: 'herokuinfo',
+      description: 'Custom JS command',
+      category: 'Utility',
+      response: 'ok',
+      source_code: 'module.exports = { name: "herokuinfo", execute: async () => {} };',
+      is_js: true,
+    });
+    db1.createCommand({
+      name: 'myreply',
+      description: 'Custom template command',
+      category: 'General',
+      response: 'Hello {sender}',
+      is_js: false,
+    });
+    snapshot = db1.getCommandPersistenceSnapshot();
+  } finally {
+    db1.close();
+  }
+
+  const db2 = new BotDatabase(freshDbPath);
+  try {
+    db2.restoreCommandPersistenceSnapshot(
+      {
+        ...snapshot,
+        // Simulate a built-in tombstone array also containing the command name before re-creation
+        deletedBuiltInCommands: [...snapshot.deletedBuiltInCommands, 'herokuinfo', 'myreply'],
+      },
+      { replaceCustomCommands: false }
+    );
+    const restoredJs = db2.getCommandByName('herokuinfo');
+    const restoredTpl = db2.getCommandByName('myreply');
+    assert.ok(restoredJs, 'Custom JS command must restore on fresh dyno boot');
+    assert.equal(restoredJs?.is_js, 1);
+    assert.ok(restoredTpl, 'Custom template command must restore on fresh dyno boot');
+    assert.equal(restoredTpl?.response, 'Hello {sender}');
+  } finally {
+    db2.close();
+    for (const base of [dbPath, freshDbPath]) {
+      for (const suffix of ['', '-wal', '-shm']) {
+        if (fs.existsSync(`${base}${suffix}`)) fs.unlinkSync(`${base}${suffix}`);
+      }
+    }
+  }
+});
+
+
 
 
 

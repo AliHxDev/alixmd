@@ -1813,24 +1813,43 @@ export class BotDatabase {
       }
 
       // 3. Apply deleted built-in commands (authoritative replace when replaceDeleted=true, safe merge otherwise)
+      const localDeletedBuiltInsBeforeRestore = this.getDeletedCommandNamesSet();
+      const mergedDeleted = replaceDeleted
+        ? new Set<string>()
+        : new Set(localDeletedBuiltInsBeforeRestore);
+
       if (Array.isArray(snapshot.deletedBuiltInCommands)) {
-        const mergedDeleted = replaceDeleted
-          ? new Set<string>()
-          : new Set(this.getDeletedCommandNamesSet());
         for (const rawName of snapshot.deletedBuiltInCommands) {
           const clean = String(rawName || '').toLowerCase().trim().replace(/^\./, '');
           if (clean) mergedDeleted.add(clean);
         }
-        // If incoming snapshot explicitly includes an active/modified built-in command in customCommands,
-        // honor its existence instead of letting stale deletion tombstones erase it.
-        if (Array.isArray(snapshot.customCommands)) {
-          for (const c of snapshot.customCommands) {
-            const cName = String(c?.name || '').toLowerCase().trim().replace(/^\./, '');
-            if (cName && mergedDeleted.has(cName) && replaceCustom) {
-              mergedDeleted.delete(cName);
-            }
+      }
+
+      // If incoming snapshot explicitly includes an active/modified command in customCommands
+      // (and it was not deleted more recently via deletedCustomCommands), honor its existence
+      // regardless of replaceCustom so custom commands survive cold-boot & GitHub restores.
+      if (Array.isArray(snapshot.customCommands)) {
+        const hasAuthoritativeDeletedList = Array.isArray(snapshot.deletedBuiltInCommands);
+        for (const c of snapshot.customCommands) {
+          const cName = String(c?.name || '').toLowerCase().trim().replace(/^\./, '');
+          if (!cName || !mergedDeleted.has(cName)) continue;
+          const incomingUpdated = Math.max(Number(c?.updated_at || 0), Number(c?.created_at || 0));
+          const customDeletedAt = deletedCustomMap.get(cName) || 0;
+          if (!replaceCustom && customDeletedAt > 0 && customDeletedAt >= incomingUpdated) {
+            continue;
+          }
+          if (
+            replaceCustom ||
+            hasAuthoritativeDeletedList ||
+            !localDeletedBuiltInsBeforeRestore.has(cName) ||
+            Boolean(c?.is_js)
+          ) {
+            mergedDeleted.delete(cName);
           }
         }
+      }
+
+      if (Array.isArray(snapshot.deletedBuiltInCommands) || mergedDeleted.size !== localDeletedBuiltInsBeforeRestore.size) {
         const delStmt = this.db.prepare('DELETE FROM dynamic_commands WHERE LOWER(name) = ?');
         for (const delName of mergedDeleted) {
           delStmt.run(delName);

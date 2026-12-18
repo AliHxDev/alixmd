@@ -55,6 +55,7 @@ import {
   setRuntimeSessionBridge,
   setOnGroupStoreMutatedListener,
   reloadRuntimeDatabaseFromBridge,
+  reloadRuntimeFolderCommands,
   recordGroupActivity,
   runPassiveFolderHooks,
   runGroupParticipantsHooks,
@@ -270,8 +271,12 @@ import {
   buildWorkerNodeScope,
 } from './supabaseVault.ts';
 import {
+  buildCommandJsFileContent,
+  buildGitHubCommandRelPath,
+  isCustomSaveableCommand,
   pullCustomCommandsFromGitHub,
   resolveGitHubCommandsConfig,
+  writeLocalCommandFile,
 } from './githubCommandsSync.ts';
 import {
   AbsentRecoveryLimiter,
@@ -1450,6 +1455,11 @@ class WhatsAppService {
   private workerVaultPushTimer: NodeJS.Timeout | null = null;
   private cloudVaultBootstrapPromise: Promise<void> = Promise.resolve();
   private cloudVaultBootstrapSettled = false;
+  private botStateBootstrapSettled = false;
+  private botStateBootstrapResolve: (() => void) | null = null;
+  private botStateBootstrapPromise: Promise<void> = new Promise<void>((resolve) => {
+    this.botStateBootstrapResolve = resolve;
+  });
   private sessionsBootstrapSettled = false;
   private sessionsBootstrapResolve: (() => void) | null = null;
   private sessionsBootstrapPromise: Promise<void> = new Promise<void>((resolve) => {
@@ -2895,10 +2905,13 @@ class WhatsAppService {
       }
 
       // 2-Incremental: Restore commands, auto-joins & this node's sessions from Lightweight Supabase Rows if present
+      let restoredCommandsOnBoot = 0;
+      let restoredAutoJoinsOnBoot = 0;
       if (sbBotStateRes?.ok) {
         if (sbBotStateRes.autoJoins?.autoJoins?.length) {
           try {
             const restoredSbAutoJoins = botDb.restoreAutoJoinPersistenceSnapshot(sbBotStateRes.autoJoins.autoJoins);
+            restoredAutoJoinsOnBoot += restoredSbAutoJoins;
             if (restoredSbAutoJoins > 0) {
               this.addLog(
                 `⚡ Restored ${restoredSbAutoJoins} auto-join rule(s) from Lightweight Supabase Store.`,
@@ -2916,6 +2929,9 @@ class WhatsAppService {
               deletedCategories: sbBotStateRes.commands.deletedCategories,
               customCategories: sbBotStateRes.commands.customCategories,
             });
+            restoredCommandsOnBoot += Array.isArray(sbBotStateRes.commands.customCommands)
+              ? sbBotStateRes.commands.customCommands.length
+              : 0;
           } catch {}
         }
       }
@@ -2924,11 +2940,24 @@ class WhatsAppService {
       if (!sessionCloudSync.isWorkerNode() && !this.isShuttingDown) {
         try {
           const pulledFromGh = await this.pullAndMergeGitHubCommandsNow(4500);
+          restoredCommandsOnBoot += pulledFromGh;
           if (pulledFromGh > 0 && isSupabaseVaultConfigured()) {
             this.scheduleSupabaseBotStateSync(1200);
           }
         } catch {}
       }
+
+      if (restoredCommandsOnBoot > 0) {
+        this.syncRestoredCommandsToDiskAndRuntime(true);
+        this.addLog(
+          `🧩 Restored ${restoredCommandsOnBoot} custom command(s) into active memory & disk cache.`,
+          'success'
+        );
+      } else if (restoredAutoJoinsOnBoot > 0) {
+        reloadRuntimeDatabaseFromBridge();
+      }
+      // Allow immediate command & bot_settings writes once initial state pull/merge finishes
+      this.markBotStateBootstrapReady();
 
       // Re-resolve Supabase node_scope AFTER foreignVault, ownerUrl & knownWorkerUrls settle on cold boot
       const mergedKnownWorkerUrlsForScope = [
@@ -3348,6 +3377,7 @@ class WhatsAppService {
               deletedCategories: localMirrorVault.deletedCategories,
               customCategories: localMirrorVault.customCategories,
             });
+            this.syncRestoredCommandsToDiskAndRuntime(true);
           }
           if (localMirrorVault?.workerVaults) {
             botDb.restoreWorkerVaultBackupsSnapshot(localMirrorVault.workerVaults);
@@ -3618,6 +3648,7 @@ class WhatsAppService {
     } catch (err: any) {
       this.addLog(`Startup session bootstrap notice: ${err?.message || err}`, 'warn');
     } finally {
+      this.markBotStateBootstrapReady();
       this.markSessionsBootstrapReady();
       this.isApplyingVaultRestore = false;
       this.cloudVaultBootstrapSettled = true;
@@ -5683,6 +5714,71 @@ class WhatsAppService {
     }
   }
 
+  private markBotStateBootstrapReady(): void {
+    if (this.botStateBootstrapSettled) return;
+    this.botStateBootstrapSettled = true;
+    if (this.botStateBootstrapResolve) {
+      const resolveFn = this.botStateBootstrapResolve;
+      this.botStateBootstrapResolve = null;
+      resolveFn();
+    }
+  }
+
+  public async waitForBotStateBootstrap(timeoutMs = 5000): Promise<void> {
+    if (
+      (!sessionCloudSync.isConfigured() && !isSupabaseVaultConfigured()) ||
+      this.botStateBootstrapSettled ||
+      this.cloudVaultBootstrapSettled
+    ) {
+      return;
+    }
+    try {
+      await Promise.race([
+        this.botStateBootstrapPromise,
+        this.cloudVaultBootstrapPromise,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, Math.max(200, timeoutMs));
+          if (t.unref) t.unref();
+        }),
+      ]);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private syncRestoredCommandsToDiskAndRuntime(forceReloadFolder = false): number {
+    let written = 0;
+    try {
+      const rootDir = process.cwd();
+      const commandsBase = path.resolve(rootDir, 'commands');
+      const allCmds = botDb.getCommands();
+      for (const cmd of allCmds) {
+        if (cmd.is_js !== 1 || !cmd.source_code || !cmd.source_code.trim()) continue;
+        if (!isCustomSaveableCommand(cmd)) continue;
+        const relPath = buildGitHubCommandRelPath(cmd);
+        const absPath = path.resolve(rootDir, relPath);
+        if (!absPath.startsWith(commandsBase + path.sep)) continue;
+        const expectedCode = buildCommandJsFileContent(cmd);
+        let existingCode: string | null = null;
+        try {
+          if (fs.existsSync(absPath)) {
+            existingCode = fs.readFileSync(absPath, 'utf8');
+          }
+        } catch {}
+        if (existingCode === null || existingCode.trim() !== expectedCode.trim()) {
+          if (writeLocalCommandFile(relPath, expectedCode, rootDir)) {
+            written++;
+          }
+        }
+      }
+      if (written > 0 || forceReloadFolder) {
+        reloadRuntimeFolderCommands();
+      }
+      reloadRuntimeDatabaseFromBridge();
+    } catch {}
+    return written;
+  }
+
   public async waitForCloudVaultBootstrap(timeoutMs = 5000): Promise<void> {
     if ((!sessionCloudSync.isConfigured() && !isSupabaseVaultConfigured()) || this.cloudVaultBootstrapSettled) {
       return;
@@ -5846,6 +5942,7 @@ class WhatsAppService {
       { customCommands: pullRes.pulledCommands },
       { replaceCustomCommands: false }
     );
+    this.syncRestoredCommandsToDiskAndRuntime(true);
     this.addLog(
       `🔄 Restored ${pullRes.pulledCommands.length} custom command(s) from GitHub ${pullRes.repo || 'commands/'} (${pullRes.branch}).`,
       'success'
@@ -5858,9 +5955,9 @@ class WhatsAppService {
       return false;
     }
     if (!this.isShuttingDown) {
-      await this.waitForCloudVaultBootstrap(5000);
+      await this.waitForBotStateBootstrap(5000);
     }
-    if (!this.cloudVaultBootstrapSettled && !this.isResetting) {
+    if (!this.botStateBootstrapSettled && !this.cloudVaultBootstrapSettled && !this.isResetting) {
       this.lastSupabaseStateWriteFailed = true;
       if (!this.isShuttingDown) {
         this.scheduleSupabaseBotStateSync(1200);
@@ -6768,7 +6865,17 @@ class WhatsAppService {
         restoredSessions += await this.importClusterVaultSessions(sbNodeSessionsRes.sessions, true);
       }
 
-      if (restoredSettings > 0 || restoredAccounts > 0 || restoredServers > 0) {
+      if (restoredCommands > 0) {
+        this.syncRestoredCommandsToDiskAndRuntime(true);
+      }
+
+      if (
+        restoredSettings > 0 ||
+        restoredAccounts > 0 ||
+        restoredServers > 0 ||
+        restoredCommands > 0 ||
+        restoredAutoJoins > 0
+      ) {
         invalidateMenuImageCache();
         reloadRuntimeDatabaseFromBridge();
         try {

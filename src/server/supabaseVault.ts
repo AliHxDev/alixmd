@@ -218,6 +218,22 @@ function stripQuotes(raw: string | undefined | null): string {
 export function normalizeSupabaseRestUrl(raw: string | undefined | null): string | null {
   let clean = stripQuotes(raw);
   if (!clean) return null;
+
+  // Allow bare Supabase project ref IDs (e.g. "abcdefghijklmnopqrst")
+  if (/^[a-z0-9]{15,32}$/i.test(clean)) {
+    return `https://${clean.toLowerCase()}.supabase.co`;
+  }
+
+  // Convert Supabase Dashboard URLs:
+  // e.g. https://supabase.com/dashboard/project/<ref>/settings/api -> https://<ref>.supabase.co
+  // or https://app.supabase.com/project/<ref> -> https://<ref>.supabase.co
+  const dashboardMatch = clean.match(
+    /(?:supabase\.com\/dashboard\/project|app\.supabase\.com\/project)\/([a-z0-9]{12,32})/i
+  );
+  if (dashboardMatch?.[1]) {
+    return `https://${dashboardMatch[1].toLowerCase()}.supabase.co`;
+  }
+
   if (!/^https?:\/\//i.test(clean)) {
     const lower = clean.toLowerCase();
     const isLocal = lower.startsWith('localhost') || lower.startsWith('127.0.0.1');
@@ -228,6 +244,11 @@ export function normalizeSupabaseRestUrl(raw: string | undefined | null): string
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
     if (!parsed.hostname || (!parsed.hostname.includes('.') && parsed.hostname !== 'localhost')) {
       return null;
+    }
+    // Convert accidental direct Postgres host (db.<ref>.supabase.co) into HTTPS REST project URL
+    const dbHostMatch = parsed.hostname.match(/^db\.([a-z0-9]{12,32})\.supabase\.(co|in)$/i);
+    if (dbHostMatch?.[1]) {
+      return `https://${dbHostMatch[1].toLowerCase()}.supabase.${dbHostMatch[2].toLowerCase()}`;
     }
     const cleanPath = parsed.pathname
       .replace(/\/+(rest|auth|storage|graphql)\/v1\/?.*$/i, '')
@@ -630,21 +651,33 @@ export function getSupabaseVaultConfig(env: NodeJS.ProcessEnv = process.env): Su
       env.VITE_SUPABASE_URL ||
       env.SUPABASE_PROJECT_URL ||
       env.SUPABASE_REST_URL ||
+      env.SUPABASE_API_URL ||
+      env.SUPABASE_SERVER_URL ||
+      env.SUPABASE_BASE_URL ||
+      env.SUPABASE_APP_URL ||
       env.SUPABASE_ENDPOINT ||
       env.SUPABASE_HOST ||
       env.REACT_APP_SUPABASE_URL ||
-      env.PUBLIC_SUPABASE_URL
+      env.PUBLIC_SUPABASE_URL ||
+      env.SUPABASE_PROJECT_ID ||
+      env.SUPABASE_PROJECT_REF ||
+      env.SUPABASE_REF
   );
   const serviceKey = normalizeSupabaseApiKey(
     (runtimeOverride?.serviceRoleKey || undefined) ||
       env.SUPABASE_SERVICE_ROLE_KEY ||
       env.SUPABASE_SERVICE_KEY ||
+      env.SUPABASE_SERVICE_ROLE ||
       env.SUPABASE_SECRET_KEY ||
+      env.SUPABASE_SECRET ||
       env.SUPABASE_KEY ||
       env.SUPABASE_API_KEY ||
       env.SUPABASE_ADMIN_KEY ||
       env.SUPABASE_ROLE_KEY ||
       env.SUPABASE_SERVICE_TOKEN ||
+      env.SUPABASE_TOKEN ||
+      env.SUPABASE_API_TOKEN ||
+      env.SUPABASE_PUBLISHABLE_KEY ||
       env.SUPABASE_ANON_KEY ||
       env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
       env.VITE_SUPABASE_ANON_KEY ||
@@ -655,7 +688,10 @@ export function getSupabaseVaultConfig(env: NodeJS.ProcessEnv = process.env): Su
   const explicitSupabaseDb = stripQuotes(
     (runtimeOverride?.dbUrl || undefined) ||
       env.SUPABASE_DB_URL ||
+      env.SUPABASE_DB_URI ||
       env.SUPABASE_POSTGRES_URL ||
+      env.SUPABASE_POSTGRES_URI ||
+      env.SUPABASE_POSTGRESQL_URL ||
       env.SUPABASE_DATABASE_URL ||
       env.SUPABASE_CONNECTION_STRING
   );
@@ -663,6 +699,7 @@ export function getSupabaseVaultConfig(env: NodeJS.ProcessEnv = process.env): Su
     env.DATABASE_URL ||
       env.POSTGRES_URL ||
       env.POSTGRESQL_URL ||
+      env.POSTGRESQL_URI ||
       env.POSTGRES_URI ||
       env.DATABASE_URI
   );
@@ -1655,23 +1692,33 @@ export class SupabaseHybridVault {
 
     const startedAt = Date.now();
     this.needsSqlSetup = false;
-    const [accountsRes, serversRes] = await Promise.all([
-      this.pullBotAccounts(env),
-      this.pullClusterServers(env),
-    ]);
+
+    // Run primary accounts probe first so if direct pg hits ENETUNREACH/timeout, pgUnreachableUntil
+    // trips once and subsequent probes go straight through HTTPS REST in <100ms.
+    const accountsRes = await this.pullBotAccounts(env);
+    const serversRes = await this.pullClusterServers(env);
     let missingTable = Boolean(accountsRes.missingTable || serversRes.missingTable);
+    let stateOk = true;
     if (accountsRes.ok) {
       const [stateProbe] = await Promise.allSettled([
         this.pullAllBotStateRows(env),
         this.refreshIncrementalSessionCount(env),
       ]);
-      if (stateProbe.status === 'fulfilled' && !stateProbe.value.tableReady && this.needsSqlSetup) {
-        missingTable = true;
+      if (stateProbe.status === 'fulfilled') {
+        if (!stateProbe.value.tableReady && this.needsSqlSetup) {
+          missingTable = true;
+        }
+        if (!stateProbe.value.ok) {
+          stateOk = false;
+        }
       }
     }
     this.needsSqlSetup = missingTable;
     const latencyMs = Date.now() - startedAt;
     const connected = Boolean(accountsRes.ok && serversRes.ok);
+    if (connected && !missingTable && stateOk) {
+      this.lastError = null;
+    }
 
     return {
       ...this.getStatus(env),
@@ -1745,6 +1792,9 @@ export class SupabaseHybridVault {
           },
           signal: AbortSignal.timeout(8000),
         });
+        if (res.ok) {
+          this.lastError = null;
+        }
         const range = res.headers.get('content-range') || '';
         const slashIdx = range.indexOf('/');
         if (slashIdx !== -1) {
@@ -2476,6 +2526,8 @@ export class SupabaseHybridVault {
         this.lastStateHashes.set(cacheKey, hash);
         this.incrementalStoreReady = true;
         this.lastIncrementalSyncAt = now;
+        this.lastError = null;
+        this.needsSqlSetup = false;
         return true;
       } catch (err) {
         lastErr = err;

@@ -951,3 +951,86 @@ test('SupabaseHybridVault bypasses unreachable Postgres after failure and testCo
   assert.ok(pgAttempts > attemptsAfterFirstProbe);
 });
 
+test('normalizeSupabaseRestUrl & getSupabaseVaultConfig handle dashboard URLs, bare refs, db hosts, and extra Heroku env aliases', async () => {
+  const { normalizeSupabaseRestUrl, getSupabaseVaultConfig } = await import('./supabaseVault');
+
+  assert.equal(
+    normalizeSupabaseRestUrl('https://supabase.com/dashboard/project/abcdefghijklmnopqrst/settings/api'),
+    'https://abcdefghijklmnopqrst.supabase.co'
+  );
+  assert.equal(
+    normalizeSupabaseRestUrl('https://db.abcdefghijklmnopqrst.supabase.co:5432'),
+    'https://abcdefghijklmnopqrst.supabase.co'
+  );
+  assert.equal(
+    normalizeSupabaseRestUrl('abcdefghijklmnopqrst'),
+    'https://abcdefghijklmnopqrst.supabase.co'
+  );
+
+  const aliasEnv = {
+    SUPABASE_PROJECT_REF: 'zyxwvutsrqponmlkjihg',
+    SUPABASE_SERVICE_ROLE: 'sb_secret_role_alias_1234',
+    SUPABASE_DB_URI: 'postgresql://postgres:secret@db.zyxwvutsrqponmlkjihg.supabase.co:5432/postgres',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const cfg = getSupabaseVaultConfig(aliasEnv);
+  assert.equal(cfg.configured, true);
+  assert.equal(cfg.mode, 'postgres+rest');
+  assert.equal(cfg.restUrl, 'https://zyxwvutsrqponmlkjihg.supabase.co');
+  assert.equal(cfg.serviceRoleKey, 'sb_secret_role_alias_1234');
+});
+
+test('testConnection clears stale Postgres error when HTTPS REST fallback succeeds across all tables', async () => {
+  const envHybrid = {
+    SUPABASE_URL: 'https://restclearerr.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_rest_clear_err_key',
+    SUPABASE_DB_URL: 'postgresql://postgres:secret@db.restclearerr.supabase.co:5432/postgres',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const svc = new SupabaseHybridVault();
+  (svc as any).getOrCreatePool = () => ({
+    query: async () => {
+      const e: any = new Error('connect ENETUNREACH 2406:da00::1:5432');
+      e.code = 'ENETUNREACH';
+      throw e;
+    },
+    connect: async () => {
+      const e: any = new Error('connect ENETUNREACH 2406:da00::1:5432');
+      e.code = 'ENETUNREACH';
+      throw e;
+    },
+    end: async () => {},
+  });
+  (svc as any).ensurePostgresSchema = async () => {
+    const e: any = new Error('connect ENETUNREACH 2406:da00::1:5432');
+    e.code = 'ENETUNREACH';
+    throw e;
+  };
+  (svc as any).restRequest = async () => ({
+    ok: true,
+    status: 200,
+    data: [],
+    missingTable: false,
+    errorText: '',
+  });
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response('', {
+      status: 200,
+      headers: { 'content-range': '0-0/3' },
+    })) as any;
+
+  try {
+    const health = await svc.testConnection(envHybrid);
+    assert.equal(health.connected, true);
+    assert.equal(health.tablesReady, true);
+    assert.equal(health.needsSqlSetup, false);
+    assert.equal(health.lastError, null, 'REST fallback success must clear transient pg error');
+    assert.equal(health.incrementalSessionCount, 3);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+

@@ -591,6 +591,17 @@ export function getLoadedFolderStats() {
 
 let lastFolderReloadAt = 0;
 
+export function reloadRuntimeFolderCommands(): number {
+  try {
+    const loader = getRuntime().loader;
+    lastFolderReloadAt = Date.now();
+    const loaded = loader.loadAllFolderCommands(true);
+    return loaded?.commands?.length ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
 export function findFolderCommand(
   nameOrAlias: string,
   allowRefresh = false

@@ -43,12 +43,13 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
   const [showSql, setShowSql] = useState(false);
 
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const loadConfig = useCallback(async (showSpinner = false) => {
+  const loadConfig = useCallback(async (showSpinner = false, retryCount = 0) => {
     if (showSpinner) setIsLoading(true);
     try {
       const res = await apiFetch('/api/admin/supabase/config', {
@@ -58,22 +59,36 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
         },
       });
       const json = await res.json().catch(() => ({}));
-      if (res.ok && json.success && json.data) {
-        const cfg: RuntimeSupabaseConfigInfo = json.data.config;
-        const h: SupabaseHealthProbeResult = json.data.health;
-        setConfig(cfg);
-        setHealth(h);
-        setSetupSql(json.data.setupSql || h?.setupSql || '');
-        setActiveSessions(Number(json.data.totalActiveSessions || 0));
-        setSupabaseUrl(cfg.supabaseUrl || '');
-        setScope(cfg.scope || 'primary');
-        if (h?.needsSqlSetup) {
-          setShowSql(true);
+      if (!res.ok || !json.success || !json.data) {
+        if ((res.status >= 500 || res.status === 0) && retryCount < 1) {
+          setTimeout(() => {
+            void loadConfig(false, retryCount + 1);
+          }, 1200);
+          return;
         }
+        throw new Error(json?.error || `Failed to load Supabase status (HTTP ${res.status})`);
       }
-    } catch {
-      // ignore transient load error
-    } finally {
+      const cfg: RuntimeSupabaseConfigInfo = json.data.config;
+      const h: SupabaseHealthProbeResult = json.data.health;
+      setLoadError(null);
+      setConfig(cfg);
+      setHealth(h);
+      setSetupSql(json.data.setupSql || h?.setupSql || '');
+      setActiveSessions(Number(json.data.totalActiveSessions || 0));
+      setSupabaseUrl(cfg.supabaseUrl || '');
+      setScope(cfg.scope || 'primary');
+      if (h?.needsSqlSetup) {
+        setShowSql(true);
+      }
+      setIsLoading(false);
+    } catch (err: any) {
+      if (retryCount < 1) {
+        setTimeout(() => {
+          void loadConfig(false, retryCount + 1);
+        }, 1200);
+        return;
+      }
+      setLoadError(err?.message || 'Could not reach server to check Supabase status.');
       setIsLoading(false);
     }
   }, [token]);
@@ -89,7 +104,7 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
     const trimmedDb = dbUrl.trim();
 
     if (!trimmedUrl && !trimmedDb) {
-      setFeedback({ type: 'error', text: 'Please enter your Supabase Project URL (https://xxxx.supabase.co).' });
+      setFeedback({ type: 'error', text: 'Please enter your Supabase Project URL (https://xxxx.supabase.co or project ref).' });
       return;
     }
     if (trimmedUrl && !trimmedKey && !config?.hasApiKey) {
@@ -155,8 +170,12 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
         throw new Error(json.error || `Connection check failed (HTTP ${res.status}).`);
       }
       const h: SupabaseHealthProbeResult = json.data.health;
+      setLoadError(null);
       setConfig(json.data.config);
       setHealth(h);
+      if (json.data.config?.supabaseUrl) {
+        setSupabaseUrl(json.data.config.supabaseUrl);
+      }
       setSetupSql(json.data.setupSql || h?.setupSql || '');
       if (h?.needsSqlSetup) setShowSql(true);
       setFeedback({
@@ -262,6 +281,7 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
 
   const isReady = Boolean(health?.connected && health?.tablesReady);
   const needsSql = Boolean(health?.needsSqlSetup);
+  const isConfiguredWithError = Boolean(config?.configured && !isReady && !needsSql && !loadError);
 
   return (
     <section
@@ -284,6 +304,10 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
                   <Loader2 className="w-3 h-3 animate-spin" />
                   <span>Checking...</span>
                 </span>
+              ) : loadError ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-bold">
+                  <span>Status Check Failed</span>
+                </span>
               ) : isReady ? (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
@@ -292,6 +316,10 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
               ) : needsSql ? (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-bold">
                   <span>SQL Setup Needed</span>
+                </span>
+              ) : isConfiguredWithError ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-bold">
+                  <span>Env Configured — Connection Error</span>
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-bold">
@@ -308,12 +336,12 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={handleTestConnection}
+            onClick={loadError ? () => void loadConfig(true) : handleTestConnection}
             disabled={isTesting || isSaving || isSyncing}
             className="exec-util-btn px-3 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 text-blue-600 ${isTesting ? 'animate-spin' : ''}`} />
-            <span>Test</span>
+            <RefreshCw className={`w-3.5 h-3.5 text-blue-600 ${isTesting || isLoading ? 'animate-spin' : ''}`} />
+            <span>{loadError ? 'Retry' : 'Test'}</span>
           </button>
           {config?.configured && (
             <button
@@ -328,6 +356,24 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
           )}
         </div>
       </div>
+
+      {loadError && !feedback && (
+        <div className="p-3 rounded-xl border bg-amber-50 border-amber-200 text-amber-900 text-xs font-semibold flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span className="break-words">{loadError}</span>
+          </div>
+        </div>
+      )}
+
+      {!loadError && isConfiguredWithError && health?.lastError && !feedback && (
+        <div className="p-3 rounded-xl border bg-amber-50 border-amber-200 text-amber-900 text-xs font-semibold flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+          <span className="break-words">
+            Detected {config?.source === 'env' ? 'Heroku Config Vars' : 'saved config'} ({config?.hostLabel || 'Supabase'}), but connection reported: {health.lastError}
+          </span>
+        </div>
+      )}
 
       {/* Live Metrics Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
@@ -389,7 +435,10 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
             </label>
             <input
               id="supabase-url-input"
-              type="url"
+              type="text"
+              inputMode="url"
+              autoCapitalize="none"
+              spellCheck={false}
               value={supabaseUrl}
               onChange={(e) => setSupabaseUrl(e.target.value)}
               placeholder="https://your-project-ref.supabase.co"

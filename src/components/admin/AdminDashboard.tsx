@@ -278,6 +278,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setIsLoading(false);
   }, [fetchOverview, fetchSessions, fetchCreatedBots, fetchCommands, fetchLogs, fetchSettings]);
 
+  // Full refresh after Supabase connection/restore so restored commands, sessions & settings appear everywhere immediately
+  const refreshAllAfterCloudSync = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      await Promise.all([
+        fetchOverview(),
+        fetchSettings(),
+        fetchCommands(),
+        fetchSessions(),
+        fetchCreatedBots(),
+      ]);
+      loadedTabsRef.current.add('overview');
+      loadedTabsRef.current.add('settings');
+      loadedTabsRef.current.add('commands');
+      loadedTabsRef.current.add('sessions');
+      loadedTabsRef.current.add('tenants');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [fetchOverview, fetchSettings, fetchCommands, fetchSessions, fetchCreatedBots]);
+
   // Initial fast boot: fetch overview, settings & sessions in parallel so Sessions/Broadcast sync immediately after deploy
   useEffect(() => {
     let cancelled = false;
@@ -1164,6 +1185,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onSaveSetting={handleSaveSetting}
                   onSaveBatchSettings={handleSaveBatchSettings}
                   onRefresh={refreshActiveData}
+                  onCloudSyncRefresh={refreshAllAfterCloudSync}
                 />
               )}
             </>

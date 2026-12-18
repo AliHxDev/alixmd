@@ -113,7 +113,8 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
       {cv && (() => {
         const sbConfigured = Boolean(sb?.configured);
         const sbNeedsSql = Boolean(sbConfigured && sb?.needsSqlSetup);
-        const sbHasIssue = !sbConfigured || sbNeedsSql;
+        const sbHasConnErr = Boolean(sbConfigured && !sbNeedsSql && sb?.lastError);
+        const sbHasIssue = !sbConfigured || sbNeedsSql || sbHasConnErr;
 
         return (
           <div
@@ -131,7 +132,7 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                     : 'bg-emerald-50 border-emerald-200 text-emerald-600'
                 }`}
               >
-                {sbConfigured && !sbNeedsSql ? (
+                {sbConfigured && !sbHasIssue ? (
                   <ShieldCheck className="w-5 h-5" />
                 ) : (
                   <AlertTriangle className="w-5 h-5" />
@@ -145,6 +146,8 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                       ? 'Supabase Permanent Storage Not Configured'
                       : sbNeedsSql
                       ? 'Supabase Connected — SQL Table Setup Needed'
+                      : sbHasConnErr
+                      ? 'Supabase Connection Issue — Check Settings'
                       : 'Supabase Permanent Storage Active'}
                   </span>
 
@@ -164,6 +167,8 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                     ? 'Configure your Supabase URL and API Key in Settings so all WhatsApp sessions, Bot Creator bots & server configurations survive restarts and redeploys permanently.'
                     : sbNeedsSql
                     ? 'Supabase credentials were detected, but database tables have not been created yet. Open Settings and run the SQL schema once in Supabase SQL Editor.'
+                    : sbHasConnErr
+                    ? 'Supabase environment variables were detected, but the last probe failed. Open Settings to inspect or test your connection.'
                     : 'All WhatsApp sessions, Bot Creator bots, settings & cluster servers are stored permanently in Supabase and auto-restore on restarts. GitHub is reserved strictly for custom commands.'}
                 </p>
                 {sbConfigured && sb?.lastError && (
@@ -174,14 +179,14 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
               </div>
             </div>
 
-            {!sbConfigured && (
+            {sbHasIssue && (
               <button
                 type="button"
                 onClick={() => onNavigateTab('settings')}
                 className="exec-sapphire-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
               >
                 <Database className="w-3.5 h-3.5" />
-                <span>Configure Supabase</span>
+                <span>{!sbConfigured ? 'Configure Supabase' : sbNeedsSql ? 'Open SQL Setup' : 'Check Settings'}</span>
               </button>
             )}
           </div>
