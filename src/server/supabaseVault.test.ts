@@ -915,3 +915,60 @@ test('SupabaseHybridVault trips Postgres circuit breaker on timeout, falls back 
   assert.equal(pgAttempts, 2);
 });
 
+test('getSupabaseVaultConfig normalizes Heroku aliases and ignores unrelated Heroku Postgres DATABASE_URL when REST is configured', () => {
+  const aliasEnv = {
+    NEXT_PUBLIC_SUPABASE_URL: '  "https://ali-heroku.supabase.co/rest/v1/\u200B"  ',
+    SUPABASE_SERVICE_KEY: '\n"Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\r\n"',
+    DATABASE_URL: 'postgres://u123:pass@ec2-54-12-34-56.compute-1.amazonaws.com:5432/d9876',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const restCfg = getSupabaseVaultConfig(aliasEnv);
+  assert.equal(restCfg.configured, true);
+  assert.equal(restCfg.mode, 'rest');
+  assert.equal(restCfg.restUrl, 'https://ali-heroku.supabase.co');
+  assert.equal(restCfg.serviceRoleKey, 'eyJhbGciOiJIUzI1NiJ9.payload.sig');
+  assert.equal(restCfg.dbUrl, null);
+  assert.equal(restCfg.hostLabel, 'ali-heroku.supabase.co');
+
+  const explicitHybridEnv = {
+    NEXT_PUBLIC_SUPABASE_URL: 'https://ali-heroku.supabase.co/rest/v1/',
+    SUPABASE_SERVICE_KEY: 'Bearer sb_secret_value',
+    SUPABASE_DB_URL: 'postgresql://postgres:pw@aws-0-ap-south-1.pooler.supabase.com:6543/postgres',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const hybridCfg = getSupabaseVaultConfig(explicitHybridEnv);
+  assert.equal(hybridCfg.configured, true);
+  assert.equal(hybridCfg.mode, 'postgres+rest');
+  assert.equal(hybridCfg.hostLabel, 'ali-heroku.supabase.co');
+});
+
+test('testConnection reports needsSqlSetup when alix_cluster_servers table is missing even if accounts vault exists', async () => {
+  const envRest = {
+    SUPABASE_URL: 'https://partial-schema.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-key',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const svc = new SupabaseHybridVault();
+  (svc as any).restRequest = async (_cfg: any, relPath: string) => {
+    if (relPath.startsWith('alix_bot_accounts_vault')) {
+      return { ok: true, status: 200, data: [{ user_count: 3 }], missingTable: false, errorText: '' };
+    }
+    if (relPath.startsWith('alix_cluster_servers')) {
+      return {
+        ok: false,
+        status: 404,
+        data: null,
+        missingTable: true,
+        errorText: 'relation "public.alix_cluster_servers" does not exist',
+      };
+    }
+    return { ok: false, status: 404, data: null, missingTable: false, errorText: 'not found' };
+  };
+
+  const status = await svc.testConnection(envRest);
+  assert.equal(status.needsSqlSetup, true);
+  assert.equal(status.tablesReady, false);
+  assert.equal(status.connected, true);
+});
+
+

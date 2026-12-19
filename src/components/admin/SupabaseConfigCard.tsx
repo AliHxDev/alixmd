@@ -126,7 +126,7 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
       setApiKey('');
       setDbUrl('');
       setFeedback({
-        type: json.data?.health?.connected ? 'success' : 'error',
+        type: json.data?.health?.connected || json.data?.health?.needsSqlSetup ? 'success' : 'error',
         text: json.message || 'Supabase configuration saved.',
       });
       onConfigured?.();
@@ -260,7 +260,8 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
     setFeedback({ type: 'success', text: 'Downloaded supabase_schema.sql.' });
   };
 
-  const isReady = Boolean(health?.connected);
+  const isReady = Boolean(health?.connected && health?.tablesReady !== false);
+  const needsSql = Boolean(health?.needsSqlSetup);
 
   return (
     <section
@@ -287,6 +288,10 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                   <span>Connected</span>
+                </span>
+              ) : needsSql ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-300 text-amber-800 text-[10px] font-bold">
+                  <span>SQL Setup Needed</span>
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-bold">

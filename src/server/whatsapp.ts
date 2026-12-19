@@ -1442,6 +1442,12 @@ class WhatsAppService {
   private workerVaultPushTimer: NodeJS.Timeout | null = null;
   private cloudVaultBootstrapPromise: Promise<void> = Promise.resolve();
   private cloudVaultBootstrapSettled = false;
+  private fastStateBootstrapSettled = false;
+  private fastStateBootstrapResolve: (() => void) | null = null;
+  private fastStateBootstrapPromise: Promise<void> = new Promise<void>((resolve) => {
+    this.fastStateBootstrapResolve = resolve;
+  });
+  private supabaseStatePullVerified = false;
   private sessionsBootstrapSettled = false;
   private sessionsBootstrapResolve: (() => void) | null = null;
   private sessionsBootstrapPromise: Promise<void> = new Promise<void>((resolve) => {
@@ -1470,6 +1476,7 @@ class WhatsAppService {
   private supabaseStateSyncTimer: NodeJS.Timeout | null = null;
   private isFlushingSupabaseState = false;
   private supabaseStateDirtyAfterFlush = false;
+  private activeSupabaseStateFlushPromise: Promise<boolean> | null = null;
   private isFlushingSupabase = false;
   private supabaseDirtyAfterFlush = false;
   private supabaseDirtyAccounts = false;
@@ -2464,7 +2471,10 @@ class WhatsAppService {
         botDb.updateSetting('render_url', effectiveSelf, { timestamp: 1 });
         keepAliveService.updateAutoDetectedUrl(effectiveSelf);
       }
-      if ((botDb.getSettings().cluster_worker_urls || '').trim()) {
+      if (
+        (envExplicitWorker || !hasLocalClusterWorkersConfigured) &&
+        (botDb.getSettings().cluster_worker_urls || '').trim()
+      ) {
         botDb.updateSetting('cluster_worker_urls', '', { timestamp: Date.now() });
       }
 
@@ -2601,15 +2611,133 @@ class WhatsAppService {
       }
 
       // 2. Supabase Permanent Restore (Lightweight Per-Row Store for ALL Sessions, Bot Creator Accounts & Settings):
-      //    GitHub is intentionally reserved ONLY for commands; WhatsApp sessions & Bot Creator data live in Supabase.
+      //    Start sessions download in parallel, but resolve & apply tiny bot_settings, commands_snapshot,
+      //    auto_joins, and cluster_worker_urls FIRST so Admin Panel never stalls behind 60+ WhatsApp sessions!
       let earlyNodeScope = this.getSupabaseNodeScope();
-      let [pulledSbServers, initialSbNodeSessionsRes, sbBotStateRes] = isSupabaseVaultConfigured()
+      const sbSessionsStartupPromise = isSupabaseVaultConfigured()
+        ? supabaseVault.pullNodeSessions(earlyNodeScope).catch(() => null)
+        : Promise.resolve(null);
+      const [pulledSbServers, sbBotStateRes] = isSupabaseVaultConfigured()
         ? await Promise.all([
             supabaseVault.pullClusterServers().catch(() => null),
-            supabaseVault.pullNodeSessions(earlyNodeScope).catch(() => null),
             supabaseVault.pullAllBotStateRows().catch(() => null),
           ])
-        : [null, null, null];
+        : [null, null];
+      sbServersStartupRes = pulledSbServers;
+      if (sbBotStateRes?.ok) {
+        this.supabaseStatePullVerified = true;
+      }
+
+      // Fast-path restore for bot_settings, commands_snapshot, auto_joins & cluster_worker_urls (~150ms)
+      try {
+        const earlyKnownWorkersFast = [
+          ...(sbServersStartupRes?.state?.workerUrls || []),
+          ...(sbBotStateRes?.botSettings?.knownWorkerUrls || []),
+        ];
+        const earlyDetectedOrigin = clusterBalancer.getDetectedSelfOrigin();
+        const fastSelfUrl =
+          earlyDetectedOrigin && !isPlaceholderUrl(earlyDetectedOrigin)
+            ? earlyDetectedOrigin
+            : earlySelfUrl;
+        const earlyOwnerUrlRaw = sbBotStateRes?.botSettings?.ownerUrl || null;
+        const earlyOwnerIsFallback =
+          Boolean(earlyOwnerUrlRaw) &&
+          normalizeClusterUrlKey(earlyOwnerUrlRaw) === normalizeClusterUrlKey(DEFAULT_FALLBACK_RENDER_URL) &&
+          !envExplicitWorker &&
+          !process.env.PRIMARY_SERVER_URL?.trim() &&
+          !earlyKnownWorkersFast.some(
+            (w) => normalizeClusterUrlKey(w) === normalizeClusterUrlKey(fastSelfUrl)
+          );
+        const earlyRoleFast = evaluateClusterRoleFromDiscovery({
+          selfUrl: fastSelfUrl,
+          primaryCandidateUrl:
+            (earlyOwnerIsFallback ? null : earlyOwnerUrlRaw) ||
+            (dbPrimaryIsFallbackDefault ? '' : dbPrimaryUrl) ||
+            process.env.PRIMARY_SERVER_URL ||
+            null,
+          knownWorkerUrls: earlyKnownWorkersFast,
+          ownerUrl: earlyOwnerIsFallback ? null : earlyOwnerUrlRaw,
+          isSelfFallbackDefault: !earlyDetectedOrigin && !process.env.APP_URL?.trim() && !process.env.HEROKU_APP_NAME?.trim(),
+        });
+        const treatAsWorkerFast = Boolean(isExplicitWorker || earlyRoleFast.isWorker);
+
+        if (sbBotStateRes?.ok && sbBotStateRes.botSettings?.botSettings) {
+          const fastSettingsCopy: Record<string, string> = { ...sbBotStateRes.botSettings.botSettings };
+          delete fastSettingsCopy[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
+          if (treatAsWorkerFast) {
+            delete fastSettingsCopy.render_url;
+            delete fastSettingsCopy.primary_server_url;
+            delete fastSettingsCopy.is_cluster_worker;
+            delete fastSettingsCopy.cluster_worker_urls;
+          }
+          const fastApplied = botDb.restoreSettingsSnapshot(fastSettingsCopy, {
+            settingTimestamps: sbBotStateRes.botSettings.settingTimestamps,
+            allowUntimestampedOverwrite: true,
+          });
+          if (fastApplied > 0) {
+            invalidateMenuImageCache();
+            reloadRuntimeDatabaseFromBridge();
+            try {
+              keepAliveService.reloadFromDb();
+            } catch {}
+          }
+        }
+
+        if (sbBotStateRes?.ok && sbBotStateRes.autoJoins?.autoJoins?.length) {
+          try {
+            botDb.restoreAutoJoinPersistenceSnapshot(sbBotStateRes.autoJoins.autoJoins);
+          } catch {}
+        }
+        if (sbBotStateRes?.ok && sbBotStateRes.commands) {
+          try {
+            botDb.restoreCommandPersistenceSnapshot({
+              customCommands: sbBotStateRes.commands.customCommands,
+              deletedBuiltInCommands: sbBotStateRes.commands.deletedBuiltInCommands,
+              deletedCustomCommands: sbBotStateRes.commands.deletedCustomCommands,
+              deletedCategories: sbBotStateRes.commands.deletedCategories,
+              customCategories: sbBotStateRes.commands.customCategories,
+            });
+          } catch {}
+        }
+
+        if (!treatAsWorkerFast && (sbServersStartupRes?.state || sbBotStateRes?.botSettings?.knownWorkerUrls?.length)) {
+          const curFast = botDb.getSettings();
+          const mergedFastUrls = new Set<string>();
+          for (const u of parseClusterWorkerUrls(curFast.cluster_worker_urls, fastSelfUrl || undefined)) {
+            const clean = normalizeWorkerBaseUrl(u);
+            if (clean) mergedFastUrls.add(clean);
+          }
+          for (const u of sbBotStateRes?.botSettings?.knownWorkerUrls || []) {
+            const clean = normalizeWorkerBaseUrl(u);
+            if (clean) mergedFastUrls.add(clean);
+          }
+          const mergedFastServers = mergeClusterServerStates(
+            {
+              workerUrls: Array.from(mergedFastUrls),
+              strategy:
+                curFast.cluster_load_balancer_strategy === 'fill_local_first'
+                  ? 'fill_local_first'
+                  : 'least_loaded',
+              primaryUrl: fastSelfUrl || curFast.render_url || '',
+              updatedAt: botDb.getSettingTimestamps().cluster_worker_urls || 0,
+            },
+            sbServersStartupRes?.state || null,
+            { allowEmptyOverwrite: Boolean(sbServersStartupRes?.state?.explicitEmpty) }
+          );
+          if (mergedFastServers.workerUrls.length > 0) {
+            clusterBalancer.recordKnownPeerUrls(mergedFastServers.workerUrls);
+            botDb.updateSetting('cluster_worker_urls', mergedFastServers.workerUrls.join('\n'), {
+              timestamp: mergedFastServers.updatedAt || Date.now(),
+            });
+            botDb.updateSetting('cluster_load_balancer_strategy', mergedFastServers.strategy, {
+              timestamp: mergedFastServers.updatedAt || Date.now(),
+            });
+          }
+        }
+      } catch {}
+      this.markFastStateBootstrapReady();
+
+      let initialSbNodeSessionsRes = await sbSessionsStartupPromise;
       if (
         isSupabaseVaultConfigured() &&
         !isExplicitWorker &&
@@ -2622,7 +2750,6 @@ class WhatsAppService {
           earlyNodeScope = 'primary';
         }
       }
-      sbServersStartupRes = pulledSbServers;
 
       let sbNodeSessionsRes = initialSbNodeSessionsRes;
       let sbIncrementalSessions: Record<string, VaultSessionEntry> = sbNodeSessionsRes?.ok
@@ -3599,6 +3726,7 @@ class WhatsAppService {
     } catch (err: any) {
       this.addLog(`Startup session bootstrap notice: ${err?.message || err}`, 'warn');
     } finally {
+      this.markFastStateBootstrapReady();
       this.markSessionsBootstrapReady();
       this.isApplyingVaultRestore = false;
       this.cloudVaultBootstrapSettled = true;
@@ -3685,7 +3813,7 @@ class WhatsAppService {
       return;
     }
 
-    const backoffDelays = [10_000, 15_000, 25_000, 35_000, 45_000, 60_000, 60_000, 60_000];
+    const backoffDelays = [2_000, 4_000, 8_000, 15_000, 30_000, 60_000, 60_000, 60_000];
     const delayMs = backoffDelays[Math.min(this.cloudVaultRecoveryAttempts, backoffDelays.length - 1)];
     this.cloudVaultRecoveryAttempts++;
 
@@ -3717,6 +3845,9 @@ class WhatsAppService {
         let restoredSettingsTotal = 0;
         const selfUrl = keepAliveService.getStatus().renderUrl;
         try {
+          if (sbBotState?.ok) {
+            this.supabaseStatePullVerified = true;
+          }
           if (sbBotState?.botSettings?.botSettings && typeof sbBotState.botSettings.botSettings === 'object') {
             restoredSettingsTotal += botDb.restoreSettingsSnapshot(sbBotState.botSettings.botSettings, {
               settingTimestamps: sbBotState.botSettings.settingTimestamps,
@@ -5634,6 +5765,38 @@ class WhatsAppService {
     );
   }
 
+  private markFastStateBootstrapReady(): void {
+    if (this.fastStateBootstrapSettled) return;
+    this.fastStateBootstrapSettled = true;
+    if (this.fastStateBootstrapResolve) {
+      const resolveFn = this.fastStateBootstrapResolve;
+      this.fastStateBootstrapResolve = null;
+      resolveFn();
+    }
+  }
+
+  public isFastStateBootstrapSettled(): boolean {
+    return this.fastStateBootstrapSettled || this.cloudVaultBootstrapSettled || !isSupabaseVaultConfigured();
+  }
+
+  public async waitForFastStateBootstrap(timeoutMs = 3500): Promise<void> {
+    if (!isSupabaseVaultConfigured() || this.fastStateBootstrapSettled || this.cloudVaultBootstrapSettled) {
+      return;
+    }
+    try {
+      await Promise.race([
+        this.fastStateBootstrapPromise,
+        this.cloudVaultBootstrapPromise,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, Math.max(200, timeoutMs));
+          if (t.unref) t.unref();
+        }),
+      ]);
+    } catch {
+      // Non-fatal
+    }
+  }
+
   private markSessionsBootstrapReady(): void {
     if (this.sessionsBootstrapSettled) return;
     this.sessionsBootstrapSettled = true;
@@ -5799,14 +5962,78 @@ class WhatsAppService {
     if (this.supabaseStateSyncTimer.unref) this.supabaseStateSyncTimer.unref();
   }
 
+  public async syncClusterServersToSupabaseNow(options?: {
+    workerUrls?: string[];
+    strategy?: 'least_loaded' | 'fill_local_first';
+    allowEmptyOverwrite?: boolean;
+    removedUrls?: string[];
+    timeoutMs?: number;
+  }): Promise<boolean> {
+    if (!isSupabaseVaultConfigured() || this.isShuttingDown || sessionCloudSync.isWorkerNode()) {
+      return false;
+    }
+    this.hasPendingAdminMutation = true;
+    this.supabaseDirtyServers = true;
+    const doPush = async (): Promise<boolean> => {
+      const curSettings = botDb.getSettings();
+      const selfUrl = keepAliveService.getStatus().renderUrl || curSettings.render_url || '';
+      const workerList = options?.workerUrls
+        ? options.workerUrls
+        : parseClusterWorkerUrls(curSettings.cluster_worker_urls, selfUrl || undefined);
+      const strategy: 'least_loaded' | 'fill_local_first' =
+        options?.strategy ||
+        (curSettings.cluster_load_balancer_strategy === 'fill_local_first'
+          ? 'fill_local_first'
+          : 'least_loaded');
+      const res = await supabaseVault.pushClusterServers(
+        {
+          workerUrls: workerList,
+          strategy,
+          primaryUrl: selfUrl,
+          explicitEmpty: Boolean(options?.allowEmptyOverwrite && workerList.length === 0),
+          updatedAt: Date.now(),
+        },
+        {
+          allowEmptyOverwrite: Boolean(options?.allowEmptyOverwrite),
+          explicitlyRemovedUrls: options?.removedUrls,
+        }
+      );
+      if (res.ok) {
+        this.supabaseDirtyServers = false;
+        if (res.mergedState.workerUrls.length > workerList.length) {
+          botDb.updateSetting('cluster_worker_urls', res.mergedState.workerUrls.join('\n'), {
+            timestamp: res.mergedState.updatedAt || Date.now(),
+          });
+        }
+      }
+      return Boolean(res.ok);
+    };
+    const ok = await Promise.race([
+      doPush().catch(() => false),
+      new Promise<boolean>((resolve) => {
+        const t = setTimeout(() => resolve(false), Math.max(800, options?.timeoutMs ?? 5000));
+        if (t.unref) t.unref();
+      }),
+    ]);
+    if (!ok) {
+      this.scheduleSupabaseSync(1000, {
+        syncAccounts: false,
+        syncServers: true,
+        allowEmptyServers: options?.allowEmptyOverwrite,
+        removedUrls: options?.removedUrls,
+      });
+    }
+    return ok;
+  }
+
   public async flushSupabaseBotStateNow(): Promise<boolean> {
     if (!isSupabaseVaultConfigured() || this.isApplyingVaultRestore || sessionCloudSync.isWorkerNode()) {
       return false;
     }
     if (!this.isShuttingDown) {
-      await this.waitForCloudVaultBootstrap(5000);
+      await this.waitForFastStateBootstrap(3500);
     }
-    if (!this.cloudVaultBootstrapSettled && !this.isResetting) {
+    if (!this.fastStateBootstrapSettled && !this.cloudVaultBootstrapSettled && !this.isResetting) {
       this.lastSupabaseStateWriteFailed = true;
       if (!this.isShuttingDown) {
         this.scheduleSupabaseBotStateSync(1200);
@@ -5815,53 +6042,99 @@ class WhatsAppService {
     }
     if (this.isFlushingSupabaseState) {
       this.supabaseStateDirtyAfterFlush = true;
-      return false;
+      if (this.activeSupabaseStateFlushPromise) {
+        try {
+          await this.activeSupabaseStateFlushPromise;
+        } catch {}
+      }
+      if (this.isFlushingSupabaseState || this.isShuttingDown) {
+        return false;
+      }
     }
+
     this.isFlushingSupabaseState = true;
     this.supabaseStateDirtyAfterFlush = false;
-    try {
-      const settingsSnap = this.buildSettingsVaultSnapshot();
-      const leanSettings = { ...settingsSnap.botSettings };
-      delete leanSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
-      const cmdSnap = botDb.getCommandPersistenceSnapshot();
-      const autoJoins = botDb.getAutoJoinPersistenceSnapshot();
 
-      const ok1 = await supabaseVault.upsertBotStateRow('bot_settings', {
-        botSettings: leanSettings,
-        settingTimestamps: settingsSnap.settingTimestamps,
-        ownerUrl: settingsSnap.ownerUrl || null,
-        ownerAppName: settingsSnap.ownerAppName || null,
-        knownWorkerUrls: settingsSnap.knownWorkerUrls || [],
-        updatedAt: Date.now(),
-      });
-      const ok2 = await supabaseVault.upsertBotStateRow('commands_snapshot', {
-        customCommands: cmdSnap.customCommands,
-        deletedBuiltInCommands: cmdSnap.deletedBuiltInCommands,
-        deletedCustomCommands: cmdSnap.deletedCustomCommands,
-        deletedCategories: cmdSnap.deletedCategories,
-        customCategories: cmdSnap.customCategories,
-        updatedAt: Date.now(),
-      });
-      const ok3 = await supabaseVault.upsertBotStateRow('auto_joins', {
-        autoJoins,
-        updatedAt: Date.now(),
-      });
-      const allOk = Boolean(ok1 && ok2 && ok3);
-      this.lastSupabaseStateWriteFailed = !allOk;
-      if (allOk) {
-        this.hasPendingAdminMutation = false;
+    const runStateFlush = async (): Promise<boolean> => {
+      try {
+        // Anti-wipe guard: if startup pull of bot state failed, verify & merge remote state BEFORE pushing
+        if (!this.supabaseStatePullVerified && !this.isResetting) {
+          const prePull = await supabaseVault.pullAllBotStateRows().catch(() => null);
+          if (!prePull?.ok) {
+            this.lastSupabaseStateWriteFailed = true;
+            return false;
+          }
+          if (prePull.botSettings?.botSettings) {
+            botDb.restoreSettingsSnapshot(prePull.botSettings.botSettings, {
+              settingTimestamps: prePull.botSettings.settingTimestamps,
+              allowUntimestampedOverwrite: false,
+            });
+          }
+          if (prePull.commands) {
+            botDb.restoreCommandPersistenceSnapshot({
+              customCommands: prePull.commands.customCommands,
+              deletedBuiltInCommands: prePull.commands.deletedBuiltInCommands,
+              deletedCustomCommands: prePull.commands.deletedCustomCommands,
+              deletedCategories: prePull.commands.deletedCategories,
+              customCategories: prePull.commands.customCategories,
+            });
+          }
+          if (prePull.autoJoins?.autoJoins?.length) {
+            botDb.restoreAutoJoinPersistenceSnapshot(prePull.autoJoins.autoJoins);
+          }
+          this.supabaseStatePullVerified = true;
+        }
+
+        const settingsSnap = this.buildSettingsVaultSnapshot();
+        const leanSettings = { ...settingsSnap.botSettings };
+        delete leanSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
+        const cmdSnap = botDb.getCommandPersistenceSnapshot();
+        const autoJoins = botDb.getAutoJoinPersistenceSnapshot();
+
+        const [ok1, ok2, ok3] = await Promise.all([
+          supabaseVault.upsertBotStateRow('bot_settings', {
+            botSettings: leanSettings,
+            settingTimestamps: settingsSnap.settingTimestamps,
+            ownerUrl: settingsSnap.ownerUrl || null,
+            ownerAppName: settingsSnap.ownerAppName || null,
+            knownWorkerUrls: settingsSnap.knownWorkerUrls || [],
+            updatedAt: Date.now(),
+          }),
+          supabaseVault.upsertBotStateRow('commands_snapshot', {
+            customCommands: cmdSnap.customCommands,
+            deletedBuiltInCommands: cmdSnap.deletedBuiltInCommands,
+            deletedCustomCommands: cmdSnap.deletedCustomCommands,
+            deletedCategories: cmdSnap.deletedCategories,
+            customCategories: cmdSnap.customCategories,
+            updatedAt: Date.now(),
+          }),
+          supabaseVault.upsertBotStateRow('auto_joins', {
+            autoJoins,
+            updatedAt: Date.now(),
+          }),
+        ]);
+        const allOk = Boolean(ok1 && ok2 && ok3);
+        this.lastSupabaseStateWriteFailed = !allOk;
+        if (allOk) {
+          this.hasPendingAdminMutation = false;
+        }
+        return allOk;
+      } catch {
+        this.lastSupabaseStateWriteFailed = true;
+        return false;
+      } finally {
+        this.isFlushingSupabaseState = false;
+        this.activeSupabaseStateFlushPromise = null;
+        if (this.supabaseStateDirtyAfterFlush && !this.isShuttingDown) {
+          this.supabaseStateDirtyAfterFlush = false;
+          this.scheduleSupabaseBotStateSync(600);
+        }
       }
-      return allOk;
-    } catch {
-      this.lastSupabaseStateWriteFailed = true;
-      return false;
-    } finally {
-      this.isFlushingSupabaseState = false;
-      if (this.supabaseStateDirtyAfterFlush && !this.isShuttingDown) {
-        this.supabaseStateDirtyAfterFlush = false;
-        this.scheduleSupabaseBotStateSync(1000);
-      }
-    }
+    };
+
+    const p = runStateFlush();
+    this.activeSupabaseStateFlushPromise = p;
+    return await p;
   }
 
   /**
@@ -6172,17 +6445,27 @@ class WhatsAppService {
     }
     try {
       const runSequentialSync = async (): Promise<boolean> => {
+        // Flush lightweight state (bot_settings, commands_snapshot, auto_joins) & cluster servers FIRST
+        // so saving settings or adding servers NEVER times out behind heavy WhatsApp session uploads!
+        let sbStateOk = true;
+        let sbServersOk = true;
+        if (!sessionCloudSync.isWorkerNode()) {
+          const [stateRes, srvRes] = await Promise.all([
+            this.flushSupabaseBotStateNow().catch(() => false),
+            this.syncClusterServersToSupabaseNow({ timeoutMs: 3500 }).catch(() => false),
+          ]);
+          sbStateOk = stateRes;
+          sbServersOk = srvRes;
+        }
+        const sbAccountsOk =
+          !sessionCloudSync.isWorkerNode() && this.supabaseDirtyAccounts
+            ? await this.flushSupabaseSyncNow({
+                syncAccounts: true,
+                syncServers: false,
+              }).catch(() => false)
+            : true;
         const sbSessionsCount = await this.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
-        const sbStateOk = !sessionCloudSync.isWorkerNode()
-          ? await this.flushSupabaseBotStateNow().catch(() => false)
-          : true;
-        const sbOk = !sessionCloudSync.isWorkerNode()
-          ? await this.flushSupabaseSyncNow({
-              syncAccounts: this.supabaseDirtyAccounts || true,
-              syncServers: true,
-            }).catch(() => false)
-          : true;
-        return Boolean(sbOk || sbStateOk || sbSessionsCount > 0);
+        return Boolean((sbStateOk && sbServersOk && sbAccountsOk) || sbSessionsCount > 0);
       };
       const ok = await Promise.race([
         runSequentialSync(),
@@ -6668,6 +6951,9 @@ class WhatsAppService {
       let restoredAccounts = 0;
       let restoredServers = 0;
 
+      if (sbBotStateRes?.ok) {
+        this.supabaseStatePullVerified = true;
+      }
       if (sbBotStateRes?.botSettings?.botSettings) {
         restoredSettings += botDb.restoreSettingsSnapshot(sbBotStateRes.botSettings.botSettings, {
           settingTimestamps: sbBotStateRes.botSettings.settingTimestamps,
@@ -6685,11 +6971,23 @@ class WhatsAppService {
       }
 
       const selfUrl = keepAliveService.getStatus().renderUrl;
-      if (sbServersRes?.state && !sessionCloudSync.isWorkerNode()) {
+      const fallbackKnownUrls = Array.isArray(sbBotStateRes?.botSettings?.knownWorkerUrls)
+        ? sbBotStateRes!.botSettings!.knownWorkerUrls
+        : [];
+      if ((sbServersRes?.state || fallbackKnownUrls.length > 0) && !sessionCloudSync.isWorkerNode()) {
         const curSettings = botDb.getSettings();
+        const localMergedUrls = new Set<string>();
+        for (const u of parseClusterWorkerUrls(curSettings.cluster_worker_urls, selfUrl || undefined)) {
+          const clean = normalizeWorkerBaseUrl(u);
+          if (clean) localMergedUrls.add(clean);
+        }
+        for (const u of fallbackKnownUrls) {
+          const clean = normalizeWorkerBaseUrl(u);
+          if (clean) localMergedUrls.add(clean);
+        }
         const mergedSrv = mergeClusterServerStates(
           {
-            workerUrls: parseClusterWorkerUrls(curSettings.cluster_worker_urls, selfUrl || undefined),
+            workerUrls: Array.from(localMergedUrls),
             strategy:
               curSettings.cluster_load_balancer_strategy === 'fill_local_first'
                 ? 'fill_local_first'
@@ -6697,8 +6995,8 @@ class WhatsAppService {
             primaryUrl: selfUrl || curSettings.render_url || '',
             updatedAt: botDb.getSettingTimestamps().cluster_worker_urls || 0,
           },
-          sbServersRes.state,
-          { allowEmptyOverwrite: Boolean(sbServersRes.state.explicitEmpty) }
+          sbServersRes?.state || null,
+          { allowEmptyOverwrite: Boolean(sbServersRes?.state?.explicitEmpty) }
         );
         if (mergedSrv.workerUrls.length > 0) {
           botDb.updateSetting('cluster_worker_urls', mergedSrv.workerUrls.join('\n'), {

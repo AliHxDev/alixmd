@@ -1426,7 +1426,7 @@ const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?
 
 apiRouter.get('/admin/cluster', requireAdminAuth, async (_req: Request, res: Response) => {
   try {
-    await whatsappService.waitForCloudVaultBootstrap(4000);
+    await whatsappService.waitForFastStateBootstrap(4000);
     const data = await buildAdminClusterSnapshot(false);
     res.json({ success: true, data });
   } catch (err: any) {
@@ -1436,7 +1436,7 @@ apiRouter.get('/admin/cluster', requireAdminAuth, async (_req: Request, res: Res
 
 apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, res: Response) => {
   try {
-    await whatsappService.waitForCloudVaultBootstrap(4000);
+    await whatsappService.waitForFastStateBootstrap(3500);
     const settings = botDb.getSettings();
     const workerUrls = typeof req.body?.workerUrls === 'string' ? req.body.workerUrls : undefined;
     const strategy = typeof req.body?.strategy === 'string' ? req.body.strategy : undefined;
@@ -1474,6 +1474,7 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
       botDb.updateSetting('cluster_load_balancer_strategy', strategy);
     }
 
+    let serversCloudSynced = false;
     if (workerUrls !== undefined || strategy !== undefined) {
       const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
       botDb.logAudit(
@@ -1481,15 +1482,15 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
         `Updated Heroku worker pool (${parseClusterWorkerUrls(normalizedRaw || '', settings.render_url).length} worker URLs)`,
         ip
       );
-      if (workerUrls !== undefined) {
-        whatsappService.scheduleSupabaseSync(50, {
-          syncAccounts: false,
-          syncServers: true,
-          allowEmptyServers: cleanedWorkerList.length === 0,
-          removedUrls: removedWorkerUrls,
-        });
-      }
-      await whatsappService.syncAdminStateToCloudVault(6000);
+      serversCloudSynced = await whatsappService.syncClusterServersToSupabaseNow({
+        workerUrls: workerUrls !== undefined ? cleanedWorkerList : undefined,
+        strategy:
+          strategy === 'least_loaded' || strategy === 'fill_local_first' ? strategy : undefined,
+        allowEmptyOverwrite: workerUrls !== undefined && cleanedWorkerList.length === 0,
+        removedUrls: workerUrls !== undefined ? removedWorkerUrls : undefined,
+        timeoutMs: 5000,
+      });
+      void whatsappService.flushSupabaseBotStateNow().catch(() => false);
     }
 
     // Push commands, categories & settings to any newly connected or out-of-sync workers immediately
@@ -1505,7 +1506,7 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
     }
 
     const data = await buildAdminClusterSnapshot(true, normalizedRaw);
-    res.json({ success: true, data });
+    res.json({ success: true, cloudSynced: serversCloudSynced, data });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to probe cluster workers' });
   }
@@ -1666,12 +1667,16 @@ apiRouter.post('/admin/supabase/config', requireAdminAuth, async (req: Request, 
     let syncedSessions = 0;
     let syncedState = false;
     let syncedCreators = false;
+    let restoredFromCloud = null as Awaited<ReturnType<typeof whatsappService.forceRestoreFromCloudVault>> | null;
     if (health.connected && health.tablesReady) {
-      syncedSessions = await whatsappService.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
+      // CRITICAL: Pull & non-destructively merge remote Supabase state FIRST before flushing local state,
+      // so reconnecting Supabase on a restarted dyno NEVER overwrites saved settings, commands, or servers!
+      restoredFromCloud = await whatsappService.forceRestoreFromCloudVault().catch(() => null);
       syncedState = await whatsappService.flushSupabaseBotStateNow().catch(() => false);
       syncedCreators = await whatsappService
         .flushSupabaseSyncNow({ syncAccounts: true, syncServers: true })
         .catch(() => false);
+      syncedSessions = await whatsappService.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
       const workerBackups = botDb.getAllWorkerVaultBackups();
       for (const [wk, wv] of Object.entries(workerBackups)) {
         const wUrl = wv?.workerUrl || wk;
@@ -1689,16 +1694,22 @@ apiRouter.post('/admin/supabase/config', requireAdminAuth, async (req: Request, 
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
       'SUPABASE_CONFIG_SAVED',
-      `Updated Admin Supabase config (host=${config.hostLabel || 'custom'}, connected=${updatedHealth.connected}, tablesReady=${updatedHealth.tablesReady}, syncedSessions=${syncedSessions})`,
+      `Updated Admin Supabase config (host=${config.hostLabel || 'custom'}, connected=${updatedHealth.connected}, tablesReady=${updatedHealth.tablesReady}, restoredSettings=${restoredFromCloud?.restoredSettings ?? 0}, restoredServers=${restoredFromCloud?.restoredServers ?? 0}, restoredCommands=${restoredFromCloud?.restoredCommands ?? 0}, syncedSessions=${syncedSessions})`,
       ip
     );
 
     res.json({
       success: true,
-      message: updatedHealth.connected
-        ? updatedHealth.tablesReady
-          ? `Connected to Supabase and synced ${syncedSessions} session(s) permanently!`
-          : 'Connected to Supabase! Please run the provided SQL script in Supabase SQL Editor to finish table setup.'
+      message: updatedHealth.tablesReady
+        ? restoredFromCloud &&
+          (restoredFromCloud.restoredSettings > 0 ||
+            restoredFromCloud.restoredServers > 0 ||
+            restoredFromCloud.restoredCommands > 0 ||
+            restoredFromCloud.restoredSessions > 0)
+          ? `Connected to Supabase! Restored ${restoredFromCloud.restoredSettings} setting(s), ${restoredFromCloud.restoredServers} server(s), ${restoredFromCloud.restoredCommands} command(s) & ${restoredFromCloud.restoredSessions} session(s).`
+          : `Connected to Supabase and synced ${syncedSessions} session(s) permanently!`
+        : updatedHealth.needsSqlSetup
+        ? 'Connected to Supabase! Please run the provided SQL script in Supabase SQL Editor to finish table setup.'
         : updatedHealth.lastError || 'Saved Supabase credentials, but connection check reported an error.',
       data: {
         config,
@@ -1706,6 +1717,7 @@ apiRouter.post('/admin/supabase/config', requireAdminAuth, async (req: Request, 
         syncedSessions,
         syncedState,
         syncedCreators,
+        restoredFromCloud,
         cloudVault: whatsappService.getCloudVaultStatus(),
       },
     });
@@ -3342,8 +3354,8 @@ function getAdminCommandsCachedPayload() {
 
 // Get all dynamic commands (instant pre-compressed + ETag cached response)
 apiRouter.get('/admin/commands', requireAdminAuth, async (req: Request, res: Response) => {
-  if (!whatsappService.isCloudVaultBootstrapSettled()) {
-    await whatsappService.waitForCloudVaultBootstrap(300);
+  if (!whatsappService.isFastStateBootstrapSettled()) {
+    await whatsappService.waitForFastStateBootstrap(4000);
   }
   const cached = getAdminCommandsCachedPayload();
   res.setHeader('ETag', cached.etag);
@@ -4794,14 +4806,14 @@ apiRouter.get('/admin/logs', requireAdminAuth, (_req: Request, res: Response) =>
 
 // Retrieve bot settings
 apiRouter.get('/admin/settings', requireAdminAuth, async (_req: Request, res: Response) => {
-  await whatsappService.waitForCloudVaultBootstrap(4000);
+  await whatsappService.waitForFastStateBootstrap(4000);
   const settings = sanitizePublicBotSettings(botDb.getSettings());
   res.json({ success: true, data: settings });
 });
 
 // Update bot settings (supports single key-value or batch dictionary)
 apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Response) => {
-  await whatsappService.waitForCloudVaultBootstrap(5000);
+  await whatsappService.waitForFastStateBootstrap(4000);
   const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
   const { key, value, settings } = req.body || {};
 

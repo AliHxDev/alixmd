@@ -57,10 +57,10 @@ function createMockSock(botNum = '923000000001') {
   return { sock, sentMessages, participantActions };
 }
 
-test('loadAllFolderCommands loads all 476 plugin files cleanly with 0 errors', () => {
+test('loadAllFolderCommands loads all 478 plugin files cleanly with 0 errors', () => {
   const stats = getLoadedFolderStats();
   assert.equal(stats.errors.length, 0, `Load errors: ${JSON.stringify(stats.errors)}`);
-  assert.equal(stats.totalFiles, 476);
+  assert.equal(stats.totalFiles, 478);
   assert.ok(stats.uniqueCount >= 1195, `Expected >= 1195 unique commands, got ${stats.uniqueCount}`);
 
   for (const name of [

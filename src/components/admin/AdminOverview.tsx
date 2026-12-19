@@ -111,7 +111,9 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
 
       {/* Supabase Permanent Storage Status Card */}
       {cv && (() => {
-        const sbConnected = Boolean(sb?.configured && sb?.connected !== false);
+        const sbConfigured = Boolean(sb?.configured);
+        const sbNeedsSql = Boolean(sbConfigured && sb?.needsSqlSetup);
+        const sbConnected = Boolean(sbConfigured && sb?.connected !== false && !sbNeedsSql);
 
         return (
           <div
@@ -139,10 +141,14 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
               <div className="min-w-0 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-extrabold text-slate-950 text-xs sm:text-sm">
-                    {sbConnected ? 'Supabase Connected' : 'Supabase Not Connected'}
+                    {sbConnected
+                      ? 'Supabase Connected'
+                      : sbNeedsSql
+                      ? 'Supabase SQL Setup Needed'
+                      : 'Supabase Not Connected'}
                   </span>
 
-                  {sbConnected && (
+                  {sbConfigured && !sbNeedsSql && sbConnected && (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-[10px] font-mono font-bold">
                       <Database className="w-3 h-3 shrink-0" />
                       <span>
@@ -155,8 +161,10 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
 
                 <p className="text-[11px] text-slate-600 font-medium leading-relaxed">
                   {sbConnected
-                    ? 'Sessions, commands, Bot Creators & cluster servers auto-restore on restarts.'
-                    : 'Configure Supabase in Settings so sessions, commands & server configurations persist across restarts.'}
+                    ? 'Sessions, settings, commands, Bot Creators & cluster servers auto-restore on restarts.'
+                    : sbNeedsSql
+                    ? 'Supabase credentials detected, but tables are missing. Open Settings to copy and run the SQL schema once.'
+                    : 'Configure Supabase in Settings so sessions, settings, commands & server configurations persist across restarts.'}
                 </p>
               </div>
             </div>
@@ -168,7 +176,7 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                 className="exec-sapphire-btn px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
               >
                 <Database className="w-3.5 h-3.5" />
-                <span>Configure Supabase</span>
+                <span>{sbNeedsSql ? 'Open SQL Setup' : 'Configure Supabase'}</span>
               </button>
             )}
           </div>
